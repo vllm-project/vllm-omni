@@ -70,6 +70,32 @@ def _minimal_images_gen_json(omni_server: OmniServer) -> dict[str, object]:
             id="output_format_invalid",
         ),
         pytest.param(
+            {"vae_use_slicing": "wrong_type"},
+            ("vae_use_slicing", "bool_parsing", "validation error"),
+            id="vae_use_slicing_wrong_type",
+        ),
+        pytest.param({"user": 123}, ("user", "string_type", "valid string"), id="user_wrong_type"),
+        pytest.param(
+            {"negative_prompt": ["noise"]},
+            ("negative_prompt", "string_type", "valid string"),
+            id="negative_prompt_wrong_type",
+        ),
+        pytest.param(
+            {"negative_prompt": ""},
+            ("negative_prompt", "value_error", "non-empty"),
+            id="negative_prompt_empty",
+        ),
+        pytest.param(
+            {"system_prompt": ""},
+            ("system_prompt", "value_error", "non-empty"),
+            id="system_prompt_empty",
+        ),
+        pytest.param(
+            {"generator_device": 1},
+            ("generator_device", "string_type", "valid string"),
+            id="generator_device_wrong_type",
+        ),
+        pytest.param(
             {"lora": {"foo": "bar"}}, ("lora", "both name and path", "required"), id="lora_missing_required_fields"
         ),
     ],
