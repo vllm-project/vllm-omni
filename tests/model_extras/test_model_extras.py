@@ -20,6 +20,7 @@ from vllm_omni.model_extras import (
     get_extra_output_params,
     get_output_tensor_range,
     get_x_to_text_model_family,
+    registry,
     should_init_extra_args_for_non_diffusion_stages,
     should_preserve_reference_image_size,
 )
@@ -482,6 +483,26 @@ def test_flux3_extra_registry_declares_contract() -> None:
     assert get_extra_output_params("Flux3Pipeline") == frozenset()
     assert should_preserve_reference_image_size("Flux3Pipeline", model="org/flux3") is True
     assert should_init_extra_args_for_non_diffusion_stages("Flux3Pipeline") is False
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_model_extra_registry_accepts_typed_specs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(
+        registry._EXTRA_SPECS,
+        "TypedPipeline",
+        registry.ModelExtraSpec(
+            extra_body_params=frozenset({"known"}),
+            extra_output_params=frozenset({"out"}),
+            init_extra_args_for_non_diffusion_stages=True,
+        ),
+    )
+
+    assert get_extra_body_params("TypedPipeline") == frozenset({"known"})
+    assert get_extra_output_params("TypedPipeline") == frozenset({"out"})
+    assert should_init_extra_args_for_non_diffusion_stages("TypedPipeline") is True
+    assert not registry.has_request_video_generation_defaults("TypedPipeline")
+    assert get_output_tensor_range("TypedPipeline") == "negative_one_to_one"
 
 
 @pytest.mark.core_model
