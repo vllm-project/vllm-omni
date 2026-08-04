@@ -89,6 +89,7 @@ from vllm_omni.metrics.utils import (
     extract_diffusion_denoise_ms,
     extract_diffusion_vae_decode_ms,
 )
+from vllm_omni.utils.startup_timing import startup_span
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.mixfusion.scheduling import MixFusionCapability
@@ -2213,9 +2214,10 @@ class DiffusionEngine:
         if getattr(getattr(self.od_config, "diffusion_attention_config", None), "strategy", None) is not None:
             self.warmup_attention_strategy([req])
         else:
-            output = self.add_req_and_wait_for_response(req)
-            if output.error:
-                raise RuntimeError(f"Dummy run failed: {output.error}")
+            with startup_span(logger, "engine.dummy_warmup"):
+                output = self.add_req_and_wait_for_response(req)
+                if output.error:
+                    raise RuntimeError(f"Dummy run failed: {output.error}")
 
     def _submit_rpc(
         self,
