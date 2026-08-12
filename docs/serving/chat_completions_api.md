@@ -121,6 +121,17 @@ top-level JSON sent to the server.
     dedicated [Image Generation API](image_generation_api.md) or [Image Edit
     API](image_edit_api.md) when either endpoint matches the task.
 
+    If a free-form field at the request root or in a nested `extra_body`
+    is unrecognized, the server ignores it and logs a warning like this one.
+
+    ```text
+    Ignoring unrecognized diffusion request fields request.extra_body: cfg_tex_scale.
+    ```
+
+    Check the spelling against the model's supported parameters. The server
+    logs each distinct warning once per process. Keys inside `extra_args`
+    and `extra_params` still pass through without this warning.
+
 ## Per-Stage Sampling Parameters
 
 Use `sampling_params_list` to override individual stages through the SDK's
