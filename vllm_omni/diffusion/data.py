@@ -2593,6 +2593,20 @@ class SpargeAttnSpec:
             )
 
 
+@dataclass
+class AiterQuantSpec:
+    """Typed configuration for the ROCm AITER quantized attention backend."""
+
+    format: str = "mxfp4"
+
+    def __post_init__(self) -> None:
+        self.format = str(self.format).lower()
+        if self.format != "mxfp4":
+            raise ValueError(
+                f"aiter_quant.format={self.format!r} unsupported; only 'mxfp4' is available."
+            )
+
+
 # Backends that select key blocks instead of attending densely, and so accept
 # a ``block_sparse`` spec. Each maps the same knobs onto its own kernel.
 BLOCK_SPARSE_BACKENDS = frozenset({"RAINFUSION_ATTN"})
@@ -2692,6 +2706,7 @@ class AttentionSpec:
     backend: str
     skip_softmax: SkipSoftmaxSpec | None = None
     quant: AttnQuantSpec | None = None
+    aiter_quant: AiterQuantSpec | None = None
     fastvideo_vsa_topk: int | None = None
     fastvideo_vsa_provider: str = "auto"
     fastvideo_vsa_precision: str = "bf16"
@@ -2705,6 +2720,7 @@ class AttentionSpec:
         self.skip_softmax = self._coerce(self.skip_softmax, SkipSoftmaxSpec, "skip_softmax")
         self.quant = self._coerce(self.quant, AttnQuantSpec, "quant")
         self.sparge = self._coerce(self.sparge, SpargeAttnSpec, "sparge")
+        self.aiter_quant = self._coerce(self.aiter_quant, AiterQuantSpec, "aiter_quant")
         self.block_sparse = self._coerce(self.block_sparse, BlockSparseSpec, "block_sparse")
         if self.skip_softmax is not None and self.backend.upper() != "TRTLLM_ATTN":
             raise ValueError(
@@ -2746,6 +2762,13 @@ class AttentionSpec:
             self.fastvideo_vsa_provider not in ("auto", "fastvideo") or self.fastvideo_vsa_precision != "bf16"
         ):
             raise ValueError("VSA provider/precision require the FASTVIDEO_VSA backend")
+        if self.backend.upper() == "AITER_QUANT_ATTN":
+            self.aiter_quant = self.aiter_quant or AiterQuantSpec()
+        elif self.aiter_quant is not None:
+            raise ValueError(
+                "aiter_quant is only supported by the AITER_QUANT_ATTN backend, "
+                f"but backend={self.backend!r}."
+            )
         if self.fastvideo_vsa_topk is not None:
             if self.backend.upper() != "FASTVIDEO_VSA":
                 raise ValueError("fastvideo_vsa_topk is only supported by the FASTVIDEO_VSA backend.")
@@ -2806,6 +2829,9 @@ class AttentionSpec:
                     quant_kw[name] = value
             if quant_kw:
                 kw["quant"] = quant_kw
+            kw["quant"] = quant_kw
+        if self.aiter_quant is not None:
+            kw["format"] = self.aiter_quant.format
         if self.fastvideo_vsa_topk is not None:
             kw["topk"] = self.fastvideo_vsa_topk
         if self.sparge is not None:
