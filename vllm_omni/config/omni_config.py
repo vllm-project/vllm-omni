@@ -47,6 +47,7 @@ from vllm_omni.config.stage_config import (
     PIPELINE_WIDE_ENGINE_FIELDS,
     SERVE_CLI_SCOPE_KEY,
     DeployConfig,
+    PDRole,
     PipelineConfig,
     StageDeployConfig,
     StageExecutionType,
@@ -2026,6 +2027,10 @@ class BaseVllmOmniStageConfig:
     @property
     def model_stage(self) -> str:
         return self.stage_pipeline_config.model_stage
+
+    @property
+    def pd_role(self) -> PDRole | None:
+        return self.stage_pipeline_config.pd_role
 
     @property
     def input_sources(self) -> list[int]:
