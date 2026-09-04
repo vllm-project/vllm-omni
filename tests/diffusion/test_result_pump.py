@@ -3,6 +3,7 @@
 """Unit tests for MultiprocDiffusionExecutor async result pump and wait_output_ready."""
 
 import concurrent.futures
+import logging
 import queue
 import threading
 import time
@@ -52,14 +53,13 @@ def _make_executor(step_execution=False):
     return executor
 
 
-def _feed_one_msg_to_pump(executor, msg):
-    """Run _result_pump in a daemon thread, feed one *msg*, then stop."""
-    call_count = [0]
+def _feed_msgs_to_pump(executor, msgs):
+    """Run _result_pump in a daemon thread and feed *msgs* in order."""
+    pending = list(msgs)
 
     def mock_dequeue(timeout=None):
-        call_count[0] += 1
-        if call_count[0] == 1:
-            return msg
+        if pending:
+            return pending.pop(0)
         executor._pump_stop.set()
         time.sleep(0.05)
         raise TimeoutError
@@ -68,6 +68,12 @@ def _feed_one_msg_to_pump(executor, msg):
     t = threading.Thread(target=executor._result_pump, daemon=True)
     t.start()
     t.join(timeout=2.0)
+    return t
+
+
+def _feed_one_msg_to_pump(executor, msg):
+    """Run _result_pump in a daemon thread, feed one *msg*, then stop."""
+    return _feed_msgs_to_pump(executor, [msg])
 
 
 @pytest.fixture(autouse=True)
@@ -1002,3 +1008,108 @@ def test_request_rpc_exception_keeps_metadata_for_every_request(monkeypatch, moc
         assert item.result.error_status_code == status_code
         assert item.result.error_type == ("ScheduleError" if status_code is not None else None)
     assert executor.collective_rpc.call_count == (1 if dp_wave else 2)
+
+class TestResultPumpDispatchIsGuarded:
+    def test_dispatch_failure_does_not_kill_the_pump(self):
+        executor = _make_executor()
+        exploding_buffer = MagicMock()
+        exploding_buffer.put.side_effect = RuntimeError("sync buffer exploded")
+        executor._sync_result_buffer = exploding_buffer
+
+        future = executor.wait_output_ready("good")
+        output = DiffusionOutput(output="after the bad message")
+        good = AsyncDiffusionOutput(
+            kind=AsyncOutputKind.OUTPUT_READY,
+            async_output_id="good",
+            output=output,
+        )
+
+        pump = _feed_msgs_to_pump(executor, [SimpleNamespace(bad=True), good])
+
+        assert not pump.is_alive()
+        assert future.result(timeout=1.0) is output
+
+    def test_output_ready_without_id_is_logged(self, caplog):
+        executor = _make_executor()
+        msg = AsyncDiffusionOutput(
+            kind=AsyncOutputKind.OUTPUT_READY,
+            async_output_id=None,
+            output=DiffusionOutput(output="unroutable"),
+        )
+
+        with caplog.at_level(logging.ERROR):
+            _feed_one_msg_to_pump(executor, msg)
+
+        assert executor._completed_outputs == {}
+        assert "no async_output_id" in caplog.text
+
+    def test_corrupt_batch_member_does_not_drop_siblings(self):
+        executor = _make_executor()
+        bad = executor.wait_output_ready("batch/r-bad")
+        healthy = executor.wait_output_ready("batch/r-healthy")
+        executor._batch_split_map["batch"] = {
+            "batch/r-bad": "r-bad",
+            "batch/r-healthy": "r-healthy",
+        }
+        healthy_output = DiffusionOutput(output="ok")
+
+        class PartiallyCorruptBatch:
+            def get_request_output(self, request_id):
+                if request_id == "r-bad":
+                    raise RuntimeError("corrupt result")
+                return SimpleNamespace(result=healthy_output)
+
+        _feed_one_msg_to_pump(
+            executor,
+            AsyncDiffusionOutput(
+                kind=AsyncOutputKind.OUTPUT_READY,
+                async_output_id="batch",
+                output=PartiallyCorruptBatch(),
+            ),
+        )
+
+        assert "corrupt result" in bad.result(timeout=1.0).error
+        assert healthy.result(timeout=1.0) is healthy_output
+
+
+class TestCheckHealthDetectsDeadPump:
+    @staticmethod
+    def _dead_thread():
+        thread = threading.Thread(target=lambda: None, name="DiffusionResultPump-0")
+        thread.start()
+        thread.join()
+        return thread
+
+    def test_dead_pump_thread_marks_engine_dead(self):
+        from vllm.v1.engine.exceptions import EngineDeadError
+
+        executor = _make_executor()
+        executor._pump_running = True
+        executor._result_pump_threads = [self._dead_thread()]
+
+        with pytest.raises(EngineDeadError, match="DiffusionResultPump-0"):
+            executor.check_health()
+        assert executor._is_failed
+
+    def test_live_pump_thread_is_healthy(self):
+        executor = _make_executor()
+        stop = threading.Event()
+        pump = threading.Thread(target=stop.wait, name="DiffusionResultPump-0")
+        pump.start()
+        executor._pump_running = True
+        executor._result_pump_threads = [pump]
+        try:
+            executor.check_health()
+            assert not executor._is_failed
+        finally:
+            stop.set()
+            pump.join(timeout=2.0)
+
+    def test_stopped_pump_is_not_reported_dead(self):
+        executor = _make_executor()
+        executor._pump_running = True
+        executor._pump_stop.set()
+        executor._result_pump_threads = [self._dead_thread()]
+
+        executor.check_health()
+        assert not executor._is_failed
