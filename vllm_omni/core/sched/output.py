@@ -9,6 +9,7 @@ from vllm.v1.request import Request
 
 from vllm_omni.core.sched.window_policy import WindowOperation
 from vllm_omni.engine import AdditionalInformationPayload, PayloadSenderInfo
+from vllm_omni.engine.pd_continuation import initial_output_tokens
 
 
 @dataclass
@@ -29,6 +30,7 @@ class OmniNewRequestData(NewRequestData):
             GPUModelRunner.model_intermediate_buffer
     """
 
+    initial_output_token_ids: list[int] = field(default_factory=list)
     external_req_id: str | None = None
     additional_information: AdditionalInformationPayload | dict[str, object] | None = None
     model_intermediate_buffer: dict[str, object] | None = None
@@ -54,6 +56,7 @@ class OmniNewRequestData(NewRequestData):
             resumable=bool(getattr(request, "resumable", False)),
             return_hidden_states=bool(getattr(request, "return_hidden_states", False)),
             segment_generation=getattr(request, "_omni_segment_generation", None),
+            initial_output_token_ids=initial_output_tokens(request),
         )
 
     @classmethod
@@ -91,6 +94,7 @@ class OmniNewRequestData(NewRequestData):
             resumable=bool(getattr(request, "resumable", False)),
             return_hidden_states=bool(getattr(request, "return_hidden_states", False)),
             segment_generation=getattr(request, "_omni_segment_generation", None),
+            initial_output_token_ids=initial_output_tokens(request),
         )
 
 

@@ -20,6 +20,7 @@ from vllm_omni.engine import (
     PayloadSenderInfo,
     PromptEmbedsPayload,
 )
+from vllm_omni.engine.pd_continuation import PDContinuation, validate_pd_sampling
 
 
 class OmniRequest(Request):
@@ -46,6 +47,7 @@ class OmniRequest(Request):
         model_intermediate_buffer: dict | None = None,
         payload_sender_info: PayloadSenderInfo | None = None,
         return_hidden_states: bool = False,
+        pd_continuation: PDContinuation | None = None,
         **kwargs,
     ):
         if prompt_embeds is not None:
@@ -65,11 +67,21 @@ class OmniRequest(Request):
         self.additional_information: AdditionalInformationPayload | None = additional_information
         # Runner-owned runtime payload.
         self.model_intermediate_buffer: dict | None = model_intermediate_buffer
-        # Sender's connector address, or the payload itself for run requests.
         self.payload_sender_info: PayloadSenderInfo | None = payload_sender_info
         # Typed per-request opt-in for last-layer hidden-state return
         # (RL teacher rollouts); read by the MRv2 runner's add_requests.
         self.return_hidden_states: bool = bool(return_hidden_states)
+        # Sender's connector address for this request's stage payload.
+        self.pd_continuation = pd_continuation
+        self.pd_output_prefix_pending = pd_continuation is not None
+        if pd_continuation is not None:
+            pd_continuation.validate(self.prompt_token_ids)
+            validate_pd_sampling(self.sampling_params)
+            if self.resumable or not (self.kv_transfer_params or {}).get("do_remote_prefill"):
+                raise ValueError("PD continuation requires a new remote-prefill consumer request")
+            # Use the public API so all_token_ids, output_token_ids and block
+            # hashes stay consistent. KV is NOT ready until the connector acks.
+            self.append_output_token_ids(pd_continuation.token_ids)
 
     @staticmethod
     def _maybe_decode_prompt_embeds(
@@ -130,6 +142,7 @@ class OmniRequest(Request):
             reasoning_ended=request.reasoning_ended,
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
             abort_immediately=request.abort_immediately,
+            pd_continuation=getattr(request, "pd_continuation", None),
         )
 
 
