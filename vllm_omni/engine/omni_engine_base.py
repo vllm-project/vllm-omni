@@ -513,7 +513,9 @@ class OmniEngineBase:
             (metadata.prompt_expand_func for metadata in metadata_by_stage if metadata.prompt_expand_func is not None),
             None,
         )
-        self.default_sampling_params_list = [metadata.default_sampling_params for metadata in metadata_by_stage]
+        self.default_sampling_params_list = PDDisaggregationMixin._resolve_pd_sampling_params(
+            [metadata.default_sampling_params for metadata in metadata_by_stage], self._pd_pair
+        )
         self.stage_metadata = [
             StageRuntimeInfo(
                 final_output=metadata.final_output,
