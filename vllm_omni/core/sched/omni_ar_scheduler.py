@@ -48,7 +48,12 @@ from vllm_omni.distributed.omni_connectors.utils.config import stage_sends_async
 from vllm_omni.engine import CONTEXT_LENGTH_EXCEEDED, AdditionalInformationPayload, OmniEngineCoreOutput
 from vllm_omni.engine.dit_load_state import DitLoadSnapshot
 from vllm_omni.engine.messages import TextInputUpdate
-from vllm_omni.engine.pd_continuation import PD_PREFILL_KEY, prepend_initial_output
+from vllm_omni.engine.pd_continuation import (
+    PD_PREFILL_KEY,
+    PD_RNG_STATE_KEY,
+    needs_pd_rng_state,
+    prepend_initial_output,
+)
 from vllm_omni.engine.serialization import (
     deserialize_additional_information,
     request_needs_downstream_stage,
@@ -2227,6 +2232,16 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                         )
                         enqueued_finish_on_next_stop = True
                     kv_transfer_params, ec_transfer_params = self._free_request(request)
+                    params = request.sampling_params
+                    if (
+                        params is not None
+                        and (params.extra_args or {}).get(PD_PREFILL_KEY)
+                        and needs_pd_rng_state(params)
+                    ):
+                        rng_state = (getattr(model_runner_output, "pd_rng_states", None) or {}).get(req_id)
+                        if not rng_state:
+                            raise RuntimeError("PD producer completed without RNG state")
+                        kv_transfer_params = {**(kv_transfer_params or {}), PD_RNG_STATE_KEY: rng_state}
                 if status_before_stop == RequestStatus.RUNNING:
                     stopped_running_reqs.add(request)
                 elif status_before_stop == RequestStatus.WAITING_FOR_CHUNK:

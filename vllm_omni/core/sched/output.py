@@ -31,6 +31,7 @@ class OmniNewRequestData(NewRequestData):
     """
 
     initial_output_token_ids: list[int] = field(default_factory=list)
+    pd_rng_state: bytes | None = None
     external_req_id: str | None = None
     additional_information: AdditionalInformationPayload | dict[str, object] | None = None
     model_intermediate_buffer: dict[str, object] | None = None
@@ -57,6 +58,7 @@ class OmniNewRequestData(NewRequestData):
             return_hidden_states=bool(getattr(request, "return_hidden_states", False)),
             segment_generation=getattr(request, "_omni_segment_generation", None),
             initial_output_token_ids=initial_output_tokens(request),
+            pd_rng_state=getattr(getattr(request, "pd_continuation", None), "rng_state", None),
         )
 
     @classmethod
@@ -95,6 +97,7 @@ class OmniNewRequestData(NewRequestData):
             return_hidden_states=bool(getattr(request, "return_hidden_states", False)),
             segment_generation=getattr(request, "_omni_segment_generation", None),
             initial_output_token_ids=initial_output_tokens(request),
+            pd_rng_state=getattr(getattr(request, "pd_continuation", None), "rng_state", None),
         )
 
 

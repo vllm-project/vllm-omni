@@ -116,6 +116,8 @@ class OmniModelRunnerOutput(ModelRunnerOutput):
     # Parallel to ``req_ids``: True when this step sampled a unit for that request.
     # A False entry with no payload sampled nothing; True with no payload is a transit loss.
     action_capture_expected: list[bool] | None = None
+    # Serialized request generators after P accepts the first token.
+    pd_rng_states: dict[str, bytes] | None = None
 
     @classmethod
     def with_kv_conn_output_only(cls, kv_connector_output: Any) -> "OmniModelRunnerOutput":
