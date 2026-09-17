@@ -721,7 +721,6 @@
     if (currentResponseId && responseId !== currentResponseId) return;
     setPlayback('Idle');
     playbackComplete = true;
-    if (message.underrunMs > 0) appendLog(`playback underrun ${message.underrunMs} ms`);
     if (!profile.halfDuplex && !profile.waitForResponseDone) responseComplete = true;
     finishResponseIfReady();
   }
