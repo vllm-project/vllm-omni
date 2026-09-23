@@ -73,10 +73,8 @@ class SeaCacheRootHook(ModelHook):
         self.extractor_fn = extractor_fn
         self._parameter_sharded = False
         self._collective_skip_groups: list[torch.distributed.ProcessGroup] = []
-        self._control_cfg_pending: dict[str, bool] | None = None
-        self._control_cfg_metadata: tuple[int, float, int] | None = None
-        self._control_cfg_branches: tuple[str, ...] = ()
-        self._control_cfg_last_step: int | None = None
+        self._active_branches: tuple[str, ...] = ()
+        self._last_evaluation_step: int | None = None
 
     def initialize_hook(self, module: torch.nn.Module) -> torch.nn.Module:
         if self.extractor_fn is None:
@@ -103,6 +101,12 @@ class SeaCacheRootHook(ModelHook):
         self.state_manager.set_context(name)
         try:
             yield
+        except BaseException:
+            # A failed branch must not leave partially advanced trajectory state.
+            self.state_manager.reset()
+            self._active_branches = ()
+            self._last_evaluation_step = None
+            raise
         finally:
             self.state_manager.set_context(previous_context)
 
@@ -120,84 +124,21 @@ class SeaCacheRootHook(ModelHook):
             raise ValueError("expected a valid step index and exact sigma in [0, 1]")
         return step, sigma, num_steps
 
-    @contextmanager
-    def control_cfg_step(self, branch_latents: dict[str, list[torch.Tensor]]) -> Iterator[None]:
-        """Preflight control CFG: skip only when every participating branch/rank agrees.
+    def begin_step(self, branches: tuple[str, ...]) -> None:
+        """Register one velocity evaluation without precomputing branch decisions.
 
-        Only indicators and budgets are evaluated here, never model forwards.
-        Each actual forward consumes its decision once and retains its own
-        residual tensors. CFG-parallel ownership matches the pipeline's
-        round-robin dispatch, including the shape-only forward on idle ranks.
+        All CFG ranks register the global branch tuple, including idle ranks.
+        Changes in ownership/active guidance reset every local history together.
+        Repeated evaluations at one solver index also restart extrapolation.
+        Each forward computes a target-only indicator and retains its own residual.
         """
-        if self._control_cfg_pending is not None:
-            raise RuntimeError("Previous SeaCache control-CFG preflight was not fully consumed")
-        if not branch_latents or any(not name or not items for name, items in branch_latents.items()):
-            raise ValueError("Control-CFG preflight requires named branches with vision inputs")
-        if torch.is_grad_enabled():
-            yield
-            return
-
-        from vllm_omni.diffusion.distributed.cfg_parallel import _get_cfg_world_size_or_one
-        from vllm_omni.diffusion.distributed.parallel_state import (
-            get_cfg_group,
-            get_classifier_free_guidance_rank,
-        )
-
-        step, sigma, num_steps = self._step_metadata()
-        names = tuple(branch_latents)
-        cfg_size = _get_cfg_world_size_or_one()
-        cfg_rank = get_classifier_free_guidance_rank() if cfg_size > 1 else 0
-        local_names = [name for i, name in enumerate(names) if i % cfg_size == cfg_rank] or [names[0]]
-        new_group = names != self._control_cfg_branches or self._control_cfg_last_step != step - 1
-        votes = []
-        try:
-            for name in local_names:
-                with self.cache_context(name):
-                    state = self.state_manager.get_state()
-                    # A guidance interval can activate a previously absent branch.
-                    # Restart all active histories together instead of mixing ages.
-                    if new_group:
-                        state.reset()
-                    try:
-                        indicator = self._build_indicator(branch_latents[name], sigma)
-                    except (TypeError, ValueError, RuntimeError) as error:
-                        self._warn_once(f"SeaCache could not construct its vision indicator; running full: {error}")
-                        indicator = None
-                    votes.append(self._resolve_gate(state, indicator, step, num_steps))
-            device = branch_latents[local_names[0]][-1].device
-            compute = self._synchronize_compute(any(votes), device)
-            if cfg_size > 1:
-                decision = torch.tensor(int(compute), dtype=torch.int32, device=device)
-                torch.distributed.all_reduce(
-                    decision, op=torch.distributed.ReduceOp.MAX, group=get_cfg_group().device_group
-                )
-                compute = bool(decision.item())
-            if compute:
-                for name in local_names:
-                    with self.cache_context(name):
-                        self.state_manager.get_state().accumulated_distance = 0.0
-            self._control_cfg_pending = {name: compute for name in local_names}
-            self._control_cfg_metadata = (step, sigma, num_steps)
-            self._control_cfg_branches = names
-            self._control_cfg_last_step = step
-            completed = False
-            try:
-                yield
-                completed = True
-            finally:
-                remaining = self._control_cfg_pending
-                self._control_cfg_pending = None
-                self._control_cfg_metadata = None
-                if completed and remaining:
-                    raise RuntimeError(f"Unconsumed SeaCache control-CFG decisions: {list(remaining)}")
-        except BaseException:
-            # Never reuse partially advanced gate/history state after a failed step.
+        if not branches or any(not name for name in branches) or len(set(branches)) != len(branches):
+            raise ValueError("SeaCache requires unique, nonempty branch names")
+        step, _, _ = self._step_metadata()
+        if branches != self._active_branches or self._last_evaluation_step != step - 1:
             self.state_manager.reset()
-            self._control_cfg_pending = None
-            self._control_cfg_metadata = None
-            self._control_cfg_branches = ()
-            self._control_cfg_last_step = None
-            raise
+        self._active_branches = branches
+        self._last_evaluation_step = step
 
     def _build_indicator(
         self,
@@ -210,8 +151,8 @@ class SeaCacheRootHook(ModelHook):
         if not isinstance(hidden_states, torch.Tensor) or hidden_states.ndim != 5:
             return None
 
-        # Controls precede the denoised target in packed vision-token order,
-        # and each vision item is filtered independently.
+        # The extractor supplies only denoised targets, not fully conditioned
+        # control hints. Keep partially conditioned I2V/V2V targets intact.
         if any(
             not isinstance(item, torch.Tensor)
             or item.ndim != 5
@@ -276,9 +217,13 @@ class SeaCacheRootHook(ModelHook):
         return True
 
     def _synchronize_compute(self, compute: bool, device: torch.device) -> bool:
+        return bool(self._synchronize_decision(int(compute), device))
+
+    def _synchronize_decision(self, decision_value: int, device: torch.device) -> int:
+        """MAX of skip=0, compute=1, bypass=2 across transformer collective peers."""
         if not torch.distributed.is_available() or not torch.distributed.is_initialized():
-            return True if self._parameter_sharded else compute
-        decision = torch.tensor(int(compute), dtype=torch.int32, device=device)
+            return max(1, decision_value) if self._parameter_sharded else decision_value
+        decision = torch.tensor(decision_value, dtype=torch.int32, device=device)
         if self._parameter_sharded:
             from vllm_omni.diffusion.distributed.parallel_state import (
                 get_fs_group,
@@ -299,7 +244,7 @@ class SeaCacheRootHook(ModelHook):
                     op=torch.distributed.ReduceOp.MAX,
                     group=get_sp_group().device_group,
                 )
-            return bool(decision.item())
+            return int(decision.item())
 
         for group in self._collective_skip_groups:
             torch.distributed.all_reduce(
@@ -318,7 +263,7 @@ class SeaCacheRootHook(ModelHook):
                 op=torch.distributed.ReduceOp.MAX,
                 group=get_sp_group().device_group,
             )
-        return bool(decision.item())
+        return int(decision.item())
 
     @torch.compiler.disable
     def new_forward(
@@ -331,78 +276,57 @@ class SeaCacheRootHook(ModelHook):
             raise RuntimeError("SeaCache extractor was not initialized")
         ctx = self.extractor_fn(module, *args, **kwargs)
 
-        if torch.is_grad_enabled():
-            self._warn_once("SeaCache is inference-only; autograd-enabled calls run in full.")
-            return self._run_uncached(ctx)
-        if self.state_manager._current_context is None:
-            self._warn_once("SeaCache requires an explicit cache context; running full.")
-            return self._run_uncached(ctx)
-        callbacks = (
-            self.current_step_callback,
-            self.current_sigma_callback,
-            self.num_inference_steps_callback,
-        )
-        if any(callback is None for callback in callbacks):
-            self._warn_once("SeaCache requires scheduler step, sigma, and step-count callbacks; running full.")
-            return self._run_uncached(ctx)
-        assert self.current_step_callback is not None
-        assert self.current_sigma_callback is not None
-        assert self.num_inference_steps_callback is not None
-
+        state: SeaCacheState | None = None
+        indicator = None
+        eligible = True
+        step = num_inference_steps = 0
         try:
+            if torch.is_grad_enabled():
+                raise ValueError("autograd-enabled call")
+            if self.state_manager._current_context is None:
+                raise ValueError("missing explicit cache context")
             extra_states = ctx.extra_states or {}
             vision_items = extra_states.get("sea_cache_latents")
             if not isinstance(vision_items, list):
                 raise ValueError("extractor did not provide SeaCache vision inputs")
             noisy_frame_mask = extra_states.get("sea_cache_noisy_frame_mask")
-            conditioning_only = isinstance(noisy_frame_mask, torch.Tensor) and not bool(
-                torch.any(noisy_frame_mask != 0).item()
-            )
-
+            if isinstance(noisy_frame_mask, torch.Tensor) and not bool(torch.any(noisy_frame_mask != 0).item()):
+                raise ValueError("conditioning-only input")
             step, sigma, num_inference_steps = self._step_metadata()
+            state = self.state_manager.get_state()
+            assert state is not None
+            # Validate before collective agreement, never after a shared skip.
+            if state.history and any(
+                residual.shape != ctx.hidden_states.shape
+                or residual.device != ctx.hidden_states.device
+                or residual.dtype != ctx.hidden_states.dtype
+                for _, residual in state.history
+            ):
+                state.reset()
+            indicator = self._build_indicator(vision_items, sigma)
+            if indicator is None:
+                raise ValueError("invalid noisy-target indicator")
         except (IndexError, TypeError, ValueError, RuntimeError) as error:
-            self._warn_once(f"SeaCache metadata is invalid; running full: {error}")
+            self._warn_once(f"SeaCache input is ineligible; running full: {error}")
+            eligible = False
+
+        local_decision = 2
+        if eligible:
+            assert state is not None
+            local_decision = int(self._resolve_gate(state, indicator, step, num_inference_steps))
+        decision = self._synchronize_decision(local_decision, ctx.hidden_states.device)
+        if decision == 2:
+            self.state_manager.reset()
             return self._run_uncached(ctx)
-
-        if conditioning_only:
-            self._warn_once("SeaCache requires noisy vision; conditioning-only calls run in full.")
-            return self._run_uncached(ctx)
-
-        state: SeaCacheState = self.state_manager.get_state()
-        pending = self._control_cfg_pending
-        prepared = pending is not None
-        if pending is not None:
-            name = self.state_manager._current_context
-            if self._control_cfg_metadata != (step, sigma, num_inference_steps):
-                raise RuntimeError("SeaCache scheduler metadata changed after control-CFG preflight")
-            if name not in pending:
-                raise RuntimeError(f"Unexpected or duplicate SeaCache control-CFG branch: {name}")
-            should_compute = pending.pop(name)
-        else:
-            try:
-                indicator = self._build_indicator(vision_items, sigma)
-            except (TypeError, ValueError, RuntimeError) as error:
-                self._warn_once(f"SeaCache could not construct its vision indicator; running full: {error}")
-                indicator = None
-
-            local_compute = self._resolve_gate(state, indicator, step, num_inference_steps)
-            should_compute = self._synchronize_compute(local_compute, ctx.hidden_states.device)
-            if should_compute and not local_compute:
-                state.accumulated_distance = 0.0
+        assert state is not None
+        should_compute = bool(decision)
 
         if should_compute:
+            state.accumulated_distance = 0.0
             self.full_count += 1
             output = self._run_full_stack(ctx)
             result = ctx.postprocess(output)
             self._record_execution(state, step, ctx.hidden_states, output)
-            logger.debug(
-                "SeaCache branch executed: step=%d branch=%s mode=%s full_count=%d skip_count=%d",
-                step,
-                self.state_manager._current_context,
-                "full",
-                self.full_count,
-                self.skip_count,
-            )
             return result
 
         residual = extrapolate_residual(
@@ -410,43 +334,10 @@ class SeaCacheRootHook(ModelHook):
             step,
             self.config.residual_order,
         )
-        if residual.device != ctx.hidden_states.device:
-            residual = residual.to(ctx.hidden_states.device)
         state.consecutive_cached += 1
         self.skip_count += 1
 
-        can_reuse = (
-            residual.shape == ctx.hidden_states.shape
-            and residual.device == ctx.hidden_states.device
-            and residual.dtype == ctx.hidden_states.dtype
-        )
-        if can_reuse:
-            result = ctx.postprocess(ctx.hidden_states + residual)
-            logger.debug(
-                "SeaCache branch executed: step=%d branch=%s mode=%s full_count=%d skip_count=%d",
-                step,
-                self.state_manager._current_context,
-                "reuse",
-                self.full_count,
-                self.skip_count,
-            )
-            return result
-
-        if prepared:
-            raise RuntimeError("SeaCache control-CFG residual is incompatible with the execution input")
-
-        output = self._run_full_stack(ctx)
-        result = ctx.postprocess(output)
-        self._record_execution(state, step, ctx.hidden_states, output)
-        logger.debug(
-            "SeaCache branch executed: step=%d branch=%s mode=%s full_count=%d skip_count=%d",
-            step,
-            self.state_manager._current_context,
-            "full_fallback",
-            self.full_count,
-            self.skip_count,
-        )
-        return result
+        return ctx.postprocess(ctx.hidden_states + residual)
 
     @staticmethod
     def _run_full_stack(ctx: CacheContext) -> torch.Tensor:
@@ -482,10 +373,8 @@ class SeaCacheRootHook(ModelHook):
 
     def reset_state(self, module: torch.nn.Module) -> torch.nn.Module:
         self.state_manager.reset()
-        self._control_cfg_pending = None
-        self._control_cfg_metadata = None
-        self._control_cfg_branches = ()
-        self._control_cfg_last_step = None
+        self._active_branches = ()
+        self._last_evaluation_step = None
         self.full_count = 0
         self.skip_count = 0
         return module

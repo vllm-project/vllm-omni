@@ -2528,33 +2528,23 @@ def test_diffuse_transfer_applies_control_cfg(make_cosmos3_pipeline, sequential_
     [
         (3.0, 1.5, ["cond", "cond_no_control", "uncond"]),
         (1.0, 1.5, ["cond", "cond_no_control"]),
-        (3.0, 1.0, []),
-        (1.0, 1.0, []),
+        (3.0, 1.0, ["cond", "uncond"]),
+        (1.0, 1.0, ["cond"]),
     ],
 )
-def test_transfer_consensus_prepares_actual_inputs_before_any_forward(
+def test_transfer_registers_actual_branches_before_any_forward(
     make_cosmos3_pipeline, sequential_cfg_parallel, guidance, control, expected_names
 ):
     pipeline = make_cosmos3_pipeline()
-    pipeline.dtype = torch.bfloat16
     latents = torch.zeros(1, 2, 1, 1, 1, dtype=torch.float64)
     hint = torch.ones_like(latents)
     seen = []
 
-    @contextmanager
-    def preflight(branch_latents):
+    def begin_step(branches):
         assert not pipeline.transformer.calls
-        seen.extend(branch_latents)
-        for name, values in branch_latents.items():
-            assert len(values) == (1 if name == "cond_no_control" else 2)
-            assert all(v.dtype == pipeline.dtype for v in values)
-            torch.testing.assert_close(values[-1], latents.to(pipeline.dtype))
-            if name != "cond_no_control":
-                torch.testing.assert_close(values[0], hint.to(pipeline.dtype))
-        yield
-        assert len(pipeline.transformer.calls) == len(branch_latents)
+        seen.extend(branches)
 
-    pipeline._control_cfg_cache_context_factory = preflight
+    pipeline._cache_begin_step = begin_step
     mask = torch.ones(1, 1, 1, 1, 1)
     pipeline.diffuse_transfer(
         latents=latents,
@@ -2572,8 +2562,7 @@ def test_transfer_consensus_prepares_actual_inputs_before_any_forward(
         condition_latents=torch.zeros_like(latents),
     )
     assert seen == expected_names
-    assert latents.dtype == hint.dtype == torch.float64
-    assert all(call["hidden_states_dtype"] == pipeline.dtype for call in pipeline.transformer.calls)
+    assert len(pipeline.transformer.calls) == len(expected_names)
 
 
 def test_diffuse_transfer_uses_named_seacache_contexts(make_cosmos3_pipeline, sequential_cfg_parallel) -> None:
