@@ -45,10 +45,12 @@ from vllm_omni.diffusion.lora.loader import (
     _remap_state_dict_keys,
 )
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
+from vllm_omni.diffusion.model_metadata import SENSENOVA_U1_MAX_INPUT_IMAGES
 from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.quantization import resolve_component_quant_config
 from vllm_omni.transformers_utils.configs.sensenova_u1 import (
     SenseNovaU1Config,
@@ -65,6 +67,7 @@ from .sensenova_u1_transformer import (
     SenseNovaU1ForCausalLM,
     clear_flash_kv_cache,
     create_block_causal_mask,
+    create_prefix_causal_mask,
     prepare_flash_kv_cache,
 )
 
@@ -129,6 +132,23 @@ def _floor_by_factor(number: float, factor: int) -> int:
     return math.floor(number / factor) * factor
 
 
+def _floor_fit_within_budget(height: int, width: int, max_pixels: int, factor: int) -> tuple[int, int]:
+    """Floor-fit both sides to the ``max_pixels`` budget, then shrink the
+    other side if the factor clamp lifted the product back above it.
+
+    The clamp can only leave one side at exactly ``factor``, so a single
+    extra shrink on the opposite side is enough whenever
+    ``max_pixels >= factor * factor`` (every call site satisfies this)."""
+    beta = math.sqrt((height * width) / max_pixels)
+    h_bar = max(factor, _floor_by_factor(height / beta, factor))
+    w_bar = max(factor, _floor_by_factor(width / beta, factor))
+    if h_bar * w_bar > max_pixels:
+        w_bar = max(factor, _floor_by_factor(max_pixels / h_bar, factor))
+    if h_bar * w_bar > max_pixels:
+        h_bar = max(factor, _floor_by_factor(max_pixels / w_bar, factor))
+    return h_bar, w_bar
+
+
 def _smart_resize(
     height: int,
     width: int,
@@ -136,19 +156,31 @@ def _smart_resize(
     min_pixels: int = 65536,
     max_pixels: int = 4194304,
 ) -> tuple[int, int]:
-    """Rescale so that H/W are divisible by *factor* and total pixels in [min, max]."""
+    """Rescale so that H/W are divisible by *factor* and total pixels stay
+    within ``max_pixels``.
+
+    The resource bound is hard: ceil-to-factor rounding on the upscale branch
+    is re-fitted by flooring whenever it would overshoot ``max_pixels``, so
+    the result may fall below ``min_pixels`` when the two bounds cannot both
+    hold (long/thin aspect ratios). The factor clamp cannot re-introduce an
+    overshoot: if the clamped floor still exceeds the budget, the other side
+    is shrunk to fit."""
     if max(height, width) / min(height, width) > 200:
         raise ValueError(f"absolute aspect ratio must be < 200, got {max(height, width) / min(height, width)}")
     h_bar = max(factor, _round_by_factor(height, factor))
     w_bar = max(factor, _round_by_factor(width, factor))
     if h_bar * w_bar > max_pixels:
-        beta = math.sqrt((height * width) / max_pixels)
-        h_bar = max(factor, _floor_by_factor(height / beta, factor))
-        w_bar = max(factor, _floor_by_factor(width / beta, factor))
+        h_bar, w_bar = _floor_fit_within_budget(height, width, max_pixels, factor)
     elif h_bar * w_bar < min_pixels:
         beta = math.sqrt(min_pixels / (height * width))
         h_bar = _ceil_by_factor(height * beta, factor)
         w_bar = _ceil_by_factor(width * beta, factor)
+        if h_bar * w_bar > max_pixels:
+            # Ceil-to-factor rounding can overshoot the resource bound on
+            # long/thin aspect ratios (e.g. 64x1000 against a 512x512 share
+            # lands at 160x2048, 1.25x the budget; 32x6304 at 64x7200, 1.76x).
+            # The pixel budget wins over the upscale floor: re-fit by flooring.
+            h_bar, w_bar = _floor_fit_within_budget(height, width, max_pixels, factor)
     return h_bar, w_bar
 
 
@@ -893,10 +925,17 @@ class SenseNovaU1Pipeline(
         indexes = torch.stack([t_indexes, h_indexes, w_indexes], dim=0)
 
         past_len = cache.get_seq_length()
-        mask = torch.zeros(1, 1, seq_len, past_len + seq_len, device=self.device)
-        causal_mask = torch.tril(torch.ones(seq_len, seq_len, device=self.device))
-        causal_mask = torch.where(causal_mask == 1, 0.0, float("-inf"))
-        mask[:, :, :, past_len:] = causal_mask
+        if current_omni_platform.is_npu():
+            # The dict path bypasses the bool rewrite in ``SenseNovaU1Model.forward``
+            # (it only converts non-dict masks), and mindiesd fused_attn_score
+            # consumes a mask dict unchanged — an additive float mask here would
+            # silently corrupt the think-token KV entries on NPU.
+            mask = create_prefix_causal_mask(seq_len, past_len + seq_len, past_len, self.device)
+        else:
+            mask = torch.zeros(1, 1, seq_len, past_len + seq_len, device=self.device)
+            causal_mask = torch.tril(torch.ones(seq_len, seq_len, device=self.device))
+            causal_mask = torch.where(causal_mask == 1, 0.0, float("-inf"))
+            mask[:, :, :, past_len:] = causal_mask
         attention_mask_dict = {"full_attention": mask}
 
         self.language_model(
@@ -1073,9 +1112,17 @@ class SenseNovaU1Pipeline(
 
     def _prepare_input_images(self, images: list[Image.Image]):
         """Encode input images: load, smart-resize, patchify → (pixel_values, grid_hw)."""
+        num_images = len(images)
+        if num_images > SENSENOVA_U1_MAX_INPUT_IMAGES:
+            # The per-image share (4096*4096 // num_images) must stay above the
+            # 512x512 upscale floor. The edits API enforces the cap through the
+            # model metadata, but the chat path forwards any image list —
+            # reject here so the documented pixel budget cannot be blown.
+            raise ValueError(
+                f"SenseNova-U1 accepts at most {SENSENOVA_U1_MAX_INPUT_IMAGES} reference images, got {num_images}"
+            )
         pixel_values_list = []
         grid_hw_list = []
-        num_images = len(images)
         max_pixels_per_image = min(2048 * 2048, (4096 * 4096) // num_images)
         for img in images:
             pv, ghw = _load_image_native(
