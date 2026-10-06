@@ -807,6 +807,8 @@ class TestSingleStageInitialization:
             omni_master_port=26000,
             omni_dp_size_local=2,
         )
+        # Local replicas are validated against the host, which may have fewer GPUs.
+        mocker.patch.object(runtime_mod.current_omni_platform, "get_device_count", return_value=4)
         mocker.patch.object(runtime_mod, "prepare_engine_environment")
         mocker.patch.object(runtime_mod, "load_omni_transfer_config_for_model", return_value=None)
         mocker.patch.object(runtime_mod, "get_stage_connector_spec", return_value={})
