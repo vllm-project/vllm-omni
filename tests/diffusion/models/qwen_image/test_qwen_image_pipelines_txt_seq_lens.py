@@ -18,6 +18,7 @@ from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image_edit import (
     QwenImageEditPipeline,
 )
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -49,7 +50,7 @@ def _make_edit_forward_batch(*, negative_prompt: str | None) -> DiffusionRequest
                         "calculated_width": 32,
                     },
                 },
-                sampling_params=SimpleNamespace(
+                sampling_params=OmniDiffusionSamplingParams(
                     height=32,
                     width=32,
                     num_inference_steps=2,
