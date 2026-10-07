@@ -6,6 +6,7 @@ from torch import nn
 
 from vllm_omni.diffusion.models.flux.pipeline_flux import FluxPipeline
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -25,7 +26,7 @@ def _make_flux_sampling(**overrides):
         "max_sequence_length": None,
     }
     values.update(overrides)
-    return SimpleNamespace(**values)
+    return OmniDiffusionSamplingParams(**values)
 
 
 def _make_flux_pipeline():
