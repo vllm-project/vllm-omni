@@ -4419,3 +4419,26 @@ def test_unpadded_sage_token_refiner_preserves_legacy_dispatch(monkeypatch):
     with pytest.raises(ValueError, match="does not isolate multi-document"):
         attn._run_packed_attention(q, k, v, cu_seqlens=cu, max_seqlen=7, packed_total=7, num_requests=2)
     assert calls == [7, 6]
+
+
+@pytest.mark.parametrize("ordinary_quality", [None, "lossless"])
+def test_strategy_rejects_resolved_quality_cache_before_hooks_and_next_request_works(monkeypatch, ordinary_quality):
+    from vllm_omni.errors import OmniClientError
+
+    _allow_cpu_empty_cache(monkeypatch)
+    diffuse_calls = []
+    pipeline = _distilled_pipeline(diffuse_calls, {"fl2va": None, "ref2va": None})
+    pipeline.od_config.diffusion_attention_config = AttentionConfig(
+        presets={"dense": "FLASH_ATTN"}, layout={"default": "dense"}
+    )
+    pipeline._quality_policy = MiniMaxH3QualityPolicy(pipeline.od_config)
+    runtime = _RecordingCacheDiTRuntime(pipeline)
+    pipeline._cache_dit_runtime = runtime
+
+    with pytest.raises(OmniClientError, match="attention strategies.*request cache acceleration"):
+        pipeline.forward(_t2va_batch(num_inference_steps=4, quality="high"))
+    assert runtime.prepared == []
+    assert diffuse_calls == []
+    pipeline.forward(_t2va_batch(num_inference_steps=4, quality=ordinary_quality))
+    assert runtime.prepared == [None]
+    assert len(diffuse_calls) == 1

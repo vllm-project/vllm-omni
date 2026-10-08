@@ -88,7 +88,7 @@ def test_fp8_scope_and_prefix_propagation(monkeypatch):
     monkeypatch.setattr(blocks, "MergedColumnParallelLinear", _FakeLinear)
     monkeypatch.setattr(blocks, "QKVParallelLinear", _FakeLinear)
     monkeypatch.setattr(blocks, "RowParallelLinear", _FakeLinear)
-    monkeypatch.setattr(blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(blocks, "build_attention", _FakeAttention)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
 
     ignored_layers = {
@@ -150,7 +150,7 @@ def test_explicit_native_weight_format_overrides_diffusers_class_name(monkeypatc
     monkeypatch.setattr(blocks, "MergedColumnParallelLinear", _FakeLinear)
     monkeypatch.setattr(blocks, "QKVParallelLinear", _FakeLinear)
     monkeypatch.setattr(blocks, "RowParallelLinear", _FakeLinear)
-    monkeypatch.setattr(blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(blocks, "build_attention", _FakeAttention)
     monkeypatch.setattr(h3, "ColumnParallelLinear", _FakeLinear)
     monkeypatch.setattr(h3, "RowParallelLinear", _FakeLinear)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
@@ -288,7 +288,7 @@ def test_loader_adapter_declares_equivalent_direct_mmap_transform(monkeypatch):
 
     monkeypatch.setattr(blocks, "QKVParallelLinear", _FakeLinear)
     monkeypatch.setattr(blocks, "RowParallelLinear", _FakeLinear)
-    monkeypatch.setattr(blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(blocks, "build_attention", _FakeAttention)
 
     arch = blocks.MiniMaxH3DiTArchConfig(
         hidden_size=1,
