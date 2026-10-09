@@ -1404,6 +1404,10 @@ class QwenImageTransformer2DModel(CachedTransformer):
         (".add_kv_proj", ".add_k_proj", "k"),
         (".add_kv_proj", ".add_v_proj", "v"),
     ]
+    # Read by apply_sequence_parallel (hooks/sequence_parallel.py). This model masks SP padding only
+    # when parallel_config.mask_sp_padding is set (see forward), so the SP hook needs a mask-capable
+    # attention backend only in that case.
+    _sp_padding_mask_optional = True
 
     # Sequence Parallelism plan (following diffusers' _cp_plan pattern)
     # Similar to Z-Image's UnifiedPrepare, we use ImageRopePrepare to create
