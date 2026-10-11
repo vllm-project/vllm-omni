@@ -52,4 +52,7 @@ STRUCTURED_HANDLER_REGISTRY: dict[str, dict[str, type[InteractionHandler]]] = {
     "ViduS3Pipeline": {
         "prompt": ViduS3PromptInteractionHandler,
     },
+    "SelfForcingPipeline": {
+        "prompt": PromptInteractionHandler,
+    },
 }
