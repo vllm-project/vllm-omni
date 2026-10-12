@@ -34,6 +34,7 @@ from vllm_omni.diffusion.offloader.module_residency import (
 from vllm_omni.platforms import current_omni_platform
 
 from .chunked_decode import decode_h3_chunks
+from .npu.audio_tconv import install_audio_vae_tconv_conv1d
 from .ops import install_h3_vae_optimizations
 from .packed_tokens import minimax_h3_patchify_video_latent
 from .vae_mxfp8 import install_h3_vae_mxfp8, resolve_h3_vae_mxfp8
@@ -1474,6 +1475,8 @@ class MiniMaxH3AudioVAE(nn.Module):
                 device,
                 pin_memory=pin_memory,
             )
+        if self._device_target.type == "npu":
+            install_audio_vae_tconv_conv1d(self.model)
         self.sample_rate = int(self.config_dict["sample_rate"])
         self._stats_cache: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
 
