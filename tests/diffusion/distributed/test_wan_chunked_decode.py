@@ -105,7 +105,8 @@ def test_chunked_decode_rejects_spatial_tiling(vae):
 
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("fail_callback", [False, True])
-def test_spatial_callback_ownership_and_bounded_retention(monkeypatch, rank, fail_callback):
+@pytest.mark.parametrize("chunk_size", [1, 4])
+def test_spatial_callback_ownership_and_bounded_retention(monkeypatch, rank, fail_callback, chunk_size):
     # Isolate the temporal loop from halo kernels; weakrefs detect retention of
     # decoded GPU-sized tensors even after the consumer has failed.
     monkeypatch.setattr(wan_spatial_shard, "install_wan_spatial_shard_decode", lambda *args, **kwargs: None)
@@ -129,11 +130,19 @@ def test_spatial_callback_ownership_and_bounded_retention(monkeypatch, rank, fai
     z = torch.zeros(1, 3, 6, 2, 2)
     if rank == 0 and fail_callback:
         with pytest.raises(RuntimeError, match="consumer failed"):
-            wan_spatial_shard.spatial_shard_decode(vae, z, group=None, on_chunk=callback)
+            wan_spatial_shard.spatial_shard_decode(
+                vae, z, group=None, on_chunk=callback, temporal_chunk_size=chunk_size
+            )
     else:
-        assert wan_spatial_shard.spatial_shard_decode(vae, z, group=None, on_chunk=callback) is None
-    assert len(references) == z.shape[2]
-    assert callback.call_count == (0 if rank else 1 if fail_callback else z.shape[2])
+        assert (
+            wan_spatial_shard.spatial_shard_decode(
+                vae, z, group=None, on_chunk=callback, temporal_chunk_size=chunk_size
+            )
+            is None
+        )
+    expected_chunks = 1 + (z.shape[2] - 1 + chunk_size - 1) // chunk_size
+    assert len(references) == expected_chunks
+    assert callback.call_count == (0 if rank else 1 if fail_callback else expected_chunks)
     assert vae.clear_cache.call_count == 2
 
 
@@ -146,6 +155,46 @@ def test_distributed_small_latent_callback_ownership(vae, monkeypatch, rank):
     callback = Mock()
     vae.decode_with_chunks(torch.zeros(1, 2, 2, 2, 2), on_chunk=callback)
     assert callback.call_count == (2 if rank == 0 else 0)
+
+
+@pytest.mark.parametrize(
+    "level,world_size,override,expected",
+    [
+        ("off", 4, None, 1),
+        ("lossless", 2, None, 1),
+        ("channels_last", 2, None, 2),
+        ("channels_last", 4, None, 4),
+        ("channels_last", 8, None, 8),
+        ("channels_last", 16, None, 8),
+        ("off", 4, 2, 2),
+        ("lossless", 4, 4, 4),
+    ],
+)
+def test_spatial_automatic_chunk_size(monkeypatch, level, world_size, override, expected):
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import REPORT_ATTR, WanVaeFastPathReport
+
+    # Exercise the frame loop after deferred installation, including overrides.
+    def install(vae, *args, **kwargs):
+        setattr(vae, REPORT_ATTR, WanVaeFastPathReport(level=level, installed=level != "off"))
+
+    monkeypatch.setattr(wan_spatial_shard, "install_wan_spatial_shard_decode", install)
+    monkeypatch.setattr(wan_spatial_shard, "_rank_world", lambda group: (0, world_size))
+    chunks = []
+    vae = SimpleNamespace(
+        config=SimpleNamespace(patch_size=None),
+        clear_cache=Mock(),
+        post_quant_conv=lambda z: z,
+        decoder=lambda x, **kwargs: x,
+        _feat_map=[],
+    )
+    wan_spatial_shard.spatial_shard_decode(
+        vae,
+        torch.zeros(1, 3, 10, 2, 2),
+        group=None,
+        on_chunk=lambda x: chunks.append(x.shape[2]),
+        temporal_chunk_size=override,
+    )
+    assert chunks == [1, *[min(expected, 10 - i) for i in range(1, 10, expected)]]
 
 
 @pytest.mark.parametrize("mode", ["spatial_shard_height", "spatial_shard_width", "tile"])
@@ -170,5 +219,39 @@ def test_distributed_chunked_routing(monkeypatch, mode):
     else:
         assert vae.decode_with_chunks(z, on_chunk=callback) is None
         decode.assert_called_once_with(
-            vae, z, group=None, return_dict=True, split_dim=mode.removeprefix("spatial_shard_"), on_chunk=callback
+            vae,
+            z,
+            group=None,
+            return_dict=True,
+            split_dim=mode.removeprefix("spatial_shard_"),
+            on_chunk=callback,
+            temporal_chunk_size=None,
         )
+
+
+def test_registry_configures_wan_spatial_temporal_chunk_size(monkeypatch, mocker):
+    from torch import nn
+
+    from vllm_omni.diffusion import registry
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+    from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import DistributedVaeExecutor
+
+    vae = DistributedAutoencoderKLWan.__new__(DistributedAutoencoderKLWan)
+    nn.Module.__init__(vae)
+    vae.distributed_executor = mocker.Mock(spec=DistributedVaeExecutor)
+
+    class Pipeline(nn.Module):
+        def __init__(self, od_config):
+            super().__init__()
+            self.vae = vae
+
+    monkeypatch.setattr(registry.DiffusionModelRegistry, "_try_load_model_cls", lambda _: Pipeline)
+    monkeypatch.setattr(registry, "_apply_wan_vae_fastpath_if_enabled", lambda *args: None)
+    config = OmniDiffusionConfig(
+        model_class_name="test_wan_vae",
+        vae_fast_path="off",
+        vae_spatial_temporal_chunk_size=2,
+        parallel_config=DiffusionParallelConfig(vae_patch_parallel_size=2, vae_parallel_mode="spatial_shard_width"),
+    )
+    assert registry.initialize_model(config).vae.spatial_temporal_chunk_size == 2
+    vae.distributed_executor.set_parallel_size.assert_called_once_with(2, mode="spatial_shard_width")
