@@ -22,6 +22,22 @@ from vllm_omni.platforms import current_omni_platform
 
 @pytest.mark.core_model
 @pytest.mark.cpu
+def test_install_refuses_to_change_process_group(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(wan_spatial_shard, "_rank_world", lambda group: (0, 2))
+    vae = SimpleNamespace(decoder=torch.nn.Identity())
+    group = object()
+    wan_spatial_shard.install_wan_spatial_shard_decode(vae, group)
+    original_forward = vae.decoder.forward
+    wan_spatial_shard.install_wan_spatial_shard_decode(vae, group)
+    assert vae.decoder.forward == original_forward
+    with pytest.raises(ValueError, match="different process group"):
+        wan_spatial_shard.install_wan_spatial_shard_decode(vae, object())
+    assert vae.decoder.forward == original_forward
+    assert vae._vllm_omni_wan_spatial_shard_group is group
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_split_for_parallel_decode_pads_uneven_height():
     x = torch.arange(1 * 1 * 1 * 5 * 2, dtype=torch.float32).reshape(1, 1, 1, 5, 2)
 
@@ -566,9 +582,10 @@ def test_install_refuses_to_change_the_assembling_rank(monkeypatch: pytest.Monke
     vae, _ = _install_on_plain_decoder(monkeypatch, dst=None)
 
     # Same settings again: a no-op, as before.
-    wan_spatial_shard.install_wan_spatial_shard_decode(vae, object(), split_dim="width", dst=None)
+    group = vae._vllm_omni_wan_spatial_shard_group
+    wan_spatial_shard.install_wan_spatial_shard_decode(vae, group, split_dim="width", dst=None)
     with pytest.raises(ValueError, match="already patched to assemble on None"):
-        wan_spatial_shard.install_wan_spatial_shard_decode(vae, object(), split_dim="width", dst=0)
+        wan_spatial_shard.install_wan_spatial_shard_decode(vae, group, split_dim="width", dst=0)
 
 
 @pytest.mark.core_model
