@@ -150,16 +150,15 @@ _NO_BUILTIN_SPEAKER_LABELS = {
 }
 
 
-def _check_ref_audio_duration(duration: float) -> None:
+def _check_ref_audio_duration(duration: float, *, max_duration: float = _REF_AUDIO_MAX_DURATION) -> None:
     if duration < _REF_AUDIO_MIN_DURATION:
         raise ValueError(
             f"Reference audio too short ({duration:.1f}s). "
             f"At least {_REF_AUDIO_MIN_DURATION:.0f}s of clear speech is required."
         )
-    if duration > _REF_AUDIO_MAX_DURATION:
+    if duration > max_duration:
         raise ValueError(
-            f"Reference audio too long ({duration:.1f}s). "
-            f"Maximum {_REF_AUDIO_MAX_DURATION:.0f}s supported — use a shorter clip."
+            f"Reference audio too long ({duration:.1f}s). Maximum {max_duration:.0f}s supported — use a shorter clip."
         )
 
 
@@ -1646,13 +1645,18 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             allowed_local_media_path,
         )
 
+    def _ref_audio_max_duration(self) -> float:
+        """Effective per-request reference-audio cap for this server."""
+        adapter = getattr(self, "_adapter", None)
+        return getattr(adapter, "max_reference_duration", None) or _REF_AUDIO_MAX_DURATION
+
     def _finalize_fetched_ref_audio(self, wav_np: np.ndarray, sr: int) -> tuple[np.ndarray, int, str, float]:
         wav_np = np.asarray(wav_np, dtype=np.float32)
         if wav_np.ndim > 1:
             wav_np = np.mean(wav_np, axis=-1)
         sr = int(sr)
         duration = len(wav_np) / sr if sr > 0 else 0.0
-        _check_ref_audio_duration(duration)
+        _check_ref_audio_duration(duration, max_duration=self._ref_audio_max_duration())
         # Own the buffer: a view could retain a much larger decoded allocation.
         waveform = np.array(wav_np, dtype=np.float32, order="C", copy=True)
         artifact_key = self._make_ref_audio_artifact_cache_key(waveform, sr)
