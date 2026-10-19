@@ -41,6 +41,8 @@ msgspec>=0.21.1
 # Confirm worker exit before releasing cross-process shared allocations.
 psutil>=5.9.0
 pydantic>=2.12.0
+# openai.types.live (Live API server events) first ships in 3.18.
+openai>=3.18.0
 pydantic-settings>=2.0.0
 # Required for GGUF-quantized diffusion model loading (gguf_adapters). The CI
 # base image does not ship it, so declare it explicitly. The loader also guards
