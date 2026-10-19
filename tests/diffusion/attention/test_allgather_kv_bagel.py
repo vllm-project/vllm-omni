@@ -410,9 +410,10 @@ def test_global_cfg_renorm_reduces_norms_across_the_allgather_group(monkeypatch:
     torch.testing.assert_close(actual, expected)
 
 
-def test_persistent_shard_gathers_only_the_final_latent() -> None:
+def test_persistent_shard_gathers_only_the_final_latent(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = {"forward": 0, "gather": 0}
     model = SimpleNamespace()
+    monkeypatch.setattr(bagel_transformer, "get_sequence_parallel_rank", lambda: 0)
 
     def _split_vae_for_sp(x_t, vae_position_ids, *args):
         del args
