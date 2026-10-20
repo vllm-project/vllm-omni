@@ -1273,14 +1273,17 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             ref_text = ref_text.strip() or None
         if speaker_description is not None:
             speaker_description = speaker_description.strip() or None
-        # Validate file size (max 10MB)
-        MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
+        # Scale the pre-decode size limit with the reference-duration cap:
+        # 60s of 48kHz stereo PCM16 exceeds the default 10 MiB limit.
+        max_file_size = int(10 * 1024 * 1024 * self._ref_audio_max_duration() / 30.0)
         audio_file.file.seek(0, 2)  # Seek to end
         file_size = audio_file.file.tell()
         audio_file.file.seek(0)  # Reset to beginning
 
-        if file_size > MAX_FILE_SIZE:
-            raise ValueError(f"File size exceeds maximum limit of 10MB. Got {file_size} bytes.")
+        if file_size > max_file_size:
+            raise ValueError(
+                f"File size exceeds maximum limit of {max_file_size / (1024 * 1024):g} MiB. Got {file_size} bytes."
+            )
 
         # Normalize the declared type (drop parameters such as ";codecs=opus",
         # map aliases); detect it from the filename if it is missing or generic.
@@ -1326,7 +1329,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                 except Exception as exc:
                     raise ValueError(f"Could not decode audio file: {exc}")
             duration = len(wav_np) / sr if sr > 0 else 0.0
-            _check_ref_audio_duration(duration)
+            _check_ref_audio_duration(duration, max_duration=self._ref_audio_max_duration())
 
             speaker_data: dict[str, Any] = {
                 "name": name,
@@ -1646,7 +1649,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         )
 
     def _ref_audio_max_duration(self) -> float:
-        """Effective per-request reference-audio cap for this server."""
+        """Effective per-request/upload reference-audio cap for this server."""
         adapter = getattr(self, "_adapter", None)
         return getattr(adapter, "max_reference_duration", None) or _REF_AUDIO_MAX_DURATION
 
