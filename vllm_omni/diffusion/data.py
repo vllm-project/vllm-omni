@@ -451,9 +451,12 @@ class DiffusionParallelConfig:
       convolutions.
     - "spatial_shard_width": Same as "spatial_shard_height" but sharded along width.
 
-    The "spatial_shard_*" modes are decode-only. Wan requires
-    ``vae_patch_parallel_size`` to match the DiT group size; a mismatch uses
-    its tile-parallel fallback for non-streaming decode above the tile threshold.
+    The "spatial_shard_*" modes shard decode, and for the Wan VAE also encode.
+    Wan requires ``vae_patch_parallel_size`` to match the DiT group size; a
+    mismatch uses its tile-parallel fallback for non-streaming decode above the
+    tile threshold. The Wan VAE shards encode along the same dimension when that
+    extent divides by ``world_size * 8`` (``* 16`` for Wan2.2 TI2V); other shapes
+    keep the regular (tile-parallel when tiling is on) encode.
     Qwen-Image VAEs (including Ming-Image) require the size to match the VAE
     executor process-group size and raise ValueError on mismatch, without
     falling back to tile decode.
