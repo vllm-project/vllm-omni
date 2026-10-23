@@ -486,18 +486,18 @@ Complete examples in the codebase:
 
 ---
 
-## Spatially-Sharded Decode (Wan and Qwen-Image)
+## Spatially-Sharded Decode and Encode (Wan and Qwen-Image)
 
-The tile-parallel executor above assigns independent spatial **tiles** to ranks. The Wan and Qwen-Image VAEs additionally support a **spatially-sharded decode** backend, selected through `DiffusionParallelConfig.vae_parallel_mode` (`"spatial_shard_height"` or `"spatial_shard_width"`; default is `"tile"`).
+The tile-parallel executor above assigns independent spatial **tiles** to ranks. The Wan and Qwen-Image VAEs additionally support a **spatially-sharded** backend, selected through `DiffusionParallelConfig.vae_parallel_mode` (`"spatial_shard_height"` or `"spatial_shard_width"`; default is `"tile"`). Wan shards both decode and encode; Qwen-Image shards decode only.
 
 ### How it differs from tile parallel
 
 | Aspect | Tile parallel (`"tile"`) | Spatially-sharded (`"spatial_shard_height"`/`"spatial_shard_width"`) |
 | -------- | -------------------------- | ----------------------------------------------- |
 | Unit of work | Independent overlapping tiles | A single global feature map sharded along H or W |
-| Cross-rank communication | Gather tiles to rank 0, stitch + blend | Per-conv **halo exchange** of boundary rows/cols (P2P) |
-| Output assembly | Blend overlapping tiles | All-gather shards and trim padding (Wan keeps rank 0 only, matching `broadcast_result=False`; Qwen-Image keeps the full output on every rank via `dst=None`, matching `broadcast_result=True`) |
-| Scope | Decode + encode | Decode only |
+| Cross-rank communication | Gather tiles to rank 0, stitch + blend | Per-conv **halo exchange** of boundary rows/cols (P2P; one all-gather on XPU, where XCCL point-to-point latency dominates) |
+| Output assembly | Blend overlapping tiles | Decode: all-gather shards and trim padding (Wan keeps rank 0 only, matching `broadcast_result=False`; Qwen-Image keeps the full output on every rank via `dst=None`, matching `broadcast_result=True`). Wan encode: all-gather on every rank |
+| Scope | Decode + encode | Wan: decode + encode (encode only for stride-aligned shapes); Qwen-Image: decode only |
 
 Spatial-shard decode swaps the decoder's spatial convolutions/padding for halo-exchanging variants (`WanDistConv2d`, `WanDistCausalConv3d`, `WanDistZeroPad2d`) so each rank only holds a shard of the activations but still sees the correct receptive field at shard boundaries. Implementation lives in `vllm_omni/diffusion/distributed/autoencoders/wan_spatial_shard.py`.
 
@@ -520,10 +520,13 @@ serve.py (--vae-parallel-mode) / OmniEngineArgs
   -> DiffusionParallelConfig.vae_parallel_mode
   -> registry.py: model.vae.set_parallel_size(vae_pp_size, mode=...)
   -> DistributedVaeExecutor.parallel_mode
-  -> DistributedAutoencoderKLWan / DistributedAutoencoderKLQwenImage decode dispatch
+  -> DistributedAutoencoderKLWan._decode / _encode dispatch (before the native-tiling check)
+  -> DistributedAutoencoderKLQwenImage decode dispatch
 ```
 
 `DistributedAutoencoderKLWan._spatial_shard_decode_enabled()` gates the path: it requires distributed decode to be enabled, a 5D latent, and `vae_patch_parallel_size == DiT group size`. Otherwise it logs a warning and falls back to tile-parallel decode.
+
+`_spatial_shard_encode_enabled()` gates encode the same way and additionally requires the split extent to be divisible by `world_size * 2**downsamples`, so every shard stays even before each stride-2 convolution and needs no padding; it also stands aside when the Wan encoder fast path is installed. Otherwise encode takes the regular path (tile-parallel when `use_tiling` is set).
 
 `DistributedAutoencoderKLQwenImage._decode()` dispatches explicit spatial modes
 to `_spatial_decode()` even below the tile threshold. Its adapter in
@@ -545,7 +548,8 @@ Ming-Image; the other pipelines remain unvalidated on this path.
 - Qwen spatial decode synchronizes caller-side latent preparation across every pipeline that loads `DistributedAutoencoderKLQwenImage` (Ming-Image, Qwen-Image, Krea2, and Anima; Qwen-Image Edit/EditPlus/Layered use non-distributed `AutoencoderKLQwenImage`), installation, and post-quantization preparation errors before entering the decoder. A multi-rank installation failure or failure inside the decoder is fatal: MP and Ray workers exit, and the executor's worker monitor shuts down the group. Restart the engine before submitting more requests; request-level recovery cannot safely reuse a partially patched decoder or a group whose peers may be blocked in halo or attention communication. Preparation errors before or after installation remain recoverable.
 - Qwen checkpoint correctness is covered by `tests/diffusion/distributed/test_qwen_spatial_shard_correctness.py` for both split directions (multi-GPU, `full_model` + `cards_2`).
 - The decoder is patched **in place** the first time spatial-shard decode runs and is bound to a single split dimension for the lifetime of the VAE instance.
-- Numerical correctness vs. single-GPU decode is covered by `tests/diffusion/distributed/test_wan_spatial_shard.py::test_spatial_shard_decode_matches_reference` (multi-GPU, nightly `full_model` + `cards_2`).
+- Encode runs on a parameter-sharing copy of the encoder kept outside the module tree, so `state_dict` is unchanged and the original encoder still serves the tile fallback.
+- Numerical correctness vs. single-GPU decode/encode is covered by `tests/diffusion/distributed/test_wan_spatial_shard.py::test_spatial_shard_decode_matches_reference` and `::test_spatial_shard_encode_matches_untiled_reference` (multi-GPU, nightly `full_model` + `cards_2`), and for encode on CPU by `::test_spatial_shard_encode_matches_untiled_encode`.
 
 ---
 

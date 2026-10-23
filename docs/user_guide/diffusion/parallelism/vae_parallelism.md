@@ -188,7 +188,7 @@ outputs when selecting a deployment configuration.
 
 ---
 
-## Spatially-Sharded Decode (Wan and Qwen-Image)
+## Spatially-Sharded Decode and Encode (Wan and Qwen-Image)
 
 The default `vae_parallel_mode="tile"` distributes whole tiles across ranks. For **Wan** and **Qwen-Image** VAEs there is an alternative decode strategy, **spatially-sharded decode**, selected via `vae_parallel_mode="spatial_shard_height"` or `vae_parallel_mode="spatial_shard_width"`.
 
@@ -219,7 +219,8 @@ vllm serve Wan-AI/Wan2.1-T2V-1.3B-Diffusers --omni \
 
 **Constraints and behavior:**
 
-- Spatial-shard decode is **decode-only**, implemented for **Wan** and **Qwen-Image** (`DistributedAutoencoderKLQwenImage`) VAEs. Other distributed VAE classes (for example `DistributedAutoencoderKLQwenImage21`, `DistributedAutoencoderKL`, and `DistributedAutoencoderKLFlux2`) do not dispatch on `spatial_shard_*` modes and silently run tile-parallel decode when selected.
+- Spatial-shard decode is implemented for **Wan** and **Qwen-Image** (`DistributedAutoencoderKLQwenImage`) VAEs. Other distributed VAE classes (for example `DistributedAutoencoderKLQwenImage21`, `DistributedAutoencoderKL`, and `DistributedAutoencoderKLFlux2`) do not dispatch on `spatial_shard_*` modes and silently run tile-parallel decode when selected.
+- **Wan encode** (I2V/TI2V conditioning) is sharded the same way when the split extent divides into equal shards that stay even through every stride-2 downsample: `world_size * 8` for the Wan2.1 VAE (A14B), `world_size * 16` for the Wan2.2 TI2V VAE. The result matches untiled encode within numerical tolerance. Other shapes take the regular encode path (tile-parallel when `vae_use_tiling` is set, otherwise a full-frame encode on every rank); for example 1280x720 on 4 or 8 ranks qualifies with `spatial_shard_width` but not `spatial_shard_height`.
 - **Wan:** `vae_patch_parallel_size` must match the DiT process group size; a mismatch logs a warning and falls back to tile-parallel decode for latents larger than one tile, whether or not `vae_use_tiling` is set. Chunked (streaming) decode has no tile-parallel path: there it decodes locally on every rank, or raises if `vae_use_tiling` is set.
 - **Qwen-Image:** the size must match the VAE executor process-group size. A mismatch raises `ValueError`; there is no tile fallback. Multiple ranks require initialized distributed execution and an explicit executor group. Single-rank execution without distributed initialization runs full, non-tiled decode.
 - Qwen multi-rank spatial decoding requires all ranks to serve the same request. Combining it with rank-local DP concurrency, such as DiT layer offload with AllGather across DP ranks, raises `ValueError` during model initialization.
