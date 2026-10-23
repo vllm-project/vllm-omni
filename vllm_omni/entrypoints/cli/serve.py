@@ -1222,6 +1222,13 @@ class OmniServeCommand(CLISubcommand):
             "Token Refiner blocks keep DLO block-level hooks.",
         )
         omni_config_group.add_argument(
+            "--dlo-vae-resident",
+            action=argparse.BooleanOptionalAction,
+            default=False,
+            help="Keep loaded MiniMax H3 video and audio VAEs resident on device during "
+            "distributed layerwise offload. Requires additional device memory.",
+        )
+        omni_config_group.add_argument(
             "--dlo-use-allgather",
             dest="dlo_use_allgather",
             action="store_true",
