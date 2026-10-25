@@ -196,3 +196,33 @@ retain their legacy benchmark entry and deploy configs; the entry delegates to
 the shared serving benchmark.
 CPU tests/rendering establish implementation contracts; matching-source native
 runs are still needed to establish actual accuracy, performance and capacity.
+
+## Current streaming-audio result fields
+
+The `openai-chat-omni` benchmark starts audio TTFA only when a nonempty audio
+chunk is accepted into its audio buffer. Empty or invalid base64 chunks,
+unparsable or empty WAV chunks, and WAV chunks with inconsistent audio
+parameters do not start TTFA or extend the audio generation interval. RTF
+uses the interval from request start through the last accepted audio chunk
+divided by decoded audio duration. Text timing is independent of audio timing.
+
+When audio metrics are selected or any audio measurement is observed, results
+include `audio_request_metrics`. Use `--save-result --save-detailed` to retain
+these per-request rows in the benchmark JSON, including failed and audio-less
+replies in original request order:
+
+| Field | Meaning |
+| --- | --- |
+| `request_index`, `request_id` | Input position and request identifier. |
+| `success`, `error` | Request outcome; failures remain in the result. |
+| `start_time` | Request start from `perf_counter`, in seconds; not Unix wall time. |
+| `latency` | End-to-end request latency, in seconds. |
+| `audio_ttfp` | Time from request start to first accepted audio chunk, in seconds. |
+| `audio_duration` | Decoded audio duration, in seconds. |
+| `audio_frames` | Decoded PCM frame count, not codec-token count. |
+| `audio_rtf` | Dimensionless audio generation interval divided by audio duration. |
+
+Missing, nonfinite or nonpositive measurements are serialized as `null`, not
+zero-valued observations. Downstream analysis must retain failure and missing
+audio counts instead of treating missing measurements as fast requests. These
+are client benchmark measurements, distinct from server Prometheus metrics.
