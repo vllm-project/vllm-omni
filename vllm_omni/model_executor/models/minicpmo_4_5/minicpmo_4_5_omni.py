@@ -45,7 +45,11 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     record_turn_sample,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.handoff import caches_turn_outputs
-from vllm_omni.model_executor.models.minicpmo_4_5.live.encoder import LIVE_AUDIO_KEY, apply_live_audio
+from vllm_omni.model_executor.models.minicpmo_4_5.live.encoder import (
+    LIVE_AUDIO_KEY,
+    apply_live_audio,
+    live_preempted_rows,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMO45OmniLLMDummyInputsBuilder,
     MiniCPMO45OmniLLMForConditionalGeneration,
@@ -1056,6 +1060,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             "latent_input_ids": input_batch.input_ids[:num_tokens].reshape(-1, 1),
             "latent_positions": input_batch.positions[:num_tokens].reshape(-1, 1),
         }
+        multimodal_outputs.update(live_preempted_rows(model_intermediate_buffer))
         if model_intermediate_buffer and any(
             isinstance(info, dict) and info.get("duplex") for info in model_intermediate_buffer
         ):
