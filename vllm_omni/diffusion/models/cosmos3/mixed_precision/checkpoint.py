@@ -36,6 +36,7 @@ _SUPPORTED_MODEL_OPT_CONFIGS = frozenset(
     {
         "modelopt",
         "modelopt_fp4",
+        "modelopt_mixed",
     }
 )
 
@@ -160,6 +161,15 @@ def _validate_checkpoint_quantization(od_config: object) -> None:
     name = get_name() if callable(get_name) else None
     if name not in _SUPPORTED_MODEL_OPT_CONFIGS:
         raise ValueError(f"diffusion_step_policy requires a serialized ModelOpt FP8 or NVFP4 checkpoint, got {name!r}")
+
+    if name == "modelopt_mixed":
+        layers = getattr(quant_config, "quantized_layers", {})
+        algorithms = {info.get("quant_algo") for info in layers.values()}
+        if not algorithms or not algorithms <= {"FP8", "NVFP4"}:
+            raise ValueError("diffusion_step_policy requires serialized ModelOpt FP8 or NVFP4 layers in mixed checkpoints")
+        _require_serialized(getattr(quant_config, "fp8_config", None), "is_checkpoint_fp8_serialized", "FP8")
+        _require_serialized(getattr(quant_config, "nvfp4_config", None), "is_checkpoint_nvfp4_serialized", "NVFP4")
+        return
 
     if name == "modelopt":
         _require_serialized(quant_config, "is_checkpoint_fp8_serialized", "FP8")
