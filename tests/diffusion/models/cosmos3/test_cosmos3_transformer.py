@@ -651,6 +651,37 @@ def test_gen_sp_prepare_resets_branch_local_padding_metadata() -> None:
     assert ctx.sp_original_seq_len is None
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+def test_gen_stack_uses_consistent_storage_offsets_after_sp(rank: int) -> None:
+    from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3VFMTransformer
+
+    offsets = []
+
+    class Shard(nn.Module):
+        def forward(self, hidden, cos, sin):
+            return hidden.chunk(2, dim=1)[rank], cos, sin
+
+    class Block(nn.Module):
+        def forward(self, hidden, **kwargs):
+            offsets.append(hidden.storage_offset())
+            return hidden + 1
+
+    model = object.__new__(Cosmos3VFMTransformer)
+    nn.Module.__init__(model)
+    model.gen_sp_prepare = Shard()
+    model.gen_sp_gather = nn.Identity()
+    model.gen_layers = nn.ModuleList([Block(), Block()])
+    model.cached_kv = [(torch.zeros(1), torch.zeros(1))] * 2
+    model.cached_freqs_gen = (torch.zeros(1), torch.zeros(1))
+    hidden = torch.arange(32, dtype=torch.float32).reshape(1, 4, 8)
+    original = hidden.clone()
+    output = model._run_gen_layers(hidden)
+    # First and later blocks must share the same compiled input-layout guards.
+    assert offsets == [0, 0]
+    torch.testing.assert_close(output, original.chunk(2, dim=1)[rank] + 2)
+    torch.testing.assert_close(hidden, original)
+
+
 def test_sp_attention_masks_padded_gen_and_joint_und_keys() -> None:
     from vllm_omni.diffusion.forward_context import ForwardContext, override_forward_context
     from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3CrossAttention
