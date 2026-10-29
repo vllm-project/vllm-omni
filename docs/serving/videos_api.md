@@ -206,6 +206,20 @@ corresponding addition. `negative_metadata_mode` accepts `same`, `inverse`, or
 `none` and defaults to `same` for transfer. See the Cosmos3 recipe for complete
 examples.
 
+Control weights are relative, non-negative values normalized across the selected
+hints (their sum must be positive). For example,
+`extra_params={"edge":{"control_weight":1.0},"depth":{"control_path":"/data/depth.mp4","control_weight":3.0}}`
+gives edge and depth weights of 0.25 and 0.75. Omitted weights default to 1.0.
+
+When control and text CFG are both active, transfer now preserves ordinary
+text CFG on the fully conditioned prediction and adds
+`(control_guidance - 1) * (cond_full - cond_no_control)`. This backports the
+corrected upstream control-guidance offset and intentionally changes outputs
+from the previous `control_guidance / guidance_scale` formula. The calculation
+does not divide by text guidance. Defaults, branch selection, and guidance
+intervals are unchanged: `control_guidance=1.0` disables extra control CFG, and
+this 0.28 branch uses control-only guidance when text guidance is at most one.
+
 A client that cannot place the control on the server filesystem can upload one
 control with `control_reference` and identify it with `control_type`. The API
 streams the upload to request-scoped storage, supplies its path to the model,
