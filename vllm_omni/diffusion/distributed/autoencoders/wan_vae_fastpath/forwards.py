@@ -77,6 +77,9 @@ class FastPathConfig:
     fuse_norm_cache: bool = False
     # Keep the reference BF16 roundings in the channels-last norm (encoder only).
     exact_bf16_norm: bool = False
+    # Hidden channels-last decoder convolutions have a tolerance-based contract;
+    # output projections and lossless keep the bitwise probes.
+    verify_spatial_padding: bool = True
 
 
 def is_diffusers_rms_norm(module: Any) -> bool:
@@ -321,6 +324,9 @@ def _conv_with_spatial_padding(
     def padded(x_padded: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         return F.conv3d(x_padded, weight, bias, conv.stride, 0, conv.dilation, conv.groups)
 
+    cfg = getattr(conv, CFG_ATTR, None)
+    if cfg is not None and cfg.channels_last and not cfg.verify_spatial_padding:
+        return candidate(assembled, conv.weight)
     verdict = verdicts.get(key)
     if verdict is None:
         verdict = _equal_on_random_operands(assembled, conv.weight, candidate, padded, pad)
@@ -452,12 +458,14 @@ def _run_cached_causal_conv(
             pair = dm.cat_time_5d(x, payload, conv._padding[4], keep_cache_frames=CACHE_T)
             if pair is not None:
                 assembled, cache_list[index] = pair
+                del cache, payload
                 out = _conv_with_spatial_padding(conv, assembled, bias, verdicts, key)
                 return (out, _deferred_conv_bias(conv, out)) if return_bias else out
 
         pair = dm.cat_pad_5d(x, payload, conv._padding, keep_cache_frames=CACHE_T)
         if pair is not None:
             conv_input, cache_list[index] = pair
+            del cache, payload
             out = F.conv3d(conv_input, conv.weight, bias, conv.stride, conv.padding, conv.dilation, conv.groups)
             return (out, _deferred_conv_bias(conv, out)) if return_bias else out
 
@@ -597,6 +605,7 @@ def _run_conv_out_channels_last(
     if pair is None:
         return None
     assembled, cache_list[index] = pair
+    del cache, payload
 
     def candidate(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         return F.conv3d(x, weight, conv.bias, conv.stride, conv.padding, conv.dilation, conv.groups).contiguous()

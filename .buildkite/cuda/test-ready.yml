@@ -63,6 +63,8 @@ steps:
         source_file_dependencies: diffusion_distributed_attention
         commands:
           - timeout 20m pytest -sv tests/diffusion/distributed -m 'core_model and cuda and L4 and cards_1' --run-level "core_model"
+          # This older fast-path module has CUDA markers but no SKU/card markers.
+          - timeout 20m pytest -sv tests/diffusion/distributed/test_wan_vae_fastpath_kernels.py -m 'core_model and cuda' --run-level "core_model" -k 'cached_conv_chunk_loop or lossless_decoder_is_bitwise or omni_wan_vae_decode_is_bitwise or channels_last_decoder_keeps'
         mirror_hardwares: l4_1
 
       - label: "Diffusion · Distributed Test · 2-GPU"

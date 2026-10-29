@@ -339,3 +339,7 @@ PYTHONPATH="$PWD" torchrun --standalone --nproc-per-node=4 \
     --vae-patch-parallel-size 4 --vae-parallel-mode spatial_shard_width \
     --vae-spatial-temporal-chunk-size 4
 ```
+
+Internal channels-last decoder convolutions skip spatial-padding equivalence probes
+to reduce first-use peak memory. Lossless mode and the decoder output projection
+retain their bitwise checks; the encoder is unchanged.

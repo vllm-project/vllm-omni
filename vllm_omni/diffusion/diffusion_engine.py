@@ -780,6 +780,9 @@ class DiffusionEngine:
             except Exception as exc:
                 self._fail_engine(exc)
                 return
+            # Delivered outputs belong to their consumers; release only this
+            # local reference before the next request starts.
+            del runner_output
 
             if not sched_output.scheduled_request_ids and self.scheduler._kv_draining_requests:
                 # Only exceptional in-flight receives need idle polling. New
