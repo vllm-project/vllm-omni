@@ -740,6 +740,55 @@ are rejected at startup when present in `default_sampling_params`, or before
 queue admission for individual requests. Remove unsupported parameters;
 there is no V1 fallback.
 
+## Qwen3-Omni streaming sampler and decoder profile
+
+`qwen3_omni_moe_streaming.yaml` is an opt-in CUDA overlay for concurrent
+speech generation. It inherits the runner and two-GPU placement from
+`qwen3_omni_moe.yaml`: Thinker on device 0, Talker and Code2Wav on device 1.
+
+```bash
+vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
+  --deploy-config vllm_omni/deploy/qwen3_omni_moe_streaming.yaml
+```
+
+The overlay changes two connector options:
+
+| Option | Base | Streaming overlay | Purpose |
+| --- | --- | --- | --- |
+| `code_predictor_fused_sampling` | Disabled | `true` | Fuse the residual-codebook sampler's final nucleus mask and Gumbel selection. Native top-k, sorting, softmax and cumulative sums remain. |
+| `codec_graph_batch_sizes` | Single-row graphs | `[2, 4]` | Capture multi-row Code2Wav graphs for streaming windows, avoiding eager decoding for compatible batches. Larger batches are split into supported groups. |
+
+Chunk timing remains four frames initially, then 25 new frames with up to
+25 frames of left context. Sampling parameters, prefix caching, GPU memory
+fractions and the model runner are inherited unchanged. This profile does
+not enable predictor KV caching, first-frame delivery in the Talker, a chunk
+ramp, or cuDNN autotuning. Those options belong to the separate MRv2 profiles.
+
+Additional decoder graphs increase startup work and can increase memory use.
+Fused logarithms and batched convolution shapes can change floating-point
+rounding; do not assume bitwise-identical codec tokens or audio. Validate
+speech quality as well as first audio packet latency and throughput on the
+intended hardware and concurrency. A first packet metric does not measure
+leading silence or time to first audible speech.
+
+For an A/B comparison, serve the base and overlay in separate runs on the
+same devices. Warm each configuration with representative batch and chunk
+shapes before recording repeated measurements with the profiler disabled:
+
+```bash
+# Requires a local Seed-TTS evaluation dataset. Repeat at concurrency 1 and 4.
+vllm-omni bench serve --omni --model Qwen/Qwen3-Omni-30B-A3B-Instruct \
+  --backend openai-chat-omni --endpoint /v1/chat/completions \
+  --dataset-name seed-tts --dataset-path /path/to/seed-tts-eval \
+  --seed-tts-locale en --disable-shuffle --no-oversample \
+  --temperature 0 --num-prompts 32 --max-concurrency 4 \
+  --percentile-metrics ttft,e2el,audio_ttfp,audio_rtf \
+  --save-result --save-detailed --result-dir ./streaming-results
+```
+
+To isolate either option, copy the overlay and remove that option; to roll
+back both, select `qwen3_omni_moe.yaml`. The default deployment is unchanged.
+
 ## Qwen3-TTS with Model Runner V2
 
 Qwen3-TTS selects Model Runner V2 by default on CUDA, ROCm, NPU and XPU. With
