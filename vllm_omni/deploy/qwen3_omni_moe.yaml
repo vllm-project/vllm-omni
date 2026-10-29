@@ -27,6 +27,7 @@ connectors:
       initial_codec_chunk_frames: 4
       codec_chunk_frames: 25
       codec_left_context_frames: 25
+      code_predictor_fused_sampling: true
       # A one-frame first chunk lets a local single-rank CUDA Talker deliver
       # first audio directly. Set talker_first_audio to false, or
       # VLLM_OMNI_TALKER_FIRST_AUDIO=0 at runtime, to disable it.
