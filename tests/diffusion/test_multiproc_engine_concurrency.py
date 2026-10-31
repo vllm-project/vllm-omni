@@ -1615,7 +1615,8 @@ class TestExecutorShutdownCleaner:
             ("destroy", None),
         ]
 
-    def test_worker_joins_share_one_global_deadline(self, monkeypatch):
+    @pytest.mark.parametrize("npu", [False, True])
+    def test_worker_joins_share_one_global_deadline(self, monkeypatch, npu):
         from vllm_omni.diffusion.executor import multiproc_executor as executor_module
 
         class FakeProcess:
@@ -1639,6 +1640,8 @@ class TestExecutorShutdownCleaner:
             def terminate(self):
                 self.terminated = True
 
+        monkeypatch.setattr(executor_module.current_omni_platform, "is_npu", lambda: npu)
+        grace = 60.0 if npu else 15.0
         monotonic = Mock(side_effect=[100.0, 100.0, 110.0, 120.0, 120.0, 124.0])
         monkeypatch.setattr(executor_module, "time", SimpleNamespace(monotonic=monotonic))
         first = FakeProcess("worker-0")
@@ -1647,8 +1650,8 @@ class TestExecutorShutdownCleaner:
 
         cleaner()
 
-        assert first.join_timeouts == [15.0, 5.0]
-        assert second.join_timeouts == [5.0, 1.0]
+        assert first.join_timeouts == [grace, 5.0]
+        assert second.join_timeouts == [grace - 10.0, 1.0]
         assert first.terminated and second.terminated
         assert not first.is_alive() and not second.is_alive()
 
