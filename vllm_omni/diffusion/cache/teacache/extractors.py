@@ -1791,6 +1791,50 @@ def extract_cosmos3_context(
     )
 
 
+def extract_cosmos3_multiview_context(
+    module: nn.Module,
+    *args: Any,
+    multiview_layout: Any | None = None,
+    **kwargs: Any,
+) -> CacheContext:
+    """Build the cache context for Cosmos3 multiview's packed camera/LiDAR pathway."""
+    if multiview_layout is None:
+        return extract_cosmos3_context(module, *args, **kwargs)
+
+    items, streams, attention_context, embed = module._prepare_packed(
+        *args, multiview_layout=multiview_layout, **kwargs
+    )
+    with module._offload_context("generator"):
+        hidden = embed()
+
+    def run_transformer_blocks() -> tuple[torch.Tensor, ...]:
+        with module._offload_context("generator"):
+            return (module._run_gen_layers(hidden, multiview_layout=attention_context),)
+
+    def postprocess(output: torch.Tensor) -> torch.Tensor:
+        with module._offload_context("generator"):
+            return module._project_packed(output, items, streams)
+
+    # As for single-view Cosmos3, the indicator is the denoised camera target
+    # only: controls are fully conditioned and LiDAR has a different geometry.
+    camera_target = [
+        latent for item, latent in zip(items, streams, strict=True) if not item.is_lidar and not item.is_control
+    ]
+    return CacheContext(
+        modulated_input=hidden,
+        hidden_states=hidden,
+        encoder_hidden_states=None,
+        # Timesteps are folded into the packed embedding; SeaCache reads no temb.
+        temb=hidden,
+        run_transformer_blocks=run_transformer_blocks,
+        postprocess=postprocess,
+        extra_states={
+            "sea_cache_latents": camera_target,
+            "sea_cache_noisy_frame_mask": kwargs.get("noisy_frame_mask"),
+        },
+    )
+
+
 # Registry for model-specific extractors
 # Key: Transformer class name
 # Value: extractor function with signature (module, *args, **kwargs) -> CacheContext
@@ -1802,6 +1846,7 @@ EXTRACTOR_REGISTRY: dict[str, Callable] = {
     "Bagel": extract_bagel_context,
     "Cosmos3EdgeVFMTransformer": extract_cosmos3_context,
     "Cosmos3VFMTransformer": extract_cosmos3_context,
+    "Cosmos3MultiviewVFMTransformer": extract_cosmos3_multiview_context,
     "ZImageTransformer2DModel": extract_zimage_context,
     "MingImageTransformer2DModel": extract_ming_image_context,
     "Flux2Klein": extract_flux2_klein_context,

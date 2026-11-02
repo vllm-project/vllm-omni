@@ -576,7 +576,7 @@ class DiffusionCacheConfig:
         - MagCache: mag_threshold, mag_max_skip_steps, mag_retention_ratio,
                     mag_ratios, mag_calibrate
         - SeaCache: sea_threshold, sea_residual_order,
-                    sea_max_consecutive_cached, sea_power_exp
+                    sea_max_consecutive_cached, sea_power_exp, sea_history_chunk_rows
         - step_cache: step_cache_dit_enabled, velocity_sim_thresholds,
                           velocity_skip_countdowns, step_cache_dit_min_history
 
@@ -601,6 +601,8 @@ class DiffusionCacheConfig:
     sea_residual_order: int = 1
     sea_max_consecutive_cached: int = 2
     sea_power_exp: float = 3.0
+    # Token rows per residual chunk; 0 keeps whole-tensor residuals.
+    sea_history_chunk_rows: int = 0
 
     # MagCache parameters [mag_cache only]
     # Default: 0.24 threshold for accumulated magnitude error

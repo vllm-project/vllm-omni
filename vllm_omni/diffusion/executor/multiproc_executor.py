@@ -954,6 +954,9 @@ class MultiprocDiffusionExecutor(DiffusionExecutor):
                 self._dispatch_result(msg)
             except Exception:
                 logger.exception("Result pump failed to dispatch a message; dropping it")
+            # Drop the delivered message now: a timed-out dequeue does not rebind
+            # msg, so it would keep the output's borrowed SHM mapped until the next one.
+            del msg
 
     def _dispatch_result(self, msg: object) -> None:
         """Route one dequeued message to whoever is waiting for it."""

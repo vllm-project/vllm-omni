@@ -73,6 +73,18 @@ def _new_shm_array(shape: tuple[int, ...], dtype: np.dtype) -> tuple[Any, np.nda
     return shm, array, handle
 
 
+class _SharedMemoryLease:
+    """Keep an unlinked shared-memory mapping alive while array views use it."""
+
+    def __init__(self, shm: Any, array: np.ndarray) -> None:
+        self.shm = shm
+        self.__array_interface__ = array.__array_interface__
+
+    def __del__(self) -> None:
+        with suppress(BufferError):
+            self.shm.close()
+
+
 def _array_to_shm(array: np.ndarray) -> dict[str, Any]:
     """Copy a contiguous NumPy-compatible array into shared memory."""
     if array.dtype.hasobject:
@@ -330,6 +342,10 @@ def _pack_value_if_large(
     through unchanged. ``_unpack_if_shm_handle`` must mirror these shapes — keep
     the two in sync.
     """
+    from vllm_omni.diffusion.output_shm import SharedVideo
+
+    if isinstance(val, SharedVideo):
+        return val.handle()
     if isinstance(val, torch.Tensor):
         return _pack_tensor_if_large(val, d2h_stream=d2h_stream, created=created)
     if isinstance(val, np.ndarray):
@@ -349,6 +365,10 @@ def _pack_value_if_large(
 
 def _unpack_if_shm_handle(val: object) -> object:
     """Reconstruct tensors from SHM handles, mirroring ``_pack_value_if_large``."""
+    from vllm_omni.diffusion.output_shm import SharedVideo, is_shared_video_handle
+
+    if is_shared_video_handle(val):
+        return SharedVideo.from_handle(val)
     if isinstance(val, dict) and val.get("__tensor_shm__"):
         return _tensor_from_shm(val)
     if isinstance(val, dict) and val.get("__ndarray_shm__"):
@@ -462,7 +482,34 @@ def _pack_diffusion_fields(
             for position, value in enumerate(values)
         )
     elif output.output is not None:
-        packed_output = _pack_value_if_large(output.output, d2h_stream=d2h_stream, created=created)
+        values = output.output
+        if isinstance(values, dict):
+            metadata = values.get("metadata")
+            internal = metadata.get("internal") if isinstance(metadata, dict) else None
+            internal = internal if isinstance(internal, dict) else {}
+            payload = values.get("payload")
+            video = payload.get("video") if isinstance(payload, dict) else None
+            if (
+                internal.get("video_bf16_transport") is True
+                and isinstance(video, torch.Tensor)
+                and video.device.type == "cpu"
+                and video.dtype == torch.bfloat16
+                and video.numel() * video.element_size() > _SHM_TENSOR_THRESHOLD
+            ):
+                # Cosmos3 multiview decode returns a CPU BF16 buffer. Preserve its
+                # bits and borrow the SHM mapping on receipt, avoiding FP32
+                # widening and another host copy.
+                handle = _array_to_shm(video.detach().contiguous().view(torch.uint16).numpy())
+                if created is not None:
+                    created.append(handle)
+                handle.update(
+                    __tensor_shm__=True,
+                    torch_dtype=str(video.dtype),
+                    torch_dtype_view=True,
+                    borrow_on_unpack=True,
+                )
+                values = {**values, "payload": {**payload, "video": handle}}
+        packed_output = _pack_value_if_large(values, d2h_stream=d2h_stream, created=created)
     packed_media = _UNSET
     if output.media is not None:
         packed_media = _pack_diffusion_media(
@@ -635,3 +682,28 @@ def unpack_diffusion_output_shm(output: object) -> object:
         for runner_output in runner_outputs:
             unpack_diffusion_output_shm(runner_output)
     return output
+
+
+def discard_direct_output_shm(output: object) -> None:
+    """Unlink direct leases if publishing the packed output fails."""
+    from multiprocessing import shared_memory
+
+    from vllm_omni.diffusion.output_shm import SharedVideo, is_shared_video_handle
+
+    def discard(value):
+        if isinstance(value, SharedVideo):
+            value.unlink()
+        elif is_shared_video_handle(value):
+            with suppress(FileNotFoundError):
+                shm = shared_memory.SharedMemory(name=value["name"])
+                shm.close()
+                shm.unlink()
+        elif isinstance(value, dict):
+            for item in value.values():
+                discard(item)
+        elif isinstance(value, (tuple, list)):
+            for item in value:
+                discard(item)
+
+    for item in _iter_diffusion_outputs(output):
+        discard(item.output)

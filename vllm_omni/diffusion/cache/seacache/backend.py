@@ -31,6 +31,7 @@ def enable_cosmos3_seacache(
         residual_order=config.sea_residual_order,
         max_consecutive_cached=config.sea_max_consecutive_cached,
         power_exp=config.sea_power_exp,
+        history_chunk_rows=config.sea_history_chunk_rows,
     )
     hook = apply_sea_cache_hook(
         transformer,
@@ -44,12 +45,14 @@ def enable_cosmos3_seacache(
         ),
     )
     logger.info(
-        "SeaCache enabled for %s (threshold=%s, residual_order=%d, max_consecutive_cached=%d, power_exp=%s)",
+        "SeaCache enabled for %s (threshold=%s, residual_order=%d, max_consecutive_cached=%d, power_exp=%s, "
+        "history_chunk_rows=%d)",
         pipeline.__class__.__name__,
         sea_config.threshold,
         sea_config.residual_order,
         sea_config.max_consecutive_cached,
         sea_config.power_exp,
+        sea_config.history_chunk_rows,
     )
     return hook
 
@@ -57,6 +60,7 @@ def enable_cosmos3_seacache(
 CUSTOM_SEACACHE_ENABLERS = {
     "Cosmos3OmniDiffusersPipeline": enable_cosmos3_seacache,
     "Cosmos3OmniPipeline": enable_cosmos3_seacache,
+    "Cosmos3MultiviewPipeline": enable_cosmos3_seacache,
 }
 
 

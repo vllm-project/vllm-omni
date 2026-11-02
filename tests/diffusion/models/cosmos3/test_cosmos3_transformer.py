@@ -675,6 +675,8 @@ def test_gen_stack_uses_consistent_storage_offsets_after_sp(rank: int) -> None:
     model.cached_freqs_gen = (torch.zeros(1), torch.zeros(1))
     hidden = torch.arange(32, dtype=torch.float32).reshape(1, 4, 8)
     original = hidden.clone()
+
+    # Unsharded input: _run_gen_layers shards it through _shard_gen_inputs.
     output = model._run_gen_layers(hidden)
     # First and later blocks must share the same compiled input-layout guards.
     assert offsets == [0, 0]
@@ -973,6 +975,10 @@ def test_sp_releases_full_gen_embedding_during_stack(
                 if uses_sp:
                     assert full_refs[-1]() is None
                 history = sea_hook.state_manager.get_state().history
+                if step == 3:
+                    # SeaCache drops the residual history after the last step.
+                    assert not history
+                    continue
                 assert history
                 residual = history[-1][1]
                 assert residual.shape == (batch, (total_length + 3) // 4 if uses_sp else total_length, 8)

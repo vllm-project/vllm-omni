@@ -267,7 +267,10 @@ def test_target_only_indicators_align_branches_with_separate_residuals(monkeypat
             torch.testing.assert_close(indicator[0], indicators[-1][0])
         histories = [state.history for state in hook.state_manager._states.values()]
         assert len({tuple(s for s, _ in history) for history in histories}) == 1
-        assert len({history[-1][1].data_ptr() for history in histories}) == 3
+        if step == metadata.num_steps - 1:
+            assert not any(histories)
+        else:
+            assert len({history[-1][1].data_ptr() for history in histories}) == 3
     assert len(votes) == 21
     assert hook.full_count == 12 and hook.skip_count == 9
 
@@ -472,14 +475,17 @@ def test_hook_skips_middle_steps_and_forces_endpoints() -> None:
     )
     hook.refresh(transformer)
 
+    stored = []
     for step, timestep in enumerate((1000, 750, 500, 250)):
         metadata.step = step
         metadata.sigma = timestep / 1000
         _run_step(transformer, timestep, 1.0 - step * 0.01, hook=hook)
+        stored.append([s for s, _ in hook.state_manager._states["cond"].history])
 
     assert hook.full_count == 2
     assert hook.skip_count == 2
-    assert [step for step, _ in hook.state_manager._states["cond"].history] == [0, 3]
+    # Nothing can reuse the last step's residual, so the history is dropped.
+    assert stored == [[0], [0], [0], []]
 
 
 def test_parameter_sharded_hook_skips_when_all_shard_ranks_agree(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -874,3 +880,48 @@ def test_shared_config_defaults() -> None:
     assert config.sea_residual_order == 1
     assert config.sea_max_consecutive_cached == 2
     assert config.sea_power_exp == 3.0
+
+
+def _history_after_two_steps(chunk_rows: int) -> tuple[SeaCacheRootHook, list, torch.Tensor]:
+    hook = SeaCacheRootHook(SeaCacheConfig(history_chunk_rows=chunk_rows))
+    generator = torch.Generator().manual_seed(0)
+    hidden = torch.randn(1, 300, 8, generator=generator)
+    history = [
+        (step, hook._store_residual(hidden, hidden + torch.randn(1, 300, 8, generator=generator)))
+        for step in (0, 1)
+    ]
+    return hook, history, hidden
+
+
+def test_history_chunking_is_off_by_default() -> None:
+    assert SeaCacheConfig().history_chunk_rows == 0
+    assert DiffusionCacheConfig().sea_history_chunk_rows == 0
+
+
+@pytest.mark.parametrize("chunk_rows", [1, 128, 300, 4096])
+def test_chunked_history_matches_whole_tensor_history(chunk_rows: int) -> None:
+    whole_hook, whole_history, hidden = _history_after_two_steps(0)
+    chunked_hook, chunked_history, _ = _history_after_two_steps(chunk_rows)
+    for (_, whole), (_, chunked) in zip(whole_history, chunked_history, strict=True):
+        assert torch.equal(whole, chunked)
+    state = SimpleNamespace(history=whole_history)
+    chunked_state = SimpleNamespace(history=chunked_history)
+    assert torch.equal(
+        whole_hook._extrapolate_output(state, 2, hidden),
+        chunked_hook._extrapolate_output(chunked_state, 2, hidden),
+    )
+
+
+@pytest.mark.parametrize("value", [-1, True, 1.5])
+def test_history_chunk_rows_must_be_a_non_negative_integer(value) -> None:
+    with pytest.raises(ValueError, match="history_chunk_rows"):
+        SeaCacheConfig(history_chunk_rows=value)
+
+
+def test_host_history_requires_chunking(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_omni.diffusion.cache.seacache import hook as hook_module
+
+    monkeypatch.setattr(hook_module, "HISTORY_ON_CPU", True)
+    with pytest.raises(ValueError, match="sea_history_chunk_rows > 0"):
+        SeaCacheRootHook(SeaCacheConfig())
+    SeaCacheRootHook(SeaCacheConfig(history_chunk_rows=128))

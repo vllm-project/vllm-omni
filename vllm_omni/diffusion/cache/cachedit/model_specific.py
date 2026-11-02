@@ -780,6 +780,14 @@ class SensenovaCachedAdapter(CachedAdapter):
         return total_cached_blocks
 
 
+def reject_cache_dit_for_cosmos3_multiview(pipeline: Any, cache_config: Any) -> RefreshCacheContextFunc:
+    """Cosmos3 multiview supports SeaCache only; stop the generic block adapter."""
+    raise ValueError(
+        "Cache-DiT is not validated for Cosmos3MultiviewPipeline (model-local FlexAttention mask); "
+        "use cache_backend='sea_cache' or none."
+    )
+
+
 def enable_cache_for_cosmos3(pipeline: Any, cache_config: Any) -> RefreshCacheContextFunc:
     """Enable cache-dit for Cosmos3.
 
@@ -954,6 +962,7 @@ def register_custom_dit_enablers() -> None:
             "Wan22S2VPipeline": enable_cache_for_wan22_s2v,
             "Cosmos3OmniDiffusersPipeline": enable_cache_for_cosmos3,
             "Cosmos3OmniPipeline": enable_cache_for_cosmos3,
+            "Cosmos3MultiviewPipeline": reject_cache_dit_for_cosmos3_multiview,
             "Krea2Pipeline": enable_cache_for_krea2,
             "Kandinsky6TI2VAPipeline": enable_cache_for_kandinsky6,
             "Magi2Pipeline": enable_cache_for_magi2,

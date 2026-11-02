@@ -180,7 +180,15 @@ def enable_kandinsky6_teacache(pipeline: Any, config: DiffusionCacheConfig) -> N
     )
 
 
+def reject_cosmos3_multiview_teacache(pipeline: Any, config: DiffusionCacheConfig) -> None:
+    """Cosmos3 multiview supports SeaCache only; stop the generic extractor hook."""
+    raise ValueError(
+        "TeaCache is not validated for Cosmos3MultiviewPipeline; use cache_backend='sea_cache' or none."
+    )
+
+
 CUSTOM_TEACACHE_ENABLERS = {
+    "Cosmos3MultiviewPipeline": reject_cosmos3_multiview_teacache,
     "BagelPipeline": enable_bagel_teacache,
     "Flux2KleinPipeline": enable_flux2_klein_teacache,
     "HunyuanImage3Pipeline": enable_hunyuan_image3_teacache,

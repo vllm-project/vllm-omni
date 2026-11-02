@@ -18,6 +18,8 @@ class SeaCacheConfig:
     residual_order: int = 1
     max_consecutive_cached: int = 2
     power_exp: float = 3.0
+    #: Token rows per residual chunk; 0 stores and extrapolates whole tensors.
+    history_chunk_rows: int = 0
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.threshold) or self.threshold < 0:
@@ -34,3 +36,9 @@ class SeaCacheConfig:
             )
         if not math.isfinite(self.power_exp) or self.power_exp <= 0:
             raise ValueError(f"power_exp must be finite and positive, got {self.power_exp}")
+        if (
+            isinstance(self.history_chunk_rows, bool)
+            or not isinstance(self.history_chunk_rows, int)
+            or self.history_chunk_rows < 0
+        ):
+            raise ValueError(f"history_chunk_rows must be a non-negative integer, got {self.history_chunk_rows!r}")
