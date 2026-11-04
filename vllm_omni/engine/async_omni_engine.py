@@ -315,6 +315,7 @@ class AsyncOmniEngine(OmniEngineBase):
 
         params = effective_sampling_params_list[0]
         self._validate_stage0_sampling_params(request_id, params, entry_stage_id=entry_stage_id)
+
         pd_pair = getattr(self, "_pd_pair", None)
         effective_sampling_params_list = PDDisaggregationMixin._resolve_pd_sampling_params(
             effective_sampling_params_list, pd_pair
