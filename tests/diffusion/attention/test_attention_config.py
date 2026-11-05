@@ -512,8 +512,11 @@ class TestCurrentDiffusionConfig:
 class TestAttentionInitUsesCurrentDiffusionConfig:
     @pytest.mark.parametrize("mindiesd_available", [False, True])
     def test_paged_npu_memory_profile_uses_sdpa_only_without_mindiesd(self, monkeypatch, mindiesd_available):
+        from vllm_omni.diffusion.attention.contracts import LEGACY_EXECUTION
+
         attention = Attention.__new__(Attention)
         attention.allow_fp32_fallback = False
+        attention.attention_execution = LEGACY_EXECUTION
         attention._scheduler_paged_kv = True
         attention.paged_kv_cache_role = "primary"
         attention.backend_pref = "FLASH_ATTN"
@@ -555,8 +558,11 @@ class TestAttentionInitUsesCurrentDiffusionConfig:
 
     @pytest.mark.parametrize("fa4_available", [False, True])
     def test_paged_cuda_memory_profile_uses_sdpa_without_dense_fa4(self, monkeypatch, fa4_available):
+        from vllm_omni.diffusion.attention.contracts import LEGACY_EXECUTION
+
         attention = Attention.__new__(Attention)
         attention.allow_fp32_fallback = False
+        attention.attention_execution = LEGACY_EXECUTION
         attention._scheduler_paged_kv = True
         attention.paged_kv_cache_role = "primary"
         attention.backend_pref = "FLASH_ATTN"
@@ -598,8 +604,11 @@ class TestAttentionInitUsesCurrentDiffusionConfig:
             sdpa.assert_called_once()
 
     def test_dense_flash_import_error_is_not_reclassified(self, monkeypatch):
+        from vllm_omni.diffusion.attention.contracts import LEGACY_EXECUTION
+
         attention = Attention.__new__(Attention)
         attention.allow_fp32_fallback = False
+        attention.attention_execution = LEGACY_EXECUTION
         attention._scheduler_paged_kv = False
         attention.paged_kv_cache_role = "primary"
         attention.backend_pref = "FLASH_ATTN"
@@ -931,6 +940,8 @@ class TestAttentionInitUsesCurrentDiffusionConfig:
                 Attention(num_heads=4, head_size=64, causal=False, softmax_scale=1.0)
 
     def test_float32_main_dispatch_does_not_override_selected_backend(self):
+        from vllm_omni.diffusion.attention.contracts import LEGACY_EXECUTION
+
         sentinel = torch.randn(1, 2, 4, 8)
         selected_calls = []
 
@@ -940,6 +951,7 @@ class TestAttentionInitUsesCurrentDiffusionConfig:
 
         fake_attention = SimpleNamespace(
             allow_fp32_fallback=False,
+            attention_execution=LEGACY_EXECUTION,
             attention=SimpleNamespace(
                 forward=_selected_forward,
             ),
@@ -1015,6 +1027,9 @@ class TestOptInFloat32Fallback:
                 return _SelectedImpl
 
         class _Strategy:
+            name = "test"
+            enabled = True
+
             def pre_attention(self, query, key, value, metadata):
                 events.append("pre")
                 state["prepared"] = (

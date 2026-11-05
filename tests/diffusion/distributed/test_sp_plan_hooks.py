@@ -1067,7 +1067,8 @@ class TestDimensionValidation:
         # Since expected_dims=3 but tensor has 4 dims, should return original
         assert result.shape == tensor_4d.shape
 
-    def test_auto_pad_calls_attention_mask_capability(self, monkeypatch):
+    @pytest.mark.parametrize("mask_free_padding", [False, True])
+    def test_auto_pad_calls_attention_mask_capability(self, monkeypatch, mask_free_padding):
         from vllm_omni.diffusion.attention import selector
         from vllm_omni.diffusion.distributed import parallel_state
         from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelConfig

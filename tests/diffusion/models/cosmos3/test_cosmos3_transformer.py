@@ -207,6 +207,7 @@ def test_transformer_component_quant_reaches_real_linear(monkeypatch: pytest.Mon
             super().__init__()
 
     monkeypatch.setattr(transformer_cosmos3, "FrameworkAttention", _StubFrameworkAttention)
+    monkeypatch.setattr(transformer_cosmos3, "build_attention", _StubFrameworkAttention)
 
     leaf = _LeafQuantConfig()
     router = ComponentQuantizationConfig({"transformer": leaf})
@@ -315,6 +316,49 @@ def test_transformer_pathway_default_keeps_nested_layer_override() -> None:
     )
     assert mlp0.gate_proj.quant_method.tag == "mlp"
     assert mlp1.gate_proj.quant_method.tag == "pathway"
+
+
+@pytest.mark.parametrize("keyword_config", [False, True])
+def test_multiview_rejects_attention_strategy(keyword_config: bool) -> None:
+    from vllm_omni.diffusion.data import AttentionConfig
+    from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3_multiview import Cosmos3MultiviewVFMTransformer
+
+    # Keep cached UND attention invariant: this is a valid single-view strategy.
+    attention = AttentionConfig(
+        presets={"dense": {"backend": "FLASH_ATTN"}, "other": {"backend": "SDPA"}},
+        layouts={
+            "dense": {"default": "dense"},
+            "other": {"default": "dense", "overrides": [{"attention_role": "cosmos3.gen", "use": "other"}]},
+        },
+        schedule={
+            "coordinate": "step_index",
+            "phases": [{"until": 1, "layout": "dense"}, {"until": None, "layout": "other"}],
+        },
+    )
+    config = SimpleNamespace(tf_model_config=_tiny_cosmos3_config(), diffusion_attention_config=attention)
+    with pytest.raises(ValueError, match="Attention strategies are not supported by Cosmos3 multiview"):
+        if keyword_config:
+            Cosmos3MultiviewVFMTransformer(od_config=config)
+        else:
+            Cosmos3MultiviewVFMTransformer(config)
+
+
+@pytest.mark.parametrize("explicit_attention", [False, True])
+def test_multiview_allows_attention_without_strategy(explicit_attention: bool) -> None:
+    from vllm_omni.diffusion.data import AttentionConfig
+    from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3_multiview import Cosmos3MultiviewVFMTransformer
+
+    model = Cosmos3MultiviewVFMTransformer(
+        SimpleNamespace(
+            tf_model_config=_tiny_cosmos3_config(
+                multiview={"rig_view_embedding": {"num_embeddings": 3, "lidar_id": 2}}
+            ),
+            dtype=torch.float32,
+            diffusion_attention_config=AttentionConfig(default={"backend": "SDPA"}) if explicit_attention else None,
+        )
+    )
+    assert not model.attention_execution.strategy_enabled
+    assert model.rig_view_embed.num_embeddings == 3
 
 
 def test_mrope_position_ids_cover_text_video_sound_and_action() -> None:
@@ -689,6 +733,9 @@ def test_sp_attention_masks_padded_gen_and_joint_und_keys() -> None:
     from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3CrossAttention
 
     class RecordingAttention(nn.Module):
+        def for_layout(self, layout):
+            return self
+
         def __init__(self) -> None:
             super().__init__()
             self.metadata: Any | None = None
@@ -1215,7 +1262,10 @@ def test_multi_control_attention_weights_target_outputs() -> None:
     from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3CrossAttention
 
     class ControlValueAttention:
-        def __call__(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        def for_layout(self, layout):
+            return self
+
+        def __call__(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, metadata=None) -> torch.Tensor:
             del k
             # Each per-control K/V layout is [text, control_i, target].
             return v[:, 1:2].expand(q.shape[0], q.shape[1], -1, -1)
