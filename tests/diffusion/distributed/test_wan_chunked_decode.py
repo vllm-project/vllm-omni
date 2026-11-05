@@ -298,3 +298,83 @@ def test_registry_configures_wan_spatial_temporal_chunk_size(monkeypatch, mocker
     )
     assert registry.initialize_model(config).vae.spatial_temporal_chunk_size == 2
     vae.distributed_executor.set_parallel_size.assert_called_once_with(2, mode="spatial_shard_width")
+
+
+@pytest.mark.parametrize("split_dim", ["height", "width"])
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("chunk_size", [None, 4])
+@pytest.mark.parametrize("api", ["tuple", "dict", "chunks"])
+@torch.no_grad()
+def test_spatial_decode_batches_below_tile_threshold(vae, monkeypatch, split_dim, rank, chunk_size, api):
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import (
+        install_wan_vae_fastpath,
+        is_installed,
+    )
+
+    distributed = DistributedAutoencoderKLWan.from_config(vae.config).eval()
+    distributed.load_state_dict(vae.state_dict())
+    distributed.enable_tiling(tile_sample_min_height=8, tile_sample_min_width=8)
+    distributed.distributed_executor = SimpleNamespace(
+        group=object(), parallel_size=2, parallel_mode=f"spatial_shard_{split_dim}"
+    )
+    distributed.is_distributed_enabled = lambda: True
+    distributed.spatial_temporal_chunk_size = chunk_size
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda **kwargs: 2)
+    monkeypatch.setattr(wan_spatial_shard, "_rank_world", lambda group: (rank, 2))
+    # Keep the real VAE, fast-path installer, temporal schedule and cache logic;
+    # isolate communication so this regression executes in the CPU CI job.
+    monkeypatch.setattr(wan_spatial_shard, "_patch_decoder_modules", lambda *args: None)
+    monkeypatch.setattr(wan_spatial_shard, "split_for_parallel_decode", lambda x, **kwargs: (x, x.shape[-2]))
+    monkeypatch.setattr(
+        wan_spatial_shard, "gather_and_trim_extent", lambda x, **kwargs: x if rank == 0 else x.new_zeros(0)
+    )
+    assert not install_wan_vae_fastpath(distributed, level="channels_last").installed
+
+    calls = []
+    handle = distributed.decoder.register_forward_pre_hook(lambda module, args: calls.append(args[0].shape[2]))
+    try:
+        # Cold small request, exact boundary, large request, then small again.
+        for extent in (2, 4, 5, 2):
+            z = torch.randn(1, 2, 6, extent, extent)
+            expected = vae.decode(z).sample
+            calls.clear()
+            if api == "chunks":
+                chunks = []
+                distributed.decode_with_chunks(z, on_chunk=chunks.append)
+                actual = torch.cat(chunks, dim=2) if rank == 0 else z.new_zeros(0)
+                if rank != 0:
+                    assert chunks == []
+            else:
+                result = distributed.decode(z, return_dict=api == "dict")
+                actual = result.sample if api == "dict" else result[0]
+            assert calls == ([1, 2, 2, 1] if chunk_size is None else [1, 4, 1])
+            assert is_installed(distributed)
+            assert all(entry is None for entry in distributed._feat_map)
+            if rank == 0:
+                torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+            else:
+                assert actual.shape == (0,)
+    finally:
+        handle.remove()
+
+
+@pytest.mark.parametrize(
+    "mode,tiling,parallel_size",
+    [
+        ("tile", True, 2),
+        ("spatial_shard_width", False, 2),
+        ("spatial_shard_width", True, 1),
+        ("spatial_shard_width", True, 4),
+    ],
+)
+@torch.no_grad()
+def test_small_decode_preserves_non_spatial_dispatch(vae, monkeypatch, mode, tiling, parallel_size):
+    distributed = DistributedAutoencoderKLWan.from_config(vae.config).eval()
+    distributed.load_state_dict(vae.state_dict())
+    distributed.use_tiling = tiling
+    distributed.distributed_executor = SimpleNamespace(group=None, parallel_size=parallel_size, parallel_mode=mode)
+    distributed.is_distributed_enabled = lambda: tiling and parallel_size > 1
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda **kwargs: 2)
+    z = torch.randn(1, 2, 3, 2, 2)
+    monkeypatch.setattr(distributed, "tiled_decode", Mock(side_effect=AssertionError("unexpected tiled decode")))
+    torch.testing.assert_close(distributed.decode(z).sample, vae.decode(z).sample, rtol=0, atol=0)

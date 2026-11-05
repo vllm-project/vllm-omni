@@ -241,6 +241,18 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
     # Values above one trade memory and convolution rounding for fewer launches.
     spatial_temporal_chunk_size: int | None = None
 
+    def _decode(self, z: torch.Tensor, return_dict: bool = True):
+        # Spatial sharding is independent of the ordinary tiling threshold.
+        # Always enter its decoder so small videos retain temporal batching.
+        if self.use_tiling and self._spatial_shard_decode_enabled(z):
+            return self.tiled_decode(z, return_dict=return_dict)
+        return super()._decode(z, return_dict=return_dict)
+
+    def _decode_with_chunks(self, z: torch.Tensor, *, on_chunk: DecodedChunkConsumer) -> None:
+        if self.use_tiling and self._spatial_shard_decode_enabled(z):
+            return self._tiled_decode_with_chunks(z, on_chunk=on_chunk)
+        return super()._decode_with_chunks(z, on_chunk=on_chunk)
+
     @classmethod
     def from_pretrained(cls, *args: Any, **kwargs: Any):
         model = super().from_pretrained(*args, **kwargs)
