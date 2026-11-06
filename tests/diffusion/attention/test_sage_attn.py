@@ -5,6 +5,7 @@ import importlib
 import sys
 import types
 from dataclasses import replace
+from importlib.machinery import ModuleSpec
 
 import pytest
 import torch
@@ -31,6 +32,7 @@ def isolated_compiler_cache():
 @pytest.fixture
 def sage_backend(monkeypatch):
     package = types.ModuleType("sageattention")
+    package.__spec__ = ModuleSpec("sageattention", loader=None)
     setattr(package, "sageattn", lambda *args, **kwargs: pytest.fail("unexpected Sage kernel call"))
     monkeypatch.setitem(sys.modules, "sageattention", package)
     module_name = "vllm_omni.diffusion.attention.backends.sage_attn"
@@ -257,6 +259,7 @@ def test_sage_strategy_constructs_and_preserves_mask_rejection(sage_backend, mon
             causal=False,
             softmax_scale=0.125,
             role="cosmos3.gen",
+            role_category="self",
             operation=AttentionOperation("gen.0", 0, "cosmos3.gen", "self", component="transformer"),
         )
     impl = attention.for_layout(0).attention
