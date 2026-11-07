@@ -29,7 +29,7 @@ from vllm_omni.entrypoints.openai.serving_run import (
     encode_payload,
     run_endpoint_restrictions,
 )
-from vllm_omni.errors import OmniClientError
+from vllm_omni.errors import OmniClientError, OmniServerError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.lora.request import LoRARequest
 
@@ -84,6 +84,7 @@ def test_stage_input_round_trips_sampling_params(adapter_count):
         LoRARequest(lora_name=f"adapter-{index}", lora_int_id=index + 1, lora_path=f"/adapter-{index}")
         for index in range(adapter_count)
     ]
+    lora_scale: float | list[float]
     if adapter_count == 1:
         lora_request = adapters[0]
         lora_scale = 0.7
@@ -227,6 +228,18 @@ def test_run_route_keeps_client_error_status():
     engine_client.run_entry_stage.side_effect = OmniClientError("bad prompt", status_code=status_code)
     response = _run_client(engine_client).post("/v1/run", json={"stage_input": _PROMPT})
     assert response.status_code == status_code
+
+
+def test_run_route_preserves_cfg_companion_timeout():
+    engine_client = _engine_client()
+    engine_client.stage_configs = [{"stage_type": "llm"}, {"stage_type": "diffusion"}]
+    message = "CFG companion deadline exceeded"
+    engine_client.run_entry_stage.side_effect = OmniServerError(
+        message, status_code=504, error_type="GatewayTimeoutError"
+    )
+    response = _run_client(engine_client).post("/v1/run", json={"stage_input": _PROMPT})
+    assert response.status_code == 504
+    assert response.json()["detail"] == message
 
 
 def test_invalid_requested_replica_only_fails_that_http_request():

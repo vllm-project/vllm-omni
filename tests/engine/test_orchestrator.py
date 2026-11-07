@@ -2766,6 +2766,82 @@ async def test_explicit_entry_stage_replica_down_before_preselection_returns_cli
     assert all(not client.add_request_calls for client in stage1_clients)
 
 
+@pytest.fixture
+async def deferred_cfg_request():
+    pool, clients, hub = _distributed_routing_pool((ReplicaStatus.UP,))
+    orch = Orchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=asyncio.Queue(),
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=[pool],
+        stage_metadata=[stage_metadata_for_client(0, pool.stage_client)],
+        cfg_companion_timeout=0.05,
+    )
+    orch.request_states["parent"] = OrchestratorRequestState(request_id="parent", stage_submit_ts={0: time.time()})
+    await pool.pick("parent")
+    orch._cfg_tracker.register_companion("parent", "negative", "neg")
+    orch._cfg_tracker.defer_parent("parent", {}, stage_id=0)
+    return orch, pool, clients[0], hub
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovers", [True, False])
+async def test_cfg_timeout_during_replica_selection(deferred_cfg_request, recovers, monkeypatch) -> None:
+    orch, pool, client, hub = deferred_cfg_request
+    replicas, hub.replicas = hub.replicas, []
+    clock = Mock(return_value=0.0)
+
+    async def expire_during_pick(_delay):
+        assert pool.get_bound_replica_id("neg") is None
+        assert await orch._reap_expired_cfg_parents(now=time.monotonic() + 1) == 1
+        if recovers:
+            hub.replicas = replicas
+        else:
+            clock.return_value = pool.DISPATCH_WAIT_TIMEOUT_S
+
+    monkeypatch.setattr("vllm_omni.engine.stage_pool.asyncio", SimpleNamespace(sleep=expire_during_pick))
+    monkeypatch.setattr("vllm_omni.engine.stage_pool._time", SimpleNamespace(monotonic=clock))
+    await orch._handle_add_companion(
+        AddCompanionRequestMessage(
+            companion_id="neg",
+            parent_id="parent",
+            role="negative",
+            prompt=FakePromptRequest(request_id="neg", prompt_token_ids=[9]),
+            companion_prompt_text=None,
+            sampling_params_list=[_sampling_params()],
+        )
+    )
+
+    error = orch.output_async_queue.get_nowait()
+    assert error.request_id == "parent" and error.status_code == 504
+    assert orch.output_async_queue.empty()
+    assert not client.add_request_calls
+    assert not pool.output_processor.add_request_calls
+    assert pool.get_bound_replica_id("neg") is None
+    assert not orch.request_states
+
+
+@pytest.mark.asyncio
+async def test_cfg_timeout_owns_failure_during_replica_eviction(deferred_cfg_request, monkeypatch) -> None:
+    orch, pool, client, _ = deferred_cfg_request
+    for rid in ("neg", "other"):
+        orch.request_states[rid] = OrchestratorRequestState(request_id=rid, stage_submit_ts={0: time.time()})
+        await pool.pick(rid)
+
+    async def evict_during_abort(request_ids):
+        assert set(request_ids) == {"parent", "neg"}
+        await orch._handle_dead_replica(0, 0, EngineDeadError("replica died"))
+
+    monkeypatch.setattr(client, "abort_requests_async", evict_during_abort)
+    assert await orch._reap_expired_cfg_parents(now=time.monotonic() + 1) == 1
+    timeout = orch.output_async_queue.get_nowait()
+    failure = orch.output_async_queue.get_nowait()
+    assert timeout.request_id == "parent" and timeout.status_code == 504
+    assert failure.request_id == "other" and failure.fatal
+    assert orch.output_async_queue.empty()
+    assert not orch.request_states
+
+
 @pytest.mark.asyncio
 async def test_explicit_replica_cfg_companion_inherits_parent_affinity() -> None:
     pool, clients, _ = _distributed_routing_pool()

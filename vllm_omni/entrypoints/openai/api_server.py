@@ -291,7 +291,7 @@ from vllm_omni.entrypoints.serve.utils.routes import (
     remove_route_from_app,
 )
 from vllm_omni.entrypoints.utils import PureDiffusionLauncherAdapter, mark_serve_cli_args
-from vllm_omni.errors import OmniClientError, WeightUpdateUnavailableError
+from vllm_omni.errors import OmniClientError, OmniRequestError, WeightUpdateUnavailableError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt, absorb_attention_schedule_extra_args
 from vllm_omni.utils.forced_aligner import build_forced_aligner_config
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser, TrackingNamespace
@@ -2314,7 +2314,7 @@ async def run_stage(request: RunRequest, raw_request: Request):
         raise HTTPException(status_code=HTTPStatus.SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except (EngineGenerateError, EngineDeadError) as exc:
         return _create_engine_error_json_response(raw_request, exc)
-    except OmniClientError as exc:
+    except OmniRequestError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     except ValueError as exc:
         # Includes stage_input payloads that fail to decode.
@@ -2765,8 +2765,8 @@ async def _generate_images(
         return _create_engine_error_json_response(raw_request, exc)
     except HTTPException:
         raise
-    except OmniClientError as e:
-        logger.info("Client error during image generation: %s", e)
+    except OmniRequestError as e:
+        logger.info("Request error during image generation: %s", e)
         raise HTTPException(status_code=e.status_code, detail=e.message) from e
     except ValueError as e:
         logger.error(f"Validation error: {e}")
@@ -3191,8 +3191,8 @@ async def edit_images(
         return _create_engine_error_json_response(raw_request, exc)
     except HTTPException:
         raise
-    except OmniClientError as e:
-        logger.info("Client error during image edit: %s", e)
+    except OmniRequestError as e:
+        logger.info("Request error during image edit: %s", e)
         raise HTTPException(status_code=e.status_code, detail=e.message) from e
     except ValueError as e:
         logger.error(f"Validation error: {e}")
@@ -3709,8 +3709,8 @@ async def create_video_sync(
         return _create_engine_error_json_response(raw_request, exc)
     except HTTPException:
         raise
-    except OmniClientError as exc:
-        logger.info("Client error during sync video generation: %s", exc)
+    except OmniRequestError as exc:
+        logger.info("Request error during sync video generation: %s", exc)
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     except Exception as exc:
         logger.exception("Sync video generation failed for request_id=%s", request_id)

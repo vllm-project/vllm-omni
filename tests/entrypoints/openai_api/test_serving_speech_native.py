@@ -34,6 +34,7 @@ from vllm_omni.entrypoints.openai.tts_adapters.base import (
     TextCommitmentCapabilities,
 )
 from vllm_omni.entrypoints.openai.tts_adapters.qwen3_tts import Qwen3TTSAdapter
+from vllm_omni.errors import OmniServerError
 from vllm_omni.model_executor.models.qwen3_tts.input_stream import Qwen3TTSTextInput
 from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import build_assistant_text
 from vllm_omni.model_executor.models.qwen3_tts.streaming_tokenizer import Qwen3TTSStreamingTokenizerSpec
@@ -365,9 +366,20 @@ async def test_native_cleanup_survives_asgi_cancellation(native_app):
     assert task.cancelled()
 
 
-def test_native_append_error_cancels_audio_and_waits_for_input_done(native_app):
+@pytest.mark.parametrize(
+    ("failure", "metadata"),
+    [
+        pytest.param(ValueError("append refused"), {}, id="validation"),
+        pytest.param(
+            OmniServerError("CFG companion deadline exceeded", status_code=504, error_type="GatewayTimeoutError"),
+            {"code": 504, "error_type": "GatewayTimeoutError"},
+            id="cfg-companion-timeout",
+        ),
+    ],
+)
+def test_native_append_error_cancels_audio_and_waits_for_input_done(native_app, failure, metadata):
     append = native_app.engine.append_text.side_effect
-    native_app.engine.append_text.side_effect = ValueError("append refused")
+    native_app.engine.append_text.side_effect = failure
     with TestClient(native_app.app) as client, client.websocket_connect("/v1/audio/speech/stream") as ws:
         ws.send_json(_NATIVE_CONFIG)
         ws.send_json({"type": "input.text", "text": "Hello "})
@@ -375,9 +387,13 @@ def test_native_append_error_cancels_audio_and_waits_for_input_done(native_app):
         ws.receive_bytes()
         ws.send_json({"type": "input.text", "text": "world "})
         error = ws.receive_json()
-        assert "append refused" in error["message"]
-        assert error["partial_audio"] and error["action"] == "discard"
-        assert "utterance_index" not in error
+        assert error == {
+            "type": "error",
+            "message": f"Incremental generation failed: {failure}",
+            "partial_audio": True,
+            "action": "discard",
+            **metadata,
+        }
         assert ws.receive_json()["error"]
         ws.send_json({"type": "input.text", "text": "rejected"})
         assert "failed" in ws.receive_json()["message"]

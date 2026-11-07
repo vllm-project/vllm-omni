@@ -30,7 +30,7 @@ from vllm_omni.entrypoints.openai.protocol.videos import (
     VideoResponse,
 )
 from vllm_omni.entrypoints.openai.storage import STORAGE_MANAGER, FileStorageHandle, SaveContext, StorageBaseManager
-from vllm_omni.errors import OmniClientError
+from vllm_omni.errors import OmniRequestError
 
 logger = init_logger(__name__)
 MEDIA_ABORT_TIMEOUT_S = 2.0
@@ -58,7 +58,7 @@ def status_code_for_generation_failure(error: VideoError | None) -> int:
 def generation_error_from_exception(exc: Exception) -> VideoError:
     if isinstance(exc, HTTPException):
         return VideoError(code=exc.status_code, message=str(exc.detail) if exc.detail else str(exc))
-    if isinstance(exc, OmniClientError):
+    if isinstance(exc, OmniRequestError):
         return VideoError(code=exc.status_code, message=exc.message)
     if isinstance(exc, (EngineGenerateError, EngineDeadError)):
         error = create_error_response(exc).error
