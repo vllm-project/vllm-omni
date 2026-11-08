@@ -79,6 +79,7 @@ from vllm_omni.diffusion.utils.pipeline_utils import (
     resolve_custom_pipeline_cls,
     resolve_pipeline_cls,
     supports_pre_tokenized_prompt_ids,
+    validate_custom_pipeline_config,
 )
 from vllm_omni.diffusion.utils.prompt_utils import pre_tokenized_prompt_keys
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput, RunnerOutput
@@ -306,6 +307,10 @@ class DiffusionEngine:
                 from the resolved execution mode.
         """
         self.od_config = od_config
+        validate_custom_pipeline_config(
+            getattr(od_config, "custom_pipeline_args", None),
+            getattr(od_config, "worker_extension_cls", None),
+        )
         graph_profiles = (getattr(od_config, "additional_config", None) or {}).get("diffusion_graph_warmup_profiles")
         if graph_profiles is not None:
             # Reject an unusable profile before the workers load weights.
