@@ -767,6 +767,97 @@ def test_sp_attention_masks_padded_gen_and_joint_und_keys() -> None:
     assert recording_attention.metadata.joint_attn_mask.tolist() == [[True, True, True]]
 
 
+class _RecordingSpAttention(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.metadata: Any | None = None
+
+    def for_layout(self, layout):
+        return self
+
+    def forward(self, query, key, value, metadata):
+        del key, value
+        self.metadata = metadata
+        return query
+
+
+def _run_sp_cross_attention(ctx: Any) -> Any:
+    from vllm_omni.diffusion.forward_context import override_forward_context
+    from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3CrossAttention
+
+    module = object.__new__(Cosmos3CrossAttention)
+    nn.Module.__init__(module)
+    module.num_heads_local = 2
+    module.head_dim = 4
+    module.attn = _RecordingSpAttention()
+
+    q = torch.zeros(1, 2, 2, 4)
+    k_und = torch.zeros(1, 3, 2, 4)
+    with override_forward_context(ctx):
+        output = module._forward_sp(q, torch.zeros_like(q), torch.zeros_like(q), k_und, torch.zeros_like(k_und))
+    assert output.shape == (1, 2, 8)
+    assert module.attn.metadata is not None
+    return module.attn.metadata
+
+
+def _parallel_od_config(ulysses_degree: int, ring_degree: int = 1, allgather_degree: int = 1) -> Any:
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            ulysses_degree=ulysses_degree,
+            ring_degree=ring_degree,
+            allgather_degree=allgather_degree,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("ulysses_degree", "ring_degree", "allgather_degree", "suffix_padding"),
+    [
+        (2, 1, 1, True),
+        (4, 1, 1, True),
+        (2, 2, 1, False),
+        (1, 2, 1, False),
+        (2, 1, 2, False),
+    ],
+)
+def test_sp_attention_publishes_suffix_padding_for_pure_ulysses(
+    ulysses_degree: int,
+    ring_degree: int,
+    allgather_degree: int,
+    suffix_padding: bool,
+) -> None:
+    """Pure Ulysses hands the GEN padding to the layer instead of a mask.
+
+    A mask sends dense FA4 to its masked varlen path, which torch.compile
+    traces and miscompiles (nvbug 7067585). Other SP layouts keep the mask.
+    """
+    from vllm_omni.diffusion.forward_context import ForwardContext
+
+    od_config = _parallel_od_config(ulysses_degree, ring_degree, allgather_degree)
+    ctx = ForwardContext(omni_diffusion_config=od_config, sp_padding_size=1, sp_original_seq_len=3)
+    metadata = _run_sp_cross_attention(ctx)
+
+    if suffix_padding:
+        assert metadata.attn_mask is None
+        assert metadata.joint_attn_mask is None
+        assert metadata.extra["ulysses_sp_padding"] == 1
+        assert metadata.joint_strategy == "front"
+    else:
+        assert metadata.attn_mask.tolist() == [[True, True, True, False]]
+        assert metadata.joint_attn_mask.tolist() == [[True, True, True]]
+        assert metadata.extra["ulysses_sp_padding"] == 0
+
+
+def test_sp_attention_without_padding_publishes_no_mask_or_padding() -> None:
+    from vllm_omni.diffusion.forward_context import ForwardContext
+
+    metadata = _run_sp_cross_attention(ForwardContext(omni_diffusion_config=_parallel_od_config(2)))
+
+    assert metadata.attn_mask is None
+    assert metadata.joint_attn_mask is None
+    assert metadata.extra["ulysses_sp_padding"] == 0
+
+
 def test_ulysses_2d_mask_uses_key_length_with_kv_only_joint_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

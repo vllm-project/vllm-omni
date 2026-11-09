@@ -157,6 +157,20 @@ def _is_sp_active() -> bool:
     return get_forward_context().sp_active
 
 
+def _attention_trims_ulysses_suffix_padding(ctx: Any) -> bool:
+    """Whether the attention layer removes auto-pad suffix padding itself.
+
+    Only the pure Ulysses strategy honours ``ulysses_sp_padding``. Other SP
+    layouts keep the explicit padding mask.
+    """
+    parallel = getattr(getattr(ctx, "omni_diffusion_config", None), "parallel_config", None)
+    return (
+        getattr(parallel, "ulysses_degree", 1) > 1
+        and getattr(parallel, "ring_degree", 1) == 1
+        and getattr(parallel, "allgather_degree", 1) == 1
+    )
+
+
 def _tf_config_get(config: Any, key: str, default: Any) -> Any:
     """Read a value from TransformerConfig, dict, or simple namespace."""
     if config is None:
@@ -847,13 +861,21 @@ class Cosmos3CrossAttention(nn.Module):
 
         gen_mask = None
         joint_mask = None
-        sparse_sp_padding = 0
+        ulysses_sp_padding = 0
         if is_forward_context_available():
             ctx = get_forward_context()
-            if attention_layout is not None or isinstance(
-                getattr(self.attn, "attn_spec", None), BlockSparseAttentionSpec
+            if (
+                attention_layout is not None
+                or isinstance(getattr(self.attn, "attn_spec", None), BlockSparseAttentionSpec)
+                or _attention_trims_ulysses_suffix_padding(ctx)
             ):
-                sparse_sp_padding = ctx.sp_padding_size
+                # Auto-pad appends the padding to the GEN tail, so after the
+                # Ulysses all-to-all it is the suffix of Q/K/V. The attention
+                # layer drops it before the kernel and restores zero rows after,
+                # so dense attention needs no mask. A mask would route FA4 to its
+                # masked varlen path, which torch.compile traces and miscompiles
+                # (nvbug 7067585).
+                ulysses_sp_padding = ctx.sp_padding_size
             elif ctx.sp_original_seq_len is not None and ctx.sp_padding_size > 0:
                 padded_seq_len = ctx.sp_original_seq_len + ctx.sp_padding_size
                 gen_mask = torch.ones(B, padded_seq_len, dtype=torch.bool, device=q.device)
@@ -869,7 +891,7 @@ class Cosmos3CrossAttention(nn.Module):
             joint_key=k_und,
             joint_value=v_und,
             joint_strategy="front",
-            extra={"protected_kv_prefix": k_und.shape[1], "ulysses_sp_padding": sparse_sp_padding},
+            extra={"protected_kv_prefix": k_und.shape[1], "ulysses_sp_padding": ulysses_sp_padding},
         )
         attention = self.attn.for_layout(attention_layout)
         out = attention(q, k, v, attn_metadata)
