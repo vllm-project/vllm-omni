@@ -1975,8 +1975,9 @@ steps:
         commands:
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-            4 11 45m rocm-diffusion-collectives-4gpu
+            4 12 45m rocm-diffusion-collectives-4gpu
             tests/diffusion/distributed/test_comm.py
+            tests/diffusion/distributed/test_fused_qkv_pack.py
             -m "full_model and diffusion and parallel and rocm and MI325 and cards_4"
 
       # There is no three-GPU pool. Reserve four devices explicitly; each test
