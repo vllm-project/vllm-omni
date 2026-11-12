@@ -37,6 +37,7 @@ from .chunked_decode import decode_h3_chunks
 from .ops import install_h3_vae_optimizations
 from .packed_tokens import minimax_h3_patchify_video_latent
 from .vae_mxfp8 import install_h3_vae_mxfp8, resolve_h3_vae_mxfp8
+from .vae_reshape import install_cross_chunk_tiling
 from .vae_temporal import install_temporal_stream_patches
 
 if TYPE_CHECKING:
@@ -485,6 +486,8 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                 "[H3_VAE_FP16_WEIGHTS] %d decoder-block linears persisted as fp16 device=%s", len(_linears), device
             )
         self.model = self.remote.model
+        if not self.encode_only:
+            install_cross_chunk_tiling(self)
         self._stager = None
         self._encoder_stager = None
         self._decoder_stager = None
