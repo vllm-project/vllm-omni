@@ -860,6 +860,10 @@ def assert_result(
         ):
             value = result.get(name)
             assert _is_finite_number(value) and value >= 0, f"Realtime video has no valid {name} measurement"
+    if params.get("dataset_name") in {"ovo-bench", "videomme-streaming"}:
+        from tests.e2e.accuracy.long_video_qa.validation import assert_accuracy_result
+
+        assert_accuracy_result(result, params, num_prompt)
     _assert_fixed_stage_workloads(result, params, num_prompt)
     assert_duplex_artifact_publication(result, params, num_prompt)
     for metric in params.get("required_duplex_metrics", []):
