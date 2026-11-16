@@ -257,7 +257,7 @@ class ImageGenerationRequest(BaseModel):
     @field_validator("output_format")
     @classmethod
     def validate_output_format(cls, v):
-        valid = {"png", "jpeg", "webp"}
+        valid = {"png", "jpg", "jpeg", "webp"}
         if v is not None and v not in valid:
             raise ValueError(f"output_format must be one of {sorted(valid)}, got: '{v}'")
         return v
