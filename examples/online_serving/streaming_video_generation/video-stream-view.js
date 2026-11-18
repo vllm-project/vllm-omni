@@ -14,6 +14,7 @@
   let totalBytes = 0;
   let done = false;
   let objectUrl = null;
+  let retainSeconds = 0;
   let promptUpdateTimers = [];
   let detachCamera = null;
   let pendingCameraStop = null;
@@ -57,6 +58,11 @@
   function pump() {
     if (!sourceBuffer || sourceBuffer.updating || queue.length === 0) return;
     try {
+      const before = el(playerId).currentTime - retainSeconds;
+      if (retainSeconds > 0 && sourceBuffer.buffered.length && before > sourceBuffer.buffered.start(0) + 1) {
+        sourceBuffer.remove(0, before);
+        return;
+      }
       sourceBuffer.appendBuffer(queue.shift());
     } catch (err) {
       done = true;
@@ -221,7 +227,7 @@
     objectUrl = null;
   }
 
-  window.vllmStreamingVideoStart = function (configJson) {
+  window.vllmStreamingVideoStart = function (configJson, hooks = {}) {
     stopCurrent();
     chunkCount = 0;
     totalBytes = 0;
@@ -237,6 +243,7 @@
       setStatus("Invalid request");
       setStartButton(false, "Restart");
       log("Invalid request config: " + err.message);
+      hooks.error?.(err.message);
       return configJson;
     }
 
@@ -245,22 +252,26 @@
       setStatus("MSE unsupported");
       setStartButton(false, "Restart");
       log("This browser does not support MP4 Media Source Extensions playback.");
+      hooks.error?.("浏览器不支持 MP4 Media Source Extensions 播放");
       return configJson;
     }
 
     const video = el(playerId);
     if (!video) return configJson;
-    const source = mediaSource = new MediaSource();
-    objectUrl = URL.createObjectURL(mediaSource);
+    const sessionSource = new MediaSource();
+    mediaSource = sessionSource;
+    retainSeconds = Number.isFinite(config.retain_seconds) ? config.retain_seconds : 0;
+    objectUrl = URL.createObjectURL(sessionSource);
     video.src = objectUrl;
 
-    mediaSource.addEventListener("sourceopen", () => {
-      if (source !== mediaSource) return;
+    sessionSource.addEventListener("sourceopen", () => {
+      if (mediaSource !== sessionSource) return;
       try {
-        sourceBuffer = mediaSource.addSourceBuffer(mime);
+        const buffer = sessionSource.addSourceBuffer(mime);
+        sourceBuffer = buffer;
         sourceBuffer.mode = "segments";
         sourceBuffer.addEventListener("updateend", () => {
-          if (source !== mediaSource) return;
+          if (sourceBuffer !== buffer) return;
           pump();
           if (done) finishStream();
         });
@@ -268,29 +279,32 @@
         setStatus("SourceBuffer error");
         setStartButton(false, "Restart");
         log("SourceBuffer error: " + err.message);
+        hooks.error?.(err.message);
         return;
       }
 
-      const socket = ws = new WebSocket(config.url);
+      const connection = new WebSocket(config.url);
+      ws = connection;
       ws.binaryType = "arraybuffer";
       ws.onopen = () => {
-        if (socket !== ws) return;
+        if (ws !== connection) return;
         setStatus("Streaming...");
         setStartButton(true, "Streaming...");
         log("Connected: " + config.url);
         ws.send(JSON.stringify(config.payload));
+        hooks.open?.(connection);
         log("Sent session.start: " + JSON.stringify(config.payload));
       };
       ws.onmessage = (event) => {
-        if (socket !== ws || done) return;
+        if (ws !== connection || done) return;
         if (typeof event.data === "string") {
           const msg = JSON.parse(event.data);
           if (msg.type === "video.start") {
             log("Video session started: request_id=" + (msg.request_id || "") + " format=" + (msg.format || ""));
             if (config.camera_controls === "hy_nomas" && !detachCamera) {
-              detachCamera = enableCamera(socket, msg.request_id);
+              detachCamera = enableCamera(connection, msg.request_id);
             }
-            schedulePromptUpdates(config.prompt_updates, socket);
+            schedulePromptUpdates(config.prompt_updates, connection);
           } else if (msg.type === "video.chunk_metadata") {
             if (msg.completed_event_ids?.includes(pendingCameraStop)) pendingCameraStop = null;
             log("Chunk metadata: " + JSON.stringify(msg));
@@ -318,10 +332,12 @@
           } else {
             log("Control message: " + JSON.stringify(msg));
           }
+          hooks.control?.(msg, connection);
           return;
         }
 
         const data = event.data;
+        if (data.byteLength === 0) return;
         queue.push(data);
         chunkCount += 1;
         totalBytes += data.byteLength;
@@ -329,22 +345,24 @@
         pump();
       };
       ws.onerror = () => {
-        if (socket !== ws) return;
+        if (ws !== connection) return;
         done = true;
         stopInputs();
         setStatus("Error");
         setStartButton(false, "Restart");
         log("ERROR: WebSocket error");
+        hooks.error?.("WebSocket 连接失败");
         finishStream();
       };
       ws.onclose = () => {
-        if (socket !== ws) return;
+        if (ws !== connection) return;
         stopInputs();
         if (!done) {
           done = true;
           setStatus("Closed");
           setStartButton(false, "Restart");
           log("WebSocket closed before session.done");
+          hooks.error?.("WebSocket 在会话结束前已关闭");
           finishStream();
         }
       };
