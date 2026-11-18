@@ -455,8 +455,10 @@ class DiffusionParallelConfig:
     Wan requires ``vae_patch_parallel_size`` to match the DiT group size; a
     mismatch uses its tile-parallel fallback for non-streaming decode above the
     tile threshold. The Wan VAE shards encode along the same dimension when that
-    extent divides by ``world_size * 8`` (``* 16`` for Wan2.2 TI2V); other shapes
-    keep the regular (tile-parallel when tiling is on) encode.
+    extent divides by ``world_size * 8`` (``* 16`` for Wan2.2 TI2V). When it
+    does not, or the group size does not match, encode falls back to the
+    unsharded path: native tiling is off in these modes, so every rank encodes
+    the full frame (tile-parallel only if ``vae_use_tiling`` is set).
     Qwen-Image VAEs (including Ming-Image) require the size to match the VAE
     executor process-group size and raise ValueError on mismatch, without
     falling back to tile decode.
