@@ -18,7 +18,7 @@ vllm serve /MiniMax-H3/FL2VA \
   --init-timeout 7200 \
   --stage-init-timeout 7200 \
   --port 8000 \
-  --omni 
+  --omni
 ```
 
 Wait until you see logs indicating that the addresses for remote stages have been pre-allocated.

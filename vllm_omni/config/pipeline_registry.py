@@ -124,8 +124,8 @@ from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import (
     MINICPMO_4_5_PIPELINE,
     MINICPMO_4_5_THINKER_ONLY_PIPELINE,
 )
-from vllm_omni.model_executor.models.minimax_h3.pipeline import MINIMAX_H3_DECODE_PIPELINE, MINIMAX_H3_PIPELINE
 from vllm_omni.model_executor.models.minimax_h3.pipeline import (
+    MINIMAX_H3_DECODE_PIPELINE,
     MINIMAX_H3_PIPELINE,
     MINIMAX_H3_S0_ONLY_PIPELINE,
 )

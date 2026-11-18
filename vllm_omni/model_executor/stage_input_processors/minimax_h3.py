@@ -22,7 +22,6 @@ from vllm_omni.model_executor.models.minimax_h3.encoder_processing import prepar
 from vllm_omni.model_executor.models.minimax_h3.timeline_guides import MINIMAX_H3_TIMELINE_GUIDES_KEY
 
 
-
 def _diffusion_sampling_params(sampling_params_list: Sequence[Any]) -> Any:
     diffusion_params = [
         sampling_params
@@ -41,6 +40,7 @@ def _diffusion_sampling_params(sampling_params_list: Sequence[Any]) -> Any:
         "MiniMax H3 encoding requires exactly one OmniDiffusionSamplingParams stage parameter, "
         f"got {len(diffusion_params)}"
     )
+
 
 def prepare_encoder_prompt(
     prompt: Any,
