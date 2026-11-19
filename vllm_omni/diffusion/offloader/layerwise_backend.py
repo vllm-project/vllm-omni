@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from itertools import chain
 from typing import Any
@@ -21,6 +22,8 @@ from .component_utils import (
     prepare_pipeline_components,
     set_encoder_layerwise_state,
 )
+
+from .pinned_pieces import PinnedPieces
 from .plan_resolver import ResolvedComponent, resolve_offload_plan
 from .tensor_utils import (
     clear_block_storage,
@@ -37,6 +40,10 @@ from .tensor_utils import (
 )
 
 logger = init_logger(__name__)
+
+# Opt-in: build pinned host copies from power-of-two pieces the host allocator does
+# not round up. Off keeps one tensor and one H2D copy per block, as before.
+PINNED_PIECES = os.environ.get("VLLM_OMNI_LAYERWISE_PINNED_PIECES", "0") == "1"
 
 
 class LayerwiseOffloadHook(ModelHook):
@@ -78,7 +85,7 @@ class LayerwiseOffloadHook(ModelHook):
 
         self.next_block_parameters: dict[str, nn.Parameter] = {}
         self.next_block_buffers: dict[str, torch.Tensor] = {}
-        self.dtype_cpu_flattened_weights: dict[torch.dtype, torch.Tensor] = {}
+        self.dtype_cpu_flattened_weights: dict[torch.dtype, PinnedPieces] = {}
         self.dtype_metadata: dict[torch.dtype, list[dict[str, Any]]] = {}
         self._materialization_probe = materialization_probe_tensor
 
@@ -109,18 +116,20 @@ class LayerwiseOffloadHook(ModelHook):
         params: dict[str, nn.Parameter],
         bufs: dict[str, torch.Tensor],
         pin_memory: bool = True,
-    ) -> tuple[dict[torch.dtype, torch.Tensor], dict[torch.dtype, list[dict[str, Any]]]]:
+    ) -> tuple[dict[torch.dtype, PinnedPieces], dict[torch.dtype, list[dict[str, Any]]]]:
         """Helper method to move block parameters and buffers to CPU, flattening by dtype.
 
-        Consolidates parameters and buffers into contiguous CPU tensors grouped by dtype
-        for GPU transfers. Replaces original tensors with empty placeholders.
+        Consolidates parameters and buffers into one flat CPU buffer per dtype for GPU
+        transfers; with VLLM_OMNI_LAYERWISE_PINNED_PIECES=1 it is built from pinned
+        pieces the host allocator does not round up. Replaces original tensors with
+        empty placeholders.
 
         Returns:
             Tuple of
-                flattened CPU tensors by dtype,
+                flattened CPU buffers by dtype,
                 metadata for reconstruction by dtype
         """
-        dtype_cpu_flattened_weights: dict[torch.dtype, torch.Tensor] = {}
+        dtype_cpu_flattened_weights: dict[torch.dtype, PinnedPieces] = {}
         # NOTE: order does matter
         dtype_metadata: dict[torch.dtype, list[dict[str, Any]]] = {}
         targets_to_offload: list[torch.Tensor] = []
@@ -129,19 +138,19 @@ class LayerwiseOffloadHook(ModelHook):
             # total # of parameters + buffers
             specs = describe_tensor_storage(named_weights)
             total_numel = sum(spec.storage_numel for spec in specs)
-            cpu_tensor = torch.empty(total_numel, dtype=dtype, device="cpu", pin_memory=pin_memory)
+            cpu_buffer = PinnedPieces((total_numel,), dtype, pin_memory=pin_memory, split=PINNED_PIECES)
 
             current_offset = 0
             for spec in specs:
                 flat_storage = flatten_physical_storage(spec.value, spec.storage_numel)
-                cpu_tensor[current_offset : current_offset + spec.storage_numel].copy_(flat_storage)
+                cpu_buffer.write(current_offset, flat_storage)
                 dtype_metadata.setdefault(dtype, []).append(
                     tensor_storage_metadata(spec, current_offset, include_device=True)
                 )
                 targets_to_offload.append(spec.target)
                 current_offset += spec.storage_numel
 
-            dtype_cpu_flattened_weights[dtype] = cpu_tensor
+            dtype_cpu_flattened_weights[dtype] = cpu_buffer
 
         # Do not mutate the module until every host master has been built.
         # Allocation/copy failures therefore leave the input module intact.
@@ -170,10 +179,10 @@ class LayerwiseOffloadHook(ModelHook):
         gpu_weights: dict[torch.dtype, torch.Tensor] = {}
 
         with current_omni_platform.stream(self.copy_stream):
-            for dtype, cpu_weight in self.dtype_cpu_flattened_weights.items():
-                gpu_weight = torch.empty(cpu_weight.shape, dtype=dtype, device=self.device)
-                gpu_weight.copy_(cpu_weight, non_blocking=non_blocking)
-                gpu_weights[dtype] = gpu_weight
+            for dtype, cpu_buffer in self.dtype_cpu_flattened_weights.items():
+                gpu_weights[dtype] = cpu_buffer.read(
+                    0, cpu_buffer.shape[0], device=self.device, non_blocking=non_blocking
+                )
 
             evt.record(self.copy_stream)
 
@@ -213,7 +222,7 @@ class LayerwiseOffloadHook(ModelHook):
             flat = self.dtype_cpu_flattened_weights[dtype]
             for metadata in ordered_metadata:
                 value = torch.as_strided(
-                    flat[metadata["offset"] : metadata["offset"] + metadata["numel"]],
+                    flat.read(metadata["offset"], metadata["offset"] + metadata["numel"]),
                     size=metadata["shape"],
                     stride=metadata["stride"],
                 )
