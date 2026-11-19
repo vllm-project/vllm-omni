@@ -1820,6 +1820,12 @@ def extract_cosmos3_multiview_context(
     camera_target = [
         latent for item, latent in zip(items, streams, strict=True) if not item.is_lidar and not item.is_control
     ]
+    # _project_packed drops control outputs, so SeaCache keeps history for the targets only.
+    consumed_rows, offset = [], 0
+    for item in items:
+        if not item.is_control:
+            consumed_rows.append((offset, offset + item.num_tokens))
+        offset += item.num_tokens
     return CacheContext(
         modulated_input=hidden,
         hidden_states=hidden,
@@ -1831,6 +1837,7 @@ def extract_cosmos3_multiview_context(
         extra_states={
             "sea_cache_latents": camera_target,
             "sea_cache_noisy_frame_mask": kwargs.get("noisy_frame_mask"),
+            "sea_cache_rows": tuple(consumed_rows),
         },
     )
 

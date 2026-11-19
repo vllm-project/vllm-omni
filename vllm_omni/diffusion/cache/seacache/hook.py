@@ -7,6 +7,7 @@ import math
 import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -21,6 +22,7 @@ from vllm_omni.diffusion.cache.seacache.sea_filter import (
 from vllm_omni.diffusion.cache.seacache.state import SeaCacheState
 from vllm_omni.diffusion.cache.teacache.extractors import CacheContext, get_extractor
 from vllm_omni.diffusion.hooks import HookRegistry, ModelHook, StateManager
+from vllm_omni.diffusion.offloader.pinned_pieces import PinnedPieces
 
 logger = init_logger(__name__)
 
@@ -36,6 +38,38 @@ def _history_device(reference: torch.Tensor) -> torch.device:
 def _row_slices(length: int, chunk_rows: int) -> Iterator[slice]:
     for start in range(0, length, chunk_rows):
         yield slice(start, min(start + chunk_rows, length))
+
+
+@dataclass(frozen=True)
+class _HistoryLayout:
+    """Kept token rows of the residual and this rank's share of them.
+
+    ``ranges`` are the hidden rows whose outputs the model consumes; history
+    holds only those, in order. With SP every rank sees the full hidden and
+    output, so each stores kept rows [start, stop) and skipped steps gather.
+    """
+
+    ranges: tuple[tuple[int, int], ...]
+    total: int
+    shard: int
+    start: int
+    stop: int
+    sp_size: int
+
+
+def _kept_pieces(
+    ranges: tuple[tuple[int, int], ...], begin: int, end: int, chunk_rows: int
+) -> Iterator[tuple[int, int, int]]:
+    """Yield (hidden_row, kept_row, rows) covering kept rows [begin, end) in bounded pieces."""
+    base = 0
+    for start, stop in ranges:
+        length = stop - start
+        position, high = max(begin, base), min(end, base + length)
+        while position < high:
+            rows = min(chunk_rows, high - position)
+            yield start + position - base, position, rows
+            position += rows
+        base += length
 
 
 def _is_parameter_sharded(module: torch.nn.Module) -> bool:
@@ -93,6 +127,9 @@ class SeaCacheRootHook(ModelHook):
         self._collective_skip_groups: list[torch.distributed.ProcessGroup] = []
         self._active_branches: tuple[str, ...] = ()
         self._last_evaluation_step: int | None = None
+        # Compact history: per cache context, at most residual_order + 1 reusable buffers.
+        self._layout: _HistoryLayout | None = None
+        self._history_buffers: dict[str | None, list[PinnedPieces]] = {}
 
     def initialize_hook(self, module: torch.nn.Module) -> torch.nn.Module:
         if self.extractor_fn is None:
@@ -107,6 +144,51 @@ class SeaCacheRootHook(ModelHook):
                 seen_groups.add(id(group))
                 self._collective_skip_groups.append(group)
         return module
+
+    def _history_layout(self, ctx: CacheContext) -> _HistoryLayout | None:
+        """Compact layout when the extractor names its consumed rows, else None (full history)."""
+        rows = (ctx.extra_states or {}).get("sea_cache_rows")
+        hidden = ctx.hidden_states
+        if rows is None or not self.config.history_chunk_rows or hidden.ndim < 2:
+            return None
+        ranges = tuple((int(start), int(stop)) for start, stop in rows)
+        if any(not 0 <= start < stop <= hidden.shape[1] for start, stop in ranges):
+            return None
+        total = sum(stop - start for start, stop in ranges)
+        sp_size, sp_rank = 1, 0
+        if torch.distributed.is_available() and torch.distributed.is_initialized() and not self._parameter_sharded:
+            from vllm_omni.diffusion.distributed.parallel_state import (
+                get_sequence_parallel_rank,
+                get_sequence_parallel_world_size,
+            )
+
+            sp_size, sp_rank = get_sequence_parallel_world_size(), get_sequence_parallel_rank()
+        shard = -(-total // sp_size)
+        start = min(total, sp_rank * shard)
+        return _HistoryLayout(ranges, total, shard, start, min(total, start + shard), sp_size)
+
+    @staticmethod
+    def _history_shape(hidden: torch.Tensor, layout: _HistoryLayout | None) -> tuple[int, ...]:
+        if layout is None:
+            return tuple(hidden.shape)
+        return (hidden.shape[0], layout.stop - layout.start, *hidden.shape[2:])
+
+    def _history_buffer(self, state: SeaCacheState, reference: torch.Tensor, shape: tuple[int, ...]) -> PinnedPieces:
+        """Reuse the oldest residual's buffer instead of allocating beside it."""
+        device = _history_device(reference)
+        pool = self._history_buffers.setdefault(self.state_manager._current_context, [])
+        if pool and (tuple(pool[0].shape) != shape or pool[0].dtype != reference.dtype or pool[0].device != device):
+            pool.clear()
+        if len(state.history) >= self.config.residual_order + 1:
+            state.history.pop(0)
+        used = {id(residual) for _, residual in state.history}
+        for buffer in pool:
+            if id(buffer) not in used:
+                return buffer
+        # Rows are dim 1; pinned host history is built from pieces the allocator does not round up.
+        buffer = PinnedPieces(shape, reference.dtype, dim=1, device=device, pin_memory=reference.is_cuda)
+        pool.append(buffer)
+        return buffer
 
     def _warn_once(self, message: str) -> None:
         if message not in self._warned_messages:
@@ -297,6 +379,7 @@ class SeaCacheRootHook(ModelHook):
         state: SeaCacheState | None = None
         indicator = None
         eligible = True
+        self._layout = None
         step = num_inference_steps = 0
         try:
             if torch.is_grad_enabled():
@@ -314,8 +397,11 @@ class SeaCacheRootHook(ModelHook):
             state = self.state_manager.get_state()
             assert state is not None
             # Validate before collective agreement, never after a shared skip.
+            self._layout = self._history_layout(ctx)
+            expected_shape = self._history_shape(ctx.hidden_states, self._layout)
             if state.history and any(
-                residual.shape != ctx.hidden_states.shape
+                tuple(residual.shape) != expected_shape
+                or isinstance(residual, PinnedPieces) != (self._layout is not None)
                 or residual.device != _history_device(ctx.hidden_states)
                 or residual.dtype != ctx.hidden_states.dtype
                 for _, residual in state.history
@@ -355,6 +441,8 @@ class SeaCacheRootHook(ModelHook):
     def _extrapolate_output(self, state: SeaCacheState, step: int, hidden: torch.Tensor) -> torch.Tensor:
         """Return hidden + extrapolated residual, chunked along tokens when history_chunk_rows is set."""
         chunk_rows = self.config.history_chunk_rows
+        if self._layout is not None:
+            return self._extrapolate_compact(state, step, hidden, self._layout)
         if not chunk_rows or hidden.ndim < 2:
             return hidden + extrapolate_residual(state.history, step, self.config.residual_order)
         output = torch.empty_like(hidden)
@@ -368,6 +456,60 @@ class SeaCacheRootHook(ModelHook):
                 extrapolate_residual(window, step, self.config.residual_order),
                 out=output[:, rows],
             )
+        return output
+
+    def _extrapolate_compact(
+        self, state: SeaCacheState, step: int, hidden: torch.Tensor, layout: _HistoryLayout
+    ) -> torch.Tensor:
+        """Extrapolate kept rows only; unconsumed rows pass hidden through unchanged."""
+        order = self.config.residual_order
+        chunk_rows = self.config.history_chunk_rows
+        output = hidden.clone()
+
+        def extrapolate(local_row: int, rows: int) -> torch.Tensor:
+            window = [
+                (history_step, residual.read(local_row, local_row + rows, device=hidden.device, non_blocking=True))
+                for history_step, residual in state.history
+            ]
+            return extrapolate_residual(window, step, order)
+
+        if layout.sp_size == 1:
+            for hidden_row, kept_row, rows in _kept_pieces(layout.ranges, layout.start, layout.stop, chunk_rows):
+                torch.add(
+                    hidden[:, hidden_row : hidden_row + rows],
+                    extrapolate(kept_row - layout.start, rows),
+                    out=output[:, hidden_row : hidden_row + rows],
+                )
+            return output
+
+        from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+
+        group = get_sp_group().device_group
+        gather_rows = max(1, chunk_rows // layout.sp_size)
+        rest = tuple(hidden.shape[2:])
+        for offset in range(0, layout.shard, gather_rows):
+            rows = min(gather_rows, layout.shard - offset)
+            local = torch.zeros((hidden.shape[0], rows, *rest), dtype=hidden.dtype, device=hidden.device)
+            valid = max(0, min(layout.stop - layout.start - offset, rows))
+            begin = layout.start + offset
+            for hidden_row, kept_row, piece in _kept_pieces(layout.ranges, begin, begin + valid, rows):
+                torch.add(
+                    hidden[:, hidden_row : hidden_row + piece],
+                    extrapolate(kept_row - layout.start, piece),
+                    out=local[:, kept_row - begin : kept_row - begin + piece],
+                )
+            gathered = torch.empty(
+                (layout.sp_size * local.shape[0], *local.shape[1:]), dtype=local.dtype, device=local.device
+            )
+            torch.distributed.all_gather_into_tensor(gathered, local.contiguous(), group=group)
+            gathered = gathered.view(layout.sp_size, *local.shape)
+            for rank in range(layout.sp_size):
+                rank_begin = rank * layout.shard + offset
+                rank_end = min(layout.total, rank_begin + rows)
+                for hidden_row, kept_row, piece in _kept_pieces(layout.ranges, rank_begin, rank_end, rows):
+                    output[:, hidden_row : hidden_row + piece].copy_(
+                        gathered[rank, :, kept_row - rank_begin : kept_row - rank_begin + piece]
+                    )
         return output
 
     @staticmethod
@@ -399,7 +541,11 @@ class SeaCacheRootHook(ModelHook):
                 # The last step is always computed; nothing can reuse its residual.
                 state.history.clear()
                 return
-            state.history.append((step, self._store_residual(execution_input, output)))
+            if self._layout is not None:
+                residual = self._store_compact(state, execution_input, output, self._layout)
+            else:
+                residual = self._store_residual(execution_input, output)
+            state.history.append((step, residual))
             state.history = state.history[-(self.config.residual_order + 1) :]
             return
 
@@ -424,6 +570,24 @@ class SeaCacheRootHook(ModelHook):
                 residual[:, rows].copy_(output[:, rows] - execution_input[:, rows], non_blocking=True)
             else:
                 torch.sub(output[:, rows], execution_input[:, rows], out=residual[:, rows])
+        return residual
+
+    def _store_compact(
+        self, state: SeaCacheState, execution_input: torch.Tensor, output: torch.Tensor, layout: _HistoryLayout
+    ) -> PinnedPieces:
+        """Write this rank's kept rows of output - input into a reused history buffer."""
+        residual = self._history_buffer(state, output, self._history_shape(output, layout))
+        on_cpu = residual.device.type == "cpu"
+        for hidden_row, kept_row, rows in _kept_pieces(
+            layout.ranges, layout.start, layout.stop, self.config.history_chunk_rows
+        ):
+            source = slice(hidden_row, hidden_row + rows)
+            local_row = kept_row - layout.start
+            if on_cpu:
+                residual.write(local_row, output[:, source] - execution_input[:, source], non_blocking=True)
+            else:
+                # Device history is a single piece, so read() returns a writable view.
+                torch.sub(output[:, source], execution_input[:, source], out=residual.read(local_row, local_row + rows))
         return residual
 
     def reset_state(self, module: torch.nn.Module) -> torch.nn.Module:
