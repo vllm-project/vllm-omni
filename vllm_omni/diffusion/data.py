@@ -1166,6 +1166,10 @@ class OmniDiffusionConfig:
     # Latent frames per spatial-shard decode chunk after the first; None selects
     # min(4, spatial group size) for installed channels_last, otherwise 1.
     vae_spatial_temporal_chunk_size: int | None = None
+    # Distributed Wan VAE tile decode: size the tile stride to the 2D rank grid (one tile per
+    # rank, same blend overlap) instead of diffusers' fixed 256-pixel tiles. Output then depends
+    # on the number of VAE ranks; False keeps the fixed tiles (card-count independent).
+    vae_tile_per_rank: bool = True
 
     # STA (Sliding Tile Attention) parameters
     mask_strategy_file_path: str | None = None
