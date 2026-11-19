@@ -51,6 +51,8 @@ class ForwardContext:
     denoise_step_idx: int | None = None
     denoise_timestep: float | None = None
     total_denoise_steps: int | None = None
+    # Attention-strategy layout this request runs for every step; None follows the schedule.
+    attention_layout: str | None = None
     # Per-request reference latent for img2img DiT models (e.g. Ming)
     ref_latent: torch.Tensor | None = None
     # Per-request projected direct-VLM condition (e.g., Ming-Image). For now for bsz 1.
@@ -364,6 +366,12 @@ def set_forward_context_denoise_total_steps(total_steps: int | None) -> None:
     """
     if _forward_context is not None:
         _forward_context.total_denoise_steps = total_steps
+
+
+def set_forward_context_attention_layout(layout: str | None) -> None:
+    """Pin the active request to one attention-strategy layout (None follows the schedule)."""
+    if _forward_context is not None:
+        _forward_context.attention_layout = layout
 
 
 class DenoiseProgressMixin:

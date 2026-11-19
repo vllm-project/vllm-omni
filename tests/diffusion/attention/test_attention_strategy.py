@@ -427,3 +427,73 @@ def test_seacache_strategy_rejects_bypassed_full_compilation():
             enforce_eager=False,
             diffusion_compile_granularity="full",
         )
+
+
+def test_request_layout_replaces_the_schedule_and_is_request_scoped():
+    plan = ForwardStrategyPlan.from_strategy(AttentionConfig(**recipe()).strategy)
+    context = ForwardContext(denoise_step_idx=20, total_denoise_steps=35)
+    with override_forward_context(context):
+        assert plan.layout_names[plan.current_layout()] == "mixed"
+        context.attention_layout = "dense"
+        for step in (0, 9, 10, 34):
+            context.denoise_step_idx = step
+            assert plan.layout_names[plan.current_layout()] == "dense"
+        context.attention_layout = None
+        assert plan.layout_names[plan.current_layout()] == "mixed"
+        context.attention_layout = "typo"
+        with pytest.raises(ValueError, match="Unknown attention layout"):
+            plan.current_layout()
+
+
+def test_small_request_rule_and_explicit_request_precedence():
+    raw = recipe()
+    raw["small_request"] = {"below_tokens": 20000, "layout": "dense"}
+    plan = ForwardStrategyPlan.from_strategy(AttentionConfig(**raw).strategy)
+    assert plan.resolve_request_layout(None, 19999) == "dense"
+    assert plan.resolve_request_layout(None, 20000) is None
+    assert plan.resolve_request_layout(None, None) is None
+    # An explicit request wins over the size rule in both directions.
+    assert plan.resolve_request_layout("mixed", 100) == "mixed"
+    assert plan.resolve_request_layout("dense", 10**6) == "dense"
+    with pytest.raises(ValueError, match="Unknown attention layout"):
+        plan.resolve_request_layout("typo", 100)
+    # Without the rule, size never changes the schedule.
+    plain = ForwardStrategyPlan.from_strategy(AttentionConfig(**recipe()).strategy)
+    assert plain.resolve_request_layout(None, 1) is None
+
+
+def test_small_request_layout_stays_reachable_outside_the_schedule():
+    raw = recipe()
+    raw["schedule"]["phases"] = [{"until": None, "layout": "mixed"}]
+    assert tuple(AttentionConfig(**raw).strategy.layouts) == ("mixed",)
+    raw["small_request"] = {"below_tokens": 4096, "layout": "dense"}
+    plan = ForwardStrategyPlan.from_strategy(AttentionConfig(**raw).strategy)
+    assert set(plan.layout_names) == {"dense", "mixed"}
+    assert plan.resolve_request_layout(None, 1024) == "dense"
+
+
+@pytest.mark.parametrize(
+    "small_request",
+    [
+        {"below_tokens": 0, "layout": "dense"},
+        {"below_tokens": True, "layout": "dense"},
+        {"below_tokens": 1.5, "layout": "dense"},
+        {"below_tokens": 4096, "layout": "unknown"},
+        {"below_tokens": 4096},
+        {"below_tokens": 4096, "layout": "dense", "extra": 1},
+    ],
+)
+def test_invalid_small_request(small_request):
+    with pytest.raises(ValueError):
+        AttentionConfig(**{**recipe(), "small_request": small_request})
+
+
+def test_small_request_requires_a_scheduled_strategy():
+    with pytest.raises(ValueError, match="small_request"):
+        AttentionConfig(
+            presets={"base": "TORCH_SDPA"},
+            layout={"default": "base"},
+            small_request={"below_tokens": 4096, "layout": "static"},
+        )
+    with pytest.raises(ValueError, match="small_request"):
+        AttentionConfig(small_request={"below_tokens": 4096, "layout": "dense"})

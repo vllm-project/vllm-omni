@@ -65,6 +65,7 @@ from vllm_omni.diffusion.media import (
     VideoValueRange,
 )
 from vllm_omni.diffusion.forward_context import (
+    set_forward_context_attention_layout,
     set_forward_context_denoise_step_idx,
     set_forward_context_denoise_total_steps,
 )
@@ -1182,6 +1183,10 @@ class Cosmos3OmniDiffusersPipeline(
         self._num_timesteps = None
         self._current_step_index = None
         self._current_sigma = None
+        # Request-scoped attention layout: the name the request asked for, and
+        # the layout the current denoising loop is pinned to (None: scheduled).
+        self._requested_attention_layout: str | None = None
+        self._attention_layout_override: str | None = None
         self._cosmos3_branch_caches: dict[str, tuple[Any, Any]] | None = None
         self._robolab_transforms: dict[bool, Any] = {}
 
@@ -2017,15 +2022,47 @@ class Cosmos3OmniDiffusersPipeline(
         if getattr(self.transformer, "_attention_strategy_runner", None) is not None:
             set_forward_context_denoise_step_idx(step_index)
             set_forward_context_denoise_total_steps(len(timesteps))
+            set_forward_context_attention_layout(self._attention_layout_override)
         self._current_step_index = step_index
         self._num_timesteps = len(timesteps)
         sigmas = getattr(scheduler, "sigmas", None)
         self._current_sigma = sigmas[step_index] if sigmas is not None and step_index < len(sigmas) else None
 
+    def _read_requested_attention_layout(self, sampling_params: Any) -> str | None:
+        """Validate ``extra_args["attention_layout"]`` before any expensive work."""
+        extra = getattr(sampling_params, "extra_args", None)
+        requested = extra.get("attention_layout") if isinstance(extra, dict) else None
+        if requested is None:
+            return None
+        runner = getattr(self.transformer, "_attention_strategy_runner", None)
+        if runner is None:
+            raise ValueError("attention_layout requires a deployment with an attention strategy")
+        return runner.plan.resolve_request_layout(requested, None)
+
+    def _select_request_attention_layout(self, latents: torch.Tensor) -> None:
+        """Pin this denoising loop to one layout when the request or its size asks for it."""
+        self._attention_layout_override = None
+        runner = getattr(self.transformer, "_attention_strategy_runner", None)
+        if runner is None:
+            return
+        p = self.transformer.latent_patch_size
+        tokens = latents.shape[2] * math.ceil(latents.shape[3] / p) * math.ceil(latents.shape[4] / p)
+        layout = runner.plan.resolve_request_layout(self._requested_attention_layout, tokens)
+        if layout is not None:
+            logger.info(
+                "Cosmos3 attention layout pinned to %r for this request (%d generation tokens, requested=%r)",
+                layout,
+                tokens,
+                self._requested_attention_layout,
+            )
+        self._attention_layout_override = layout
+
     def _clear_denoise_step_metadata(self) -> None:
         if getattr(self.transformer, "_attention_strategy_runner", None) is not None:
             set_forward_context_denoise_step_idx(None)
             set_forward_context_denoise_total_steps(None)
+            set_forward_context_attention_layout(None)
+        self._attention_layout_override = None
         self._current_step_index = None
         self._current_sigma = None
 
@@ -2900,6 +2937,7 @@ class Cosmos3OmniDiffusersPipeline(
         Outside the interval the cond/uncond delta is zeroed so all ranks
         continue to execute identical control flow (CFG-Parallel safe).
         """
+        self._select_request_attention_layout(latents)
         do_cfg = guidance_scale > 1.0
         cfg_parallel = self._cfg_parallel_active() and do_cfg
         step_scheduler = scheduler if scheduler is not None else self.scheduler
@@ -3374,6 +3412,7 @@ class Cosmos3OmniDiffusersPipeline(
             lo, hi = interval
             return lo < t_scalar < hi if open_guidance_interval else lo <= t_scalar <= hi
 
+        self._select_request_attention_layout(latents)
         self.transformer.reset_cache()
         self._cosmos3_branch_caches = {}
         try:
@@ -3858,6 +3897,7 @@ class Cosmos3OmniDiffusersPipeline(
             raise ValueError("Cosmos3OmniDiffusersPipeline currently supports a single prompt per request.")
 
         sp = req.sampling_params
+        self._requested_attention_layout = self._read_requested_attention_layout(sp)
         robolab_inputs = self._build_robolab_policy_inputs(sp, prompt_data, getattr(req, "request_id", None))
         if robolab_inputs is not None:
             return self._forward_robolab_policy(

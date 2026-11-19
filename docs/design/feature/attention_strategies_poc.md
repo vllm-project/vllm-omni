@@ -134,6 +134,18 @@ one reachable layout. Repeated CFG/solver evaluations at the same index reuse th
 same layout. A static `layout` needs no denoising progress. The policy is resolved
 before transformer execution, so local attention does not read the step index.
 
+### Request-scoped layouts
+
+A request can run one layout for every denoising step instead of the schedule.
+`extra_args["attention_layout"]` names a reachable layout of the deployment;
+unknown names, and deployments without a strategy, reject the request. A
+strategy may also declare `"small_request": {"below_tokens": N, "layout": "<name>"}`:
+requests with fewer generation tokens run that layout throughout, since block
+selection costs more than sparse attention saves on short sequences. The
+explicit request wins over the size rule. The pipeline resolves the layout once
+per denoising loop and publishes it on the forward context next to the step
+index; layouts stay immutable and no new graphs are built.
+
 Distributed modes other than strict Ulysses, paged/quantized KV, step serving
 and MiniMax strategy integration are outside this PoC. The NIM backport supports
 SeaCache under the restrictions below; other cache backends remain unsupported.
