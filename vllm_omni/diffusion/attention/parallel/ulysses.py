@@ -231,6 +231,7 @@ class _UlyssesCtx(ParallelAttentionContext):
     orig_head_cnt: int = 0
     joint_orig_head_cnt: int = 0
     use_packed_qkv: bool = False
+    rocm_h3_packed: bool = False
 
 
 class UlyssesParallelAttention:
@@ -266,6 +267,14 @@ class UlyssesParallelAttention:
         # the packed QKV exchange (on CUDA the two already exclude each other through
         # the copy-engine requirement).
         self._packed_qkv = not ulysses_a2a_permute and self.ce_overlap_chunks == 0 and envs.VLLM_OMNI_PACKED_QKV
+        self._rocm_h3_packed = (
+            self._packed_qkv
+            and envs.VLLM_OMNI_ROCM_H3_PACKED_QKV
+            and current_omni_platform.is_rocm()
+            and (scatter_idx, gather_idx) == (2, 1)
+            and sp_group.ulysses_world_size == 4
+            and sp_group.ring_world_size == sp_group.allgather_world_size == 1
+        )
         if ulysses_a2a_permute:
             from vllm_omni.diffusion.distributed.a2a_permute import (
                 ensure_a2a_permute_available,
@@ -315,6 +324,7 @@ class UlyssesParallelAttention:
             validate_a2a_permute_config(ulysses_mode=mode)
         ulysses_world_size = self._sp_group.ulysses_world_size
         use_packed_qkv = False
+        rocm_h3_packed = False
         gate_compress = None
         if attn_metadata is not None:
             candidate = attn_metadata.extra.get("gate_compress")
@@ -558,8 +568,17 @@ class UlyssesParallelAttention:
                         f"Try ulysses_degree in {supported}, or set ulysses_mode='advanced_uaa'."
                     )
 
-            # (bs, seq_len/P, head_cnt, head_size) -> (bs, seq_len, head_cnt/P, head_size)
-            if _a2a_permute_enabled(
+            if self._rocm_h3_packed and not is_joint and gate_compress is None:
+                from vllm_omni.diffusion.distributed import rocm_ulysses
+
+                rocm_h3_packed = rocm_ulysses.eligible(query, key, value, ulysses_world_size)
+            if rocm_h3_packed:
+                rocm_ulysses.prepare()
+                strided = attn_metadata is not None and attn_metadata.extra.get("accepts_strided_ulysses_qkv") is True
+                query, key, value = rocm_ulysses.exchange_qkv(self._ulysses_pg, query, key, value, strided)
+                if self._use_sync:
+                    current_omni_platform.synchronize()
+            elif _a2a_permute_enabled(
                 self._ulysses_a2a_permute,
                 self._scatter_idx,
                 self._gather_idx,
@@ -648,6 +667,7 @@ class UlyssesParallelAttention:
             orig_head_cnt=int(orig_head_cnt) if mode == "advanced_uaa" else 0,
             joint_orig_head_cnt=int(joint_orig_head_cnt) if mode == "advanced_uaa" else 0,
             use_packed_qkv=use_packed_qkv,
+            rocm_h3_packed=rocm_h3_packed,
         )
         use_2d_mask = False
         if attn_metadata is not None:
@@ -755,6 +775,13 @@ class UlyssesParallelAttention:
             else:
                 return torch.cat([output_img, output_joint], dim=1)
 
+        if ctx.rocm_h3_packed:
+            from vllm_omni.diffusion.distributed.rocm_ulysses import exchange_output
+
+            output = exchange_output(ctx.ulysses_pg, attn_output)
+            if ctx.use_sync:
+                current_omni_platform.synchronize()
+            return output
         # Standard Ulysses Reverse
         if ctx.use_uaa:
             return _ulysses_all_to_all_any_o(
