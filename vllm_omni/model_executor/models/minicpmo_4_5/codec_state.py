@@ -3,7 +3,7 @@
 """Persistent V1 codec state; CUDA updates never require a host token read."""
 
 import torch
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
 
@@ -69,6 +69,56 @@ def _update_codec_state(
     tl.store(masked_ptr + row, masked)
 
 
+def _update_codec_state_torch(
+    ids,
+    slots,
+    decode,
+    state,
+    history,
+    out_history,
+    valid_ptr,
+    done_ptr,
+    masked_ptr,
+    code_classes,
+    eos,
+    cadence,
+    boundary,
+    silent_frames,
+    quiet_stop_frames,
+):
+    """Eager twin of ``_update_codec_state`` for backends without Triton (NPU 310P).
+
+    Same columns, same op order, and no host read of the per-step ids.
+    """
+    window = int(history.shape[1])
+    previous = state.index_select(0, slots)
+    finished = previous[:, 1] != 0
+    limit, minimum, drain = previous[:, 2], previous[:, 3], previous[:, 4]
+    valid = decode & ~finished & (ids != eos)
+    step = previous[:, 0] + valid.to(torch.long)
+    done = finished | (decode & (ids == eos)) | (step >= limit)
+    unchanged = history.index_select(0, slots)
+    offsets = torch.arange(window, device=history.device)
+    old = unchanged.index_select(1, torch.clamp(offsets + 1, max=window - 1))
+    shifted = torch.where(offsets == window - 1, ids.unsqueeze(1), old)
+    updated = torch.where(valid.unsqueeze(1), shifted, unchanged)
+    classes = code_classes[updated]
+    current = offsets.unsqueeze(0) >= (window - step).unsqueeze(1)
+    silent = ((classes & 1) != 0) & current & (offsets.unsqueeze(0) >= window - silent_frames)
+    quiet = ((classes & 2) != 0) & current & (offsets.unsqueeze(0) >= window - quiet_stop_frames)
+    settled = silent.sum(1) == silent_frames
+    until_silent = drain == 2
+    done = done | (until_silent & (quiet.sum(1) == quiet_stop_frames))
+    at_boundary = (drain == 1) & (step >= cadence) & ((step % cadence) < boundary)
+    masked = ~done & ((step < minimum) | at_boundary | (until_silent & ~settled))
+    history.index_copy_(0, slots, updated)
+    out_history.copy_(updated)
+    state.index_copy_(0, slots, torch.stack((step, done.to(torch.long), limit, minimum, drain), dim=1))
+    valid_ptr.copy_(valid)
+    done_ptr.copy_(done)
+    masked_ptr.copy_(masked)
+
+
 @triton.jit
 def _window_penalty(
     logits_ptr, histories_ptr, penalties_ptr, out_ptr, vocab: tl.constexpr, window: tl.constexpr, block: tl.constexpr
@@ -84,7 +134,26 @@ def _window_penalty(
     tl.store(out_ptr + row * vocab + tokens, tl.where(values < 0, values * alpha, values / alpha), tokens < vocab)
 
 
+def _window_penalty_torch(logits, histories, penalties):
+    """Eager twin of ``_window_penalty`` for backends without Triton.
+
+    One flat scatter-add counts the window; padding ids (``vocab``) fold into
+    column 0 and are dropped by ``counted``.
+    """
+    rows, vocab = int(logits.shape[0]), int(logits.shape[1])
+    counted = histories < vocab
+    index = torch.where(counted, histories, torch.zeros_like(histories))
+    stride = torch.arange(rows, device=histories.device).unsqueeze(1) * vocab
+    frequency = torch.zeros(rows * vocab, dtype=torch.float32, device=logits.device)
+    frequency.scatter_add_(0, (index + stride).reshape(-1), counted.reshape(-1).float())
+    alpha = torch.exp(penalties.to(torch.float32).unsqueeze(1).log() * frequency.view(rows, vocab))
+    scaled = torch.where(logits < 0, logits * alpha, logits / alpha)
+    return scaled.to(logits.dtype)
+
+
 def apply_window_penalty(logits, histories, penalties):
+    if not HAS_TRITON:
+        return _window_penalty_torch(logits, histories, penalties)
     output = torch.empty_like(logits)
     _window_penalty[(logits.shape[0], triton.cdiv(logits.shape[1], 128))](
         logits,
@@ -183,6 +252,25 @@ class CodecState:
         valid = torch.empty(count, dtype=torch.bool, device=self.device)
         done = torch.empty_like(valid)
         masked = torch.empty_like(valid)
+        if not HAS_TRITON:
+            _update_codec_state_torch(
+                ids,
+                slots,
+                decode,
+                self.state,
+                self.history,
+                history,
+                valid,
+                done,
+                masked,
+                code_classes,
+                eos,
+                cadence,
+                boundary,
+                silent_frames,
+                quiet_stop_frames,
+            )
+            return history, valid, done, masked
         _update_codec_state[(count,)](
             ids,
             slots,
@@ -216,6 +304,11 @@ class CodecState:
     def mask_embeddings(self, embeds, slots, rows):
         slot_ids, _ = self.indices(tuple(slots), (True,) * len(slots))
         row_ids, _ = self.indices(tuple(rows), (True,) * len(rows))
+        if not HAS_TRITON:
+            finished = self.state.index_select(0, slot_ids)[:, 1] != 0
+            finished_rows = row_ids[finished]
+            embeds.index_copy_(0, finished_rows, embeds.index_select(0, finished_rows).zero_())
+            return
         _mask_embeddings[(len(slots),)](
             embeds,
             slot_ids,
@@ -244,6 +337,11 @@ def _mask_logits(logits_ptr, forced_ptr, masked_ptr, vocab: tl.constexpr, eos: t
 
 
 def mask_logits(logits, forced, masked, eos):
+    if not HAS_TRITON:
+        column = logits[:, eos]
+        column = torch.where(forced.to(torch.bool), torch.zeros_like(column), column)
+        logits[:, eos] = torch.where(masked.to(torch.bool), column.new_full((), float("-inf")), column)
+        return logits
     _mask_logits[(logits.shape[0], triton.cdiv(logits.shape[1], 256))](
         logits,
         forced,
