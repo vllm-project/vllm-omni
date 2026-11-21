@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 import os
 import warnings
 from typing import Literal
@@ -45,8 +48,13 @@ class FileBackend(BaseModel):
 
     @model_validator(mode="after")
     def set_default_ttl_sweep_interval(self) -> "FileBackend":
-        if self.file_ttl is not None and self.ttl_sweep_interval is None:
-            self.ttl_sweep_interval = 300
+        if self.file_ttl is not None:
+            if self.file_ttl < 1:
+                raise ValueError("`storage.file_ttl` must be greater than or equal to 1.")
+            if self.ttl_sweep_interval is None:
+                self.ttl_sweep_interval = 300
+        if self.ttl_sweep_interval is not None and self.ttl_sweep_interval < 1:
+            raise ValueError("`storage.ttl_sweep_interval` must be greater than or equal to 1.")
         return self
 
 

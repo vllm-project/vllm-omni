@@ -27,6 +27,7 @@ from PIL import Image
 from pytest_mock import MockerFixture
 from vllm import envs
 
+from tests.entrypoints.openai_api.storage_test_utils import build_file_storage
 from vllm_omni.diffusion.data import DIFFUSION_REQUEST_LIFECYCLE_KEY, DIFFUSION_REQUEST_STARTED
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
@@ -42,8 +43,8 @@ from vllm_omni.entrypoints.openai.protocol.videos import (
     VideoResponse,
 )
 from vllm_omni.entrypoints.openai.serving_video import EncodedVideoResult, OmniOpenAIServingVideo, ReferenceImage
-from vllm_omni.entrypoints.openai.storage import LocalStorageManager, LocalStorageTTLManager
-from vllm_omni.entrypoints.openai.stores import AsyncDictStore, TaskRegistry
+from vllm_omni.entrypoints.openai.storage import BackendLease
+from vllm_omni.entrypoints.openai.stores import TaskRegistry, VideoStore
 from vllm_omni.entrypoints.openai.video.generation import helpers as video_generation_helpers
 from vllm_omni.entrypoints.openai.video.generation.helpers import (
     MINIMAX_H3_MAX_REFERENCE_IMAGE_BYTES,
@@ -676,10 +677,10 @@ class FakeServerSocket:
 
 @pytest.fixture(autouse=True)
 def isolated_video_backends(tmp_path, monkeypatch):
-    """Use isolated in-memory metadata and local storage for each test."""
-    store: AsyncDictStore[VideoResponse] = AsyncDictStore()
+    """Use isolated on-disk storage and record-backed metadata for each test."""
+    storage = build_file_storage(tmp_path)
+    store = VideoStore(storage)
     tasks = TaskRegistry()
-    storage = LocalStorageManager(storage_path=str(tmp_path / "storage"))
     monkeypatch.setattr(api_server, "VIDEO_STORE", store)
     monkeypatch.setattr(api_server, "VIDEO_TASKS", tasks)
     monkeypatch.setattr(api_server, "STORAGE_MANAGER", storage)
@@ -3413,7 +3414,7 @@ def test_failed_generation_awaits_storage_cleanup(test_client, isolated_video_ba
     PR's async storage manager that raised NameError before the FAILED update,
     wedging the job in IN_PROGRESS and orphaning the artifact."""
     _store, _tasks, storage = isolated_video_backends
-    delete_spy = mocker.spy(storage, "delete")
+    delete_spy = mocker.spy(storage, "delete_artifact")
     mocker.patch.object(
         OmniOpenAIServingVideo,
         "generate_video_bytes",
@@ -3652,13 +3653,12 @@ def test_ttl_expiration_removes_video_from_metadata_and_content_endpoints(
     test_client, isolated_video_backends, monkeypatch, mocker: MockerFixture, tmp_path
 ):
     store, _, _ = isolated_video_backends
-    storage = LocalStorageTTLManager(
-        storage_path=str(tmp_path / "ttl-storage"),
-        ttl_seconds=60,
-        sweep_interval_seconds=3600,
-    )
+    storage = build_file_storage(tmp_path / "ttl-storage", default_ttl=60, sweep_interval=3600)
     monkeypatch.setattr(api_server, "STORAGE_MANAGER", storage)
     monkeypatch.setattr(video_generation_helpers, "STORAGE_MANAGER", storage)
+    # In production the store is bound to the same backend as STORAGE_MANAGER,
+    # so records and artifacts expire together.
+    store._backend = storage
     mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"stored-video")
 
     async def start_storage():
@@ -3685,7 +3685,7 @@ def test_ttl_expiration_removes_video_from_metadata_and_content_endpoints(
         old_mtime = time.time() - 70
         expired_path = storage.get_full_file_path(expired_id)
         os.utime(expired_path, (old_mtime, old_mtime))
-        assert test_client.portal.call(storage._sweep_once, time.time() - 60) == 1
+        assert test_client.portal.call(storage.sweeper.sweep_once) == 1
 
         assert not os.path.exists(expired_path)
         listing = test_client.get("/v1/videos")
@@ -3703,6 +3703,80 @@ def test_ttl_expiration_removes_video_from_metadata_and_content_endpoints(
         test_client.portal.call(storage.stop)
 
 
+def test_create_video_is_allowed_while_another_process_holds_the_maintenance_lease(
+    test_client, isolated_video_backends, mocker: MockerFixture
+):
+    _store, _tasks, storage = isolated_video_backends
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"mp4")
+    lease = BackendLease(storage, owner_id="other-process")
+    assert test_client.portal.call(lease.acquire) is True
+
+    response = test_client.post("/v1/videos", data={"prompt": "accepted by another worker"})
+
+    assert response.status_code == 200
+    _wait_for_status(test_client, response.json()["id"], VideoGenerationStatus.COMPLETED.value)
+
+
+def test_video_jobs_are_shared_across_api_workers(
+    test_client, isolated_video_backends, monkeypatch, mocker: MockerFixture
+):
+    store, _tasks, storage = isolated_video_backends
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"shared-mp4")
+    response = test_client.post("/v1/videos", data={"prompt": "shared job"})
+    assert response.status_code == 200
+    video_id = response.json()["id"]
+    _wait_for_status(test_client, video_id, VideoGenerationStatus.COMPLETED.value)
+
+    # A second API worker over the same storage root sees the shared record and artifact.
+    other_store = VideoStore(storage)
+    monkeypatch.setattr(api_server, "VIDEO_STORE", other_store)
+    monkeypatch.setattr(video_generation_helpers, "VIDEO_STORE", other_store)
+    monkeypatch.setattr(api_server, "VIDEO_TASKS", TaskRegistry())
+
+    retrieved = test_client.get(f"/v1/videos/{video_id}")
+    assert retrieved.status_code == 200
+    assert retrieved.json()["status"] == "completed"
+    assert video_id in [job["id"] for job in test_client.get("/v1/videos").json()["data"]]
+    content = test_client.get(f"/v1/videos/{video_id}/content")
+    assert content.status_code == 200
+    assert content.content == b"shared-mp4"
+
+    deleted = test_client.delete(f"/v1/videos/{video_id}")
+    assert deleted.status_code == 200
+    assert test_client.get(f"/v1/videos/{video_id}").status_code == 404
+
+
+def test_delete_in_progress_job_from_another_api_worker_requests_cancel(
+    test_client, isolated_video_backends, monkeypatch, mocker: MockerFixture
+):
+    store_a, _tasks_a, storage = isolated_video_backends
+    handler = BlockingVideoHandler()
+    test_client.app.state.openai_serving_video = handler
+    test_client.portal.call(store_a.start)
+    store_b = VideoStore(storage)
+    test_client.portal.call(store_b.start)
+    try:
+        create_resp = test_client.post("/v1/videos", data={"prompt": "cancel from another worker"})
+        assert create_resp.status_code == 200
+        video_id = create_resp.json()["id"]
+        assert handler.started.wait(timeout=2.0)
+
+        # Switch to a second API worker over the same storage root.
+        monkeypatch.setattr(api_server, "VIDEO_STORE", store_b)
+        monkeypatch.setattr(video_generation_helpers, "VIDEO_STORE", store_b)
+        monkeypatch.setattr(api_server, "VIDEO_TASKS", TaskRegistry())
+
+        delete_resp = test_client.delete(f"/v1/videos/{video_id}")
+
+        assert delete_resp.status_code == 200
+        assert delete_resp.json()["deleted"] is True
+        assert handler.cancelled.wait(timeout=2.0)
+        assert test_client.get(f"/v1/videos/{video_id}").status_code == 404
+    finally:
+        test_client.portal.call(store_a.stop)
+        test_client.portal.call(store_b.stop)
+
+
 def test_delete_completed_job_removes_file_and_metadata(test_client, mocker: MockerFixture):
     mocker.patch(
         "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
@@ -3715,7 +3789,7 @@ def test_delete_completed_job_removes_file_and_metadata(test_client, mocker: Moc
     final = _wait_for_status(test_client, video_id, VideoGenerationStatus.COMPLETED.value)
     file_name = final["file_name"]
     assert file_name is not None
-    file_path = os.path.join(api_server.STORAGE_MANAGER.storage_path, video_id)
+    file_path = api_server.STORAGE_MANAGER.get_full_file_path(video_id)
     assert os.path.exists(file_path)
 
     delete_resp = test_client.delete(f"/v1/videos/{video_id}")
@@ -3740,7 +3814,7 @@ def test_download_completed_job_uses_storage_open_and_download_name(test_client,
     file_name = final["file_name"]
     assert file_name == f"{video_id}.mp4"
 
-    storage_path = os.path.join(api_server.STORAGE_MANAGER.storage_path, video_id)
+    storage_path = api_server.STORAGE_MANAGER.get_full_file_path(video_id)
     assert os.path.exists(storage_path)
 
     response = test_client.get(f"/v1/videos/{video_id}/content")
@@ -3790,8 +3864,8 @@ def test_download_variant_serves_lidar_sidecar_and_delete_removes_it(
     assert test_client.get(f"/v1/videos/{video_id}/content?variant=thumbnail").status_code == 422
 
     assert test_client.delete(f"/v1/videos/{video_id}").status_code == 200
-    assert not os.path.exists(os.path.join(storage.storage_path, video_id))
-    assert not os.path.exists(os.path.join(storage.storage_path, f"{video_id}.lidar.safetensors"))
+    assert not os.path.exists(storage.get_full_file_path(video_id))
+    assert not os.path.exists(storage.get_full_file_path(f"{video_id}.lidar.safetensors"))
 
 
 def test_download_lidar_variant_requires_lidar_output(test_client, mocker: MockerFixture):
@@ -3878,7 +3952,7 @@ def test_delete_removes_artifact_if_job_completes_during_abort(test_client):
     assert handler.started.wait(timeout=2.0)
 
     assert test_client.delete(f"/v1/videos/{video_id}").status_code == 200
-    file_path = os.path.join(api_server.STORAGE_MANAGER.storage_path, video_id)
+    file_path = api_server.STORAGE_MANAGER.get_full_file_path(video_id)
     assert not os.path.exists(file_path)
     assert asyncio.run(api_server.VIDEO_STORE.get(video_id)) is None
 
@@ -3952,6 +4026,7 @@ def test_delete_failed_job_removes_unpublished_partial_artifact(test_client):
     assert job.file_name is None
     asyncio.run(api_server.VIDEO_STORE.upsert(job.id, job))
     file_path = api_server.STORAGE_MANAGER.get_full_file_path(job.id)
+    Path(file_path).parent.mkdir(parents=True, exist_ok=True)
     Path(file_path).write_bytes(b"partial-video")
 
     delete_resp = test_client.delete(f"/v1/videos/{job.id}")
@@ -5352,3 +5427,104 @@ def test_video_routes_inherit_engine_defaults(test_client, mocker: MockerFixture
         assert params.extra_args["stage_default"] == "keep"
         params.extra_args["stage_default"] = "mutated"
     assert defaults.extra_args == {"stage_default": "keep"}
+
+
+class _FailCompletedWrites:
+    """Backend wrapper that fails terminal completion record writes."""
+
+    def __init__(self, inner, *, failures: int) -> None:
+        self._inner = inner
+        self.remaining = failures
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def _should_fail(self, data: bytes) -> bool:
+        return self.remaining > 0 and json.loads(data).get("status") == "completed"
+
+    async def record_set(self, key, data):
+        if self._should_fail(data):
+            self.remaining -= 1
+            raise OSError("record store unavailable")
+        await self._inner.record_set(key, data)
+
+    async def record_compare_and_swap(self, key, expected, data):
+        if self._should_fail(data):
+            self.remaining -= 1
+            raise OSError("record store unavailable")
+        return await self._inner.record_compare_and_swap(key, expected, data)
+
+
+def test_terminal_record_retry_succeeds_after_transient_write_failure(
+    test_client, isolated_video_backends, monkeypatch, mocker: MockerFixture
+):
+    _store, _tasks, storage = isolated_video_backends
+    store = VideoStore(_FailCompletedWrites(storage, failures=1))
+    monkeypatch.setattr(api_server, "VIDEO_STORE", store)
+    monkeypatch.setattr(video_generation_helpers, "VIDEO_STORE", store)
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"mp4")
+
+    response = test_client.post("/v1/videos", data={"prompt": "transient completion failure"})
+    assert response.status_code == 200
+    video_id = response.json()["id"]
+
+    completed = _wait_for_status(test_client, video_id, VideoGenerationStatus.COMPLETED.value, timeout_s=5.0)
+    assert completed["file_name"] == f"{video_id}.mp4"
+    assert test_client.get(f"/v1/videos/{video_id}/content").status_code == 200
+
+
+def test_terminal_record_failure_releases_owner_for_same_process_reconcile(
+    test_client, isolated_video_backends, monkeypatch, mocker: MockerFixture
+):
+    _store, tasks, storage = isolated_video_backends
+    backend = _FailCompletedWrites(storage, failures=10**9)
+    store = VideoStore(backend)
+    monkeypatch.setattr(api_server, "VIDEO_STORE", store)
+    monkeypatch.setattr(video_generation_helpers, "VIDEO_STORE", store)
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"mp4")
+
+    response = test_client.post("/v1/videos", data={"prompt": "persistent completion failure"})
+    assert response.status_code == 200
+    video_id = response.json()["id"]
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        raw = asyncio.run(storage.record_get(f".jobs/{video_id}/owner"))
+        if raw is not None and json.loads(raw).get("owner") == "" and not asyncio.run(tasks.keys()):
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError("terminal failure did not release job ownership")
+
+    still_running = test_client.get(f"/v1/videos/{video_id}").json()
+    assert still_running["status"] == "in_progress"
+
+    backend.remaining = 0
+    assert asyncio.run(store.reconcile_orphans(active_only=True)) == []
+    completed = test_client.get(f"/v1/videos/{video_id}").json()
+    assert completed["status"] == "completed"
+    assert completed["file_name"] == f"{video_id}.mp4"
+    assert test_client.get(f"/v1/videos/{video_id}/content").status_code == 200
+
+
+def test_create_video_owner_precedes_job_record(
+    test_client, isolated_video_backends, monkeypatch, mocker: MockerFixture
+):
+    store, _tasks, storage = isolated_video_backends
+    other_worker = VideoStore(storage)
+    seen: list[list[str]] = []
+    original_register = store.register_job_owner
+
+    async def register_after_check(key):
+        seen.append(await other_worker.reconcile_orphans())
+        await original_register(key)
+
+    monkeypatch.setattr(store, "register_job_owner", register_after_check)
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"mp4")
+
+    response = test_client.post("/v1/videos", data={"prompt": "owner before record"})
+    assert response.status_code == 200
+    video_id = response.json()["id"]
+    _wait_for_status(test_client, video_id, VideoGenerationStatus.COMPLETED.value)
+
+    assert seen == [[]]
