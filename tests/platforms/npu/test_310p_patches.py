@@ -347,7 +347,7 @@ def test_is_310p_uses_vllm_ascend_device_config(monkeypatch: pytest.MonkeyPatch,
 def test_registry_applies_worker_once_and_model_patch_lazily(monkeypatch: pytest.MonkeyPatch) -> None:
     registry_path = _repo_root() / "vllm_omni" / "platforms" / "npu" / "_310p" / "patch" / "__init__.py"
     registry = _load_source_module("vllm_omni_test_310p_patch_registry", registry_path)
-    calls = {"worker": 0, "talker": 0, "code2wav": 0}
+    calls = {"worker": 0, "talker": 0, "code2wav": 0, "minicpmo": 0}
 
     _install_fake_module(
         monkeypatch,
@@ -360,14 +360,23 @@ def test_registry_applies_worker_once_and_model_patch_lazily(monkeypatch: pytest
         apply_talker_patches=lambda: calls.__setitem__("talker", calls["talker"] + 1),
         apply_code2wav_patches=lambda: calls.__setitem__("code2wav", calls["code2wav"] + 1),
     )
+    _install_fake_module(
+        monkeypatch,
+        "vllm_omni.platforms.npu._310p.patch.minicpmo_4_5",
+        apply_minicpmo_4_5_patches=lambda: calls.__setitem__("minicpmo", calls["minicpmo"] + 1),
+    )
 
     registry.apply_patches()
     registry.apply_patches()
     registry.apply_model_patches(SimpleNamespace(model_arch="OtherModel"))
     registry.apply_model_patches(SimpleNamespace(model_arch="Qwen3TTSTalkerForConditionalGeneration"))
     registry.apply_model_patches(SimpleNamespace(model_arch="Qwen3TTSCode2Wav"))
+    # Every MiniCPM-o stage kind resolves to the shared patch module, including
+    # the Code2Wav generation stage.
+    for arch in ("MiniCPMO45OmniForConditionalGeneration", "MiniCPMO45Code2Wav"):
+        registry.apply_model_patches(SimpleNamespace(model_arch=arch))
 
-    assert calls == {"worker": 1, "talker": 1, "code2wav": 1}
+    assert calls == {"worker": 1, "talker": 1, "code2wav": 1, "minicpmo": 2}
 
 
 def test_qwen3_tts_patch_registers_target_classes(monkeypatch: pytest.MonkeyPatch) -> None:

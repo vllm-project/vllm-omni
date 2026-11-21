@@ -44,6 +44,21 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _apply_310p_model_patches(model_config: Any) -> None:
+    """Install the arch-dispatched 310P patches before the model is built.
+
+    Model Runner V1 called this hook from ``load_model``; the V2 runners do
+    not, so without it the 310P model patches never reach an MRv2 stage.
+    """
+    from vllm_omni.platforms.npu._310p import is_310p
+
+    if not is_310p():
+        return
+    from vllm_omni.platforms.npu._310p.patch import apply_model_patches
+
+    apply_model_patches(model_config)
+
+
 def _bound_kv_caches_for_transfer(
     static_forward_context: Mapping[str, AttentionLayerBase],
     kv_cache_config: KVCacheConfig,
@@ -744,6 +759,7 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
             logger.info("NPU MRv2 stage-output prefix cache initialized.")
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:
+        _apply_310p_model_patches(self.model_config)
         OmniGPUModelRunner.load_model(self, *args, **kwargs)
         if not getattr(self.model_state, "uses_ascend_attn_metadata", False):
             raise NotImplementedError(

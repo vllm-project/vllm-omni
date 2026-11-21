@@ -50,6 +50,9 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 _PIPELINE_KEY = "minicpmo_4_5"
 _DEPLOY_DIR = Path(__file__).resolve().parents[4] / "vllm_omni" / "deploy"
+# Device-family profile: it carries no GPU tuning, so the cross-platform
+# assertions below cover it in its own test instead.
+_310P_DEPLOY = "minicpmo_4_5_310p.yaml"
 _DEPLOY_LAYOUTS = {
     "minicpmo_4_5.yaml": ["0", "0", "0"],
     "minicpmo_4_5_2gpu.yaml": ["0", "1", "1"],
@@ -163,7 +166,10 @@ class TestPipelineTopology:
 
 
 class TestDeployTopology:
-    @pytest.mark.parametrize("filename", sorted(path.name for path in _DEPLOY_DIR.glob("minicpmo_4_5*.yaml")))
+    @pytest.mark.parametrize(
+        "filename",
+        sorted(path.name for path in _DEPLOY_DIR.glob("minicpmo_4_5*.yaml") if path.name != _310P_DEPLOY),
+    )
     @pytest.mark.parametrize("platform", ["cuda", "npu"])
     def test_cuda_attention_backends_are_stage_scoped(self, filename: str, platform: str) -> None:
         deploy = _apply_platform_overrides(load_deploy_config(_DEPLOY_DIR / filename), platform=platform)
@@ -247,6 +253,27 @@ class TestDeployTopology:
                 0.55,
                 0.35,
             ]
+
+    def test_310p_deploy_pins_fp16_eager_and_one_stage_per_device(self) -> None:
+        deploy = load_deploy_config(_DEPLOY_DIR / _310P_DEPLOY)
+        stages = merge_pipeline_deploy(OMNI_PIPELINES[deploy.pipeline], deploy)
+
+        # 310P has no BF16 compute path, so the pipeline-wide dtype must reach
+        # every stage through the merge.
+        assert deploy.dtype == "float16"
+        assert [stage.yaml_engine_args["dtype"] for stage in stages] == ["float16"] * 3
+        assert [str(stage.yaml_runtime["devices"]) for stage in stages] == ["0", "1", "2"]
+        # No torch.compile/Triton backend on 310P: no stage may ask for graphs.
+        assert all(stage.yaml_engine_args["enforce_eager"] is True for stage in stages)
+        assert all("additional_config" not in stage.yaml_engine_args for stage in stages)
+
+        connector_extra = deploy.connectors["connector_of_shared_memory"]["extra"]
+        # The codec graphs and the fused DiT body capture 910B kernels; the
+        # 310P profile has to stay on the eager Code2Wav path.
+        assert connector_extra["enable_hift_graph"] is False
+        assert connector_extra["enable_cfm_graph"] is False
+        assert connector_extra["enable_code2wav_encoder_graph"] is False
+        assert connector_extra["cfm_fused_body"] is False
 
     @pytest.mark.parametrize(
         "filename",
