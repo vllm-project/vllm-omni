@@ -2,13 +2,12 @@
 
 Source <https://github.com/vllm-project/vllm-omni/tree/main/examples/online_serving/text_to_video>.
 
-
 This example demonstrates how to deploy text-to-video models for online video generation using vLLM-Omni.
 
 ## Supported Models
 
 | Model | Model ID |
-|-------|----------|
+| ------- | ---------- |
 | Wan2.1 T2V (1.3B) | `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` |
 | Wan2.1 T2V (14B) | `Wan-AI/Wan2.1-T2V-14B-Diffusers` |
 | Wan2.2 T2V | `Wan-AI/Wan2.2-T2V-A14B-Diffusers` |
@@ -34,6 +33,7 @@ bash run_server.sh
 ```
 
 The script allows overriding:
+
 - `MODEL` (default: `Wan-AI/Wan2.2-T2V-A14B-Diffusers`)
 - `PORT` (default: `8098`)
 - `BOUNDARY_RATIO` (default: `0.875`)
@@ -49,6 +49,7 @@ artifact, poll the job status and then download the completed file from the
 content endpoint.
 
 The main endpoints are:
+
 - `POST /v1/videos`: create a video generation job (async)
 - `POST /v1/videos/sync`: generate a video and return raw bytes (sync, for benchmarks)
 - `GET /v1/videos/{video_id}`: retrieve the current job status and metadata
@@ -99,6 +100,9 @@ Local file storage behavior can be controlled via the following environment vari
   seconds
 - `VLLM_OMNI_SERVER_STORAGE__TTL_SWEEP_INTERVAL`: optional sweep interval in
   seconds for enforcing file TTL; defaults to `300` when TTL is set
+- `VLLM_OMNI_SERVER_STORAGE__TYPE`: `file` (default) or `s3`; the S3 backend is
+  configured with `BUCKET`, `REGION`, `ENDPOINT_URL`, `PREFIX`, `PRESIGN`,
+  `PRESIGN_EXPIRES`, and `PROXY`
 
 Example:
 
@@ -184,28 +188,28 @@ curl -X POST http://localhost:8091/v1/videos \
 
 ## Generation Parameters
 
-| Parameter             | Type   | Default | Description                                      |
-| --------------------- | ------ | ------- | ------------------------------------------------ |
-| `prompt`              | str    | -       | Text description of the desired video            |
-| `seconds`             | str    | None    | Clip duration in seconds                         |
-| `size`                | str    | None    | Output size in `WIDTHxHEIGHT` format             |
-| `negative_prompt`     | str    | None    | Negative prompt                                  |
-| `width`               | int    | None    | Video width in pixels                            |
-| `height`              | int    | None    | Video height in pixels                           |
-| `num_frames`          | int    | 1       | Number of frames to generate; set explicitly for video generation |
-| `fps`                 | int    | None    | Frames per second for output video               |
-| `num_inference_steps` | int    | None    | Number of denoising steps                        |
-| `guidance_scale`      | float  | None    | CFG guidance scale (low-noise stage)             |
-| `guidance_scale_2`    | float  | None    | CFG guidance scale (high-noise stage, Wan2.2)     |
-| `boundary_ratio`      | float  | None    | Boundary split ratio for low/high DiT (Wan2.2)   |
-| `flow_shift`          | float  | None    | Scheduler flow shift (Wan2.2)                    |
-| `seed`                | int    | None    | Random seed (reproducible)                       |
-| `num_outputs_per_prompt` | int  | 1       | Number of videos to generate (1-10, MiniMax H3); only the first is returned, see below |
-| `lora`                | object | None    | LoRA configuration                               |
-| `enable_frame_interpolation` | bool | false | Enable RIFE frame interpolation before MP4 encoding |
-| `frame_interpolation_exp` | int | 1 | Interpolation exponent; 1=2x temporal resolution, 2=4x |
-| `frame_interpolation_scale` | float | 1.0 | RIFE inference scale; use 0.5 for high-resolution inputs |
-| `frame_interpolation_model_path` | str | None | Local directory or Hugging Face repo ID with `flownet.pkl`; defaults to `elfgum/RIFE-4.22.lite` |
+| Parameter                        | Type   | Default | Description                                                                                     |
+| -------------------------------- | ------ | ------- | ----------------------------------------------------------------------------------------------- |
+| `prompt`                         | str    | -       | Text description of the desired video                                                           |
+| `seconds`                        | str    | None    | Clip duration in seconds                                                                        |
+| `size`                           | str    | None    | Output size in `WIDTHxHEIGHT` format                                                            |
+| `negative_prompt`                | str    | None    | Negative prompt                                                                                 |
+| `width`                          | int    | None    | Video width in pixels                                                                           |
+| `height`                         | int    | None    | Video height in pixels                                                                          |
+| `num_frames`                     | int    | 1       | Number of frames to generate; set explicitly for video generation                               |
+| `fps`                            | int    | None    | Frames per second for output video                                                              |
+| `num_inference_steps`            | int    | None    | Number of denoising steps                                                                       |
+| `guidance_scale`                 | float  | None    | CFG guidance scale (low-noise stage)                                                            |
+| `guidance_scale_2`               | float  | None    | CFG guidance scale (high-noise stage, Wan2.2)                                                   |
+| `boundary_ratio`                 | float  | None    | Boundary split ratio for low/high DiT (Wan2.2)                                                  |
+| `flow_shift`                     | float  | None    | Scheduler flow shift (Wan2.2)                                                                   |
+| `seed`                           | int    | None    | Random seed (reproducible)                                                                      |
+| `num_outputs_per_prompt`         | int    | 1       | Number of videos to generate (1-10, MiniMax H3); only the first is returned, see below          |
+| `lora`                           | object | None    | LoRA configuration                                                                              |
+| `enable_frame_interpolation`     | bool   | false   | Enable RIFE frame interpolation before MP4 encoding                                             |
+| `frame_interpolation_exp`        | int    | 1       | Interpolation exponent; 1=2x temporal resolution, 2=4x                                          |
+| `frame_interpolation_scale`      | float  | 1.0     | RIFE inference scale; use 0.5 for high-resolution inputs                                        |
+| `frame_interpolation_model_path` | str    | None    | Local directory or Hugging Face repo ID with `flownet.pkl`; defaults to `elfgum/RIFE-4.22.lite` |
 
 !!! note "Only the first output is returned"
     `num_outputs_per_prompt` is forwarded to the pipeline, so the model does
