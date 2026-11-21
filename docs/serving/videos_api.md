@@ -753,6 +753,40 @@ and take over automatically once the lease goes stale.
 > `VLLM_OMNI_STORAGE_PATH` is deprecated and will be removed in a future release;
 > use `VLLM_OMNI_SERVER_STORAGE__PATH` instead.
 
+### S3-compatible object storage
+
+```bash
+export VLLM_OMNI_SERVER_STORAGE__TYPE=s3
+export VLLM_OMNI_SERVER_STORAGE__BUCKET=vllm-omni-videos
+export VLLM_OMNI_SERVER_STORAGE__REGION=us-east-1
+# MinIO / self-hosted S3-compatible endpoint; omit for AWS S3.
+export VLLM_OMNI_SERVER_STORAGE__ENDPOINT_URL=http://minio:9000
+export VLLM_OMNI_SERVER_STORAGE__PREFIX=omni
+# Redirect /v1/videos/{id}/content to a presigned URL (default), or stream the
+# artifact through the API server instead.
+export VLLM_OMNI_SERVER_STORAGE__PRESIGN=true
+export VLLM_OMNI_SERVER_STORAGE__PRESIGN_EXPIRES=3600
+export VLLM_OMNI_SERVER_STORAGE__PROXY=false
+```
+
+Credentials are never part of the server configuration: the standard provider
+chain (`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `~/.aws/credentials`, IAM
+roles) is used. With presigning enabled, `/v1/videos/{id}/content` answers with a
+302 redirect to the object store; `VLLM_OMNI_SERVER_STORAGE__PROXY=true` keeps the
+bytes flowing through the API server instead.
+
+To verify a real S3-compatible endpoint (AWS S3, MinIO, Ceph, ...), run the
+env-gated integration test against an existing bucket. It creates and removes
+objects under a unique prefix; credentials come from the standard provider chain:
+
+```bash
+VLLM_OMNI_TEST_S3_BUCKET=vllm-omni-videos \
+VLLM_OMNI_TEST_S3_REGION=us-east-1 \
+pytest tests/entrypoints/openai_api/test_storage_s3_integration.py -q
+```
+
+Set `VLLM_OMNI_TEST_S3_ENDPOINT_URL` for non-AWS endpoints.
+
 ## Model-Specific Examples
 
 For complete text-to-video, image-to-video, and model-specific video-to-video

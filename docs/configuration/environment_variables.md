@@ -139,8 +139,16 @@ Invalid integer values raise a Pydantic validation error.
 | --- | --- | --- | --- |
 | `VLLM_OMNI_SERVER_STORAGE__PATH` | Path; default `/tmp/storage` | Directory for completed server files. | Stable |
 | `VLLM_OMNI_SERVER_STORAGE__FILE_CONCURRENCY` | Integer; default `4` | Maximum concurrent file operations. No additional range validation is currently applied. | Stable |
-| `VLLM_OMNI_SERVER_STORAGE__FILE_TTL` | Integer seconds or unset; default unset | Optional lifetime for locally stored files. | Stable |
-| `VLLM_OMNI_SERVER_STORAGE__TTL_SWEEP_INTERVAL` | Integer seconds or unset | Sweep frequency. If file TTL is set and this is unset, the effective default is `300`. | Stable |
+| `VLLM_OMNI_SERVER_STORAGE__FILE_TTL` | Integer seconds or unset; default unset; minimum `1` | Optional lifetime for stored artifacts. | Stable |
+| `VLLM_OMNI_SERVER_STORAGE__TTL_SWEEP_INTERVAL` | Integer seconds or unset; minimum `1` | Sweep frequency. If file TTL is set and this is unset, the effective default is `300`. | Stable |
+| `VLLM_OMNI_SERVER_STORAGE__TYPE` | String; default `file`; values `file` or `s3` | Storage backend implementation. Use `s3` to enable the S3-compatible object-store backend. | Stable |
+| `VLLM_OMNI_SERVER_STORAGE__BUCKET` | String or unset; default unset | Required S3 bucket when `VLLM_OMNI_SERVER_STORAGE__TYPE=s3`. | Stable |
+| `VLLM_OMNI_SERVER_STORAGE__REGION` | String or unset; default unset | S3 region; derived from the credential chain when unset. | Stable |
+| `VLLM_OMNI_SERVER_STORAGE__ENDPOINT_URL` | URL or unset; default unset | S3-compatible endpoint such as MinIO or Ceph; AWS default when unset. | Stable |
+| `VLLM_OMNI_SERVER_STORAGE__PREFIX` | String; default `omni` | Key prefix prepended to every stored object. | Stable |
+| `VLLM_OMNI_SERVER_STORAGE__PRESIGN` | Boolean; default `true` | Redirect `/v1/videos/{id}/content` to a presigned S3 URL instead of proxying bytes. | Stable |
+| `VLLM_OMNI_SERVER_STORAGE__PRESIGN_EXPIRES` | Integer seconds; default `3600`; minimum `1` | Lifetime of generated presigned URLs. | Stable |
+| `VLLM_OMNI_SERVER_STORAGE__PROXY` | Boolean; default `false` | Stream artifacts through the API server even when presigning is supported. | Stable |
 | `VLLM_OMNI_STORAGE_PATH` | Path | Deprecated alias for `VLLM_OMNI_SERVER_STORAGE__PATH`. The new name wins when both are set. | Deprecated |
 | `VLLM_OMNI_STORAGE_MAX_CONCURRENCY` | Integer | Deprecated alias for `VLLM_OMNI_SERVER_STORAGE__FILE_CONCURRENCY`. The new name wins when both are set. | Deprecated |
 

@@ -231,11 +231,7 @@ def test_environment_scanner_covers_indirection_aliases_membership_and_casing():
 def test_generated_server_storage_environment_names_are_classified():
     from vllm_omni.config.server_settings import FileBackend
 
-    generated_names = {
-        f"VLLM_OMNI_SERVER_STORAGE__{field_name.upper()}"
-        for field_name in FileBackend.model_fields
-        if field_name != "type"
-    }
+    generated_names = {f"VLLM_OMNI_SERVER_STORAGE__{field_name.upper()}" for field_name in FileBackend.model_fields}
     assert generated_names <= ENVIRONMENT_VARIABLE_INVENTORY.keys()
 
 
