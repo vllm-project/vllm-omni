@@ -69,10 +69,10 @@ COSYVOICE3_PIPELINE = PipelineConfig(
             stage_id=0,
             model_stage="cosyvoice3_talker",
             execution_type=StageExecutionType.LLM_AR,
+            supports_native_mrv2_data_plane=True,
             input_sources=(),
             owns_tokenizer=True,
             engine_output_type="latent",
-            supports_native_mrv2_data_plane=True,
             async_chunk_process_next_stage_input_func=(f"{_PROC}.talker2code2wav_async_chunk"),
             custom_process_next_stage_input_func=f"{_PROC}.text2flow_full_payload",
             sampling_constraints={
@@ -85,11 +85,11 @@ COSYVOICE3_PIPELINE = PipelineConfig(
             stage_id=1,
             model_stage="cosyvoice3_code2wav",
             execution_type=StageExecutionType.LLM_GENERATION,
+            supports_native_mrv2_data_plane=True,
             input_sources=(0,),
             final_output=True,
             final_output_type="audio",
             engine_output_type="latent",
-            supports_native_mrv2_data_plane=True,
             # Streaming HiFT state, Flow prefix pages and reference conditioning
             # are request-owned until completion, so a parked stream keeps its
             # admission slot. Required for generation batch waiting.
