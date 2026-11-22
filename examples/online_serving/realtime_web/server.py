@@ -392,7 +392,9 @@ def build_app(
     if profile == "personaplex-native" and ref_audio:
         raise ValueError("PersonaPlex uses its bundled voice prompt")
     ws_backend = ws_backend or (
-        "ws://127.0.0.1:8091" if profile in {"qwen3-turn", "fish-realtime", "personaplex-native"} else "ws://127.0.0.1:8099"
+        "ws://127.0.0.1:8091"
+        if profile in {"qwen3-turn", "fish-realtime", "personaplex-native"}
+        else "ws://127.0.0.1:8099"
     )
     model = (
         model
