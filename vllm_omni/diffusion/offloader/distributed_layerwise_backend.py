@@ -57,6 +57,7 @@ from .host_registration import (
     HostRegistrationError,
     register_host_mappings,
 )
+from .offload_plan import BackingKind
 from .plan_resolver import BlockStack, ResolvedComponent, resolve_offload_plan
 from .tensor_utils import (
     OffloadTensorInventory,
@@ -1664,6 +1665,10 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         components = self.config.components or frozenset({DIT_COMPONENT})
         return self.dp_size > 1 and any(self.config.uses_allgather(component) for component in components)
 
+    def _component_mmap_eligible(self, component: ResolvedComponent) -> bool:
+        """Whether a resolved component may stream from its checkpoint-mmap source."""
+        return component.selected and self._using_rank_local_mmap and component.backing is BackingKind.CHECKPOINT_MMAP
+
     def _install_hook_group(
         self,
         blocks: Sequence[nn.Module] | nn.ModuleList,
@@ -1734,7 +1739,13 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         module = component.module
         encoder_hooks: list[DistributedLayerwiseOffloadHook] = []
         for blocks in block_groups:
-            encoder_hooks.extend(self._install_hook_group(blocks, TEXT_ENCODER_COMPONENT))
+            encoder_hooks.extend(
+                self._install_hook_group(
+                    blocks,
+                    TEXT_ENCODER_COMPONENT,
+                    use_dit_mmap=self._component_mmap_eligible(component),
+                )
+            )
         # Track the module before placement, which may fail, so outer rollback
         # also removes its partially-installed block hooks and marker state.
         self._encoder_modules.append(module)
@@ -1779,7 +1790,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             self.device,
             tensor_inventory=self._tensor_inventory,
         )
-        self._install_hook_group(stack.blocks, DIT_COMPONENT, use_dit_mmap=True)
+        self._install_hook_group(stack.blocks, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component))
 
     def _prepare_dit_non_block_modules(
         self,
@@ -1992,7 +2003,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 logger.info("All blocks for %s are resident; no streaming hooks required", component.path)
                 continue
 
-            self._install_hook_group(streaming, DIT_COMPONENT, use_dit_mmap=True)
+            self._install_hook_group(streaming, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component))
         if self._resident_blocks:
             self._resident_layer_group = PinnedResidentLayerGroup(
                 self._resident_blocks,
