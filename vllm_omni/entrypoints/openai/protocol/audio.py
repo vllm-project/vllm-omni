@@ -262,7 +262,8 @@ class OpenAICreateSpeechRequest(BaseModel):
         description=(
             "Qwen3-TTS prompt construction mode override. This does not "
             "control HTTP response streaming or async-chunk pipelining. "
-            "When null, use model defaults: Base=False, CustomVoice/VoiceDesign=True."
+            "When null, Qwen3-TTS defaults to False (streaming text-step prompt) "
+            "across Base, CustomVoice, and VoiceDesign; set True for legacy full-text prefill."
         ),
     )
     text_lead: StrictInt | None = Field(
@@ -764,7 +765,8 @@ class StreamingSpeechSessionConfig(BaseModel):
         description=(
             "Qwen3-TTS prompt construction mode override. This does not "
             "control WebSocket audio streaming or async-chunk pipelining. "
-            "When null, use model defaults: Base=False, CustomVoice/VoiceDesign=True."
+            "When null, Qwen3-TTS defaults to False (streaming text-step prompt) "
+            "across Base, CustomVoice, and VoiceDesign; set True for legacy full-text prefill."
         ),
     )
     text_lead: StrictInt | None = Field(
