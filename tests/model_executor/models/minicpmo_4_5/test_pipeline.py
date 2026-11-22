@@ -254,7 +254,7 @@ class TestDeployTopology:
                 0.35,
             ]
 
-    def test_310p_deploy_pins_fp16_eager_and_one_stage_per_device(self) -> None:
+    def test_310p_deploy_pins_fp16_eager_and_two_device_layout(self) -> None:
         deploy = load_deploy_config(_DEPLOY_DIR / _310P_DEPLOY)
         stages = merge_pipeline_deploy(OMNI_PIPELINES[deploy.pipeline], deploy)
 
@@ -262,7 +262,10 @@ class TestDeployTopology:
         # every stage through the merge.
         assert deploy.dtype == "float16"
         assert [stage.yaml_engine_args["dtype"] for stage in stages] == ["float16"] * 3
-        assert [str(stage.yaml_runtime["devices"]) for stage in stages] == ["0", "1", "2"]
+        # The Thinker owns die 0; Talker and Code2Wav share die 1.
+        assert [str(stage.yaml_runtime["devices"]) for stage in stages] == ["0", "1", "1"]
+        shared_budget = sum(stage.yaml_engine_args["gpu_memory_utilization"] for stage in stages[1:])
+        assert shared_budget <= 0.80
         # No torch.compile/Triton backend on 310P: no stage may ask for graphs.
         assert all(stage.yaml_engine_args["enforce_eager"] is True for stage in stages)
         assert all("additional_config" not in stage.yaml_engine_args for stage in stages)
