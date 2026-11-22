@@ -1,9 +1,10 @@
 # MiniCPM-o 4.5 three-stage deploy on Ascend 310P (Atlas 300I Duo).
 #
-# One stage per device: the Thinker is ~19 GiB of FP16 weights and has to own
-# its die, while Talker and Code2Wav are small but need their own KV and codec
-# workspaces. Launch with three visible devices, e.g.
-#   ASCEND_RT_VISIBLE_DEVICES=2,3,4 vllm-omni serve ... \
+# Two devices: the Thinker is ~19 GiB of FP16 weights and owns one die; the
+# Talker and Code2Wav are small and share the second die, with their memory
+# utilizations sized so the two vLLM pools plus stage 2's eager codec models
+# stay inside 43 GiB. Launch with two visible devices, e.g.
+#   ASCEND_RT_VISIBLE_DEVICES=2,3 vllm-omni serve ... \
 #       --deploy-config vllm_omni/deploy/minicpmo_4_5_310p.yaml
 #
 # What differs from the 910B profiles (minicpmo_4_5.yaml / _3gpu.yaml):
@@ -91,7 +92,9 @@ stages:
 
   - stage_id: 1
     max_num_seqs: 4
-    gpu_memory_utilization: 0.90
+    # Shares die 1 with Code2Wav: 4 x 4096 Talker tokens need little KV, so the
+    # pool stays small and leaves the rest of the die to stage 2.
+    gpu_memory_utilization: 0.35
     enforce_eager: true
     max_num_batched_tokens: 4096
     # Talker context is 4096 (tts_config.max_position_embeddings).
@@ -114,14 +117,16 @@ stages:
 
   - stage_id: 2
     max_num_seqs: 4
-    gpu_memory_utilization: 0.50
+    # Co-located with the Talker on die 1. Its codec weights (flow/HiFT/ONNX)
+    # load outside the vLLM pool, so the pool is sized conservatively.
+    gpu_memory_utilization: 0.38
     # Stage 2 stays outer-eager on every platform; without the NPU graph
     # wrappers the CFM/HiFT blocks run eagerly as one padded batch.
     enforce_eager: true
     enable_chunked_prefill: false
     max_num_batched_tokens: 65536
     max_model_len: 65536
-    devices: "2"
+    devices: "1"
     input_connectors:
       from_stage_1: connector_of_shared_memory
     default_sampling_params:
