@@ -7,7 +7,7 @@
 - [Example Script](#example-script)
 - [Configuration Parameters](#configuration-parameters)
 - [Batch Parallel Decode](#batch-parallel-decode)
-- [Spatially-Sharded Decode (Wan and Qwen-Image)](#spatially-sharded-decode-wan-and-qwen-image)
+- [Spatially-Sharded Decode and Encode (Wan and Qwen-Image)](#spatially-sharded-decode-and-encode-wan-and-qwen-image)
 - [Distributed Encode Split (Wan)](#distributed-encode-split-wan)
 - [Best Practices](#best-practices)
 - [Troubleshooting](#troubleshooting)
@@ -114,7 +114,7 @@ In `DiffusionParallelConfig`:
 | Parameter                 | Type   | Default   | Description                                                                                                                                                                                                                                                 |
 | ------------------------- | ------ | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `vae_patch_parallel_size` | int    | 1         | Number of ranks requested for VAE parallelism, including batch mode. Set to 2 or higher to enable. Batch mode caps this degree at the existing worker group size.                                                                                           |
-| `vae_parallel_mode`       | str    | `"tile"`  | `"tile"` for tile/patch decode, `"batch"` for complete-image batch decode, or `"spatial_shard_height"` / `"spatial_shard_width"` for Wan and Qwen-Image spatial-shard decode. See [Spatially-Sharded Decode](#spatially-sharded-decode-wan-and-qwen-image). |
+| `vae_parallel_mode`       | str    | `"tile"`  | `"tile"` for tile/patch decode, `"batch"` for complete-image batch decode, or `"spatial_shard_height"` / `"spatial_shard_width"` for spatial-shard decode/encode. See [Spatially-Sharded Decode](#spatially-sharded-decode-and-encode-wan-and-qwen-image).  |
 
 Additional requirements:
 
