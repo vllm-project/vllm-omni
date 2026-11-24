@@ -162,6 +162,13 @@ cudnn-bsa = [
     "nvidia-cudnn-frontend==1.31.0",
 ]
 
+# CUPTI kernel timing and NVML clock/power telemetry for the Wan VAE level benchmarks
+# (benchmarks/diffusion/bench_wan_vae_levels.py, bench_wan_vae_sharded.py). CUDA only.
+bench-cupti = [
+    "cupti-python>=13.0",
+    "nvidia-ml-py>=12.560.30",
+]
+
 docs = [
     "mkdocs>=1.5.0",
     "mkdocs-api-autonav",
@@ -274,6 +281,9 @@ ignore = [
 "vllm_omni/diffusion/models/kandinsky6/kandinsky6_transformer.py" = ["N803", "E741"]
 "vllm_omni/diffusion/models/kandinsky6/pipeline_kandinsky6.py" = ["N803"]
 "vllm_omni/diffusion/models/kandinsky6/modeling_kandinsky6_audio.py" = ["E501", "E741", "N803", "UP008"]
+# WinoVae's CuTe DSL kernels name tensors by memory space (mX global, sV shared, tTR TMEM) and math symbols (H, W, N).
+"vllm_omni/diffusion/distributed/autoencoders/wino_vae/kernels/**" = ["N803", "N815"]
+"tests/diffusion/distributed/test_wino_vae_kernels.py" = ["E501", "N803"]  # kernel shape names (C, H, W)
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "librosa".msg = "The librosa module is banned, use vllm.multimodal helpers instead"
@@ -420,6 +430,11 @@ extend-ignore-re = [
 ]
 [tool.typos.default.extend-words]
 ue = "ue"
+# CUTLASS GEMM epilogue term: one tile of the output tile (WinoVae's Blackwell GEMM).
+subtile = "subtile"
+subtiles = "subtiles"
+# Toom-Cook interpolation, the construction of the Winograd transform matrices.
+Toom = "Toom"
 # Einstein-summation index tuple for head/expert/dimension axes.
 hed = "hed"
 semantics = "semantics"

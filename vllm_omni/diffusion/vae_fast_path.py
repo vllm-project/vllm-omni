@@ -3,15 +3,16 @@
 """Pluggable VAE fast paths, selected by ``vae_fast_path`` / ``vae_encode_fast_path``.
 
 A fast path is a :class:`VaeFastPath` registered with :func:`register_vae_fast_path`. At model load,
-:func:`apply_vae_fast_paths` finds the pipeline's VAEs, picks for each one the most recently registered fast path
-that matches it, and installs its decoder and its encoder at the configured levels.
+:func:`apply_vae_fast_paths` finds the pipeline's VAEs and, for the decoder and the encoder of each one, installs
+the most recently registered fast path that matches the VAE and serves the configured level.
 
-Levels are a contract every fast path keeps:
+The shared levels are a contract every fast path that serves them keeps:
 
 * ``off``: the reference forwards.
 * ``lossless`` (default): bit-identical to the reference forwards.
 * ``channels_last``: may change values within the tolerance the fast path documents.
 
+A fast path may instead own levels of its own (``VaeFastPath.levels``), such as ``wino``; only it serves them.
 A fast path that cannot honour a level for a VAE reports it as not installed rather than approximating it.
 Failures never abort model loading: the component keeps its reference forwards.
 """
@@ -78,8 +79,15 @@ class VaeFastPathResult(Protocol):
     reason: str | None
 
 
+# The levels a fast path serves unless it declares its own ``levels``.
+SHARED_LEVELS: tuple[str, ...] = ("lossless", "channels_last")
+
+
 class VaeFastPath(Protocol):
-    """One family of VAE fast paths (for example every Wan-style causal VAE)."""
+    """One family of VAE fast paths (for example every Wan-style causal VAE).
+
+    An optional ``levels`` attribute names the levels it serves (default :data:`SHARED_LEVELS`).
+    """
 
     name: str
 
@@ -99,6 +107,7 @@ class VaeFastPath(Protocol):
 # Built-ins are imported on first use so that importing this module pulls in no model code.
 _BUILTIN_FAST_PATHS: tuple[str, ...] = (
     "vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath.entry:WAN_FAMILY_FAST_PATH",
+    "vllm_omni.diffusion.distributed.autoencoders.wino_vae.entry:WINO_VAE_FAST_PATH",
 )
 _FAST_PATHS: list[VaeFastPath] = []
 _BUILTINS_LOADED = False
@@ -137,9 +146,14 @@ def vae_fast_paths() -> tuple[VaeFastPath, ...]:
     return tuple(_FAST_PATHS)
 
 
-def find_vae_fast_path(vae: nn.Module) -> VaeFastPath | None:
+def fast_path_levels(fast_path: VaeFastPath) -> tuple[str, ...]:
+    return tuple(getattr(fast_path, "levels", SHARED_LEVELS))
+
+
+def find_vae_fast_path(vae: nn.Module, level: str = "lossless") -> VaeFastPath | None:
+    """The fast path that serves ``vae`` at ``level``."""
     for fast_path in reversed(vae_fast_paths()):
-        if fast_path.matches(vae):
+        if fast_path.matches(vae) and level in fast_path_levels(fast_path):
             return fast_path
     return None
 
@@ -158,6 +172,26 @@ def _pipeline_vaes(model: nn.Module) -> Iterator[tuple[str, nn.Module]]:
     yield from candidates
 
 
+def _warn_unserved_owned_levels(ctx: VaeFastPathContext, usable: list[VaeFastPath]) -> set[str]:
+    """A level only one fast path serves is an explicit request for it: say so when this platform cannot run it.
+    Returns the components warned about."""
+    warned = set()
+    for component in COMPONENTS:
+        level = ctx.level(component)
+        if level == "off" or level in SHARED_LEVELS or any(level in fast_path_levels(fp) for fp in usable):
+            continue
+        owners = [fp.name for fp in vae_fast_paths() if level in fast_path_levels(fp)]
+        logger.warning(
+            "VAE %s fast path level %r (%s) is not supported on this platform; the %s keeps its reference path",
+            component,
+            level,
+            ", ".join(owners) or "no registered fast path",
+            component,
+        )
+        warned.add(component)
+    return warned
+
+
 def apply_vae_fast_paths(model: nn.Module, od_config: Any, *, platform: Any) -> None:
     """Install the registered fast paths on every VAE of ``model``; see the module docstring."""
     ctx = VaeFastPathContext.from_config(od_config, platform)
@@ -165,16 +199,29 @@ def apply_vae_fast_paths(model: nn.Module, od_config: Any, *, platform: Any) -> 
         return
     # Platform support first: matching a VAE may load a fast path's families, which unsupported platforms skip.
     usable = [fast_path for fast_path in reversed(vae_fast_paths()) if fast_path.supported(ctx)]
+    warned = _warn_unserved_owned_levels(ctx, usable)
     if not usable:
         logger.debug("No VAE fast path is supported on this platform")
         return
     for name, vae in _pipeline_vaes(model):
-        fast_path = next((fast_path for fast_path in usable if fast_path.matches(vae)), None)
-        if fast_path is None:
-            continue
+        matching = [fast_path for fast_path in usable if fast_path.matches(vae)]
         for component in COMPONENTS:
             level = ctx.level(component)
             if level == "off":
+                continue
+            fast_path = next((fp for fp in matching if level in fast_path_levels(fp)), None)
+            if fast_path is None:
+                if level not in SHARED_LEVELS and component not in warned:
+                    logger.warning(
+                        "No VAE %s fast path serves level %r on %s (%s); the %s keeps its reference path",
+                        component,
+                        level,
+                        name,
+                        type(vae).__name__,
+                        component,
+                    )
+                elif matching:
+                    logger.info("No VAE %s fast path serves level %r on %s", component, level, name)
                 continue
             try:
                 report = fast_path.install(vae, component, level, ctx)
@@ -194,10 +241,12 @@ def apply_vae_fast_paths(model: nn.Module, od_config: Any, *, platform: Any) -> 
 
 __all__ = [
     "COMPONENTS",
+    "SHARED_LEVELS",
     "VaeFastPath",
     "VaeFastPathContext",
     "VaeFastPathResult",
     "apply_vae_fast_paths",
+    "fast_path_levels",
     "find_vae_fast_path",
     "register_vae_fast_path",
     "unregister_vae_fast_path",

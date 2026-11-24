@@ -517,6 +517,7 @@ serve.py (--vae-parallel-mode) / OmniEngineArgs
 
 - The decoder is patched **in place** the first time spatial-shard decode runs and is bound to a single split dimension for the lifetime of the VAE instance.
 - Numerical correctness vs. single-GPU decode is covered by `tests/diffusion/distributed/test_wan_spatial_shard.py::test_spatial_shard_decode_matches_reference` (multi-GPU, nightly `full_model` + `cards_2`).
+- With `vae_fast_path: wino` (or `vae_encode_fast_path: wino`), the spatial-shard modes run the sharded WinoVae instead (`vllm_omni/diffusion/distributed/autoencoders/wino_vae/sharding.py`), for decode **and** encode. WinoVae does not swap modules: its fused kernels write their outputs with one halo line per side of the split axis, and only those border lines travel, stored by the producing kernel straight into the neighbours' symmetric-memory buffers when the ranks share a peer-access domain, else exchanged over NCCL. Bands may be unequal (encode bands are multiples of the spatial compression). Decode keeps the rank-0 output contract above; encode returns the latents on every rank. Covered by `tests/diffusion/distributed/test_wino_vae_sharded.py` (2 and 4 ranks, both axes, both exchanges, uneven bands).
 
 ---
 

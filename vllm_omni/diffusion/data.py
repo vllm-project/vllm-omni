@@ -61,7 +61,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 # Accepted values for ``OmniDiffusionConfig.vae_fast_path``.
-VAE_FAST_PATH_LEVELS: tuple[str, ...] = ("off", "lossless", "channels_last")
+VAE_FAST_PATH_LEVELS: tuple[str, ...] = ("off", "lossless", "channels_last", "wino")
 
 
 # Cache backends that synchronize their skip decision across the FSDP shard

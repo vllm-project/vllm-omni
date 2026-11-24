@@ -1,0 +1,272 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""The ``wino`` fast path under ``vae_parallel_mode: spatial_shard_*``: WinoVae sharded over 2 and 4 GPUs.
+
+The sharded decode and encode must sit as close to the fp32 diffusers reference as the single-GPU WinoVae and show
+no error spike at the rank boundaries. Random weights on a small Cosmos3-shaped config; the latent / pixel sizes
+cover equal and unequal bands, and both halo exchanges (NCCL and direct stores into symmetric memory).
+"""
+
+from __future__ import annotations
+
+import copy
+import os
+import socket
+from typing import Any
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+from tests.helpers.mark import hardware_marks
+from vllm_omni.diffusion.distributed.autoencoders.wino_vae.sharding import shard_extents
+
+CONFIG: dict[str, Any] = dict(
+    base_dim=16,
+    decoder_base_dim=24,
+    z_dim=8,
+    dim_mult=[1, 2, 2, 2],
+    num_res_blocks=1,
+    attn_scales=[],
+    temperal_downsample=[False, True, True],
+    dropout=0.0,
+    is_residual=True,
+    in_channels=12,
+    out_channels=12,
+    patch_size=2,
+    scale_factor_temporal=4,
+    scale_factor_spatial=16,
+    latents_mean=[0.0] * 8,
+    latents_std=[1.0] * 8,
+)
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _rel_l2(got: torch.Tensor, ref: torch.Tensor) -> float:
+    return ((got.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-12)).item()
+
+
+def _check(got: torch.Tensor, single: torch.Tensor, ref32: torch.Tensor, split_dim: str, in_size: int, align: int):
+    """Sharded at most 1.25x the single-GPU error against fp32, and no error spike at a rank boundary (different
+    conv algorithms and Winograd tile phases change the bf16 rounding, so the two bf16 runs are not bitwise equal)."""
+    assert got.shape == single.shape, (got.shape, single.shape)
+    rel_single, rel_shard = _rel_l2(single, ref32), _rel_l2(got, ref32)
+    assert rel_shard <= 1.25 * rel_single + 1e-3, f"sharded rel_l2={rel_shard:.3e} vs single {rel_single:.3e}"
+    axis = 3 if split_dim == "height" else 4
+    err = (got.float() - single.float()).abs()
+    line = err.mean(dim=tuple(d for d in range(err.dim()) if d != axis))
+    n, world = line.shape[0], dist.get_world_size()
+    units = shard_extents(in_size, world, align)
+    bounds = [sum(units[:r]) * n // in_size for r in range(1, world)]
+    seam = max(line[b - 1 : b + 1].max().item() for b in bounds)
+    assert seam <= 2.5 * line.median().item() + 1e-4, f"rank-boundary error {seam:.3e} vs median {line.median():.3e}"
+
+
+def _worker(rank: int, world_size: int, port: int, split_dim: str, halo: str, spatial: bool, op: str, size, results):
+    from diffusers.models.autoencoders import AutoencoderKLWan
+
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae import entry
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae import wino_vae as wino_vae_module
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae.sharding import WinoVaeSharding
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    torch.accelerator.set_device_index(rank)
+    dist.init_process_group("nccl", rank=rank, world_size=world_size, device_id=torch.device("cuda", rank))
+    try:
+        if spatial:
+            # This worker only: every eligible conv takes spatial Winograd (the small config is below the
+            # production channel thresholds).
+            wino_vae_module.WinoVaeCausalConv3d._spatial_selected = lambda *args: True
+        torch.manual_seed(0)
+        reference = AutoencoderKLWan(**CONFIG).to("cuda").eval()
+        fast = copy.deepcopy(reference).to(torch.bfloat16)
+        for component in entry.COMPONENTS:
+            assert entry.install_wino_vae(fast, component).installed
+        model = fast.__dict__[entry._ATTR].model
+        gen = torch.Generator().manual_seed(1)
+        with torch.inference_mode():
+            if op == "decode":
+                x = torch.randn(1, CONFIG["z_dim"], 5, *size, generator=gen).to("cuda", torch.bfloat16)
+                ref32 = reference.decode(x.float()).sample
+                single = model.decode(x, return_dict=False)[0].clone()
+                sharding = WinoVaeSharding(model, dist.group.WORLD, split_dim, halo=halo)
+                got = sharding.decode(x)
+                align = 1
+            else:
+                x = (torch.rand(1, 3, 9, *size, generator=gen) * 2 - 1).to("cuda", torch.bfloat16)
+                ref32 = reference.encode(x.float()).latent_dist.parameters
+                single = model._encode(x).clone()
+                sharding = WinoVaeSharding(model, dist.group.WORLD, split_dim, halo=halo)
+                got = sharding.encode(x)
+                align = CONFIG["scale_factor_spatial"]
+            sharding.release()
+        _check(got, single, ref32, split_dim, size[0 if split_dim == "height" else 1], align)
+        results[rank] = "ok"
+    except BaseException as exc:  # reported to the parent; a spawned worker's traceback is otherwise lost
+        results[rank] = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        dist.destroy_process_group()
+
+
+def _run(world_size: int, *args) -> None:
+    if torch.accelerator.device_count() < world_size:
+        pytest.skip(f"needs {world_size} GPUs")
+    halo = args[1]
+    if halo == "direct" and not all(
+        torch.cuda.can_device_access_peer(i, j) for i in range(world_size) for j in range(world_size) if i != j
+    ):
+        pytest.skip("direct halo exchange needs peer access between the GPUs")
+    results = mp.get_context("spawn").Manager().dict()
+    mp.spawn(_worker, args=(world_size, _free_port(), *args, results), nprocs=world_size, join=True)
+    assert dict(results) == {r: "ok" for r in range(world_size)}, dict(results)
+
+
+_MARKS = [pytest.mark.full_model, pytest.mark.diffusion, pytest.mark.parallel, pytest.mark.nvidia_only]
+_TWO = pytest.mark.parametrize("world_size", [pytest.param(2, marks=hardware_marks(res={"cuda": "B200"}, num_cards=2))])
+_FOUR = pytest.mark.parametrize(
+    "world_size", [pytest.param(4, marks=hardware_marks(res={"cuda": "B200"}, num_cards=4))]
+)
+
+
+class TestWinoVaeShardedDecode:
+    pytestmark = _MARKS
+
+    # Latent 8 x 12 (pixels 128 x 192) divides by two and four along either axis.
+    @_TWO
+    @pytest.mark.parametrize("split_dim", ["height", "width"])
+    @pytest.mark.parametrize(("halo", "spatial"), [("direct", True), ("nccl", True), ("direct", False)])
+    def test_two_ranks(self, world_size: int, split_dim: str, halo: str, spatial: bool) -> None:
+        _run(world_size, split_dim, halo, spatial, "decode", (8, 12))
+
+    # Four ranks: the inner ranks have two neighbours, so both halo lines travel in one exchange.
+    @_FOUR
+    @pytest.mark.parametrize("split_dim", ["height", "width"])
+    @pytest.mark.parametrize(("halo", "spatial"), [("direct", True), ("direct", False)])
+    def test_four_ranks(self, world_size: int, split_dim: str, halo: str, spatial: bool) -> None:
+        _run(world_size, split_dim, halo, spatial, "decode", (8, 12))
+
+    # Unequal bands: a 9 x 13 latent over four ranks is 3/2/2/2 rows or 4/3/3/3 columns.
+    @_FOUR
+    @pytest.mark.parametrize("split_dim", ["height", "width"])
+    @pytest.mark.parametrize(("halo", "spatial"), [("direct", True), ("nccl", True), ("direct", False)])
+    def test_four_ranks_uneven(self, world_size: int, split_dim: str, halo: str, spatial: bool) -> None:
+        _run(world_size, split_dim, halo, spatial, "decode", (9, 13))
+
+
+class TestWinoVaeShardedEncode:
+    pytestmark = _MARKS
+
+    @_TWO
+    @pytest.mark.parametrize("split_dim", ["height", "width"])
+    @pytest.mark.parametrize(("halo", "spatial"), [("direct", True), ("direct", False)])
+    def test_two_ranks(self, world_size: int, split_dim: str, halo: str, spatial: bool) -> None:
+        _run(world_size, split_dim, halo, spatial, "encode", (128, 192))
+
+    # Unequal bands in 16-pixel units: 144 x 208 pixels is 9 x 13 units over four ranks.
+    @_FOUR
+    @pytest.mark.parametrize("split_dim", ["height", "width"])
+    def test_four_ranks_uneven(self, world_size: int, split_dim: str) -> None:
+        _run(world_size, split_dim, "direct", True, "encode", (144, 208))
+
+
+def _vae_worker(rank: int, world_size: int, port: int, split_dim: str, results) -> None:
+    """``DistributedAutoencoderKLWan`` under ``spatial_shard_*`` with ``wino`` installed through the registry:
+    decode and encode go through the sharded WinoVae; decode lands on rank 0 only (the spatial-shard contract)."""
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion import vae_fast_path as vfp
+    from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae import entry
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae import sharding as sharding_module
+    from vllm_omni.diffusion.distributed.parallel_state import (
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm_omni.platforms import current_omni_platform
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    torch.accelerator.set_device_index(rank)
+    init_distributed_environment(world_size=world_size, rank=rank, local_rank=rank, backend="nccl")
+    initialize_model_parallel(sequence_parallel_size=world_size, ulysses_degree=world_size, backend="nccl")
+    try:
+        torch.manual_seed(0)
+        reference = DistributedAutoencoderKLWan(**CONFIG).to("cuda").eval()
+        vae = copy.deepcopy(reference).to(torch.bfloat16)
+        vae.init_distributed()
+        vae.set_parallel_size(world_size, mode=f"spatial_shard_{split_dim}")
+        pipeline = torch.nn.Module()
+        pipeline.vae = vae
+        vfp.apply_vae_fast_paths(
+            pipeline,
+            SimpleNamespace(vae_fast_path="wino", vae_encode_fast_path="wino"),
+            platform=current_omni_platform,
+        )
+        assert entry.is_wino_installed(vae, "decoder") and entry.is_wino_installed(vae, "encoder")
+        sharded_calls = []
+        for name in ("decode", "encode"):
+            original = getattr(sharding_module.WinoVaeSharding, name)
+
+            def counted(self, x, _original=original, _name=name):
+                sharded_calls.append(_name)
+                return _original(self, x)
+
+            setattr(sharding_module.WinoVaeSharding, name, counted)
+        gen = torch.Generator().manual_seed(1)
+        latents = torch.randn(1, CONFIG["z_dim"], 5, 8, 12, generator=gen).to("cuda", torch.bfloat16)
+        pixels = (torch.rand(1, 3, 9, 128, 192, generator=gen) * 2 - 1).to("cuda", torch.bfloat16)
+        with torch.inference_mode():
+            video = vae.decode(latents).sample
+            mean = vae.encode(pixels).latent_dist.mode()
+            ref_video = reference.decode(latents.float()).sample
+            ref_mean = reference.encode(pixels.float()).latent_dist.mode()
+        assert sharded_calls == ["decode", "encode"], sharded_calls
+        if rank == 0:
+            assert _rel_l2(video, ref_video) < 2e-2, _rel_l2(video, ref_video)
+        else:
+            assert video.numel() == 0, video.shape
+        assert _rel_l2(mean, ref_mean) < 2e-2, _rel_l2(mean, ref_mean)
+        results[rank] = "ok"
+    except BaseException as exc:
+        results[rank] = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        destroy_model_parallel()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+@pytest.mark.full_model
+@pytest.mark.diffusion
+@pytest.mark.parallel
+@pytest.mark.nvidia_only
+@pytest.mark.parametrize("world_size", [pytest.param(2, marks=hardware_marks(res={"cuda": "B200"}, num_cards=2))])
+@pytest.mark.parametrize("split_dim", ["height", "width"])
+def test_distributed_wan_vae_routes_spatial_shard_to_wino(world_size: int, split_dim: str) -> None:
+    if torch.accelerator.device_count() < world_size:
+        pytest.skip(f"needs {world_size} GPUs")
+    results = mp.get_context("spawn").Manager().dict()
+    mp.spawn(_vae_worker, args=(world_size, _free_port(), split_dim, results), nprocs=world_size, join=True)
+    assert dict(results) == {r: "ok" for r in range(world_size)}, dict(results)
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_shard_extents() -> None:
+    assert shard_extents(80, 8) == [10] * 8
+    assert shard_extents(52, 8) == [7, 7, 7, 7, 6, 6, 6, 6]
+    assert shard_extents(13, 4) == [4, 3, 3, 3]
+    assert shard_extents(208, 4, align=16) == [64, 48, 48, 48]
+    with pytest.raises(ValueError):
+        shard_extents(200, 4, align=16)  # not a multiple of the unit
+    with pytest.raises(ValueError):
+        shard_extents(48, 4, align=16)  # fewer units than ranks

@@ -687,9 +687,9 @@ def initialize_model(
 def _apply_vae_fast_paths_if_enabled(model, od_config: OmniDiffusionConfig) -> None:
     """Install the registered VAE encoder/decoder fast paths on the pipeline's VAEs.
 
-    Controlled by ``vae_fast_path`` and ``vae_encode_fast_path`` (``off`` / ``lossless`` / ``channels_last``).
-    Each VAE gets the fast path registered for it in :mod:`vllm_omni.diffusion.vae_fast_path` (built in: every
-    Wan-family VAE, on CUDA and XPU). Failures never abort model loading.
+    Controlled by ``vae_fast_path`` and ``vae_encode_fast_path`` (``off`` / ``lossless`` / ``channels_last`` /
+    ``wino``). Each VAE gets the fast path registered for it in :mod:`vllm_omni.diffusion.vae_fast_path` (built in:
+    every Wan-family VAE on CUDA and XPU, and WinoVae for ``wino`` on CUDA). Failures never abort model loading.
     """
     from vllm_omni.diffusion.vae_fast_path import apply_vae_fast_paths
 

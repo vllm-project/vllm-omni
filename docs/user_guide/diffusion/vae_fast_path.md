@@ -23,6 +23,7 @@ The fast path is controlled by `--vae-fast-path` (engine argument
 | --- | --- | --- | --- |
 | `lossless` | yes | bit-identical | Fused RMSNorm epilogue, fused causal-conv input assembly and cache refresh, fused shortcut upsampling and residual adds (with the neighbouring convolution biases folded in), single-pass nearest 2x upsampling, preallocated output assembly. |
 | `channels_last` | no | within tolerance (PSNR typically > 60 dB) | Everything in `lossless`, plus channels-last convolution weights, a single-pass channels-last RMSNorm+SiLU kernel that also absorbs the preceding `conv1` bias, and Conv2d for supported single-frame causal convolutions without history. |
+| `wino` | no | within tolerance (closer to fp32 than `channels_last`) | The decoder runs through WinoVae: Winograd convolutions and fused CuTe DSL kernels, bf16 on CUDA. See [WinoVae](#winovae-the-wino-level). |
 | `off` | no | bit-identical | Reference diffusers decoder. |
 
 ```bash
@@ -61,8 +62,9 @@ stages:
   bit-identical to `F.silu` on the running toolkit; otherwise SiLU stays a
   separate operation. The startup log reports `fused_silu=...`.
 - Spatially sharded VAE decode (`--vae-parallel-mode spatial_shard_height` or
-  `spatial_shard_width`) is not combined with the fast path; the installer skips
-  the VAE and logs why. Tiled and tile-parallel decode work unchanged.
+  `spatial_shard_width`) is not combined with the `lossless` / `channels_last`
+  fast path; the installer skips the VAE and logs why. The `wino` level does
+  shard. Tiled and tile-parallel decode work unchanged.
 - The `channels_last` level changes the order in which cuDNN accumulates
   convolutions, so outputs differ from the reference in the last bits. Use
   `lossless` when bitwise reproducibility against diffusers matters.
@@ -79,6 +81,100 @@ stages:
   dominates the difference to the reference (about 1e-3). Set
   `torch.backends.cudnn.allow_tf32 = False` if full fp32 convolutions are
   required.
+
+## WinoVae: the `wino` level
+
+`--vae-fast-path wino` and `--vae-encode-fast-path wino` run the decoder and
+the encoder of a diffusers `AutoencoderKLWan` through WinoVae
+(`vllm_omni/diffusion/distributed/autoencoders/wino_vae/`), a Wan VAE
+reimplementation that shares the loaded VAE's parameters (no weight copy):
+
+- Every RMSNorm + SiLU (with the residual add and the neighbouring biases) is
+  one CuTe DSL kernel that writes straight into the next convolution's input.
+  The upsample gather, the shortcut adds, unpatchify + clamp and the attention
+  block are fused the same way.
+- The 3x3x3 causal convolutions run as Winograd: F(4,3) or F(2,3) along time,
+  folded into the norm kernel, and F(4x4, 3x3) in space on the larger levels.
+  The transformed data is stored in fp16. Space uses cuBLAS batched GEMMs on any
+  GPU and tcgen05 kernels on Blackwell (sm100), including a fused conv for the
+  256-channel level. The direct convolutions that remain use the cuDNN graph
+  API with the fastest plan per shape.
+- Each causal convolution keeps its two history frames in a frame buffer, so a
+  chunk's input window needs no copy.
+
+```bash
+vllm serve nvidia/Cosmos3-Nano --omni --vae-fast-path wino --vae-encode-fast-path wino
+```
+
+Requirements and behavior:
+
+- CUDA only, with the VAE loaded in bf16. `nvidia-cutlass-dsl` and
+  `cuda-python` come with vLLM on CUDA. On other platforms, or for an fp16 /
+  fp32 VAE, the component keeps its reference path and the reason is logged as
+  a warning.
+- Outputs are not bit-identical to diffusers. Against the fp32 reference they
+  are closer than `channels_last` (table below).
+- Installing converts that component's convolution weights to channels-last in
+  place, once. Calls that keep the diffusers path then run on those weights,
+  within tolerance of the reference.
+- WinoVae serves every inference call, batched ones included, except these,
+  which keep the diffusers path: a spatially tiled call (`--vae-use-tiling`
+  with a frame above the tile size; tiling is a memory setting WinoVae does not
+  implement), tile-parallel decode (`--vae-parallel-mode tile`), streamed chunk
+  decode (`decode_with_chunks`), and autograd.
+- Under `--vae-parallel-mode spatial_shard_height` / `spatial_shard_width`,
+  WinoVae itself is sharded over the VAE group, for decode and for encode. The
+  frames split into bands along height or width; only the border lines travel
+  between ranks, stored directly into the neighbours' buffers through symmetric
+  memory when the GPUs share NVLink, else over NCCL. The bands need not be
+  equal. Decode returns the video on rank 0 (the spatial-shard contract);
+  encode returns the latents on every rank.
+- The kernels compile on first use and are kept in flashinfer's on-disk cache,
+  so later processes load them. The engine's startup warmup compiles them for
+  pipelines that run it; for pipelines that skip it
+  (`dummy_run_num_frames = 0`), the first request pays the compilation (about
+  1 min cold for a 720p encode on B200). cuDNN plan choices are saved under
+  `$VLLM_CACHE_ROOT/vllm_omni/` (or `~/.cache/vllm_omni/`).
+
+Measured on B200, Cosmos3-Nano VAE, bf16, median of 5 calls
+(`benchmarks/diffusion/bench_wan_vae_levels.py` and `bench_wan_vae_sharded.py`:
+CUPTI kernel span, L2 flushed before each call, levels interleaved in one
+process). Decode inputs are random latents at the checkpoint's latent
+statistics; encode inputs are random pixels.
+
+| Workload | GPUs | `channels_last` | `wino` | Speedup | Rel. L2 vs fp32, `channels_last` / `wino` |
+| --- | --- | --- | --- | --- | --- |
+| Decode 1280x720, 189 frames | 1 | 2860 ms | 1325 ms | 2.16x | 4.64e-3 / 4.39e-3 |
+| Decode 832x480, 121 frames | 1 | 800 ms | 376 ms | 2.13x | 4.71e-3 / 4.45e-3 |
+| Encode 1280x720, 121 frames | 1 | 723 ms | 281 ms | 2.57x | 6.49e-3 / 4.72e-3 |
+| Encode 832x480, 61 frames (a real clip) | 1 | 162 ms | 63 ms | 2.57x | 5.96e-3 / 5.13e-3 |
+
+With two B200s under `spatial_shard_*`, where the `lossless` /
+`channels_last` fast path does not install and the reference spatial-shard path
+runs:
+
+| Workload | Reference sharded | `wino` sharded | Speedup |
+| --- | --- | --- | --- |
+| Decode 1280x720, 189 frames, `spatial_shard_height` | 3653 ms | 781 ms | 4.68x |
+| Decode 1280x720, 189 frames, `spatial_shard_width` | 3582 ms | 785 ms | 4.56x |
+| Encode 1280x720, 121 frames, `spatial_shard_height` | 708 ms | 158 ms | 4.49x |
+
+Compare the two-GPU `wino` decode (781 ms) with the one-GPU `channels_last`
+decode (2860 ms) for the gain over the fastest configuration without `wino`.
+
+```bash
+# One GPU: the levels side by side
+python benchmarks/diffusion/bench_wan_vae_levels.py --model /path/to/Cosmos3-Nano \
+    --fast-path channels_last,wino --op decode --size 1280x720 --frames 189
+
+# Two GPUs, spatially sharded
+torchrun --nproc-per-node 2 -m benchmarks.diffusion.bench_wan_vae_sharded \
+    --model /path/to/Cosmos3-Nano --split height --op decode --size 1280x720 --frames 189
+```
+
+Both benchmarks time with CUPTI and sample NVML telemetry:
+`pip install 'vllm-omni[bench-cupti]'` (or `uv pip install -e '.[bench-cupti]'`
+from a source checkout).
 
 ## Cosmos3 encoder
 
@@ -344,8 +440,11 @@ register_vae_fast_path(MyVaeFastPath())
 Every entry keeps the level contract: `lossless` must be bitwise identical to
 the reference forwards, and anything that changes values (a different
 attention kernel, `torch.compile`, a lower-precision weight copy) belongs to
-`channels_last` or must stay off. An entry that cannot honour a level reports
-it as not installed. `ctx.compile_allowed()` applies the DiT's compile
+`channels_last` or must stay off. An entry that changes the numerics in its own
+way can instead declare levels of its own (a `levels` attribute, as WinoVae's
+`wino`); only it serves them, and the shared levels keep their fast path.
+An entry that cannot honour a level reports it as not installed. A level that
+no fast path can serve on the platform is logged as a warning. `ctx.compile_allowed()` applies the DiT's compile
 precedence (`--enforce-eager` vetoes it, then the platform must support torch
 inductor), so an entry that compiles must check it. An install failure is
 logged and leaves that component on its reference forwards.
