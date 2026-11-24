@@ -60,12 +60,14 @@ from vllm_omni.entrypoints.openai.stage_params import (
     resolve_diffusion_sampling_params,
 )
 from vllm_omni.entrypoints.openai.utils import is_video_generation_pipeline, parse_lora_requests
+from vllm_omni.entrypoints.openai.video.generation.helpers import VideoRequestResources
 from vllm_omni.entrypoints.openai.video.proxy_ingress import ProxyIngress
 from vllm_omni.entrypoints.openai.video_api_utils import (
     FragmentedMP4VideoEncoder,
     StreamingVideoFormat,
     _resolve_audio_sample_rate,
     create_streaming_video_encoder,
+    decode_audio_url,
     decode_input_reference,
 )
 from vllm_omni.entrypoints.websocket import WebSocketTransport, receive_text_with_timeout
@@ -150,12 +152,13 @@ class OmniStreamingVideoOutputHandler:
         request_id = f"video_warmup-{uuid.uuid4().hex}"
         started = time.monotonic()
         complete = False
+        resources = VideoRequestResources()
 
         async def drain() -> None:
             frames = 0
             byte_count = 0
             async with aclosing(
-                self._stream_video_bytes(request, request_id, output_format, _SessionProgress())
+                self._stream_video_bytes(request, request_id, output_format, _SessionProgress(), resources)
             ) as stream:
                 async for chunk, metadata in stream:
                     frames += metadata["num_frames"]
@@ -171,6 +174,7 @@ class OmniStreamingVideoOutputHandler:
             if not complete:
                 with anyio.CancelScope(shield=True):
                     await self._abort_request(request_id)
+            resources.cleanup()
         logger.info("Streaming video startup warmup completed in %.2f seconds", time.monotonic() - started)
 
     async def handle_session(self, websocket: WebSocket) -> None:
@@ -193,6 +197,7 @@ class OmniStreamingVideoOutputHandler:
             return
         await websocket.accept()
 
+        resources = VideoRequestResources()
         request_id: str | None = None
         stop_event = asyncio.Event()
         send_lock = asyncio.Lock()
@@ -296,7 +301,7 @@ class OmniStreamingVideoOutputHandler:
             if proxy is not None:
                 await proxy.wait_for_bootstrap(stop_event, self._stall_timeout)
             stream = self._stream_video_bytes(
-                request, request_id, output_format, progress, stop_event=stop_event, proxy=proxy
+                request, request_id, output_format, progress, resources, stop_event=stop_event, proxy=proxy
             )
             async with aclosing(stream) as chunks:
                 async for chunk, metadata in chunks:
@@ -405,6 +410,7 @@ class OmniStreamingVideoOutputHandler:
                     await asyncio.gather(response_task, return_exceptions=True)
                 if request_id is not None and not generation_done:
                     await self._abort_request(request_id)
+                resources.cleanup()
 
     async def _handle_timeline(self, websocket: WebSocket, request: VideoGenerationRequest) -> None:
         from vllm_omni.diffusion.models.hy_nomas.processing_hy_nomas import normalize_request
@@ -1127,17 +1133,18 @@ class OmniStreamingVideoOutputHandler:
         request_id: str,
         output_format: StreamingVideoFormat,
         progress: _SessionProgress,
+        resources: VideoRequestResources,
         *,
         proxy: ProxyIngress | None = None,
         stop_event: asyncio.Event | None = None,
     ) -> AsyncGenerator[tuple[bytes, dict[str, Any]], None]:
         """Yield encoded video bytes from diffusion streaming outputs."""
         if stop_event is None:
-            prompt, gen_params, vp = await self._build_prompt_and_sampling_params(request)
+            prompt, gen_params, vp = await self._build_prompt_and_sampling_params(request, resources)
         else:
             if stop_event.is_set():
                 return
-            prep_task = asyncio.create_task(self._build_prompt_and_sampling_params(request))
+            prep_task = asyncio.create_task(self._build_prompt_and_sampling_params(request, resources))
             stop_task = asyncio.create_task(stop_event.wait())
             try:
                 done, _ = await asyncio.wait({prep_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
@@ -1172,6 +1179,7 @@ class OmniStreamingVideoOutputHandler:
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-stream-encoder")
         loop = asyncio.get_running_loop()
         close_future: Future[bytes] | None = None
+        received_video = False
 
         def close_encoder() -> bytes:
             try:
@@ -1186,9 +1194,19 @@ class OmniStreamingVideoOutputHandler:
                     raise RuntimeError(str(result.error))
                 if proxy is not None:
                     proxy.engine_ready.set()
+                # Request-mode emitters send a media-free terminal result
+                # after the last chunk. It closes the stream without encoding.
+                if (
+                    received_video
+                    and result.finished
+                    and not result.images
+                    and result.multimodal_output.get("video") is None
+                ):
+                    continue
                 encoded_chunks = await loop.run_in_executor(
                     executor, lambda: list(self._encode_generation_result(result, request_id, encoder))
                 )
+                received_video = True
                 for chunk, metadata in encoded_chunks:
                     if max_output_bytes is not None and len(chunk) > max_output_bytes:
                         raise ValueError("encoded streaming chunk exceeds streaming_pacing.max_output_bytes")
@@ -1249,8 +1267,9 @@ class OmniStreamingVideoOutputHandler:
     async def _build_prompt_and_sampling_params(
         self,
         request: VideoGenerationRequest,
+        resources: VideoRequestResources,
     ) -> tuple[OmniTextPrompt, OmniDiffusionSamplingParams, VideoParams]:
-        """Build text-only diffusion inputs for the streaming endpoint."""
+        """Build diffusion inputs for the streaming endpoint."""
         prompt: OmniTextPrompt = OmniTextPrompt(prompt=request.prompt)
         if request.negative_prompt is not None:
             prompt["negative_prompt"] = request.negative_prompt
@@ -1264,6 +1283,16 @@ class OmniStreamingVideoOutputHandler:
         input_image = await self._decode_image_reference(request, max_images=self._validate_reference_limits(request))
         if input_image is not None:
             prompt["multi_modal_data"] = {"image": input_image}
+
+        if request.audio_reference is not None:
+            try:
+                if isinstance(request.audio_reference, list):
+                    raise InvalidInputReferenceError("audio_reference must be a single audio reference.")
+                audio_path = await decode_audio_url(request.audio_reference.audio_url)
+            except InvalidInputReferenceError as exc:
+                raise HTTPException(HTTPStatus.BAD_REQUEST.value, detail=str(exc)) from exc
+            resources.add(audio_path)
+            prompt.setdefault("multi_modal_data", {})["audio"] = audio_path
 
         if vp.width is not None and vp.height is not None:
             gen_params.width = vp.width
