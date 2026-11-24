@@ -1007,11 +1007,9 @@ def test_spatial_winograd_conv_frame_dtypes(
 
 
 @spatial_op
-@pytest.mark.parametrize("pdl", [True, False])
 @pytest.mark.parametrize("cin_cout_hw_pairs", [(64, 256, 6, 12, 4), (128, 256, 9, 16, 2), (512, 512, 24, 40, 2)])
 def test_spatial_winograd_sm100_matches_reference(
     cin_cout_hw_pairs: tuple[int, int, int, int, int],
-    pdl: bool,
 ) -> None:
     from vllm_omni.diffusion.distributed.autoencoders.wino_vae.kernels.blackwell.spatial import (
         spatial_filters,
@@ -1033,11 +1031,9 @@ def test_spatial_winograd_sm100_matches_reference(
             for k in range(4)
         ]
     )
-    got = wino_spatial_conv(d, spatial_filters(g), h, w, pdl=pdl).float()
+    got = wino_spatial_conv(d, spatial_filters(g), h, w).float()
     rel = ((got - ref).norm() / ref.norm()).item()
     assert rel < 1e-2, f"rel_l2={rel:.2e}"
-    # The launch mode changes only the scheduling, not the arithmetic.
-    assert torch.equal(wino_spatial_conv(d, spatial_filters(g), h, w, pdl=not pdl).float(), got)
 
 
 @spatial_op
@@ -1062,7 +1058,7 @@ def test_spatial_winograd_sm100_fp16_six_components() -> None:
             for k in range(6)
         ]
     )
-    got = wino_spatial_conv(d, spatial_filters(g), h, w, pdl=False)
+    got = wino_spatial_conv(d, spatial_filters(g), h, w)
     assert got.dtype == torch.float16
     rel = ((got.float() - ref).norm() / ref.norm()).item()
     assert rel < 1e-2, f"rel_l2={rel:.2e}"
@@ -1227,12 +1223,10 @@ def test_spatial_winograd_fused_matches_reference(dtype: torch.dtype, cin_comps:
         ]
     )
     filters = fused_filters(winograd_weights(weight, order))
-    got = wino_spatial_conv_fused(d, filters, h, w, pdl=True)
+    got = wino_spatial_conv_fused(d, filters, h, w)
     assert got.dtype == dtype and got.shape == (comps, pairs, h * w, cout)
     rel = ((got.float() - ref).norm() / ref.norm()).item()
     assert rel < 1e-2, f"rel_l2={rel:.2e}"
-    # The launch mode changes only the scheduling, not the arithmetic.
-    assert torch.equal(wino_spatial_conv_fused(d, filters, h, w, pdl=False), got)
 
 
 def test_sm100_fused_needs_two_cin_chunks() -> None:

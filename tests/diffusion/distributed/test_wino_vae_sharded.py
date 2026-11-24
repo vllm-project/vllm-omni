@@ -96,14 +96,14 @@ def _worker(rank: int, world_size: int, port: int, split_dim: str, halo: str, sp
                 x = torch.randn(1, CONFIG["z_dim"], 5, *size, generator=gen).to("cuda", torch.bfloat16)
                 ref32 = reference.decode(x.float()).sample
                 single = model.decode(x, return_dict=False)[0].clone()
-                sharding = WinoVaeSharding(model, dist.group.WORLD, split_dim, halo=halo)
+                sharding = WinoVaeSharding(model, dist.group.WORLD, split_dim, _halo=halo)
                 got = sharding.decode(x)
                 align = 1
             else:
                 x = (torch.rand(1, 3, 9, *size, generator=gen) * 2 - 1).to("cuda", torch.bfloat16)
                 ref32 = reference.encode(x.float()).latent_dist.parameters
                 single = model._encode(x).clone()
-                sharding = WinoVaeSharding(model, dist.group.WORLD, split_dim, halo=halo)
+                sharding = WinoVaeSharding(model, dist.group.WORLD, split_dim, _halo=halo)
                 got = sharding.encode(x)
                 align = CONFIG["scale_factor_spatial"]
             sharding.release()

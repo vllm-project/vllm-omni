@@ -138,7 +138,7 @@ Requirements and behavior:
 
 Measured on B200, Cosmos3-Nano VAE, bf16, median of 5 calls
 (`benchmarks/diffusion/bench_wan_vae_levels.py` and `bench_wan_vae_sharded.py`:
-CUPTI kernel span, L2 flushed before each call, levels interleaved in one
+GPU kernel span, L2 flushed before each call, levels interleaved in one
 process). Decode inputs are random latents at the checkpoint's latent
 statistics; encode inputs are random pixels.
 
@@ -172,9 +172,7 @@ torchrun --nproc-per-node 2 -m benchmarks.diffusion.bench_wan_vae_sharded \
     --model /path/to/Cosmos3-Nano --split height --op decode --size 1280x720 --frames 189
 ```
 
-Both benchmarks time with CUPTI and sample NVML telemetry:
-`pip install 'vllm-omni[bench-cupti]'` (or `uv pip install -e '.[bench-cupti]'`
-from a source checkout).
+Both benchmarks time each call by its GPU span as `torch.profiler` records it.
 
 ## Cosmos3 encoder
 

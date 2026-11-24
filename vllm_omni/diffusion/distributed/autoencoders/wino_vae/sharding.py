@@ -41,12 +41,13 @@ class WinoVaeSharding:
     """``model`` (a WinoVae) sharded along ``split_dim`` ("height" / "width") over ``group``.
 
     Every rank of ``group`` calls :meth:`decode` / :meth:`encode` with the full input, at the same point; each
-    returns the full output on every rank. ``halo`` is how the border lines travel (see
+    returns the full output on every rank. The border lines travel as direct stores into the neighbours'
+    symmetric-memory buffers where the ranks can map each other's memory, else over NCCL (see
     :class:`~.wino_vae_shard.Shard`). The model stays sharded between calls; :meth:`release` returns it to whole
     frames.
     """
 
-    def __init__(self, model: WinoVae, group: dist.ProcessGroup, split_dim: str, halo: str = "auto") -> None:
+    def __init__(self, model: WinoVae, group: dist.ProcessGroup, split_dim: str, *, _halo: str = "auto") -> None:
         if split_dim not in ("height", "width"):
             raise ValueError(f"split_dim must be 'height' or 'width', got {split_dim!r}")
         self.model = model
@@ -60,7 +61,7 @@ class WinoVaeSharding:
             "h" if split_dim == "height" else "w",
             group,
             adjacent_groups(group),
-            halo=halo,
+            halo=_halo,
         )
 
     def _split(self, x: torch.Tensor, align: int) -> torch.Tensor:

@@ -52,16 +52,15 @@ def spatial_eligible(cin: int, cout: int, width: int) -> bool:
     return cin % 64 == 0 and cout % 256 == 0 and width % 4 == 0
 
 
-def wino_spatial_conv(d: torch.Tensor, u: torch.Tensor, height: int, width: int, *, pdl: bool) -> torch.Tensor:
+def wino_spatial_conv(d: torch.Tensor, u: torch.Tensor, height: int, width: int) -> torch.Tensor:
     """3x3 conv (padding 1) of the component inputs by their filters: ``D [components, pairs,
     H*W, Cin]`` (bf16 or fp16) -> ``M [components, pairs, H*W, Cout]`` (bias-free, in ``D``'s
-    dtype), ``u`` from :func:`spatial_filters`. ``width`` must be a multiple of 4. ``pdl``: launch
-    the GEMM with programmatic dependent launch."""
+    dtype), ``u`` from :func:`spatial_filters`. ``width`` must be a multiple of 4."""
     comps, pairs, positions, cin = d.shape
     cout = u.shape[2]
     x = d.view(comps * pairs, height, width, cin)
     y = torch.empty((comps * pairs, height, width, cout), dtype=d.dtype, device=d.device)
-    _run(x, u, y, comps, pairs, pdl)
+    _run(x, u, y, comps, pairs)
     return y.view(comps, pairs, positions, cout)
 
 
@@ -96,10 +95,10 @@ def _gemm_n_tile(tiles: int) -> int:
     return min(_GEMM_N_TILES, key=lambda n: (-(-tiles // n) * n, -n))
 
 
-def _gemm(a, b, c, n_tile: int, device: int, dtypes: tuple, pdl: bool):
+def _gemm(a, b, c, n_tile: int, device: int, dtypes: tuple):
     """The batched GEMM ``C[l] = A[l] B[l]^T`` (M = Cout, N = tiles, K = Cin, batched over the
     coordinates x components) on the static persistent schedule, compiled once per device, N
-    tile, dtypes and PDL choice."""
+    tile and dtypes."""
     import cutlass
     import cutlass.cute as cute
     import cutlass.utils as utils
@@ -109,7 +108,7 @@ def _gemm(a, b, c, n_tile: int, device: int, dtypes: tuple, pdl: bool):
         PersistentDenseGemmKernel,
     )
 
-    key = (device, n_tile, dtypes, pdl)
+    key = (device, n_tile, dtypes)
     fn = _gemms.get(key)
     if fn is None:
         max_clusters = utils.HardwareInfo().get_max_active_clusters(2)
@@ -118,14 +117,13 @@ def _gemm(a, b, c, n_tile: int, device: int, dtypes: tuple, pdl: bool):
             use_2cta_instrs=True,
             mma_tiler_mn=(256, n_tile),
             cluster_shape_mn=(2, 1),
-            use_pdl=pdl,
         )
         fn = cute.compile(op, a, b, c, max_clusters, make_fake_stream())
         _gemms[key] = fn
     return fn
 
 
-def _run(x: torch.Tensor, u: torch.Tensor, y: torch.Tensor, comps: int, pairs: int, pdl: bool) -> None:
+def _run(x: torch.Tensor, u: torch.Tensor, y: torch.Tensor, comps: int, pairs: int) -> None:
     from cutlass.cute.runtime import from_dlpack
 
     from ..common import current_stream
@@ -145,7 +143,7 @@ def _run(x: torch.Tensor, u: torch.Tensor, y: torch.Tensor, comps: int, pairs: i
     a = a.mark_layout_dynamic(leading_dim=1)
     b = b.mark_layout_dynamic(leading_dim=1)
     c = c.mark_layout_dynamic(leading_dim=0)
-    gemm = _gemm(a, b, c, _gemm_n_tile(tiles), dev.index, (u.dtype, v.dtype, m.dtype), pdl)
+    gemm = _gemm(a, b, c, _gemm_n_tile(tiles), dev.index, (u.dtype, v.dtype, m.dtype))
     gemm(a, b, c, stream)
     _transform("out", transforms.out_xform, [m, y], (frames, height, width, cout))(stream)
 
@@ -165,13 +163,10 @@ def fused_filters(g: list[torch.Tensor]) -> list[torch.Tensor]:
     return [fused_conv.prepare(gk.contiguous().to(torch.bfloat16)) for gk in g]
 
 
-def wino_spatial_conv_fused(
-    d: torch.Tensor, filters: list[torch.Tensor], height: int, width: int, *, pdl: bool
-) -> torch.Tensor:
+def wino_spatial_conv_fused(d: torch.Tensor, filters: list[torch.Tensor], height: int, width: int) -> torch.Tensor:
     """The fused F(2,3)-horizontal / direct-vertical 3x3 conv per component: ``D [components,
     pairs, H*W, Cin]`` (bf16 or fp16) -> ``M [components, pairs, H*W, 256]`` in ``D``'s dtype,
-    one stacked buffer (the consumer norm kernel reads the components at one stride).
-    ``pdl``: launch with programmatic dependent launch."""
+    one stacked buffer (the consumer norm kernel reads the components at one stride)."""
     from . import fused_conv
 
     comps, pairs, positions, cin = d.shape
@@ -179,5 +174,5 @@ def wino_spatial_conv_fused(
     y = torch.empty((comps, pairs, height, width, cout), dtype=d.dtype, device=d.device)
     x = d.view(comps, pairs, height, width, cin)
     for k in range(comps):
-        fused_conv.run_prepared(x[k], filters[k], y[k], pdl=pdl)
+        fused_conv.run_prepared(x[k], filters[k], y[k])
     return y.view(comps, pairs, positions, cout)

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Spatially sharded Wan VAE decode / encode at ``channels_last`` and ``wino``, timed with CUPTI on every rank.
+"""Spatially sharded Wan VAE decode / encode at ``channels_last`` and ``wino``, timed with ``torch.profiler``.
 
 Launch one process per GPU with ``torchrun``. Each level gets its own ``DistributedAutoencoderKLWan`` (the same
 weights) in ``spatial_shard_height`` / ``spatial_shard_width`` mode with the level installed through the registry,
 both resident. Rounds alternate the levels (rotating which goes first) with L2 flushed and a barrier before every
-call; a call's time is rank 0's GPU span (first kernel start to last kernel end, CUPTI activity records).
+call; a call's time is rank 0's GPU span (first kernel start to last kernel end, from ``torch.profiler``).
 
     torchrun --nproc-per-node 2 benchmarks/diffusion/bench_wan_vae_sharded.py --model /path/to/Cosmos3-Nano \\
         --split height --op decode --size 1280x720 --frames 189
@@ -22,7 +22,7 @@ from types import SimpleNamespace
 import torch
 import torch.distributed as dist
 
-from benchmarks.diffusion.bench_wan_vae_levels import Cupti, flush_l2, make_input, metrics, run_fn
+from benchmarks.diffusion.bench_wan_vae_levels import flush_l2, make_input, metrics, run_fn, span_us
 from vllm_omni.diffusion import vae_fast_path as vfp
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 from vllm_omni.diffusion.distributed.parallel_state import init_distributed_environment, initialize_model_parallel
@@ -76,7 +76,6 @@ def main() -> None:
         for level, vae in vaes.items():
             outputs[level] = run_fn(vae, args.op, x)().float().cpu()
     l2 = torch.empty(128 * 1024 * 1024 // 4, dtype=torch.float32, device=device)
-    cupti = Cupti()
     spans = {level: [] for level in LEVELS}
     with torch.inference_mode():
         for r in range(args.warmup + args.iters):
@@ -84,10 +83,9 @@ def main() -> None:
             for level in order:
                 flush_l2(l2)
                 dist.barrier()
-                span = cupti.span_us(run_fn(vaes[level], args.op, x))
+                span = span_us(run_fn(vaes[level], args.op, x))
                 if r >= args.warmup:
                     spans[level].append(span)
-    cupti.finalize()
 
     if rank == 0:
         reference = DistributedAutoencoderKLWan.from_pretrained(
@@ -100,7 +98,7 @@ def main() -> None:
         width, height = args.size.split("x")
         print(
             f"\n{args.op} {width}x{height} {args.frames} frames, {world}x {torch.cuda.get_device_name(device)}, "
-            f"spatial_shard_{args.split}, bf16, {args.iters} timed rounds, CUPTI span on rank 0"
+            f"spatial_shard_{args.split}, bf16, {args.iters} timed rounds, profiler GPU span on rank 0"
         )
         base_ms = statistics.median(spans[LEVELS[0]])
         for level in LEVELS:

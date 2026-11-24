@@ -1495,11 +1495,10 @@ def prepare(weight):
     return u.permute(2, 1, 0)
 
 
-def run_prepared(x, ut, y, *, pdl):
+def run_prepared(x, ut, y):
     """``y = conv3x3(x, weight)`` (padding 1) with ``ut`` from :func:`prepare`; x, y
     channels-last ``[N, H, W, C]`` (bf16 or fp16 x, y in its own dtype), shapes as accepted
-    by :func:`supports`; launches on the current torch stream, with programmatic dependent
-    launch when ``pdl`` (a compile-time choice: one compiled kernel per value)."""
+    by :func:`supports`; launches on the current torch stream."""
     n_img, h, w, cin = x.shape
     cout = ut.shape[0]
     assert supports(cin, cout, h, w)
@@ -1517,7 +1516,6 @@ def run_prepared(x, ut, y, *, pdl):
                 nslots,
                 x.dtype == torch.float16,
                 y.dtype == torch.float16,
-                pdl,
             ),
             from_dlpack(x, assumed_align=16, enable_tvm_ffi=True),
             from_dlpack(ut, assumed_align=16, enable_tvm_ffi=True),
@@ -1526,5 +1524,5 @@ def run_prepared(x, ut, y, *, pdl):
             options="--enable-tvm-ffi",
         )
 
-    key = ("conv", x.device, n_img, h, w, cin, cout, x.dtype, y.dtype, pdl)
+    key = ("conv", x.device, n_img, h, w, cin, cout, x.dtype, y.dtype)
     _compiled(key, compile_conv)(x, ut, y)

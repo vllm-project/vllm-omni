@@ -26,7 +26,7 @@ module falls back to the eager computation of ``WanVAE``.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, replace
 from typing import Any, Literal, TypeAlias
 
 import torch
@@ -94,51 +94,13 @@ from .wino_vae_shard import DirectFrames, Shard, push_border
 CacheEntry: TypeAlias = "torch.Tensor | WinoVaeCausalConv3d | Literal['Rep'] | None"
 
 
-@dataclass(frozen=True)
-class WinoVaeOptions:
-    """Run-time settings of a WinoVae model.
-
-    Frozen: the options are fixed for the model's lifetime. Build another model (with
-    ``dataclasses.replace`` for a variant) to run with different ones."""
-
-    # Pixel frames per encoder pass after the first one-frame pass. Must be a multiple of 4
-    # so every pass ends at the same temporal-downsampler parity. Larger passes give the
-    # convs more rows and fewer launches at the price of peak memory; from 8 frames up the
-    # deepest levels see frame pairs and take the Winograd pair path.
-    encoder_chunk_frames: int = 24
-    # Chunks a conv's frame buffer holds after its two causal-history frames before it wraps
-    # (the history moves to the front: a copy of two frames). Fewer chunks: less memory, more
-    # wraps. ``decode``'s ``temporal_chunk_size`` and ``encoder_chunk_frames`` move peak
-    # memory further.
-    frame_buffer_chunks: int = 4
-    # Spatially sharded runs: how the halo lines reach the neighbouring ranks. "direct": the
-    # norm kernels store the border lines straight into the neighbours' buffers (symmetric
-    # memory over NVLink) and one barrier per exchange replaces the pack copy, the NCCL
-    # send/receive and the unpack copy; "nccl": batched point-to-point sends; "auto":
-    # "direct" where the ranks can map each other's memory, else "nccl".
-    halo_exchange: Literal["auto", "nccl", "direct"] = "auto"
-
-    def __post_init__(self) -> None:
-        for name in ("encoder_chunk_frames", "frame_buffer_chunks"):
-            value = getattr(self, name)
-            if not isinstance(value, int) or isinstance(value, bool):
-                raise TypeError(f"{name} must be an int, got {value!r}")
-        if self.halo_exchange not in ("auto", "nccl", "direct"):
-            raise ValueError(f"halo_exchange must be 'auto', 'nccl' or 'direct', got {self.halo_exchange!r}")
-        if self.frame_buffer_chunks < 1:
-            raise ValueError(f"frame_buffer_chunks must be at least 1, got {self.frame_buffer_chunks!r}")
-        if self.encoder_chunk_frames < 4 or self.encoder_chunk_frames % 4:
-            raise ValueError(
-                f"encoder_chunk_frames must be a positive multiple of 4, got {self.encoder_chunk_frames!r}"
-            )
-
-    @classmethod
-    def from_dict(cls, values: dict[str, Any]) -> WinoVaeOptions:
-        valid = {field.name for field in fields(cls)}
-        unknown = set(values) - valid
-        if unknown:
-            raise ValueError(f"Unknown WinoVaeOptions: {sorted(unknown)}; valid: {sorted(valid)}")
-        return cls(**values)
+# Pixel frames per encoder pass after the first one-frame pass: a multiple of 4, so every pass ends at the same
+# temporal-downsampler parity. Longer passes give the convs more rows and fewer launches at the price of peak
+# memory; from 8 frames up the deepest levels see frame pairs and take the Winograd pair path.
+_ENCODER_CHUNK_FRAMES = 24
+# Chunks a conv's frame buffer holds after its two causal-history frames before it wraps (the history moves to the
+# front: a copy of two frames). Fewer chunks: less memory, more wraps.
+_FRAME_BUFFER_CHUNKS = 4
 
 
 # The decoder's narrow conv_out (256 -> 12 channels): beyond this many input frames torch's
@@ -503,12 +465,12 @@ _SPATIAL_KERNELS = {
     # Blackwell: the fused F(2,3)-horizontal / direct-vertical 256-output-channel conv.
     "fused": (
         lambda conv, order: sm100_spatial.fused_filters(conv._winograd_weights(order)),
-        lambda conv, d, u, h, w: sm100_spatial.wino_spatial_conv_fused(d, u, h, w, pdl=conv.pdl),
+        lambda conv, d, u, h, w: sm100_spatial.wino_spatial_conv_fused(d, u, h, w),
     ),
     # Blackwell: the F(4x4, 3x3) CuTe DSL pipeline.
     "sm100": (
         lambda conv, order: sm100_spatial.spatial_filters(conv._winograd_weights(order)),
-        lambda conv, d, u, h, w: sm100_spatial.wino_spatial_conv(d, u, h, w, pdl=conv.pdl),
+        lambda conv, d, u, h, w: sm100_spatial.wino_spatial_conv(d, u, h, w),
     ),
     # Any GPU: CuTe DSL transform kernels and cuBLAS batched GEMMs.
     "cublas": (
@@ -681,9 +643,6 @@ class WinoVaeCausalConv3d(WanCausalConv3d):
         # other conv runs through torch's cuDNN path.
         self.spatial_winograd = False
         self.cudnn_frontend = False
-        # Launch the Blackwell spatial convs (the fused conv and the GEMM) with programmatic
-        # dependent launch; off by default (see WinoVae.set_pdl).
-        self.pdl = False
         # The causal history of the frame-buffer path (see _FrameBuffer).
         self.frame_buffer = _FrameBuffer(in_channels)
         # Spatial sharding: this rank's slice and the halo exchanges (None: whole frames).
@@ -1880,11 +1839,6 @@ class WinoVae(WanVAE):
 
     The model and its inputs must be bf16 on CUDA (the fused kernels read and write bf16;
     ``encode`` / ``decode`` raise ``TypeError`` otherwise).
-
-    Beyond the ``AutoencoderKLWan`` interface: ``encode_mode(x)`` returns the posterior mean
-    directly, and ``fold_latent_affine(mean, std)`` folds the
-    latent de-normalization into ``post_quant_conv`` so ``decode`` takes the model's raw
-    latents.
     """
 
     _encoder_cls = WinoVaeEncoder3d
@@ -1893,17 +1847,8 @@ class WinoVae(WanVAE):
     # Spatial sharding (set_shard); a class default so the base constructor's clear_cache sees it.
     shard: Shard | None = None
 
-    def __init__(
-        self,
-        config: WanVAEConfig | dict[str, Any] | None = None,
-        options: WinoVaeOptions | dict[str, Any] | None = None,
-    ) -> None:
+    def __init__(self, config: WanVAEConfig | dict[str, Any] | None = None) -> None:
         super().__init__(config)
-        if options is None:
-            options = WinoVaeOptions()
-        if isinstance(options, dict):
-            options = WinoVaeOptions.from_dict(options)
-        self.options = options
         time_stages = sum(bool(s) for s in self.config.temperal_downsample)
         if self.config.scale_factor_temporal is not None and self.config.scale_factor_temporal != 2**time_stages:
             raise ValueError(
@@ -1914,9 +1859,8 @@ class WinoVae(WanVAE):
         self.decoder.conv_out.max_in_frames = _CONV_OUT_MAX_IN_FRAMES
         for module in self.modules():
             if isinstance(module, WinoVaeCausalConv3d):
-                module.frame_buffer.chunks = options.frame_buffer_chunks
-        self._folded_tail: dict[int | None, tuple[tuple, WinoVaeCausalConv3d]] = {}
-        self._post_quant_folded: tuple[torch.Tensor, torch.Tensor] | None = None
+                module.frame_buffer.chunks = _FRAME_BUFFER_CHUNKS
+        self._folded_tail: tuple[tuple, WinoVaeCausalConv3d] | None = None
 
     def _benchmark_convs(self, *, frames: int, encoder: bool) -> bool:
         """cuDNN autotuning for the encoder and image decodes, except on a spatial shard, where the heuristics'
@@ -1937,16 +1881,7 @@ class WinoVae(WanVAE):
                 (WinoVaeCausalConv3d, WinoVaeRMSNorm, WinoVaeResample, WinoVaeAttentionBlock),
             ):
                 module.shard = shard
-        self._folded_tail.clear()
-
-    def set_pdl(self, enabled: bool) -> None:
-        """Launch the Blackwell spatial convs (the fused 256-channel conv and the F(4x4, 3x3)
-        GEMM) with programmatic dependent launch (their prologue overlaps the previous kernel's
-        tail), or without it (the default). A compile-time choice per kernel: switching compiles
-        the other variant on its next use."""
-        for module in self.modules():
-            if isinstance(module, WinoVaeCausalConv3d):
-                module.pdl = enabled
+        self._folded_tail = None
 
     def clear_cache(self) -> None:
         if self.shard is not None:
@@ -1961,41 +1896,35 @@ class WinoVae(WanVAE):
                 f"{x.dtype} on {x.device} and weights {self.dtype}"
             )
 
-    def _encode(self, x: torch.Tensor, *, mode_only: bool = False) -> torch.Tensor:
+    def _encode(self, x: torch.Tensor) -> torch.Tensor:
         self._check_dtype(x)
         prev_benchmark = torch.backends.cudnn.benchmark
         torch.backends.cudnn.benchmark = self._benchmark_convs(encoder=True, frames=x.shape[2])
         try:
-            return self._encode_impl(x, mode_only=mode_only)
+            return self._encode_impl(x)
         finally:
             torch.backends.cudnn.benchmark = prev_benchmark
 
-    def _folded_tail_conv(self, rows: int | None) -> WinoVaeCausalConv3d:
-        """conv_out with quant_conv folded in: ``W' = Q A``, ``b' = Q a + q`` (composed in
-        fp32, rounded once to the model dtype); ``rows`` keeps only the first output
-        channels (the posterior mean) or all of them."""
+    def _folded_tail_conv(self) -> WinoVaeCausalConv3d:
+        """conv_out with quant_conv folded in: ``W' = Q A``, ``b' = Q a + q`` (composed in fp32, rounded once to the
+        model dtype). Rebuilt when either conv's weights change."""
         conv_out, quant = self.encoder.conv_out, self.quant_conv
-        key = (_stamp(conv_out.weight, conv_out.bias, quant.weight, quant.bias), rows)
-        cached = self._folded_tail.get(rows)
-        if cached is not None and cached[0] == key:
-            return cached[1]
+        key = _stamp(conv_out.weight, conv_out.bias, quant.weight, quant.bias)
+        if self._folded_tail is not None and self._folded_tail[0] == key:
+            return self._folded_tail[1]
         # Built outside inference mode even when called from it: the folded conv's weight
         # caches key on the tensor version counter, which inference tensors do not carry.
         with torch.inference_mode(False), torch.no_grad():
-            folded = self._build_folded_tail(conv_out, quant, rows)
-        self._folded_tail[rows] = (key, folded)
+            folded = self._build_folded_tail(conv_out, quant)
+        self._folded_tail = (key, folded)
         return folded
 
     @staticmethod
-    def _build_folded_tail(
-        conv_out: WinoVaeCausalConv3d, quant: WinoVaeCausalConv3d, rows: int | None
-    ) -> WinoVaeCausalConv3d:
+    def _build_folded_tail(conv_out: WinoVaeCausalConv3d, quant: WinoVaeCausalConv3d) -> WinoVaeCausalConv3d:
         q = quant.weight.detach().float().flatten(1)  # [2z, 2z]
         qb = quant.bias.detach().float() if quant.bias is not None else torch.zeros_like(q[:, 0])
         a = conv_out.weight.detach().float()  # [2z, Cin, 3, 3, 3]
         ab = conv_out.bias.detach().float() if conv_out.bias is not None else torch.zeros_like(q[:, 0])
-        if rows is not None:
-            q, qb = q[:rows], qb[:rows]
         w = torch.einsum("om,mikhw->oikhw", q, a)
         b = q @ ab + qb
         folded = WinoVaeCausalConv3d(
@@ -2031,7 +1960,7 @@ class WinoVae(WanVAE):
             memory_format=torch.channels_last_3d,
         )
 
-    def _encode_impl(self, x: torch.Tensor, *, mode_only: bool = False) -> torch.Tensor:
+    def _encode_impl(self, x: torch.Tensor) -> torch.Tensor:
         _, _, num_frame, _, _ = x.shape
 
         self.clear_cache()
@@ -2039,10 +1968,10 @@ class WinoVae(WanVAE):
             x = _patchify_channels_last(x, self.config.patch_size)
         x = _channels_last_3d_if_needed(x)
 
-        self.encoder.conv_out_override = self._folded_tail_conv(self.z_dim if mode_only else None)
+        self.encoder.conv_out_override = self._folded_tail_conv()
         # The first pass is one frame; every later pass is a multiple of four frames so the
         # stride-2 temporal downsamplers see chunk boundaries at the same parity each time.
-        step = self.options.encoder_chunk_frames
+        step = _ENCODER_CHUNK_FRAMES
         bounds = [(0, 1)] + [(start, min(start + step, num_frame)) for start in range(1, num_frame, step)]
         out_chunks: list[torch.Tensor] = []
         try:
@@ -2078,11 +2007,6 @@ class WinoVae(WanVAE):
             return (posterior,)
         return AutoencoderKLOutput(latent_dist=posterior)
 
-    def encode_mode(self, x: torch.Tensor) -> torch.Tensor:
-        """The posterior mean ``[B, z, T', H', W']`` of ``x`` without computing the
-        log-variance half (the same values as ``encode(x).latent_dist.mode()``)."""
-        return self._encode(x, mode_only=True)
-
     def _decode(
         self,
         z: torch.Tensor,
@@ -2109,33 +2033,6 @@ class WinoVae(WanVAE):
             out = unpatchify(out, patch_size=self.config.patch_size)
         return torch.clamp(_channels_last_3d_if_needed(out), min=-1.0, max=1.0)
 
-    def fold_latent_affine(self, latents_mean: torch.Tensor, latents_std: torch.Tensor) -> None:
-        """Fold the latent de-normalization into ``decode``: ``latents_mean`` and
-        ``latents_std`` are per-channel (``z_dim`` elements each); afterwards ``decode(z)``
-        behaves as ``decode(std * z + mean)`` until ``clear_latent_affine``. The registered
-        weights are unchanged (the folded tensors are plain attributes, not buffers), so call
-        this after loading, moving or casting the weights, and again after any such change."""
-        # P' = P diag(std), b' = P mean + b, composed in fp32 and rounded once to the weight dtype.
-        conv = self.post_quant_conv
-        with torch.inference_mode(False), torch.no_grad():
-            w = conv.weight.detach().float()  # [z, z, 1, 1, 1]
-            z = w.shape[0]
-            mean = latents_mean.detach().to(w.device, torch.float32).reshape(z)
-            std = latents_std.detach().to(w.device, torch.float32).reshape(z)
-            b = conv.bias.detach().float() if conv.bias is not None else torch.zeros(z, device=w.device)
-            folded_w = (w * std.view(1, z, 1, 1, 1)).to(conv.weight.dtype)
-            folded_b = (w.view(z, z) @ mean + b).to(conv.weight.dtype)
-        self._post_quant_folded = (folded_w, folded_b)
-
-    def clear_latent_affine(self) -> None:
-        self._post_quant_folded = None
-
-    def _post_quant(self, z: torch.Tensor) -> torch.Tensor:
-        if self._post_quant_folded is None:
-            return self.post_quant_conv(z)
-        w, b = self._post_quant_folded
-        return _channels_last_3d_if_needed(F.conv3d(z, w, b))
-
     def _use_fused_output(self, x: torch.Tensor) -> bool:
         return self.config.patch_size is not None and x.shape[0] == 1 and kernels_available()
 
@@ -2144,7 +2041,7 @@ class WinoVae(WanVAE):
     ) -> DecoderOutput | tuple[torch.Tensor]:
         _, _, num_frame, _, _ = z.shape
         z = _channels_last_3d_if_needed(z)
-        x = self._post_quant(z)
+        x = self.post_quant_conv(z)
         fused = self._use_fused_output(x)
         out: torch.Tensor | None = None
         frames_done = 0

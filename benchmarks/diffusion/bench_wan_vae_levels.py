@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Wan VAE decode / encode at each ``--fast-path`` level, timed with CUPTI, in one process on one GPU.
+"""Wan VAE decode / encode at each ``--fast-path`` level, timed with ``torch.profiler``, in one process on one GPU.
 
 Every level gets its own copy of the VAE (the same weights) and all of them stay resident. Each timed round runs one
 call per level, rotating which level goes first, with L2 flushed before every call, so clock and power drift land on
-every level alike. A call's time is its GPU span: first kernel start to last kernel end, from CUPTI activity records
-(not CUDA events), over the kernels launched by that call. ``--graph`` replays a captured CUDA graph per level
-instead of eager calls (levels whose call does not capture report it and run eagerly).
+every level alike. A call's time is its GPU span: first kernel start to last kernel end, over the device events
+``torch.profiler`` records for that call. ``--graph`` replays a captured CUDA graph per level instead of eager calls
+(levels whose call does not capture report it and run eagerly).
 
 Accuracy is against the same VAE in fp32 with the reference forwards (``off``), decoding the same latents and
 encoding the same pixels: relative L2 and PSNR.
@@ -25,22 +25,21 @@ import json
 import math
 import statistics
 import subprocess
-import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 
 import torch
 from diffusers.models.autoencoders import AutoencoderKLWan
+from torch.profiler import ProfilerActivity, profile
 
 from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import (
     install_wan_vae_encoder_fastpath,
     install_wan_vae_fastpath,
 )
-from vllm_omni.diffusion.distributed.autoencoders.wino_vae import entry as wino_entry
 from vllm_omni.diffusion.distributed.autoencoders.wino_vae.entry import install_wino_vae
 
-LEVELS = ("off", "lossless", "channels_last", "wino", "wino_pdl")
+LEVELS = ("off", "lossless", "channels_last", "wino")
 _L2_FLUSH_BYTES = 128 * 1024 * 1024
 
 
@@ -48,11 +47,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", required=True, help="Pipeline directory (the VAE is read from --subfolder)")
     parser.add_argument("--subfolder", default="vae")
-    parser.add_argument(
-        "--fast-path",
-        default="channels_last,wino",
-        help=f"Comma-separated levels of {LEVELS}; wino_pdl is wino with programmatic dependent launch on",
-    )
+    parser.add_argument("--fast-path", default="channels_last,wino", help=f"Comma-separated levels of {LEVELS}")
     parser.add_argument("--op", choices=("decode", "encode"), default="decode")
     parser.add_argument("--size", default="1280x720", help="Video WxH")
     parser.add_argument("--frames", type=int, default=189, help="Pixel frames (1 + 4k)")
@@ -76,10 +71,8 @@ def install(vae: AutoencoderKLWan, level: str, op: str) -> str | None:
     component = "decoder" if op == "decode" else "encoder"
     if level == "off":
         return None
-    if level in ("wino", "wino_pdl"):
+    if level == "wino":
         report = install_wino_vae(vae, component)
-        if report.installed:
-            vae.__dict__[wino_entry._ATTR].model.set_pdl(level == "wino_pdl")
     elif op == "decode":
         report = install_wan_vae_fastpath(vae, level=level)
     else:
@@ -126,114 +119,16 @@ def run_fn(vae: AutoencoderKLWan, op: str, x: torch.Tensor) -> Callable[[], torc
     return lambda: vae.encode(x).latent_dist.mode()
 
 
-class Cupti:
-    """Kernel activity records, collected per call. ``finalize`` once per process."""
-
-    def __init__(self) -> None:
-        from cupti import cupti
-
-        self.cupti = cupti
-        self.records: list[tuple[int, int, int]] = []  # (start, end, correlation id)
-        self.launches: list[tuple[int, int]] = []  # (start, correlation id)
-        self.kinds = (
-            cupti.ActivityKind.CONCURRENT_KERNEL,
-            cupti.ActivityKind.MEMCPY,
-            cupti.ActivityKind.MEMSET,
-            cupti.ActivityKind.RUNTIME,
-            cupti.ActivityKind.DRIVER,
-        )
-        for kind in self.kinds:
-            cupti.activity_enable(kind)
-        cupti.activity_register_callbacks(lambda: (8 * 1024 * 1024, 0), self._completed)
-
-    def _completed(self, activities) -> None:
-        device_kinds = self.kinds[:3]
-        for a in activities:
-            if a.kind in device_kinds:
-                self.records.append((a.start, a.end, a.correlation_id))
-            else:
-                self.launches.append((a.start, a.correlation_id))
-
-    def span_us(self, fn: Callable[[], object]) -> float:
-        """GPU span of the kernels ``fn`` launches."""
-        cupti = self.cupti
-        torch.accelerator.synchronize()
-        t0 = cupti.get_timestamp()
+def span_us(fn: Callable[[], object]) -> float:
+    """GPU span of the device work ``fn`` launches: first start to last end, from ``torch.profiler``."""
+    torch.accelerator.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
         fn()
         torch.accelerator.synchronize()
-        t1 = cupti.get_timestamp()
-        cupti.activity_flush_all(0)
-        ids = {cid for start, cid in self.launches if t0 <= start <= t1}
-        mine = [(s, e) for s, e, cid in self.records if cid in ids]
-        if not mine:
-            mine = [(s, e) for s, e, _ in self.records if t0 <= s and e <= t1]
-        self.records.clear()
-        self.launches.clear()
-        if not mine:
-            raise RuntimeError("CUPTI recorded no kernels for the call")
-        return (max(e for _, e in mine) - min(s for s, _ in mine)) / 1e3
-
-    def finalize(self) -> None:
-        for kind in self.kinds:
-            self.cupti.activity_disable(kind)
-        self.cupti.finalize()
-
-
-class Telemetry:
-    """SM clock, power and throttle reasons, sampled every 250 ms while a level's call runs."""
-
-    def __init__(self) -> None:
-        self.samples: dict[str, list[tuple[float, float, int]]] = {}
-        self._level: str | None = None
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        try:
-            import pynvml
-
-            pynvml.nvmlInit()
-            self._nvml = pynvml
-            self._handle = pynvml.nvmlDeviceGetHandleByIndex(torch.accelerator.current_device_index())
-        except Exception:  # noqa: BLE001 - telemetry is optional
-            self._nvml = None
-
-    def start(self) -> None:
-        if self._nvml is None:
-            return
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    def _run(self) -> None:
-        nvml, handle = self._nvml, self._handle
-        while not self._stop.wait(0.25):
-            level = self._level
-            if level is None:
-                continue
-            clock = nvml.nvmlDeviceGetClockInfo(handle, nvml.NVML_CLOCK_SM)
-            power = nvml.nvmlDeviceGetPowerUsage(handle) / 1000
-            reasons = nvml.nvmlDeviceGetCurrentClocksEventReasons(handle)
-            self.samples.setdefault(level, []).append((clock, power, reasons))
-
-    def during(self, level: str | None) -> None:
-        self._level = level
-
-    def stop(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join()
-
-    def summary(self, level: str) -> dict:
-        samples = self.samples.get(level, [])
-        if not samples:
-            return {}
-        reasons = 0
-        for *_, r in samples:
-            reasons |= r
-        return {
-            "sm_clock_mhz_median": statistics.median(s[0] for s in samples),
-            "power_w_median": statistics.median(s[1] for s in samples),
-            "clock_event_reasons": hex(reasons),
-            "samples": len(samples),
-        }
+    events = [e for e in prof.events() if e.device_type.name == "CUDA"]
+    if not events:
+        raise RuntimeError("torch.profiler recorded no device work for the call")
+    return max(e.time_range.end for e in events) - min(e.time_range.start for e in events)
 
 
 def flush_l2(buffer: torch.Tensor) -> None:
@@ -310,22 +205,15 @@ def main() -> None:
         torch.accelerator.synchronize()
 
     l2 = torch.empty(_L2_FLUSH_BYTES // 4, dtype=torch.float32, device=device)
-    telemetry = Telemetry()
-    telemetry.start()
-    cupti = Cupti()
     spans: dict[str, list[float]] = {level: [] for level in args.levels}
     with torch.inference_mode():
         for round_index in range(args.warmup + args.iters):
             order = args.levels[round_index % len(args.levels) :] + args.levels[: round_index % len(args.levels)]
             for level in order:
                 flush_l2(l2)
-                telemetry.during(level)
-                span = cupti.span_us(calls[level])
-                telemetry.during(None)
+                span = span_us(calls[level])
                 if round_index >= args.warmup:
                     spans[level].append(span)
-    cupti.finalize()
-    telemetry.stop()
     peak_gib = torch.accelerator.max_memory_allocated(device) / 2**30
 
     accuracy: dict[str, dict[str, float]] = {}
@@ -345,18 +233,17 @@ def main() -> None:
     width, height = args.size.split("x")
     print(
         f"\n{args.op} {width}x{height} {args.frames} frames, {gpu}, bf16, sha {git_sha()}, "
-        f"{'graph' if args.graph else 'eager'}, {args.iters} timed rounds (interleaved, L2 flushed), CUPTI span"
+        f"{'graph' if args.graph else 'eager'}, {args.iters} timed rounds (interleaved, L2 flushed), profiler GPU span"
     )
     baseline = args.levels[0]
     base_ms = statistics.median(spans[baseline])
     header = f"{'level':14} {'median ms':>9} {'min ms':>9} {'max ms':>9} {'vs ' + baseline:>12} {'first ms':>9}"
-    header += f" {'rel L2 fp32':>12} {'PSNR dB':>8} {'SM MHz':>7} {'W':>6}"
+    header += f" {'rel L2 fp32':>12} {'PSNR dB':>8}"
     print(header)
     rows = []
     for level in args.levels:
         times = spans[level]
         median = statistics.median(times)
-        tel = telemetry.summary(level)
         acc = accuracy.get(level, {})
         row = {
             "level": level,
@@ -366,19 +253,15 @@ def main() -> None:
             "speedup_vs_" + baseline: base_ms / median,
             "first_call_ms": first_ms[level],
             **acc,
-            **tel,
             "note": notes.get(level),
         }
         rows.append(row)
         print(
             f"{level:14} {fmt_ms(median)} {fmt_ms(min(times))} {fmt_ms(max(times))} {base_ms / median:11.2f}x "
-            f"{first_ms[level]:9.0f} {acc.get('rel_l2', float('nan')):12.2e} {acc.get('psnr_db', float('nan')):8.1f} "
-            f"{tel.get('sm_clock_mhz_median', float('nan')):7.0f} {tel.get('power_w_median', float('nan')):6.0f}"
+            f"{first_ms[level]:9.0f} {acc.get('rel_l2', float('nan')):12.2e} {acc.get('psnr_db', float('nan')):8.1f}"
         )
     for level, note in notes.items():
         print(f"  {level}: {note}")
-    reasons = {level: telemetry.summary(level).get("clock_event_reasons") for level in args.levels}
-    print(f"  clock event reasons (OR over samples): {reasons}")
     print(f"  peak allocated (all levels resident): {peak_gib:.2f} GiB")
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
