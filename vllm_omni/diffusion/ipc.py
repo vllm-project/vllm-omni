@@ -210,7 +210,7 @@ def _new_shm_array(
 ) -> tuple[shared_memory.SharedMemory, np.ndarray, dict[str, Any]]:
     nbytes = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
     if shm is None:
-        shm = _allocate_shm(nbytes)
+        shm = _allocate_shm(max(nbytes, 1))
     array = np.ndarray(shape, dtype=dtype, buffer=shm.buf[:nbytes])
     handle = {
         "name": shm.name,
@@ -500,7 +500,10 @@ def _pack_tensor_if_large(
         storage_bytes = val.untyped_storage().nbytes()
     except Exception:
         storage_bytes = view_bytes
-    if max(view_bytes, storage_bytes) > _SHM_TENSOR_THRESHOLD:
+    # Side-stream output must materialize even small device tensors here.
+    # Otherwise MessageQueue pickling performs their D2H on the default
+    # stream, potentially waiting for the next batch's queued compute.
+    if max(view_bytes, storage_bytes) > _SHM_TENSOR_THRESHOLD or (d2h_stream is not None and val.device.type != "cpu"):
         return _tensor_to_shm(val, d2h_stream=d2h_stream, created=created, enable_registered_shm=enable_registered_shm)
     if val.device.type != "cpu":
         from vllm_omni.platforms import current_omni_platform
@@ -760,8 +763,9 @@ def pack_diffusion_output_shm(
     ``RunnerOutput`` objects in ``.runner_outputs``, or a DP-tagged dict
     ``{"dp_rank": int, "output": DiffusionOutput}`` used by DP multi-concurrency.
 
-    If *d2h_stream* is provided, D2H copies use that stream (non-blocking on
-    the default stream).  The caller must synchronize *d2h_stream* afterward.
+    If *d2h_stream* is provided, all device tensors (including those below
+    the size threshold) use that stream so queue serialization cannot copy
+    them on the default stream. The caller must synchronize it afterward.
 
     ``enable_registered_shm`` opts explicitly identified video tensors into
     direct CUDA-to-SHM transfer and borrowed CPU views. Other payloads, and
