@@ -94,7 +94,7 @@ def _worker(rank, device_type, offload_mode, init_method):
 
             def configuration(degree):
                 return SimpleNamespace(
-                    **{**common, "parallel_config": DiffusionParallelConfig(ulysses_degree=degree)},
+                    **{**common, "parallel_config": DiffusionParallelConfig(ulysses_degree=degree, data_parallel_size=1)},
                     num_gpus=degree,
                     tf_model_config=model_config,
                     enforce_eager=True,

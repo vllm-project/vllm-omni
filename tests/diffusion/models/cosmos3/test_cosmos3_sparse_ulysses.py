@@ -63,7 +63,7 @@ def test_sparse_head_shards_and_padding_on_one_gpu(monkeypatch):
 
     def executor(degree):
         config = SimpleNamespace(
-            parallel_config=DiffusionParallelConfig(ulysses_degree=degree),
+            parallel_config=DiffusionParallelConfig(ulysses_degree=degree, data_parallel_size=1),
             diffusion_attention_config=AttentionConfig(default=sparse_spec()),
             diffusion_kv_cache_dtype=None,
         )
@@ -229,7 +229,7 @@ def _worker(rank, offload_mode, init_method, degree=2):
 
             def configuration(degree):
                 return SimpleNamespace(
-                    **{**common, "parallel_config": DiffusionParallelConfig(ulysses_degree=degree)},
+                    **{**common, "parallel_config": DiffusionParallelConfig(ulysses_degree=degree, data_parallel_size=1)},
                     num_gpus=degree,
                     tf_model_config=model_config,
                     enforce_eager=True,
