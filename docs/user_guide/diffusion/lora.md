@@ -21,6 +21,50 @@ not supported by this generic path.
 For adapter-only RL updates and memory/validation requirements, see
 [engine-side LoRA merge](../weight_transfer.md#engine-side-lora-merge).
 
+### Fixed startup fusion before quantization (MiniMax-H3)
+
+Set `--lora-backend peft --lora-application startup-merge` with one `--lora-path`
+and a finite `--lora-scale`. Use a native H3 pipeline, an original floating
+checkpoint and one partition (`--task-type fl2va` or `ref2va`). With separately
+launched split stages, configure the adapter on the DiT process or its deploy
+stage. Frontend-only `--stage-id none` rejects the top-level flags.
+
+Startup normalizes the base QKV and MLP layout, applies
+`lora_scale * target_scaling * (B @ A)` in FP32, and casts once to the target
+weight dtype before TP or online quantization. PEFT scaling follows the loaded
+adapter, including `alpha/r` and rsLoRA's `alpha/sqrt(r)`. Ascend performs the
+FP32 update in 4,096-row tiles on the layer's load device and then calls the
+existing loader on that device. Other backends perform CPU fusion.
+
+```bash
+--lora-backend peft \
+--lora-application startup-merge \
+--lora-path /path/to/minimax_h3_flashgen.safetensors \
+--lora-scale 1.0 \
+--diffusion-quantization-config '{"transformer":{"method":"mxfp8"}}'
+```
+
+Requests omit `lora`. Change the fixed adapter or scale by restarting. Native
+FlashGen, LightX2V Turbo, and Pika Flex Turbo keep their task, schedule and sampling constraints. Standard
+split deployments leave the request-mode step count unset for native schedules.
+Step execution, including H3 streaming output, uses a 50-step admission default
+unless a step count is configured. Set the adapter's required count when it differs.
+
+Pass the published Pika Flex Turbo filename or a directory containing just that file;
+its name selects the partition, step count and flow shifts. PEFT directories use
+`adapter_config.json` and A/B factors with native or Diffusers H3 target names. PEFT bias, `modules_to_save`, PiSSA, aLoRA, prequantized
+and already fused checkpoints, HSDP, sleep mode, shared backbones, weight transfer,
+and Host Weight Runtime are unsupported. Request-mode DLO uses the ordinary
+loader. Module and layer offload can select the text encoder alone. Startup
+fusion skips original-weight AdaLN sidecars.
+
+On eight Ascend 950PR NPUs with online DiT MXFP8, a four-step FlashGen run
+generated 15-second, 1344x768 videos in 18.020 s with runtime LoRA and 16.326 s
+with startup fusion (median of three requests after two warmups). Rank 0's
+peak reserved memory during these requests was 59,304 MiB and 57,986 MiB,
+respectively. The [per-request records](https://github.com/vllm-project/vllm-omni/pull/11494)
+include both revisions, request IDs, seeds, and timings.
+
 ## LoRA Adapter Format
 
 ### PEFT (Parameter-Efficient Fine-Tuning) format (default)
@@ -385,16 +429,18 @@ MiniMax-H3 supports the following few-step mechanisms:
   derives the total step count from the request before the adapter schedule is
   known.
 
-FlashGen native adapters require `--lora-application runtime` (the default).
+FlashGen native adapters support `--lora-application runtime` (the default)
+and `startup-merge`.
 The loader rejects `merged` application before reading adapter tensors,
 because a globally merged policy does not select the adapter-declared schedule
 or validate its request contract. Native adapters cannot be stacked with other
 active adapters, including cold-loaded sources that are used transiently
 for composition without entering the adapter cache.
 
-Native v2 FL2VA/Ref2VA exports require request `scale=1.0`, `flow_shift=12`
-and `audio_flow_shift=3`. A zero scale disables the adapter and its sampling
-constraints. See the [MiniMax-H3 recipe](gh-file:recipes/MiniMaxAI/MiniMax-H3.md#flashgen-native-lora)
+Native v2 FL2VA/Ref2VA exports require scale 1.0, `flow_shift=12`
+and `audio_flow_shift=3`. Set the scale in the request for runtime adapters
+or through `--lora-scale` for startup fusion. A zero scale disables the adapter
+and its sampling constraints. See the [MiniMax-H3 recipe](gh-file:recipes/MiniMaxAI/MiniMax-H3.md#flashgen-native-lora)
 for base partitions and the validated conditioning scope.
 
 Native artifacts also declare `qkv_layout=grouped`. The H3 loader reorders fused
