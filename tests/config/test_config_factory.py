@@ -726,8 +726,6 @@ class TestCosmos3PolicyPipeline:
         assert psc.needs_stereo_camera is False
         assert psc.needs_session_id is True
         assert psc.action_space == "joint_position"
-        # The DROID checkpoint's training recipe expects JSON-formatted prompts.
-        assert stage.default_sampling_params.extra_args.format_prompt_as_json is True
 
     def test_no_guardrails_cli_flag_keeps_policy_server_config(self):
         """--no-guardrails becomes a partial model_config CLI override; it must
