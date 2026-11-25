@@ -101,6 +101,38 @@ def _sm_count(device: int) -> int:
     return torch.cuda.get_device_properties(device).multi_processor_count
 
 
+@functools.cache
+def _max_shared_bytes(device: int) -> int:
+    """Dynamic shared memory one block may use on ``device`` (the opt-in limit: 227 KiB on H100 / B200, 99 KiB on
+    L4)."""
+    props = torch.cuda.get_device_properties(device)
+    return int(getattr(props, "shared_memory_per_block_optin", props.shared_memory_per_block))
+
+
+def winograd_order_fits(order: int, channels: int, device: torch.device) -> bool:
+    """Whether the temporal Winograd norm of ``order`` on ``channels`` channels fits ``device``'s shared memory per
+    block (its frame ring grows with the order)."""
+    if device.type != "cuda" or channels % _VEC:
+        return False
+    lanes, k = row_layout(channels, fold_single=True)
+    probe = Variant(
+        fp16_winograd=False,
+        order=order,
+        lanes=lanes,
+        k=k,
+        reference=False,
+        has_bias=False,
+        has_in_bias=False,
+        has_residual=False,
+        in_wino=False,
+        mid=MID_NORM_SILU,
+        out=OUT_WINOGRAD,
+        padded=False,
+    )
+    index = device.index if device.index is not None else torch.accelerator.current_device_index()
+    return probe.shared_bytes(channels) <= _max_shared_bytes(index)
+
+
 def row_layout(channels: int, fold_single: bool = True) -> tuple[int, int]:
     """The lane layout of one channel row: ``(lanes, k)`` with ``lanes`` a power of two in
     1..32 and ``k`` 16-byte vectors per lane, ``lanes * k * 8 == channels``. ``channels`` must
@@ -334,7 +366,7 @@ def wino_norm_silu(
     products_geometry, inputs_geometry, positions, height, width = _wino_layout(
         x, m, products_geometry, inputs_geometry
     )
-    src = x if x is not None else m[0]
+    src = _frames_source(x, m)
     channels = src.shape[-1]
     _check_frames(frames, positions, channels, order, x, residual, cache, m)
     device = src.device.index
@@ -398,6 +430,15 @@ def wino_norm_silu(
         out_geo=inputs_geometry,
     )
     return out_sum, y_tail, d
+
+
+def _frames_source(x: torch.Tensor | None, m: list[torch.Tensor] | None) -> torch.Tensor:
+    """The tensor that fixes the device, positions and channels of a call: ``x``, else the
+    first product (the callers have checked that exactly one is given)."""
+    if x is not None:
+        return x
+    assert m is not None
+    return m[0]
 
 
 def _check_wino_operands(
@@ -479,10 +520,11 @@ def _wino_layout(
         inputs_geometry = None
     if products_geometry is not None and x is not None:
         raise ValueError("products_geometry applies to the products")
-    src = x if x is not None else m[0]
+    src = _frames_source(x, m)
     if products_geometry is not None:
         positions = products_geometry.height * products_geometry.width
-        if m[0].shape[1] != products_geometry.frame:
+        # x is None here: src is the first product.
+        if src.shape[1] != products_geometry.frame:
             raise ValueError("the products do not match products_geometry")
     else:
         positions = src.shape[1]
@@ -622,7 +664,7 @@ def add_bias_and_residual(
             raise TypeError(f"{name} must be bf16 (the kernel reads bf16 rows), got {t.dtype}")
     if m is not None and m[0].dtype not in (torch.bfloat16, torch.float16):
         raise TypeError(f"m must be bf16 or fp16, got {m[0].dtype}")
-    src = x if x is not None else m[0]
+    src = _frames_source(x, m)
     channels = src.shape[2]
     order, m_ptr, stride = _products_layout(m, frames) if m is not None else (1, 0, 0)
     _check_frames(frames, height * width, channels, order, x, residual, None, m)
@@ -681,7 +723,9 @@ def _check_rows(**tensors: torch.Tensor | None) -> None:
     for name, t in tensors.items():
         if t is not None and t.dtype is not torch.bfloat16:
             raise TypeError(f"{name} must be bf16 (the kernel reads bf16 rows), got {t.dtype}")
-    if tensors["x"].shape[1] % _VEC:
+    x = tensors["x"]
+    assert x is not None
+    if x.shape[1] % _VEC:
         raise ValueError("channels must be a multiple of 8")
 
 
@@ -712,11 +756,12 @@ def _add_input_geometry(
         raise ValueError("exactly one of x and m")
     if geometry is not None and geometry.identity:
         geometry = None
+    src = _frames_source(x, m)
+    # With x None, src is the first product.
     if geometry is not None and (
-        x is not None or (geometry.height, geometry.width) != (height, width) or m[0].shape[1] != geometry.frame
+        x is not None or (geometry.height, geometry.width) != (height, width) or src.shape[1] != geometry.frame
     ):
         raise ValueError("products_geometry must describe the products' frames")
-    src = x if x is not None else m[0]
     if geometry is None and src.shape[1] != height * width:
         raise ValueError("height * width must equal the position count")
     return geometry

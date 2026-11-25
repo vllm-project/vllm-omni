@@ -5,9 +5,10 @@
 Launch one process per GPU with ``torchrun``. Each level gets its own ``DistributedAutoencoderKLWan`` (the same
 weights) in ``spatial_shard_height`` / ``spatial_shard_width`` mode with the level installed through the registry,
 both resident. Rounds alternate the levels (rotating which goes first) with L2 flushed and a barrier before every
-call; a call's time is rank 0's GPU span (first kernel start to last kernel end, from ``torch.profiler``).
+call; a call's time is rank 0's GPU span (first kernel start to last kernel end, from ``torch.profiler``). A level's
+peak memory is the most one call allocates on rank 0 above what was allocated before it.
 
-    torchrun --nproc-per-node 2 benchmarks/diffusion/bench_wan_vae_sharded.py --model /path/to/Cosmos3-Nano \\
+    torchrun --nproc-per-node 2 -m benchmarks.diffusion.bench_wan_vae_sharded --model /path/to/Cosmos3-Nano \\
         --split height --op decode --size 1280x720 --frames 189
 """
 
@@ -17,13 +18,21 @@ import argparse
 import copy
 import os
 import statistics
-from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
 
-from benchmarks.diffusion.bench_wan_vae_levels import flush_l2, make_input, metrics, run_fn, span_us
+from benchmarks.diffusion.bench_wan_vae_levels import (
+    call_peak_gib,
+    environment,
+    flush_l2,
+    make_input,
+    metrics,
+    run_fn,
+    span_us,
+)
 from vllm_omni.diffusion import vae_fast_path as vfp
+from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 from vllm_omni.diffusion.distributed.parallel_state import init_distributed_environment, initialize_model_parallel
 from vllm_omni.platforms import current_omni_platform
@@ -66,7 +75,7 @@ def main() -> None:
         pipeline.vae = vae
         key = "vae_fast_path" if args.op == "decode" else "vae_encode_fast_path"
         other = "vae_encode_fast_path" if args.op == "decode" else "vae_fast_path"
-        config = SimpleNamespace(**{key: level, other: "off"})
+        config = OmniDiffusionConfig(**{key: level, other: "off"})
         vfp.apply_vae_fast_paths(pipeline, config, platform=current_omni_platform)
         vaes[level] = vae
     del base
@@ -86,8 +95,13 @@ def main() -> None:
                 span = span_us(run_fn(vaes[level], args.op, x))
                 if r >= args.warmup:
                     spans[level].append(span)
+        peaks = {}
+        for level in LEVELS:
+            dist.barrier()
+            peaks[level] = call_peak_gib(run_fn(vaes[level], args.op, x), device)
 
     if rank == 0:
+        env = environment(args.model, args.subfolder)
         reference = DistributedAutoencoderKLWan.from_pretrained(
             args.model, subfolder=args.subfolder, torch_dtype=torch.float32
         ).to(device)
@@ -100,14 +114,15 @@ def main() -> None:
             f"\n{args.op} {width}x{height} {args.frames} frames, {world}x {torch.cuda.get_device_name(device)}, "
             f"spatial_shard_{args.split}, bf16, {args.iters} timed rounds, profiler GPU span on rank 0"
         )
+        print("  " + ", ".join(f"{k} {v}" for k, v in env.items()))
         base_ms = statistics.median(spans[LEVELS[0]])
         for level in LEVELS:
             med = statistics.median(spans[level])
             acc = metrics(outputs[level], expected)
             lo, hi = min(spans[level]) / 1e3, max(spans[level]) / 1e3
             print(
-                f"{level:14} {med / 1e3:9.1f} ms  (min {lo:.1f}, max {hi:.1f})"
-                f"  {base_ms / med:5.2f}x  rel L2 fp32 {acc['rel_l2']:.2e}  PSNR {acc['psnr_db']:.1f} dB"
+                f"{level:14} {med / 1e3:9.1f} ms  (min {lo:.1f}, max {hi:.1f})  {base_ms / med:5.2f}x  "
+                f"peak {peaks[level]:.2f} GiB  rel L2 fp32 {acc['rel_l2']:.2e}  PSNR {acc['psnr_db']:.1f} dB"
             )
     dist.barrier()
 

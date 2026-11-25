@@ -8,6 +8,9 @@ every level alike. A call's time is its GPU span: first kernel start to last ker
 ``torch.profiler`` records for that call. ``--graph`` replays a captured CUDA graph per level instead of eager calls
 (levels whose call does not capture report it and run eagerly).
 
+A level's peak memory is the most a single call of it allocates above what was allocated before the call (its
+activations and workspaces; the weights are resident before it).
+
 Accuracy is against the same VAE in fp32 with the reference forwards (``off``), decoding the same latents and
 encoding the same pixels: relative L2 and PSNR.
 
@@ -21,6 +24,8 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
+import importlib.metadata
 import json
 import math
 import statistics
@@ -163,6 +168,43 @@ def git_sha() -> str:
         return "unknown"
 
 
+def environment(model: str, subfolder: str) -> dict[str, str]:
+    """What a result depends on besides the workload: the code, the libraries and the checkpoint."""
+    versions = {}
+    for package in ("torch", "diffusers", "vllm", "nvidia-cutlass-dsl", "nvidia-cudnn-frontend"):
+        try:
+            versions[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            versions[package] = "not installed"
+    config = Path(model) / subfolder / "config.json"
+    weights = sorted((Path(model) / subfolder).glob("*.safetensors"))
+    digest = hashlib.sha256()
+    for path in [config, *weights]:
+        if path.is_file():
+            # The name, size and first MiB identify a checkpoint file without reading all of it.
+            digest.update(path.name.encode())
+            digest.update(str(path.stat().st_size).encode())
+            with path.open("rb") as f:
+                digest.update(f.read(1 << 20))
+    return {
+        "sha": git_sha(),
+        **versions,
+        "cuda": str(torch.version.cuda),
+        "cudnn": str(torch.backends.cudnn.version()),
+        "checkpoint": f"{model}/{subfolder} ({digest.hexdigest()[:12]})",
+    }
+
+
+def call_peak_gib(fn: Callable[[], object], device: torch.device) -> float:
+    """The most ``fn`` allocates on ``device`` above what was allocated before it, in GiB."""
+    torch.accelerator.synchronize()
+    before = torch.accelerator.memory_allocated(device)
+    torch.accelerator.reset_peak_memory_stats(device)
+    fn()
+    torch.accelerator.synchronize()
+    return (torch.accelerator.max_memory_allocated(device) - before) / 2**30
+
+
 def fmt_ms(us: float) -> str:
     return f"{us / 1e3:9.1f}"
 
@@ -214,7 +256,8 @@ def main() -> None:
                 span = span_us(calls[level])
                 if round_index >= args.warmup:
                     spans[level].append(span)
-    peak_gib = torch.accelerator.max_memory_allocated(device) / 2**30
+        peaks = {level: call_peak_gib(run_fn(vae, args.op, x), device) for level, vae in vaes.items()}
+    env = environment(args.model, args.subfolder)
 
     accuracy: dict[str, dict[str, float]] = {}
     if not args.no_accuracy:
@@ -232,13 +275,14 @@ def main() -> None:
     gpu = torch.cuda.get_device_name(device)
     width, height = args.size.split("x")
     print(
-        f"\n{args.op} {width}x{height} {args.frames} frames, {gpu}, bf16, sha {git_sha()}, "
+        f"\n{args.op} {width}x{height} {args.frames} frames, {gpu}, bf16, "
         f"{'graph' if args.graph else 'eager'}, {args.iters} timed rounds (interleaved, L2 flushed), profiler GPU span"
     )
+    print("  " + ", ".join(f"{k} {v}" for k, v in env.items()))
     baseline = args.levels[0]
     base_ms = statistics.median(spans[baseline])
     header = f"{'level':14} {'median ms':>9} {'min ms':>9} {'max ms':>9} {'vs ' + baseline:>12} {'first ms':>9}"
-    header += f" {'rel L2 fp32':>12} {'PSNR dB':>8}"
+    header += f" {'peak GiB':>9} {'rel L2 fp32':>12} {'PSNR dB':>8}"
     print(header)
     rows = []
     for level in args.levels:
@@ -252,17 +296,18 @@ def main() -> None:
             "max_us": max(times),
             "speedup_vs_" + baseline: base_ms / median,
             "first_call_ms": first_ms[level],
+            "call_peak_gib": peaks[level],
             **acc,
             "note": notes.get(level),
         }
         rows.append(row)
         print(
             f"{level:14} {fmt_ms(median)} {fmt_ms(min(times))} {fmt_ms(max(times))} {base_ms / median:11.2f}x "
-            f"{first_ms[level]:9.0f} {acc.get('rel_l2', float('nan')):12.2e} {acc.get('psnr_db', float('nan')):8.1f}"
+            f"{first_ms[level]:9.0f} {peaks[level]:9.2f} {acc.get('rel_l2', float('nan')):12.2e} "
+            f"{acc.get('psnr_db', float('nan')):8.1f}"
         )
     for level, note in notes.items():
         print(f"  {level}: {note}")
-    print(f"  peak allocated (all levels resident): {peak_gib:.2f} GiB")
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(
@@ -272,7 +317,7 @@ def main() -> None:
                     "size": args.size,
                     "frames": args.frames,
                     "gpu": gpu,
-                    "sha": git_sha(),
+                    **env,
                     "graph": args.graph,
                     "iters": args.iters,
                     "results": rows,

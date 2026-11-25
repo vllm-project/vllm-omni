@@ -129,10 +129,23 @@ def _run(world_size: int, *args) -> None:
     assert dict(results) == {r: "ok" for r in range(world_size)}, dict(results)
 
 
-_MARKS = [pytest.mark.full_model, pytest.mark.diffusion, pytest.mark.parallel, pytest.mark.nvidia_only]
-_TWO = pytest.mark.parametrize("world_size", [pytest.param(2, marks=hardware_marks(res={"cuda": "B200"}, num_cards=2))])
+_MARKS = [pytest.mark.diffusion, pytest.mark.parallel, pytest.mark.nvidia_only]
+# Two ranks gate every change (the B200 ready step); four ranks run nightly.
+_TWO = pytest.mark.parametrize(
+    "world_size",
+    [
+        pytest.param(
+            2, marks=[pytest.mark.core_model, *hardware_marks(res={"cuda": ["L4", "H100", "B200"]}, num_cards=2)]
+        )
+    ],
+)
 _FOUR = pytest.mark.parametrize(
-    "world_size", [pytest.param(4, marks=hardware_marks(res={"cuda": "B200"}, num_cards=4))]
+    "world_size",
+    [
+        pytest.param(
+            4, marks=[pytest.mark.full_model, *hardware_marks(res={"cuda": ["L4", "H100", "B200"]}, num_cards=4)]
+        )
+    ],
 )
 
 
@@ -179,10 +192,11 @@ class TestWinoVaeShardedEncode:
 
 def _vae_worker(rank: int, world_size: int, port: int, split_dim: str, results) -> None:
     """``DistributedAutoencoderKLWan`` under ``spatial_shard_*`` with ``wino`` installed through the registry:
-    decode and encode go through the sharded WinoVae; decode lands on rank 0 only (the spatial-shard contract)."""
-    from types import SimpleNamespace
-
+    decode and encode go through the sharded WinoVae, a batch of two included; decode lands on rank 0 only (the
+    spatial-shard contract). A latent narrower than the group then takes the reference spatial-shard decode, which
+    patches the decoder: WinoVae lets go of it and the encoder stays on WinoVae."""
     from vllm_omni.diffusion import vae_fast_path as vfp
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
     from vllm_omni.diffusion.distributed.autoencoders.wino_vae import entry
     from vllm_omni.diffusion.distributed.autoencoders.wino_vae import sharding as sharding_module
@@ -208,7 +222,7 @@ def _vae_worker(rank: int, world_size: int, port: int, split_dim: str, results) 
         pipeline.vae = vae
         vfp.apply_vae_fast_paths(
             pipeline,
-            SimpleNamespace(vae_fast_path="wino", vae_encode_fast_path="wino"),
+            OmniDiffusionConfig(vae_fast_path="wino", vae_encode_fast_path="wino"),
             platform=current_omni_platform,
         )
         assert entry.is_wino_installed(vae, "decoder") and entry.is_wino_installed(vae, "encoder")
@@ -216,20 +230,28 @@ def _vae_worker(rank: int, world_size: int, port: int, split_dim: str, results) 
         for name in ("decode", "encode"):
             original = getattr(sharding_module.WinoVaeSharding, name)
 
-            def counted(self, x, _original=original, _name=name):
+            def counted(self, x, *args, _original=original, _name=name, **kwargs):
                 sharded_calls.append(_name)
-                return _original(self, x)
+                return _original(self, x, *args, **kwargs)
 
             setattr(sharding_module.WinoVaeSharding, name, counted)
         gen = torch.Generator().manual_seed(1)
-        latents = torch.randn(1, CONFIG["z_dim"], 5, 8, 12, generator=gen).to("cuda", torch.bfloat16)
+        latents = torch.randn(2, CONFIG["z_dim"], 5, 8, 12, generator=gen).to("cuda", torch.bfloat16)
         pixels = (torch.rand(1, 3, 9, 128, 192, generator=gen) * 2 - 1).to("cuda", torch.bfloat16)
+        narrow = torch.randn(1, CONFIG["z_dim"], 2, 1, 1, generator=gen).to("cuda", torch.bfloat16)
         with torch.inference_mode():
             video = vae.decode(latents).sample
             mean = vae.encode(pixels).latent_dist.mode()
             ref_video = reference.decode(latents.float()).sample
             ref_mean = reference.encode(pixels.float()).latent_dist.mode()
-        assert sharded_calls == ["decode", "encode"], sharded_calls
+            assert sharded_calls == ["decode", "encode"], sharded_calls
+            # Narrower than the group on both axes: the reference spatial-shard decode patches the decoder.
+            vae.decode(narrow)
+            assert not entry.is_wino_installed(vae, "decoder") and entry.is_wino_installed(vae, "encoder")
+            assert entry._ATTR in vae.__dict__ and vae.__dict__[entry._ATTR].model.decoder is None
+            vae.decode(latents[:1])
+            vae.encode(pixels)
+        assert sharded_calls == ["decode", "encode", "encode"], sharded_calls
         if rank == 0:
             assert _rel_l2(video, ref_video) < 2e-2, _rel_l2(video, ref_video)
         else:
@@ -245,11 +267,13 @@ def _vae_worker(rank: int, world_size: int, port: int, split_dim: str, results) 
             dist.destroy_process_group()
 
 
-@pytest.mark.full_model
+@pytest.mark.core_model
 @pytest.mark.diffusion
 @pytest.mark.parallel
 @pytest.mark.nvidia_only
-@pytest.mark.parametrize("world_size", [pytest.param(2, marks=hardware_marks(res={"cuda": "B200"}, num_cards=2))])
+@pytest.mark.parametrize(
+    "world_size", [pytest.param(2, marks=hardware_marks(res={"cuda": ["L4", "H100", "B200"]}, num_cards=2))]
+)
 @pytest.mark.parametrize("split_dim", ["height", "width"])
 def test_distributed_wan_vae_routes_spatial_shard_to_wino(world_size: int, split_dim: str) -> None:
     if torch.accelerator.device_count() < world_size:

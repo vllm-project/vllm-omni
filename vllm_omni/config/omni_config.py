@@ -1101,6 +1101,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     vae_stack_tiles: bool = True
     vae_fast_path: Literal["off", "lossless", "channels_last", "wino"] = "lossless"
     vae_encode_fast_path: Literal["off", "lossless", "channels_last", "wino"] = "lossless"
+    wino_encode_chunk_frames: int | None = Field(default=None, ge=4, multiple_of=4)
     mask_strategy_file_path: str | None = None
     skip_time_steps: int = 15
     VSA_sparsity: float = 0.0

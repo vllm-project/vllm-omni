@@ -784,6 +784,7 @@ DIFFUSION_NON_PARALLEL_ENGINE_ARGS = [
     ("vae_stack_tiles", False),
     ("vae_fast_path", "channels_last"),
     ("vae_encode_fast_path", "off"),
+    ("wino_encode_chunk_frames", 12),
     ("enable_multithread_weight_load", False),
     ("enable_broadcast_weight_load", True),
     ("num_weight_load_threads", 8),

@@ -141,6 +141,14 @@ class _OwnLevelFastPath(_ToyFastPath):
     levels: tuple[str, ...] = ("own",)
 
 
+@dataclass(frozen=True)
+class _Levels:
+    """The two fields ``apply_vae_fast_paths`` reads, for a synthetic level ``OmniDiffusionConfig`` rejects."""
+
+    vae_fast_path: str
+    vae_encode_fast_path: str
+
+
 def _warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """The module logger's warnings (vLLM loggers do not propagate to pytest's capture)."""
     seen: list[str] = []
@@ -156,7 +164,7 @@ def test_a_fast_path_with_its_own_level_serves_only_that_level(toy_fast_path) ->
         assert vfp.find_vae_fast_path(_ToyVae()) is toy_fast_path
         assert vfp.find_vae_fast_path(_ToyVae(), "own") is own
         vfp.apply_vae_fast_paths(
-            _pipeline(_ToyVae()), SimpleNamespace(vae_fast_path="own", vae_encode_fast_path="lossless"), platform=None
+            _pipeline(_ToyVae()), _Levels(vae_fast_path="own", vae_encode_fast_path="lossless"), platform=None
         )
         assert own.calls == [("decoder", "own")]
         assert toy_fast_path.calls == [("encoder", "lossless")]
@@ -170,7 +178,7 @@ def test_an_unsupported_own_level_warns_and_keeps_the_reference(toy_fast_path, m
     warnings = _warnings(monkeypatch)
     try:
         vfp.apply_vae_fast_paths(
-            _pipeline(_ToyVae()), SimpleNamespace(vae_fast_path="own", vae_encode_fast_path="off"), platform=None
+            _pipeline(_ToyVae()), _Levels(vae_fast_path="own", vae_encode_fast_path="off"), platform=None
         )
         assert own.calls == [] and toy_fast_path.calls == []
         assert len(warnings) == 1 and "'own'" in warnings[0] and "toy_own" in warnings[0], warnings
@@ -206,12 +214,14 @@ def test_wino_never_takes_the_shared_levels(level: str, cuda: bool) -> None:
 
 def test_wino_on_a_non_cuda_platform_keeps_the_reference(monkeypatch) -> None:
     """XPU / ROCm / NPU: wino is not supported, the VAE keeps its forwards and the user is told."""
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
     vae = AutoencoderKLWan(**CONFIG)
     forwards = {name: m.forward for name, m in vae.named_modules()}
     warnings = _warnings(monkeypatch)
     vfp.apply_vae_fast_paths(
         _pipeline(vae),
-        SimpleNamespace(vae_fast_path="wino", vae_encode_fast_path="off"),
+        OmniDiffusionConfig(vae_fast_path="wino", vae_encode_fast_path="off"),
         platform=_NamedPlatform(cuda=False),
     )
     assert {name: m.forward for name, m in vae.named_modules()} == forwards

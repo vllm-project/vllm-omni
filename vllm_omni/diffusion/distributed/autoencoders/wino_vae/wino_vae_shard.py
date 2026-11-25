@@ -21,6 +21,7 @@ peer-access domain (NVLink); the NCCL way works anywhere and serves the eager pa
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Protocol, TypeVar, cast
 
 import torch
 import torch.distributed as dist
@@ -32,6 +33,15 @@ from .jit_norm import FrameGeometry, HaloPush
 
 def _align_up(n: int, align: int) -> int:
     return -(-n // align) * align
+
+
+_Padding = TypeVar("_Padding", bound=tuple[int, ...])
+
+
+class _SymmetricHandle(Protocol):
+    """The part of a ``symm.rendezvous`` handle a :class:`DirectFrames` uses."""
+
+    def barrier(self, channel: int = 0) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -55,7 +65,7 @@ class DirectFrames:
     are the neighbours' buffers (None without a neighbour)."""
 
     frames: torch.Tensor
-    handle: object
+    handle: _SymmetricHandle
     axis: str
     left: PeerFrames | None
     right: PeerFrames | None
@@ -184,6 +194,16 @@ class Shard:
         self._turn.clear()
         self._retired = [(buf, ev) for buf, ev in self._retired if not ev.query()]
 
+    def release_direct(self) -> None:
+        """A new frame layout: retire every input-buffer ring (allocated again on use) and drop the NCCL staging
+        buffers of the previous layout."""
+        for ring in self._rings.values():
+            for buf in ring:
+                self.retire(buf)
+        self._rings.clear()
+        self._turn.clear()
+        self._buffers.clear()
+
     def retire(self, buf: DirectFrames) -> None:
         """Keep ``buf`` alive until the work queued on the current stream so far (its last
         reads) has run; symmetric memory is unmapped on release, not stream-ordered."""
@@ -307,12 +327,12 @@ class Shard:
             return FrameGeometry(height, width, _align_up(height + 2, align), width, 1, 0)
         return FrameGeometry(height, width, height, _align_up(width + 2, align), 0, 1)
 
-    def conv_padding(self, padding: tuple[int, ...]) -> tuple[int, ...]:
+    def conv_padding(self, padding: _Padding) -> _Padding:
         """``padding`` with the split axis set to zero (the halo supplies that context);
         the last two entries are (height, width)."""
         pad = list(padding)
         pad[-2 if self.axis == "h" else -1] = 0
-        return tuple(pad)
+        return cast(_Padding, tuple(pad))
 
     # ---- the exchanges ------------------------------------------------------------------
 

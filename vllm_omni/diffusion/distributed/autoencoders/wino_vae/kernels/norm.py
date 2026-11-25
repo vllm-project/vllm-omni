@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+from typing import Any
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -185,6 +186,11 @@ class _Plan:
 
 class _Ctx:
     """Trace-time bundle of the kernel's views, scalars and register buffers."""
+
+    # Read by the kernel body itself (the helpers set every field).
+    pos_in_block: Any
+    positions_out: Any
+    position_stride: Any
 
 
 class VaeNormKernel:
@@ -1062,7 +1068,7 @@ class VaeNormKernel:
 # pointer (element type from :func:`_pointer_dtypes`), else the scalar type. The compile
 # placeholders and the launch arguments are both built from this one list.
 _PTR = "ptr"
-_ARGS = (
+_ARGS: tuple[tuple[str, Any], ...] = (
     ("x", _PTR),
     ("m", _PTR),
     ("d", _PTR),

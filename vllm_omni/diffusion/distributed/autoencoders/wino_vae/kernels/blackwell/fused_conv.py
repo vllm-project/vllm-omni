@@ -27,7 +27,7 @@ falls back to 2-CTA clusters). V and M never leave the SM; the epilogue converts
 in registers and writes them through a per-warp SMEM box with TMA stores.
 """
 
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -1452,7 +1452,7 @@ def _wt_launch(
     )
 
 
-_compiled_fns = {}
+_compiled_fns: dict[tuple, Any] = {}
 
 
 def _compiled(key, compile_fn):

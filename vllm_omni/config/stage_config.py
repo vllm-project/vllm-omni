@@ -705,6 +705,7 @@ class StageDeployConfig:
     vae_stack_tiles: bool | None = None
     vae_fast_path: str | None = None
     vae_encode_fast_path: str | None = None
+    wino_encode_chunk_frames: int | None = None
     boundary_ratio: float | None = None
     flow_shift: float | None = None
     diffusion_kv_cache_dtype: str | None = None

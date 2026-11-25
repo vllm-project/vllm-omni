@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any, Literal, TypeAlias
+from typing import Any, Literal, TypeAlias, cast
 
 import torch
 import torch.nn as nn
@@ -36,7 +36,7 @@ from diffusers.models.autoencoders.autoencoder_kl import AutoencoderKLOutput
 from diffusers.models.autoencoders.vae import DecoderOutput, DiagonalGaussianDistribution
 
 from .cudnn_conv import conv_frontend, cudnn_frontend_available
-from .jit_norm import FrameGeometry
+from .jit_norm import FrameGeometry, winograd_order_fits
 from .kernels.blackwell import spatial as sm100_spatial
 from .kernels.blackwell.spatial import sm100_wino_available
 from .wan_vae import (
@@ -94,10 +94,11 @@ from .wino_vae_shard import DirectFrames, Shard, push_border
 CacheEntry: TypeAlias = "torch.Tensor | WinoVaeCausalConv3d | Literal['Rep'] | None"
 
 
-# Pixel frames per encoder pass after the first one-frame pass: a multiple of 4, so every pass ends at the same
-# temporal-downsampler parity. Longer passes give the convs more rows and fewer launches at the price of peak
-# memory; from 8 frames up the deepest levels see frame pairs and take the Winograd pair path.
-_ENCODER_CHUNK_FRAMES = 24
+# Pixel frames per encoder pass after the first one-frame pass, by default (the ``wino_encode_chunk_frames`` setting):
+# a multiple of 4, so every pass ends at the same temporal-downsampler parity. Longer passes give the convs more rows
+# and fewer launches at the price of peak memory; from 8 frames up the deepest levels see frame pairs and take the
+# Winograd pair path.
+ENCODE_CHUNK_FRAMES = 24
 # Chunks a conv's frame buffer holds after its two causal-history frames before it wraps (the history moves to the
 # front: a copy of two frames). Fewer chunks: less memory, more wraps.
 _FRAME_BUFFER_CHUNKS = 4
@@ -127,10 +128,13 @@ def _stamp(*tensors: torch.Tensor | None) -> tuple:
     return tuple(None if t is None else (id(t), t.data_ptr(), t._version, t.dtype) for t in tensors)
 
 
-def temporal_order_for(frames: int) -> int:
-    """The temporal Winograd order of a call with ``frames`` output frames: F(4,3) on the
-    points (0, 1, -1, 2, -1/2, inf) for a multiple of four frames, else F(2,3)."""
-    return 4 if frames % 4 == 0 else 2
+def temporal_order_for(frames: int, channels: int, device: torch.device) -> int:
+    """The temporal Winograd order of a call with ``frames`` output frames of ``channels`` channels on ``device``:
+    F(4,3) on the points (0, 1, -1, 2, -1/2, inf) for a multiple of four frames when the norm kernel's frame ring for it
+    fits the GPU's shared memory per block, else F(2,3)."""
+    if frames % 4 or not winograd_order_fits(4, channels, device):
+        return 2
+    return 4
 
 
 def _benchmark_convs(*, encoder: bool, frames: int) -> bool:
@@ -427,6 +431,7 @@ class WinoVaeRMSNorm(WanRMSNorm):
         ``inputs``: a preallocated destination for them."""
         x = x if isinstance(x, DeferredSum) else DeferredSum(x)
         h, w = x.shape[-2:]
+        channels = x.shape[1]
         bias = self.bias if isinstance(self.bias, torch.Tensor) else None
         src = x.source
         products = src if isinstance(src, WinogradProducts) else None
@@ -441,7 +446,7 @@ class WinoVaeRMSNorm(WanRMSNorm):
             scale=self.scale,
             frames=frames,
             return_sum=return_sum,
-            order=temporal_order_for(frames),
+            order=temporal_order_for(frames, channels, x.device),
             fp16_inputs=_WINOGRAD_DTYPE == torch.float16,
             products_geometry=products.geometry if products is not None else None,
             inputs_geometry=inputs_geometry,
@@ -500,11 +505,21 @@ class _FrameBuffer:
         # Frame layout of the current window (halo lines and the direct push under sharding).
         self.geometry: FrameGeometry | None = None
         self._key: tuple | None = None
-        # The buffer as a symmetric-memory allocation (direct halo exchange).
+        # The buffer as a symmetric-memory allocation (direct halo exchange), and the shard that allocated it.
         self._direct: DirectFrames | None = None
+        self._direct_shard: Shard | None = None
 
     def new_clip(self) -> None:
         self.pos = 0
+
+    def release(self) -> None:
+        """Drop the buffer; the next window allocates a new one. A symmetric-memory buffer stays mapped until
+        the work queued so far has run (see ``Shard.retire``)."""
+        if self._direct is not None:
+            assert self._direct_shard is not None  # set together with _direct
+            self._direct_shard.retire(self._direct)
+        self.tensor, self._direct, self._direct_shard = None, None, None
+        self._key, self.geometry, self.pos = None, None, 0
 
     def window(self, frames: int, dtype: torch.dtype, device: torch.device, spatial: tuple[int, int]) -> torch.Tensor:
         """The writable ``[1, C, frames, rows, cols]`` view for the next chunk of a logical
@@ -531,8 +546,10 @@ class _FrameBuffer:
         elif self.pos + frames > self.tensor.shape[2]:
             self._wrap(frames, dtype, device, size, geo)
         if self._direct is not None:
+            assert geo is not None  # a direct buffer belongs to a shard
             geo = replace(geo, push=self._direct.push(self.pos, frames))
         self.geometry = geo
+        assert self.tensor is not None
         return self.tensor[:, :, self.pos : self.pos + frames]
 
     def _wrap(
@@ -547,6 +564,7 @@ class _FrameBuffer:
         longer than the buffer holds, or when the neighbours push into this one: they run up
         to one exchange ahead and store their border lines into the new window ``[2, 2 +
         frames)`` as soon as they reach it, which must not overtake the history copy."""
+        assert self.tensor is not None
         too_short = self.tensor.shape[2] < 2 + frames
         pushed_into = self._direct is not None and self.pos - 2 < 2 + frames
         if too_short or pushed_into:
@@ -572,12 +590,14 @@ class _FrameBuffer:
         and, sharded, the outer halo of the edge ranks); with ``keep_history`` the current
         two history frames are copied over first and the old buffer is released after it."""
         depth = 2 + self.chunks * frames
-        old, old_direct = self.tensor, self._direct
+        old, old_direct, old_shard = self.tensor, self._direct, self._direct_shard
         if self.shard is not None and self.shard.direct:
+            assert geo is not None  # window() lays out every sharded frame
             self._direct = self.shard.direct_frames(1, depth, geo, 1, self.channels, dtype)
+            self._direct_shard = self.shard
             tensor = self._direct.frames[0].unsqueeze(0).permute(0, 4, 1, 2, 3)
         else:
-            self._direct = None
+            self._direct, self._direct_shard = None, None
             tensor = torch.empty(
                 1,
                 self.channels,
@@ -588,9 +608,11 @@ class _FrameBuffer:
                 memory_format=torch.channels_last_3d,
             ).zero_()
         if keep_history:
+            assert old is not None
             tensor[:, :, :2].copy_(old[:, :, self.pos - 2 : self.pos])
         if old_direct is not None:
-            self.shard.retire(old_direct)
+            assert old_shard is not None
+            old_shard.retire(old_direct)
         self.tensor, self.pos = tensor, 2
 
     def history(self) -> torch.Tensor | None:
@@ -612,6 +634,7 @@ class _FrameBuffer:
         if self._direct is not None:
             self._direct.barrier()
         else:
+            assert self.geometry is not None  # window() set it for the shard
             self.shard.exchange(_frames_physical(window), self.geometry)
 
 
@@ -667,6 +690,7 @@ class WinoVaeCausalConv3d(WanCausalConv3d):
             n = adopt.shape[2]
             if self.shard is not None:
                 adopt = self.shard.pad_frames(_channels_last_3d_if_needed(adopt))
+            assert buf.tensor is not None
             buf.tensor[:, :, 2 - n : 2].copy_(adopt)
         return window
 
@@ -683,6 +707,7 @@ class WinoVaeCausalConv3d(WanCausalConv3d):
         """Run the conv on the frame buffer's ``[pos-2, pos+frames)`` and advance; the next two
         history frames stay in place."""
         buf = self.frame_buffer.tensor
+        assert buf is not None  # buffer_begin allocated it
         pos = self.frame_buffer.pos
         bias = None if self.defer_bias else self.bias
         padding = self.padding if self.shard is None else self.shard.conv_padding(self.padding)
@@ -838,9 +863,12 @@ class WinoVaeCausalConv3d(WanCausalConv3d):
         tiles, the sm100 pipeline 4-wide columns), 1 otherwise."""
         kernel = self._spatial_kernel(h, w)
         if kernel == "fused":
+            assert self.shard is not None  # only sharded frames carry an alignment
             return 8 if self.shard.axis == "h" else 32
-        if kernel == "sm100" and self.shard.axis == "w":
-            return 4
+        if kernel == "sm100":
+            assert self.shard is not None
+            if self.shard.axis == "w":
+                return 4
         return 1
 
     def winograd_inputs(
@@ -885,6 +913,7 @@ class WinoVaeCausalConv3d(WanCausalConv3d):
         if geo is not None:
             # The halo lines supply the context on the split axis: no padding there, and the
             # conv emits the logical frame.
+            assert self.shard is not None  # only sharded inputs carry a geometry
             pad = self.shard.conv_padding(pad)
         if self.cudnn_frontend and cudnn_frontend_available():
             # One stacked product buffer [comps, groups, H, W, Cout]: the consumer norm kernel
@@ -1109,6 +1138,7 @@ class WinoVaeResample(WanResample):
         is prepended by copy."""
         if self.mode != "upsample3d" or feat_cache is None:
             return materialize(x)
+        assert feat_idx is not None  # forward() requires it with a cache
         batch_size, channels, frames, height, width = x.shape
         idx = feat_idx[0]
         if feat_cache[idx] is None:
@@ -1172,7 +1202,12 @@ class WinoVaeResample(WanResample):
         zero_history = isinstance(entry, str) and entry == "Rep"
         cache_x = x[:, :, -CACHE_T:, :, :]
         if cache_x.shape[2] < 2:
-            prev = torch.zeros_like(cache_x) if zero_history else entry[:, :, -1:, :, :]
+            if zero_history:
+                prev = torch.zeros_like(cache_x)
+            else:
+                # Not the first chunk: the entry holds the previous chunk's frames.
+                assert isinstance(entry, torch.Tensor)
+                prev = entry[:, :, -1:, :, :]
             cache_x = torch.cat([_to_device_if_needed(prev, cache_x.device), cache_x], dim=2)
         y = self.time_conv(x) if zero_history else self.time_conv(x, entry)
         feat_cache[idx] = cache_x
@@ -1239,7 +1274,9 @@ class WinoVaeResample(WanResample):
                 feat_idx[0] += 1
             else:
                 cache_x = x[:, :, -1:, :, :]
-                x_in = torch.cat([feat_cache[idx][:, :, -1:, :, :], x], dim=2)
+                # The downsample time step only stores tensors in its slot.
+                prev = cast(torch.Tensor, feat_cache[idx])
+                x_in = torch.cat([prev[:, :, -1:, :, :], x], dim=2)
                 if bias is not None:
                     tc = self.time_conv
                     x = F.conv3d(x_in, tc.weight, None, tc.stride)
@@ -1318,10 +1355,19 @@ class WinoVaeResidualBlock(WanResidualBlock):
             raise ValueError("feat_idx is required when feat_cache is provided")
         batch, _, frames = x.shape[:3]
         cached = feat_cache is not None and kernels_available()
-        if cached and self.conv1.winograd_eligible(frames, batch) and self.conv2.winograd_eligible(frames, batch):
+        # cached implies a cache and its index (checked above); restated so the type checker sees it.
+        if (
+            cached
+            and feat_cache is not None
+            and feat_idx is not None
+            and self.conv1.winograd_eligible(frames, batch)
+            and self.conv2.winograd_eligible(frames, batch)
+        ):
             out, x = self._forward_winograd(x, feat_cache, feat_idx, frames)
         elif (
             cached
+            and feat_cache is not None
+            and feat_idx is not None
             and self.conv1.buffer_eligible(x)
             and self.conv2.buffer_eligible(x)
             and not (frames == 1 and feat_cache[feat_idx[0]] is None)
@@ -1349,12 +1395,14 @@ class WinoVaeResidualBlock(WanResidualBlock):
     ) -> tuple[DeferredSum, torch.Tensor]:
         """The convs through torch (the history prepended by copy); biases still deferred."""
         if feat_cache is not None:
+            assert feat_idx is not None  # forward() requires it with a cache
             for i in (feat_idx[0], feat_idx[0] + 1):
                 feat_cache[i] = _history_frames(feat_cache[i])
         x, h = self.norm1.norm_silu(x, return_sum=True)
         residual, out_bias = self._shortcut(x, defer_out)
         self.conv1.defer_bias = True
         if feat_cache is not None:
+            assert feat_idx is not None
             h = _causal_conv_with_cache(self.conv1, h, feat_cache, feat_idx)
         else:
             h = self.conv1(h)
@@ -1362,6 +1410,7 @@ class WinoVaeResidualBlock(WanResidualBlock):
         h = self.dropout(h)
         self.conv2.defer_bias = defer_out
         if feat_cache is not None:
+            assert feat_idx is not None
             h = _causal_conv_with_cache(self.conv2, h, feat_cache, feat_idx)
         else:
             h = self.conv2(h)
@@ -1405,7 +1454,7 @@ class WinoVaeResidualBlock(WanResidualBlock):
         chunk hands over its history frames); conv biases ride on the DeferredSum and are added
         by the consumer kernel (free there)."""
         h, w = x.shape[-2:]
-        order = temporal_order_for(frames)
+        order = temporal_order_for(frames, x.shape[1], x.device)
         # norm1 -> inputs for conv1; the sum it writes is the block input (residual source).
         s, inputs = self._norm_winograd(self.norm1, self.conv1, x, feat_cache, feat_idx, order, return_sum=True)
         if isinstance(x, DeferredSum):
@@ -1445,6 +1494,7 @@ class WinoVaeResidualBlock(WanResidualBlock):
         if direct is not None:
             direct.barrier()
         elif conv.shard is not None:
+            assert inputs.geometry is not None  # winograd_inputs lays out every sharded frame
             conv.shard.zero_outside(inputs.physical(), inputs.geometry)
             conv.shard.exchange(inputs.physical(), inputs.geometry)
         return s, inputs
@@ -1460,6 +1510,7 @@ class WinoVaeAttentionBlock(WanAttentionBlock):
     def _forward_gathered(self, x: torch.Tensor) -> torch.Tensor:
         """The eager attention on the whole frame: gather the ranks' slices, run, keep ours."""
         shard = self.shard
+        assert shard is not None  # forward() takes this path only under sharding
         dim = 3 if shard.axis == "h" else 4
         extents = shard.output_extents(x.shape[dim])
         widest = max(extents)
@@ -1523,17 +1574,19 @@ class WinoVaeAttentionBlock(WanAttentionBlock):
         q = torch.addmm(self.to_qkv.bias[:channels], normed_rows, w_qkv[:channels].t()).view(
             frames, 1, positions, channels
         )
-        all_rows = self.shard.gather_rows(normed_rows)
+        shard = self.shard
+        assert shard is not None  # forward() takes this path only under sharding
+        all_rows = shard.gather_rows(normed_rows)
         kv = torch.addmm(self.to_qkv.bias[channels:], all_rows, w_qkv[channels:].t())
-        if self.shard.uneven:
+        if shard.uneven:
             # Rank-major rows of unequal counts: per rank [T, P_r, 2C], joined along P.
-            counts = self.shard.row_counts(normed_rows.shape[0])
+            counts = shard.row_counts(normed_rows.shape[0])
             per_rank = [part.view(frames, n // frames, 2 * channels) for part, n in zip(kv.split(counts), counts)]
             kv = torch.cat(per_rank, dim=1).unsqueeze(1)
         else:
             # Rank-major rows [W, T, P, 2C] repacked into per-frame sequences [T, W * P, 2C]:
             # for T > 1 and W > 1 the reshape is a copy of K and V.
-            kv = kv.view(self.shard.world_size, frames, positions, 2 * channels)
+            kv = kv.view(shard.world_size, frames, positions, 2 * channels)
             kv = kv.permute(1, 0, 2, 3).reshape(frames, 1, -1, 2 * channels)
         k, v = kv.chunk(2, dim=-1)
         return q, k, v
@@ -1659,6 +1712,7 @@ def _conv_in(
     """The model's first conv, its bias left for the next norm kernel to add while reading."""
     conv.defer_bias = True
     if feat_cache is not None:
+        assert feat_idx is not None
         x = _causal_conv_with_cache(conv, x, feat_cache, feat_idx)
     else:
         x = conv(x)
@@ -1678,6 +1732,7 @@ def _norm_silu_conv(
     if (
         kernels_available()
         and feat_cache is not None
+        and feat_idx is not None
         and conv.buffer_eligible(x)
         and not (frames == 1 and feat_cache[feat_idx[0]] is None)
     ):
@@ -1685,6 +1740,7 @@ def _norm_silu_conv(
         return conv.buffer_conv(frames)
     x = norm.norm_silu(x)
     if feat_cache is not None:
+        assert feat_idx is not None
         x = _causal_conv_with_cache(conv, x, feat_cache, feat_idx)
     else:
         x = conv(x)
@@ -1847,15 +1903,22 @@ class WinoVae(WanVAE):
     # Spatial sharding (set_shard); a class default so the base constructor's clear_cache sees it.
     shard: Shard | None = None
 
-    def __init__(self, config: WanVAEConfig | dict[str, Any] | None = None) -> None:
+    def __init__(
+        self, config: WanVAEConfig | dict[str, Any] | None = None, *, encode_chunk_frames: int = ENCODE_CHUNK_FRAMES
+    ) -> None:
         super().__init__(config)
-        time_stages = sum(bool(s) for s in self.config.temperal_downsample)
+        temperal_downsample = self.config.temperal_downsample
+        assert temperal_downsample is not None  # WanVAEConfig.__post_init__ fills it
+        time_stages = sum(bool(s) for s in temperal_downsample)
         if self.config.scale_factor_temporal is not None and self.config.scale_factor_temporal != 2**time_stages:
             raise ValueError(
                 f"scale_factor_temporal={self.config.scale_factor_temporal} does not match "
                 f"temperal_downsample={self.config.temperal_downsample}, which compresses time "
                 f"by {2**time_stages}."
             )
+        if type(encode_chunk_frames) is not int or encode_chunk_frames < 4 or encode_chunk_frames % 4:
+            raise ValueError(f"encode_chunk_frames must be a positive multiple of 4, got {encode_chunk_frames!r}")
+        self.encode_chunk_frames = encode_chunk_frames
         self.decoder.conv_out.max_in_frames = _CONV_OUT_MAX_IN_FRAMES
         for module in self.modules():
             if isinstance(module, WinoVaeCausalConv3d):
@@ -1888,6 +1951,24 @@ class WinoVae(WanVAE):
             self.shard.begin_call()
         super().clear_cache()
 
+    def release_frame_buffers(self, component: str | None = None, *, direct: bool = False) -> None:
+        """Free the frame buffers of ``component``'s convs (``"decoder"`` / ``"encoder"``, default both; the end of
+        every call); the next call allocates them again. Symmetric-memory buffers (direct halo exchange) are kept
+        unless ``direct``: allocating them is a collective."""
+        roots: list[nn.Module | None] = []
+        if component in (None, "decoder"):
+            roots += [self.decoder, self.post_quant_conv]
+        if component in (None, "encoder"):
+            roots += [self.encoder, self.quant_conv]
+            if self._folded_tail is not None:
+                roots.append(self._folded_tail[1])
+        for root in roots:
+            if root is None:
+                continue
+            for conv in root.modules():
+                if isinstance(conv, WinoVaeCausalConv3d) and (direct or conv.frame_buffer._direct is None):
+                    conv.frame_buffer.release()
+
     def _check_dtype(self, x: torch.Tensor) -> None:
         """The kernels read and write bf16 CUDA tensors."""
         if not x.is_cuda or x.dtype is not torch.bfloat16 or self.dtype is not torch.bfloat16:
@@ -1904,6 +1985,7 @@ class WinoVae(WanVAE):
             return self._encode_impl(x)
         finally:
             torch.backends.cudnn.benchmark = prev_benchmark
+            self.release_frame_buffers("encoder")
 
     def _folded_tail_conv(self) -> WinoVaeCausalConv3d:
         """conv_out with quant_conv folded in: ``W' = Q A``, ``b' = Q a + q`` (composed in fp32, rounded once to the
@@ -1946,7 +2028,10 @@ class WinoVae(WanVAE):
         """The uninitialized channels-last output video ``[1, C, T, H, W]`` of a decode of
         ``latent_frames`` latents, shaped from its first decoded (patchified) chunk."""
         patch = self.config.patch_size
-        frames = (latent_frames - 1) * self.config.scale_factor_temporal + 1
+        time_scale = self.config.scale_factor_temporal
+        # Patchified configs only (the fused output path is the one caller); a time scale is needed to size the video.
+        assert patch is not None and time_scale is not None
+        frames = (latent_frames - 1) * time_scale + 1
         return torch.empty(
             (
                 1,
@@ -1971,7 +2056,7 @@ class WinoVae(WanVAE):
         self.encoder.conv_out_override = self._folded_tail_conv()
         # The first pass is one frame; every later pass is a multiple of four frames so the
         # stride-2 temporal downsamplers see chunk boundaries at the same parity each time.
-        step = _ENCODER_CHUNK_FRAMES
+        step = self.encode_chunk_frames
         bounds = [(0, 1)] + [(start, min(start + step, num_frame)) for start in range(1, num_frame, step)]
         out_chunks: list[torch.Tensor] = []
         try:
@@ -2007,13 +2092,7 @@ class WinoVae(WanVAE):
             return (posterior,)
         return AutoencoderKLOutput(latent_dist=posterior)
 
-    def _decode(
-        self,
-        z: torch.Tensor,
-        return_dict: bool = True,
-        *,
-        temporal_chunk_size: int = 1,
-    ) -> DecoderOutput | tuple[torch.Tensor]:
+    def _decode(self, z: torch.Tensor, return_dict: bool = True) -> DecoderOutput | tuple[torch.Tensor]:
         self._check_dtype(z)
         _, _, num_frame, _, _ = z.shape
 
@@ -2021,9 +2100,10 @@ class WinoVae(WanVAE):
         prev_benchmark = torch.backends.cudnn.benchmark
         torch.backends.cudnn.benchmark = self._benchmark_convs(encoder=False, frames=num_frame)
         try:
-            return self._decode_impl(z, return_dict, temporal_chunk_size)
+            return self._decode_impl(z, return_dict)
         finally:
             torch.backends.cudnn.benchmark = prev_benchmark
+            self.release_frame_buffers("decoder")
 
     def _assemble_video(self, chunks: list[torch.Tensor]) -> torch.Tensor:
         """The eager path's video from its decoded chunks: concatenated along time,
@@ -2036,9 +2116,7 @@ class WinoVae(WanVAE):
     def _use_fused_output(self, x: torch.Tensor) -> bool:
         return self.config.patch_size is not None and x.shape[0] == 1 and kernels_available()
 
-    def _decode_impl(
-        self, z: torch.Tensor, return_dict: bool, temporal_chunk_size: int
-    ) -> DecoderOutput | tuple[torch.Tensor]:
+    def _decode_impl(self, z: torch.Tensor, return_dict: bool) -> DecoderOutput | tuple[torch.Tensor]:
         _, _, num_frame, _, _ = z.shape
         z = _channels_last_3d_if_needed(z)
         x = self.post_quant_conv(z)
@@ -2046,7 +2124,7 @@ class WinoVae(WanVAE):
         out: torch.Tensor | None = None
         frames_done = 0
         out_chunks: list[torch.Tensor] = []
-        for index, frame_slice in enumerate(_decode_chunk_slices(num_frame, temporal_chunk_size)):
+        for index, frame_slice in enumerate(_decode_chunk_slices(num_frame)):
             self._conv_idx = [0]
             out_chunk = self.decoder(
                 x[:, :, frame_slice, :, :],
@@ -2061,6 +2139,7 @@ class WinoVae(WanVAE):
                     out = self._video_for(out_chunk, num_frame)
                 from .kernels.frame_ops import unpatchify_clamp_into
 
+                assert self.config.patch_size is not None  # _use_fused_output checked it
                 unpatchify_clamp_into(out_chunk, out, frames_done, self.config.patch_size)
                 frames_done += out_chunk.shape[2]
             else:

@@ -190,6 +190,17 @@ def test_serve_parser_accepts_vae_fast_path(option: str) -> None:
         parser.parse_args(["serve", "fake-model", "--omni", flag, "fast"])
 
 
+def test_serve_parser_accepts_wino_encode_chunk_frames() -> None:
+    parser = TrackingArgumentParser()
+    subparsers = parser.add_subparsers(dest="subcommand")
+    OmniServeCommand().subparser_init(subparsers)
+
+    args = parser.parse_args(["serve", "fake-model", "--omni"])
+    assert args.wino_encode_chunk_frames is None
+    args = parser.parse_args(["serve", "fake-model", "--omni", "--wino-encode-chunk-frames", "12"])
+    assert args.get_explicit_kwargs_dict()["wino_encode_chunk_frames"] == 12
+
+
 def _parse_serve_args(argv: list[str]) -> TrackingNamespace:
     """Parse a ``serve`` argv through the real Omni parser, returning the
     TrackingNamespace (with ``explicit_keys``) that ``validate`` receives."""

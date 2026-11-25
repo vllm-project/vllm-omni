@@ -21,10 +21,8 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, fields
-from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.nn as nn
@@ -101,15 +99,9 @@ def _to_device_if_needed(x: torch.Tensor, device: torch.device) -> torch.Tensor:
     return x.to(device)
 
 
-def _decode_chunk_slices(num_frames: int, chunk_size: int) -> list[slice]:
-    """Keep the cache-initializing first frame separate, then batch later frames."""
-    if chunk_size < 1:
-        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
-    if num_frames < 1:
-        return []
-    return [slice(0, 1)] + [
-        slice(start, min(start + chunk_size, num_frames)) for start in range(1, num_frames, chunk_size)
-    ]
+def _decode_chunk_slices(num_frames: int) -> list[slice]:
+    """One latent frame per decoder pass; the first initializes each causal conv's cache."""
+    return [slice(start, start + 1) for start in range(num_frames)]
 
 
 def _causal_conv_with_cache(
@@ -132,9 +124,11 @@ def _causal_conv_with_cache(
     idx = feat_idx[0]
     cache_x = x[:, :, -CACHE_T:, :, :]
     if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
+        # The plain causal convs only ever store tensors in their slot (never "Rep").
+        prev = cast(torch.Tensor, feat_cache[idx])
         cache_x = torch.cat(
             [
-                _to_device_if_needed(feat_cache[idx][:, :, -1, :, :].unsqueeze(2), cache_x.device),
+                _to_device_if_needed(prev[:, :, -1, :, :].unsqueeze(2), cache_x.device),
                 cache_x,
             ],
             dim=2,
@@ -196,11 +190,6 @@ class WanVAEConfig:
         valid_names = {field.name for field in fields(cls)}
         kwargs = {key: value for key, value in config_dict.items() if key in valid_names}
         return cls(**kwargs)
-
-    @classmethod
-    def from_json_file(cls, path: str | Path) -> WanVAEConfig:
-        with open(path, encoding="utf-8") as config_file:
-            return cls.from_dict(json.load(config_file))
 
     @property
     def public_video_channels(self) -> int:
@@ -316,6 +305,9 @@ class DupUp3D(nn.Module):
 
 
 class WanCausalConv3d(nn.Conv3d):
+    # Always an int triple here (nn.Conv3d normalizes the constructor argument; no string padding).
+    padding: tuple[int, int, int]
+
     def __init__(
         self,
         in_channels: int,
@@ -471,9 +463,10 @@ class WanResample(nn.Module):
             else:
                 cache_x = x[:, :, -CACHE_T:, :, :]
                 if cache_x.shape[2] < 2 and feat_cache[idx] is not None and feat_cache[idx] != "Rep":
+                    prev = cast(torch.Tensor, feat_cache[idx])
                     cache_x = torch.cat(
                         [
-                            _to_device_if_needed(feat_cache[idx][:, :, -1, :, :].unsqueeze(2), cache_x.device),
+                            _to_device_if_needed(prev[:, :, -1, :, :].unsqueeze(2), cache_x.device),
                             cache_x,
                         ],
                         dim=2,
@@ -505,7 +498,8 @@ class WanResample(nn.Module):
                 feat_idx[0] += 1
             else:
                 cache_x = x[:, :, -1:, :, :]
-                x = self.time_conv(torch.cat([feat_cache[idx][:, :, -1:, :, :], x], dim=2))
+                prev = cast(torch.Tensor, feat_cache[idx])
+                x = self.time_conv(torch.cat([prev[:, :, -1:, :, :], x], dim=2))
                 feat_cache[idx] = cache_x
                 feat_idx[0] += 1
         return x
@@ -977,6 +971,8 @@ class WanVAE(nn.Module):
             config = WanVAEConfig()
         if isinstance(config, dict):
             config = WanVAEConfig.from_dict(config)
+        # WanVAEConfig.__post_init__ fills both.
+        assert config.temperal_downsample is not None and config.decoder_base_dim is not None
         self.config = config
         self.z_dim = config.z_dim
         self.temperal_downsample = config.temperal_downsample
@@ -1073,13 +1069,7 @@ class WanVAE(nn.Module):
             return (posterior,)
         return AutoencoderKLOutput(latent_dist=posterior)
 
-    def _decode(
-        self,
-        z: torch.Tensor,
-        return_dict: bool = True,
-        *,
-        temporal_chunk_size: int = 1,
-    ) -> DecoderOutput | tuple[torch.Tensor]:
+    def _decode(self, z: torch.Tensor, return_dict: bool = True) -> DecoderOutput | tuple[torch.Tensor]:
         _, _, num_frame, _, _ = z.shape
 
         self.clear_cache()
@@ -1089,7 +1079,7 @@ class WanVAE(nn.Module):
         # Decode the first frame alone to initialize each causal Conv cache.
         # Later slices batch adjacent frames through the complete decoder while
         # reusing the preceding slice's per-layer temporal context.
-        for index, frame_slice in enumerate(_decode_chunk_slices(num_frame, temporal_chunk_size)):
+        for index, frame_slice in enumerate(_decode_chunk_slices(num_frame)):
             # Each decoder pass starts from layer zero; cached context persists.
             self._conv_idx = [0]
             out_chunk = self.decoder(
@@ -1117,14 +1107,8 @@ class WanVAE(nn.Module):
             return (out,)
         return DecoderOutput(sample=out)
 
-    def decode(
-        self,
-        z: torch.Tensor,
-        return_dict: bool = True,
-        *,
-        temporal_chunk_size: int = 1,
-    ) -> DecoderOutput | tuple[torch.Tensor]:
-        decoded = self._decode(z, temporal_chunk_size=temporal_chunk_size).sample
+    def decode(self, z: torch.Tensor, return_dict: bool = True) -> DecoderOutput | tuple[torch.Tensor]:
+        decoded = cast(DecoderOutput, self._decode(z)).sample
 
         if not return_dict:
             return (decoded,)
@@ -1137,6 +1121,6 @@ class WanVAE(nn.Module):
         return_dict: bool = True,
         generator: torch.Generator | None = None,
     ) -> DecoderOutput | tuple[torch.Tensor]:
-        posterior = self.encode(sample).latent_dist
+        posterior = cast(AutoencoderKLOutput, self.encode(sample)).latent_dist
         z = posterior.sample(generator=generator) if sample_posterior else posterior.mode()
         return self.decode(z, return_dict=return_dict)

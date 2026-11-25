@@ -15,6 +15,7 @@ the bias (optional) is added in fp32 inside the graph and the output rounds once
 
 from __future__ import annotations
 
+import collections
 import functools
 import hashlib
 import json
@@ -220,7 +221,15 @@ class _Conv:
         return (time.perf_counter() - t0) / 5, workspace
 
 
-_convs: dict[tuple, _Conv] = {}
+_convs: collections.OrderedDict[tuple, _Conv] = collections.OrderedDict()
+# Compiled graphs kept (least recently used dropped first): every conv shape of a few frame sizes. A dropped one is
+# rebuilt on use from the plan choice remembered on disk, without timing.
+_MAX_CONVS = 256
+
+
+def clear_plans() -> None:
+    """Drop the compiled graphs and their workspaces (the plan choices on disk stay)."""
+    _convs.clear()
 
 
 def _layout_strides(t: torch.Tensor) -> tuple[int, ...]:
@@ -273,5 +282,11 @@ def conv_frontend(
         key = hashlib.sha256(("|".join(map(str, key_t[1:])) + "|" + _device_key(device)).encode()).hexdigest()[:24]
         entry.select(key, x, w, b, y)
         _convs[key_t] = entry
+        while len(_convs) > _MAX_CONVS:
+            _convs.popitem(last=False)
+    else:
+        _convs.move_to_end(key_t)
+    # select() sets both or raises.
+    assert entry.plan is not None and entry.workspace is not None
     entry._run(entry.plan, entry.workspace, x, w, b, y)
     return y

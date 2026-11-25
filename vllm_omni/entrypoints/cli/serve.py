@@ -1076,7 +1076,7 @@ class OmniServeCommand(CLISubcommand):
                 "Wan VAE decoder fast path. 'lossless' (default) installs bit-exact fused kernels; "
                 "'channels_last' additionally switches decoder convolutions to channels-last memory "
                 "format and fuses RMSNorm+SiLU (faster, not bit-exact); 'wino' decodes through WinoVae "
-                "(Winograd convolutions and fused CuTe DSL kernels; bf16 on CUDA, not bit-exact); "
+                "(Winograd convolutions and fused CuTe DSL kernels; bf16 on NVIDIA CUDA, not bit-exact); "
                 "'off' keeps the reference diffusers implementation."
             ),
         )
@@ -1090,6 +1090,15 @@ class OmniServeCommand(CLISubcommand):
                 "'lossless' (default) preserves reference values; 'channels_last' also switches "
                 "encoder convolution layouts and fuses reductions (not bit-exact); 'wino' encodes "
                 "through WinoVae (bf16 on CUDA, not bit-exact); 'off' uses the reference encoder."
+            ),
+        )
+        omni_config_group.add_argument(
+            "--wino-encode-chunk-frames",
+            type=int,
+            default=None,
+            help=(
+                "With --vae-encode-fast-path wino: pixel frames per encoder pass, a multiple of 4 (default 24). "
+                "Fewer frames lower the encode's peak memory at some cost in speed."
             ),
         )
 

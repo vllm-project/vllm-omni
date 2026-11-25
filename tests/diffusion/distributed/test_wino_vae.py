@@ -28,8 +28,10 @@ pytestmark = [
     pytest.mark.core_model,
     pytest.mark.diffusion,
     pytest.mark.nvidia_only,
-    *hardware_marks(res={"cuda": "B200"}, num_cards=1),
-    pytest.mark.skipif(not torch.cuda.is_available(), reason="WinoVae runs on CUDA"),
+    *hardware_marks(res={"cuda": ["L4", "H100", "B200"]}, num_cards=1),
+    pytest.mark.skipif(
+        not torch.cuda.is_available() or torch.version.hip is not None, reason="WinoVae runs on NVIDIA CUDA"
+    ),
 ]
 
 DEVICE = "cuda"
@@ -236,8 +238,7 @@ def test_uninstall_restores_the_reference() -> None:
 
 
 def test_registry_installs_wino_only_for_the_wino_level() -> None:
-    from types import SimpleNamespace
-
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.platforms import current_omni_platform
 
     pipeline = torch.nn.Module()
@@ -246,8 +247,65 @@ def test_registry_installs_wino_only_for_the_wino_level() -> None:
     assert vfp.find_vae_fast_path(pipeline.vae, "lossless") is not WINO_VAE_FAST_PATH
     vfp.apply_vae_fast_paths(
         pipeline,
-        SimpleNamespace(vae_fast_path="wino", vae_encode_fast_path="lossless"),
+        OmniDiffusionConfig(vae_fast_path="wino", vae_encode_fast_path="lossless"),
         platform=current_omni_platform,
     )
     assert is_wino_installed(pipeline.vae, "decoder")
     assert not is_wino_installed(pipeline.vae, "encoder")
+
+
+def test_encode_chunk_frames_reaches_the_wino_model() -> None:
+    """``wino_encode_chunk_frames`` sets WinoVae's encoder pass length; the encode stays within tolerance."""
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.platforms import current_omni_platform
+
+    reference, fast = _pair()
+    pipeline = torch.nn.Module()
+    pipeline.vae = fast
+    vfp.apply_vae_fast_paths(
+        pipeline,
+        OmniDiffusionConfig(vae_fast_path="off", vae_encode_fast_path="wino", wino_encode_chunk_frames=4),
+        platform=current_omni_platform,
+    )
+    assert fast.__dict__[entry._ATTR].model.encode_chunk_frames == 4
+    pixels, _ = _inputs(17)
+    with torch.inference_mode():
+        _assert_close(fast.encode(pixels).latent_dist.mode(), reference.encode(pixels).latent_dist.mode())
+
+
+@pytest.mark.parametrize("encode", [True, False])
+def test_a_stage_with_one_half_gets_wino_for_that_half(encode: bool) -> None:
+    """``retain_stage_components`` (a disaggregated Wan stage) drops one half; WinoVae serves the other."""
+    from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
+
+    torch.manual_seed(0)
+    reference = DistributedAutoencoderKLWan(**CONFIG).to(device=DEVICE, dtype=DTYPE).eval()
+    fast = copy.deepcopy(reference)
+    fast.retain_stage_components(encode=encode)
+    kept, pruned = ("encoder", "decoder") if encode else ("decoder", "encoder")
+    assert install_wino_vae(fast, kept).installed
+    report = install_wino_vae(fast, pruned)
+    assert not report.installed and pruned in report.reason
+    model = fast.__dict__[entry._ATTR].model
+    assert getattr(model, pruned) is None
+    pixels, latents = _inputs(5)
+    with torch.inference_mode():
+        if encode:
+            _assert_close(fast.encode(pixels).latent_dist.mode(), reference.encode(pixels).latent_dist.mode())
+        else:
+            _assert_close(fast.decode(latents).sample, reference.decode(latents).sample)
+
+
+def test_frame_buffers_are_freed_after_a_call() -> None:
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae.wino_vae import WinoVaeCausalConv3d
+
+    _, fast = _pair()
+    for component in entry.COMPONENTS:
+        assert install_wino_vae(fast, component).installed
+    model = fast.__dict__[entry._ATTR].model
+    pixels, latents = _inputs(9)
+    with torch.inference_mode():
+        fast.decode(latents)
+        fast.encode(pixels)
+    convs = [m for m in model.modules() if isinstance(m, WinoVaeCausalConv3d)]
+    assert convs and all(conv.frame_buffer.tensor is None for conv in convs)

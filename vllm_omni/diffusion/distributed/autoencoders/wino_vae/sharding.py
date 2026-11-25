@@ -41,10 +41,10 @@ class WinoVaeSharding:
     """``model`` (a WinoVae) sharded along ``split_dim`` ("height" / "width") over ``group``.
 
     Every rank of ``group`` calls :meth:`decode` / :meth:`encode` with the full input, at the same point; each
-    returns the full output on every rank. The border lines travel as direct stores into the neighbours'
-    symmetric-memory buffers where the ranks can map each other's memory, else over NCCL (see
-    :class:`~.wino_vae_shard.Shard`). The model stays sharded between calls; :meth:`release` returns it to whole
-    frames.
+    returns the full output on every rank (decode: on one rank when asked). The border lines travel as direct
+    stores into the neighbours' symmetric-memory buffers where the ranks can map each other's memory, else over
+    NCCL (see :class:`~.wino_vae_shard.Shard`). The model stays sharded between calls; :meth:`release` returns it
+    to whole frames.
     """
 
     def __init__(self, model: WinoVae, group: dist.ProcessGroup, split_dim: str, *, _halo: str = "auto") -> None:
@@ -63,6 +63,8 @@ class WinoVaeSharding:
             adjacent_groups(group),
             halo=_halo,
         )
+        # The (input shape, dtype) of the last call; the symmetric-memory buffers are laid out for it.
+        self._layout: tuple | None = None
 
     def _split(self, x: torch.Tensor, align: int) -> torch.Tensor:
         """This rank's band of ``x`` (a view), the extents recorded on the shard in latent units."""
@@ -71,8 +73,9 @@ class WinoVaeSharding:
         self.shard.set_extents([e // align for e in extents])
         return x.narrow(dim, sum(extents[: self.rank]), extents[self.rank])
 
-    def _gather(self, x_local: torch.Tensor) -> torch.Tensor:
-        """All-gather of a channels-last ``[N, C, T, H, W]`` band along the shard axis.
+    def _gather(self, x_local: torch.Tensor, dst: int | None = None) -> torch.Tensor:
+        """The ``[N, C, T, H, W]`` channels-last bands of every rank, joined along the shard axis: on every rank, or
+        with ``dst`` (a rank of the group) on that rank only, the others returning an empty tensor.
 
         The collective runs on the physical ``(N, T, H, W, C)`` layout, which is contiguous, into slots of one buffer,
         so NCCL writes the result in place. Unequal bands gather into slots of the widest band; a narrower band sends
@@ -90,39 +93,61 @@ class WinoVaeSharding:
             shape[dim] = widest
             send = torch.empty(shape, dtype=phys.dtype, device=phys.device)
             send.narrow(dim, 0, extents[self.rank]).copy_(phys)
-        parts = torch.empty((self.world_size, *send.shape), dtype=phys.dtype, device=phys.device)
-        dist.all_gather(list(parts.unbind(0)), send, group=self.group)
+        receives = dst is None or self.rank == dst
+        parts = torch.empty((self.world_size, *send.shape), dtype=phys.dtype, device=phys.device) if receives else None
+        if dst is None:
+            dist.all_gather(list(parts.unbind(0)), send, group=self.group)
+        else:
+            gather_list = list(parts.unbind(0)) if parts is not None else None
+            dist.gather(send, gather_list, dst=dist.get_global_rank(self.group, dst), group=self.group)
+            if parts is None:
+                return x_local.new_zeros(0)
         slots = parts.unbind(0)
         full = torch.cat([slot.narrow(dim, 0, extent) for slot, extent in zip(slots, extents)], dim=dim)
         return full.permute(0, 4, 1, 2, 3)
 
     def decode_supported(self, z: torch.Tensor) -> bool:
-        """Whether :meth:`decode` takes ``z``: one sample, at least one latent line per rank on the split axis."""
-        return z.shape[0] == 1 and z.shape[3 if self.split_dim == "height" else 4] >= self.world_size
+        """Whether :meth:`decode` takes ``z``: at least one latent line per rank on the split axis."""
+        return z.shape[3 if self.split_dim == "height" else 4] >= self.world_size
 
     def encode_supported(self, x: torch.Tensor) -> bool:
-        """Whether :meth:`encode` takes ``x``: one sample, its split axis a multiple of the spatial compression with
-        at least one unit per rank."""
+        """Whether :meth:`encode` takes ``x``: its split axis a multiple of the spatial compression with at least one
+        unit per rank."""
         size = x.shape[3 if self.split_dim == "height" else 4]
         unit = self.model.config.scale_factor_spatial
-        return x.shape[0] == 1 and size % unit == 0 and size // unit >= self.world_size
+        return size % unit == 0 and size // unit >= self.world_size
 
-    def _activate(self) -> None:
+    def _activate(self, x: torch.Tensor) -> None:
         if self.model.shard is not self.shard:
             self.model.set_shard(self.shard)
+        # A new frame size: the symmetric-memory buffers of the previous one are not reused, free them.
+        layout = (tuple(x.shape[1:]), x.dtype)
+        if self._layout is not None and self._layout != layout:
+            self.model.release_frame_buffers(direct=True)
+            self.shard.release_direct()
+        self._layout = layout
 
     def release(self) -> None:
         if self.model.shard is self.shard:
             self.model.set_shard(None)
 
-    def decode(self, z: torch.Tensor) -> torch.Tensor:
-        self._activate()
-        return self._gather(self.model.decode(self._split(z, 1), return_dict=False)[0])
+    def decode(self, z: torch.Tensor, dst: int | None = None) -> torch.Tensor:
+        """The video of ``z`` (one sample at a time): on every rank, or on rank ``dst`` of the group only (the
+        others get an empty tensor)."""
+        self._activate(z)
+        videos = [
+            self._gather(self.model.decode(self._split(z[i : i + 1], 1), return_dict=False)[0], dst)
+            for i in range(z.shape[0])
+        ]
+        return videos[0] if len(videos) == 1 else torch.cat(videos)
 
     def encode(self, x: torch.Tensor) -> torch.Tensor:
-        """The posterior parameters ``[N, 2 z, T', H', W']`` of ``x``."""
-        self._activate()
-        return self._gather(self.model._encode(self._split(x, self.model.config.scale_factor_spatial)))
+        """The posterior parameters ``[N, 2 z, T', H', W']`` of ``x`` (one sample at a time), on every rank."""
+        self._activate(x)
+        unit = self.model.config.scale_factor_spatial
+        assert unit is not None
+        latents = [self._gather(self.model._encode(self._split(x[i : i + 1], unit))) for i in range(x.shape[0])]
+        return latents[0] if len(latents) == 1 else torch.cat(latents)
 
 
 __all__ = ["WinoVaeSharding", "adjacent_groups", "shard_extents"]

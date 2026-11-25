@@ -170,10 +170,12 @@ class _SpatialTransformKernel:
 
 
 class InputTransformKernel(_SpatialTransformKernel):
-    def __init__(self, m: int, fp16_frames: bool, stacked: bool, staged: bool) -> None:
+    def __init__(self, m: int, fp16_frames: bool, stacked: bool, staged: bool, packed_f32x2: bool) -> None:
         super().__init__(m, fp16_frames)
         self.stacked = stacked
         self.staged = staged
+        # Packed fp32 pairs (FFMA2 / FADD2) for the F(4x4) transform: Blackwell (sm100) has them, Hopper does not.
+        self.packed_f32x2 = packed_f32x2
         self.window_cols = m * STAGED_TILES + 2
         # The staged m = 4 window (26 KB) fits 4 blocks per SM; ask ptxas for a register count
         # that fits 4 as well (64 registers), so shared memory stays the only occupancy limit.
@@ -364,7 +366,7 @@ class InputTransformKernel(_SpatialTransformKernel):
         m, size = self.m, self.window_size
         for e2 in range(npairs):
             lo, hi = 2 * e2, 2 * e2 + 1
-            if m == 4:
+            if m == 4 and self.packed_f32x2:
                 # The 6x6 transform on packed pairs: half the fp32 instructions (FFMA2, FADD2).
                 out = _separable_transform(
                     bt_row,
@@ -375,7 +377,7 @@ class InputTransformKernel(_SpatialTransformKernel):
                 halves = [[(o.lo, o.hi) for o in row] for row in out]
             else:
                 # F(2x2) is a few adds per value; scalar code keeps fewer registers live and
-                # measures faster.
+                # measures faster. F(4x4) without packed pairs runs the same scalar code.
                 out_lo = _separable_transform(
                     bt_row, m, size, [[vals[a][b][lo] for b in range(size)] for a in range(size)]
                 )
@@ -527,7 +529,8 @@ class OutputTransformKernel(_SpatialTransformKernel):
 def _input_kernel(device: int, m: int, fp16: bool, stacked: bool, staged: bool):
     from cutlass.cute.runtime import make_ptr
 
-    kernel = InputTransformKernel(m, fp16, stacked, staged)
+    packed = torch.cuda.get_device_capability(device)[0] >= 10
+    kernel = InputTransformKernel(m, fp16, stacked, staged, packed)
 
     def compile_fn():
         return cute.compile(
@@ -541,7 +544,7 @@ def _input_kernel(device: int, m: int, fp16: bool, stacked: bool, staged: bool):
             options="--enable-tvm-ffi",
         )
 
-    name = f"spatial_in[{m},{int(fp16)},{int(stacked)},{int(staged)}]"
+    name = f"spatial_in[{m},{int(fp16)},{int(stacked)},{int(staged)},{int(packed)}]"
     return compile_cached("vllm_omni_wino_vae_spatial", name, compile_fn, _KEY_FILES)
 
 

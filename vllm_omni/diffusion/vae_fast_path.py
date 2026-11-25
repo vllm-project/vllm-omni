@@ -55,6 +55,8 @@ class VaeFastPathContext:
     encode_level: str = "lossless"
     platform: Any = None
     enforce_eager: bool = False
+    # Pixel frames per WinoVae encoder pass (``wino`` level only); None: WinoVae's default.
+    wino_encode_chunk_frames: int | None = None
 
     @classmethod
     def from_config(cls, od_config: Any, platform: Any) -> VaeFastPathContext:
@@ -63,6 +65,7 @@ class VaeFastPathContext:
             encode_level=getattr(od_config, "vae_encode_fast_path", "lossless"),
             platform=platform,
             enforce_eager=bool(getattr(od_config, "enforce_eager", False)),
+            wino_encode_chunk_frames=getattr(od_config, "wino_encode_chunk_frames", None),
         )
 
     def level(self, component: str) -> str:

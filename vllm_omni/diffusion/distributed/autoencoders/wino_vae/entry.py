@@ -18,8 +18,13 @@ tolerance of the reference rather than bit-identical):
 * autograd and ``torch.compile`` tracing.
 
 Under ``vae_parallel_mode: spatial_shard_height`` / ``spatial_shard_width`` WinoVae itself is sharded over the
-VAE group (:mod:`.sharding`), for decode and for encode. Decode keeps the repo's spatial-shard contract: rank 0 of
-the group receives the video, the other ranks an empty placeholder. Encode returns the latents on every rank.
+VAE group (:mod:`.sharding`), for decode and for encode, one sample at a time. Decode keeps the repo's
+spatial-shard contract: rank 0 of the group receives the video, the other ranks an empty placeholder. Encode
+returns the latents on every rank. A call the sharded WinoVae declines (a latent narrower than the group, a
+streamed chunk decode) takes the reference spatial-shard decode, which replaces the decoder's convolutions with
+copies; WinoVae then drops its decoder and the decoder stays on the reference path.
+
+A stage that holds one half of the VAE (``retain_stage_components``) gets WinoVae for that half.
 
 WinoVae needs bf16 weights and inputs on CUDA. It is not bit-identical to the reference: the Winograd transforms
 and the fused normalizations round differently.
@@ -46,6 +51,8 @@ COMPONENTS: tuple[str, ...] = ("decoder", "encoder")
 _ATTR = "_vllm_omni_wino_vae"
 # The diffusers modules each component's WinoVae path reads the weights of.
 _COMPONENT_MODULES = {"decoder": ("decoder", "post_quant_conv"), "encoder": ("encoder", "quant_conv")}
+# Set on the VAE by wan_spatial_shard once it has replaced the decoder's convolutions.
+_SPATIAL_SHARD_PATCHED = "_vllm_omni_wan_spatial_shard_installed"
 
 
 @dataclass(frozen=True)
@@ -61,8 +68,8 @@ class WinoVaeReport:
 class _WinoState:
     model: Any
     components: set[str] = field(default_factory=set)
-    # Convs whose weights were contiguous before the install (restored by uninstall_wino_vae).
-    relaid: list[nn.Module] = field(default_factory=list)
+    # Per component, the convs whose weights were contiguous before the install (restored by uninstall_wino_vae).
+    relaid: dict[str, list[nn.Module]] = field(default_factory=dict)
     # The sharded model under spatial_shard_*, built on first use (a collective over the VAE group).
     sharding: Any = None
 
@@ -84,12 +91,26 @@ def _unsupported_reason(vae: nn.Module) -> str | None:
     return None
 
 
-def _build(vae: AutoencoderKLWan):
-    """A WinoVae with ``vae``'s config whose parameters are ``vae``'s parameter objects."""
+def _present(vae: nn.Module, component: str) -> bool:
+    return all(getattr(vae, root, None) is not None for root in _COMPONENT_MODULES[component])
+
+
+def _drop(model: nn.Module, component: str) -> None:
+    for root in _COMPONENT_MODULES[component]:
+        setattr(model, root, None)
+
+
+def _build(vae: AutoencoderKLWan, encode_chunk_frames: int | None = None):
+    """A WinoVae with ``vae``'s config whose parameters are ``vae``'s parameter objects; a half the VAE does not
+    hold (a stage that pruned it) is left out."""
     from .wino_vae import WinoVae
 
+    kwargs = {} if encode_chunk_frames is None else {"encode_chunk_frames": encode_chunk_frames}
     with torch.device("meta"):
-        model = WinoVae(dict(vae.config))
+        model = WinoVae(dict(vae.config), **kwargs)
+    for component in COMPONENTS:
+        if not _present(vae, component):
+            _drop(model, component)
     ours = dict(model.named_parameters())
     theirs = dict(vae.named_parameters())
     if ours.keys() != theirs.keys():
@@ -99,14 +120,17 @@ def _build(vae: AutoencoderKLWan):
     for name, param in theirs.items():
         module_name, _, attr = name.rpartition(".")
         module = model.get_submodule(module_name)
-        if module._parameters[attr].shape != param.shape:
-            raise ValueError(f"{name}: WinoVae has shape {tuple(module._parameters[attr].shape)}, not {param.shape}")
+        own = module._parameters[attr]
+        if own is None or own.shape != param.shape:
+            shape = None if own is None else tuple(own.shape)
+            raise ValueError(f"{name}: WinoVae has shape {shape}, not {tuple(param.shape)}")
         module._parameters[attr] = param
     return model.eval()
 
 
 def _to_channels_last(vae: AutoencoderKLWan, component: str, state: _WinoState) -> None:
     """Channels-last conv weights for ``component`` (WinoVae's layout), converted in place."""
+    relaid = state.relaid.setdefault(component, [])
     for root in _COMPONENT_MODULES[component]:
         module = getattr(vae, root, None)
         if module is None:
@@ -119,41 +143,26 @@ def _to_channels_last(vae: AutoencoderKLWan, component: str, state: _WinoState) 
             else:
                 continue
             if not conv.weight.is_contiguous(memory_format=fmt):
-                conv.to(memory_format=fmt)
-                state.relaid.append(conv)
+                conv.to(memory_format=fmt)  # type: ignore[call-overload]
+                relaid.append(conv)
 
 
-def _shard_split_dim(vae: AutoencoderKLWan) -> str | None:
-    """``"height"`` / ``"width"`` when the VAE runs spatially sharded over a VAE group of more than one rank."""
-    executor = getattr(vae, "distributed_executor", None)
-    if executor is None or not dist.is_initialized() or int(executor.parallel_size) <= 1:
-        return None
-    mode = executor.parallel_mode
-    if mode not in ("spatial_shard_height", "spatial_shard_width"):
-        return None
-    if int(executor.parallel_size) != dist.get_world_size(group=executor.group):
-        return None
-    return "height" if mode == "spatial_shard_height" else "width"
+def _spatial_shard_mode(vae: AutoencoderKLWan) -> bool:
+    """``vae_parallel_mode: spatial_shard_*`` on a ``DistributedAutoencoderKLWan``."""
+    split_dim = getattr(vae, "_spatial_shard_decode_split_dim", None)
+    return getattr(vae, "distributed_executor", None) is not None and split_dim is not None and bool(split_dim())
 
 
-def _shard_mode_unservable(vae: AutoencoderKLWan) -> bool:
-    """A spatial-shard mode the VAE group cannot shard (its size differs from ``vae_patch_parallel_size``): the
-    VAE's own path decides (it warns and falls back to tile-parallel decode)."""
-    executor = getattr(vae, "distributed_executor", None)
-    return (
-        executor is not None
-        and str(executor.parallel_mode).startswith("spatial_shard")
-        and int(executor.parallel_size) > 1
-        and dist.is_initialized()
-    )
+def _distributed(vae: AutoencoderKLWan) -> bool:
+    is_distributed = getattr(vae, "is_distributed_enabled", None)
+    return is_distributed is not None and bool(is_distributed())
 
 
 def _tile_parallel(vae: AutoencoderKLWan) -> bool:
     executor = getattr(vae, "distributed_executor", None)
     if executor is None or getattr(executor, "parallel_mode", "tile") != "tile":
         return False
-    is_distributed = getattr(vae, "is_distributed_enabled", None)
-    return is_distributed is not None and bool(is_distributed())
+    return _distributed(vae)
 
 
 def _tiled(vae: AutoencoderKLWan, x: torch.Tensor, component: str) -> bool:
@@ -174,15 +183,12 @@ def _route(vae: AutoencoderKLWan, state: _WinoState, x: torch.Tensor, component:
         return "reference"
     if component == "encoder" and (x.shape[2] - 1) % vae.config.scale_factor_temporal:
         return "reference"
-    # A decoder patched by wan_spatial_shard (a pipeline that installs it itself) is no longer the module tree
-    # WinoVae shares its parameters with.
-    if getattr(vae, "_vllm_omni_wan_spatial_shard_installed", False):
-        return "reference"
-    split_dim = _shard_split_dim(vae)
-    if split_dim is None and _shard_mode_unservable(vae):
-        return "reference"
-    if split_dim is not None:
-        sharding = _sharding(vae, state, split_dim)
+    if _spatial_shard_mode(vae) and _distributed(vae):
+        executor = vae.distributed_executor
+        if int(executor.parallel_size) != dist.get_world_size(group=executor.group):
+            # A group that cannot shard: the VAE's own path warns and falls back to tile-parallel execution.
+            return "reference"
+        sharding = _sharding(vae, state, vae._spatial_shard_decode_split_dim())
         supported = sharding.decode_supported(x) if component == "decoder" else sharding.encode_supported(x)
         return "sharded" if supported else "reference"
     if _tile_parallel(vae) or _tiled(vae, x, component):
@@ -200,24 +206,49 @@ def _sharding(vae: AutoencoderKLWan, state: _WinoState, split_dim: str):
     return state.sharding
 
 
+def _unshard(state: _WinoState) -> None:
+    if state.sharding is not None:
+        state.sharding.release()
+
+
+def _drop_patched_decoder(vae: AutoencoderKLWan, state: _WinoState) -> None:
+    """wan_spatial_shard replaced the decoder's convolutions with copies: WinoVae no longer shares the decoder's
+    weights. Drop WinoVae's decoder (and its references to the replaced weights) and leave the decoder on the
+    reference path."""
+    logger.warning(
+        "The Wan VAE decoder was patched for the reference spatial-shard decode (a call the sharded WinoVae does "
+        "not serve); the decoder keeps the reference path from now on"
+    )
+    state.components.discard("decoder")
+    state.relaid.pop("decoder", None)
+    vae.__dict__.pop("_decode", None)
+    _unshard(state)
+    state.model.release_frame_buffers("decoder", direct=True)
+    _drop(state.model, "decoder")
+    if not state.components:
+        uninstall_wino_vae(vae)
+
+
 def _install_decoder(vae: AutoencoderKLWan, state: _WinoState) -> None:
     reference = vae._decode
 
     def _decode(z: torch.Tensor, return_dict: bool = True):
+        if getattr(vae, _SPATIAL_SHARD_PATCHED, False):
+            _drop_patched_decoder(vae, state)
+            return reference(z, return_dict=return_dict)
         route = _route(vae, state, z, "decoder")
         if route == "reference":
-            if state.sharding is not None:
-                state.sharding.release()
-            return reference(z, return_dict=return_dict)
+            _unshard(state)
+            out = reference(z, return_dict=return_dict)
+            if getattr(vae, _SPATIAL_SHARD_PATCHED, False):
+                _drop_patched_decoder(vae, state)
+            return out
         # The kernels pick their own precisions (fp32 accumulation, fp16 Winograd data); autocast must not recast.
         with torch.autocast(device_type="cuda", enabled=False):
             if route == "sharded":
-                out = state.sharding.decode(z)
-                if dist.get_rank(group=state.sharding.group) != 0:
-                    out = z.new_zeros(0)
+                out = state.sharding.decode(z, dst=0)
             else:
-                if state.sharding is not None:
-                    state.sharding.release()
+                _unshard(state)
                 out = state.model.decode(z, return_dict=False)[0]
         return DecoderOutput(sample=out) if return_dict else (out,)
 
@@ -230,37 +261,43 @@ def _install_encoder(vae: AutoencoderKLWan, state: _WinoState) -> None:
     def _encode(x: torch.Tensor):
         route = _route(vae, state, x, "encoder")
         if route == "reference":
-            if state.sharding is not None:
-                state.sharding.release()
+            _unshard(state)
             return reference(x)
         with torch.autocast(device_type="cuda", enabled=False):
             if route == "sharded":
                 return state.sharding.encode(x)
-            if state.sharding is not None:
-                state.sharding.release()
+            _unshard(state)
             return state.model._encode(x)
 
     vae._encode = _encode
 
 
-def install_wino_vae(vae: nn.Module, component: str) -> WinoVaeReport:
+def install_wino_vae(vae: nn.Module, component: str, *, encode_chunk_frames: int | None = None) -> WinoVaeReport:
     """Route ``component`` (``"decoder"`` / ``"encoder"``) of a loaded ``AutoencoderKLWan`` through WinoVae.
 
-    Idempotent per component; both components share one WinoVae. Not installed (with the reason) for a VAE
-    that is not a bf16 CUDA ``AutoencoderKLWan``, lacks the component, or whose structure WinoVae does not
-    mirror.
+    Idempotent per component; both components share one WinoVae, built by the first install (``encode_chunk_frames``:
+    pixel frames per encoder pass, see ``wino_encode_chunk_frames``; None keeps the default). Not installed (with the
+    reason) for a VAE that is not a bf16 CUDA ``AutoencoderKLWan``, lacks the component, or whose structure WinoVae
+    does not mirror.
     """
     if component not in COMPONENTS:
         raise ValueError(f"component must be one of {COMPONENTS}, got {component!r}")
     state: _WinoState | None = vae.__dict__.get(_ATTR)
     if state is not None and component in state.components:
         return WinoVaeReport(component, installed=True)
-    reason = _unsupported_reason(vae)
-    if reason is None and getattr(vae, component, None) is None:
+    reason: str | None
+    if not _present(vae, component):
+        # A stage that pruned this half (retain_stage_components): nothing to serve.
         reason = f"the VAE has no {component}"
+        logger.info("WinoVae %s not installed: %s", component, reason)
+        return WinoVaeReport(component, installed=False, reason=reason)
+    if getattr(vae, _SPATIAL_SHARD_PATCHED, False) and component == "decoder":
+        reason = "the decoder was patched for the reference spatial-shard decode"
+    else:
+        reason = _unsupported_reason(vae)
     if reason is None and state is None:
         try:
-            state = _WinoState(model=_build(vae))
+            state = _WinoState(model=_build(vae, encode_chunk_frames))
         except ValueError as exc:
             reason = str(exc)
     if reason is not None:
@@ -284,12 +321,16 @@ def uninstall_wino_vae(vae: nn.Module) -> None:
     state: _WinoState | None = vae.__dict__.pop(_ATTR, None)
     if state is None:
         return
-    if state.sharding is not None:
-        state.sharding.release()
+    _unshard(state)
     vae.__dict__.pop("_decode", None)
     vae.__dict__.pop("_encode", None)
-    for conv in state.relaid:
-        conv.to(memory_format=torch.contiguous_format)
+    for convs in state.relaid.values():
+        for conv in convs:
+            conv.to(memory_format=torch.contiguous_format)  # type: ignore[call-overload]
+    state.model.release_frame_buffers(direct=True)
+    from .cudnn_conv import clear_plans
+
+    clear_plans()
 
 
 class WinoVaeFastPath:
@@ -308,7 +349,7 @@ class WinoVaeFastPath:
     def install(self, vae: nn.Module, component: str, level: str, ctx: VaeFastPathContext) -> WinoVaeReport:
         if level != WINO_LEVEL:
             raise ValueError(f"the wino fast path has only the {WINO_LEVEL!r} level, got {level!r}")
-        return install_wino_vae(vae, component)
+        return install_wino_vae(vae, component, encode_chunk_frames=ctx.wino_encode_chunk_frames)
 
 
 WINO_VAE_FAST_PATH = WinoVaeFastPath()

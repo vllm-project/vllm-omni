@@ -726,6 +726,7 @@ class PersistentDenseGemmKernel:
 
         sC = None
         if cutlass.const_expr(self.use_tma_store):
+            assert c_smem_layout_staged is not None
             sC = smem.allocate_tensor(
                 element_type=self.c_dtype,
                 layout=c_smem_layout_staged.outer,
@@ -869,6 +870,7 @@ class PersistentDenseGemmKernel:
                     # Convert to output type and apply epilogue op
                     acc_vec = tiled_copy_r2s.retile(tTR_rAcc).load()
                     if cutlass.const_expr(self.fp8_quantize_1x128):
+                        assert sAmax is not None and fp8_scale is not None
                         coord_vec = tiled_copy_r2s.retile(tTR_cC_tile[(None, None, None, subtile_idx)])
                         quantized = cute.make_rmem_tensor(acc_vec.shape, self.c_dtype)
                         sf_bytes = fp8_scale

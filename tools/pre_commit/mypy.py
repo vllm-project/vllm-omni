@@ -34,8 +34,6 @@ SEPARATE_GROUPS = [
 EXCLUDE = [
     r"vllm_omni/model_executor/models/",
     r"vllm_omni/diffusion/models/",
-    # WinoVae, ported from TensorRT-LLM (CuTe DSL kernels and the model around them).
-    r"vllm_omni/diffusion/distributed/autoencoders/wino_vae/",
 ]
 
 

@@ -329,6 +329,18 @@ def test_invalid_vae_encode_fast_path_is_rejected():
         OmniDiffusionConfig(model="x", vae_encode_fast_path="fast")
 
 
+def test_wino_encode_chunk_frames_roundtrip():
+    assert _roundtrip_diffusion_config(model="x").wino_encode_chunk_frames is None
+    od = _roundtrip_diffusion_config(model="x", vae_encode_fast_path="wino", wino_encode_chunk_frames=12)
+    assert od.wino_encode_chunk_frames == 12
+
+
+@pytest.mark.parametrize("frames", [0, 6, -4])
+def test_invalid_wino_encode_chunk_frames_is_rejected(frames: int):
+    with pytest.raises(ValueError, match="wino_encode_chunk_frames"):
+        OmniDiffusionConfig(model="x", wino_encode_chunk_frames=frames)
+
+
 def test_flux2_klein_sets_generic_multimodal_limit():
     od_config = OmniDiffusionConfig(
         model="black-forest-labs/FLUX.2-klein-9B",

@@ -162,6 +162,7 @@ class AvgDownAddKernel:
             for h, mean in enumerate((mean_lo, mean_hi)):
                 value = xs[2 * i + h]
                 if self.has_bias:
+                    assert bs is not None
                     value = value + bs[2 * i + h]
                 sums.append(value + mean)
             words.append(pack2(sums[0], sums[1]))

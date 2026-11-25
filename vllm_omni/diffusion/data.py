@@ -1115,6 +1115,9 @@ class OmniDiffusionConfig:
     # Independent encoder fast path for the residual, patchified Wan VAE used
     # by Cosmos3. Levels have the same numerical contract as the decoder.
     vae_encode_fast_path: str = "lossless"
+    # ``wino`` encoder: pixel frames per encoder pass (a multiple of 4; default 24).
+    # Fewer frames lower the encode's peak memory and cost some speed.
+    wino_encode_chunk_frames: int | None = None
 
     # STA (Sliding Tile Attention) parameters
     mask_strategy_file_path: str | None = None
@@ -1421,6 +1424,14 @@ class OmniDiffusionConfig:
         if self.vae_encode_fast_path not in VAE_FAST_PATH_LEVELS:
             raise ValueError(
                 f"vae_encode_fast_path must be one of {list(VAE_FAST_PATH_LEVELS)}, got {self.vae_encode_fast_path!r}"
+            )
+        if self.wino_encode_chunk_frames is not None and (
+            type(self.wino_encode_chunk_frames) is not int
+            or self.wino_encode_chunk_frames < 4
+            or self.wino_encode_chunk_frames % 4
+        ):
+            raise ValueError(
+                f"wino_encode_chunk_frames must be a positive multiple of 4, got {self.wino_encode_chunk_frames!r}"
             )
         if self.diffusion_compile_granularity not in {"regional", "full"}:
             raise ValueError(

@@ -151,7 +151,7 @@ class UpsampleGatherKernel:
     def _load_shortcut_span(self, shortcut_chunks, b, tr, i, j, frames_r, height, width, cin, channel0) -> list:
         """The shortcut values the thread's output channels repeat, as floats (empty without a
         shortcut)."""
-        span = []
+        span: list = []
         if not self.shortcut:
             return span
         pix_base = ((Int64(b) * frames_r + tr) * height + i) * width + j
@@ -184,6 +184,7 @@ class UpsampleGatherKernel:
         (rounded) plus the shortcut, as packed words."""
         vals = [v[k] for k in range(CHANNELS_PER_VECTOR)]
         if self.has_bias:
+            assert bias is not None
             vals = self._round8([vals[k] + bias[k] for k in range(CHANNELS_PER_VECTOR)])
         if self.shortcut:
             phase_row, phase_col = divmod(ph, 2)

@@ -104,14 +104,18 @@ reimplementation that shares the loaded VAE's parameters (no weight copy):
 
 ```bash
 vllm serve nvidia/Cosmos3-Nano --omni --vae-fast-path wino --vae-encode-fast-path wino
+# Lower the encode's peak memory
+vllm serve nvidia/Cosmos3-Nano --omni --vae-encode-fast-path wino --wino-encode-chunk-frames 8
 ```
 
 Requirements and behavior:
 
-- CUDA only, with the VAE loaded in bf16. `nvidia-cutlass-dsl` and
-  `cuda-python` come with vLLM on CUDA. On other platforms, or for an fp16 /
-  fp32 VAE, the component keeps its reference path and the reason is logged as
-  a warning.
+- CUDA, with the VAE loaded in bf16. `nvidia-cutlass-dsl`, `cuda-python` and
+  `nvidia-cudnn-frontend` come with vLLM on CUDA. The spatial Winograd GEMMs
+  run as tcgen05 kernels on Blackwell (sm100) and as cuBLAS batched GEMMs on
+  other GPUs (tested on L4 and H100). On other platforms, or for an fp16 / fp32 VAE,
+  the component keeps its reference path and the reason is logged as a
+  warning.
 - Outputs are not bit-identical to diffusers. Against the fp32 reference they
   are closer than `channels_last` (table below).
 - Installing converts that component's convolution weights to channels-last in
@@ -122,13 +126,23 @@ Requirements and behavior:
   with a frame above the tile size; tiling is a memory setting WinoVae does not
   implement), tile-parallel decode (`--vae-parallel-mode tile`), streamed chunk
   decode (`decode_with_chunks`), and autograd.
+- A disaggregated stage that holds one half of the VAE gets WinoVae for that
+  half.
 - Under `--vae-parallel-mode spatial_shard_height` / `spatial_shard_width`,
-  WinoVae itself is sharded over the VAE group, for decode and for encode. The
-  frames split into bands along height or width; only the border lines travel
-  between ranks, stored directly into the neighbours' buffers through symmetric
-  memory when the GPUs share NVLink, else over NCCL. The bands need not be
-  equal. Decode returns the video on rank 0 (the spatial-shard contract);
-  encode returns the latents on every rank.
+  WinoVae itself is sharded over the VAE group, for decode and for encode, one
+  sample at a time. The frames split into bands along height or width; only
+  the border lines travel between ranks, stored directly into the neighbours'
+  buffers through symmetric memory when the GPUs share NVLink, else over NCCL.
+  The bands need not be equal. Decode returns the video on rank 0 (the
+  spatial-shard contract; only rank 0 assembles it); encode returns the
+  latents on every rank. A decode the sharded WinoVae does not take (a latent
+  narrower than the group, a streamed chunk decode) runs the reference
+  spatial-shard decode, which replaces the decoder's convolutions with copies:
+  from then on the decoder stays on the reference path (logged as a warning)
+  and the encoder stays on WinoVae.
+- Activations are freed at the end of every call. Symmetric-memory buffers of
+  the sharded path are kept for the current frame size and freed when the size
+  changes.
 - The kernels compile on first use and are kept in flashinfer's on-disk cache,
   so later processes load them. The engine's startup warmup compiles them for
   pipelines that run it; for pipelines that skip it
@@ -136,31 +150,46 @@ Requirements and behavior:
   1 min cold for a 720p encode on B200). cuDNN plan choices are saved under
   `$VLLM_CACHE_ROOT/vllm_omni/` (or `~/.cache/vllm_omni/`).
 
-Measured on B200, Cosmos3-Nano VAE, bf16, median of 5 calls
-(`benchmarks/diffusion/bench_wan_vae_levels.py` and `bench_wan_vae_sharded.py`:
-GPU kernel span, L2 flushed before each call, levels interleaved in one
-process). Decode inputs are random latents at the checkpoint's latent
-statistics; encode inputs are random pixels.
+Measured on one B200 (`umb-b200-237`), Cosmos3-Nano VAE, bf16, with
+`benchmarks/diffusion/bench_wan_vae_levels.py` and `bench_wan_vae_sharded.py`.
+Software: torch 2.14.0+cu130, diffusers 0.42.0, vllm 0.34.0,
+nvidia-cutlass-dsl 4.8.0, nvidia-cudnn-frontend 1.33.0, cuDNN 9.24. Each time
+is the median of 5 calls (range in parentheses), measured as the GPU kernel
+span, with L2 flushed before each call and the levels interleaved in one
+process. Peak is the most one call allocates above the resident weights. Decode
+inputs are random latents at the checkpoint's latent statistics; encode inputs
+are random pixels.
 
-| Workload | GPUs | `channels_last` | `wino` | Speedup | Rel. L2 vs fp32, `channels_last` / `wino` |
+| Workload | `channels_last` | `wino` | Speedup | Peak GiB, `channels_last` / `wino` | Rel. L2 vs fp32, `channels_last` / `wino` |
 | --- | --- | --- | --- | --- | --- |
-| Decode 1280x720, 189 frames | 1 | 2860 ms | 1325 ms | 2.16x | 4.64e-3 / 4.39e-3 |
-| Decode 832x480, 121 frames | 1 | 800 ms | 376 ms | 2.13x | 4.71e-3 / 4.45e-3 |
-| Encode 1280x720, 121 frames | 1 | 723 ms | 281 ms | 2.57x | 6.49e-3 / 4.72e-3 |
-| Encode 832x480, 61 frames (a real clip) | 1 | 162 ms | 63 ms | 2.57x | 5.96e-3 / 5.13e-3 |
+| Decode 1280x720, 189 frames | 2787 ms (2778-2794) | 1302 ms (1299-1308) | 2.14x | 8.0 / 11.4 | 4.64e-3 / 4.39e-3 |
+| Decode 832x480, 121 frames | 776 ms (773-778) | 364 ms (362-369) | 2.13x | 3.3 / 4.8 | 4.71e-3 / 4.45e-3 |
+| Encode 1280x720, 121 frames | 703 ms (701-711) | 272 ms (270-277) | 2.58x | 3.2 / 19.3 | 6.49e-3 / 4.72e-3 |
 
-With two B200s under `spatial_shard_*`, where the `lossless` /
-`channels_last` fast path does not install and the reference spatial-shard path
-runs:
+The `wino` encoder runs 24 frames per pass, which is where its peak comes from.
+`--wino-encode-chunk-frames N` (a multiple of 4; `wino_encode_chunk_frames` in
+a stage config) trades it for speed:
 
-| Workload | Reference sharded | `wino` sharded | Speedup |
-| --- | --- | --- | --- |
-| Decode 1280x720, 189 frames, `spatial_shard_height` | 3653 ms | 781 ms | 4.68x |
-| Decode 1280x720, 189 frames, `spatial_shard_width` | 3582 ms | 785 ms | 4.56x |
-| Encode 1280x720, 121 frames, `spatial_shard_height` | 708 ms | 158 ms | 4.49x |
+| `--wino-encode-chunk-frames`, encode 1280x720, 121 frames | Time | Peak GiB |
+| --- | --- | --- |
+| 24 (default) | 272 ms | 19.3 |
+| 12 | 287 ms | 10.9 |
+| 8 | 300 ms | 7.5 |
+| 4 | 342 ms | 4.7 |
 
-Compare the two-GPU `wino` decode (781 ms) with the one-GPU `channels_last`
-decode (2860 ms) for the gain over the fastest configuration without `wino`.
+With two B200s under `spatial_shard_*`: decode against the reference
+spatial-shard decode (the `lossless` / `channels_last` fast path does not
+install there). The reference path does not shard encode, so each rank encodes
+the whole video. Peak is rank 0's.
+
+| Workload | Reference | `wino` sharded | Speedup | Peak GiB, reference / `wino` |
+| --- | --- | --- | --- | --- |
+| Decode 1280x720, 189 frames, `spatial_shard_height` | 3434 ms (3431-3437) | 786 ms (783-787) | 4.37x | 6.2 / 3.9 |
+| Decode 1280x720, 189 frames, `spatial_shard_width` | 3317 ms (3314-3321) | 782 ms (778-785) | 4.24x | 6.1 / 3.9 |
+| Encode 1280x720, 121 frames, `spatial_shard_height` | 705 ms (703-705) | 156 ms (154-157) | 4.53x | 2.6 / 7.3 |
+
+Compare the two-GPU `wino` decode (786 ms) with the one-GPU `channels_last`
+decode (2787 ms) for the gain over the fastest configuration without `wino`.
 
 ```bash
 # One GPU: the levels side by side
