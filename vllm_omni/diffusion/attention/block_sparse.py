@@ -70,7 +70,7 @@ def validate_block_sparse_parallel(config):
         if any(
             (getattr(parallel, name, 1) or 1) != 1
             for name in ("tensor_parallel_size", "pipeline_parallel_size", "data_parallel_size")
-        ) or getattr(config, "enable_distributed_layerwise_offload", False):
+        ) or _uses_distributed_layerwise_offload(config):
             raise ValueError("Block-sparse Ulysses does not support combined parallel modes")
     return degree
 
@@ -423,3 +423,9 @@ class BlockSparseAttention(AttentionImpl[AttentionMetadata]):
 
     def forward_cuda(self, query, key, value, attn_metadata=None):
         return self.forward(query, key, value, attn_metadata)
+
+
+def _uses_distributed_layerwise_offload(config) -> bool:
+    from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
+
+    return resolve_offload_strategy(config) is OffloadStrategy.DISTRIBUTED_LAYER_WISE

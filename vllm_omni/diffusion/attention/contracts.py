@@ -92,7 +92,7 @@ def validate_strategy_parallel(config):
             )
         )
         or getattr(parallel, "use_hsdp", False)
-        or getattr(config, "enable_distributed_layerwise_offload", False)
+        or _uses_distributed_layerwise_offload(config)
     ):
         raise ValueError(
             "Attention strategies require single-device or strict Ulysses execution, optionally per CFG branch"
@@ -115,3 +115,9 @@ def bind_attention_execution(model, environment):
     for module in model.modules():
         if module is model or hasattr(module, "attention_execution"):
             module.attention_execution = environment
+
+
+def _uses_distributed_layerwise_offload(config) -> bool:
+    from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
+
+    return resolve_offload_strategy(config) is OffloadStrategy.DISTRIBUTED_LAYER_WISE
