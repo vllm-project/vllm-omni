@@ -137,7 +137,8 @@ class OmniAutoencoderKLWan(AutoencoderKLWan):
         produce_output = True
         if spatial:
             group = self._vllm_omni_wan_spatial_shard_group
-            produce_output = dist.get_rank(group=group) == 0
+            dst = getattr(self, "_vllm_omni_wan_spatial_shard_dst", 0)
+            produce_output = dst is None or dist.get_rank(group=group) == dst
         if on_chunk is None and produce_output and is_installed(self) and not torch.is_grad_enabled():
             try:
                 out = decode_frames(self, z)
