@@ -20,6 +20,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5 import (
     MINICPMO45_DUPLEX_CODEC_TOKENS_PER_CHUNK,
     MINICPMO45_DUPLEX_TURN_END_CODEC_TOKENS,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex import token_trace as _token_trace
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.delegation import (
     decode_with_delegate_tags,
     delegate_speech_boundary,
@@ -54,6 +55,10 @@ class _MiniCPMO45MetaStruct(MetaStruct):
     turn_end: bool | None = None
     text_without_audio: bool | None = None
     tts_is_last_chunk: bool | None = None
+    #: Set on the chunks of a session whose token trace is on (carried over from the Talker
+    #: request's hand-off metadata, stamped by ``llm2tts``): Code2Wav then echoes the frames
+    #: the chunk decoded (``meta.codec_ids``); absent otherwise (no copy, no key).
+    trace_tokens: bool | None = None
 
 
 def _extract_first_audio_ref(multi_modal_data):
@@ -199,6 +204,13 @@ def _codec_config(transfer_manager: Any) -> tuple[int, int]:
             f"codec_left_context_frames={left_context_frames}"
         )
     return chunk_frames, left_context_frames
+
+
+def _trace_tokens_stamp(request: object) -> bool | None:
+    """``True`` for a Talker request ``llm2tts`` stamped as traced (its session's token trace is on), else ``None``:
+    the Code2Wav chunk payloads carry the stamp on, and Code2Wav echoes the codec ids of stamped chunks alone."""
+    stamped = _request_intermediate_section(request, "meta").get(_token_trace.TRACE_TOKENS_KEY)
+    return True if stamped is True or _coerce_int(stamped) else None
 
 
 def _request_intermediate_section(request: object, section: str) -> dict[str, object]:
@@ -514,6 +526,7 @@ def tts2code2wav_async_chunk(
             text_without_audio=text_without_audio,
             replace_runtime_additional_information=True,
             ref_audio_sr=ref_audio_sr,
+            trace_tokens=_trace_tokens_stamp(request),
         ),
         request_id=request_id,
     )
@@ -575,6 +588,7 @@ def tts2code2wav_full_payload(
             segment_end=bool(meta_info.get("segment_end", False)),
             turn_end=bool(meta_info.get("turn_end", False)),
             tts_is_last_chunk=True,
+            trace_tokens=_trace_tokens_stamp(request),
         ),
         request_id=request_id,
     )
@@ -1376,12 +1390,24 @@ def llm2tts(
                 # Empty conditions use Talker's two boundary embeddings.
                 condition_suffix_length = 2
             condition_length = max(len(handoff_ids), len(tts_hidden_slice)) + condition_suffix_length
+            if is_native_duplex_handoff:
+                # Opt-in token trace: the Talker scheduler only sees placeholder ids, so the
+                # ids it consumes are recorded here, with the boundary it appends (two slots:
+                # <text_eos><audio_bos>; one: <audio_bos>). An empty hand-off is a Talker
+                # segment too, so it is recorded as well (one entry per segment end).
+                _token_trace.record_handoff(
+                    str(llm_output.request_id), handoff_ids, closes_text=condition_suffix_length == 2
+                )
             # Dummy ids only reserve scheduler slots; prefill overwrites the
             # embeddings. Talker.sample() blanks the whole prompt out of the
             # repetition penalty, so codec id 0 is not taxed from step one.
             scheduler_prompt_token_ids = [0] * condition_length
             handoff_meta = model_intermediate_buffer.setdefault("meta", {})
             handoff_meta["next_stage_prompt_len"] = condition_length
+            if is_native_duplex_handoff and _token_trace.is_traced(str(llm_output.request_id)):
+                # The Talker->Code2Wav bridge runs in the Talker's engine process, with no view of the
+                # traced sessions: it reads this stamp from the request to mark the chunks Code2Wav echoes.
+                handoff_meta[_token_trace.TRACE_TOKENS_KEY] = True
             if is_native_duplex_handoff:
                 handoff_meta["next_stage_generation_tokens"] = (
                     MINICPMO45_DUPLEX_TURN_END_CODEC_TOKENS

@@ -523,6 +523,53 @@ def test_native_duplex_terminator_first_unit_is_an_empty_condition_and_the_next_
     assert second_info["meta"]["streaming_condition_seq"] == 1
 
 
+@pytest.mark.parametrize("ends_sentence", [False, True], ids=["mid-sentence", "sentence-end"])
+def test_native_duplex_handoffs_are_recorded_for_the_token_trace_with_the_talkers_boundary(
+    monkeypatch: pytest.MonkeyPatch, ends_sentence: bool
+) -> None:
+    """A traced session records what the Talker consumes: the hand-off ids and the boundary the
+    bridge reserves slots for (two: ``<text_eos><audio_bos>``, one: ``<audio_bos>``)."""
+    from vllm_omni.engine.duplex.contracts import DuplexFence, duplex_resource_request_id
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import token_trace
+    from vllm_omni.model_executor.stage_input_processors import minicpmo_4_5_omni as bridge
+
+    monkeypatch.setattr(bridge, "_native_duplex_turn_text_ends_sentence", lambda *_a, **_k: ends_sentence)
+    request_id = duplex_resource_request_id(DuplexFence("s-bridge", epoch=0), "stage0")
+    context = SimpleNamespace(bridge_states={"duplex": {"epoch": 3, "model_turn_id": 7}})
+    prompt_ids = [101, 102]
+    units = {
+        "empty": [9304, 9308],  # <|speak|> straight into the chunk terminator
+        "speech": [9304, 21, 22, 9308],
+        "turn_end": [9304, 23, 9310, 9308],
+    }
+
+    def handoff(output_ids):
+        source, _ = _native_source(
+            prompt_ids=prompt_ids, output_ids=output_ids, row_ids=[*prompt_ids, *output_ids[:-1]]
+        )
+        source.request_id = request_id
+        return llm2tts([source], prompt=[{}], _streaming_context=context)[0]["model_intermediate_buffer"]
+
+    token_trace.start("s-bridge")
+    try:
+        recorded = {}
+        for name, output_ids in units.items():
+            info = handoff(output_ids)
+            # The Talker request carries the mark the Talker->Code2Wav bridge (another process) puts on its chunks.
+            assert info["meta"]["trace_tokens"] is True
+            recorded[name] = (token_trace.pop_handoff(request_id), info["meta"]["next_stage_prompt_len"])
+    finally:
+        token_trace.stop("s-bridge")
+    assert "trace_tokens" not in handoff(units["speech"])["meta"], "an untraced session's hand-offs are not marked"
+
+    boundary, closed = [[151687, "<audio_bos>"]], [[151692, "<text_eos>"], [151687, "<audio_bos>"]]
+    assert recorded["empty"] == (closed, 2)
+    assert recorded["speech"] == ([21, 22, *boundary], 3)
+    assert recorded["turn_end"] == (([23, 9310, *closed], 4) if ends_sentence else ([23, 9310, *boundary], 3))
+    assert all(len(ids) == length for ids, length in recorded.values()), "one recorded id per Talker prompt slot"
+    assert token_trace.pop_handoff(request_id) is None
+
+
 def test_native_duplex_listen_only_unit_hands_the_talker_nothing() -> None:
     """A unit that ends in <|listen|> (not a chunk terminator) has no Talker
     segment: it is the listen decision, not an empty speech segment."""

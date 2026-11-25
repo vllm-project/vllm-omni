@@ -60,6 +60,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.config import (
     COLOCATED_NPU_DUPLEX_PLACEMENT_KEY,
     MiniCPMODuplexPlacement,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex import token_trace as _token_trace
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.capabilities import (
     minicpmo45_native_capabilities,
 )
@@ -760,6 +761,8 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         # once per tokenizer path and revision, off the orchestrator loop.
         self._tokenizers: dict[str, PreTrainedTokenizerBase | None] = {}
         self._tokenizer_lock = asyncio.Lock()
+        # The Talker's condition boundary ids for the token trace; the checkpoint's once a session is prepared.
+        self._talker_boundary_ids = _token_trace.talker_boundary_ids(None)
 
     async def _tokenizer_for(self, model_config: ModelConfig | None) -> PreTrainedTokenizerBase | None:
         key = _tokenizer_key(model_config)
@@ -1085,6 +1088,9 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             runtime_config["initial_user_text"] = initial_user_text
         tokenizer = await self._tokenizer_for(model_config)
         runtime_config[TOKENIZER_KEY] = _tokenizer_key(model_config)
+        self._talker_boundary_ids = _token_trace.talker_boundary_ids(
+            getattr(getattr(model_config, "hf_config", None), "tts_config", None)
+        )
         if self.data_plane.thinker_only:
             backend = getattr(tokenizer, "backend_tokenizer", None)
             if not isinstance(backend, Tokenizer):
@@ -1225,6 +1231,34 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             return MiniCPMO45DuplexWindowConfig.from_mapping(provided)
         except ValueError as exc:
             raise MiniCPMO45ClientRuntimeConfigError(str(exc), code="invalid_sliding_window_config") from exc
+
+    # ---- per-unit token trace (extra_body.trace_tokens) ----
+
+    def token_trace_started(self, *, session_id: str) -> None:
+        _token_trace.start(session_id, boundary_ids=self._talker_boundary_ids)
+
+    def token_trace_stopped(self, *, session_id: str) -> None:
+        _token_trace.stop(session_id)
+
+    def unit_token_trace_step(self, *, stage_id: int, output: object) -> object | None:
+        """The codec frames a Talker output carried, where its outputs do; its completion's ids are not the stream."""
+        return _token_trace.talker_step_codes(output) if stage_id == 1 else None
+
+    def unit_token_trace(
+        self,
+        *,
+        stage_id: int,
+        output: object,
+        context: object,
+        cursor: dict[str, object],
+        runtime_config: Mapping[str, object],
+        steps: list[object],
+    ) -> dict[str, object] | None:
+        """Thinker, Talker and Code2Wav ids per unit (see ``token_trace``: the scheduler's view is placeholders)."""
+        del context
+        return _token_trace.unit_token_trace(
+            stage_id=stage_id, output=output, cursor=cursor, runtime_config=runtime_config, steps=steps
+        )
 
 
 __all__ = [

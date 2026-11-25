@@ -1739,6 +1739,54 @@ def test_code2wav_projects_duplex_metadata_to_final_audio_output(text_without_au
     assert "duplex" not in model._states
 
 
+def test_code2wav_echoes_the_frames_each_chunk_decoded_without_the_producers_left_context():
+    """The Talker's codec stream never reaches the session in the async-chunk deploy; Code2Wav echoes the
+    new frames of each chunk (``meta.codec_ids``) so the duplex token trace can report them per unit."""
+    model, _ = _model()
+    traced = {"codec_left_context_frames": 3, "tts_is_last_chunk": False, "turn_end": False, "trace_tokens": True}
+    first = _info("duplex", 0, [7, 7, 7, 10, 11])  # three silence frames of left context, two new frames
+    first["meta"].update(traced)
+    second = _info("duplex", 1, [7, 10, 11, 12, 13])  # the previous chunk's tail as context
+    second["meta"].update({**traced, "tts_is_last_chunk": True})
+    marker = _info("duplex", 2, [], last_chunk=True)
+    marker["meta"].update({"code_flat_numel": 0, "tts_is_last_chunk": True, "turn_end": True, "trace_tokens": True})
+
+    assert _forward(model, [first]).multimodal_outputs["meta.codec_ids"][0].tolist() == [10, 11]
+    assert _forward(model, [second]).multimodal_outputs["meta.codec_ids"][0].tolist() == [12, 13]
+    echoed = _forward(model, [marker]).multimodal_outputs["meta.codec_ids"][0]
+    assert echoed.tolist() == [] and echoed.dtype == torch.long
+
+
+def test_code2wav_echoes_codec_ids_only_for_the_chunks_of_traced_sessions(monkeypatch: pytest.MonkeyPatch):
+    """The echo is opt-in debug surface: a chunk the bridge did not stamp ``trace_tokens`` on gets no host
+    copy of its frames and no ``meta.codec_ids`` key; a stamped chunk in the same batch is echoed alone."""
+    import vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav as code2wav_module
+
+    model, _ = _model()
+    chunk = {"codec_left_context_frames": 3, "tts_is_last_chunk": False, "turn_end": False}
+    plain = _info("plain", 0, [7, 7, 7, 10, 11])
+    plain["meta"].update(chunk)
+    copies: list[object] = []
+    host_copy = code2wav_module._host_codec_ids
+
+    def counted_host_copy(value):
+        copies.append(value)
+        return host_copy(value)
+
+    monkeypatch.setattr(code2wav_module, "_host_codec_ids", counted_host_copy)
+
+    assert "meta.codec_ids" not in _forward(model, [plain]).multimodal_outputs
+    assert copies == []
+
+    traced = _info("traced", 0, [7, 7, 7, 12, 13])
+    traced["meta"].update({**chunk, "trace_tokens": True})
+    plain_next = _info("plain", 1, [7, 10, 11, 14, 15])
+    plain_next["meta"].update(chunk)
+    echoed = _forward(model, [traced, plain_next]).multimodal_outputs["meta.codec_ids"]
+    assert [ids.tolist() for ids in echoed] == [[12, 13], []]
+    assert len(copies) == 1
+
+
 def test_initial_empty_segment_marker_initializes_stream_without_audio():
     model, token2wav = _model()
     boundary = _info("duplex", 0, [])

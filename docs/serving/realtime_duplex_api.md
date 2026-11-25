@@ -1784,7 +1784,8 @@ model reports it:
   "decision": "speak",
   "stages": [
     {"stage": "thinker", "input": [[151718, "<|chunk_eos|>"], [151684, "</unit>"], [151683, "<unit>"], [151698, "<|audio|>"]], "output": [[151706, "<|speak|>"], [9625, "ĠFrance"]]},
-    {"stage": "talker", "input": [[9625, "ĠFrance"], [151687, "<audio_bos>"]], "output": [[5838, "s3:5838"]]}
+    {"stage": "talker", "input": [[9625, "ĠFrance"], [151687, "<audio_bos>"]]},
+    {"stage": "code2wav", "input": [[5838, "s3:5838"], [412, "s3:412"]]}
   ],
   "special_ids": [151683, 151684, 151698, 151706, 151718]
 }
@@ -1794,8 +1795,26 @@ model reports it:
 what it generated, every id included (a viewer collapses repeated audio
 placeholders). Text is the raw tokenizer piece (`convert_ids_to_tokens`), so
 special tokens stay visible; ids outside the text vocabulary (codec codes)
-carry a model-defined label. `special_ids` lists the tokenizer's special and
-added ids among them. Stages that did not run for the unit, or did not end a
+carry a model-defined label, and so do scheduler placeholders a model reports
+when the ids its stage actually consumed are unavailable (`placeholder:<id>`),
+so a recorded trace never passes placeholders off as consumed tokens. A
+stage that emits several outputs for one unit (a vocoder's chunks) has them
+merged into one entry. For MiniCPM-o 4.5 the Talker's `input` is the unit's
+hand-off ids followed by the boundary the Talker appends: `<audio_bos>`
+alone for a streaming condition, `<text_eos><audio_bos>` for an empty
+condition and for the turn end of a turn whose text ends a sentence. The
+Talker's codec frames (`s3:<id>`) appear as the `code2wav` stage's `input`:
+the frames each Code2Wav chunk decoded for the unit, which Code2Wav echoes
+on its output (`meta.codec_ids`, left context excluded) for the chunks of
+traced sessions only (the hand-off marks a traced session's Talker request,
+and the Talker→Code2Wav bridge carries the mark onto its chunks), because in the
+default deploy (`async_chunk`) the frames travel from the Talker to Code2Wav
+worker to worker and never reach the session otherwise; with the K-step
+Talker the Talker stage's completion ids are only its stop head's
+continue/stop decisions and are never reported. Where a deployment does
+carry the Talker's `codes.audio` to the session, they are reported as the
+Talker's `output` as well.
+`special_ids` lists the tokenizer's special and added ids among them. Stages that did not run for the unit, or did not end a
 segment for it, are omitted. `end_ms` is the unit's `units[].end_ms` in the
 acknowledgement that reports it. A unit settled without its model output
 (`cancelled`, `aborted`, `timed_out`, ...; see the `units[].decision` table
