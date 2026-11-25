@@ -1452,6 +1452,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # No-op when self._dtps is None (non-AR+DiT or disabled).
         if self._dtps is not None:
             self._dtps.maybe_reorder_waiting(self.waiting, self.running)
+        preemption_reserve = getattr(self, "_preemption_reserve", None)
+        if preemption_reserve is not None:
+            preemption_reserve.begin_step()
         try:
             text_input_waits = self._prepare_text_input_waits(blocked_text_requests)
             defer_generation = False
