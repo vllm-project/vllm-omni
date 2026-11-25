@@ -80,9 +80,9 @@ import math
 import time
 from collections import deque
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
-from typing import TypeGuard
+from typing import TYPE_CHECKING, TypeGuard
 
 from vllm.logger import init_logger
 
@@ -95,6 +95,9 @@ from vllm_omni.engine.duplex.plugin import (
     DuplexUnitOutputs,
 )
 from vllm_omni.protocol.duplex.events import DuplexEvent, InputProcessed
+
+if TYPE_CHECKING:
+    from vllm_omni.engine.duplex.session.token_trace import TokenTracer
 
 logger = init_logger(__name__)
 
@@ -199,9 +202,14 @@ class StageProgress:
     segment_finished: bool
     #: The plugin's classification of a decision taken on this output, if any.
     decision: DuplexUnitDecision | None = None
-    #: The final-stage output and its context (``None`` for other stages).
+    #: The output and its context: always for the final stage, and on a segment end of
+    #: any stage when the session is token-traced (``None`` otherwise).
     output: object | None = None
     context: DuplexOutputContext | None = None
+    #: On a segment end of a stage before the final one, in a traced session: the plugin's
+    #: records (``unit_token_trace_step``) of that stage's outputs since its previous
+    #: segment end, this one included. The final stage's outputs are traced one by one.
+    trace_steps: tuple[object, ...] = ()
 
 
 @dataclass(slots=True, eq=False)
@@ -229,6 +237,9 @@ class InputClockUnit:
     # Pipeline view, kept after the unit was settled so its late output stays its own.
     upstream_segment_finished: bool = False
     final_segment_finished: bool = False
+    #: Token trace (``extra_body.trace_tokens``): per-stage ids, and the initial prompt on the first unit.
+    traces: list[dict[str, object]] = field(default_factory=list)
+    prompt_trace: dict[str, object] | None = None
 
     @property
     def index(self) -> int:
@@ -329,6 +340,8 @@ class InputClock:
         #: Epochs whose hold overflowed: their later-stage progress is no longer held (``_hold``).
         self._hold_overflowed: set[int] = set()
         self._closed = False
+        #: Per-unit token trace (``extra_body.trace_tokens``); ``None`` unless the session asked for it.
+        self.tracer: TokenTracer | None = None
         #: Last time the pipeline produced something (or became busy): the liveness valve's reference.
         self.last_progress = clock()
         self._failed_hooks: set[str] = set()
@@ -705,7 +718,7 @@ class InputClock:
                 return
             self._uncredited_final_ends.append(progress)
             self._credit_final_ends()
-        self._advance_speaking(progress.final_stage_id, progress.output, progress.context)
+        self._advance_speaking(progress.final_stage_id, progress.output, progress.context, progress=progress)
 
     def _credit_final_ends(self) -> None:
         """Give each uncredited final-stage segment end to its unit, in order, as far as that unit is known.
@@ -805,7 +818,9 @@ class InputClock:
             unit = self._claim_unaccepted(epoch, ordinal)
         if unit is None:
             self._warn("input clock: Stage-0 segment end %s of epoch %s matches no submission", ordinal, epoch)
+            self._trace(None, progress)
             return
+        self._trace(unit, progress)
         decision = progress.decision
         ends_unit = (decision is not None and decision.ends_unit) or progress.final_stage_id == 0
         if not unit.complete:
@@ -847,9 +862,11 @@ class InputClock:
         )
         if target is None:
             if progress.segment_finished or (progress.decision is not None and progress.decision.ends_unit):
-                # Ahead of the Stage-0 segment end that makes its unit speaking.
+                # Ahead of the Stage-0 segment end that makes its unit speaking (traced when replayed).
                 self._hold(progress)
             return
+        if progress.segment_finished:
+            self._trace(target, progress)
         decision = progress.decision
         if decision is not None and decision.ends_unit:
             self._speaking.remove(target)
@@ -890,8 +907,16 @@ class InputClock:
         final_stage_id: int,
         new_output: object | None,
         new_context: DuplexOutputContext | None,
+        *,
+        progress: StageProgress | None = None,
     ) -> None:
-        """Ask the plugin about the oldest speaking unit; cascade while it keeps saying yes."""
+        """Ask the plugin about the oldest speaking unit; cascade while it keeps saying yes.
+
+        ``progress`` is the final-stage output being handed over, if any: a
+        traced session collects its ids for the unit it is handed to.
+        """
+        if progress is not None and progress.output is not None and self._speaking:
+            self._trace(self._speaking[0], progress)
         runtime_config = self._runtime_config()
         while self._speaking:
             unit = self._speaking[0]
@@ -948,6 +973,28 @@ class InputClock:
             self._suppressed_warnings = 0
         logger.warning(message, *args)
 
+    def _trace(self, unit: InputClockUnit | None, progress: StageProgress) -> None:
+        """Collect a stage output's ids for ``unit``; with no unit to credit, the output is still consumed.
+
+        Traced are the segment ends of the stages before the final one and
+        every final-stage output, each as it is credited to its unit. The
+        plugin's per-stage cursor (and, e.g., a queue of hand-offs) then stays
+        aligned with what the stage emitted. The trace is a debug aid: a
+        failure is logged and never reaches the session.
+        """
+        if self.tracer is None:
+            return
+        try:
+            self.tracer.on_stage_segment(
+                unit,
+                stage_id=progress.stage_id,
+                output=progress.output,
+                context=progress.context,
+                steps=progress.trace_steps,
+            )
+        except Exception:
+            logger.exception("token trace: collecting stage %s failed", progress.stage_id)
+
     def _complete(self, unit: InputClockUnit) -> None:
         """Mark ``unit`` complete and advance the acknowledged prefix, recording each unit it passes for ``units[]``."""
         unit.complete = True
@@ -960,6 +1007,14 @@ class InputClock:
             if head.reason is not None:
                 entry["reason"] = head.reason
             self._completed_since_ack.append((head.seq, entry, self._unit_end))
+            if self.tracer is not None and not self._closed:
+                # Before the acknowledgement that covers this unit (and, at
+                # teardown, before the session's terminal event). A debug aid:
+                # a failure must not hold back the acknowledgements or the teardown.
+                try:
+                    self.tracer.emit_unit(head, end_ms=self.unit_end_us // 1000)
+                except Exception:
+                    logger.exception("token trace: rendering unit %s failed", head.index)
 
     # ------------------------------------------------------------------ #
     # Acknowledgements                                                   #
