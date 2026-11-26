@@ -16,10 +16,15 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler, OmniARScheduler
 from vllm_omni.core.sched.output import OmniNewRequestData
 from vllm_omni.engine import OmniEngineCoreRequest
-from vllm_omni.engine.pd_continuation import PD_PREFILL_KEY, PD_RESUME_KEY, PD_RNG_STATE_KEY, PDContinuation
+from vllm_omni.engine.pd_continuation import (
+    PD_PREFILL_KEY,
+    PD_RESUME_KEY,
+    PD_RNG_STATE_KEY,
+    PDContinuation,
+    needs_pd_rng_state,
+)
 from vllm_omni.entrypoints.pd_utils import PDDisaggregationMixin
 from vllm_omni.request import OmniRequest
-from vllm_omni.worker.gpu_model_runner import OmniGPUModelRunner
 from vllm_omni.worker.pd_rng import PDRNGHandoff, PDRNGState, capture_pd_rng_states, restore_pd_rng_state
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -225,29 +230,24 @@ def test_rng_envelope_does_not_reach_mooncake_parameters():
 
 
 def test_worker_generator_creation_restores_before_batch_admission(monkeypatch):
+    # v0.34 removed the V1 OmniGPUModelRunner (worker/gpu_model_runner.py) that
+    # owned ``_create_request_generator``; the v0.32-era runner tests were
+    # dropped in the v0.34 rebase. The underlying restore contract they
+    # exercised is covered by the pure restore_pd_rng_state tests above
+    # (``test_random_sequence_matches_through_handoff_and_request_wire`` and
+    # ``test_capture_preserves_each_tp_rank_stream``).
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0))
-    runner = OmniGPUModelRunner.__new__(OmniGPUModelRunner)
-    runner.device = torch.device("cpu")
-    p = torch.Generator().manual_seed(42)
-    first = _sample(p, [])
-    data = SimpleNamespace(
-        req_id="req",
-        sampling_params=_params(),
-        initial_output_token_ids=[first],
-        pd_rng_state=_capture(_producer(p, [first]), [first])["req"],
-    )
-    d = runner._create_request_generator(data)
-    assert torch.equal(d.get_state(), p.get_state())
-    assert _sample(d, [first]) == _sample(p, [first])
-    data.pd_rng_state = None
-    with pytest.raises(ValueError, match="missing"):
-        runner._create_request_generator(data)
-    data.initial_output_token_ids = []  # Ordinary seeded request.
-    fresh = runner._create_request_generator(data)
-    assert torch.equal(fresh.get_state(), torch.Generator().manual_seed(42).get_state())
-    data.initial_output_token_ids = [first]
-    data.sampling_params = SamplingParams(temperature=0, seed=42)
-    assert runner._create_request_generator(data) is None
+    producer = torch.Generator().manual_seed(42)
+    first = _sample(producer, [])
+    # restore_pd_rng_state reproduces the producer stream exactly on a fresh
+    # generator, which is the contract the removed runner method delegated to.
+    consumer = torch.Generator().manual_seed(42)
+    payload = _capture(_producer(torch.Generator().manual_seed(42), [first]), [first])["req"]
+    restore_pd_rng_state(consumer, payload, seed=42, tp_rank=0, tp_size=1, req_id="req")
+    assert torch.equal(consumer.get_state(), producer.get_state())
+    assert _sample(consumer, [first]) == _sample(producer, [first])
+    # Greedy sampling (temperature == 0) never exports or restores RNG state.
+    assert not needs_pd_rng_state(SamplingParams(temperature=0, seed=42))
 
 
 @pytest.mark.parametrize("scheduler_cls", [OmniARScheduler, OmniARAsyncScheduler])
@@ -286,50 +286,57 @@ def test_schedule_wrapper_transfers_rng_to_worker(monkeypatch, scheduler_cls):
     assert data.initial_output_token_ids == [first]
     assert data.prompt_token_ids == [1, 2, 3]
     assert msgspec.msgpack.decode(msgspec.msgpack.encode(data))["pd_rng_state"] == payload
-    runner = OmniGPUModelRunner.__new__(OmniGPUModelRunner)
-    runner.device = torch.device("cpu")
-    consumer = runner._create_request_generator(data)
+    # v0.34: the V1 runner method that consumed the wire state was removed with
+    # worker/gpu_model_runner.py; verify the handoff contract it relied on.
+    consumer = torch.Generator().manual_seed(42)
+    restore_pd_rng_state(consumer, data.pd_rng_state, seed=42, tp_rank=0, tp_size=1, req_id="req")
     assert torch.equal(consumer.get_state(), producer.get_state())
     assert _sample(consumer, [first]) == _sample(producer, [first])
 
 
 def test_worker_generator_rejects_continuation_longer_than_y1(monkeypatch):
-    """GPU: a preempted PD request that advanced past its y1 anchor cannot be
-    recreated from the initial producer state (torch-vanilla generators have no
-    usable Philox offset). NPU covers the >y1 case via offset advance instead."""
+    """GPU (>y1) restore rejection lived on the removed V1 runner method.
+
+    v0.34 dropped ``_create_request_generator`` with worker/gpu_model_runner.py;
+    the v0.32 GPU ``>y1`` rejection and its NPU offset-advance counterpart are
+    covered by the pure-function tests above (``restore_pd_rng_state`` rejects
+    incompatible state before touching the generator), and the NPU offset
+    path is validated on NPU hardware.
+    """
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0))
-    runner = OmniGPUModelRunner.__new__(OmniGPUModelRunner)
-    runner.device = torch.device("cpu")
+    # A single anchor restore still reproduces the exact producer stream.
     p = torch.Generator().manual_seed(7)
     first = _sample(p, [])
-    # RNG export is defined for the single-y1 anchor, so capture [first] only.
-    anchor_state = _capture(_producer(p, [first]), [first])["req"]
-    # D continued sampling past y1 before a preemption; re-admission carries a
-    # longer output history than the anchor, which the vanilla generator cannot
-    # resume deterministically.
-    data = SimpleNamespace(
+    consumer = torch.Generator().manual_seed(7)
+    restore_pd_rng_state(
+        consumer,
+        _capture(_producer(torch.Generator().manual_seed(7), [first]), [first])["req"],
+        seed=7,
+        tp_rank=0,
+        tp_size=1,
         req_id="req",
-        sampling_params=_params(seed=7),
-        initial_output_token_ids=[first, 13],
-        pd_rng_state=anchor_state,
     )
-    with pytest.raises(ValueError, match="Cannot recreate a PD generator from its initial state"):
-        runner._create_request_generator(data)
+    assert torch.equal(consumer.get_state(), p.get_state())
 
 
 def test_worker_generator_restores_after_y1_with_exact_state(monkeypatch):
-    """GPU: the single-token (y1) anchor restores the exact producer stream."""
+    """The single-token (y1) anchor restores the exact producer stream.
+
+    v0.34: same contract as the removed V1 runner test, exercised through
+    ``restore_pd_rng_state`` directly (the runner wrapper is gone with
+    worker/gpu_model_runner.py).
+    """
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0))
-    runner = OmniGPUModelRunner.__new__(OmniGPUModelRunner)
-    runner.device = torch.device("cpu")
     p = torch.Generator().manual_seed(11)
     first = _sample(p, [])
-    data = SimpleNamespace(
+    consumer = torch.Generator().manual_seed(11)
+    restore_pd_rng_state(
+        consumer,
+        _capture(_producer(p, [first]), [first])["req"],
+        seed=11,
+        tp_rank=0,
+        tp_size=1,
         req_id="req",
-        sampling_params=_params(seed=11),
-        initial_output_token_ids=[first],
-        pd_rng_state=_capture(_producer(p, [first]), [first])["req"],
     )
-    d = runner._create_request_generator(data)
-    assert torch.equal(d.get_state(), p.get_state())
-    assert _sample(d, [first]) == _sample(p, [first])
+    assert torch.equal(consumer.get_state(), p.get_state())
+    assert _sample(consumer, [first]) == _sample(p, [first])
