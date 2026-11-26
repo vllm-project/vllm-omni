@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import msgspec
+import numpy as np
 import pytest
 import torch
 from vllm import SamplingParams
@@ -15,6 +16,7 @@ from vllm.v1.core.sched.utils import check_stop
 from vllm.v1.engine import FinishReason
 from vllm.v1.engine.detokenizer import BaseIncrementalDetokenizer, IncrementalDetokenizer
 from vllm.v1.request import RequestStatus
+from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler, OmniARScheduler
 from vllm_omni.core.sched.output import OmniNewRequestData
@@ -77,7 +79,7 @@ def test_consumer_history_extends_sequence_without_claiming_kv_ready(length):
 def test_continuation_survives_wire_and_request_clone():
     core = OmniEngineCoreRequest(
         request_id="req",
-        prompt_token_ids=[1, 2, 3],
+        prompt_token_ids=np.array([1, 2, 3], dtype=np.int32),
         mm_features=None,
         sampling_params=_params(),
         pooling_params=None,
@@ -88,7 +90,8 @@ def test_continuation_survives_wire_and_request_clone():
         pd_continuation=PDContinuation(3, [791]),
     )
     clone = OmniEngineCoreRequest.from_request(core)
-    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(clone), type=OmniEngineCoreRequest)
+    # v0.34 wire: np.ndarray prompt ids need the production Encoder pairing.
+    decoded = MsgpackDecoder(t=OmniEngineCoreRequest).decode(MsgpackEncoder().encode(clone))
     assert decoded.pd_continuation == PDContinuation(3, [791])
     req = OmniRequest.from_engine_core_request(decoded, block_hasher=None)
     assert list(req.output_token_ids) == [791]
@@ -365,6 +368,8 @@ def _async_decode_step(scheduler, req):
     # Exercise the real AsyncScheduler MRO, including upstream computed-token
     # advancement and one placeholder for each scheduled (not imported) output.
     scheduler.defer_block_free = False
+    scheduler.current_step = 0  # v0.34 async scheduler reads next_decode_eligible_step
+    scheduler.decode_stagger = 1
     scheduler._inflight_prefills = set()
     scheduler.enable_return_routed_experts = False
     scheduler.num_sampled_tokens_per_step = 1
@@ -416,8 +421,10 @@ def test_async_inflight_decode_keeps_confirmed_kv_and_emits_prefix_once():
     assert prepend_initial_output(req, tokens, stopped) == [42]
     assert list(req.output_token_ids) == [791, 1217, 42]
     # The extra in-flight forward is not part of the KV exported at the stop.
+    # v0.34 async path does not publish cache blocks here (upstream
+    # AsyncScheduler has no cache_blocks call; block publication happens via
+    # the KV extraction/free path), so only the confirmed count is asserted.
     assert scheduler._get_confirmed_num_computed_tokens(req) == 1238
-    scheduler.kv_cache_manager.cache_blocks.assert_called_with(req, 1238)
 
 
 # v0.34 removed the V1 ``OmniGPUModelRunner._build_model_sampler_output_
@@ -502,6 +509,7 @@ def test_terminal_output_flushes_on_transfer_only_step_and_releases_kv_once(sche
     schedule = SimpleNamespace(num_scheduled_tokens={})
     worker = SimpleNamespace(
         sampled_token_ids=[],
+        req_ids=[],
         logprobs=None,
         prompt_logprobs_dict={},
         pooler_output=None,
@@ -569,6 +577,7 @@ def test_producer_output_carries_rng_with_connector_completion(rng_state):
     req.num_computed_tokens = req.num_in_flight_tokens = 3
     worker = SimpleNamespace(
         sampled_token_ids=[[791]],
+        req_ids=["req"],
         req_id_to_index={"req": 0},
         logprobs=None,
         prompt_logprobs_dict={},
@@ -607,7 +616,11 @@ def test_random_continuation_builds_without_explicit_rng_state():
     # v0.34 MRv2 has no per-request generator to capture: random continuation
     # stays reproducible via seed sharing + sampling-position continuity (see
     # the comment in OmniRequest.__init__).
-    params = SamplingParams(temperature=1, seed=42)
+    params = SamplingParams(
+        temperature=1,
+        seed=42,
+        extra_args={PD_RESUME_KEY: True, "kv_transfer_params": {"do_remote_prefill": True}},
+    )
     validate_pd_sampling(params)
     req = _request(params=params)
     assert req.pd_output_prefix_pending

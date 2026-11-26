@@ -1190,7 +1190,7 @@ async def test_add_request_bypassing_stage0_enters_at_stage1(orchestrator_factor
 
         await _wait_for(lambda: len(stage1.add_request_calls) == 1)
         assert processed_prompts == [(raw_prompt, lora)]
-        assert stage1.add_request_calls[0][0].prompt_token_ids == [4, 5, 6]
+        assert list(stage1.add_request_calls[0][0].prompt_token_ids) == [4, 5, 6]
         stage1.push_engine_core_outputs(_engine_core_outputs("stage1-raw", 1.0))
 
         output_msg = await _get_output_message(orchestrator_fixture)
@@ -1224,7 +1224,7 @@ async def test_async_chunk_prewarms_after_the_entry_stage(orchestrator_factory) 
         )
 
         await _wait_for(lambda: len(stage2.add_request_calls) == 1)
-        assert stage1.add_request_calls[0][0].prompt_token_ids == [4, 5, 6]
+        assert list(stage1.add_request_calls[0][0].prompt_token_ids) == [4, 5, 6]
         assert all(token_id == 0 for token_id in stage2.add_request_calls[0][0].prompt_token_ids)
         assert stage0.add_request_calls == []
     finally:
@@ -1348,7 +1348,7 @@ async def test_pd_decode_replays_processed_prefill_prompt(orchestrator_factory) 
         assert decode_request.pd_continuation is not None, "PD resume contract must be established"
         assert decode_request.pd_continuation.token_ids == [1]
         assert decode_request.pd_continuation.prompt_len == 3
-        assert decode_request.prompt_token_ids == [101, 102, 103]
+        assert list(decode_request.prompt_token_ids) == [101, 102, 103]
         assert decode_request.mm_features == ["processed-image-features"]
         assert decode_request.cache_salt == "processed-cache-salt"
         assert decode_request.data_parallel_rank is None
@@ -1466,7 +1466,7 @@ async def test_run_hunyuan_image3_pd_prefill_decode_to_diffusion(orchestrator_fa
         assert decode_request.pd_continuation is not None, "PD resume contract must be established"
         assert decode_request.pd_continuation.token_ids == [1]
         assert decode_request.pd_continuation.prompt_len == 3
-        assert decode_request.prompt_token_ids == [101, 102, 103]
+        assert list(decode_request.prompt_token_ids) == [101, 102, 103]
         assert decode_request.mm_features == ["processed-image-features"]
         assert decode_request.model_intermediate_buffer == {"mrope_position_delta": 7}
         assert decode_request.sampling_params.extra_args["kv_transfer_params"] == {

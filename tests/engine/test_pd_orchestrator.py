@@ -193,7 +193,7 @@ async def test_pd_forward_carries_processed_stop_metadata(resume):
 
     decode_pool.submit_initial.assert_awaited_once()
     decode_request = decode_pool.submit_initial.call_args.args[2]
-    assert decode_request.prompt_token_ids == [10, 11]
+    assert list(decode_request.prompt_token_ids) == [10, 11]
     assert decode_request.sampling_params.eos_token_id == 2
     assert set(decode_request.sampling_params.stop_token_ids) == {3, 7}
     assert decode_request.sampling_params.all_stop_token_ids == {2, 3, 7}
