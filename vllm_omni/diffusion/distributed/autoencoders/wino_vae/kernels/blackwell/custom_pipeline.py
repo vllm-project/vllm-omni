@@ -53,8 +53,8 @@ from cutlass.pipeline import Agent, CooperativeGroup, PipelineAsync, PipelineOp,
 _SM100_SYNC_FACTORY_ERROR = (
     "Custom UMMA pipelines require "
     "cutlass.pipeline.sm100.PipelineTmaUmma._make_sync_object with "
-    "PipelineOp.TCGen05Mma support. Install the CuTe DSL version specified "
-    "in this TensorRT-LLM checkout's requirements.txt. "
+    "PipelineOp.TCGen05Mma support, which this nvidia-cutlass-dsl lacks. Install "
+    "the nvidia-cutlass-dsl version vLLM pins. "
     "PipelineAsync._make_sync_object cannot be used as a fallback."
 )
 

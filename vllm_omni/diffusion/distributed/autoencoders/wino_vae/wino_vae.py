@@ -97,8 +97,9 @@ CacheEntry: TypeAlias = "torch.Tensor | WinoVaeCausalConv3d | Literal['Rep'] | N
 # Pixel frames per encoder pass after the first one-frame pass, by default (the ``wino_encode_chunk_frames`` setting):
 # a multiple of 4, so every pass ends at the same temporal-downsampler parity. Longer passes give the convs more rows
 # and fewer launches at the price of peak memory; from 8 frames up the deepest levels see frame pairs and take the
-# Winograd pair path.
-ENCODE_CHUNK_FRAMES = 24
+# Winograd pair path. 12 is about 5% slower than 24 at half the peak (1280x720 on B200: 287 vs 272 ms, 10.9 vs
+# 19.3 GiB).
+ENCODE_CHUNK_FRAMES = 12
 # Chunks a conv's frame buffer holds after its two causal-history frames before it wraps (the history moves to the
 # front: a copy of two frames). Fewer chunks: less memory, more wraps.
 _FRAME_BUFFER_CHUNKS = 4
@@ -1919,6 +1920,11 @@ class WinoVae(WanVAE):
         if type(encode_chunk_frames) is not int or encode_chunk_frames < 4 or encode_chunk_frames % 4:
             raise ValueError(f"encode_chunk_frames must be a positive multiple of 4, got {encode_chunk_frames!r}")
         self.encode_chunk_frames = encode_chunk_frames
+        # The fused kernels move channels in 16-byte vectors (8 bf16), and several of them have no eager fallback.
+        widths = {m.gamma.shape[0] for m in self.modules() if isinstance(m, WinoVaeRMSNorm)}
+        odd = sorted(c for c in widths if c % 8)
+        if odd:
+            raise ValueError(f"WinoVae needs every hidden width to be a multiple of 8; this config has {odd}")
         self.decoder.conv_out.max_in_frames = _CONV_OUT_MAX_IN_FRAMES
         for module in self.modules():
             if isinstance(module, WinoVaeCausalConv3d):

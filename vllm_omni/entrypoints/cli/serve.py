@@ -1097,8 +1097,8 @@ class OmniServeCommand(CLISubcommand):
             type=int,
             default=None,
             help=(
-                "With --vae-encode-fast-path wino: pixel frames per encoder pass, a multiple of 4 (default 24). "
-                "Fewer frames lower the encode's peak memory at some cost in speed."
+                "With --vae-encode-fast-path wino: pixel frames per encoder pass, a multiple of 4 (default 12). "
+                "Fewer frames lower the encode's peak memory, more run faster."
             ),
         )
 

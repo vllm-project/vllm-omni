@@ -104,24 +104,27 @@ reimplementation that shares the loaded VAE's parameters (no weight copy):
 
 ```bash
 vllm serve nvidia/Cosmos3-Nano --omni --vae-fast-path wino --vae-encode-fast-path wino
-# Lower the encode's peak memory
+# Lower the encode's peak memory further
 vllm serve nvidia/Cosmos3-Nano --omni --vae-encode-fast-path wino --wino-encode-chunk-frames 8
 ```
 
 Requirements and behavior:
 
-- CUDA, with the VAE loaded in bf16. `nvidia-cutlass-dsl`, `cuda-python` and
-  `nvidia-cudnn-frontend` come with vLLM on CUDA. The spatial Winograd GEMMs
-  run as tcgen05 kernels on Blackwell (sm100) and as cuBLAS batched GEMMs on
-  other GPUs (tested on L4 and H100). On other platforms, or for an fp16 / fp32 VAE,
-  the component keeps its reference path and the reason is logged as a
-  warning.
+- CUDA, with the VAE loaded in bf16, and `nvidia-cutlass-dsl` and
+  `cuda-python` installed (`nvidia-cudnn-frontend` is optional and speeds up
+  some convolutions). A sample of the kernels is compiled at load as a check.
+  If that fails, on other platforms, for an fp16 / fp32 VAE, or for a VAE
+  whose channel counts are not multiples of 8, the component keeps its
+  reference path and the reason is logged as a warning. The spatial Winograd GEMMs run as tcgen05
+  kernels on Blackwell (sm100) and as cuBLAS batched GEMMs on other GPUs
+  (tested on L4 and H100); a Blackwell GPU whose `nvidia-cutlass-dsl` lacks the
+  sm100 pieces uses cuBLAS and logs why.
 - Outputs are not bit-identical to diffusers. Against the fp32 reference they
   are closer than `channels_last` (table below).
 - Installing converts that component's convolution weights to channels-last in
   place, once. Calls that keep the diffusers path then run on those weights,
   within tolerance of the reference.
-- WinoVae serves every inference call, batched ones included, except these,
+- WinoVae serves every inference call, a batch one sample at a time, except these,
   which keep the diffusers path: a spatially tiled call (`--vae-use-tiling`
   with a frame above the tile size; tiling is a memory setting WinoVae does not
   implement), tile-parallel decode (`--vae-parallel-mode tile`), streamed chunk
@@ -150,7 +153,7 @@ Requirements and behavior:
   1 min cold for a 720p encode on B200). cuDNN plan choices are saved under
   `$VLLM_CACHE_ROOT/vllm_omni/` (or `~/.cache/vllm_omni/`).
 
-Measured on one B200 (`umb-b200-237`), Cosmos3-Nano VAE, bf16, with
+Measured on one B200, Cosmos3-Nano VAE, bf16, with
 `benchmarks/diffusion/bench_wan_vae_levels.py` and `bench_wan_vae_sharded.py`.
 Software: torch 2.14.0+cu130, diffusers 0.42.0, vllm 0.34.0,
 nvidia-cutlass-dsl 4.8.0, nvidia-cudnn-frontend 1.33.0, cuDNN 9.24. Each time
@@ -166,21 +169,22 @@ are random pixels.
 | Decode 832x480, 121 frames | 776 ms (773-778) | 364 ms (362-369) | 2.13x | 3.3 / 4.8 | 4.71e-3 / 4.45e-3 |
 | Encode 1280x720, 121 frames | 703 ms (701-711) | 272 ms (270-277) | 2.58x | 3.2 / 19.3 | 6.49e-3 / 4.72e-3 |
 
-The `wino` encoder runs 24 frames per pass, which is where its peak comes from.
-`--wino-encode-chunk-frames N` (a multiple of 4; `wino_encode_chunk_frames` in
-a stage config) trades it for speed:
+The encode row above runs 24 frames per pass, which is where its peak comes
+from; the default is 12. `--wino-encode-chunk-frames N` (a multiple of 4;
+`wino_encode_chunk_frames` in a stage config) trades peak memory for speed:
 
 | `--wino-encode-chunk-frames`, encode 1280x720, 121 frames | Time | Peak GiB |
 | --- | --- | --- |
-| 24 (default) | 272 ms | 19.3 |
-| 12 | 287 ms | 10.9 |
+| 24 | 272 ms | 19.3 |
+| 12 (default) | 287 ms | 10.9 |
 | 8 | 300 ms | 7.5 |
 | 4 | 342 ms | 4.7 |
 
 With two B200s under `spatial_shard_*`: decode against the reference
 spatial-shard decode (the `lossless` / `channels_last` fast path does not
 install there). The reference path does not shard encode, so each rank encodes
-the whole video. Peak is rank 0's.
+the whole video. Peak is rank 0's PyTorch allocations; the symmetric-memory
+halo buffers are allocated outside PyTorch's allocator and are not included.
 
 | Workload | Reference | `wino` sharded | Speedup | Peak GiB, reference / `wino` |
 | --- | --- | --- | --- | --- |

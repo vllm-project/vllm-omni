@@ -134,6 +134,83 @@ def test_spatial_winograd_matches_diffusers(monkeypatch: pytest.MonkeyPatch, ker
         _assert_close(fast.encode(pixels).latent_dist.mode(), reference.encode(pixels).latent_dist.mode())
 
 
+def test_blackwell_kernels_inside_the_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A production-width decoder (Cosmos3 / Wan2.2: 256 base channels) selects the Blackwell kernels by the model's own
+    thresholds, no forcing: the tcgen05 spatial Winograd on the 512-channel levels and the fused conv on the
+    256-channel level (frame width a multiple of 32)."""
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae.kernels.blackwell import spatial as sm100_spatial
+
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("the Blackwell (sm100) kernels run on B200 / GB200")
+    if not sm100_spatial.sm100_wino_available():
+        pytest.fail("Blackwell GPU, but the sm100 kernels do not import", pytrace=False)
+
+    calls = {"sm100": 0, "fused": 0}
+
+    def counted(name: str, fn):
+        def wrapper(*args: Any, **kwargs: Any) -> torch.Tensor:
+            calls[name] += 1
+            return fn(*args, **kwargs)
+
+        return wrapper
+
+    monkeypatch.setattr(sm100_spatial, "wino_spatial_conv", counted("sm100", sm100_spatial.wino_spatial_conv))
+    monkeypatch.setattr(
+        sm100_spatial, "wino_spatial_conv_fused", counted("fused", sm100_spatial.wino_spatial_conv_fused)
+    )
+    config = dict(CONFIG, decoder_base_dim=256)
+    reference, fast = _pair(config)
+    assert install_wino_vae(fast, "decoder").installed
+    gen = torch.Generator().manual_seed(1)
+    latents = torch.randn(1, config["z_dim"], 3, 4, 8, generator=gen).to(DEVICE, DTYPE)  # 9 frames of 64x128
+    with torch.inference_mode():
+        _assert_close(fast.decode(latents).sample, reference.decode(latents).sample)
+    assert calls["sm100"] > 0 and calls["fused"] > 0, calls
+
+
+# Wan2.1 layout: plain (non-residual) blocks, no patchify, 3 pixel channels, 8x spatial compression.
+WAN21_CONFIG: dict[str, Any] = dict(
+    base_dim=16,
+    z_dim=8,
+    dim_mult=[1, 2, 4, 4],
+    num_res_blocks=1,
+    attn_scales=[],
+    temperal_downsample=[False, True, True],
+    dropout=0.0,
+    is_residual=False,
+    in_channels=3,
+    out_channels=3,
+    patch_size=None,
+    scale_factor_temporal=4,
+    scale_factor_spatial=8,
+    latents_mean=[0.0] * 8,
+    latents_std=[1.0] * 8,
+)
+
+
+@pytest.mark.parametrize("frames", [1, 9])
+def test_wan21_layout_is_closer_to_fp32_than_bf16_diffusers(frames: int) -> None:
+    """Random weights through plain blocks put bf16 diffusers itself ~2.5e-2 off fp32, so the bar is fp32: WinoVae
+    must be no further from it than the bf16 diffusers model is."""
+    torch.manual_seed(0)
+    fp32 = AutoencoderKLWan(**WAN21_CONFIG).to(DEVICE).eval()
+    bf16 = copy.deepcopy(fp32).to(DTYPE)
+    fast = copy.deepcopy(bf16)
+    for component in entry.COMPONENTS:
+        assert install_wino_vae(fast, component).installed
+    pixels, latents = _inputs(frames, WAN21_CONFIG)
+    with torch.inference_mode():
+        for run in (
+            lambda vae, dtype: vae.decode(latents.to(dtype)).sample,
+            lambda vae, dtype: vae.encode(pixels.to(dtype)).latent_dist.mode(),
+        ):
+            expected = run(fp32, torch.float32).float()
+            actual = run(fast, DTYPE)
+            assert actual.shape == expected.shape and torch.isfinite(actual.float()).all()
+            wino, diffusers = _rel_l2(actual, expected), _rel_l2(run(bf16, DTYPE), expected)
+            assert wino <= 1.05 * diffusers, f"wino {wino:.3e} vs bf16 diffusers {diffusers:.3e}"
+
+
 def test_the_wino_model_holds_the_vae_parameters() -> None:
     _, fast = _pair()
     assert install_wino_vae(fast, "decoder").installed
@@ -188,7 +265,7 @@ def test_ineligible_calls_take_the_reference_path(monkeypatch: pytest.MonkeyPatc
 
 
 def test_a_batch_goes_through_wino() -> None:
-    """WinoVae runs a batch of several samples itself (its eager paths): no fallback to diffusers."""
+    """WinoVae serves a batch one sample at a time (its fused kernels take one sample): no fallback to diffusers."""
     reference, fast = _pair()
     for component in entry.COMPONENTS:
         assert install_wino_vae(fast, component).installed
@@ -207,7 +284,7 @@ def test_a_batch_goes_through_wino() -> None:
         _assert_close(fast.decode(batch).sample, reference.decode(batch).sample)
         pixel_batch = torch.cat([pixels, pixels.flip(-1)])
         _assert_close(fast.encode(pixel_batch).latent_dist.mode(), reference.encode(pixel_batch).latent_dist.mode())
-    assert served
+    assert len(served) == 2
 
 
 def test_install_refuses_non_bf16_and_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -222,6 +299,41 @@ def test_install_refuses_non_bf16_and_cpu(monkeypatch: pytest.MonkeyPatch) -> No
     report = install_wino_vae(cpu, "decoder")
     assert not report.installed and "CUDA" in report.reason
     assert not is_wino_installed(cpu, "decoder")
+
+
+def test_install_refuses_widths_not_a_multiple_of_8() -> None:
+    """The fused kernels move 8 bf16 channels per vector; such a VAE keeps its reference path."""
+    torch.manual_seed(0)
+    vae = AutoencoderKLWan(**dict(CONFIG, base_dim=12, decoder_base_dim=12)).to(DEVICE, DTYPE).eval()
+    report = install_wino_vae(vae, "decoder")
+    assert not report.installed and "multiple of 8" in report.reason
+    assert not is_wino_installed(vae, "decoder")
+
+
+def test_install_refuses_kernels_that_do_not_compile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A CuTe DSL that imports but cannot build kernels is caught at install, not on the first request."""
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae import wino_vae_kernels
+
+    def broken(*args: Any, **kwargs: Any) -> torch.Tensor:
+        raise RuntimeError("DSL too old")
+
+    entry._compile_probe.cache_clear()
+    monkeypatch.setattr(wino_vae_kernels, "rms_norm_silu", broken)
+    try:
+        _, vae = _pair()
+        report = install_wino_vae(vae, "decoder")
+        assert not report.installed and "failed to compile" in report.reason and "DSL too old" in report.reason
+    finally:
+        entry._compile_probe.cache_clear()
+
+
+def test_row_layout_rejects_partial_vectors() -> None:
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae.jit_norm import row_layout
+
+    assert row_layout(16) == (1, 2)
+    for channels in (0, 12, 100):
+        with pytest.raises(ValueError, match="multiple of 8"):
+            row_layout(channels)
 
 
 def test_uninstall_restores_the_reference() -> None:

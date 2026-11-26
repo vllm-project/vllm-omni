@@ -32,6 +32,8 @@ and the fused normalizations round differently.
 
 from __future__ import annotations
 
+import functools
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -88,6 +90,28 @@ def _unsupported_reason(vae: nn.Module) -> str | None:
 
     if not kernels_available():
         return "the CuTe DSL kernels (nvidia-cutlass-dsl, cuda-python) are unavailable"
+    return _compile_probe(param.device.index if param.device.index is not None else 0)
+
+
+@functools.cache
+def _compile_probe(device: int) -> str | None:
+    """Compile and run one kernel of each CuTe DSL family (the norm, the frame ops, the portable spatial Winograd) on
+    a few KiB, so a DSL that imports but cannot build (too old, broken toolchain) refuses the install at load
+    instead of failing a request. The load warm-up decodes a single frame, which never reaches most of them."""
+    from .kernels.frame_ops import interleave_bias
+    from .kernels.spatial_winograd import wino_spatial_in
+    from .wino_vae_kernels import rms_norm_silu
+
+    dev = torch.device("cuda", device)
+    try:
+        with torch.inference_mode():
+            x = torch.zeros(1, 16, 2, 4, 4, dtype=torch.bfloat16, device=dev).to(memory_format=torch.channels_last_3d)
+            rms_norm_silu(x, torch.ones(16, 1, 1, 1, dtype=torch.bfloat16, device=dev), None, 4.0)
+            interleave_bias(torch.zeros(2, 16, 32, dtype=torch.bfloat16, device=dev), None)
+            wino_spatial_in(torch.zeros(1, 4, 4, 16, dtype=torch.bfloat16, device=dev), 1, 0, 2, 2)
+            torch.accelerator.synchronize(dev)
+    except Exception as exc:  # noqa: BLE001 - any build or launch failure means the kernels cannot serve
+        return f"the CuTe DSL kernels failed to compile: {type(exc).__name__}: {exc}"
     return None
 
 
@@ -229,6 +253,21 @@ def _drop_patched_decoder(vae: AutoencoderKLWan, state: _WinoState) -> None:
         uninstall_wino_vae(vae)
 
 
+def _per_sample(fn: Callable[[torch.Tensor], torch.Tensor], x: torch.Tensor) -> torch.Tensor:
+    """``fn`` over a batch one sample at a time, into one preallocated result. WinoVae's fused kernels take one
+    sample (a batch runs its eager paths); each call starts from fresh causal caches."""
+    if x.shape[0] == 1:
+        return fn(x)
+    first = fn(x[:1])
+    layout = torch.channels_last_3d if first.dim() == 5 else torch.contiguous_format
+    out = torch.empty((x.shape[0], *first.shape[1:]), dtype=first.dtype, device=first.device, memory_format=layout)
+    out[:1].copy_(first)
+    del first
+    for i in range(1, x.shape[0]):
+        out[i : i + 1].copy_(fn(x[i : i + 1]))
+    return out
+
+
 def _install_decoder(vae: AutoencoderKLWan, state: _WinoState) -> None:
     reference = vae._decode
 
@@ -249,7 +288,7 @@ def _install_decoder(vae: AutoencoderKLWan, state: _WinoState) -> None:
                 out = state.sharding.decode(z, dst=0)
             else:
                 _unshard(state)
-                out = state.model.decode(z, return_dict=False)[0]
+                out = _per_sample(lambda sample: state.model.decode(sample, return_dict=False)[0], z)
         return DecoderOutput(sample=out) if return_dict else (out,)
 
     vae._decode = _decode
@@ -267,7 +306,7 @@ def _install_encoder(vae: AutoencoderKLWan, state: _WinoState) -> None:
             if route == "sharded":
                 return state.sharding.encode(x)
             _unshard(state)
-            return state.model._encode(x)
+            return _per_sample(state.model._encode, x)
 
     vae._encode = _encode
 

@@ -140,6 +140,8 @@ def row_layout(channels: int, fold_single: bool = True) -> tuple[int, int]:
     on half the lanes (``k == 1`` only occurs for ``lanes == 1``)."""
     # Two vectors per lane give the two-slice pipeline with cross-frame prefetch four rows per
     # warp in flight; at one vector the per-row overhead amortizes over too few elements.
+    if channels <= 0 or channels % _VEC:
+        raise ValueError(f"channels must be a positive multiple of {_VEC}, got {channels}")
     nvec = channels // _VEC
     lanes = 32
     while nvec % lanes:

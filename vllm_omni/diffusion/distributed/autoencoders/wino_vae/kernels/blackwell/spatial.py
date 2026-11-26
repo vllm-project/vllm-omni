@@ -16,12 +16,20 @@ from __future__ import annotations
 import functools
 
 import torch
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 @functools.cache
 def sm100_wino_available() -> bool:
-    """Blackwell (sm100) and ``nvidia-cutlass-dsl`` installed."""
+    """Blackwell (sm100) and ``nvidia-cutlass-dsl`` installed with the sm100 pipeline pieces. Without them the
+    portable cuBLAS path runs; a DSL that is installed but lacks those pieces says so once."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        return False
+    try:
+        import cutlass.cute  # noqa: F401
+    except ImportError:
         return False
     try:
         from . import (  # noqa: F401
@@ -29,7 +37,8 @@ def sm100_wino_available() -> bool:
             fused_conv,
             transforms,
         )
-    except ImportError:
+    except ImportError as exc:
+        logger.warning("WinoVae: the Blackwell spatial Winograd kernels are unavailable, using cuBLAS: %s", exc)
         return False
     return True
 

@@ -77,12 +77,13 @@ steps:
           - timeout 15m pytest -sv tests/diffusion/attention/test_flashinfer_attn.py -m 'core_model and cuda and B200 and cards_1' --run-level "core_model" -rs
 
       - label: "Diffusion · WinoVae Blackwell kernels · B200"
-        timeout_in_minutes: 20
+        timeout_in_minutes: 25
         source_file_dependencies:
           - tests/diffusion/distributed/test_wino_vae_blackwell_kernels.py
+          - tests/diffusion/distributed/test_wino_vae.py
           - vllm_omni/diffusion/distributed/autoencoders/wino_vae/
         commands:
-          - timeout 15m pytest -sv tests/diffusion/distributed/test_wino_vae_blackwell_kernels.py -m 'core_model and cuda and B200 and cards_1' --run-level "core_model" -rs
+          - timeout 20m pytest -sv tests/diffusion/distributed/test_wino_vae_blackwell_kernels.py tests/diffusion/distributed/test_wino_vae.py -m 'core_model and cuda and B200 and cards_1' --run-level "core_model" -rs
 
       - label: "Diffusion · Offloader Test"
         timeout_in_minutes: 15
