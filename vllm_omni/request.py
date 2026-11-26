@@ -20,7 +20,7 @@ from vllm_omni.engine import (
     PayloadSenderInfo,
     PromptEmbedsPayload,
 )
-from vllm_omni.engine.pd_continuation import PDContinuation, needs_pd_rng_state, validate_pd_sampling
+from vllm_omni.engine.pd_continuation import PDContinuation, validate_pd_sampling
 
 
 class OmniRequest(Request):
@@ -77,12 +77,17 @@ class OmniRequest(Request):
         if pd_continuation is not None:
             pd_continuation.validate(self.prompt_token_ids)
             validate_pd_sampling(self.sampling_params)
-            if needs_pd_rng_state(self.sampling_params) and not pd_continuation.rng_state:
-                raise ValueError("PD random continuation is missing producer RNG state")
             if self.resumable or not (self.kv_transfer_params or {}).get("do_remote_prefill"):
                 raise ValueError("PD continuation requires a new remote-prefill consumer request")
             # Use the public API so all_token_ids, output_token_ids and block
             # hashes stay consistent. KV is NOT ready until the connector acks.
+            # Random (temperature != 0) continuation is reproducible without an
+            # explicit RNG state: v0.34 MRv2 samples with a pure (seed, pos)
+            # Philox stream (vllm.v1.worker.gpu.sample.gumbel and the Ascend
+            # twin vllm_ascend/worker/v2/sample/gumbel.py). With the seed shared
+            # by validate_pd_sampling and the D-side sampling position
+            # continuing from the y1 anchor (append_output_token_ids below +
+            # num_computed budget), every draw reproduces the monolithic stream.
             self.append_output_token_ids(pd_continuation.token_ids)
 
     @staticmethod

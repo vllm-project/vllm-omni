@@ -8,11 +8,20 @@ import msgspec
 
 PD_RESUME_KEY = "pd_resume_from_prefill"
 PD_PREFILL_KEY = "pd_prefill_one_token"
-# Internal handoff metadata, stripped before passing connector parameters to D.
+# Optional explicit handoff metadata, stripped before passing connector
+# parameters to D. v0.34 MRv2 sampling is a pure (seed, pos) Philox stream, so
+# random PD continuation no longer needs a captured generator state; the key is
+# kept for wire/API compatibility with generator-based (V1-era) backends.
 PD_RNG_STATE_KEY = "pd_rng_state"
 
 
 def needs_pd_rng_state(params) -> bool:
+    """True for the random (temperature != 0) PD path.
+
+    On v0.34 MRv2 this means "would benefit from an explicit RNG state IF the
+    runner provided one"; it must not gate the handoff, because the seed+pos
+    Philox sampler reproduces the stream without any captured state.
+    """
     return params is not None and getattr(params, "temperature", 0) != 0
 
 

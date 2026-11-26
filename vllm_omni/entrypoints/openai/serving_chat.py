@@ -3538,8 +3538,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 default_stage_params.seed = seed
             # Mirror the client sampling intent onto the PD AR
             # stages (P prefill and D decode both live in ar_seed_indices).
-            # PD keys the P->D rng-state handoff off params.temperature
-            # (needs_pd_rng_state) and samples the decode stream with it.
+            # Random AR streams stay reproducible across the P->D split: v0.34
+            # MRv2 samples with a (seed, pos) Philox stream, and both sides
+            # share the seed and a position-continuous sampling history.
             _ar_temp = extra_body.get("temperature")
             if _ar_temp is None:
                 _ar_ep = extra_body.get("extra_params")
