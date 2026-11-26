@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import copy
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -9,6 +10,7 @@ import torch.nn.functional as F
 
 from tests.diffusion.models.minimax_h3.h3_vae_encoder_replica import checkpoint_pad_chain, make_encoder
 from tests.helpers.mark import hardware_test
+from vllm_omni.diffusion.models.minimax_h3.ops.vae import causal_reflect_pad
 from vllm_omni.diffusion.models.minimax_h3.ops.vae.dispatch import resolve_h3_vae_operators
 from vllm_omni.diffusion.models.minimax_h3.ops.vae.encoder import install_h3_vae_encoder_fusion
 from vllm_omni.platforms import current_omni_platform
@@ -111,3 +113,23 @@ def test_fused_encoder_matches_checkpoint_without_extra_memory(time_isolated):
         for x in (video[:, :, 3:20, 8:72, 4:68], video[:, :, 7:8, :64, :64], video[:, :, :5, :32, :48], clip):
             assert torch.equal(fused(x), reference(x))
         assert peak(fused) <= peak(reference)
+
+
+@hardware_test(res={"cuda": ["H100"]})
+def test_fused_encoder_declines_under_torch_compile(monkeypatch):
+    device, pad_op = _pad_operator()
+    reference = make_encoder().to(device)
+    fused = copy.deepcopy(reference)
+    with torch.device(device):
+        assert install_h3_vae_encoder_fusion(fused, device=device)
+    kernel = MagicMock()
+    kernel.__getitem__.side_effect = causal_reflect_pad._causal_reflect_pad_kernel.__getitem__
+    monkeypatch.setattr(causal_reflect_pad, "_causal_reflect_pad_kernel", kernel)
+    source = torch.randn(1, 2, 3, 4, 5, device=device)
+    clip = torch.randn(1, 3, 5, 32, 32, device=device)
+    with torch.inference_mode():
+        assert torch.compile(lambda x: pad_op(x, **PADS), backend="eager", fullgraph=True)(source) is None
+        assert torch.equal(torch.compile(fused, backend="eager")(clip), reference(clip))
+        assert kernel.__getitem__.call_count == 0
+        assert torch.equal(fused(clip), reference(clip))
+        assert kernel.__getitem__.call_count == 16
