@@ -27,6 +27,11 @@ stages:
     # OpenPI policy serving is one observation -> one action reply.
     max_num_seqs: 1
     model_class_name: Cosmos3OmniDiffusersPipeline
+    # JSON prompt formatting is a property of this DROID checkpoint's training
+    # recipe, not a generic server default.
+    default_sampling_params:
+      extra_args:
+        format_prompt_as_json: true
     model_config:
       # Policy serving emits robot actions, not text/video; the Cosmos3
       # guardrail stack (gated nvidia/Cosmos-1.0-Guardrail repo) is not part
