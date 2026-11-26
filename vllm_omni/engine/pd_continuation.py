@@ -44,7 +44,9 @@ class PDContinuation(msgspec.Struct):
     rng_state: bytes | None = None
 
     def validate(self, prompt_ids: list[int] | None) -> None:
-        if not prompt_ids or len(prompt_ids) != self.prompt_len:
+        # v0.34 passes an np.ndarray here (EngineCoreRequest.prompt_token_ids);
+        # bool(np.array) is ambiguous, and the empty check is a None/length one.
+        if prompt_ids is None or len(prompt_ids) != self.prompt_len:
             raise ValueError("PD continuation must retain the complete original prompt")
         if len(self.token_ids) != 1 or type(self.token_ids[0]) is not int or self.token_ids[0] < 0:
             raise ValueError("PD continuation requires exactly one producer output token")

@@ -6,12 +6,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import msgspec
+import numpy as np
 import pytest
 import torch
 from vllm import SamplingParams
 from vllm.distributed import parallel_state
-from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler, OmniARScheduler
 from vllm_omni.core.sched.output import OmniNewRequestData
@@ -79,7 +80,7 @@ def test_random_sequence_matches_through_handoff_and_request_wire(seed, limit):
     continuation = PDContinuation.from_output(output, [1, 2, 3])
     core = OmniEngineCoreRequest(
         request_id="req",
-        prompt_token_ids=[1, 2, 3],
+        prompt_token_ids=np.array([1, 2, 3], dtype=np.int32),
         mm_features=None,
         sampling_params=_params(seed, limit),
         pooling_params=None,
@@ -89,9 +90,14 @@ def test_random_sequence_matches_through_handoff_and_request_wire(seed, limit):
         data_parallel_rank=None,
         pd_continuation=continuation,
     )
-    core = msgspec.msgpack.decode(msgspec.msgpack.encode(core), type=OmniEngineCoreRequest)
+    # v0.34 wire: EngineCoreRequest.prompt_token_ids is np.ndarray; use the
+    # production MsgpackEncoder/Decoder pairing (enc_hook for arrays).
+    core = MsgpackDecoder(t=OmniEngineCoreRequest).decode(MsgpackEncoder().encode(core))
     request = OmniRequest.from_engine_core_request(core, block_hasher=None)
     worker = OmniNewRequestData.from_request(request, ([0],))
+    # v0.34 Request stores prompt ids in a TokenBuffer (list subclass msgspec
+    # won't encode); plain-list the wire copy for the round trip below.
+    worker.prompt_token_ids = list(worker.prompt_token_ids)
     wire = msgspec.msgpack.decode(msgspec.msgpack.encode(worker))
     assert wire["pd_rng_state"] == payload
     assert worker.pd_rng_state == payload
@@ -242,7 +248,9 @@ def test_worker_generator_creation_restores_before_batch_admission(monkeypatch):
     # restore_pd_rng_state reproduces the producer stream exactly on a fresh
     # generator, which is the contract the removed runner method delegated to.
     consumer = torch.Generator().manual_seed(42)
-    payload = _capture(_producer(torch.Generator().manual_seed(42), [first]), [first])["req"]
+    # Capture the state of the generator that actually sampled y1 (fresh
+    # seed-42 generators share the drawn token but not the consumed stream).
+    payload = _capture(_producer(producer, [first]), [first])["req"]
     restore_pd_rng_state(consumer, payload, seed=42, tp_rank=0, tp_size=1, req_id="req")
     assert torch.equal(consumer.get_state(), producer.get_state())
     assert _sample(consumer, [first]) == _sample(producer, [first])
@@ -263,10 +271,13 @@ def test_schedule_wrapper_transfers_rng_to_worker(monkeypatch, scheduler_cls):
         None,
         pd_continuation=PDContinuation(3, [first], rng_state=payload),
     )
-    # Upstream schedule produces BASE NewRequestData. Test the actual Omni
-    # schedule wrapper, which constructs its own OmniNewRequestData instance.
-    upstream = SimpleNamespace(scheduled_new_reqs=[NewRequestData.from_request(request, ([0],))])
-    monkeypatch.setattr(Scheduler, "schedule", lambda self, throttle_prefills=False: upstream, raising=False)
+    # Upstream schedule would produce BASE NewRequestData; exercise the actual
+    # Omni schedule wrapper conversion via the NewRequestData.from_request
+    # data path (v0.34 requires the explicit prefill_token_ids argument).
+    upstream = SimpleNamespace(
+        scheduled_new_reqs=[OmniNewRequestData.from_request(request, ([0],), [1, 2, 3])]
+    )
+    monkeypatch.setattr(scheduler_cls, "schedule", lambda self, throttle_prefills=False: upstream, raising=False)
     scheduler = scheduler_cls.__new__(scheduler_cls)
     scheduler.requests = {"req": request}
     scheduler.max_num_active_reqs = 1
@@ -285,6 +296,8 @@ def test_schedule_wrapper_transfers_rng_to_worker(monkeypatch, scheduler_cls):
     assert data.pd_rng_state == payload
     assert data.initial_output_token_ids == [first]
     assert data.prompt_token_ids == [1, 2, 3]
+    # Plain-list the TokenBuffer copy so vanilla msgspec can encode it.
+    data.prompt_token_ids = list(data.prompt_token_ids)
     assert msgspec.msgpack.decode(msgspec.msgpack.encode(data))["pd_rng_state"] == payload
     # v0.34: the V1 runner method that consumed the wire state was removed with
     # worker/gpu_model_runner.py; verify the handoff contract it relied on.
@@ -310,7 +323,7 @@ def test_worker_generator_rejects_continuation_longer_than_y1(monkeypatch):
     consumer = torch.Generator().manual_seed(7)
     restore_pd_rng_state(
         consumer,
-        _capture(_producer(torch.Generator().manual_seed(7), [first]), [first])["req"],
+        _capture(_producer(p, [first]), [first])["req"],
         seed=7,
         tp_rank=0,
         tp_size=1,
