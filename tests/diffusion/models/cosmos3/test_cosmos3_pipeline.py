@@ -2260,6 +2260,9 @@ def test_postprocess_handles_image_video_audio_and_validation() -> None:
     # Video-only postprocess returns the bare processed video (not a dict),
     # matching the image/latent branches and peer audio-capable pipelines.
     assert not isinstance(func({"video": video}), dict)
+    display = func({"video": video}, sampling_params=SimpleNamespace(extra_args={"preserve_uint8_video": True}))
+    assert display.dtype == np.uint8
+    np.testing.assert_array_equal(display, np.full((1, 1, 4, 4, 3), 128, dtype=np.uint8))
     assert (
         func(
             {"video": video, "audio": torch.ones(1, 2, 16), "audio_sample_rate": 48000},

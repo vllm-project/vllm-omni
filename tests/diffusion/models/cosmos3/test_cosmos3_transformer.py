@@ -979,6 +979,19 @@ def test_gen_sp_plan_auto_pads_hidden_states_and_rope_together() -> None:
     assert [prepare_plan[index].split_dim for index in range(3)] == [1, 1, 1]
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+def test_gen_shard_has_zero_storage_offset(rank):
+    from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3VFMTransformer
+
+    hidden = torch.arange(32).reshape(1, 4, 8)
+    rope = torch.zeros(1, 4, 1, 2)
+    model = SimpleNamespace(cached_freqs_gen=(rope, rope))
+    model.gen_sp_prepare = lambda x, cos, sin: (x.chunk(2, dim=1)[rank], cos, sin)
+    local, _ = Cosmos3VFMTransformer._shard_gen_inputs(model, hidden)
+    assert local.storage_offset() == 0
+    torch.testing.assert_close(local, hidden.chunk(2, dim=1)[rank])
+
+
 def test_gen_sp_prepare_resets_branch_local_padding_metadata() -> None:
     from vllm_omni.diffusion.forward_context import ForwardContext, override_forward_context
     from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3GenSPPrepare

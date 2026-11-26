@@ -1119,7 +1119,12 @@ def get_cosmos3_post_process_func(od_config: OmniDiffusionConfig):
         guardrails_enabled = is_guardrails_enabled(od_config, sampling_params)
         if guardrails_enabled:
             video = check_video_safety(video)
-        processed_video = video_processor.postprocess_video(video, output_type=output_type)
+        if output_type == "np" and _sampling_param(sampling_params, "preserve_uint8_video", False):
+            from vllm_omni.diffusion.postprocess.device_reduction import reduce_video_to_uint8_frames
+
+            processed_video = reduce_video_to_uint8_frames(video, preserve_input_dtype=True).cpu().numpy()
+        else:
+            processed_video = video_processor.postprocess_video(video, output_type=output_type)
         if audio is None:
             if pending_action is not None:
                 return {

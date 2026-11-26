@@ -81,11 +81,19 @@ def finalize_diffusion_media(
         from diffusers.video_processor import VideoProcessor
 
         do_denormalize = video.spec.value_range is VideoValueRange.NEGATIVE_ONE_TO_ONE
-        frames = VideoProcessor(vae_scale_factor=8).postprocess_video(
-            video.tensor,
-            output_type=output_type,
-            do_denormalize=[do_denormalize] * video.tensor.shape[2],
-        )
+        extra_args = getattr(sampling_params, "extra_args", None) or {}
+        if output_type == "np" and video.spec.preserve_input_dtype and extra_args.get("preserve_uint8_video"):
+            from vllm_omni.diffusion.postprocess.device_reduction import reduce_video_to_uint8_frames
+
+            frames = reduce_video_to_uint8_frames(
+                video.tensor, do_denormalize=do_denormalize, preserve_input_dtype=True
+            ).cpu().numpy()
+        else:
+            frames = VideoProcessor(vae_scale_factor=8).postprocess_video(
+                video.tensor,
+                output_type=output_type,
+                do_denormalize=[do_denormalize] * video.tensor.shape[2],
+            )
 
     return {
         "payload": {"video": frames},

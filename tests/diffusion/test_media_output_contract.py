@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 import torch
@@ -110,6 +112,21 @@ def test_float_media_finalization_uses_the_declared_range() -> None:
 
     expected = (video.permute(0, 2, 3, 4, 1).numpy() * 0.5 + 0.5).clip(0.0, 1.0)
     np.testing.assert_array_equal(output["payload"]["video"], expected)
+
+
+def test_preserve_uint8_video_on_normalized_cosmos_media():
+    tensor = torch.tensor([-1.0, 0.0, 1.0]).reshape(1, 3, 1, 1, 1)
+    video = _video(
+        tensor, encoding=VideoTensorEncoding.NORMALIZED_FLOAT, value_range=VideoValueRange.NEGATIVE_ONE_TO_ONE
+    )
+    video = replace(video, spec=replace(video.spec, preserve_input_dtype=True))
+    result = finalize_diffusion_media(
+        _prepared_media(video),
+        sampling_params=OmniDiffusionSamplingParams(output_type="np", extra_args={"preserve_uint8_video": True}),
+    )
+    actual = result["payload"]["video"]
+    assert actual.dtype == np.uint8
+    np.testing.assert_array_equal(actual.reshape(-1), [0, 128, 255])
 
 
 def test_zero_to_one_float_media_is_not_denormalized() -> None:
