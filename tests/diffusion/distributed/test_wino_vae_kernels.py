@@ -633,9 +633,6 @@ def test_wino_norm_inputs_reproduce_conv3d(order: int) -> None:
 # time interleave (+ bias)
 # ---------------------------------------------------------------------------
 
-from vllm_omni.diffusion.distributed.autoencoders.wino_vae.kernels.frame_ops import (  # noqa: E402
-    interleave_bias,
-)
 from vllm_omni.diffusion.distributed.autoencoders.wino_vae.wino_vae_kernels import (  # noqa: E402
     add_bias_and_residual,
 )
@@ -682,6 +679,8 @@ def test_add_bias_and_residual_is_bitwise(C: int, source: str, extras: str) -> N
 @pytest.mark.parametrize("C", [1024, 640, 48])
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_interleave_bias_is_bitwise(C: int, with_bias: bool) -> None:
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae.kernels.frame_ops import interleave_bias
+
     gen = torch.Generator(device="cuda").manual_seed(C)
     T, P = 3, 9 * 13
     u = torch.randn(T, P, 2 * C, generator=gen, device="cuda").to(torch.bfloat16)
@@ -689,7 +688,6 @@ def test_interleave_bias_is_bitwise(C: int, with_bias: bool) -> None:
     assert torch.equal(interleave_bias(u, bias), interleave_bias_reference(u, bias))
 
 
-from vllm_omni.diffusion.distributed.autoencoders.wino_vae.kernels.frame_ops import avg_down_add  # noqa: E402
 from vllm_omni.diffusion.distributed.autoencoders.wino_vae.wan_vae import AvgDown3D  # noqa: E402
 
 
@@ -698,6 +696,8 @@ from vllm_omni.diffusion.distributed.autoencoders.wino_vae.wan_vae import AvgDow
 @pytest.mark.parametrize("frames", [4, 1])
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_avg_down_add_matches_eager(cin_cout_ft: tuple[int, int, int], frames: int, with_bias: bool) -> None:
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae.kernels.frame_ops import avg_down_add
+
     cin, cout, ft = cin_cout_ft
     gen = torch.Generator(device="cuda").manual_seed(cin + frames)
     h, w = 12, 20
@@ -738,11 +738,6 @@ def test_cuda_norm_without_activation(C: int, reference: bool) -> None:
 
 
 # --- spatial Winograd F(2x2, 3x3) transforms -------------------------------------------
-
-from vllm_omni.diffusion.distributed.autoencoders.wino_vae.kernels.spatial_winograd import (  # noqa: E402
-    wino_spatial_in,
-    wino_spatial_out,
-)
 
 spatial_op = cuda_op
 _BT = torch.tensor([[1, 0, -1, 0], [0, 1, 1, 0], [0, -1, 1, 0], [0, 1, 0, -1]], dtype=torch.float32)
@@ -815,6 +810,11 @@ def _ref_spatial_out(
 @pytest.mark.parametrize("strip", [(0, 3), (1, 2), (2, 3)])
 @pytest.mark.parametrize("tile", [2, 4])
 def test_spatial_winograd_transforms(C: int, strip: tuple[int, int], hw: tuple[int, int], tile: int) -> None:
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae.kernels.spatial_winograd import (
+        wino_spatial_in,
+        wino_spatial_out,
+    )
+
     torch.manual_seed(0)
     n, components = 8, 4
     (h, w), (row0, row1) = hw, strip
@@ -855,6 +855,11 @@ def test_spatial_winograd_transforms_large_frames(C: int, hw_tile: tuple[tuple[i
     """Frames whose tile count exceeds a 65535-wide grid dimension (720x1280 F(2x2): 460,800
     tiles; 1080x1920 F(4x4): 129,600 tiles) with the whole frame as one strip, both channel
     paths (plain for C = 8, staged for C % 64 == 0)."""
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae.kernels.spatial_winograd import (
+        wino_spatial_in,
+        wino_spatial_out,
+    )
+
     torch.manual_seed(0)
     (h, w), tile = hw_tile
     n, components = 2, 1
