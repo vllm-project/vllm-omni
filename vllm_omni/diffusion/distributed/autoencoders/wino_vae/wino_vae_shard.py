@@ -118,8 +118,7 @@ class Shard:
     ``axis``: "h" (ranks own consecutive row bands) or "w" (column bands). ``pg`` is the
     process group of the VAE ranks: the attention gather and the border-line exchange (one
     batched point-to-point send/receive to both neighbours, addressed by global rank) run on
-    it. ``adj_groups[i]`` is the group of ranks ``i`` and ``i + 1``; it only names the
-    neighbours (their global ranks are read from it). ``halo``: "direct" (the producer kernels
+    it; ``rank`` is this process's index in it. ``halo``: "direct" (the producer kernels
     store the border lines into the neighbours' symmetric-memory buffers; an error when the
     ranks cannot map each other's memory), "nccl", or "auto" (direct when it can be set up,
     else NCCL).
@@ -131,7 +130,6 @@ class Shard:
         world_size: int,
         axis: str,
         pg: dist.ProcessGroup,
-        adj_groups: list[dist.ProcessGroup | None],
         halo: str = "auto",
     ) -> None:
         if axis not in ("h", "w"):
@@ -140,19 +138,16 @@ class Shard:
             raise ValueError("halo must be 'auto', 'nccl' or 'direct'")
         if not 0 <= rank < world_size:
             raise ValueError("rank out of range")
-        if len(adj_groups) != world_size - 1:
-            raise ValueError("one adjacent group per neighbouring pair of ranks")
         self.rank = rank
         self.world_size = world_size
         self.axis = axis
         self.pg = pg
-        self.left_group = adj_groups[rank - 1] if rank > 0 else None
-        self.right_group = adj_groups[rank] if rank + 1 < world_size else None
-        if (rank > 0 and self.left_group is None) or (rank + 1 < world_size and self.right_group is None):
-            raise ValueError("missing adjacent process group")
+        ranks = dist.get_process_group_ranks(pg)
+        if len(ranks) != world_size:
+            raise ValueError(f"the process group has {len(ranks)} ranks, not {world_size}")
         # Global rank ids of the neighbours (point-to-point peers are global ranks).
-        self.left = dist.get_global_rank(self.left_group, 0) if rank > 0 else None
-        self.right = dist.get_global_rank(self.right_group, 1) if rank + 1 < world_size else None
+        self.left = ranks[rank - 1] if rank > 0 else None
+        self.right = ranks[rank + 1] if rank + 1 < world_size else None
         # Communication buffers live as long as the shard: a temporary handed to NCCL and
         # dropped right after is a race inside a captured CUDA graph (the allocator may hand
         # its block to a later allocation with no graph edge to the pending transfer).

@@ -30,13 +30,6 @@ def shard_extents(size: int, world_size: int, align: int = 1) -> list[int]:
     return [(base + (1 if r < rem else 0)) * align for r in range(world_size)]
 
 
-def adjacent_groups(group: dist.ProcessGroup) -> list[dist.ProcessGroup | None]:
-    """The process group of each neighbouring pair of ``group``'s ranks. A collective over the default group: every
-    process creates every pair, in the same order; a process outside a pair gets a non-member handle for it."""
-    ranks = dist.get_process_group_ranks(group)
-    return [dist.new_group([ranks[i], ranks[i + 1]]) for i in range(len(ranks) - 1)]
-
-
 class WinoVaeSharding:
     """``model`` (a WinoVae) sharded along ``split_dim`` ("height" / "width") over ``group``.
 
@@ -60,7 +53,6 @@ class WinoVaeSharding:
             self.world_size,
             "h" if split_dim == "height" else "w",
             group,
-            adjacent_groups(group),
             halo=_halo,
         )
         # The (input shape, dtype) of the last call; the symmetric-memory buffers are laid out for it.
@@ -150,4 +142,4 @@ class WinoVaeSharding:
         return latents[0] if len(latents) == 1 else torch.cat(latents)
 
 
-__all__ = ["WinoVaeSharding", "adjacent_groups", "shard_extents"]
+__all__ = ["WinoVaeSharding", "shard_extents"]
