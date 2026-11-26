@@ -57,7 +57,7 @@ Qwen3-Omni pipeline.
 flowchart LR
     client["Client request"] --> orchestrator["Omni Orchestrator"]
     orchestrator -->|"original prompt<br/>max_tokens = 1"| prefill["Thinker prefill<br/>KV producer"]
-    prefill -->|"first token + per-rank RNG state"| orchestrator
+    prefill -->|"first token"| orchestrator
     prefill -->|"KV blocks"| connector[("vLLM KV connector")]
     orchestrator -->|"continuation (transfer_id)<br/>prompt + first token"| decode["Thinker decode<br/>KV consumer"]
     connector -->|"shared KV load"| decode
@@ -69,6 +69,14 @@ the bulk KV transfer. P samples the first token and stops; the orchestrator
 hands off the shared prompt KV (identified by `transfer_id`) together with the
 sample to D, which resumes generation after importing the KV cache without
 recomputing the finished prefill.
+
+Random (seeded) sampling needs no explicit per-request RNG state handoff on
+v0.34 MRv2: both P and D draw with the (seed, pos) Philox sampler
+(`vllm.v1.worker.gpu.sample.gumbel` and its Ascend twin), the seed is shared
+through `validate_pd_sampling`/`_resolve_pd_sampling_params`, and D's sampling
+positions continue from the P y1 anchor (positions = `num_computed_tokens + i`,
+with `num_computed_tokens` set to `prompt_len` on admission), so the random
+decode stream reproduces a monolithic run exactly.
 
 For the full Qwen3-Omni pipeline, splitting the Thinker adds one logical stage:
 

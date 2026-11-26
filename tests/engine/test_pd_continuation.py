@@ -580,8 +580,13 @@ def test_producer_output_carries_rng_with_connector_completion(rng_state):
         pd_rng_states={"req": rng_state} if rng_state else None,
     )
     if rng_state is None:
-        with pytest.raises(RuntimeError, match="without RNG state"):
-            scheduler.update_from_output(schedule, worker)
+        # v0.34 MRv2: sampling is a pure (seed, pos) Philox stream; explicit
+        # RNG state is optional, so a missing state must not fail the handoff.
+        result = scheduler.update_from_output(schedule, worker)
+        output = result[req.client_index].outputs[0]
+        assert output.new_token_ids == [791] and output.finish_reason == FinishReason.LENGTH
+        assert output.kv_transfer_params == connector_params
+        assert PD_RNG_STATE_KEY not in output.kv_transfer_params
         return
     result = scheduler.update_from_output(schedule, worker)
     output = result[req.client_index].outputs[0]
@@ -598,8 +603,12 @@ def test_producer_output_carries_rng_with_connector_completion(rng_state):
     assert PD_RNG_STATE_KEY not in connector_params
 
 
-def test_random_continuation_requires_producer_state():
+def test_random_continuation_builds_without_explicit_rng_state():
+    # v0.34 MRv2 has no per-request generator to capture: random continuation
+    # stays reproducible via seed sharing + sampling-position continuity (see
+    # the comment in OmniRequest.__init__).
     params = SamplingParams(temperature=1, seed=42)
     validate_pd_sampling(params)
-    with pytest.raises(ValueError, match="missing producer RNG state"):
-        _request(params=params)
+    req = _request(params=params)
+    assert req.pd_output_prefix_pending
+    assert list(req.output_token_ids) == [791]
