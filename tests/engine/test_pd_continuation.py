@@ -32,7 +32,6 @@ from vllm_omni.engine.pd_continuation import (
 from vllm_omni.entrypoints.pd_utils import PDDisaggregationMixin
 from vllm_omni.outputs.output_processor import MultimodalOutputProcessor, OmniRequestState
 from vllm_omni.request import OmniRequest
-from vllm_omni.worker.gpu_model_runner import OmniGPUModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -421,19 +420,12 @@ def test_async_inflight_decode_keeps_confirmed_kv_and_emits_prefix_once():
     scheduler.kv_cache_manager.cache_blocks.assert_called_with(req, 1238)
 
 
-def test_async_model_sampler_history_preserves_imported_token_across_batch_reorder():
-    runner = OmniGPUModelRunner.__new__(OmniGPUModelRunner)
-    event = Mock()
-    runner.input_batch = SimpleNamespace(
-        req_ids=["other", "req", "new"],
-        req_output_token_ids=[[9, -1], [791, -1], [791]],
-        prev_req_id_to_index={"req": 0, "other": 1},
-        sampled_token_ids_cpu=torch.tensor([[1217], [10]]),
-        async_copy_ready_event=event,
-    )
-    assert runner._build_model_sampler_output_token_ids() == [[9, 10], [791, 1217], [791]]
-    event.synchronize.assert_called_once()
-    assert runner.input_batch.req_output_token_ids == [[9, -1], [791, -1], [791]]
+# v0.34 removed the V1 ``OmniGPUModelRunner._build_model_sampler_output_
+# token_ids`` (worker/gpu_model_runner.py) that the v0.32-era
+# ``test_async_model_sampler_history_preserves_imported_token_across_batch_
+# reorder`` pinned; that test was dropped in the v0.34 rebase. Imported y1
+# history for PD decode is preserved by the scheduler/output path covered in
+# ``test_async_inflight_decode_keeps_confirmed_kv_and_emits_prefix_once``.
 
 
 def test_terminal_prefill_stats_are_finalized_before_kv_release():
