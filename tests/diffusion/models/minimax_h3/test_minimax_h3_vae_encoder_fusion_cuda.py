@@ -104,10 +104,10 @@ def test_fused_encoder_matches_checkpoint_without_extra_memory(time_isolated):
     def peak(encoder):
         torch.accelerator.synchronize(device)
         torch.accelerator.reset_peak_memory_stats(device)
-        base = torch.accelerator.memory_allocated(device)
+        base = torch.accelerator.memory_stats(device)["requested_bytes.all.current"]
         encoder(clip)
         torch.accelerator.synchronize(device)
-        return torch.accelerator.max_memory_allocated(device) - base
+        return torch.accelerator.memory_stats(device)["requested_bytes.all.peak"] - base
 
     with torch.inference_mode():
         for x in (video[:, :, 3:20, 8:72, 4:68], video[:, :, 7:8, :64, :64], video[:, :, :5, :32, :48], clip):
