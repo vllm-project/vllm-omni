@@ -19,6 +19,7 @@ by ``add_omni_args``.
 """
 
 import argparse
+import json
 import math
 from pathlib import Path
 
@@ -304,6 +305,16 @@ def add_multi_stage_cli_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def add_wildsong_cli_args(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_argument_group("WildSongBench Options")
+    group.add_argument("--wildsong-dataset-revision")
+    group.add_argument("--wildsong-candidates-per-prompt", type=_positive_int, default=1)
+    group.add_argument("--wildsong-asr-repeats", type=_positive_int, default=1)
+    group.add_argument("--wildsong-per-eval", action="store_true")
+    group.add_argument("--wildsong-output-dir", type=Path)
+    group.add_argument("--wildsong-extra-params", type=json.loads, default={})
+
+
 def add_diffusion_cli_args(parser: argparse.ArgumentParser) -> None:
     """Add CLI arguments for diffusion model benchmarks."""
     group = parser.add_argument_group("Diffusion Models Options")
@@ -545,6 +556,7 @@ _OMNI_BENCH_DATASET_CHOICES = (
     "seed-tts",
     "seed-tts-text",
     "seed-tts-design",
+    "wildsongbench",
     "ttsd",
     "sound-effect",
     "videomme",
@@ -741,6 +753,7 @@ def add_omni_args(parser: argparse.ArgumentParser) -> None:
     add_duplex_cli_args(parser)
     add_seed_tts_cli_args(parser)
     add_multi_stage_cli_args(parser)
+    add_wildsong_cli_args(parser)
     add_diffusion_cli_args(parser)
     add_realtime_video_cli_args(parser)
     group = parser.add_argument_group("Mixed-Omni Benchmark Options")
