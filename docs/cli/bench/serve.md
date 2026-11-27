@@ -39,9 +39,7 @@ You can use `vllm bench serve --omni --help=all` to get descriptions of all para
   The API endpoint exposed externally, to which clients send their requests.
 
 - `--dataset-name`
-  The name of the dataset used; `random-mm` generates random multimodal inputs (images, videos, audio),
-  `omniinteract` replays official OmniInteract videos, and `videomme` loads Video-MME MCQ videos
-  (`lmms-eval/Video-MME`, MiniCPM OmniEvalKit packing).
+  The name of the dataset used; `random-mm` generates random multimodal inputs (images, videos, audio), `omniinteract` replays official OmniInteract videos, `wildsongbench` loads WildSongBench music prompts, and `videomme` loads Video-MME MCQ videos (`lmms-eval/Video-MME`, MiniCPM OmniEvalKit packing).
 
 - `--num-prompts`
   The total number of requests to send, an integer.
@@ -61,6 +59,24 @@ You can use `vllm bench serve --omni --help=all` to get descriptions of all para
         "then all the requests are sent at time 0. "
         "Otherwise, we use Poisson process or gamma distribution "
         "to synthesize the request arrival times."
+
+### WildSongBench music generation
+
+Use the shared serving benchmark directly for YuE2 or another model accepting the same music speech contract:
+
+```sh
+vllm bench serve --omni \
+  --backend openai-audio-speech --endpoint /v1/audio/speech \
+  --model m-a-p/YuE2-3B --dataset-name wildsongbench \
+  --dataset-path /path/to/wildsong.json \
+  --wildsong-output-dir runs/yue2 \
+  --wildsong-candidates-per-prompt 2 \
+  --wildsong-per-eval --wildsong-asr-repeats 4
+```
+
+WildSongBench requests use `input` for lyrics, `instructions` for the style caption, and the current music-generation non-streaming WAV response mode. Candidate expansion and YuE2's lowest-PER ASR selection are performed by the shared benchmark finalize step. RTF is end-to-end response latency divided by WAV duration. For YuE2, when `cot` is set to `melody` or `full`, ABC planning can add latency without increasing the WAV duration, and the same seed can produce different ABC token lengths. Keep ABC settings and workload fixed when comparing YuE2 RTF.
+
+PER uses the default `openai/whisper-large-v3` checkpoint for English and FunASR `paraformer-zh` with tone-marked pinyin for Chinese. Evaluator checkpoints and dependencies are part of the measurement configuration. This integration targets vLLM-Omni `main` at `67cf3b9a494d7d40ab424b36f79b09d168dcc235`. `benchmarks/music/bench_music.py` is a convenience wrapper for the same configuration.
 
 - `--ignore-eos`
   "Set ignore_eos flag when sending the benchmark request."
