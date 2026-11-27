@@ -15,7 +15,7 @@ from PIL import Image
 from tests.helpers.client import OnlineOmniClient
 from tests.helpers.mark import hardware_marks, hardware_test
 from tests.helpers.media import get_asset_path
-from tests.helpers.runtime import OmniServer, OmniServerParams
+from tests.helpers.runtime import OmniServerParams
 
 pytestmark = pytest.mark.diffusion
 
