@@ -66,6 +66,8 @@ def adapter(mocker):
         {"initial_codec_chunk_frames": 0},
         {"speaker_embedding": [0.0]},
         {"duration_seconds": 1},
+        {"token_count": 16},
+        {"repetition_penalty": 1.1},
         {"ambient_sound": "rain"},
         {"ref_audio_codes": [[1]], "ref_text": "Transcript."},
     ],

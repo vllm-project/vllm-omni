@@ -27,6 +27,7 @@ _UNSUPPORTED_FIELDS = (
     "task_type",
     "ambient_sound",
     "duration_seconds",
+    "token_count",
     "speaker_embedding",
     "ref_audio_codes",
     "x_vector_only_mode",
