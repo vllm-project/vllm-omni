@@ -30,6 +30,7 @@ from .pipeline_minimax_h3 import (
 )
 from .vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
+from .vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE, resolve_audio_vae_optimized_decode
 
 
 def resolve_minimax_h3_decoder_model_path(
@@ -81,6 +82,7 @@ class MiniMaxH3DecoderPipeline(
         self.od_config = od_config
         self.parallel_config = od_config.parallel_config
         self.device = get_local_device()
+        optimize_audio_decode = resolve_audio_vae_optimized_decode(od_config.additional_config)
         model_path = Path(
             resolve_minimax_h3_decoder_model_path(str(od_config.model), od_config.revision, od_config.task_type)
         )
@@ -109,7 +111,7 @@ class MiniMaxH3DecoderPipeline(
             device=self.device,
             decode_only=True,
             trust_remote_code=od_config.trust_remote_code,
-            optimize_decode=(od_config.additional_config or {}).get("audio_vae_optimized_decode", True),
+            optimize_decode=optimize_audio_decode,
         )
         self.vae = self.video_vae
         self.weights_sources = []
