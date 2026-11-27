@@ -156,7 +156,7 @@ class StepResult:
     commands: list[dict]
     action_rows_norm: np.ndarray
     action_rel: np.ndarray
-    pred_video_latent: Tensor
+    pred_video_latent: Tensor | None
     depth: int
     seed: int
     cleans: list[Tensor] = field(default_factory=list)
@@ -199,11 +199,14 @@ class Session:
         )
 
     @torch.no_grad()
-    def step(self, obs: dict) -> StepResult:
-        """Run one policy call on ``obs`` and return the commands of the chunk."""
+    def step(self, obs: dict, skip_last_video: bool = False) -> StepResult:
+        """Run one policy call on ``obs`` and return the commands of the chunk.
+
+        If ``skip_last_video`` is set, omit the predicted video latent.
+        """
         state = self.state
         inputs = state.prepare(obs)
-        video, actions = self._sample(inputs)
+        video, actions = self._sample(inputs, skip_last_video)
         commands, rows, rel = state.finish(inputs, actions)
         return StepResult(
             commands=commands,
@@ -215,8 +218,8 @@ class Session:
             cleans=inputs.cleans,
         )
 
-    def _sample(self, inputs: single_arm.ChunkInputs) -> tuple[Tensor, Tensor]:
-        """Sample one chunk. Return the video latent and actions."""
+    def _sample(self, inputs: single_arm.ChunkInputs, skip_last_video: bool = False) -> tuple[Tensor | None, Tensor]:
+        """Sample one chunk. Return the video latent (None if skipped) and actions."""
         text = self.pipe.encode_text(inputs.prompt)
         uncond = self.pipe.encode_uncond_text() if self.sampler.guided else None
         return self.pipe.transformer.sample_window_joint(
@@ -227,12 +230,15 @@ class Session:
             proprio_all=inputs.proprio_all,
             seed=self.seed + inputs.chunk_index,
             settings=self.sampler,
+            skip_last_video=skip_last_video,
         )
 
     @torch.no_grad()
     def decode_video(self, result: StepResult) -> Tensor:
         """Decode the predicted video of one call: one frame per command row."""
         latent = result.pred_video_latent
+        if latent is None:
+            raise ValueError("This call skipped the predicted video; run the step without skip_last_video.")
         if result.cleans:
             latent = torch.cat([*result.cleans, latent.to(result.cleans[0].device, result.cleans[0].dtype)], dim=2)
         frames = self.pipe.vae.decode(latent)
@@ -531,9 +537,11 @@ class Praxis1Pipeline(nn.Module):
             num_steps=steps,
             **{k: getattr(options, k) for k in ("cfg_scale", "cfg_video_scale", "t_shift")},
         )
+        # Only diagnostics and decoded frames read the predicted video.
+        needs_video = bool(extra.get("return_diagnostics") or extra.get("decode_video"))
         succeeded = False
         try:
-            result = session.step(observation)
+            result = session.step(observation, skip_last_video=not needs_video)
             session.last_used = time.monotonic()
             commands = result.commands
             suffixes = self._arm_suffixes
@@ -553,6 +561,7 @@ class Praxis1Pipeline(nn.Module):
             # Diagnostics are opt-in: transferring video latents/frames for each
             # robot call adds synchronization and host transfer to the control path.
             if extra.get("return_diagnostics"):
+                assert result.pred_video_latent is not None
                 trajectory = {
                     "commands": commands,
                     "action_rows_norm": result.action_rows_norm,
