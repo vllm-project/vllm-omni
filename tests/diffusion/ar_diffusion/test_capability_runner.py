@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -197,6 +198,7 @@ def make_runner(
         enable=True,
         gpu_memory_fraction=gpu_memory_fraction,
     )
+    runner.od_config.ar_diffusion_kv_config = runner.ar_diffusion_kv_config
     runner.kv_cache = None
     runner.noisy_kv_cache = None
     runner._ar_diffusion_capability = None
@@ -1274,3 +1276,14 @@ def test_a_kernel_that_advertises_nothing_is_an_error_not_a_guess():
 
     with pytest.raises(ValueError, match="no legal block size"):
         paging_block_size(1560, [])
+
+
+def test_reload_uses_replacement_pipeline_kv_window():
+    spec = lingbot_like_spec()
+    runner = make_runner(CapablePipeline(spec))
+    assert (runner.kv_cache.spec.window_chunks, runner.kv_cache.spec.sink_chunks) == (5, 1)
+    runner.close_weight_stack()
+
+    runner.pipeline = CapablePipeline(replace(spec, window_frames=6, sink_frames=0))
+    runner._preallocate_kv_cache(available_bytes=1 << 28)
+    assert (runner.kv_cache.spec.window_chunks, runner.kv_cache.spec.sink_chunks) == (6, 0)
