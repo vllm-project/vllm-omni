@@ -26,7 +26,6 @@ Legend: ✅ supported, ⚠️ compatibility path or limited validation, ❌ unsu
 | **SP** | ✅ When DP=1, DLO uses the SP group for weight sharding. | ✅ SP remains active without a DLO weight collective. |
 | **TP > 1** | ⚠️ Ordinary TP-aware loader only; no direct checkpoint mmap. | ⚠️ Ordinary TP-aware loader only; no direct checkpoint mmap. |
 | **HSDP** | ❌ Rejected to avoid double-sharding parameters. | ⚠️ Limited end-to-end coverage. |
-| **MAGI-2** | ❌ SP ranks have different expert heads. | ⚠️ TP1 BF16 uses local mmap slices. TP > 1 and W8A16 use the ordinary loader. |
 | **Per-tensor online FP8 linears** | ✅ Ordinary loader finalizes weights and scales before DLO sharding. | ✅ Ordinary loader retains complete rank-local tensors. |
 | **Online INT8 linears** | ✅ Ordinary loader finalizes the int8 weight (contiguous or transposed view) and fp32 scale before DLO sharding. | ✅ Ordinary loader retains complete rank-local tensors. |
 | **Online MXFP8 linears** | ✅ Ordinary loader finalizes the fp8 weight (contiguous) and e8m0 block scale (contiguous or transposed view) before DLO sharding. | ✅ Ordinary loader retains complete rank-local tensors. |
@@ -65,21 +64,6 @@ full model-and-hardware end-to-end test.
 
 ## Design
 
-### CUDA pinned-memory allocator defaults
-
-When host pinning is enabled on CUDA, DLO adds missing allocator settings for
-`pinned_max_round_threshold_mb:64`, `pinned_use_cuda_host_register:True`, and
-`pinned_num_register_threads:8` before preparing host shards. These settings
-affect subsequent pinned allocations throughout the worker process.
-
-The backend reads PyTorch's current allocator configuration and preserves its
-options when appending defaults, including runtime settings and bracketed
-`roundup_power2_divisions` values. Replacing the configuration with only the
-pinned defaults would reset unrelated device-allocator options. Existing
-pinned settings take precedence, including `pinned_use_hip_host_register`,
-which PyTorch treats as an alias of `pinned_use_cuda_host_register`. Non-CUDA
-platforms are unchanged.
-
 ### DLO consumes the existing parallel topology
 
 DLO does not create a new DP, TP, or SP topology. It reads the configured
@@ -104,9 +88,7 @@ accepted only when preflight proves all of the following:
 
 - every required DiT parameter and persistent buffer has exactly one source;
 - runtime names, checkpoint keys, shapes, and dtypes match;
-- the runtime topology is TP1 without HSDP or online quantization;
-- the model does not require a load-time weight transformation (for example,
-  fused LoRA adapters such as VDN-H3); and
+- the runtime topology is TP1 without HSDP or online quantization; and
 - every custom loader operation is represented by a loader-owned checkpoint
   adapter.
 
@@ -179,13 +161,6 @@ offload shard size to one and streams complete blocks using H2D copies only.
 The host backing may be either a loader-approved checkpoint mapping or
 ordinary runtime tensors.
 
-For ordinary-loader DiT weights, a pipeline can request lossless BF16 packing
-on pinned rank-local CUDA DLO. Each packed shard replaces its raw CPU shard and
-shares one device staging buffer with the other packs on the copy stream.
-Decoding writes into the normal device slot before the ready event is
-recorded. Disable restores the original bits and tensor layout on the host.
-Incompressible BF16 shards and other dtypes keep their regular storage path.
-
 For direct mmap, each process retains immutable safetensors views and uses two
 bounded pinned host staging slots. Processes on the same node that map the same
 files share physical checkpoint pages through the OS page cache. This removes
@@ -210,64 +185,6 @@ This mode means:
   mmap is selected; the ordinary-loader fallback keeps one private runtime
   copy per rank.
 - The scheduler does not require a synchronized DP request wave for DLO.
-
-### Independently staged CPU projections
-
-A pipeline may declare `OffloadPlan.independently_managed_submodules` for CPU
-weights that already have model-owned staging. The resolver builds one tensor
-inventory before DLO mutates storage. Hooks, non-block placement, and resident
-groups use that inventory so they do not move, shard, pin, or clear those
-weights. Registered parameter names remain intact for checkpoint loading.
-
-Independent roots must contain materialized CPU weights and must not overlap
-or alias another owner, including through shared storage. Their enclosing DiT
-must have a streamable block stack. A root cannot overlap a stackless
-on-demand component whose lifecycle DLO does not control. Unsupported topology,
-AllGather, HSDP, and loader-owned host plans fail before placement. Startup
-failure still releases any host lease already owned by the backend.
-
-Native MiniMax-H3-Image uses this boundary to compose its existing exact AdaLN
-cache with rank-local CUDA TP1 or TP2 DLO. AdaLN projection masters stay on CPU
-and stage on cache misses. DLO owns the remaining block tensors. The image path
-requires USP1, DP1, unquantized weights, exact caching, and disabled Host
-Weight Runtime. The loader uses ordinary CPU weights for independent roots.
-
-At TP1, the image pipeline derives all timestep groups from its denoise
-schedule and prefills the bounded exact cache. A projection stages its weights
-once for the missing groups that fit in the cache and restores CPU bindings
-before storing results. The denoise loop reuses each prepared timestep embedding
-and its exact cache digest. Prefill copies the embeddings to the host together
-and hashes each group with its original dtype and shape.
-The prefill preserves each group's projection shape and uses the existing cache
-checks for effective weights and numerical settings. Uncached outputs can still
-use the original projection path. The TP2 path stages on demand.
-
-### Resident-core device storage
-
-Resident layers normally release their device backing at denoise-stage exit.
-`OffloadPlan.retain_resident_storage` is an explicit exception for a pipeline
-with a positive resident-layer count and either independent CPU staging
-or immutable whole blocks under rank-local DLO. Its default is false. On scope exit, DLO restores placeholder parameter bindings while
-keeping the backing allocations. The next scope rebinds those allocations
-without another H2D copy.
-
-Retained backing stays allocated during subsequent encoder and VAE stages.
-The request-time allocations sit outside the sleep allocator's pools, so
-H3-Image rejects retention when sleep mode is enabled. A failed load drains pending transfers, restores placeholders,
-and discards partial backing. TP ranks agree on the load result on their CPU
-group before denoising. If any rank fails, its peers release their loaded
-backing so the next request can retry. If local rollback fails,
-disable restores ordinary CPU tensors, releases the backing, and clears the
-failure state. Base weights must stay immutable
-until this disable, update, and re-enable cycle completes.
-
-The H3-Image recipe validates this opt-in policy on two RTX 3090 GPUs. That
-measurement does not establish memory headroom for another workload, device,
-or resident-layer count. See the
-[user guide](../../../user_guide/diffusion/offloader/distributed_layerwise_offload.md#minimax-h3-image-exact-adaln-staging)
-for configuration and the
-[recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/MiniMax-H3-Image-RTX3090.md)
-for its validation limits.
 
 ### Component allocator-cache retention
 
@@ -652,31 +569,3 @@ change the Phase A direct-mmap TP1 support boundary.
   the Phase A shared-mmap support scope.
 - Prefer **HSDP alone** for production HSDP deployments until the combined
   HSDP + DLO no-AllGather path has broader end-to-end coverage.
-
-### Immutable whole blocks
-
-MAGI-2 can retain a rank-local DiT set between requests. The model
-declares immutable weights and owns admission for updates and sleep.
-Resident bindings exist only inside denoise scopes. On load failure a
-successful peer must also discard the backing before a retry. Disable
-restores CPU tensors. Terminal shutdown drains transfers and releases
-retained storage, including the first streamed block prefetched by the
-last hook. Keep the update guard until cleanup succeeds.
-
-A qualified stack may select streamed blocks explicitly. The indices must
-be strictly increasing, unique and in bounds. Their complement must have
-the configured resident count. This changes placement only. The model
-still executes all layers in order. With the CUDA consumer wait enabled,
-a streamed layer enqueues its successor's transfer before computing. The
-next streamed layer waits on that event before reading the slot, allowing
-intervening resident layers to run concurrently with the transfer. Copy
-streams still wait before overwriting slots. A failed rebind invalidates
-ownership so retry cannot accept a partial view.
-
-The optional pinned host cache holds transformed tensors in the same
-physical layout as normal staging. Each worker packs only whole blocks
-that fit its byte budget, after allocating mandatory shared buffers. A
-cached block can be copied directly into either device slot. Other blocks
-retain their staging events. The original checkpoint views remain valid
-for restoration. An allocation failure stops further caching. A weight
-transformation failure aborts loading.

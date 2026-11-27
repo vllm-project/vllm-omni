@@ -15,10 +15,8 @@ used; any other keys in the file are ignored.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
-from numbers import Integral
 from pathlib import Path
 from typing import Any
 
@@ -117,8 +115,7 @@ class Pi0Config:
 
         Keeps only the recognized dataclass fields (the LeRobot config also
         carries many training-only keys) and coerces ``image_resolution`` to a
-        tuple. Check any action and camera settings advertised in the OpenPI
-        handshake against the resolved configuration before loading weights.
+        tuple.
         """
         if not model_config:
             return cls()
@@ -129,31 +126,4 @@ class Pi0Config:
 
         allowed = {item.name for item in dataclass_fields(cls)}
         filtered = {key: value for key, value in raw.items() if key in allowed}
-        config = cls(**filtered)
-        policy = raw.get("policy_server_config")
-        if isinstance(policy, Mapping):
-            for field_name, model_field, expected in (
-                ("action_horizon", "chunk_size", config.chunk_size),
-                ("action_dim", "max_action_dim", config.max_action_dim),
-                ("image_resolution", "image_resolution", list(config.image_resolution)),
-                ("max_cameras", "max_cameras", config.max_cameras),
-            ):
-                declared = policy.get(field_name)
-                if declared is None:
-                    continue
-                if field_name != "image_resolution":
-                    values = (declared,)
-                elif isinstance(declared, Sequence) and not isinstance(declared, (str, bytes, bytearray)):
-                    declared = list(declared)
-                    values = declared
-                else:
-                    values = ()
-                if any(isinstance(value, bool) or not isinstance(value, Integral) for value in values):
-                    raise ValueError(
-                        f"policy_server_config.{field_name} expects integers (booleans excluded), got {declared!r}."
-                    )
-                if declared != expected:
-                    raise ValueError(
-                        f"policy_server_config.{field_name}={declared!r} does not match π0 {model_field}={expected!r}."
-                    )
-        return config
+        return cls(**filtered)

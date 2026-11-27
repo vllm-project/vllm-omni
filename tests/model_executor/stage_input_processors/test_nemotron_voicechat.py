@@ -83,96 +83,6 @@ def test_full_payload_replace_semantics_declared() -> None:
     assert "codes" in _FULL_PAYLOAD_REPLACE_KEYS
 
 
-def test_full_payload_reads_prompt_len_from_pooling_meta() -> None:
-    """The request info may not carry the prompt length; the talker output does.
-
-    Observed with the Nemotron offline example: ``request.additional_information``
-    arrives as a serialized payload object, so a dict-only lookup returns None,
-    while the talker's own output meta carries ``meta.nvc_logical_prompt_len``.
-    """
-    prompt_len, frames, q = 4, 10, 31
-    codes = torch.arange(frames * q, dtype=torch.long).reshape(frames, q) % 1024
-    request = SimpleNamespace(additional_information=None, additional_information_cpu=None)
-    pooling_output = {
-        "codes.audio": codes,
-        "meta.nvc_logical_prompt_len": torch.tensor([prompt_len], dtype=torch.long),
-    }
-    payload = talker2code2wav_full_payload(request=request, pooling_output=pooling_output, is_finished=True)
-    assert payload.codes.audio.shape == (frames - (prompt_len - 1), q)
-    assert torch.equal(payload.codes.audio, codes[prompt_len - 1 :])
-
-
-def test_full_payload_reads_prompt_len_from_cpu_info() -> None:
-    """A non-empty earlier info dict must not shadow the CPU prompt length."""
-    prompt_len, frames, q = 4, 10, 31
-    codes = torch.arange(frames * q, dtype=torch.long).reshape(frames, q) % 1024
-    request = SimpleNamespace(
-        additional_information={"unrelated": "value"},
-        additional_information_cpu={
-            "codes": {"audio": codes},
-            "nvc_logical_prompt_len": prompt_len,
-        },
-    )
-    payload = talker2code2wav_full_payload(request=request, is_finished=True)
-    assert payload.codes.audio.shape == (frames - (prompt_len - 1), q)
-    assert torch.equal(payload.codes.audio, codes[prompt_len - 1 :])
-
-
-def test_full_payload_reads_prompt_len_from_multimodal_output_meta() -> None:
-    """The runner passes the production talker wake via multimodal_output."""
-    prompt_len, frames, q = 4, 10, 31
-    codes = torch.arange(frames * q, dtype=torch.long).reshape(frames, q) % 1024
-    payload = talker2code2wav_full_payload(
-        request=SimpleNamespace(additional_information=None, additional_information_cpu=None),
-        multimodal_output={
-            "codes": {"audio": codes},
-            "meta": {"nvc_logical_prompt_len": torch.tensor([prompt_len], dtype=torch.long)},
-        },
-        is_finished=True,
-    )
-    assert payload.codes.audio.shape == (frames - (prompt_len - 1), q)
-    assert torch.equal(payload.codes.audio, codes[prompt_len - 1 :])
-
-
-def test_full_payload_reads_prompt_len_from_intermediate_buffer() -> None:
-    """model_intermediate_buffer is the last request-info source consulted."""
-    prompt_len, frames, q = 4, 10, 31
-    codes = torch.arange(frames * q, dtype=torch.long).reshape(frames, q) % 1024
-    request = SimpleNamespace(
-        additional_information=None,
-        additional_information_cpu=None,
-        model_intermediate_buffer={"meta": {"nvc_logical_prompt_len": prompt_len}},
-    )
-    payload = talker2code2wav_full_payload(
-        request=request,
-        multimodal_output={"codes.audio": codes},
-        is_finished=True,
-    )
-    assert payload.codes.audio.shape == (frames - (prompt_len - 1), q)
-    assert torch.equal(payload.codes.audio, codes[prompt_len - 1 :])
-
-
-def test_full_payload_decodes_serialized_prompt_len() -> None:
-    """The offline transport can deliver request info as a serialized payload."""
-    from vllm_omni.engine import AdditionalInformationEntry, AdditionalInformationPayload
-
-    prompt_len, frames, q = 4, 10, 31
-    codes = torch.arange(frames * q, dtype=torch.long).reshape(frames, q) % 1024
-    request = SimpleNamespace(
-        additional_information=AdditionalInformationPayload(
-            entries={"meta.nvc_logical_prompt_len": AdditionalInformationEntry(scalar_data=prompt_len)}
-        ),
-        additional_information_cpu=None,
-    )
-    payload = talker2code2wav_full_payload(
-        request=request,
-        multimodal_output={"codes.audio": codes},
-        is_finished=True,
-    )
-    assert payload.codes.audio.shape == (frames - (prompt_len - 1), q)
-    assert torch.equal(payload.codes.audio, codes[prompt_len - 1 :])
-
-
 def test_full_payload_missing_prompt_len_fails_explicitly() -> None:
     codes = torch.zeros((5, 31), dtype=torch.long)
     request = SimpleNamespace(
@@ -330,7 +240,7 @@ def test_sanitize_tts_model_cfg_disables_pretrained_loads(monkeypatch) -> None:
         sanitize_tts_model_cfg,
     )
 
-    original: dict = {
+    original = {
         "pretrained_lm_name": "nvidia/NVIDIA-Nemotron-Nano-9B-v2",
         "pretrained_codec_model": "/some/external/codec.ckpt",
         "tts_config": {
@@ -372,12 +282,10 @@ def test_code2wav_token_only_sizes_placeholder() -> None:
 # =========================
 
 
-def _fake_transfer_manager(codec_chunk_frames: int | None = None, *, native_talker: bool = False):
-    extra: dict[str, object] = {}
+def _fake_transfer_manager(codec_chunk_frames: int | None = None):
+    extra = {}
     if codec_chunk_frames is not None:
         extra["codec_chunk_frames"] = codec_chunk_frames
-    if native_talker:
-        extra["native_talker"] = True
     return SimpleNamespace(
         request_payload={},
         connector=SimpleNamespace(config={"extra": extra}),
@@ -405,7 +313,6 @@ def test_thinker2talker_async_chunk_cumulative_timeline() -> None:
     assert payload is not None
     assert payload.ids.all == [_PAD] * 3 + [7]
     assert payload.meta.num_processed_tokens == 3
-    assert payload.meta.next_stage_prompt_len == 1
     assert not bool(payload.meta.finished)
 
     # No new tokens since the last chunk -> skip.
@@ -415,136 +322,7 @@ def test_thinker2talker_async_chunk_cumulative_timeline() -> None:
     req.output_token_ids = [7, 8, 9]
     payload = thinker2talker_async_chunk(tm, {}, req, is_finished=True)
     assert payload.ids.all == [_PAD] * 3 + [7, 8, 9]
-    assert payload.meta.next_stage_prompt_len == 1
     assert bool(payload.meta.finished)
-
-
-def test_thinker2talker_duplex_native_talker_preserves_prewarmed_prompt_length() -> None:
-    """Duplex native talker must keep its prewarmed speaker-prompt length on MRv2.
-
-    Regression test for #12831: emitting ``meta.next_stage_prompt_len=1`` on
-    duplex native-talker chunks caused ``OmniSchedulingCoordinator`` to shrink
-    the prewarmed ``async_chunk_prewarm_prompt_len`` (e.g. 37) placeholders to
-    1 before step 0, dripping the speaker-prompt prefill one position per 80 ms
-    frame.
-    """
-    from vllm import SamplingParams
-
-    from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
-    from vllm_omni.data_entry_keys import to_dict
-    from vllm_omni.distributed.omni_connectors.adapter import construct_next_stage_streaming_input_prompt
-    from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import (
-        thinker2talker_async_chunk,
-    )
-    from vllm_omni.request import OmniRequest
-    from vllm_omni.worker.scheduling_metadata_adapter import DefaultSchedulingMetadataAdapter
-
-    tm = _fake_transfer_manager(native_talker=True)
-    duplex_info = {"duplex": {"data_plane": True}}
-    thinker_req = _streaming_request(prompt_len=10, generated=[], info=duplex_info)
-
-    # Stage 1 prewarmed request with talker_init_len == 37 placeholder tokens.
-    talker_init_len = 37
-    talker_req = OmniRequest(
-        "req-0",
-        [0] * talker_init_len,
-        SamplingParams(max_tokens=16383, stop_token_ids=[1]),
-        pooling_params=None,
-        external_req_id="req-0",
-        resumable=True,
-    )
-    adapter = DefaultSchedulingMetadataAdapter()
-    coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
-
-    # Chunk 0: first duplex frame. next_stage_prompt_len is omitted so MRv2
-    # keeps all 37 prewarmed placeholders for a single speaker-prompt prefill.
-    chunk0 = thinker2talker_async_chunk(tm, {}, thinker_req, is_finished=False, new_token_ids=[7])
-    assert chunk0 is not None
-    assert chunk0.ids.all == [_PAD, 7]
-    assert chunk0.ids.prompt == [0]
-    assert chunk0.meta.next_stage_prompt_len is None
-    assert chunk0.meta.codec_streaming is True
-    assert not bool(chunk0.meta.finished)
-
-    wire0 = to_dict(chunk0)
-    assert "next_stage_prompt_len" not in wire0["meta"]
-    assert adapter.extract(wire0, model_mode="ar") is None
-
-    # Even when duplex_perf_chunk rides along, resize_prompt_to stays None and
-    # the 37 prewarmed placeholders survive intact.
-    wire0_with_perf = {**wire0, "meta": {**wire0["meta"], "duplex_perf_chunk": [0, 1]}}
-    update0 = adapter.extract(wire0_with_perf, model_mode="ar")
-    assert update0 is not None
-    assert update0.resize_prompt_to is None
-    coordinator.update_request_metadata({"req-0": talker_req}, {"req-0": update0})
-    assert talker_req.num_prompt_tokens == talker_init_len
-    assert len(talker_req.prompt_token_ids) == talker_init_len
-
-    # Chunk 1 arriving before step 0 completes (coalesced chunks or mid-chunked
-    # prefill where _output_token_ids is still empty) must also preserve the
-    # prewarmed length and any already-computed prefill progress.
-    talker_req.num_computed_tokens = 20
-    chunk1 = thinker2talker_async_chunk(tm, {}, thinker_req, is_finished=False, new_token_ids=[8])
-    assert chunk1 is not None
-    assert chunk1.ids.all == [_PAD, 7, 8]
-    assert chunk1.meta.next_stage_prompt_len is None
-    wire1 = to_dict(chunk1)
-    assert adapter.extract(wire1, model_mode="ar") is None
-    assert talker_req.num_prompt_tokens == talker_init_len
-    assert talker_req.num_computed_tokens == 20
-
-    # Legacy chunk-transfer adapter fallback still extends by 1 placeholder per
-    # subsequent chunk via ids.prompt=[0].
-    talker_req.num_computed_tokens = talker_init_len
-    replaced = construct_next_stage_streaming_input_prompt(wire1, talker_req)
-    assert replaced is False
-    assert talker_req.num_prompt_tokens == talker_init_len + 1
-    assert len(talker_req.prompt_token_ids) == talker_init_len + 1
-
-    # Burst of two thinker tokens still drips one new position per chunk with
-    # next_stage_prompt_len omitted on both chunks.
-    chunk2 = thinker2talker_async_chunk(tm, {}, thinker_req, is_finished=False, new_token_ids=[9, 10])
-    chunk3 = thinker2talker_async_chunk(tm, {}, thinker_req, is_finished=False, new_token_ids=[])
-    assert chunk2 is not None and chunk2.ids.all == [_PAD, 7, 8, 9]
-    assert chunk3 is not None and chunk3.ids.all == [_PAD, 7, 8, 9, 10]
-    assert chunk2.meta.next_stage_prompt_len is None
-    assert chunk3.meta.next_stage_prompt_len is None
-
-
-def test_thinker2talker_duplex_vendored_talker_resizes_to_single_placeholder() -> None:
-    """The vendored duplex talker (native_talker=False) keeps its 1-token prompt resize."""
-    from vllm import SamplingParams
-
-    from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
-    from vllm_omni.data_entry_keys import to_dict
-    from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import (
-        thinker2talker_async_chunk,
-    )
-    from vllm_omni.outputs import SchedulingMetadataUpdate
-    from vllm_omni.request import OmniRequest
-    from vllm_omni.worker.scheduling_metadata_adapter import DefaultSchedulingMetadataAdapter
-
-    tm = _fake_transfer_manager(native_talker=False)
-    thinker_req = _streaming_request(prompt_len=10, generated=[], info={"duplex": {"data_plane": True}})
-    chunk0 = thinker2talker_async_chunk(tm, {}, thinker_req, is_finished=False, new_token_ids=[7])
-    assert chunk0 is not None
-    assert chunk0.meta.next_stage_prompt_len == 1
-
-    update = DefaultSchedulingMetadataAdapter().extract(to_dict(chunk0), model_mode="ar")
-    assert update == SchedulingMetadataUpdate(resize_prompt_to=1)
-
-    talker_req = OmniRequest(
-        "req-0",
-        [0] * 12,
-        SamplingParams(max_tokens=16383, stop_token_ids=[1]),
-        pooling_params=None,
-        external_req_id="req-0",
-        resumable=True,
-    )
-    coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
-    coordinator.update_request_metadata({"req-0": talker_req}, {"req-0": update})
-    assert talker_req.num_prompt_tokens == 1
-    assert talker_req.prompt_token_ids == [0]
 
 
 def test_talker2code2wav_async_chunk_cadence_and_left_context() -> None:

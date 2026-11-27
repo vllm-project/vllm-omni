@@ -117,9 +117,9 @@ def _get_function_source(source: str, class_name: str | None, func_name: str) ->
                     return result
             pending.extend(base.id for base in node.bases if isinstance(base, ast.Name))
     else:
-        for candidate in ast.walk(tree):
-            if isinstance(candidate, (ast.FunctionDef, ast.AsyncFunctionDef)) and candidate.name == func_name:
-                result = ast.get_source_segment(source, candidate)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name:
+                result = ast.get_source_segment(source, node)
                 assert result is not None, f"{func_name} source not found"
                 return result
     raise AssertionError(f"Function {class_name + '.' if class_name else ''}{func_name} not found in source")
@@ -176,10 +176,7 @@ class TestMetricKeys:
     def test_abort_keeps_output_consumers_alive_for_terminal_snapshot(self) -> None:
         inline_source = _read_source(_INLINE_CLIENT_PATH)
         abort_source = _get_function_source(inline_source, "InlineStageDiffusionClient", "abort_requests_async")
-        abort_lines = abort_source.splitlines()
-        cancel_lines = [index for index, line in enumerate(abort_lines) if "task.cancel()" in line]
-        assert len(cancel_lines) == 1
-        assert abort_lines[cancel_lines[0] - 1].strip() == "if task not in self._started_tasks:"
+        assert ".cancel(" not in abort_source
 
         proc_source = _read_source(_STAGE_PROC_PATH)
         run_loop_source = _get_function_source(proc_source, "StageDiffusionProc", "_run_loop")

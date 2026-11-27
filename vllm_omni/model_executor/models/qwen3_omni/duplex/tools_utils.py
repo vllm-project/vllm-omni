@@ -149,22 +149,15 @@ class ThinkerToolCursor:
         piece = "".join(speech)
         return piece, call
 
-    def finish(self) -> tuple[str, dict[str, str] | None]:
-        """Flush held text and return ``(speakable, call)`` at the end of the turn.
-
-        The Thinker can stop right after the call's JSON without emitting
-        ``</tool_call>``; that body is still a call when it parses. An unclosed
-        tag that does not parse is dropped.
-        """
+    def finish(self) -> str:
+        """Flush held text that is not an open tool call. Drop an unclosed tag."""
         if self.holding_open_call():
-            rest = self.text[self.spoken :]
-            inner = rest.split(TOOL_CALL_START, 1)[1]
             self.spoken = len(self.text)
             self.tool_turn = True
-            return "", parse_completed_tool_call(inner)
+            return ""
         rest = self.text[self.spoken :]
         self.spoken = len(self.text)
-        return rest, None
+        return rest
 
 
 def _merge_text(previous: str, incoming: str) -> str:

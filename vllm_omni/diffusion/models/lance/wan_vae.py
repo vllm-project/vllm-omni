@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #
 # Ported from ByteDance Lance upstream (https://github.com/bytedance/Lance,
 # modeling/vae/wan/{vae2_2.py,model.py}). Upstream copyright:
@@ -99,9 +99,7 @@ class Resample(nn.Module):
         else:
             self.resample = nn.Identity()
 
-    def forward(self, x, feat_cache=None, feat_idx=None):
-        if feat_idx is None:
-            feat_idx = [0]
+    def forward(self, x, feat_cache=None, feat_idx=[0]):
         b, c, t, h, w = x.size()
         if self.mode == "upsample3d":
             if feat_cache is not None:
@@ -162,9 +160,7 @@ class ResidualBlock(nn.Module):
         )
         self.shortcut = CausalConv3d(in_dim, out_dim, 1) if in_dim != out_dim else nn.Identity()
 
-    def forward(self, x, feat_cache=None, feat_idx=None):
-        if feat_idx is None:
-            feat_idx = [0]
+    def forward(self, x, feat_cache=None, feat_idx=[0]):
         h = self.shortcut(x)
         for layer in self.residual:
             if isinstance(layer, CausalConv3d) and feat_cache is not None:
@@ -309,9 +305,7 @@ class Down_ResidualBlock(nn.Module):
             downsamples.append(Resample(out_dim, mode=mode))
         self.downsamples = nn.Sequential(*downsamples)
 
-    def forward(self, x, feat_cache=None, feat_idx=None):
-        if feat_idx is None:
-            feat_idx = [0]
+    def forward(self, x, feat_cache=None, feat_idx=[0]):
         x_copy = x.clone()
         for module in self.downsamples:
             x = module(x, feat_cache, feat_idx)
@@ -336,9 +330,7 @@ class Up_ResidualBlock(nn.Module):
             upsamples.append(Resample(out_dim, mode=mode))
         self.upsamples = nn.Sequential(*upsamples)
 
-    def forward(self, x, feat_cache=None, feat_idx=None, first_chunk=False):
-        if feat_idx is None:
-            feat_idx = [0]
+    def forward(self, x, feat_cache=None, feat_idx=[0], first_chunk=False):
         x_main = x.clone()
         for module in self.upsamples:
             x_main = module(x_main, feat_cache, feat_idx)
@@ -395,15 +387,7 @@ class Encoder3d(nn.Module):
             CausalConv3d(out_dim, z_dim, 3, padding=1),
         )
 
-    def forward(self, x, feat_cache=None, feat_idx=None):
-        if feat_idx is None:
-            feat_idx = [0]
-        stages = len(self.downsamples)
-        x = self.forward_downsamples(x, feat_cache, feat_idx, stages)
-        return self.forward_tail(x, feat_cache, feat_idx, stages)
-
-    def forward_downsamples(self, x, feat_cache, feat_idx, stages):
-        """Run the selected prefix of the causal encoder."""
+    def forward(self, x, feat_cache=None, feat_idx=[0]):
         if feat_cache is not None:
             idx = feat_idx[0]
             cache_x = x[:, :, -CACHE_T:, :, :].clone()
@@ -418,14 +402,12 @@ class Encoder3d(nn.Module):
         else:
             x = self.conv1(x)
 
-        for index in range(stages):
-            x = self.downsamples[index](x, feat_cache, feat_idx)
-        return x
+        for layer in self.downsamples:
+            if feat_cache is not None:
+                x = layer(x, feat_cache, feat_idx)
+            else:
+                x = layer(x)
 
-    def forward_tail(self, x, feat_cache, feat_idx, stages):
-        """Encode the full latent grid, including global spatial attention."""
-        for index in range(stages, len(self.downsamples)):
-            x = self.downsamples[index](x, feat_cache, feat_idx)
         for layer in self.middle:
             if isinstance(layer, ResidualBlock) and feat_cache is not None:
                 x = layer(x, feat_cache, feat_idx)
@@ -496,9 +478,7 @@ class Decoder3d(nn.Module):
             CausalConv3d(out_dim, 12, 3, padding=1),
         )
 
-    def forward(self, x, feat_cache=None, feat_idx=None, first_chunk=False):
-        if feat_idx is None:
-            feat_idx = [0]
+    def forward(self, x, feat_cache=None, feat_idx=[0], first_chunk=False):
         if feat_cache is not None:
             idx = feat_idx[0]
             cache_x = x[:, :, -CACHE_T:, :, :].clone()
@@ -596,17 +576,12 @@ class WanVAE_(nn.Module):
                     feat_idx=self._enc_conv_idx,
                 )
                 out = torch.cat([out, out_], 2)
-        stats = self.encode_stats(out, scale)
-        self.clear_cache()
-        return stats
-
-    def encode_stats(self, out, scale):
-        """Project and normalize the posterior for an assembled temporal sequence."""
         mu, log_var = self.conv1(out).chunk(2, dim=1)
         if isinstance(scale[0], torch.Tensor):
             mu = (mu - scale[0].view(1, self.z_dim, 1, 1, 1)) * scale[1].view(1, self.z_dim, 1, 1, 1)
         else:
             mu = (mu - scale[0]) * scale[1]
+        self.clear_cache()
         return mu, log_var
 
     def decode(self, z, scale):
@@ -632,7 +607,7 @@ class WanVAE_(nn.Module):
         return out
 
     def clear_cache(self):
-        self._conv_num = _count_conv3d(self.decoder) if self.decoder is not None else 0
+        self._conv_num = _count_conv3d(self.decoder)
         self._conv_idx = [0]
         self._feat_map = [None] * self._conv_num
         self._enc_conv_num = _count_conv3d(self.encoder)
@@ -828,13 +803,6 @@ class LanceWanVAE(nn.Module):
         self.register_buffer("_latent_inv_std", inv_std, persistent=False)
         self._built = True
 
-    def retain_encoder_only(self) -> None:
-        """Release decoder weights on reference workers before staging to an accelerator."""
-        self._ensure_built()
-        self.model.decoder = None
-        self.model.conv2 = None
-        self.model.clear_cache()
-
     @torch.inference_mode()
     def encode_video(self, video: torch.Tensor, *, use_sample: bool = True) -> torch.Tensor:
         """Encode a 5-D clip ``[B, 3, T, H, W]`` -> latent ``[B, 48, t, h, w]``."""
@@ -850,8 +818,6 @@ class LanceWanVAE(nn.Module):
     def decode_video(self, latent: torch.Tensor) -> torch.Tensor:
         """Decode a 5-D latent ``[B, 48, t, h, w]`` -> video ``[B, 3, T, H, W]``."""
         self._ensure_built()
-        if self.model.decoder is None:
-            raise RuntimeError("Cannot decode on an encoder-only Wan worker")
         latent = latent.to(self.model.decoder.conv1.weight.dtype)
         out = self.model.decode(latent, [self._latent_mean, self._latent_inv_std])
         return out.clamp_(-1.0, 1.0)

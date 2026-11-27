@@ -46,10 +46,11 @@ def runtime(monkeypatch):
     stub("vllm.v1.core.single_type_kv_cache_manager", SlidingWindowManager=object)
 
     @dataclass(frozen=True)
-    class AttentionSpec:
+    class SlidingWindowSpec:
         pass
 
-    stub("vllm.v1.kv_cache_interface", AttentionSpec=AttentionSpec)
+    stub("vllm.v1.kv_cache_interface", SlidingWindowSpec=SlidingWindowSpec)
+    stub("vllm.v1.kv_cache_spec_registry", register_kv_cache_spec=lambda **kw: lambda cls: cls)
     monkeypatch.setitem(sys.modules, AR + ".worldkv", worldkv)
     load(AR + ".kv_cache.config")
     load(AR + ".kv_cache.paged")

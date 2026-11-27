@@ -115,14 +115,6 @@ class SessionControl:
             return "turn_detection.type='semantic_vad' requires a turn-based (committing) session"
         return None
 
-    def vad_turn_in_progress(self) -> bool:
-        """Whether a detector-owned utterance is waiting for its turn boundary."""
-        return (
-            self._detector is not None
-            and not self._out.auto_responds()
-            and self._out.require_projector().input_speech_started
-        )
-
     def reset_vad(self) -> None:
         """Drop the detector's speech state (a barge-in or a clear starts a new turn)."""
         if self._detector is not None:
@@ -203,15 +195,6 @@ class SessionControl:
     # Control events                                                     #
     # ------------------------------------------------------------------ #
 
-    def check_audio_truncate_support(self, *, event_id: object | None = None) -> bool:
-        """Use the same capability gate for native and typed truncation commands."""
-        if self._ctx.session.capabilities.supports_audio_truncate:
-            return True
-        self._out.emit_error(
-            "unsupported_operation", "This deployment does not support audio truncation", event_id=event_id
-        )
-        return False
-
     async def on_turn_signal(self, event: dict[str, object]) -> None:
         session = self._ctx.session
         turn_event = event.get("event")
@@ -251,8 +234,6 @@ class SessionControl:
             )
             return
         if turn_event == "conversation.item.truncate":
-            if not self.check_audio_truncate_support(event_id=realtime_event_id):
-                return
             payload = event.get("payload")
             item_id = payload.get("item_id") if isinstance(payload, dict) else None
             audio_end_ms = payload.get("audio_end_ms") if isinstance(payload, dict) else None
@@ -343,7 +324,6 @@ class SessionControl:
                 session_id=session.session_id,
                 audio_started=audio_started,
             )
-            candidate_config = candidate_config.with_output_capabilities(session.capabilities)
         except DuplexConfigError as exc:
             self._out.emit_error(exc.code, str(exc) or "session.update was rejected", event_id=realtime_event_id)
             return
@@ -382,7 +362,7 @@ class SessionControl:
                 event_id=realtime_event_id,
             )
             return
-        requests_audio = "audio" in candidate_config.resolved_modalities
+        requests_audio = any(str(modality).lower() == "audio" for modality in candidate_config.modalities)
         if (
             requests_audio
             and "ref_audio_data" not in session.runtime_config
@@ -413,9 +393,6 @@ class SessionControl:
             # here is still a rejection: the session has not adopted anything.
             projector = self._out.require_projector()
             projector.apply_session_defaults(payload)
-        except DuplexConfigError as exc:
-            self._out.emit_error(exc.code, str(exc), event_id=realtime_event_id)
-            return
         except Exception as exc:
             self._out.emit_error("internal_error", str(exc), event_id=realtime_event_id)
             return
@@ -633,7 +610,6 @@ class SessionControl:
                 prepared_item["name"] = call.origin.name
             if call.origin.arguments is not None:
                 prepared_item["arguments"] = call.origin.arguments
-            prepared_item["response_id"] = call.origin.response_id
             candidate_runtime_config = self._ctx.plugin.runtime_config_for_function_output(
                 session.config,
                 deepcopy(dict(session.runtime_config)),

@@ -35,36 +35,6 @@ def decide(
     is_speech = input_looks_like_speech(session, event, payload)
     if not session.capabilities.supports_barge_in and event_requests_barge_in(event):
         return defer_unsupported_barge_in(session, duration_ms=duration_ms, is_speech=is_speech)
-
-    # 3-level neural turn-controller overlap policy (Fish ATD / sidecar turn_controller):
-    # - backchannel / third_party -> continue output without contaminating user audio buffer
-    # - taken -> immediate barge-in with onset lookback recovery
-    tc_event = event.get("turn_controller_event") or payload.get("turn_controller_event")
-    if isinstance(tc_event, str):
-        tc_norm = tc_event.strip().lower()
-        if tc_norm in {"backchannel", "third_party"}:
-            session.reset_overlap_speech()
-            return {
-                "action": "continue_output",
-                "reason": f"turn_controller_{tc_norm}",
-                "duration_ms": duration_ms,
-                "overlap_speech_ms": session.overlap_speech_ms,
-                "buffer_audio": False,
-                "defer_runtime_append": True,
-            }
-        if tc_norm == "taken":
-            if not session.capabilities.supports_barge_in:
-                return defer_unsupported_barge_in(session, duration_ms=duration_ms, is_speech=True)
-            lookback_ms = event.get("onset_lookback_ms") or payload.get("onset_lookback_ms") or 640
-            return {
-                "action": "barge_in",
-                "reason": "turn_controller_taken",
-                "cancel_reason": "turn_detected",
-                "duration_ms": duration_ms,
-                "overlap_speech_ms": session.overlap_speech_ms,
-                "buffer_audio": True,
-                "onset_lookback_ms": int(lookback_ms) if isinstance(lookback_ms, int | float) else 640,
-            }
     explicit = event.get("overlap_action") or event.get("overlap")
     if isinstance(explicit, str):
         normalized = explicit.strip().lower()
@@ -142,7 +112,12 @@ def decide(
 
     policy = session.config.overlap_policy
     if not is_speech:
-        if is_vision_follow_observation(session, event, payload):
+        frames = payload.get("video_frames")
+        has_vision = isinstance(frames, list) and any(isinstance(frame, str) and frame for frame in frames)
+        if has_vision and session.capabilities.allows_video_without_audio():
+            # Same exception as the idle turn-mode path: video without speech is
+            # is_speech=False + a frame. Dropping it while TTS is still playing
+            # leaves Stage0 unsubmitted (empty llm).
             return {
                 "action": "listen",
                 "reason": "vision_follow",
@@ -191,24 +166,15 @@ def decide(
     if policy == DuplexOverlapPolicy.BARGE_IN_ON_SPEECH.value:
         speech_started = vad_speech_started(event, payload)
         if speech_started is False:
-            if vad_speech_active(event, payload) or vad_speech_stopped(event, payload):
-                return {
-                    "action": "listen",
-                    "reason": "server_vad_utterance_active",
-                    "duration_ms": duration_ms,
-                    "overlap_speech_ms": session.overlap_speech_ms,
-                    "buffer_audio": True,
-                    "defer_runtime_append": False,
-                    "force_listen": True,
-                    "preserve_realtime_input": True,
-                }
-            session.reset_overlap_speech()
             return {
-                "action": "drop",
-                "reason": "silence_or_noise",
+                "action": "listen",
+                "reason": "server_vad_utterance_active",
                 "duration_ms": duration_ms,
                 "overlap_speech_ms": session.overlap_speech_ms,
-                "buffer_audio": False,
+                "buffer_audio": True,
+                "defer_runtime_append": False,
+                "force_listen": True,
+                "preserve_realtime_input": True,
             }
         return {
             "action": "barge_in",
@@ -264,24 +230,6 @@ def vad_speech_started(event: Mapping[str, object], payload: Mapping[str, object
         if isinstance(vad, Mapping) and isinstance(vad.get("speech_started"), bool):
             return bool(vad["speech_started"])
     return None
-
-
-def vad_speech_active(event: Mapping[str, object], payload: Mapping[str, object]) -> bool:
-    for source in (event, payload):
-        vad = source.get("vad")
-        if isinstance(vad, Mapping) and vad.get("speech_active") is True:
-            return True
-        if source.get("speech_active") is True:
-            return True
-    return False
-
-
-def vad_speech_stopped(event: Mapping[str, object], payload: Mapping[str, object]) -> bool:
-    for source in (event, payload):
-        vad = source.get("vad")
-        if isinstance(vad, Mapping) and vad.get("speech_stopped") is True:
-            return True
-    return False
 
 
 def event_requests_barge_in(event: Mapping[str, object]) -> bool:
@@ -352,9 +300,7 @@ def input_audio_duration_ms(event: dict[str, object], payload: dict[str, object]
     if fmt == "pcm_f32le" and isinstance(sample_rate_hz, int) and sample_rate_hz > 0 and isinstance(audio, str):
         # Measured, not decoded: the runner's segments are base64 this process encoded.
         size = base64_decoded_size(audio) or 0
-        raw_channels = payload.get("channels", 1)
-        channels = int(raw_channels) if isinstance(raw_channels, int | float) else 1
-        return int((size // 4) * 1000 / sample_rate_hz / max(1, channels))
+        return int((size // 4) * 1000 / sample_rate_hz)
     return 0
 
 
@@ -397,9 +343,6 @@ def merge_audio_payloads(first: dict[str, object], second: dict[str, object]) ->
     merged = dict(second)
     merged["audio"] = base64.b64encode(first_raw + second_raw).decode("ascii")
     merged["sample_rate_hz"] = first_rate
-    first_units, second_units = first.get("unit_pcm_bytes"), merged.pop("unit_pcm_bytes", None)
-    if isinstance(first_units, list) and isinstance(second_units, list):
-        merged["unit_pcm_bytes"] = first_units + second_units
     merged.pop("committed_audio_segments", None)
     segments = []
     for source, raw in ((first, first_raw), (second, second_raw)):
@@ -445,24 +388,6 @@ def should_force_listen_for_auto_response_overlap(
     if event.get("force_barge_in") is True:
         return False
     return event.get("force_listen") is True or payload.get("force_listen") is True
-
-
-def is_vision_follow_observation(
-    session: DuplexEngineSession,
-    event: dict[str, object],
-    payload: dict[str, object],
-    *,
-    video_only: bool = False,
-) -> bool:
-    """Apply the session's observation policy to a non-speech append."""
-    frames = payload.get("video_frames") or event.get("video_frames")
-    if isinstance(frames, tuple):
-        frames = list(frames)
-    has_vision = isinstance(frames, list) and any(isinstance(frame, str) and frame for frame in frames)
-    return has_vision and session.capabilities.allows_video_observation(
-        has_audio=not video_only and bool(payload.get("audio") or event.get("audio")),
-        vad_classified=isinstance(event.get("vad"), dict) or isinstance(payload.get("vad"), dict),
-    )
 
 
 def input_looks_like_speech(session: DuplexEngineSession, event: dict[str, object], payload: dict[str, object]) -> bool:

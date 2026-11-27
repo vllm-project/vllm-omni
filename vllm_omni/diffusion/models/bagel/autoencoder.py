@@ -1,7 +1,6 @@
 # Copyright (c) 2024 Black Forest Labs.
 # Copyright (c) 2025 Bytedance Ltd. and/or its affiliates.
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 #
 # This file has been modified by ByteDance Ltd. and/or its affiliates. on 2025-05-20.
 #
@@ -288,18 +287,13 @@ class DiagonalGaussian(nn.Module):
         self.sample = sample
         self.chunk_dim = chunk_dim
 
-    def forward(self, z: Tensor, *, seed: int | None = None) -> Tensor:
+    def forward(self, z: Tensor) -> Tensor:
         mean, logvar = torch.chunk(z, 2, dim=self.chunk_dim)
-        if not self.sample:
-            return mean
-
-        std = torch.exp(0.5 * logvar)
-        if seed is None:
-            noise = torch.randn_like(mean)
+        if self.sample:
+            std = torch.exp(0.5 * logvar)
+            return mean + std * torch.randn_like(mean)
         else:
-            generator = torch.Generator(device=mean.device).manual_seed(seed)
-            noise = torch.randn(mean.shape, device=mean.device, dtype=mean.dtype, generator=generator)
-        return mean + std * noise
+            return mean
 
 
 class AutoEncoder(nn.Module):
@@ -327,8 +321,8 @@ class AutoEncoder(nn.Module):
         self.scale_factor = params.scale_factor
         self.shift_factor = params.shift_factor
 
-    def encode(self, x: Tensor, *, seed: int | None = None) -> Tensor:
-        z = self.reg(self.encoder(x), seed=seed)
+    def encode(self, x: Tensor) -> Tensor:
+        z = self.reg(self.encoder(x))
         z = self.scale_factor * (z - self.shift_factor)
         return z
 
@@ -514,9 +508,11 @@ class DistributedAutoEncoder(AutoEncoder, DistributedVaeMixin):
         )
         return tiletask_list, grid_spec
 
-    def encode_tile_exec(self, task: TileTask, *, seed: int | None = None) -> Tensor:
-        tile_seed = (seed + task.tile_id) % (1 << 64) if seed is not None else None
-        return super().encode(task.tensor, seed=tile_seed)
+    def encode_tile_exec(self, task: TileTask) -> Tensor:
+        tile = task.tensor
+        z = self.reg(self.encoder(tile))
+        z = self.scale_factor * (z - self.shift_factor)
+        return z
 
     def encode_tile_merge(self, coord_tensor_map: dict[tuple[int, ...], Tensor], grid_spec: GridSpec) -> Tensor:
         grid_h, grid_w = grid_spec.grid_shape
@@ -549,15 +545,15 @@ class DistributedAutoEncoder(AutoEncoder, DistributedVaeMixin):
         ]
         return enc
 
-    def encode(self, x: Tensor, *, seed: int | None = None) -> Tensor:
+    def encode(self, x: Tensor) -> Tensor:
         if not self.is_distributed_enabled():
-            return super().encode(x, seed=seed)
+            return super().encode(x)
         logger.debug("Bagel VAE encode running with distributed executor")
         return self.distributed_executor.execute(
             x,
             DistributedOperator(
                 split=self.encode_tile_split,
-                exec=lambda task: self.encode_tile_exec(task, seed=seed),
+                exec=self.encode_tile_exec,
                 merge=self.encode_tile_merge,
             ),
             broadcast_result=True,

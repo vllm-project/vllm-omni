@@ -18,7 +18,6 @@ from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
-from diffusers import FlowMatchEulerDiscreteScheduler
 from torch import nn
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import AutoWeightsLoader
@@ -51,6 +50,7 @@ from vllm_omni.diffusion.models.sana_wm.sana_wm_transformer import (
     SanaWmTransformer3DModel,
 )
 from vllm_omni.diffusion.models.sana_wm.ucpe import _inductor_options_available
+from vllm_omni.diffusion.models.schedulers import FlowMatchEulerDiscreteScheduler
 from vllm_omni.diffusion.offloader.config import (
     OffloadStrategy,
     resolve_offload_strategy,
@@ -365,33 +365,20 @@ class SanaWmPipeline(
 
     def _native_params(self, payload: dict[str, Any], sampling_params: Any | None) -> SanaWmNativeParams:
         extra_args = self._extra_args(sampling_params)
-        height = getattr(sampling_params, "height", None)
-        if height is None:
-            height = payload["height"]
-        height = int(height)
-        width = getattr(sampling_params, "width", None)
-        if width is None:
-            width = payload["width"]
-        width = int(width)
-        num_frames = getattr(sampling_params, "num_frames", None)
-        if num_frames is None:
-            num_frames = payload["num_frames"]
-        num_frames = int(num_frames)
-        steps = getattr(sampling_params, "num_inference_steps", None)
-        if steps is None:
-            steps = extra_args.get("num_inference_steps")
-        if steps is None:
-            steps = SANA_WM_DEFAULT_NUM_INFERENCE_STEPS
-        steps = int(steps)
-        seed = getattr(sampling_params, "seed", None)
-        if seed is None:
-            seed = extra_args.get("seed", 0)
-        seed = int(seed)
+        height = int(getattr(sampling_params, "height", None) or payload["height"])
+        width = int(getattr(sampling_params, "width", None) or payload["width"])
+        num_frames = int(getattr(sampling_params, "num_frames", None) or payload["num_frames"])
+        steps = int(
+            getattr(sampling_params, "num_inference_steps", None)
+            or extra_args.get("num_inference_steps")
+            or SANA_WM_DEFAULT_NUM_INFERENCE_STEPS
+        )
+        seed = int(getattr(sampling_params, "seed", None) or extra_args.get("seed", 0))
         if min(height, width, num_frames, steps) <= 0:
             raise ValueError("Sana-WM native height, width, num_frames, and steps must be positive.")
         cfg_scale = SANA_WM_DEFAULT_GUIDANCE_SCALE
         if sampling_params is not None and getattr(sampling_params, "guidance_scale_provided", False):
-            cfg_scale = float(getattr(sampling_params, "guidance_scale", 1.0))
+            cfg_scale = float(getattr(sampling_params, "guidance_scale", 1.0) or 1.0)
         return SanaWmNativeParams(
             height=height,
             width=width,
@@ -672,7 +659,7 @@ class SanaWmPipeline(
             )
         # Return RAW Gemma hidden states: the transformer's ``attention_y_norm``
         # RMSNorm does the normalisation, so normalising here double-normalises.
-        prompt_attention_mask = attention_mask.to(device=device, dtype=torch.bool)
+        prompt_attention_mask = attention_mask.to(device=device, dtype=torch.float32)
         # An all-ones mask carries no information. Keep it ``None`` so
         # cross-attention takes the mask-free attention path instead of handing
         # every block, on every step, a mask the backend must reshape to no
@@ -753,8 +740,8 @@ class SanaWmPipeline(
         )
 
         # Shared flow-matching Euler scheduler. NVlabs ``LTXFlowEuler`` drives
-        # diffusers' ``FlowMatchEulerDiscreteScheduler``, including the
-        # ``per_token_timesteps`` step branch.
+        # diffusers' ``FlowMatchEulerDiscreteScheduler``; this is vLLM-Omni's
+        # vendored copy of it, including the ``per_token_timesteps`` step branch.
         # The schedule applies the shift twice (once via the shifted ``sigma_min``
         # persisted by ``__init__``, once in ``set_timesteps``), which is what
         # reproduces the NVlabs timestep table (e.g. shift=9.8, N=3 ->

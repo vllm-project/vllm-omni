@@ -7,8 +7,7 @@
         "hardware_marks": {
           "res": {
             "cuda": "H100",
-            "npu": "A3",
-            "rocm": "MI325"
+            "npu": "A3"
           },
           "num_cards": 1
         }
@@ -54,7 +53,7 @@
             "use_tts_template": true
           }
         },
-        "percentile-metrics": "ttft,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
+        "percentile-metrics": "ttft,e2el,audio_ttfp,audio_rtf,audio_duration",
         "baseline": {}
       }
     ]

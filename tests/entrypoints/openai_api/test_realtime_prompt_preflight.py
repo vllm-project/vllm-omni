@@ -14,9 +14,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from fastapi import WebSocketDisconnect
 from openai.types import realtime as types
-from pydantic import ValidationError
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import RequestOutputKind, SamplingParams
@@ -26,7 +24,6 @@ from vllm_omni.entrypoints.openai.realtime.connection import (
     RESPONSE_CANCEL_NOT_ACTIVE,
     SAMPLE_RATE_HZ,
     OpenAIFullDuplexConnection,
-    _parse_client_event,
     _ResolvedResponse,
 )
 from vllm_omni.entrypoints.openai.realtime.session import (
@@ -85,20 +82,6 @@ class _FakeWebSocket:
 
     async def send_text(self, message: str) -> None:
         self.messages.append(message)
-
-
-class _ScriptedWebSocket(_FakeWebSocket):
-    def __init__(self, incoming: list[str]) -> None:
-        super().__init__()
-        self.incoming = list(incoming)
-
-    async def accept(self) -> None:
-        pass
-
-    async def receive_text(self) -> str:
-        if self.incoming:
-            return self.incoming.pop(0)
-        raise WebSocketDisconnect()
 
 
 def _make_connection(
@@ -783,11 +766,15 @@ async def test_generated_audio_honors_session_speed() -> None:
     await connection._handle_session_update(_session_update("alloy", speed=0.5))
     assert connection.session.output_speed == 0.5
 
-    response = connection._resolve_response(None)
-    assert response.output_speed == 0.5
-    # A later session update must not change the response that was already resolved.
-    await connection._handle_session_update(_session_update("alloy", speed=1.0))
-    assert connection.session.output_speed == 1.0
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["audio"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+    )
     active = ActiveResponse(response_id="resp_test", request_id="req_test")
     connection.session.active_response = active
 
@@ -837,7 +824,6 @@ async def test_generated_audio_stretches_each_delta() -> None:
         tools=None,
         tool_choice="none",
         metadata=None,
-        output_speed=0.5,
     )
     active = ActiveResponse(response_id="resp_test", request_id="req_test")
     connection.session.active_response = active
@@ -890,7 +876,6 @@ async def test_generated_audio_applies_speed_before_resampling() -> None:
         tools=None,
         tool_choice="none",
         metadata=None,
-        output_speed=0.5,
     )
     active = ActiveResponse(response_id="resp_test", request_id="req_test")
     connection.session.active_response = active
@@ -1651,166 +1636,6 @@ async def test_run_response_streams_tool_calls_from_audio(monkeypatch) -> None:
     assert not [event for event in events if event["type"] == "response.output_audio.delta"]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("later_item, truncated_prefix", [(False, False), (True, False), (True, True)])
-async def test_run_response_tool_call_survives_deleted_previous_item(monkeypatch, later_item, truncated_prefix) -> None:
-    websocket = _FakeWebSocket()
-    connection = _make_run_connection(websocket)
-    session = connection.session
-    if truncated_prefix:
-        session.insert_item(_message_item("excluded"))
-    await connection._handle_item_create(
-        types.ConversationItemCreateEvent(
-            type="conversation.item.create",
-            event_id="evt_create_msg_1",
-            item=_message_item("msg_1"),
-        )
-    )
-
-    session.commit_model_context_items(session.items[-1:])
-
-    class _DeletingDuringToolCallParser(_ToolCallResponseParser):
-        def parse_delta(self, *args: Any, **kwargs: Any) -> Any:
-            if session.find_item("msg_1") is not None:
-                if later_item:
-                    session.insert_item(_message_item("msg_2"))
-                session.remove_item("msg_1")
-            return super().parse_delta(*args, **kwargs)
-
-    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_DeletingDuringToolCallParser()))
-
-    await _run_text_response(connection, [_text_output("", [1], finish_reason="stop")], prompt_token_ids=[7])
-
-    assert connection.session.find_item("msg_1") is None
-    events = _websocket_events(websocket)
-    done_event = next(event for event in events if event["type"] == "response.done")
-    assert done_event["response"]["status"] == "completed"
-    fc_items = [item for item in connection.session.items if item.type == "function_call"]
-    assert [item.call_id for item in fc_items] == ["call_1"]
-    expected = [fc_items[0].id, "msg_2"] if later_item else [fc_items[0].id]
-    assert [item.id for item in session.model_context_items()] == expected
-    if truncated_prefix:
-        assert session.find_item("excluded") is not None
-
-    await connection._handle_item_create(
-        types.ConversationItemCreateEvent(
-            type="conversation.item.create",
-            event_id="evt_result",
-            item=types.RealtimeConversationItemFunctionCallOutput(
-                type="function_call_output", call_id="call_1", output="12:00"
-            ),
-        )
-    )
-    await connection._build_full_prompt(items=session.model_context_items())
-    messages = connection.chat_handler.renderer.conversations[-1]
-    assert [m["role"] for m in messages if m["role"] != "system"] == (
-        ["assistant", "user", "tool"] if later_item else ["assistant", "tool"]
-    )
-    assistant = next(m for m in messages if m["role"] == "assistant")
-    assert assistant["tool_calls"][0]["id"] == messages[-1]["tool_call_id"] == "call_1"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("early_result", [False, True])
-async def test_tool_call_predecessor_deleted_during_argument_done(monkeypatch, early_result) -> None:
-    websocket = _FakeWebSocket()
-    connection = _make_run_connection(websocket)
-    session = connection.session
-    session.insert_item(_message_item("msg_1"))
-    send_event = connection._send_event
-
-    async def delete_on_arguments_done(event):
-        if getattr(event, "type", None) == "response.function_call_arguments.done":
-            session.insert_item(_message_item("msg_2"))
-            session.remove_item("msg_1")
-            if early_result:
-                session.insert_item(
-                    types.RealtimeConversationItemFunctionCallOutput(
-                        id="result", type="function_call_output", call_id="call_1", output="12:00"
-                    )
-                )
-        await send_event(event)
-
-    monkeypatch.setattr(connection, "_send_event", delete_on_arguments_done)
-    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
-    await _run_text_response(connection, [_text_output("", [1], finish_reason="stop")], prompt_token_ids=[7])
-
-    events = _websocket_events(websocket)
-    added = [event for event in events if event["type"] == "conversation.item.added"]
-    assert len(added) == 1
-    assert added[0]["previous_item_id"] == "msg_2"
-    expected = ["msg_2", added[0]["item"]["id"]]
-    if early_result:
-        expected.append("result")
-    assert [item.id for item in session.model_context_items()] == expected
-    assert [event["response"]["status"] for event in events if event["type"] == "response.done"] == ["completed"]
-
-
-@pytest.mark.asyncio
-async def test_tool_call_keeps_original_position_when_placeholder_is_deleted(monkeypatch) -> None:
-    websocket = _FakeWebSocket()
-    connection = _make_run_connection(websocket)
-    session = connection.session
-    session.insert_item(_message_item("msg_1"))
-
-    class _DeletePlaceholderParser(_ToolCallResponseParser):
-        def parse_delta(self, *args: Any, **kwargs: Any) -> Any:
-            session.insert_item(_message_item("msg_2"))
-            active = session.active_response
-            assert active is not None and active.item_id is not None
-            session.remove_item(active.item_id)
-            return super().parse_delta(*args, **kwargs)
-
-    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_DeletePlaceholderParser()))
-    await _run_text_response(connection, [_text_output("", [1], finish_reason="stop")], prompt_token_ids=[7])
-    added = [event for event in _websocket_events(websocket) if event["type"] == "conversation.item.added"]
-    assert len(added) == 1
-    assert added[0]["previous_item_id"] == "msg_1"
-    assert [item.id for item in session.model_context_items()] == ["msg_1", added[0]["item"]["id"], "msg_2"]
-
-
-@pytest.mark.parametrize("prefix_id", ["excluded", "root"])
-def test_generated_calls_stay_visible_without_reviving_a_hidden_prefix(prefix_id: str) -> None:
-    session = AudioFullDuplexSessionState()
-    session.insert_item(_message_item("later"))
-    session.insert_item(_message_item(prefix_id), previous_item_id="root")
-    session.remove_item("later")
-    assert session.model_context_cursor_at_end
-
-    def call(item_id: str) -> types.RealtimeConversationItemFunctionCall:
-        return types.RealtimeConversationItemFunctionCall(
-            id=item_id, type="function_call", name="get_time", call_id=f"call_{item_id}", arguments="{}"
-        )
-
-    assert session.insert_function_call(call("first"), None) == prefix_id
-    assert not session.model_context_cursor_at_end
-    assert session.insert_function_call(call("second"), "first") == "first"
-    assert [item.id for item in session.model_context_items()] == ["first", "second"]
-
-    session.remove_item(prefix_id)
-    session.insert_item(_message_item(prefix_id))
-    assert session.insert_function_call(call("third"), prefix_id) == prefix_id
-    assert [item.id for item in session.model_context_items()] == ["first", "second", prefix_id, "third"]
-
-
-def test_early_tool_result_follows_its_call_even_with_a_live_predecessor() -> None:
-    session = AudioFullDuplexSessionState()
-    session.insert_item(_message_item("msg_1"))
-    session.insert_item(
-        types.RealtimeConversationItemFunctionCallOutput(
-            id="result", type="function_call_output", call_id="call_1", output="12:00"
-        ),
-        previous_item_id="msg_1",
-    )
-    call = types.RealtimeConversationItemFunctionCall(
-        id="fc", type="function_call", name="get_time", call_id="call_1", arguments="{}"
-    )
-    assert session.insert_function_call(call, "result") == "msg_1"
-    session.insert_item(_message_item("msg_2"))
-    assert session.insert_function_call(call.model_copy(update={"id": "fc_2"}), "deleted") == "msg_2"
-    assert [item.id for item in session.model_context_items()] == ["msg_1", "fc", "result", "msg_2", "fc_2"]
-
-
 def test_build_response_parser_matches_chat_path() -> None:
     calls: dict[str, Any] = {}
 
@@ -2016,89 +1841,21 @@ async def test_cancel_without_matching_active_response_uses_openai_error_code(ac
 
 
 @pytest.mark.asyncio
-async def test_cancel_before_response_task_starts_still_emits_response_done() -> None:
-    # #12987: response.cancel landing before the response task first runs
-    # must still produce exactly one response.done with status cancelled.
-    websocket = _FakeWebSocket()
-    connection, _ = _make_connection(websocket=websocket)
-
-    async def abort(_request_id: str) -> None:
-        return None
-
-    connection.engine.abort = abort
-    history_before = list(connection.session.items)
-
-    # Real response.create with explicit input; do not yield to the loop
-    # afterwards, so the response task has not run yet when cancel lands.
-    await connection._handle_response_create(
-        types.ResponseCreateEvent(
-            event_id="evt_create",
-            type="response.create",
-            response=types.RealtimeResponseCreateParams.model_validate(
-                {
-                    "output_modalities": ["text"],
-                    "input": [
-                        {
-                            "id": "item_input",
-                            "type": "message",
-                            "role": "user",
-                            "content": [{"type": "input_text", "text": "hello"}],
-                        }
-                    ],
-                }
-            ),
-        )
-    )
-    assert connection.session.active_response is not None
-    assert connection._active_resolved_response is not None
-    response_id = connection.session.active_response.response_id
-
-    await connection._handle_response_cancel(types.ResponseCancelEvent(type="response.cancel", event_id="evt_cancel"))
-
-    events = _websocket_events(websocket)
-    done_events = [event for event in events if event["type"] == "response.done"]
-    assert len(done_events) == 1
-    assert done_events[0]["response"]["id"] == response_id
-    assert done_events[0]["response"]["status"] == "cancelled"
-    assert connection.session.active_response is None
-    assert connection._active_resolved_response is None
-    assert connection.session.items == history_before
-
-    # A subsequent response can still be created and complete normally.
-    async def run_response(_response_id: str, _response: Any, _engine_input: dict[str, Any]) -> None:
-        connection.session.active_response = None
-        connection._active_resolved_response = None
-
-    connection._run_response = run_response
-    await connection._handle_response_create(
-        types.ResponseCreateEvent(event_id="evt_create_2", type="response.create", response=None)
-    )
-    assert connection._response_task is not None
-    await connection._response_task
-    created = [event for event in _websocket_events(websocket) if event["type"] == "response.created"]
-    assert len(created) == 2
-    assert connection.session.active_response is None
-    assert connection._active_resolved_response is None
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("session_updates", "expected_generate_wm_vals", "expected_echo_wm_vals"),
+    ("session_updates", "expected_wm_vals", "expected_error_codes", "expected_num_updated"),
     [
-        ([], [], []),
-        ([{"instructions": "Be brief."}], [], [None]),
-        ([{"watermarking": False, "unsupported": True}, {"instructions": "Be brief."}], [False], [False, False]),
-        ([{"watermarking": True}], [True], [True]),
-        ([{"watermarking": False}, {"watermarking": True}], [True], [False, True]),
-        ([{"watermarking": True}, {"instructions": "Be brief."}], [True], [True, True]),
+        ([], [], [], 0),
+        ([{"watermarking": False}, {"instructions": "Be brief."}], [False], [], 2),
+        ([{"watermarking": None}], [], ["invalid_request_error"], 0),
     ],
 )
 async def test_realtime_watermarking_follows_session_updates(
     session_updates,
-    expected_generate_wm_vals,
-    expected_echo_wm_vals,
+    expected_wm_vals,
+    expected_error_codes,
+    expected_num_updated,
 ) -> None:
-    """Ensure responses use the latest session watermarking override and partial updates preserve it."""
+    """Ensure responses use the session's latest valid watermarking setting and invalid updates are not applied."""
     submitted_wm_vals: list[bool] = []
 
     async def generate(**kwargs: Any):
@@ -2114,9 +1871,19 @@ async def test_realtime_watermarking_follows_session_updates(
     websocket = _FakeWebSocket()
     connection, _ = _make_connection(websocket=websocket, engine=engine)
     for session in session_updates:
-        event = _parse_client_event(json.dumps({"type": "session.update", "session": {"type": "realtime", **session}}))
+        event = types.SessionUpdateEvent.model_validate(
+            {"type": "session.update", "session": {"type": "realtime", **session}}
+        )
         await connection._dispatch_event(event)
-    response = connection._resolve_response(None)
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+    )
     active = ActiveResponse(response_id="resp_test", request_id="req_test")
     connection.session.active_response = active
 
@@ -2125,564 +1892,10 @@ async def test_realtime_watermarking_follows_session_updates(
     assert events and events[-1]["response"]["status"] == "completed"
 
     actual_error_codes = [event["error"]["code"] for event in events if event["type"] == "error"]
-    updated_sessions = [event["session"] for event in events if event["type"] == "session.updated"]
+    actual_num_updated = sum(event["type"] == "session.updated" for event in events)
 
     # Ensure the watermark value submitted to generate is correct
-    assert submitted_wm_vals == expected_generate_wm_vals
-    assert actual_error_codes == []
-    assert [session.get("watermarking") for session in updated_sessions] == expected_echo_wm_vals
-    assert all("unsupported" not in session for session in updated_sessions)
-
-
-@pytest.mark.asyncio
-async def test_realtime_watermarking_is_snapshotted_when_response_is_resolved() -> None:
-    """A later session.update must not change a response already being created."""
-    submitted_wm_vals: list[bool] = []
-
-    async def generate(**kwargs: Any):
-        if "watermarking" in kwargs:
-            submitted_wm_vals.append(kwargs["watermarking"])
-        yield SimpleNamespace(final_output_type="text", outputs=[])
-
-    engine = SimpleNamespace(
-        model_config=SimpleNamespace(max_model_len=100, multimodal_config=None),
-        default_sampling_params_list=[],
-        generate=generate,
-    )
-    connection, _ = _make_connection(websocket=_FakeWebSocket(), engine=engine)
-    await connection._dispatch_event(
-        _parse_client_event(
-            json.dumps(
-                {
-                    "type": "session.update",
-                    "session": {"type": "realtime", "watermarking": False},
-                }
-            )
-        )
-    )
-    response = connection._resolve_response(None)
-    assert response.watermarking is False
-
-    await connection._dispatch_event(
-        _parse_client_event(
-            json.dumps(
-                {
-                    "type": "session.update",
-                    "session": {"type": "realtime", "watermarking": True},
-                }
-            )
-        )
-    )
-    assert connection.session.watermarking is True
-
-    active = ActiveResponse(response_id="resp_test", request_id="req_test")
-    connection.session.active_response = active
-    await connection._run_response(active.response_id, response, {"prompt_token_ids": []})
-
-    assert submitted_wm_vals == [False]
-
-
-@pytest.mark.parametrize("watermarking", [None, "false", 0, 1])
-def test_realtime_watermarking_rejects_non_booleans(watermarking: object) -> None:
-    """Strict bool parsing rejects null and non-boolean JSON values."""
-    with pytest.raises(ValidationError):
-        _parse_client_event(
-            json.dumps(
-                {
-                    "type": "session.update",
-                    "session": {"type": "realtime", "watermarking": watermarking},
-                }
-            )
-        )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("frame", "expected_message", "expected_param", "expected_event_id"),
-    [
-        ("{not-json", "Invalid JSON", None, None),
-        (json.dumps({"type": "unknown.event"}), "does not match any of the expected tags", None, None),
-        (json.dumps({"type": "session.update"}), "Field required", "session", None),
-        (
-            json.dumps(
-                {
-                    "type": "session.update",
-                    "event_id": "evt_invalid",
-                    "session": {"type": "realtime", "watermarking": None},
-                }
-            ),
-            "Input should be a valid boolean",
-            "session.realtime.watermarking",
-            "evt_invalid",
-        ),
-    ],
-)
-async def test_realtime_invalid_event_returns_pydantic_detail(
-    frame: str,
-    expected_message: str,
-    expected_param: str | None,
-    expected_event_id: str | None,
-) -> None:
-    websocket = _ScriptedWebSocket([frame])
-    connection, _ = _make_connection(websocket=websocket)
-
-    await connection.handle_connection()
-
-    error = next(event for event in _websocket_events(websocket) if event["type"] == "error")
-    assert error["error"]["code"] == "invalid_event"
-    assert expected_message in error["error"]["message"]
-    assert error["error"].get("param") == expected_param
-    assert error["error"].get("event_id") == expected_event_id
-
-
-@pytest.mark.asyncio
-async def test_response_cancel_during_closing_keeps_the_finished_item() -> None:
-    """#12880: a cancel landing while the closing events are still being sent
-    must not tear the finished item out of the conversation.
-
-    A websocket whose send blocks on the first closing event simulates the
-    slow-client window; the cancel handler sees the response as closing and
-    lets the remaining events finish, so response.done carries the full
-    output and the item stays in the session.
-    """
-
-    class _SlowCloseWebSocket(_FakeWebSocket):
-        def __init__(self) -> None:
-            super().__init__()
-            self.gate = asyncio.Event()
-
-        async def send_text(self, message: str) -> None:
-            data = json.loads(message)
-            if data.get("type") == "response.output_text.done":
-                await asyncio.wait_for(self.gate.wait(), timeout=30.0)
-            await super().send_text(message)
-
-    websocket = _SlowCloseWebSocket()
-    connection = _make_run_connection(websocket)
-    connection._response_task = asyncio.create_task(
-        _run_text_response(connection, [_text_output("Hello world", [1], finish_reason="stop")], prompt_token_ids=[7])
-    )
-
-    # Let generation finish and the closing events reach the blocking send.
-    await asyncio.sleep(0.2)
-    active = connection.session.active_response
-    assert active is not None and active.closing, "response should be in its closing phase"
-
-    cancel_task = asyncio.create_task(
-        connection._handle_response_cancel(
-            types.ResponseCancelEvent(type="response.cancel", event_id=None, response_id=None)
-        )
-    )
-    await asyncio.sleep(0.2)
-    assert not connection._response_cancel_event.is_set()
-    assert connection.session.active_response is active
-
-    # The closing events complete: response.done carries the full output...
-    websocket.gate.set()
-    await asyncio.wait_for(connection._response_task, timeout=30.0)
-    await asyncio.wait_for(cancel_task, timeout=30.0)
-    events = _websocket_events(websocket)
-    done = [event for event in events if event["type"] == "response.done"]
-    assert [event["response"]["status"] for event in done] == ["completed"]
-    assert done[0]["response"]["output"], done[0]["response"]
-    # ...and the finished item stays in the conversation.
-    assert [
-        getattr(item, "id", None) for item in connection.session.items if getattr(item, "id", None) == active.item_id
-    ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("end_during_abort", [False, True])
-async def test_response_cancel_during_generation_still_cancels(end_during_abort: bool) -> None:
-    """Cancellation must not interrupt response.done if the generator exits during abort."""
-    started = asyncio.Event()
-    finish = asyncio.Event()
-    sending_done = asyncio.Event()
-    release_done = asyncio.Event()
-
-    async def generate(**kwargs):
-        started.set()
-        await finish.wait()
-        yield _text_output("last", [1], finish_reason="stop")
-
-    class _GatedDoneSocket(_FakeWebSocket):
-        async def send_text(self, message: str) -> None:
-            if end_during_abort and json.loads(message)["type"] == "response.done":
-                sending_done.set()
-                await asyncio.wait_for(release_done.wait(), timeout=5.0)
-            await super().send_text(message)
-
-    async def abort(_request_id: str) -> None:
-        if end_during_abort:
-            finish.set()
-            await asyncio.wait_for(sending_done.wait(), timeout=5.0)
-
-    websocket = _GatedDoneSocket()
-    connection = _make_run_connection(websocket)
-    connection.engine.abort = abort
-    connection.engine.generate = generate
-    response = _ResolvedResponse(
-        input=[],
-        instructions=None,
-        modalities=["text"],
-        max_output_tokens="inf",
-        tools=None,
-        tool_choice="none",
-        metadata=None,
-        reasoning_effort=None,
-    )
-    active = ActiveResponse(response_id="resp_test", request_id="req_test")
-    connection.session.active_response = active
-    connection._response_task = asyncio.create_task(
-        connection._run_response(active.response_id, response, {"prompt_token_ids": [7]})
-    )
-    await asyncio.wait_for(started.wait(), timeout=30.0)
-    assert not active.closing
-
-    await connection._handle_response_cancel(
-        types.ResponseCancelEvent(type="response.cancel", event_id=None, response_id=None)
-    )
-    if end_during_abort:
-        assert sending_done.is_set()
-        assert not connection._response_task.done()
-    release_done.set()
-    await asyncio.wait_for(connection._response_task, timeout=30.0)
-    events = _websocket_events(websocket)
-    done = [event for event in events if event["type"] == "response.done"]
-    assert [event["response"]["status"] for event in done] == ["cancelled"]
-    assert active.item_id in [getattr(item, "id", None) for item in connection.session.items]
-
-
-@pytest.mark.asyncio
-async def test_response_create_during_closing_waits_for_the_closing_task() -> None:
-    """#13056 follow-up: a response.create landing while the closing events are
-    still being sent must wait for them instead of replacing active_response
-    mid-flight.
-
-    Without the wait, the old task's _mark_terminal_response no longer
-    matches (first response.done lost), its exit clears active_response from
-    under the new response (second response never starts; later cancels hit
-    response_cancel_not_active), and the new prompt is built before the
-    finished item's content is committed.
-    """
-
-    class _SlowCloseWebSocket(_FakeWebSocket):
-        def __init__(self) -> None:
-            super().__init__()
-            self.gate = asyncio.Event()
-
-        async def send_text(self, message: str) -> None:
-            data = json.loads(message)
-            if data.get("type") == "response.output_text.done":
-                await asyncio.wait_for(self.gate.wait(), timeout=30.0)
-            await super().send_text(message)
-
-    websocket = _SlowCloseWebSocket()
-    connection = _make_run_connection(websocket)
-    first_task = asyncio.create_task(
-        _run_text_response(connection, [_text_output("Hello world", [1], finish_reason="stop")], prompt_token_ids=[7])
-    )
-    connection._response_task = first_task
-
-    # Let generation finish and the closing events reach the blocking send.
-    await asyncio.sleep(0.2)
-    first_active = connection.session.active_response
-    assert first_active is not None and first_active.closing, "response should be in its closing phase"
-
-    # A new response.create lands inside the window; it must park on the
-    # closing task instead of replacing active_response.
-    connection.session.config.output_modalities = ["text"]
-    second_prompts: list[Any] = []
-
-    async def generate_second(**kwargs):
-        second_prompts.append(kwargs.get("prompt_token_ids"))
-        yield _text_output("Second reply", [2], finish_reason="stop")
-
-    create_task = asyncio.create_task(
-        connection._handle_response_create(
-            types.ResponseCreateEvent(type="response.create", event_id="evt_create2", response=None)
-        )
-    )
-    # While the create is parked, the old response must still be the active
-    # one and no response.created may have been sent for the new response.
-    await asyncio.sleep(0.2)
-    assert connection.session.active_response is first_active
-    assert not [event for event in _websocket_events(websocket) if event["type"] == "response.created"]
-    connection.engine.generate = generate_second
-
-    # The closing events complete; the create proceeds only afterwards.
-    websocket.gate.set()
-    await asyncio.wait_for(first_task, timeout=30.0)
-    await asyncio.wait_for(create_task, timeout=30.0)
-    assert connection._response_task is not first_task
-    await asyncio.wait_for(connection._response_task, timeout=30.0)
-
-    events = _websocket_events(websocket)
-    done = [event for event in events if event["type"] == "response.done"]
-    # Both responses get their terminal event, in order, with full output.
-    assert [event["response"]["status"] for event in done] == ["completed", "completed"]
-    assert done[0]["response"]["output"], done[0]["response"]
-    assert done[1]["response"]["output"], done[1]["response"]
-    assert len({event["response"]["id"] for event in done}) == 2
-    # The finished item stays in the conversation and the session is clean.
-    assert first_active.item_id in [getattr(item, "id", None) for item in connection.session.items]
-    assert connection.session.active_response is None
-    # The new response's prompt was built after the closing events, so it
-    # contains the finished first reply.
-    renderer_conversation = connection.chat_handler.renderer.conversations[-1]
-    assert any("Hello world" in text for text in _prompt_texts(renderer_conversation)), renderer_conversation
-    assert second_prompts, "the second response never generated"
-
-
-@pytest.mark.asyncio
-async def test_response_cancel_during_generator_cleanup_keeps_the_finished_item() -> None:
-    """A cancel landing while the response task is suspended in the generator's
-    aclose() -- after the final delta was already sent -- must not tear the
-    finished item out: the closing flag is set before the cleanup await, so the
-    cancel waits for the closing events instead of cancelling the task."""
-
-    class _GatedAcloseGen:
-        def __init__(self, agen: Any, gate: asyncio.Event) -> None:
-            self._agen = agen
-            self.gate = gate
-            # Set as soon as aclose() is entered, so the test can wait for
-            # the task to be exactly in that window instead of sleeping.
-            self.entered = asyncio.Event()
-
-        def __aiter__(self):
-            return self._agen.__aiter__()
-
-        async def aclose(self) -> None:
-            self.entered.set()
-            await asyncio.wait_for(self.gate.wait(), timeout=30.0)
-            await self._agen.aclose()
-
-    gate = asyncio.Event()
-    websocket = _FakeWebSocket()
-    connection = _make_run_connection(websocket)
-    wrapped: dict[str, Any] = {}
-    generate_started = asyncio.Event()
-
-    def generate(**kwargs):
-        generate_started.set()
-
-        async def _agen():
-            yield _text_output("Hello world", [1], finish_reason="stop")
-
-        wrapped["gen"] = _GatedAcloseGen(_agen(), gate)
-        return wrapped["gen"]
-
-    connection.engine.generate = generate
-    response = _ResolvedResponse(
-        input=[],
-        instructions=None,
-        modalities=["text"],
-        max_output_tokens="inf",
-        tools=None,
-        tool_choice="none",
-        metadata=None,
-        reasoning_effort=None,
-    )
-    active = ActiveResponse(response_id="resp_test", request_id="req_test")
-    connection.session.active_response = active
-    connection._response_task = asyncio.create_task(
-        connection._run_response(active.response_id, response, {"prompt_token_ids": [7]})
-    )
-
-    # The final delta was sent; wait until the task is inside aclose().
-    await asyncio.wait_for(generate_started.wait(), timeout=30.0)
-    await asyncio.wait_for(wrapped["gen"].entered.wait(), timeout=30.0)
-    assert connection.session.active_response is active
-    assert active.closing, "the closing flag must be set before the generator cleanup await"
-
-    # The cancel lands while the task is suspended in aclose().
-    cancel_task = asyncio.create_task(
-        connection._handle_response_cancel(
-            types.ResponseCancelEvent(type="response.cancel", event_id=None, response_id=None)
-        )
-    )
-    await asyncio.sleep(0.2)
-    assert not connection._response_cancel_event.is_set()
-    assert connection.session.active_response is active
-
-    # Releasing the gate lets the closing events finish with the full output.
-    gate.set()
-    await asyncio.wait_for(connection._response_task, timeout=30.0)
-    await asyncio.wait_for(cancel_task, timeout=30.0)
-    events = _websocket_events(websocket)
-    done = [event for event in events if event["type"] == "response.done"]
-    assert [event["response"]["status"] for event in done] == ["completed"]
-    assert done[0]["response"]["output"], done[0]["response"]
-    assert active.item_id in [getattr(item, "id", None) for item in connection.session.items]
-
-
-@pytest.mark.asyncio
-async def test_stalled_closing_send_does_not_block_disconnect() -> None:
-    """A closing send stuck on a client that stopped reading must not block
-    the receive loop: the dispatcher's wait for the closing task is bounded, a
-    replacement response.create is rejected without starting, and a queued
-    disconnect still reaches cleanup, which cancels the stuck send."""
-
-    class _GatedSendWebSocket(_ScriptedWebSocket):
-        def __init__(self, incoming: list[str]) -> None:
-            super().__init__(incoming)
-            self.gate = asyncio.Event()
-            self.parked = asyncio.Event()
-            self.session_created = asyncio.Event()
-            self.allow_receive = asyncio.Event()
-            self.allow_disconnect = asyncio.Event()
-            self._first_receive = True
-
-        async def receive_text(self) -> str:
-            if self.incoming:
-                # Hold the replacement create back until the closing turn is
-                # parked, so the dispatch lands exactly in the stuck window.
-                if self._first_receive:
-                    self._first_receive = False
-                    await self.allow_receive.wait()
-                return self.incoming.pop(0)
-            await self.allow_disconnect.wait()
-            raise WebSocketDisconnect()
-
-        async def send_text(self, message: str) -> None:
-            data = json.loads(message)
-            if data.get("type") == "session.created":
-                self.session_created.set()
-            if data.get("type") == "response.output_text.done":
-                self.parked.set()
-                await asyncio.wait_for(self.gate.wait(), timeout=30.0)
-            await super().send_text(message)
-
-    websocket = _GatedSendWebSocket([json.dumps({"type": "response.create"})])
-    connection = _make_run_connection(websocket)
-    connection._closing_drain_timeout = 0.2
-    generate_calls: list[Any] = []
-
-    async def generate(**kwargs):
-        generate_calls.append(kwargs)
-        yield _text_output("Hello world", [1], finish_reason="stop")
-
-    connection.engine.generate = generate
-    response = _ResolvedResponse(
-        input=[],
-        instructions=None,
-        modalities=["text"],
-        max_output_tokens="inf",
-        tools=None,
-        tool_choice="none",
-        metadata=None,
-        reasoning_effort=None,
-    )
-
-    # The receive loop starts first: the connection handshake completes
-    # while the send lock is still free, then parks on the gated receive.
-    connection_task = asyncio.create_task(connection.handle_connection())
-    await asyncio.wait_for(websocket.session_created.wait(), timeout=30.0)
-
-    active = ActiveResponse(response_id="resp_test", request_id="req_test")
-    connection.session.active_response = active
-    connection._response_task = asyncio.create_task(
-        connection._run_response(active.response_id, response, {"prompt_token_ids": [7]})
-    )
-
-    # The closing events reach the gated send and park there.
-    await asyncio.wait_for(websocket.parked.wait(), timeout=30.0)
-    assert active.closing
-
-    # A replacement create followed by a disconnect flow through the real
-    # receive loop; the bounded wait rejects the create and lets the
-    # disconnect in, so cleanup runs without the gate being released.
-    websocket.allow_receive.set()
-    websocket.allow_disconnect.set()
-    await asyncio.wait_for(connection_task, timeout=30.0)
-
-    assert not websocket.gate.is_set()
-    assert not connection._connected
-    assert connection._response_cancel_event.is_set()
-    assert connection._response_task.done()
-    # No second prompt reached the engine with incomplete history.
-    assert len(generate_calls) == 1
-    # The rejected create never announced a response of its own. Its
-    # best-effort "still finishing" error may or may not be deliverable:
-    # the client has disconnected by the time the stuck send's lock frees.
-    assert not [event for event in _websocket_events(websocket) if event["type"] == "response.created"]
-
-
-@pytest.mark.asyncio
-async def test_response_cancel_during_stalled_closing_does_not_block_disconnect() -> None:
-    """A response.cancel landing while a closing send is stuck must not park
-    the receive loop: the cancel returns immediately (the turn finishes on
-    its own), so a queued disconnect is read right away and its cleanup
-    cancels the stuck send -- well before the closing drain timeout."""
-
-    class _GatedSendWebSocket(_ScriptedWebSocket):
-        def __init__(self, incoming: list[str]) -> None:
-            super().__init__(incoming)
-            self.gate = asyncio.Event()
-            self.parked = asyncio.Event()
-            self.session_created = asyncio.Event()
-            self.allow_receive = asyncio.Event()
-            self.allow_disconnect = asyncio.Event()
-            self._first_receive = True
-
-        async def receive_text(self) -> str:
-            if self.incoming:
-                if self._first_receive:
-                    self._first_receive = False
-                    await self.allow_receive.wait()
-                return self.incoming.pop(0)
-            await self.allow_disconnect.wait()
-            raise WebSocketDisconnect()
-
-        async def send_text(self, message: str) -> None:
-            data = json.loads(message)
-            if data.get("type") == "session.created":
-                self.session_created.set()
-            if data.get("type") == "response.output_text.done":
-                self.parked.set()
-                await asyncio.wait_for(self.gate.wait(), timeout=30.0)
-            await super().send_text(message)
-
-    websocket = _GatedSendWebSocket([json.dumps({"type": "response.cancel"})])
-    connection = _make_run_connection(websocket)
-
-    async def generate(**kwargs):
-        yield _text_output("Hello world", [1], finish_reason="stop")
-
-    connection.engine.generate = generate
-    response = _ResolvedResponse(
-        input=[],
-        instructions=None,
-        modalities=["text"],
-        max_output_tokens="inf",
-        tools=None,
-        tool_choice="none",
-        metadata=None,
-        reasoning_effort=None,
-    )
-
-    # The receive loop starts first, completes the handshake, then parks on
-    # the gated receive while the closing turn grabs the send lock.
-    connection_task = asyncio.create_task(connection.handle_connection())
-    await asyncio.wait_for(websocket.session_created.wait(), timeout=30.0)
-
-    active = ActiveResponse(response_id="resp_test", request_id="req_test")
-    connection.session.active_response = active
-    connection._response_task = asyncio.create_task(
-        connection._run_response(active.response_id, response, {"prompt_token_ids": [7]})
-    )
-    await asyncio.wait_for(websocket.parked.wait(), timeout=30.0)
-    assert active.closing
-
-    # response.cancel followed by a disconnect: the cancel dispatch must
-    # return promptly, the disconnect is read, and cleanup tears the stuck
-    # send down -- without releasing the gate and without ever waiting the
-    # full closing drain timeout.
-    websocket.allow_receive.set()
-    websocket.allow_disconnect.set()
-    await asyncio.wait_for(connection_task, timeout=5.0)
-
-    assert not websocket.gate.is_set()
-    assert not connection._connected
-    assert connection._response_cancel_event.is_set()
-    assert connection._response_task.done()
+    assert submitted_wm_vals == expected_wm_vals
+    # Ensure that we have the right numbers of errors vs successful updates
+    assert actual_error_codes == expected_error_codes
+    assert actual_num_updated == expected_num_updated

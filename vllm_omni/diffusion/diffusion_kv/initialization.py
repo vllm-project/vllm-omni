@@ -9,10 +9,13 @@ import torch
 from vllm.config import VllmConfig
 from vllm.v1.core.kv_cache_planning import (
     get_global_kv_cache_groups,
-    plan_kv_cache,
+    get_kv_cache_configs,
 )
-from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig, KVCacheSpec
+from vllm.v1.core.kv_cache_utils import (
+    generate_scheduler_kv_cache_config,
+    resolve_kv_cache_block_sizes,
+)
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
@@ -26,17 +29,6 @@ from vllm_omni.platforms import current_omni_platform
 if TYPE_CHECKING:
     from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
     from vllm_omni.diffusion.request import OmniDiffusionRequest
-
-
-def _layer_config(spec: KVCacheSpec) -> KVCacheLayerConfig:
-    """Wrap a worker spec into the pin's planning entry (upstream #61452).
-
-    Planning pairs every layer's spec with the manager that allocates its
-    blocks. Diffusion workers emit full-attention specs only.
-    """
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-
-    return FullAttentionManager.layer_config(spec)
 
 
 def build_native_kv_cache_configs(
@@ -55,30 +47,28 @@ def build_native_kv_cache_configs(
     block-outermost layout propagates to every rank-local config.
     """
 
+    from vllm.v1.core import single_type_kv_cache_manager
+
     # 0.29 sizes every KVCacheTensor region from the resolved physical layout,
-    # so it must be pinned before plan_kv_cache.  Idempotent, so callers
+    # so it must be pinned before get_kv_cache_configs.  Idempotent, so callers
     # that already resolved it (the control plane) are unaffected.
     layout = resolve_diffusion_kv_cache_layout(
         vllm_config,
         indexes_kv_by_block_stride=indexes_kv_by_block_stride,
         required_layout=get_connector_required_kv_cache_layout(vllm_config),
     )
-    # Planning takes per-layer (manager, spec) entries since #61452; the
-    # retired ``register_all_kvcache_specs`` hook no longer exists upstream.
-    layer_configs = [{name: _layer_config(spec) for name, spec in worker_spec.items()} for worker_spec in worker_specs]
+    single_type_kv_cache_manager.register_all_kvcache_specs(vllm_config)
     # Planning now takes the merged groups, and NIXL DCP interleave is finalized
     # from those groups before the configs are built.
-    global_kv_cache_groups = get_global_kv_cache_groups(vllm_config, layer_configs)
+    global_kv_cache_groups = get_global_kv_cache_groups(vllm_config, worker_specs)
     vllm_config.adjust_dcp_kv_cache_interleave_size(global_kv_cache_groups)
-    # Upstream plans the Scheduler config alongside the per-worker configs and
-    # returns it first; Omni keeps its own (worker_configs, scheduler_config)
-    # return order below.
-    scheduler_config, worker_configs = plan_kv_cache(
+    worker_configs = get_kv_cache_configs(
         vllm_config,
-        layer_configs,
+        worker_specs,
         available_memory,
         global_kv_cache_groups,
     )
+    scheduler_config = generate_scheduler_kv_cache_config(worker_configs)
     # Workers only receive a KVCacheConfig, so the resolved layout travels on it
     # and is adopted into each worker's own CacheConfig before allocation.
     for config in (*worker_configs, scheduler_config):

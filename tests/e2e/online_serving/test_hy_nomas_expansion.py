@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import json
 import os
 import subprocess
 import sys
@@ -16,9 +15,6 @@ from tests.helpers.runtime import OmniServer, OmniServerParams
 pytestmark = [pytest.mark.local_model, pytest.mark.diffusion, *hardware_marks(res={"cuda": "H200"}, num_cards=2)]
 
 
-_FP8_CHECKPOINT = os.environ.get("HY_NOMAS_PIXELUMM_FP8_CHECKPOINT")
-
-
 @pytest.mark.parametrize(
     "omni_server",
     [
@@ -29,21 +25,15 @@ _FP8_CHECKPOINT = os.environ.get("HY_NOMAS_PIXELUMM_FP8_CHECKPOINT")
                     "--deploy-config",
                     "vllm_omni/deploy/hy_nomas_ar_recent.yaml",
                     "--custom-pipeline-args",
-                    json.dumps(
-                        {
-                            "decoder_parallel_mode": mode,
-                            **({"pixelumm_fp8_checkpoint": _FP8_CHECKPOINT} if fp8 else {}),
-                        }
-                    ),
+                    f'{{"decoder_parallel_mode":"{mode}"}}',
                 ],
                 stage_init_timeout=1800,
                 init_timeout=2100,
                 startup_timeout=2100,
             ),
-            id="fp8" if fp8 else mode,
-            marks=pytest.mark.skipif(fp8 and not _FP8_CHECKPOINT, reason="Set HY_NOMAS_PIXELUMM_FP8_CHECKPOINT"),
+            id=mode,
         )
-        for mode, fp8 in (("none", False), ("window", False), ("none", True))
+        for mode in ("none", "window")
     ],
     indirect=True,
 )

@@ -291,7 +291,6 @@ def test_private_load_filters_fused_shared_mlp(adapter, suffix):
 
     model.load_weights.side_effect = load_weights
     loader = loader_cls()
-    loader.od_config = SimpleNamespace(lora_application="runtime")
     loader.counter_before_loading_weights = time.perf_counter()
     loader._get_expected_parameter_names = Mock(return_value={shared, private})
     loader.get_all_weights = Mock(return_value=iter([(checkpoint_key, torch.ones(1)), (private, private_tensor)]))
@@ -337,13 +336,25 @@ def test_attach_imported_weights_rejects_mismatch(adapter, backbone):
 
 
 def test_validate_supported_layout(adapter):
-    adapter.validate_supported_layout(SimpleNamespace(use_cla=False, num_experts=32))
+    class _Config:
+        pass
 
-    with pytest.raises(adapter.CompatibilityError):
-        adapter.validate_supported_layout(SimpleNamespace(use_cla=True, num_experts=32))
+    ok = _Config()
+    ok.use_cla = False
+    ok.num_experts = 32
+    adapter.validate_supported_layout(ok)
 
+    cla = _Config()
+    cla.use_cla = True
+    cla.num_experts = 32
     with pytest.raises(adapter.CompatibilityError):
-        adapter.validate_supported_layout(SimpleNamespace(use_cla=False, num_experts=[8, 8]))
+        adapter.validate_supported_layout(cla)
+
+    per_layer = _Config()
+    per_layer.use_cla = False
+    per_layer.num_experts = [8, 8]
+    with pytest.raises(adapter.CompatibilityError):
+        adapter.validate_supported_layout(per_layer)
 
 
 def test_session_builders(session_module):

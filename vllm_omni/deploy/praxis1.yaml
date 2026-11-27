@@ -36,8 +36,7 @@ stages:
         video_antialias: true
         action_space: cartesian_position_rotation_matrix_gripper
         action_dim: 13
-        max_action_horizon: 24
-        default_action_horizon: 24
+        action_horizon: 24
         first_action_horizon: 21
         fps: 15
         control_mode: droid_impedance

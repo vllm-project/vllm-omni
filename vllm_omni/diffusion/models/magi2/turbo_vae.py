@@ -6,9 +6,6 @@
 
 Adapted from SandAI's MAGI-2 Preview inference implementation. Training-only
 modules and MagiCompiler integration are intentionally omitted.
-
-On eligible BF16 CUDA inputs the decoder combines normalization and
-activation. PyTorch computes the channel reduction.
 """
 
 from __future__ import annotations
@@ -151,26 +148,11 @@ class _RMSNorm(nn.Module):
     def __init__(self, eps: float = 1e-8) -> None:
         super().__init__()
         self.eps = eps
-        self.fused_rms_norm = False
 
-    def forward(self, x: torch.Tensor, activation: nn.Module | None = None) -> torch.Tensor:
-        if self.fused_rms_norm and x.is_cuda and not torch.is_grad_enabled() and not torch.compiler.is_compiling():
-            from .layers.cuda.turbo_vae_norm import try_rmsnorm_activation
-
-            result = try_rmsnorm_activation(x, self.eps, activation)
-            if result is not None:
-                return result
-
-        if x.device.type == "npu" and not torch.is_grad_enabled() and not torch.compiler.is_compiling():
-            from .layers.npu.turbo_vae_norm import try_rmsnorm_activation
-
-            result = try_rmsnorm_activation(x, self.eps, activation)
-            if result is not None:
-                return result
-
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        dtype = x.dtype
         variance = x.float().pow(2).mean(1, keepdim=True)
-        y = (x * torch.rsqrt(variance + self.eps)).to(x.dtype)
-        return y if activation is None else activation(y)
+        return (x * torch.rsqrt(variance + self.eps)).to(dtype)
 
 
 class _CausalConv3d(nn.Module):
@@ -238,9 +220,10 @@ class _ResNetBlock3d(nn.Module):
         )
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        activation = self.replace_nonlinearity if self.is_upsampler_modified else self.nonlinearity
-        x = self.conv1(self.norm1(inputs, activation))
-        x = self.conv2(self.norm2(x, self.nonlinearity))
+        x = self.norm1(inputs)
+        x = self.replace_nonlinearity(x) if self.is_upsampler_modified else self.nonlinearity(x)
+        x = self.conv1(x)
+        x = self.conv2(self.nonlinearity(self.norm2(x)))
         residual = self.norm3(inputs) if self.norm3 is not None else inputs
         if self.conv_shortcut is not None:
             residual = self.conv_shortcut(residual)
@@ -372,7 +355,6 @@ class _TurboDecoder3d(nn.Module):
                 )
             )
             current = output
-        self.norm_out = _RMSNorm()
         self.conv_act = nn.SiLU()
         self.conv_out = _CausalConv3d(
             current,
@@ -384,8 +366,9 @@ class _TurboDecoder3d(nn.Module):
         x = self.mid_block(self.conv_in(x))
         for block in self.up_blocks:
             x = block(x, is_first_chunk=is_first_chunk)
-        x = self.norm_out(x, self.conv_act)
-        return turbo_unpatchify(self.conv_out(x), self.patch_size)
+        dtype = x.dtype
+        x = (x * torch.rsqrt(x.float().pow(2).mean(1, keepdim=True) + 1e-8)).to(dtype)
+        return turbo_unpatchify(self.conv_out(self.conv_act(x)), self.patch_size)
 
 
 def _load_turbo_config(config_path: Path) -> dict[str, Any]:
@@ -434,8 +417,6 @@ class Magi2TurboVAEDecoder(nn.Module, DistributedVaeMixin):
         *,
         device: str | torch.device = "cpu",
         dtype: torch.dtype = torch.float32,
-        fused_rms_norm: bool = False,
-        reference_scale: bool = False,
     ) -> None:
         super().__init__()
         config = _load_turbo_config(Path(config_path))
@@ -455,10 +436,6 @@ class Magi2TurboVAEDecoder(nn.Module, DistributedVaeMixin):
             decoder_causal=bool(config["decoder_causal"]),
             use_unpatchify=bool(config["use_unpatchify"]),
         ).to(device=device, dtype=dtype)
-        if fused_rms_norm:
-            for layer in self.decoder.modules():
-                if isinstance(layer, _RMSNorm):
-                    layer.fused_rms_norm = True
         self.register_buffer(
             "latent_mean",
             torch.tensor(_WAN22_LATENT_MEAN, dtype=torch.float32, device=device),
@@ -470,28 +447,15 @@ class Magi2TurboVAEDecoder(nn.Module, DistributedVaeMixin):
             persistent=False,
         )
 
-        inv_std = None
-        if reference_scale:
-            inv_std = 1.0 / torch.tensor(_WAN22_LATENT_STD, dtype=torch.float32, device="cpu")
-            inv_std = inv_std.to(device)
-        self.register_buffer("latent_inv_std", inv_std, persistent=False)
-
         checkpoint_path = Path(checkpoint_path)
         if not checkpoint_path.is_file():
             raise FileNotFoundError(f"TurboVAED checkpoint does not exist: {checkpoint_path}")
-        if checkpoint_path.suffix == ".safetensors":
-            # The MAGI-2 release ships the decoder as plain safetensors; the
-            # Preview release ships a training checkpoint with an EMA state.
-            from safetensors.torch import load_file
-
-            checkpoint = load_file(str(checkpoint_path), device="cpu")
-        else:
-            checkpoint = torch.load(
-                checkpoint_path,
-                map_location="cpu",
-                weights_only=True,
-                mmap=True,
-            )
+        checkpoint = torch.load(
+            checkpoint_path,
+            map_location="cpu",
+            weights_only=True,
+            mmap=True,
+        )
         state = extract_turbo_decoder_state_dict(checkpoint)
         self.load_state_dict(state, strict=True)
         self.eval().requires_grad_(False)
@@ -507,7 +471,6 @@ class Magi2TurboVAEDecoder(nn.Module, DistributedVaeMixin):
             if parallel_size > 1:
                 raise RuntimeError("TurboVAE patch parallelism requires initialized torch.distributed")
             return
-        self.distributed_executor.release_cache_before_gather = True
         super().set_parallel_size(parallel_size, mode=mode)
 
     def is_distributed_enabled(self) -> bool:
@@ -516,12 +479,8 @@ class Magi2TurboVAEDecoder(nn.Module, DistributedVaeMixin):
     def _prepare_latent(self, z: torch.Tensor) -> tuple[torch.Tensor, int]:
         z = z.to(device=self.latent_std.device)
         dtype = z.dtype
-        shape = (1, self.z_dim, 1, 1, 1)
-        if self.latent_inv_std is not None:
-            z = z / self.latent_inv_std.view(shape)
-        else:
-            z = z * self.latent_std.view(shape)
-        z = (z + self.latent_mean.view(shape)).to(dtype)
+        z = z * self.latent_std.view(1, self.z_dim, 1, 1, 1) + self.latent_mean.view(1, self.z_dim, 1, 1, 1)
+        z = z.to(dtype)
         first = self.first_chunk_size
         step = self.step_size
         frames = z.shape[2]
@@ -593,16 +552,13 @@ class Magi2TurboVAEDecoder(nn.Module, DistributedVaeMixin):
 
     @torch.inference_mode()
     def decode(self, z: torch.Tensor, *, output_offload: bool = False) -> torch.Tensor:
+        z, padding = self._prepare_latent(z)
+        tasks, grid_spec = self._chunk_tasks(z, padding)
         if self.is_distributed_enabled():
-            # The resident transformer leaves only ~18 GiB of device headroom on
-            # H200; release denoise-time allocator cache so tile decode can map
-            # its large convolution buffers without fragmenting.
-            if z.is_cuda:
-                torch.accelerator.empty_cache()
             output = self.distributed_executor.execute(
                 z,
                 DistributedOperator(
-                    split=lambda latent: self._chunk_tasks(*self._prepare_latent(latent)),
+                    split=lambda _z: (tasks, grid_spec),
                     exec=self._decode_chunk,
                     merge=self._merge_chunks,
                 ),
@@ -610,8 +566,6 @@ class Magi2TurboVAEDecoder(nn.Module, DistributedVaeMixin):
             )
             return output.cpu() if output_offload and output.numel() else output
 
-        z, padding = self._prepare_latent(z)
-        tasks, grid_spec = self._chunk_tasks(z, padding)
         chunks = []
         for task in tasks:
             tensor = self._decode_chunk(task)

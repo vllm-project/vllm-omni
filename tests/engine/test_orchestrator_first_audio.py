@@ -48,7 +48,7 @@ class _CodecPool:
             max_tokens_param=None,
             arrival_time=0.0,
             queue=None,
-            collect_stats=False,
+            log_stats=False,
             stream_interval=1,
             output_kind=self.output_kind,
         )

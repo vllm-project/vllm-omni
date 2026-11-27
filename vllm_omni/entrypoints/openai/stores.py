@@ -6,7 +6,6 @@ from typing import Any, Generic, TypeVar
 
 from pydantic import BaseModel
 
-from vllm_omni.entrypoints.openai.protocol.jobs import ImageJobResponse
 from vllm_omni.entrypoints.openai.protocol.videos import VideoResponse
 
 T = TypeVar("T", bound=BaseModel)
@@ -79,5 +78,5 @@ class AsyncDictStore(Generic[T]):
             return list(self._items.values())
 
 
-JOB_STORE: AsyncDictStore[VideoResponse | ImageJobResponse] = AsyncDictStore()
-JOB_TASKS: TaskRegistry = TaskRegistry()
+VIDEO_STORE: AsyncDictStore[VideoResponse] = AsyncDictStore()
+VIDEO_TASKS: TaskRegistry = TaskRegistry()

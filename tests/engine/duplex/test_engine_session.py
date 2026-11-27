@@ -23,9 +23,7 @@ from vllm_omni.engine.duplex.config import (
 )
 from vllm_omni.engine.duplex.contracts import DuplexFence
 from vllm_omni.engine.duplex.events import TurnEvent
-from vllm_omni.engine.duplex.session import helpers
 from vllm_omni.engine.duplex.session.engine_session import (
-    PRE_PROTOCOL_FIRST_TEXT_TTFT_ORIGIN,
     RESPONSE_REQUEST_MEASUREMENT_ORIGIN,
     DuplexEngineSession,
     DuplexFenceMismatchError,
@@ -638,15 +636,6 @@ def test_signal_turn_playback_ack_updates_cursor_and_close_marks_session_closing
     assert session.state.value == "closing"
 
 
-def test_fence_is_frozen_value_identity():
-    fence = DuplexFence(session_id="s1")
-    assert (fence.epoch, fence.turn_id) == (0, 0)
-    with pytest.raises(FrozenInstanceError):
-        fence.epoch = 1  # type: ignore[misc]
-    assert DuplexFence("s1", 1, 2) == DuplexFence("s1", 1, 2)
-    assert DuplexFence("s1", 1, 2) != DuplexFence("s1", 2, 2)
-
-
 def test_complete_model_turn_advances_turn_id_and_fence():
     session = _session()
     assert session.fence == DuplexFence(session.session_id, epoch=0, turn_id=0)
@@ -679,21 +668,6 @@ def test_accept_fence_rejects_stale_or_foreign_fences():
 
     session.accept_fence(DuplexFence("sid-fence", epoch=1, turn_id=0))
     assert session.accepted_fence == DuplexFence("sid-fence", epoch=1, turn_id=0)
-
-
-def test_append_fence_never_falls_behind_the_accepted_fence():
-    """The user talks over a reply: the reply's turn still owns the response
-    slot, but the accepted fence has moved on. Input must still be accepted."""
-    session = _session("sid-overlap")
-    session.complete_model_turn(0)
-    session.complete_model_turn(1)
-    session.begin_response(turn_id=1)
-    assert session.active_response_turn_id < session.accepted_fence.turn_id
-
-    fence = helpers.append_fence(session, None)
-
-    assert fence == session.accepted_fence
-    session.commit_append(session.prepare_append(fence))  # no DuplexFenceMismatchError
 
 
 def test_prepare_and_commit_append_sequence_chunks_per_turn_and_epoch():
@@ -861,8 +835,7 @@ def test_from_realtime_maps_wire_fields_and_stores_realtime_keys_in_extra_body()
     assert config.speed == 1.25
     assert config.max_tokens is None
     assert config.response_format == "pcm"
-    assert config.modalities is None
-    assert config.with_output_capabilities(DuplexCapabilities()).modalities == ["text", "audio"]
+    assert config.modalities == ["text", "audio"]
     assert config.extra_body["custom"] is True
     assert config.extra_body["realtime_tools"] == [{"type": "function", "name": "lookup"}]
     assert config.extra_body["realtime_tool_choice"] == "auto"
@@ -1108,13 +1081,6 @@ def test_overlap_policy_defaults_and_invalid_values_to_listen_only():
     assert DuplexSessionConfig.from_event({"session": {"overlap_policy": "bogus"}}).overlap_policy == "listen_only"
 
 
-@pytest.mark.parametrize("barge_in", [True, False])
-def test_positional_plugin_capabilities_preserve_barge_in(barge_in):
-    caps = DuplexCapabilities(True, frozenset({"text"}), ("text",), False, True, True, barge_in)
-    assert caps.supports_barge_in is barge_in
-    assert caps.supports_input_processing_ack is False
-
-
 def test_capabilities_as_dict_reports_declared_implementation():
     caps = DuplexCapabilities().as_dict()
 
@@ -1131,7 +1097,7 @@ def test_minicpmo_native_capabilities_separate_model_state_from_core_kv_lease():
 
     assert caps["implementation_level"] == "model_native_duplex"
     assert caps["supports_input_append"] is True
-    assert caps["input_modes"] == ["append_audio_chunk", "append_text"]
+    assert caps["input_modes"] == ["append_audio_chunk"]
     assert caps["adapter_patterns"] == ["scheduler_data_plane"]
     assert caps["supports_model_internal_state"] is True
     assert caps["requires_model_runner_kv"] is True
@@ -1185,60 +1151,6 @@ def test_response_timing_binds_latest_request_start_for_model_turn():
     )
     assert audio["ttft_ms"] == pytest.approx(200.0)
     assert audio["ttfp_ms"] == pytest.approx(1300.0)
-
-
-def test_pending_pre_protocol_ttft_survives_begin_response_and_freezes_origin():
-    session = _session()
-    session.mark_model_turn_request_started(0, 10.0)
-    assert session.mark_turn_first_text(0, observed_at_s=10.2, origin="plugin-pre-protocol-origin") == {}
-    session.mark_model_turn_request_started(0, 10.5)
-    session.begin_response(turn_id=0)
-
-    audio = session.mark_response_first_outputs(
-        observed_at_s=10.8,
-        has_text=True,
-        has_audio=True,
-    )
-    assert audio["ttft_ms"] == pytest.approx(200.0)
-    assert audio["ttfp_ms"] == pytest.approx(800.0)
-    assert audio["measurement_origin"]["ttft"] == "plugin-pre-protocol-origin"
-    assert audio["measurement_origin"]["ttfp"] == RESPONSE_REQUEST_MEASUREMENT_ORIGIN["ttfp"]
-
-
-def test_mark_turn_first_text_on_active_response_stamps_ttft_before_audio():
-    session = _session()
-    session.mark_model_turn_request_started(0, 10.0)
-    session.begin_response(turn_id=0)
-
-    first = session.mark_turn_first_text(0, observed_at_s=10.2)
-    assert first["ttft_ms"] == pytest.approx(200.0)
-    assert "ttfp_ms" not in first
-    assert first["measurement_origin"]["ttft"] == PRE_PROTOCOL_FIRST_TEXT_TTFT_ORIGIN
-    audio = session.mark_response_first_outputs(observed_at_s=10.4, has_text=True, has_audio=True)
-    assert audio["ttft_ms"] == pytest.approx(200.0)
-    assert audio["ttfp_ms"] == pytest.approx(400.0)
-
-
-def test_mark_turn_first_text_without_origin_is_not_labeled_thinker():
-    session = _session()
-    session.mark_model_turn_request_started(0, 10.0)
-    session.begin_response(turn_id=0)
-
-    first = session.mark_turn_first_text(0, observed_at_s=10.2)
-    assert first["measurement_origin"]["ttft"] == PRE_PROTOCOL_FIRST_TEXT_TTFT_ORIGIN
-    assert "Thinker" not in first["measurement_origin"]["ttft"]
-
-
-def test_complete_model_turn_drops_pending_pre_protocol_ttft():
-    session = _session()
-    session.mark_model_turn_request_started(0, 10.0)
-    session.mark_turn_first_text(0, observed_at_s=10.2)
-    session.complete_model_turn(0)
-    session.mark_model_turn_request_started(1, 11.0)
-    session.begin_response(turn_id=1)
-    first = session.mark_response_first_outputs(observed_at_s=11.25, has_text=True, has_audio=False)
-    assert first["ttft_ms"] == pytest.approx(250.0)
-    assert first["measurement_origin"]["ttft"] == RESPONSE_REQUEST_MEASUREMENT_ORIGIN["ttft"]
 
 
 def test_response_timing_attaches_metrics_only_when_newly_observed():

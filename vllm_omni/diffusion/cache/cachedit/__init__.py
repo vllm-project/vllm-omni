@@ -3,16 +3,12 @@
 
 """Public API for the Cache-DiT diffusion cache backend."""
 
-from cache_dit import ForwardPattern
-
 from vllm_omni.diffusion.cache.cachedit.backend import (
     CUSTOM_DIT_ENABLERS,
     CacheDiTBackend,
     CacheDiTEnableResult,
     cache_summary,
-    cached_step_count,
     enable_cache_for_dit,
-    is_cached,
     set_separate_cfg,
 )
 from vllm_omni.diffusion.cache.cachedit.config import (
@@ -21,7 +17,6 @@ from vllm_omni.diffusion.cache.cachedit.config import (
 )
 from vllm_omni.diffusion.cache.cachedit.model_specific import (
     BagelCachedAdapter,
-    QwenImage21CachedAdapter,
     SensenovaCachedAdapter,
 )
 from vllm_omni.diffusion.cache.cachedit.model_specific import (
@@ -42,13 +37,9 @@ __all__ = [
     "CacheDiTEnableResult",
     "CacheDiTConfig",
     "CacheDiTRequestSpec",
-    "ForwardPattern",
-    "QwenImage21CachedAdapter",
     "RequestScopedCacheDiTRuntime",
     "SensenovaCachedAdapter",
     "cache_summary",
-    "cached_step_count",
     "enable_cache_for_dit",
-    "is_cached",
     "set_separate_cfg",
 ]

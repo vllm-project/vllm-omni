@@ -109,7 +109,8 @@ class MiniCPMO45PcmAppendReservation(PcmAppendReservation):
 
     @property
     def byte_count(self) -> int:
-        # Release retained frames together with the PCM when submission succeeds.
+        # A VISION unit that waited in the queue was already charged through
+        # ``pending_byte_count``. Its reservation carries that charge out.
         images = _frame_group_bytes(self._video_frames) if self._account_image_bytes else 0
         return len(self._raw) + images
 
@@ -155,8 +156,6 @@ def decode_native_ref_audio_from_config(session_config: dict[str, object]) -> ND
 class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
     """Accumulates short native-duplex PCM chunks into model-sized appends."""
 
-    _align_buffered_frames = False
-
     def __init__(self) -> None:
         self._buffer = bytearray()
         self._spans: list[_PcmSpan] = []
@@ -196,27 +195,14 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
     def has_pending(self) -> bool:
         return bool(self._buffer or self._vision_queue)
 
-    def has_ready_unit(self, *, chunk_period_ms: int) -> bool:
-        if self._vision_queue:
-            return True
-        if self._sample_rate_hz is None:
-            return False
-        min_samples = max(1, int(self._sample_rate_hz * max(1, int(chunk_period_ms)) / 1000))
-        return len(self._buffer) >= min_samples * 4
-
     def has_reserved(self) -> bool:
         return bool(self._reservations)
 
-    def joint_frame_bytes(self, frames: object) -> int:
-        return _frame_group_bytes(frames)
-
     @property
     def pending_byte_count(self) -> int:
-        return (
-            len(self._buffer)
-            + sum(_frame_group_bytes(group) for group in self._frame_queue)
-            + sum(_frame_group_bytes(item.get("video_frames")) for item in self._vision_queue)
-        )
+        # Frame-only units carry no PCM, so the byte limit has to see the
+        # base64 that is actually retained.
+        return len(self._buffer) + sum(_frame_group_bytes(item.get("video_frames")) for item in self._vision_queue)
 
     def _append_span(self, span: _PcmSpan) -> None:
         if span.byte_count <= 0:
@@ -328,10 +314,6 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
             frame_group = [frame for frame in frames_in if isinstance(frame, str) and frame]
             if frame_group:
                 if raw:
-                    if self._align_buffered_frames and not allow_emit:
-                        unit = max(1, sample_rate_hz * chunk_period_ms // 1000) * 4
-                        offset = (len(self._buffer) - len(raw)) // unit
-                        self._frame_queue.extend([] for _ in range(offset - len(self._frame_queue)))
                     self._frame_queue.append(frame_group)
                 else:
                     just_queued = dict(payload, audio="", video_frames=frame_group)
@@ -417,7 +399,6 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
             spans=reserved_spans,
             turn_had_speech=self._turn_had_speech,
             video_frames=attached_frames,
-            account_image_bytes=True,
         )
         self._reservations.append(reservation)
         return reservation
@@ -433,16 +414,6 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
 
     def retains_separate_vision_units(self) -> bool:
         return True
-
-    def prepare_backlog(self, *, operation_id: str, chunk_period_ms: int) -> MiniCPMO45PcmAppendReservation | None:
-        """Reserve the next complete audio or vision unit, retaining partial PCM."""
-        if not self.has_ready_unit(chunk_period_ms=chunk_period_ms):
-            return None
-        return self.prepare_append(
-            {"type": "audio", "audio": "", "format": "pcm_f32le", "sample_rate_hz": self._sample_rate_hz or 16000},
-            operation_id=operation_id,
-            chunk_period_ms=chunk_period_ms,
-        )
 
     def prepare_commit_prefix(
         self, *, operation_id: str, chunk_period_ms: int
@@ -546,11 +517,7 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
             if not item._raw and item._video_frames and item.payload is not None
         ]
         self._vision_queue[:0] = restored_vision
-        restored_groups = [
-            list(item._video_frames)
-            for item in rolled_back
-            if item._raw and (item._video_frames or (item.payload is not None and "video_frames" in item.payload))
-        ]
+        restored_groups = [list(item._video_frames) for item in rolled_back if item._raw and item._video_frames]
         if restored_groups:
             self._frame_queue[:0] = restored_groups
         self._sample_rate_hz = self._sample_rate_hz or reservation._sample_rate_hz

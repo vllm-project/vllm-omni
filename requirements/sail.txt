@@ -1,3 +1,0 @@
-# The PPU environment supplies vLLM, SAIL PyTorch and HGGC kernels.
--r common.txt
-onnxruntime>=1.23.2

@@ -7,10 +7,6 @@ description: Integrate a new multi-stage autoregressive omni model (thinker/talk
 
 ## Overview
 
-Before coding, check [implementation boundaries](../review-pr/references/checks/implementation-boundaries.md).
-Identify the owner of each optimization and verify its selection and fallback
-against the implemented diff before submission.
-
 ```
 HF reference -> Stage split -> Pipeline + registry -> Stage hand-off -> Deploy YAML
   (Phase 1)      (Phase 2)        (Phase 3)            (Phase 4)        (Phase 5)
@@ -42,7 +38,7 @@ Check these at the end of every phase.
 - **I1. Topology in code, runtime in YAML.** `model_stage`, `execution_type`,
   input sources, processor functions, and final outputs live in `pipeline.py`.
   The deploy YAML only sets devices, memory, batch limits, graphs, connectors,
-  `async_chunk`, and `session_mode`.
+  `async_chunk`, `session_mode`, and `model_runner`.
 - **I2. One stage per process.** The unified class reads
   `vllm_config.model_config.model_stage` and builds only that stage's modules
   and weights. Never instantiate all stages in every process.
@@ -183,7 +179,7 @@ comparison methods: [references/parity-and-validation.md](references/parity-and-
   `tests/e2e/online_serving/test_<name>.py`, optional
   `tests/e2e/accuracy/<name>/`.
 - Optional perf rows: `tests/dfx/perf/tests/test_<name>.json` (see
-  `test_qwen3_omni_non_full_duplex.json` for the schema).
+  `test_qwen3_omni_async_chunk.json` for the schema).
 - Markers, levels, Buildkite wiring, and run commands: `vllm-omni-test` skill.
 
 ## Phase 8: Recipe and docs

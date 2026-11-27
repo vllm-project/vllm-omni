@@ -35,7 +35,6 @@ def startup_server(request, tmp_path, monkeypatch):
         server.stage_procs[stage_id] = proc
 
     monkeypatch.setattr(server, "_launch_stage", launch)
-    monkeypatch.setattr(server, "_wait_for_master", lambda deadline: runtime.time.sleep(10))
     return server
 
 
@@ -94,7 +93,4 @@ def test_startup_deadline_ignores_wall_clock_changes(
         with pytest.raises(RuntimeError, match=f"failed to start within {startup_timeout} seconds"):
             startup_server._start_server()
         assert first_probe_at is not None
-        if isinstance(startup_server, runtime.OmniServerStageCli):
-            assert elapsed == startup_timeout
-        else:
-            assert elapsed - first_probe_at == startup_timeout
+        assert elapsed - first_probe_at == startup_timeout

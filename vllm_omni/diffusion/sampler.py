@@ -4,6 +4,10 @@
 
 KSAMPLER wraps an algorithm function that owns model evaluation and integration.
 Models supply an x0 callable; schedules and history live in request-local states.
+
+RES coefficients follow ComfyUI_RH_MinMaxH3 sampler_core.py at
+6abdf97ae8cdce548c751ce850adc5010b583b7c. Euler preserves the original
+floating-point operation order.
 """
 
 from __future__ import annotations
@@ -34,8 +38,8 @@ def _validate_sigma(value: float, name: str) -> float:
 def resolve_sampler_name(name: str | None) -> str:
     if name is None:
         return "euler"
-    if name not in ("euler", "res_multistep", "heun", "dpmpp_2m"):
-        raise ValueError(f"Unsupported sampler: {name!r}; expected euler, res_multistep, heun or dpmpp_2m")
+    if name not in ("euler", "res_multistep", "heun"):
+        raise ValueError(f"Unsupported sampler: {name!r}; expected euler, res_multistep or heun")
     return name
 
 
@@ -99,28 +103,7 @@ def res_multistep_coefficients(sigmas: Sequence[float]) -> list[tuple[float, flo
     return coeffs
 
 
-def dpmpp_2m_coefficients(sigmas: Sequence[float]) -> list[tuple[float, float] | None]:
-    """Per-step DPM++ 2M weights on (x0, previous x0); None where the step is first order.
-
-    The step size is measured in t = -log(sigma). This is the log-sigma form of
-    the x0 ODE dx/dsigma = (x - x0) / sigma, which flow matching shares with
-    variance-exploding models. The first-order update equals Euler; the first
-    and zero-sigma steps use it.
-    """
-    values = _validate_sigmas(sigmas)
-    coeffs: list[tuple[float, float] | None] = []
-    for i, (curr, nxt) in enumerate(zip(values, values[1:])):
-        if i == 0 or nxt == 0:
-            coeffs.append(None)
-            continue
-        h = math.log(curr / nxt)
-        r = math.log(values[i - 1] / curr) / h
-        weight = -math.expm1(-h)
-        coeffs.append((weight * (1 + 1 / (2 * r)), -weight / (2 * r)))
-    return coeffs
-
-
-def _multistep_step(
+def _res_multistep_step(
     state: torch.Tensor,
     denoised: torch.Tensor,
     old_denoised: torch.Tensor | None,
@@ -128,7 +111,7 @@ def _multistep_step(
     sigma_curr: float,
     sigma_next: float,
 ) -> torch.Tensor:
-    """One two-term multistep update (RES or DPM++ 2M); Euler where coeff is None."""
+    """One RES update for one latent stream; Euler at the first/zero-sigma step."""
     if coeff is None:
         return euler_eta0_step(state, denoised, sigma_curr=sigma_curr, sigma_next=sigma_next)
     if old_denoised is None or state.shape != denoised.shape or old_denoised.shape != state.shape:
@@ -150,25 +133,11 @@ Latents = tuple[torch.Tensor, ...]
 
 
 @dataclass(frozen=True)
-class MultistepHistory:
-    """Immutable per-stream two-term coefficients and previous x0; each step builds a new one.
-
-    Each algorithm uses its own subclass, so a request cannot resume with a
-    different sampler's history.
-    """
+class ResMultistepHistory:
+    """Immutable per-stream RES coefficients and previous x0; each step builds a new one."""
 
     coeffs: tuple[list[tuple[float, float] | None], ...]
     old_denoised: tuple[torch.Tensor | None, ...]
-
-
-@dataclass(frozen=True)
-class ResMultistepHistory(MultistepHistory):
-    """History holding RES coefficients."""
-
-
-@dataclass(frozen=True)
-class Dpmpp2mHistory(MultistepHistory):
-    """History holding DPM++ 2M coefficients."""
 
 
 @dataclass(eq=False)
@@ -295,18 +264,15 @@ def sample_euler(
             _commit(active, outputs, callback)
 
 
-def _sample_multistep(
+def sample_res_multistep(
     model: DenoiseModel,
     states: Sequence[SamplingState],
     *,
-    label: str,
-    history_type: type[MultistepHistory],
-    coefficients: Callable[[Sequence[float]], list[tuple[float, float] | None]],
-    num_steps: int | None,
-    callback: SampleCallback | None,
-    step_context: StepContext | None,
+    num_steps: int | None = None,
+    callback: SampleCallback | None = None,
+    step_context: StepContext | None = None,
 ) -> None:
-    """Two-term multistep integration with request-local, transactional prediction history."""
+    """RES integration with request-local, transactional prediction history."""
     for active in _sampling_steps(states, num_steps):
         with step_context(active) if step_context else nullcontext():
             histories = []
@@ -314,10 +280,12 @@ def _sample_multistep(
                 history = state.history
                 if history is None:
                     if state.step_index != 0:
-                        raise ValueError(f"{label} history is required to resume sampling")
-                    history = history_type(tuple(coefficients(s) for s in state.sigmas), (None,) * len(state.sigmas))
-                elif type(history) is not history_type:
-                    raise ValueError(f"{label} sampling requires {history_type.__name__}")
+                        raise ValueError("RES history is required to resume sampling")
+                    history = ResMultistepHistory(
+                        tuple(res_multistep_coefficients(s) for s in state.sigmas), (None,) * len(state.sigmas)
+                    )
+                elif not isinstance(history, ResMultistepHistory):
+                    raise ValueError("RES sampling requires ResMultistepHistory")
                 histories.append(history)
             predictions = _evaluate(model, _current_evaluations(active))
             outputs, new_histories = [], []
@@ -325,7 +293,7 @@ def _sample_multistep(
                 i = state.step_index
                 outputs.append(
                     tuple(
-                        _multistep_step(x, x0, old, coeffs[i], s[i], s[i + 1])
+                        _res_multistep_step(x, x0, old, coeffs[i], s[i], s[i + 1])
                         for x, x0, old, coeffs, s in zip(
                             state.latents, prediction, history.old_denoised, history.coeffs, state.sigmas, strict=True
                         )
@@ -334,7 +302,9 @@ def _sample_multistep(
                 # A new history object; the committed one stays intact if this step fails.
                 keep = i + 1 < len(state.sigmas[0]) - 1
                 new_histories.append(
-                    history_type(history.coeffs, tuple(x0.detach().clone() if keep else None for x0 in prediction))
+                    ResMultistepHistory(
+                        history.coeffs, tuple(x0.detach().clone() if keep else None for x0 in prediction)
+                    )
                 )
             _commit(active, outputs, callback, histories=new_histories)
 
@@ -372,10 +342,10 @@ def sample_heun(
             corrected = _evaluate(model, corrections) if corrections else []
             by_state = {evaluation.state: pred for evaluation, pred in zip(corrections, corrected, strict=True)}
             outputs = []
-            for state, ds, proposed in zip(active, derivatives, proposals, strict=True):
+            for state, ds, trial in zip(active, derivatives, proposals, strict=True):
                 output = []
                 for j, (x, d, proposal, schedule) in enumerate(
-                    zip(state.latents, ds, proposed, state.sigmas, strict=True)
+                    zip(state.latents, ds, trial, state.sigmas, strict=True)
                 ):
                     curr, nxt = schedule[state.step_index : state.step_index + 2]
                     if nxt == 0:
@@ -387,125 +357,8 @@ def sample_heun(
             _commit(active, outputs, callback)
 
 
-def sample_res_multistep(
-    model: DenoiseModel,
-    states: Sequence[SamplingState],
-    *,
-    num_steps: int | None = None,
-    callback: SampleCallback | None = None,
-    step_context: StepContext | None = None,
-) -> None:
-    """RES integration with request-local, transactional prediction history."""
-    _sample_multistep(
-        model,
-        states,
-        label="RES",
-        history_type=ResMultistepHistory,
-        coefficients=res_multistep_coefficients,
-        num_steps=num_steps,
-        callback=callback,
-        step_context=step_context,
-    )
-
-
-def sample_dpmpp_2m(
-    model: DenoiseModel,
-    states: Sequence[SamplingState],
-    *,
-    num_steps: int | None = None,
-    callback: SampleCallback | None = None,
-    step_context: StepContext | None = None,
-) -> None:
-    """DPM++ 2M integration; one model call per step and one previous x0 per stream."""
-    _sample_multistep(
-        model,
-        states,
-        label="DPM++ 2M",
-        history_type=Dpmpp2mHistory,
-        coefficients=dpmpp_2m_coefficients,
-        num_steps=num_steps,
-        callback=callback,
-        step_context=step_context,
-    )
-
-
-RENOISE_SAMPLER = "renoise"
-
-
-class RenoiseNoiseSource(ABC):
-    """Request-owned noise for :func:`sample_renoise`, carried as ``SamplingState.history``.
-
-    ``draw(step_index, like)`` is called once per sampler step, in step order, before the step is committed;
-    entries of ``like`` that are ``None`` (terminal sigma) get ``None`` back. An implementation may advance its own
-    RNG state, so unlike the immutable multistep histories a re-noise step whose commit fails cannot be retried
-    with the same source; :func:`sample_renoise` never retries.
-    """
-
-    @abstractmethod
-    def draw(self, step_index: int, like: Sequence[torch.Tensor | None]) -> tuple[torch.Tensor | None, ...]:
-        """Return step ``step_index``'s noise per latent stream, shaped like the matching ``like`` entry.
-
-        ``like`` holds the step's x0 predictions, with ``None`` for streams whose next sigma is 0.
-        """
-
-
-def renoise_step(denoised: torch.Tensor, noise: torch.Tensor | None, *, sigma_next: float) -> torch.Tensor:
-    """Re-noise an x0 prediction to ``sigma_next``: ``(1 - sigma_next) * denoised + sigma_next * noise``.
-
-    Computed in fp32 and cast back to ``denoised.dtype``; returns ``denoised`` itself at ``sigma_next == 0``.
-    Raises ``ValueError`` for a non-finite ``sigma_next`` or one outside [0, 1], or for missing or wrongly shaped noise.
-    """
-    sigma_next = _validate_sigma(sigma_next, "sigma_next")
-    if sigma_next > 1.0:
-        raise ValueError("sigma_next must be in [0, 1]")
-    if sigma_next == 0.0:
-        return denoised
-    if noise is None or noise.shape != denoised.shape:
-        raise ValueError("Re-noising requires noise matching the denoised shape")
-    sigma = denoised.new_tensor(sigma_next, dtype=torch.float32)
-    return ((1 - sigma) * denoised.float() + sigma * noise.float()).to(dtype=denoised.dtype)
-
-
-def sample_renoise(
-    model: DenoiseModel,
-    states: Sequence[SamplingState],
-    *,
-    num_steps: int | None = None,
-    callback: SampleCallback | None = None,
-    step_context: StepContext | None = None,
-) -> None:
-    """Few-step re-noising: predict x0, then re-noise it to the next sigma with fresh noise; one model call per step.
-
-    Each state's history must be a :class:`RenoiseNoiseSource` (``ValueError`` before the step's model call
-    otherwise) that returns one entry per stream (``ValueError`` otherwise). Streams that reach sigma 0 take no
-    draw, so the last step keeps the prediction itself.
-    """
-    for active in _sampling_steps(states, num_steps):
-        with step_context(active) if step_context else nullcontext():
-            sources = []
-            for state in active:
-                if not isinstance(state.history, RenoiseNoiseSource):
-                    raise ValueError("Re-noise sampling requires a RenoiseNoiseSource history")
-                sources.append(state.history)
-            predictions = _evaluate(model, _current_evaluations(active))
-            outputs = []
-            for state, source, prediction in zip(active, sources, predictions, strict=True):
-                i = state.step_index
-                next_sigmas = tuple(float(s[i + 1]) for s in state.sigmas)
-                noise = source.draw(i, tuple(None if n == 0.0 else x0 for x0, n in zip(prediction, next_sigmas)))
-                if len(noise) != len(prediction):
-                    raise ValueError("Re-noise source must return one entry per latent stream")
-                outputs.append(
-                    tuple(
-                        renoise_step(x0, eps, sigma_next=n)
-                        for x0, eps, n in zip(prediction, noise, next_sigmas, strict=True)
-                    )
-                )
-            _commit(active, outputs, callback)
-
-
 class Sampler(ABC):
-    """Sampler interface; models expose prediction, not sampling."""
+    """ComfyUI-style sampler interface; models expose prediction, not sampling."""
 
     @abstractmethod
     def sample(
@@ -544,17 +397,5 @@ class KSAMPLER(Sampler):
 
 
 def sampler_object(name: str | None = None) -> KSAMPLER:
-    """Return the KSAMPLER for ``name`` (``None`` selects Euler).
-
-    Also accepts ``RENOISE_SAMPLER``, which :func:`resolve_sampler_name` rejects so requests cannot select it;
-    other unknown names raise ``ValueError``.
-    """
-    if name == RENOISE_SAMPLER:
-        return KSAMPLER(sample_renoise)
-    functions = {
-        "euler": sample_euler,
-        "res_multistep": sample_res_multistep,
-        "heun": sample_heun,
-        "dpmpp_2m": sample_dpmpp_2m,
-    }
+    functions = {"euler": sample_euler, "res_multistep": sample_res_multistep, "heun": sample_heun}
     return KSAMPLER(functions[resolve_sampler_name(name)])

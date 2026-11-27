@@ -74,21 +74,6 @@ from vllm_omni.diffusion.request import OmniDiffusionRequest
 logger = init_logger(__name__)
 
 
-def resolve_checkpoint_root(model: str, revision: str | None = None) -> str:
-    """Return a local directory holding the native SA3 checkpoint.
-
-    SA3 ships ``model_config.json``, the weights and the T5Gemma encoder in one
-    Hub repo, so a Hub ID is resolved to its (cached) snapshot. The ID is used
-    as given, matching the spelling startup already downloaded, so the repo is
-    not fetched again under a second cache directory.
-    """
-    if os.path.isdir(model):
-        return model
-    from vllm_omni.transformers_utils.repo_utils import hf_api
-
-    return hf_api().snapshot_download(repo_id=model, revision=revision)
-
-
 def get_stable_audio_3_post_process_func(od_config: OmniDiffusionConfig):
     """Audio post-process factory — registered in registry.py."""
 
@@ -144,7 +129,8 @@ class StableAudio3Pipeline(
     max_audio_seconds: ClassVar[float] = 380.0  # SA3 Medium upper bound per issue #3787
 
     # Component discovery for CPU offload / layerwise offload
-    _dit_modules: ClassVar[list[str]] = ["transformer"]
+    # (per SupportsComponentDiscovery protocol; dotted paths supported)
+    _dit_modules: ClassVar[list[str]] = ["diffusion_model.model"]  # DiffusionTransformer (1.4B DiT)
     _encoder_modules: ClassVar[list[str]] = ["conditioner"]  # MultiConditioner → T5Gemma + Number
     _vae_modules: ClassVar[list[str]] = ["pretransform.model"]  # AudioAutoencoder (SAME)
     _resident_modules: ClassVar[list[str]] = []  # nothing extra to pin
@@ -159,8 +145,7 @@ class StableAudio3Pipeline(
         # Load model_config.json from the checkpoint root.
         # SA3 ships {repo}/model_config.json + {repo}/model.safetensors.
         # ----------------------------------------------------------------
-        model_path = resolve_checkpoint_root(od_config.model, od_config.revision)
-        self.checkpoint_root = model_path
+        model_path = od_config.model
         config_path = os.path.join(model_path, "model_config.json")
         with open(config_path) as f:
             sa3_config = json.load(f)
@@ -304,9 +289,10 @@ class StableAudio3Pipeline(
             ctype = cinfo["type"]
             ccfg = {"output_dim": cond_dim, **cinfo["config"]}
             if ctype == "t5gemma":
-                # Load T5Gemma from {checkpoint_root}/{subfolder}, which the SA3
-                # repo bundles, instead of a separate HF repo_id download.
-                ccfg.setdefault("model_path", self.checkpoint_root)
+                # Local checkpoint: load T5Gemma from {model}/{subfolder} instead of
+                # the HF repo_id (which would require network access).
+                if os.path.exists(self.od_config.model):
+                    ccfg.setdefault("model_path", self.od_config.model)
                 conditioners[cid] = T5GemmaConditioner(**ccfg)
             elif ctype == "number":
                 conditioners[cid] = NumberConditioner(**ccfg)

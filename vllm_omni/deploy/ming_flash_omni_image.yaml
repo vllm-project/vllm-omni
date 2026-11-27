@@ -44,7 +44,8 @@ stages:
     devices: "4"
     input_connectors:
       from_stage_0: shared_memory_connector
-    # Leave the diffusion seed unset so edits do not reuse generation noise.
+    default_sampling_params:
+      seed: 42
 
 connectors:
   shared_memory_connector:

@@ -61,6 +61,7 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.v1.outputs import SamplerOutput
 
 from vllm_omni.model_executor.custom_process_mixin import CustomProcessMixin
 from vllm_omni.transformers_utils.configs.ming_flash_omni import BailingMoeV2Config
@@ -847,6 +848,17 @@ class BailingMoeV2ForCausalLM(nn.Module, CustomProcessMixin):
     ) -> torch.Tensor | None:
         logits = self.logits_processor(self.lm_head, hidden_states)
         return logits
+
+    def sample(
+        self,
+        logits: torch.Tensor,
+        sampling_metadata,
+    ) -> SamplerOutput | None:
+        from vllm.v1.sample.sampler import Sampler
+
+        self.sampler = Sampler()
+        next_tokens = self.sampler(logits, sampling_metadata)
+        return next_tokens
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         stacked_params_mapping = [

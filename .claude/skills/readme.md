@@ -49,9 +49,6 @@ self-check.
   shared feature-guide links, exact commands, and qualification evidence
 - [`add-tts-model`](add-tts-model/SKILL.md): covers integration of new TTS
   models and related serving workflows
-- [`add-world-model`](add-world-model/SKILL.md): guides causal and stateful
-  world-model integration, including strict loading, shared AR-Diffusion
-  state, conditioning, and requested continuation or streaming output
 - [`diffusion-perf-opt`](diffusion-perf-opt/SKILL.md): guides diffusion model
   performance optimization, including profiling traces, parallel strategies,
   stage timing analysis, and benchmark-driven tuning
@@ -74,10 +71,6 @@ self-check.
   optimization, including stage attribution, TTFT / AUDIO_TTFP / AUDIO_RTF
   tuning, async_chunk codec chunking, CUDA graphs, MRv2, replicas, and
   quality-gated A/B evidence
-- [`inference-perf-optimization`](inference-perf-optimization/SKILL.md)
-  helps contributors estimate the end-to-end benefit of a candidate,
-  diagnose an inconclusive experiment, and decide when to revisit it after
-  a bottleneck changes. Includes worked multi-stage inference examples.
 - [`omni-perf-ceiling`](omni-perf-ceiling/SKILL.md): estimates the best
   reachable omni serving performance (for example AUDIO_RTF at a target
   concurrency) from measured cells and per-stage calibrated roofline estimates, and reports the remaining unattributed gap, on CUDA GPUs
@@ -134,16 +127,6 @@ writing skill and eight creative workflows for product ads, 3D shorts, paper art
 brand promos, music videos, co-op intros, and hand-drawn/live-action fusion.
 Same-named directories here link to the canonical `.agents/skills/` copies, so
 Claude Code and Codex use the same instructions and templates.
-
-## MAGI-2 Prompt Skill
-
-[`magi2-prompt-writing`](magi2-prompt-writing/SKILL.md) rewrites a free-form
-prompt into the structured caption the released MAGI-2 model was trained on,
-using SandAI's official prompt-enhancement templates, and checks the result
-against the official schema. The pipeline does not rewrite prompts, so use it
-before generating with `sand-ai/MAGI-2`. The directory links to the canonical
-`.agents/skills/` copy; its [provenance record](../../.agents/skills/MAGI2-SOURCES.md)
-lists the upstream files and their license status.
 
 ## Maintenance Guidelines
 

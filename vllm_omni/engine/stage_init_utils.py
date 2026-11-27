@@ -22,7 +22,7 @@ import time
 import warnings
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -52,9 +52,9 @@ from vllm_omni.config.omni_config import (
     BaseVllmOmniStageConfig,
     VllmOmniDiffusionStageConfig,
 )
-from vllm_omni.config.stage_config import DiffusionStageRole, StageType, resolve_diffusion_stage_role
+from vllm_omni.config.stage_config import StageType
 from vllm_omni.config.watermarking import WatermarkConfig
-from vllm_omni.diffusion.data import OmniDiffusionConfig, validate_diffusion_sleep
+from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.distributed.omni_connectors.utils.config import (
     TRANSFER_ENGINE_CONNECTOR_NAMES,
 )
@@ -95,17 +95,6 @@ class LogicalStageInitPlan:
     stage_idx: int
     stage_id: int
     replicas: list[ReplicaInitPlan]
-    # Both default to the first replica's, so only plans without replicas must pass them.
-    metadata: StageMetadata = None  # type: ignore[assignment]  # set in __post_init__
-    stage_vllm_config: VllmConfig | None = None
-
-    def __post_init__(self) -> None:
-        if self.metadata is None:
-            if not self.replicas:
-                raise ValueError(f"Stage {self.stage_id} has no replicas, so its plan must be given metadata")
-            self.metadata = self.replicas[0].metadata
-        if self.stage_vllm_config is None and self.replicas:
-            self.stage_vllm_config = self.replicas[0].stage_vllm_config
 
 
 def _missing_stage_subdirs(base: str, subdirs: Sequence[str]) -> list[str]:
@@ -313,18 +302,6 @@ def _resolve_model_tokenizer_paths(model: str, engine_args: dict[str, Any]) -> s
         model = os.path.join(resolved_base, model_subdir)
         logger.info("[stage_init] Using model subdirectory: %s", model)
 
-    # Resolve relative speculative_config.model subdirectories (e.g. "drafter") against resolved_base.
-    spec_cfg = engine_args.get("speculative_config")
-    if isinstance(spec_cfg, dict) and isinstance(spec_cfg.get("model"), str):
-        spec_model = spec_cfg["model"]
-        if not os.path.isabs(spec_model) and not os.path.exists(spec_model):
-            candidate = os.path.join(resolved_base, spec_model)
-            if os.path.isdir(candidate):
-                spec_cfg = dict(spec_cfg)
-                spec_cfg["model"] = candidate
-                engine_args["speculative_config"] = spec_cfg
-                logger.info("[stage_init] Resolved speculative_config.model subdirectory: %s", candidate)
-
     if tokenizer_subdir is not None:
         tokenizer_path = os.path.join(tokenizer_base, tokenizer_subdir) if tokenizer_subdir else tokenizer_base
         engine_args["tokenizer"] = tokenizer_path
@@ -418,30 +395,6 @@ def _get_attr_or_item(obj: Any, key: str, default: Any = None) -> Any:
     if hasattr(obj, "get"):
         return obj.get(key, default)
     return getattr(obj, key, default)
-
-
-def is_cpu_runtime_devices(runtime_cfg: Any) -> bool:
-    devices = _get_attr_or_item(runtime_cfg, "devices", None)
-    return isinstance(devices, str) and devices.strip().lower() == "cpu"
-
-
-def is_cpu_diffusion_encode_replica(replica: ReplicaInitPlan) -> bool:
-    metadata = replica.metadata
-    if getattr(metadata, "stage_type", None) != "diffusion":
-        return False
-    if not is_cpu_runtime_devices(getattr(metadata, "runtime_cfg", None)):
-        return False
-    stage_cfg = replica.stage_cfg
-    engine_args = getattr(stage_cfg, "engine_args", None)
-    stage_role = getattr(stage_cfg, "stage_role", None)
-    if stage_role is None and engine_args is not None:
-        stage_role = _get_attr_or_item(engine_args, "stage_role", None)
-    model_stage = getattr(metadata, "model_stage", None)
-    if model_stage is None:
-        model_stage = getattr(stage_cfg, "model_stage", None)
-    if model_stage is None and engine_args is not None:
-        model_stage = _get_attr_or_item(engine_args, "model_stage", None)
-    return resolve_diffusion_stage_role(stage_role, model_stage) == DiffusionStageRole.ENCODE
 
 
 def _tp_size_for_stage(stage_configs: Sequence[Any], stage_id: Any) -> int | None:
@@ -628,9 +581,6 @@ class StageMetadata:
     prompt_expand_func: Callable | None = None
     cfg_kv_collect_func: Callable | None = None
     async_chunk_prewarm_payload_func: Callable | None = None
-    # Sampling keys that the stage's MRV2 sampler cannot honor. The frontend
-    # uses this declaration to reject active values before queue admission.
-    mrv2_unsupported_sampling_params: tuple[str, ...] = ()
     # Multi-replica: replica_id distinguishes replicas of the same stage.
     # For single-replica stages this defaults to 0.
     replica_id: int = 0
@@ -723,7 +673,6 @@ def extract_legacy_stage_metadata(stage_config: Any) -> StageMetadata:
         async_chunk_prewarm_payload_func = getattr(importlib.import_module(_mod), _fn)
 
     model_stage = engine_args.get("model_stage")
-    mrv2_unsupported_sampling_params = tuple(_get_attr_or_item(stage_config, "mrv2_unsupported_sampling_params", ()))
 
     if stage_type == "diffusion":
         return StageMetadata(
@@ -741,7 +690,6 @@ def extract_legacy_stage_metadata(stage_config: Any) -> StageMetadata:
             runtime_cfg=runtime_cfg,
             prompt_transform_func=prompt_transform_func,
             cfg_kv_collect_func=cfg_kv_collect_func,
-            mrv2_unsupported_sampling_params=mrv2_unsupported_sampling_params,
         )
 
     engine_output_type = engine_args.get("engine_output_type")
@@ -764,7 +712,6 @@ def extract_legacy_stage_metadata(stage_config: Any) -> StageMetadata:
         prompt_transform_func=prompt_transform_func,
         prompt_expand_func=prompt_expand_func,
         async_chunk_prewarm_payload_func=async_chunk_prewarm_payload_func,
-        mrv2_unsupported_sampling_params=mrv2_unsupported_sampling_params,
     )
 
 
@@ -792,22 +739,7 @@ def extract_stage_metadata_from_omni_stage_config(
         )
     else:
         sampling_params_cls = SamplingParams if stage_type == "llm" else OmniDiffusionSamplingParams
-        default_params = stage_config.model_config.default_sampling_params or {}
-        # Pipeline stop spans are trusted server config and wide by design; raise
-        # upstream's request cap (VLLM_MAX_STOP_TOKEN_IDS) to fit the deploy defaults.
-        required_stop_ids = len(default_params.get("stop_token_ids") or [])
-        try:
-            stop_ids_cap = int(os.environ.get("VLLM_MAX_STOP_TOKEN_IDS", "128"))
-        except ValueError:
-            stop_ids_cap = 128
-        if required_stop_ids > stop_ids_cap:
-            os.environ["VLLM_MAX_STOP_TOKEN_IDS"] = str(required_stop_ids)
-            logger.debug(
-                "Auto-set VLLM_MAX_STOP_TOKEN_IDS=%d for stage %s (pipeline stop ids).",
-                required_stop_ids,
-                stage_config.stage_id,
-            )
-        sampling_params = sampling_params_cls(**default_params)
+        sampling_params = sampling_params_cls(**(stage_config.model_config.default_sampling_params or {}))
     custom_process_input_func = _resolve_omni_metadata_hook(stage_config.custom_process_input_func)
 
     if stage_type == "diffusion":
@@ -826,7 +758,6 @@ def extract_stage_metadata_from_omni_stage_config(
             runtime_cfg=stage_config.runtime_config,
             prompt_transform_func=_resolve_omni_metadata_hook(stage_config.prompt_transform_func),
             cfg_kv_collect_func=_resolve_omni_metadata_hook(stage_config.cfg_kv_collect_func),
-            mrv2_unsupported_sampling_params=tuple(stage_config.stage_pipeline_config.mrv2_unsupported_sampling_params),
         )
 
     return StageMetadata(
@@ -845,7 +776,6 @@ def extract_stage_metadata_from_omni_stage_config(
         prompt_transform_func=_resolve_omni_metadata_hook(stage_config.prompt_transform_func),
         prompt_expand_func=_resolve_omni_metadata_hook(stage_config.prompt_expand_func),
         async_chunk_prewarm_payload_func=_resolve_omni_metadata_hook(stage_config.async_chunk_prewarm_payload_func),
-        mrv2_unsupported_sampling_params=tuple(stage_config.stage_pipeline_config.mrv2_unsupported_sampling_params),
     )
 
 
@@ -927,11 +857,6 @@ def split_devices_for_replicas(
         return [devices_str]
 
     device_list = [d.strip() for d in devices_str.split(",") if d.strip()]
-    if any(d.lower() == "cpu" for d in device_list):
-        raise ValueError(
-            f"Stage {stage_id}: CPU execution does not support multiple local replicas "
-            f"(got num_replicas={num_replicas} with devices={devices_str!r})."
-        )
 
     if len(device_list) == num_replicas * devices_per_replica:
         return [
@@ -1021,14 +946,18 @@ def get_stage_devices_per_replica(stage_cfg: Any, engine_args: Any | None = None
 def compute_replica_layout(
     stage_configs: Sequence[Any],
     *,
+    allow_zero: bool = False,
     local_replica_counts: Mapping[int, int] | None = None,
 ) -> tuple[list[int], dict[int, list[str | None]]]:
     """Compute per-stage replica counts and device assignments.
 
     Args:
         stage_configs: per-stage config objects with a ``runtime`` sub-config
-            exposing ``num_replicas`` and ``devices``. A stage with
-            ``num_replicas == 0`` gets no replicas.
+            exposing ``num_replicas`` and ``devices``.
+        allow_zero: when True, ``num_replicas == 0`` is honored (used by
+            single-stage / head-distributed mode for non-self stages that
+            will be filled dynamically by remote registrations); when False
+            (default), the count is clamped to at least 1.
         local_replica_counts: optional stage-index overrides for the number of
             replicas using this host's device pool. Cluster totals are preserved;
             remote slots receive no local device assignment.
@@ -1048,7 +977,7 @@ def compute_replica_layout(
         )
         if num_replicas < 0:
             raise ValueError(f"num_replicas must be >= 0, got {num_replicas}")
-        replicas_per_stage.append(num_replicas)
+        replicas_per_stage.append(num_replicas if allow_zero else max(1, num_replicas))
 
     replica_devices_map: dict[int, list[str | None]] = {}
     for stage_id, stage_cfg in enumerate(stage_configs):
@@ -1299,8 +1228,6 @@ def _project_omni_stage_engine_args(
     engine_args["model_arch"] = copy.deepcopy(stage_config.model_config.model_arch)
     # Preserve the legacy adapter key even when the topology leaves it unset.
     engine_args["scheduling_metadata_adapter"] = stage_config.model_config.scheduling_metadata_adapter
-    if stage_config.model_config.scheduler_window_policy is not None:
-        engine_args["scheduler_window_policy"] = stage_config.model_config.scheduler_window_policy
     _maybe_set_qwen3_omni_moe_backend(
         engine_args,
         moe_backend_is_explicit="moe_backend" in getattr(stage_config.model_config, "_omni_explicit_fields", ()),
@@ -1691,6 +1618,7 @@ def build_vllm_config(
     vllm_wm_config = to_vllm_watermark_config(
         watermark_config,
         stage_config.final_output_type,
+        omni_engine_args.use_v2_model_runner,
     )
     if vllm_wm_config is not None:
         omni_engine_args.watermark_config = vllm_wm_config
@@ -1727,9 +1655,7 @@ def build_vllm_config(
     # Upgrade vanilla INCConfig to OmniINCConfig for multi-stage models.
     upgraded = OmniINCConfig.maybe_upgrade(vllm_config.quant_config)
     if upgraded is not vllm_config.quant_config:
-        # VllmConfig is mutable. Reconstructing it replays runtime-added fields
-        # through Pydantic validation, which can reject otherwise valid configs.
-        vllm_config.quant_config = upgraded
+        vllm_config = replace(vllm_config, quant_config=upgraded)
 
     custom_voice_dir = engine_args_dict.get("custom_voice_dir")
     if custom_voice_dir:
@@ -1751,7 +1677,7 @@ def build_llm_stage_output_processor(
     --log-stats CLI flag plumbed through AsyncOmniEngine.
     """
 
-    metadata = plan.metadata
+    metadata = plan.replicas[0].metadata
     if stage_vllm_config.model_config.skip_tokenizer_init:
         tokenizer = None
     else:
@@ -1788,8 +1714,7 @@ def build_stage0_input_processor(stage_vllm_config: VllmConfig, *, replicated: b
 
     Replicated frontends reuse processing results but send tensors on every
     request: a frontend cache hit does not imply a hit in the selected
-    replica's receiver cache. This also applies before dynamic replicas join,
-    and to duplex frontends, whose stage-0 sender cache is the orchestrator's.
+    replica's receiver cache. This also applies before dynamic replicas join.
     """
 
     patch_generation_config_if_needed(stage_vllm_config.model_config)
@@ -2093,11 +2018,7 @@ def release_device_locks(lock_fds: list[int]) -> None:
             pass
 
 
-def load_omni_transfer_config_for_model(
-    model: str,
-    config_path: str | None,
-    deployment_scope: str | None = None,
-) -> Any:
+def load_omni_transfer_config_for_model(model: str, config_path: str | None) -> Any:
     """Load omni transfer config from the resolver-selected deploy config.
 
     Resolves ``base_config`` inheritance (CI overlay → base deploy YAML) so
@@ -2112,7 +2033,7 @@ def load_omni_transfer_config_for_model(
         from vllm_omni.config.stage_config import resolve_deploy_yaml
 
         resolved_dict = resolve_deploy_yaml(config_path)
-        return load_omni_transfer_config(config_dict=resolved_dict, deployment_scope=deployment_scope)
+        return load_omni_transfer_config(config_dict=resolved_dict)
     except Exception as e:
         logger.warning("[stage_init] Failed to load transfer config: %s", e)
         return None
@@ -2122,26 +2043,8 @@ def get_stage_connector_spec(
     omni_transfer_config: Any,
     stage_id: int,
     async_chunk: bool,
-    *,
-    stage_config: Any = None,
-    local_stages: Sequence[Any] = (),
 ) -> dict[str, Any]:
     """Return the first connector spec for a stage data-plane edge."""
-    spec = _get_stage_edge_spec(omni_transfer_config, stage_id)
-    hook = _resolve_omni_metadata_hook(stage_pipeline_hook(stage_config, "first_frame_connector_spec_func"))
-    if hook is None:
-        return spec
-    return hook(stage_config, spec, local_stages, lambda sid: _get_stage_edge_spec(omni_transfer_config, sid))
-
-
-def stage_pipeline_hook(stage_config: Any, name: str) -> str | None:
-    """Return a pipeline-declared hook path for a structured or legacy stage config."""
-    if isinstance(stage_config, BaseVllmOmniStageConfig):
-        return getattr(stage_config.stage_pipeline_config, name, None)
-    return _get_attr_or_item(stage_config, name) if stage_config is not None else None
-
-
-def _get_stage_edge_spec(omni_transfer_config: Any, stage_id: int) -> dict[str, Any]:
     from vllm_omni.distributed.omni_connectors import get_stage_connector_config
 
     stage_connectors_cfg = get_stage_connector_config(omni_transfer_config, stage_id)
@@ -2185,18 +2088,6 @@ def _get_stage_edge_spec(omni_transfer_config: Any, stage_id: int) -> dict[str, 
     return {}
 
 
-def validate_diffusion_stage_sleep(stage_cfg: Any) -> None:
-    """Check the target stage's resolved options before pausing frontend admission."""
-    config = getattr(stage_cfg, "diffusion_config", None)
-    if config is None:
-        config = _get_attr_or_item(stage_cfg, "engine_args")
-    validate_diffusion_sleep(
-        _get_attr_or_item(config, "model_class_name"),
-        _get_attr_or_item(config, "additional_config") or {},
-        _get_attr_or_item(config, "custom_pipeline_args"),
-    )
-
-
 def build_diffusion_config(
     model: str,
     stage_cfg: Any,
@@ -2217,43 +2108,6 @@ def build_diffusion_config(
         include_engine_adapter_metadata=True,
     )
     od_config = OmniDiffusionConfig(**{name: value for name, value in diffusion_kwargs.items() if value is not None})
-    runtime_cfg = getattr(metadata, "runtime_cfg", None)
-
-    if is_cpu_runtime_devices(runtime_cfg):
-        stage_role = resolve_diffusion_stage_role(
-            od_config.stage_role,
-            getattr(od_config, "model_stage", None),
-        )
-        if stage_role != DiffusionStageRole.ENCODE:
-            raise ValueError(
-                f"Stage {metadata.stage_id} uses CPU execution, which is currently supported only for "
-                f"diffusion encode stages; got stage_role={stage_role.value!r}"
-            )
-        if od_config.parallel_config.world_size != 1:
-            raise ValueError(
-                f"Stage {metadata.stage_id} uses CPU execution, which currently requires world_size=1; "
-                f"got {od_config.parallel_config.world_size}"
-            )
-        if od_config.distributed_executor_backend is None:
-            od_config.distributed_executor_backend = "mp"
-        elif od_config.distributed_executor_backend != "mp":
-            raise ValueError(
-                f"Stage {metadata.stage_id} uses CPU execution, which only supports "
-                f"distributed_executor_backend='mp'; got {od_config.distributed_executor_backend!r}"
-            )
-        if getattr(od_config, "enable_sleep_mode", False):
-            raise ValueError(
-                f"Stage {metadata.stage_id} uses CPU execution, which does not support enable_sleep_mode=True"
-            )
-        from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode, is_scheduler_paged_kv_mode
-
-        diffusion_kv_mode = getattr(od_config, "diffusion_kv_mode", DiffusionKVCacheMode.DENSE_LEGACY)
-        if is_scheduler_paged_kv_mode(diffusion_kv_mode):
-            raise ValueError(
-                f"Stage {metadata.stage_id} uses CPU execution, which does not support paged diffusion KV cache "
-                f"(diffusion_kv_mode={diffusion_kv_mode!r})"
-            )
-        od_config.execution_device = "cpu"
 
     for dimension in ("height", "width"):
         value = getattr(metadata.default_sampling_params, dimension, None)
@@ -2261,16 +2115,10 @@ def build_diffusion_config(
             od_config.additional_config.setdefault(f"diffusion_kv_profile_{dimension}", value)
 
     if od_config.distributed_executor_backend == "ray":
-        runtime_env = _to_dict(_get_attr_or_item(runtime_cfg, "env", {}) or {})
+        runtime_env = _to_dict(_get_attr_or_item(metadata.runtime_cfg, "env", {}) or {})
         od_config.ray_worker_env = {str(key): str(value) for key, value in runtime_env.items()}
 
     num_devices_per_stage = od_config.parallel_config.world_size
-    if od_config.execution_device == "cpu":
-        od_config.num_gpus = num_devices_per_stage
-        if metadata.cfg_kv_collect_func is not None:
-            od_config.cfg_kv_collect_func = metadata.cfg_kv_collect_func
-        return od_config
-
     device_control_env = current_omni_platform.device_control_env_var
     visible_devices_str = os.environ.get(device_control_env) if device_control_env else None
     physical_devices: list[str | int]

@@ -25,8 +25,6 @@ import ctypes
 import math
 import sys
 import threading
-from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from functools import cache
 from typing import TYPE_CHECKING, Any
@@ -41,7 +39,6 @@ if TYPE_CHECKING:
     from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 
 from vllm_omni.platforms import current_omni_platform
-from vllm_omni.platforms.interface import pause_gc_during_capture
 
 logger = init_logger(__name__)
 
@@ -62,7 +59,6 @@ class _SymmWorkspace:
     # QKV, gate and O each retain their latest layout without evicting one another.
     ce_plans: dict[tuple[bool, int], _CEPlan] = field(default_factory=dict)
     ce_stream: torch.cuda.Stream | None = None
-    ring_credited: bool = False
 
 
 # A single grow-only byte workspace per device/process-group. Shape changes
@@ -139,9 +135,7 @@ def validate_a2a_permute_config(
     if not current_omni_platform.is_npu():
         return
     if enforce_eager is False:
-        raise ValueError(
-            "NPU ulysses_a2a_backend='copy_engine' currently requires enforce_eager=True (--enforce-eager)"
-        )
+        raise ValueError("NPU ulysses_a2a_permute currently requires enforce_eager=True (--enforce-eager)")
     if (
         (ulysses_mode is not None and ulysses_mode != "strict")
         or (ulysses_degree is not None and ulysses_degree <= 1)
@@ -149,11 +143,11 @@ def validate_a2a_permute_config(
         or (allgather_degree is not None and allgather_degree != 1)
     ):
         raise ValueError(
-            "NPU ulysses_a2a_backend='copy_engine' requires strict, pure Ulysses with "
+            "NPU ulysses_a2a_permute requires strict, pure Ulysses with "
             "ulysses_mode='strict', ulysses_degree > 1, ring_degree = 1 and allgather_degree = 1"
         )
     if (scatter_idx is not None and scatter_idx != 2) or (gather_idx is not None and gather_idx != 1):
-        raise ValueError("NPU ulysses_a2a_backend='copy_engine' requires scatter_idx=2, gather_idx=1")
+        raise ValueError("NPU ulysses_a2a_permute requires scatter_idx=2, gather_idx=1")
 
 
 def ensure_a2a_permute_available() -> None:
@@ -173,12 +167,7 @@ def _required_nbytes(shape: tuple[int, ...], dtype: torch.dtype) -> int:
 
 
 def _get_symm_buffer(
-    symm_shape: tuple[int, ...],
-    dtype: torch.dtype,
-    device: torch.device,
-    group_name: str,
-    *,
-    setup_context: Callable[[], AbstractContextManager[None]] = nullcontext,
+    symm_shape: tuple[int, ...], dtype: torch.dtype, device: torch.device, group_name: str
 ) -> torch.Tensor:
     """Get a typed view from a grow-only symmetric-memory workspace.
 
@@ -189,16 +178,13 @@ def _get_symm_buffer(
     device = torch.device(device)
     key = (device, group_name)
     required_bytes = _required_nbytes(symm_shape, dtype)
+    stream_id = torch.cuda.current_stream(device).cuda_stream
     with _WORKSPACE_LOCK:
-        # CE supplies a host-side agreement context on setup/growth. Check local
-        # prerequisites before peers enter any collective or rendezvous.
-        with setup_context():
-            stream_id = torch.cuda.current_stream(device).cuda_stream
-            workspace = _SYMM_WORKSPACES.get(key)
-            if workspace is not None and workspace.stream_id != stream_id:
-                raise RuntimeError("a2a_permute workspace must be used from a single CUDA stream")
-            grow = workspace is None or workspace.capacity_bytes < required_bytes
-            if grow and torch.cuda.is_current_stream_capturing():
+        workspace = _SYMM_WORKSPACES.get(key)
+        if workspace is not None and workspace.stream_id != stream_id:
+            raise RuntimeError("a2a_permute workspace must be used from a single CUDA stream")
+        if workspace is None or workspace.capacity_bytes < required_bytes:
+            if torch.cuda.is_current_stream_capturing():
                 capacity = 0 if workspace is None else workspace.capacity_bytes
                 raise RuntimeError(
                     "a2a_permute: cannot grow the symmetric-memory workspace "
@@ -209,23 +195,14 @@ def _get_symm_buffer(
                 # Initialize the process-group communicator before rendezvous.
                 pg = _resolve_process_group(group_name)
                 warm = torch.ones(1, device=device)
-        if grow:
-            if workspace is None:
-                # NCCL symmetric-memory rendezvous requires the communicator to
-                # exist before the first allocation. Collective errors propagate:
-                # an unhealthy process group cannot safely be used for fallback.
                 dist.all_reduce(warm, group=pg)
-            with setup_context():
-                # Do not release an older buffer while kernels still consume it.
-                torch.accelerator.synchronize(device)
-                # The workspace is created with cuMemCreate, outside the caching
-                # allocator, so return PyTorch's unused cached blocks to the
-                # driver first; synchronize alone does not do that.
-                torch.accelerator.empty_cache()
-                # Peer pointers must identify this allocation, not a pool base.
-                allocation = symm_mem._SymmetricMemory.empty_strided_p2p((required_bytes,), (1,), torch.uint8, device)
-            with setup_context():
-                handle = symm_mem.rendezvous(allocation, group_name)
+            # Growth is rare and must not release the previous allocation while
+            # an earlier kernel is still consuming it.
+            torch.accelerator.synchronize(device)
+            # Peer pointers must identify this allocation, not the base of
+            # an implicit pool containing it at a nonzero offset.
+            allocation = symm_mem._SymmetricMemory.empty_strided_p2p((required_bytes,), (1,), torch.uint8, device)
+            handle = symm_mem.rendezvous(allocation, group_name)
             workspace = _SymmWorkspace(
                 allocation=allocation,
                 handle=handle,
@@ -233,23 +210,21 @@ def _get_symm_buffer(
                 stream_id=stream_id,
             )
             _SYMM_WORKSPACES[key] = workspace
-        assert workspace is not None
-        with setup_context():
-            view_key = (symm_shape, dtype)
-            buffer = workspace.views.get(view_key)
-            if buffer is not None:
-                return buffer
-            buffer = workspace.handle.get_buffer(workspace.handle.rank, symm_shape, dtype)
-            # Peer writes target the allocation base; keep the local view aligned
-            # even when the handle exposes a window-relative pointer.
-            if isinstance(buffer, torch.Tensor) and buffer.data_ptr() != workspace.allocation.data_ptr():
-                buffer = workspace.allocation[:required_bytes].view(dtype).view(symm_shape)
-            # Keep at most the forward and reverse views; capacity stays grow-only
-            # without retaining a view for every historical request shape.
-            if len(workspace.views) == 2:
-                workspace.views.clear()
-            workspace.views[view_key] = buffer
+        view_key = (symm_shape, dtype)
+        buffer = workspace.views.get(view_key)
+        if buffer is not None:
             return buffer
+        buffer = workspace.handle.get_buffer(workspace.handle.rank, symm_shape, dtype)
+        # Peer writes target the allocation base; keep the local view aligned
+        # even when the handle exposes a window-relative pointer.
+        if isinstance(buffer, torch.Tensor) and buffer.data_ptr() != workspace.allocation.data_ptr():
+            buffer = workspace.allocation[:required_bytes].view(dtype).view(symm_shape)
+        # Keep at most the forward and reverse views; capacity stays grow-only
+        # without retaining a view for every historical request shape.
+        if len(workspace.views) == 2:
+            workspace.views.clear()
+        workspace.views[view_key] = buffer
+        return buffer
 
 
 def clear_a2a_permute_workspaces() -> None:
@@ -257,13 +232,6 @@ def clear_a2a_permute_workspaces() -> None:
     npu_transport = sys.modules.get("vllm_omni.diffusion.distributed.ulysses_symmetric_memory_npu")
     if npu_transport is not None:
         npu_transport.clear_ulysses_symmetric_memory_workspace()
-    # The copy-engine overlap runners own symmetric allocations too; release them while the groups are alive.
-    ce_overlap = sys.modules.get("vllm_omni.diffusion.attention.parallel.ulysses_ce_overlap")
-    if ce_overlap is not None:
-        ce_overlap.clear_ulysses_ce_overlap_runners()
-    transport = sys.modules.get("vllm_omni.diffusion.distributed.ulysses_transport")
-    if transport is not None:
-        transport.clear_ulysses_transport_state()
     with _WORKSPACE_LOCK:
         if not _SYMM_WORKSPACES:
             return
@@ -317,11 +285,11 @@ class _CEPlan:
                 self.operations[peer].append((index, offset, args))
             section += x.nbytes
 
-    def run(self, inputs, zero_copy=False):
+    def run(self, inputs):
         # An outer graph already amortizes submission costs. Avoid nested
         # capture and staging in that case; large requests use direct CE.
         if not self.use_graph or torch.cuda.is_current_stream_capturing():
-            return self._run_eager(inputs, copy_out=not zero_copy)
+            return self._run_eager(inputs)
         if self.graph is None:
             if self.coalesce_inputs:
                 batch, sequence, heads, dim = inputs[0].shape
@@ -338,7 +306,7 @@ class _CEPlan:
                 self.graph_plan._run_eager(self.static_inputs, copy_out=False)
             capture_stream.synchronize()
             self.graph = torch.cuda.CUDAGraph()
-            with pause_gc_during_capture(), torch.cuda.graph(self.graph, stream=capture_stream):
+            with torch.cuda.graph(self.graph, stream=capture_stream):
                 self.graph_plan._run_eager(self.static_inputs, copy_out=False)
             self.current.wait_stream(capture_stream)
         if self.coalesce_inputs:
@@ -380,15 +348,10 @@ class _CEPlan:
         # Ordinary outputs survive later exchanges and satisfy custom-op aliasing.
         if out is not None:
             out.copy_(self.shared)
-            return out
-        # Zero-copy outputs stay valid until the next exchange, whose first
-        # barrier waits for every rank's consumers.
-        return self.shared
+        return out
 
 
-def _exchange_ce(
-    inputs, group_name: str, world_size: int, reverse: bool = False, zero_copy: bool = False
-) -> torch.Tensor:
+def _exchange_ce(inputs, group_name: str, world_size: int, reverse: bool = False) -> torch.Tensor:
     # Reuse a validated plan before repeating layout and workspace bookkeeping.
     plan_key = (reverse, len(inputs))
     workspace = _SYMM_WORKSPACES.get((inputs[0].device, group_name))
@@ -399,7 +362,7 @@ def _exchange_ce(
             stream_id = torch.cuda.current_stream(inputs[0].device).cuda_stream
             if workspace.stream_id != stream_id:
                 raise RuntimeError("a2a_permute workspace must be used from a single CUDA stream")
-            return plan.run(inputs, zero_copy)
+            return plan.run(inputs)
     _ce_runtime()
     # Preserve regular row-strided QKV views; pack only unsupported layouts.
     inputs = tuple(
@@ -420,24 +383,19 @@ def _exchange_ce(
     if plan is None or plan.signature != signature:
         plan = _CEPlan(inputs, shared, workspace.handle, world_size, reverse, workspace.ce_stream)
         workspace.ce_plans[plan_key] = plan
-    return plan.run(inputs, zero_copy)
+    return plan.run(inputs)
 
 
 @torch.library.custom_op("vllm_omni_a2a::ulysses_qkv_ce", mutates_args=(), device_types="cuda")
 def ulysses_qkv_ce(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    group_name: str,
-    world_size: int,
-    zero_copy: bool = False,
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, group_name: str, world_size: int
 ) -> torch.Tensor:
     """Push Q/K/V together into packed, batch-major symmetric outputs."""
-    return _exchange_ce((query, key, value), group_name, world_size, zero_copy=zero_copy)
+    return _exchange_ce((query, key, value), group_name, world_size)
 
 
 @ulysses_qkv_ce.register_fake
-def _(query, key, value, group_name, world_size, zero_copy=False):
+def _(query, key, value, group_name, world_size):
     return query.new_empty(query.numel() + key.numel() + value.numel())
 
 
@@ -448,7 +406,6 @@ def _(query, key, value, group_name, world_size, zero_copy=False):
 @torch.library.custom_op("vllm_omni_a2a::ulysses_o_rev", mutates_args=(), device_types="cuda")
 def ulysses_o_rev(y: torch.Tensor, group_name: str, world_size: int) -> torch.Tensor:
     B, S, H, D = y.shape
-    # The output leaves the attention layer, so it is always copied out.
     return _exchange_ce((y,), group_name, world_size, reverse=True).view(B, S // world_size, H * world_size, D)
 
 
@@ -478,24 +435,12 @@ def _(x: torch.Tensor, group_name: str, world_size: int) -> torch.Tensor:
     return npu_fwd(x, group_name, world_size)
 
 
-@torch.compiler.disable
-def _ulysses_qkv_ce_zero_copy(
-    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, group_name: str, world_size: int
-) -> torch.Tensor:
-    # Zero-copy outputs are views of the persistent workspace. Inductor treats a custom op's outputs as buffers it
-    # owns and may reuse their storage for later intermediates or graph outputs, which the next exchange would then
-    # overwrite. At a compile boundary the views reach the following graph as inputs, whose storage Inductor never
-    # reuses. Eager callers pay only the decorator's call overhead.
-    return ulysses_qkv_ce(query, key, value, group_name, world_size, True)
-
-
 def ulysses_qkv_fwd_group(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
     group_name: str,
     world_size: int,
-    zero_copy: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Exchange Q/K/V together using the platform transport."""
     if query.device.type == "npu":
@@ -503,10 +448,7 @@ def ulysses_qkv_fwd_group(
 
         return npu_fwd_group(query, key, value, group_name, world_size)
     inputs = (query, key, value)
-    if zero_copy:
-        packed = _ulysses_qkv_ce_zero_copy(*inputs, group_name, world_size)
-    else:
-        packed = ulysses_qkv_ce(*inputs, group_name, world_size)
+    packed = ulysses_qkv_ce(*inputs, group_name, world_size)
     if query.shape == key.shape == value.shape:
         b, s, h, d = query.shape
         query, key, value = packed.view(3, b, s * world_size, h // world_size, d).unbind(0)

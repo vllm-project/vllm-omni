@@ -2,22 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Consumer load ownership: production runner/loader methods with CPU IPC tokens."""
 
+import runpy
 import sys
 import time
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
-from tests.distributed.weight_sharing.helpers import (
-    FakeCodec,
-    load_class_methods,
-    load_offload_config,
-    make_context,
-    make_weights,
-)
+from tests.distributed.weight_sharing.helpers import FakeCodec, load_class_methods, make_context, make_weights
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -28,7 +24,9 @@ class LoadError(RuntimeError):
 
 @pytest.fixture
 def consumer_load(weight_sharing, contracts, monkeypatch):
-    offload_config = vars(load_offload_config())
+    offload_config = runpy.run_path(
+        str(Path(__file__).resolve().parents[3] / "vllm_omni/diffusion/offloader/config.py")
+    )
     codec = FakeCodec(contracts)
     provider = weight_sharing.TorchIpcBackend(codec=codec)
     backend = weight_sharing.TorchIpcBackend(codec=codec)

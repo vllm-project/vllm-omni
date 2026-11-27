@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Error types for unified weight management.
+"""Error types for the unified weight stack.
 
 The hierarchy follows RFC #9536, ``rfcs/01-startup-transaction.md`` section 3.
 Every error carries a ``phase`` (the startup step that raised it) and, once the
 startup driver has filled them in, the stage, rank and world size.  The driver
-wraps exceptions that are not :class:`WeightManagementError` into the type that
+wraps exceptions that are not :class:`WeightStackError` into the type that
 belongs to the failing step and keeps the original exception as ``__cause__``.
 
 This module only depends on the standard library.
@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 MAX_ERROR_MESSAGE_CHARS = 4096
 """Longest error message carried in an :class:`ErrorSummary`."""
 
-_ERROR_HEADER = "[weight-management]"
+_ERROR_HEADER = "[weight-stack]"
 
 
 @dataclass(frozen=True)
@@ -35,8 +35,8 @@ class ErrorSummary:
     message: str  # truncated to MAX_ERROR_MESSAGE_CHARS characters
 
 
-class WeightManagementError(RuntimeError):
-    """Base class of every error raised by unified weight management.
+class WeightStackError(RuntimeError):
+    """Base class of every error raised by the unified weight stack.
 
     ``phase`` is the startup step that raised the error.  Subclasses that can be
     raised at more than one step (confirmation points, ``allocate`` /
@@ -97,31 +97,31 @@ class WeightManagementError(RuntimeError):
         )
 
 
-class ConfigError(WeightManagementError, ValueError):
+class ConfigError(WeightStackError, ValueError):
     """Argument parsing: invalid switch value, conflicting process state or unsupported combination."""
 
     phase = "config"
 
 
-class ConstructionError(WeightManagementError):
+class ConstructionError(WeightStackError):
     """Construction step: read trap fired, meta tensors left over, or pipeline not migrated to structure-only build."""
 
     phase = "build_structure"
 
 
-class PlanningError(WeightManagementError):
+class PlanningError(WeightStackError):
     """Offloader planning: incomplete component, invalid selection, missing repeated blocks or capacity."""
 
     phase = "plan"
 
 
-class PreflightError(WeightManagementError):
+class PreflightError(WeightStackError):
     """Loader preflight: unreadable source, adapter key mismatch, cold-start path mismatch or host request mismatch."""
 
     phase = "preflight"
 
 
-class GroupConfirmationError(WeightManagementError):
+class GroupConfirmationError(WeightStackError):
     """Replica-wide confirmation: inconsistent collective parts, single-rank AllGather group, deployment mismatch."""
 
     phase = "group_confirmation"
@@ -133,7 +133,7 @@ class HostCapacityError(GroupConfirmationError):
     phase = "admit"
 
 
-class PrepareError(WeightManagementError):
+class PrepareError(WeightStackError):
     """``prepare_materialization``: device slots, streams, events or staging allocation failed."""
 
     phase = "prepare"
@@ -143,62 +143,62 @@ class DeviceCapacityError(PrepareError):
     """Device capacity admission failed while preparing materialization."""
 
 
-class BackendUnavailableError(WeightManagementError):
-    """A module or factory function of the unified backend does not exist."""
+class StackUnavailableError(WeightStackError):
+    """A module or factory function of the new stack does not exist."""
 
     phase = "construct_modules"
 
 
-class AllocationError(WeightManagementError):
+class AllocationError(WeightStackError):
     """Host storage allocation, or a waiter connecting to the write process, failed."""
 
     phase = "allocate"
 
 
-class WriteError(WeightManagementError):
+class WriteError(WeightStackError):
     """Write step: a write failed, or a tensor name is missing from the host storage layout."""
 
     phase = "write"
 
 
-class FinalizeError(WeightManagementError):
+class FinalizeError(WeightStackError):
     """Finalize step: write verification, sealing, handover or read-only binding failed."""
 
     phase = "finalize"
 
 
-class CommitError(WeightManagementError):
+class CommitError(WeightStackError):
     """Commit step: final manifest validation, memory registration, hooks or handover failed."""
 
     phase = "commit"
 
 
-class PeerFailureError(WeightManagementError):
+class PeerFailureError(WeightStackError):
     """Another rank reported an error at this confirmation point."""
 
     phase = "group_confirmation"
 
 
-class ConfirmationTimeoutError(WeightManagementError):
+class ConfirmationTimeoutError(WeightStackError):
     """A rank did not reach this confirmation point within the timeout."""
 
     phase = "group_confirmation"
 
 
-class LifecycleError(WeightManagementError):
+class LifecycleError(WeightStackError):
     """Illegal state transition, duplicate resource registration or a call after close."""
 
     phase = "lifecycle"
 
 
-class RuntimeFault(WeightManagementError):  # noqa: N818 - the RFC fixes this public name
+class RuntimeFault(WeightStackError):  # noqa: N818 - the RFC fixes this public name
     """Service-time fault after ``IN_SERVICE``: the whole replica must terminate."""
 
     phase = "service"
 
 
-STEP_ERROR_TYPES: Mapping[str, type[WeightManagementError]] = {
-    "construct_modules": BackendUnavailableError,
+STEP_ERROR_TYPES: Mapping[str, type[WeightStackError]] = {
+    "construct_modules": StackUnavailableError,
     "build_structure": ConstructionError,
     "plan": PlanningError,
     "preflight": PreflightError,
@@ -216,20 +216,20 @@ STEP_ERROR_TYPES: Mapping[str, type[WeightManagementError]] = {
     "finalize": FinalizeError,
     "commit": CommitError,
 }
-"""Startup step -> error type used to wrap a non-``WeightManagementError`` exception (RFC 01 section 3)."""
+"""Startup step -> error type used to wrap a non-``WeightStackError`` exception (RFC 01 section 3)."""
 
 
-def wrap_step_error(step: str, exc: BaseException) -> WeightManagementError:
+def wrap_step_error(step: str, exc: BaseException) -> WeightStackError:
     """Wrap ``exc`` into the error type of ``step``, preserving ``exc`` as ``__cause__``.
 
-    A :class:`WeightManagementError` is returned unchanged.  The startup driver then
+    A :class:`WeightStackError` is returned unchanged.  The startup driver then
     fills ``stage_id``/``rank``/``world_size`` before raising the error.
     """
-    if isinstance(exc, WeightManagementError):
+    if isinstance(exc, WeightStackError):
         return exc
     error_type = STEP_ERROR_TYPES.get(step)
     if error_type is None:
-        raise ValueError(f"unknown weight management startup step: {step!r}") from exc
+        raise ValueError(f"unknown weight-stack startup step: {step!r}") from exc
     error = error_type(f"{type(exc).__name__}: {exc}", phase=step)
     error.__cause__ = exc
     return error

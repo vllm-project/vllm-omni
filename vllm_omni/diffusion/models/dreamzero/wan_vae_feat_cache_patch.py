@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 """Make diffusers Wan VAE feat_cache compile-friendly.
 
@@ -30,10 +30,8 @@ def _make_feat_rep(x: torch.Tensor) -> torch.Tensor:
     return torch.zeros(1, device=x.device, dtype=torch.int8)
 
 
-def _wan_resample_forward_tensorized(self, x, feat_cache=None, feat_idx=None):
+def _wan_resample_forward_tensorized(self, x, feat_cache=None, feat_idx=[0]):
     """``WanResample.forward`` with tensor feat_cache sentinel (no ``"Rep"`` string)."""
-    if feat_idx is None:
-        feat_idx = [0]
     from diffusers.models.autoencoders.autoencoder_kl_wan import CACHE_T
 
     b, c, t, h, w = x.size()

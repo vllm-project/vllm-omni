@@ -33,34 +33,30 @@ The library supports three main caching strategies:
 vLLM-omni integrates cache-dit through the `CacheDiTBackend` class, which provides a unified interface for managing cache-dit acceleration on diffusion models.
 
 Code outside `vllm_omni/diffusion/cache` must import Cache-DiT symbols from the
-package-level API: `vllm_omni.diffusion.cache.cachedit`. Model integrations
-should use the re-exported `ForwardPattern` and `is_cached()` helpers from that
-API instead of importing them from `cache_dit` directly.
+package-level API: `vllm_omni.diffusion.cache.cachedit`.
 
-| Method/Class             | Purpose                      | Behavior                                                  |
-| ------------------------ | ---------------------------- | --------------------------------------------------------- |
-| `CacheDiTBackend`        | Unified backend interface    | Automatically handles enabler selection and cache refresh |
-| `enable_cache_for_dit()` | Apply caching to transformer | Configures DBCache on transformer blocks                  |
-| `is_cached(target)`      | Detect a wrapped transformer | Returns `True` when Cache-DiT currently wraps `target`    |
+| Method/Class | Purpose | Behavior |
+|--------------|---------|----------|
+| `CacheDiTBackend` | Unified backend interface | Automatically handles enabler selection and cache refresh |
+| `enable_cache_for_dit()` | Apply caching to transformer | Configures DBCache on transformer blocks |
 
 **Key APIs from Cache-DiT:**
 
 [Cache-DiT API Reference](https://cache-dit.readthedocs.io/en/latest/user_guide/CACHE_API/)
 
 | API | Description |
-| ----- | ------------- |
+|-----|-------------|
 | `BlockAdapter` | Core abstraction for applying cache-dit to transformers. Specifies transformer module(s), block list(s), and forward signature pattern(s). |
-| `ForwardPattern` | Defines block forward signature patterns; re-exported through the Omni package API. Qwen-Image-2.1 uses `Pattern_3`. |
+| `ForwardPattern` | Defines block forward signature patterns: `Pattern_0`, `Pattern_1`, `Pattern_2` |
 | `ParamsModifier` | Per-transformer or per-block-list cache configuration customization |
 | `DBCacheConfig` | Configuration for DBCache parameters (warmup steps, cached steps, thresholds) |
-| `refresh_context()` | Update cache context; called at every generation boundary. |
+| `refresh_context()` | Update cache context | Called at every generation boundary |
 
 ---
 
 ## Standard Models: Automatic Support
 
 Most DiT models follow this pattern:
-
 - Single transformer with one `ModuleList` of blocks
 - Standard forward signature
 - Compatible with cache-dit's automatic detection
@@ -247,7 +243,6 @@ CUSTOM_DIT_ENABLERS.update(
         "Cosmos3OmniDiffusersPipeline": enable_cache_for_cosmos3,
         "Krea2Pipeline": enable_cache_for_krea2,
         "Magi2Pipeline": enable_cache_for_magi2,
-        "Magi2VideoPipeline": enable_cache_for_magi2,
         "MammothModa2DiTPipeline": enable_cache_for_mammothmoda2,
         "YourCustomPipeline": enable_cache_for_your_model,  # Add here
     }
@@ -313,7 +308,6 @@ images = omni.generate(
 - **Cache parameters too aggressive:**
 
 **Solution:**
-
 ```python
 cache_config={
     "residual_diff_threshold": 0.12,  # Lower from 0.24 (try 0.12-0.18)
@@ -331,8 +325,7 @@ Check the [user guide for cache_dit](../../user_guide/diffusion/cache_accelerati
 Complete examples in the codebase:
 
 | Model | Path | Pattern | Notes |
-| ------- | ------ | --------- | ------- |
-| **MAGI-2** | `cachedit.model_specific::enable_cache_for_magi2` | Nested Pattern 3 stack | Cache only `transformer.block.layers`. Refresh at admission and clear residuals on cancellation. Step mode requires one active request. |
+|-------|------|---------|-------|
 | **Standard DiT** | `cachedit.backend::enable_cache_for_dit` | Default enabler | Single transformer, automatic |
 | **Wan2.2** | `cachedit.model_specific::enable_cache_for_wan22` | Single or dual-transformer | Auto-detects mode based on transformer_2 presence |
 | **LongCat** | `cachedit.config::CacheDiTAdapterConfig` | Declarative block adapter | Two block lists in one transformer |

@@ -840,7 +840,7 @@ the image\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>as
 
         self._current_timestep = None
         if output_type == "latent":
-            output = latents
+            image = latents
         else:
             latents = self._unpack_latents(latents, height, width, layers, self.vae_scale_factor)
             latents = latents.to(self.vae.dtype)
@@ -865,10 +865,12 @@ the image\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>as
             image = image.squeeze(2)
             # Maybe extract post process in the future
             image = self.image_processor.postprocess(image, output_type=output_type)
-            output = [image[bidx * f : (bidx + 1) * f] for bidx in range(b)]
+            images = []
+            for bidx in range(b):
+                images.append(image[bidx * f : (bidx + 1) * f])
 
         return DiffusionOutput(
-            output=output, stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None
+            output=images, stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

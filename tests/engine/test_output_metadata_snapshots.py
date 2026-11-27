@@ -17,7 +17,6 @@ RATE_KEYS = ("sr", "sample_rate", "audio_sample_rate")
 SPAN_SNAPSHOTS = (
     ("meta.decode_span", False, True),
     ("meta.consumed_input_span", False, True),
-    ("meta.has_seed_row", True, False),
     ("meta.committed_token_count", 3, 1),
 )
 
@@ -37,7 +36,7 @@ def _state(kind: RequestOutputKind) -> OmniRequestState:
         max_tokens_param=None,
         arrival_time=0.0,
         queue=None,
-        collect_stats=False,
+        log_stats=False,
         stream_interval=1,
         output_kind=kind,
     )
@@ -193,7 +192,6 @@ def test_full_payload_speculative_spans_preserve_ids_embeddings_and_latest_metad
                 "hidden_states.layer_0": ids[:, None].expand(-1, 2).float(),
                 "meta.decode_span": torch.tensor(True),
                 "meta.consumed_input_span": torch.tensor(True),
-                "meta.has_seed_row": torch.tensor(token_ids[0] == 10),
                 "meta.committed_token_count": torch.tensor(len(token_ids)),
             },
             "latent",

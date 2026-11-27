@@ -21,7 +21,6 @@ import zmq
 
 from tests.helpers.runtime import get_open_port
 from vllm_omni.data_entry_keys import HiddenStatesStruct, MetaStruct, OmniPayloadStruct
-from vllm_omni.distributed.omni_connectors.connectors.base import PermanentTransferError
 
 pytestmark = [pytest.mark.cpu, pytest.mark.parallel, pytest.mark.core_model]
 
@@ -819,104 +818,6 @@ def test_transfer_done_releases_the_producer_buffer(producer, consumer):
     assert producer._agent.registered == []
 
 
-@pytest.mark.usefixtures("reliable_claim_queries")
-def test_cleanup_prefix_reclaims_only_unclaimed_chunks_of_its_request(producer, consumer):
-    request_id = "req-prefix"
-    unclaimed_keys = [f"{request_id}_0_0", f"{request_id}_0_2"]
-    claimed_key = f"{request_id}_0_1"
-    sibling_keys = [
-        f"{request_id}_1_0",
-        f"{request_id}_0_suffix",
-        f"{request_id}_0_0_0",
-    ]
-    for key in (*unclaimed_keys, claimed_key, *sibling_keys):
-        assert producer.put("0", "1", key, torch.ones(2))[0]
-    resolved = consumer._resolve_metadata(claimed_key, None)
-    assert resolved is not None
-    assert producer._pending[claimed_key].claims == {resolved["claim_id"]}
-    registered_before = len(producer._agent.registered)
-    assert registered_before == 6
-
-    assert producer.cleanup_prefix(f"{request_id}_0_") == 2
-
-    for key in unclaimed_keys:
-        assert key not in producer._pending
-        assert key not in producer._published
-    assert claimed_key in producer._pending
-    assert producer._pending[claimed_key].claims == {resolved["claim_id"]}
-    for key in sibling_keys:
-        assert key in producer._pending and key in producer._published
-    assert len(producer._agent.registered) == len(producer._registered_descs) == registered_before - 2
-    assert producer.cleanup_prefix(f"{request_id}_0_") == 0
-
-    consumer._notify_transfer_done(claimed_key, resolved)
-    assert claimed_key not in producer._pending
-    assert claimed_key not in producer._published
-    assert len(producer._agent.registered) == len(producer._registered_descs) == registered_before - 3
-
-
-@pytest.mark.usefixtures("reliable_claim_queries")
-def test_cleanup_prefix_waits_for_completion_ack_of_claimed_payload(producer, consumer):
-    key = "req-claimed_0_0"
-    _, _, metadata = producer.put("0", "1", key, torch.ones(2))
-    resolved = consumer._resolve_metadata(key, metadata)
-    assert resolved is not None
-
-    assert producer.cleanup_prefix("req-claimed_0_") == 0
-    assert key in producer._pending
-    assert producer._agent.registered
-
-    consumer._notify_transfer_done(key, resolved)
-    assert key not in producer._pending
-    assert not producer._agent.registered
-
-
-@pytest.mark.usefixtures("reliable_claim_queries")
-def test_cleanup_prefix_rechecks_claim_acquisition_after_snapshot(producer, monkeypatch):
-    from vllm_omni.distributed.omni_connectors.connectors.nixl_connector import (
-        _GET_META_MSG,
-        _META_NOT_FOUND,
-        _XFER_DONE_MSG,
-    )
-
-    request_id = "req-claim-race"
-    release_key = f"{request_id}_0_0"
-    race_key = f"{request_id}_0_1"
-    for key in (release_key, race_key):
-        assert producer.put("0", "1", key, torch.ones(2))[0]
-    registered_before = len(producer._agent.registered)
-    original_take_pending = producer._take_pending
-    interleaved: list[str] = []
-
-    def take_pending_with_claim(key, expected=None):
-        if key == race_key and not interleaved:
-            interleaved.append(key)
-            reply = producer._handle_handshake_message(
-                _GET_META_MSG + msgspec.msgpack.encode({"key": race_key, "claim_id": "late-claim"})
-            )
-            assert reply != _META_NOT_FOUND
-        return original_take_pending(key, expected=expected)
-
-    monkeypatch.setattr(producer, "_take_pending", take_pending_with_claim)
-
-    assert producer.cleanup_prefix(f"{request_id}_0_") == 1
-    assert interleaved == [race_key]
-    assert release_key not in producer._pending
-    assert release_key not in producer._published
-    assert race_key in producer._pending
-    assert race_key in producer._published
-    assert producer._pending[race_key].claims == {"late-claim"}
-    assert len(producer._agent.registered) == len(producer._registered_descs) == registered_before - 1
-
-    generation = producer._pending[race_key].generation
-    producer._handle_handshake_message(
-        _XFER_DONE_MSG + msgspec.msgpack.encode({"key": race_key, "generation": generation, "claim_id": "late-claim"})
-    )
-    assert race_key not in producer._pending
-    assert race_key not in producer._published
-    assert len(producer._agent.registered) == len(producer._registered_descs) == registered_before - 2
-
-
 @pytest.mark.parametrize("direct", [False, True])
 def test_ephemeral_ownership_endpoint_supports_metadata_discovery(nixl_connector_cls, direct):
     connector = nixl_connector_cls({"host": "127.0.0.1", "zmq_port": 0})
@@ -1498,8 +1399,6 @@ def test_zero_byte_leaves_roundtrip_without_native_descriptors(
         "float_shape",
         "bad_dtype",
         "bad_spec",
-        "missing_specs",
-        "bad_schema",
     ],
 )
 @pytest.mark.usefixtures("reliable_claim_queries")
@@ -1550,17 +1449,13 @@ def test_invalid_empty_tensor_metadata_rejected_before_native_calls(producer, co
         metadata["tensor_specs"][0]["dtype"] = "torch.not_a_dtype"
     elif defect == "bad_spec":
         metadata["tensor_specs"][0] = None
-    elif defect == "missing_specs":
-        metadata.pop("tensor_specs")
-    elif defect == "bad_schema":
-        metadata["schema_version"] = 999
-    with pytest.raises(PermanentTransferError):
-        consumer.get("0", "1", "req-invalid-empty", metadata)
+    assert consumer.get("0", "1", "req-invalid-empty", metadata) is None
     assert copying_native_agent == {"agents": [], "descs": [], "transfers": [], "released": []}
     assert consumer._agent.registered == []
-    # Metadata acquisition claims the source before validation. With no
-    # submitted DMA, the permanent failure still completes that claim.
+    # Metadata acquisition now claims the source before validation. With no
+    # submitted DMA, failure safely completes that claim instead of leaking it;
+    # it must still report no successful payload receive.
     assert producer._pending == producer._published == {}
     assert producer._registered_descs == producer._agent.registered == []
     assert consumer._metrics["gets"] == 0
-    assert consumer._metrics["errors"] == 0
+    assert consumer._metrics["errors"] == 1

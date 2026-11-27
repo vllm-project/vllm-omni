@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Data types and protocols shared by the unified weight backend.
+"""Data types and protocols shared by the unified weight stack.
 
 This module is the contract between the startup driver (sub-RFC 01-5), the
 Loader (02), the host weight manager (03), the Offloader (04) and the
@@ -37,44 +37,10 @@ if TYPE_CHECKING:
         MemoryRange,
         SharePlan,
     )
-    from vllm_omni.diffusion.weight_management.loader.manifest import ExpectedManifest, FinalManifest
-    from vllm_omni.diffusion.weight_management.loader.reader import Preflight
+    from vllm_omni.diffusion.weight_management.loader import ExpectedManifest, FinalManifest, Preflight
     from vllm_omni.diffusion.weight_management.offload import PlacementPlan, Unit
     from vllm_omni.diffusion.weight_management.policy import OffloadPolicy
-
-
-def valid_layout(shape: tuple[int, ...], stride: tuple[int, ...]) -> bool:
-    """Check the rank and nonnegative dimensions required by strided storage."""
-    return len(shape) == len(stride) and all(value >= 0 for value in (*shape, *stride))
-
-
-def storage_span(shape: tuple[int, ...], dtype: torch.dtype, stride: tuple[int, ...]) -> int:
-    """Calculate a nonnegative-strided tensor's storage span without allocating."""
-    return 0 if 0 in shape else (1 + sum((size - 1) * step for size, step in zip(shape, stride))) * dtype.itemsize
-
-
-class WeightBackend(str, enum.Enum):
-    """Weight-management implementation selector (RFC 01 section 1)."""
-
-    LEGACY = "legacy"
-    UNIFIED = "unified"
-
-
-@dataclass(frozen=True)
-class ExecutionOffloadFacts:
-    """Offload facts shared across backends (RFC 01 section 9.2)."""
-
-    enabled: bool
-    weight_collectives: bool
-    text_encoder_allgather: bool
-    whole_component_offload: bool
-    requires_version_counters: bool = False
-    layerwise: bool = False
-    distributed_layerwise: bool = False
-    dit_only: bool = False
-    pin_memory: bool = True
-    resident_layers: int = 0
-    host_runtime: bool = False
+    from vllm_omni.diffusion.weight_management.startup import FaultPlan  # type: ignore[attr-defined]
 
 
 class LoadState(enum.Enum):
@@ -189,6 +155,7 @@ class StartupContext:
     memory_pools: MemoryPools
     policy: OffloadPolicy | None  # None means no offload
     compile_enabled: bool  # not enforce_eager, and the platform supports torch inductor
+    faults: FaultPlan | None  # only used by fault-injection tests
 
 
 class Loader(Protocol):

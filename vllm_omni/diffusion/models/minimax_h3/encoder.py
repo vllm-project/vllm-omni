@@ -33,7 +33,6 @@ from __future__ import annotations
 import itertools
 import re
 from collections.abc import Iterable
-from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -43,10 +42,8 @@ import torch.nn.functional as F
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
-from vllm.utils.platform_utils import is_pin_memory_available
 
 from vllm_omni.diffusion.layers.norm import RMSNorm as DiffusionRMSNorm
-from vllm_omni.diffusion.models.minimax_h3.qwen3vl_offload import Qwen3VLBlockOffloader
 from vllm_omni.diffusion.offloader.module_residency import (
     BoundedAllocatorCache,
     PinnedModuleStager,
@@ -524,8 +521,7 @@ class MiniMaxH3Qwen3VLVisionRotaryEmbedding(nn.Module):
         self.theta = theta
         # Plain attribute (not a registered buffer): the reference keeps this
         # table in float32 and module-wide dtype casts must not touch it.
-        freq_device = "cpu" if torch.get_default_device().type == "meta" else None
-        self._inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float, device=freq_device) / dim))
+        self._inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
 
     def forward(self, seqlen: int) -> torch.Tensor:
         inv_freq = self._inv_freq.to(device=self._inv_freq.device)
@@ -972,7 +968,6 @@ class MiniMaxH3Qwen3VLTextModel(nn.Module):
         self.vocab_size = config.vocab_size
         self.hidden_size = config.hidden_size
         self.num_layers = min(int(getattr(config, "num_hidden_layers", 0)), selected_layer)
-        self.block_offloader: Qwen3VLBlockOffloader | None = None
         self.embed_tokens = MiniMaxH3Qwen3VLVocabParallelEmbedding(
             group, num_embeddings=config.vocab_size, embedding_dim=config.hidden_size, dtype=dtype
         )
@@ -1013,17 +1008,14 @@ class MiniMaxH3Qwen3VLTextModel(nn.Module):
     ) -> torch.Tensor:
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, positions, inv_freq=rotary_inv_freq)
-        offloader = self.block_offloader
-        with offloader.run() if offloader is not None else nullcontext():
-            for layer_idx, decoder_layer in enumerate(self.layers):
-                with offloader.layer(layer_idx) if offloader is not None else nullcontext(decoder_layer) as layer:
-                    hidden_states = layer(hidden_states, position_embeddings=position_embeddings)
-                if deepstack_visual_embeds is not None and layer_idx in range(len(deepstack_visual_embeds)):
-                    hidden_states = self._deepstack_process(
-                        hidden_states,
-                        visual_pos_masks,
-                        deepstack_visual_embeds[layer_idx],
-                    )
+        for layer_idx, decoder_layer in enumerate(self.layers):
+            hidden_states = decoder_layer(hidden_states, position_embeddings=position_embeddings)
+            if deepstack_visual_embeds is not None and layer_idx in range(len(deepstack_visual_embeds)):
+                hidden_states = self._deepstack_process(
+                    hidden_states,
+                    visual_pos_masks,
+                    deepstack_visual_embeds[layer_idx],
+                )
         return hidden_states
 
 
@@ -1145,7 +1137,6 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         load_model: bool,
         encoder_group: Any | None = None,
         quant_config: QuantizationConfig | None = None,
-        text_model_init_device: torch.device | None = None,
     ) -> None:
         super().__init__()
         self.device_target = device
@@ -1198,21 +1189,15 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         dtype = torch.bfloat16
         self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
         self.vision.to(dtype=dtype)
-        text_init_context = text_model_init_device if text_model_init_device is not None else nullcontext()
-        with text_init_context:
-            self.text_model = MiniMaxH3Qwen3VLTextModel(
-                encoder_group,
-                config.text_config,
-                MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER,
-                dtype,
-                quant_config=quant_config,
-            )
+        self.text_model = MiniMaxH3Qwen3VLTextModel(
+            encoder_group,
+            config.text_config,
+            MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER,
+            dtype,
+            quant_config=quant_config,
+        )
         if not isinstance(quant_config, FastH3NVFP4Config):
             self.text_model.to(dtype=dtype)
-        if text_model_init_device is not None and text_model_init_device.type != "cpu" and quant_config is None:
-            for module in self.text_model.modules():
-                if isinstance(module, LinearBase):
-                    module._quant_weight_postprocess_device = module.weight.device
         logger.info(
             "MiniMax H3 Qwen3-VL encoder: %d retained decoder layers, text_encoder_tp_size=%d, vision replicated",
             MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER,
@@ -1226,17 +1211,6 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
     @property
     def tp_size(self) -> int:
         return self._tp_size
-
-    def map_checkpoint_weight_name(self, name: str) -> tuple[str, str | int | None] | None:
-        """Map one checkpoint tensor onto this encoder's runtime namespace.
-
-        Returns ``None`` for tensors this encoder intentionally drops. A fused
-        runtime tensor is reported by each of the checkpoint slices that build
-        it, in checkpoint order; ``load_weights`` and the checkpoint-mmap plan
-        both consume this rule, so the disk path fuses exactly what the
-        ordinary loader would have fused.
-        """
-        return self._map_weight_name(name)
 
     def _map_weight_name(self, name: str) -> tuple[str, str | int | None] | None:
         if name == "lm_head.weight" or name == "model.language_model.norm.weight":
@@ -1310,38 +1284,8 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             raise RuntimeError(f"MiniMax H3 text encoder weights not loaded: {len(missing)} params: {missing}")
         return loaded
 
-    def prepare_weight_offload(self, *, pin_memory: bool) -> PinnedModuleStager | None:
-        """Build CPU masters for the whole-component sequential offload hook.
-
-        Offload restores the CPU weights without D2H copies. Only reusable
-        allocator blocks remain cached after device tensors are released.
-        """
-        if not self.is_loaded or self.device_target.type != "npu":
-            return None
-        if getattr(self, "_omni_layerwise_enabled", False) or self.text_model.block_offloader is not None:
-            raise RuntimeError("MiniMax-H3 encoder weight transfer requires whole-component offload")
-        modules = self._omni_non_block_modules()
-        modules.extend(self.vision.blocks)
-        modules.extend(self.text_model.layers)
-        return PinnedModuleStager(
-            modules,
-            self.device_target,
-            pin_memory=pin_memory and is_pin_memory_available(),
-            fallback_to_pageable=True,
-            cache_retention=BoundedAllocatorCache(self.device_target),
-            retain_device_storage=False,
-        )
-
-    def enable_block_offload(self, root: str | Path, *, num_slots: int = 3) -> Qwen3VLBlockOffloader:
-        offloader = Qwen3VLBlockOffloader(self, root, num_slots=num_slots)
-        self.text_model.block_offloader = offloader
-        return offloader
-
     def load_to_device(self) -> None:
         if not self.is_loaded:
-            return
-        if self.text_model.block_offloader is not None:
-            self.text_model.block_offloader.activate()
             return
         if getattr(self, "_omni_layerwise_enabled", False):
             stager = getattr(self, "_omni_non_block_stager", None)
@@ -1362,9 +1306,6 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
 
     def offload_to_cpu(self) -> None:
         if not self.is_loaded:
-            return
-        if self.text_model.block_offloader is not None:
-            self.text_model.block_offloader.deactivate()
             return
         if getattr(self, "_omni_layerwise_enabled", False):
             for hook in self._omni_layerwise_hooks:
@@ -1530,13 +1471,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         image_grid_thw: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
-        return_on_device: bool = False,
     ) -> torch.Tensor:
-        """Encode inputs, returning hidden states on the CPU by default.
-
-        The pipeline sets ``return_on_device`` to broadcast directly from the
-        activation device.
-        """
         if not self.is_loaded:
             raise RuntimeError("MiniMax H3 text encoder is only loaded on the encoder TP ranks")
         if input_ids.ndim != 1:
@@ -1558,7 +1493,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
                 pixel_values_videos=pixel_values_videos,
                 video_grid_thw=video_grid_thw,
             )
-            return hidden if return_on_device else hidden.cpu()
+            return hidden.cpu()
         finally:
             torch.backends.cuda.enable_cudnn_sdp(cudnn_sdp_enabled)
 
@@ -1570,10 +1505,9 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         image_grid_thw: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
-        return_on_device: bool = False,
     ) -> torch.Tensor:
         """Hook-compatible entry point for model-level CPU offloading."""
-        kwargs: dict[str, Any] = {
+        kwargs = {
             "pixel_values": pixel_values,
             "image_grid_thw": image_grid_thw,
         }
@@ -1582,8 +1516,6 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
                 pixel_values_videos=pixel_values_videos,
                 video_grid_thw=video_grid_thw,
             )
-        if return_on_device:
-            kwargs["return_on_device"] = True
         return self.encode_ids(input_ids, **kwargs)
 
 

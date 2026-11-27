@@ -7,7 +7,6 @@ from types import SimpleNamespace
 
 import pytest
 from pytest_mock import MockerFixture
-from vllm.renderers.types import ChatTemplateConfig
 
 from vllm_omni.utils.speakers import (
     get_supported_speakers_from_hf_config,
@@ -84,18 +83,6 @@ def test_get_supported_speakers_caches_normalized_keys(mocker: MockerFixture, se
     assert serving_chat._get_supported_speakers() == {"vivian", "ethan"}
 
 
-def test_get_supported_speakers_reads_outer_config_for_unwrapped_thinker(mocker: MockerFixture, serving_chat):
-    # vLLM serves Qwen3-Omni as the bare thinker config, without talker_config.
-    serving_chat.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3_omni_moe_thinker"))
-    outer = _make_hf_config(mocker, speaker_id={"Chelsie": 0, "Ethan": 1})
-    load = mocker.patch("vllm_omni.config.model.load_outer_hf_config", return_value=outer)
-
-    assert serving_chat._get_supported_speakers() == {"chelsie", "ethan"}
-    with pytest.raises(ValueError, match="Invalid speaker"):
-        validate_requested_speaker("speaker_unknown", serving_chat._get_supported_speakers())
-    load.assert_called_once_with(serving_chat.model_config)
-
-
 def test_create_chat_completion_converts_value_error_to_error_response(mocker: MockerFixture, serving_chat):
     serving_chat._diffusion_mode = False
     serving_chat._check_model = mocker.AsyncMock(return_value=None)
@@ -105,19 +92,15 @@ def test_create_chat_completion_converts_value_error_to_error_response(mocker: M
     serving_chat.models.model_name.return_value = "test-model"
     serving_chat.renderer = mocker.MagicMock()
     serving_chat.renderer.get_tokenizer.return_value = mocker.MagicMock()
-    # Upstream moved the startup chat-template settings onto the renderer's
-    # ChatTemplateConfig; OmniOpenAIServingChat reads them back from there.
-    serving_chat.renderer.chat_template_config = ChatTemplateConfig(
-        chat_template=None,
-        chat_template_content_format="string",
-        trust_request_chat_template=False,
-    )
     serving_chat.reasoning_parser_cls = None
     serving_chat.tool_parser = None
     serving_chat.parser_cls = None
     serving_chat.use_harmony = False
     serving_chat.enable_auto_tools = False
     serving_chat.exclude_tools_when_tool_choice_none = False
+    serving_chat.trust_request_chat_template = False
+    serving_chat.chat_template = None
+    serving_chat.chat_template_content_format = "string"
     serving_chat.default_chat_template_kwargs = {}
     serving_chat.online_renderer = mocker.MagicMock()
     serving_chat.online_renderer.validate_chat_template.return_value = None

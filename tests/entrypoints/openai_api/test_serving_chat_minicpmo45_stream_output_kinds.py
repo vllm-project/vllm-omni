@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Check MiniCPM-o text and audio streaming output modes."""
+"""Regression tests for MiniCPM-o 4.5 audio-streaming output-kind coercion.
+
+Chat ``stream=true`` coerces every AR stage to DELTA. For MiniCPM-o 4.5 that
+hands ``llm2tts`` one thinker token per step while the forwarded hidden states
+still span prompt + generated, so the talker is conditioned on a broadcast
+mismatch (issue #5298). The thinker must stay FINAL_ONLY; only the talker
+streams.
+"""
 
 from __future__ import annotations
 
@@ -51,11 +58,10 @@ def test_thinker_forced_final_only_talker_stays_delta(serving_chat):
     assert out[1].output_kind is RequestOutputKind.DELTA
 
 
-@pytest.mark.parametrize("arch", [MINICPMO45_ARCH, "MiniCPMO55OmniForConditionalGeneration"])
-def test_typed_stages_force_thinker_final_only(serving_chat, arch):
+def test_typed_stages_force_thinker_final_only(serving_chat):
     serving_chat.engine_client = SimpleNamespace(
         stage_configs=[
-            _typed_stage(arch, "llm"),
+            _typed_stage(MINICPMO45_ARCH, "llm"),
             _typed_stage(MINICPMO45_ARCH, "tts"),
         ]
     )
@@ -66,34 +72,6 @@ def test_typed_stages_force_thinker_final_only(serving_chat, arch):
     assert out[1].output_kind is RequestOutputKind.DELTA
 
 
-@pytest.mark.parametrize(
-    ("mode", "platform", "modalities", "expected"),
-    [
-        ("turn", "npu", ["text", "audio"], RequestOutputKind.DELTA),
-        ("turn", "cuda", ["text", "audio"], RequestOutputKind.DELTA),
-        ("turn", "npu", ["audio"], RequestOutputKind.FINAL_ONLY),
-        ("turn", "cuda", ["audio"], RequestOutputKind.FINAL_ONLY),
-        ("duplex", "npu", ["text", "audio"], RequestOutputKind.FINAL_ONLY),
-        ("duplex", "cuda", ["text", "audio"], RequestOutputKind.FINAL_ONLY),
-        ("turn", "other", ["text", "audio"], RequestOutputKind.FINAL_ONLY),
-    ],
-)
-def test_turn_streams_text_with_audio(serving_chat, monkeypatch, mode, platform, modalities, expected):
-    from vllm_omni.entrypoints.openai import serving_chat as chat_module
-
-    monkeypatch.setattr(chat_module.current_omni_platform, "is_npu", lambda: platform == "npu")
-    monkeypatch.setattr(chat_module.current_omni_platform, "is_cuda", lambda: platform == "cuda")
-    serving_chat.engine_client = SimpleNamespace(
-        stage_configs=_minicpmo45_stages(),
-        model_config=SimpleNamespace(session_mode=mode),
-    )
-
-    out = serving_chat._fix_audio_stream_output_kinds(_delta_params(), modalities)
-
-    assert out[0].output_kind is expected
-    assert out[1].output_kind is RequestOutputKind.DELTA
-
-
 @pytest.mark.parametrize("modalities", [None, [], ["text"]])
 def test_non_audio_request_is_untouched(serving_chat, modalities):
     serving_chat.engine_client = SimpleNamespace(stage_configs=_minicpmo45_stages())
@@ -101,21 +79,6 @@ def test_non_audio_request_is_untouched(serving_chat, modalities):
     out = serving_chat._fix_audio_stream_output_kinds(_delta_params(), modalities)
 
     assert [p.output_kind for p in out] == [RequestOutputKind.DELTA] * 2
-
-
-def test_resolved_pipeline_overrides_architecture_defaults(serving_chat):
-    from dataclasses import replace
-
-    from vllm_omni.config.stage_config import PipelineCapabilities
-    from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
-
-    pipeline = replace(MINICPMO_4_5_PIPELINE, capabilities=PipelineCapabilities(chat_reference_audio_key="custom_ref"))
-    serving_chat.engine_client = SimpleNamespace(
-        engine=SimpleNamespace(pipeline_config=pipeline), stage_configs=_minicpmo45_stages()
-    )
-    assert serving_chat._chat_reference_audio_key() == "custom_ref"
-    out = serving_chat._fix_audio_stream_output_kinds(_delta_params(), ["text", "audio"])
-    assert out[0].output_kind is RequestOutputKind.DELTA
 
 
 def test_other_architectures_are_untouched(serving_chat):

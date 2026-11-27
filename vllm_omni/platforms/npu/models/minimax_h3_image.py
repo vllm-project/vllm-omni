@@ -5,7 +5,8 @@
 from __future__ import annotations
 
 import os
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from types import MethodType
 from typing import TYPE_CHECKING
 
@@ -13,7 +14,6 @@ import torch
 from torch import nn
 from vllm.logger import init_logger
 
-from vllm_omni.platforms.npu import npu_runtime_settings
 from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
 
 if TYPE_CHECKING:
@@ -22,6 +22,29 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+
+
+@contextmanager
+def _npu_runtime_settings(*, disable_internal_format: bool, disable_jit_compile: bool) -> Iterator[None]:
+    """Restore effective process settings after forward, including setup failures.
+
+    TorchNPU's internal-format property is write-only. Its native option getter
+    returns an empty value for the default (enabled). JIT's public getter resolves
+    the effective device-dependent default. Avoid redundant JIT writes, which
+    synchronize the device even when the mode is unchanged.
+    """
+    with ExitStack() as restore:
+        if disable_internal_format:
+            import torch_npu
+
+            previous = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") != b"disable"
+            if previous:
+                restore.callback(setattr, torch.npu.config, "allow_internal_format", previous)
+                torch.npu.config.allow_internal_format = False
+        if disable_jit_compile and not torch.npu.is_jit_compile_false():
+            restore.callback(torch.npu.set_compile_mode, jit_compile=True)
+            torch.npu.set_compile_mode(jit_compile=False)
+        yield
 
 
 def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConfig) -> None:
@@ -94,7 +117,7 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                     warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
                     restore.callback(torch.use_deterministic_algorithms, previous, warn_only=warn_only)
                     torch.use_deterministic_algorithms(True)
-                with npu_runtime_settings(
+                with _npu_runtime_settings(
                     disable_internal_format=enabled or disable_internal_format,
                     disable_jit_compile=enabled or disable_jit_compile,
                 ):

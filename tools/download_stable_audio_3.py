@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Download Stable Audio 3 (medium) and add Diffusers-style discovery files.
+"""Download Stable Audio 3 (medium) and prepare it for vLLM-Omni.
 
-Optional: vLLM-Omni now serves ``stabilityai/stable-audio-3-medium`` (and the
-``-small-music`` / ``-small-sfx`` variants) directly from the bare Hub ID or a
-plain local copy, detecting it from ``model_config.json`` (#11018). Use this
-script only if you want a local directory that also carries the two files older
-versions needed:
+The HuggingFace repo ``stabilityai/stable-audio-3-medium`` ships Stability's own
+``model_config.json`` (architecture) plus the weights, but it does NOT ship the
+two discovery files vLLM-Omni's engine needs:
 
   * ``model_index.json``     — tells the engine which registered pipeline class to
                                build (``_class_name`` -> registry key, resolved in

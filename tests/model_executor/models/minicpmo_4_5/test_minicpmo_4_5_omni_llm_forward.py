@@ -14,7 +14,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMO45OmniLLMForConditionalGeneration,
 )
-from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
+from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -32,8 +32,7 @@ def test_multimodal_runner_preserves_forwarded_token_identities(monkeypatch):
         lambda config: None,
     )
     config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(), multimodal_config=None, model_stage="llm"),
-        additional_config={},
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(), multimodal_config=None, model_stage="llm")
     )
     wrapper = MiniCPMO45OmniForConditionalGeneration(vllm_config=config)
     assert wrapper.omni_pooler_payload_include_hidden
@@ -83,7 +82,6 @@ def test_thinker_forward_returns_bare_hidden_states():
     """
     model = MiniCPMO45OmniLLMForConditionalGeneration.__new__(MiniCPMO45OmniLLMForConditionalGeneration)
     torch.nn.Module.__init__(model)
-    model.rope_row_offsets = None
     model.llm = MagicMock()
     mock_hidden_states = torch.randn(4, 4096)
     model.llm.model = MagicMock(return_value=mock_hidden_states)
@@ -104,7 +102,6 @@ def test_thinker_forward_builds_embeddings_once_when_inputs_embeds_none():
     exactly once and forwards them to self.llm.model with input_ids=None."""
     model = MiniCPMO45OmniLLMForConditionalGeneration.__new__(MiniCPMO45OmniLLMForConditionalGeneration)
     torch.nn.Module.__init__(model)
-    model.rope_row_offsets = None
     model.llm = MagicMock()
     mock_hidden_states = torch.randn(4, 4096)
     model.llm.model = MagicMock(return_value=mock_hidden_states)

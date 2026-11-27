@@ -17,6 +17,7 @@ in size. Already journaled or delivered events are outside this buffer.
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from collections import deque
 from collections.abc import Iterator
@@ -31,7 +32,6 @@ from vllm_omni.engine.duplex.events import (
     SessionClosed,
     SessionUpdated,
 )
-from vllm_omni.engine.duplex.json_utils import json_byte_len
 
 _MAX_TERMINAL_BYTES = 4096
 
@@ -135,7 +135,7 @@ class DuplexOutputBuffer:
             # directly without serializing the large string or decoding PCM.
             audio_size = len(event.delta)
             payload["delta"] = ""
-        size = audio_size + json_byte_len(payload)
+        size = audio_size + len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         with self._lock:
             if self._closed:
                 return False
@@ -325,7 +325,7 @@ class DuplexOutputBuffer:
         shutdown that already ended consumption without a session event.
         """
         if event is not None:
-            size = json_byte_len(event.to_realtime())
+            size = len(json.dumps(event.to_realtime(), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
             if size > _MAX_TERMINAL_BYTES:
                 event = replace(event, reason="close_details_exceed_output_limit", details={})
         with self._lock:

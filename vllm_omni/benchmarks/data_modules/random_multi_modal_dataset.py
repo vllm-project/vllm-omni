@@ -49,8 +49,6 @@ def process_audio(audio: Any) -> Mapping[str, Any]:
 # MultiModalDataset Implementation
 # -----------------------------------------------------------------------------
 class OmniRandomMultiModalDataset(RandomMultiModalDataset):
-    DEFAULT_VIDEO_ENCODE_FPS = 30.0
-
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
 
@@ -83,7 +81,6 @@ class OmniRandomMultiModalDataset(RandomMultiModalDataset):
     def generate_mm_item(
         self,
         mm_item_config: tuple[int, int, int],
-        video_encode_fps: float = DEFAULT_VIDEO_ENCODE_FPS,
     ) -> Mapping[str, Any]:
         """
         Create synthetic images and videos and
@@ -95,20 +92,13 @@ class OmniRandomMultiModalDataset(RandomMultiModalDataset):
         if self.map_config_to_modality(mm_item_config) == "image":
             return process_image(self.generate_synthetic_image(mm_item_config[1], mm_item_config[0]))
         elif self.map_config_to_modality(mm_item_config) == "video":
-            height, width, num_frames = mm_item_config
-            return process_video(self.generate_synthetic_video(width, height, num_frames, encode_fps=video_encode_fps))
+            return process_video(self.generate_synthetic_video(mm_item_config[1], mm_item_config[0], mm_item_config[2]))
         elif self.map_config_to_modality(mm_item_config) == "audio":
             return process_audio(self.generate_synthetic_audio(mm_item_config[1], mm_item_config[2]))
         else:
             raise ValueError(f"Invalid multimodal item configuration: {mm_item_config}")
 
-    def generate_synthetic_video(
-        self,
-        width: int,
-        height: int,
-        num_frames: int,
-        encode_fps: float = DEFAULT_VIDEO_ENCODE_FPS,
-    ) -> dict[str, bytes]:
+    def generate_synthetic_video(self, width: int, height: int, num_frames: int) -> Any:
         """Generate synthetic video with random values."""
         import imageio
 
@@ -121,7 +111,7 @@ class OmniRandomMultiModalDataset(RandomMultiModalDataset):
         buffer = io.BytesIO()
         writer_kwargs = {
             "format": "mp4",
-            "fps": encode_fps,
+            "fps": 30,
             "codec": "libx264",
             "quality": 7,
             "pixelformat": "yuv420p",

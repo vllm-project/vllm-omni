@@ -19,9 +19,7 @@ import pytest
 from vllm_omni.benchmarks.duplex import omni_duplex_eval_runner as runner
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_dataset import DuplexSample
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import PreparedSample
-from vllm_omni.clients import duplex as duplex_client
-from vllm_omni.clients.duplex import PCM16_SAMPLE_RATE
-from vllm_omni.clients.realtime import RealtimeDuplexClient, RealtimeEventCollector
+from vllm_omni.experimental.fullduplex.client import RealtimeDuplexClient, RealtimeEventCollector
 
 pytestmark = [pytest.mark.core_model, pytest.mark.benchmark, pytest.mark.cpu]
 
@@ -67,9 +65,6 @@ class _RecordingClient:
             await self.commit_gate.wait()
         await asyncio.sleep(0.01)
         self.calls.append(("commit", None))
-
-    def receipt(self, end_us: int, decision: str) -> None:
-        self.events.add({"type": "input_audio_buffer.unit_done", "audio_end_us": end_us, "decision": decision})
 
     async def append_silence(self, duration_ms: int) -> None:
         if self.fail_appends:
@@ -169,7 +164,7 @@ async def test_padding_works_against_the_real_client() -> None:
     first = sent[0]
     assert first["type"] == "input_audio_buffer.append"
     assert first["input_audio_format"] == "pcm16"
-    assert first["sample_rate_hz"] == PCM16_SAMPLE_RATE
+    assert first["sample_rate_hz"] == runner.PCM16_SAMPLE_RATE
     assert first["duration_ms"] == 20
     assert first["audio_end_ms"] == 20
     assert base64.b64decode(first["audio"]) == bytes(640)  # 20 ms of zeroed PCM16
@@ -184,8 +179,8 @@ async def test_sample_pads_only_after_its_commit(monkeypatch, tmp_path) -> None:
         created.append(client)
         return client
 
-    monkeypatch.setattr("vllm_omni.clients.realtime.RealtimeDuplexClient", client_factory)
-    monkeypatch.setattr(duplex_client, "wait_for_condition", _instant_wait)
+    monkeypatch.setattr(runner, "RealtimeDuplexClient", client_factory)
+    monkeypatch.setattr(runner, "wait_for", _instant_wait)
 
     await runner.generate_sample(
         _sample(),
@@ -200,7 +195,7 @@ async def test_sample_pads_only_after_its_commit(monkeypatch, tmp_path) -> None:
     assert calls[0] == ("commit", None)
     # The padding period comes from the session's negotiated chunk period,
     # not from the test: only its shape is pinned here.
-    assert calls[1:] and all(call[0] == "append_silence" and call[1] is not None and call[1] > 0 for call in calls[1:])
+    assert calls[1:] and all(call[0] == "append_silence" and call[1] > 0 for call in calls[1:])
 
 
 async def test_padding_stops_when_the_drain_finishes() -> None:
@@ -268,8 +263,8 @@ async def test_stalled_input_is_bounded_and_the_sample_still_lands(monkeypatch, 
         created.append(client)
         return client
 
-    monkeypatch.setattr("vllm_omni.clients.realtime.RealtimeDuplexClient", client_factory)
-    monkeypatch.setattr(duplex_client, "wait_for_condition", _instant_wait)
+    monkeypatch.setattr(runner, "RealtimeDuplexClient", client_factory)
+    monkeypatch.setattr(runner, "wait_for", _instant_wait)
 
     result = await asyncio.wait_for(
         runner.generate_sample(
@@ -288,47 +283,3 @@ async def test_stalled_input_is_bounded_and_the_sample_still_lands(monkeypatch, 
     assert result.metadata["response_done"] is True
     assert result.metadata["input_timeout"] in result.error
     assert result.output.exists()  # the sample still lands its artifacts
-
-
-async def _wait_for_pads(client, count):
-    while len(client.calls) < count:
-        await asyncio.sleep(0.01)
-
-
-async def test_receipts_bound_silence_while_source_audio_is_queued():
-    client = _RecordingClient()
-    stop = asyncio.Event()
-    task = asyncio.create_task(runner._pad_silence_until_stopped(client, 20, stop, clip_units=3))
-    try:
-        await asyncio.wait_for(_wait_for_pads(client, 2), timeout=1)
-        assert len(client.calls) == 2
-        client.receipt(60_000, "listen")
-        await asyncio.sleep(0.1)
-        assert len(client.calls) == 2
-        client.receipt(79_937, "speak")
-        await asyncio.wait_for(_wait_for_pads(client, 3), timeout=1)
-        assert len(client.calls) == 3
-    finally:
-        stop.set()
-        await asyncio.wait_for(task, timeout=1)
-
-
-async def test_receipts_probe_after_dropped_overlap_and_partial_tail(monkeypatch):
-    monkeypatch.setattr(runner, "_RECEIPT_STALL_S", 0.15)
-    client = _RecordingClient()
-    stop = asyncio.Event()
-    for end in (139_937, 159_937, 179_937):
-        client.receipt(end, "listen")
-    task = asyncio.create_task(runner._pad_silence_until_stopped(client, 20, stop, clip_units=10))
-
-    try:
-        await asyncio.wait_for(_wait_for_pads(client, 3), timeout=2)
-        monkeypatch.setattr(runner, "_RECEIPT_STALL_S", 10)
-        for count, end in enumerate((199_937, 219_937, 239_937, 259_937), start=4):
-            client.receipt(end, "speak")
-            await asyncio.wait_for(_wait_for_pads(client, count), timeout=1)
-        await asyncio.sleep(0.1)
-        assert len(client.calls) == 7
-    finally:
-        stop.set()
-        await asyncio.wait_for(task, timeout=1)

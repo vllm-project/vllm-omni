@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -33,6 +34,10 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionType
+from vllm.v1.outputs import SamplerOutput
+
+if TYPE_CHECKING:
+    from vllm.v1.sample.metadata import SamplingMetadata
 
 logger = init_logger(__name__)
 
@@ -266,12 +271,6 @@ class Qwen2Model(nn.Module):
         self.quant_config = quant_config
         self.vocab_size = config.vocab_size
 
-        # The Talker embeds codec ids in the thinker's width (`embedding_size`) and projects them to the
-        # LM width. Keep this projection inside the compiled region: outside it, its freshly allocated
-        # output would be the first PIECEWISE CUDA graph's input, and graph replay does not check or
-        # copy inputs, so an address that changed since capture silently reads stale memory.
-        self.thinker_to_talker_proj = nn.Linear(config.embedding_size, config.hidden_size)
-
         if get_pp_group().is_first_rank or (config.tie_word_embeddings and get_pp_group().is_last_rank):
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
@@ -318,7 +317,6 @@ class Qwen2Model(nn.Module):
                 hidden_states = inputs_embeds
             else:
                 hidden_states = self.embed_input_ids(input_ids)
-            hidden_states = self.thinker_to_talker_proj(hidden_states)
             residual = None
         else:
             assert intermediate_tensors is not None
@@ -440,6 +438,17 @@ class Qwen2ForCausalLM(nn.Module, SupportsLoRA, SupportsPP):
     ) -> torch.Tensor | None:
         logits = self.logits_processor(self.lm_head, hidden_states)
         return logits
+
+    def sample(
+        self,
+        logits: torch.Tensor,
+        sampling_metadata: SamplingMetadata,
+    ) -> SamplerOutput | None:
+        from vllm.v1.sample.sampler import Sampler
+
+        self.sampler = Sampler()
+        next_tokens = self.sampler(logits, sampling_metadata)
+        return next_tokens
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)

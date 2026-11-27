@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
@@ -56,8 +55,6 @@ def server_arguments(settings: dict[str, Any]) -> list[str]:
     return [
         "--deploy-config",
         str(ROOT / settings["deploy_config"]),
-        "--stage-overrides",
-        json.dumps({"0": {"lingbot_profile": settings["lingbot_profile"]}}),
         "--init-timeout",
         timeout,
         "--stage-init-timeout",
@@ -131,19 +128,6 @@ def checked_assets(settings: dict[str, Any]) -> tuple[Path, dict[str, Path]]:
 
 
 def _capture(model: Path, destination: Path, settings: dict[str, Any]) -> None:
-    from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
-
-    deploy = load_deploy_config(ROOT / settings["deploy_config"])
-    (stage,) = _apply_platform_overrides(
-        deploy, platform=settings["platform"], cli_overrides={"stage_0_lingbot_profile": settings["lingbot_profile"]}
-    ).stages
-    config = stage.engine_extras["model_config"]
-    height, width = config["ar_diffusion_height"], config["ar_diffusion_width"]
-    if (height, width) != (settings["height"], settings["width"]):
-        raise RegressionError("Precision workload geometry differs from the deployment")
-    dtype = stage.engine_extras.get("dtype", deploy.dtype)
-    if dtype != "bfloat16" or settings["precision"] != dtype:
-        raise RegressionError("The fixed Wan VAE precision baseline requires a bfloat16 deployment")
     subprocess.run(
         [
             sys.executable,
@@ -153,9 +137,9 @@ def _capture(model: Path, destination: Path, settings: dict[str, Any]) -> None:
             "--output",
             str(destination),
             "--height",
-            str(height),
+            str(settings["height"]),
             "--width",
-            str(width),
+            str(settings["width"]),
         ],
         check=True,
         timeout=settings["precision_timeout_s"],
@@ -167,13 +151,12 @@ def _capture(model: Path, destination: Path, settings: dict[str, Any]) -> None:
 def hardware_contract(settings):
     from vllm_omni.platforms import current_omni_platform as platform
 
-    generation_platform = "rocm" if platform.is_rocm() else platform.device_type
-    if generation_platform != settings["platform"] or platform.get_device_count() != settings["dies"]:
+    if platform.device_type != settings["platform"] or platform.get_device_count() != settings["dies"]:
         raise RegressionError("Wrong platform or visible device count")
     from tests.e2e.accuracy.lingbot_world.prepare import inference_runtime_metadata
 
     return {
-        "platform": generation_platform,
+        "platform": platform.device_type,
         "cards": settings["cards"],
         "dies": settings["dies"],
         "devices": [

@@ -14,7 +14,6 @@ from collections.abc import Mapping
 
 from vllm_omni.model_executor.common.audio.pcm import (
     decode_pcm_f32le_base64,
-    decode_pcm_f32le_bytes,
     pcm_f32le_sample_count,
 )
 
@@ -33,7 +32,6 @@ def decode_pcm_f32le_payload(
     exact_samples: int | None = None,
     model: str = "duplex",
     check_finite: bool = True,
-    allow_raw_bytes: bool = False,
 ) -> bytes:
     """Raw PCM of one append that must be ``pcm_f32le`` at ``sample_rate_hz``.
 
@@ -47,11 +45,7 @@ def decode_pcm_f32le_payload(
         raise ValueError(f"{model} duplex append format must be pcm_f32le")
     if payload.get("sample_rate_hz") != sample_rate_hz:
         raise ValueError(f"{model} duplex append sample_rate_hz must be {sample_rate_hz}")
-    audio = payload_audio(payload)
-    if allow_raw_bytes and isinstance(audio, (bytes, bytearray, memoryview)):
-        raw = decode_pcm_f32le_bytes(audio, model=model, check_finite=check_finite)
-    else:
-        raw = decode_pcm_f32le_base64(audio, model=model, check_finite=check_finite)
+    raw = decode_pcm_f32le_base64(payload_audio(payload), model=model, check_finite=check_finite)
     if exact_samples is not None and pcm_f32le_sample_count(raw) != exact_samples:
         raise ValueError(f"{model} duplex append must contain exactly {exact_samples} samples")
     return raw
@@ -61,13 +55,8 @@ def payload_sample_count(payload: object) -> int | None:
     """Sample count of a ``pcm_f32le`` append, or ``None`` when it is not one (lenient, for budgeting)."""
     if not isinstance(payload, Mapping) or payload.get("format") != "pcm_f32le":
         return None
-    audio = payload_audio(payload)
     try:
-        raw = (
-            decode_pcm_f32le_bytes(audio)
-            if isinstance(audio, (bytes, bytearray, memoryview))
-            else decode_pcm_f32le_base64(audio)
-        )
+        raw = decode_pcm_f32le_base64(payload_audio(payload))
     except ValueError:
         return None
     return pcm_f32le_sample_count(raw)

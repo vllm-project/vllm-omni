@@ -45,7 +45,6 @@ from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field, ValidationError
 from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
-from vllm.sampling_params import RequestOutputKind
 
 from vllm_omni.entrypoints.openai import video_stream_envs
 from vllm_omni.entrypoints.openai.stage_params import to_sampling_params_list
@@ -977,15 +976,7 @@ class OmniStreamingVideoHandler:
             selected_metadata = [frame_metadata[index] for index in frame_indices] if frame_metadata else []
             model_selected_ts_ms = _time.monotonic() * 1000
 
-            interrupted = interrupt_event.is_set()
-
-            def _is_interrupted() -> bool:
-                nonlocal interrupted
-                if interrupt_event.is_set():
-                    interrupted = True
-                return interrupted
-
-            if not _is_interrupted():
+            if not interrupt_event.is_set():
                 await websocket.send_json({"type": "response.start"})
             text_parts: list[str] = []
             text_done_sent = False
@@ -993,11 +984,8 @@ class OmniStreamingVideoHandler:
             # Count emitted tensors only to identify the first audio emission.
             # Default and explicit sampling parameters use DELTA audio outputs.
             audio_chunks_drained = 0
-            cumulative_text = {
-                stage_id: ""
-                for stage_id, constraints in enumerate(getattr(engine_client, "sampling_constraints_list", ()))
-                if constraints.get("output_kind") == RequestOutputKind.CUMULATIVE
-            }
+            previous_text = ""
+            interrupted = False
             frames_consumed_sent = False
             t_start = _time.monotonic()
             t_first_text = None
@@ -1022,7 +1010,7 @@ class OmniStreamingVideoHandler:
 
                 async for output in result_gen:
                     # Soft interrupt: drain without sending
-                    if interrupted or interrupt_event.is_set():
+                    if interrupt_event.is_set():
                         if not interrupted:
                             logger.info("Generation interrupted — draining")
                             interrupted = True
@@ -1057,9 +1045,6 @@ class OmniStreamingVideoHandler:
                             }
                         )
                         frames_consumed_sent = True
-                        if _is_interrupted():
-                            logger.info("Generation interrupted — draining")
-                            continue
 
                     out_type = getattr(output, "final_output_type", "text")
 
@@ -1068,9 +1053,6 @@ class OmniStreamingVideoHandler:
                             full_text = "".join(text_parts)
                             await websocket.send_json({"type": "response.text.done", "text": full_text})
                             text_done_sent = True
-                            if _is_interrupted():
-                                logger.info("Generation interrupted — draining")
-                                continue
 
                         if t_first_audio is None:
                             t_first_audio = _time.monotonic()
@@ -1096,7 +1078,10 @@ class OmniStreamingVideoHandler:
                                 else:
                                     audio_tail_tensors.append(audio_data)
                     else:
-                        delta_text = self._extract_text_delta(output, cumulative_text)
+                        delta_text, previous_text = self._extract_text_delta(
+                            output,
+                            previous_text,
+                        )
                         if delta_text:
                             if t_first_text is None:
                                 t_first_text = _time.monotonic()
@@ -1104,12 +1089,12 @@ class OmniStreamingVideoHandler:
                             if streaming:
                                 await websocket.send_json({"type": "response.text.delta", "delta": delta_text})
 
-                if not _is_interrupted() and not text_done_sent:
+                if not text_done_sent:
                     full_text = "".join(text_parts)
                     await websocket.send_json({"type": "response.text.done", "text": full_text})
                     text_done_sent = True
 
-                if not _is_interrupted() and not streaming and audio_tail_tensors:
+                if not streaming and audio_tail_tensors:
                     try:
                         coalesced = audio_tail_tensors[0]
                         if len(audio_tail_tensors) != 1:
@@ -1121,7 +1106,7 @@ class OmniStreamingVideoHandler:
                             new_drained=len(audio_tail_tensors),
                             is_first=True,
                         )
-                        if b64 and not _is_interrupted():
+                        if b64:
                             await websocket.send_json(
                                 {
                                     "type": "response.output_audio.delta",
@@ -1132,12 +1117,11 @@ class OmniStreamingVideoHandler:
                     except Exception:
                         logger.exception("Failed to coalesce off-path audio")
 
-                if not _is_interrupted() and audio_chunk_count > 0:
+                if audio_chunk_count > 0:
                     await websocket.send_json({"type": "response.output_audio.done"})
 
-                if not _is_interrupted():
-                    response_text = "".join(text_parts)
-                    self.on_turn_complete(message_history, user_message, response_text)
+                response_text = "".join(text_parts)
+                self.on_turn_complete(message_history, user_message, response_text)
 
                 t_end = _time.monotonic()
                 logger.info(
@@ -1153,7 +1137,7 @@ class OmniStreamingVideoHandler:
                 logger.exception("Engine query failed")
                 await self._send_error(websocket, "Query processing failed")
 
-            if not text_done_sent and not _is_interrupted():
+            if not text_done_sent and not interrupt_event.is_set():
                 full_text = "".join(text_parts)
                 await websocket.send_json({"type": "response.text.done", "text": full_text})
 
@@ -1304,25 +1288,29 @@ class OmniStreamingVideoHandler:
         return resp.audio_data
 
     @staticmethod
-    def _extract_text_delta(result: OmniRequestOutput, cumulative_text: dict[int, str]) -> str:
-        """Only stages constrained to cumulative output need a previous snapshot."""
+    def _extract_text_delta(
+        result: OmniRequestOutput,
+        previous_text: str,
+    ) -> tuple[str, str]:
+        """Extract incremental text delta from OmniRequestOutput."""
         if result.final_output_type != "text":
-            return ""
+            return "", previous_text
 
-        outputs = getattr(result, "outputs", None)
+        request_output = result
+        if request_output is None:
+            return "", previous_text
+
+        outputs = getattr(request_output, "outputs", None)
         if not isinstance(outputs, list) or not outputs:
-            return ""
+            return "", previous_text
 
         text = getattr(outputs[0], "text", None)
         if not isinstance(text, str) or not text:
-            return ""
+            return "", previous_text
 
-        stage_id = result.stage_id or 0
-        if stage_id not in cumulative_text:
-            return text
-        previous = cumulative_text[stage_id]
-        cumulative_text[stage_id] = text
-        return text.removeprefix(previous)
+        if text.startswith(previous_text):
+            return text[len(previous_text) :], text
+        return text, text
 
     # ------------------------------------------------------------------
     # Incremental prefill (context warmup)

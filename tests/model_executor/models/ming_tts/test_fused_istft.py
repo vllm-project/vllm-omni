@@ -27,7 +27,6 @@ def _assert_outputs_close(actual, expected):
             torch.testing.assert_close(value, reference, atol=5e-7, rtol=1e-5)
 
 
-@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("hop", [4, 320, 882])
@@ -57,7 +56,6 @@ def test_fused_istft_matches_native(hop, window_dtype, batch, frames, mode, monk
         torch.testing.assert_close(window, saved_window, rtol=0, atol=0)
 
 
-@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("hop", [320, 882])
@@ -87,7 +85,6 @@ def test_fused_istft_streaming_state(hop, window_dtype):
             torch.testing.assert_close(output, module.forward_native(spec)[0], atol=5e-7, rtol=1e-5)
 
 
-@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("invalid", [False, True])
@@ -105,7 +102,6 @@ def test_fused_istft_silence_and_invalid_envelope(invalid):
         assert torch.count_nonzero(module(spec)[0]) == 0
 
 
-@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("invalid", [False, True])
@@ -127,7 +123,6 @@ def test_fused_istft_deferred_envelope_check(invalid):
             _assert_outputs_close(output, expected)
 
 
-@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @torch.inference_mode()
@@ -185,7 +180,6 @@ def test_istft_autograd_fallback(padding, device, monkeypatch):
     assert spec.grad is not None and torch.isfinite(spec.grad).all()
 
 
-@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize(

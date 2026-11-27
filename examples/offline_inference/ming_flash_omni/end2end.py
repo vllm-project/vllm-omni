@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Partial example cases are referred from
 # https://github.com/inclusionAI/Ming/blob/3954fcb880ff5e61ff128bcf7f1ec344d46a6fe3/cookbook.ipynb
 import os
-from collections.abc import Iterable
-from contextlib import closing
+import time
 from typing import NamedTuple
 
 import numpy as np
@@ -21,11 +20,9 @@ from vllm.multimodal.media.audio import load_audio
 
 import vllm_omni
 from vllm_omni.entrypoints.omni import Omni
-from vllm_omni.outputs import OmniRequestOutput
 
 # Imports the processor also registers itself
 from vllm_omni.transformers_utils.processors.ming import MingFlashOmniProcessor  # noqa: F401
-from vllm_omni.utils.profiler import profile_generation
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
 SEED = 42
@@ -308,6 +305,7 @@ def main(args):
     omni_kwargs = vars(args).copy()
     # override CLI --model with derived model_name
     omni_kwargs["model"] = MODEL_NAME
+    omni = Omni(**omni_kwargs)
 
     # Thinker sampling params
     thinker_sampling_params = SamplingParams(
@@ -325,6 +323,9 @@ def main(args):
         max_tokens=1,
     )
     all_sampling_params = [thinker_sampling_params, talker_sampling_params]
+    # Match sampling params to the number of configured stages
+    # (thinker-only yaml → 1, thinker+talker yaml → 2).
+    sampling_params_list = all_sampling_params[: omni.num_stages]
 
     prompts = [query_result.inputs for _ in range(args.num_prompts)]
 
@@ -333,24 +334,21 @@ def main(args):
         for prompt in prompts:
             prompt["modalities"] = output_modalities
 
+    total_requests = len(prompts)
+    processed_count = 0
     print(f"Query type: {args.query_type}")
-    print(f"Number of prompts: {len(prompts)}")
+    print(f"Number of prompts: {total_requests}")
 
     output_dir = args.output_dir
     os.makedirs(output_dir, exist_ok=True)
 
-    with closing(Omni(**omni_kwargs)) as omni:
-        sampling_params_list = all_sampling_params[: omni.num_stages]
-        with profile_generation(omni, enabled=args.enable_profiler, stages=args.profiler_stages):
-            failures = _save_outputs(omni.generate(prompts, sampling_params_list), output_dir)
-    if failures:
-        raise OSError(f"Failed writing {len(failures)} output file(s): {'; '.join(failures)}")
+    profiler_enabled = args.enable_profiler
+    if profiler_enabled:
+        omni.start_profile(stages=args.profiler_stages)
 
-
-def _save_outputs(outputs: Iterable[OmniRequestOutput], output_dir: str) -> list[str]:
-    failures: list[str] = []
-    for output in outputs:
-        if output.final_output_type == "text":
+    for stage_outputs in omni.generate(prompts, sampling_params_list):
+        output = stage_outputs
+        if stage_outputs.final_output_type == "text":
             request_id = output.request_id
             text_output = output.outputs[0].text
             lines = []
@@ -368,30 +366,33 @@ def _save_outputs(outputs: Iterable[OmniRequestOutput], output_dir: str) -> list
                 print(f"Request ID: {request_id}, text saved to {out_txt}")
             except Exception as e:
                 print(f"Failed to write output file {out_txt}: {e}")
-                failures.append(f"{out_txt}: {e}")
 
-        elif output.final_output_type == "audio":
+        elif stage_outputs.final_output_type == "audio":
             request_id = output.request_id
             mm = output.outputs[0].multimodal_output
-            if not mm or "audio" not in mm:
-                print(f"Request ID: {request_id}, produced no audio to save")
-                continue
-            audio = mm["audio"]
-            sr_raw = mm.get("sr", 44100)
-            sample_rate = int(sr_raw.item() if hasattr(sr_raw, "item") else sr_raw)
-            audio_numpy = audio.float().squeeze().cpu().numpy()
-            output_wav = os.path.join(output_dir, f"{request_id}.wav")
-            try:
+            if mm and "audio" in mm:
+                audio = mm["audio"]
+                sr_raw = mm.get("sr", 44100)
+                sample_rate = int(sr_raw.item() if hasattr(sr_raw, "item") else sr_raw)
+                audio_numpy = audio.float().squeeze().cpu().numpy()
+                output_wav = os.path.join(output_dir, f"{request_id}.wav")
                 sf.write(output_wav, audio_numpy, samplerate=sample_rate, format="WAV")
-            except (OSError, sf.LibsndfileError) as error:
-                print(f"Failed writing audio file {output_wav}: {error}")
-                failures.append(f"{output_wav}: {error}")
-                continue
-            print(
-                f"Request ID: {request_id}, audio saved to {output_wav} "
-                f"({len(audio_numpy) / sample_rate:.2f}s, {sample_rate}Hz)"
-            )
-    return failures
+                print(
+                    f"Request ID: {request_id}, audio saved to {output_wav} "
+                    f"({len(audio_numpy) / sample_rate:.2f}s, {sample_rate}Hz)"
+                )
+
+        processed_count += 1
+        if profiler_enabled and processed_count >= total_requests:
+            print(f"[Info] Processed {processed_count}/{total_requests}. Stopping profiler inside active loop...")
+            # Stop the profiler while workers are still alive
+            omni.stop_profile(stages=args.profiler_stages)
+
+            print("[Info] Waiting 30s for workers to write trace files to disk...")
+            time.sleep(30)
+            print("[Info] Trace export wait time finished.")
+
+    omni.close()
 
 
 def parse_args():

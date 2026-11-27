@@ -78,92 +78,9 @@ flag alone does not establish support for every DiT model or backend.
 3. `update_weights(update_info)` receives one chunk; this call may repeat.
 4. `finish_weight_update()` completes loading before generation resumes.
 
-One publisher owns the session. A named start reserves an `update_id` before
-the first RPC. Each chunk must carry that ID in `update_info`. The frontend
-checks ownership and removes the ID before forwarding the backend payload.
-This check also covers merged LoRA chunks. On the `AsyncOmni` path the
-frontend alone enforces chunk ownership so that IPC and NCCL receive only
-their transport fields. Direct callers of the merged LoRA engine can pass
-`update_id` to enable its worker-side check.
-Finish and abort must carry the same ID at the top level.
-Legacy clients can still omit the ID throughout. They must serialize requests
-and drain outstanding chunks before retrying.
-
-The frontend uses deployment configuration to include subprocess diffusion
-stages even when a client is offline. A missing replica before start returns
-HTTP 503 without reserving a session. Retry when all replicas are available.
-The frontend records the participating replicas and their managed EngineCores
-at start. For every weight RPC, including start and abort, the LLM stage pool
-collects one result per managed EngineCore and checks each result against the
-configured worker world size before combining replies. This detects a missing
-engine even if it is absent from both start and cleanup. A successful worker
-method can return `None`. Empty replies, explicit rejection, an error on any
-rank, or a changed participant set prevent publication. Replaying a committed
-finish with a different target version returns HTTP 409.
-
-An IPC session needs at least one acknowledged chunk with a tensor name.
-Packed continuations can carry bytes without starting another tensor.
-If no chunk named a tensor, the frontend returns HTTP 409 before dispatching
-the finish RPC. The session remains active and inference stays blocked.
-The owner can send the intended weights and retry finish, or abort and
-check the recovery status.
-
-Within one frontend lifetime, each version identifies a single publication.
-The frontend remembers the initial version and all versions published by
-named and anonymous sessions. Automatic assignment skips used versions.
-An explicit conflict returns HTTP 409 before the finish RPC. Since chunks
-may already have modified live weights, the session stays active and
-inference stays blocked until the owner finishes with a fresh version or
-aborts and follows the recovery protocol. A matching committed retry still
-returns the original receipt. Retaining each published version and named
-receipt prevents stale retries from being accepted as new updates. The
-frontend also remembers aborted IDs so a delayed start cannot reopen them.
-With no active session, aborting a committed ID returns `COMMITTED` and
-`aborted: false`. The original receipt version is `committed_weight_version`.
-The current model version remains `weight_version`. Memory use grows linearly
-with publications and aborted IDs and resets on frontend restart.
-
-Each transfer RPC has a 300-second deadline. Abort has a separate 30-second
-deadline. Both limits apply to the frontend wait, the EngineCore utility
-call and the collective RPC. A worker rejection can leave the previous
-version usable if every worker confirms that abort left it intact.
-After a timeout, a worker can still be writing. Even a clean abort cannot
-prove that the model will stay unchanged, so the frontend requires recovery.
-
-Abort distinguishes three worker results. `True` confirms untouched weights,
-`False` rejects the session ID, and `None` means the worker cannot establish
-that the weights are intact. A rejected abort preserves the frontend owner
-and blocks further writes. A failed chunk clears the active attempt. Unless
-every worker confirms a clean abort, the engine requires recreation. A lost
-finish reply always requires recreation because some workers may have committed.
-Recovery wakes paused requests so they can fail immediately. Sleep and LoRA
-changes are refused during a transfer or while recovery is required.
-
 AR workers inherit upstream worker methods. Diffusion workers expose the same
 methods and delegate to upstream WTE, with guards against invalid call ordering.
-A pipeline can explicitly set `supports_inplace_weight_reload = True` to load
-unpacked dense chunks directly. Packed transfers and merged adapters still
-use the engine's start and finish methods to validate the transfer.
 The trainer must quiesce generation for the entire update session.
-
-With duplex sessions the quiesce has a sequence, because a session that appended
-data samples from the weights its KV was computed under:
-
-1. Stop opening sessions and close the open ones.
-2. Wait until `DuplexOmni.duplex_weight_sync_state()["sessions"]` is empty.
-3. `start_weight_update()`.
-4. `update_weights(update_info)` once per chunk.
-5. `finish_weight_update()`.
-6. Resume.
-
-`DuplexOmni` enforces it: steps 3 to 5 and `add_lora` / `remove_lora` raise
-`weight_sync_sessions_open` while a session that appended data is open. Once
-`start_weight_update()` succeeds, new session input is refused with
-`weight_sync_in_progress` and `add_lora` / `remove_lora` wait until
-`finish_weight_update()` succeeds. The fence is
-in-process only, and `pause_generation` holds `generate()` but reaches no duplex
-session, so an adapter's `abort_all_requests` does not fence sessions either; see
-[Training readiness](duplex_action_capture.md#training-readiness).
 
 The WTE is constructed after the active pipeline is loaded. Custom pipeline
 replacement closes the previous engine and binds a new one to the replacement
@@ -179,12 +96,6 @@ Dense updates are not transactional. A failed chunk can leave partially updated 
 meta tensors; resetting the target does not roll back model values. Stop training
 and recreate the rollout after a failed update. There is no automatic rollback
 or atomic commit across stages.
-
-A duplex engine refuses session input with `weight_sync_in_progress` and
-LoRA changes with `weight_sync_dirty` after a failed write. A confirmed
-non-mutating abort releases the fence. When `requires_recovery` is true,
-recreate the engine before resuming. Replaying a committed update ID returns
-the original receipt without opening another session.
 
 ## Merged adapter sessions
 
@@ -214,26 +125,17 @@ second vote succeeds. Recoverable copy failures roll back every rank. Device los
 or a failed rollback requires recreating the engine. This guarantee is scoped to
 one stage's worker group, not a transaction across independently executing stages.
 
-Pristine base snapshots remain host-resident for the bank's lifetime (so level-1
-sleep cannot strand them in HBM) and are released on adapter removal, manager
-shutdown, or a full-base update. Prepared values park on device when free HBM
-meets the provisional `2 * M + 4 GiB` headroom threshold and on host otherwise,
-reusing one fp32 merge scratch, one fp32 delta scratch, and one cast scratch per
-device. Pinned host
-allocations fall back from a single arena to chunked pinned buffers and then to
-pageable host memory with a warning rather than failing a sync. Set
-`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in `omni_lora_ipc` worker
-processes to avoid caching-allocator fragmentation; workers warn once at
-construction when it is inactive. A dense session restores and discards the old
-bank before upstream reload; the next adapter update snapshots the new base.
-Dense-update failure retains upstream's nontransactional semantics. Inference
-weight offloading and HSDP are unsupported.
+Snapshots remain resident on their original device and are released on adapter
+removal, manager shutdown, or a full-base update. A dense session restores and
+discards the old bank before upstream reload; the next adapter update snapshots
+the new base. Dense-update failure retains upstream's nontransactional semantics.
+Inference weight offloading and HSDP are unsupported. Level-1 sleep leaves the
+bank resident while the original live weights use the normal weights pool.
 
-Both halves of `omni_lora_ipc` live in `vllm_omni/lora/weight_transfer.py`
-(`MergedLoRAIPCWeightTransferEngine` and `MergedLoRAIPCTrainerWeightTransferEngine`,
-registered in upstream's worker and trainer factories), paired with the
-msgspec-safe IPC handle codec in `vllm_omni/lora/ipc_wire.py`. Legacy raw-tuple
-and pickled IPC payloads remain accepted by `MergedLoRAIPCUpdateInfo`.
+The steady-state bank holds one extra copy of targeted weights. Preparation and
+rollback also require temporary dense copies plus fp32 per-layer arithmetic.
+Measure peak memory on the intended TP topology before using this in training.
+No throughput or memory improvement is claimed without an end-to-end benchmark.
 
 ## Configuration and routing
 
@@ -271,8 +173,6 @@ POST /init_weight_transfer_engine   {"init_info": <backend handshake>}
 POST /start_weight_update
 POST /update_weights                {"update_info": <backend payload>}
 POST /finish_weight_update
-POST /abort_weight_update
-GET  /get_weight_version
 ```
 
 The HTTP layer passes payloads to the engine. Invalid JSON, non-object request
@@ -305,5 +205,4 @@ full OpenAI server CLI startup or HTTP generation.
 | `diffusion/model_loader/diffusers_loader.py` | Metadata capture during model construction |
 | `diffusion/worker/diffusion_worker.py` | WTE lifecycle and active pipeline binding |
 | `entrypoints/async_omni.py` | Stage selection and error propagation |
-| `entrypoints/duplex_omni.py`, `engine/duplex/session/weight_sync_fence.py` | Session weight-sync fence over the duplex entry points |
 | `entrypoints/serve/weight_transfer_api.py` | HTTP control routes |

@@ -47,11 +47,7 @@ def run_accuracy(settings, data, suite):
             f"bench-{suite}.json",
         ]
         if suite != "precision":
-            from tests.e2e.accuracy.lingbot_world.prepare import (
-                evaluator_cache_key,
-                evaluator_requirements,
-                prepare_evaluators,
-            )
+            from tests.e2e.accuracy.lingbot_world.prepare import evaluator_cache_key, prepare_evaluators
 
             evaluator_root = Path(
                 os.environ.get(
@@ -71,7 +67,7 @@ def run_accuracy(settings, data, suite):
                     "--realtime-video-evaluator-python",
                     str(python),
                     "--realtime-video-evaluator-requirements",
-                    str(evaluator_requirements()),
+                    str(ROOT / "requirements/video-quality.txt"),
                 ]
             )
         report = bench_serve(build_serve_args(arguments))["realtime_video_evaluation"]

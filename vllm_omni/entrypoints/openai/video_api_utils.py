@@ -25,6 +25,8 @@ See ``openai/README.md`` and ``video/README.md`` (utils vs helpers, no overlap).
 
 from __future__ import annotations
 
+import base64
+import binascii
 import os
 import tempfile
 import threading
@@ -37,7 +39,6 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 import httpx
 import numpy as np
-import pybase64 as base64
 import torch
 from PIL import Image, UnidentifiedImageError
 from vllm import envs
@@ -51,13 +52,6 @@ from vllm.multimodal.video import (
 )
 
 from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
-from vllm_omni.entrypoints.openai.media_input import (
-    MAX_AUDIO_INPUT_BYTES,
-    MAX_IMAGE_INPUT_BYTES,
-    MAX_VIDEO_INPUT_BYTES,
-    decode_base64_media,
-    download_media_bytes,
-)
 from vllm_omni.entrypoints.openai.protocol.videos import (
     FileImageReference,
     FileVideoReference,
@@ -283,7 +277,10 @@ def _decode_base64_image(input_reference: str, *, source: str) -> Image.Image:
         else:
             b64_data = input_reference
 
-        image_bytes = decode_base64_media(b64_data, max_bytes=MAX_IMAGE_INPUT_BYTES, source=source)
+        try:
+            image_bytes = base64.b64decode(b64_data)
+        except (binascii.Error, ValueError) as exc:  # pragma: no cover - malformed base64
+            raise InvalidInputReferenceError(f"Invalid {source}: image data is not valid base64.") from exc
         return _decode_image_bytes(image_bytes, source=source)
     raise InvalidInputReferenceError(f"Invalid {source}: image data is empty.")
 
@@ -294,25 +291,24 @@ async def decode_image_url(image_url: str) -> Image.Image:
 
     if image_url.startswith(("http://", "https://")):
         allow_redirects = envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS
-        try:
-            image_bytes = await download_media_bytes(
-                image_url,
-                max_bytes=MAX_IMAGE_INPUT_BYTES,
-                source="image_reference.image_url",
-                follow_redirects=allow_redirects,
-            )
-        except httpx.HTTPStatusError as exc:
-            if exc.response.has_redirect_location and not allow_redirects:
+        async with httpx.AsyncClient(timeout=60, follow_redirects=allow_redirects) as client:
+            try:
+                response = await client.get(image_url)
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                if exc.response.has_redirect_location and not allow_redirects:
+                    raise InvalidInputReferenceError(
+                        "Invalid image_reference.image_url: redirect response was rejected because "
+                        "VLLM_MEDIA_URL_ALLOW_REDIRECTS is disabled."
+                    ) from exc
                 raise InvalidInputReferenceError(
-                    "Invalid image_reference.image_url: redirect response was rejected because "
-                    "VLLM_MEDIA_URL_ALLOW_REDIRECTS is disabled."
+                    f"Invalid image_reference.image_url: server returned HTTP {exc.response.status_code}."
                 ) from exc
-            raise InvalidInputReferenceError(
-                f"Invalid image_reference.image_url: server returned HTTP {exc.response.status_code}."
-            ) from exc
-        except httpx.RequestError as exc:
-            raise InvalidInputReferenceError("Invalid image_reference.image_url: failed to download image.") from exc
-        return _decode_image_bytes(image_bytes, source="image_reference.image_url")
+            except httpx.RequestError as exc:
+                raise InvalidInputReferenceError(
+                    "Invalid image_reference.image_url: failed to download image."
+                ) from exc
+        return _decode_image_bytes(response.content, source="image_reference.image_url")
 
     raise InvalidInputReferenceError("Invalid image_reference.image_url: must be an http(s) URL or data URL.")
 
@@ -331,7 +327,10 @@ def _decode_base64_video(
         else:
             b64_data = video_reference
 
-        video_bytes = decode_base64_media(b64_data, max_bytes=MAX_VIDEO_INPUT_BYTES, source=source)
+        try:
+            video_bytes = base64.b64decode(b64_data)
+        except (binascii.Error, ValueError) as exc:  # pragma: no cover - malformed base64
+            raise InvalidInputReferenceError(f"Invalid {source}: video data is not valid base64.") from exc
         if source_path is not None:
             with open(source_path, "wb") as output:
                 output.write(video_bytes)
@@ -367,25 +366,25 @@ async def decode_video_url(
             raise
 
     if video_url.startswith(("http://", "https://")):
-        try:
-            video_bytes = await download_media_bytes(
-                video_url,
-                max_bytes=MAX_VIDEO_INPUT_BYTES,
-                source="video_reference.video_url",
-            )
-        except httpx.HTTPError as exc:
-            raise InvalidInputReferenceError("Invalid video_reference.video_url: failed to download video.") from exc
+        async with httpx.AsyncClient(timeout=60) as client:
+            try:
+                response = await client.get(video_url)
+                response.raise_for_status()
+            except httpx.HTTPError as exc:
+                raise InvalidInputReferenceError(
+                    "Invalid video_reference.video_url: failed to download video."
+                ) from exc
         path = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4").name
         try:
             with open(path, "wb") as output:
-                output.write(video_bytes)
+                output.write(response.content)
         except Exception:
             if os.path.exists(path):
                 os.unlink(path)
             raise
         try:
             return _decode_video_bytes(
-                video_bytes,
+                response.content,
                 source="video_reference.video_url",
                 max_frames=max_frames,
                 keep=keep,
@@ -407,22 +406,22 @@ async def decode_audio_url(audio_url: str) -> str:
 
     if audio_url.startswith("data:audio"):
         _, b64_data = audio_url.split(",", 1)
-        if not b64_data:
-            raise InvalidInputReferenceError("Invalid audio_reference: audio data is empty.")
-        audio_bytes = decode_base64_media(
-            b64_data,
-            max_bytes=MAX_AUDIO_INPUT_BYTES,
-            source="audio_reference.audio_url",
-        )
-    elif audio_url.startswith(("http://", "https://")):
         try:
-            audio_bytes = await download_media_bytes(
-                audio_url,
-                max_bytes=MAX_AUDIO_INPUT_BYTES,
-                source="audio_reference.audio_url",
-            )
-        except httpx.HTTPError as exc:
-            raise InvalidInputReferenceError("Invalid audio_reference.audio_url: failed to download audio.") from exc
+            audio_bytes = base64.b64decode(b64_data)
+        except (binascii.Error, ValueError) as exc:
+            raise InvalidInputReferenceError(
+                "Invalid audio_reference.audio_url: audio data is not valid base64."
+            ) from exc
+    elif audio_url.startswith(("http://", "https://")):
+        async with httpx.AsyncClient(timeout=60) as client:
+            try:
+                response = await client.get(audio_url)
+                response.raise_for_status()
+            except httpx.HTTPError as exc:
+                raise InvalidInputReferenceError(
+                    "Invalid audio_reference.audio_url: failed to download audio."
+                ) from exc
+        audio_bytes = response.content
     else:
         raise InvalidInputReferenceError("Invalid audio_reference.audio_url: must be an http(s) URL or data URL.")
 
@@ -538,16 +537,7 @@ def _normalize_frames(frames: list[Any]) -> list[np.ndarray]:
     normalized: list[np.ndarray] = []
     for frame in frames:
         if isinstance(frame, torch.Tensor):
-            frame = frame.detach().cpu()
-            if frame.is_floating_point() and frame.dtype not in (
-                torch.float16,
-                torch.float32,
-                torch.float64,
-            ):
-                # Promote non-NumPy floating dtypes (e.g. bfloat16, FP8) to
-                # float32 while keeping float16/float32/float64 zero-copy.
-                frame = frame.float()
-            frame_array = frame.numpy()
+            frame_array = frame.detach().cpu().numpy()
         elif isinstance(frame, Image.Image):
             frame_array = np.array(frame)
         elif isinstance(frame, np.ndarray):
@@ -870,7 +860,6 @@ def _encode_prepared_video_bytes_legacy(
     audio: Any | None = None,
     audio_sample_rate: int | None = None,
     video_codec_options: dict[str, str] | None = None,
-    backend: str = "pyav",
 ) -> bytes:
     """Encode validated frames through the compatibility path used before planar encoding."""
     from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
@@ -882,7 +871,6 @@ def _encode_prepared_video_bytes_legacy(
         fps=float(fps),
         audio_sample_rate=audio_sample_rate or DEFAULT_AUDIO_SAMPLE_RATE,
         video_codec_options=video_codec_options,
-        backend=backend,
     )
 
 
@@ -892,7 +880,6 @@ def _encode_video_bytes_legacy(
     audio: Any | None = None,
     audio_sample_rate: int | None = None,
     video_codec_options: dict[str, str] | None = None,
-    backend: str = "pyav",
 ) -> bytes:
     """Encode through the compatibility path used before planar encoding."""
     frames, frame_shape, common_dtype = _prepare_video_frames(video)
@@ -904,7 +891,6 @@ def _encode_video_bytes_legacy(
         audio=audio,
         audio_sample_rate=_resolve_audio_sample_rate(audio, audio_sample_rate),
         video_codec_options=video_codec_options,
-        backend=backend,
     )
 
 
@@ -916,7 +902,6 @@ def _encode_video_bytes(
     video_codec_options: dict[str, str] | None = None,
     frame_converter: _PlanarFrameConverter | None = None,
     enable_borrowed_frames: bool = False,
-    backend: str = "pyav",
 ) -> bytes:
     """Encode through the opt-in borrowed RGB, direct planar or legacy path."""
     from vllm_omni.diffusion.utils.media_utils import mux_av_video_audio_bytes
@@ -925,29 +910,6 @@ def _encode_video_bytes(
     # input is reported before any muxer is opened.
     frames, frame_shape, common_dtype = _prepare_video_frames(video)
     effective_audio_sample_rate = _resolve_audio_sample_rate(audio, audio_sample_rate) if audio is not None else None
-    if backend == "ffmpeg":
-        _log_video_encoding_path(
-            selected_path="ffmpeg",
-            frames=frames,
-            frame_shape=frame_shape,
-            common_dtype=common_dtype,
-            fps=fps,
-            audio=audio,
-            audio_sample_rate=effective_audio_sample_rate,
-            effective_frame_conversion_workers=0,
-        )
-        return _encode_prepared_video_bytes_legacy(
-            frames,
-            frame_shape,
-            common_dtype,
-            fps,
-            audio=audio,
-            audio_sample_rate=effective_audio_sample_rate,
-            video_codec_options=video_codec_options,
-            backend=backend,
-        )
-    if backend != "pyav":
-        raise ValueError(f"Unsupported video encoder backend: {backend}")
     if (
         enable_borrowed_frames
         and common_dtype == np.dtype(np.uint8)
@@ -1149,7 +1111,6 @@ def encode_video_base64(
     video_codec_options: dict[str, str] | None = None,
     frame_converter: _PlanarFrameConverter | None = None,
     enable_borrowed_frames: bool = False,
-    backend: str = "pyav",
 ) -> str:
     """Encode a video (frames/array/tensor) to base64 MP4."""
     video_bytes = _encode_video_bytes(
@@ -1159,7 +1120,6 @@ def encode_video_base64(
         audio_sample_rate=audio_sample_rate,
         video_codec_options=video_codec_options,
         frame_converter=frame_converter,
-        backend=backend,
         **({"enable_borrowed_frames": True} if enable_borrowed_frames else {}),
     )
     return base64.b64encode(video_bytes).decode("utf-8")

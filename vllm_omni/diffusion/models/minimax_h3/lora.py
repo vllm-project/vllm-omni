@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Load MiniMax-H3 Turbo, native H3 and Pika H3 Flex LoRA adapters."""
+"""Load MiniMax-H3 Turbo and native H3 LoRA adapters."""
 
 from __future__ import annotations
 
@@ -21,8 +21,6 @@ from vllm.model_executor.layers.linear import LinearBase, MergedColumnParallelLi
 from vllm.model_executor.models.utils import WeightsMapper
 
 from vllm_omni.lora.request import LoRARequest
-
-from .pika import PIKA_ALPHA, PIKA_RANK, PikaSpec, verify_pika_weights
 
 logger = init_logger(__name__)
 
@@ -70,7 +68,6 @@ class TurboSpec:
     audio_shift: float
     rank: int
     alpha: float
-    ref2va_base: bool = False
 
     @property
     def sigma_points(self) -> int:
@@ -79,7 +76,7 @@ class TurboSpec:
 
     @property
     def supported_tasks(self) -> frozenset[str]:
-        if self.task_family == "ref2v" or self.ref2va_base:
+        if self.task_family == "ref2v":
             return frozenset({"ref2va"})
         return frozenset({"t2va", "fl2va"})
 
@@ -107,35 +104,6 @@ def parse_turbo_filename(name: str) -> TurboSpec | None:
         audio_shift=_TURBO_AUDIO_SHIFT,
         rank=_TURBO_RANK,
         alpha=_TURBO_DEFAULT_ALPHA,
-    )
-
-
-# ``pika_h3_flex_turbo_<n>step[_draft|_hd]_<task>[_lite_r32]``: Pika's Flex adapter fused with a few-step
-# distill into one native-layout LoRA. The file carries no metadata, so the name is the contract here too.
-_PIKA_TURBO_NAME_RE = re.compile(
-    r"^pika_h3_flex_turbo_(?P<steps>\d+)step(?:_draft|_hd)?_(?P<task>fl2va|ref2va)(?:_lite_r\d+)?\.safetensors$"
-)
-# The release's sampling note: video shift 6 on the FL2VA files, 12 on the Ref2VA ones.
-_PIKA_TURBO_VIDEO_SHIFT = {"fl2va": 6.0, "ref2va": 12.0}
-
-
-def parse_pika_turbo_filename(name: str) -> TurboSpec | None:
-    """Return the sampling contract a Pika Flex Turbo filename encodes, or ``None``.
-
-    The adapter itself loads as an ordinary native LoRA, so ``rank`` and
-    ``alpha`` are placeholders: every pair stores its own.
-    """
-    match = _PIKA_TURBO_NAME_RE.match(name)
-    if match is None or int(match["steps"]) <= 0:
-        return None
-    return TurboSpec(
-        filename=name,
-        task_family="ref2v" if match["task"] == "ref2va" else "fl2v",
-        denoise_steps=int(match["steps"]),
-        video_shift=_PIKA_TURBO_VIDEO_SHIFT[match["task"]],
-        audio_shift=_TURBO_AUDIO_SHIFT,
-        rank=0,
-        alpha=0.0,
     )
 
 
@@ -403,9 +371,7 @@ def load_minimax_h3_turbo_lora(
             raise ValueError(f"MiniMax-H3 Turbo alpha must be a positive number, got {raw_alpha!r}")
 
         if partition == "ref2va" and spec.task_family == "fl2v":
-            if spec.filename != _TURBO_V1_2_8STEP_FILENAME:
-                raise ValueError(f"{spec.filename} is an FL2VA/T2VA Turbo LoRA; a Ref2VA-only server cannot serve it.")
-            spec = replace(spec, ref2va_base=True)
+            raise ValueError(f"{spec.filename} is an FL2VA/T2VA Turbo artifact; a Ref2VA-only server cannot serve it.")
         # ``combined`` serves ref2va from ``transformers_ref``, but the LoRA
         # target pattern only injects into ``transformer``: the adapter would
         # bind to the stack that never runs.
@@ -474,55 +440,6 @@ def load_minimax_h3_turbo_lora(
         spec.audio_shift,
     )
     return lora_model, peft_helper, spec
-
-
-def load_pika_h3_lora(
-    spec: PikaSpec,
-    *,
-    lora_request: LoRARequest,
-    dtype: torch.dtype,
-    unsupported_offload_mode: str | None = None,
-) -> tuple[LoRAModel, PEFTHelper]:
-    """Load a Pika H3 Flex adapter as a BF16 dynamic LoRA at rank = alpha = 128 (scale 1).
-
-    Verifies the weights against ``spec.sha256``, maps the Diffusers-layout factor pairs like a Turbo artifact and
-    packs fc1 for the fused gate/up projection. Returns a CPU ``LoRAModel`` with id ``lora_request.lora_int_id``
-    and its ``PEFTHelper``. Raises ``ValueError`` when ``unsupported_offload_mode`` names an active DiT offload,
-    ``dtype`` is not BF16, the checksum differs, or the tensors carry per-target alpha or AdaLN pairs or do not
-    form a valid factor set.
-    """
-    if unsupported_offload_mode is not None:
-        raise ValueError(f"Pika dynamic LoRA does not support {unsupported_offload_mode}")
-    if dtype != torch.bfloat16:
-        raise ValueError(f"Pika H3 Flex requires BF16 resident dynamic LoRA factors, got {dtype}")
-    verify_pika_weights(spec)
-    with safe_open(spec.weights_path, framework="pt", device="cpu") as checkpoint:
-        converted = _validate_and_convert_tensors(checkpoint, require_adaln=False)
-    if converted.alpha is not None or converted.adaln:
-        raise ValueError("Pika H3 Flex adapters carry no per-target alpha or AdaLN pairs")
-    peft_helper = PEFTHelper.from_dict(
-        {"r": PIKA_RANK, "lora_alpha": PIKA_ALPHA, "target_modules": _TURBO_TARGET_PATTERN}
-    )
-    lora_model = LoRAModel.from_lora_tensors(
-        lora_model_id=lora_request.lora_int_id,
-        tensors=converted.tensors,
-        peft_helper=peft_helper,
-        device="cpu",
-        dtype=dtype,
-        weights_mapper=_TURBO_WEIGHTS_MAPPER,
-    )
-    _pack_h3_turbo_fc1(lora_model)
-    logger.info(
-        "Pika H3 Flex %s adapter %s (sha256 %s verified): %d tensors -> %d modules, rank=alpha=%d (scale 1.0), "
-        "BF16 dynamic LoRA",
-        spec.task,
-        spec.weights_path,
-        spec.sha256[:12],
-        len(converted.tensors),
-        len(lora_model.loras),
-        PIKA_RANK,
-    )
-    return lora_model, peft_helper
 
 
 _NATIVE_LORA_KEY = re.compile(

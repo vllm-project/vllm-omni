@@ -19,7 +19,7 @@ import socket
 import traceback
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import partial
 from typing import Any, Protocol
 
@@ -63,7 +63,6 @@ class WorkerRuntime(Protocol):
     model: str
     engine: Any  # Native engine or the lightweight engine used by spawn tests.
     process_warmup_audio: dict[str, object]
-    process_warmup_turn: dict[str, object]
 
     async def check_health(self) -> None: ...
 
@@ -96,7 +95,6 @@ class ProcessDuplexMetadata:
     frontend_max_sessions: int
     warmup_audio: dict[str, object]
     endpoint_restrictions: list[tuple[str, str]]
-    warmup_turn: dict[str, object] = field(default_factory=dict)
 
     @classmethod
     def from_runtime(cls, runtime: WorkerRuntime) -> ProcessDuplexMetadata:
@@ -127,7 +125,6 @@ class ProcessDuplexMetadata:
             frontend_group_count=engine.duplex_frontend_group_count,
             frontend_max_sessions=engine.duplex_frontend_max_sessions,
             warmup_audio=runtime.process_warmup_audio,
-            warmup_turn=dict(runtime.process_warmup_turn),
             endpoint_restrictions=[(r.capability.name, r.reason) for r in engine.endpoint_restrictions],
         )
 
@@ -556,16 +553,11 @@ class ProcessDuplexEngineClient:
         *,
         output_buffer: DuplexOutputBuffer,
         timeout: float | None = 60,
-        wait_for_closing_slot: bool = True,
     ) -> DuplexControlResultMessage:
         """Register local output delivery before asking the worker to open a session."""
         self._buffers[session_id] = output_buffer
         try:
-            return await self._rpc(
-                "open_session_async",
-                (session_id, config),
-                {"timeout": timeout, "wait_for_closing_slot": wait_for_closing_slot},
-            )
+            return await self._rpc("open_session_async", (session_id, config), {"timeout": timeout})
         except BaseException:
             self._buffers.pop(session_id, None)
             self._invalidated.pop(session_id, None)

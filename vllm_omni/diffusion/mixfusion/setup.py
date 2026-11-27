@@ -90,8 +90,7 @@ def mount_mixfusion(model: nn.Module, od_config: Any, *, supported: bool) -> Non
     The engine discovers the effective capability after all model wrappers
     are installed. Pipelines without a plan keep ordinary dense scheduling.
     """
-    step_execution = getattr(od_config, "step_execution", False)
-    if not (getattr(od_config, "enable_mixfusion", False) or (supported and step_execution)):
+    if not (getattr(od_config, "enable_mixfusion", False) or supported):
         return
     transformers = _dit_modules(model)
     if not transformers:

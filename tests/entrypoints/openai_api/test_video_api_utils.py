@@ -3,7 +3,6 @@
 """Unit tests for OpenAI-compatible video API encoding helpers."""
 
 import base64
-import shutil
 import threading
 from io import BytesIO
 from typing import Any
@@ -18,7 +17,7 @@ from vllm import envs
 
 from vllm_omni.diffusion.postprocess import rife_interpolator
 from vllm_omni.diffusion.utils import media_utils
-from vllm_omni.entrypoints.openai import media_input, video_api_utils
+from vllm_omni.entrypoints.openai import video_api_utils
 from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -30,35 +29,6 @@ def _png_bytes(size: tuple[int, int] = (2, 1)) -> bytes:
     return buffer.getvalue()
 
 
-class _ChunkedStream(httpx.AsyncByteStream):
-    def __init__(self, chunks: list[bytes]) -> None:
-        self.chunks = chunks
-        self.started = False
-
-    async def __aiter__(self):
-        self.started = True
-        for chunk in self.chunks:
-            yield chunk
-
-    async def aclose(self) -> None:
-        pass
-
-
-@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is not installed")
-@pytest.mark.parametrize("enable_borrowed_frames", [False, True])
-def test_encode_video_bytes_selects_portable_ffmpeg_default(enable_borrowed_frames) -> None:
-    encoded = video_api_utils._encode_video_bytes(
-        np.zeros((2, 16, 16, 3), dtype=np.uint8),
-        fps=12,
-        backend="ffmpeg",
-        enable_borrowed_frames=enable_borrowed_frames,
-        video_codec_options={"preset": "ultrafast", "threads": "1"},
-    )
-
-    with av.open(BytesIO(encoded)) as container:
-        assert len(list(container.decode(video=0))) == 2
-
-
 def _install_http_transport(monkeypatch, handler, client_kwargs):
     async_client = httpx.AsyncClient
 
@@ -67,29 +37,6 @@ def _install_http_transport(monkeypatch, handler, client_kwargs):
         return async_client(*args, transport=httpx.MockTransport(handler), **kwargs)
 
     monkeypatch.setattr(video_api_utils.httpx, "AsyncClient", _client_factory)
-
-
-def test_media_input_limits_follow_vllm_configuration():
-    general_limit = media_input._general_limit_bytes(envs.VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB)
-
-    assert media_input.MAX_IMAGE_INPUT_BYTES == general_limit
-    assert media_input.MAX_VIDEO_INPUT_BYTES == general_limit
-    assert media_input.MAX_AUDIO_INPUT_BYTES == media_input._audio_limit_bytes(
-        envs.VLLM_MAX_AUDIO_CLIP_FILESIZE_MB, general_limit
-    )
-
-
-@pytest.mark.parametrize("megabytes", [0, -1])
-def test_non_positive_media_limit_disables_the_limit(megabytes):
-    assert media_input._general_limit_bytes(megabytes) is None
-
-
-def test_audio_uses_the_stricter_limit_when_the_general_limit_is_enabled():
-    mebibyte = 1024 * 1024
-    assert media_input._audio_limit_bytes(25, mebibyte) == mebibyte
-    assert media_input._audio_limit_bytes(1, 25 * mebibyte) == mebibyte
-    assert media_input._audio_limit_bytes(25, None) == 25 * mebibyte
-    assert media_input._audio_limit_bytes(-1, None) == 0
 
 
 @pytest.mark.asyncio
@@ -106,44 +53,12 @@ async def test_decode_image_url_follows_redirects_when_allowed(monkeypatch):
     monkeypatch.setattr(envs, "VLLM_MEDIA_URL_ALLOW_REDIRECTS", True)
     _install_http_transport(monkeypatch, _handler, client_kwargs)
 
-    image = await video_api_utils.decode_image_url("https://93.184.216.34/redirect.png")
+    image = await video_api_utils.decode_image_url("https://example.com/redirect.png")
 
     assert image.size == (2, 1)
     assert image.mode == "RGB"
     assert requested_paths == ["/redirect.png", "/image.png"]
-    assert len(client_kwargs) == 1
-    assert client_kwargs[0]["timeout"] == 60
-    assert client_kwargs[0]["follow_redirects"] is False
-    assert client_kwargs[0]["trust_env"] is False
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("limit_enabled", [True, False], ids=["bounded", "unbounded"])
-async def test_decode_image_url_does_not_read_redirect_response_body(monkeypatch, limit_enabled):
-    image_bytes = _png_bytes()
-    redirect_stream = _ChunkedStream([b"not-a-gzip-body"])
-
-    def _handler(request):
-        if request.url.path == "/redirect.png":
-            return httpx.Response(
-                302,
-                headers={
-                    "location": "/image.png",
-                    "content-encoding": "gzip",
-                    "content-length": str(len(image_bytes) + 1),
-                },
-                stream=redirect_stream,
-            )
-        return httpx.Response(200, content=image_bytes, headers={"content-type": "image/png"})
-
-    monkeypatch.setattr(envs, "VLLM_MEDIA_URL_ALLOW_REDIRECTS", True)
-    monkeypatch.setattr(video_api_utils, "MAX_IMAGE_INPUT_BYTES", len(image_bytes) if limit_enabled else None)
-    _install_http_transport(monkeypatch, _handler, [])
-
-    image = await video_api_utils.decode_image_url("https://93.184.216.34/redirect.png")
-
-    assert image.size == (2, 1)
-    assert not redirect_stream.started
+    assert client_kwargs == [{"timeout": 60, "follow_redirects": True}]
 
 
 @pytest.mark.asyncio
@@ -159,13 +74,10 @@ async def test_decode_image_url_rejects_redirects_when_disabled(monkeypatch):
     _install_http_transport(monkeypatch, _handler, client_kwargs)
 
     with pytest.raises(InvalidInputReferenceError, match="redirect.*VLLM_MEDIA_URL_ALLOW_REDIRECTS"):
-        await video_api_utils.decode_image_url("https://93.184.216.34/redirect.png")
+        await video_api_utils.decode_image_url("https://example.com/redirect.png")
 
     assert requested_paths == ["/redirect.png"]
-    assert len(client_kwargs) == 1
-    assert client_kwargs[0]["timeout"] == 60
-    assert client_kwargs[0]["follow_redirects"] is False
-    assert client_kwargs[0]["trust_env"] is False
+    assert client_kwargs == [{"timeout": 60, "follow_redirects": False}]
 
 
 @pytest.mark.asyncio
@@ -179,7 +91,7 @@ async def test_decode_image_url_reports_http_status(monkeypatch):
     _install_http_transport(monkeypatch, _handler, client_kwargs)
 
     with pytest.raises(InvalidInputReferenceError, match="server returned HTTP 404"):
-        await video_api_utils.decode_image_url("https://93.184.216.34/missing.png")
+        await video_api_utils.decode_image_url("https://example.com/missing.png")
 
 
 @pytest.mark.asyncio
@@ -193,100 +105,7 @@ async def test_decode_image_url_reports_connection_failure(monkeypatch):
     _install_http_transport(monkeypatch, _handler, client_kwargs)
 
     with pytest.raises(InvalidInputReferenceError, match="failed to download image"):
-        await video_api_utils.decode_image_url("https://93.184.216.34/unreachable.png")
-
-
-@pytest.mark.asyncio
-async def test_decode_image_url_rejects_declared_response_size_before_read(monkeypatch):
-    stream = _ChunkedStream([b"too large"])
-
-    def _handler(request):
-        return httpx.Response(200, headers={"content-length": "5"}, stream=stream)
-
-    monkeypatch.setattr(video_api_utils, "MAX_IMAGE_INPUT_BYTES", 4)
-    _install_http_transport(monkeypatch, _handler, [])
-
-    with pytest.raises(InvalidInputReferenceError, match="exceeds"):
-        await video_api_utils.decode_image_url("https://93.184.216.34/large.png")
-
-    assert not stream.started
-
-
-@pytest.mark.asyncio
-async def test_decode_image_url_rejects_chunked_response_after_limit(monkeypatch):
-    stream = _ChunkedStream([b"1234", b"5"])
-
-    def _handler(request):
-        return httpx.Response(200, stream=stream)
-
-    monkeypatch.setattr(video_api_utils, "MAX_IMAGE_INPUT_BYTES", 4)
-    _install_http_transport(monkeypatch, _handler, [])
-
-    with pytest.raises(InvalidInputReferenceError, match="exceeds"):
-        await video_api_utils.decode_image_url("https://93.184.216.34/stream.png")
-
-    assert stream.started
-
-
-@pytest.mark.asyncio
-async def test_decode_image_url_reads_bounded_chunked_image(monkeypatch):
-    image_bytes = _png_bytes()
-    stream = _ChunkedStream([image_bytes[:3], image_bytes[3:]])
-
-    def _handler(request):
-        return httpx.Response(200, stream=stream)
-
-    _install_http_transport(monkeypatch, _handler, [])
-
-    image = await video_api_utils.decode_image_url("https://93.184.216.34/stream.png")
-
-    assert image.size == (2, 1)
-    assert stream.started
-
-
-@pytest.mark.asyncio
-async def test_decode_image_url_allows_disabled_size_limit(monkeypatch):
-    monkeypatch.setattr(video_api_utils, "MAX_IMAGE_INPUT_BYTES", None)
-    _install_http_transport(
-        monkeypatch,
-        lambda request: httpx.Response(200, content=_png_bytes(), headers={"content-type": "image/png"}),
-        [],
-    )
-
-    image = await video_api_utils.decode_image_url("https://93.184.216.34/unlimited.png")
-
-    assert image.size == (2, 1)
-
-
-@pytest.mark.asyncio
-async def test_decode_image_url_rejects_compressed_response_before_read(monkeypatch):
-    stream = _ChunkedStream([_png_bytes()])
-
-    def _handler(request):
-        return httpx.Response(200, headers={"content-encoding": "gzip"}, stream=stream)
-
-    _install_http_transport(monkeypatch, _handler, [])
-
-    with pytest.raises(InvalidInputReferenceError, match="compressed responses"):
-        await video_api_utils.decode_image_url("https://93.184.216.34/compressed.png")
-
-    assert not stream.started
-
-
-@pytest.mark.asyncio
-async def test_decode_video_url_rejects_declared_response_size_before_tempfile(monkeypatch):
-    stream = _ChunkedStream([b"too large"])
-
-    def _handler(request):
-        return httpx.Response(200, headers={"content-length": "5"}, stream=stream)
-
-    monkeypatch.setattr(video_api_utils, "MAX_VIDEO_INPUT_BYTES", 4)
-    _install_http_transport(monkeypatch, _handler, [])
-
-    with pytest.raises(InvalidInputReferenceError, match="exceeds"):
-        await video_api_utils.decode_video_url("https://93.184.216.34/large.mp4")
-
-    assert not stream.started
+        await video_api_utils.decode_image_url("https://example.com/unreachable.png")
 
 
 @pytest.mark.asyncio
@@ -301,39 +120,6 @@ async def test_decode_image_url_keeps_data_urls_local(monkeypatch):
 
     assert image.size == (2, 1)
     assert image.mode == "RGB"
-
-
-def test_decode_base64_image_rejects_oversized_data_url_before_decode(monkeypatch):
-    monkeypatch.setattr(video_api_utils, "MAX_IMAGE_INPUT_BYTES", 4)
-    encoded = base64.b64encode(b"12345").decode()
-
-    with pytest.raises(InvalidInputReferenceError, match="exceeds"):
-        video_api_utils._decode_base64_image(
-            f"data:image/png;base64,{encoded}",
-            source="image_reference.image_url",
-        )
-
-
-def test_decode_base64_image_allows_disabled_size_limit(monkeypatch):
-    monkeypatch.setattr(video_api_utils, "MAX_IMAGE_INPUT_BYTES", None)
-    encoded = base64.b64encode(_png_bytes()).decode()
-
-    image = video_api_utils._decode_base64_image(
-        f"data:image/png;base64,{encoded}",
-        source="image_reference.image_url",
-    )
-    assert image.size == (2, 1)
-
-
-def test_decode_base64_video_rejects_oversized_data_url_before_decode(monkeypatch):
-    monkeypatch.setattr(video_api_utils, "MAX_VIDEO_INPUT_BYTES", 4)
-    encoded = base64.b64encode(b"12345").decode()
-
-    with pytest.raises(InvalidInputReferenceError, match="exceeds"):
-        video_api_utils._decode_base64_video(
-            f"data:video/mp4;base64,{encoded}",
-            source="video_reference.video_url",
-        )
 
 
 def test_decode_image_bytes_rejects_image_over_pixel_limit_before_conversion(monkeypatch):
@@ -383,7 +169,7 @@ async def test_decode_input_reference_preserves_image_pixel_limit_error(monkeypa
 
 
 def _install_fake_video_mux(monkeypatch, mux_calls):
-    def _fake_mux_video_audio_bytes(frames, audio, fps, audio_sample_rate, video_codec_options=None, backend="pyav"):
+    def _fake_mux_video_audio_bytes(frames, audio, fps, audio_sample_rate, video_codec_options=None):
         mux_calls.append(
             {
                 "frames": frames,
@@ -391,7 +177,6 @@ def _install_fake_video_mux(monkeypatch, mux_calls):
                 "fps": fps,
                 "audio_sample_rate": audio_sample_rate,
                 "video_codec_options": video_codec_options,
-                "backend": backend,
             }
         )
         return b"fake-video"
@@ -417,7 +202,6 @@ def test_encode_video_bytes_exports_frames_without_interpolation(monkeypatch):
     assert mux_calls[0]["frames"].dtype == np.uint8
     assert mux_calls[0]["fps"] == 8.0
     assert mux_calls[0]["audio"] is None
-    assert mux_calls[0]["backend"] == "pyav"
 
 
 def test_float_frames_are_converted_without_stacking_full_video(monkeypatch):
@@ -483,52 +267,6 @@ def test_channel_first_video_tensor_is_converted_to_channel_last():
 
     assert frames.shape == (5, 2, 6, 3)
     np.testing.assert_array_equal(frames, video.permute(1, 2, 3, 0).numpy())
-
-
-def test_bfloat16_frame_list_coerces_and_matches_float32():
-    bf16_frames = [
-        torch.zeros((8, 8, 3), dtype=torch.bfloat16),
-        torch.ones((8, 8, 3), dtype=torch.bfloat16),
-    ]
-
-    coerced = video_api_utils._coerce_video_to_frames(bf16_frames)
-    assert len(coerced) == 2
-    assert all(frame.dtype == np.float32 and frame.shape == (8, 8, 3) for frame in coerced)
-    np.testing.assert_array_equal(coerced[0], np.zeros((8, 8, 3), dtype=np.float32))
-    np.testing.assert_array_equal(coerced[1], np.ones((8, 8, 3), dtype=np.float32))
-
-    uint8_frames = video_api_utils._coerce_video_to_uint8_frames(bf16_frames)
-    assert uint8_frames.dtype == np.uint8
-    assert uint8_frames.shape == (2, 8, 8, 3)
-    np.testing.assert_array_equal(uint8_frames[0], np.zeros((8, 8, 3), dtype=np.uint8))
-    np.testing.assert_array_equal(uint8_frames[1], np.full((8, 8, 3), 255, dtype=np.uint8))
-
-
-def test_bfloat16_signed_channel_first_frame_list_matches_float32():
-    signed_frame = torch.tensor(
-        [[[-1.0, 0.0], [0.5, 1.0]]] * 3,
-        dtype=torch.bfloat16,
-    )
-    bf16_frames = [signed_frame]
-    fp32_frames = [signed_frame.float()]
-
-    coerced_bf16 = video_api_utils._coerce_video_to_frames(bf16_frames)
-    coerced_fp32 = video_api_utils._coerce_video_to_frames(fp32_frames)
-
-    assert coerced_bf16[0].dtype == np.float32
-    assert coerced_bf16[0].shape == (2, 2, 3)
-    np.testing.assert_allclose(coerced_bf16[0], coerced_fp32[0])
-
-    uint8_frame = torch.full((4, 4, 3), 128, dtype=torch.uint8)
-    coerced_uint8 = video_api_utils._coerce_video_to_frames([uint8_frame])
-    assert coerced_uint8[0].dtype == np.uint8
-    np.testing.assert_array_equal(coerced_uint8[0], uint8_frame.numpy())
-
-    for torch_dtype, np_dtype in ((torch.float16, np.float16), (torch.float64, np.float64)):
-        native_frame = torch.zeros((4, 4, 3), dtype=torch_dtype)
-        coerced_native = video_api_utils._coerce_video_to_frames([native_frame])
-        assert coerced_native[0].dtype == np_dtype
-        assert np.shares_memory(coerced_native[0], native_frame.numpy())
 
 
 def test_contiguous_uint8_video_reaches_mux_without_conversion(monkeypatch):
@@ -1287,24 +1025,14 @@ def test_finalize_streaming_mp4_bytes_produces_progressive_mp4():
     assert streamed_info[2] == pytest.approx(expected_duration, rel=0.05)
 
 
-@pytest.mark.parametrize(
-    ("height", "width", "scale"),
-    [
-        (32, 32, 1.0),
-        (32, 32, 0.5),
-        (63, 95, 0.5),  # Padded to 64x96, only the width needs correction.
-        (32, 64, 0.75),
-        (32, 32, 0.125),  # The coarsest scale would round down to zero.
-    ],
-)
-def test_rife_model_inference_runs_on_dummy_tensors(height, width, scale):
+def test_rife_model_inference_runs_on_dummy_tensors():
     model = rife_interpolator.Model().eval()
-    img0 = torch.rand(1, 3, height, width)
-    img1 = torch.rand_like(img0)
+    img0 = torch.rand(1, 3, 32, 32)
+    img1 = torch.rand(1, 3, 32, 32)
 
-    output = model.inference(img0, img1, scale=scale)
+    output = model.inference(img0, img1, scale=1.0)
 
-    assert output.shape == img0.shape
+    assert output.shape == (1, 3, 32, 32)
     assert torch.isfinite(output).all()
 
 

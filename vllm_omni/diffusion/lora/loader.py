@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import math
 import os
 from collections import OrderedDict, defaultdict
-from collections.abc import Callable, Iterator
-from typing import Literal
+from collections.abc import Callable
 
 import torch
 from diffusers.loaders.lora_conversion_utils import (
@@ -47,29 +45,6 @@ def get_converter_by_pipeline(pipeline):
         if converter is not None:
             return converter
     return None
-
-
-def _lora_factors(
-    state_dict: dict[str, torch.Tensor],
-    a_key: str,
-    b_key: str,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    a, b = state_dict[a_key], state_dict[b_key]
-    if a.dtype != b.dtype or not a.is_floating_point():
-        raise ValueError(f"LoRA weights {a_key!r} and {b_key!r} require the same floating-point dtype.")
-    return a, b
-
-
-def _lora_product(
-    state_dict: dict[str, torch.Tensor],
-    a_key: str,
-    b_key: str,
-    compute_device: torch.device | None,
-) -> torch.Tensor:
-    a, b = _lora_factors(state_dict, a_key, b_key)
-    if compute_device is not None and compute_device.type != "cpu":
-        a, b = a.to(compute_device), b.to(compute_device)
-    return torch.matmul(b, a)
 
 
 def _prepare_lora_delta(
@@ -118,7 +93,12 @@ def _prepare_lora_delta(
                 lora_b_key = lora_a_key.replace(lora_a_suffix, lora_b_suffix)
                 if lora_a_key not in lora_state_dict or lora_b_key not in lora_state_dict:
                     return None, used_keys
-                delta = _lora_product(lora_state_dict, lora_a_key, lora_b_key, compute_device)
+                a = lora_state_dict[lora_a_key]
+                b = lora_state_dict[lora_b_key]
+                if compute_device is not None and compute_device.type != "cpu":
+                    a = a.to(compute_device)
+                    b = b.to(compute_device)
+                delta = torch.matmul(b, a)
                 stacked_deltas.append(delta)
                 used_keys.add(lora_a_key)
                 used_keys.add(lora_b_key)
@@ -141,7 +121,12 @@ def _prepare_lora_delta(
     lora_b_key = f"{base_key}.{lora_b_suffix}"
     if lora_a_key not in lora_state_dict or lora_b_key not in lora_state_dict:
         return None, used_keys
-    delta = _lora_product(lora_state_dict, lora_a_key, lora_b_key, compute_device)
+    a = lora_state_dict[lora_a_key]
+    b = lora_state_dict[lora_b_key]
+    if compute_device is not None and compute_device.type != "cpu":
+        a = a.to(compute_device)
+        b = b.to(compute_device)
+    delta = torch.matmul(b, a)
     used_keys.add(lora_a_key)
     used_keys.add(lora_b_key)
     return delta, used_keys
@@ -330,59 +315,23 @@ def _partition_diffusion_model_lora_keys(
     return legacy, rest
 
 
-def _diffusers_lora_scales(
-    state_dict: dict[str, torch.Tensor], *, skip_unmatched: bool = False
-) -> Iterator[tuple[str, float]]:
+def _apply_diffusers_lora_alpha_scaling(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Fold Diffusers-format LoRA alpha values into their B matrices."""
+    scaled_state_dict = dict(state_dict)
     for alpha_key in (key for key in state_dict if key.endswith(".alpha")):
         base_key = alpha_key[: -len(".alpha")]
         lora_a_key = f"{base_key}.lora_A.weight"
         lora_b_key = f"{base_key}.lora_B.weight"
         if lora_a_key not in state_dict or lora_b_key not in state_dict:
-            if skip_unmatched:
-                continue
             raise ValueError(f"LoRA alpha key {alpha_key!r} does not have matching lora_A and lora_B weights.")
 
-        a = state_dict[lora_a_key]
-        if not a.ndim or a.shape[0] == 0:
-            raise ValueError(f"LoRA weight {lora_a_key!r} must have positive rank.")
+        rank = state_dict[lora_a_key].shape[0]
         alpha = state_dict[alpha_key]
-        if alpha.numel() != 1 or alpha.is_complex():
-            raise ValueError(f"LoRA alpha key {alpha_key!r} must contain a single real value.")
-        value = alpha.item()
-        if not math.isfinite(value):
-            raise ValueError(f"LoRA alpha key {alpha_key!r} must be finite.")
-        yield base_key, value / a.shape[0]
 
-
-def _apply_diffusers_lora_alpha_scaling(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Fold Diffusers-format LoRA alpha values into their B matrices."""
-    scaled_state_dict = dict(state_dict)
-    for base, scale in _diffusers_lora_scales(state_dict):
-        b_key = f"{base}.lora_B.weight"
-        scaled_state_dict[b_key] = state_dict[b_key] * scale
-        scaled_state_dict.pop(f"{base}.alpha")
+        scaled_state_dict[lora_b_key] = state_dict[lora_b_key] * (alpha.item() / rank)
+        scaled_state_dict.pop(alpha_key)
 
     return scaled_state_dict
-
-
-def _scale_wan_lora(state_dict: dict[str, torch.Tensor]) -> tuple[dict[str, torch.Tensor], bool]:
-    """Scale each B projection and report whether any layer needs a numerical check."""
-    scaled = dict(state_dict)
-    has_non_unit_scale = False
-    for base, scale in _diffusers_lora_scales(state_dict, skip_unmatched=True):
-        scaled.pop(f"{base}.alpha")
-        if scale == 1:
-            continue
-        has_non_unit_scale = True
-        a_key, b_key = f"{base}.lora_A.weight", f"{base}.lora_B.weight"
-        a, b = _lora_factors(state_dict, a_key, b_key)
-        dtype = torch.promote_types(a.dtype, torch.float32)
-        scaled[a_key] = a.to(dtype)
-        scaled[b_key] = b.to(dtype) * scale
-        bias_key = f"{base}.lora_B.bias"
-        if bias_key in state_dict:
-            scaled[bias_key] = state_dict[bias_key].to(dtype) * scale
-    return scaled, has_non_unit_scale
 
 
 class LoraLoaderMixin:
@@ -417,32 +366,106 @@ class LoraLoaderMixin:
     def lora_is_fused(self, value: bool):
         self._lora_is_fused = value
 
-    @staticmethod
-    def _apply_lora_to_module(
-        state_dict: dict[str, torch.Tensor],
-        module: torch.nn.Module,
-        operation: Literal["check_shapes", "validate", "load", "unload"],
-        prefix: str,
+    @classmethod
+    def load_lora_into_module(
+        cls,
+        state_dict,
+        module,
+        prefix: str = "transformer",
         lora_a_suffix: str = "lora_A.weight",
         lora_b_suffix: str = "lora_B.weight",
         lora_bias_suffix: str = "bias",
-    ) -> set[str]:
-        """Use the same packed and TP shapes for validation, fusion and removal."""
-        checks: dict[torch.device, list[torch.Tensor]] = defaultdict(list)
-        is_shape_check = operation == "check_shapes"
-        accel_dev = None if is_shape_check else _resolve_lora_compute_device()
-        layers = dict(module.named_modules(prefix=prefix))
+    ):
+        lora_loaded_keys = set()
+
+        # prepare stacked parameters mapping for later use
+        # stacked_params_mapping                       param_to_weight_names
+        # [(".to_qkv", ".to_q.", "q")
+        # (".to_qkv", ".to_k.", "k")  ========> {".to_qkv": [".to_q", ".to_k", ".to_v"]}
+        # (".to_qkv", ".to_v.", "v")]
         param_to_weight_names = defaultdict(list)
         if hasattr(module, "stacked_params_mapping"):
             for param_name, weight_name, _ in module.stacked_params_mapping:
                 param_to_weight_names[param_name].append(weight_name)
 
-        applied: set[str] = set()
-        for name, param in module.named_parameters(prefix):
-            base_key, _, suffix = name.rpartition(".")
-            if suffix not in ("bias", "weight"):
+        # Resolve the accelerator fallback once, outside the parameter loop.
+        accel_dev = _resolve_lora_compute_device()
+        layers = dict(module.named_modules(prefix=prefix))
+
+        for name, params in module.named_parameters(prefix):
+            is_bias = False
+            if name.endswith(".bias"):
+                base_key = name[: -len(".bias")]
+                is_bias = True
+            elif name.endswith(".weight"):
+                base_key = name[: -len(".weight")]
+            else:
                 continue
-            is_bias = suffix == "bias"
+
+            compute_dev = params.device if params.device.type != "cpu" else accel_dev
+            delta, used_keys = _prepare_lora_delta(
+                state_dict,
+                base_key,
+                param_to_weight_names,
+                is_bias,
+                lora_a_suffix,
+                lora_b_suffix,
+                lora_bias_suffix,
+                compute_device=compute_dev,
+            )
+            if delta is None:
+                continue
+            delta = _shard_lora_delta(delta, layers[base_key], is_bias)
+            if delta.shape != params.shape:
+                raise ValueError(
+                    f"LoRA delta shape {tuple(delta.shape)} does not match "
+                    f"parameter {name} shape {tuple(params.shape)}."
+                )
+            lora_loaded_keys.update(used_keys)
+
+            delta = delta.to(device=params.device, dtype=params.dtype)
+            with torch.no_grad():
+                params.add_(delta)
+            del delta
+
+        missing_keys = set(state_dict.keys()) - lora_loaded_keys
+        for k in missing_keys:
+            logger.warning(f"Missing loading lora key: {k}")
+
+        logger.info(f"{len(lora_loaded_keys)} lora keys loaded into {module.__class__.__name__}.")
+        return lora_loaded_keys
+
+    @classmethod
+    def unload_module_lora(
+        cls,
+        state_dict,
+        module,
+        prefix: str = "transformer",
+        lora_a_suffix: str = "lora_A.weight",
+        lora_b_suffix: str = "lora_B.weight",
+        lora_bias_suffix: str = "bias",
+    ):
+        lora_unloaded_keys = set()
+
+        param_to_weight_names = defaultdict(list)
+        if hasattr(module, "stacked_params_mapping"):
+            for param_name, weight_name, _ in module.stacked_params_mapping:
+                param_to_weight_names[param_name].append(weight_name)
+
+        # Resolve the accelerator fallback once, outside the parameter loop.
+        accel_dev = _resolve_lora_compute_device()
+        layers = dict(module.named_modules(prefix=prefix))
+
+        for name, param in module.named_parameters(prefix):
+            is_bias = False
+            if name.endswith(".bias"):
+                base_key = name[: -len(".bias")]
+                is_bias = True
+            elif name.endswith(".weight"):
+                base_key = name[: -len(".weight")]
+            else:
+                continue
+
             compute_dev = param.device if param.device.type != "cpu" else accel_dev
             delta, used_keys = _prepare_lora_delta(
                 state_dict,
@@ -452,7 +475,7 @@ class LoraLoaderMixin:
                 lora_a_suffix,
                 lora_b_suffix,
                 lora_bias_suffix,
-                compute_device=torch.device("meta") if is_shape_check else compute_dev,
+                compute_device=compute_dev,
             )
             if delta is None:
                 continue
@@ -461,55 +484,19 @@ class LoraLoaderMixin:
                 raise ValueError(
                     f"LoRA delta shape {tuple(delta.shape)} does not match parameter {name} shape {tuple(param.shape)}."
                 )
-            applied.update(used_keys)
-            if is_shape_check:
-                continue
+            lora_unloaded_keys.update(used_keys)
+
             delta = delta.to(device=param.device, dtype=param.dtype)
             with torch.no_grad():
-                if operation == "validate":
-                    checks[param.device].append(torch.isfinite(param + delta).all())
-                elif operation == "load":
-                    param.add_(delta)
-                else:
-                    param.sub_(delta)
+                param.sub_(delta)
             del delta
 
-        if operation in ("check_shapes", "validate"):
-            if not all(torch.stack(flags).all().item() for flags in checks.values()):
-                raise ValueError(f"LoRA would produce non-finite weights in {prefix}.")
-            return applied
-        for key in state_dict.keys() - applied:
-            logger.warning(f"Missing {operation}ing lora key: {key}")
-        logger.info(f"{len(applied)} lora keys {operation}ed for {module.__class__.__name__}.")
-        return applied
+        missing_keys = set(state_dict.keys()) - lora_unloaded_keys
+        for k in missing_keys:
+            logger.warning(f"Missing unloading lora key: {k}")
 
-    @classmethod
-    def load_lora_into_module(
-        cls,
-        state_dict: dict[str, torch.Tensor],
-        module: torch.nn.Module,
-        prefix: str = "transformer",
-        lora_a_suffix: str = "lora_A.weight",
-        lora_b_suffix: str = "lora_B.weight",
-        lora_bias_suffix: str = "bias",
-    ) -> set[str]:
-        return cls._apply_lora_to_module(
-            state_dict, module, "load", prefix, lora_a_suffix, lora_b_suffix, lora_bias_suffix
-        )
-
-    @classmethod
-    def unload_module_lora(
-        cls,
-        state_dict: dict[str, torch.Tensor],
-        module: torch.nn.Module,
-        prefix: str = "transformer",
-        lora_a_suffix: str = "lora_A.weight",
-        lora_b_suffix: str = "lora_B.weight",
-        lora_bias_suffix: str = "bias",
-    ) -> set[str]:
-        return cls._apply_lora_to_module(
-            state_dict, module, "unload", prefix, lora_a_suffix, lora_b_suffix, lora_bias_suffix
-        )
+        logger.info(f"{len(lora_unloaded_keys)} lora keys unloaded from {module.__class__.__name__}.")
+        return lora_unloaded_keys
 
 
 class QwenImageLoraLoaderMixin(LoraLoaderMixin):
@@ -648,28 +635,16 @@ class WanLoraLoaderMixin(LoraLoaderMixin):
                 f".safetensors files, one per transformer."
             )
 
-        prepared_adapters = []
+        module_to_lora_sd = dict()
         for lora_path, target_module_name in zip(lora_paths, target_modules):
-            module = get_transformer_from_pipeline(self, transformer_name=target_module_name)
-            if module is None:
-                logger.warning(
-                    f"Skip LoRA {lora_path}: target module '{target_module_name}' "
-                    f"is not loaded in pipeline {self.__class__.__name__} "
-                    f"(e.g. disabled by boundary_ratio)."
-                )
-                continue
-
             state_dict = _load_lora_state_dict(lora_path)
             is_non_diffusers_format = any(k.startswith("diffusion_model.") for k in state_dict)
-            has_non_unit_scale = False
             if is_non_diffusers_format:
                 converter = get_converter_by_pipeline(self)
                 if converter is None:
                     raise ValueError(f"Converter for Lora weights not found for {self.__class__.__name__}")
 
                 state_dict = converter(state_dict)
-            elif any(k.endswith(".alpha") for k in state_dict):
-                state_dict, has_non_unit_scale = _scale_wan_lora(state_dict)
 
             state_dict = _remap_state_dict_keys(
                 state_dict,
@@ -686,13 +661,15 @@ class WanLoraLoaderMixin(LoraLoaderMixin):
                 ],
             )
 
-            self._apply_lora_to_module(
-                state_dict, module, "validate" if has_non_unit_scale else "check_shapes", self.transformer_name
-            )
-            prepared_adapters.append((target_module_name, module, state_dict))
+            module = get_transformer_from_pipeline(self, transformer_name=target_module_name)
+            if module is None:
+                logger.warning(
+                    f"Skip LoRA {lora_path}: target module '{target_module_name}' "
+                    f"is not loaded in pipeline {self.__class__.__name__} "
+                    f"(e.g. disabled by boundary_ratio)."
+                )
+                continue
 
-        module_to_lora_sd = {}
-        for target_module_name, module, state_dict in prepared_adapters:
             self.load_lora_into_module(state_dict, module, prefix=self.transformer_name, lora_bias_suffix="bias")
             module_to_lora_sd[target_module_name] = state_dict
 

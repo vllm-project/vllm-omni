@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 import torch
 import vllm.distributed.parallel_state as _vllm_ps
@@ -50,34 +49,27 @@ def _set_forward_context_dp_metadata(num_tokens: int) -> None:
     forward_context.dp_metadata = _vllm_fc.DPMetadata(torch.tensor(gathered_num_tokens, dtype=torch.int64))
 
 
-@dataclass(frozen=True)
-class LocalExpertWeights:
-    """Borrow already-sharded [expert, input, output] projections from the model.
-
-    The model owns checkpoint loading, top-k routing and the final reduction.
-    Keep module references so late weight assignment and quantization stay visible.
-    """
-
-    up: torch.nn.Module
-    down: torch.nn.Module
-    group: torch.distributed.ProcessGroup
-    expert_parallel: bool
-    quant_mode: Literal["mxfp8"] | None = None
-
-
 class FusedMoE:
-    """Build a platform diffusion MoE runner, falling back to the vLLM factory.
+    """Adapter that configures the upstream FusedMoE ``MoERunner`` for diffusion models.
 
-    Return the module directly so model weight loaders see routed expert parameters
-    at the same paths on every platform. Native vLLM runners require context hooks.
+    Upstream commit dc68bd8c41 refactored FusedMoE from a class (``nn.Module``)
+    into a factory function that returns a ``MoERunner`` instance, whose expert
+    weights live in a ``routed_experts`` submodule
+    (``...experts.routed_experts.w13_weight`` / ``...w2_weight``).
+
+    This adapter builds that runner, installs the diffusion forward-context
+    setup and additional platform hooks, and returns the runner *directly* from
+    ``__new__`` so the parent MoE block registers it as a real ``nn.Module``
+    submodule.
+
+    Returning the runner (rather than wrapping it in a plain object that holds it
+    in an attribute) is required for correctness: a non-Module wrapper hides the
+    runner's parameters from ``named_parameters()``, so ``load_weights`` cannot
+    find ``...experts.routed_experts.w13_weight`` and raises ``KeyError`` during
+    weight loading.
     """
 
     def __new__(cls, *, prefix: str = "", **kwargs: Any) -> Any:
-        runner = current_omni_platform.create_diffusion_fused_moe(prefix=prefix, **kwargs)
-        if runner is not None:
-            return runner
-        if kwargs.pop("local_weights", None) is not None:
-            raise ValueError("The selected diffusion MoE backend does not support pre-routed local weights")
         current_omni_platform.prepare_diffusion_op_runtime("fused_moe")
 
         # Current vLLM FusedMoE handles output reduction internally.

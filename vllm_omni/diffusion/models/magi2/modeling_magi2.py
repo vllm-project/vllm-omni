@@ -13,9 +13,10 @@ preserving the released checkpoint module names and tensor layouts.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from enum import IntEnum
 from functools import partial
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -28,7 +29,6 @@ from .attention import Magi2PackedAttentionKernel, VarlenHandler
 from .common_layers import (
     ElementWiseFourierEmbed,
     MHCTensorTuple,
-    MHCWeights,
     ModalityDispatcher,
     make_grouped_linear,
     swiglu7,
@@ -40,8 +40,6 @@ from .layers import (
     MHCHandler,
     MultiModalityRMSNorm,
     apply_rotary_emb,
-    mhc_ops,
-    try_fused_qkv,
 )
 from .parallel import Magi2SequenceDispatcher
 
@@ -127,7 +125,7 @@ class Magi2Attention(nn.Module):
             qkv_layout="THD",
             skip_sequence_parallel=True,
             disable_kv_quant=True,
-            custom_attention=Magi2PackedAttentionKernel(config.attention_softcap, config.npu),
+            custom_attention=Magi2PackedAttentionKernel(config.attention_softcap),
         )
 
     def _shard_sinks(self, checkpoint_tensor: torch.Tensor) -> torch.Tensor:
@@ -148,22 +146,11 @@ class Magi2Attention(nn.Module):
         normalized = self.pre_norm(hidden_states, modality_dispatcher)
         gates = self.linear_g(normalized, modality_dispatcher)
         qkv = self.linear_qkv(normalized, modality_dispatcher)
-        gates = gates.view(-1, self.num_heads_q, 1)
-        if (
-            try_fused_qkv is not None
-            and not torch.compiler.is_compiling()
-            and self.tp_group.world_size == 1
-            and self.num_heads_q == self.num_heads_kv == 24
-            and self.head_dim == 128
-        ):
-            fused = try_fused_qkv(qkv, rope, modality_dispatcher, self.q_norm, self.k_norm, self.config.params_dtype)
-            if fused is not None:
-                return (*fused, gates)
-
         q, k, v = torch.split(qkv, (self.q_size, self.kv_size, self.kv_size), dim=-1)
         q = q.view(-1, self.num_heads_q, self.head_dim)
         k = k.view(-1, self.num_heads_kv, self.head_dim)
         v = v.view(-1, self.num_heads_kv, self.head_dim)
+        gates = gates.view(-1, self.num_heads_q, 1)
 
         q = self.q_norm(q, modality_dispatcher)
         k = self.k_norm(k, modality_dispatcher)
@@ -450,9 +437,6 @@ class Magi2PostAdapter(nn.Module):
         return output
 
 
-MHCState = MHCTensorTuple | MHCWeights
-
-
 class Magi2TransformerLayer(nn.Module):
     def __init__(self, config: Magi2PreviewConfig, layer_index: int) -> None:
         super().__init__()
@@ -541,25 +525,13 @@ class Magi2TransformerLayer(nn.Module):
             out_dtype=streams.dtype,
         )
 
-    def _prepare_branch(
-        self, streams: torch.Tensor, branch: str, dispatcher: ModalityDispatcher
-    ) -> tuple[MHCState, torch.Tensor]:
-        if mhc_ops is not None and not torch.compiler.is_compiling():
-            prepared = mhc_ops.prepare(self, streams, branch)
-            if prepared is not None:
-                return prepared
-        logits = self._branch_logits(streams, branch, dispatcher)
-        return logits, self._branch_input(streams, branch, logits)
-
     def _connect(
         self,
         streams: torch.Tensor,
         output: torch.Tensor,
         branch: str,
-        logits: MHCState,
+        logits: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
-        if mhc_ops is not None and isinstance(logits, MHCWeights):
-            return mhc_ops.connect(self, streams, output, logits)
         _, post_logits, residual_logits = logits
         post, residual = self.mhc_handler.compute_post_residual(
             (
@@ -584,9 +556,10 @@ class Magi2TransformerLayer(nn.Module):
         hidden_states: torch.Tensor,
         rope: torch.Tensor,
         modality_dispatcher: ModalityDispatcher,
-    ) -> tuple[torch.Tensor, MHCState, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, MHCTensorTuple, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         streams = hidden_states.reshape(hidden_states.shape[0], self.config.mhc.num_streams, self.config.hidden_size)
-        attention_logits, attention_input = self._prepare_branch(streams, "attn", modality_dispatcher)
+        attention_logits = self._branch_logits(streams, "attn", modality_dispatcher)
+        attention_input = self._branch_input(streams, "attn", attention_logits)
         q, k, v, gates = self.attention.project(attention_input, rope, modality_dispatcher)
         return streams, attention_logits, q, k, v, gates
 
@@ -595,20 +568,20 @@ class Magi2TransformerLayer(nn.Module):
         streams: torch.Tensor,
         attention: torch.Tensor,
         gates: torch.Tensor,
-        attention_logits: MHCState,
+        attention_logits: MHCTensorTuple,
         modality_dispatcher: ModalityDispatcher,
-    ) -> tuple[torch.Tensor, MHCState, torch.Tensor]:
+    ) -> tuple[torch.Tensor, MHCTensorTuple, torch.Tensor]:
         attention_output = self.attention.output(attention, gates, modality_dispatcher)
         streams = self._connect(streams, attention_output, "attn", attention_logits)
-        mlp_logits, mlp_input = self._prepare_branch(streams, "mlp", modality_dispatcher)
-        return streams, mlp_logits, mlp_input
+        mlp_logits = self._branch_logits(streams, "mlp", modality_dispatcher)
+        return streams, mlp_logits, self._branch_input(streams, "mlp", mlp_logits)
 
     def _dense_output(
         self,
         streams: torch.Tensor,
         attention: torch.Tensor,
         gates: torch.Tensor,
-        attention_logits: MHCState,
+        attention_logits: MHCTensorTuple,
         modality_dispatcher: ModalityDispatcher,
     ) -> torch.Tensor:
         streams, mlp_logits, mlp_input = self._mlp_input(
@@ -622,9 +595,9 @@ class Magi2TransformerLayer(nn.Module):
         streams: torch.Tensor,
         attention: torch.Tensor,
         gates: torch.Tensor,
-        attention_logits: MHCState,
+        attention_logits: MHCTensorTuple,
         modality_dispatcher: ModalityDispatcher,
-    ) -> tuple[torch.Tensor, MHCState, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, MHCTensorTuple, torch.Tensor, torch.Tensor]:
         streams, mlp_logits, mlp_input = self._mlp_input(
             streams, attention, gates, attention_logits, modality_dispatcher
         )
@@ -634,7 +607,7 @@ class Magi2TransformerLayer(nn.Module):
     def _moe_output(
         self,
         streams: torch.Tensor,
-        mlp_logits: MHCState,
+        mlp_logits: MHCTensorTuple,
         normalized: torch.Tensor,
         routed: torch.Tensor,
         modality_dispatcher: ModalityDispatcher,
@@ -723,10 +696,6 @@ class Magi2PreviewTransformer(nn.Module):
         self.pre_adapter = Magi2PreAdapter(self.config)
         self.post_adapter = Magi2PostAdapter(self.config)
         self.block = Magi2TransformerBlock(self.config)
-        if self.config.npu.rms_norm_bf16:
-            for module in self.modules():
-                if isinstance(module, MultiModalityRMSNorm):
-                    module.use_bf16_input = True
         # SP doubles as MAGI's MoE-head parallel axis. These modules therefore
         # contain different checkpoint slices on each SP rank and must remain
         # rank-local while HSDP shards the replicated parameters around them.
@@ -742,31 +711,14 @@ class Magi2PreviewTransformer(nn.Module):
 
         return self.block.layers
 
-    def compile_regions(
-        self,
-        *,
-        fullgraph: bool = False,
-        dynamic: bool | None = None,
-        backend: str | Callable[..., object] = "inductor",
-        mode: str | None = None,
-        options: dict[str, str | int | bool | Callable[..., object]] | None = None,
-        disable: bool = False,
-    ) -> None:
+    def compile_regions(self, **compile_kwargs: Any) -> None:
         """Compile the dense compute between the eager attention and MoE kernels."""
-        compile_fn = partial(
-            torch.compile,
-            fullgraph=fullgraph,
-            dynamic=dynamic,
-            backend=backend,
-            mode=mode,
-            options=options,
-            disable=disable,
-        )
-        self.pre_adapter.forward = compile_fn(self.pre_adapter.forward)
-        self.post_adapter.forward = compile_fn(self.post_adapter.forward)
+
+        self.pre_adapter.forward = torch.compile(self.pre_adapter.forward, **compile_kwargs)
+        self.post_adapter.forward = torch.compile(self.post_adapter.forward, **compile_kwargs)
         for layer in self.block.layers:
             for name in layer.region_methods:
-                setattr(layer, name, compile_fn(getattr(layer, name)))
+                setattr(layer, name, torch.compile(getattr(layer, name), **compile_kwargs))
 
     def forward(
         self,

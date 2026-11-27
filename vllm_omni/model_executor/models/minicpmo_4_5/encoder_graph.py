@@ -4,8 +4,6 @@
 
 import torch
 
-_NPU_ENCODER_MIN_FREE_BYTES = 1 << 30
-
 
 def make_encoder_graph(forward, vllm_config):
     from vllm_omni.platforms import current_omni_platform
@@ -14,17 +12,9 @@ def make_encoder_graph(forward, vllm_config):
         return None
     if current_omni_platform.is_npu():
         extra = vllm_config.additional_config or {}
-        # Honor the legacy opt-out for existing deployments.
-        if extra.get("encoder_enable_npu_graph") is False:
+        if not extra.get("encoder_enable_npu_graph", False):
             return None
-        max_graphs = int(extra.get("encoder_max_npu_graphs", 4))
-        if max_graphs <= 0:
-            return None
-        return EncoderNPUGraph(
-            forward,
-            max_graphs=max_graphs,
-            min_free_bytes=int(extra.get("encoder_min_free_bytes", _NPU_ENCODER_MIN_FREE_BYTES)),
-        )
+        return EncoderNPUGraph(forward, max_graphs=int(extra.get("encoder_max_npu_graphs", 4)))
     config = vllm_config.model_config.hf_config
     if not getattr(config, "encoder_cuda_graph", True):
         return None
@@ -79,35 +69,14 @@ class EncoderNPUGraph:
     Each stream owns a runner/pool, with one shared graph-count budget.
     """
 
-    def __init__(self, forward, *, max_graphs=4, min_free_bytes=_NPU_ENCODER_MIN_FREE_BYTES):
+    def __init__(self, forward, *, max_graphs=4):
         self.forward = forward
         self.max_graphs = max(0, max_graphs)
-        self.min_free_bytes = max(0, int(min_free_bytes))
         self._graph_runners = NPUEncoderGraphRunners(
             max_graphs=self.max_graphs,
             component_name="MiniCPM encoder",
-            disable_config_hint="set encoder_max_npu_graphs=0 in stage-0 additional_config",
+            disable_config_hint="set encoder_enable_npu_graph=false in stage-0 additional_config",
         )
-
-    def precapture_unmasked(self, weight: torch.Tensor, hidden_size: int, shapes: tuple[tuple[int, int], ...]) -> int:
-        from vllm_omni.platforms import current_omni_platform
-        from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
-
-        if (
-            weight.device.type != "npu"
-            or not NPUExactGraphRunner.is_supported()
-            or not hasattr(torch.npu, "graph_pool_handle")
-            or torch.npu.is_current_stream_capturing()
-        ):
-            return 0
-        before = self._graph_runners.captures
-        for batch, patches in shapes:
-            if self._graph_runners.captures >= self.max_graphs:
-                break
-            if self.min_free_bytes and current_omni_platform.get_free_memory(weight.device) < self.min_free_bytes:
-                break
-            self(weight.new_zeros((batch, patches, hidden_size)), None)
-        return self._graph_runners.captures - before
 
     def __call__(self, *inputs):
         tensors = tuple(x for x in inputs if x is not None)

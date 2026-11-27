@@ -3,8 +3,11 @@
 """
 E2E online tests for Qwen3-Omni /v1/realtime WebSocket (streaming PCM in, audio out).
 
-CUDA Merge runs the async-chunk cases, including the cold-start LiveKit replay.
-CUDA Weekly checks synchronous audio accuracy. ROCm Merge covers both modes.
+Four scenarios:
+- Ready CI: async_chunk on, smoke only (no send delay, no accuracy check).
+- Merge CI: async_chunk on + send delay, full accuracy check.
+- Merge CI: async_chunk off, no send delay, full accuracy check.
+- Server VAD: two turns without client commits.
 
 Turn tests that need async_chunk share one class-scoped server. pytest 9.1.1
 (the CI pin) finalizes that fixture when the next test's param value differs
@@ -456,7 +459,7 @@ class TestQwen3OmniRealtimeWebSocket:
 
     @pytest.mark.advanced_model
     @pytest.mark.omni
-    @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
+    @hardware_test(res={"cuda": "H100"}, num_cards=2)
     @pytest.mark.parametrize("omni_server", realtime_async_chunk_server_params, indirect=True)
     def test_livekit_client_vad_replay_without_runtime_jit(self, omni_server) -> None:
         """The shared server's first session answers all three replay turns without compiling kernels mid-request.
@@ -502,6 +505,26 @@ class TestQwen3OmniRealtimeWebSocket:
 
         warmed = sorted(stage_id for stage_id, log in logs.items() if MOE_PREFILL_WARMUP_LOG_MARKER in log)
         assert warmed == [0, 1], f"MoE prefill warmup should run in the thinker (0) and talker (1), ran in {warmed}"
+
+    @pytest.mark.advanced_model
+    @pytest.mark.omni
+    @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
+    @pytest.mark.parametrize("omni_server", realtime_async_chunk_server_params, indirect=True)
+    def test_livekit_client_vad_replay(self, omni_server) -> None:
+        """Replay the captured client-VAD session at speed 1 and check its answers."""
+        answers = asyncio.run(
+            _run_client_vad_replay(
+                omni_server.host,
+                omni_server.port,
+                omni_server.model,
+                CLIENT_VAD_REPLAY_PATH,
+            )
+        )
+
+        assert len(answers) == 3, answers
+        assert "qwen" in answers[0].lower(), answers
+        assert "paris" in answers[1].lower(), answers
+        assert "paris" in answers[2].lower(), answers
 
     @pytest.mark.advanced_model
     @pytest.mark.omni
@@ -662,12 +685,12 @@ class TestQwen3OmniRealtimeWebSocket:
         assert effective_turn_detection["interrupt_response"] is True
         _assert_auto_committed_turns(turns)
 
-    @pytest.mark.slow
+    @pytest.mark.advanced_model
     @pytest.mark.omni
     @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
     @pytest.mark.parametrize("omni_server", realtime_sync_server_params, indirect=True)
     def test_streaming_audio_input_pcm_output(self, omni_server) -> None:
-        """Check synchronous audio output accuracy without an upload delay."""
+        """Merge CI: async_chunk off, no send delay, full accuracy check."""
         pcm16 = _synthetic_pcm16_input()
 
         result = asyncio.run(

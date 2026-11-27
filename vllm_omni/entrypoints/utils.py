@@ -151,7 +151,7 @@ def prepare_stage_config_inputs(
         # launch path. The API worker's OmniBase has already done this work.
         from vllm_omni.entrypoints.omni_base import omni_snapshot_download
 
-        resolved_model = omni_snapshot_download(model, revision=kwargs.get("revision"))
+        resolved_model = omni_snapshot_download(model)
 
     resolved_kwargs = dict(kwargs)
     for legacy_arg in ("stage_configs_path", "stage_configs"):
@@ -159,7 +159,6 @@ def prepare_stage_config_inputs(
             raise ValueError(f"`{legacy_arg}` is no longer supported; use `deploy_config` instead.")
     # Frontend process count is not a stage engine override.
     resolved_kwargs.pop("api_server_count", None)
-    resolved_kwargs.pop("duplex_capacity_routing", None)
     resolved_kwargs.pop("disable_log_stats", None)
     if resolved_kwargs.get("diffusion_streaming_output") and resolved_kwargs.get("streaming_output") is None:
         resolved_kwargs["streaming_output"] = True

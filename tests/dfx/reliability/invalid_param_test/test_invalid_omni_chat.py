@@ -259,17 +259,17 @@ def test_video_chat_stream_invalid_requests(
 @pytest.mark.parametrize(
     "send_frames_spec, ws_error_code, err_message",
     [
-        pytest.param("{not-json", "invalid_event", "Invalid JSON", id="invalid_json"),
+        pytest.param("{not-json", "invalid_event", "Invalid or unrecognized client event", id="invalid_json"),
         pytest.param(
             json.dumps({"type": "session.update"}),
             "invalid_event",
-            "Field required",
+            "Invalid or unrecognized client event",
             id="session_update_missing_session",
         ),
         pytest.param(
             json.dumps({"type": "session.update", "session": []}),
             "invalid_event",
-            "Input should be an object",
+            "Invalid or unrecognized client event",
             id="session_update_invalid_session",
         ),
         pytest.param(
@@ -281,7 +281,7 @@ def test_video_chat_stream_invalid_requests(
         pytest.param(
             json.dumps({"type": "unknown.event"}),
             "invalid_event",
-            "does not match any of the expected tags",
+            "Invalid or unrecognized client event",
             id="unknown_event_type",
         ),
         pytest.param(

@@ -14,8 +14,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from vllm_omni.diffusion.layers.norm import RMSNorm
-
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 _MODULE_PATH = Path(__file__).parents[4] / "vllm_omni/diffusion/models/lingbot_world/transformer.py"
@@ -60,9 +58,9 @@ def _install_vllm_stubs() -> None:
         sys.modules[name] = ModuleType(name)
 
     distributed = sys.modules["vllm.distributed"]
-    setattr(distributed, "get_tensor_model_parallel_rank", lambda: 0)
-    setattr(distributed, "get_tensor_model_parallel_world_size", lambda: 1)
-    setattr(distributed, "get_tp_group", lambda: SimpleNamespace(world_size=1, all_reduce=lambda value: value))
+    distributed.get_tensor_model_parallel_rank = lambda: 0
+    distributed.get_tensor_model_parallel_world_size = lambda: 1
+    distributed.tensor_model_parallel_all_reduce = lambda value: value
 
     class _SeqAllToAll4D:
         @staticmethod
@@ -134,11 +132,9 @@ def _install_vllm_stubs() -> None:
         for name, value in attrs.items():
             setattr(weight, name, value)
 
-    setattr(sys.modules["vllm.model_executor.utils"], "set_weight_attrs", set_weight_attrs)
-    setattr(
-        sys.modules["vllm.model_executor.model_loader.weight_utils"],
-        "default_weight_loader",
-        lambda param, loaded_weight: param.data.copy_(loaded_weight),
+    sys.modules["vllm.model_executor.utils"].set_weight_attrs = set_weight_attrs
+    sys.modules["vllm.model_executor.model_loader.weight_utils"].default_weight_loader = lambda param, loaded_weight: (
+        param.data.copy_(loaded_weight)
     )
 
     class _Linear(nn.Module):
@@ -169,8 +165,8 @@ def _install_vllm_stubs() -> None:
             return (output, self.bias) if self.return_bias else output
 
     linear = sys.modules["vllm.model_executor.layers.linear"]
-    setattr(linear, "ColumnParallelLinear", _Linear)
-    setattr(linear, "RowParallelLinear", _Linear)
+    linear.ColumnParallelLinear = _Linear
+    linear.RowParallelLinear = _Linear
 
     class _QKVLinear(nn.Module):
         def __init__(
@@ -197,10 +193,7 @@ def _install_vllm_stubs() -> None:
                 nn.init.zeros_(self.bias)
             self.calls = 0
 
-            def load_shard(param: torch.Tensor, loaded_weight: torch.Tensor, shard_id: str | None = None) -> None:
-                if shard_id is None:
-                    param.data.copy_(loaded_weight)
-                    return
+            def load_shard(param: torch.Tensor, loaded_weight: torch.Tensor, shard_id: str) -> None:
                 shard_index = {"q": 0, "k": 1, "v": 2}[shard_id]
                 shard_size = param.shape[0] // 3
                 param.data.narrow(0, shard_index * shard_size, shard_size).copy_(loaded_weight)
@@ -213,20 +206,19 @@ def _install_vllm_stubs() -> None:
             self.calls += 1
             return F.linear(value, self.weight, self.bias), None
 
-    setattr(linear, "QKVParallelLinear", _QKVLinear)
+    linear.QKVParallelLinear = _QKVLinear
 
     class _Conv3dLayer(nn.Conv3d):
         def __init__(self, in_channels: int, out_channels: int, kernel_size, stride, **kwargs) -> None:
             super().__init__(in_channels, out_channels, kernel_size=kernel_size, stride=stride, **kwargs)
 
-    setattr(sys.modules["vllm.model_executor.layers.conv"], "Conv3dLayer", _Conv3dLayer)
+    sys.modules["vllm.model_executor.layers.conv"].Conv3dLayer = _Conv3dLayer
 
     class _LayerNorm(nn.LayerNorm):
         def __init__(self, dim: int, eps: float = 1e-6, elementwise_affine: bool = True) -> None:
             super().__init__(dim, eps=eps, elementwise_affine=elementwise_affine)
 
-    setattr(sys.modules["vllm_omni.diffusion.layers.norm"], "LayerNorm", _LayerNorm)
-    setattr(sys.modules["vllm_omni.diffusion.layers.norm"], "RMSNorm", RMSNorm)
+    sys.modules["vllm_omni.diffusion.layers.norm"].LayerNorm = _LayerNorm
 
     class _Attention(nn.Module):
         def __init__(self, *args, softmax_scale: float, **kwargs) -> None:
@@ -249,7 +241,7 @@ def _install_vllm_stubs() -> None:
             weights = scores.softmax(dim=-1)
             return torch.einsum("bhqk,bkhd->bqhd", weights, value)
 
-    setattr(sys.modules["vllm_omni.diffusion.attention.layer"], "Attention", _Attention)
+    sys.modules["vllm_omni.diffusion.attention.layer"].Attention = _Attention
 
     class _RotaryEmbeddingWan(nn.Module):
         def __init__(self, *args, **kwargs) -> None:
@@ -261,7 +253,7 @@ def _install_vllm_stubs() -> None:
             self.calls.append((cos.detach().clone(), sin.detach().clone()))
             return value
 
-    setattr(sys.modules["vllm_omni.diffusion.layers.rope"], "RotaryEmbeddingWan", _RotaryEmbeddingWan)
+    sys.modules["vllm_omni.diffusion.layers.rope"].RotaryEmbeddingWan = _RotaryEmbeddingWan
 
     paged_attention = sys.modules["vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention"]
 
@@ -271,22 +263,20 @@ def _install_vllm_stubs() -> None:
     class _PagedLayerInputs:
         pass
 
-    def _unexpected_paged_attention(*args, **kwargs):
-        raise AssertionError("CUDA paged attention was not expected in this CPU test")
-
-    def _unexpected_paged_write(*args, **kwargs):
-        raise AssertionError("paged path was not expected in this direct-cache test")
-
-    setattr(paged_attention, "ARDiffusionPagedLayerContext", _PagedLayerContext)
-    setattr(paged_attention, "ARDiffusionPagedLayerInputs", _PagedLayerInputs)
-    setattr(paged_attention, "ar_diffusion_paged_attention", _unexpected_paged_attention)
-    setattr(paged_attention, "paged_write_attn", _unexpected_paged_write)
+    paged_attention.ARDiffusionPagedLayerContext = _PagedLayerContext
+    paged_attention.ARDiffusionPagedLayerInputs = _PagedLayerInputs
+    paged_attention.ar_diffusion_paged_attention = lambda *args, **kwargs: (_ for _ in ()).throw(
+        AssertionError("CUDA paged attention was not expected in this CPU test")
+    )
+    paged_attention.paged_write_attn = lambda *args, **kwargs: (_ for _ in ()).throw(
+        AssertionError("paged path was not expected in this direct-cache test")
+    )
 
 
 def _load_module():
     assert _MODULE_PATH.exists(), "LingBot attention module has not been implemented"
     module_names = (*_STUBBED_MODULE_NAMES, _MODULE_NAME)
-    previous = {name: sys.modules[name] for name in module_names if name in sys.modules}
+    previous = {name: sys.modules.get(name, _MISSING_MODULE) for name in module_names}
     try:
         _install_vllm_stubs()
         spec = importlib.util.spec_from_file_location(_MODULE_NAME, _MODULE_PATH)
@@ -296,11 +286,11 @@ def _load_module():
         spec.loader.exec_module(module)
         return module
     finally:
-        for name in module_names:
-            if name in previous:
-                sys.modules[name] = previous[name]
-            else:
+        for name, original in previous.items():
+            if original is _MISSING_MODULE:
                 sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = original
 
 
 def test_load_module_restores_process_module_state() -> None:
@@ -350,16 +340,17 @@ def _allocate_single_layer(module, *, max_tokens: int):
 
 def _set_identity_attention(attention: nn.Module) -> None:
     qkv = getattr(attention, "qkv", None)
-    projections = (qkv, attention.o) if qkv is not None else (attention.q, attention.k, attention.v, attention.o)
+    if qkv is not None:
+        projections = (qkv, attention.o)
+    else:
+        projections = (attention.q, attention.k, attention.v, attention.o)
     for projection in projections:
         with torch.no_grad():
             identity = torch.eye(2)
             projection.weight.copy_(torch.cat((identity, identity, identity)) if projection is qkv else identity)
             if projection.bias is not None:
                 projection.bias.zero_()
-    projection_dtype_weight = attention.norm_q.weight.detach().clone()
     attention.norm_q = nn.Identity()
-    attention.norm_q.register_parameter("weight", nn.Parameter(projection_dtype_weight))
     attention.norm_k = nn.Identity()
 
 
@@ -619,7 +610,7 @@ def test_tp_rmsnorm_weight_loader_selects_rank_shard(monkeypatch: pytest.MonkeyP
     module = _load_module()
     monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 2)
     monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 1)
-    norm = module._projection_rmsnorm(2, eps=1e-6, tp_size=2, use_fused_kernel=False)
+    norm = module._LingBotRMSNorm(2, eps=1e-6)
 
     norm.weight.weight_loader(norm.weight, torch.tensor([10.0, 20.0, 30.0, 40.0]))
 
