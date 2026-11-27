@@ -25,6 +25,7 @@ import math
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, ClassVar
 
 import torch
@@ -56,7 +57,12 @@ from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import (
     get_cosmos3_multiview_post_process_func,
     get_cosmos3_multiview_pre_process_func,
 )
-from vllm_omni.diffusion.models.cosmos3.transfer import as_bool, media_to_uint8_cthw, uint8_cthw_to_normalized_5d
+from vllm_omni.diffusion.models.cosmos3.transfer import (
+    _path_media_to_uint8_cthw,
+    as_bool,
+    media_to_uint8_cthw,
+    uint8_cthw_to_normalized_5d,
+)
 from vllm_omni.diffusion.models.cosmos3.utils import VIDEO_RES_SIZE_INFO
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.experimental.ar_diffusion.capability import (
@@ -226,6 +232,7 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
         # Later forwards of a chunk reuse the control K/V of its first forward
         # (exact; ``model_config["reuse_control_kv"] = False`` recomputes it for A/B checks).
         self._reuse_control_kv = bool((od_config.model_config or {}).get("reuse_control_kv", True))
+        self._gpu_preprocess = as_bool((od_config.model_config or {}).get("gpu_preprocess"), False)
         # Plans of the current rollout only: keys include its caption lengths, so they
         # rarely repeat across requests, and each plan holds device index tensors.
         self._plan_cache: dict[tuple, CausalMasklessPlan] = {}
@@ -465,6 +472,24 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
     def _view_value(view: Mapping[str, Any], field: str) -> Any:
         return view.get(f"{field}_path", view.get(field))
 
+    def _prepare_media(self, value: object, *, height: int, width: int, num_frames: int) -> torch.Tensor:
+        if self._gpu_preprocess and torch.device(self.device).type == "cuda":
+            from .preprocessing import resize_center_crop_cuda
+
+            if isinstance(value, str | Path):
+                frames = _path_media_to_uint8_cthw(value, max_frames=num_frames)
+                frames = frames.pin_memory().to(self.device, non_blocking=True)
+                frames = resize_center_crop_cuda(frames, height, width)
+            else:
+                frames = media_to_uint8_cthw(value, height=height, width=width, max_frames=num_frames)
+                if frames.device.type == "cpu":
+                    frames = frames.pin_memory()
+                frames = frames.to(self.device, non_blocking=True)
+        else:
+            frames = media_to_uint8_cthw(value, height=height, width=width, max_frames=num_frames)
+        frames = _pad_multiview_view_video(frames, num_frames=num_frames, height=height, width=width)
+        return uint8_cthw_to_normalized_5d(frames, dtype=self.dtype)
+
     def _encode_camera_major(
         self,
         views: Sequence[Mapping[str, Any]],
@@ -480,9 +505,8 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
             value = self._view_value(view, field)
             if value is None:
                 raise ValueError(f"Camera {view['camera_key']!r} is missing {field} input.")
-            frames = media_to_uint8_cthw(value, height=height, width=width, max_frames=num_frames)
-            frames = _pad_multiview_view_video(frames, num_frames=num_frames, height=height, width=width)
-            latents.append(self._encode_video_tensor(uint8_cthw_to_normalized_5d(frames, dtype=self.dtype)))
+            pixels = self._prepare_media(value, height=height, width=width, num_frames=num_frames)
+            latents.append(self._encode_video_tensor(pixels))
         lengths = {int(latent.shape[2]) for latent in latents}
         if len(lengths) != 1:
             raise ValueError(f"Per-camera VAE encodes have unequal latent lengths: {lengths}.")
@@ -493,9 +517,8 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
         latents = []
         for view in views:
             value = self._view_value(view, "vision")
-            frames = media_to_uint8_cthw(value, height=height, width=width, max_frames=1)
-            frames = _pad_multiview_view_video(frames, num_frames=1, height=height, width=width)
-            latents.append(self._encode_video_tensor(uint8_cthw_to_normalized_5d(frames, dtype=self.dtype))[:, :, :1])
+            pixels = self._prepare_media(value, height=height, width=width, num_frames=1)
+            latents.append(self._encode_video_tensor(pixels)[:, :, :1])
         return torch.cat(latents, dim=2)
 
     def _encode_lidar_condition(self, frames: torch.Tensor, *, num_sweeps: int) -> torch.Tensor:
