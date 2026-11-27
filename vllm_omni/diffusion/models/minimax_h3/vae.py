@@ -377,6 +377,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         quantization_config: QuantizationConfig | None = None,
         allow_decoder_compile: bool = False,
         stack_decode_tiles: bool = True,
+        use_fused_infer_attention: bool = False,
     ) -> None:
         super().__init__()
         self._device_target = device
@@ -442,10 +443,10 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if decoder_quant is not None:
             install_h3_vae_mxfp8(decoder, decoder_quant, device=device, load_device=initial_device)
             self.remote.to(device=initial_device)
-        if device.type == "npu" and decoder is not None and decoder_path is None:
-            from vllm_omni.diffusion.models.minimax_h3.vae_npu_fia import install_vae_npu_fia
+        if decoder is not None and decoder_path is None:
+            from .vae_npu_fia import install_vae_npu_fia
 
-            install_vae_npu_fia(decoder, device, logger)
+            install_vae_npu_fia(decoder, device, logger, enabled=use_fused_infer_attention)
         install_temporal_stream_patches(self.remote.model, pixel_transform=self._pixel_transform)
         # The three decoder fast paths below are XPU-only: they were written
         # against the XPU kernels/compile stack and validated there. CUDA and
