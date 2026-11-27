@@ -21,6 +21,7 @@ def clean_prompt_cache_environment(monkeypatch):
 @pytest.mark.parametrize(
     ("setting", "value"),
     [
+        ("additional_config", {"minimax_h3_file_backed_offload": True}),
         ("diffusion_offload_config", {}),
         ("enable_cpu_offload", True),
         ("enable_submodule_offload", True),
@@ -33,7 +34,8 @@ def clean_prompt_cache_environment(monkeypatch):
     ],
 )
 def test_unified_rejects_legacy_offload_settings(setting, value):
-    with pytest.raises(ConfigError, match=setting) as error:
+    field = "minimax_h3_file_backed_offload" if setting == "additional_config" else setting
+    with pytest.raises(ConfigError, match=field) as error:
         OmniDiffusionConfig(weight_backend="unified", **{setting: value})
     assert "--weight-backend legacy" in str(error.value)
 
@@ -415,3 +417,8 @@ def test_first_worker_failure_preserves_callers_group(worker_environment, monkey
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
+
+
+def test_invalid_additional_config_reports_mapping_error():
+    with pytest.raises(TypeError, match="additional_config must be a mapping"):
+        OmniDiffusionConfig(weight_backend="unified", additional_config=[1])
