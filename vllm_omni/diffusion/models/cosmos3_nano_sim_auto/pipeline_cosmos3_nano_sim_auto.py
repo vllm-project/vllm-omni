@@ -22,8 +22,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, ClassVar
@@ -233,6 +234,9 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
         # (exact; ``model_config["reuse_control_kv"] = False`` recomputes it for A/B checks).
         self._reuse_control_kv = bool((od_config.model_config or {}).get("reuse_control_kv", True))
         self._gpu_preprocess = as_bool((od_config.model_config or {}).get("gpu_preprocess"), False)
+        self._prep_decode_workers = int((od_config.model_config or {}).get("prep_decode_workers", 1))
+        if self._prep_decode_workers < 1:
+            raise ValueError("prep_decode_workers must be positive.")
         # Plans of the current rollout only: keys include its caption lengths, so they
         # rarely repeat across requests, and each plan holds device index tensors.
         self._plan_cache: dict[tuple, CausalMasklessPlan] = {}
@@ -472,12 +476,45 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
     def _view_value(view: Mapping[str, Any], field: str) -> Any:
         return view.get(f"{field}_path", view.get(field))
 
+    @contextmanager
+    def _media_inputs(
+        self, views: Sequence[Mapping[str, Any]], field: str, num_frames: int
+    ) -> Iterator[Iterable[object]]:
+        values = [self._view_value(view, field) for view in views]
+        workers = min(self._prep_decode_workers, len(values))
+        if (
+            workers <= 1
+            or not self._gpu_preprocess
+            or torch.device(self.device).type != "cuda"
+            or not all(isinstance(value, str | Path) for value in values)
+        ):
+            yield values
+            return
+        # Bound decoded host memory and leave all GPU work on the calling thread.
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+
+            def pending_inputs() -> Iterator[Future[torch.Tensor]]:
+                remaining = iter(values)
+                pending = deque(
+                    pool.submit(_path_media_to_uint8_cthw, next(remaining), num_frames) for _ in range(workers)
+                )
+                for value in remaining:
+                    yield pending.popleft()
+                    pending.append(pool.submit(_path_media_to_uint8_cthw, value, num_frames))
+                yield from pending
+
+            yield pending_inputs()
+
     def _prepare_media(self, value: object, *, height: int, width: int, num_frames: int) -> torch.Tensor:
         if self._gpu_preprocess and torch.device(self.device).type == "cuda":
             from .preprocessing import resize_center_crop_cuda
 
-            if isinstance(value, str | Path):
-                frames = _path_media_to_uint8_cthw(value, max_frames=num_frames)
+            if isinstance(value, Future | str | Path):
+                frames = (
+                    value.result()
+                    if isinstance(value, Future)
+                    else _path_media_to_uint8_cthw(value, max_frames=num_frames)
+                )
                 frames = frames.pin_memory().to(self.device, non_blocking=True)
                 frames = resize_center_crop_cuda(frames, height, width)
             else:
@@ -501,12 +538,12 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
     ) -> torch.Tensor:
         """Encode one media field of every camera independently: ``[1, C, V*T_lat, h, w]``."""
         latents = []
-        for view in views:
-            value = self._view_value(view, field)
-            if value is None:
-                raise ValueError(f"Camera {view['camera_key']!r} is missing {field} input.")
-            pixels = self._prepare_media(value, height=height, width=width, num_frames=num_frames)
-            latents.append(self._encode_video_tensor(pixels))
+        with self._media_inputs(views, field, num_frames) as values:
+            for view, value in zip(views, values, strict=True):
+                if value is None:
+                    raise ValueError(f"Camera {view['camera_key']!r} is missing {field} input.")
+                pixels = self._prepare_media(value, height=height, width=width, num_frames=num_frames)
+                latents.append(self._encode_video_tensor(pixels))
         lengths = {int(latent.shape[2]) for latent in latents}
         if len(lengths) != 1:
             raise ValueError(f"Per-camera VAE encodes have unequal latent lengths: {lengths}.")
@@ -515,10 +552,10 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
     def _encode_first_frames(self, views: Sequence[Mapping[str, Any]], *, height: int, width: int) -> torch.Tensor:
         """Latent 0 of every camera from its first RGB frame (the causal Wan encoder makes it exact)."""
         latents = []
-        for view in views:
-            value = self._view_value(view, "vision")
-            pixels = self._prepare_media(value, height=height, width=width, num_frames=1)
-            latents.append(self._encode_video_tensor(pixels)[:, :, :1])
+        with self._media_inputs(views, "vision", 1) as values:
+            for value in values:
+                pixels = self._prepare_media(value, height=height, width=width, num_frames=1)
+                latents.append(self._encode_video_tensor(pixels)[:, :, :1])
         return torch.cat(latents, dim=2)
 
     def _encode_lidar_condition(self, frames: torch.Tensor, *, num_sweeps: int) -> torch.Tensor:
