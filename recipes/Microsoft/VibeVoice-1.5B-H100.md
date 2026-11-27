@@ -156,8 +156,11 @@ retry such a request with another seed.
 
 Model-specific controls belong in `extra_params`; the shared request schema
 ignores unknown top-level JSON keys rather than forwarding them to the adapter.
-CFG=1.3 and ten diffusion steps are fixed.
+CFG=1.3 and ten diffusion steps are fixed, so `temperature` is rejected with a
+400 rather than silently ignored.
 `max_new_tokens` must be 1–16384; prompt plus output must fit the 16384 context.
+A request stopped at the token cap is reported as truncated
+(`X-Audio-Truncated: true`, or `truncated: true` on the SSE done event).
 At most four requests run concurrently; additional requests queue. A bounded
 startup warmup uses no reference and does not provide a default voice.
 WebSocket incremental-text input is outside this recipe's qualification.

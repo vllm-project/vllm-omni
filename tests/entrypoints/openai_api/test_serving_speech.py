@@ -6857,6 +6857,7 @@ class TestTTSAsyncOffloading:
             "gepard",
             "yue2",
             "ming3_audio_tts",
+            "vibevoice",
         ],
     )
     def test_adapters_without_stage0_temperature_declare_unsupported(self, name):
@@ -7846,6 +7847,7 @@ class TestLengthTruncationSignal:
         "cosyvoice3_talker",
         "fish_omni",
         "qwen3_tts",
+        "vibevoice",
     ]
 
     @pytest.fixture

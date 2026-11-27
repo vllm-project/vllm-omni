@@ -42,6 +42,12 @@ class VibeVoiceTTSAdapter(ARTTSAdapter):
     model_archs = frozenset({"VibeVoiceForConditionalGeneration"})
     supported_output_sample_rates = frozenset({24000})
     max_new_tokens_max = 16384
+    #: The pipeline fixes greedy sampling plus CFG=1.3, so a request-level
+    #: ``temperature`` cannot be honoured; reject it instead of ignoring it.
+    supports_temperature = False
+    #: This stage emits the speech itself, so a ``length`` finish means the
+    #: waveform was cut off at ``max_new_tokens`` and must be reported.
+    reports_length_truncation = True
     #: The offline processor allows 60 s references; keep the shared online
     #: resolver from rejecting 30–60 s clips before the adapter runs.
     max_reference_duration = 60.0

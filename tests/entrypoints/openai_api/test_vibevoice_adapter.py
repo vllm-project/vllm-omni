@@ -156,6 +156,14 @@ async def test_uploaded_voice_keeps_caller_unchanged(adapter):
         await adapter.build(request, [], False)
 
 
+def test_fixed_sampling_and_truncation_capabilities():
+    # Greedy plus CFG=1.3 are checkpoint-fixed: `temperature` must be rejected
+    # instead of silently ignored. Stage 0 emits the speech itself, so a
+    # `length` finish means the waveform was cut and must be reported.
+    assert VibeVoiceTTSAdapter.supports_temperature is False
+    assert VibeVoiceTTSAdapter.reports_length_truncation is True
+
+
 @pytest.mark.parametrize(
     "wav,sr", [(np.empty(0), 24000), (np.array([np.nan]), 24000), (np.zeros(61), 1), (np.zeros(2), 0)]
 )
