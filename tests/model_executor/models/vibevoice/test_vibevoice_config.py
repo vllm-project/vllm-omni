@@ -3,6 +3,7 @@
 """Portable CPU contracts."""
 
 from copy import deepcopy
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -97,6 +98,35 @@ def test_registration_and_deploy():
     # VibeVoice is eager-only: graph, async scheduling and prefix caching must stay off.
     assert args["enforce_eager"] and not args["async_scheduling"] and not args["enable_prefix_caching"]
     assert args["use_v2_model_runner"] and args["max_num_seqs"] == 4
+    assert args["recompute_preemption"] == "fail"
+
+
+def test_supported_runtime():
+    from vllm_omni.model_executor.models.vibevoice.vibevoice import _check_supported_config
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=True, use_v2_model_runner=True),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+        cache_config=SimpleNamespace(cache_dtype="auto", enable_prefix_caching=False),
+        scheduler_config=SimpleNamespace(async_scheduling=False),
+        speculative_config=None,
+    )
+    _check_supported_config(config)
+    for obj, attr, bad, message in (
+        (config.model_config, "use_v2_model_runner", False, "runner V1"),
+        (config.model_config, "enforce_eager", False, "eager"),
+        (config.cache_config, "cache_dtype", "fp8", "quantized KV"),
+        (config.cache_config, "enable_prefix_caching", True, "prefix"),
+        (config.scheduler_config, "async_scheduling", True, "async"),
+        (config.parallel_config, "tensor_parallel_size", 2, "parallelism"),
+        (config.parallel_config, "pipeline_parallel_size", 2, "parallelism"),
+        (config, "speculative_config", object(), "speculative"),
+    ):
+        original = getattr(obj, attr)
+        setattr(obj, attr, bad)
+        with pytest.raises(ValueError, match=message):
+            _check_supported_config(config)
+        setattr(obj, attr, original)
 
 
 def test_prompt():

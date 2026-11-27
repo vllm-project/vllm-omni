@@ -260,11 +260,11 @@ class VibeVoiceForConditionalGeneration(nn.Module, SupportsMultiModal):
     """Eager single-stage TTS through the runner's synchronous model hooks.
 
     Positive Qwen runs in ``forward``; the CFG negative branch, diffusion and
-    decode run after sampling in ``post_sample_multimodal_outputs``.
+    decode run after the stock token sampler in ``VibeVoiceSampler``.
     """
 
     has_preprocess = True
-    supports_sampled_token_ids_cpu_override = True
+    preprocess_keeps_mm_inputs = True
     omni_pooler_payload_include_hidden = False
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -314,21 +314,16 @@ class VibeVoiceForConditionalGeneration(nn.Module, SupportsMultiModal):
             self._kv_capacity_checked = True
         return self.model.language_model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
-    # Runner hooks, in call order. Dummy/profile runs call only forward and
-    # compute_logits, so no request state is created outside preprocess.
-    def on_requests_finished(self, finished_req_ids: set[str]) -> None:
-        # Called before this step's preprocess; finished requests are no
-        # longer scheduled and their audio is already owned by the output.
-        self.inference.release(finished_req_ids)
+    def create_omni_model_state(self, vllm_config, encoder_cache, device):
+        from .model_state import VibeVoiceModelState
 
-    def preprocess_batch(self, **_: Any) -> None:
-        self.inference.begin_step()
+        return VibeVoiceModelState(vllm_config, self, encoder_cache, device)
 
     def preprocess(
         self, input_ids: torch.Tensor, input_embeds: torch.Tensor, **info: Any
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
         embeds = self.inference.add_row(
-            info["request_id"],
+            info["req_id"],
             num_computed=info["_omni_num_computed_tokens"],
             num_scheduled=input_ids.shape[0],
             prompt_len=info["_omni_prompt_len"],
@@ -341,24 +336,6 @@ class VibeVoiceForConditionalGeneration(nn.Module, SupportsMultiModal):
         if self.inference.has_rows:
             self.inference.record_hidden(hidden_states)
         return self.logits_processor(self.lm_head, hidden_states)
-
-    def consume_sampled_token_ids_cpu_override(self, sampled_token_ids: torch.Tensor) -> list[list[int]] | None:
-        if not self.inference.has_rows:
-            return None
-        sampled = sampled_token_ids.tolist()
-        self.inference.record_sampled(sampled)
-        return sampled
-
-    def post_sample_multimodal_outputs(
-        self,
-        *,
-        req_ids: list[str],
-        invalid_req_indices: list[int],
-        multimodal_outputs: dict[str, Any] | None,
-    ) -> dict[str, Any] | None:
-        if not self.inference.has_rows:
-            return multimodal_outputs
-        return self.inference.finish_step(list(req_ids))
 
     def model_local_kv_specs(self) -> Sequence[ModelLocalKVSpec]:
         return self.negative_kv.model_local_kv_specs()
@@ -376,8 +353,7 @@ def _check_supported_config(vllm_config: VllmConfig) -> None:
     parallel = vllm_config.parallel_config
     unsupported = {
         "enforce_eager=False": not vllm_config.model_config.enforce_eager,
-        # The step loop relies on V1 runner sampling hooks; the negative pool is BF16.
-        "model runner V2": vllm_config.use_v2_model_runner,
+        "model runner V1": not vllm_config.model_config.use_v2_model_runner,
         "a quantized KV cache": vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16"),
         "async_scheduling": vllm_config.scheduler_config.async_scheduling,
         "enable_prefix_caching": vllm_config.cache_config.enable_prefix_caching,

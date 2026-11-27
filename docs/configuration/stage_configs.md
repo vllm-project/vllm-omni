@@ -328,7 +328,7 @@ model or deployment on a platform.
 
 Profiles that still resolve to V1 are unavailable with this version. These
 include Qwen3-TTS's and Qwen3-Omni's MUSA overrides, Fish-Omni's DAC stage,
-PersonaPlex's Talker, VibeVoice, and the LFM3-Omni profiles. Selecting
+PersonaPlex's Talker, and the LFM3-Omni profiles. Selecting
 `v2` manually does not establish support for those paths.
 The complete PersonaPlex workflow is also unavailable: its Talker still
 requires V1, although its Code2Wav stage has V2 components.
@@ -349,8 +349,9 @@ are unavailable. Their retired serving E2E tests covered speech generation,
 voice cloning, streaming, concurrency and request validation across those
 workflows. Retained Fish AR and LFM3-Omni component tests are not complete V2
 serving replacements; LFM3-Audio uses a different checkpoint and profile.
-Drama jobs are removed from CUDA Weekly and AMD CI. The Merge matrix also
-excludes VibeVoice. These exclusions do not count as passing V2 model tests.
+Drama jobs are removed from CUDA Weekly and AMD CI. These exclusions do not
+count as passing V2 model tests. VibeVoice uses the eager V2 AR runner with
+synchronous sampling; its offline and online tests run in the CUDA Merge matrix.
 
 Retiring V1 dispatch also reduces the following Weekly CI coverage:
 

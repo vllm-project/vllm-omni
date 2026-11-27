@@ -1,7 +1,7 @@
 # VibeVoice-1.5B text-to-speech — H100
 
 > Offline and HTTP TTS with optional references and up to four speakers,
-> running as one eager `LLM_AR` stage on one H100.
+> running as one eager Model Runner V2 `LLM_AR` stage on one H100.
 
 ## Summary
 
