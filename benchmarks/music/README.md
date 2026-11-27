@@ -1,0 +1,41 @@
+# Music serving benchmark
+
+`bench_music` is a convenience wrapper around `vllm bench serve --omni`. The shared `wildsongbench` dataset and `openai-audio-speech` backend are also available directly through `vllm bench serve`. The dataset maps lyrics to `input` and style tags to `instructions`, and the request uses the non-streaming WAV mode currently exposed for music generation models. YuE2 is supported through its existing serving API.
+
+Start a YuE2 server, then run from the repository root in the project environment.
+
+```sh
+python -m benchmarks.music.bench_music \
+  --base-url http://localhost:8000 --model m-a-p/YuE2-3B \
+  --output-dir runs/yue2 --num-prompts 32 --num-warmups 2 \
+  --max-concurrency 2 --extra-params '{"cot":"full","cfg_scale":1}'
+```
+
+The equivalent direct command is:
+
+```sh
+vllm bench serve --omni \
+  --backend openai-audio-speech --endpoint /v1/audio/speech \
+  --host localhost --port 8000 --model m-a-p/YuE2-3B \
+  --dataset-name wildsongbench --dataset-path /path/to/wildsong.json \
+  --num-prompts 32 --num-warmups 2 --max-concurrency 2 \
+  --wildsong-output-dir runs/yue2 \
+  --wildsong-candidates-per-prompt 1 \
+  --wildsong-extra-params '{"cot":"full","cfg_scale":1}'
+```
+
+`--num-prompts` counts source prompts before candidate expansion. Both entry points use the same dataset, request backend, timing, WAV output, and optional PER evaluation. Use `--wildsong-per-eval` and `--wildsong-asr-repeats 4` with the direct command, or `--per-eval --asr-repeats 4` with `bench_music`.
+
+Omit `--num-prompts` to run all rows. Use `--dataset-revision` to pin the Hub revision or `--dataset-path` to supply a local JSON/JSONL file with the same `prompt` field. Prompts are taken in dataset order. By default generation requests omit the seed, so YuE2 chooses a random seed for each candidate. Set `--request-seed 831001` to send that exact seed for every candidate and warmup. An explicit seed enables seeded-request isolation on the server and can change the measured concurrency. Use `--candidates-per-prompt` to set the number of candidates (default 1). `--num-prompts` counts prompts before candidate expansion, and `--max-concurrency` limits in-flight generation requests across all candidates.
+
+Add `--per-eval` for lyric scoring after generation. The official YuE2 WildSongBench protocol uses two candidates and four ASR passes per candidate, following YuE2's `lowest PER` selection: the lowest PER across the ASR passes is used for each candidate, then the lowest-PER candidate is selected for each prompt. Install the Seed-TTS evaluator dependencies for both languages and `g2p-en` and `pypinyin`. English uses the Seed-TTS Whisper checkpoint (default `openai/whisper-large-v3`) and English phonemes. Chinese uses FunASR Paraformer and tone-marked pinyin syllables. Language routing uses the presence of Han characters in the lyrics after section tags are removed. The summary reports micro PER by language on the selected candidates as total edits divided by total reference units. For two candidates and four ASR passes per candidate, append `--candidates-per-prompt 2 --per-eval --asr-repeats 4`. Each candidate is scored by its lowest PER across the passes, and the lowest PER candidate is selected for each prompt. Ties use the first pass or candidate. The results retain all attempts. A prompt with a failed candidate or ASR pass is excluded from selection. Keep the ASR dependencies and checkpoints fixed across comparisons. These settings use the local Seed-TTS scorers.
+
+The output directory contains the WAVs, per-request `results.jsonl` and `summary.json`. E2EL measures from HTTP dispatch through receipt of the full response. RTF is E2EL divided by WAV duration. Audio throughput uses total audio seconds divided by the measured batch wall time, which includes client WAV handling. Warmups and scoring are outside the measured window. The summary records scoring time separately. Requests that fail are recorded and cause a nonzero exit status.
+
+## Scope and limitations
+
+The benchmark measures the music-generation model's current semantic output contract. Music generation models are currently evaluated through the complete non-streaming response; this reflects the model serving path used here and does not claim that the shared speech endpoint cannot stream audio for other model families.
+
+RTF is end-to-end response latency divided by returned WAV duration. For YuE2, this latency includes request handling, ABC planning when enabled, AR generation, NAR/VAE decoding, and response handling. When `cot` is set to `melody` or `full`, ABC planning can add latency without increasing the returned audio duration. In addition, the same seed can produce different ABC token lengths, so RTF comparisons should keep the checkpoint, prompt, ABC settings, and workload fixed.
+
+PER depends on the evaluator rather than only on the generated audio. English uses the default `openai/whisper-large-v3` checkpoint and English phonemes; Chinese uses FunASR `paraformer-zh` and tone-marked pinyin. Keep evaluator checkpoints and dependencies fixed across comparisons. The benchmark was integrated against vLLM-Omni `main` at `67cf3b9a494d7d40ab424b36f79b09d168dcc235`.
