@@ -1552,6 +1552,9 @@ class MiniMaxH3Pipeline(
                     bool(od_config.enforce_eager),
                     current_omni_platform,
                 ),
+                encode_tile_batch_size=additional_config.get("video_vae_encode_tile_batch_size", 1),
+                encode_tile_size=additional_config.get("video_vae_encode_tile_size"),
+                encode_tile_overlap=additional_config.get("video_vae_encode_tile_overlap"),
             )
             audio_vae_factory = partial(
                 MiniMaxH3AudioVAE,
@@ -1565,15 +1568,6 @@ class MiniMaxH3Pipeline(
                 self._file_backed_vae_factories = (video_vae_factory, audio_vae_factory)
             else:
                 self.video_vae = video_vae_factory()
-                if self.load_vae_encoder:
-                    from .vae_encode_tiling import configure_video_encode_tiling
-
-                    configure_video_encode_tiling(
-                        self.video_vae.model,
-                        batch_size=additional_config.get("video_vae_encode_tile_batch_size", 1),
-                        tile_size=additional_config.get("video_vae_encode_tile_size"),
-                        tile_overlap=additional_config.get("video_vae_encode_tile_overlap"),
-                    )
                 self.audio_vae = audio_vae_factory()
         # Registry-side VAE patch-parallel discovery uses ``pipeline.vae``.
         self.vae = self.video_vae
