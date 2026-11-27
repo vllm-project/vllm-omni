@@ -1743,6 +1743,7 @@ class ModelChannel:
                 call_id=call_id,
                 history_len=history_len,
                 source_id=source_id,
+                name=name,
             )
         except Exception:
             # The call is already in the ledger and the client has not seen it.

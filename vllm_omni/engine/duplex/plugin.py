@@ -1240,13 +1240,17 @@ class DuplexModelPlugin(ABC):
         call_id: str,
         history_len: int,
         source_id: int | None = None,
+        name: str | None = None,
     ) -> dict[str, object] | None:
         """Record the source of a published call for later result insertion.
 
         A non-resumable request with a history snapshot supplies its submitted
         position and source ID. Other calls use the live history at publication.
+        Plugins that splice a result back into that history store the position in
+        their own runtime. ``name`` is the tool the call targets so a model can
+        select tool-specific waiting speech; plugins without that behavior ignore it.
         """
-        del runtime_config, call_id, history_len
+        del runtime_config, call_id, history_len, source_id, name
         return None
 
     def prune_tool_followups(
