@@ -24,12 +24,16 @@ See ``openai/README.md`` and ``images/README.md`` (utils vs helpers, no overlap)
 import io
 import os
 import struct
-import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import PIL.Image
 import pybase64 as base64
+
+try:
+    from isal.isal_zlib import adler32, crc32
+except ImportError:
+    from zlib import adler32, crc32
 
 SUPPORTED_LAYERED_RESOLUTIONS = (640, 1024)
 SUPPORTED_LAYERED_LAYERS_RANGE = range(2, 11)
@@ -72,18 +76,14 @@ def parse_size(size_str: str) -> tuple[int, int]:
 
 
 def encode_image_base64(image: PIL.Image.Image) -> str:
-    """Encode PIL Image to base64 PNG string.
+    """Encode a generated image as a base64 PNG for a Chat response."""
+    if image.mode in _UNCOMPRESSED_PNG_MODES and not image.info:
+        return base64.b64encode(encode_png_uncompressed(image)).decode("utf-8")
 
-    Args:
-        image: PIL Image object
-
-    Returns:
-        Base64-encoded PNG image as string
-    """
-    buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
-    buffer.seek(0)
-    return base64.b64encode(buffer.read()).decode("utf-8")
+    # Pillow handles palette images and ancillary chunks such as tRNS and iCCP.
+    with io.BytesIO() as buffer:
+        image.save(buffer, format="PNG")
+        return base64.b64encode(buffer.getbuffer()).decode("utf-8")
 
 
 def prepare_image_for_output_format(image: PIL.Image.Image, format: str) -> PIL.Image.Image:
@@ -170,16 +170,55 @@ def _parallel_ranges(fn, total: int) -> None:
     list(_png_pool().map(lambda index: fn(index * step, min(total, (index + 1) * step)), range(-(-total // step))))
 
 
+def _encode_rgb_png_single_idat(image: PIL.Image.Image, stream_size: int) -> memoryview:
+    width, height = image.size
+    # The raw encoder zero-pads each row to this stride. Prefix a zero and
+    # omit the last padding byte to obtain the PNG's filter-0 scanlines.
+    padded = memoryview(image.tobytes("raw", "RGB", 3 * width + 1))
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    head = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
+    end = _png_chunk(b"IEND", b"")
+    output = np.empty(len(head) + 12 + stream_size + len(end), dtype=np.uint8).data
+    output[: len(head)] = head
+    struct.pack_into(">I4s", output, len(head), stream_size, b"IDAT")
+    offset = len(head) + 8
+    output[offset : offset + 2] = b"\x78\x01"
+    offset += 2
+
+    for start in range(0, len(padded), _STORED_BLOCK):
+        stop = min(start + _STORED_BLOCK, len(padded))
+        length = stop - start
+        struct.pack_into("<BHH", output, offset, stop == len(padded), length, 0xFFFF - length)
+        offset += 5
+        if start == 0:
+            output[offset] = 0
+            output[offset + 1 : offset + length] = padded[: stop - 1]
+        else:
+            output[offset : offset + length] = padded[start - 1 : stop - 1]
+        offset += length
+
+    struct.pack_into(">I", output, offset, adler32(padded[:-1], adler32(b"\0")))
+    offset += 4
+    struct.pack_into(">I", output, offset, crc32(output[len(head) + 4 : offset]))
+    output[offset + 4 :] = end
+    return output
+
+
 def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
     """Encode an 8-bit L/RGB/RGBA image as an uncompressed (zlib level 0) PNG.
 
     Every scanline uses filter type None and the zlib stream holds stored
     deflate blocks, so this decodes to exactly the pixels of ``image``. The
-    file is assembled in one buffer with the copies and checksums spread over
-    a thread pool; it is several times faster than PIL's level-0 encoder.
+    common single-IDAT RGB output is written directly into its final buffer.
     """
     color_type, channels = _UNCOMPRESSED_PNG_MODES[image.mode]
     width, height = image.size
+    if image.mode == "RGB" and width and height:
+        scanline_bytes = height * (1 + width * channels)
+        blocks = -(-scanline_bytes // _STORED_BLOCK)
+        stream_size = 2 + scanline_bytes + 5 * blocks + 4
+        if stream_size <= _IDAT_CHUNK:
+            return _encode_rgb_png_single_idat(image, stream_size)
     pixels = np.frombuffer(image.tobytes(), dtype=np.uint8).reshape(height, width * channels)
     raw = np.empty((height, 1 + width * channels), dtype=np.uint8)
 
@@ -214,7 +253,7 @@ def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
     tail = body[full * (_STORED_BLOCK + 5) :]
     tail[:5] = headers[-1]
     tail[5:] = raw[full * _STORED_BLOCK :]
-    stream[-4:] = np.frombuffer(struct.pack(">I", zlib.adler32(raw)), dtype=np.uint8)
+    stream[-4:] = np.frombuffer(struct.pack(">I", adler32(raw)), dtype=np.uint8)
 
     ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
     head = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
@@ -223,13 +262,13 @@ def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
     output = np.empty(len(head) + stream.size + 12 * chunks + len(end), dtype=np.uint8)
     output[: len(head)] = np.frombuffer(head, dtype=np.uint8)
     output[output.size - len(end) :] = np.frombuffer(end, dtype=np.uint8)
-    idat_crc = zlib.crc32(b"IDAT")
+    idat_crc = crc32(b"IDAT")
 
     def write_chunk(index: int) -> None:
         start, stop = index * _IDAT_CHUNK, min(stream.size, (index + 1) * _IDAT_CHUNK)
         offset = len(head) + index * (_IDAT_CHUNK + 12)
         payload = stream[start:stop]
-        crc = zlib.crc32(memoryview(payload), idat_crc) & 0xFFFFFFFF
+        crc = crc32(memoryview(payload), idat_crc) & 0xFFFFFFFF
         output[offset : offset + 8] = np.frombuffer(struct.pack(">I", stop - start) + b"IDAT", dtype=np.uint8)
         output[offset + 8 : offset + 8 + payload.size] = payload
         output[offset + 8 + payload.size : offset + 12 + payload.size] = np.frombuffer(
@@ -241,7 +280,7 @@ def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
 
 
 def _png_chunk(tag: bytes, data: bytes) -> bytes:
-    crc = zlib.crc32(data, zlib.crc32(tag)) & 0xFFFFFFFF
+    crc = crc32(data, crc32(tag)) & 0xFFFFFFFF
     return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
 
 

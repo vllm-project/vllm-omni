@@ -29,6 +29,8 @@ tqdm>=4.66.0
 torchsde>=0.2.6
 openai-whisper>=20250625
 imageio[ffmpeg]>=2.37.0
+# ISA-L provides vectorized PNG checksums on these Linux wheel targets.
+isal>=1.9.1; sys_platform == "linux" and (platform_machine == "aarch64" or platform_machine == "x86_64")
 x-transformers>=2.12.2
 einops>=0.8.1
 prettytable>=3.8.0

@@ -11,6 +11,11 @@ API](image_generation_api.md) or [Image Edit API](image_edit_api.md) for
 task-specific clients; their request fields and response contracts are more
 direct.
 
+Generated images are returned as PNG data URLs. For 8-bit grayscale, RGB, and
+RGBA images without metadata, the server writes an uncompressed PNG to reduce
+encoding time. This can increase the response size. Images with metadata or
+other pixel formats use Pillow's PNG encoder.
+
 ## Basic Request
 
 ```bash
