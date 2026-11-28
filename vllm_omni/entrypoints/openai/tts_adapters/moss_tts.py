@@ -133,6 +133,10 @@ class _MossTTSAdapterBase(ARTTSAdapter):
                 inputs["reference_audio_2"] = InputConstraint(support="supported", min_count=0, max_count=1)
         return request.model_copy(update={"inputs": inputs, "required_any_of": alternatives})
 
+    # Audio codes are sampled inside the model with fixed per-variant settings
+    # (temperature 0.8 realtime, 1.7 local/delay) or, for Nano, its own
+    # text_/audio_ settings; stage SamplingParams.temperature never reaches them.
+    supports_temperature = False
     accumulate_nonstreaming: bool = False
 
     def __init__(self, ctx) -> None:

@@ -28,6 +28,9 @@ class MingFlashOmniTTSAdapter(ARTTSAdapter):
 
     stage_keys = frozenset({"ming_tts"})
     name = "ming_flash_omni_tts"
+    # The talker's sample() is a no-op; its temperature comes from
+    # additional_information, not SamplingParams.
+    supports_temperature = False
 
     def validate(self, request: "OpenAICreateSpeechRequest") -> str | None:
         """Validate Ming-flash-omni standalone-talker request parameters."""

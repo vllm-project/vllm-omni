@@ -19,6 +19,9 @@ if TYPE_CHECKING:
 class VoxtralTTSAdapter(ARTTSAdapter):
     stage_keys = frozenset({"audio_generation"})
     name = "voxtral_tts"
+    # Stage-0 logits are fixed (audio-token / EOS); acoustic frames come from
+    # the flow-matching transformer, so SamplingParams.temperature has no effect.
+    supports_temperature = False
     reports_length_truncation = True
 
     def get_request_constraints(self) -> RequestConstraints:
@@ -69,6 +72,7 @@ class VoxtralTTSAdapter(ARTTSAdapter):
         if server._tts_tokenizer is None:
             from vllm.tokenizers import cached_tokenizer_from_config
 
+            assert self.ctx.engine_client is not None
             server._tts_tokenizer = cached_tokenizer_from_config(self.ctx.engine_client.model_config).instruct
 
         if isinstance(ref_audio, str) and ref_audio.startswith("data:"):
@@ -127,6 +131,7 @@ class VoxtralTTSAdapter(ARTTSAdapter):
         return PreparedRequest(prompt=prompt, tts_params={}, model_type="voxtral_tts")
 
     def _load_supported_speakers(self) -> list[str]:
+        assert self.ctx.engine_client is not None
         config = self.ctx.engine_client.model_config.hf_config.audio_config
         return load_supported_speakers(self.ctx.engine_client, config)
 

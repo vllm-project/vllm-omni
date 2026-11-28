@@ -10,6 +10,7 @@ import contextlib
 import copy
 import os
 import threading
+import uuid as _uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
@@ -95,6 +96,7 @@ class StageRuntimeInfo:
     stage_type: str
     model_stage: str | None = None
     serving_metadata: RuntimeServingMetadata | None = None
+    mrv2_unsupported_sampling_params: tuple[str, ...] = ()
 
 
 @dataclass
@@ -735,7 +737,15 @@ class StageRuntime:
             self._stage_configs, local_replica_counts=self._get_local_replica_counts()
         )
         prepare_engine_environment()
-        omni_transfer_config = load_omni_transfer_config_for_model(self._model, self._config_path)
+        # DistStageRuntime sets one id before this call and the master echoes
+        # it to --headless. A local launch has neither and keeps one UUID for
+        # the stages this call creates.
+        deployment_scope = getattr(self, "_deployment_id", None) or None
+        omni_transfer_config = load_omni_transfer_config_for_model(
+            self._model,
+            self._config_path,
+            deployment_scope=deployment_scope,
+        )
         stage_plans = self._build_logical_stage_init_plans(
             omni_transfer_config,
             replicas_per_stage,
@@ -1611,6 +1621,8 @@ class DistStageRuntime(StageRuntime):
 
     def _prepare_stage_plans(self) -> list[LogicalStageInitPlan]:
         self._validate_single_stage_mode_replica_constraints()
+        if not getattr(self, "_deployment_id", None):
+            self._deployment_id = _uuid.uuid4().hex
         stage_plans = super()._prepare_stage_plans()
         if all(replica.launch_mode == "remote" for plan in stage_plans for replica in plan.replicas):
             logger.info("All stage replicas are remote; running only the frontend (API server + orchestrator)")
@@ -1780,6 +1792,8 @@ class DistStageRuntime(StageRuntime):
             heartbeat_timeout=self._omni_heartbeat_timeout,
         )
 
+        if not getattr(self, "_deployment_id", None):
+            self._deployment_id = _uuid.uuid4().hex
         self._omni_master_server = OmniMasterServer(
             master_address=self._omni_master_address,
             master_port=self._omni_master_port,
@@ -1788,6 +1802,7 @@ class DistStageRuntime(StageRuntime):
             coordinator_router_address=self._coordinator_runtime.router_address,
             on_register=self._dispatch_master_register,
             head_local_replicas=head_local_replicas,
+            deployment_id=self._deployment_id,
         )
         self._omni_master_server.start()
         logger.info("[DistStageRuntime] OmniMasterServer started for stages %s", all_stage_ids)

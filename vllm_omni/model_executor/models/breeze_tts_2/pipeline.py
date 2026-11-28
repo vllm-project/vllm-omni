@@ -3,6 +3,7 @@
 
 from dataclasses import replace
 
+from vllm_omni.config.endpoint_policy import speech_only_endpoint_restrictions
 from vllm_omni.config.stage_config import PipelineConfig, StageExecutionType, StagePipelineConfig
 from vllm_omni.serving_capabilities import (
     AUDIO_RESPONSE,
@@ -18,6 +19,7 @@ BREEZE_TTS_2_PIPELINE = PipelineConfig(
         sources=("vllm_omni/model_executor/models/breeze_tts_2/pipeline.py", "docs/serving/speech_api.md"),
     ),
     model_type="breeze",
+    endpoint_restrictions=speech_only_endpoint_restrictions("Breeze-TTS-2"),
     model_arch="BreezeForConditionalGeneration",
     default_deploy_config_name="breeze_tts_2.yaml",
     stages=(

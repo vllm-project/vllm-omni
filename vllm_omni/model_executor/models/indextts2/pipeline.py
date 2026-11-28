@@ -8,6 +8,7 @@ the full mel code sequence, so async_chunk is not applicable.
 
 from dataclasses import replace
 
+from vllm_omni.config.endpoint_policy import speech_only_endpoint_restrictions
 from vllm_omni.config.stage_config import (
     PipelineConfig,
     StageExecutionType,
@@ -29,6 +30,7 @@ INDEXTTS2_PIPELINE = PipelineConfig(
         sources=("vllm_omni/model_executor/models/indextts2/pipeline.py", "docs/serving/speech_api.md"),
     ),
     model_type="indextts2",
+    endpoint_restrictions=speech_only_endpoint_restrictions("IndexTTS2"),
     default_deploy_config_name="indextts2.yaml",
     model_arch="IndexTTS2TalkerForConditionalGeneration",
     stages=(
@@ -74,6 +76,7 @@ INDEXTTS25_PIPELINE = PipelineConfig(
         sources=("vllm_omni/model_executor/models/indextts2/pipeline.py", "docs/serving/speech_api.md"),
     ),
     model_type="indextts2_5",
+    endpoint_restrictions=speech_only_endpoint_restrictions("IndexTTS2.5"),
     default_deploy_config_name="indextts2_5.yaml",
     model_arch="IndexTTS25TalkerForConditionalGeneration",
     stages=(

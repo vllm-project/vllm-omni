@@ -27,6 +27,7 @@ from collections.abc import Mapping, Sequence
 from http import HTTPStatus
 from numbers import Integral
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 import numpy as np
@@ -42,6 +43,11 @@ from vllm.multimodal.media.image import ImageMediaIO
 
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.entrypoints.openai.app_state import _get_diffusion_od_config
+from vllm_omni.entrypoints.openai.media_input import (
+    MAX_IMAGE_INPUT_BYTES,
+    decode_base64_media,
+    download_media_bytes,
+)
 from vllm_omni.entrypoints.openai.protocol.images import (
     ImageSegmentationInstance,
     SegmentationMaskFormat,
@@ -288,20 +294,43 @@ async def _load_input_images(
         if isinstance(inp, str) and inp.startswith("data:image"):
             try:
                 _, b64_data = inp.split(",", 1)
-                image_bytes = base64.b64decode(b64_data)
+                image_bytes = decode_base64_media(
+                    b64_data,
+                    max_bytes=MAX_IMAGE_INPUT_BYTES,
+                    source="image edit input",
+                )
                 img = open_image(io.BytesIO(image_bytes))
                 images.append(img)
             except Exception as e:
                 raise ValueError(f"Invalid base64 image: {e}")
 
-        # 2. URL
+        # 2. URL. Public URLs use the bounded media reader introduced on main. Keep
+        # the local test and development path on MediaConnector because its
+        # HTTP connection is also used by the existing domain and redirect
+        # checks for loopback servers.
         elif isinstance(inp, str) and inp.startswith("http"):
-            connector = MediaConnector(
-                connection=_ImageEditHTTPConnection(), allowed_media_domains=allowed_media_domains
-            )
+            hostname = urlsplit(inp).hostname
+            if allowed_media_domains and hostname not in allowed_media_domains:
+                raise ValueError(
+                    f"The URL must be from one of the allowed domains: {allowed_media_domains}. "
+                    f"Input URL domain: {hostname}"
+                )
             try:
-                loaded = await connector.load_from_url_async(inp, _ImageEditMediaIO(image_mode=None), fetch_timeout=60)
-                images.append(loaded.media if isinstance(loaded, MediaWithBytes) else loaded)
+                if hostname in {"localhost", "127.0.0.1", "::1"}:
+                    connector = MediaConnector(
+                        connection=_ImageEditHTTPConnection(), allowed_media_domains=allowed_media_domains
+                    )
+                    loaded = await connector.load_from_url_async(
+                        inp, _ImageEditMediaIO(image_mode=None), fetch_timeout=60
+                    )
+                    images.append(loaded.media if isinstance(loaded, MediaWithBytes) else loaded)
+                else:
+                    image_bytes = await download_media_bytes(
+                        inp,
+                        max_bytes=MAX_IMAGE_INPUT_BYTES,
+                        source="image edit input",
+                    )
+                    images.append(open_image(io.BytesIO(image_bytes)))
             except Exception as e:
                 raise ValueError(f"Failed to download image from URL {inp}: {e}") from e
 
