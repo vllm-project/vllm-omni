@@ -1075,6 +1075,7 @@ class PinnedResidentLayerGroup:
         tensor_transforms: dict[int, Any] | None = None,
         tensor_inventory: OffloadTensorInventory = OffloadTensorInventory(),
         retain_device_storage: bool = False,
+        fused_sources: dict[int, Any] | None = None,
     ) -> None:
         self.device = device
         self.copy_stream = copy_stream
@@ -1096,6 +1097,7 @@ class PinnedResidentLayerGroup:
                     params,
                     bufs,
                     tensor_transforms,
+                    fused_sources,
                 )
                 cpu_shards: dict[torch.dtype, torch.Tensor] = {}
             else:
@@ -2166,6 +2168,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 tensor_transforms=self._mmap_transforms_by_tensor_id,
                 tensor_inventory=self._tensor_inventory,
                 retain_device_storage=resolved.retain_resident_storage,
+                fused_sources=self._mmap_fused_by_tensor_id,
             )
             pipeline._dlo_residency_controller = self
             self._residency_pipeline_ref = weakref.ref(pipeline)
