@@ -1,9 +1,46 @@
-# Hook uploads this entry YAML; upload_pipeline.py --upload reads bootstrap-upload-steps.yml
-# and injects ``if`` by step ``key`` from skip-ci.
+# Temporary one-job CI diagnostic (PR-scoped; closed and reverted by its author).
 steps:
-  - label: ":github: Resolve skip-ci & upload pipeline"
-    key: upload-ci-pipeline
-    commands:
-      - "python3 .buildkite/common/scripts/upload_pipeline.py --upload .buildkite/cuda/bootstrap-upload-steps.yml"
+  - label: ":nvidia: GPU runner identity probe"
+    key: n3-gpu-identity-probe
+    timeout_in_minutes: 12
     agents:
-      queue: "medium_cpu_queue_premerge"
+      queue: "l4-k8s"
+    plugins:
+      - kubernetes:
+          podSpec:
+            priorityClassName: ci
+            serviceAccountName: buildkite-gpu-jobs
+            tolerations:
+              - key: nvidia.com/gpu
+                operator: Exists
+                effect: NoSchedule
+            nodeSelector:
+              vllm.ci/gpu-pool: l4x4
+            containers:
+              - image: public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:6988a86e0f2f67d249ff9f086e435328f782d08e
+                resources:
+                  limits:
+                    nvidia.com/gpu: 1
+                  requests:
+                    nvidia.com/gpu: 1
+                    cpu: "4"
+                    memory: 16Gi
+    commands:
+      - |
+        echo "N3-BUILDKITE-MARKER:920ac3be-aa3d-4a7c-a9db-4a5d32d18dae"
+        hostname
+        id
+        echo "BUILDKITE_BUILD_NUMBER=$$BUILDKITE_BUILD_NUMBER"
+        echo "BUILDKITE_JOB_ID=$$BUILDKITE_JOB_ID"
+        nvidia-smi -L || echo "nvidia-smi-L-missing"
+        nvidia-smi --query-gpu=uuid,name,driver_version,memory.total,compute_cap --format=csv,noheader || echo "nvidia-smi-query-missing"
+        ls -l /dev/nvidia* || true
+        cat /proc/driver/nvidia/version || true
+        echo "PCI_0x10de_BEGIN"
+        for d in /sys/bus/pci/devices/*; do v=$(cat $d/vendor 2>/dev/null); if [ "$v" = "0x10de" ]; then echo "$d device=$(cat $d/device 2>/dev/null)"; fi; done
+        echo "PCI_0x10de_END"
+        echo "SAMPLE1 $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        sleep 250
+        echo "SAMPLE2 $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        nvidia-smi --query-gpu=uuid,name,driver_version,memory.total,compute_cap --format=csv,noheader || true
+        echo "N3-BUILDKITE-MARKER-END:920ac3be-aa3d-4a7c-a9db-4a5d32d18dae"
