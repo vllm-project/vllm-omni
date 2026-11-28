@@ -3578,13 +3578,18 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
     def _snapshot_edit_reference(image: Image.Image) -> Image.Image:
         """Detach the current frame with the same pixels and metadata as the edit PNG."""
         image.load()
-        # Pillow drops JPEG density metadata when saving PNG with default options.
+        # Saving a single PNG drops JPEG density and WebP animation metadata.
+        # Pillow also populates the animation fields for single-frame WebP.
         if image.mode in ("L", "LA", "RGB", "RGBA") and image.info.keys() <= {
             "jfif",
             "jfif_version",
             "jfif_unit",
             "jfif_density",
             "dpi",
+            "loop",
+            "background",
+            "timestamp",
+            "duration",
         }:
             frame = image.copy()
             frame.info.clear()

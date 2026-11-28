@@ -44,6 +44,30 @@ def test_edit_references_accept_pil_and_base64_in_order(serving_chat):
     assert images[0].format == "PNG" and images[0].info == {}
 
 
+def test_static_webp_edit_reference_skips_png_save(serving_chat, monkeypatch):
+    pytest.importorskip("PIL._webp")
+    with BytesIO() as upload:
+        Image.new("RGB", (3, 2), (34, 56, 78)).save(upload, format="WEBP", lossless=True)
+        upload.seek(0)
+        with Image.open(upload) as source:
+            with BytesIO() as expected_png:
+                source.save(expected_png, format="PNG")
+                expected_png.seek(0)
+                with Image.open(expected_png) as expected:
+                    expected_pixels = expected.tobytes()
+                    expected_info = expected.info.copy()
+
+            def unexpected_save(*args, **kwargs):
+                pytest.fail("A plain WebP edit reference should pass directly to the engine")
+
+            monkeypatch.setattr(Image.Image, "save", unexpected_save)
+            frame = serving_chat._snapshot_edit_reference(source)
+
+    assert frame.format == "PNG"
+    assert frame.info == expected_info
+    assert frame.tobytes() == expected_pixels
+
+
 def test_edit_reference_preserves_palette_transparency(serving_chat):
     source = Image.new("P", (2, 1))
     source.putpalette([255, 0, 0, 0, 0, 255])
