@@ -291,7 +291,7 @@ def test_pipeline_loads_diffusers_components(
     assert pipeline.od_config is config
     assert pipeline.transformer is transformer and pipeline.text_encoder is text_encoder and pipeline.vae is vae
     if decoder_parallel_mode == "window":
-        vae.configure_distributed_decode.assert_called_once_with(group, output_rank=0)
+        vae.configure_distributed_decode.assert_called_once_with(group, output_rank=0, validate_inputs=False)
     else:
         vae.configure_distributed_decode.assert_not_called()
     transformer_source, decoder_source = pipeline.weights_sources
