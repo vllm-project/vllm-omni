@@ -230,8 +230,20 @@ class BailingMoeV3AudioForConditionalGeneration(
         if audio_feats_lengths is None:
             raise ValueError("audio_feats_lengths is required with audio_feats")
         features, lengths = self._normalize_audio_inputs(audio_feats, audio_feats_lengths)
+        graphs = getattr(self, "_audio_graphs", None)
+        batched: dict[int, torch.Tensor] = {}
+        if graphs is not None and len(features) > 1:
+            short = [i for i, length in enumerate(lengths) if length <= graphs.max_batch_frames]
+            for start in range(0, len(short), graphs.max_batch_size):
+                indices = short[start : start + graphs.max_batch_size]
+                if len(indices) < 2:
+                    break
+                outputs = graphs.encode_batch([features[i][: lengths[i]] for i in indices])
+                if outputs is not None:
+                    batched.update(zip(indices, outputs, strict=True))
         return tuple(
-            self._encode_audio_item(feature, length) for feature, length in zip(features, lengths, strict=True)
+            batched[i] if i in batched else self._encode_audio_item(feature, lengths[i])
+            for i, feature in enumerate(features)
         )
 
     def embed_input_ids(
