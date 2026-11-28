@@ -8,9 +8,13 @@ import numpy as np
 import pytest
 import torch
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 from vllm_omni.model_executor.models.vibevoice.stateful import VibeVoiceStatefulInference
-from vllm_omni.model_executor.models.vibevoice.vibevoice import VibeVoiceForConditionalGeneration
+from vllm_omni.model_executor.models.vibevoice.vibevoice import (
+    VibeVoiceAudioTokenDecodeOutput,
+    VibeVoiceForConditionalGeneration,
+)
 from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -48,7 +52,7 @@ def _step(state, slots, computed, prompt_lens, sampled_ids, counts):
     n = len(slots)
     batch = SimpleNamespace(
         idx_mapping_np=np.array(slots),
-        req_ids=[state.intermediate_buffer.buffers[i]["req_id"] for i in slots],
+        req_ids=[state.intermediate_buffer.buffers[i]["req_id"] for i in slots] + ["_trailing_pad"],
         num_reqs=n,
         num_draft_tokens=0,
         num_scheduled_tokens=np.ones(n, dtype=int),
@@ -63,7 +67,15 @@ def _step(state, slots, computed, prompt_lens, sampled_ids, counts):
 
     def sample(h, batch, grammar):
         state.compute_sample_logits(h)
-        return SimpleNamespace(sampled_token_ids=torch.tensor(sampled_ids)[:, None]), torch.tensor(counts), None
+        counts_t = torch.tensor(counts)
+        output = SamplerOutput(
+            sampled_token_ids=torch.tensor(sampled_ids)[:, None],
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=counts_t,
+            num_rejected=torch.zeros_like(counts_t),
+        )
+        return output, counts_t, torch.zeros_like(counts_t)
 
     sampler, _ = state.custom_sampler(None)
     out = sampler.sample_step(hidden, batch, reqs, None, sample)
@@ -75,7 +87,7 @@ def test_sparse_audio_at_length_cap_and_request_reorder(state):
     kv = inf._negative_kv
     inf._model.config.audio_config.hidden_size = 2
     kv.forward_step.side_effect = lambda ids, emb: emb
-    inf._model.decode_audio_tokens.return_value = SimpleNamespace(
+    inf._model.decode_audio_tokens.return_value = VibeVoiceAudioTokenDecodeOutput(
         next_embeddings=torch.full((1, 4), 9.0),
         audio=torch.zeros(1, 3200),
         acoustic_caches=[object()],

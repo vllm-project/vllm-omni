@@ -93,11 +93,17 @@ def test_local_reference_requires_explicit_permission(adapter, tmp_path, scheme)
 
 
 @pytest.mark.parametrize("error", [VLLMValidationError("Invalid audio"), VLLMUnprocessableEntityError("HTTP 404")])
-async def test_media_client_errors_are_bad_requests(adapter, error):
+async def test_media_client_errors_propagate_to_shared_handler(adapter, error):
+    # Shared speech serving maps VLLMClientError directly to HTTP 400 (#8277).
     adapter.ctx.server._resolve_ref_audio_array.side_effect = error
-    with pytest.raises(ValueError, match="reference audio") as caught:
+    with pytest.raises(type(error)) as caught:
         await adapter.build(OpenAICreateSpeechRequest(input="Hello.", ref_audio=REF), [], True)
-    assert caught.value.__cause__ is error
+    assert caught.value is error
+
+
+def test_repetition_penalty_reports_field_name(adapter):
+    error = adapter.validate(OpenAICreateSpeechRequest(input="Hello.", repetition_penalty=1.1))
+    assert error is not None and "repetition_penalty" in error
 
 
 async def test_internal_resolver_errors_are_not_hidden(adapter):
@@ -216,6 +222,12 @@ def test_default_adapter_keeps_shared_30s_cap():
     sr = 24000
     with pytest.raises(ValueError, match="too long"):
         OmniOpenAIServingSpeech._finalize_fetched_ref_audio(server, np.zeros(31 * sr, dtype=np.float32), sr)
+
+
+def test_ref_audio_max_duration_resolves_lazy_adapter(adapter):
+    # Servers whose adapter is resolved lazily via _get_tts_adapter() still honor 60 s.
+    server = SimpleNamespace(_adapter=None, _get_tts_adapter=lambda: adapter)
+    assert OmniOpenAIServingSpeech._ref_audio_max_duration(server) == 60.0
 
 
 class _FakeUploadFile:

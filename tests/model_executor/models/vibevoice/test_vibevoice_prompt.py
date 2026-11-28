@@ -2,9 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Speaker script parsing and native HF prompt layout (no checkpoint needed)."""
 
-from types import SimpleNamespace
-
 import pytest
+from vllm import SamplingParams
 
 from vllm_omni.model_executor.models.vibevoice.prompt import (
     AUDIO_BOS,
@@ -89,7 +88,7 @@ def test_reject_invalid_reference_speakers(refs):
 
 def test_request_seed_reaches_reference_identity():
     """SamplingParams.seed alone seeds the reference VAE; a conflicting explicit seed is rejected."""
-    seeded = [SimpleNamespace(seed=7)]
+    seeded = [SamplingParams(seed=7)]
     prompt = render_vibevoice_prompt("Hello.")
     request = {"prompt": prompt, "multi_modal_data": {"audio": object()}, "mm_processor_kwargs": {}}
     out = check_reference_prompt(request, seeded)
@@ -99,6 +98,6 @@ def test_request_seed_reaches_reference_identity():
     with pytest.raises(ValueError, match="conflicts"):
         check_reference_prompt({**request, "mm_processor_kwargs": {REFERENCE_SEED_KEY: 8}}, seeded)
     # Unseeded requests and prompts without audio are left unchanged.
-    assert check_reference_prompt(request, [SimpleNamespace(seed=None)]) is request
+    assert check_reference_prompt(request, [SamplingParams(seed=None)]) is request
     no_voice = {"prompt": render_vibevoice_prompt("Hello.", reference=False)}
     assert check_reference_prompt(no_voice, seeded) is no_voice

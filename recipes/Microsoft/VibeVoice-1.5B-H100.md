@@ -134,9 +134,12 @@ not insert reference audio. Other unregistered voice names are rejected.
 Stored upload transcripts are not used as conditioning. For multi-speaker requests, use `ref_audio` instead
 of an uploaded `voice` name.
 
-Only `speed=1.0` and output `sample_rate=24000` are supported. Instructions,
-language, ref_text, task_type, ref_audio_2, speaker_embedding, word_timestamps
-and non-empty extra_params are rejected.
+Only `speed=1.0` and output `sample_rate=24000` are supported. Other
+model-specific conditioning and sampling controls (`instructions`, `language`,
+`ref_text`, `task_type`, `ref_audio_2`, `ambient_sound`, `duration_seconds`,
+`token_count`, `repetition_penalty`, `speaker_embedding`, `ref_audio_codes`,
+`x_vector_only_mode`, `initial_codec_chunk_frames`, `non_streaming_mode`,
+`word_timestamps`, and non-empty `extra_params`) are rejected.
 
 A request-level `seed` gives that request private random streams for the
 reference-VAE sampling and the per-frame diffusion noise. Those depend only on

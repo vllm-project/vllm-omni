@@ -1651,6 +1651,10 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
     def _ref_audio_max_duration(self) -> float:
         """Effective per-request/upload reference-audio cap for this server."""
         adapter = getattr(self, "_adapter", None)
+        if adapter is None:
+            get_adapter = getattr(self, "_get_tts_adapter", None)
+            if callable(get_adapter):
+                adapter = get_adapter()
         return getattr(adapter, "max_reference_duration", None) or _REF_AUDIO_MAX_DURATION
 
     def _finalize_fetched_ref_audio(self, wav_np: np.ndarray, sr: int) -> tuple[np.ndarray, int, str, float]:

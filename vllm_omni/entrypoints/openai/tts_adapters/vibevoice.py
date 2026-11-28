@@ -7,7 +7,6 @@ from typing import Any
 from urllib.parse import urlparse
 
 import numpy as np
-from vllm.exceptions import VLLMClientError
 from vllm.logger import init_logger
 
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
@@ -28,6 +27,7 @@ _UNSUPPORTED_FIELDS = (
     "ambient_sound",
     "duration_seconds",
     "token_count",
+    "repetition_penalty",
     "speaker_embedding",
     "ref_audio_codes",
     "x_vector_only_mode",
@@ -110,12 +110,7 @@ class VibeVoiceTTSAdapter(ARTTSAdapter):
         refs = [] if source is None else ([source] if isinstance(source, str) else source)
         audio = []
         for ref in refs:
-            try:
-                wav, sr, _ = await self.ctx.server._resolve_ref_audio_array(ref)
-            except VLLMClientError as exc:
-                # The shared speech endpoint maps ValueError to a client error.
-                # Do not recategorize transient fetch or internal runtime errors.
-                raise ValueError("Invalid VibeVoice reference audio; check its URL, format and permissions.") from exc
+            wav, sr, _ = await self.ctx.server._resolve_ref_audio_array(ref)
             # Fail before scheduling a malformed reference on the GPU. The
             # shared resolver already normalizes channels; never mutate its cache.
             wav = np.asarray(wav, dtype=np.float32)
