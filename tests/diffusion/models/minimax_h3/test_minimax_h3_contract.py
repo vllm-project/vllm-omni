@@ -4734,3 +4734,25 @@ def test_unpadded_sage_token_refiner_preserves_legacy_dispatch(monkeypatch):
     with pytest.raises(ValueError, match="does not isolate multi-document"):
         attn._run_packed_attention(q, k, v, cu_seqlens=cu, max_seqlen=7, packed_total=7, num_requests=2)
     assert calls == [7, 6]
+
+
+def test_resolve_model_loaded_defaults_every_component_to_loaded():
+    """An empty selection loads everything: the default lifecycle is unchanged."""
+    assert pipeline_minimax_h3._resolve_model_loaded({}) == (True, True, True, True)
+
+
+def test_resolve_model_loaded_returns_components_in_constructor_order():
+    assert pipeline_minimax_h3._resolve_model_loaded(
+        {"transformer": False, "text_encoder": True, "vae_encoder": False, "vae_decoder": False}
+    ) == (False, True, False, False)
+
+
+def test_resolve_model_loaded_rejects_unknown_components():
+    """A typo must fail closed instead of silently loading the named component."""
+    with pytest.raises(ValueError, match="Unknown model_loaded key"):
+        pipeline_minimax_h3._resolve_model_loaded({"vae_encoderr": False})
+
+
+def test_resolve_model_loaded_rejects_non_boolean_values():
+    with pytest.raises(TypeError, match="model_loaded.vae_decoder must be a bool"):
+        pipeline_minimax_h3._resolve_model_loaded({"vae_decoder": 0})
