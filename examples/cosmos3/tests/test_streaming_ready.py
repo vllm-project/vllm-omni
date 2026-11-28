@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """A ready environment must execute without waiting for another sample's job."""
 
 import sys
@@ -47,3 +50,6 @@ def test_premature_stream_end_is_an_error():
     request = _BatchStreamingActionRequest(Client(), [[]], 1)
     with pytest.raises(RuntimeError, match="Batch streaming inference failed"):
         request.next_ready_actions([0])
+
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

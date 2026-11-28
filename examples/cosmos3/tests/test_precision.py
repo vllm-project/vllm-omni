@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Validate strict precision without requiring CUDA/NPU hardware."""
 
 import importlib.util
@@ -46,3 +49,6 @@ def test_strict_ascend_disables_hf32_in_worker(monkeypatch):
     assert options == [{"ACL_PRECISION_MODE": "must_keep_origin_dtype"}]
     assert not npu.matmul.allow_hf32
     assert not npu.conv.allow_hf32
+
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

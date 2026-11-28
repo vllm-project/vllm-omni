@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Check PI-compatible call boundaries without GPU timing or wall-clock sleeps."""
 
 from types import SimpleNamespace
@@ -100,3 +103,6 @@ def test_policy_wall_includes_preparation_queue_cleanup_and_dump_but_not_request
             assert all(row["ready_ms"] == pytest.approx(expected_ms) for row in result["performance"]["action_timings"])
         assert all(row["worker_inference_ms"] == 7.0 for row in result["performance"]["worker_metrics"])
         advance(500)  # Environment execution / waiting before the next request.
+
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

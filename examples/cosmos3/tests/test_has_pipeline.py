@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Exercise the production denoising loop with deterministic velocity fields."""
 
 from types import SimpleNamespace
@@ -15,6 +18,9 @@ from vllm_omni.entrypoints.cosmos3.action_ready_stream import ActionReadyPublish
 
 
 class Harness:
+    # Use the real no-cache hook added to the production sampler.
+    _begin_cache_evaluation = Cosmos3OmniDiffusersPipeline._begin_cache_evaluation
+
     def __init__(self):
         self.scheduler = object()
         self.calls = []
@@ -208,3 +214,6 @@ def test_action_only_envelope_passes_real_postprocessor():
     result = postprocess({"payload": {"actions": action}, "metadata": metadata})
     assert result["payload"]["actions"] is action and result["payload"]["video"] == []
     assert result["metadata"] == metadata
+
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

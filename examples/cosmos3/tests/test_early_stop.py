@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Verify production early-stop against the checked-out Framework sampler."""
 
 import ast
@@ -179,3 +182,6 @@ def test_old_worker_cannot_silently_ignore_early_stop(bridge):
     assert response.status_code == 400
     assert "did not confirm early-stop" in response.json()["error"]
     assert len(state.deleted) == 1
+
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

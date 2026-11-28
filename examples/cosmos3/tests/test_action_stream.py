@@ -163,3 +163,6 @@ def test_native_sampler_callback_publishes_after_update_without_duplicates():
     assert [i for event in events for i in event["action_indices"]] == list(range(16))
     assert torch.equal(actions, original)
     publisher.close()
+
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

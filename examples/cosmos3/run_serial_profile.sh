@@ -20,7 +20,10 @@ output="$(realpath -m "$output")"
 mkdir -p "$output"
 exec 8>"$output/$profile.lock"
 flock -n 8 || { echo "Profile already running: $profile" >&2; exit 2; }
-exec 7>"/tmp/cosmos3-serial-npu-$device.lock"
+# This lock prevents duplicate launches by this user; check device occupancy separately.
+lock_dir="${XDG_RUNTIME_DIR:-$HOME/.cache}/vllm-omni/cosmos3"
+mkdir -p "$lock_dir"
+exec 7>"$lock_dir/serial-npu-$device.lock"
 flock -n 7 || { echo "Another serial evaluation owns NPU $device" >&2; exit 2; }
 suites=(libero_spatial libero_object libero_goal libero_10)
 for suite in "${suites[@]}"; do

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 # Build an isolated native runtime from public upstream sources.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -8,6 +11,7 @@ jobs="${COSMOS3_BUILD_JOBS:-2}"
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo 'COSMOS3_BUILD_JOBS must be positive' >&2; exit 2; }
 case "$stage" in
   --plan)
+    printf 'Historical vLLM 0.33 runtime only; current checkout: see CURRENT_RUNTIME.md\n'
     printf 'Stages: python -> official CANN installation/configuration -> graphics -> packages -> frameworks -> report\n'
     printf 'Python %s; LLVM %s (%s); Mesa %s\n' "$PUBLIC_PYTHON_VERSION" "$PUBLIC_LLVM_VERSION" "$PUBLIC_LLVM_COMMIT" "$PUBLIC_MESA_VERSION"
     printf 'vLLM %s (%s), VLLM_TARGET_DEVICE=empty\n' "$PUBLIC_VLLM_VERSION" "$PUBLIC_VLLM_COMMIT"
@@ -18,6 +22,10 @@ case "$stage" in
   python|graphics|packages|frameworks|report) ;;
   *) echo 'Usage: bash install_public.sh [--plan|python|graphics|packages|frameworks|report]' >&2; exit 2 ;;
 esac
+[[ "${COSMOS3_ALLOW_LEGACY_RUNTIME:-0}" == 1 ]] || {
+  echo "Historical vLLM 0.33 route: use matching historical sources and set COSMOS3_ALLOW_LEGACY_RUNTIME=1; current code: see CURRENT_RUNTIME.md" >&2
+  exit 2
+}
 [[ "$(uname -m)" == aarch64 ]] || { echo 'NPU public build requires aarch64' >&2; exit 2; }
 runtime="$root/.runtime"
 downloads="$runtime/public-downloads"

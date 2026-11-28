@@ -1,5 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Check the client boundary and bundled resources without loading a model."""
 
+import pytest
 import os
 import subprocess
 import sys
@@ -38,3 +42,27 @@ assert ActionEnvironmentClient('http://localhost:1', 'libero', '', 256, 1).timeo
         timeout=30,
     )
     assert not (tmp_path / "missing").exists()
+
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_optional_libero90_requires_additional_resources(monkeypatch, tmp_path, available):
+    from vllm_omni_cosmos3_client import closed_loop_eval as client
+
+    roots = {name: tmp_path / name for name in ["bddl_files", "init_states"]}
+    for root in roots.values():
+        (root / "libero_90").mkdir(parents=True)
+    if available:
+        for i in range(90):
+            (roots["bddl_files"] / "libero_90" / f"task_{i}.bddl").touch()
+            (roots["init_states"] / "libero_90" / f"task_{i}.pruned_init").touch()
+    monkeypatch.setattr(client, "get_libero_path", lambda name: str(roots[name]), raising=False)
+    if available:
+        client._require_optional_suite_resources("libero_90")
+    else:
+        with pytest.raises(ValueError, match="libero_90 requires additional"):
+            client._require_optional_suite_resources("libero_90")
+    # The bundled suites do not require the optional suite's resources.
+    client._require_optional_suite_resources("libero_10")

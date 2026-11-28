@@ -1,3 +1,5 @@
+> 当前 checkout 的 Ascend 服务端使用 vLLM 0.34 接口，推荐运行方式见 [CURRENT_RUNTIME.md](CURRENT_RUNTIME.md)。vLLM 0.33 锁文件与离线安装说明用于匹配历史源码的结果复现。
+
 # Cosmos3-Edge 部署与评测
 
 本项目部署在昇腾910B服务器上。部署前检查CPU架构、glibc、驱动、设备权限和空闲卡，并准备Baseline和FASTER两份完整模型权重。

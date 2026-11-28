@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Nested timing spans must not double-count overlap or elapsed time."""
 
 import importlib.util
@@ -26,3 +29,6 @@ def test_overlap_measures_parallel_work_instead_of_adding_durations():
 def test_invalid_interval_is_rejected():
     with pytest.raises(ValueError, match="Negative"):
         module.duration([(2, 1)])
+
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

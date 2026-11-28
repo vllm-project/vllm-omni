@@ -75,3 +75,6 @@ def test_degenerate_bootstrap_is_inconclusive_not_proof_of_equality():
     report = paired_success_confidence([[0, 500, 0]], 2, samples=1000)
     assert report["lower_bound_pp"] is None
     assert not report["supported"] and report["status"] == "inconclusive"
+
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

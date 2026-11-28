@@ -100,3 +100,6 @@ job server, including streaming, batch requests, early stop, and report output.
 Clock-controlled tests verify that complete policy time includes input
 preparation, queue waiting, backend cleanup and dumps, while a gap between calls
 does not affect the measurement. These tests do not measure model performance.
+
+
+`/info.timing_contract` describes the worker sampler measurement in `performance.worker_metrics`; top-level `policy_timing.infer_ms` remains complete policy-call wall time, including preprocessing, queueing and communication. Missing top-level sampler timing remains null; a successful capability preflight does not certify a complete sampler-throughput report.

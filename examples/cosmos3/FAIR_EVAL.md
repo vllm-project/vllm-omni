@@ -122,3 +122,6 @@ same reduced task. The vLLM launcher uses a writable storage directory under
 `COSMOS3_LOG_DIR` unless `VLLM_OMNI_SERVER_STORAGE__PATH` is explicitly set.
 Video **decoding/output** is disabled;
 this does not eliminate the model's internal video latent computation.
+
+
+`/info.timing_contract` describes the worker sampler measurement in `performance.worker_metrics`; top-level `policy_timing.infer_ms` remains complete policy-call wall time, including preprocessing, queueing and communication. Missing top-level sampler timing remains null; a successful capability preflight does not certify a complete sampler-throughput report.

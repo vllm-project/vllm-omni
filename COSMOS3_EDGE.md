@@ -1,3 +1,5 @@
+> 当前代码推荐使用 [vLLM 0.34 容器运行方式](examples/cosmos3/CURRENT_RUNTIME.md)。本文中的 vLLM 0.33 原生环境及离线交付包说明仅用于历史结果复现。`.cosmos3-native/`、`.cosmos3-renderer/` 是外部交付目录，不是 Git checkout 自带内容。
+
 # Cosmos3-Edge：安装与使用说明
 
 本项目需部署在昇腾910B服务器上。部署前，所选部署目录应为空，并确保项目源码、Baseline和FASTER两份完整模型权重及对应校验清单已备齐。源码包含推理和评测实现、部署脚本、依赖锁定文件及LIBERO任务资源；模型权重单独提供。
@@ -41,7 +43,7 @@ FASTER 是我们引入的优化方案，通过 HAS 时间调度，按就绪情�
 | 安装、启动和检查脚本 | `examples/cosmos3/`；包含公开依赖安装、离线安装、环境配置、服务启动、smoke和全量评测脚本 |
 | 依赖版本及公开下载清单 | `examples/cosmos3/environment/`；包含固定版本、源码提交、下载地址、SHA256和构建工具清单 |
 | 动作归一化统计 | `vllm_omni/entrypoints/cosmos3/libero_native_frame_wise_relative_rot6d.json`；策略服务读取的动作统计 |
-| GPU离线渲染支持文件 | `.cosmos3-renderer/`；包含`render-support.tar.gz`、x86_64版`bin/uv`、`manifest.json`和`artifacts.sha256` |
+| 外部GPU离线渲染支持文件 | `.cosmos3-renderer/`；包含`render-support.tar.gz`、x86_64版`bin/uv`、`manifest.json`和`artifacts.sha256` |
 | 文档和测试 | `COSMOS3_EDGE.md`及`examples/cosmos3/`中的部署、计时说明和测试代码 |
 
 #### 校验与版本清单

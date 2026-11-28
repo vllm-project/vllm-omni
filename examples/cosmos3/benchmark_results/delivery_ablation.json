@@ -1,0 +1,38 @@
+{
+  "scope": "Same-head Improved Model fixed-input synchronous vs streaming delivery diagnostic; no task success or executed-throughput estimate.",
+  "head_sha": "2d0c9acdbe26ce16f88612fa0a94011bac7fd621",
+  "warmup_requests_per_mode": 2,
+  "measured_requests_per_mode": 30,
+  "sync_stream_actions_match": true,
+  "partial_final_match": true,
+  "modes": {
+    "synchronous": {
+      "total_ms": {
+        "mean": 720.4730342452725,
+        "std": 33.16744058643174,
+        "p50": 707.8461204655468,
+        "p95": 781.1262825969607
+      },
+      "ttfa_ms": {
+        "mean": 720.4730342452725,
+        "std": 33.16744058643174,
+        "p50": 707.8461204655468,
+        "p95": 781.1262825969607
+      }
+    },
+    "streaming": {
+      "total_ms": {
+        "mean": 905.6174799799919,
+        "std": 33.31238220435501,
+        "p50": 903.414212167263,
+        "p95": 957.2421446908265
+      },
+      "ttfa_ms": {
+        "mean": 208.1357455967615,
+        "std": 14.12882000872259,
+        "p50": 202.88152969442308,
+        "p95": 234.89679091144353
+      }
+    }
+  }
+}

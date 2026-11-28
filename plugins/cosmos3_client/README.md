@@ -52,9 +52,9 @@ Ascend 离线依赖清单 `ascend-py312.lock.txt` 固定 `pybase64==1.5.0`，公
 
 ## 自包含的资源
 
-`vllm_omni_cosmos3_client/_vendor/libero/` 包含 LIBERO 的评测运行代码、全部五套 benchmark 的 BDDL、初始状态、网格和纹理。wheel 同时包含这些文件。闭环评测不需要训练数据集，因此不复制 demonstrations、训练代码或旧实验输出。
+`vllm_omni_cosmos3_client/_vendor/libero/` 包含 LIBERO 的评测运行代码、Spatial、Object、Goal 和 LIBERO-10 四套 benchmark 的 BDDL、初始状态，以及构造这40个任务所引用的网格和纹理。wheel 同时包含这些文件。闭环评测不需要训练数据集，因此不复制 demonstrations、训练代码或旧实验输出。
 
-LIBERO 运行代码来自本工作区现有版本，原许可证见 `_vendor/libero/LICENSE`。为独立分发进行了以下适配：
+LIBERO 运行代码保留原版本与许可证，资源清单见 `vllm_omni_cosmos3_client/_vendor/RESOURCE_MANIFEST.json`。LIBERO 运行代码来自之前的已验证运行版本，原许可证见 `_vendor/libero/LICENSE`。为独立分发进行了以下适配：
 
 - 将内部导入改为插件私有命名空间，避免加载环境里另一份 `libero`。
 - `get_libero_path` 从包位置动态计算，不读取 `~/.libero/config.yaml` 或 `LIBERO_CONFIG_PATH`，也不交互写配置。
@@ -72,3 +72,6 @@ client 与 metrics 的 OpenMDW-1.1 许可证见本目录 `LICENSE`，原版权�
 `COSMOS3_CLIENT_PYTHON` 覆盖 client 解释器，`COSMOS3_SERVER_URL` 覆盖服务器地址，`MUJOCO_EGL_DEVICE_ID` 指定渲染 GPU。多卡时使用宿主机 EGL 设备编号；建议 client 渲染使用与 worker 不同的 GPU。
 
 Ascend 默认远程渲染（`REMOTE_RENDER_URL` 指向 GPU 渲染机的 render-only 服务），`COSMOS3_RENDER=cpu` 使用华为本地 OSMesa，`COSMOS3_RENDER=egl` 使用本机 GPU。默认只在获取模型观测时渲染双相机：稳定动作和 16 步执行窗口内部不渲染；显式保存调试 GIF/视频时才获取相应的逐步画面。
+
+
+`libero_90` 保留为可选入口，不在本 wheel 的四套资源清单中；使用前需要在包的 LIBERO 资源根目录补齐该套 BDDL、初始状态及引用的场景资产。未补齐时客户端在连接模型服务前给出明确错误。第三方 LIBERO 的原许可证与来源记录随包保留；本地多环境进程依赖其原始 `cloudpickle` 实现。

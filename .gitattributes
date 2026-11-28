@@ -44,3 +44,6 @@
 *.ai binary
 *.psd binary
 *.xcf binary
+
+# Preserve checksummed third-party LIBERO source/assets verbatim.
+plugins/cosmos3_client/vllm_omni_cosmos3_client/_vendor/** -whitespace

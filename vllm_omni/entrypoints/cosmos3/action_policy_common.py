@@ -18,7 +18,7 @@ from PIL import Image
 DEFAULT_LIBERO_STATS = Path(__file__).resolve().parent / "libero_native_frame_wise_relative_rot6d.json"
 
 
-def decode_policy_image(encoded: str) -> np.ndarray:
+def decode_policy_image(encoded: object) -> np.ndarray:
     """Decode PNG/base64, including data URLs, whitespace and missing padding."""
     if not isinstance(encoded, str):
         raise ValueError("'image' must be a base64 string")

@@ -1,0 +1,16 @@
+# Build tools; independent of runtime pins and the old image overlay.
+pip==26.2
+setuptools==80.10.2
+wheel==0.48.0
+setuptools-scm==10.3.4
+setuptools-rust==1.13.0
+packaging==26.3
+cmake==3.27.9
+ninja==1.11.1.1
+meson==1.2.3
+Mako==1.2.4
+pybind11==2.13.6
+PyYAML==6.0.3
+Jinja2==3.1.6
+nanobind==2.9.2
+grpcio-tools==1.84.0

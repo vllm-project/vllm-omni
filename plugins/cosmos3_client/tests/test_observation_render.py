@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Exercise render cadence and compare native physics / camera conventions."""
 
 import os
@@ -75,3 +78,6 @@ def test_real_mujoco_only_draws_at_policy_observations(monkeypatch):
         np.testing.assert_array_equal(current["agentview_image"], sensors[0]({}))
     finally:
         env.close()
+
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

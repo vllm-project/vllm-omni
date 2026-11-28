@@ -1,3 +1,5 @@
+> 当前 checkout 使用 vLLM 0.34 接口，运行方式见 [当前容器运行说明](CURRENT_RUNTIME.md)。下文的 vLLM 0.33 锁文件及离线安装描述属于历史结果复现，需匹配的历史源码及外部交付包。
+
 # Cosmos3-Edge：从公开渠道下载和构建910B依赖
 
 本指南介绍如何在昇腾910B服务器上从公开渠道安装项目依赖。项目源码和校验清单从项目仓库获取，模型权重单独准备；Python、CANN、PyTorch、Torch-NPU、LLVM、Mesa、MuJoCo、vLLM和vLLM-Ascend按下表下载或构建，无需离线运行包。

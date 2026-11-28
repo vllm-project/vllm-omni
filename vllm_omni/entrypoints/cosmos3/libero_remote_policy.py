@@ -18,6 +18,7 @@ import numpy as np
 import pybase64 as base64
 from PIL import Image
 
+from vllm_omni.diffusion.models.cosmos3.moh_timing import MOH_TIMING_CONTRACT
 from vllm_omni.entrypoints.cosmos3.action_policy_common import (
     DEFAULT_LIBERO_STATS,
     LiberoActionNormalizer,
@@ -80,6 +81,8 @@ class LiberoRemotePolicyService:
             "early_stop_actions": self.transport.early_stop_actions,
             "profile_confirmed": self._profile_confirmed,
             "timing_schema": "pi_libero_v1",
+            # Backend sampler capability; policy_timing remains complete-call wall time.
+            "timing_contract": MOH_TIMING_CONTRACT,
             "synthetic_warmup": {
                 "supported": True,
                 "default_requests": 2,
@@ -227,7 +230,7 @@ class LiberoRemotePolicyService:
         partial_events = 0
         normalized = []
         worker_metrics = []
-        action_timings = []
+        action_timings: list[dict[str, int | float]] = []
         with self._lock:  # 推理锁
             backend_start = time.perf_counter()
             queue_ms = (backend_start - t0) * 1000
@@ -292,11 +295,19 @@ class LiberoRemotePolicyService:
                         "callback_url": f"{self.cfg.callback_base_url.rstrip('/')}/internal/action_events/{token}",
                     }
                 try:
-                    arguments = {"action_stream": action_stream} if action_stream is not None else {}
                     sample_metrics = {"sample_index": sample_index}
-                    result = self.transport.predict_prepared(
-                        pixels, prompt=caption, frame_size=frame_size, metrics=sample_metrics, **arguments
-                    )  # 推理
+                    if action_stream is None:
+                        result = self.transport.predict_prepared(
+                            pixels, prompt=caption, frame_size=frame_size, metrics=sample_metrics
+                        )
+                    else:
+                        result = self.transport.predict_prepared(
+                            pixels,
+                            prompt=caption,
+                            frame_size=frame_size,
+                            metrics=sample_metrics,
+                            action_stream=action_stream,
+                        )
                     worker_metrics.append(sample_metrics)
                     if channel is not None:  # 校验
                         channel.verify_final(result)

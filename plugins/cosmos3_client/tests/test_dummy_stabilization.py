@@ -1,5 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """A closed-loop episode still applies stabilization actions before policy work."""
 
+import pytest
 import json
 from types import SimpleNamespace
 
@@ -52,3 +56,6 @@ def test_dummy_steps_advance_physics_and_have_an_independent_span(monkeypatch, t
     dummy = events[-1]
     assert dummy["task_id"] == 4 and dummy["episode"] == 2
     assert dummy["end_s"] > dummy["start_s"]
+
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

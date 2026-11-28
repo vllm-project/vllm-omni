@@ -57,15 +57,15 @@ Pipeline Profiler 会在函数前后显式同步，动作采样计时因此拒�
 
 ## 服务响应与逐请求字段（时间单位均为 ms）
 
-worker 的动作元数据携带 `policy_timing` 与 `timing_contract`，经过视频 job API、
-transport、策略 frontend 原样传递。不能在 frontend 用远端 round trip 重新计时
-并覆盖模型结果。批量请求当前逐条执行 job，`policy_infer_ms` 为各条采样时间之和；
-它不是“平均每个 chunk 的耗时”。有任一条缺失时，整批该字段为 `null`。
+Worker 的动作元数据携带 sampler `policy_timing` 与 `timing_contract`，transport 验证后将模型采样时间保存在 `performance.worker_metrics[*].policy_infer_ms`。`/info.timing_contract` 声明这一后端计时能力。
+
+策略 frontend 的顶层 `policy_timing.infer_ms` 保持现有完整策略调用 wall-time 边界，包含预处理、排队、通信和反归一化；它与 `benchmark.policy_wall_ms` 一致，不标记为 sampler 时间。顶层没有 sampler contract 时，客户端模型聚合继续返回 null，不能把完整调用 wall time 回填成模型时间。需要模型采样诊断时读取经过版本校验的逐 worker 字段；当前 fair-eval 的能力预检不代表顶层 sampler 聚合已经可用。
 
 | 响应 / JSONL 字段 | 定义 |
 | --- | --- |
-| `timing_contract` | `moh_sample_actions_v1`；没有此版本标记的旧值不能当模型时间 |
-| `policy_timing.infer_ms` → `policy_infer_ms` | worker 采样主机 wall time；正式模型延迟 |
+| `/info.timing_contract` / worker contract | `moh_sample_actions_v1`，表示后端采样计时能力；不是策略 wall 字段的版本标记 |
+| `performance.worker_metrics[*].policy_infer_ms` | 经过版本校验的 worker 采样主机 wall time，仅用于采样诊断 |
+| frontend `policy_timing.infer_ms` | 完整策略调用 wall time，与 `benchmark.policy_wall_ms` 一致 |
 | `server_timing.infer_ms` → `server_infer_ms` | frontend 策略入口至完整物理动作生成，含预处理、锁等待、远端执行、反归一化；不含响应 JSON 序列化 |
 | `timing_ms.full_chunk` → `server_full_chunk_ms` | 与 `server_infer_ms` 相同 |
 | `timing_ms.backend_roundtrip` → `server_backend_roundtrip_ms` | 获得策略锁后至远端 job 与回调处理完成；旧版 `policy_infer_ms` 的范围移至这里 |

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Direct launchers must reject collisions and clean up only their own servers."""
 
 import fcntl
@@ -117,3 +120,50 @@ def test_managed_launcher_rejects_external_worker(launch_env):
     assert result.returncode == 2
     assert b"manages its own worker" in result.stderr
     assert not list(logs.glob("*.started"))
+
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize("device, blocked", [(0, True), (1, False)])
+def test_serial_device_lock_uses_private_runtime_directory(tmp_path, device, blocked):
+    runtime = tmp_path / "user-runtime"
+    lock_dir = runtime / "vllm-omni/cosmos3"
+    lock_dir.mkdir(parents=True)
+    cann = tmp_path / "cann"
+    (cann / "opp").mkdir(parents=True)
+    mesa = tmp_path / "mesa"
+    (mesa / "lib").mkdir(parents=True)
+    (mesa / "lib/libOSMesa.so").touch()
+    output = tmp_path / "output"
+    # Reusing an output must fail after lock acquisition, before any model starts.
+    (output / "libero_spatial/base").mkdir(parents=True)
+    environment = {
+        **os.environ,
+        "XDG_RUNTIME_DIR": str(runtime),
+        "COSMOS3_CANN_ROOT": str(cann),
+        "COSMOS3_MESA_ROOT": str(mesa),
+    }
+    with (lock_dir / "serial-npu-0.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = subprocess.run(
+            [
+                "bash",
+                str(EXAMPLES / "run_serial_profile.sh"),
+                "base",
+                str(device),
+                "38550",
+                "http://127.0.0.1:38552",
+                str(output),
+                "1",
+            ],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    assert result.returncode == 2
+    assert ("Another serial evaluation" in result.stderr) is blocked
+    if not blocked:
+        assert "Refusing to overwrite" in result.stderr
+    assert (lock_dir / f"serial-npu-{device}.lock").exists()

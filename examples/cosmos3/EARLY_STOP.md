@@ -1,3 +1,5 @@
+> 本页记录历史 K=4/K=8 截断早停实验，包含未满足吞吐或成功率目标的结果。它们不评估 H16、10 步、不早停的完整动作流式配置。新的完整 horizon 同权重交付消融见 [STREAMING_EVIDENCE.md](STREAMING_EVIDENCE.md)。旧本机路径为历史记录位置，不是公开下载入口。
+
 # 按 Framework 原始实现接入 early-stop
 
 基线：vLLM-Omni `cfc2bc1f`，Framework `293c871d`。此次重新对照回退后的源码实施。

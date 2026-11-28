@@ -71,3 +71,6 @@ def test_clock_mismatch_and_missing_events_are_errors():
 def test_quantile_is_computed_from_samples():
     assert percentile([0, 10, 20], 95) == 19
     assert percentile([], 95) is None
+
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

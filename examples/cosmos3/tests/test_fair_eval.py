@@ -1,9 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """CPU-only checks for the paired evaluation preflight."""
 
 import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
+
+import pytest
 
 SPEC = importlib.util.spec_from_file_location("fair_eval", Path(__file__).parents[1] / "fair_eval.py")
 assert SPEC and SPEC.loader
@@ -78,3 +83,6 @@ class FairEvalTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

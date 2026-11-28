@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Check action and time denominators in the standalone evaluator."""
 
 import json
@@ -5,6 +8,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
@@ -131,3 +136,6 @@ class EvalMetricsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

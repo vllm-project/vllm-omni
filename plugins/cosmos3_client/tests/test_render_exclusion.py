@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Measured render intervals are excluded without summing concurrent work twice."""
 
 import pytest
@@ -96,3 +99,6 @@ def test_refuse_no_dummy_metric_when_episode_stabilization_probe_is_missing():
             exclude_dummy_time=True,
             expected_dummy_intervals=2,
         )
+
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

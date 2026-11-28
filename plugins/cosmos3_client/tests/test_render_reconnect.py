@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Dropped render connections may retry only the unchanged render request."""
 
 from types import SimpleNamespace
@@ -47,3 +50,6 @@ def test_reconnect_deadline_is_explicit(monkeypatch):
     transport = RenderSession(session_factory=Session, clock=lambda: next(clock), sleep=lambda _: None)
     with pytest.raises(TimeoutError, match="unavailable"):
         transport.get("http://renderer/health")
+
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

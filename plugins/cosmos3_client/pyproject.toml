@@ -43,6 +43,7 @@ include = ["vllm_omni_cosmos3_client*"]
 
 [tool.setuptools.package-data]
 "vllm_omni_cosmos3_client" = ["egl_vendor.json"]
+"vllm_omni_cosmos3_client._vendor" = ["RESOURCE_MANIFEST.json", "NOTICE.md"]
 "vllm_omni_cosmos3_client._vendor.libero" = [
     "LICENSE", "assets/**/*", "bddl_files/**/*", "init_files/**/*",
 ]
@@ -52,4 +53,7 @@ line-length = 120
 extend-exclude = ["vllm_omni_cosmos3_client/_vendor"]
 
 [tool.pytest.ini_options]
-markers = ["cpu: CPU-only client runtime regression"]
+markers = [
+    "cpu: CPU-only client runtime regression",
+    "core_model: Core-model L1/L2 regressions",
+]

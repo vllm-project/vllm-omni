@@ -1362,6 +1362,19 @@ def _load_initial_states(
     return np.array(all_initial_states[task_key][episode_key]["initial_state"])
 
 
+def _require_optional_suite_resources(suite_name: str) -> None:
+    if suite_name != "libero_90":
+        return
+    bddl = Path(get_libero_path("bddl_files")) / suite_name
+    states = Path(get_libero_path("init_states")) / suite_name
+    if len(list(bddl.glob("*.bddl"))) < 90 or len(list(states.glob("*.pruned_init"))) < 90:
+        raise ValueError(
+            "libero_90 requires additional BDDL, initial states and referenced scene assets. "
+            "Only Spatial, Object, Goal and LIBERO-10 are bundled. "
+            f"Install the additional resources under {bddl.parent.parent} before selecting libero_90."
+        )
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="LIBERO closed-loop evaluation via Action HTTP server")
     parser.add_argument(
@@ -1771,6 +1784,7 @@ def main() -> None:
 
     mujoco_backend = _configure_mujoco_env(args.mujoco_gl)
     _import_libero()
+    _require_optional_suite_resources(args.task_suite)
 
     if remote_render_url := os.environ.get("REMOTE_RENDER_URL"):
         from .rendering.remote import install_renderer

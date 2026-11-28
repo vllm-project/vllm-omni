@@ -44,3 +44,6 @@ assert mat2quat.signatures
         timeout=90,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

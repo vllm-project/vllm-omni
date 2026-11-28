@@ -222,3 +222,6 @@ def test_runtime_errors_and_skips_are_not_success_tolerance(tmp_path, field):
     path.write_text(json.dumps(value))
     with pytest.raises(ValueError, match="Failed/skipped"):
         compare([base], [faster], minimum_windows=10, expected_suites=["libero_10"])
+
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

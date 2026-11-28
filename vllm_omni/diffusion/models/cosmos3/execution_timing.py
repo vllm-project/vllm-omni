@@ -203,7 +203,7 @@ def instrument_pipeline(cls):
 
     @functools.wraps(original_forward)
     def forward(self, *args, **kwargs):
-        if os.environ.get("COSMOS3_EXECUTION_TIMING", "1") == "0":
+        if os.environ.get("COSMOS3_EXECUTION_TIMING", "0") == "0":
             return original_forward(self, *args, **kwargs)
         timing = WorkerTiming(self)
         request = args[0] if args else kwargs.get("req")

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Exercise public-install guards without downloading or using accelerator devices."""
 
 import os
@@ -6,6 +9,8 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+
+import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
@@ -25,6 +30,7 @@ class PublicInstallGuards(unittest.TestCase):
         )
         self.environment = os.environ.copy()
         self.environment["COSMOS3_BUILD_JOBS"] = "2"
+        self.environment["COSMOS3_ALLOW_LEGACY_RUNTIME"] = "1"
 
     def fake_arm(self):
         tools = self.root / "test-bin"
@@ -50,6 +56,13 @@ class PublicInstallGuards(unittest.TestCase):
         self.assertIn("COMPILE_CUSTOM_KERNELS=0", result.stdout)
         self.assertFalse((self.root / ".runtime").exists())
         self.assertFalse((self.root / ".venv-public").exists())
+
+    def test_historical_build_requires_explicit_opt_in(self):
+        self.environment.pop("COSMOS3_ALLOW_LEGACY_RUNTIME")
+        result = self.run_stage("python")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("Historical vLLM 0.33", result.stderr)
+        self.assertFalse((self.root / ".runtime").exists())
 
     def test_existing_venv_is_preserved(self):
         self.fake_arm()
@@ -97,3 +110,6 @@ class PublicInstallGuards(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
