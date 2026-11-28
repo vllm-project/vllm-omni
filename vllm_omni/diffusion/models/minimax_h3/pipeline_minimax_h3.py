@@ -130,6 +130,7 @@ from vllm_omni.quantization.component_config import (
     resolve_encoder_quant_config as _resolve_encoder_quant_config,
 )
 
+from .component_cache_policy import resolve_component_cache_reuse
 from .condition_noise import (
     minimax_h3_audio_cond_noise_aug_rows,
     minimax_h3_imgvid_cond_noise_aug_rows,
@@ -1136,6 +1137,7 @@ class MiniMaxH3Pipeline(
         if not isinstance(file_backed, bool):
             raise ValueError("minimax_h3_file_backed_offload must be a boolean")
         self._file_backed_offload = file_backed
+        component_cache_reuse = resolve_component_cache_reuse(additional_config)
         if (
             service_schedule is not None
             and service_schedule.default
@@ -1506,6 +1508,7 @@ class MiniMaxH3Pipeline(
                     load_model=rank < text_encoder_tp_size,
                     encoder_group=self.text_encoder_group,
                     quant_config=_resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config),
+                    component_cache_reuse=component_cache_reuse,
                 )
             if rank < text_encoder_tp_size:
                 self.weights_sources.append(
@@ -1538,6 +1541,7 @@ class MiniMaxH3Pipeline(
                 load_device=component_load_device,
                 decode_only=not self.load_vae_encoder,
                 trust_remote_code=od_config.trust_remote_code,
+                component_cache_reuse=component_cache_reuse,
                 decoder_source=(od_config.additional_config or {}).get(
                     "video_vae_decoder",
                     str(model_path / "vae_decoder_nvfp4/decoder-nvfp4.safetensors")
@@ -1560,6 +1564,7 @@ class MiniMaxH3Pipeline(
                 load_device=component_load_device,
                 decode_only=not self.load_vae_encoder,
                 trust_remote_code=od_config.trust_remote_code,
+                component_cache_reuse=component_cache_reuse,
             )
             if file_backed:
                 self._file_backed_vae_factories = (video_vae_factory, audio_vae_factory)
