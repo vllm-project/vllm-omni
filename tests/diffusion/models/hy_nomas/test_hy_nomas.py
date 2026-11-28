@@ -24,9 +24,10 @@ from vllm_omni.diffusion.executor.uniproc_executor import UniProcDiffusionExecut
 from vllm_omni.diffusion.media import VideoValueRange
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
-from vllm_omni.diffusion.models.hy_nomas import pipeline_hy_nomas
+from vllm_omni.diffusion.models.hy_nomas import hy_nomas_transformer, pipeline_hy_nomas
 from vllm_omni.diffusion.models.hy_nomas.configuration_hy_nomas import MODEL_ID, REQUIRED_FILES
 from vllm_omni.diffusion.models.hy_nomas.hy_nomas_transformer import build_transformer, load_transformer_weights
+from vllm_omni.diffusion.models.hy_nomas.layers import rotary_tables
 from vllm_omni.diffusion.models.hy_nomas.pipeline_hy_nomas import (
     HyNomasPipeline,
     build_model_config,
@@ -970,3 +971,32 @@ def test_setup_compile_regional_and_eager_gates(pipeline, mocker):
         c1.enforce_eager, c1.diffusion_compile_granularity = False, g
         with pytest.raises(ValueError, match=match):
             pipeline.setup_compile()
+
+
+@pytest.mark.parametrize("sp_size", [2, 4])
+@pytest.mark.parametrize("time_offset", [0, 7])
+def test_rank_rotary_rows_match_full_table(sp_size, time_offset):
+    sizes, axes = (3, 4, 6), [16, 56, 56]
+    full = rotary_tables(sizes, axes, 256.0, time_offset=time_offset)
+    rows = sizes[0] * sizes[1] * sizes[2] // sp_size
+    for rank in range(sp_size):
+        local = rotary_tables(sizes, axes, 256.0, time_offset=time_offset, token_range=(rank * rows, (rank + 1) * rows))
+        for value, expected in zip(local, full):
+            assert torch.equal(value, torch.chunk(expected, sp_size, 0)[rank])
+
+
+def test_cpu_rotary_tables_use_one_thread_and_restore_the_pool(mocker):
+    transformer = _small_transformer(sp_size=2)
+    seen = []
+    original = hy_nomas_transformer.rotary_tables
+
+    def record(*args, **kwargs):
+        seen.append(torch.get_num_threads())
+        return original(*args, **kwargs)
+
+    mocker.patch.object(hy_nomas_transformer, "rotary_tables", side_effect=record)
+    threads = torch.get_num_threads()
+    cos, _ = transformer._resolve_step_rope_tables(3, 4, 6, 7, 1, None, torch.device("cpu"))
+    assert seen == [1]
+    assert torch.get_num_threads() == threads
+    assert cos.shape[0] == 3 * 4 * 6 // 2
