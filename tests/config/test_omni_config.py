@@ -1571,6 +1571,8 @@ def _qwen3_omni_pipeline() -> PipelineConfig:
 
 
 def test_qwen3_omni_throughput_profile_projects_one_replica_per_stage():
+    from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
+
     path = _DEPLOY_DIR / "qwen3_omni_moe_mrv2_throughput.yaml"
     deploy = load_deploy_config(path)
     pipeline = _qwen3_omni_pipeline()
@@ -1578,6 +1580,9 @@ def test_qwen3_omni_throughput_profile_projects_one_replica_per_stage():
     structured = VllmOmniConfig.from_pipeline_config(pipeline, deploy_config_path=str(path))
     assert [s.yaml_runtime["devices"] for s in legacy] == ["0", "1", "1"]
     assert [s.runtime_config.devices for s in structured.stage_configs] == ["0", "1", "1"]
+    assert legacy[0].yaml_engine_args["block_size"] == 16
+    thinker_args = build_engine_args_dict_from_omni_stage_config(structured.stage_configs[0], model="test-model")
+    assert thinker_args["block_size"] == 16
     assert all(s.runtime_config.cuda_mps and s.runtime_config.num_replicas == 1 for s in structured.stage_configs)
     assert all(s.yaml_runtime["num_replicas"] == 1 for s in legacy)
     extra = deploy.connectors["connector_of_shared_memory"]["extra"]
