@@ -219,7 +219,17 @@ def test_image_generation_template_matches_upstream_layout():
     )
 
 
-def test_data_parser_moves_img2img_into_image_in_callers_dict(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize(
+    ("mm_data", "expected_images"),
+    [
+        ({"img2img": "ref"}, ["ref"]),
+        ({"image": ["a"], "img2img": "ref"}, ["a", "ref"]),
+        ({"image": "a", "img2img": ["ref"]}, ["a", "ref"]),
+    ],
+)
+def test_data_parser_moves_img2img_into_image_in_callers_dict(
+    monkeypatch: pytest.MonkeyPatch, mm_data, expected_images
+):
     """vLLM validates the request's multi_modal_data keys against the parsed items.
 
     The parser must rename ``img2img`` in the caller's dict (as the Ming-flash-omni
@@ -228,14 +238,11 @@ def test_data_parser_moves_img2img_into_image_in_callers_dict(monkeypatch: pytes
     """
     from vllm.multimodal.parse import MultiModalDataParser
 
-    monkeypatch.setattr(MultiModalDataParser, "parse_mm_data", lambda self, mm_data: mm_data)
-    reference = object()
-    mm_data = {"img2img": reference}
+    monkeypatch.setattr(MultiModalDataParser, "parse_mm_data", lambda self, mm_data: None)
 
-    parsed = _MingImageDataParser.parse_mm_data(object.__new__(_MingImageDataParser), mm_data)
+    _MingImageDataParser.parse_mm_data(object.__new__(_MingImageDataParser), mm_data)
 
-    assert mm_data == {"image": [reference]}
-    assert parsed is mm_data
+    assert mm_data == {"image": expected_images}
 
 
 def test_multimodal_processor_applies_generation_template(monkeypatch: pytest.MonkeyPatch):
