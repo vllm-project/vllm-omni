@@ -16,6 +16,7 @@ import torch.distributed as dist
 from torch._dynamo.exc import BackendCompilerFailed
 from vllm.distributed.parallel_state import get_tp_group, graph_capture, model_parallel_is_initialized
 from vllm.logger import init_logger
+from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 
 from .ltx2_audio_transformer import LTX2AudioStaticConditioning
 
@@ -431,7 +432,12 @@ class LTX2AudioCUDAGraphRunner:
 
     def _capture(self, *, hidden_batch_repeats: int = 1, **inputs: Any) -> tuple[LTX2AudioGraphEntry, torch.Tensor]:
         static_inputs = {
-            name: _static_copy(value) if isinstance(value, torch.Tensor) else value for name, value in inputs.items()
+            name: (
+                _static_copy(value)
+                if isinstance(value, torch.Tensor) and not (name == "hidden_states" and hidden_batch_repeats != 1)
+                else value
+            )
+            for name, value in inputs.items()
         }
         hidden_states = inputs["hidden_states"]
         if hidden_batch_repeats != 1:
@@ -452,13 +458,16 @@ class LTX2AudioCUDAGraphRunner:
                 initial_output.record_stream(caller_stream)
             graph = torch.cuda.CUDAGraph()
             # torch.cuda.graph waits for pending warmup work before capture.
-            with torch.cuda.graph(
-                graph,
-                pool=self._graph_pool,
-                stream=capture_stream,
-                # This controls capture-time error detection only; it does not
-                # bind the resulting graph to the capturing Python thread.
-                capture_error_mode="thread_local",
+            with (
+                freeze_gc_for_cudagraph_capture(),
+                torch.cuda.graph(
+                    graph,
+                    pool=self._graph_pool,
+                    stream=capture_stream,
+                    # This controls capture-time error detection only; it does not
+                    # bind the resulting graph to the capturing Python thread.
+                    capture_error_mode="thread_local",
+                ),
             ):
                 static_output = self._call_transformer(**static_inputs)
         return (
