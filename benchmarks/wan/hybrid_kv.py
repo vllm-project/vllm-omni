@@ -141,7 +141,7 @@ class HybridNoisyKVState:
         # Prior-history handoffs move cells between the native pool's rings.
         # This adapter owns only the benchmark's own request ring, so there is
         # nothing to hand off before the first prepare.
-        pass
+        return []
 
     def end_request(self, req, retain=()):
         # Mirror the executor's drop signature; retained history is never
@@ -156,6 +156,11 @@ class HybridNoisyKVState:
         self.prepared.clear()
         self.current = None
         self._chunk_tokens.pop(req, None)
+
+    def finish_request(self, owner):
+        # The executor closes a request that finished its last chunk here and
+        # routes failures through end_request; this ring has no difference.
+        self.end_request(owner)
 
     def chunk_tokens(self, req: str) -> int:
         # Public read for the mainline SupportsNoisyPPKV protocol; the

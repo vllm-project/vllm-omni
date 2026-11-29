@@ -230,7 +230,7 @@ def main():
                         forward.enter_context(torch.inference_mode())
                         if hybrid:
                             forward.enter_context(native_hybrid_attention(state))
-                        run_cell_pipeline(ctx=ctx, adapter=adapter)
+                        run_cell_pipeline(ctx=ctx, members={request: adapter})
                     current_omni_platform.synchronize()
                     dist.barrier()
                     seconds = time.perf_counter() - start

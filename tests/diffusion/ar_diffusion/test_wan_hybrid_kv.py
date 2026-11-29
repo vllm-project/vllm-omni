@@ -12,6 +12,7 @@ from benchmarks.wan import hybrid_transport
 from benchmarks.wan.block_plan import BlockPlan, KVKey
 from benchmarks.wan.hybrid_kv import HybridNoisyKVState
 from benchmarks.wan.hybrid_transport import LayerMajorPages
+from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_executor import SupportsNoisyPPKV
 from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan import (
     CellSchedule,
     Ordering,
@@ -59,6 +60,9 @@ def test_hybrid_adapter_satisfies_executor_protocol(monkeypatch):
     spec = ARDiffusionNoisyKVSpec(15, 12, 128, 8, 8, 6)
     model = SimpleNamespace(local_num_layers=2, start_layer=0)
     state = HybridNoisyKVState(spec, model, None, torch.device("cpu"), torch.bfloat16)
+    # Runtime-checkable: fails when the executor protocol gains a member the
+    # adapter does not implement, which is how finish_request went missing.
+    assert isinstance(state, SupportsNoisyPPKV)
     # begin_request wraps this CellPlan in BlockPlan and reads plan.schedule.
     native = build_cell_plan(CellSchedule(7, 3, 4, 2, Ordering.LATEST_KV, 6, blocks=30, blocks_per_rank=15))
     # Must be a multiple of spec.block_size and <= spec.max_chunk_tokens.
@@ -94,11 +98,17 @@ def test_hybrid_adapter_satisfies_executor_protocol(monkeypatch):
     assert state._chunk_tokens["req"] == chunk_tokens
     # The pre-forward prior-handoff hook in the noisy PP executor must
     # exist and be callable after admission.
-    state.exchange_and_await_prior_handoffs(0)
+    assert state.exchange_and_await_prior_handoffs(0) == []
     # Executor drop (cell_executor.drop) passes retain=() and expects the
     # per-request state gone.
     state.end_request("req", retain=())
     assert state.pages is None and "req" not in state._chunk_tokens
+
+    # A request that completes its last chunk is closed through
+    # finish_request, the path every successful benchmark request takes.
+    state.begin_request("done", native, chunk_tokens=chunk_tokens, t0=0, retain=frozenset())
+    state.finish_request("done")
+    assert state.pages is None and "done" not in state._chunk_tokens
 
     # The benchmark owns no retained history: non-empty retain fails fast.
     with pytest.raises(ValueError, match="retained history"):
