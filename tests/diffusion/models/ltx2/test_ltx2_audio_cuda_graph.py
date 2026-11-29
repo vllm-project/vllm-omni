@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import threading
+import weakref
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -153,7 +154,7 @@ class _EagerTransformer:
 
 def _audio_graph_worker(graph_runner, *, with_lora_manager=True):
     worker = object.__new__(DiffusionWorker)
-    worker.od_config = Mock()
+    worker.od_config = SimpleNamespace(diffusion_flashinfer_autotune=False)
     worker.model_runner = Mock(spec=DiffusionModelRunner)
     worker.model_runner.pipeline = nn.Module()
     worker.model_runner.pipeline.audio_graph_runner = graph_runner
@@ -581,6 +582,28 @@ def test_capture_failure_is_bounded_and_not_retried(monkeypatch):
     assert stats["eager_previous_capture_failure"] == 1
     assert stats["failed_key_count"] == 1
     restore_eager.assert_not_called()
+
+
+@pytest.mark.cpu
+def test_capture_oom_releases_tensors_before_eager_retry(monkeypatch):
+    runner = LTX2AudioCUDAGraphRunner(_EagerTransformer(), device="cpu")
+    monkeypatch.setattr(runner, "_inputs_are_compatible", lambda **_kwargs: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    capture_tensors = []
+
+    def fail_capture(**_kwargs):
+        temporary = torch.empty(1)
+        capture_tensors.append(weakref.ref(temporary))
+        raise torch.OutOfMemoryError("capture OOM")
+
+    def eager_forward(**inputs):
+        assert capture_tensors[0]() is None
+        return inputs["audio_hidden_states"] + 1
+
+    monkeypatch.setattr(runner, "_capture", fail_capture)
+    runner.transformer = eager_forward
+    inputs = _cpu_inputs()
+    torch.testing.assert_close(runner(**inputs), inputs["audio_hidden_states"] + 1)
 
 
 @pytest.mark.cpu

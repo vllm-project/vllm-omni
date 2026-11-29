@@ -260,8 +260,9 @@ def test_ltx2_audio_graph_release_is_model_local_and_keeps_runner():
     [
         ({"dtype": torch.float16}, "dtype must be bfloat16"),
         ({"enable_cpu_offload": True}, "CPU offload is unsupported"),
-        ({"enable_layerwise_offload": True}, "layerwise offload is unsupported"),
-        ({"enable_distributed_layerwise_offload": True}, "distributed layerwise offload is unsupported"),
+        ({"enable_layerwise_offload": True}, "CPU offload is unsupported"),
+        ({"enable_distributed_layerwise_offload": True}, "CPU offload is unsupported"),
+        ({"enable_submodule_offload": True}, "offload is unsupported"),
         ({"parallel_config": SimpleNamespace(use_hsdp=True)}, "HSDP is unsupported"),
         ({"quantization_config": object()}, "quantization is unsupported"),
         ({"lora_path": "adapter"}, "LoRA is unsupported"),

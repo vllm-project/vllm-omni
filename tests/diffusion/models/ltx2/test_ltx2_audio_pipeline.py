@@ -445,7 +445,8 @@ def test_ltx_t2a_foundation_rejects_distributed_execution(tp_size, sp_size):
         LTX2TextToAudioPipeline(od_config=od_config)
 
 
-def test_ltx_t2a_runtime_owns_configured_audio_graph_runner(tmp_path, monkeypatch):
+@pytest.mark.parametrize("enforce_eager", [False, True])
+def test_ltx_t2a_runtime_owns_configured_audio_graph_runner(tmp_path, monkeypatch, enforce_eager):
     from vllm_omni.diffusion.models.ltx2 import ltx2_audio_runtime
 
     (tmp_path / "model_index.json").write_text(json.dumps({"model_version": "2.5"}))
@@ -464,6 +465,7 @@ def test_ltx_t2a_runtime_owns_configured_audio_graph_runner(tmp_path, monkeypatc
         model=str(tmp_path),
         revision=None,
         dtype=torch.bfloat16,
+        enforce_eager=enforce_eager,
         parallel_config=SimpleNamespace(
             ulysses_mode="strict",
             tensor_parallel_size=1,
@@ -480,6 +482,10 @@ def test_ltx_t2a_runtime_owns_configured_audio_graph_runner(tmp_path, monkeypatc
     )
 
     pipe = LTX2TextToAudioPipeline(od_config=od_config)
+
+    if enforce_eager:
+        assert pipe.audio_graph_runner is None
+        return
 
     assert pipe.audio_graph_runner is not None
     assert pipe.audio_graph_runner.transformer is transformer
