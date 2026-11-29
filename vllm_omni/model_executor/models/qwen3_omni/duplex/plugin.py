@@ -235,6 +235,25 @@ def _current_turns_by_call_id(runtime_config: Mapping[str, object]) -> dict[str,
     return found
 
 
+def _prune_tool_sources(runtime: dict[str, object]) -> bool:
+    """Keep sources while an anchor or a waiting/inflight result still owns the call."""
+    origins = runtime.get(CONTEXT_TOOL_SOURCES)
+    if not isinstance(origins, Mapping) or not origins:
+        return False
+    live = set(_current_turns_by_call_id(runtime))
+    anchors = runtime.get("qwen_call_anchors")
+    if isinstance(anchors, Mapping):
+        live.update(anchors)
+    if origins.keys() <= live:
+        return False
+    kept = {call_id: refs for call_id, refs in origins.items() if call_id in live}
+    if kept:
+        runtime[CONTEXT_TOOL_SOURCES] = kept
+    else:
+        runtime.pop(CONTEXT_TOOL_SOURCES)
+    return True
+
+
 def _live_tool_response_ids(runtime_config: Mapping[str, object]) -> set[str]:
     live: set[str] = set()
     for key in ("qwen_tool_turns", "qwen_tool_turns_inflight"):
@@ -817,6 +836,11 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
         expired_ids = (
             {item for item in patch_expired if isinstance(item, str)} if isinstance(patch_expired, list) else set()
         )
+        newly_raw = result.pop("_qwen_newly_expired_call_ids", None)
+        if newly_raw is not None:
+            changed = True
+        newly_ids = [item for item in newly_raw if isinstance(item, str)] if isinstance(newly_raw, list) else []
+        expired_ids.update(newly_ids)
         current_anchors = current.get("qwen_call_anchors")
         patch_anchors = result.get("qwen_call_anchors")
         if isinstance(current_anchors, Mapping) or isinstance(patch_anchors, Mapping):
@@ -846,10 +870,6 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
         )
         # The patch list is the snapshot window, including ids live may already
         # have evicted. Append only the ids this plan itself expired.
-        newly_raw = result.pop("_qwen_newly_expired_call_ids", None)
-        if newly_raw is not None:
-            changed = True
-        newly_ids = [item for item in newly_raw if isinstance(item, str)] if isinstance(newly_raw, list) else []
         if newly_ids or current_ids:
             expired_state: dict[str, object] = {"qwen_expired_call_ids": current_ids}
             before = result.get("qwen_expired_call_ids")
@@ -861,6 +881,8 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
                     result["qwen_expired_call_ids"] = after
                 else:
                     result.pop("qwen_expired_call_ids", None)
+        if _prune_tool_sources(result):
+            changed = True
         if changed:
             owner = result.get("qwen_tool_response_id")
             if isinstance(owner, str) and owner and owner not in _live_tool_response_ids(result):
@@ -947,6 +969,7 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
             updated.pop("qwen_tool_response_id", None)
         if committed:
             updated["qwen_tool_turns"] = [turn for turn in waiting if turn not in tagged_waiting]
+            _prune_tool_sources(updated)
         elif owned:
             restored = []
             for turn in owned:
