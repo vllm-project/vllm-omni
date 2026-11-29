@@ -163,7 +163,7 @@ def format_token_record(
         tail_ids, tail_text = _render(tail, decode)
         shown = ", ".join([*head_ids, "...", *tail_ids])
         decoded = f"{head_text}…{tail_text}"
-        parts.extend((f"truncated=true", f"total={len(token_ids)}"))
+        parts.extend(("truncated=true", f"total={len(token_ids)}"))
     else:
         shown = ", ".join(head_ids)
         decoded = head_text
