@@ -1303,9 +1303,8 @@ class DiffusionWorker:
             request = req
 
         # Reject before adapter activation can replace layers used by cached graphs.
-        if (
-            getattr(getattr(self.model_runner, "pipeline", None), "audio_graph_runner", None) is not None
-            and bool(request.sampling_params.lora_request)
+        if getattr(getattr(self.model_runner, "pipeline", None), "audio_graph_runner", None) is not None and bool(
+            request.sampling_params.lora_request
         ):
             raise ValueError("Request-level LoRA is unsupported while LTX2 audio CUDA Graph is enabled.")
 
