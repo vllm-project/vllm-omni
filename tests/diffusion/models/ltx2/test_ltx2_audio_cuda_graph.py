@@ -637,12 +637,13 @@ def test_capture_result_rejects_different_tp_graph_keys(monkeypatch):
 
 
 @pytest.mark.cpu
-def test_clear_resets_lifecycle(monkeypatch):
+def test_clear_resets_lifecycle():
     runner = LTX2AudioCUDAGraphRunner(_EagerTransformer(), device="cpu")
     runner._stats["calls"] = 2
     runner._failed_keys[_key(_cpu_inputs())] = None
+    runner._graph_pool = object()
     runner.clear()
-    assert not hasattr(runner, "_pool")
+    assert runner._graph_pool is None
     assert runner.stats_snapshot()["calls"] == 0
     assert runner.stats_snapshot()["failed_key_count"] == 0
     assert runner.last_request_stats == {}
