@@ -590,7 +590,7 @@ def _make_batch_scheduler_output(reqs, *, step_id=0, finished_req_ids=None):
 def _make_input_batch_state(request_id: str, latent_value: float) -> StepRequestState:
     state = StepRequestState(
         request_id=request_id,
-        sampling=SimpleNamespace(),
+        sampling=OmniDiffusionSamplingParams(),
         prompt=None,
     )
     state.latents = torch.tensor([[latent_value]])
