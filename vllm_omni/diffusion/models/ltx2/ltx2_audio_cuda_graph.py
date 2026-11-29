@@ -270,6 +270,8 @@ class LTX2AudioCUDAGraphRunner:
         expected_device = self.device
         if expected_device.type != "cuda" or not torch.cuda.is_available():
             return False
+        if expected_device.index is None:
+            expected_device = torch.device("cuda", torch.accelerator.current_device_index())
 
         if hidden_states.ndim != 3 or not _has_tensor_metadata(
             hidden_states,
