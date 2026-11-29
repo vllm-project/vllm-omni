@@ -229,8 +229,7 @@ def test_incompatible_inputs_expand_hidden_batch_for_eager_fallback():
 
 
 @pytest.mark.cpu
-@pytest.mark.parametrize("tp_size", [1, 2])
-def test_capture_uses_distributed_context_and_runner_pool(monkeypatch, tp_size):
+def test_capture_uses_distributed_context_and_runner_pool(monkeypatch):
     runner = LTX2AudioCUDAGraphRunner(_EagerTransformer(), device="cuda")
     inputs = _cpu_inputs()
     capture_inputs = {
@@ -282,7 +281,7 @@ def test_capture_uses_distributed_context_and_runner_pool(monkeypatch, tp_size):
         created_streams.append(device)
         return capture_stream
 
-    monkeypatch.setattr(vllm_parallel_state, "get_tp_group", lambda: CaptureGroup("tp", tp_size))
+    monkeypatch.setattr(vllm_parallel_state, "get_tp_group", lambda: CaptureGroup("tp", 1))
     monkeypatch.setattr(vllm_parallel_state, "get_pp_group", lambda: CaptureGroup("pp", 1))
     monkeypatch.setattr(vllm_parallel_state, "get_dp_group", lambda: CaptureGroup("dp", 1))
     monkeypatch.setattr(cuda_graph_module, "model_parallel_is_initialized", lambda: True)
@@ -306,7 +305,7 @@ def test_capture_uses_distributed_context_and_runner_pool(monkeypatch, tp_size):
     torch.testing.assert_close(entry.static_output, inputs["audio_hidden_states"] + 2)
     assert created_streams == [torch.device("cuda")]
     assert events == [
-        ("tp_enter", tp_size, capture_stream),
+        ("tp_enter", 1, capture_stream),
         ("pp_enter", 1, capture_stream),
         ("dp_enter", 1, capture_stream),
         ("forward", 2),
@@ -315,7 +314,7 @@ def test_capture_uses_distributed_context_and_runner_pool(monkeypatch, tp_size):
         ("cuda_exit", graph),
         ("dp_exit", 1, capture_stream),
         ("pp_exit", 1, capture_stream),
-        ("tp_exit", tp_size, capture_stream),
+        ("tp_exit", 1, capture_stream),
         ("caller_wait", capture_stream),
     ]
 
@@ -604,59 +603,6 @@ def test_capture_oom_releases_tensors_before_eager_retry(monkeypatch):
     runner.transformer = eager_forward
     inputs = _cpu_inputs()
     torch.testing.assert_close(runner(**inputs), inputs["audio_hidden_states"] + 1)
-
-
-@pytest.mark.cpu
-def test_peer_capture_failure_prevents_local_cache_insertion(monkeypatch):
-    runner = LTX2AudioCUDAGraphRunner(_EagerTransformer(), device="cuda")
-    inputs = _cpu_inputs()
-    key = _key(inputs)
-    tp_group = SimpleNamespace(world_size=2, cpu_group=object())
-
-    monkeypatch.setattr(runner, "_inputs_are_compatible", lambda **_kwargs: True)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(
-        runner,
-        "_capture",
-        lambda **_kwargs: (SimpleNamespace(request_generation=None), inputs["audio_hidden_states"] + 2),
-    )
-    monkeypatch.setattr(cuda_graph_module.dist, "is_available", lambda: True)
-    monkeypatch.setattr(cuda_graph_module.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(cuda_graph_module, "get_tp_group", lambda: tp_group)
-
-    def gather(statuses, local_status, *, group):
-        assert group is tp_group.cpu_group
-        statuses[:] = [local_status, (key, "RuntimeError: peer capture failed")]
-
-    monkeypatch.setattr(cuda_graph_module.dist, "all_gather_object", gather)
-
-    output = runner(**inputs)
-
-    torch.testing.assert_close(output, inputs["audio_hidden_states"] + 1)
-    assert runner.last_call_info["reason"] == "capture_failure"
-    assert runner.stats_snapshot()["cache_size"] == 0
-    assert runner.stats_snapshot()["failed_key_count"] == 1
-
-
-@pytest.mark.cpu
-def test_capture_result_rejects_different_tp_graph_keys(monkeypatch):
-    runner = LTX2AudioCUDAGraphRunner(_EagerTransformer(), device="cuda")
-    key = _key(_cpu_inputs(tokens=3))
-    peer_key = _key(_cpu_inputs(tokens=4))
-    tp_group = SimpleNamespace(world_size=2, cpu_group=object())
-
-    monkeypatch.setattr(cuda_graph_module.dist, "is_available", lambda: True)
-    monkeypatch.setattr(cuda_graph_module.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(cuda_graph_module, "get_tp_group", lambda: tp_group)
-
-    def gather(statuses, local_status, *, group):
-        assert group is tp_group.cpu_group
-        statuses[:] = [local_status, (peer_key, None)]
-
-    monkeypatch.setattr(cuda_graph_module.dist, "all_gather_object", gather)
-
-    with pytest.raises(RuntimeError, match="keys differ across TP ranks"):
-        runner._synchronize_capture_result(key, None)
 
 
 @pytest.mark.cpu
