@@ -15,7 +15,16 @@
 - vLLM-Omni commit `c67a44d8c354a33f5cf2688bf36cb2494b426610`
 - The test host had 376 GiB of system RAM for the model and offloaded weights.
 
-Install vLLM and vLLM-Omni from the [CUDA installation guide](../../docs/getting_started/installation/gpu.md).
+1. Set up the Python environment and install the `vllm==0.34.0` CUDA 13.0 wheel.
+   Follow the NVIDIA CUDA instructions under [Build wheel from source](https://docs.vllm.ai/projects/vllm-omni/en/latest/getting_started/installation/gpu/#build-wheel-from-source).
+2. In the cloned vLLM-Omni repository, check out the recorded commit and
+   install vLLM-Omni from that checkout.
+
+   ```bash
+   git checkout --detach c67a44d8c354a33f5cf2688bf36cb2494b426610
+   uv pip install -e .
+   ```
+
 Download the Turbo checkpoint to a local directory before running the example.
 
 ## Generate an image
