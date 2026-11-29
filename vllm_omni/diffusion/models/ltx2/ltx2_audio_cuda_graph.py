@@ -13,9 +13,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-import torch.distributed as dist
 from torch._dynamo.exc import BackendCompilerFailed
-from vllm.distributed.parallel_state import get_tp_group, graph_capture, model_parallel_is_initialized
+from vllm.distributed.parallel_state import graph_capture, model_parallel_is_initialized
 from vllm.logger import init_logger
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 
@@ -488,34 +487,6 @@ class LTX2AudioCUDAGraphRunner:
             initial_output,
         )
 
-    @staticmethod
-    def _synchronize_capture_result(key: LTX2AudioGraphKey, capture_error: str | None) -> None:
-        """Keep capture success and failed-key state aligned across TP ranks."""
-        if not dist.is_available() or not dist.is_initialized():
-            if capture_error is not None:
-                raise RuntimeError(capture_error)
-            return
-
-        tp_group = get_tp_group()
-        if tp_group.world_size == 1:
-            if capture_error is not None:
-                raise RuntimeError(capture_error)
-            return
-
-        local_status = (key, capture_error)
-        rank_statuses: list[tuple[LTX2AudioGraphKey, str | None] | None] = [None] * tp_group.world_size
-        dist.all_gather_object(rank_statuses, local_status, group=tp_group.cpu_group)
-
-        rank_keys = [status[0] for status in rank_statuses if status is not None]
-        if any(rank_key != key for rank_key in rank_keys):
-            raise RuntimeError(f"LTX2 audio CUDA Graph keys differ across TP ranks: {rank_keys}")
-
-        failures = [f"rank {rank}: {status[1]}" for rank, status in enumerate(rank_statuses) if status and status[1]]
-        if failures:
-            if capture_error is not None:
-                raise RuntimeError(capture_error)
-            raise RuntimeError("LTX2 audio CUDA Graph capture failed on " + "; ".join(failures))
-
     def _copy_and_replay(
         self,
         entry: LTX2AudioGraphEntry,
@@ -656,21 +627,24 @@ class LTX2AudioCUDAGraphRunner:
                 hidden_batch_repeats=audio_hidden_states_repeats,
             )
 
-        captured: tuple[LTX2AudioGraphEntry, torch.Tensor] | None = None
-        capture_error: str | None = None
         try:
-            captured = self._capture(
+            entry, initial_output = self._capture(
                 **inputs,
                 hidden_batch_repeats=audio_hidden_states_repeats,
             )
         except Exception as exc:
             self._recover_compile_failure(exc)
-            capture_error = traceback.format_exc()
-
-        try:
-            self._synchronize_capture_result(key, capture_error)
-            assert captured is not None
-            entry, initial_output = captured
+            self._stats["capture_failures"] += 1
+            self._failed_keys[key] = None
+            self._failed_keys.move_to_end(key)
+            while len(self._failed_keys) > self.max_graphs:
+                self._failed_keys.popitem(last=False)
+            self.last_call_info = {"mode": "eager", "reason": "capture_failure", "key": key}
+            logger.warning(
+                "LTX2 audio CUDA Graph capture failed; using eager execution for this signature: %s",
+                traceback.format_exc(),
+            )
+        else:
             entry.request_generation = self._active_request_generation
             self._stats["captures"] += 1
             self._cache[key] = entry
@@ -683,18 +657,6 @@ class LTX2AudioCUDAGraphRunner:
             # Captured graph outputs are not populated until their first
             # replay, so use the warmup result to avoid that redundant replay.
             return initial_output
-        except Exception as exc:
-            captured = None
-            self._stats["capture_failures"] += 1
-            self._failed_keys[key] = None
-            self._failed_keys.move_to_end(key)
-            while len(self._failed_keys) > self.max_graphs:
-                self._failed_keys.popitem(last=False)
-            self.last_call_info = {"mode": "eager", "reason": "capture_failure", "key": key}
-            logger.warning(
-                "LTX2 audio CUDA Graph capture failed; using eager execution for this signature: %s",
-                str(exc),
-            )
 
         return self._eager_forward(
             "capture_failure",
