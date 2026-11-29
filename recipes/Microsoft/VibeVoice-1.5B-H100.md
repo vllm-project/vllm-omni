@@ -44,21 +44,26 @@ there are no bundled default voices.
 - Number of devices: 1
 - Device interconnect: not applicable
 - Host memory: not material (no CPU offload)
-- Qualification scope: offline `Omni`, deploy defaults, concurrency 1 and 4;
-  HTTP functional tests with 2/4 references, streaming and queued requests.
-  HTTP checks do not establish per-speaker perceptual quality or serving performance.
+- Qualification scope: offline `Omni` (historical V1) and online `/v1/audio/speech`
+  (Model Runner V2, deploy defaults): full Seed-TTS-Eval EN/ZH non-streaming and
+  streaming, online concurrency 1/4/16 sweep, online memory probe, and HTTP
+  functional tests with 2/4 references, streaming, uploads, and queued requests.
+  Automated checks do not establish per-speaker perceptual quality.
 
 ## Software environment
 
-The following environment and quality results describe the historical offline qualification.
+Current online Model Runner V2 qualification (2026-11-28):
 
 - OS: Linux
-- Python: 3.12
-- Driver / runtime: NVIDIA driver 580.65.06, CUDA 13.0 (torch 2.13.0+cu130)
-- vLLM version: 0.31.0 (Transformers 5.14.1, diffusers 0.40.0, flashinfer-python 0.7.0.post1)
-- HF reference: Transformers 5.19.0, torch 2.13.0, diffusers 0.40.0 in a separate environment
-- Reviewed vLLM-Omni implementation: `375fb7cfa0f68711c3b8f38bb0d81fb38122f35a`
-  (production code unchanged from `0d3a6ffa`; the later amend strengthens an E2E assertion)
+- Python: 3.12 (`3.12.13`)
+- Driver / runtime: NVIDIA driver 580.65.06, CUDA 13.0 (`torch 2.14.0+cu130`)
+- vLLM version: 0.34.0 (Model Runner V2; Transformers 5.22.2, diffusers 0.42.0, `flashinfer-python 0.7.3`)
+- Evaluated vLLM-Omni implementation: `09437f7baed77f3374cfe7086514f8c9adfce1ac`
+- Historical offline V1 / HF reference environments (for the 2026-10-15 offline
+  table and carried-forward HF reference rows below): vLLM 0.31.0 (`torch 2.13.0+cu130`,
+  Transformers 5.14.1, diffusers 0.40.0, `flashinfer-python 0.7.0.post1`,
+  `375fb7cfa0f68711c3b8f38bb0d81fb38122f35a`); HF reference in a separate
+  environment (`Transformers 5.19.0`, `torch 2.13.0+cu130`, `diffusers 0.40.0`).
 
 ## Command
 
@@ -70,29 +75,35 @@ from vllm import SamplingParams
 from vllm_omni.entrypoints.omni import Omni
 from vllm_omni.model_executor.models.vibevoice.prompt import render_vibevoice_prompt
 
-prompt = {
-    "prompt": render_vibevoice_prompt("Hello from VibeVoice."),
-    "multi_modal_data": {"audio": sf.read("reference.wav", dtype="float32")},  # (waveform, sample_rate)
-}
-# Without a reference: {"prompt": render_vibevoice_prompt(text, reference=False)}
-omni = Omni(model="vibevoice/VibeVoice-1.5B-hf")  # loads vllm_omni/deploy/vibevoice.yaml
-try:
-    output = omni.generate([prompt], [SamplingParams(max_tokens=2048)])[0].outputs[0]
-    mm = output.multimodal_output
-    audio = mm.get("audio")
-    if audio is None:
-        audio = mm.get("model_outputs")
-    if audio is None:
-        raise RuntimeError("VibeVoice returned no audio.")
-    if isinstance(audio, list):
-        if not audio:
-            raise RuntimeError("VibeVoice returned empty audio.")
-        audio = torch.cat([torch.as_tensor(chunk).reshape(-1) for chunk in audio])
-    else:
-        audio = torch.as_tensor(audio).reshape(-1)
-    sf.write("out.wav", audio.detach().cpu().numpy(), 24000)
-finally:
-    omni.close()
+
+def main() -> None:
+    prompt = {
+        "prompt": render_vibevoice_prompt("Hello from VibeVoice."),
+        "multi_modal_data": {"audio": sf.read("reference.wav", dtype="float32")},  # (waveform, sample_rate)
+    }
+    # Without a reference: {"prompt": render_vibevoice_prompt(text, reference=False)}
+    omni = Omni(model="vibevoice/VibeVoice-1.5B-hf")  # loads vllm_omni/deploy/vibevoice.yaml
+    try:
+        output = omni.generate([prompt], [SamplingParams(max_tokens=2048)])[0].outputs[0]
+        mm = output.multimodal_output
+        audio = mm.get("audio")
+        if audio is None:
+            audio = mm.get("model_outputs")
+        if audio is None:
+            raise RuntimeError("VibeVoice returned no audio.")
+        if isinstance(audio, list):
+            if not audio:
+                raise RuntimeError("VibeVoice returned empty audio.")
+            audio = torch.cat([torch.as_tensor(chunk).reshape(-1) for chunk in audio])
+        else:
+            audio = torch.as_tensor(audio).reshape(-1)
+        sf.write("out.wav", audio.detach().cpu().numpy(), 24000)
+    finally:
+        omni.close()
+
+
+if __name__ == "__main__":
+    main()
 ```
 
 ## Online serving
@@ -187,7 +198,7 @@ framing, uploads, queuing beyond four requests and recovery after disconnects.
 These are functional checks, not ASR/SIM quality gates. CI routes both modules
 to a single-H100 step in `.buildkite/cuda/test-merge.yml` (L3).
 
-### Full-dataset evaluation (2026-10-15)
+### Historical offline evaluation (2026-10-15, Model Runner V1 / vLLM 0.31.0)
 
 Eight local runs on H100 80GB: Seed-TTS-Eval EN (1,088 items) and ZH (2,020
 items), Omni/HF, B1/B4. Launcher startup records identify source `2e558341b`.
@@ -233,53 +244,79 @@ means; SIM is a proxy, not a perceptual-quality or speaker-verification guarante
   documents the launcher metadata defect and remaining provenance limitations.
   Startup hashes do not cover all weights/reference audio; the immutable dataset
   revision is unavailable and evaluation model aliases were not forcibly pinned.
-  This is not a new peak-memory measurement. Serving benchmarks remain a follow-up.
+  These historical V1 results are retained for reference and do not establish
+  acceptance for the current vLLM 0.34.0 / Model Runner V2 checkout.
 
-### Online full-dataset evaluation (2026-10-19)
+### Online full-dataset evaluation (2026-11-28, Model Runner V2)
 
-Head `93166c21b`, Seed-TTS-Eval, single-speaker reference cloning (B1, serial).
-vLLM-Omni online on GPU4 (H100 80GB, BF16, eager, FA3, seed=0, CFG 1.3,
-10 diffusion steps, `max_new_tokens=2048`). HF reference in a separate env
-(Transformers 5.19, torch 2.13.0, same checkpoint). WER uses Whisper-large-v3
-(EN) / Paraformer (ZH); SIM uses WavLM-base-plus embedding cosine (proxy,
-not speaker verification). RTF = per-request wall time / generated audio
-duration. Both runs are `status=complete`, `contaminated=False`, with GPU
-snapshot before/after and env freeze.
+Head `09437f7ba`, vLLM `0.34.0`, Seed-TTS-Eval EN (1,088 items) and ZH (2,020
+items), single-speaker reference cloning (B1, serial). vLLM-Omni online on
+H100 80GB (BF16, eager, FA3, CFG 1.3, 10 diffusion steps, `max_new_tokens=2048`,
+`seed=0` for dataset order with per-request `seed` omitted from HTTP JSON).
+Runs executed on co-resident GPUs (`exclusivity_declared: false`); continuous
+`nvidia-smi pmon` logs confirmed 0% foreign SM utilization across all runs.
+WER uses Whisper-large-v3 (EN) / Paraformer (ZH); SIM uses WavLM-base-plus
+embedding cosine (proxy, not speaker verification). RTF = aggregate wall time /
+generated audio duration.
 
-| Locale | Backend      | Transport       | Items | WER (mean) | SIM (mean) | RTF   | TTFP p50 / p99 (ms) |
-| ------ | ------------ | --------------- | ----- | ---------- | ---------- | ----- | ------------------- |
-| EN     | Omni online  | non-streaming   | 1088  | 0.0571     | 0.8617     | 0.310 | —                   |
-| EN     | Omni online  | streaming (PCM) | 1088  | 0.0869     | 0.8623     | 0.306 | 55 / 62             |
-| EN     | HF reference | serial generate | 1088  | 0.0599     | 0.8649     | 0.433 | n/a                 |
-| ZH     | Omni online  | non-streaming   | 2020  | 0.0275     | 0.8723     | 0.320 | —                   |
-| ZH     | Omni online  | streaming (PCM) | 2020  | 0.0310     | 0.8708     | 0.315 | 57 / 63             |
-| ZH     | HF reference | serial generate | 2019  | 0.0281     | 0.8722     | 0.437 | n/a                 |
+| Locale | Backend                   | Transport       | Evaluated | WER (mean) | SIM (mean) | RTF   | TTFP p50 / p99 (ms) |
+| ------ | ------------------------- | --------------- | --------- | ---------- | ---------- | ----- | ------------------- |
+| EN     | Omni online (MRv2)        | non-streaming   | 1088      | 0.0858     | 0.8629     | 0.385 | —                   |
+| EN     | Omni online (MRv2)        | streaming (PCM) | 1088      | 0.0548     | 0.8617     | 0.357 | 64 / 75             |
+| EN     | HF reference (2026-10-19) | serial generate | 1088      | 0.0599     | 0.8649     | 0.433 | n/a                 |
+| ZH     | Omni online (MRv2)        | non-streaming   | 2020      | 0.0290     | 0.8717     | 0.363 | —                   |
+| ZH     | Omni online (MRv2)        | streaming (PCM) | 2019      | 0.0268     | 0.8727     | 0.332 | 61 / 67             |
+| ZH     | HF reference (2026-10-19) | serial generate | 2019      | 0.0281     | 0.8722     | 0.437 | n/a                 |
 
-- All backends produced natural stops for all items. 0 request failures;
-  2 ASR failures in ZH non-streaming (ASR noise, not generation failure).
-- WER/SIM are single-pass observations; statistical equivalence and absence
-  of regression have not been established. Noise attribution would require
-  controlled paired/repeated measurements with an explicit acceptance tolerance.
-- Omni online RTF (~0.31) is well below 1.0 (real-time capable); HF serial
-  RTF is ~0.43. Timer boundaries differ (Omni includes HTTP overhead; HF is
-  serial `generate`), so the ~1.4× ratio is not a matched-boundary speedup
-  claim.
-- EN streaming mean WER is 0.0869 versus 0.0571 non-streaming (+2.98 percentage
-  points), despite both medians being zero. The cause is unestablished; this
-  difference alone does not establish a runtime regression. Observed streaming
-  TTFP p50 is 55 ms (EN) and 57 ms (ZH).
+- 0 request failures and 0 empty audio across all 6,216 utterances; 1 ASR
+  evaluation failure in ZH streaming (Paraformer noise, not generation failure).
+- Median WER is `0.0000` on all four MRv2 runs. EN non-streaming mean WER
+  (`0.0858`) is driven by one unseeded repetition outlier
+  (`common_voice_en_487077-common_voice_en_487076`, WER `40.18`); excluding
+  that single item yields mean WER `0.0489` (n=1,087). A comparable single-item
+  unseeded outlier appeared in the historical V1 EN streaming pass (`0.0869`).
+- HF reference rows are carried forward from the 2026-10-19 baseline
+  (Transformers 5.19.0, torch 2.13.0) on matching checkpoint `config.json` and
+  EN/ZH `meta.lst` SHA-256 hashes; archived `freeze_hf.txt` blobs were empty so
+  strict environment-freeze reuse is not certified, and timer boundaries differ
+  (Omni includes HTTP overhead; HF times serial `generate`).
+- WER/SIM are single-pass observations; statistical equivalence and matched-boundary
+  speedups are not established.
+
+### Online concurrency scaling (2026-11-28, Model Runner V2)
+
+Head `09437f7ba`, 32 EN Seed-TTS-Eval items per cell on co-resident H100 80GB
+(`exclusivity_declared: false`, 0% foreign SM utilization), deploy defaults
+(`max_num_seqs: 4`, `max_model_len: 16384`, `kv_cache_memory_bytes: 2 GiB`),
+unseeded HTTP requests (omitting `seed` so requests batch normally). 0 failures
+across all six cells.
+
+| Transport       | Concurrency | Mean RTF | First-packet p50 / p99 (ms) | Audio throughput (audio-s/s) | Req/s | Peak VRAM (process tree) |
+| --------------- | ----------- | -------- | --------------------------- | ---------------------------- | ----- | ------------------------ |
+| WAV (buffered)  | 1           | 0.396    | 1794 / 3527                 | 2.53                         | 0.53  | 12.31 GiB                |
+| WAV (buffered)  | 4           | 0.437    | 1992 / 4000                 | 8.74                         | 1.90  | 12.32 GiB                |
+| WAV (buffered)  | 16          | 1.452    | 6671 / 8326                 | 9.05                         | 2.10  | 12.32 GiB                |
+| PCM (streaming) | 1           | 0.378    | 69 / 72                     | 2.66                         | 0.61  | 12.32 GiB                |
+| PCM (streaming) | 4           | 0.435    | 115 / 142                   | 8.75                         | 1.92  | 12.32 GiB                |
+| PCM (streaming) | 16          | 1.509    | 5940 / 7700                 | 9.01                         | 1.84  | 12.32 GiB                |
+
+- Throughput scales 3.3–3.5× from `c=1` to `c=4` (matching `max_num_seqs: 4`)
+  and saturates around 9.0 audio-s/s at `c=16`, where queued requests raise
+  per-request RTF above 1.0.
+- Requests that specify a per-request `seed` are isolated to batch size 1 by
+  the shared seeded-isolation scheduler policy and do not batch concurrently.
 
 ## Notes
 
-- Memory (historical observation): 12.25 GiB peak with deploy defaults
+- Memory (historical offline observation): 12.25 GiB peak with deploy defaults
   (weights 5.16 GiB, positive KV 2.0 GiB, model-owned CFG negative KV 1.75 GiB),
   reserved at startup and flat during inference. With `max_model_len=4096` and
   `kv_cache_memory_bytes=512 MiB` the peak drops to 8.94 GiB.
-- Memory (online serving, 2026-10-20, H100): the `vllm serve` process tree
-  reserves 12.24 GiB at startup and stays flat within +0.02 GiB across serial,
-  4-concurrent, and 4×~2-minute workloads (process-tree NVML sampled every
-  50 ms, foreign processes excluded). GPU memory returned to 0 MiB after
-  shutdown.
+- Memory (online serving, 2026-11-28, H100, Model Runner V2): the `vllm serve`
+  process tree reserves 12.30 GiB (12,600 MiB) at startup and stays flat within
+  +0.02 GiB across serial B1 (12.31 GiB), 4-concurrent (12.32 GiB), and
+  4×~2-minute workloads (12.32 GiB; process-tree NVML sampled every 50 ms,
+  foreign processes excluded). GPU memory returned to 0 MiB after shutdown.
 - Key flags: `enforce_eager: true` and `async_scheduling: false` are required.
   Startup fails if the KV budget cannot hold `max_num_seqs × max_model_len`,
   because preemption is not supported.
