@@ -3,7 +3,7 @@
 
 import pytest
 
-from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
+from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError, DuplexRuntimeConfigError
 from vllm_omni.engine.duplex.session.context_ledger import DuplexSourceRef
 from vllm_omni.model_executor.models.qwen3_omni.duplex.context_budget import ContextSummary, select_history
 
@@ -36,10 +36,16 @@ def test_one_token_overflow_drops_a_complete_old_turn():
     assert selected.prompt_tokens + 20 <= 69
 
 
-@pytest.mark.parametrize("limit,reserve", [(29, 20), (20, 20), (21, 0)])
+@pytest.mark.parametrize("limit,reserve", [(29, 20), (20, 20), (19, 20)])
 def test_mandatory_overflow_is_explicit(limit, reserve):
-    with pytest.raises(DuplexRuntimeConfigError) as error:
+    with pytest.raises(DuplexInputCapacityError) as error:
         select_history(_messages("user"), limit=limit, generation_tokens=reserve, count=_cost)
+    assert error.value.code == "context_budget_exceeded"
+
+
+def test_nonpositive_generation_reserve_is_a_configuration_error():
+    with pytest.raises(DuplexRuntimeConfigError) as error:
+        select_history(_messages("user"), limit=21, generation_tokens=0, count=_cost)
     assert error.value.code == "context_budget_exceeded"
 
 
