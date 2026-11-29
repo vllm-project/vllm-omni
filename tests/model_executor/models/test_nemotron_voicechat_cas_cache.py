@@ -59,6 +59,19 @@ def test_repeated_singleton_reuses_only_its_immutable_embedding() -> None:
     assert model.tts.tts_model.embed_subword.calls == [(7,)]
 
 
+def test_host_known_token_id_avoids_scalar_readback(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = _model()
+
+    def fail_readback(tensor: torch.Tensor) -> int:
+        raise AssertionError("A host-known token ID must not be read back from its tensor")
+
+    monkeypatch.setattr(torch.Tensor, "__int__", fail_readback)
+    first = model._encode_cas_rows(torch.tensor([7]), token_id=7)
+    second = model._encode_cas_rows(torch.tensor([7]), token_id=7)
+    assert first is second
+    assert model.tts.tts_model.embed_subword.calls == [(7,)]
+
+
 def test_wider_cohorts_preserve_the_original_padding_geometry() -> None:
     model = _model()
     single = model._encode_cas_rows(torch.tensor([7]))
@@ -66,6 +79,16 @@ def test_wider_cohorts_preserve_the_original_padding_geometry() -> None:
     model._encode_cas_rows(torch.tensor([7, 8]))
     assert not torch.equal(single[0], cohort[0])
     assert model.tts.tts_model.embed_subword.calls == [(7,), (7, 8), (7, 8)]
+
+
+def test_multi_token_timeline_append_preserves_cohort_geometry() -> None:
+    model = _model()
+    session = {"timeline": torch.tensor([1]), "cas_table": torch.tensor([[2.0]])}
+    model._refresh_native_timeline(session, {"ids.all": torch.tensor([1, 7, 8])}, torch.device("cpu"))
+    assert model.tts.tts_model.embed_subword.calls == [(7, 8)]
+    assert torch.equal(session["timeline"], torch.tensor([1, 7, 8]))
+    assert torch.equal(session["cas_table"], torch.tensor([[2.0], [9.0], [10.0]]))
+    assert not model._cas_cache
 
 
 def test_singleton_cache_is_bounded_and_refreshes_recency() -> None:
