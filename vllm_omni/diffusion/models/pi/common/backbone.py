@@ -178,11 +178,15 @@ def embed_multimodal_prefix(
     embeddings: list[torch.Tensor] = []
     padding_masks: list[torch.Tensor] = []
 
-    for image, image_mask in zip(images, image_masks):
-        image_embedding = embed_image(paligemma, image)
-        batch_size, num_image_tokens = image_embedding.shape[:2]
-        embeddings.append(image_embedding)
-        padding_masks.append(image_mask[:, None].expand(batch_size, num_image_tokens))
+    active_indices = [i for i, m in enumerate(image_masks) if m.any()]
+    if active_indices:
+        cat_images = torch.cat([images[i] for i in active_indices], dim=0)
+        cat_embeddings = embed_image(paligemma, cat_images)
+        batch_size, num_image_tokens = images[0].shape[0], cat_embeddings.shape[1]
+        for idx_pos, view_idx in enumerate(active_indices):
+            image_embedding = cat_embeddings[idx_pos * batch_size : (idx_pos + 1) * batch_size]
+            embeddings.append(image_embedding)
+            padding_masks.append(image_masks[view_idx][:, None].expand(batch_size, num_image_tokens))
 
     language_embedding = embed_language_tokens(paligemma, lang_tokens)
     embeddings.append(language_embedding)

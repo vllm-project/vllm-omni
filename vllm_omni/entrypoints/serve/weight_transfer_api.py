@@ -106,10 +106,13 @@ async def start_weight_update(request: Request):
     try:
         engine = _get_engine_client(request)
         if update_id is not None:
-            await engine.start_weight_update(update_id=update_id)
+            info = await engine.start_weight_update(update_id=update_id)
         else:
-            await engine.start_weight_update()
-        return JSONResponse(content={"message": "Weight update started"})
+            info = await engine.start_weight_update()
+        resp = {"message": "Weight update started"}
+        if isinstance(info, dict):
+            resp.update(info)
+        return JSONResponse(content=resp)
     except Exception as err:
         logger.exception("Failed to start weight update")
         return JSONResponse(
@@ -162,14 +165,68 @@ async def update_weights(request: Request):
 
 @router.post("/finish_weight_update")
 async def finish_weight_update(request: Request):
-    """Finish the current weight update session across all stages."""
+    """Finish the current weight update session across all stages and echo committed weight_version."""
+    weight_version: str | None = None
+    update_id: str | None = None
+    raw_body = await request.body()
+    if raw_body and raw_body.strip():
+        try:
+            body = json.loads(raw_body)
+        except json.JSONDecodeError as e:
+            raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail="Invalid JSON format") from e
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail="Request body must be a JSON object")
+        if body.get("weight_version") is not None:
+            weight_version = str(body["weight_version"])
+        if body.get("update_id") is not None:
+            update_id = str(body["update_id"])
+
     try:
         engine = _get_engine_client(request)
-        await engine.finish_weight_update()
-        return JSONResponse(content={"message": "Weight update finished"})
+        info = await engine.finish_weight_update(weight_version=weight_version, update_id=update_id)
+        resp = {"message": "Weight update finished"}
+        if isinstance(info, dict):
+            resp.update(info)
+        return JSONResponse(content=resp)
     except Exception as err:
         logger.exception("Failed to finish weight update")
         return JSONResponse(
             content={"error": f"Failed to finish weight update: {err}"},
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
         )
+
+
+@router.post("/abort_weight_update")
+async def abort_weight_update(request: Request):
+    """Abort an in-progress weight update session without advancing weight_version."""
+    update_id: str | None = None
+    raw_body = await request.body()
+    if raw_body and raw_body.strip():
+        try:
+            body = json.loads(raw_body)
+        except json.JSONDecodeError as e:
+            raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail="Invalid JSON format") from e
+        if isinstance(body, dict) and body.get("update_id") is not None:
+            update_id = str(body["update_id"])
+    try:
+        engine = _get_engine_client(request)
+        info = await engine.abort_weight_update(update_id=update_id)
+        resp = {"message": "Weight update aborted"}
+        if isinstance(info, dict):
+            resp.update(info)
+        return JSONResponse(content=resp)
+    except Exception as err:
+        logger.exception("Failed to abort weight update")
+        return JSONResponse(
+            content={"error": f"Failed to abort weight update: {err}"},
+            status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+        )
+
+
+@router.get("/get_weight_version")
+async def get_weight_version(request: Request):
+    """Return the currently active committed policy weight version."""
+    engine = _get_engine_client(request)
+    getter = getattr(engine, "get_weight_version", None)
+    ver = str(getter()) if callable(getter) else str(getattr(engine, "_weight_version", "0"))
+    return JSONResponse(content={"weight_version": ver})
