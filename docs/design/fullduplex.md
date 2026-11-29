@@ -2170,7 +2170,10 @@ For plugins declaring `uses_context_ledger`, ModelChannel calls
 `observe_history_context` synchronously with the captured versioned snapshot
 and session-owned ledger. Qwen uses that hook to invalidate memory and capture
 source references without passing a mutable ledger to prompt worker threads.
-A history revision change during prompt preparation prevents stale submission.
+If history changes during preparation, the session validates the sources used by
+the selected messages, merged audio, tool continuations and selected summary.
+Deleting or revising a dependency rejects the plan. Unrelated appends can
+arrive while the captured prompt proceeds to submission.
 The auxiliary runtime refreshes the same context before selecting background
 work and before accepting an asynchronous result.
 

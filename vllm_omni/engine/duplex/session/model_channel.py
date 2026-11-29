@@ -574,17 +574,21 @@ class ModelChannel:
             # Never submit the worker's stale result to the model.
             if session.epoch != fence.epoch or session.state != DuplexSessionState.OPEN:
                 raise DuplexFenceMismatchError(session.fence, fence)
+            if not isinstance(append_plan, DuplexAppendPlan):
+                raise TypeError("duplex plugin plan_append() must return DuplexAppendPlan")
             if (
                 self._ctx.plugin.uses_context_ledger
                 and snapshot is not None
                 and session.history_revision != snapshot.history_revision
+                and (
+                    append_plan.history_sources is None
+                    or not session.history_sources_current(append_plan.history_sources)
+                )
             ):
                 raise DuplexContextChangedError(
                     "Conversation changed during context preparation; retry the response",
                     code="context_changed",
                 )
-            if not isinstance(append_plan, DuplexAppendPlan):
-                raise TypeError("duplex plugin plan_append() must return DuplexAppendPlan")
             if on_append_prepared is not None:
                 on_append_prepared()
             prompt = dict(append_plan.prompt)
