@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Unified OmniConnector and KV cache transfer management."""
 
 import enum
@@ -79,6 +79,9 @@ class _TransferTopoConfig:
     # must use this group, never ``world``.
     tp_group: Any = None
     tp_size: int = 1
+    pp_group: Any = None
+    pp_rank: int = 0
+    pp_size: int = 1
 
     @property
     def is_leader(self) -> bool:
@@ -595,6 +598,7 @@ class OmniKVTransferManager:
             get_cfg_group,
             get_classifier_free_guidance_rank,
             get_classifier_free_guidance_world_size,
+            get_pp_group,
             get_sequence_parallel_rank,
             get_sequence_parallel_world_size,
             get_sp_group,
@@ -652,10 +656,16 @@ class OmniKVTransferManager:
         except Exception:
             sp_size, sp_rank, sp_group = 1, 0, None  # SP not enabled
 
-        if tp_active and cfg_size <= 1 and sp_size <= 1:
+        try:
+            pp_group = get_pp_group()
+            pp_size, pp_rank = pp_group.world_size, pp_group.rank_in_group
+        except AssertionError:
+            pp_size, pp_rank, pp_group = 1, 0, None
+
+        if tp_active and cfg_size <= 1 and sp_size <= 1 and pp_size <= 1:
             role = ReceiveRole.LOCAL
-        elif tp_active and (cfg_size > 1 or sp_size > 1):
-            role = ReceiveRole.LEADER if (cfg_rank == 0 and sp_rank == 0) else ReceiveRole.FOLLOWER
+        elif tp_active and (cfg_size > 1 or sp_size > 1 or pp_size > 1):
+            role = ReceiveRole.LEADER if (cfg_rank == 0 and sp_rank == 0 and pp_rank == 0) else ReceiveRole.FOLLOWER
         else:
             role = ReceiveRole.LEADER if world_rank == 0 else ReceiveRole.FOLLOWER
 
@@ -681,6 +691,9 @@ class OmniKVTransferManager:
             world=world,
             tp_group=tp_group,
             tp_size=tp_size,
+            pp_group=pp_group,
+            pp_rank=pp_rank,
+            pp_size=pp_size,
         )
 
     def _resolve_sender_info(
@@ -1891,7 +1904,10 @@ class OmniKVTransferManager:
         """
         pt = self.topo_config
         group = pt.tp_group
-        if not (pt.is_local and pt.tp_active) or group is None or pt.tp_size <= 1:
+        # PP0's shard readers must agree before forwarding their payloads to
+        # the remaining PP stages, just as independent pure-TP readers do.
+        local_reader = pt.is_local or (pt.is_leader and pt.pp_size > 1)
+        if not (local_reader and pt.tp_active) or group is None or pt.tp_size <= 1:
             return received
         if not self.config.need_recv_cache:
             return received
@@ -1995,8 +2011,12 @@ class OmniKVTransferManager:
 
         device = target_device if target_device is not None else torch.device("cpu")
         # TP + CFG/SP
-        if pt.tp_active and (pt.cfg_active or pt.sp_active):
+        if pt.tp_active and (pt.cfg_active or pt.sp_active or pt.pp_size > 1):
             kv_payload: dict[str, object] | None = None
+            if pt.pp_rank != 0:
+                # PP0 first distributes each TP shard across its CFG/SP
+                # coordinates; the matching PP group then fans it downstream.
+                return self._broadcast_kv_payload(pt.pp_group, None, device, src=0) or None
             if pt.is_leader:
                 if pt.cfg_active:
                     payloads = (
@@ -2004,7 +2024,7 @@ class OmniKVTransferManager:
                     )
                     kv_payload = payloads[0]
                     self._cfg_scatter(pt.cfg_group, payloads, pt.cfg_size, device, self._resolve_request_id(req))
-                elif pt.sp_active:
+                else:
                     kv_payload = self._collect_request_kv_payload(req) if received else None
                 if pt.sp_active and pt.sp_group is not None:
                     kv_payload = self._broadcast_kv_payload(pt.sp_group, kv_payload, device, src=0)
@@ -2016,6 +2036,8 @@ class OmniKVTransferManager:
             else:
                 logger.error("distribute_kv_cache: unexpected role %s in TP+CFG/SP path", pt.role)
                 return None
+            if pt.pp_size > 1:
+                kv_payload = self._broadcast_kv_payload(pt.pp_group, kv_payload, device, src=0)
             return kv_payload or None
 
         # TP inactive, world broadcast
