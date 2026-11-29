@@ -124,24 +124,17 @@ def _copy_repeated_batch_(destination: torch.Tensor, source: torch.Tensor, repea
 
 
 @contextmanager
-def _capture_stream_context(device: torch.device):
-    """Enter vLLM's distributed capture stream, or a private stream standalone."""
+def _capture_stream_context(device: torch.device, stream: torch.cuda.Stream):
+    """Enter the runner's capture stream and order work with the caller."""
     caller_stream = torch.cuda.current_stream(device)
     if model_parallel_is_initialized():
-        capture_stream = None
-        try:
-            with graph_capture(device=device) as capture_context:
-                capture_stream = capture_context.stream
-                yield capture_stream, caller_stream
-        finally:
-            if capture_stream is not None:
-                caller_stream.wait_stream(capture_stream)
-        return
-    stream = torch.cuda.Stream(device=device)
-    stream.wait_stream(caller_stream)
+        context = graph_capture(device=device, stream=stream)
+    else:
+        stream.wait_stream(caller_stream)
+        context = torch.cuda.stream(stream)
     try:
-        with torch.cuda.stream(stream):
-            yield stream, caller_stream
+        with context:
+            yield caller_stream
     finally:
         caller_stream.wait_stream(stream)
 
@@ -199,6 +192,7 @@ class LTX2AudioCUDAGraphRunner:
         self._cache: OrderedDict[LTX2AudioGraphKey, LTX2AudioGraphEntry] = OrderedDict()
         self._failed_keys: OrderedDict[LTX2AudioGraphKey, None] = OrderedDict()
         self._graph_pool: Any | None = None
+        self._capture_stream: torch.cuda.Stream | None = None
         # In-memory observability counters for CUDA Graph usage and eager fallbacks.
         self._stats = {
             "calls": 0,
@@ -450,7 +444,10 @@ class LTX2AudioCUDAGraphRunner:
             static_inputs["hidden_states"] = static_hidden_states
         if self._graph_pool is None or not self._cache:
             self._graph_pool = torch.cuda.graph_pool_handle()
-        with torch.no_grad(), _capture_stream_context(self.device) as (capture_stream, caller_stream):
+        # The native allocator reuses free graph-pool blocks on their allocating stream.
+        if self._capture_stream is None:
+            self._capture_stream = torch.cuda.Stream(device=self.device)
+        with torch.no_grad(), _capture_stream_context(self.device, self._capture_stream) as caller_stream:
             # Warm up lazy attention, compiled kernels, and NCCL state on the
             # same distributed capture stream before capture begins.
             initial_output = self._call_transformer(**static_inputs)
@@ -463,7 +460,7 @@ class LTX2AudioCUDAGraphRunner:
                 torch.cuda.graph(
                     graph,
                     pool=self._graph_pool,
-                    stream=capture_stream,
+                    stream=self._capture_stream,
                     # This controls capture-time error detection only; it does not
                     # bind the resulting graph to the capturing Python thread.
                     capture_error_mode="thread_local",
@@ -671,6 +668,7 @@ class LTX2AudioCUDAGraphRunner:
         self._cache.clear()
         self._failed_keys.clear()
         self._graph_pool = None
+        self._capture_stream = None
         for name in self._stats:
             self._stats[name] = 0
         self.last_call_info = {}

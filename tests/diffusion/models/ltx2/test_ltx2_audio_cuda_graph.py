@@ -317,6 +317,9 @@ def test_capture_uses_distributed_context_and_runner_pool(monkeypatch):
         ("tp_exit", 1, capture_stream),
         ("caller_wait", capture_stream),
     ]
+    outputs.extend([initial_output, entry.static_output])
+    runner._capture(**capture_inputs)
+    assert created_streams == [torch.device("cuda")]
 
 
 @pytest.mark.cpu
@@ -328,7 +331,8 @@ def test_capture_context_exits_when_capture_raises(monkeypatch):
     caller_stream = SimpleNamespace(wait_stream=lambda stream: events.append(("caller_wait", stream)))
 
     @contextmanager
-    def distributed_capture(*, device):
+    def distributed_capture(*, device, stream):
+        assert stream is capture_stream
         events.append("distributed_enter")
         try:
             yield SimpleNamespace(stream=capture_stream)
@@ -354,6 +358,7 @@ def test_capture_context_exits_when_capture_raises(monkeypatch):
 
     monkeypatch.setattr(cuda_graph_module, "model_parallel_is_initialized", lambda: True)
     monkeypatch.setattr(cuda_graph_module, "graph_capture", distributed_capture)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda *, device: capture_stream)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: caller_stream)
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", object)
     monkeypatch.setattr(torch.cuda, "CUDAGraph", object)
@@ -611,8 +616,10 @@ def test_clear_resets_lifecycle():
     runner._stats["calls"] = 2
     runner._failed_keys[_key(_cpu_inputs())] = None
     runner._graph_pool = object()
+    runner._capture_stream = object()
     runner.clear()
     assert runner._graph_pool is None
+    assert runner._capture_stream is None
     assert runner.stats_snapshot()["calls"] == 0
     assert runner.stats_snapshot()["failed_key_count"] == 0
     assert runner.last_request_stats == {}
@@ -850,6 +857,8 @@ def test_cuda_graph_expands_cfg_hidden_batch_inside_static_buffer():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_cuda_runner_pool_supports_two_serial_signatures():
     transformer = _TinyAudioTransformer().eval()
+    forward_streams = []
+    transformer.register_forward_pre_hook(lambda *_: forward_streams.append(torch.cuda.current_stream()))
     runner = LTX2AudioCUDAGraphRunner(transformer, max_graphs=2)
     short = _cuda_inputs(tokens=3, value=1, mask=False, perturb=False)
     long = _cuda_inputs(tokens=5, value=2, mask=False, perturb=False)
@@ -862,6 +871,9 @@ def test_cuda_runner_pool_supports_two_serial_signatures():
     assert long_first.shape == (2, 5, 4)
     assert runner.stats_snapshot()["captures"] == 2
     assert runner.stats_snapshot()["hits"] == 1
+    # Each capture runs a warmup and a captured forward. Replay bypasses Python.
+    assert len(forward_streams) == 4
+    assert len(set(forward_streams)) == 1
 
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
