@@ -185,12 +185,12 @@ def test_worker_rejects_audio_graph_lora_before_activation(monkeypatch, graph_en
             worker.execute_model(req, worker.od_config)
         worker.model_runner.execute_model.assert_not_called()
         if worker.lora_manager is not None:
-            worker.lora_manager.set_request_adapter.assert_not_called()
+            worker.lora_manager.set_request_adapters.assert_not_called()
     else:
         worker.execute_model(req, worker.od_config)
         worker.model_runner.execute_model.assert_called_once()
         if worker.lora_manager is not None:
-            worker.lora_manager.set_request_adapter.assert_called_once_with(request.sampling_params.lora_request, 1.0)
+            worker.lora_manager.set_request_adapters.assert_called_once_with(request.sampling_params.lora_request, 1.0)
 
 
 @pytest.mark.cpu
@@ -249,6 +249,7 @@ def test_capture_uses_distributed_context_and_runner_pool(monkeypatch, tp_size):
     pool = object()
     graph = object()
     capture_stream = object()
+    caller_stream = SimpleNamespace(wait_stream=lambda stream: events.append(("caller_wait", stream)))
     created_streams = []
 
     class CaptureGroup:
@@ -265,8 +266,8 @@ def test_capture_uses_distributed_context_and_runner_pool(monkeypatch, tp_size):
                 events.append((f"{self.name}_exit", self.world_size, context.stream))
 
     @contextmanager
-    def cuda_capture(actual_graph, *, pool, capture_error_mode):
-        events.append(("cuda_enter", actual_graph, pool, capture_error_mode))
+    def cuda_capture(actual_graph, *, pool, stream, capture_error_mode):
+        events.append(("cuda_enter", actual_graph, pool, stream, capture_error_mode))
         try:
             yield
         finally:
@@ -285,6 +286,7 @@ def test_capture_uses_distributed_context_and_runner_pool(monkeypatch, tp_size):
     monkeypatch.setattr(vllm_parallel_state, "get_dp_group", lambda: CaptureGroup("dp", 1))
     monkeypatch.setattr(cuda_graph_module, "model_parallel_is_initialized", lambda: True)
     monkeypatch.setattr(cuda_graph_module, "graph_capture", vllm_parallel_state.graph_capture)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: caller_stream)
     monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: graph)
     monkeypatch.setattr(torch.cuda, "graph", cuda_capture)
     monkeypatch.setattr(
@@ -307,12 +309,13 @@ def test_capture_uses_distributed_context_and_runner_pool(monkeypatch, tp_size):
         ("pp_enter", 1, capture_stream),
         ("dp_enter", 1, capture_stream),
         ("forward", 2),
-        ("cuda_enter", graph, pool, "thread_local"),
+        ("cuda_enter", graph, pool, capture_stream, "thread_local"),
         ("forward", 1),
         ("cuda_exit", graph),
         ("dp_exit", 1, capture_stream),
         ("pp_exit", 1, capture_stream),
         ("tp_exit", tp_size, capture_stream),
+        ("caller_wait", capture_stream),
     ]
 
 
@@ -321,12 +324,14 @@ def test_capture_context_exits_when_capture_raises(monkeypatch):
     runner = LTX2AudioCUDAGraphRunner(_EagerTransformer(), device="cuda")
     inputs = _cpu_inputs()
     events = []
+    capture_stream = object()
+    caller_stream = SimpleNamespace(wait_stream=lambda stream: events.append(("caller_wait", stream)))
 
     @contextmanager
     def distributed_capture(*, device):
         events.append("distributed_enter")
         try:
-            yield SimpleNamespace(stream=object())
+            yield SimpleNamespace(stream=capture_stream)
         finally:
             events.append("distributed_exit")
 
@@ -349,6 +354,7 @@ def test_capture_context_exits_when_capture_raises(monkeypatch):
 
     monkeypatch.setattr(cuda_graph_module, "model_parallel_is_initialized", lambda: True)
     monkeypatch.setattr(cuda_graph_module, "graph_capture", distributed_capture)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: caller_stream)
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", object)
     monkeypatch.setattr(torch.cuda, "CUDAGraph", object)
     monkeypatch.setattr(torch.cuda, "graph", cuda_capture)
@@ -368,7 +374,13 @@ def test_capture_context_exits_when_capture_raises(monkeypatch):
             stg_blocks=None,
         )
 
-    assert events == ["distributed_enter", "cuda_enter", "cuda_exit", "distributed_exit"]
+    assert events == [
+        "distributed_enter",
+        "cuda_enter",
+        "cuda_exit",
+        "distributed_exit",
+        ("caller_wait", capture_stream),
+    ]
 
 
 @pytest.mark.cpu
@@ -723,11 +735,11 @@ def test_worker_rejects_same_shape_lora_after_base_graph_warmup():
     with torch.inference_mode():
         base_output = worker.execute_model(request, worker.od_config).output.clone()
         assert runner.stats_snapshot()["captures"] == 1
-        worker.lora_manager.set_request_adapter.reset_mock()
+        worker.lora_manager.set_request_adapters.reset_mock()
         request.sampling_params.lora_request = LoRARequest("audio", 1, "/unused/adapter")
         with pytest.raises(ValueError, match="LoRA.*LTX2 audio CUDA Graph"):
             worker.execute_model(request, worker.od_config)
-        worker.lora_manager.set_request_adapter.assert_not_called()
+        worker.lora_manager.set_request_adapters.assert_not_called()
         assert runner.stats_snapshot()["calls"] == 1
         assert runner.stats_snapshot()["hits"] == 0
 

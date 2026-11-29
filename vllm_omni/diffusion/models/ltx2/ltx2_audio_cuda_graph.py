@@ -125,15 +125,24 @@ def _copy_repeated_batch_(destination: torch.Tensor, source: torch.Tensor, repea
 @contextmanager
 def _capture_stream_context(device: torch.device):
     """Enter vLLM's distributed capture stream, or a private stream standalone."""
+    caller_stream = torch.cuda.current_stream(device)
     if model_parallel_is_initialized():
-        with graph_capture(device=device):
-            yield
+        capture_stream = None
+        try:
+            with graph_capture(device=device) as capture_context:
+                capture_stream = capture_context.stream
+                yield capture_stream, caller_stream
+        finally:
+            if capture_stream is not None:
+                caller_stream.wait_stream(capture_stream)
         return
     stream = torch.cuda.Stream(device=device)
-    stream.wait_stream(torch.cuda.current_stream(device))
-    with torch.cuda.stream(stream):
-        yield
-    torch.cuda.current_stream(device).wait_stream(stream)
+    stream.wait_stream(caller_stream)
+    try:
+        with torch.cuda.stream(stream):
+            yield stream, caller_stream
+    finally:
+        caller_stream.wait_stream(stream)
 
 
 def _has_tensor_metadata(
@@ -433,15 +442,18 @@ class LTX2AudioCUDAGraphRunner:
             static_inputs["hidden_states"] = static_hidden_states
         if self._graph_pool is None or not self._cache:
             self._graph_pool = torch.cuda.graph_pool_handle()
-        with torch.no_grad(), _capture_stream_context(self.device):
+        with torch.no_grad(), _capture_stream_context(self.device) as (capture_stream, caller_stream):
             # Warm up lazy attention, compiled kernels, and NCCL state on the
             # same distributed capture stream before capture begins.
             initial_output = self._call_transformer(**static_inputs)
+            if initial_output.is_cuda:
+                initial_output.record_stream(caller_stream)
             graph = torch.cuda.CUDAGraph()
             # torch.cuda.graph waits for pending warmup work before capture.
             with torch.cuda.graph(
                 graph,
                 pool=self._graph_pool,
+                stream=capture_stream,
                 # This controls capture-time error detection only; it does not
                 # bind the resulting graph to the capturing Python thread.
                 capture_error_mode="thread_local",
