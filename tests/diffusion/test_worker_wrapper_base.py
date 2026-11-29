@@ -252,6 +252,41 @@ class TestWorkerWrapperBaseInitialization:
         with pytest.raises(CustomPipelineConfigError, match=r"pipeline_class \(class\)"):
             validate_custom_pipeline_config({"pipeline_class": "private.module.factory"})
 
+    def test_custom_pipeline_validation_reports_extension_import_failure(self, mocker: MockerFixture):
+        mocker.patch(
+            "vllm_omni.diffusion.utils.pipeline_utils.resolve_obj_by_qualname",
+            side_effect=ImportError("private token and path must not escape"),
+        )
+
+        with pytest.raises(CustomPipelineConfigError) as exc_info:
+            validate_custom_pipeline_config(
+                {"pipeline_class": MockCustomPipeline},
+                "private.module.Extension",
+            )
+
+        message = str(exc_info.value)
+        assert "worker_extension_class='Extension'" in message
+        assert "worker_extension_module='private.module'" in message
+        assert "error_type='ImportError'" in message
+        assert "pipeline_class=" not in message
+
+    def test_custom_pipeline_validation_rejects_non_class_extension_import(self, mocker: MockerFixture):
+        mocker.patch(
+            "vllm_omni.diffusion.utils.pipeline_utils.resolve_obj_by_qualname",
+            return_value=lambda: None,
+        )
+
+        with pytest.raises(CustomPipelineConfigError) as exc_info:
+            validate_custom_pipeline_config(
+                {"pipeline_class": MockCustomPipeline},
+                "private.module.factory",
+            )
+
+        message = str(exc_info.value)
+        assert "worker_extension_class (class)" in message
+        assert "worker_extension_class='factory'" in message
+        assert "pipeline_class=" not in message
+
     def test_custom_pipeline_validation_sanitizes_import_failure(self, mocker: MockerFixture):
         mocker.patch(
             "vllm_omni.diffusion.utils.pipeline_utils.resolve_obj_by_qualname",
@@ -264,6 +299,7 @@ class TestWorkerWrapperBaseInitialization:
         message = str(exc_info.value)
         assert "CustomPipeline" in message
         assert "private.module" in message
+        assert "error_type='RuntimeError'" in message
         assert "private token" not in message
 
     def test_custom_pipeline_validation_happens_before_worker_class_preparation(

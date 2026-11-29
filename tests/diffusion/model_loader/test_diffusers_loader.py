@@ -995,6 +995,7 @@ def test_initialize_model_sets_current_diffusion_config_during_model_constructio
 
 def test_load_model_custom_pipeline_sets_current_diffusion_config(monkeypatch):
     import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
+    import vllm_omni.diffusion.utils.pipeline_utils as pipeline_utils_mod
 
     class _DeviceContext:
         def __init__(self, device_type: str):
@@ -1020,7 +1021,7 @@ def test_load_model_custom_pipeline_sets_current_diffusion_config(monkeypatch):
     loader.load_weights = lambda model: None  # type: ignore[assignment]
     loader._process_weights_after_loading = lambda model, target_device: None  # type: ignore[assignment]
 
-    monkeypatch.setattr(loader_mod, "resolve_obj_by_qualname", lambda _name: _ConfigAwareModel)
+    monkeypatch.setattr(pipeline_utils_mod, "resolve_obj_by_qualname", lambda _name: _ConfigAwareModel)
     monkeypatch.setattr(loader_mod.torch, "device", lambda _name: _DeviceContext("cpu"))
 
     model = loader.load_model(

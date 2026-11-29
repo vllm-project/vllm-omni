@@ -222,7 +222,7 @@ def test_request_started_output_is_emitted_only_for_opted_in_requests() -> None:
     assert formatted.finished is False
 
 
-class TestRequestBatchCapability:
+class TestCustomPipelineStartupValidation:
     pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
     def test_engine_validates_custom_pipeline_before_executor(self, mocker: MockerFixture) -> None:
@@ -240,6 +240,10 @@ class TestRequestBatchCapability:
             DiffusionEngine(od_config)
 
         init_executor.assert_not_called()
+
+
+class TestRequestBatchCapability:
+    pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
     @pytest.mark.parametrize("custom_pipeline_args", [None, {}, {"components_path": "/tmp/anima-components"}])
     def test_supports_request_batch_uses_registered_model_class(

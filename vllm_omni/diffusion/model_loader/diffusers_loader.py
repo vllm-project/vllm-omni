@@ -27,7 +27,6 @@ from vllm.model_executor.model_loader.weight_utils import (
     pt_weights_iterator,
     safetensors_weights_iterator,
 )
-from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_omni.diffusion.attention.backends.trtllm_calibration import apply_skip_softmax_calibration
@@ -66,6 +65,7 @@ from vllm_omni.diffusion.offloader.config import (
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery, PipelineModules
 from vllm_omni.diffusion.offloader.offload_plan import get_offload_plan
 from vllm_omni.diffusion.registry import initialize_model
+from vllm_omni.diffusion.utils.pipeline_utils import resolve_custom_pipeline_cls
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
@@ -148,13 +148,9 @@ def _resolve_custom_pipeline_cls(custom_pipeline_name: str | type | None) -> typ
     """
     if custom_pipeline_name is None:
         raise ValueError("custom_pipeline_name is required for load_format='custom_pipeline'")
-    if isinstance(custom_pipeline_name, str):
-        return resolve_obj_by_qualname(custom_pipeline_name)
-    if isinstance(custom_pipeline_name, type):
-        return custom_pipeline_name
-    raise TypeError(
-        f"custom_pipeline_name must be a qualified name string or a class, got {type(custom_pipeline_name).__name__}"
-    )
+    resolved = resolve_custom_pipeline_cls({"pipeline_class": custom_pipeline_name})
+    assert resolved is not None
+    return resolved
 
 
 def _is_distributed_rank_zero() -> bool:
