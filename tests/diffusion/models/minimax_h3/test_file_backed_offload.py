@@ -136,6 +136,26 @@ def test_read_failure_releases_staging_even_with_traceback(tmp_path, device):
     assert all(layer.weight is original for layer, original in zip(model.blocks, original_weights))
 
 
+@pytest.mark.cpu
+def test_minimax_h3_rejects_submodule_offload_with_file_backed_offload(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+
+    config = OmniDiffusionConfig(
+        num_gpus=1,
+        enforce_eager=True,
+        enable_submodule_offload=True,
+        additional_config={"minimax_h3_file_backed_offload": True},
+    )
+    monkeypatch.setattr(pipeline_module, "get_local_device", lambda: torch.device("cuda"))
+    monkeypatch.setattr(pipeline_module, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
+
+    with pytest.raises(ValueError, match="file-backed offload cannot be combined with other weight management modes"):
+        pipeline_module.MiniMaxH3Pipeline(od_config=config)
+
+
 def test_minimax_h3_rejects_cache_dit_with_file_backed_offload():
     from types import SimpleNamespace
     from unittest.mock import Mock
