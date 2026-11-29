@@ -520,9 +520,10 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
     def initialize_kv_cache(self, *args: object, **kwargs: object) -> None:
         super().initialize_kv_cache(*args, **kwargs)
         # A model may add graph variants before capture. The memory-profiling
-        # build runs here too, so the profiler counts them.
+        # build runs here too, so the profiler counts them. The hook also sees
+        # a missing manager, so a model that needs one can fail clearly.
         specialize = getattr(self.model, "specialize_cudagraph_manager", None)
-        if callable(specialize) and self.cudagraph_manager is not None:
+        if callable(specialize):
             specialize(self.cudagraph_manager)
 
     def reload_weights(self, *args: Any, **kwargs: Any) -> None:

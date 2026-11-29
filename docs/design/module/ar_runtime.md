@@ -69,7 +69,8 @@ not require excluding FULL capture.
 A model can add graph variants to the MRv2 graph manager through
 `specialize_cudagraph_manager(manager)`. The runner calls it after
 `initialize_kv_cache`, the memory-profiling build included, so the profiler
-counts every variant. A manager that holds several FULL graphs per shape
+counts every variant. It passes `None` when the platform builds no manager, and
+a model that needs its variants raises instead of running without them. A manager that holds several FULL graphs per shape
 exposes `select_replay_graph(desc, input_batch)`, and FULL replay uses the
 descriptor it returns. Runners and models without these hooks keep the stock
 manager. MammothModa2 uses them on CUDA and ROCm to capture single-expert MoE

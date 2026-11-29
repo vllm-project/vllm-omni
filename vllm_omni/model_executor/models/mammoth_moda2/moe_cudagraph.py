@@ -174,17 +174,19 @@ class MoERoutingCudaGraphManager(ModelCudaGraphManager, _MoERoutingCaptureScope)
         return self._moe_routing_descs.get((desc, key), desc)
 
 
-def install_moe_routing_graphs(manager: ModelCudaGraphManager, gen_vocab_start_index: int) -> None:
+def install_moe_routing_graphs(manager: ModelCudaGraphManager | None, gen_vocab_start_index: int) -> None:
     """Add ALL_UND / ALL_GEN captures for every FULL descriptor of ``manager``.
 
     Runs right after the runner builds its graph manager and before capture,
     including the memory-profiling build, so the profiler counts every graph.
+    Raises when specialty graphs cannot be installed, including a runner that
+    builds no graph manager, so a FULL preset never silently drops them.
     """
     if type(manager) is not ModelCudaGraphManager or not current_platform.is_cuda_alike():
+        owner = "a runner without a CUDA graph manager" if manager is None else type(manager).__name__
         raise RuntimeError(
-            "cudagraph_specialize_moe_routing is enabled but "
-            f"{type(manager).__name__} on {current_platform.device_name} does not implement MoE specialty "
-            "capture/replay. Use a cudagraph_mode without FULL."
+            f"cudagraph_specialize_moe_routing is enabled but {owner} on {current_platform.device_name} "
+            "does not implement MoE specialty capture/replay. Use a cudagraph_mode without FULL."
         )
     manager.__class__ = MoERoutingCudaGraphManager
     assert isinstance(manager, MoERoutingCudaGraphManager)

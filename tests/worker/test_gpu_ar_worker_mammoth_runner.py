@@ -163,6 +163,12 @@ def test_install_rejects_other_managers_and_platforms(monkeypatch, cuda_platform
         install_moe_routing_graphs(_manager([_full(8)]), GEN_START)
 
 
+def test_install_rejects_a_runner_without_a_graph_manager(cuda_platform):
+    # A FULL preset must not run without its specialty graphs.
+    with pytest.raises(RuntimeError, match="without a CUDA graph manager"):
+        install_moe_routing_graphs(None, GEN_START)
+
+
 def test_capture_runs_each_graph_under_its_specialty(monkeypatch, cuda_platform):
     manager = _manager([_full(4)])
     install_moe_routing_graphs(manager, GEN_START)
@@ -247,6 +253,18 @@ def test_mammoth_hook_installs_only_when_specialize_is_on(monkeypatch):
     assert len(calls) == 1
 
 
+def test_mammoth_hook_fails_clearly_without_a_graph_manager(cuda_platform):
+    model = object.__new__(MammothModa2ForConditionalGeneration)
+    model.ar = _ArStage(language_model=_Backbone(gen_vocab_start_index=GEN_START))
+    model.vllm_config = _VllmConfig(compilation_config=_CompilationConfig(cudagraph_specialize_moe_routing=True))
+    with pytest.raises(RuntimeError, match="without a CUDA graph manager"):
+        model.specialize_cudagraph_manager(None)
+
+    # Without specialization a missing manager is fine.
+    model.vllm_config.compilation_config.cudagraph_specialize_moe_routing = False
+    model.specialize_cudagraph_manager(None)
+
+
 def test_runner_calls_model_hook_after_kv_cache_init(monkeypatch):
     runner = object.__new__(OmniGPUModelRunner)
     hook_model = _HookModel()
@@ -266,6 +284,19 @@ def test_runner_calls_model_hook_after_kv_cache_init(monkeypatch):
     runner.model = _PlainModel()
     OmniGPUModelRunner.initialize_kv_cache(runner, object())
     assert hook_model.managers == ["manager"]
+
+
+def test_runner_passes_a_missing_manager_to_the_model_hook(monkeypatch):
+    runner = object.__new__(OmniGPUModelRunner)
+    hook_model = _HookModel()
+    runner.model = hook_model
+    runner.cudagraph_manager = None
+
+    parent = next(cls for cls in OmniGPUModelRunner.__mro__[1:] if "initialize_kv_cache" in vars(cls))
+    monkeypatch.setattr(parent, "initialize_kv_cache", lambda self, *args, **kwargs: None)
+
+    OmniGPUModelRunner.initialize_kv_cache(runner, object())
+    assert hook_model.managers == [None]
 
 
 def test_mammoth_ar_forward_returns_tensor_so_full_graphs_stay_enabled():

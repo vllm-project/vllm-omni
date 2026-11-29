@@ -1257,7 +1257,7 @@ class MammothModa2ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppor
             )
         raise NotImplementedError("Underlying model does not implement get_input_embeddings")
 
-    def specialize_cudagraph_manager(self, manager: ModelCudaGraphManager) -> None:
+    def specialize_cudagraph_manager(self, manager: ModelCudaGraphManager | None) -> None:
         """MRv2 hook: add the single-expert MoE FULL graphs before capture."""
         compilation_config = self.vllm_config.compilation_config
         if self.ar is None or not getattr(compilation_config, "cudagraph_specialize_moe_routing", False):
