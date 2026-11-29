@@ -41,6 +41,7 @@ from vllm_omni.diffusion.models.interface import (
     SupportsComponentDiscovery,
 )
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
+from vllm_omni.diffusion.offloader.config import offload_enabled
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 
@@ -273,7 +274,8 @@ class LTXAudioRuntime(
         cache_backend = getattr(od_config, "cache_backend", "none")
         if cache_backend not in (None, "", "none"):
             raise ValueError(f"{type(self).__name__} does not support cache_backend={cache_backend!r}.")
-        if self._audio_cuda_graph_config.enabled:
+        use_audio_graph = self._audio_cuda_graph_config.enabled and not od_config.enforce_eager
+        if use_audio_graph:
             self._validate_audio_cuda_graph_support(od_config, get_local_device())
 
         self.model_version = detect_ltx_model_version(
@@ -296,7 +298,7 @@ class LTXAudioRuntime(
                 max_graphs=self._audio_cuda_graph_config.max_entries,
                 device=self.device,
             )
-            if self._audio_cuda_graph_config.enabled
+            if use_audio_graph
             else None
         )
         self.setup_diffusion_pipeline_profiler(
@@ -310,12 +312,8 @@ class LTXAudioRuntime(
             errors.append("device must be CUDA")
         if od_config.dtype != torch.bfloat16:
             errors.append("dtype must be bfloat16")
-        if od_config.enable_cpu_offload:
+        if offload_enabled(od_config):
             errors.append("CPU offload is unsupported")
-        if od_config.enable_layerwise_offload:
-            errors.append("layerwise offload is unsupported")
-        if getattr(od_config, "enable_distributed_layerwise_offload", False):
-            errors.append("distributed layerwise offload is unsupported")
         if getattr(getattr(od_config, "parallel_config", None), "use_hsdp", False):
             errors.append("HSDP is unsupported")
         if od_config.quantization_config is not None:
