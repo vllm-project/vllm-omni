@@ -142,7 +142,7 @@ if __name__ == "__main__":
     main()
 ```
 
-Run MiniMax H3 text encoder by using Independent Stage Execution: [independent_stage_execution.md](independent_stage_execution.md)
+Run MiniMax H3 text encoder by using Independent Stage Execution: [minimax_h3_text_encoder.md](minimax_h3_text_encoder.md)
 
 ## Limitations
 

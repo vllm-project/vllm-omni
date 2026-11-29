@@ -32,6 +32,10 @@ from vllm_omni.model_executor.models.minimax_h3.conditioning import (
     MiniMaxH3EncoderConditioning,
 )
 from vllm_omni.model_executor.models.minimax_h3.encoder_processing import _audio_items, _load_audio
+from vllm_omni.model_executor.models.minimax_h3.pipeline import (
+    MINIMAX_H3_PIPELINE,
+    MINIMAX_H3_S0_ONLY_PIPELINE,
+)
 from vllm_omni.model_executor.models.minimax_h3.preprocessing import (
     minimax_h3_ref2va_presentation,
     minimax_h3_ref2va_video_presentation,
@@ -40,11 +44,13 @@ from vllm_omni.model_executor.models.minimax_h3.text_encoder import (
     MiniMaxH3MultiModalProcessor,
     _build_minimax_h3_presentation,
 )
+from vllm_omni.model_executor.stage_input_processors import minimax_h3 as h3_stage_processor
 from vllm_omni.model_executor.stage_input_processors.minimax_h3 import (
     _diffusion_sampling_params,
     encoder2diffusion,
     encoder2diffusion_full_payload,
     prepare_encoder_prompt,
+    prepare_encoder_prompt_for_s0_only,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -109,6 +115,62 @@ def test_h3_rejects_missing_or_ambiguous_diffusion_stage_params() -> None:
         _diffusion_sampling_params([SimpleNamespace(extra_args={"task": "t2va"})])
     with pytest.raises(RuntimeError, match="got 2"):
         _diffusion_sampling_params([OmniDiffusionSamplingParams(), OmniDiffusionSamplingParams()])
+
+
+def test_h3_shared_encoder_prompt_rejects_llm_sampling_params() -> None:
+    """The fallback must not change the full two-stage pipeline's contract."""
+    llm_params = SimpleNamespace(extra_args={"task": "t2va"})
+    with pytest.raises(RuntimeError, match="exactly one OmniDiffusionSamplingParams"):
+        prepare_encoder_prompt("a prompt", [llm_params])
+
+
+def test_h3_s0_only_encoder_prompt_accepts_llm_sampling_params(monkeypatch) -> None:
+    prepared = SimpleNamespace(
+        prompt="encoded prompt",
+        images=[],
+        qwen_videos=[],
+        condition_labels=[],
+        media=SimpleNamespace(
+            task="t2va",
+            to_mm_tensors=lambda: [],
+            to_metadata=lambda: {},
+        ),
+    )
+    monkeypatch.setattr(
+        h3_stage_processor,
+        "prepare_encoder_inputs",
+        lambda prompt, sampling: prepared,
+    )
+
+    llm_params = SimpleNamespace(extra_args={"task": "t2va"}, seed=1101)
+    transformed = prepare_encoder_prompt_for_s0_only("a prompt", [llm_params])
+
+    assert transformed["prompt"] == "encoded prompt"
+    assert transformed["multi_modal_data"] is None
+
+
+def test_h3_s0_only_fallback_error_reports_both_param_counts() -> None:
+    with pytest.raises(
+        RuntimeError,
+        match=r"got 0 OmniDiffusionSamplingParams and 0 LLM sampling params",
+    ):
+        prepare_encoder_prompt_for_s0_only("a prompt", [SimpleNamespace(extra_args=None)])
+
+    two_llm_params = [SimpleNamespace(extra_args={"task": "t2va"}) for _ in range(2)]
+    with pytest.raises(
+        RuntimeError,
+        match=r"got 0 OmniDiffusionSamplingParams and 2 LLM sampling params",
+    ):
+        prepare_encoder_prompt_for_s0_only("a prompt", two_llm_params)
+
+
+def test_h3_s0_only_pipeline_config_uses_encoder_only_transform_and_mrv2() -> None:
+    s0_stage = MINIMAX_H3_S0_ONLY_PIPELINE.stages[0]
+    assert s0_stage.prompt_transform_func == (
+        "vllm_omni.model_executor.stage_input_processors.minimax_h3.prepare_encoder_prompt_for_s0_only"
+    )
+    assert s0_stage.supports_native_mrv2_data_plane is True
+    assert MINIMAX_H3_PIPELINE.stages[0].prompt_transform_func.endswith(".prepare_encoder_prompt")
 
 
 def test_fused_audio_loader_accepts_list_waveform_pair():
