@@ -991,7 +991,7 @@ def test_lazy_compile_failure_restores_eager_forward(monkeypatch, compatible_inp
             super().__init__()
             self.block = Block()
 
-        def prepare_audio_cuda_graph_compile(self):
+        def prepare_regional_compile(self):
             pass
 
         def forward(self, audio_hidden_states, **kwargs):

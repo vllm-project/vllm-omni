@@ -316,6 +316,8 @@ class LTXAudioRuntime(
             errors.append("layerwise offload is unsupported")
         if getattr(od_config, "enable_distributed_layerwise_offload", False):
             errors.append("distributed layerwise offload is unsupported")
+        if getattr(getattr(od_config, "parallel_config", None), "use_hsdp", False):
+            errors.append("HSDP is unsupported")
         if od_config.quantization_config is not None:
             errors.append("quantization is unsupported")
         if od_config.lora_path is not None:
@@ -330,7 +332,7 @@ class LTXAudioRuntime(
             return
 
         try:
-            self.transformer.prepare_audio_cuda_graph_compile()
+            self.transformer.prepare_regional_compile()
             # Regional compilation replaces forwards in place, but backend
             # errors can be deferred until the first invocation of a block.
             eager_forwards = [(module, module.forward) for module in self.transformer.modules()]
