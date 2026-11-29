@@ -32,6 +32,7 @@ def _config_error(
     missing_fields: tuple[str, ...],
     *,
     extension_ref: object | None = None,
+    error_type: str | None = None,
 ) -> CustomPipelineConfigError:
     pipeline_name, pipeline_module = _qualified_identity(pipeline_ref)
     details = [
@@ -48,6 +49,26 @@ def _config_error(
                 f"worker_extension_module={extension_module!r}",
             ]
         )
+    if error_type is not None:
+        details.append(f"error_type={error_type!r}")
+    return CustomPipelineConfigError("; ".join(details))
+
+
+def _extension_config_error(
+    extension_ref: object,
+    missing_fields: tuple[str, ...],
+    *,
+    error_type: str | None = None,
+) -> CustomPipelineConfigError:
+    extension_name, extension_module = _qualified_identity(extension_ref)
+    details = [
+        "Invalid custom diffusion worker extension configuration.",
+        f"worker_extension_class={extension_name!r}",
+        f"worker_extension_module={extension_module!r}",
+        f"missing_fields={', '.join(missing_fields)}",
+    ]
+    if error_type is not None:
+        details.append(f"error_type={error_type!r}")
     return CustomPipelineConfigError("; ".join(details))
 
 
@@ -62,8 +83,8 @@ def resolve_custom_pipeline_cls(custom_pipeline_args: Mapping[str, object] | Non
     if isinstance(pipeline_cls, str):
         try:
             resolved = resolve_obj_by_qualname(pipeline_cls)
-        except (AttributeError, ImportError, OSError, RuntimeError, SyntaxError, TypeError, ValueError):
-            raise _config_error(pipeline_cls, ("import",)) from None
+        except (AttributeError, ImportError, OSError, RuntimeError, SyntaxError, TypeError, ValueError) as exc:
+            raise _config_error(pipeline_cls, ("import",), error_type=type(exc).__name__) from None
         if isinstance(resolved, type):
             return resolved
         raise _config_error(pipeline_cls, ("pipeline_class (class)",))
@@ -108,12 +129,12 @@ def _resolve_worker_extension_cls(extension_ref: str | type) -> type:
     if isinstance(extension_ref, str):
         try:
             extension_cls = resolve_obj_by_qualname(extension_ref)
-        except (AttributeError, ImportError, OSError, RuntimeError, SyntaxError, TypeError, ValueError):
-            raise _config_error(extension_ref, ("worker_extension_class (import)",)) from None
+        except (AttributeError, ImportError, OSError, RuntimeError, SyntaxError, TypeError, ValueError) as exc:
+            raise _extension_config_error(extension_ref, ("import",), error_type=type(exc).__name__) from None
     else:
         extension_cls = extension_ref
     if not isinstance(extension_cls, type):
-        raise _config_error(extension_ref, ("worker_extension_class (class)",))
+        raise _extension_config_error(extension_ref, ("worker_extension_class (class)",))
     return extension_cls
 
 
