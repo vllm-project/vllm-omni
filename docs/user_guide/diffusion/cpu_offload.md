@@ -60,6 +60,25 @@ Layerwise support requires transformer block topology. Distributed support
 reuses that topology but still requires validation for the model, checkpoint,
 and parallel configuration.
 
+## Load-time fit guard
+
+When a component is not selected for offload, its placement is checked before
+the move to the device: a text encoder or DiT whose resident weights exceed
+the device's free memory fails immediately with the configuration that would
+make it fit, instead of surfacing as a CUDA OOM after the checkpoint has been
+read. Components that the offload policy selects stay in host memory for their
+hooks to stream, so they are never moved up front.
+
+The check covers resident weight bytes only. It is a lower bound on the
+footprint: the first forward's activations are not included, so a tight fit
+logs a warning and the runtime OOM handling still applies behind it. Set
+`VLLM_OMNI_SKIP_FIT_CHECK=1` to bypass the guard.
+
+Note that the `--enable-layerwise-offload` / `--enable-cpu-offload` aliases
+select the DiT only. A text encoder larger than the device must be named
+explicitly through `--diffusion-offload-config`, for example
+`'{"mode":"layer","components":["dit","text_encoder"]}'`.
+
 ## Compatibility anchors
 
 These headings preserve links to sections that moved into dedicated guides.

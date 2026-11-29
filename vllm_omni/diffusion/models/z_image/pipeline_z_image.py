@@ -42,6 +42,7 @@ from vllm_omni.diffusion.models.utils import create_transformers_model
 from vllm_omni.diffusion.models.z_image.z_image_transformer import (
     ZImageTransformer2DModel,
 )
+from vllm_omni.diffusion.offloader.placement import place_component
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.model_executor.model_loader.weight_utils import (
@@ -216,11 +217,17 @@ class ZImagePipeline(nn.Module, DiffusionPipelineProfilerMixin, SupportsComponen
         text_encoder_config = AutoConfig.from_pretrained(
             model, subfolder="text_encoder", local_files_only=local_files_only
         )
-        self.text_encoder = create_transformers_model(
-            AutoModelForCausalLM,
+        self.text_encoder = place_component(
+            create_transformers_model(
+                AutoModelForCausalLM,
+                od_config,
+                hf_config=text_encoder_config,
+            ),
+            "text_encoder",
             od_config,
-            hf_config=text_encoder_config,
-        ).to(self._execution_device)
+            self._execution_device,
+            model=model,
+        )
         # Online FP8 rewrites lm_head.weight in place (transpose + fp8). Sharing
         # that storage with the token embedding turns vocab lookup into an OOB
         # gather. Leave the tied head detached whenever a quant config is set;
