@@ -115,6 +115,31 @@ def test_reused_slots_preserve_in_flight_weights(tmp_path, device, monkeypatch):
 
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_reuses_copy_stream_across_activations(tmp_path, device):
+    offloader, model = _make_offloader(tmp_path, device)
+    inputs = torch.ones((1, 8), device=device, dtype=torch.bfloat16)
+    stream_ids = []
+
+    for _ in range(2):
+        try:
+            with offloader.run():
+                assert offloader.copy_stream is not None
+                stream_ids.append(offloader.copy_stream.stream_id)
+                for index, block in enumerate(model.blocks):
+                    with offloader.layer(index):
+                        output = block(inputs)
+                    expected = torch.full((1, 8), 8 * (index + 1), dtype=torch.bfloat16)
+                    assert torch.equal(output.cpu(), expected)
+        finally:
+            offloader.deactivate()
+        assert offloader.copy_stream is None
+        assert not offloader.cpu_slots and not offloader.gpu_slots
+        assert all(block.weight.is_meta for block in model.blocks)
+
+    assert stream_ids[0] == stream_ids[1]
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_read_failure_releases_staging_even_with_traceback(tmp_path, device):
     offloader, model = _make_offloader(tmp_path, device)
     original_weights = [layer.weight for layer in model.blocks]

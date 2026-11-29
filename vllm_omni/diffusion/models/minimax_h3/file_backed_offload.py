@@ -83,6 +83,7 @@ class FileBackedBlockOffloader:
         self.gpu_slots: list[torch.Tensor] = []
         self.handles: dict[str, FileIO] = {}
         self.copy_stream: torch.Stream | None = None
+        self._reusable_copy_stream: torch.Stream | None = None
         self.executor: ThreadPoolExecutor | None = None
         self.futures: dict[int, Future[torch.Event]] = {}
         self.h2d_done: list[torch.Event | None] = [None] * self.num_slots
@@ -170,7 +171,11 @@ class FileBackedBlockOffloader:
             return
         self._validate_checkpoint()
         try:
-            self.copy_stream = torch.Stream(device=self.device)
+            # CUDA's allocator can reuse the previous activation's buffers
+            # when the next activation allocates on the same stream.
+            if self._reusable_copy_stream is None:
+                self._reusable_copy_stream = torch.Stream(device=self.device)
+            self.copy_stream = self._reusable_copy_stream
             for _ in range(self.num_slots):
                 self.cpu_slots.append(
                     torch.empty(self.max_bytes // 2, dtype=torch.bfloat16, device="cpu", pin_memory=True)
