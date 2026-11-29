@@ -126,6 +126,16 @@ def test_static_config_accepts_cfg_parallel(tmp_path: Path) -> None:
     pipe._validate_static_config()
 
 
+@pytest.mark.parametrize("cfg_parallel_size", [3, 4])
+def test_static_config_rejects_more_than_two_cfg_ranks(tmp_path: Path, cfg_parallel_size: int) -> None:
+    pipe, _ = _pipeline(5.0)
+    pipe.od_config = OmniDiffusionConfig(
+        model=str(tmp_path), parallel_config=DiffusionParallelConfig(cfg_parallel_size=cfg_parallel_size)
+    )
+    with pytest.raises(ValueError, match="cfg_parallel_size must be 1 or 2"):
+        pipe._validate_static_config()
+
+
 @pytest.mark.parametrize(
     ("guidance_scale", "calls_per_step"),
     [(5.0, ["pos", "neg"]), (1.0, ["pos"])],

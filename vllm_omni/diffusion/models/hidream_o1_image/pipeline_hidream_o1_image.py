@@ -468,6 +468,13 @@ class HiDreamO1ImagePipeline(nn.Module, CFGParallelMixin, DiffusionPipelineProfi
     def _validate_static_config(self) -> None:
         if self.dtype != torch.bfloat16:
             raise NotImplementedError(f"only bfloat16 is supported; got {self.dtype!r}")
+        # The CFG-Parallel mixin computes the positive branch on CFG rank 0 and the negative branch on every
+        # other rank, and combines only the first two, so a third rank would run a forward that is dropped.
+        cfg_size = int(self.od_config.parallel_config.cfg_parallel_size)
+        if cfg_size not in (1, 2):
+            raise ValueError(
+                f"HiDream-O1-Image has exactly two CFG branches; cfg_parallel_size must be 1 or 2, got {cfg_size}."
+            )
 
     def _init_processor_and_model(self) -> None:
         logger.info(
