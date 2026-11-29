@@ -185,7 +185,7 @@ def _make_ltx2_graph_pipeline(**overrides):
 def test_ltx2_audio_graph_compile_preserves_bf16_precision_boundaries(monkeypatch):
     prepare_compile = Mock()
     original = torch.nn.Module()
-    original.prepare_audio_cuda_graph_compile = prepare_compile
+    original.prepare_regional_compile = prepare_compile
     pipeline = _make_ltx2_graph_pipeline(enforce_eager=False)
     pipeline.transformer = original
     compiled = object()
@@ -224,7 +224,7 @@ def test_ltx2_audio_graph_compile_preserves_bf16_precision_boundaries(monkeypatc
 @pytest.mark.cpu
 def test_ltx2_audio_graph_compile_failure_keeps_eager_transformer(monkeypatch, caplog):
     original = torch.nn.Module()
-    original.prepare_audio_cuda_graph_compile = Mock()
+    original.prepare_regional_compile = Mock()
     pipeline = _make_ltx2_graph_pipeline(enforce_eager=False)
     pipeline.transformer = original
     pipeline.audio_graph_runner.transformer = original
@@ -262,6 +262,7 @@ def test_ltx2_audio_graph_release_is_model_local_and_keeps_runner():
         ({"enable_cpu_offload": True}, "CPU offload is unsupported"),
         ({"enable_layerwise_offload": True}, "layerwise offload is unsupported"),
         ({"enable_distributed_layerwise_offload": True}, "distributed layerwise offload is unsupported"),
+        ({"parallel_config": SimpleNamespace(use_hsdp=True)}, "HSDP is unsupported"),
         ({"quantization_config": object()}, "quantization is unsupported"),
         ({"lora_path": "adapter"}, "LoRA is unsupported"),
     ],
