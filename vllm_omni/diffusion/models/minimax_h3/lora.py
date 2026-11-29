@@ -62,7 +62,7 @@ class TurboSpec:
 
     filename: str
     task_family: str
-    """``fl2v`` (serves t2va and fl2va) or ``ref2v`` (serves ref2va)."""
+    """``fl2v`` (serves t2va and fl2va; see ``ref2va_base``) or ``ref2v`` (serves ref2va)."""
     denoise_steps: int
     video_shift: float
     audio_shift: float
