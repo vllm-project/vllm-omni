@@ -42,6 +42,7 @@ from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
+from vllm_omni.diffusion.models.flux3.denoise_loop import Flux3DenoiseBranch, flux3_denoise_loop
 from vllm_omni.diffusion.models.flux3.flux3_conditioning import (
     pack_i2i_image_condition,
     sample_image_latents,
@@ -58,12 +59,14 @@ from vllm_omni.diffusion.models.flux3.flux3_transformer import (
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
+from vllm_omni.diffusion.sampler import resolve_sampler_name
 from vllm_omni.diffusion.utils.flux3_package import (
     _resolve_flux3_component_path,
     _resolve_flux3_package_selection,
 )
 from vllm_omni.diffusion.utils.tf_utils import get_transformer_config_kwargs
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.errors import OmniClientError
 
 logger = init_logger(__name__)
 
@@ -591,6 +594,14 @@ class Flux3Pipeline(
 
     # ── CFGParallelMixin interface ──
 
+    def _validate_sampler_cache(self, sampler: str) -> None:
+        # Heun's correction evaluates a proposal the cache never saw, so a cached
+        # residual from the previous prediction would corrupt it.
+        if sampler != "heun":
+            return
+        if getattr(self.od_config, "cache_backend", None) not in (None, "none"):
+            raise OmniClientError("Heun requires uncached model runs")
+
     def predict_noise(self, **kwargs) -> torch.Tensor:
         """Forward the transformer and extract the relevant output stream(s)."""
         result = self.transformer(**kwargs)
@@ -641,8 +652,12 @@ class Flux3Pipeline(
         cond_kwargs: dict | None = None,
         pag_single_layers: list[int] | None = None,
         pag_strength: float = 1.0,
+        sampler: str = "euler",
     ) -> torch.Tensor:
-        """Rectified-flow Euler loop using the CFGParallelMixin interface.
+        """Rectified-flow sampling using the CFGParallelMixin interface.
+
+        ``flux3_denoise_loop`` integrates the flow times with ``sampler``; the
+        transformer takes each flow time as its timestep.
 
         ``text_conditioning`` contains separate [uncond, cond] branches, fused into
         a B=2 forward unless ``batch_cfg`` is off. Branches of different text length
@@ -651,8 +666,6 @@ class Flux3Pipeline(
         """
         compute_dtype = self.od_config.dtype
         latent_key = "x_image"
-        ids_key = "x_image_ids"
-        ts_key = "x_image_timesteps"
 
         negative_text, positive_text = text_conditioning
         ctx_neg, ctx_ids_neg, vector_neg, timesteps_ctx_neg = negative_text
@@ -767,33 +780,20 @@ class Flux3Pipeline(
             precomputed=precomputed_neg,
             **(cond_kwargs or {}),
         )
-        with self.progress_bar(total=len(timesteps) - 1) as pbar:
-            for t_curr, t_prev in zip(timesteps[:-1], timesteps[1:], strict=True):
-                x_in = latents.to(compute_dtype)
-                ts = t_curr * torch.ones(x_in.shape[:2], device=x_in.device, dtype=x_in.dtype)
-                positive_kwargs: dict[str, Any] = {
-                    latent_key: x_in,
-                    ids_key: latent_ids,
-                    ts_key: ts,
-                    **stable_pos,
-                }
-                negative_kwargs: dict[str, Any] = {
-                    latent_key: x_in,
-                    ids_key: latent_ids,
-                    ts_key: ts,
-                    **stable_neg,
-                }
-                noise_pred = self.predict_noise_maybe_with_cfg(
-                    do_true_cfg=use_cfg,
-                    true_cfg_scale=guidance_scale,
-                    positive_kwargs=positive_kwargs,
-                    negative_kwargs=negative_kwargs if use_cfg else None,
-                    batch_cfg=batch_cfg,
-                )
-                latents = latents + (t_prev - t_curr) * noise_pred
-                pbar.update()
 
-        return latents
+        negative = Flux3DenoiseBranch(latent_ids, compute_dtype, stable_neg) if use_cfg else None
+        with self.progress_bar(total=len(timesteps) - 1) as pbar:
+            return flux3_denoise_loop(
+                self,
+                sampler=sampler,
+                latents=latents,
+                timesteps=timesteps.tolist(),
+                positive=Flux3DenoiseBranch(latent_ids, compute_dtype, stable_pos),
+                negative=negative,
+                guidance_scale=guidance_scale,
+                batch_cfg=batch_cfg,
+                callback=lambda _state: pbar.update(),
+            )
 
     def _diffuse_flow_map(
         self,
@@ -840,6 +840,7 @@ class Flux3Pipeline(
         flow_shift: float,
         image: torch.Tensor | list[torch.Tensor] | None,
         device: torch.device | None = None,
+        sampler: str = "euler",
     ) -> dict[str, torch.Tensor]:
         """Run generation with optional image conditioning; returns raw image tensors.
 
@@ -899,6 +900,7 @@ class Flux3Pipeline(
                 text_conditioning=text_conditioning,
                 guidance_scale=guidance_scale,
                 cond_kwargs=img_cond_kwargs,
+                sampler=sampler,
             )
         vae_dtype = next(self.vae._model.parameters()).dtype
         grid = scatter_ids(final.to(vae_dtype), orig_ids)[0]
@@ -968,6 +970,13 @@ class Flux3Pipeline(
             guidance_scale = self._default_guidance_scale
         if self._flow_map and negative_prompt:
             raise ValueError("The sd variant does not support negative_prompt")
+        sampler = resolve_sampler_name(sp.extra_args.get("sampler"))
+        if self._flow_map and sampler != "euler":
+            raise ValueError(
+                f"The sd variant requires sampler='euler': its heads predict the jump to the next timestep, "
+                f"got {sampler!r}"
+            )
+        self._validate_sampler_cache(sampler)
 
         seed = sp.seed
         if seed is None:
@@ -988,6 +997,7 @@ class Flux3Pipeline(
             image=image,
             negative_prompt=negative_prompt,
             flow_shift=flow_shift,
+            sampler=sampler,
         )
         return DiffusionOutput(
             output=decoded, stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None
