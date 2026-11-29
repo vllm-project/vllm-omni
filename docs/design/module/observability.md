@@ -51,3 +51,10 @@ per-token arrays unless the caller explicitly requests them.
 
 Test registration, label sets, units, lifecycle resets, and representative
 multi-stage emission.
+
+Per-token debug logs follow OBS-INV-004: the full-duplex token log
+(`duplex_session.token_log`, `vllm_omni/engine/duplex/token_log.py`) is a
+server-only opt-in, bounds each record with `token_log_max_ids`, and marks any
+truncation. Call sites test the config before building a record, so the
+disabled path does no copying or decoding; keep that check when adding a
+call site, and cover it with a decode-count test.
