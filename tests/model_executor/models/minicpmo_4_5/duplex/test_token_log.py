@@ -165,8 +165,8 @@ def test_placeholder_runs_fold_losslessly_and_truncation_is_explicit() -> None:
         fold_ids={11},
     )
     assert "truncated=true total=76" in cut
-    assert "token_ids=[1, 11×64, ..., 208, 209, 4]" in cut
-    assert "decoded='<unit><[11]×64>…" in cut
+    assert "token_ids=[1, 11×64, ..., 209, 4]" in cut
+    assert "decoded='<unit><[11]×64>…[209]<|speak|>'" in cut
 
 
 def test_runtime_and_deploy_settings_validate() -> None:
@@ -207,7 +207,7 @@ def test_carried_listen_is_logged_on_the_input_side_only(records: list[str]) -> 
     assert "carried_terminator" not in first_input
     assert _token_ids(first_output) == [LISTEN]
     assert "decoded='<|listen|>'" in first_output
-    assert "source=model" in first_output and f"request={REQUEST_ID}" in first_output
+    assert "source=model" in first_output and f"request='{REQUEST_ID}'" in first_output
     assert "seq=2" in second_input and "session=s1" in second_input and "request=r1" in second_input
     assert "carried_terminator=3:<|listen|>" in second_input
     assert _token_ids(second_input)[:2] == [LISTEN, UNIT_END]
