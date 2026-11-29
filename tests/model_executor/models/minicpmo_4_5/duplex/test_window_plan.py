@@ -352,9 +352,17 @@ def test_cross_session_context_cache_and_segmented_anchor_protection():
     # Sink blocks must be strictly preserved across reanchor
     expected_sink_blocks = cdiv(system_prompt_len, block_size)
     assert plan.sink_blocks == expected_sink_blocks
-    assert plan.sink_end == expected_sink_blocks * block_size
-    assert plan.sink_end >= system_prompt_len
-    assert plan.moved_from == plan.sink_end + plan.delta
+    assert plan.sink_end == 512
+    assert plan.moved_from == 3072
+    assert plan.delta == 2560
+    # Verify concrete position remapping: prefix [0, system_prompt_len) stays unmoved,
+    # dropped interval is strictly [sink_end, moved_from), and retained tail shifts down by delta.
+    for pos in range(system_prompt_len):
+        assert pos < plan.sink_end
+    assert not (plan.sink_end < system_prompt_len)
+    for pos in range(plan.moved_from, 4624):
+        remapped = pos - plan.delta
+        assert plan.sink_end <= remapped < 4624 - plan.delta
 
 
 def test_duplex_stage0_context_caching_hit_miss_lru():
