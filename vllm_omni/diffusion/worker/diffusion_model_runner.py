@@ -541,14 +541,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             if not current_omni_platform.supports_torch_inductor() or hasattr(self.pipeline, "setup_compile"):
                 raise ValueError("Attention strategies require the shared transformer compiler")
 
-        # Apply torch.compile if not in eager mode. LTX2 audio manual graphing
-        # owns this Transformer's execution path and disables compiler-managed
-        # graphing while preserving eager-compatible BF16 precision boundaries.
+        # Apply torch.compile if not in eager mode
         if not self.od_config.enforce_eager:
             if current_omni_platform.supports_torch_inductor():
-                if getattr(self.pipeline, "audio_graph_runner", None) is not None:
-                    self.pipeline.setup_audio_cuda_graph_compile()
-                elif hasattr(self.pipeline, "setup_compile"):
+                if hasattr(self.pipeline, "setup_compile"):
                     try:
                         self.pipeline.setup_compile()
                     except Exception as exc:

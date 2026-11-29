@@ -91,6 +91,17 @@ def test_ltx_t2a_setup_compile_prepares_norms_before_regional_compile(monkeypatc
     assert pipe.transformer == "compiled"
 
 
+def test_ltx_t2a_setup_compile_delegates_to_audio_graph_compile_when_enabled():
+    calls: list[str] = []
+    pipe = object.__new__(LTX2TextToAudioPipeline)
+    object.__setattr__(pipe, "audio_graph_runner", object())
+    object.__setattr__(pipe, "setup_audio_cuda_graph_compile", lambda: calls.append("graph_compile"))
+
+    pipe.setup_compile()
+
+    assert calls == ["graph_compile"]
+
+
 @pytest.mark.parametrize(
     "parallel_config",
     [
