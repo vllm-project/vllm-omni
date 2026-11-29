@@ -870,7 +870,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "ROCm · Entrypoints GPU Coverage (R2-02)",
         AMD_READY_PIPELINE,
         "Blocking",
-        3,
+        4,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
     ),
@@ -969,11 +969,11 @@ def test_amd_collection_guard_rejects_empty_and_changed_collections() -> None:
 
 
 _R2_02_LABEL = "ROCm · Entrypoints GPU Coverage (R2-02)"
-_R2_02_JUNIT_MESSAGE = "Expected exactly 3 executed entrypoint GPU tests"
+_R2_02_JUNIT_MESSAGE = "Expected exactly 4 executed entrypoint GPU tests"
 
 
 def test_r2_02_entrypoint_execution_guard_is_blocking() -> None:
-    """The blocking job requires three executed tests and clean teardown."""
+    """The blocking job requires four executed tests and clean teardown."""
     step = _find_step(_R2_02_LABEL, AMD_READY_PIPELINE)
     commands = step["commands"]
     joined = "\n".join(commands)
@@ -982,7 +982,7 @@ def test_r2_02_entrypoint_execution_guard_is_blocking() -> None:
     assert step["agent_pool"] == "mi300_1"
     assert step["timeout_in_minutes"] == 30
     assert step["artifact_paths"] == ["artifacts/rocm-r2-02/**/*"]
-    assert "assert-pytest-collection.sh 3" in joined
+    assert "assert-pytest-collection.sh 4" in joined
     assert _R2_02_JUNIT_MESSAGE in joined
     assert "PIPESTATUS[0]" in joined
     assert '(exit "$$status")' in joined
@@ -6767,7 +6767,7 @@ class _JunitGuardJob:
     "job",
     [
         _JunitGuardJob(
-            expected_tests=3,
+            expected_tests=4,
             step_label=_R2_02_LABEL,
             expected_message=_R2_02_JUNIT_MESSAGE,
             artifact_env="R2_02_ARTIFACT_DIR",
