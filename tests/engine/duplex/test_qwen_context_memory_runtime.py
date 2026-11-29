@@ -163,14 +163,15 @@ def _seed_history(h: Harness) -> None:
         h.session.register_history_item(f"fact-{index}-assistant", {"role": "assistant", "content": answer})
 
 
-async def _commit_audio(h: Harness, transcript: str) -> None:
+async def _commit_audio(h: Harness, transcript: str | None) -> None:
     audio = np.linspace(0.05, 0.1, 16000, dtype=np.float32)
     await h.run(AppendAudio(audio=audio.tobytes(), format="pcm_f32le", sample_rate_hz=16000, is_speech=True))
     events = await h.run(Commit(final=True, create_response=False))
     assert not [event for event in events if event.type == "error"]
     item_id = h.session.history_snapshot().item_ids[-1]
     assert isinstance(item_id, str)
-    assert h.session.update_input_transcript(item_id, transcript, audio_part=h.session.input_audio_part(item_id))
+    if transcript is not None:
+        assert h.session.update_input_transcript(item_id, transcript, audio_part=h.session.input_audio_part(item_id))
 
 
 def _submissions(h: Harness, *, auxiliary: bool) -> list[DuplexStageSubmission]:
@@ -413,7 +414,9 @@ async def test_budget_overflow_retries_committed_audio_with_lower_output_limit()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mutation", ["unrelated_append", "selected_delete", "selected_correction"])
+@pytest.mark.parametrize(
+    "mutation", ["selected_delete", "selected_correction", "summary_delete", "transcript_edit", "merged_audio_delete"]
+)
 async def test_foreground_history_fence_rejects_stale_plan_and_retry_recovers(monkeypatch, mutation) -> None:
     h = await _open()
     entered, release = asyncio.Event(), asyncio.Event()
@@ -422,34 +425,44 @@ async def test_foreground_history_fence_rejects_stale_plan_and_retry_recovers(mo
 
     async def blocked_prepare(**kwargs):
         plan = await original(**kwargs)
-        prepared.append(plan)
+        prepared.append((kwargs["request_id"], plan))
         entered.set()
         await release.wait()
         return plan
 
     try:
         await _seed_public_history(h)
-        await _commit_audio(h, "MANDATORY_CURRENT_QUESTION: retain this input across retries.")
+        if mutation == "summary_delete":
+            await _commit_audio(h, "Remember these facts.")
+            await _respond(h)
+            request = await _wait_auxiliary(h)
+            await _finish_summary(h, request.context.request_id, "Historical access code 4271.")
+        if mutation == "merged_audio_delete":
+            await _commit_audio(h, "First audio in a merged input.")
+        submitted_before = len(_submissions(h, auxiliary=False))
+        await _commit_audio(h, None if mutation == "transcript_edit" else "Retain this input across retries.")
         current_item = h.session.history_snapshot().item_ids[-1]
         assert isinstance(current_item, str)
         monkeypatch.setattr(h.runner.plugin, "prepare_append_plan", blocked_prepare)
         h.submit(CreateResponse())
         await asyncio.wait_for(entered.wait(), timeout=2)
-        stale_prompt = prepared[0].prompt["prompt"]
+        rejected_id, plan = prepared[0]
+        stale_prompt = plan.prompt["prompt"]
         assert "user:[audio]" in stale_prompt
         assert "CHECKPOINT_7 the package" in stale_prompt
         revision = h.session.history_revision
-        if mutation == "unrelated_append":
-            h.submit(
-                CreateItem(
-                    item={
-                        "id": "unrelated-observation",
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [{"type": "output_text", "text": "Unrelated new observation."}],
-                    }
-                )
+        if mutation == "summary_delete":
+            assert "Historical access code 4271." in stale_prompt
+            assert "MARKER_ALPHA the access code" not in stale_prompt
+            h.submit(DeleteItem(item_id="fact-0-user"))
+        elif mutation == "transcript_edit":
+            assert h.session.update_input_transcript(
+                current_item, "Corrected transcript.", audio_part=h.session.input_audio_part(current_item)
             )
+        elif mutation == "merged_audio_delete":
+            ((merged, _),) = plan.prompt["multi_modal_data"]["audio"]
+            assert len(merged) == 32000
+            h.submit(DeleteItem(item_id=current_item))
         elif mutation == "selected_delete":
             h.submit(DeleteItem(item_id="fact-11-user"))
         else:
@@ -471,23 +484,27 @@ async def test_foreground_history_fence_rejects_stale_plan_and_retry_recovers(mo
         release.set()
         events = await h.settle()
         assert [event.code for event in events if event.type == "error"] == ["context_changed"]
-        assert not _submissions(h, auxiliary=False)
+        assert len(_submissions(h, auxiliary=False)) == submitted_before
         assert h.session.active_response_id is None
         assert not h.session.lease.active_operations
-        assert not h.session.request_resources
-        assert not h.manager._request_index
-        assert len(prepared) == 1  # No hidden unbounded preparation loop.
-        assert set(h.session.user_source_ids_for_items((current_item,))) <= set(h.session.pending_user_source_ids())
+        assert (0, rejected_id) not in h.session.request_resources
+        assert rejected_id not in h.manager._request_index
+        assert len(prepared) == 1
+        assert h.session.pending_user_source_ids()
 
         monkeypatch.setattr(h.runner.plugin, "prepare_append_plan", original)
         await _respond(h)
-        assert len(_submissions(h, auxiliary=False)) == 1
-        prompt = _submissions(h, auxiliary=False)[0].prompt["prompt"]
+        assert len(_submissions(h, auxiliary=False)) == submitted_before + 1
+        submitted = _submissions(h, auxiliary=False)[-1].prompt
+        prompt = submitted["prompt"]
         assert "user:[audio]" in prompt
-        assert current_item in h.session.history_snapshot().item_ids
-        audio = _submissions(h, auxiliary=False)[0].prompt["multi_modal_data"]["audio"]
+        if mutation != "merged_audio_delete":
+            assert current_item in h.session.history_snapshot().item_ids
+        audio = submitted["multi_modal_data"]["audio"]
         assert any(np.array_equal(value[0], np.linspace(0.05, 0.1, 16000, dtype=np.float32)) for value in audio)
-        if mutation == "selected_correction":
+        if mutation == "summary_delete":
+            assert "Historical access code 4271." not in prompt
+        elif mutation == "selected_correction":
             assert "CORRECTED_SOURCE" in prompt
             assert "CHECKPOINT_7 the package" not in prompt
         elif mutation == "selected_delete":
@@ -585,7 +602,7 @@ async def test_context_changed_does_not_rearm_deleted_current_input(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_repeated_history_changes_make_bounded_attempts_and_eventually_progress(monkeypatch) -> None:
+async def test_unrelated_appends_during_preparation_submit_original_prompt_once(monkeypatch) -> None:
     h = await _open()
     entered, release = asyncio.Event(), asyncio.Event()
     original = h.runner.plugin.prepare_append_plan
@@ -604,11 +621,9 @@ async def test_repeated_history_changes_make_bounded_attempts_and_eventually_pro
         await _commit_audio(h, "The same committed input must survive repeated preparation races.")
         current_item = h.session.history_snapshot().item_ids[-1]
         monkeypatch.setattr(h.runner.plugin, "prepare_append_plan", blocked_prepare)
+        h.submit(CreateResponse())
+        await asyncio.wait_for(entered.wait(), timeout=2)
         for index in range(5):
-            entered.clear()
-            release.clear()
-            h.submit(CreateResponse())
-            await asyncio.wait_for(entered.wait(), timeout=2)
             revision = h.session.history_revision
             h.submit(
                 CreateItem(
@@ -621,18 +636,14 @@ async def test_repeated_history_changes_make_bounded_attempts_and_eventually_pro
                 )
             )
             await _wait_until(lambda: h.session.history_revision > revision)
-            release.set()
-            events = await h.settle()
-            assert [event.code for event in events if event.type == "error"] == ["context_changed"]
-            assert attempts == index + 1
-            assert not _submissions(h, auxiliary=False)
-            assert not h.session.request_resources
-            assert not h.session.lease.active_operations
-            assert current_item in h.session.history_snapshot().item_ids
-        await _respond(h)
-        assert attempts == 6
-        assert len(_submissions(h, auxiliary=False)) == 1
-        assert "user:[audio]" in _submissions(h, auxiliary=False)[0].prompt["prompt"]
+        release.set()
+        events = await h.settle()
+        assert not [event for event in events if event.type == "error"]
+        assert attempts == 1
+        (submission,) = _submissions(h, auxiliary=False)
+        assert "user:[audio]" in submission.prompt["prompt"]
+        assert "Unrelated observation" not in submission.prompt["prompt"]
+        assert current_item in h.session.history_snapshot().item_ids
     finally:
         release.set()
         await close_harness(h)

@@ -16,9 +16,12 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import regex as re
+
+if TYPE_CHECKING:
+    from vllm_omni.engine.duplex.session.context_ledger import DuplexSourceRef
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +50,8 @@ class DuplexAppendPlan:
     prompt: dict[str, object]
     input_capacity: DuplexInputCapacity | None = None
     sampling_params: object | None = None
+    # None retains the whole-snapshot fence for plugins without source provenance.
+    history_sources: tuple[DuplexSourceRef, ...] | None = None
 
 
 @dataclass(frozen=True)
