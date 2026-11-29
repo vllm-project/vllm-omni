@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
+from typing import overload
 
 import numpy as np
 from tokenizers import Tokenizer
@@ -15,6 +16,7 @@ from vllm_omni.engine.duplex.contracts import (
     duplex_resource_request_belongs_to_session,
 )
 from vllm_omni.engine.duplex.plugin import DuplexDataPlane, DuplexDataPlaneContext
+from vllm_omni.engine.duplex.token_log import Decode, TokenLogConfig, log_token_record
 from vllm_omni.model_executor.common.request_outputs import coerce_int
 from vllm_omni.model_executor.common.request_outputs import coerce_int_list as _coerce_int_list
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import MiniCPMO45DuplexPolicy
@@ -87,6 +89,10 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         self._requests: dict[str, _RequestState] = {}
         self.thinker_only = False
         self.tokenizer: Tokenizer | None = None
+        #: Set by the plugin when ``duplex_session.token_log`` is on. ``None``: no
+        #: output record is built and no id is decoded for one.
+        self.token_log: TokenLogConfig | None = None
+        self.token_decode: Decode | None = None
 
     def begin_request(self, request_id: str) -> None:
         state = self._requests.setdefault(request_id, _RequestState())
@@ -213,6 +219,15 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             eos_cursor = request_state.eos_cursor(coerce_int(getattr(output, "stage_id", None)))
         eos_scan_ids = [] if self.thinker_only else self._unscanned_token_ids(eos_cursor, completion)
         stale = context.auto_responds and (stale_turn or stale_epoch)
+        if self.token_log is not None and not self.thinker_only:
+            self._log_output_delta(
+                request_id,
+                completion,
+                mm_output,
+                output_turn_id,
+                finished=bool(getattr(output, "finished", False)),
+                stale=stale,
+            )
         if self.thinker_only:
             # No TTS stage reports segment or turn ends, and the latent is not audio.
             if request_state is not None:
@@ -651,6 +666,10 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                 text_parts.append(decoded_text[index])
             if token_id not in terminators:
                 continue
+            if self.token_log is not None:
+                self._log_output_unit(
+                    "unit", request_id, new_token_ids[unit_start : index + 1], turn=turn_id, start=start + unit_start
+                )
             if text_parts:
                 yield make_result(is_listen=False, text="".join(text_parts), end_of_turn=False, model_turn_id=turn_id)
                 text_parts.clear()
@@ -677,6 +696,10 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         # A resumable stop leaves ``finished`` false and sets finish_reason. An
         # unterminated tail (e.g. a length cap) fails, even if it holds turn_eos.
         if (finished or getattr(completion, "finish_reason", None) is not None) and unit_start < len(new_token_ids):
+            if self.token_log is not None:
+                self._log_output_unit(
+                    "unterminated", request_id, new_token_ids[unit_start:], turn=turn_id, start=start + unit_start
+                )
             unit_start = len(new_token_ids)
             yield make_result(
                 error_code="runtime_data_plane_unterminated_unit",
@@ -686,6 +709,58 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                 ),
             )
         request_state.stage0_consumed_tokens = start + unit_start
+
+    def _log_output_unit(
+        self, kind: str, request_id: str | None, token_ids: list[int], *, turn: int, start: int
+    ) -> None:
+        """Record one complete Stage0 unit as the model generated it, before protocol events hide its tokens.
+
+        A unit closes at its terminator, so an unfinished tail rescanned by a later snapshot is
+        never logged twice. ``start`` is the unit's offset in the request's cumulative output.
+        """
+        config = self.token_log
+        if config is None:
+            return
+        log_token_record(
+            direction="output",
+            kind=kind,
+            token_ids=token_ids,
+            decode=self.token_decode or _no_decoder,
+            config=config,
+            fields={"request": request_id, "stage": 0, "turn": turn, "offset": start, "source": "model"},
+        )
+
+    def _log_output_delta(
+        self,
+        request_id: str | None,
+        completion: object,
+        mm_output: Mapping[str, object],
+        turn: int | None,
+        *,
+        finished: bool,
+        stale: bool,
+    ) -> None:
+        """Record the tokens one speech-path step generated; only this step's delta, never the cumulative list."""
+        config = self.token_log
+        token_ids = _coerce_int_list(getattr(completion, "token_ids", None)) if config is not None else []
+        if config is None or not token_ids:
+            return
+        log_token_record(
+            direction="output",
+            kind="delta",
+            token_ids=token_ids,
+            decode=self.token_decode or _no_decoder,
+            config=config,
+            fields={
+                "request": request_id,
+                "stage": 0,
+                "turn": turn,
+                "source": "model",
+                "finished": finished,
+                "force_listen": _bool_metadata(mm_output, ("force_listen",), default=None),
+                "stale": stale or None,
+            },
+        )
 
     @staticmethod
     def _unscanned_token_ids(cursor: _EOSCursor | None, completion: object) -> list[int]:
@@ -926,6 +1001,10 @@ def _special_token_ids(mm_output: dict[str, object]) -> dict[str, int]:
     return out
 
 
+def _no_decoder(token_ids: list[int]) -> str:
+    return "<no decoder>"
+
+
 def _completion_token_ids(completion: object) -> list[int]:
     if completion is None:
         return []
@@ -977,12 +1056,20 @@ def is_last_tts_chunk(mm_output: dict[str, object]) -> bool:
     return _bool_metadata(mm_output, ("tts_is_last_chunk",), default=False)
 
 
+@overload
+def _bool_metadata(mm_output: dict[str, object], names: tuple[str, ...], *, default: bool) -> bool: ...
+
+
+@overload
+def _bool_metadata(mm_output: dict[str, object], names: tuple[str, ...], *, default: None) -> bool | None: ...
+
+
 def _bool_metadata(
     mm_output: dict[str, object],
     names: tuple[str, ...],
     *,
-    default: bool,
-) -> bool:
+    default: bool | None,
+) -> bool | None:
     def coerce(value: object) -> bool | None:
         if value is None:
             return None

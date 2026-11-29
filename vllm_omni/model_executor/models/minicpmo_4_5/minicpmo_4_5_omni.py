@@ -593,6 +593,14 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         )
         full_req_embeds = result["inputs_embeds"].to(device=input_ids.device, dtype=target_dtype)
         full_input_token_ids = list(result.get("input_token_ids") or [])
+        helper.log_input_tokens(
+            state,
+            result,
+            request_id=req_id,
+            epoch=prefill_kwargs["epoch"],
+            seq=seq,
+            force_listen=bool(prefill_kwargs.get("force_listen")),
+        )
         prompt_len = kwargs.get("_omni_prompt_len")
         if prompt_len is None:
             prompt_len = kwargs.get("duplex_prompt_len")
