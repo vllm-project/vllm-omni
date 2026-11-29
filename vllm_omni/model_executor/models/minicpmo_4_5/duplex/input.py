@@ -433,6 +433,31 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
             chunk_period_ms=chunk_period_ms,
         )
 
+    def can_pad_silent_tail(self, *, chunk_period_ms: int) -> bool:
+        return (
+            bool(self._buffer)
+            and self._sample_rate_hz == 16_000
+            and self._audio_window_started
+            and not self._reservations
+            and not self._vision_queue
+            and not self._frame_queue
+            and not self.has_ready_unit(chunk_period_ms=chunk_period_ms)
+            and all(not span.is_speech and not span.force_listen for span in self._spans)
+            # A partial VAD frame can contain speech that has not been scored.
+            # Require digital silence in the PCM itself before advancing it.
+            and self._buffer.count(b"\x00") == len(self._buffer)
+        )
+
+    def prepare_silent_tail(self, *, operation_id: str, chunk_period_ms: int) -> MiniCPMO45PcmAppendReservation | None:
+        if not self.can_pad_silent_tail(chunk_period_ms=chunk_period_ms):
+            return None
+        return self.prepare_append(
+            {"type": "audio", "audio": "", "format": "pcm_f32le", "sample_rate_hz": self._sample_rate_hz},
+            operation_id=operation_id,
+            chunk_period_ms=chunk_period_ms,
+            flush=True,
+        )
+
     def prepare_commit_prefix(
         self, *, operation_id: str, chunk_period_ms: int
     ) -> MiniCPMO45PcmAppendReservation | None:

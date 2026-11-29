@@ -221,6 +221,14 @@ class PcmAppendBuffer(ABC):
         del operation_id, chunk_period_ms
         return None
 
+    def can_pad_silent_tail(self, *, chunk_period_ms: int) -> bool:
+        """Whether pending input is a partial silence-only unit."""
+        return False
+
+    def prepare_silent_tail(self, *, operation_id: str, chunk_period_ms: int) -> PcmAppendReservation | None:
+        """Reserve a partial silent unit and pad it without changing its input charge."""
+        return None
+
 
 class DuplexModelSessionState(ABC):
     """Model-owned per-session state; owned by the session runner (one per session)."""
