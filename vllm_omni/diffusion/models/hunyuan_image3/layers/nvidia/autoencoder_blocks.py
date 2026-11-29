@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """ResnetBlock for the HunyuanImage3 autoencoder — NVIDIA CUDA + Triton implementation.
 
@@ -29,14 +29,11 @@ class ResnetBlock(nn.Module):
             self.nin_shortcut = nn.Conv3d(in_channels, out_channels, kernel_size=1, stride=1, padding=0)
 
     def forward(self, x):
-        # cuDNN autotune is scoped to this block rather than set at import time.
-        # These ResnetBlocks carry the bulk of the VAE's conv work: ~29 instances
-        # x 2 convs across every resolution (up to the 1024x1024 decode), versus
-        # the scattered convs left in autoencoder.py (AttnBlock's 1x1 at the
-        # lowest-res mid, down/up-samplers, conv_in/out) whose activations are
-        # negligible. A process-wide flag would instead silently change every
-        # other model's conv behaviour in the same process.
-        with cudnn_settings(benchmark=True, deterministic=True):
+        # Timing-based autotuning can select different deterministic algorithms
+        # across service starts. Their low-precision rounding differences can
+        # move image-edit accuracy below the reference floor. Keep the VAE's
+        # algorithm selection stable without changing the surrounding settings.
+        with cudnn_settings(benchmark=False, deterministic=True):
             h = x
             h = fused_group_norm_silu(
                 h, self.norm1.weight, self.norm1.bias, num_groups=self.norm1.num_groups, eps=self.norm1.eps
