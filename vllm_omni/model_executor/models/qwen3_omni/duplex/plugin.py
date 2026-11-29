@@ -172,6 +172,13 @@ def _tool_turns(runtime_config: Mapping[str, object], key: str) -> list[dict[str
     return [turn for turn in raw if isinstance(turn, dict)]
 
 
+def _message_source_indices(messages):
+    for message in messages:
+        for index in message.get("_audio_sources", (message.get("_src"),)):
+            if isinstance(index, int) and index >= 0:
+                yield index
+
+
 def _call_ids_of(turns: object) -> list[str]:
     if not isinstance(turns, list):
         return []
@@ -1303,7 +1310,14 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
                         # may intentionally submit identical audio.
                         binding_id = id(binding[0])
                         if binding_id not in included_audio and binding_id not in turn_audio:
-                            resolved.append({"role": "user", "audio_payload": binding[1], "_src": src})
+                            audio_message = {"role": "user", "audio_payload": binding[1], "_src": src}
+                            if self.uses_context_ledger and len(binding[0]) > 1:
+                                # One rendered PCM payload can depend on several source commits.
+                                contents = {id(content) for content in binding[0]}
+                                audio_message["_audio_sources"] = tuple(
+                                    i for i, item in enumerate(history) if id(item.get("content")) in contents
+                                )
+                            resolved.append(audio_message)
                             turn_audio.add(binding_id)
                         # Preserve text/images in mixed source items as well.
                         other_parts = [part for part in content if part.get("type") != "audio_url"]
@@ -1708,17 +1722,25 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
             except (OSError, ValueError):
                 logger.exception("Failed to capture Qwen visual input request=%s", request_id)
         prompt_payload: dict[str, object] = {"prompt": prompt, "multi_modal_data": mm}
+        history_sources = None
         if selection is not None:
             prompt_payload[CONTEXT_OMITTED] = selection.omitted
             source_refs = session_config.get(CONTEXT_SOURCES, ())
             user_turn = next(
                 (turn for turn in reversed(whole_turns(selection.messages)) if turn[0].get("role") == "user"), []
             )
+
+            user_indices = _message_source_indices(m for m in user_turn if m.get("role") == "user")
             prompt_payload[CONTEXT_TOOL_INPUT] = tuple(
-                source_refs[m["_src"]]
-                for m in user_turn
-                if m.get("role") == "user" and isinstance(m.get("_src"), int) and m["_src"] < len(source_refs)
+                dict.fromkeys(source_refs[i] for i in user_indices if i < len(source_refs))
             )
+            selected_sources = set(_message_source_indices(selection.messages))
+            used = {source_refs[i] for i in selected_sources if i < len(source_refs)}
+            if selection.summary is not None:
+                used.update(selection.summary.sources)
+            for call_id in _call_ids_of(inflight_tool_turns):
+                used.update(origins.get(call_id, ()))
+            history_sources = tuple(used)
         if remaining_tool_turns is not None:
             # Private write-back for the session after a successful submit.
             prompt_payload["_qwen_tool_turns_remaining"] = remaining_tool_turns
@@ -1737,7 +1759,6 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
                     anchors, history_len=len(conversation), window=self._tool_anchor_window
                 )
             else:
-                selected_sources = {m["_src"] for m in selection.messages if isinstance(m.get("_src"), int)}
                 # A published call belongs to the last user run before its anchor.
                 user_sources = [i for i, m in enumerate(conversation) if m.get("role") == "user"]
                 kept_anchors = {}
@@ -1778,7 +1799,7 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
         voice = runtime_config.get("voice")
         if isinstance(voice, str) and voice.strip():
             prompt_payload.setdefault("additional_information", {})["speaker"] = [voice]
-        return DuplexAppendPlan(prompt=prompt_payload, input_capacity=input_capacity)
+        return DuplexAppendPlan(prompt=prompt_payload, input_capacity=input_capacity, history_sources=history_sources)
 
     def decide_output(self, **kwargs):
         return None

@@ -2952,8 +2952,8 @@ historical turns and reserves the actual Thinker generation `max_tokens`.
 Instructions, system messages, current input and pending tool continuations
 are mandatory. If these alone exceed the allowance, the response fails with
 `context_budget_exceeded`; shorten the input or reduce the output allowance.
-If history changes during asynchronous prompt preparation, retry the response
-after `context_changed`. A tool continuation whose original input was edited,
+If a source used by the prompt or its summary changes during preparation, retry
+the response after `context_changed`. Unrelated additions are available to later requests. A tool continuation whose original input was edited,
 deleted or is no longer available fails with `context_source_unavailable`; its
 result is not attached to a different user turn.
 
