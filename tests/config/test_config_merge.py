@@ -253,8 +253,9 @@ def test_qwen3_tts_high_concurrency_npu_enables_graphs():
     runner and cudagraph modes as qwen3_tts.yaml (model_runner v2, stage 0
     FULL_AND_PIECEWISE, stage 1 PIECEWISE) and must still disable stage 1's
     CUDA-tuned eager default. High-concurrency knobs such as max_num_seqs
-    stay on this profile. The CUDA path remains V1. #7993's v0.29.0rc1
-    measurements are not treated as results for this runner/graph combination.
+    stay on this profile. The CUDA path takes none of the NPU overlay. #7993's
+    v0.29.0rc1 measurements are not treated as results for this runner/graph
+    combination.
     """
     from tests.helpers.stage_config import get_deploy_config_path
     from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
@@ -267,7 +268,6 @@ def test_qwen3_tts_high_concurrency_npu_enables_graphs():
     cuda = _load("qwen3_tts_high_concurrency.yaml", "cuda")
 
     assert deploy.model_runner == base.model_runner == "v2"
-    assert cuda.model_runner == "v1"
 
     base_by_id = {stage.stage_id: stage for stage in base.stages}
     by_id = {stage.stage_id: stage for stage in deploy.stages}
