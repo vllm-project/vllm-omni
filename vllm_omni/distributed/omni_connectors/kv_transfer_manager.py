@@ -1945,6 +1945,10 @@ class OmniKVTransferManager:
         target_device: torch.device | None = None,
     ) -> bool:
         """Synchronous receive: fetch → distribute → apply (FOLLOWER skips fetch)."""
+        if not self.config.need_recv_cache and not (
+            cfg_kv_collect_func and getattr(getattr(req, "sampling_params", None), "cfg_kv_request_ids", None)
+        ):
+            return False
         received = False
         if not self.topo_config.is_follower:
             received = self.receive_multi_kv_cache(req, cfg_kv_collect_func, target_device)
