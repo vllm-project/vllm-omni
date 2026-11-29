@@ -4,12 +4,14 @@
 """Budget final prompts with local processor assets; no GPU or model forward."""
 
 import io
+from unittest.mock import Mock
 
 import numpy as np
 import pybase64 as base64
 import pytest
 from PIL import Image
 from vllm import SamplingParams
+from vllm.config import ModelConfig, MultiModalConfig
 
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
@@ -282,6 +284,42 @@ def test_mandatory_media_expansion_is_counted_at_exact_final_prompt_boundary(
     with pytest.raises(DuplexInputCapacityError) as error:
         _plan(_plugin(processor, limit=count + 63), messages, runtime=runtime, payload=payload)
     assert error.value.code == "context_budget_exceeded"
+
+
+@pytest.mark.parametrize("kind", ["audio", "image"])
+@pytest.mark.parametrize("policy", ["budget", "budget_summary"])
+def test_budget_selects_whole_turns_with_deployed_media_limit(processor, policy, kind):
+    plugin = _plugin(processor, policy=policy)
+    limits = MultiModalConfig(limit_per_prompt={kind: 1})
+    plugin._history_runtime.bind(processor, Mock(spec=ModelConfig, max_model_len=32768, multimodal_config=limits))
+
+    def media_message(value, index):
+        if kind == "audio":
+            samples = np.full(16000, value / 10, dtype="<f4")
+            return {
+                "role": "user",
+                "audio_payload": {"audio": base64.b64encode(samples.tobytes()).decode()},
+                "_src": index,
+            }
+        with io.BytesIO() as stream:
+            Image.new("RGB", (56, 56), (value, 0, 0)).save(stream, format="PNG")
+            url = "data:image/png;base64," + base64.b64encode(stream.getvalue()).decode()
+        return {"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}], "_src": index}
+
+    old, current = media_message(1, 0), media_message(2, 2)
+    answer = {"role": "assistant", "content": "old answer", "_src": 1}
+    selected = _plan(plugin, [old, answer, current]).prompt
+    assert selected[CONTEXT_OMITTED] == (DuplexSourceRef(100, 1), DuplexSourceRef(101, 1))
+    assert "old answer" not in selected["prompt"]
+    (retained,) = selected["multi_modal_data"][kind]
+    if kind == "audio":
+        np.testing.assert_array_equal(retained[0], np.full(16000, 0.2, dtype="<f4"))
+    else:
+        assert retained.getpixel((0, 0)) == (2, 0, 0)
+
+    # Both user items are mandatory when no assistant has answered between them.
+    with pytest.raises(DuplexInputCapacityError, match="media"):
+        _plan(plugin, [old, dict(current, _src=1)])
 
 
 @pytest.mark.parametrize("audio_samples", [8000, 16000, 16001, 16159, 16160, 16641, 48000])

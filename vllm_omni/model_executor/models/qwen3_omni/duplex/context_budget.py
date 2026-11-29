@@ -61,7 +61,7 @@ def select_history(
     *,
     limit: int,
     generation_tokens: int,
-    count: Callable[[list[dict[str, object]], ContextSummary | None], int],
+    count: Callable[[list[dict[str, object]], ContextSummary | None], int | None],
     sources: tuple[DuplexSourceRef, ...] = (),
     summary: ContextSummary | None = None,
     tool_turns: Sequence[Mapping[str, object]] = (),
@@ -94,6 +94,10 @@ def select_history(
     available = limit - generation_tokens
     selected = set(mandatory)
     tokens = count(flatten(selected), None)
+    if tokens is None:
+        raise DuplexInputCapacityError(
+            "Mandatory Qwen input exceeds the deployed per-prompt media limit", code="context_budget_exceeded"
+        )
     if tokens > available:
         raise DuplexInputCapacityError(
             f"Mandatory Qwen input needs {tokens} tokens plus {generation_tokens} output tokens; limit is {limit}",
@@ -113,14 +117,14 @@ def select_history(
     # A media payload may have expired while its transcript is still covered
     # by memory. Fitting the remaining raw messages does not replace that memory.
     summary_needed = summary is not None and bool(set(summary.sources) & set(missing))
-    if all_tokens <= available and not summary_needed:
+    if all_tokens is not None and all_tokens <= available and not summary_needed:
         return BudgetSelection(all_messages, None, all_tokens, missing)
     optional = [i for i in reversed(user_turns) if i not in mandatory]
     # Give one recent verbatim turn priority over memory.
     if optional:
         trial = selected | {optional[0]}
         cost = count(flatten(trial), None)
-        if cost <= available:
+        if cost is not None and cost <= available:
             selected, tokens = trial, cost
             optional.pop(0)
     accepted_summary = None
@@ -136,14 +140,14 @@ def select_history(
 
     if summary is not None and not any(covered_turn(i) for i in selected):
         cost = count(flatten(selected), summary)
-        if cost <= available:
+        if cost is not None and cost <= available:
             accepted_summary, tokens = summary, cost
     for i in optional:
         if accepted_summary is not None and covered_turn(i):
             continue
         trial = selected | {i}
         cost = count(flatten(trial), accepted_summary)
-        if cost > available:
+        if cost is None or cost > available:
             break
         selected, tokens = trial, cost
     chosen = flatten(selected)
