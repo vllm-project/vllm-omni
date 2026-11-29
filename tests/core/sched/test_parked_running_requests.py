@@ -81,3 +81,22 @@ def test_mixin_reserved_slots_use_the_public_method() -> None:
     mixin.input_coordinator = None
 
     assert mixin._get_async_chunk_reserved_running_slots() == 1
+
+
+def test_scheduler_counts_a_public_only_native_coordinator() -> None:
+    parked = SimpleNamespace(request_id="parked")
+    scheduler = OmniARScheduler.__new__(OmniARScheduler)
+    scheduler.chunk_transfer_adapter = None
+    scheduler.input_coordinator = SimpleNamespace(parked_running_requests=lambda: (parked,))
+
+    assert scheduler._parked_running_requests() == (parked,)
+
+
+def test_mixin_reserved_slots_use_a_public_only_native_coordinator() -> None:
+    parked = SimpleNamespace(request_id="parked")
+    mixin = OmniSchedulerMixin.__new__(OmniSchedulerMixin)
+    mixin.requests = {"parked": parked}
+    mixin.chunk_transfer_adapter = None
+    mixin.input_coordinator = SimpleNamespace(parked_running_requests=lambda: (parked,))
+
+    assert mixin._get_async_chunk_reserved_running_slots() == 1
