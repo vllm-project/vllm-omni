@@ -22,6 +22,7 @@ from vllm_omni.engine.duplex.commands import (
     CreateResponse,
     DeleteItem,
     TruncateItem,
+    UpdateSession,
 )
 from vllm_omni.engine.duplex.contracts import DuplexStageSubmission, duplex_is_auxiliary_request
 from vllm_omni.engine.duplex.events import DuplexEvent
@@ -377,6 +378,38 @@ async def _seed_public_history(h: Harness) -> None:
     events = await h.settle()
     assert not [event for event in events if event.type == "error"]
     h.session.reset_unanswered_user_items()
+
+
+@pytest.mark.asyncio
+async def test_budget_overflow_retries_committed_audio_with_lower_output_limit() -> None:
+    h = await _open()
+    try:
+        await _commit_audio(h, "Retry this input.")
+        sources = h.session.history_snapshot().source_ids
+        assert len(sources) == 1
+
+        # A 1599-token reserve leaves just one input token in the 1600-token context.
+        events = await h.run(UpdateSession(patch={"max_response_output_tokens": 1599}))
+        assert not [event for event in events if event.type == "error"]
+        events = await h.run(CreateResponse())
+        (error,) = [event for event in events if event.type == "error"]
+        assert error.code == "context_budget_exceeded"
+        assert error.error["retryable"] is True
+        assert not _submissions(h, auxiliary=False)
+        assert h.session.active_response_id is None
+        assert not h.session.request_resources
+        assert not h.manager._request_index
+        assert h.session.pending_user_source_ids() == sources
+
+        events = await h.run(UpdateSession(patch={"max_response_output_tokens": 8}))
+        assert not [event for event in events if event.type == "error"]
+        await _respond(h)
+        (submission,) = _submissions(h, auxiliary=False)
+        ((audio, sample_rate),) = submission.prompt["multi_modal_data"]["audio"]
+        assert sample_rate == 16000
+        np.testing.assert_array_equal(audio, np.linspace(0.05, 0.1, 16000, dtype=np.float32))
+    finally:
+        await close_harness(h)
 
 
 @pytest.mark.asyncio

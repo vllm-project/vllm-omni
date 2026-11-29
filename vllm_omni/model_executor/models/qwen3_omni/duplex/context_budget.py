@@ -5,7 +5,7 @@
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
-from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
+from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError, DuplexRuntimeConfigError
 from vllm_omni.engine.duplex.session.context_ledger import DuplexSourceRef
 
 CONTEXT_OMITTED = "qwen_context_omitted"
@@ -67,8 +67,10 @@ def select_history(
     tool_turns: Sequence[Mapping[str, object]] = (),
 ) -> BudgetSelection:
     """Keep mandatory input, then recent complete turns; never split tool context."""
-    if generation_tokens <= 0 or limit <= generation_tokens:
-        raise DuplexRuntimeConfigError("Generation reserve exhausts context budget", code="context_budget_exceeded")
+    if generation_tokens <= 0:
+        raise DuplexRuntimeConfigError("Generation reserve must be positive", code="context_budget_exceeded")
+    if limit <= generation_tokens:
+        raise DuplexInputCapacityError("Generation reserve exhausts context budget", code="context_budget_exceeded")
     turns = whole_turns(messages)
     mandatory = {i for i, turn in enumerate(turns) if turn[0].get("role") == "system"}
     user_turns = [i for i, turn in enumerate(turns) if turn[0].get("role") == "user"]
@@ -93,7 +95,7 @@ def select_history(
     selected = set(mandatory)
     tokens = count(flatten(selected), None)
     if tokens > available:
-        raise DuplexRuntimeConfigError(
+        raise DuplexInputCapacityError(
             f"Mandatory Qwen input needs {tokens} tokens plus {generation_tokens} output tokens; limit is {limit}",
             code="context_budget_exceeded",
         )
