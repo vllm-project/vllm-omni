@@ -176,7 +176,7 @@ def _make_ltx2_graph_pipeline(**overrides):
         od_config=SimpleNamespace(**config),
         transformer=object(),
         device=torch.device("cuda"),
-        audio_graph_runner=SimpleNamespace(transformer=None, clear=Mock()),
+        audio_graph_runner=SimpleNamespace(module=SimpleNamespace(transformer=None), num_graphs=0, clear=Mock()),
     )
 
 
@@ -217,7 +217,7 @@ def test_ltx2_audio_graph_compile_preserves_bf16_precision_boundaries(monkeypatc
         )
     ]
     assert pipeline.transformer is compiled
-    assert pipeline.audio_graph_runner.transformer is compiled
+    assert pipeline.audio_graph_runner.module.transformer is compiled
 
 
 @pytest.mark.core_model
@@ -227,7 +227,7 @@ def test_ltx2_audio_graph_compile_failure_keeps_eager_transformer(monkeypatch, c
     original.prepare_regional_compile = Mock()
     pipeline = _make_ltx2_graph_pipeline(enforce_eager=False)
     pipeline.transformer = original
-    pipeline.audio_graph_runner.transformer = original
+    pipeline.audio_graph_runner.module.transformer = original
     monkeypatch.setattr(
         "vllm_omni.diffusion.models.ltx2.ltx2_audio_runtime.regionally_compile",
         Mock(side_effect=RuntimeError("compile failed")),
@@ -236,7 +236,7 @@ def test_ltx2_audio_graph_compile_failure_keeps_eager_transformer(monkeypatch, c
     LTXAudioRuntime.setup_audio_cuda_graph_compile(pipeline)
 
     assert pipeline.transformer is original
-    assert pipeline.audio_graph_runner.transformer is original
+    assert pipeline.audio_graph_runner.module.transformer is original
     assert "LTX2 audio compile failed; using eager CUDA Graph" in caplog.text
     assert "LTX2 audio CUDA Graph enabled (compiled" not in caplog.text
 

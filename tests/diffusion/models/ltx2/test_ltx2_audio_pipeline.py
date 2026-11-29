@@ -487,9 +487,11 @@ def test_ltx_t2a_runtime_owns_configured_audio_graph_runner(tmp_path, monkeypatc
         assert pipe.audio_graph_runner is None
         return
 
-    assert pipe.audio_graph_runner is not None
-    assert pipe.audio_graph_runner.transformer is transformer
-    assert pipe.audio_graph_runner.max_graphs == 2
+    from vllm_omni.diffusion.cuda_graph import GraphedForward
+
+    assert isinstance(pipe.audio_graph_runner, GraphedForward)
+    assert pipe.audio_graph_runner.module.transformer is transformer
+    assert pipe.audio_graph_runner.max_entries == 2
     assert pipe.audio_graph_runner.device == torch.device("cuda")
 
 
