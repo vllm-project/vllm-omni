@@ -1524,9 +1524,10 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
             mm["image"] = images
         return prompt, mm, images, audios
 
-    def _context_token_count(self, prompt, mm):
-        if len(mm.get("image", ())) > MAX_PROMPT_IMAGES or len(mm.get("audio", ())) > 4:
-            return self.max_model_len + 1
+    def _context_token_count(self, prompt, mm) -> int | None:
+        limits = self._history_runtime
+        if len(mm.get("audio", ())) > limits.max_audio or len(mm.get("image", ())) > limits.max_images:
+            return None
         count_audio = []
         if mm.get("audio"):
             # Match vLLM Qwen's _get_hf_mm_inputs: HF alone drops a partial

@@ -2216,7 +2216,8 @@ selection operates on complete exchanges after media binding and candidate L1
 rendering. System messages remain mandatory without separating a user from its
 answer. Rendering preserves source order. The final template, tools, media
 expansion and actual output-token reserve share one deployment context budget.
-A mandatory-input overflow is an explicit error. Pending tool continuations pin
+Candidate prompts must also fit the Thinker's configured per-prompt audio and
+image counts. A mandatory-input overflow is an explicit error. Pending tool continuations pin
 their source turn; published anchors expire according to selected context
 rather than the legacy fixed message count.
 
