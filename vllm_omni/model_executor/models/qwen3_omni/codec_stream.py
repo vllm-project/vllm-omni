@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2025-2026 SGLang-Omni Team
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Request-owned incremental Qwen3-Omni vocoder state.
 
-Adapted from sgl-project/sglang-omni (Apache-2.0), revision 6da0589b3:
-codec_state_pool.py and incremental_codec.py. Use the vLLM model's loaded
-weights and activations. Both history tables and graph inputs stay on device.
+Modified for vLLM-Omni's request lifecycle and CUDA graph replay. Use the vLLM
+model's loaded weights and activations. History tables and graph inputs stay
+on device.
 """
 
 from collections import defaultdict
