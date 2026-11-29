@@ -254,6 +254,31 @@ def test_h3_vae_install_precasts_only_block_linears(monkeypatch):
     )
 
 
+def test_h3_vae_install_keeps_eager_attention_without_qk_op(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3.ops import vae as vae_ops
+    from vllm_omni.diffusion.models.minimax_h3.ops.vae.dispatch import H3VAEOperatorSet
+
+    operators = H3VAEOperatorSet(
+        supports=lambda _device: True,
+        qk_norm_rope=None,
+        scaled_residual=lambda *_args: None,
+    )
+    monkeypatch.setattr(vae_ops, "resolve_h3_vae_operators", lambda _device: operators)
+    decoder = _make_decoder()
+
+    assert vae_ops.install_h3_vae_optimizations(
+        decoder,
+        device=torch.device("meta"),
+    )
+
+    for block in decoder.transformer_blocks:
+        assert "forward" not in vars(block.attn)
+        assert not hasattr(block.attn, "_omni_qk_norm_rope")
+        assert block.ff.forward.__func__.__name__ == "_optimized_feed_forward"
+        assert block.forward.__func__.__name__ == "_optimized_transformer_block"
+        assert block._omni_scaled_residual is operators.scaled_residual
+
+
 def test_h3_vae_install_accepts_remote_integer_parallel_flag(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3.ops import vae as vae_ops
 
