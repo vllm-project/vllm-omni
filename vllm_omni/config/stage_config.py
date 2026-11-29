@@ -827,6 +827,7 @@ class DuplexSessionRuntimeConfig:
     # Opt-in debug log of each model unit's input and generated token ids with
     # their decoded text, special tokens kept (``[duplex_tokens]`` lines on the
     # ``vllm_omni.duplex_tokens`` logger). Off: nothing is copied or decoded.
+    # Capture hooks are currently installed for MiniCPM-o 4.5 only.
     token_log: bool = False
     # Most ids one record shows before it keeps head and tail and says so; 0 never truncates.
     token_log_max_ids: int = 256

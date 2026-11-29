@@ -7,7 +7,7 @@ import base64
 import copy
 import os
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -170,8 +170,9 @@ class _MiniCPMO45Stage0SessionState(MiniCPMO45TurnState):
     last_terminator_token: int | None = None
     #: Set from the server-owned ``duplex_token_log`` runtime key; ``None`` keeps the log off.
     token_log: TokenLogConfig | None = None
-    #: ``(epoch, seq)`` of the last append logged, so a replayed prepared append logs once.
-    token_log_last_identity: tuple[int | None, int | None] | None = None
+    #: ``(epoch, seq, len(token_ids))`` of the last logged append; deduplicates
+    #: replays while still logging preemption-restart rebuilds.
+    token_log_last_identity: tuple[int | None, int | None, int] | None = None
     quiet_audio_units: int = 0
     speech_after_idle: bool = False
     idle_reply_due: bool = False
@@ -1238,26 +1239,34 @@ class MiniCPMO45Stage0DuplexRuntime:
         epoch: int | None,
         seq: int | None,
         force_listen: bool,
+        token_ids: Sequence[int] | None = None,
+        window_replaced: bool | None = None,
     ) -> None:
-        """Log one finished append's input ids (after any window replacement) with their decoded text."""
+        """Log one finished append's input ids (after any window/preemption rebuild) with their decoded text."""
         config = state.token_log
         if config is None or result.get("success") is not True:
             return
-        identity = (epoch, seq)
+        raw_ids = result.get("input_token_ids") or () if token_ids is None else token_ids
+        logged_ids = [int(token_id) for token_id in raw_ids]
+        identity = (epoch, seq, len(logged_ids))
         if seq is not None and state.token_log_last_identity == identity:
             return
         state.token_log_last_identity = identity
-        token_ids = [int(token_id) for token_id in result.get("input_token_ids") or ()]
         decode = self._token_log_decode
         carried = result.get("carried_terminator_token_id")
+        replaced = (result.get("stage0_window_replaced") is True) if window_replaced is None else window_replaced
         fold_ids = {self.unit_token_id}
-        for placeholder in (self._audio_embedding_placeholder_token_id, self._vision_embedding_placeholder_token_id):
+        for placeholder in (
+            self._audio_embedding_placeholder_token_id,
+            self._vision_embedding_placeholder_token_id,
+            self.stage_padding_token_id,
+        ):
             with suppress(Exception):
                 fold_ids.add(placeholder())
         log_token_record(
             direction="input",
             kind="append",
-            token_ids=token_ids,
+            token_ids=logged_ids,
             decode=decode,
             config=config,
             fold_ids=fold_ids,
@@ -1269,7 +1278,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 "seq": seq,
                 "units": result.get("units_built"),
                 "force_listen": force_listen,
-                "window_replaced": result.get("stage0_window_replaced") is True,
+                "window_replaced": replaced,
                 # Re-fed from the previous unit's output; it is not a token this unit generated.
                 "carried_terminator": f"{carried}:{decode([int(carried)])}" if isinstance(carried, int) else None,
             },

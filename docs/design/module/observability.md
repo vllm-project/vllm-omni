@@ -54,7 +54,8 @@ multi-stage emission.
 
 Per-token debug logs follow OBS-INV-004: the full-duplex token log
 (`duplex_session.token_log`, `vllm_omni/engine/duplex/token_log.py`) is a
-server-only opt-in, bounds each record with `token_log_max_ids`, and marks any
-truncation. Call sites test the config before building a record, so the
-disabled path does no copying or decoding; keep that check when adding a
-call site, and cover it with a decode-count test.
+server-only opt-in (currently wired with capture points in MiniCPM-o 4.5 only;
+other duplex models ignore the flag until they add hooks), bounds each record
+with `token_log_max_ids`, and marks any truncation. Call sites test the config
+before building a record, so the disabled path does no copying or decoding;
+keep that check when adding a call site, and cover it with a decode-count test.

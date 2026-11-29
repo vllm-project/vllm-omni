@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 from tokenizers import Tokenizer, decoders, models
 
 from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
@@ -23,7 +24,12 @@ from vllm_omni.engine.duplex.token_log import (
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane import MiniCPMO45DataPlaneSession
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
+    MiniCPMO45Stage0DuplexRuntime,
+    _MiniCPMO45Stage0SessionState,
+    _MiniCPMO45WindowUnit,
+)
+from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -236,6 +242,83 @@ def test_a_replayed_append_logs_once(records: list[str]) -> None:
     runtime, state = _stage0(_Decoder(), enabled=True)
     result = _append(runtime, state, seq=1)
     runtime.log_input_tokens(state, result, request_id="r1", epoch=0, seq=1, force_listen=False)
+    assert len(records) == 1
+
+
+def test_preemption_restart_logs_rebuilt_prompt_not_suffix(records: list[str]) -> None:
+    decoder = _Decoder()
+
+    def unit_of(ids: list[int]) -> _MiniCPMO45WindowUnit:
+        return _MiniCPMO45WindowUnit(embeds=[torch.full((1, 4), float(i)) for i in ids], token_ids=list(ids))
+
+    helper = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
+    helper._carried_window_units = {}
+    helper._handed_window_units = {}
+    helper._embed_token = lambda token_id: torch.full((1, 4), float(token_id))
+    helper.listen_token_id = LISTEN
+    helper.unit_token_id = UNIT
+    helper.stage_padding_token_id = lambda: 99
+    helper.tokenizer = SimpleNamespace(decode=decoder)
+
+    state = _MiniCPMO45Stage0SessionState(session_id="session")
+    state.window_enabled = True
+    state.token_log = TokenLogConfig(max_ids=0)
+    # Pretend the 2-token suffix for (epoch=1, seq=3) was already logged before preemption.
+    state.token_log_last_identity = (1, 3, 2)
+    state.context_token_ids = [10, 11]
+    state.context_embeds = unit_of([10, 11]).embeds
+    state.window_units = [unit_of([12, 13])]
+    state.pending_window_unit = unit_of([14, 15])
+    state.replay_inputs = {2: ([], 0, [], torch.zeros(0, 4))}
+
+    staged_result = {
+        "success": True,
+        "inputs_embeds": torch.cat(unit_of([14, 15]).embeds),
+        "input_token_ids": [14, 15],
+        "units_built": 1,
+    }
+    helper.take_staged_prefill = lambda *args: dict(staged_result)
+
+    model = SimpleNamespace(
+        model_stage="llm",
+        _duplex_data_plane_helper=lambda: helper,
+        _minicpmo45_duplex_session_state=lambda *args: state,
+        _minicpmo45_duplex_prefill_kwargs=lambda *args: {"epoch": 1, "seq": 3, "force_listen": False},
+        _commit_minicpmo45_duplex_pending_samples=lambda **kwargs: None,
+        get_input_embeddings=lambda ids: ids.float().reshape(-1, 1).expand(-1, 4),
+    )
+
+    duplex_info = {
+        "session_id": "session",
+        "request_id": REQUEST_ID,
+        "data_plane": True,
+        "payload": {},
+        "runtime_config": {"duplex_window_config": {"sliding_window_mode": "basic"}},
+    }
+    # Preemption restarts at token_offset=0 with seq > 1 and replay_inputs; prompt_len=7 includes 1 surplus pad.
+    MiniCPMO45OmniForConditionalGeneration.preprocess(
+        model,
+        torch.zeros(7, dtype=torch.long),
+        _omni_prompt_len=7,
+        _omni_num_computed_tokens=0,
+        duplex=duplex_info,
+    )
+    assert len(records) == 1
+    assert "direction=input kind=append" in records[0]
+    assert "window_replaced=true" in records[0]
+    assert "seq=3" in records[0] and "session=session " in records[0]
+    assert _token_ids(records[0]) == [10, 11, 12, 13, 99, 14, 15]
+
+    # A follow-up chunked slice of the same rebuilt prompt must not log a duplicate record.
+    staged_result["inputs_embeds"] = state.prepared_inputs_embeds
+    staged_result["input_token_ids"] = list(state.prepared_input_token_ids)
+    MiniCPMO45OmniForConditionalGeneration.preprocess(
+        model,
+        torch.zeros(3, dtype=torch.long),
+        _omni_prompt_len=7,
+        _omni_num_computed_tokens=4,
+        duplex=duplex_info,
+    )
     assert len(records) == 1
 
 

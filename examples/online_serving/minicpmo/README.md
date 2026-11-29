@@ -263,7 +263,9 @@ lifecycle only; semantic correctness must be assessed separately.
 
 To see exactly what each full-duplex unit fed the model and what the model
 generated, enable the server-side token log in the deploy YAML. It is off by
-default; when off, no ids are copied or decoded.
+default; when off, no ids are copied or decoded. Although `duplex_session.token_log`
+is a shared `duplex_session` option, capture points are currently installed for
+MiniCPM-o 4.5 only (other duplex models ignore the flag).
 
 ```yaml
 duplex_session:

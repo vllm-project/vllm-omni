@@ -593,14 +593,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         )
         full_req_embeds = result["inputs_embeds"].to(device=input_ids.device, dtype=target_dtype)
         full_input_token_ids = list(result.get("input_token_ids") or [])
-        helper.log_input_tokens(
-            state,
-            result,
-            request_id=req_id,
-            epoch=prefill_kwargs["epoch"],
-            seq=seq,
-            force_listen=bool(prefill_kwargs.get("force_listen")),
-        )
         prompt_len = kwargs.get("_omni_prompt_len")
         if prompt_len is None:
             prompt_len = kwargs.get("duplex_prompt_len")
@@ -608,6 +600,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             prompt_len = int(prompt_len) if prompt_len is not None else int(full_req_embeds.shape[0])
         except (TypeError, ValueError):
             prompt_len = int(full_req_embeds.shape[0])
+        rebuilt_for_preemption = False
         if (
             token_offset_meta == 0
             and seq is not None
@@ -641,6 +634,20 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 restored = torch.cat(parts_embeds, dim=0).to(device=input_ids.device, dtype=target_dtype)
                 full_req_embeds = state.prepared_inputs_embeds = restored
                 full_input_token_ids = state.prepared_input_token_ids = rebuilt_ids
+                rebuilt_for_preemption = True
+        # Log after any preemption-restart rebuild so rebuilt_ids and window_replaced=true match the
+        # recovered prompt, and before scheduler left-alignment front-padding that sits ahead of
+        # token_offset on normal appends and is sliced away before forwarding.
+        helper.log_input_tokens(
+            state,
+            result,
+            request_id=req_id,
+            epoch=prefill_kwargs["epoch"],
+            seq=seq,
+            force_listen=bool(prefill_kwargs.get("force_listen")),
+            token_ids=full_input_token_ids,
+            window_replaced=bool(result.get("stage0_window_replaced")) or rebuilt_for_preemption,
+        )
         pad_token_id = helper.stage_padding_token_id()
         if prompt_len > int(full_req_embeds.shape[0]):
             pad_len = prompt_len - int(full_req_embeds.shape[0])
