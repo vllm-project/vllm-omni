@@ -204,7 +204,6 @@ def _decoder_block_linears(decoder: nn.Module) -> tuple[nn.Linear, ...] | None:
     return tuple(linears)
 
 
-
 def install_h3_vae_optimizations(
     decoder: nn.Module,
     *,
@@ -238,6 +237,7 @@ def install_h3_vae_optimizations(
     for block in decoder.transformer_blocks:
         block.ff._omni_silu_and_mul = SiluAndMul()
         block.ff.forward = MethodType(_optimized_feed_forward, block.ff)
+        # Without a QK op the patched forward would compute to_qkv and then rerun the eager forward.
         if operators.qk_norm_rope is not None:
             _install_attention(block.attn, partial(_prepare_cuda_qkv, operators.qk_norm_rope))
         block._omni_scaled_residual = operators.scaled_residual
