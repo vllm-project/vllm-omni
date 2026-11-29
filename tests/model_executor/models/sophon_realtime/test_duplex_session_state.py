@@ -13,6 +13,7 @@ import numpy as np
 import pybase64 as base64
 import pytest
 
+from vllm_omni.engine.duplex.messages import DuplexSessionError
 from vllm_omni.model_executor.models.sophon_realtime.duplex import env as sophon_env
 from vllm_omni.model_executor.models.sophon_realtime.duplex import plugin as plugin_mod
 from vllm_omni.model_executor.models.sophon_realtime.duplex import turn_check
@@ -219,3 +220,56 @@ def test_realtime_warmup_connects_with_the_api_key(monkeypatch):
     monkeypatch.setattr(websockets, "connect", connect)
     assert turn_check._ws_connect("ws://127.0.0.1:1/v1/realtime", {"Authorization": "Bearer k"}) == "conn"
     assert calls["headers"] == {"Authorization": "Bearer k"}
+
+
+# ---------------------------------------------------------------- close racing an in-flight plan_append
+def _append_kwargs(buf, request_id, **extra):
+    payload = {"audio": base64.b64encode(np.zeros(1600, "<f4").tobytes()).decode(), "sophon_buf": id(buf), **extra}
+    return dict(
+        request_id=request_id,
+        fence=None,
+        session_config={},
+        runtime_config={"bridge_key": "key-a"},
+        seq=1,
+        turn_seq=1,
+        payload=payload,
+        final=True,
+        sampling_params=None,
+    )
+
+
+def test_append_planned_while_the_session_closes_records_nothing(plugin, monkeypatch):
+    """``plan_append`` runs in a worker thread: close the session between its start and the point where it records
+    the request, and nothing of the closed session may be left behind."""
+    state, buf = _session(plugin, "sess-a")
+    rid = _rid("sess-a")
+    real_record = plugin._record
+
+    def close_then_record(*a, **k):  # the close lands after the buffer lookup, before the request is recorded
+        plugin.data_plane.close_session("sess-a", active_request_id=None)
+        return real_record(*a, **k)
+
+    monkeypatch.setattr(plugin, "_record", close_then_record)
+    with pytest.raises(DuplexSessionError):
+        plugin.plan_append(**_append_kwargs(buf, rid, spec_id="spec-a"))
+    assert rid not in plugin._reqs
+    assert "spec-a" not in plugin._spec_rid
+    assert not any(v is buf for v in plugin._keys.values())
+    assert id(buf) not in plugin._bufs
+
+
+def test_append_after_the_session_closed_is_rejected(plugin):
+    state, buf = _session(plugin, "sess-a")
+    plugin.data_plane.close_session("sess-a", active_request_id=None)
+    with pytest.raises(DuplexSessionError):
+        plugin.plan_append(**_append_kwargs(buf, _rid("sess-a")))
+    assert plugin._reqs == {} and plugin._keys == {}
+
+
+def test_append_on_an_open_session_is_recorded(plugin, monkeypatch):
+    monkeypatch.setattr(plugin, "_render", lambda msgs, tools: "prompt")  # no tokenizer on CPU CI
+    state, buf = _session(plugin, "sess-a")
+    rid = _rid("sess-a")
+    plugin.plan_append(**_append_kwargs(buf, rid, spec_id="spec-a"))
+    assert plugin._reqs[rid]["buf"] is buf and plugin._spec_rid["spec-a"] == rid
+    assert plugin._keys["key-a"] is buf

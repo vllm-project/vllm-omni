@@ -19,6 +19,7 @@ what to send to the model:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import json
 import threading
@@ -34,6 +35,7 @@ from vllm.sampling_params import RequestOutputKind
 
 from vllm_omni.engine.duplex.config import DuplexCapabilities
 from vllm_omni.engine.duplex.contracts import DuplexAppendPlan, duplex_session_id_from_request_id
+from vllm_omni.engine.duplex.messages import DuplexSessionError
 from vllm_omni.engine.duplex.plugin import (
     DefaultDuplexModelSessionState,
     DuplexDataPlane,
@@ -216,6 +218,7 @@ class SophonBuffer(PcmAppendBuffer):
     )
     reservations: list = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
+    closed: bool = False  # the framework closed this session: nothing new may be recorded for it
     # injected by the plugin: release a speculative reply (returns False if it already finished generating and can't be
     # released)
     owner_release: object = None
@@ -963,9 +966,8 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
         bufs = [b for b in list(self._bufs.values()) if b.session_id is not None and b.session_id == session_id]
         for b in bufs:
             self._bufs.pop(id(b), None)
-            for k in [k for k, v in list(self._keys.items()) if v is b]:
-                self._keys.pop(k, None)
             with b.lock:
+                b.closed = True  # a plan_append still running in its worker thread must not record anything after this
                 b.history.clear()
                 b.prev_user = None
                 b.utt.clear()
@@ -975,6 +977,8 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
                 for r in b.reservations:
                     r._active = False
                 b.reservations.clear()
+            for k in [k for k, v in list(self._keys.items()) if v is b]:  # after `closed`: no key is added past here
+                self._keys.pop(k, None)
         rids = [
             rid
             for rid, info in list(self._reqs.items())
@@ -1102,6 +1106,8 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
         if not isinstance(payload, dict) or not payload.get("audio"):
             raise DuplexRuntimeConfigError("Sophon duplex needs user audio")
         buf = self._bufs.get(payload.get("sophon_buf"))
+        if buf is None and payload.get("sophon_buf") is not None:
+            raise DuplexSessionError("Sophon duplex: the session of this append is closed", code="session_closed")
         kind = payload.get("sophon_kind") or "reply"
         if buf is not None and fence is not None:
             with buf.lock:
@@ -1114,10 +1120,10 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
             buf.tool_mocks = runtime_config.get("tool_mocks") or {}
             buf.tool_mode = runtime_config.get("tool_mode") or "mock"
             key = runtime_config.get("bridge_key")
-            if key and buf.bridge_key != key:
-                buf.bridge_key = key
-                self._keys[key] = buf  # prototype: no bridge server
             with buf.lock:
+                if key and buf.bridge_key != key and not buf.closed:
+                    buf.bridge_key = key
+                    self._keys[key] = buf  # prototype: no bridge server
                 if runtime_config.get("turn_fallback_s") is not None:
                     buf.fb_s = float(runtime_config["turn_fallback_s"])
                 if runtime_config.get("min_release_s") is not None:
@@ -1205,7 +1211,7 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
                 "entry": entry,
                 "step": entry["chain"][-1],
             }
-            self._reqs[request_id] = info
+            self._record(buf, request_id, info)
             buf.prev_rid = request_id
             logger.info("sophon tool: follow-up request=%s steps=%d", request_id, len(entry["chain"]))
             return DuplexAppendPlan(
@@ -1238,7 +1244,7 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
                 "resume_entry": entry,
                 "said": said,
             }
-            self._reqs[request_id] = info
+            self._record(buf, request_id, info)
             buf.prev_rid = request_id
             logger.info("sophon duplex resume request=%s hist=%d said=%r", request_id, len(buf.history), said[-60:])
             return DuplexAppendPlan(
@@ -1281,15 +1287,7 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
             "dropped": False,
             "held": [],
         }
-        with self._spec_lock:
-            if spec_id:
-                self._spec_rid[spec_id] = request_id
-                st = self._spec_pending.pop(spec_id, None)
-                if st == "release":
-                    info["released"] = True
-                elif st == "drop":
-                    info["dropped"] = True
-            self._reqs[request_id] = info
+        self._record(buf, request_id, info, spec_id)
         if buf is not None and info["released"]:
             buf.prev_rid = request_id
         logger.info(
@@ -1323,6 +1321,28 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
                     info.get("said", ""),
                 )
         return None
+
+    def _record(self, buf, request_id, info, spec_id=None):
+        """Record a planned request (and its speculative id). ``plan_append`` runs in a worker thread, so the session
+        may have been closed meanwhile; ``close_session`` marks the buffer closed under ``buf.lock`` before sweeping, so
+        checking under the same lock means a request is either swept by the close or never recorded."""
+        lock = buf.lock if buf is not None else contextlib.nullcontext()
+        with lock:
+            if buf is not None and buf.closed:
+                raise DuplexSessionError(
+                    "Sophon duplex: session closed while the append was planned",
+                    code="session_closed",
+                    session_id=buf.session_id,
+                )
+            with self._spec_lock:
+                if spec_id:
+                    self._spec_rid[spec_id] = request_id
+                    st = self._spec_pending.pop(spec_id, None)
+                    if st == "release":
+                        info["released"] = True
+                    elif st == "drop":
+                        info["dropped"] = True
+                self._reqs[request_id] = info
 
     def _release(self, spec_id) -> bool:
         with self._spec_lock:
