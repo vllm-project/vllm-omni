@@ -14,6 +14,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.engine.duplex.contracts import (
     duplex_resource_request_belongs_to_session,
+    duplex_session_id_from_request_id,
 )
 from vllm_omni.engine.duplex.plugin import DuplexDataPlane, DuplexDataPlaneContext
 from vllm_omni.engine.duplex.token_log import Decode, TokenLogConfig, log_token_record
@@ -727,7 +728,14 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             token_ids=token_ids,
             decode=self.token_decode or _no_decoder,
             config=config,
-            fields={"request": request_id, "stage": 0, "turn": turn, "offset": start, "source": "model"},
+            fields={
+                "session": duplex_session_id_from_request_id(request_id),
+                "request": request_id,
+                "stage": 0,
+                "turn": turn,
+                "offset": start,
+                "source": "model",
+            },
         )
 
     def _log_output_delta(
@@ -752,6 +760,7 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             decode=self.token_decode or _no_decoder,
             config=config,
             fields={
+                "session": duplex_session_id_from_request_id(request_id),
                 "request": request_id,
                 "stage": 0,
                 "turn": turn,

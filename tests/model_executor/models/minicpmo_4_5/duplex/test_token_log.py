@@ -122,7 +122,7 @@ def _project(plane: MiniCPMO45DataPlaneSession, output: SimpleNamespace) -> list
 def _stage0(decoder: _Decoder, *, enabled: bool):
     runtime = stage0_vision_runtime()
     runtime.tokenizer.decode = decoder
-    state = _MiniCPMO45Stage0SessionState(session_id="s1")
+    state = _MiniCPMO45Stage0SessionState(session_id="session")
     if enabled:
         state.token_log = TokenLogConfig.from_runtime({"max_ids": 0})
     return runtime, state
@@ -208,7 +208,10 @@ def test_carried_listen_is_logged_on_the_input_side_only(records: list[str]) -> 
     assert _token_ids(first_output) == [LISTEN]
     assert "decoded='<|listen|>'" in first_output
     assert "source=model" in first_output and f"request='{REQUEST_ID}'" in first_output
-    assert "seq=2" in second_input and "session=s1" in second_input and "request=r1" in second_input
+    # Output records carry the same session id as input records, decoded from the request id.
+    assert "session=session " in first_output and "session=session " in first_input
+    assert "session=session " in second_output
+    assert "seq=2" in second_input and "session=session " in second_input and "request=r1" in second_input
     assert "carried_terminator=3:<|listen|>" in second_input
     assert _token_ids(second_input)[:2] == [LISTEN, UNIT_END]
     # Unit 2 did not generate <|listen|> again, so the output record must not contain it.
