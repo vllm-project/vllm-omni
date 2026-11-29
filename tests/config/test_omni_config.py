@@ -1570,6 +1570,26 @@ def _qwen3_omni_pipeline() -> PipelineConfig:
     return replace(pipeline, stages=tuple(replace(s, supports_native_mrv2_data_plane=True) for s in pipeline.stages))
 
 
+def test_qwen3_omni_throughput_profile_projects_one_replica_per_stage():
+    path = _DEPLOY_DIR / "qwen3_omni_moe_mrv2_throughput.yaml"
+    deploy = load_deploy_config(path)
+    pipeline = _qwen3_omni_pipeline()
+    legacy = merge_pipeline_deploy(pipeline, deploy)
+    structured = VllmOmniConfig.from_pipeline_config(pipeline, deploy_config_path=str(path))
+    assert [s.yaml_runtime["devices"] for s in legacy] == ["0", "1", "1"]
+    assert [s.runtime_config.devices for s in structured.stage_configs] == ["0", "1", "1"]
+    assert all(s.runtime_config.cuda_mps and s.runtime_config.num_replicas == 1 for s in structured.stage_configs)
+    assert all(s.yaml_runtime["num_replicas"] == 1 for s in legacy)
+    extra = deploy.connectors["connector_of_shared_memory"]["extra"]
+    assert (extra["initial_codec_chunk_frames"], extra["codec_chunk_frames"]) == (4, 10)
+    assert extra["codec_state_slots"] == 32
+    assert extra["talker_text_projection_cache"] is True
+    assert extra["code_predictor_fused_seeded_uniforms"] is True
+    default = load_deploy_config(_DEPLOY_DIR / "qwen3_omni_moe.yaml")
+    assert default.cuda_mps is False
+    assert default.connectors["connector_of_shared_memory"]["extra"]["codec_chunk_frames"] == 25
+
+
 def test_stage_model_runner_overrides_deploy_runner(tmp_path: Path):
     deploy_path = tmp_path / "qwen3_omni_mixed_runner.yaml"
     deploy_path.write_text(

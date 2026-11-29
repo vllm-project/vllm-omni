@@ -1125,6 +1125,7 @@ class AudioStreamDetails(TypedDict):
 
 @dataclass
 class MixRequestFuncOutput(RequestFuncOutput):
+    cached_tokens: int | None = None
     timed_out: bool = False
     cancelled_after_timeout: bool = False
     audio_ttfp: float = 0.0
@@ -1372,6 +1373,11 @@ def _extract_output_tokens_from_metrics(metrics: dict[str, Any]) -> int | None:
 
 def _apply_usage_to_output(output: MixRequestFuncOutput, usage: dict[str, Any]) -> int | None:
     """Apply OpenAI ``usage`` fields to the benchmark output."""
+    prompt_details = usage.get("prompt_tokens_details")
+    if isinstance(prompt_details, dict):
+        cached_tokens = prompt_details.get("cached_tokens")
+        if isinstance(cached_tokens, int) and cached_tokens >= 0:
+            output.cached_tokens = cached_tokens
     if (pt := coerce_positive_int_scalar(usage.get("prompt_tokens"))) is not None:
         output.prompt_len = pt
     completion_tokens = coerce_positive_int_scalar(usage.get("completion_tokens"))
@@ -2172,6 +2178,10 @@ async def async_request_openai_chat_omni_completions(
         # For wav responses, accumulate decoded PCM bytes per chunk
         # to avoid repeated decode/concat.
         wav_pcm_buffer = bytearray()
+        capture_packets = CAPTURE_AUDIO_STREAM_DETAILS.get()
+        packet_times: list[float] = []
+        packet_sizes: list[int] = []
+        output.audio_stream_details = None
         wav_audio_params: tuple[int, int, int] | None = None
         wav_inconsistent_chunk_count = 0
         first_inconsistent_wav_params: tuple[int, int, int] | None = None
@@ -2266,6 +2276,14 @@ async def async_request_openai_chat_omni_completions(
                                     choice = choices[0]
                                     delta = choice.get("delta") or {}
                                     content = delta.get("content")
+                                    if modality is None:
+                                        # Standard OpenAI SSE does not require the Omni
+                                        # modality extension. Infer it only from an
+                                        # actual payload, never a usage-only finish.
+                                        if isinstance(content, str):
+                                            modality = "text"
+                                        elif isinstance(delta.get("audio"), dict):
+                                            modality = "audio"
                                     if not content and isinstance(delta.get("audio"), dict):
                                         content = delta["audio"].get("data")
                                     if modality == "text":
@@ -2315,9 +2333,11 @@ async def async_request_openai_chat_omni_completions(
                                                             if first_inconsistent_wav_params is None:
                                                                 first_inconsistent_wav_params = params
                                                             continue
-                                                        wav_pcm_buffer.extend(
-                                                            wav_reader.readframes(wav_reader.getnframes())
-                                                        )
+                                                        chunk_pcm = wav_reader.readframes(wav_reader.getnframes())
+                                                        wav_pcm_buffer.extend(chunk_pcm)
+                                                        if capture_packets and chunk_pcm:
+                                                            packet_times.append(timestamp - st)
+                                                            packet_sizes.append(len(chunk_pcm))
                                                 except Exception as ex:
                                                     logger.warning("Failed to parse wav audio chunk: %s", ex)
                                             else:
@@ -2372,6 +2392,16 @@ async def async_request_openai_chat_omni_completions(
                     audio_duration_sec = 0.0
                     audio_frames = 0
                     if response_format == "wav" and wav_pcm_buffer and wav_audio_params is not None:
+                        if capture_packets:
+                            channels, width, rate = wav_audio_params
+                            output.audio_stream_details = AudioStreamDetails(
+                                sample_rate=rate,
+                                channels=channels,
+                                sample_width=width,
+                                chunk_arrival_times_s=packet_times,
+                                chunk_sizes_bytes=packet_sizes,
+                                response_end_s=time.perf_counter() - st,
+                            )
                         channels, sample_width, frame_rate = wav_audio_params
                         audio_frames = defs.compute_audio_frames(
                             len(wav_pcm_buffer),
@@ -4437,11 +4467,16 @@ async def benchmark(
             "errors": [output.error for output in outputs],
         }
     result["benchmark_end_time"] = benchmark_end_time
+    result["request_cached_tokens"] = [getattr(output, "cached_tokens", None) for output in outputs]
+    result["request_latencies_s"] = [output.latency for output in outputs]
+    result["request_audio_ttfp_s"] = [getattr(output, "audio_ttfp", None) for output in outputs]
     result["timed_out_requests"] = sum(bool(getattr(output, "timed_out", False)) for output in outputs)
     result["cancelled_after_timeout_requests"] = sum(
         bool(getattr(output, "cancelled_after_timeout", False)) for output in outputs
     )
-    if CAPTURE_AUDIO_STREAM_DETAILS.get() and endpoint_type == "openai-audio-speech":
+    if CAPTURE_AUDIO_STREAM_DETAILS.get() and (
+        endpoint_type == "openai-audio-speech" or any(getattr(o, "audio_stream_details", None) for o in outputs)
+    ):
         result["audio_stream_details"] = [getattr(output, "audio_stream_details", None) for output in outputs]
     # Preserve request order, including missing snapshots, so CI can verify
     # fixed stage workloads without parsing logs or storing audio payloads.

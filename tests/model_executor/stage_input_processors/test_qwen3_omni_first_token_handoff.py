@@ -24,6 +24,8 @@ EOS = 151645
 
 
 class _Manager:
+    connector: SimpleNamespace | None = None
+
     def __init__(self) -> None:
         self.put_req_chunk: defaultdict[str, int] = defaultdict(int)
         self.request_payload: dict[str, dict] = {}
@@ -130,6 +132,18 @@ def test_sampled_stream_sends_each_token_one_step_earlier():
 def test_chunked_prefill_uses_sample_of_final_chunk_only():
     early, chunks, _manager = _run_turn([11, 12, EOS], publish=True, prefill_chunks=(5, 3))
     assert early == [11, 12] and chunks == 2
+
+
+@pytest.mark.parametrize("ids,expected", [([12], [12]), ([11], None), ([], None), ([11, 12], None)])
+def test_plain_sample_cache_id_agrees_with_published_row(ids, expected):
+    manager = _Manager()
+    manager.connector = SimpleNamespace(config={"extra": {"talker_text_projection_cache": True}})
+    manager.process(_output(PROMPT, sampled=_embed(11)), _request([11]))
+    request = _request([11, 12], history=False)
+    request.sampled_token_ids = ids
+    chunk = manager.process(_output([11], sampled=_embed(12)), request)
+    assert torch.equal(chunk.embed.decode, _embed(12))
+    assert chunk.embed.decode_text_ids == expected
 
 
 def test_terminal_first_token_keeps_captured_stream():

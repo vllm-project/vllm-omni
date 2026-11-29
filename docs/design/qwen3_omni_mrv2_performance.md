@@ -11,6 +11,35 @@ sampling behavior; short KV is explicitly selected by the deployment profile.
 Use `vllm_omni/deploy/qwen3_omni_moe_mrv2_h200.yaml` for the experimental H200
 profile. Preserve a control with `code_predictor_fused_sampling=false` and
 `codec_cudnn_benchmark=false` when C64 P99 is the primary requirement.
+
+The experimental connector option `code_predictor_fused_seeded_uniforms: true`
+combines the request-local residual-codebook random draws into one CUDA kernel.
+It retains the native FP32 Philox values and generator offsets for independent
+seeded rows with vocabulary 2048, including reordered requests and graph padding.
+The runner stages seeds and counters outside graph replay. Unseeded, mixed,
+shared-generator and unsupported tensor layouts keep native draws. This is an
+opt-in CUDA path tied to ATen's 2048-element uniform draw mapping; changing that
+mapping requires rerunning the GPU value/state parity tests before enabling it.
+Model quality and end-to-end speed still require workload measurements.
+
+## CUDA throughput profile
+
+`qwen3_omni_moe_mrv2_throughput.yaml` combines request-owned Code2Wav state,
+Talker text-projection caching and fused seeded residual-codebook draws. It
+uses one replica on two GPUs: Thinker on GPU 0, Talker and Code2Wav on GPU 1
+with MPS. Audio starts with four codec frames and continues in ten-frame chunks.
+The standard deployment remains unchanged.
+
+```bash
+vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
+  --deploy-config vllm_omni/deploy/qwen3_omni_moe_mrv2_throughput.yaml
+```
+
+Code2Wav retains transformer and convolution history in 32 request-owned slots;
+slot exhaustion or a sequence gap uses the existing decoder. The projection
+cache accepts only explicitly tagged static text embeddings and is disabled
+for LoRA and resumable requests. Its entries are cleared when weights reload.
+
 cuDNN search restores process settings on exit and has startup cost. Kernel
 arithmetic is not bitwise-equivalent; the first-frame decoder uses additional
 model memory. `vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml` runs these MRv2

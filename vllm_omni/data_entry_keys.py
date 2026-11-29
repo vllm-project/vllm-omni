@@ -85,6 +85,8 @@ class HiddenStates(TypedDict, total=False):
 
 
 class Embeddings(TypedDict, total=False):
+    decode_text_ids: list[int] | None
+    pending_text_ids: list[int | None] | None
     prepared_prefill: torch.Tensor
     prefill: torch.Tensor
     decode: torch.Tensor
@@ -216,6 +218,7 @@ class HiddenStatesStruct(_StructBase):
 
 
 class EmbeddingsStruct(_StructBase):
+    decode_text_ids: list[int] | None = None
     prefill: torch.Tensor | None = None
     prefill_shape: list[int] | None = None
     decode: torch.Tensor | None = None

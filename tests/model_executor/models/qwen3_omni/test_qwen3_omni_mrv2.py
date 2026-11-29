@@ -55,6 +55,28 @@ def _talker(*, async_chunk: bool = True) -> Qwen3OmniMoeForConditionalGeneration
     return model
 
 
+def test_projection_cache_follows_merged_rows_across_requests():
+    model = _talker()
+    model._projected_text = {}
+    model._text_cache_hits = model._text_cache_misses = 0
+    model.talker.text_projection = nn.Linear(_H, _H)
+    device = torch.device("cpu")
+    rows = torch.arange(3 * _H, dtype=torch.float32).view(3, _H)
+    for _ in range(2):
+        embed = {"decode": rows[:2], "decode_text_ids": [7, 8]}
+        for i in range(3):
+            if i == 1:
+                # An untagged capture arrives behind an already queued row.
+                embed.update(decode=rows[2:])
+            update: OmniPayload = {}
+            actual = model._thinker_decode_to_talker_decode({"embed": embed}, device, update)
+            torch.testing.assert_close(actual, model.talker.text_projection(rows[i : i + 1]), rtol=0, atol=0)
+            embed.update(update["embed"])
+    assert (model._text_cache_hits, model._text_cache_misses) == (2, 2)
+    assert set(model._projected_text) == {7, 8}
+    assert model._queued_text_ids({"decode": rows, "decode_text_ids": [8]}) == [None] * 3
+
+
 def _mtp_state() -> MTPState:
     owner = object.__new__(OmniModelState)
     owner.model = _talker()

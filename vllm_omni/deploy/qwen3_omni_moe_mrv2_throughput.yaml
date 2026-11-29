@@ -1,0 +1,30 @@
+# Opt-in CUDA throughput profile: one replica on two GPUs.
+# Thinker uses GPU 0; Talker and Code2Wav share GPU 1 through MPS.
+base_config: qwen3_omni_moe.yaml
+cuda_mps: true
+
+connectors:
+  connector_of_shared_memory:
+    extra:
+      initial_codec_chunk_frames: 4
+      codec_chunk_frames: 10
+      codec_left_context_frames: 25
+      code_predictor_kv_cache: true
+      code_predictor_short_kv: true
+      code_predictor_fused_sampling: true
+      code_predictor_fused_seeded_uniforms: true
+      codec_graph_batch_sizes: [2, 3, 4, 6, 8, 12, 16]
+      codec_fused_snake: true
+      codec_cudnn_benchmark: true
+      codec_state_slots: 32
+      talker_text_projection_cache: true
+      talker_text_projection_verify_hits: 64
+
+stages:
+  - stage_id: 0
+    devices: "0"
+    gpu_memory_utilization: 0.78
+  - stage_id: 1
+    devices: "1"
+  - stage_id: 2
+    devices: "1"
