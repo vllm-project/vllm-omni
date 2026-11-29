@@ -228,6 +228,37 @@ def test_mxfp_kernel_prep_preserves_caller_owned_bias(
 
 @pytest.mark.core_model
 @pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("method_cls", "config_name", "factory_name"),
+    [
+        (ConvRotMxfp4OnlineLinearMethod, "convrot_mxfp4", "init_mxfp4_linear_kernel"),
+        (ConvRotMxfp8OnlineLinearMethod, "convrot_mxfp8", "init_mxfp8_linear_kernel"),
+    ],
+)
+@pytest.mark.parametrize("rewrites_bias", [False, True])
+@pytest.mark.parametrize("has_bias", [False, True])
+def test_mxfp_defers_finalize_only_for_bias_rewriting_kernels(
+    mocker: MockerFixture, method_cls, config_name, factory_name, rewrites_bias, has_bias
+):
+    class BiasRewritingKernel:
+        pass
+
+    class PlainKernel:
+        pass
+
+    mocker.patch.object(convrot_config, "_BIAS_REWRITING_KERNELS", (BiasRewritingKernel,))
+    mocker.patch.object(
+        convrot_config, factory_name, return_value=BiasRewritingKernel() if rewrites_bias else PlainKernel()
+    )
+    layer = SimpleNamespace(weight=torch.empty(4, 32), has_bias=has_bias)
+
+    ready = method_cls(build_quant_config(config_name))._ready_to_finalize(layer)
+
+    assert ready is not (has_bias and rewrites_bias)
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_missing_mxfp_support_only_disables_mxfp_methods(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
     mocker.patch.object(convrot_config, "_MXFP_AVAILABLE", False)

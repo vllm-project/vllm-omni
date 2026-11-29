@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """BitsAndBytes 4-bit quantization config for diffusion transformers.
 
 Supports online (dynamic) NF4/FP4 weight-only quantization from BF16/FP16
@@ -116,8 +116,6 @@ class BnBOnlineLinearMethod(LazyWeightMixin, LinearMethodBase):
     Loads BF16/FP16 checkpoint weights and quantizes them during loading.
     """
 
-    finalize_requires_bias = False
-
     def __init__(self, quant_config: DiffusionBitsAndBytesConfig):
         self.quant_config = quant_config
 
@@ -157,7 +155,7 @@ class BnBOnlineLinearMethod(LazyWeightMixin, LinearMethodBase):
         layer.quant_state = quant_state
         layer.bnb_shape = original_shape
 
-        self._finish_weight_processing(layer)
+        layer._already_called_process_weights_after_loading = True
 
     def apply(
         self,

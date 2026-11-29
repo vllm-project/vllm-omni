@@ -84,6 +84,16 @@ except ImportError as mxfp_import_error:
 else:
     _MXFP_AVAILABLE = True
 
+try:
+    from vllm.model_executor.kernels.linear.mxfp4.marlin import MarlinMxFp4LinearKernel
+    from vllm.model_executor.kernels.linear.mxfp8.marlin import MarlinMxfp8LinearKernel
+
+    # Marlin pads and permutes ``layer.bias`` into a new parameter while
+    # preparing its weights.
+    _BIAS_REWRITING_KERNELS: tuple[type, ...] = (MarlinMxFp4LinearKernel, MarlinMxfp8LinearKernel)
+except ImportError:
+    _BIAS_REWRITING_KERNELS = ()
+
 
 def _require_mxfp_support(method: str) -> None:
     if not _MXFP_AVAILABLE:
@@ -446,8 +456,6 @@ class ConvRotInt8OnlineLinearMethod(Int8OnlineLinearMethod):
 class ConvRotInt4OnlineLinearMethod(LazyWeightMixin, BaseInt8LinearMethod):
     """Rotated W4A4: packed per-output-channel INT4 weights and dynamic per-token INT4 activations."""
 
-    finalize_requires_bias = False
-
     def __init__(self, quant_config: DiffusionConvRotConfig):
         super().__init__(quant_config._int8)
         self.rotation_group_size = quant_config.rotation_group_size
@@ -458,7 +466,7 @@ class ConvRotInt4OnlineLinearMethod(LazyWeightMixin, BaseInt8LinearMethod):
         qweight, scale = quantize_int4(_rotated_weight(layer, self.rotation_group_size))
         replace_parameter(layer, "weight", torch.nn.Parameter(pack_int4(qweight), requires_grad=False))
         replace_parameter(layer, "weight_scale", torch.nn.Parameter(scale.t().contiguous(), requires_grad=False))
-        self._finish_weight_processing(layer)
+        layer._already_called_process_weights_after_loading = True
 
     def apply(self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
         if layer.convrot_hadamard is not None:
@@ -471,84 +479,93 @@ class ConvRotInt4OnlineLinearMethod(LazyWeightMixin, BaseInt8LinearMethod):
         return out.reshape(*x.shape[:-1], -1)
 
 
-class ConvRotMxfp4OnlineLinearMethod(LazyWeightMixin, BaseInt8LinearMethod):
-    """Rotated block-32 MXFP4 using vLLM's device-selected linear kernel.
+class _ConvRotMxfpOnlineLinearMethod(LazyWeightMixin, BaseInt8LinearMethod):
+    """Rotated block-32 MXFP weights and activations on vLLM's device-selected kernel.
 
     ConvRot rotates the weights and activations. Weight conversion and the
-    dtype/layout required by the activation are delegated to vLLM's MXFP4
+    dtype/layout required by the activation are delegated to vLLM's MXFP
     kernel factory and the selected kernel.
     """
 
-    def __init__(self, quant_config: DiffusionConvRotMxfp4Config):
-        super().__init__(quant_config._int8)
-        self.rotation_group_size = quant_config.rotation_group_size
-        self.kernel: MxFp4LinearKernel | None = None
-
-    def process_weights_after_loading(self, layer: Module) -> None:
-        if getattr(layer, "_already_called_process_weights_after_loading", False):
-            return
-        if layer.orig_dtype != torch.bfloat16:
-            raise ValueError("convrot_mxfp4 requires bfloat16 activations")
-
-        weight = _rotated_weight(layer, self.rotation_group_size).to(torch.bfloat16).contiguous()
-        if weight.shape[-1] % 32:
-            raise ValueError(f"convrot_mxfp4 needs an input size divisible by 32, got {weight.shape[-1]}")
-
-        kernel = init_mxfp4_linear_kernel(activation_quant_key=kMxfp4Dynamic)
-        self.kernel = kernel
-        qweight, weight_scale = mxfp4_quantize(weight)
-        layer.params_dtype = layer.orig_dtype
-        replace_parameter(layer, "weight", torch.nn.Parameter(qweight, requires_grad=False))
-        replace_parameter(layer, "weight_scale", torch.nn.Parameter(weight_scale, requires_grad=False))
-        _prepare_kernel_weights(kernel, layer)
-        self._finish_weight_processing(layer)
-
-    def apply(self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
-        kernel = self.kernel
-        if kernel is None:
-            raise RuntimeError("convrot_mxfp4 linear kernel is not initialized; process weights first")
-        if layer.convrot_hadamard is not None:
-            x = rotate(x, layer.convrot_hadamard)
-        rows = x.reshape(-1, x.shape[-1]).contiguous()
-        kernel_bias = _resolve_kernel_bias(layer, bias)
-        out = kernel.apply_weights(layer, rows, kernel_bias)
-        return out.reshape(*x.shape[:-1], out.shape[-1])
-
-
-class ConvRotMxfp8OnlineLinearMethod(LazyWeightMixin, BaseInt8LinearMethod):
-    """Rotated block-32 MXFP8 using vLLM's device-selected linear kernel."""
+    method_name: str
 
     def __init__(self, quant_config: DiffusionConvRotConfig):
         super().__init__(quant_config._int8)
         self.rotation_group_size = quant_config.rotation_group_size
-        self.kernel: Mxfp8LinearKernel | None = None
+        self.kernel: MxFp4LinearKernel | Mxfp8LinearKernel | None = None
+
+    def _init_kernel(self, weight_shape: tuple[int, ...]) -> MxFp4LinearKernel | Mxfp8LinearKernel:
+        raise NotImplementedError
+
+    def _quantize(self, weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        raise NotImplementedError
+
+    def _get_kernel(self, layer: Module) -> MxFp4LinearKernel | Mxfp8LinearKernel:
+        if self.kernel is None:
+            self.kernel = self._init_kernel(tuple(layer.weight.shape))
+        return self.kernel
+
+    def _ready_to_finalize(self, layer: Module) -> bool:
+        # A kernel that replaces ``layer.bias`` must wait for the bias, which the
+        # checkpoint may still deliver to the old parameter. The loader's
+        # post-load sweep finalizes these layers instead.
+        if getattr(layer, "has_bias", False) and isinstance(self._get_kernel(layer), _BIAS_REWRITING_KERNELS):
+            return False
+        return True
 
     def process_weights_after_loading(self, layer: Module) -> None:
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
         if layer.orig_dtype != torch.bfloat16:
-            raise ValueError("convrot_mxfp8 requires bfloat16 activations")
+            raise ValueError(f"{self.method_name} requires bfloat16 activations")
 
         weight = _rotated_weight(layer, self.rotation_group_size).to(torch.bfloat16).contiguous()
         if weight.shape[-1] % 32:
-            raise ValueError(f"convrot_mxfp8 needs an input size divisible by 32, got {weight.shape[-1]}")
+            raise ValueError(f"{self.method_name} needs an input size divisible by 32, got {weight.shape[-1]}")
 
-        kernel = init_mxfp8_linear_kernel(weight_shape=tuple(weight.shape))
-        self.kernel = kernel
-        qweight, weight_scale = mxfp8_e4m3_quantize(weight)
+        kernel = self._get_kernel(layer)
+        qweight, weight_scale = self._quantize(weight)
         layer.params_dtype = layer.orig_dtype
         replace_parameter(layer, "weight", torch.nn.Parameter(qweight, requires_grad=False))
         replace_parameter(layer, "weight_scale", torch.nn.Parameter(weight_scale, requires_grad=False))
         _prepare_kernel_weights(kernel, layer)
-        self._finish_weight_processing(layer)
+        layer._already_called_process_weights_after_loading = True
+        # Deferred layers are finalized by the post-load sweep, not the weight
+        # loader, so they return to host here.
+        if self._offload_after_quant:
+            layer.to("cpu")
 
     def apply(self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
         kernel = self.kernel
         if kernel is None:
-            raise RuntimeError("convrot_mxfp8 linear kernel is not initialized; process weights first")
+            raise RuntimeError(f"{self.method_name} linear kernel is not initialized; process weights first")
         if layer.convrot_hadamard is not None:
             x = rotate(x, layer.convrot_hadamard)
         rows = x.reshape(-1, x.shape[-1]).contiguous()
         kernel_bias = _resolve_kernel_bias(layer, bias)
         out = kernel.apply_weights(layer, rows, kernel_bias)
         return out.reshape(*x.shape[:-1], out.shape[-1])
+
+
+class ConvRotMxfp4OnlineLinearMethod(_ConvRotMxfpOnlineLinearMethod):
+    """Rotated block-32 MXFP4 (E2M1 values, one E8M0 scale per 32 inputs)."""
+
+    method_name = "convrot_mxfp4"
+
+    def _init_kernel(self, weight_shape: tuple[int, ...]) -> MxFp4LinearKernel:
+        return init_mxfp4_linear_kernel(activation_quant_key=kMxfp4Dynamic)
+
+    def _quantize(self, weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return mxfp4_quantize(weight)
+
+
+class ConvRotMxfp8OnlineLinearMethod(_ConvRotMxfpOnlineLinearMethod):
+    """Rotated block-32 MXFP8 (E4M3 values, one E8M0 scale per 32 inputs)."""
+
+    method_name = "convrot_mxfp8"
+
+    def _init_kernel(self, weight_shape: tuple[int, ...]) -> Mxfp8LinearKernel:
+        return init_mxfp8_linear_kernel(weight_shape=weight_shape)
+
+    def _quantize(self, weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return mxfp8_e4m3_quantize(weight)
