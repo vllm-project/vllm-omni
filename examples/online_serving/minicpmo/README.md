@@ -280,12 +280,12 @@ raw `token_ids` and the same ids decoded with special tokens kept:
   any window replacement, with `session`, `request`, `epoch`, `seq`, `units`
   and `force_listen`. `carried_terminator` names the previous unit's
   terminator that was fed back in; it is not a token this unit generated.
-- `direction=output kind=unit`: one complete unit as the model generated it,
-  up to and including its terminator, before it becomes protocol events.
-  `offset` is the unit's position in the request's cumulative output, so a
-  unit is logged once.
-- `direction=output kind=delta` (speech deployments): the tokens one step
-  generated, never the cumulative list.
+- `direction=output kind=unit`: one complete Stage0 unit as the model
+  generated it, up to and including its terminator, before it becomes protocol
+  events or hands off to the Talker. `offset` is the unit's position in the
+  request's cumulative output, so both thinker-only and speech deployments log
+  each unit once. (`kind=unterminated` if Stage0 stops without a unit
+  terminator.)
 
 A run of one audio or vision placeholder id is written once as `ID×N` /
 `<TEXT×N>`; nothing is dropped. A listen produced by server buffering or VAD is

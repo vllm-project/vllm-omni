@@ -22,6 +22,7 @@ from vllm_omni.engine.duplex.token_log import (
     format_token_record,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane import MiniCPMO45DataPlaneSession
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -250,14 +251,71 @@ def test_buffering_listen_has_no_model_output_record(records: list[str]) -> None
     assert decoder.calls == 0
 
 
-def test_speech_path_logs_the_step_delta_not_the_cumulative_list(records: list[str]) -> None:
+def _plugin(*, config: TokenLogConfig | None, decoder: _Decoder) -> MiniCPMO45DuplexPlugin:
+    plugin = MiniCPMO45DuplexPlugin(lambda *args: "pcm")
+    plugin.data_plane.thinker_only = False
+    plugin.data_plane.token_log = config
+    plugin.data_plane.token_decode = decoder.plain
+    return plugin
+
+
+def _decide(
+    plugin: MiniCPMO45DuplexPlugin,
+    output: SimpleNamespace,
+    *,
+    stage_id: int = 0,
+    final_stage_id: int = 2,
+    segment_finished: bool = True,
+    turn_id: int | None = 0,
+):
+    streaming_context = (
+        SimpleNamespace(bridge_states={"duplex": {"model_turn_id": turn_id}}) if turn_id is not None else None
+    )
+    return plugin.decide_output(
+        stage_id=stage_id,
+        final_stage_id=final_stage_id,
+        segment_finished=segment_finished,
+        segment_token_ids=(),
+        segment_output_metadata={},
+        output=output,
+        streaming_context=streaming_context,
+    )
+
+
+def test_speech_path_logs_each_listen_and_speaking_unit_once_from_cumulative_output(records: list[str]) -> None:
     decoder = _Decoder()
-    plane = _plane(thinker_only=False, config=TokenLogConfig(max_ids=0), decoder=decoder)
-    output = _snapshot([SPEAK, TEXT])
-    output.outputs[0].token_ids = [TEXT]  # this step generated one token; the list so far has two
-    _project(plane, output)
-    assert [_token_ids(line) for line in records] == [[TEXT]]
-    assert "kind=delta" in records[0] and "finished=false" in records[0]
+    plugin = _plugin(config=TokenLogConfig(max_ids=0), decoder=decoder)
+
+    # Real Stage0 snapshots grow cumulatively across both listen and speaking units.
+    listen_1 = _snapshot([LISTEN])
+    decision_1 = _decide(plugin, listen_1, turn_id=0)
+    assert decision_1 is not None
+    # A direct listen decision also reaches project_output; it must not log a second time.
+    _project(plugin.data_plane, listen_1)
+
+    listen_2 = _snapshot([LISTEN, LISTEN])
+    assert _decide(plugin, listen_2, turn_id=0) is not None
+
+    # Speaking units return decision=None and hand off to Talker, bypassing project_output.
+    speak_1 = _snapshot([LISTEN, LISTEN, SPEAK, TEXT, CHUNK_EOS])
+    assert _decide(plugin, speak_1, turn_id=0) is None
+
+    # A speaking unit closed by <|turn_eos|><|listen|> also hands off to Talker.
+    speak_2 = _snapshot([LISTEN, LISTEN, SPEAK, TEXT, CHUNK_EOS, SPEAK, TEXT, TURN_EOS, LISTEN])
+    assert _decide(plugin, speak_2, turn_id=0) is None
+
+    # Downstream stage outputs (e.g. Talker stage_id=1) must not emit Stage0 token records.
+    assert _decide(plugin, _snapshot([999, CHUNK_EOS]), stage_id=1, final_stage_id=2, turn_id=0) is None
+
+    assert [_token_ids(line) for line in records] == [
+        [LISTEN],
+        [LISTEN],
+        [SPEAK, TEXT, CHUNK_EOS],
+        [SPEAK, TEXT, TURN_EOS, LISTEN],
+    ]
+    assert all("direction=output kind=unit" in line for line in records)
+    assert all("session=session " in line and "stage=0 " in line and "turn=0 " in line for line in records)
+    assert [line.split("offset=", 1)[1].split(" ", 1)[0] for line in records] == ["0", "1", "2", "5"]
 
 
 # ---- disabled: no records and no decoding work ----
@@ -272,5 +330,8 @@ def test_disabled_logs_nothing_and_never_decodes(records: list[str]) -> None:
         plane = _plane(thinker_only=thinker_only, config=None, decoder=decoder)
         _project(plane, _snapshot([SPEAK, TEXT, CHUNK_EOS], finished=True))
         _project(plane, _snapshot([LISTEN], finished=True))
+    plugin = _plugin(config=None, decoder=decoder)
+    _decide(plugin, _snapshot([LISTEN]))
+    _decide(plugin, _snapshot([LISTEN, SPEAK, TEXT, CHUNK_EOS]))
     assert records == []
     assert decoder.calls == 0

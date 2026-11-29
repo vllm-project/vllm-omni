@@ -3,9 +3,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import overload
 
 import numpy as np
 from tokenizers import Tokenizer
@@ -68,6 +67,8 @@ class _RequestState:
     stage0_decoder: DecodeStream | None = None
     #: A skipped stale snapshot ended inside a unit; drop the rest of it up to its terminator.
     stage0_skip_open_unit: bool = False
+    #: Cumulative Stage0 offset past the last unit the token log recorded.
+    token_log_offset: int = 0
     eos_cursors: dict[int | None, _EOSCursor] = field(default_factory=dict)
 
     def eos_cursor(self, stage_id: int | None) -> _EOSCursor:
@@ -220,15 +221,6 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             eos_cursor = request_state.eos_cursor(coerce_int(getattr(output, "stage_id", None)))
         eos_scan_ids = [] if self.thinker_only else self._unscanned_token_ids(eos_cursor, completion)
         stale = context.auto_responds and (stale_turn or stale_epoch)
-        if self.token_log is not None and not self.thinker_only:
-            self._log_output_delta(
-                request_id,
-                completion,
-                mm_output,
-                output_turn_id,
-                finished=bool(getattr(output, "finished", False)),
-                stale=stale,
-            )
         if self.thinker_only:
             # No TTS stage reports segment or turn ends, and the latent is not audio.
             if request_state is not None:
@@ -641,6 +633,14 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         if text_input and context.model_turn_id is not None:
             turn_id = context.model_turn_id
         special_token_ids = _special_token_ids(mm_output)
+        if self.token_log is not None:
+            self.log_stage0_units(
+                request_id=request_id,
+                completion=completion,
+                special_token_ids=special_token_ids,
+                turn=turn_id,
+                finished=finished,
+            )
         listen_id = special_token_ids.get("listen_token_id")
         turn_eos_id = special_token_ids.get("turn_eos_token_id")
         terminators = {
@@ -667,10 +667,6 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                 text_parts.append(decoded_text[index])
             if token_id not in terminators:
                 continue
-            if self.token_log is not None:
-                self._log_output_unit(
-                    "unit", request_id, new_token_ids[unit_start : index + 1], turn=turn_id, start=start + unit_start
-                )
             if text_parts:
                 yield make_result(is_listen=False, text="".join(text_parts), end_of_turn=False, model_turn_id=turn_id)
                 text_parts.clear()
@@ -697,10 +693,6 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         # A resumable stop leaves ``finished`` false and sets finish_reason. An
         # unterminated tail (e.g. a length cap) fails, even if it holds turn_eos.
         if (finished or getattr(completion, "finish_reason", None) is not None) and unit_start < len(new_token_ids):
-            if self.token_log is not None:
-                self._log_output_unit(
-                    "unterminated", request_id, new_token_ids[unit_start:], turn=turn_id, start=start + unit_start
-                )
             unit_start = len(new_token_ids)
             yield make_result(
                 error_code="runtime_data_plane_unterminated_unit",
@@ -711,8 +703,75 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             )
         request_state.stage0_consumed_tokens = start + unit_start
 
+    def log_stage0_units(
+        self,
+        *,
+        request_id: object,
+        completion: object,
+        special_token_ids: Mapping[str, int],
+        turn: int | None = None,
+        fallback_token_ids: Sequence[int] = (),
+        finished: bool = False,
+    ) -> None:
+        """Record complete Stage0 units from a cumulative snapshot, advancing a per-request cursor.
+
+        Called from ``decide_output`` on multi-stage (speech) deployments and from
+        ``_project_stage0_text`` on thinker-only deployments. Both paths receive the
+        request's cumulative Stage0 output, so slicing from ``token_log_offset`` and
+        stopping at each unit terminator logs every unit once without duplication.
+        """
+        config = self.token_log
+        if config is None:
+            return
+        req_id = request_id if isinstance(request_id, str) and request_id else None
+        request_state = self._requests.setdefault(req_id, _RequestState()) if req_id is not None else None
+        start = request_state.token_log_offset if request_state is not None else 0
+        snapshot_len, new_token_ids = _stage0_snapshot_ids(completion, start)
+        if not snapshot_len and fallback_token_ids:
+            snapshot_len, new_token_ids = _token_ids_from(fallback_token_ids, start)
+        if not new_token_ids:
+            return
+        listen_id = special_token_ids.get("listen_token_id")
+        turn_eos_id = special_token_ids.get("turn_eos_token_id")
+        terminators = {
+            token_id
+            for token_id in (
+                listen_id,
+                special_token_ids.get("chunk_eos_token_id"),
+                special_token_ids.get("chunk_tts_eos_token_id"),
+            )
+            if token_id is not None
+        }
+        unit_start = 0
+        current_turn = turn
+        for index, token_id in enumerate(new_token_ids):
+            if token_id not in terminators:
+                continue
+            self._log_output_unit(
+                "unit",
+                req_id,
+                new_token_ids[unit_start : index + 1],
+                turn=current_turn,
+                start=start + unit_start,
+            )
+            ends_turn = index > unit_start and turn_eos_id is not None and new_token_ids[index - 1] == turn_eos_id
+            unit_start = index + 1
+            if ends_turn and current_turn is not None:
+                current_turn += 1
+        if (finished or getattr(completion, "finish_reason", None) is not None) and unit_start < len(new_token_ids):
+            self._log_output_unit(
+                "unterminated",
+                req_id,
+                new_token_ids[unit_start:],
+                turn=current_turn,
+                start=start + unit_start,
+            )
+            unit_start = len(new_token_ids)
+        if request_state is not None:
+            request_state.token_log_offset = start + unit_start
+
     def _log_output_unit(
-        self, kind: str, request_id: str | None, token_ids: list[int], *, turn: int, start: int
+        self, kind: str, request_id: str | None, token_ids: list[int], *, turn: int | None, start: int
     ) -> None:
         """Record one complete Stage0 unit as the model generated it, before protocol events hide its tokens.
 
@@ -735,39 +794,6 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                 "turn": turn,
                 "offset": start,
                 "source": "model",
-            },
-        )
-
-    def _log_output_delta(
-        self,
-        request_id: str | None,
-        completion: object,
-        mm_output: Mapping[str, object],
-        turn: int | None,
-        *,
-        finished: bool,
-        stale: bool,
-    ) -> None:
-        """Record the tokens one speech-path step generated; only this step's delta, never the cumulative list."""
-        config = self.token_log
-        token_ids = _coerce_int_list(getattr(completion, "token_ids", None)) if config is not None else []
-        if config is None or not token_ids:
-            return
-        log_token_record(
-            direction="output",
-            kind="delta",
-            token_ids=token_ids,
-            decode=self.token_decode or _no_decoder,
-            config=config,
-            fields={
-                "session": duplex_session_id_from_request_id(request_id),
-                "request": request_id,
-                "stage": 0,
-                "turn": turn,
-                "source": "model",
-                "finished": finished,
-                "force_listen": _bool_metadata(mm_output, ("force_listen",), default=None),
-                "stale": stale or None,
             },
         )
 
@@ -1065,20 +1091,12 @@ def is_last_tts_chunk(mm_output: dict[str, object]) -> bool:
     return _bool_metadata(mm_output, ("tts_is_last_chunk",), default=False)
 
 
-@overload
-def _bool_metadata(mm_output: dict[str, object], names: tuple[str, ...], *, default: bool) -> bool: ...
-
-
-@overload
-def _bool_metadata(mm_output: dict[str, object], names: tuple[str, ...], *, default: None) -> bool | None: ...
-
-
 def _bool_metadata(
     mm_output: dict[str, object],
     names: tuple[str, ...],
     *,
-    default: bool | None,
-) -> bool | None:
+    default: bool,
+) -> bool:
     def coerce(value: object) -> bool | None:
         if value is None:
             return None

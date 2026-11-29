@@ -61,6 +61,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.capabilities import (
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane import (
     MiniCPMO45DataPlaneSession,
     is_last_tts_chunk,
+    output_turn_id_from_metadata,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.input import MiniCPMO45PcmAppendBuffer
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
@@ -464,6 +465,24 @@ def _special_token_decoder(tokenizer: PreTrainedTokenizerBase | None) -> Callabl
         return tokenizer.decode(token_ids, skip_special_tokens=False)
 
     return decode
+
+
+def _decide_output_turn_id(
+    output_metadata: dict[str, object],
+    segment_output_metadata: dict[str, object],
+    streaming_context: object | None,
+) -> int | None:
+    turn_id = output_turn_id_from_metadata(output_metadata)
+    if turn_id is not None:
+        return turn_id
+    turn_id = output_turn_id_from_metadata(segment_output_metadata)
+    if turn_id is not None:
+        return turn_id
+    bridge_states = getattr(streaming_context, "bridge_states", None)
+    duplex_state = bridge_states.get("duplex") if isinstance(bridge_states, dict) else None
+    if isinstance(duplex_state, dict):
+        return _coerce_int(duplex_state.get("model_turn_id", duplex_state.get("turn_id")))
+    return None
 
 
 def _load_tokenizer(model_config: ModelConfig | None) -> PreTrainedTokenizerBase | None:
@@ -919,6 +938,15 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         output_metadata = _multimodal_output(output, completion)
         special_token_ids = _special_token_ids(segment_output_metadata)
         special_token_ids.update(_special_token_ids(output_metadata))
+        if stage_id == 0 and self.data_plane.token_log is not None:
+            self.data_plane.log_stage0_units(
+                request_id=getattr(output, "request_id", None),
+                completion=completion,
+                special_token_ids=special_token_ids,
+                turn=_decide_output_turn_id(output_metadata, segment_output_metadata, streaming_context),
+                fallback_token_ids=segment_token_ids,
+                finished=bool(getattr(output, "finished", False)),
+            )
         listen_id = special_token_ids.get("listen_token_id")
         if listen_id is None:
             return None
