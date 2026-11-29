@@ -829,12 +829,12 @@ steps:
 # TCP/RDMA connector and native NIXL). The CUDA IPC weight-sharing tests in
 # those jobs stay CUDA-only: the feature itself requires NVIDIA CUDA, and its
 # modules skip at import on ROCm, so select omni_connectors/ only.
-# Non-blocking until burn-in.
+# Blocking after five consecutive green READY runs each.
 - label: "ROCm · Distributed Test · 1-GPU"
   agent_pool: mi300_1
   depends_on: amd-build
   mirror_hardwares: [amdproduction]
-  grade: NonBlocking
+  grade: Blocking
   timeout_in_minutes: 30
   env:
     ROCM_DIFFUSION_RUN_LEVEL: core_model
@@ -855,7 +855,7 @@ steps:
   agent_pool: mi300_2
   depends_on: amd-build
   mirror_hardwares: [amdproduction]
-  grade: NonBlocking
+  grade: Blocking
   timeout_in_minutes: 30
   env:
     ROCM_DIFFUSION_RUN_LEVEL: core_model
@@ -1014,7 +1014,7 @@ steps:
     # The inner timeout leaves five minutes for teardown verification and
     # artifact generation before the Buildkite step timeout.
     - >-
-      bash .buildkite/amd/scripts/assert-pytest-collection.sh 3
+      bash .buildkite/amd/scripts/assert-pytest-collection.sh 4
       tests/entrypoints/
       -m 'core_model and rocm and MI325 and not nvidia_only and not
       (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)'
@@ -1045,9 +1045,9 @@ steps:
       suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
       tests = sum(int(suite.attrib.get("tests", "0")) for suite in suites)
       skipped = sum(int(suite.attrib.get("skipped", "0")) for suite in suites)
-      if tests != 3 or skipped != 0:
+      if tests != 4 or skipped != 0:
           print(
-              f"Expected exactly 3 executed entrypoint GPU tests; "
+              f"Expected exactly 4 executed entrypoint GPU tests; "
               f"reported tests={tests}, skipped={skipped}.",
               file=sys.stderr,
           )
