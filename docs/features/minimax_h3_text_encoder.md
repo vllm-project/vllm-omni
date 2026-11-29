@@ -1,18 +1,21 @@
 # Run MiniMax H3 text encoder by using Independent Stage Execution
 
 ## 1. Deploy the frontend
-Download MiniMax-H3 and use MiniMax-H3/FL2VA for running H3 text encoder
-```
+
+Download MiniMax-H3 and use its `FL2VA` checkpoint to run the H3 text encoder.
+Replace `/path/to/MiniMax-H3/FL2VA` below with the local checkpoint path.
+
+```bash
 export VLLM_OMNI_ENABLE_RUN_ENDPOINT=1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export VLLM_OMNI_VIDEO_SYNC_TIMEOUT=1800
 export VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=3600
 
-vllm serve /MiniMax-H3/FL2VA \
+vllm serve /path/to/MiniMax-H3/FL2VA \
   --trust-remote-code \
   --no-async-chunk \
   --stage-id none \
-  --deploy-config [minimax_h3_so_only.yaml](../../vllm_omni/deploy/minimax_h3_so_only.yaml)/MiniMax-H3/xubo/encoder-only.yaml \
+  --deploy-config vllm_omni/deploy/minimax_h3_so_only.yaml \
   --omni-master-address 127.0.0.1 \
   --omni-master-port 21212 \
   --init-timeout 7200 \
@@ -31,13 +34,13 @@ Wait until you see logs indicating that the addresses for remote stages have bee
 
 ## 2. Deploy the MiniMax-H3 text encoder
 
-```
-vllm serve /MiniMax-H3/FL2VA \
+```bash
+vllm serve /path/to/MiniMax-H3/FL2VA \
   --omni \
   --trust-remote-code \
   --no-async-chunk \
   --stage-id 0 \
-  --deploy-config [minimax_h3_so_only.yaml](../../vllm_omni/deploy/minimax_h3_so_only.yaml)/MiniMax-H3/xubo/encoder-only.yaml \
+  --deploy-config vllm_omni/deploy/minimax_h3_so_only.yaml \
   --task-type fl2va \
   --headless \
   --omni-master-address 127.0.0.1 --omni-master-port 21212 \
@@ -45,8 +48,9 @@ vllm serve /MiniMax-H3/FL2VA \
   --text-encoder-tp-size 2
 ```
 
-## 3.Send request to /v1/run
-```
+## 3. Send request to /v1/run
+
+```bash
  time curl --location --request POST 'http://localhost:8000/v1/run'   --header 'Content-Type: application/json'   --data-raw '{
     "stage_id": 0,
     "stage_input": {
