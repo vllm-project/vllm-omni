@@ -75,8 +75,9 @@ def _partition_params() -> OmniServerParams:
             "--stage-overrides",
             '{"0": {"enforce_eager": true}, "1": {"enforce_eager": true}}',
         ],
-        # A cold B200 nightly (#10660, build #20135) spent 664 s downloading
-        # weights, ~710 s loading, then a silent DLO shard-and-pin phase and
+        # A cold B200 nightly (#10660, build #20135) took ~12 minutes to
+        # download and load the weights (664 s of it downloading), then
+        # logged nothing for ~18 minutes after the DLO mmap realization and
         # hit the previous 1800 s cap mid-work. Match the 60-minute engine
         # budget the official-reference accuracy test already uses for the
         # same class of cold multi-stage load, and its 65-minute fixture
