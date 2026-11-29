@@ -12,7 +12,7 @@ from PIL import Image
 from vllm import SamplingParams
 
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
-from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
+from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
 from vllm_omni.engine.duplex.session.context_ledger import DuplexContextLedger, DuplexSourceRef
 from vllm_omni.engine.duplex.session.history_snapshot import DuplexHistorySnapshot
 from vllm_omni.model_executor.models.qwen3_omni.duplex.context_budget import CONTEXT_OMITTED, CONTEXT_SOURCES
@@ -279,7 +279,7 @@ def test_mandatory_media_expansion_is_counted_at_exact_final_prompt_boundary(
         assert "Describe what you hear and see." in exact["prompt"]
     if kind in ("image", "mixed"):
         np.testing.assert_array_equal(np.asarray(exact["multi_modal_data"]["image"][0]), np.asarray(image))
-    with pytest.raises(DuplexRuntimeConfigError) as error:
+    with pytest.raises(DuplexInputCapacityError) as error:
         _plan(_plugin(processor, limit=count + 63), messages, runtime=runtime, payload=payload)
     assert error.value.code == "context_budget_exceeded"
 
@@ -296,7 +296,7 @@ def test_budget_matches_engine_preprocessing_for_non_hop_aligned_audio(processor
     exact = _plan(_plugin(processor, limit=expected + 64), messages, payload=payload).prompt
     assert _engine_tokens(engine_processor, exact) + 64 == expected + 64
     np.testing.assert_array_equal(exact["multi_modal_data"]["audio"][0][0], audio)
-    with pytest.raises(DuplexRuntimeConfigError) as error:
+    with pytest.raises(DuplexInputCapacityError) as error:
         _plan(_plugin(processor, limit=expected + 63), messages, payload=payload)
     assert error.value.code == "context_budget_exceeded"
 
@@ -357,7 +357,7 @@ def test_mandatory_context_and_complete_turns_survive_real_token_boundary(proces
     if pending_tool:
         assert "question 0" in selected["prompt"] and "answer 0" in selected["prompt"]
         assert selected["prompt"].count("Unique pending result") == 1
-    with pytest.raises(DuplexRuntimeConfigError) as error:
+    with pytest.raises(DuplexInputCapacityError) as error:
         _plan(_plugin(processor, limit=count + 63), messages, context=context)
     assert error.value.code == "context_budget_exceeded"
 
