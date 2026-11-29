@@ -14,10 +14,16 @@ from vllm import SamplingParams
 from vllm.config import ModelConfig, MultiModalConfig
 
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
+from vllm_omni.engine.duplex.config import DuplexSessionConfig
 from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
 from vllm_omni.engine.duplex.session.context_ledger import DuplexContextLedger, DuplexSourceRef
 from vllm_omni.engine.duplex.session.history_snapshot import DuplexHistorySnapshot
-from vllm_omni.model_executor.models.qwen3_omni.duplex.context_budget import CONTEXT_OMITTED, CONTEXT_SOURCES
+from vllm_omni.model_executor.models.qwen3_omni.duplex.context_budget import (
+    CONTEXT_OMITTED,
+    CONTEXT_SOURCES,
+    CONTEXT_TOOL_INPUT,
+    CONTEXT_TOOL_SOURCES,
+)
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -210,6 +216,53 @@ def test_tool_anchor_retention_follows_history_policy(processor, policy, history
     plugin = _plugin(processor, policy=policy, history_policy=history_policy)
     prompt = _plan(plugin, messages, runtime=runtime).prompt
     assert prompt["_qwen_call_anchors"] == expected_anchors
+
+
+def test_tool_sources_survive_retry_and_retire_on_commit(processor):
+    plugin = _plugin(processor)
+    config = DuplexSessionConfig(model="qwen")
+    refs = (DuplexSourceRef(100, 1),)
+    runtime = plugin.note_published_function_call({CONTEXT_TOOL_INPUT: refs}, call_id="pending", history_len=1)
+    messages = _history(0)
+    for index in range(4):
+        call_id = f"call-{index}"
+        runtime = plugin.note_published_function_call(runtime, call_id=call_id, history_len=1)
+        item = {"call_id": call_id, "name": "lookup", "arguments": "{}", "output": "ok"}
+        runtime = plugin.runtime_config_for_function_output(config, runtime, item)
+        prompt = _plan(plugin, messages, runtime=runtime, context=plugin.extra_prompt_config(runtime)).prompt
+        updated = {**runtime, **plugin.runtime_patch_for_submitted_prompt(prompt)}
+        runtime = plugin.reconcile_submitted_runtime(runtime, updated) or updated
+        runtime = plugin.bind_inflight_response(runtime, response_id="response")
+        assert runtime[CONTEXT_TOOL_SOURCES] == {"pending": refs, call_id: refs}
+        assert plugin.runtime_config_after_response(runtime, committed=False, awaiting_playback=True) is None
+        if index == 0:
+            runtime = plugin.runtime_config_after_response(runtime, committed=False, response_id="response")
+            assert runtime[CONTEXT_TOOL_SOURCES] == {"pending": refs, call_id: refs}
+            assert plugin.has_pending_tool_followup(runtime)
+        runtime = plugin.runtime_config_after_response(runtime, committed=True, response_id="response")
+        assert runtime[CONTEXT_TOOL_SOURCES] == {"pending": refs}
+
+
+def test_expiring_tool_sources_preserves_calls_received_during_submission(processor):
+    plugin = _plugin(processor)
+    # Every old anchor falls outside the captured history. More expire at once
+    # than fit in the bounded list used to reject late results.
+    runtime = {CONTEXT_TOOL_INPUT: (DuplexSourceRef(10, 1),)}
+    for index in range(70):
+        runtime = plugin.note_published_function_call(runtime, call_id=f"old-{index}", history_len=1)
+    prompt = _plan(plugin, _history(0), runtime=runtime).prompt
+    patch = plugin.runtime_patch_for_submitted_prompt(prompt)
+    live = plugin.runtime_config_for_function_output(
+        DuplexSessionConfig(model="qwen"),
+        runtime,
+        {"call_id": "old-0", "name": "lookup", "arguments": "{}", "output": "ok"},
+    )
+    live = plugin.note_published_function_call(live, call_id="new", history_len=2)
+    updated = {**live, **patch}
+    result = plugin.reconcile_submitted_runtime(live, updated) or updated
+    assert set(result["qwen_call_anchors"]) == {"new"}
+    assert set(result[CONTEXT_TOOL_SOURCES]) == {"old-0", "new"}
+    assert len(live[CONTEXT_TOOL_SOURCES]) == 71
 
 
 @pytest.mark.parametrize(
