@@ -70,6 +70,10 @@ def _supports_cuda_sm103(device: torch.device) -> bool:
     return _supports_cuda_capability(device, 103)
 
 
+def _supports_cuda_sm120(device: torch.device) -> bool:
+    return _supports_cuda_capability(device, 120)
+
+
 def _supports_rocm_gfx12(device: torch.device) -> bool:
     if (
         not HAS_TRITON
@@ -104,6 +108,11 @@ H3_VAE_OPERATOR_TABLE: tuple[H3VAEOperatorSet, ...] = (
     ),
     H3VAEOperatorSet(
         supports=_supports_cuda_sm103,
+        qk_norm_rope=try_qk_norm_rope_exact,
+        scaled_residual=try_scaled_residual_exact,
+    ),
+    H3VAEOperatorSet(
+        supports=_supports_cuda_sm120,
         qk_norm_rope=try_qk_norm_rope_exact,
         scaled_residual=try_scaled_residual_exact,
     ),
