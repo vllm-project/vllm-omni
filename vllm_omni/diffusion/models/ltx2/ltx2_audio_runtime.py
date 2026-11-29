@@ -9,7 +9,6 @@ import copy
 import math
 import os
 from collections.abc import Iterable
-from contextlib import nullcontext
 from dataclasses import replace
 from typing import ClassVar
 
@@ -22,6 +21,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
 from vllm_omni.diffusion.compile import regionally_compile
+from vllm_omni.diffusion.cuda_graph import GraphedForward, clone_static
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.parallel_state import (
@@ -46,7 +46,7 @@ from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPi
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 
 from . import ltx2_latents as latent_ops
-from .ltx2_audio_cuda_graph import LTX2AudioCUDAGraphConfig, LTX2AudioCUDAGraphRunner
+from .ltx2_audio_cuda_graph import LTX2AudioCUDAGraphConfig, LTX2AudioGraphForward
 from .ltx2_audio_transformer import LTX2AudioStaticConditioning
 from .ltx2_components import (
     LTXComponentProfile,
@@ -293,9 +293,10 @@ class LTXAudioRuntime(
         super().__init__()
         initialize_audio_pipeline_components(self, od_config)
         self.audio_graph_runner = (
-            LTX2AudioCUDAGraphRunner(
-                self.transformer,
-                max_graphs=self._audio_cuda_graph_config.max_entries,
+            GraphedForward(
+                LTX2AudioGraphForward(self.transformer),
+                name="LTX2 audio Transformer",
+                max_entries=self._audio_cuda_graph_config.max_entries,
                 device=self.device,
             )
             if use_audio_graph
@@ -347,13 +348,14 @@ class LTXAudioRuntime(
             logger.warning("LTX2 audio compile failed; using eager CUDA Graph: %s", exc)
             return
         finally:
-            runner.transformer = self.transformer
+            runner.module.transformer = self.transformer
 
         def restore_eager() -> None:
             for module, forward in eager_forwards:
                 module.forward = forward
 
-        runner.restore_eager = restore_eager
+        runner.module.restore_eager = restore_eager
+        runner.module.compile_warmup_pending = True
         logger.info(
             "LTX2 audio CUDA Graph enabled (compiled, max_entries=%d)",
             self._audio_cuda_graph_config.max_entries,
@@ -362,6 +364,8 @@ class LTXAudioRuntime(
     def release_captured_graphs(self) -> None:
         """Synchronously release captured audio graphs while retaining the runner."""
         if self.audio_graph_runner is not None:
+            if self.audio_graph_runner.num_graphs:
+                torch.accelerator.synchronize(self.device)
             self.audio_graph_runner.clear()
 
     @property
@@ -645,28 +649,17 @@ class LTXAudioRuntime(
         )
         perturbation_mask = perturbations.get("audio_self_attention_mask")
         stg_blocks = perturbations.get("audio_self_attention_blocks")
-        audio_graph_runner = getattr(self, "audio_graph_runner", None)
-        graph_request_scope = audio_graph_runner.request_scope() if audio_graph_runner is not None else nullcontext()
-
-        with graph_request_scope, self.progress_bar(total=len(timesteps)) as progress_bar:
+        with self.progress_bar(total=len(timesteps)) as progress_bar:
             for index, timestep in enumerate(timesteps):
                 if self.interrupt:
                     continue
-                if audio_graph_runner is None:
-                    model_input = _repeat_batch(audio_latents, model_pass_count).to(model_dtype)
-                    model_input_repeats = 1
-                else:
-                    # Broadcast directly into the graph's CFG-sized static
-                    # input buffer instead of materializing a repeated tensor.
-                    model_input = audio_latents.to(model_dtype)
-                    model_input_repeats = model_pass_count
+                model_input = _repeat_batch(audio_latents, model_pass_count).to(model_dtype)
                 model_batch_size = encoder_hidden_states.shape[0]
                 expanded_timestep = timestep.expand(model_batch_size)
                 model_timestep = expanded_timestep[:, None].expand(-1, model_input.shape[1])
                 model_sigma = audio_scheduler.sigmas[index].expand(model_batch_size)
                 velocity = self._run_audio_transformer(
                     audio_hidden_states=model_input,
-                    audio_hidden_states_repeats=model_input_repeats,
                     audio_encoder_hidden_states=encoder_hidden_states,
                     audio_timestep=model_timestep,
                     audio_sigma=model_sigma,
@@ -676,11 +669,6 @@ class LTXAudioRuntime(
                     audio_static_conditioning=audio_static_conditioning,
                 )
                 if guidance_parallel_ready:
-                    # Guidance collectives may consume their inputs on a
-                    # communication stream after this Python call returns. Do
-                    # not expose graph-owned output storage across that stream.
-                    if audio_graph_runner is not None:
-                        velocity = velocity.clone()
                     local_slots = velocity.chunk(model_pass_count)
                     group = get_guidance_parallel_group()
                     gathered_slots = [group.all_gather(value, separate_tensors=True) for value in local_slots]
@@ -713,7 +701,6 @@ class LTXAudioRuntime(
         self,
         *,
         audio_hidden_states: torch.Tensor,
-        audio_hidden_states_repeats: int = 1,
         audio_encoder_hidden_states: torch.Tensor,
         audio_timestep: torch.Tensor,
         audio_sigma: torch.Tensor,
@@ -722,22 +709,7 @@ class LTXAudioRuntime(
         stg_blocks,
         audio_static_conditioning: LTX2AudioStaticConditioning | None,
     ) -> torch.Tensor:
-        """Run one normalized audio Transformer invocation eagerly or by graph."""
-        audio_graph_runner = getattr(self, "audio_graph_runner", None)
-        if audio_graph_runner is not None:
-            return audio_graph_runner(
-                audio_hidden_states=audio_hidden_states,
-                audio_hidden_states_repeats=audio_hidden_states_repeats,
-                audio_encoder_hidden_states=audio_encoder_hidden_states,
-                audio_timestep=audio_timestep,
-                audio_sigma=audio_sigma,
-                audio_coords=audio_coords,
-                audio_attention_mask=None,
-                perturbation_mask=perturbation_mask,
-                stg_blocks=stg_blocks,
-                audio_static_conditioning=audio_static_conditioning,
-            )
-
+        """Run one normalized audio Transformer invocation."""
         attention_kwargs = {}
         if perturbation_mask is not None:
             attention_kwargs["ltx_perturbation_kwargs"] = {
@@ -745,11 +717,17 @@ class LTXAudioRuntime(
                 "audio_self_attention_blocks": stg_blocks,
             }
         transformer_kwargs = {}
+        runner = getattr(self, "audio_graph_runner", None)
+        forward = self.transformer if runner is None else runner
         if audio_static_conditioning is not None:
-            transformer_kwargs["audio_static_conditioning"] = audio_static_conditioning
-        if audio_hidden_states_repeats != 1:
-            audio_hidden_states = _repeat_batch(audio_hidden_states, audio_hidden_states_repeats)
-        return self.transformer(
+            if runner is None:
+                transformer_kwargs["audio_static_conditioning"] = audio_static_conditioning
+            else:
+                # Only tensor containers can be refreshed by GraphedForward.
+                audio_encoder_hidden_states = audio_static_conditioning.encoder_hidden_states
+                transformer_kwargs["rotary_emb"] = audio_static_conditioning.rotary_emb
+                audio_coords = None
+        forward_kwargs = dict(
             audio_hidden_states=audio_hidden_states,
             audio_encoder_hidden_states=audio_encoder_hidden_states,
             audio_timestep=audio_timestep,
@@ -759,6 +737,12 @@ class LTXAudioRuntime(
             attention_kwargs=attention_kwargs,
             **transformer_kwargs,
         )
+        if runner is not None and runner.module.compile_warmup_pending:
+            # Lazy compilation may synchronize CUDA. Finish it before the
+            # graph runner checks the forward for capture-unsafe syncs.
+            runner.module.compile_warmup_pending = False
+            runner.module(**clone_static(forward_kwargs))
+        return forward(**forward_kwargs)
 
     @torch.no_grad()
     def forward(self, req: DiffusionRequestBatch) -> DiffusionOutput:
