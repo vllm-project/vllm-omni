@@ -318,3 +318,35 @@ def test_sync_pp0_readers_preserve_tp_receive_consensus():
     assert group.broadcasts == [False]
     assert not manager._collect_request_kv_payload(request)
     manager.close()
+
+
+@pytest.mark.parametrize("has_companions,has_collector", [(False, False), (True, False), (False, True), (True, True)])
+def test_sync_receive_skips_unused_kv_distribution(has_companions, has_collector, monkeypatch):
+    manager = _manager(_topo(), need_recv_cache=False)
+    request = _req_with_kv() if has_companions else SimpleNamespace(request_id="r1")
+    if has_companions:
+        request.sampling_params.cfg_kv_request_ids = {"text": "companion"}
+    received = []
+    distributed = []
+
+    def receive(req, collector, target_device):
+        received.append((req, collector))
+        return False
+
+    def distribute(req, target_device, *, received):
+        distributed.append(req)
+
+    def collect(*args):
+        return {}
+
+    collector = collect if has_collector else None
+    monkeypatch.setattr(manager, "receive_multi_kv_cache", receive)
+    monkeypatch.setattr(manager, "distribute_kv_cache", distribute)
+
+    assert not manager.receive_multi_kv_cache_distributed(request, cfg_kv_collect_func=collector)
+    if has_companions and has_collector:
+        assert received == [(request, collector)]
+        assert distributed == [request]
+    else:
+        assert not received
+        assert not distributed
