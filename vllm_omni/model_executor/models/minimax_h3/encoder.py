@@ -255,8 +255,7 @@ class MiniMaxH3StandaloneEncoder(MiniMaxH3Encoder):
     Expose only conditioning on the client channel; the shared encoder keeps
     its full inter-stage payload contract.
 
-    Validation status: the text-encoder path has been validated; the
-    multimodal path has not yet been validated.
+    Text-encoder path validated; multimodal path unvalidated.
     """
 
     omni_client_multimodal_output_keys = (
