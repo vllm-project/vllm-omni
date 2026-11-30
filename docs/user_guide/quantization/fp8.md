@@ -26,7 +26,22 @@ in deep DiT blocks.
 | Ascend NPU | ❌ |
 
 Legend: `✅` supported, `❌` unsupported, `⭕` not verified in this
-guide. FP8 on Ampere may use a weight-only path where available.
+guide.
+
+Ampere GPUs have no FP8 GEMMs, so FP8 layers run weight-only (W8A16) through
+vLLM's Marlin kernel. Weights take half the memory, but DiT generation can be
+slower than BF16: Marlin is built for memory-bound GEMMs with few tokens, while
+DiT GEMMs over thousands of image tokens are compute-bound. If speed matters on
+Ampere, compare with [Int8 W8A8](int8.md), which saves the same memory and runs
+on Ampere's INT8 tensor cores. Measured on one A100-SXM4-80GB with
+Qwen-Image-2.1-Turbo (1024×1024, 8 steps, vLLM 0.34.0), peak GPU memory and
+generation time:
+
+| Quantization | Peak memory | Generation time |
+| ------------ | ----------- | --------------- |
+| BF16 | ~42 GB | 5.0 s |
+| `fp8` | ~25 GB | 6.0 s |
+| `int8` | ~25 GB | 4.1 s |
 
 ### Online blockwise FP8
 
