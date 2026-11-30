@@ -1697,6 +1697,7 @@ class PixelUMMStreamingDecodeSession:
             raw_start = self.committed_raw_pixel_frames
             raw_end = self.available_raw_pixel_frames
             selected_starts = None
+            reuse_pending = False
             result = None
             regular_end = self.next_window_start - self.stride + self.window if self.next_window_start > 0 else 0
             if raw_end <= raw_start:
@@ -1724,13 +1725,28 @@ class PixelUMMStreamingDecodeSession:
                     len(starts) - 1,
                 )
                 selected_starts = starts[first_index:]
+                # Regular windows before next_window_start are already blended into pending, with the same weights
+                # a fresh merge would use from the committed boundary on. Decode only the tail windows.
+                tail_starts = [
+                    start for start in selected_starts if start >= self.next_window_start or start % self.stride != 0
+                ]
+                if len(tail_starts) < len(selected_starts):
+                    selected_starts = tail_starts
+                    reuse_pending = True
         if selected_starts is None:
             return result
         decoded = self._decode_windows(selected_starts)
         with self.model._strict_guard("stream tail slicing"):
             if self.model._is_output_rank():
                 assert decoded is not None
-                decoded_raw_start = selected_starts[0] * self.temporal_ratio
+                if reuse_pending:
+                    if self.pending is None:
+                        raise RuntimeError("PixelUMM session is missing pending regular-window output")
+                    tail_raw_start = selected_starts[0] * self.temporal_ratio - self.pending_pixel_start
+                    decoded = _merge_overlapping([self.pending, decoded], [0, tail_raw_start], dim=2)
+                    decoded_raw_start = self.pending_pixel_start
+                else:
+                    decoded_raw_start = selected_starts[0] * self.temporal_ratio
                 local_start, local_end = raw_start - decoded_raw_start, raw_end - decoded_raw_start
                 if not 0 <= local_start <= local_end <= decoded.shape[2]:
                     raise RuntimeError(
