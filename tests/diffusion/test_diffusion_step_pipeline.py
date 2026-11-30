@@ -590,7 +590,7 @@ def _make_batch_scheduler_output(reqs, *, step_id=0, finished_req_ids=None):
 def _make_input_batch_state(request_id: str, latent_value: float) -> StepRequestState:
     state = StepRequestState(
         request_id=request_id,
-        sampling=SimpleNamespace(),
+        sampling=OmniDiffusionSamplingParams(),
         prompt=None,
     )
     state.latents = torch.tensor([[latent_value]])
@@ -784,6 +784,17 @@ def test_input_batch_cached_repack_refreshes_state_references_without_prompt_emb
     assert repacked.states[0] is replacement_state
     assert repacked.prompt_embeds is None
     torch.testing.assert_close(repacked.latents, replacement_state.latents)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(("value", "expected"), [(None, 4.0), (0.0, 0.0)])
+def test_input_batch_true_cfg_scale_only_defaults_none(value, expected):
+    state = _make_input_batch_state("req-1", 1.0)
+    state.sampling.true_cfg_scale = value
+
+    batch = InputBatch.make_batch([state])
+
+    assert batch.true_cfg_scale == expected
 
 
 @pytest.mark.cpu

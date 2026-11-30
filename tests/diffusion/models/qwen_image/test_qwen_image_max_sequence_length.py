@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +20,7 @@ from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image_layered import (
     QwenImageLayeredPipeline,
 )
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -161,7 +165,7 @@ def test_prepare_encode_defaults_to_tokenizer_max_length():
     pipeline._prepare_generation_context = _fake_prepare_generation_context
     state = SimpleNamespace(
         prompt="prompt",
-        sampling=SimpleNamespace(
+        sampling=OmniDiffusionSamplingParams(
             height=None,
             width=None,
             num_inference_steps=None,
@@ -177,6 +181,39 @@ def test_prepare_encode_defaults_to_tokenizer_max_length():
     pipeline.prepare_encode(state)
 
     assert captured["max_sequence_length"] == 1024
+
+
+def test_prepare_generation_context_disables_cfg_for_explicit_zero_with_negative_prompt():
+    pipeline = object.__new__(QwenImagePipeline)
+    nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
+    pipeline.vae_scale_factor = 8
+    pipeline.transformer = SimpleNamespace(in_channels=4, guidance_embeds=False)
+    pipeline.check_inputs = lambda *args, **kwargs: None
+    pipeline.check_cfg_parallel_validity = lambda *args, **kwargs: None
+    pipeline.encode_prompt = lambda **kwargs: (
+        torch.ones((1, 2, 3)),
+        torch.ones((1, 2), dtype=torch.bool),
+    )
+    pipeline.prepare_latents = lambda *args, **kwargs: torch.zeros((1, 4, 3))
+    pipeline.prepare_timesteps = lambda *args, **kwargs: (torch.tensor([1.0]), 1)
+
+    context = pipeline._prepare_generation_context(
+        prompt=["prompt"],
+        negative_prompt=["bad prompt"],
+        height=32,
+        width=32,
+        num_inference_steps=1,
+        sigmas=None,
+        guidance_scale=1.0,
+        num_images_per_prompt=1,
+        generator=None,
+        true_cfg_scale=0.0,
+        max_sequence_length=1024,
+    )
+
+    assert context["do_true_cfg"] is False
+    assert context["negative_prompt_embeds"] is None
 
 
 def _make_request_batch_prompt_sampling(**overrides):
@@ -195,7 +232,7 @@ def _make_request_batch_prompt_sampling(**overrides):
         "output_type": None,
     }
     values.update(overrides)
-    return SimpleNamespace(**values)
+    return OmniDiffusionSamplingParams(**values)
 
 
 def test_forward_collates_request_prompt_tensors_for_qwen_image():
