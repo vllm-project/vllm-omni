@@ -497,7 +497,7 @@ def test_weight_transfer_api_abort_surfaces_partial_failure():
     with TestClient(app) as client:
         response = client.post("/abort_weight_update", json={"update_id": "A"})
     assert response.status_code == 500
-    assert "worker unavailable" in response.json()["error"]
+    assert response.json() == {"error": "Failed to abort weight update"}
 
 
 def _reload_config(**overrides):

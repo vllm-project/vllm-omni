@@ -181,9 +181,9 @@ async def abort_weight_update(request: Request):
         engine = _get_engine_client(request)
         aborted = await engine.abort_weight_update(update_id=update_id)
         return JSONResponse(content={"aborted": aborted})
-    except Exception as err:
+    except Exception:
         logger.exception("Failed to abort weight update")
         return JSONResponse(
-            content={"error": f"Failed to abort weight update: {err}"},
+            content={"error": "Failed to abort weight update"},
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
         )
