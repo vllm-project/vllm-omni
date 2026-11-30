@@ -17,6 +17,7 @@ class OmniWorkerMixin:
         if decoder is not None and decoder.delivery_enabled:
             if has_active_requests:
                 raise RuntimeError("Drain active requests before reloading first-frame decoder weights")
+            decoder.release()
             decoder.delivery_enabled = False
         return True
 

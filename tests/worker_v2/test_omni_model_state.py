@@ -1357,15 +1357,20 @@ def test_first_audio_marker_requires_accepted_delivery(monkeypatch, accepted, re
     state = _make_mtp_state()
     _fill_buffers(state, "r0", "r1")
     state.model.first_frame_decoder = SimpleNamespace(
-        sample_rate=24000, delivery_enabled=True, decode=lambda codes: torch.ones(codes.shape[0], 2)
+        sample_rate=24000,
+        delivery_enabled=True,
+        decode=lambda codes: torch.ones(codes.shape[0], 2),
+        release=MagicMock(),
     )
     if reloaded:
         worker = SimpleNamespace(model_runner=SimpleNamespace(get_model=lambda: state.model))
         with pytest.raises(RuntimeError, match="Drain active requests"):
             OmniWorkerMixin.prepare_first_frame_weight_reload(worker, True)
         assert state.model.first_frame_decoder.delivery_enabled
+        state.model.first_frame_decoder.release.assert_not_called()
         assert OmniWorkerMixin.prepare_first_frame_weight_reload(worker, False)
         assert OmniWorkerMixin.prepare_first_frame_weight_reload(worker, True)
+        state.model.first_frame_decoder.release.assert_called_once_with()
         state.model.first_frame_decoder.decode = lambda _: pytest.fail("Retired decoder received the first frame")
     state._mtp_state.first_audio_stream = SimpleNamespace(wait_stream=lambda stream: None)
     state._mtp_state.first_audio_sender = SimpleNamespace(submit=lambda ids, pcm, sr, valid: accepted)

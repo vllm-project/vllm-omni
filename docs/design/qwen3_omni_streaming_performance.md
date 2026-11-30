@@ -27,13 +27,15 @@ request, so it uses the turn-mode data plane. Turn-mode measurements do not
 establish duplex latency or interruption behavior.
 
 First-frame delivery requires `talker_first_audio: true` in connector extra,
-a one-frame initial codec chunk, CUDA, a local single-rank Talker and Talker prefix caching disabled.
-The launcher checks that both single-rank stages share a local GPU, weight source,
+a one-frame initial codec chunk, CUDA and Talker prefix caching disabled.
+The Talker and Code2Wav must each have one single-rank replica on the same local GPU.
+The launcher also checks that both stages share a weight source,
 download directory, Hugging Face configuration, dtype and codec kernel settings. Externally placed
 Code2Wav workers, deployments with dynamic replica membership and stages configured
 for independent weight updates use Code2Wav for the entire stream. To reload weights in
 either stage while Talker first-frame delivery is active, drain requests first.
-The reload switches subsequent requests to Code2Wav for the entire stream until restart,
+Preparing the reload releases the Talker's first-frame graphs and switches
+subsequent requests to Code2Wav for the entire stream until restart,
 including when a worker fails to load the new weights. Graph memory estimation includes
 the Talker's first-frame pools.
 The extensible KV cache measures available memory with the serving graphs resident.

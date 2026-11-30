@@ -35,10 +35,11 @@ def first_frame_decoders_match(
         devices is not None
         and devices.isdecimal()
         and devices == codec.runtime_config.devices
-        # Ray and external executors can place their workers on another host
-        # even when both stages name the same local device ordinal.
+        # A device ordinal can be a per-replica template. Ray and external
+        # executors can also place the worker on another host.
         and all(
-            stage.runtime_config.distributed_executor_backend in (None, "uni", "mp")
+            stage.runtime_config.num_replicas == 1
+            and stage.runtime_config.distributed_executor_backend in (None, "uni", "mp")
             and stage.parallel_config.world_size_across_dp == 1
             and stage.parallel_config.nnodes == 1
             for stage in (talker, codec)
