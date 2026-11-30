@@ -28,6 +28,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from diffusers.models.autoencoders.autoencoder_kl import AutoencoderKLOutput
+from diffusers.models.autoencoders.autoencoder_kl_wan import patchify, unpatchify
 from diffusers.models.autoencoders.vae import DecoderOutput, DiagonalGaussianDistribution
 
 # Trailing temporal frames cached across chunks so the causal Conv3d (temporal
@@ -901,45 +902,6 @@ class WanDecoder3d(nn.Module):
         else:
             x = self.conv_out(x)
         return _channels_last_3d_if_needed(x)
-
-
-def patchify(x: torch.Tensor, patch_size: int) -> torch.Tensor:
-    if patch_size == 1:
-        return x
-    if x.dim() != 5:
-        raise ValueError(f"Invalid input shape: {x.shape}")
-    batch_size, channels, frames, height, width = x.shape
-    if height % patch_size != 0 or width % patch_size != 0:
-        raise ValueError(f"Height ({height}) and width ({width}) must be divisible by patch_size ({patch_size})")
-    x = x.reshape(
-        batch_size,
-        channels,
-        frames,
-        height // patch_size,
-        patch_size,
-        width // patch_size,
-        patch_size,
-    )
-    x = x.permute(0, 1, 6, 4, 2, 3, 5).contiguous()
-    return x.reshape(
-        batch_size,
-        channels * patch_size * patch_size,
-        frames,
-        height // patch_size,
-        width // patch_size,
-    )
-
-
-def unpatchify(x: torch.Tensor, patch_size: int) -> torch.Tensor:
-    if patch_size == 1:
-        return x
-    if x.dim() != 5:
-        raise ValueError(f"Invalid input shape: {x.shape}")
-    batch_size, channels_patches, frames, height, width = x.shape
-    channels = channels_patches // (patch_size * patch_size)
-    x = x.reshape(batch_size, channels, patch_size, patch_size, frames, height, width)
-    x = x.permute(0, 1, 4, 5, 3, 6, 2).contiguous()
-    return x.reshape(batch_size, channels, frames, height * patch_size, width * patch_size)
 
 
 class WanVAE(nn.Module):

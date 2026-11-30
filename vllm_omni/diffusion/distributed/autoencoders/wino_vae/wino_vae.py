@@ -35,6 +35,8 @@ import torch.nn.functional as F
 from diffusers.models.autoencoders.autoencoder_kl import AutoencoderKLOutput
 from diffusers.models.autoencoders.vae import DecoderOutput, DiagonalGaussianDistribution
 
+from vllm_omni.diffusion.vae_fast_path import check_encode_chunk_frames
+
 from .cudnn_conv import conv_frontend, cudnn_frontend_available
 from .jit_norm import FrameGeometry, winograd_order_fits
 from .kernels.blackwell import spatial as sm100_spatial
@@ -92,13 +94,6 @@ from .wino_vae_shard import DirectFrames, Shard, push_border
 # kept as is): the upsample time conv's first chunk passed through unconvolved, so its next
 # chunk starts from zero history; None before the first chunk.
 CacheEntry: TypeAlias = "torch.Tensor | WinoVaeCausalConv3d | Literal['Rep'] | None"
-
-
-def check_encode_chunk_frames(frames: object) -> int:
-    """``frames`` as a pixel-frames-per-encoder-pass setting: a positive multiple of 4."""
-    if type(frames) is not int or frames < 4 or frames % 4:
-        raise ValueError(f"encode_chunk_frames must be a positive multiple of 4, got {frames!r}")
-    return frames
 
 
 # Pixel frames per encoder pass after the first one-frame pass, by default (the ``wino_encode_chunk_frames`` setting):

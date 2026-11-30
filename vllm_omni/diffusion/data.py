@@ -1425,14 +1425,10 @@ class OmniDiffusionConfig:
             raise ValueError(
                 f"vae_encode_fast_path must be one of {list(VAE_FAST_PATH_LEVELS)}, got {self.vae_encode_fast_path!r}"
             )
-        if self.wino_encode_chunk_frames is not None and (
-            type(self.wino_encode_chunk_frames) is not int
-            or self.wino_encode_chunk_frames < 4
-            or self.wino_encode_chunk_frames % 4
-        ):
-            raise ValueError(
-                f"wino_encode_chunk_frames must be a positive multiple of 4, got {self.wino_encode_chunk_frames!r}"
-            )
+        if self.wino_encode_chunk_frames is not None:
+            from vllm_omni.diffusion.vae_fast_path import check_encode_chunk_frames
+
+            check_encode_chunk_frames(self.wino_encode_chunk_frames, "wino_encode_chunk_frames")
         if self.diffusion_compile_granularity not in {"regional", "full"}:
             raise ValueError(
                 "diffusion_compile_granularity must be 'regional' or 'full', "

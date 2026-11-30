@@ -77,6 +77,14 @@ class VaeFastPathContext:
         return vae_compile_allowed(self.enforce_eager, self.platform)
 
 
+def check_encode_chunk_frames(frames: object, name: str = "encode_chunk_frames") -> int:
+    """``frames`` as a pixel-frames-per-encoder-pass setting (``wino_encode_chunk_frames``): a positive multiple of
+    4, so every pass ends at the same temporal-downsampler parity. The one rule for the config and direct callers."""
+    if type(frames) is not int or frames < 4 or frames % 4:
+        raise ValueError(f"{name} must be a positive multiple of 4, got {frames!r}")
+    return frames
+
+
 class VaeFastPathResult(Protocol):
     installed: bool
     reason: str | None
@@ -283,6 +291,7 @@ __all__ = [
     "VaeFastPathContext",
     "VaeFastPathResult",
     "apply_vae_fast_paths",
+    "check_encode_chunk_frames",
     "fast_path_levels",
     "find_vae_fast_path",
     "register_vae_fast_path",

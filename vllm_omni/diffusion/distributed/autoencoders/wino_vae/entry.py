@@ -45,7 +45,7 @@ from diffusers.models.autoencoders import AutoencoderKLWan
 from diffusers.models.autoencoders.vae import DecoderOutput
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.vae_fast_path import VaeFastPathContext
+from vllm_omni.diffusion.vae_fast_path import VaeFastPathContext, check_encode_chunk_frames
 
 logger = init_logger(__name__)
 
@@ -365,8 +365,6 @@ def install_wino_vae(vae: nn.Module, component: str, *, encode_chunk_frames: int
         raise ValueError(f"component must be one of {COMPONENTS}, got {component!r}")
     state: _WinoState | None = vae.__dict__.get(_ATTR)
     if encode_chunk_frames is not None:
-        from .wino_vae import check_encode_chunk_frames
-
         check_encode_chunk_frames(encode_chunk_frames)
     if state is not None and component in state.components:
         _set_encode_chunk_frames(state, encode_chunk_frames)
