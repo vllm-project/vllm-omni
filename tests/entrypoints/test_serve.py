@@ -779,7 +779,7 @@ def test_validate_warns_for_omni_diffusion_fields_in_additional_config(mocker: M
             "fake-model",
             "--omni",
             "--additional-config",
-            '{"vae_use_tiling":true,"parallel_config":{"vae_patch_parallel_size":2,"ulysses_degree":2}}',
+            '{"vae_use_slicing":true,"parallel_config":{"vae_patch_parallel_size":2,"vae_use_tiling":true}}',
         ]
     )
     original_config = args.additional_config.copy()
@@ -791,11 +791,12 @@ def test_validate_warns_for_omni_diffusion_fields_in_additional_config(mocker: M
     warning.assert_called_once()
     fmt, *fmt_args = warning.call_args.args
     message = fmt % tuple(fmt_args)
-    assert "vae_use_tiling" in message
+    assert "vae_use_slicing" in message
+    assert "parallel_config.vae_use_tiling" in message
     assert "parallel_config.vae_patch_parallel_size" in message
-    assert "parallel_config.ulysses_degree" in message
+    assert "--vae-use-slicing" in message
+    assert "--vae-use-tiling" in message
     assert "--vae-patch-parallel-size" in message
-    assert "--ulysses-degree" in message
     assert args.additional_config == original_config
 
 

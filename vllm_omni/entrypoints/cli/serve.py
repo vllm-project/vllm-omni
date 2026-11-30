@@ -139,6 +139,7 @@ _MISPLACED_OMNI_FLAGS: dict[str, str] = {
     "vae_patch_parallel_size": "--vae-patch-parallel-size",
     "vae_parallel_mode": "--vae-parallel-mode",
     "vae_use_tiling": "--vae-use-tiling",
+    "vae_use_slicing": "--vae-use-slicing",
     "text_encoder_tp_size": "--text-encoder-tp-size",
     "ulysses_degree": "--ulysses-degree",
     "ring_degree": "--ring-degree",
@@ -150,14 +151,20 @@ _MISPLACED_OMNI_FLAGS: dict[str, str] = {
 
 
 def _omni_diffusion_field_names() -> tuple[frozenset[str], frozenset[str]]:
-    """Return Omni diffusion field names for the top level and ``parallel_config``."""
+    """Return Omni field names for the top level and for nested ``parallel_config``.
+
+    A key named after any Omni diffusion field is misplaced in either place;
+    the nested set is intentionally the union, so ``parallel_config.vae_use_tiling``
+    is reported too.
+    """
     from dataclasses import fields
 
     from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 
     parallel_fields = frozenset(config_field.name for config_field in fields(DiffusionParallelConfig))
     top_level_fields = frozenset(config_field.name for config_field in fields(OmniDiffusionConfig)) | parallel_fields
-    return top_level_fields, parallel_fields
+    nested_fields = top_level_fields | parallel_fields
+    return top_level_fields, nested_fields
 
 
 def _warn_on_misplaced_omni_config(args: argparse.Namespace) -> None:

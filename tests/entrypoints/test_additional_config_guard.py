@@ -45,6 +45,14 @@ def test_reports_top_level_parallel_field_name() -> None:
     ) == ("vae_patch_parallel_size",)
 
 
+def test_reports_top_level_field_nested_under_parallel_config() -> None:
+    assert misplaced_omni_fields(
+        {"parallel_config": {"vae_use_tiling": True}},
+        top_level_fields=TOP_LEVEL_FIELDS,
+        parallel_fields=TOP_LEVEL_FIELDS,
+    ) == ("parallel_config.vae_use_tiling",)
+
+
 def test_does_not_report_parallel_config_container_itself() -> None:
     assert (
         misplaced_omni_fields(
