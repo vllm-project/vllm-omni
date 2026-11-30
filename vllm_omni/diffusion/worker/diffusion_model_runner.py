@@ -69,6 +69,7 @@ from vllm_omni.diffusion.models.interface import (
     SupportsSamplingStep,
     adopt_request_scoped_cache_dit,
     is_request_scoped_cache_dit_enabled,
+    supports_chunk_step_grouping,
     supports_interaction_apply,
     supports_step_execution,
 )
@@ -91,6 +92,7 @@ from vllm_omni.diffusion.sched.interface import (
     NewRequestData,
     validate_new_request_data_identity,
 )
+from vllm_omni.diffusion.worker.chunk_executor import execute_chunk
 from vllm_omni.diffusion.worker.input_batch import InputBatch, scatter_latents
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.diffusion.worker.stage_payload import DiffusionStagePayloadMixin
@@ -224,6 +226,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
     operations including loading, compilation, offloading, caching, and execution.
     The Worker only handles infrastructure (device, distributed env).
     """
+
+    _enable_chunk_step_grouping = False
 
     def __init__(
         self,
@@ -1481,7 +1485,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         )
 
     def execute_stepwise(self, scheduler_output: DiffusionSchedulerOutput) -> BatchRunnerOutput:
-        """Execute one step for one scheduled request and return runner output."""
+        """Run the scheduled step or group eligible steps within a streaming chunk."""
         return self._execute_stepwise(
             scheduler_output,
             validate_kv_metadata=True,
@@ -1521,6 +1525,14 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             )
         return BatchRunnerOutput.from_list(runner_outputs)
 
+    def _groups_chunk_steps(self, scheduler_output: DiffusionSchedulerOutput) -> bool:
+        return (
+            self._enable_chunk_step_grouping
+            and self.od_config.streaming_output
+            and len(scheduler_output.scheduled_request_ids) == 1
+            and supports_chunk_step_grouping(self.pipeline)
+        )
+
     def _execute_stepwise(
         self,
         scheduler_output: DiffusionSchedulerOutput,
@@ -1529,7 +1541,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         record_output_peak_memory: bool,
         in_diffusion_kv_memory_profile: bool = False,
     ) -> BatchRunnerOutput:
-        """Execute one step with explicit validation and profiling policy."""
+        """Dispatch step execution with explicit validation and profiling policy."""
 
         assert self.pipeline is not None, "Model not loaded. Call load_model() first."
         # A scheduler wave can release a previous stepwise request while it
@@ -1579,11 +1591,14 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 if new_req.diffusion_kv_metadata is not None:
                     self.install_diffusion_kv_metadata(new_req.diffusion_kv_metadata)
                     installed_request_ids.append(new_req.request_id)
-            return self._execute_stepwise_core(
-                scheduler_output,
+            run_step = partial(
+                self._execute_stepwise_core,
                 record_output_peak_memory=record_output_peak_memory,
                 in_diffusion_kv_memory_profile=in_diffusion_kv_memory_profile,
             )
+            if self._groups_chunk_steps(scheduler_output):
+                return execute_chunk(scheduler_output, self.state_cache, run_step)
+            return run_step(scheduler_output)
         except Exception:
             self.release_step_requests(scheduler_output.scheduled_request_ids)
             if installed_request_ids:
