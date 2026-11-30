@@ -2256,7 +2256,7 @@ class StagePool:
             del self._pending_releases[replica_id]
             del self._release_flushers[replica_id]
 
-    async def prepare_first_frame_weight_reload(
+    async def prepare_first_frame_weight_change(
         self, targets: set[int], has_active_requests: bool, timeout: float | None
     ) -> str | None:
         codec_id = self.first_frame_codec_stage_id
@@ -2264,7 +2264,7 @@ class StagePool:
             return None
         for replica_id in self.live_replica_ids():
             ready = await self.collective_rpc(
-                replica_id, "prepare_first_frame_weight_reload", timeout, args=(has_active_requests,)
+                replica_id, "prepare_first_frame_weight_change", timeout, args=(has_active_requests,)
             )
             # Each eligible replica has one worker. A timeout or an unsupported
             # RPC cannot confirm that new requests will use the downstream codec.

@@ -21,7 +21,7 @@ the Talker's own graphs may still run.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from typing import Any
 
 import torch
@@ -68,11 +68,11 @@ class Qwen3OmniFirstFrameDecoder(nn.Module):
         return loaded
 
     @torch.inference_mode()
-    def capture(self, batch_sizes: Sequence[int] = (1, 2, 4, 8)) -> None:
+    def capture(self, max_batch_size: int) -> None:
         device = next(self.code2wav.parameters()).device
         if device.type != "cuda":
             return
-        for batch_size in sorted(set(batch_sizes)):
+        for batch_size in sorted({min(size, max_batch_size) for size in (1, 2, 4, 8)}):
             if batch_size in self._graphs:
                 continue
             static_input = torch.zeros(batch_size, self.num_quantizers, 1, dtype=torch.long, device=device)

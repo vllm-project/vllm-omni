@@ -15,18 +15,18 @@ class OmniWorkerMixin:
     model_runner: Any
     parallel_config: ParallelConfig
 
-    def prepare_first_frame_weight_reload(self, has_active_requests: bool) -> bool:
+    def prepare_first_frame_weight_change(self, has_active_requests: bool) -> bool:
         """Switch future requests to the downstream codec before either copy changes."""
         decoder = getattr(self.model_runner.get_model(), "first_frame_decoder", None)
         if decoder is not None and decoder.delivery_enabled:
             # Each API frontend can only attest to its own outstanding requests.
             if self.parallel_config._api_process_count > 1:
                 raise RuntimeError(
-                    "Cannot reload Talker or Code2Wav weights with multiple API frontends "
+                    "Cannot change Talker or Code2Wav weights with multiple API frontends "
                     "while first-frame delivery is active"
                 )
             if has_active_requests:
-                raise RuntimeError("Drain active requests before reloading first-frame decoder weights")
+                raise RuntimeError("Drain active requests before changing first-frame decoder weights")
             decoder.release()
             decoder.delivery_enabled = False
         return True

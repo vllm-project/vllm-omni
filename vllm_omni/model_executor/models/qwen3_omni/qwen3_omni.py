@@ -1984,7 +1984,7 @@ class Qwen3OmniMoeForConditionalGeneration(
         decoder = getattr(self, "first_frame_decoder", None)
         if decoder is not None:
             if not self.vllm_config.model_config.enforce_eager:
-                decoder.capture()
+                decoder.capture(self.vllm_config.scheduler_config.max_num_seqs)
             return
         self._code2wav_warmup_done = True
         if self._code2wav_capture_pending:

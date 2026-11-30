@@ -12,9 +12,9 @@ pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4", "rocm":
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("rows", [16, 19])
+@pytest.mark.parametrize("rows,buckets", [(1, {1}), (3, {1, 2, 3}), (16, {1, 2, 4, 8}), (19, {1, 2, 4, 8})])
 @torch.inference_mode()
-def test_first_frame_graph_outputs_own_storage(dtype, rows):
+def test_first_frame_graph_outputs_own_storage(dtype, rows, buckets):
     class Decoder(torch.nn.Linear):
         config = SimpleNamespace(num_quantizers=1)
 
@@ -24,7 +24,8 @@ def test_first_frame_graph_outputs_own_storage(dtype, rows):
     model = Decoder(1, 1, bias=False, device="cuda", dtype=dtype)
     model.weight.fill_(1)
     decoder = Qwen3OmniFirstFrameDecoder(model, sample_rate=24000)
-    decoder.capture()
+    decoder.capture(rows)
+    assert set(decoder._graphs) == buckets
     codes = torch.arange(rows, device="cuda").reshape(-1, 1)
     first = decoder.decode(codes)
     second = decoder.decode(codes + 32)
@@ -61,7 +62,7 @@ def test_first_frame_reload_replaces_captured_snake_buffers():
     decoder = Qwen3OmniFirstFrameDecoder(codec, sample_rate=24000)
     codes = torch.ones((1, 1), dtype=torch.long, device="cuda")
     decoder.load_weights([("snake.alpha", torch.zeros_like(codec.snake.alpha))])
-    decoder.capture((1,))
+    decoder.capture(1)
     before = decoder.decode(codes)
 
     decoder.load_weights([("snake.alpha", torch.ones_like(codec.snake.alpha))])
@@ -69,5 +70,5 @@ def test_first_frame_reload_replaces_captured_snake_buffers():
     assert not torch.allclose(before, expected)
     assert not decoder._graphs
     torch.testing.assert_close(decoder.decode(codes), expected)
-    decoder.capture((1,))
+    decoder.capture(1)
     torch.testing.assert_close(decoder.decode(codes), expected)

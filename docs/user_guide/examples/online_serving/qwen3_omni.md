@@ -27,7 +27,7 @@ replica, including stages configured with multiple `num_replicas`. Headless,
 remote, diffusion, intra-replica data-parallel, and Ray stage deployments
 remain single-frontend.
 
-For weight reloads of the Talker or Code2Wav with multiple API frontends,
+To reload or reset Talker or Code2Wav weights with multiple API frontends,
 set `talker_first_audio: false` in the connector's `extra` configuration at startup.
 
 The default deployment configuration situated at `vllm_omni/deploy/qwen3_omni_moe.yaml` is resolved and loaded

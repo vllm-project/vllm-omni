@@ -33,14 +33,15 @@ The launcher also checks that both stages share a weight source,
 download directory, Hugging Face configuration, dtype and codec kernel settings. Externally placed
 Code2Wav workers, deployments with dynamic replica membership and stages configured
 for independent weight updates use Code2Wav for the entire stream. With one API
-frontend, drain requests before reloading weights in either stage. With multiple
-API frontends, each frontend tracks its own requests, so the shared Talker
-rejects reloads of either stage while first-frame delivery is active. Set
-`talker_first_audio: false` at startup if those deployments need weight reloads.
-Preparing the reload releases the Talker's first-frame graphs and switches
-subsequent requests to Code2Wav for the entire stream until restart,
-including when a worker fails to load the new weights. Graph memory estimation includes
-the Talker's first-frame pools.
+frontend, drain requests before calling `reload_weights` or `reset_weights` on
+either stage. Both operations release the Talker's first-frame graphs before
+changing weights. Subsequent requests use Code2Wav for the entire stream until
+restart, even if the weight change fails. With multiple API frontends, each
+frontend tracks its own requests, so the shared Talker rejects both operations
+while first-frame delivery is active. Set `talker_first_audio: false` at
+startup if those deployments need to reload or reset weights.
+Graph memory estimation and warmup both cap the Talker's first-frame graph
+batch sizes at its scheduler's `max_num_seqs`.
 The extensible KV cache measures available memory with the serving graphs resident.
 Other deployments retain the regular Code2Wav path.
 Set `talker_first_audio: false` (or `VLLM_OMNI_TALKER_FIRST_AUDIO=0`) to disable

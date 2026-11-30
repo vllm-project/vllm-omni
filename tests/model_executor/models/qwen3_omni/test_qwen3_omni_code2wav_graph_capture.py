@@ -69,10 +69,17 @@ def test_talker_first_frame_graphs_are_budgeted_released_and_recaptured(monkeypa
     from vllm_omni.worker.base import OmniGPUWorkerBase
 
     model = _model(code2wav=False)
-    model.vllm_config = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=eager))
+    model.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=eager), scheduler_config=SimpleNamespace(max_num_seqs=1)
+    )
     decoder = Qwen3OmniFirstFrameDecoder(MagicMock(), sample_rate=24000)
     model.first_frame_decoder = decoder
-    capture = MagicMock(side_effect=lambda: decoder._graphs.update(dict.fromkeys((1, 2, 4, 8))))
+
+    def capture_first_frame(max_batch_size):
+        assert max_batch_size == 1
+        decoder._graphs[1] = MagicMock()
+
+    capture = MagicMock(side_effect=capture_first_frame)
     monkeypatch.setattr(decoder, "capture", capture)
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
@@ -80,7 +87,7 @@ def test_talker_first_frame_graphs_are_budgeted_released_and_recaptured(monkeypa
     worker = object.__new__(OmniGPUWorkerBase)
     worker.model_runner = MagicMock(model=model, adaptive_verification=None)
 
-    assert worker._profile_auxiliary_graph_memory() == (0 if eager else 400)
+    assert worker._profile_auxiliary_graph_memory() == (0 if eager else 100)
     assert not decoder._graphs
 
     # Keep vLLM's real warmup, sizing and extension call order. Replace device
@@ -119,8 +126,8 @@ def test_talker_first_frame_graphs_are_budgeted_released_and_recaptured(monkeypa
     monkeypatch.setattr(gpu_worker, "extend_kv_cache", extend)
     times = worker.compile_or_warm_up_model()
     worker.extend_kv_cache(times.num_kv_blocks)
-    extend.assert_called_once_with(worker.model_runner, worker._kv_cache_config, 10 if eager else 6)
-    assert len(decoder._graphs) == (0 if eager else 4)
+    extend.assert_called_once_with(worker.model_runner, worker._kv_cache_config, 10 if eager else 9)
+    assert len(decoder._graphs) == (0 if eager else 1)
     assert capture.call_count == (0 if eager else 2)
 
 

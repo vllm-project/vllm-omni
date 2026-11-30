@@ -106,6 +106,20 @@ def test_shared_changes_keep_accuracy_and_perf(nightly, changed_file):
     assert expected <= _selected(nightly, changes)
 
 
+def test_shared_qwen_config_keeps_omni_and_tts_jobs(nightly):
+    _, _, doc, families = nightly
+    tts_jobs = {
+        step["label"]
+        for step in _leaves(doc)
+        if any(
+            dep in step.get("source_file_dependencies", []) for dep in ("tts_qwen3_tts_function", "tts_qwen3_tts_perf")
+        )
+    }
+    assert tts_jobs
+    expected = tts_jobs.union(*families.values())
+    assert expected <= _selected(nightly, ["vllm_omni/model_executor/models/common/qwen3_config.py", MINICPM])
+
+
 @pytest.mark.parametrize(
     "changed_file",
     ["vllm_omni/worker_v2/omni_model_runner.py", "vllm_omni/core/prefix_cache/manager.py"],
