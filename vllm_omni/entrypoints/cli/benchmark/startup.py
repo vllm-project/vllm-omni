@@ -13,6 +13,7 @@ import os
 import time
 from typing import Any
 
+import huggingface_hub
 from tqdm import tqdm
 from vllm.benchmarks.startup import (
     MetricDesc,
@@ -100,8 +101,9 @@ class OmniBenchmarkStartupSubcommand(OmniBenchmarkSubcommandBase):
         # This ensures each subprocess starts fresh without inheriting state
         multiprocessing.set_start_method("spawn", force=True)
 
-        # Ensure that if it's a remote model, we download it ahead of time
-        if not os.path.exists(args.model):
+        # Ensure that if it's a remote model, we download it ahead of time;
+        # offline means everything must already be local, so there is nothing to download
+        if not os.path.exists(args.model) and not huggingface_hub.constants.HF_HUB_OFFLINE:
             print("Model doesn't exist locally; running untimed eager initialization to download.")
             prestage_in_subprocess(args)
 
