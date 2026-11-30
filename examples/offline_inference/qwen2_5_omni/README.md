@@ -39,8 +39,8 @@ bash run_single_prompt.sh
 If you want to control output modalities, e.g. only output text, you can run the command below:
 
 ```bash
-python end2end.py --output-wav output_audio \
-                  --query-type mixed_modalities \
+python end2end.py --output-dir output_audio \
+                  --query-type use_mixed_modalities \
                   --modalities text
 ```
 
@@ -94,5 +94,3 @@ python end2end.py --query-type text --num-prompts 6 \
     --strategy-config strategy_stage_replica.yaml \
     --stage-overrides '{"0": {"devices": "0,1"}, "1": {"devices": "2"}, "2": {"devices": "2"}}'
 ```
-
-Use `--output-dir` with `end2end.py` to choose where generated text and WAV files are saved. The deprecated `--output-wav` option is supported as a fallback.
