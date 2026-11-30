@@ -5084,8 +5084,39 @@ def test_promoted_nightly_accuracy_doc_execution_guard(
     )
 
 
+@pytest.mark.parametrize(
+    "label,gpus,nodes",
+    [
+        (
+            "HunyuanVideo-1.5 T2V Default and CacheDiT Layerwise Offload",
+            1,
+            [
+                "test_hunyuan_video_15_t2v_default[default]",
+                "test_hunyuan_video_15_t2v_features[single_card_cachedit_layerwise]",
+            ],
+        ),
+        (
+            "HunyuanVideo-1.5 T2V CacheDiT TP2 VAE2",
+            2,
+            ["test_hunyuan_video_15_t2v_features[parallel_cachedit_tp2_vae2]"],
+        ),
+    ],
+)
+def test_hunyuanvideo15_nightly_feature_allocation(label: str, gpus: int, nodes: list[str]) -> None:
+    step = _find_step(label, AMD_NIGHTLY_PIPELINE)
+    assert step["grade"] == "Blocking"
+    assert step["agent_pool"] == f"mi300_{gpus}"
+    (command,) = step["commands"]
+    program, runner, cards, count, timeout, artifact, *args = split(command)
+    assert (program, runner) == ("bash", ".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh")
+    assert (cards, count) == (str(gpus), str(len(nodes)))
+    assert int(timeout.removesuffix("m")) < step["timeout_in_minutes"]
+    assert step["artifact_paths"] == [f"artifacts/{artifact}/**/*"]
+    assert args[:-2] == [f"tests/e2e/online_serving/test_hunyuan_video_15_expansion.py::{node}" for node in nodes]
+    assert args[-2:] == ["-m", f"full_model and diffusion and rocm and MI325 and cards_{gpus}"]
+
+
 _NIGHTLY_SMOKES_PROMOTIONS = (
-    ("HunyuanVideo-1.5 Default T2V Smoke", 1, "HunyuanVideo-1.5 T2V smoke", "UNUSED_ARTIFACT_DIR", "pytest -s -v"),
     ("LingBot-Video Dense CFG-off Smoke", 1, "LingBot CFG-off smoke", "UNUSED_ARTIFACT_DIR", "pytest -s -v"),
     (
         "Qwen-Image Official-Weight Smoke",
@@ -5106,7 +5137,6 @@ def test_nightly_smokes_promotion_execution_guard(
     tmp_path: Path, label: str, count: int, name: str, artifact_env: str, command_fragment: str, scenario: str
 ) -> None:
     assert _find_step(label, AMD_NIGHTLY_PIPELINE)["grade"] == "Blocking"
-    # LingBot and HunyuanVideo have a step timeout, not an inner timeout command.
     pytest_status = 1 if scenario == "pytest-failure" else 124 if scenario == "timeout" else 0
     timeout_status = 124 if scenario == "timeout" else None
     tests = 0 if scenario == "zero-tests" else count + int(scenario == "wrong-count")
