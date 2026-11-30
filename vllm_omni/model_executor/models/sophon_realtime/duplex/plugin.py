@@ -1059,6 +1059,15 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
         return config
 
     async def prepare_append_plan(self, **kwargs):
+        # Tag the buffer with its session on the event loop, before the worker starts: close_session (also on the
+        # loop) finds buffers by session_id, so a close that lands while the first append is being planned still
+        # marks the buffer closed and the worker's _record() refuses to add requests to it.
+        payload, fence = kwargs.get("payload"), kwargs.get("fence")
+        buf = self._bufs.get(payload.get("sophon_buf")) if isinstance(payload, dict) else None
+        if buf is not None and fence is not None:
+            with buf.lock:
+                if buf.session_id is None:
+                    buf.session_id = getattr(fence, "session_id", None)
         return await asyncio.to_thread(self.plan_append, **kwargs)
 
     # ---- prompt

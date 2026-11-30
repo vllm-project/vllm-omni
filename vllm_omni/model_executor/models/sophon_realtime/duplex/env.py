@@ -3,7 +3,6 @@
 """Find the served Sophon-Realtime directory / port and whether its thinker has a vision tower (no config plumbing
 needed)."""
 
-import json
 import os
 import sys
 
@@ -40,16 +39,20 @@ def api_key():
 
 
 def vision():
-    """SOPHON_VISION=0/1 overrides; otherwise look for a vision tower in <model>/thinker (HF ids: assume the released
-    vision model)."""
+    """SOPHON_VISION=0/1 overrides; otherwise look for a vision tower in <model>/thinker/config.json (a local folder,
+    or a Hugging Face id read from the hub cache at ``--revision``). Unreadable: assume the released vision model."""
     v = os.environ.get("SOPHON_VISION")
     if v is not None:
         return v == "1"
     d = model_dir()
-    if d and os.path.isdir(d):
-        cfg = os.path.join(d, "thinker", "config.json")
-        try:
-            return "vision_config" in json.load(open(cfg))
-        except Exception:  # noqa: BLE001
-            return os.path.exists(os.path.join(d, "thinker", "visual.safetensors"))
-    return True
+    if not d:
+        return True
+    try:  # vLLM's hub helper: a local folder is read directly, a repo id from the hub cache (same as the root config)
+        from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
+
+        cfg = get_hf_file_to_dict("thinker/config.json", d, revision=_argv_after("--revision"))
+    except Exception:  # noqa: BLE001
+        cfg = None
+    if cfg is not None:
+        return "vision_config" in cfg
+    return os.path.exists(os.path.join(d, "thinker", "visual.safetensors")) if os.path.isdir(d) else True

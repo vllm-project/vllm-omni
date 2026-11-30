@@ -273,3 +273,30 @@ def test_append_on_an_open_session_is_recorded(plugin, monkeypatch):
     plugin.plan_append(**_append_kwargs(buf, rid, spec_id="spec-a"))
     assert plugin._reqs[rid]["buf"] is buf and plugin._spec_rid["spec-a"] == rid
     assert plugin._keys["key-a"] is buf
+
+
+def test_first_append_is_tagged_with_its_session_before_the_worker_starts(plugin, monkeypatch):
+    """``session_id`` is set on the event loop before ``plan_append`` goes to a worker thread, so a close that lands
+    while the first append is being planned finds the buffer and marks it closed."""
+    import asyncio
+    from types import SimpleNamespace
+
+    state = plugin.create_session_state()
+    buf = state.audio_buffer
+    assert buf.session_id is None
+    rid = _rid("sess-a")
+    seen = {}
+
+    def plan_append(**kwargs):  # the worker: the close has already landed by the time it records
+        seen["session_id"] = buf.session_id
+        plugin.data_plane.close_session("sess-a", active_request_id=None)
+        return real_plan(**kwargs)
+
+    real_plan = plugin.plan_append
+    monkeypatch.setattr(plugin, "plan_append", plan_append)
+    kwargs = _append_kwargs(buf, rid, spec_id="spec-a")
+    kwargs["fence"] = SimpleNamespace(session_id="sess-a", turn_id=1)
+    with pytest.raises(DuplexSessionError):
+        asyncio.run(plugin.prepare_append_plan(**kwargs))
+    assert seen["session_id"] == "sess-a"
+    assert buf.closed and rid not in plugin._reqs and "spec-a" not in plugin._spec_rid

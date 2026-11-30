@@ -17,10 +17,10 @@ vision tower in ``thinker/config.json`` selects the thinker class.
 
 from __future__ import annotations
 
-import json
-import os
+import logging
 
 from transformers import PretrainedConfig
+from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 
 from vllm_omni.config.stage_config import (
     PipelineConfig,
@@ -153,36 +153,53 @@ SOPHON_REALTIME_TAG_PIPELINE = _tag_pipeline(THINKER_VISION_ARCH)
 SOPHON_REALTIME_FLASH_PIPELINE = _flash_pipeline(THINKER_VISION_ARCH)
 
 
-def _read_json(path: str) -> dict | None:
-    if not os.path.isfile(path):
+logger = logging.getLogger(__name__)
+
+
+def read_checkpoint_json(model: str, name: str, revision: str | None = None) -> dict | None:
+    """A JSON file of a checkpoint given as a local folder or a Hugging Face repo id.
+
+    Read through vLLM's hub helper, like the root config: a repo id is looked up
+    in the hub cache (and fetched unless offline) at ``revision``.
+    """
+    if not model:
         return None
-    with open(path) as f:
-        return json.load(f)
+    try:
+        return get_hf_file_to_dict(name, model, revision=revision)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Sophon-Realtime: could not read %s from %s: %s", name, model, e)
+        return None
 
 
-def _thinker_has_vision(hf_config: PretrainedConfig) -> bool:
+def _sub_config(hf_config: PretrainedConfig, subdir_attr: str, default: str, revision: str | None) -> dict | None:
     root = getattr(hf_config, "_name_or_path", "") or ""
-    cfg = _read_json(os.path.join(root, getattr(hf_config, "thinker_subdir", "thinker"), "config.json"))
+    return read_checkpoint_json(root, f"{getattr(hf_config, subdir_attr, default)}/config.json", revision)
+
+
+def _thinker_has_vision(hf_config: PretrainedConfig, revision: str | None = None) -> bool:
+    cfg = _sub_config(hf_config, "thinker_subdir", "thinker", revision)
     return True if cfg is None else "vision_config" in cfg  # the released checkpoints have a vision tower
 
 
-def _talker_kind(hf_config: PretrainedConfig) -> str:
+def _talker_kind(hf_config: PretrainedConfig, revision: str | None = None) -> str:
     kind = getattr(hf_config, "talker_kind", None)
     if kind:
         return kind
-    root = getattr(hf_config, "_name_or_path", "") or ""
-    talker = _read_json(os.path.join(root, getattr(hf_config, "talker_subdir", "talker"), "config.json")) or {}
+    talker = _sub_config(hf_config, "talker_subdir", "talker", revision) or {}
     return "qwen3_tts" if talker.get("model_type") == "qwen3_tts" else "tag_tts"
 
 
-def resolve_sophon_realtime_pipeline(hf_config: PretrainedConfig | None = None) -> PipelineConfig | None:
-    """Pick the Tag or Flash pipeline and the thinker class for a checkpoint."""
+def resolve_sophon_realtime_pipeline(
+    hf_config: PretrainedConfig | None = None, *, revision: str | None = None
+) -> PipelineConfig | None:
+    """Pick the Tag or Flash pipeline and the thinker class for a checkpoint (``revision``: the one the root
+    config was loaded at; the sub-configs are read at the same one)."""
     if hf_config is None:
         return SOPHON_REALTIME_TAG_PIPELINE
     if getattr(hf_config, "model_type", None) != "sophon_realtime":
         return None
-    thinker_arch = THINKER_VISION_ARCH if _thinker_has_vision(hf_config) else THINKER_ARCH
-    kind = _talker_kind(hf_config)
+    thinker_arch = THINKER_VISION_ARCH if _thinker_has_vision(hf_config, revision) else THINKER_ARCH
+    kind = _talker_kind(hf_config, revision)
     if kind == "qwen3_tts":
         return _flash_pipeline(thinker_arch)
     if kind == "tag_tts":

@@ -24,6 +24,7 @@ no registered Omni pipeline matches.
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 from typing import TypeAlias
 
@@ -315,10 +316,21 @@ def register_pipeline(pipeline: PipelineConfig | PipelineResolverFunc, model_typ
 def resolve_pipeline_config(
     model_type: str,
     hf_config: PretrainedConfig | None = None,
+    *,
+    revision: str | None = None,
 ) -> PipelineConfig | None:
-    """Resolve a registry key to a concrete pipeline config."""
+    """Resolve a registry key to a concrete pipeline config.
+
+    ``revision`` is the model revision ``hf_config`` was loaded at. It is passed
+    to resolvers that declare a ``revision`` keyword, for those that read more
+    files of the checkpoint than its root config.
+    """
     if model_type not in OMNI_PIPELINES:
         logger.warning("Model type %s is not registered to OMNI_PIPELINES", model_type)
         return None
     pipeline = OMNI_PIPELINES[model_type]
-    return pipeline(hf_config) if callable(pipeline) else pipeline
+    if not callable(pipeline):
+        return pipeline
+    if "revision" in inspect.signature(pipeline).parameters:
+        return pipeline(hf_config, revision=revision)
+    return pipeline(hf_config)
