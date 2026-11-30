@@ -52,3 +52,32 @@ def test_valid_object_forwards_backend_payload(endpoint):
 
     assert response.status_code == 200
     call.assert_awaited_once_with(payload)
+
+
+@pytest.mark.parametrize("body", [b"", b"{}", b'{"weight_version":null}', b'{"weight_version":"v2"}'])
+def test_finish_weight_version(body):
+    finish = AsyncMock()
+    app = FastAPI()
+    app.include_router(router)
+    app.state.engine_client = SimpleNamespace(finish_weight_update=finish)
+    with TestClient(app) as client:
+        response = client.post("/finish_weight_update", content=body)
+        assert response.status_code == 200
+        expected = {"message": "Weight update finished"}
+        if b"v2" in body:
+            finish.assert_awaited_once_with(weight_version="v2")
+            expected["weight_version"] = "v2"
+        else:
+            finish.assert_awaited_once_with()
+        assert response.json() == expected
+
+
+@pytest.mark.parametrize("body", [b"{", b"[]", b'{"weight_version":42}', b'{"weight_version":" "}'])
+def test_invalid_finish_never_reaches_engine(body):
+    finish = AsyncMock()
+    app = FastAPI()
+    app.include_router(router)
+    app.state.engine_client = SimpleNamespace(finish_weight_update=finish)
+    with TestClient(app) as client:
+        assert client.post("/finish_weight_update", content=body).status_code == 400
+    finish.assert_not_awaited()

@@ -249,6 +249,11 @@ class OmniGPUWorkerBase(GPUWorker):
                     )
             raise
 
+    def finish_weight_update_with_version(self, weight_version: str) -> str:
+        """Acknowledge the trainer's version only after the worker finishes."""
+        self.finish_weight_update()
+        return weight_version
+
     def abort_weight_update(self, update_id: str | None = None) -> bool:
         """Abort an active merged-LoRA update session without committing."""
         if update_id is not None and (not isinstance(update_id, str) or not update_id.strip()):

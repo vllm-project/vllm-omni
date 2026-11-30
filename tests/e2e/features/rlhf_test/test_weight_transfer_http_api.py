@@ -160,5 +160,22 @@ def test_update_before_start_rejected(server: str):
     )
 
 
+@pytest.mark.core_model
+@pytest.mark.diffusion
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_finish_reports_acknowledged_version(server: str):
+    requests.post(
+        f"{server}/init_weight_transfer_engine", json={"init_info": IPC_INIT_INFO}, timeout=60
+    ).raise_for_status()
+    for version in ("v1", "v2"):
+        requests.post(f"{server}/start_weight_update", timeout=60).raise_for_status()
+        response = requests.post(f"{server}/finish_weight_update", json={"weight_version": version}, timeout=60)
+        response.raise_for_status()
+        assert response.json()["weight_version"] == version
+    failed = requests.post(f"{server}/finish_weight_update", json={"weight_version": "v3"}, timeout=60)
+    assert failed.status_code == 500
+    assert failed.json() == {"error": "Failed to finish weight update"}
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])

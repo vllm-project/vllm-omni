@@ -76,7 +76,12 @@ flag alone does not establish support for every DiT model or backend.
 1. `init_weight_transfer_engine(init_info)` initializes the configured transport.
 2. `start_weight_update()` begins a reload session.
 3. `update_weights(update_info)` receives one chunk; this call may repeat.
-4. `finish_weight_update()` completes loading before generation resumes.
+4. `finish_weight_update(weight_version=None)` completes loading before generation resumes.
+
+For a versioned finish, workers acknowledge the trainer-supplied version after
+their local finish succeeds. The frontend checks replies against the replica
+counts and membership generations recorded at start. A replacement in the
+same slot invalidates the receipt. This receipt covers the finish call only.
 
 AR workers inherit upstream worker methods. Diffusion workers expose the same
 methods and delegate to upstream WTE, with guards against invalid call ordering.

@@ -1242,6 +1242,11 @@ class DiffusionWorker:
                     exc_info=True,
                 )
 
+    def finish_weight_update_with_version(self, weight_version: str) -> str:
+        """Acknowledge the trainer's version only after the worker finishes."""
+        self.finish_weight_update()
+        return weight_version
+
     def abort_weight_update(self, update_id: str | None = None) -> bool:
         """Abort an active weight update session without committing staged tensors."""
         engine = self._get_weight_transfer_engine()

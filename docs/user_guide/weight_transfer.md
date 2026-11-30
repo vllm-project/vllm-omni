@@ -84,6 +84,12 @@ POST /finish_weight_update
 
 The `init_info` / `update_info` bodies are opaque to the HTTP layer; their schema is defined by the chosen backend (see `IPCWeightTransferInitInfo` / `IPCWeightTransferUpdateInfo` in upstream vLLM for the IPC shapes). Use the trainer-side engines above to produce them.
 
+To receive a finish receipt over HTTP, send `{"weight_version": "v2"}` to
+`POST /finish_weight_update`. The response includes `"weight_version": "v2"`
+after every participating replica finishes. A worker failure or a change in
+replica membership returns an error. An empty request body still returns the
+original message-only response.
+
 ### Python API (orchestrator level)
 
 `AsyncOmni` exposes the same four phases for in-process use (tests, colocated rollouts):

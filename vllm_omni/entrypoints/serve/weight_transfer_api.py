@@ -163,13 +163,29 @@ async def update_weights(request: Request):
 @router.post("/finish_weight_update")
 async def finish_weight_update(request: Request):
     """Finish the current weight update session across all stages."""
+    raw_body = await request.body()
+    try:
+        body = json.loads(raw_body) if raw_body.strip() else {}
+    except (json.JSONDecodeError, UnicodeDecodeError) as err:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, detail="Invalid JSON format") from err
+    if not isinstance(body, dict):
+        raise HTTPException(HTTPStatus.BAD_REQUEST, detail="Request body must be a JSON object")
+    version = body.get("weight_version")
+    if version is not None and (not isinstance(version, str) or not version.strip()):
+        raise HTTPException(HTTPStatus.BAD_REQUEST, detail="'weight_version' must be a non-empty string")
+
     try:
         engine = _get_engine_client(request)
-        await engine.finish_weight_update()
-        return JSONResponse(content={"message": "Weight update finished"})
-    except Exception as err:
+        response = {"message": "Weight update finished"}
+        if version is None:
+            await engine.finish_weight_update()
+        else:
+            await engine.finish_weight_update(weight_version=version)
+            response["weight_version"] = version
+        return JSONResponse(content=response)
+    except Exception:
         logger.exception("Failed to finish weight update")
         return JSONResponse(
-            content={"error": f"Failed to finish weight update: {err}"},
+            content={"error": "Failed to finish weight update"},
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
         )

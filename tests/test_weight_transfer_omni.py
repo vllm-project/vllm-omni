@@ -16,6 +16,7 @@ Also covers the config plumbing: ``weight_transfer_config`` must survive the
 deploy-config merge so it reaches every stage's engine args.
 """
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -360,11 +361,14 @@ def test_orchestrator_exposes_lifecycle():
 
 def _omni_with_stages(stage_configs):
     """A bare AsyncOmni whose engine exposes the given per-stage configs."""
+    from vllm_omni.engine.stage_pool import StagePool
     from vllm_omni.entrypoints.async_omni import AsyncOmni
 
     omni = object.__new__(AsyncOmni)
-    pools = [SimpleNamespace(stage_vllm_config=cfg) for cfg in stage_configs]
+    pools = [StagePool(i, [MagicMock(spec=[])], stage_vllm_config=cfg) for i, cfg in enumerate(stage_configs)]
     omni.engine = SimpleNamespace(stage_pools=pools)
+    omni._weight_update_lock = asyncio.Lock()
+    omni._weight_update_membership = None
     return omni
 
 
@@ -465,6 +469,53 @@ def test_weight_transfer_api_start_weight_update_optional_update_id():
     resp_bad = client.post("/start_weight_update", json={"update_id": "   "})
     assert resp_bad.status_code == 400
     engine.start_weight_update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [None, "missing_start", "missing", "empty", "wrong_version", "stage_error", "replace", "remove", "during_finish"],
+)
+async def test_versioned_finish_requires_every_replica(failure):
+    enabled = SimpleNamespace(weight_transfer_config={"backend": "ipc"})
+    omni = _omni_with_stages([enabled, enabled])
+    pool = omni.engine.stage_pools[1]
+    pool.add_client("second", MagicMock(), replica_id=1)
+    omni.collective_rpc = AsyncMock(return_value=[[None]] * (2 if failure == "missing_start" else 3))
+    await omni.start_weight_update()
+
+    replies: list[object] = [["v2"], ["v2"], ["v2"]]
+    if failure == "missing":
+        replies.pop()
+    elif failure == "empty":
+        replies[-1] = []
+    elif failure == "wrong_version":
+        replies[-1] = ["v1"]
+    elif failure == "stage_error":
+        replies[-1] = {"supported": False, "error": "worker failed"}
+    elif failure in ("replace", "remove"):
+        pool.remove_client("second")
+        if failure == "replace":
+            pool.add_client("second", MagicMock(), replica_id=1)
+    omni.collective_rpc.reset_mock()
+    omni.collective_rpc.return_value = replies
+    if failure == "during_finish":
+
+        def finish_and_detach(**kwargs):
+            pool.remove_client("second")
+            return replies
+
+        omni.collective_rpc.side_effect = finish_and_detach
+    if failure:
+        with pytest.raises(RuntimeError):
+            await omni.finish_weight_update("v2")
+        if failure in ("replace", "remove", "missing_start"):
+            omni.collective_rpc.assert_not_awaited()
+    else:
+        await omni.finish_weight_update("v2")
+        omni.collective_rpc.assert_awaited_once_with(
+            method="finish_weight_update_with_version", args=("v2",), stage_ids=[0, 1]
+        )
 
 
 def _reload_config(**overrides):
