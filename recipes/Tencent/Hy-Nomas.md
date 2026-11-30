@@ -249,6 +249,53 @@ PixelUMM emits stable frames and retains an overlapping tail between chunks.
 Short chunks may emit no frames. Completion flushes the tail; cancellation or
 disconnect releases the session and discards the withheld tail.
 
+### Undo the last segment
+
+Use the experimental `vllm.video.timeline.v1` WebSocket subprotocol to
+generate one segment at a time and undo the most recently committed segment.
+The session uses BF16 with `recent` history and the bounded CPU archive.
+Use the AR engine and a single diffusion stage replica. In a copy of
+`vllm_omni/deploy/hy_nomas_ar_recent.yaml`, set both
+`step_execution: false` and `streaming_output: false`. Set
+`ar_enable_undo: true` in `custom_pipeline_args`, and set positive
+`ar_history_archive_max_bytes` and `ar_history_archive_max_frames` budgets
+for the entire live session. The byte limit is per session per rank. This
+mode reserves extra GPU space for restored KV and one decoder checkpoint.
+Start `vllm serve` with that edited file as its `--deploy-config`.
+
+Each `session.next` generates one AR chunk with one prompt segment. Set
+`num_frames` so that it fits the configured chunk. This limit applies to each
+segment. The supplied client can apply a replacement and save one MP4.
+
+```bash
+cat > undo-commands.json <<'JSON'
+[
+  {"type":"session.next","prompt":"A forest beside a river."},
+  {"type":"session.next","camera_trajectory":"pan_left"},
+  {"type":"session.undo"},
+  {"type":"session.next","camera_trajectory":"pan_right"}
+]
+JSON
+python examples/online_serving/streaming_video_generation/streaming_video_client.py \
+  --model ./Hy-Nomas-Diffusers --port 8098 --no-helios-distilled-preset \
+  --num-frames 49 --height 384 --width 640 --fps 24 --seed 42 \
+  --timeline-commands undo-commands.json --output hy_nomas_undo.mp4
+```
+
+Clients that directly use the subprotocol must send the latest
+`timeline_revision` with `session.undo`. On `video.timeline_replace`,
+discard media from the reported `frame_start` before appending a new segment.
+The revision increases on every append or replacement. An unavailable or
+stale undo leaves the current timeline in place. After an undo, the session
+must generate a new segment before undo can be used again. Each nonempty
+response is a separate fMP4 file with local timestamps. Empty media preserves
+the metadata/binary message pair when the decoder has no stable frames yet.
+Send the next command only after the current reply and its media arrive.
+`session.stop` keeps delivered stable frames and releases the session,
+including any decoder tail that has not been delivered.
+
+### PixelUMM window decoding
+
 To enable experimental PixelUMM window decoding, add
 `--custom-pipeline-args '{"decoder_parallel_mode":"window"}'` to a multi-rank
 Ulysses deployment. The default is `"none"`. Window mode requires more than one
@@ -375,7 +422,7 @@ the recorded adapter revisions; native GPU requalification is pending. Relative 
 | A3 | Session-bound rolling decode, positions, empty stable metadata, normal final flush | Full cancellation/transport qualification |
 | A4 | Full/recent transactional retention; offline AR and normal realtime/typed output; 18/36 precision and 120+ second delivery | Remaining A4 service matrix, 72 precision, complete high-water accounting and broad W6/full-vs-recent quality |
 | B1–B9 | Basic SP/module offload; experimental window decoding | Window decoding needs real-model requalification, including sustained workloads, offload, and SP4/SP8/SP16; media/kernel/attention/staging optimization, chunk residency/prefetch, encoder sharding, regional compile/graphs and sparsity |
-| C1–C8 | Full/recent through AR state interfaces | CPU archival, other history sampling, KV/weight quantization, undo and pause/resume |
+| C1–C8 | Full/recent through AR state interfaces, bounded CPU archival, experimental one-segment undo | Additional history sampling, KV/weight quantization, pause/resume, and broader undo qualification |
 | D1–D3 | Camera trajectory conditioning | Nomas-PE, official LoRA and browser camera UI |
 
 The shared runtime retains its existing cancellation, timeout, quota and
