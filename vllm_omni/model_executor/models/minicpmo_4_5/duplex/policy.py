@@ -104,6 +104,12 @@ class MiniCPMO45DuplexWindowConfig:
 
         def non_negative(name: str, default: int) -> int:
             raw = source.get(name, default)
+            # Session extra_body is an untyped dict, so JSON booleans reach
+            # this parser; int(True) is 1 and int(False) is 0, and both would
+            # be accepted below, so reject the bool before int() like
+            # integer() above does.
+            if isinstance(raw, bool):
+                raise ValueError(f"{name} must be an integer")
             try:
                 parsed = int(raw)
             except (TypeError, ValueError) as exc:
@@ -127,10 +133,6 @@ class MiniCPMO45DuplexWindowConfig:
         )
         if config.basic_window_low_tokens >= config.basic_window_high_tokens:
             raise ValueError("basic_window_low_tokens must be less than basic_window_high_tokens")
-        if config.uniform_retain_stride < 1:
-            raise ValueError("uniform_retain_stride must be at least 1")
-        if config.uniform_retain_max_tokens < 0:
-            raise ValueError("uniform_retain_max_tokens must be non-negative")
         return config
 
     def as_dict(self) -> dict[str, int | str]:

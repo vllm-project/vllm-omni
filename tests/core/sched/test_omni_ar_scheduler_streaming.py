@@ -2975,3 +2975,44 @@ def test_stage0_uniform_displacement_is_all_or_nothing() -> None:
     # The 17-token unit (position 1) IS dropped: the budget held a 9-token
     # retained unit and 9 + 17 = 26 > 18, so displacement cannot free enough.
     assert 1 in plan["dropped_positions"]
+
+
+def test_stage0_uniform_window_backstop_unmarks_oldest_retained_units() -> None:
+    """The retained-budget backstop unmarks the oldest retained units.
+
+    Two pre-retained units keep their slots through the main loop, so once
+    every unretained unit that must drop has dropped, the landing still sits
+    above the low watermark. The backstop must then unmark retained units
+    from the oldest, appending their positions to the plan, until the
+    replacement fits — the retained set slides forward over time.
+    """
+    session = SimpleNamespace(
+        num_prompt_tokens=48,
+        _all_token_ids=[0] * 48 + [40],
+        num_computed_tokens=49,
+        num_output_placeholders=0,
+        _minicpmo45_window_open_start=42,
+        # 5 units: positions 0 and 1 pre-retained, 2-4 unmarked.
+        _minicpmo45_window_units=[
+            {"length": 9, "generated_token_ids": [41 + i], **({"retained": True} if i < 2 else {})} for i in range(5)
+        ],
+    )
+
+    update = _make_minicpm_window_update(seq=2, mode="uniform", high=30, low=30)
+    config = update.model_intermediate_buffer["duplex"]["runtime_config"]["duplex_window_config"]
+    config["uniform_retain_stride"] = 2
+    config["uniform_retain_max_tokens"] = 40
+
+    assert prepare_stage0_window(session, update, segment_output_ids=[40])
+
+    plan = update.model_intermediate_buffer["duplex"]["stage0_window"]
+    assert plan["replace"] is True
+    # The main loop drops the odd evictions (positions 2 and 4) and marks the
+    # stride-th ones (3, and the new unit at 5); with the two pre-retained
+    # units the landing sits at 57 - 18 = 39, still above low 30. The backstop
+    # unmarks the oldest retained unit (position 0) to land exactly on 30.
+    assert plan["dropped_positions"] == [2, 4, 0]
+    assert plan["replacement_prompt_len"] == 30
+    units = list(session._minicpmo45_window_units)
+    retained = [u for u in units if u.get("retained") is True]
+    assert [u["generated_token_ids"] for u in retained] == [[42], [44], [40]]
