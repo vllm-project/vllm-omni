@@ -20,7 +20,7 @@ from vllm_omni.outputs import OmniRequestOutput
 
 def timeline_stage(stages: list[Any]) -> tuple[int, HyNomasARConfig]:
     for stage_id, stage in enumerate(stages):
-        if _stage_diffusion_model_class_name(stage) != "HyNomasPipeline":
+        if _stage_diffusion_model_class_name(stage) not in {"HyNomasPipeline", "HyNomasModularPipeline"}:
             continue
         config = _config_value(stage, "diffusion_config") or _config_value(stage, "engine_args")
         custom = _config_value(config, "custom_pipeline_args") or {}

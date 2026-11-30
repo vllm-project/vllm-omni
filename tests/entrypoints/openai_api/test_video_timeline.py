@@ -99,11 +99,13 @@ def app_for(engine):
     return app
 
 
-def test_timeline_client_replaces_received_segment_and_preserves_every_pts(monkeypatch, tmp_path):
+@pytest.mark.parametrize("model_class", ["HyNomasPipeline", "HyNomasModularPipeline"])
+def test_timeline_client_replaces_received_segment_and_preserves_every_pts(monkeypatch, tmp_path, model_class):
     examples = Path(__file__).resolve().parents[3] / "examples/online_serving/streaming_video_generation"
     monkeypatch.syspath_prepend(str(examples))
     client = importlib.import_module("streaming_video_client")
     engine = Engine()
+    engine.stage_configs[0].diffusion_config.model_class_name = model_class
     target = tmp_path / "timeline.mp4"
     commands = [
         {"type": "session.next", "camera_trajectory": "pan_left"},
