@@ -26,37 +26,47 @@ def codec_kernel_options(extra: Mapping[str, Any]) -> dict[str, bool]:
     return {key: extra.get(key, default) for key, default in _CODEC_KERNEL_DEFAULTS.items()}
 
 
-def _hub_cache_dir(stage_env: dict[str, Any]) -> Path | None:
-    # The Hub reads these in precedence order when the worker starts.
-    env = ChainMap(stage_env, os.environ)
-    for key, suffix in (
-        ("HF_HUB_CACHE", ""),
-        ("HUGGINGFACE_HUB_CACHE", ""),
-        ("HF_HOME", "hub"),
-        ("XDG_CACHE_HOME", "huggingface/hub"),
-        ("HOME", ".cache/huggingface/hub"),
-    ):
+def _remote_weight_source(stage: BaseVllmOmniStageConfig) -> tuple[tuple[str, ...], Path | None] | None:
+    """Identify the worker's download backend, endpoint settings and snapshot cache."""
+    env = ChainMap(stage.runtime_config.env or {}, os.environ)
+    if str(env.get("VLLM_USE_MODELSCOPE", "")).strip().lower() in ("1", "true"):
+        hub = ("modelscope", str(env.get("MODELSCOPE_DOMAIN", "")), str(env.get("MODELSCOPE_PREFER_AI_SITE", "")))
+        # vLLM resolves the ModelScope repo before applying download_dir. Offline
+        # ModelScope reads its cached files even when given a full commit hash.
+        cache_settings = [("MODELSCOPE_CACHE", "")]
+        home_suffix = ".cache/modelscope/hub"
+    else:
+        hub = ("huggingface", str(env.get("HF_ENDPOINT", "")), str(env.get("HUGGINGFACE_CO_STAGING", "")))
+        if stage.load_config.download_dir is not None or REGEX_COMMIT_HASH.fullmatch(stage.model_config.revision or ""):
+            return hub, None
+        cache_settings = [
+            ("HF_HUB_CACHE", ""),
+            ("HUGGINGFACE_HUB_CACHE", ""),
+            ("HF_HOME", "hub"),
+            ("XDG_CACHE_HOME", "huggingface/hub"),
+        ]
+        home_suffix = ".cache/huggingface/hub"
+
+    for key, suffix in (*cache_settings, ("HOME", home_suffix)):
         if key in env:
             value = str(env[key])
             # Worker-specific expansions cannot be resolved in the launcher's environment.
             if "$" in value or value.startswith("~"):
                 return None
-            return Path(value) / suffix
-    return Path.home() / ".cache/huggingface/hub"
+            return hub, Path(value) / suffix
+    return hub, Path.home() / home_suffix
 
 
-def _same_weight_cache(talker: BaseVllmOmniStageConfig, codec: BaseVllmOmniStageConfig) -> bool:
-    if talker.load_config.download_dir is not None or codec.load_config.download_dir is not None:
-        return talker.load_config.download_dir == codec.load_config.download_dir
-    talker_env, codec_env = talker.runtime_config.env or {}, codec.runtime_config.env or {}
-    if talker_env == codec_env:
+def _same_weight_source(talker: BaseVllmOmniStageConfig, codec: BaseVllmOmniStageConfig) -> bool:
+    if talker.load_config.download_dir != codec.load_config.download_dir:
+        return False
+    if (talker.runtime_config.env or {}) == (codec.runtime_config.env or {}):
         return True
-    model = talker.model_config
-    if (model.model and Path(model.model).is_dir()) or REGEX_COMMIT_HASH.fullmatch(model.revision or ""):
+    model = talker.model_config.model
+    if model and Path(model).is_dir():
         return True
-    # The same mutable revision can refer to different snapshots in two offline caches.
-    talker_cache = _hub_cache_dir(talker_env)
-    return talker_cache is not None and talker_cache == _hub_cache_dir(codec_env)
+    source = _remote_weight_source(talker)
+    return source is not None and source == _remote_weight_source(codec)
 
 
 def first_frame_decoders_match(
@@ -96,7 +106,7 @@ def first_frame_decoders_match(
         and not callable(talker_model.hf_overrides)
         and (talker_model.hf_overrides or {}) == (codec_model.hf_overrides or {})
         and talker.load_config.config_format == codec.load_config.config_format
-        and _same_weight_cache(talker, codec)
+        and _same_weight_source(talker, codec)
         and talker.load_config.load_format == codec.load_config.load_format != "dummy"
         and talker.load_config.model_loader_extra_config == codec.load_config.model_loader_extra_config
         and codec_kernel_options(talker_extra) == codec_kernel_options(codec_extra)

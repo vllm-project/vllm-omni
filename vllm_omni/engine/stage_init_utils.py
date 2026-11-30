@@ -2109,6 +2109,7 @@ def get_stage_connector_spec(
     )
     if (
         isinstance(stage_config, BaseVllmOmniStageConfig)
+        and stage_config.connector_config.async_chunk
         and codec is not None
         and first_frame_decoders_match(
             stage_config, codec, spec, _get_stage_edge_spec(omni_transfer_config, codec.stage_id)

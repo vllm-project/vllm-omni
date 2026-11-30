@@ -1670,26 +1670,64 @@ def test_qwen3_omni_first_frame_requires_matching_codec(tmp_path, talker_model, 
     assert spec["extra"]["codec_chunk_ramp"][0] == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pipeline_async", [False, True])
+async def test_sync_talker_skips_first_frame_weight_rpc(tmp_path, pipeline_async, mocker):
+    from vllm_omni.engine.stage_init_utils import get_stage_connector_spec, load_omni_transfer_config_for_model
+    from vllm_omni.engine.stage_pool import StagePool
+
+    base = _DEPLOY_DIR / "qwen3_omni_moe.yaml"
+    deploy = tmp_path / "deploy.yaml"
+    settings = (
+        "async_chunk: false"
+        if not pipeline_async
+        else "stages:\n" + "".join(f"  - stage_id: {stage_id}\n    async_chunk: false\n" for stage_id in range(3))
+    )
+    deploy.write_text(f"base_config: {base}\n{settings}\n")
+    config = VllmOmniConfig.from_pipeline_config(_qwen3_omni_pipeline(), deploy_config_path=str(deploy))
+    transfer = load_omni_transfer_config_for_model("/checkpoint", str(deploy))
+    talker = config.stage_by_id(1)
+    assert not talker.connector_config.async_chunk
+    spec = get_stage_connector_spec(transfer, 1, pipeline_async, stage_config=talker, local_stages=config.stage_configs)
+    pool = StagePool(1, mocker.Mock(), first_frame_codec_stage_id=spec.get("first_frame_codec_stage_id"))
+    rpc = mocker.patch.object(pool, "collective_rpc")
+    assert await pool.prepare_first_frame_weight_change({2}, False, None) is None
+    rpc.assert_not_awaited()
+    assert spec["extra"]["talker_first_audio"] is False
+
+
 @pytest.mark.parametrize(
-    ("overrides", "enabled"),
+    ("modelscope", "overrides", "enabled"),
     [
-        ({"stage_2_env": {"HF_HUB_CACHE": "/other/hub"}}, False),
-        ({"stage_2_env": {"HUGGINGFACE_HUB_CACHE": "/other/hub"}}, False),
-        ({"stage_2_env": {"HF_HOME": "/other"}}, False),
-        ({"stage_2_env": {"HF_HUB_CACHE": "/shared/hub"}}, True),
-        ({"stage_2_env": {"OMP_NUM_THREADS": "2"}}, True),
-        ({"stage_2_env": {"HF_HOME": "/other"}, "download_dir": "/weights"}, True),
-        ({"stage_2_env": {"HF_HOME": "/other"}, "revision": "a" * 40}, True),
-        ({"stage_2_env": {"HF_HOME": "/other"}, "revision": "abcde"}, False),
-        ({"stage_2_env": {"HF_HOME": "/other"}, "model": "."}, True),
+        (False, {"stage_2_env": {"HF_HUB_CACHE": "/other/hub"}}, False),
+        (False, {"stage_2_env": {"HUGGINGFACE_HUB_CACHE": "/other/hub"}}, False),
+        (False, {"stage_2_env": {"HF_HOME": "/other"}}, False),
+        (False, {"stage_2_env": {"HF_HUB_CACHE": "/shared/hub"}}, True),
+        (False, {"stage_2_env": {"OMP_NUM_THREADS": "2"}}, True),
+        (False, {"stage_2_env": {"HF_HOME": "/other"}, "download_dir": "/weights"}, True),
+        (False, {"stage_2_env": {"HF_HOME": "/other"}, "revision": "a" * 40}, True),
+        (False, {"stage_2_env": {"HF_HOME": "/other"}, "revision": "abcde"}, False),
+        (False, {"stage_2_env": {"HF_HOME": "/other"}, "model": "."}, True),
+        (False, {"stage_2_env": {"HF_ENDPOINT": "https://mirror.example"}, "download_dir": "/weights"}, False),
+        (False, {"stage_2_env": {"VLLM_USE_MODELSCOPE": "1"}, "download_dir": "/weights"}, False),
+        (True, {"stage_2_env": {"VLLM_USE_MODELSCOPE": "true", "HF_HOME": "/other"}}, True),
+        (True, {"stage_2_env": {"MODELSCOPE_CACHE": "/other"}}, False),
+        (True, {"stage_2_env": {"MODELSCOPE_CACHE": "/other"}, "download_dir": "/weights"}, False),
+        (True, {"stage_2_env": {"MODELSCOPE_CACHE": "/other"}, "revision": "a" * 40}, False),
+        (True, {"stage_2_env": {"MODELSCOPE_DOMAIN": "mirror.example"}}, False),
+        (True, {"stage_2_env": {"MODELSCOPE_CACHE": "/other"}, "model": "."}, True),
     ],
 )
-def test_first_frame_respects_worker_hub_cache(monkeypatch, overrides, enabled):
+def test_first_frame_respects_worker_hub_cache(monkeypatch, modelscope, overrides, enabled):
     from vllm_omni.engine.stage_init_utils import get_stage_connector_spec, load_omni_transfer_config_for_model
 
     monkeypatch.delenv("HF_HUB_CACHE", raising=False)
     monkeypatch.delenv("HUGGINGFACE_HUB_CACHE", raising=False)
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    monkeypatch.delenv("MODELSCOPE_DOMAIN", raising=False)
     monkeypatch.setenv("HF_HOME", "/shared")
+    monkeypatch.setenv("VLLM_USE_MODELSCOPE", "1" if modelscope else "0")
+    monkeypatch.setenv("MODELSCOPE_CACHE", "/shared/modelscope")
     model = overrides.get("model", "org/Qwen3-Omni")
     deploy = str(_DEPLOY_DIR / "qwen3_omni_moe.yaml")
     config = VllmOmniConfig.from_pipeline_config(
