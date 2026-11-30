@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Opt-in removal of empty spatial padding in H3 NPU video downsampling."""
+"""Removal of empty spatial padding in H3 NPU video downsampling."""
 
 from __future__ import annotations
 
@@ -13,10 +13,27 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 _ENABLE_ENV = "VLLM_OMNI_H3_VAE_SKIP_NOOP_PAD"
+_DEFAULT_DEVICE_NAME = "Ascend950PR"
 
 
-def _enabled() -> bool:
-    value = os.environ.get(_ENABLE_ENV, "0").strip().lower()
+def _device_name(device: torch.device) -> str:
+    """Return the exact runtime device name, or an empty value if unavailable."""
+    try:
+        import torch_npu
+
+        device_index = device.index
+        if device_index is None:
+            device_index = torch_npu.npu.current_device()
+        return str(torch_npu.npu.get_device_name(device_index))
+    except Exception:
+        return ""
+
+
+def _enabled(device: torch.device) -> bool:
+    value = os.environ.get(_ENABLE_ENV)
+    if value is None:
+        return _device_name(device) == _DEFAULT_DEVICE_NAME
+    value = value.strip().lower()
     if value in ("0", "false", "off", ""):
         return False
     if value in ("1", "true", "on"):
@@ -101,7 +118,7 @@ def install_npu_skip_noop_pad(model: nn.Module, *, device: torch.device) -> int:
     The caller keeps downsampling's outer right/bottom pad and the original
     Conv3D forward. T=1 images, decoder, and quant_conv are out of scope.
     """
-    if not _is_npu_device(device) or not _enabled():
+    if not _is_npu_device(device) or not _enabled(device):
         return 0
     encoder = getattr(model, "encoder", None)
     if not isinstance(encoder, nn.Module):

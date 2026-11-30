@@ -169,19 +169,47 @@ def test_cpu_is_not_admitted(ops, monkeypatch):
     assert "_apply_padding" not in vars(model.encoder.downsample.conv)
 
 
-@pytest.mark.parametrize("value", [None, "0", "false", "off", ""])
-def test_default_and_disabled_values_do_not_install(ops, monkeypatch, value):
+@pytest.mark.parametrize("value", ["0", "false", "off", ""])
+def test_explicit_disabled_values_do_not_install(ops, monkeypatch, value):
     monkeypatch.setattr(ops, "_is_npu_device", lambda device: True)
-    if value is None:
-        monkeypatch.delenv(_FLAG, raising=False)
-    else:
-        monkeypatch.setenv(_FLAG, value)
+    monkeypatch.setattr(ops, "_device_name", lambda device: "Ascend950PR")
+    monkeypatch.setenv(_FLAG, value)
     assert ops.install_npu_skip_noop_pad(_model(), device=torch.device("cpu")) == 0
+
+
+def test_qualified_device_is_enabled_when_flag_is_unset(ops, monkeypatch):
+    monkeypatch.setattr(ops, "_is_npu_device", lambda device: True)
+    monkeypatch.setattr(ops, "_device_name", lambda device: "Ascend950PR")
+    monkeypatch.delenv(_FLAG, raising=False)
+    assert ops.install_npu_skip_noop_pad(_model(), device=torch.device("cpu")) == 1
+
+
+@pytest.mark.parametrize("device_name", ["Ascend910B1", "", "unknown"])
+def test_unqualified_device_is_disabled_when_flag_is_unset(ops, monkeypatch, device_name):
+    monkeypatch.setattr(ops, "_is_npu_device", lambda device: True)
+    monkeypatch.setattr(ops, "_device_name", lambda device: device_name)
+    monkeypatch.delenv(_FLAG, raising=False)
+    assert ops.install_npu_skip_noop_pad(_model(), device=torch.device("cpu")) == 0
+
+
+def test_qualified_device_can_be_explicitly_disabled(ops, monkeypatch):
+    monkeypatch.setattr(ops, "_is_npu_device", lambda device: True)
+    monkeypatch.setattr(ops, "_device_name", lambda device: "Ascend950PR")
+    monkeypatch.setenv(_FLAG, "0")
+    assert ops.install_npu_skip_noop_pad(_model(), device=torch.device("cpu")) == 0
+
+
+def test_unqualified_device_can_be_explicitly_enabled(ops, monkeypatch):
+    monkeypatch.setattr(ops, "_is_npu_device", lambda device: True)
+    monkeypatch.setattr(ops, "_device_name", lambda device: "Ascend910B1")
+    monkeypatch.setenv(_FLAG, "1")
+    assert ops.install_npu_skip_noop_pad(_model(), device=torch.device("cpu")) == 1
 
 
 @pytest.mark.parametrize("value", ["1", "true", "ON"])
 def test_enabled_values_install(ops, monkeypatch, value):
     monkeypatch.setattr(ops, "_is_npu_device", lambda device: True)
+    monkeypatch.setattr(ops, "_device_name", lambda device: "Ascend910B1")
     monkeypatch.setenv(_FLAG, value)
     assert ops.install_npu_skip_noop_pad(_model(), device=torch.device("cpu")) == 1
 

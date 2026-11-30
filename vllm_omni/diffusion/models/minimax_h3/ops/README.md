@@ -36,17 +36,19 @@ kept separate so the evidence remains clear.
 
 ### Experimental NPU video encoder empty spatial padding
 
-`VLLM_OMNI_H3_VAE_SKIP_NOOP_PAD=1` opts into removal of the encoder's
-all-zero spatial `F.pad` for convolutions whose padding is `(1, 0, 0)`.
+The validated `Ascend950PR` runtime enables removal of the encoder's all-zero
+spatial `F.pad` by default for convolutions whose padding is `(1, 0, 0)`.
+Other Ascend devices and unidentified runtimes require
+`VLLM_OMNI_H3_VAE_SKIP_NOOP_PAD=1`.
 The temporal pad is still required: the convolution's complete padding
 configuration is not zero. Downsampling's outer nonzero right/bottom spatial
 pad and the original Conv3D forward also remain in place.
 
-The switch is disabled by default and read at NPU video VAE construction;
-`true`/`on` also enable it, `0`/`false`/`off` or an empty value disable it,
-and any other value raises `ValueError`. Restart workers when changing it.
-It is classified as deprecate/remove: remove the temporary switch or move
-validated behavior into normal dispatch after public device qualification.
+The switch is read at NPU video VAE construction. `true`/`on` enable it on any
+NPU device admitted by the existing guards, `0`/`false`/`off` or an empty value
+disable it, and any other value raises `ValueError`. Restart workers when
+changing it. The switch remains an explicit rollback and qualification escape
+hatch while more Ascend configurations are validated.
 
 Installation binds only the loaded `EncoderFCN3D`'s concrete
 `SpatialParallelConv3d`, after checking its padding on CPU. Eager,
@@ -58,9 +60,10 @@ autocast, hooks, and compilation retain the original method. Decoder and
 quant_conv modules are untouched.
 
 CPU tests cover actual padding/convolution results, the removal of the empty
-pad call, the retained outer spatial and temporal pads, and fallbacks. Public
-NPU bitwise accuracy, complete encoding latency, and end-to-end media checks
-have not been run, so the default remains disabled.
+pad call, the retained outer spatial and temporal pads, and fallbacks. The
+validated Ascend950PR configuration has passed direct padding, VAE output,
+and end-to-end evidence recorded with the PR. Other Ascend configurations
+remain opt-in until separately qualified.
 
 ### Platform qualification
 
