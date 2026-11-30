@@ -152,7 +152,10 @@ selecting VSA does not turn a native checkpoint into a distilled model.
 
 ## Verify routing and fallback
 
-VSA is a CUDA-only, explicitly selected backend. The FastVideo provider requires
+VSA is an explicitly selected backend. The named providers are CUDA kernels;
+on Ascend the 64-token MiniMax-H3 route runs instead on
+`torch_npu.npu_block_sparse_attention` under `fastvideo_vsa_provider: auto`, as
+described in [Ascend NPU](#ascend-npu). The FastVideo provider requires
 the `fastvideo-kernel` package and currently supports non-causal self-attention
 with equal query and key/value sequence lengths. Unsupported shapes, masks,
 dtypes, sequence-parallel execution, or kernel failures fall back to
