@@ -1680,7 +1680,7 @@ def test_lingbot_perf_qualification_requires_complete_mi300_measurements(tmp_pat
     assert step["agent_pool"] == "mi300_1" and step["grade"] == "NonBlocking"
     assert "1 1 75m rocm-perf-lingbot-dense" in command and "--assert-baseline" in command
     config = json.loads(Path("tests/dfx/perf/tests/test_lingbot_video_vllm_omni.json").read_text())
-    assert config[0]["mark"][0]["hardware_marks"]["res"]["rocm"] == ["MI325"]
+    assert config[0]["mark"][0]["hardware_marks"]["res"]["rocm"] == "MI325"
     metrics = dict.fromkeys(config[0]["benchmark_params"][0]["baseline"]["H100"], 1)
     if missing:
         metrics.pop(missing)
