@@ -90,7 +90,9 @@ To receive a finish receipt over HTTP, start each update with a fresh
 after every participating replica finishes. A stale ID returns HTTP 409.
 A worker failure or a change in
 replica membership returns an error. An empty request body still returns the
-original message-only response.
+original message-only response. Upstream vLLM clients can also finish an untagged
+update with just `{"weight_version": "v2"}` and receive the same message-only
+response. Sending that payload during a tagged update returns HTTP 409.
 
 ### Python API (orchestrator level)
 

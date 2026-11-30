@@ -33,7 +33,7 @@ IPC_INIT_INFO = {"packed": False}
 
 
 @pytest.fixture(scope="module")
-def server():
+def server(tmp_path_factory):
     """Start vllm-omni server with weight transfer enabled."""
     cmd = [
         "python",
@@ -57,12 +57,11 @@ def server():
         json.dumps({"backend": "ipc"}),
     ]
 
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
+    # The negative cases log worker tracebacks. An unread stdout pipe can
+    # fill up and block the server in the middle of the next request.
+    log_path = tmp_path_factory.mktemp("weight-transfer") / "server.log"
+    with log_path.open("wb") as log:
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
 
     base_url = f"http://localhost:{SERVER_PORT}"
 
@@ -70,7 +69,7 @@ def server():
     print(f"\n[Fixture] Starting server on {base_url}...")
     for i in range(SERVER_STARTUP_TIMEOUT):
         if proc.poll() is not None:
-            output = proc.stdout.read() if proc.stdout else ""
+            output = log_path.read_text(errors="replace")
             pytest.fail(f"Server exited early (code {proc.returncode}):\n{output[-4000:]}")
         try:
             resp = requests.get(f"{base_url}/health", timeout=2)
@@ -167,9 +166,15 @@ def test_finish_reports_acknowledged_version(server: str):
     requests.post(
         f"{server}/init_weight_transfer_engine", json={"init_info": IPC_INIT_INFO}, timeout=60
     ).raise_for_status()
+    requests.post(f"{server}/start_weight_update", timeout=60).raise_for_status()
+    legacy = requests.post(f"{server}/finish_weight_update", json={"weight_version": "v0"}, timeout=60)
+    legacy.raise_for_status()
+    assert legacy.json() == {"message": "Weight update finished"}
     for update_id, version in (("A", "v1"), ("B", "v2")):
         requests.post(f"{server}/start_weight_update", json={"update_id": update_id}, timeout=60).raise_for_status()
         if update_id == "B":
+            untagged = requests.post(f"{server}/finish_weight_update", json={"weight_version": "v0"}, timeout=60)
+            assert untagged.status_code == 409
             stale = requests.post(
                 f"{server}/finish_weight_update", json={"update_id": "A", "weight_version": "v1"}, timeout=60
             )

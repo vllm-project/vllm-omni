@@ -78,7 +78,9 @@ flag alone does not establish support for every DiT model or backend.
 3. `update_weights(update_info)` receives one chunk; this call may repeat.
 4. `finish_weight_update(weight_version=None, *, update_id=None)` completes loading before generation resumes.
 
-For a versioned finish, the caller supplies the unique ID used at start.
+An untagged session accepts the upstream client's version-only finish payload
+and returns the legacy message-only response. For a version receipt, the caller
+supplies both the version and the unique ID used at start.
 The frontend checks ownership under the start/finish lock before dispatch.
 Workers check their own session ID and acknowledge the trainer-supplied version after
 their local finish succeeds. The frontend checks replies against the replica

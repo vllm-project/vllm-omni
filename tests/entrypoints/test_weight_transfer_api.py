@@ -54,7 +54,10 @@ def test_valid_object_forwards_backend_payload(endpoint):
     call.assert_awaited_once_with(payload)
 
 
-@pytest.mark.parametrize("body", [b"", b"{}", b'{"weight_version":null}', b'{"weight_version":"v2","update_id":"B"}'])
+@pytest.mark.parametrize(
+    "body",
+    [b"", b"{}", b'{"weight_version":null}', b'{"weight_version":"v2"}', b'{"weight_version":"v2","update_id":"B"}'],
+)
 def test_finish_weight_version(body):
     finish = AsyncMock()
     app = FastAPI()
@@ -64,9 +67,11 @@ def test_finish_weight_version(body):
         response = client.post("/finish_weight_update", content=body)
         assert response.status_code == 200
         expected = {"message": "Weight update finished"}
-        if b"v2" in body:
+        if b"update_id" in body:
             finish.assert_awaited_once_with(weight_version="v2", update_id="B")
             expected["weight_version"] = "v2"
+        elif b"v2" in body:
+            finish.assert_awaited_once_with(weight_version="v2")
         else:
             finish.assert_awaited_once_with()
         assert response.json() == expected
@@ -79,7 +84,6 @@ def test_finish_weight_version(body):
         b"[]",
         b'{"weight_version":42}',
         b'{"weight_version":" "}',
-        b'{"weight_version":"v2"}',
         b'{"weight_version":"v2","update_id":" "}',
         b'{"update_id":"B"}',
     ],

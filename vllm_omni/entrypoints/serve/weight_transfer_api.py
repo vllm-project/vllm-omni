@@ -176,8 +176,8 @@ async def finish_weight_update(request: Request):
     update_id = body.get("update_id")
     if version is not None and (not isinstance(version, str) or not version.strip()):
         raise HTTPException(HTTPStatus.BAD_REQUEST, detail="'weight_version' must be a non-empty string")
-    if version is not None and (not isinstance(update_id, str) or not update_id.strip()):
-        raise HTTPException(HTTPStatus.BAD_REQUEST, detail="Versioned finish requires the update_id from start")
+    if update_id is not None and (not isinstance(update_id, str) or not update_id.strip()):
+        raise HTTPException(HTTPStatus.BAD_REQUEST, detail="'update_id' must be a non-empty string")
     if version is None and update_id is not None:
         raise HTTPException(HTTPStatus.BAD_REQUEST, detail="Finishing by update_id requires weight_version")
 
@@ -186,6 +186,8 @@ async def finish_weight_update(request: Request):
         response = {"message": "Weight update finished"}
         if version is None:
             await engine.finish_weight_update()
+        elif update_id is None:
+            await engine.finish_weight_update(weight_version=version)
         else:
             await engine.finish_weight_update(weight_version=version, update_id=update_id)
             response["weight_version"] = version

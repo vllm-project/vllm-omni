@@ -2058,20 +2058,20 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         logger.debug("[%s] Weight chunk forwarded to stages", self._name)
 
     async def finish_weight_update(self, weight_version: str | None = None, *, update_id: str | None = None) -> None:
-        """Finish the update, requiring every participating replica to acknowledge a supplied version."""
+        """Finish the update, collecting version acknowledgements for a tagged receipt."""
         if weight_version is not None and (not isinstance(weight_version, str) or not weight_version.strip()):
             raise ValueError("weight_version must be a non-empty string")
-        if weight_version is not None and (not isinstance(update_id, str) or not update_id.strip()):
-            raise ValueError("Versioned finish requires the update_id from start")
+        if update_id is not None and (not isinstance(update_id, str) or not update_id.strip()):
+            raise ValueError("update_id must be a non-empty string")
         if weight_version is None and update_id is not None:
             raise ValueError("Finishing by update_id requires weight_version")
         async with self._weight_update_lock:
             membership = self._weight_update_membership
-            if weight_version is None:
+            if weight_version is not None and update_id != self._weight_update_id:
+                raise OmniClientError("No active update matches this update_id", status_code=HTTPStatus.CONFLICT)
+            if update_id is None:
                 await self._weight_transfer_rpc("finish_weight_update")
             else:
-                if update_id != self._weight_update_id:
-                    raise OmniClientError("No active update matches this update_id", status_code=HTTPStatus.CONFLICT)
                 if not membership or membership != self._weight_transfer_membership():
                     raise RuntimeError("Weight update participants changed or no matching start was recorded")
                 counts = [count for _, count in membership.values()]
