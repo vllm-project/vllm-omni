@@ -156,6 +156,8 @@ def validate_config(config: OmniDiffusionConfig) -> None:
         raise ValueError("Hy-Nomas ulysses_degree must divide its 16 attention heads.")
     if parallel.ulysses_mode != "strict":
         raise ValueError("Hy-Nomas requires strict Ulysses SP.")
+    if parallel.ulysses_overlap_chunks > 0:
+        raise ValueError("Hy-Nomas does not support ulysses_overlap_chunks.")
     require_default_ulysses_transport(parallel, "Hy-Nomas")
     if parallel.vae_patch_parallel_size != 1 or parallel.text_encoder_tp_size != 1 or parallel.enable_expert_parallel:
         raise ValueError("Hy-Nomas does not support VAE, text encoder or expert parallelism.")

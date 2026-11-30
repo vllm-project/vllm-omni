@@ -674,6 +674,10 @@ def test_module_offload_rejects_unsupported_components(components, mocker):
         ({"parallel_config": DiffusionParallelConfig(ulysses_degree=3)}, "16 attention heads"),
         ({"parallel_config": DiffusionParallelConfig(ulysses_mode="advanced_uaa")}, "strict Ulysses"),
         ({"parallel_config": DiffusionParallelConfig(ulysses_a2a_backend="copy_engine")}, "ulysses_a2a_backend='nccl'"),
+        (
+            {"parallel_config": DiffusionParallelConfig(ulysses_degree=2, ulysses_overlap_chunks=2)},
+            "ulysses_overlap_chunks",
+        ),
         ({"parallel_config": DiffusionParallelConfig(vae_patch_parallel_size=2)}, "VAE"),
         ({"dtype": torch.float32}, "bfloat16"),
         ({"cache_backend": "cache_dit"}, "cache backend"),
@@ -1000,3 +1004,108 @@ def test_cpu_rotary_tables_use_one_thread_and_restore_the_pool(mocker):
     assert seen == [1]
     assert torch.get_num_threads() == threads
     assert cos.shape[0] == 3 * 4 * 6 // 2
+
+
+def test_sp_local_patch_embed_matches_full_projection(monkeypatch):
+    torch.manual_seed(0)
+    sp1 = _small_transformer(sp_size=1)
+    sp2 = _small_transformer(sp_size=2)
+    sp2.load_state_dict(sp1.state_dict())
+
+    hidden_states = torch.randn(1, sp1.in_channels, 2, 2, 2, dtype=torch.float32)
+    timestep = torch.tensor([500.0], dtype=torch.float32)
+    text_states = torch.randn(1, 3, sp1.config.text_embed_dim, dtype=torch.float32)
+    text_mask = torch.ones(1, 3, dtype=torch.bool)
+    total_tokens = 2 * 2 * 2
+
+    # Reference SP1 PatchEmbed output without running multi-rank attention.
+    expected_embed = sp1.img_in(hidden_states)
+
+    # Bypass attention blocks so the gathered hidden states are the PatchEmbed output.
+    for block in sp2.double_blocks:
+        monkeypatch.setattr(block, "forward", lambda img, txt, *args, **kwargs: (img, txt))
+    sp2.action_modules = nn.ModuleList()
+
+    seen_patch_tokens: list[int] = []
+    orig_img_in = sp2.img_in.forward
+
+    def record_img_in(x):
+        seen_patch_tokens.append(x.shape[2] * x.shape[3] * x.shape[4])
+        return orig_img_in(x)
+
+    monkeypatch.setattr(sp2.img_in, "forward", record_img_in)
+
+    gathered_widths: list[int] = []
+    local_outputs: list[torch.Tensor] = []
+
+    def run_rank(rank: int):
+        class FakeSPGroup:
+            rank_in_group = rank
+            ulysses_world_size = 2
+            world_size = 2
+            ulysses_group = object()
+
+            def all_gather(self, tensor, dim=1, group=None):
+                gathered_widths.append(tensor.shape[-1])
+                local_outputs.append(tensor.clone())
+                return torch.cat([tensor, tensor], dim=dim)
+
+        fake_group = FakeSPGroup()
+        monkeypatch.setattr(hy_nomas_transformer, "get_sp_group", lambda: fake_group)
+        monkeypatch.setattr(sp2, "_get_parallel_attention_strategy", lambda: sp2._no_parallel_strategy)
+        kv_cache = [
+            {
+                "k": torch.empty(1, 16, sp2.heads_num // 2, sp2.hidden_size // sp2.heads_num, dtype=torch.float32),
+                "v": torch.empty(1, 16, sp2.heads_num // 2, sp2.hidden_size // sp2.heads_num, dtype=torch.float32),
+            }
+            for _ in sp2.double_blocks
+        ]
+        cache_masks = [torch.zeros(1, 16, dtype=torch.bool) for _ in sp2.double_blocks]
+        with torch.no_grad():
+            sp2.forward_with_cache(
+                hidden_states,
+                timestep,
+                text_states,
+                text_mask,
+                kv_cache_list=kv_cache,
+                cache_mask_list=cache_masks,
+            )
+
+    run_rank(0)
+    run_rank(1)
+
+    assert seen_patch_tokens == [total_tokens // 2, total_tokens // 2]
+    assert gathered_widths == [sp2.hidden_size, sp2.hidden_size]
+    reconstructed = torch.cat(local_outputs, dim=1)
+    torch.testing.assert_close(reconstructed, expected_embed, rtol=1e-5, atol=1e-6)
+
+
+def test_parallel_attention_strategy_is_built_once_per_sp_group(monkeypatch):
+    model = _small_transformer(sp_size=2)
+    created: list[dict] = []
+
+    class FakeUlysses:
+        def __init__(self, sp_group, *, scatter_idx, gather_idx, use_sync):
+            created.append(
+                {"sp_group": sp_group, "scatter_idx": scatter_idx, "gather_idx": gather_idx, "use_sync": use_sync}
+            )
+
+    class FakeSPGroup:
+        ulysses_world_size = 2
+        world_size = 2
+        rank_in_group = 0
+        ulysses_group = object()
+
+    group = FakeSPGroup()
+    monkeypatch.setattr(hy_nomas_transformer, "get_sp_group", lambda: group)
+    monkeypatch.setattr(hy_nomas_transformer, "UlyssesParallelAttention", FakeUlysses)
+
+    first = model._get_parallel_attention_strategy()
+    second = model._get_parallel_attention_strategy()
+    assert first is second
+    assert created == [{"sp_group": group, "scatter_idx": 2, "gather_idx": 1, "use_sync": False}]
+
+    other = FakeSPGroup()
+    monkeypatch.setattr(hy_nomas_transformer, "get_sp_group", lambda: other)
+    assert model._get_parallel_attention_strategy() is not first
+    assert len(created) == 2
