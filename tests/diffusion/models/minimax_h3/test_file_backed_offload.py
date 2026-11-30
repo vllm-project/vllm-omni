@@ -1,164 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Exercise file-backed staging with asynchronous device transfers."""
+"""Exercise the ``minimax_h3_file_backed_offload`` switch.
 
-import gc
-import hashlib
-import weakref
+The switch no longer carries its own weight transport: it selects the shared
+offload chain, so these tests pin the mutual-exclusion contract, the request
+behavior it still owns, and the translation the rest of the stack consumes.
+"""
 
 import pytest
 import torch
 from torch import nn
 
-from tests.helpers.mark import hardware_test
-from vllm_omni.diffusion.models.minimax_h3.file_backed_offload import FileBackedBlockOffloader
-from vllm_omni.platforms import current_omni_platform
-
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
-
-
-def _make_offloader(tmp_path, device):
-    # More blocks than slots force reuse; distinct weights expose overwrites.
-    model = nn.Module()
-    model.blocks = nn.ModuleList([nn.Linear(8, 8, bias=False, device="meta", dtype=torch.bfloat16) for _ in range(4)])
-    header = b"{}"
-    data = bytearray(len(header).to_bytes(8, "little") + header)
-    blocks = []
-    for index in range(4):
-        value = torch.full((8, 8), index + 1, dtype=torch.bfloat16)
-        raw = value.view(torch.uint8).numpy().tobytes()
-        offset = len(data)
-        data.extend(raw)
-        source = {
-            "shard": "weights.bin",
-            "file_offset": offset,
-            "bytes": len(raw),
-            "concat_offset": 0,
-            "source_name": f"blocks.{index}.weight",
-        }
-        entry = {
-            "runtime_name": f"blocks.{index}.weight",
-            "shape": (8, 8),
-            "dtype": "BF16",
-            "bytes": len(raw),
-            "buffer_offset": 0,
-            "sources": [source],
-        }
-        blocks.append({"parameters": [entry], "bytes": len(raw)})
-    (tmp_path / "weights.bin").write_bytes(data)
-    manifest = {
-        "model_path": str(tmp_path),
-        "shards": [
-            {
-                "shard": "weights.bin",
-                "header_bytes": 10,
-                "file_bytes": len(data),
-                "header_sha256": hashlib.sha256(header).hexdigest(),
-            }
-        ],
-        "blocks": blocks,
-        "resident_tensors": [],
-    }
-    return FileBackedBlockOffloader(model, model.blocks, manifest, device), model
-
-
-@pytest.fixture
-def device():
-    if current_omni_platform.get_device_count() == 0:
-        pytest.skip("Accelerator required for file-backed staging")
-    return current_omni_platform.get_torch_device(0)
-
-
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
-def test_reused_slots_preserve_in_flight_weights(tmp_path, device, monkeypatch):
-    offloader, model = _make_offloader(tmp_path, device)
-    outputs = []
-    inflight_h2d = []
-    inflight_compute = []
-    submit = offloader._submit
-
-    def observe_and_submit(index):
-        if index >= offloader.num_slots:
-            slot = index % offloader.num_slots
-            inflight_h2d.append(not offloader.h2d_done[slot].query())
-            inflight_compute.append(not offloader.compute_done[slot].query())
-        submit(index)
-
-    monkeypatch.setattr(offloader, "_submit", observe_and_submit)
-    offloader.activate()
-    try:
-        # Keep both streams busy, then verify that reuse was actually submitted
-        # while the previous transfer and computation were still in flight.
-        delay = torch.ones((2048, 2048), device=device, dtype=torch.bfloat16)
-        copy_scratch = torch.empty_like(delay)
-        compute_scratch = torch.empty_like(delay)
-        torch.accelerator.synchronize(device)
-        with offloader.copy_stream:
-            for _ in range(32):
-                torch.mm(delay, delay, out=copy_scratch)
-        for _ in range(2):
-            with offloader.run():
-                for index in range(4):
-                    with offloader.layer(index):
-                        for _ in range(32):
-                            torch.mm(delay, delay, out=compute_scratch)
-                        outputs.append(model.blocks[index].weight.clone())
-        torch.accelerator.synchronize(device)
-        assert any(inflight_h2d), "no staging slot was reused while its H2D transfer was in flight"
-        assert any(inflight_compute), "no staging slot was reused while its computation was in flight"
-        for index, output in enumerate(outputs):
-            assert torch.equal(output.cpu(), torch.full((8, 8), index % 4 + 1, dtype=torch.bfloat16))
-    finally:
-        offloader.deactivate()
-    assert not offloader.cpu_slots and not offloader.gpu_slots
-
-
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
-def test_reuses_copy_stream_across_activations(tmp_path, device):
-    offloader, model = _make_offloader(tmp_path, device)
-    inputs = torch.ones((1, 8), device=device, dtype=torch.bfloat16)
-    stream_ids = []
-
-    for _ in range(2):
-        try:
-            with offloader.run():
-                assert offloader.copy_stream is not None
-                stream_ids.append(offloader.copy_stream.stream_id)
-                for index, block in enumerate(model.blocks):
-                    with offloader.layer(index):
-                        output = block(inputs)
-                    expected = torch.full((1, 8), 8 * (index + 1), dtype=torch.bfloat16)
-                    assert torch.equal(output.cpu(), expected)
-        finally:
-            offloader.deactivate()
-        assert offloader.copy_stream is None
-        assert not offloader.cpu_slots and not offloader.gpu_slots
-        assert all(block.weight.is_meta for block in model.blocks)
-
-    assert stream_ids[0] == stream_ids[1]
-
-
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
-def test_read_failure_releases_staging_even_with_traceback(tmp_path, device):
-    offloader, model = _make_offloader(tmp_path, device)
-    original_weights = [layer.weight for layer in model.blocks]
-    offloader.activate()
-    cpu_storage = [weakref.ref(slot.untyped_storage()) for slot in offloader.cpu_slots]
-    gpu_storage = [weakref.ref(slot.untyped_storage()) for slot in offloader.gpu_slots]
-    # Validation succeeded. Truncating now makes the background read fail
-    # while it holds a view into a pinned staging slot.
-    (tmp_path / "weights.bin").write_bytes(b"")
-    with pytest.raises(EOFError) as error:
-        with offloader.run(), offloader.layer(0):
-            pass
-    gc.collect()
-    assert error.value.__traceback__ is not None
-    assert all(ref() is None for ref in cpu_storage + gpu_storage)
-    assert not offloader.cpu_slots and not offloader.gpu_slots
-    assert not offloader.handles and not offloader.futures
-    assert offloader.executor is None and offloader.copy_stream is None
-    assert all(layer.weight is original for layer, original in zip(model.blocks, original_weights))
 
 
 @pytest.mark.cpu
@@ -245,50 +99,6 @@ def test_minimax_h3_rejects_cache_dit_with_file_backed_offload():
 
     pipeline._cache_dit_runtime.prepare.assert_not_called()
     pipeline.diffuse.assert_not_called()
-
-
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
-@pytest.mark.parametrize("checkpoint_name", ["blocks.0.weight", "unrelated.weight"])
-def test_minimax_h3_prepares_deferred_weights_for_standard_loader(tmp_path, device, checkpoint_name):
-    import json
-
-    from safetensors.torch import save_file
-    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-
-    from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
-    from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
-
-    pipeline = object.__new__(MiniMaxH3Pipeline)
-    nn.Module.__init__(pipeline)
-    pipeline.device = device
-    pipeline._vdn = pipeline._fasth3 = pipeline._regenerate = pipeline._fasth3_checkpoint = None
-    pipeline.transformer = nn.Module()
-    block = nn.Linear(8, 8, bias=False, device="meta", dtype=torch.bfloat16)
-    block.quant_method = UnquantizedLinearMethod()
-    pipeline.transformer.blocks = nn.ModuleList([block])
-    pipeline.weights_sources = [
-        DiffusersPipelineLoader.ComponentSource(
-            model_or_path=str(tmp_path), subfolder=None, revision=None, prefix="transformer."
-        )
-    ]
-    shard = "model.safetensors"
-    save_file({checkpoint_name: torch.ones((8, 8), dtype=torch.bfloat16)}, tmp_path / shard)
-    index = tmp_path / "model.safetensors.index.json"
-    index.write_text(json.dumps({"weight_map": {checkpoint_name: shard}}), encoding="utf-8")
-
-    if checkpoint_name == "unrelated.weight":
-        with pytest.raises(ValueError, match=r"DiT checkpoint does not cover tensor: blocks\.0\.weight"):
-            pipeline.prepare_file_backed_offload()
-        assert pipeline.weights_sources[0].prefix == "transformer."
-        return
-
-    pipeline.prepare_file_backed_offload()
-
-    loader = object.__new__(DiffusersPipelineLoader)
-    assert pipeline.weights_sources == []
-    loader.load_weights(pipeline)
-    loader._process_weights_after_loading(pipeline, device)
-    assert block.weight.is_meta
 
 
 def _offload_config(**overrides):

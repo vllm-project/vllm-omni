@@ -1805,48 +1805,6 @@ class MiniMaxH3Pipeline(
             )
         return resolved
 
-    def prepare_file_backed_offload(self) -> None:
-        """Claim checkpoint sources after their manifests have been validated."""
-        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-        from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
-
-        from .dit_offload import MiniMaxH3DiTOffloader
-
-        dit_offloader: MiniMaxH3DiTOffloader | None = None
-        covered_sources: set[str] = set()
-        covered_weights: set[str] = set()
-        for source in self.weights_sources:
-            root = Path(source.model_or_path) / (source.subfolder or "")
-            if source.prefix == "transformer.":
-                component = self.transformer
-                dit_offloader = MiniMaxH3DiTOffloader(component, root, self.device)
-                entries = dit_offloader.entries
-            elif source.prefix == "text_encoder.":
-                component = self.text_encoder
-                entries = component.enable_block_offload(root).entries
-            else:
-                continue
-            names = {entry["runtime_name"] for entry in entries if not entry.get("buffer", False)}
-            for module in component.modules():
-                method = getattr(module, "quant_method", None)
-                if not isinstance(method, QuantizeMethodBase):
-                    continue
-                if type(method) is not UnquantizedLinearMethod:
-                    raise ValueError("MiniMax H3 file-backed offload requires native CUDA linear weights")
-                # On CUDA this method needs no resident weights. Use the existing
-                # completion marker so the loader never tries to move meta tensors.
-                method.process_weights_after_loading(module)
-                module._already_called_process_weights_after_loading = True
-            covered_sources.add(source.prefix)
-            covered_weights.update(source.prefix + name for name in names)
-
-        if dit_offloader is None:
-            raise ValueError("MiniMax H3 file-backed offload requires a native DiT checkpoint source")
-        dit_offloader.install_hooks()
-        self._file_backed_dit = dit_offloader
-        self._file_backed_weight_names = covered_weights
-        self.weights_sources = [source for source in self.weights_sources if source.prefix not in covered_sources]
-
     @staticmethod
     def _media_requires_audio_encoder(media: MiniMaxH3EncoderMediaInput | None) -> bool:
         return media is not None and (
@@ -1898,7 +1856,7 @@ class MiniMaxH3Pipeline(
                 return prefix
             raise ValueError(f"unexpected MiniMax-H3 weight {name!r}")
 
-        loaded_with_prefix = set(getattr(self, "_file_backed_weight_names", ()))
+        loaded_with_prefix: set[str] = set()
         loaded_prefixes: set[str] = set()
         transformer_loaded: set[str] = set()
         for prefix, grouped_weights in groupby(weights, key=source_prefix):
@@ -2551,14 +2509,6 @@ class MiniMaxH3Pipeline(
 
     @contextmanager
     def _resident_dit_layers_on_device(self, *, enabled: bool = True):
-        offloader = getattr(self, "_file_backed_dit", None)
-        if offloader is not None and enabled:
-            try:
-                offloader.activate()
-                yield
-            finally:
-                offloader.deactivate()
-            return
         controller = getattr(self, "_dlo_residency_controller", None)
         if controller is not None and enabled:
             controller.load_resident_layers()
