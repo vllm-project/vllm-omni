@@ -102,6 +102,16 @@ def embed_image(paligemma: nn.Module, pixel_values: torch.Tensor) -> torch.Tenso
         target_dtype = next((param.dtype for param in parameters() if param.is_floating_point()), None)
         if target_dtype is not None:
             pixel_values = pixel_values.to(dtype=target_dtype)
+    enc = getattr(vision_tower, "vision_model", vision_tower)
+    if hasattr(enc, "embeddings") and hasattr(enc, "encoder"):
+        hidden = enc.embeddings(pixel_values)
+        enc_dtype = next((p.dtype for p in enc.encoder.parameters() if p.is_floating_point()), hidden.dtype)
+        hidden = enc.encoder(inputs_embeds=hidden.to(dtype=enc_dtype)).last_hidden_state
+        if hasattr(enc, "post_layernorm") and enc.post_layernorm is not None:
+            hidden = enc.post_layernorm(hidden)
+        proj = paligemma.model.multi_modal_projector
+        proj_dtype = next((p.dtype for p in proj.parameters() if p.is_floating_point()), hidden.dtype)
+        return proj(hidden.to(dtype=proj_dtype))
     vision_outputs = vision_tower(pixel_values)
     return paligemma.model.multi_modal_projector(vision_outputs.last_hidden_state)
 
