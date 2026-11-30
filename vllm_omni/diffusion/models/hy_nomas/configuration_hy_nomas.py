@@ -30,6 +30,7 @@ class HyNomasARConfig:
     max_total_segments: int = 1024
     history_archive_max_bytes: int = 0
     history_archive_max_frames: int = 4096
+    enable_undo: bool = False
 
     @property
     def max_chunk_latent_frames(self) -> int:
@@ -41,12 +42,17 @@ class HyNomasARConfig:
         values = {name: args.get(f"ar_{name}", info.default) for name, info in cls.__dataclass_fields__.items()}
         mode = values.pop("history_mode")
         archive_bytes = values.pop("history_archive_max_bytes")
+        enable_undo = values.pop("enable_undo")
+        if type(enable_undo) is not bool:
+            raise ValueError("Hy-Nomas ar_enable_undo must be a boolean.")
         if type(archive_bytes) is not int or archive_bytes < 0:
             raise ValueError("Hy-Nomas ar_history_archive_max_bytes must be a nonnegative integer.")
         if archive_bytes and mode != "recent":
             raise ValueError("Hy-Nomas CPU history archival requires ar_history_mode=recent.")
         if mode not in ("full", "recent"):
             raise ValueError("Hy-Nomas ar_history_mode must be full or recent.")
+        if enable_undo and not archive_bytes:
+            raise ValueError("Hy-Nomas ar_enable_undo requires a bounded CPU history archive.")
         for name, value in values.items():
             if type(value) is not int or value <= 0:
                 raise ValueError(f"Hy-Nomas ar_{name} must be a positive integer.")
@@ -56,4 +62,4 @@ class HyNomasARConfig:
             raise ValueError("Hy-Nomas ar_chunk_latent_frames must not exceed ar_max_latent_frames.")
         if mode == "recent" and values["chunk_latent_frames"] > values["history_latent_frames"]:
             raise ValueError("Hy-Nomas nominal chunk size must not exceed its recent history budget.")
-        return cls(history_mode=mode, history_archive_max_bytes=archive_bytes, **values)
+        return cls(history_mode=mode, history_archive_max_bytes=archive_bytes, enable_undo=enable_undo, **values)

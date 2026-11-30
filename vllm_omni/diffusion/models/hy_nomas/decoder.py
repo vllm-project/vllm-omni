@@ -18,6 +18,7 @@ import math
 import struct
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
+from copy import copy
 from dataclasses import dataclass
 
 import torch
@@ -1096,6 +1097,20 @@ class PixelUMMStreamingDecodeSession:
         self.finished = False
         self.seed = seed
         self.final_segment = True
+
+    def fork(self) -> "PixelUMMStreamingDecodeSession":
+        """Keep a restorable rolling window at a generation boundary.
+
+        Push and finish replace the latent and pixel tensors. Each branch owns
+        its mutable frame mappings, while the tensors are shared until replaced.
+        """
+        if not self.rolling or self.finished:
+            raise RuntimeError("Only open rolling PixelUMM sessions can be checkpointed.")
+        snapshot = copy(self)
+        snapshot.push_latent_frames = self.push_latent_frames.copy()
+        snapshot.push_pixel_frames = self.push_pixel_frames.copy()
+        snapshot.committed = []
+        return snapshot
 
     def _validate_parallel_state(self, operation: int, pixel_frames: int) -> None:
         if self.model._decode_group is None:

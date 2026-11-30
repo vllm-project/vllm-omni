@@ -80,6 +80,24 @@ The metadata envelope is:
 }
 ```
 
+### One-segment rewind
+
+An undo-capable model may hold one checkpoint immediately before its most
+recently committed tick. Hy-Nomas captures its decoder window, RNG state and
+the exact ordered KV layout using the bounded CPU archive. The runner stages
+missing pages before publication and the pipeline synchronizes preparation
+across the sequence-parallel ranks. Rejection leaves the current checkpoint
+and session intact. Reset and close release the checkpoint through normal
+session cleanup.
+
+The session serializes undo with tick execution. It restores the previous
+prompt and controls and decrements the next chunk index only after the
+workers agree on the stable frame boundary. Event IDs remain monotonic.
+Sessions with queued events or a custom control reducer cannot use this
+operation. The transport owns invalidation and replacement of delivered media.
+The [Hy-Nomas recipe](../../../recipes/Tencent/Hy-Nomas.md#undo-the-last-segment)
+describes the opt-in video WebSocket subprotocol.
+
 ## Transaction and failure semantics
 
 Accepted events are not acknowledged as applied until the model output and
