@@ -48,17 +48,48 @@ LEVELS = ("off", "lossless", "channels_last", "wino")
 _L2_FLUSH_BYTES = 128 * 1024 * 1024
 
 
+def video_size(text: str) -> tuple[int, int]:
+    """``WxH`` (either case of x) as positive ``(width, height)``; an argparse type, so a bad value stops the run
+    before anything loads."""
+    parts = text.lower().split("x")
+    try:
+        width, height = (int(part) for part in parts)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected WxH, got {text!r}") from None
+    if width <= 0 or height <= 0:
+        raise argparse.ArgumentTypeError(f"width and height must be positive, got {text!r}")
+    return width, height
+
+
+def positive_int(text: str) -> int:
+    value = int(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f"must be positive, got {value}")
+    return value
+
+
+def nonnegative_int(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must not be negative, got {value}")
+    return value
+
+
+def size_text(size: tuple[int, int]) -> str:
+    return f"{size[0]}x{size[1]}"
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", required=True, help="Pipeline directory (the VAE is read from --subfolder)")
     parser.add_argument("--subfolder", default="vae")
     parser.add_argument("--fast-path", default="channels_last,wino", help=f"Comma-separated levels of {LEVELS}")
     parser.add_argument("--op", choices=("decode", "encode"), default="decode")
-    parser.add_argument("--size", default="1280x720", help="Video WxH")
-    parser.add_argument("--frames", type=int, default=189, help="Pixel frames (1 + 4k)")
+    parser.add_argument("--size", type=video_size, default="1280x720", help="Video WxH")
+    parser.add_argument("--frames", type=positive_int, default=189, help="Pixel frames (1 + 4k)")
     parser.add_argument("--video", help="Encode the first --frames frames of this clip (resized) instead of noise")
-    parser.add_argument("--warmup", type=int, default=2, help="Untimed rounds after the first call")
-    parser.add_argument("--iters", type=int, default=5, help="Timed rounds")
+    parser.add_argument("--warmup", type=nonnegative_int, default=2, help="Untimed rounds after the first call")
+    parser.add_argument("--iters", type=positive_int, default=5, help="Timed rounds")
     parser.add_argument("--graph", action="store_true", help="Replay a captured CUDA graph per level")
     parser.add_argument("--no-accuracy", action="store_true", help="Skip the fp32 reference")
     parser.add_argument("--seed", type=int, default=0)
@@ -68,6 +99,8 @@ def parse_args() -> argparse.Namespace:
     unknown = [level for level in args.levels if level not in LEVELS]
     if unknown or not args.levels:
         parser.error(f"--fast-path levels must be in {LEVELS}, got {args.fast_path!r}")
+    if len(set(args.levels)) != len(args.levels):
+        parser.error(f"--fast-path names a level twice: {args.fast_path!r}")
     return args
 
 
@@ -86,7 +119,7 @@ def install(vae: AutoencoderKLWan, level: str, op: str) -> str | None:
 
 
 def make_input(vae: AutoencoderKLWan, args: argparse.Namespace) -> torch.Tensor:
-    width, height = (int(v) for v in args.size.lower().split("x"))
+    width, height = args.size
     spatial, temporal = vae.config.scale_factor_spatial, vae.config.scale_factor_temporal
     if width % spatial or height % spatial or (args.frames - 1) % temporal:
         raise SystemExit(f"--size must be a multiple of {spatial} and --frames of the form 1 + {temporal}k")
@@ -276,9 +309,8 @@ def main() -> None:
             accuracy[level] = metrics(out, expected)
 
     gpu = torch.cuda.get_device_name(device)
-    width, height = args.size.split("x")
     print(
-        f"\n{args.op} {width}x{height} {args.frames} frames, {gpu}, bf16, "
+        f"\n{args.op} {size_text(args.size)} {args.frames} frames, {gpu}, bf16, "
         f"{'graph' if args.graph else 'eager'}, {args.iters} timed rounds (interleaved, L2 flushed), profiler GPU span"
     )
     print("  " + ", ".join(f"{k} {v}" for k, v in env.items()))
@@ -317,7 +349,7 @@ def main() -> None:
             json.dumps(
                 {
                     "op": args.op,
-                    "size": args.size,
+                    "size": size_text(args.size),
                     "frames": args.frames,
                     "gpu": gpu,
                     **env,

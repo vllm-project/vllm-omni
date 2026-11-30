@@ -1976,11 +1976,16 @@ class WinoVae(WanVAE):
                     conv.frame_buffer.release()
 
     def release_caches(self) -> None:
-        """Free every frame buffer and every tensor derived from the weights (transformed filters, the folded encoder
-        tail); the next call rebuilds them from the weights as they are then. For a worker going to sleep, which frees
-        only its own pools, and for weights replaced in place (``param.data.copy_`` does not move the version counter
-        the derived tensors are keyed on). Every cache keyed on :func:`_stamp` belongs here."""
+        """Drop every tensor derived from the weights (:meth:`drop_derived`), then free every frame buffer; the next
+        call rebuilds them from the weights as they are then."""
+        self.drop_derived()
         self.release_frame_buffers(direct=True)
+
+    def drop_derived(self) -> None:
+        """Forget every tensor derived from the weights (transformed filters, merged biases, the folded encoder tail).
+        For a worker going to sleep, which frees only its own pools, and for weights replaced in place
+        (``param.data.copy_`` does not move the version counter the derived tensors are keyed on). Every cache keyed
+        on :func:`_stamp` belongs here. Only drops references, so it cannot fail part way."""
         self._folded_tail = None
         for module in self.modules():
             if isinstance(module, WinoVaeCausalConv3d):

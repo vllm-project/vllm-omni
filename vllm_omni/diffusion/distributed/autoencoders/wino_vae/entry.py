@@ -103,7 +103,7 @@ def _unwrap(vae: nn.Module, state: _WinoState, component: str) -> None:
         del vae.__dict__[attr]
 
 
-def _unsupported_reason(vae: nn.Module) -> str | None:
+def _unsupported_reason(vae: nn.Module, component: str) -> str | None:
     if not isinstance(vae, AutoencoderKLWan):
         return f"{type(vae).__name__} is not an AutoencoderKLWan"
     param = next(vae.parameters(), None)
@@ -113,6 +113,16 @@ def _unsupported_reason(vae: nn.Module) -> str | None:
         return f"WinoVae runs in bf16; the VAE is {param.dtype}"
     if param.device.type != "cuda":
         return f"WinoVae runs on CUDA; the VAE is on {param.device.type}"
+    # The kernels read every parameter of the component by address: one left in another dtype or on another device
+    # would pass a first-parameter check and fail the first request.
+    for root in _COMPONENT_MODULES[component]:
+        module = getattr(vae, root, None)
+        for name, p in module.named_parameters() if module is not None else ():
+            if p.dtype is not torch.bfloat16 or p.device != param.device:
+                return (
+                    f"{root}.{name} is {p.dtype} on {p.device}; WinoVae needs every {component} parameter in "
+                    f"torch.bfloat16 on {param.device}"
+                )
     from .wino_vae_kernels import kernels_available
 
     if not kernels_available():
@@ -380,7 +390,7 @@ def install_wino_vae(vae: nn.Module, component: str, *, encode_chunk_frames: int
             if getattr(vae, _SPATIAL_SHARD_PATCHED, False) and component == "decoder":
                 reason = "the decoder was patched for the reference spatial-shard decode"
             else:
-                reason = _unsupported_reason(vae)
+                reason = _unsupported_reason(vae, component)
             if reason is None and state is None:
                 state = _WinoState(model=_build(vae, encode_chunk_frames))
             if reason is None:
@@ -421,9 +431,12 @@ def release_wino_vae_caches(vae: nn.Module) -> None:
     state: _WinoState | None = vae.__dict__.get(_ATTR)
     if state is None:
         return
+    # First what cannot fail: after a weight update no stale filter may serve the next call, even when freeing a
+    # buffer below raises (an event record or a synchronize can).
+    state.model.drop_derived()
     if state.sharding is not None:
         state.sharding.free_buffers()
-    state.model.release_caches()
+    state.model.release_frame_buffers(direct=True)
     from .cudnn_conv import clear_plans
 
     clear_plans()

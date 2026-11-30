@@ -29,8 +29,12 @@ from benchmarks.diffusion.bench_wan_vae_levels import (
     flush_l2,
     make_input,
     metrics,
+    nonnegative_int,
+    positive_int,
     run_fn,
+    size_text,
     span_us,
+    video_size,
 )
 from vllm_omni.diffusion import vae_fast_path as vfp
 from vllm_omni.diffusion.data import OmniDiffusionConfig
@@ -66,11 +70,11 @@ def main() -> None:
     parser.add_argument("--subfolder", default="vae")
     parser.add_argument("--split", choices=("height", "width"), default="height")
     parser.add_argument("--op", choices=("decode", "encode"), default="decode")
-    parser.add_argument("--size", default="1280x720")
-    parser.add_argument("--frames", type=int, default=189)
+    parser.add_argument("--size", type=video_size, default="1280x720", help="Video WxH")
+    parser.add_argument("--frames", type=positive_int, default=189, help="Pixel frames (1 + 4k)")
     parser.add_argument("--video")
-    parser.add_argument("--warmup", type=int, default=2)
-    parser.add_argument("--iters", type=int, default=5)
+    parser.add_argument("--warmup", type=nonnegative_int, default=2)
+    parser.add_argument("--iters", type=positive_int, default=5)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
@@ -143,9 +147,8 @@ def main() -> None:
             vae.to("cpu")
         with torch.inference_mode():
             expected = run_fn(reference.eval(), args.op, x_cpu.to(device, torch.float32))().float().cpu()
-        width, height = args.size.split("x")
         print(
-            f"\n{args.op} {width}x{height} {args.frames} frames, {world}x {torch.cuda.get_device_name(device)}, "
+            f"\n{args.op} {size_text(args.size)} {args.frames} frames, {world}x {torch.cuda.get_device_name(device)}, "
             f"spatial_shard_{args.split}, bf16, {args.iters} timed rounds, profiler GPU span on rank 0"
         )
         print("  " + ", ".join(f"{k} {v}" for k, v in env.items()))

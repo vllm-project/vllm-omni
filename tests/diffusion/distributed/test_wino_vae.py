@@ -307,6 +307,47 @@ def test_a_failed_relayout_is_rolled_back(monkeypatch: pytest.MonkeyPatch) -> No
     assert entry._ATTR not in fast.__dict__ and "_decode" not in fast.__dict__
 
 
+@pytest.mark.parametrize("where", ["fp32 decoder conv", "post_quant_conv on the CPU"])
+def test_install_checks_every_parameter_of_the_component(where: str) -> None:
+    """One parameter of the component left in another dtype or on another device refuses that component at install
+    (named), instead of failing the first request; the other component is unaffected."""
+    _, fast = _pair()
+    if where == "fp32 decoder conv":
+        fast.decoder.conv_out.float()
+        expected = "decoder.conv_out.weight is torch.float32"
+    else:
+        fast.post_quant_conv.cpu()
+        expected = "post_quant_conv.weight is torch.bfloat16 on cpu"
+    report = install_wino_vae(fast, "decoder")
+    assert not report.installed and expected in (report.reason or ""), report
+    assert install_wino_vae(fast, "encoder").installed
+
+
+def test_a_failed_buffer_release_still_drops_the_derived_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The release after a weight update forgets every weight-derived tensor before it frees buffers, so a failing
+    buffer release (logged by the registry) cannot leave stale filters to serve the next call."""
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae.wino_vae import WinoVaeCausalConv3d
+
+    _, fast = _pair()
+    for component in entry.COMPONENTS:
+        assert install_wino_vae(fast, component).installed
+    model = fast.__dict__[entry._ATTR].model
+    pixels, latents = _inputs(9)
+    with torch.inference_mode():
+        fast.decode(latents)
+        fast.encode(pixels)
+    convs = [m for m in model.modules() if isinstance(m, WinoVaeCausalConv3d)]
+    assert any(conv._derived for conv in convs) and model._folded_tail is not None
+
+    def failing_release(*args, **kwargs):
+        raise RuntimeError("injected: event record failed")
+
+    monkeypatch.setattr(model, "release_frame_buffers", failing_release)
+    with pytest.raises(RuntimeError, match="injected"):
+        entry.release_wino_vae_caches(fast)
+    assert not any(conv._derived for conv in convs) and model._folded_tail is None
+
+
 def test_ineligible_calls_take_the_reference_path(monkeypatch: pytest.MonkeyPatch) -> None:
     """Autograd and a spatially tiled decode run diffusers' own decode (on the channels-last weights the install
     left, so within tolerance of the reference rather than bitwise)."""
