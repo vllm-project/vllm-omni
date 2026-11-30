@@ -167,14 +167,22 @@ def test_finish_reports_acknowledged_version(server: str):
     requests.post(
         f"{server}/init_weight_transfer_engine", json={"init_info": IPC_INIT_INFO}, timeout=60
     ).raise_for_status()
-    for version in ("v1", "v2"):
-        requests.post(f"{server}/start_weight_update", timeout=60).raise_for_status()
-        response = requests.post(f"{server}/finish_weight_update", json={"weight_version": version}, timeout=60)
+    for update_id, version in (("A", "v1"), ("B", "v2")):
+        requests.post(f"{server}/start_weight_update", json={"update_id": update_id}, timeout=60).raise_for_status()
+        if update_id == "B":
+            stale = requests.post(
+                f"{server}/finish_weight_update", json={"update_id": "A", "weight_version": "v1"}, timeout=60
+            )
+            assert stale.status_code == 409
+        response = requests.post(
+            f"{server}/finish_weight_update", json={"update_id": update_id, "weight_version": version}, timeout=60
+        )
         response.raise_for_status()
         assert response.json()["weight_version"] == version
-    failed = requests.post(f"{server}/finish_weight_update", json={"weight_version": "v3"}, timeout=60)
-    assert failed.status_code == 500
-    assert failed.json() == {"error": "Failed to finish weight update"}
+    failed = requests.post(
+        f"{server}/finish_weight_update", json={"update_id": "B", "weight_version": "v2"}, timeout=60
+    )
+    assert failed.status_code == 409
 
 
 if __name__ == "__main__":

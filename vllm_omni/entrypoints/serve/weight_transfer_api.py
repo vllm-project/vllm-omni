@@ -21,6 +21,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from vllm.logger import init_logger
 
+from vllm_omni.errors import OmniClientError
+
 logger = init_logger(__name__)
 
 router = APIRouter()
@@ -171,8 +173,13 @@ async def finish_weight_update(request: Request):
     if not isinstance(body, dict):
         raise HTTPException(HTTPStatus.BAD_REQUEST, detail="Request body must be a JSON object")
     version = body.get("weight_version")
+    update_id = body.get("update_id")
     if version is not None and (not isinstance(version, str) or not version.strip()):
         raise HTTPException(HTTPStatus.BAD_REQUEST, detail="'weight_version' must be a non-empty string")
+    if version is not None and (not isinstance(update_id, str) or not update_id.strip()):
+        raise HTTPException(HTTPStatus.BAD_REQUEST, detail="Versioned finish requires the update_id from start")
+    if version is None and update_id is not None:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, detail="Finishing by update_id requires weight_version")
 
     try:
         engine = _get_engine_client(request)
@@ -180,9 +187,11 @@ async def finish_weight_update(request: Request):
         if version is None:
             await engine.finish_weight_update()
         else:
-            await engine.finish_weight_update(weight_version=version)
+            await engine.finish_weight_update(weight_version=version, update_id=update_id)
             response["weight_version"] = version
         return JSONResponse(content=response)
+    except OmniClientError as err:
+        raise HTTPException(err.status_code, detail=err.message) from err
     except Exception:
         logger.exception("Failed to finish weight update")
         return JSONResponse(

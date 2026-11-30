@@ -159,9 +159,10 @@ async def _transfer_weights(
     """
     payload, exporter = _spawn_ipc_exporter(source_tensors)
     try:
-        await engine.start_weight_update()
+        update_id = uuid.uuid4().hex if weight_version is not None else None
+        await engine.start_weight_update(update_id=update_id)
         await engine.update_weights(payload)
-        await engine.finish_weight_update(weight_version=weight_version)
+        await engine.finish_weight_update(weight_version=weight_version, update_id=update_id)
     finally:
         del payload
         exporter.terminate()

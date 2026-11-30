@@ -1242,8 +1242,10 @@ class DiffusionWorker:
                     exc_info=True,
                 )
 
-    def finish_weight_update_with_version(self, weight_version: str) -> str:
+    def finish_weight_update_with_version(self, weight_version: str, update_id: str) -> str:
         """Acknowledge the trainer's version only after the worker finishes."""
+        if update_id is None or getattr(self, "_weight_update_id", None) != update_id:
+            raise ValueError("No active update matches this update_id")
         self.finish_weight_update()
         return weight_version
 

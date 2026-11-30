@@ -368,6 +368,7 @@ def _omni_with_stages(stage_configs):
     pools = [StagePool(i, [MagicMock(spec=[])], stage_vllm_config=cfg) for i, cfg in enumerate(stage_configs)]
     omni.engine = SimpleNamespace(stage_pools=pools)
     omni._weight_update_lock = asyncio.Lock()
+    omni._weight_update_id = None
     omni._weight_update_membership = None
     return omni
 
@@ -482,7 +483,7 @@ async def test_versioned_finish_requires_every_replica(failure):
     pool = omni.engine.stage_pools[1]
     pool.add_client("second", MagicMock(), replica_id=1)
     omni.collective_rpc = AsyncMock(return_value=[[None]] * (2 if failure == "missing_start" else 3))
-    await omni.start_weight_update()
+    await omni.start_weight_update(update_id="B")
 
     replies: list[object] = [["v2"], ["v2"], ["v2"]]
     if failure == "missing":
@@ -508,14 +509,36 @@ async def test_versioned_finish_requires_every_replica(failure):
         omni.collective_rpc.side_effect = finish_and_detach
     if failure:
         with pytest.raises(RuntimeError):
-            await omni.finish_weight_update("v2")
+            await omni.finish_weight_update("v2", update_id="B")
         if failure in ("replace", "remove", "missing_start"):
             omni.collective_rpc.assert_not_awaited()
     else:
-        await omni.finish_weight_update("v2")
+        from vllm_omni.errors import OmniClientError
+
+        with pytest.raises(OmniClientError) as exc:
+            await omni.finish_weight_update("v1", update_id="A")
+        assert exc.value.status_code == 409
+        omni.collective_rpc.assert_not_awaited()
+        await omni.finish_weight_update("v2", update_id="B")
         omni.collective_rpc.assert_awaited_once_with(
-            method="finish_weight_update_with_version", args=("v2",), stage_ids=[0, 1]
+            method="finish_weight_update_with_version", args=("v2", "B"), stage_ids=[0, 1]
         )
+
+
+@pytest.mark.parametrize("stage", ["ar", "diffusion"])
+def test_worker_rejects_finish_for_different_update_id(stage):
+    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+    from vllm_omni.worker.base import OmniGPUWorkerBase
+
+    worker_cls = OmniGPUWorkerBase if stage == "ar" else DiffusionWorker
+    worker = object.__new__(worker_cls)
+    worker._weight_update_id = "B"
+    worker.finish_weight_update = MagicMock()
+    with pytest.raises(ValueError, match="No active update matches"):
+        worker.finish_weight_update_with_version("v1", "A")
+    worker.finish_weight_update.assert_not_called()
+    assert worker.finish_weight_update_with_version("v2", "B") == "v2"
+    worker.finish_weight_update.assert_called_once_with()
 
 
 def _reload_config(**overrides):

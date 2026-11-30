@@ -18,6 +18,7 @@ import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import anyio
@@ -139,6 +140,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         self._pause_cond: asyncio.Condition = asyncio.Condition()
         self._paused: bool = False
         self._weight_update_lock = asyncio.Lock()
+        self._weight_update_id: str | None = None
         self._weight_update_membership: dict[int, tuple[int, int]] | None = None
         # In-flight EngineCore submits (non-streaming add_request, or each
         # streaming ADD/update/final marker). sleep() waits for this to hit
@@ -2042,6 +2044,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             else:
                 replies = await self._weight_transfer_rpc("start_weight_update_with_id", (update_id,))
             expected = sum(count for _, count in membership.values())
+            self._weight_update_id = update_id
             self._weight_update_membership = membership if len(replies) == expected else None
         logger.info("[%s] Weight update session started", self._name)
 
@@ -2054,21 +2057,29 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         await self._weight_transfer_rpc("update_weights", (update_info,))
         logger.debug("[%s] Weight chunk forwarded to stages", self._name)
 
-    async def finish_weight_update(self, weight_version: str | None = None) -> None:
+    async def finish_weight_update(self, weight_version: str | None = None, *, update_id: str | None = None) -> None:
         """Finish the update, requiring every participating replica to acknowledge a supplied version."""
         if weight_version is not None and (not isinstance(weight_version, str) or not weight_version.strip()):
             raise ValueError("weight_version must be a non-empty string")
+        if weight_version is not None and (not isinstance(update_id, str) or not update_id.strip()):
+            raise ValueError("Versioned finish requires the update_id from start")
+        if weight_version is None and update_id is not None:
+            raise ValueError("Finishing by update_id requires weight_version")
         async with self._weight_update_lock:
             membership = self._weight_update_membership
             if weight_version is None:
                 await self._weight_transfer_rpc("finish_weight_update")
             else:
+                if update_id != self._weight_update_id:
+                    raise OmniClientError("No active update matches this update_id", status_code=HTTPStatus.CONFLICT)
                 if not membership or membership != self._weight_transfer_membership():
                     raise RuntimeError("Weight update participants changed or no matching start was recorded")
                 counts = [count for _, count in membership.values()]
                 if not all(counts):
                     raise RuntimeError("A weight transfer stage has no participating replicas")
-                results = await self._weight_transfer_rpc("finish_weight_update_with_version", (weight_version,))
+                results = await self._weight_transfer_rpc(
+                    "finish_weight_update_with_version", (weight_version, update_id)
+                )
                 if len(results) != sum(counts) or membership != self._weight_transfer_membership():
                     raise RuntimeError("Missing weight update replica acknowledgement")
                 for result in results:
@@ -2076,6 +2087,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                     if not replies or any(reply != weight_version for reply in replies):
                         raise RuntimeError("Worker did not acknowledge the requested weight version")
             self._weight_update_membership = None
+            self._weight_update_id = None
         logger.info("[%s] Weight update session finished", self._name)
 
     async def do_log_stats(self) -> None:
