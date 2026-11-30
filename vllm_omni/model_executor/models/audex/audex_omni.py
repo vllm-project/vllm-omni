@@ -150,8 +150,9 @@ class NemotronDenseAudexForConditionalGeneration(
                 prefix=maybe_prefix(prefix, "language_model"),
                 architectures=[self._LM_ARCHITECTURE],
             )
-        llm_dtype = self.language_model.config.dtype
-        assert isinstance(llm_dtype, torch.dtype)
+        # The checkpoint config declares float32; follow the runtime dtype so
+        # the audio tower and projector run in the same dtype as the LM.
+        llm_dtype = vllm_config.model_config.dtype
         self.llm_dtype = llm_dtype
 
         with self._mark_tower_model(vllm_config, "audio"):
