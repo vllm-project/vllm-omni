@@ -1,0 +1,194 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+"""Branch-only ready CI latency measurements for MiniMax-H3."""
+
+import io
+import itertools
+import json
+import os
+import statistics
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import av
+import numpy as np
+import pytest
+from huggingface_hub import hf_hub_download
+
+from tests.helpers.mark import hardware_marks
+from tests.helpers.runtime import OmniServer
+
+from ._common import _REF2VA_IMAGE, assert_h3_video, post_sync
+
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
+HARDWARE = [
+    pytest.param(chip, cards, id=f"{chip}-{cards}card", marks=hardware_marks(res={"npu": chip}, num_cards=cards))
+    for chip, cards in itertools.product(("A2", "A3", "A5"), (4, 8))
+]
+SIZES = [(832, 480), (1344, 768)]
+PROMPT = "A small boat rocks gently as waves lap against a wooden dock. Include the sound of the waves."
+BASE_MODEL = "MiniMaxAI/MiniMax-H3"
+BASE_REVISION = "12253298adb81e36757eabebb81d2ba1c0cc70cc"
+TURBO_REPO = "lightx2v/Minimax-h3-Turbo"
+TURBO_REVISION = "ff0edf44b7a96e1b1b4a0c84287dfe9f6a7d133e"
+
+
+def turbo_artifact(task, height):
+    if task == "ref2va":
+        return "minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16.safetensors", 6
+    if height == 768:
+        return "minimax_h3_fl2v_turbo_8step_v1.0_768p_bf16.safetensors", 6
+    return "minimax_h3_fl2v_turbo_8step_v1.0_bf16.safetensors", 12
+
+
+def validate_output(video, width, height):
+    assert_h3_video(video, width=width, height=height)
+    with av.open(io.BytesIO(video)) as container:
+        frames = 0
+        first = None
+        moving = False
+        for frame in container.decode(video=0):
+            frames += 1
+            if frames % 12 == 1:
+                pixels = frame.reformat(width=64, height=36, format="gray").to_ndarray()
+                if first is None:
+                    first = pixels
+                else:
+                    moving |= not np.array_equal(first, pixels)
+    assert frames == 124 and moving, f"Invalid video: frames={frames}, moving={moving}"
+    with av.open(io.BytesIO(video)) as container:
+        audible = False
+        for frame in container.decode(audio=0):
+            samples = frame.to_ndarray().astype(np.float64)
+            assert np.isfinite(samples).all()
+            audible |= bool(np.any(samples))
+    assert audible, "Silent audio"
+
+
+@pytest.mark.parametrize(("chip", "cards"), HARDWARE)
+@pytest.mark.parametrize("task", ["t2va", "ref2va"])
+@pytest.mark.parametrize("mode", ["lossless", "lightx2v"])
+@pytest.mark.parametrize(("width", "height"), SIZES, ids=["480p", "768p"])
+def test_minimax_h3_npu_recipe_perf(chip, cards, task, mode, width, height):
+    partition = "FL2VA" if task == "t2va" else "Ref2VA"
+    model = (
+        os.environ.get(f"VLLM_TEST_MINIMAX_H3_{partition.upper()}_MODEL")
+        or os.environ.get("VLLM_TEST_MINIMAX_H3_MODEL")
+        or BASE_MODEL
+    )
+    local_partition = Path(model) / partition
+    if local_partition.is_dir():
+        model = str(local_partition)
+
+    count = str(cards)
+    serve_args = [
+        "--trust-remote-code",
+        "--task-type",
+        partition.lower(),
+        "--num-gpus",
+        count,
+        "--usp",
+        count,
+        "--ring",
+        "1",
+        "--text-encoder-tp-size",
+        count,
+        "--vae-parallel-mode",
+        "tile",
+        "--vae-use-tiling",
+        "--vae-patch-parallel-size",
+        count,
+        "--enable-distributed-layerwise-offload",
+        "--diffusion-attention-backend",
+        "FLASH_ATTN",
+        "--enable-diffusion-pipeline-profiler",
+        "--stage-init-timeout",
+        "2400",
+        "--init-timeout",
+        "2400",
+    ]
+    if model == BASE_MODEL:
+        serve_args.extend(("--revision", BASE_REVISION))
+    os.environ["VLLM_OMNI_VIDEO_SYNC_TIMEOUT"] = "3600"
+    os.environ["PYTORCH_NPU_ALLOC_CONF"] = "expandable_segments:True"
+    if chip in ("A2", "A3"):
+        os.environ["MINDIE_SD_FA_TYPE"] = "ascend_laser_attention"
+
+    artifacts = Path("h3-npu-perf")
+    artifacts.mkdir(exist_ok=True)
+    steps, shift, adapter, lora_path = 50, 12, None, None
+    args = serve_args.copy()
+    if mode == "lightx2v":
+        steps = 8
+        adapter, shift = turbo_artifact(task, height)
+    result = {
+        "chip": chip,
+        "cards": cards,
+        "task": task,
+        "mode": mode,
+        "width": width,
+        "height": height,
+        "fps": 24,
+        "frames": 124,
+        "steps": steps,
+        "flow_shift": shift,
+        "audio_flow_shift": 3,
+        "model": model,
+        "adapter": adapter,
+        "adapter_revision": TURBO_REVISION if adapter else None,
+        "serve_args": args,
+        "commit": os.environ.get("BUILDKITE_COMMIT"),
+        "warmup_s": None,
+        "samples_s": [],
+        "status": "failed",
+    }
+    case = f"{chip}-{cards}card-{task}-{height}p-{mode}"
+    try:
+        if adapter:
+            lora_path = hf_hub_download(TURBO_REPO, adapter, revision=TURBO_REVISION)
+            args.extend(("--lora-backend", "peft", "--lora-path", lora_path))
+        with OmniServer(model, args, startup_timeout=2700) as server:
+            client = SimpleNamespace(base_url=f"http://{server.host}:{server.port}")
+            for index, seed in enumerate((42, 43, 44, 45)):
+                form = {
+                    "model": model,
+                    "prompt": PROMPT,
+                    "width": str(width),
+                    "height": str(height),
+                    "fps": "24",
+                    "num_frames": "124",
+                    "num_inference_steps": str(steps),
+                    "flow_shift": str(shift),
+                    "seed": str(seed),
+                    "extra_params": json.dumps(
+                        {
+                            "task": task,
+                            "duration": 5.0,
+                            "aspect_ratio": "16:9",
+                            "audio_flow_shift": 3.0,
+                        }
+                    ),
+                }
+                if lora_path:
+                    form["lora"] = json.dumps({"name": "h3-turbo-8step", "path": lora_path, "scale": 1.0})
+                files = None
+                if task == "ref2va":
+                    files = [("input_references", ("reference.jpg", _REF2VA_IMAGE, "image/jpeg"))]
+                start = time.perf_counter()
+                video = post_sync(client, form, files, timeout=3600)
+                elapsed = round(time.perf_counter() - start, 3)
+                validate_output(video, width, height)
+                if index == 0:
+                    result["warmup_s"] = elapsed
+                else:
+                    result["samples_s"].append(elapsed)
+        result["median_s"] = statistics.median(result["samples_s"])
+        result["status"] = "passed"
+    except Exception as exc:
+        result["error"] = str(exc)
+        raise
+    finally:
+        print(f"H3_NPU_PERF {json.dumps(result)}", flush=True)
+        (artifacts / f"{case}.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
