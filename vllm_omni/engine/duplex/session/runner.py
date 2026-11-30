@@ -2595,7 +2595,7 @@ class DuplexSessionRunner:
 
     async def _schedule_silence_continuation(
         self,
-        payload: object,
+        payload: dict[str, object] | Callable[[], dict[str, object] | None],
         *,
         request_id: str,
         owner_id: str,
@@ -2614,6 +2614,16 @@ class DuplexSessionRunner:
         ):
             return False
         config_generation = session.config_generation
+
+        def _owner_is_stale() -> bool:
+            return self.model.silence_continuation_is_stale(
+                request_id=request_id,
+                response_id=response_id,
+                response_owned=response_owned,
+                expected_epoch=expected_epoch,
+                expected_model_turn_id=expected_model_turn_id,
+            )
+
         # Captured before every await. A continuation that stores the slot
         # while this one waits is newer, even when both saw append_tail None
         # or the same already-finished task.
@@ -2637,6 +2647,15 @@ class DuplexSessionRunner:
             if pending_silence is not None and not pending_silence.done():
                 return False
         append_tail = self.tasks.append_tail
+        count_on_acceptance = callable(payload)
+        if callable(payload):
+            if self.run.interruption_pending or _owner_is_stale() or not self._silence_continuation_enabled():
+                return False
+            resolved_payload = payload()
+            if resolved_payload is None:
+                return False
+        else:
+            resolved_payload = payload
 
         def _client_input_blocks_continuation() -> bool:
             return self._real_input_waiting() and not self._can_pad_silent_tail(response_owned=response_owned)
@@ -2693,13 +2712,7 @@ class DuplexSessionRunner:
             not fast_path and (append_tail is None or append_tail.done()) and _client_input_blocks_continuation()
         )
         tail_moved = self.tasks.append_tail is not append_tail
-        stale = self.model.silence_continuation_is_stale(
-            request_id=request_id,
-            response_id=response_id,
-            response_owned=response_owned,
-            expected_epoch=expected_epoch,
-            expected_model_turn_id=expected_model_turn_id,
-        )
+        stale = _owner_is_stale()
         if disabled or tail_moved or waiting_for_input or stale:
             if waiting_for_input and not disabled and not tail_moved and not stale:
                 self._defer_silence_continuation(
@@ -2718,9 +2731,15 @@ class DuplexSessionRunner:
                 )
             return False
 
-        continuation_payload = dict(payload) if isinstance(payload, dict) else {}
-        pad_tail = (
+        continuation_payload = dict(resolved_payload)
+        can_recheck_tail = (
             not fast_path
+            and response_owned
+            and self._session_auto_responds()
+            and model_state.audio_buffer.supports_silent_tail_padding
+        )
+        pad_tail = (
+            can_recheck_tail
             and (append_tail is None or append_tail.done())
             and self._can_pad_silent_tail(response_owned=response_owned)
         )
@@ -2746,13 +2765,7 @@ class DuplexSessionRunner:
                 # Still allowed: a session.update may have turned continuation off
                 # while this unit waited behind the append in flight.
                 return False
-            if self.model.silence_continuation_is_stale(
-                request_id=request_id,
-                response_id=response_id,
-                response_owned=response_owned,
-                expected_epoch=expected_epoch,
-                expected_model_turn_id=expected_model_turn_id,
-            ):
+            if _owner_is_stale() or (count_on_acceptance and self.run.interruption_pending):
                 return False
             if not fast_path:
                 # The anchor changed (a real append was accepted) after this
@@ -2760,29 +2773,30 @@ class DuplexSessionRunner:
                 # unit owns the frame, so its own append is the only claimant.
                 if model_state.last_native_submit_monotonic != anchor:
                     return False
-                if pad_tail:
-                    # A successor already owns progress if it took our place
-                    # in the chain, even before the stage accepts it.
-                    if self.tasks.append_tail is not asyncio.current_task():
-                        return False
-                    last_input = self._last_buffered_pcm_at
-                    can_pad = self._can_pad_silent_tail(response_owned=response_owned)
-                    if can_pad and last_input is not None and time.monotonic() >= last_input + chunk_period_s:
-                        return True
-                    if can_pad or not self._real_input_waiting():
-                        # A newer zero-only packet restarts the idle deadline.
-                        # A clear leaves no PCM and can use standard silence.
-                        recheck_tail = True
-                        return False
-                    self._defer_silence_continuation(
-                        expected_epoch=expected_epoch,
-                        expected_response_id=response_id,
-                        expected_model_turn_id=expected_model_turn_id,
-                        append_tail=self.tasks.append_tail,
-                        seen_generation=seen_generation,
-                    )
+                waiting_for_input = self._real_input_waiting()
+                if not pad_tail and not waiting_for_input:
+                    return True
+                # A successor already owns progress if it took our place in
+                # the chain, even before the stage accepts it.
+                if not can_recheck_tail or self.tasks.append_tail is not asyncio.current_task():
                     return False
-                return not self._real_input_waiting()
+                can_pad = self._can_pad_silent_tail(response_owned=response_owned)
+                last_input = self._last_buffered_pcm_at
+                if pad_tail and can_pad and last_input is not None and time.monotonic() >= last_input + chunk_period_s:
+                    return True
+                if can_pad or not waiting_for_input:
+                    # A first or newer zero-only packet starts an idle wait.
+                    # A clear leaves no PCM and can use standard silence.
+                    recheck_tail = True
+                    return False
+                self._defer_silence_continuation(
+                    expected_epoch=expected_epoch,
+                    expected_response_id=response_id,
+                    expected_model_turn_id=expected_model_turn_id,
+                    append_tail=self.tasks.append_tail,
+                    seen_generation=seen_generation,
+                )
+                return False
             return True
 
         append_accepted = False
@@ -2790,6 +2804,11 @@ class DuplexSessionRunner:
         def _on_append_accepted(submit_time: float) -> None:
             nonlocal append_accepted
             append_accepted = True
+            if count_on_acceptance and not self.run.interruption_pending and not _owner_is_stale():
+                if model_state.continuation_owner_id != owner_id:
+                    model_state.continuation_owner_id = owner_id
+                    model_state.continuation_units = 0
+                model_state.continuation_units += 1
             # Commit timing state once the runtime accepts the append.
             model_state.last_native_submit_monotonic = submit_time
             if not fast_path:
@@ -2815,25 +2834,33 @@ class DuplexSessionRunner:
             on_append_accepted=_on_append_accepted,
             before_append=_still_valid,
         )
+        if can_recheck_tail:
+
+            async def _recheck_silent_tail() -> None:
+                # Another append or turn may have taken over before the
+                # skipped task settled.
+                if (
+                    self.tasks.append_tail is not task
+                    or model_state.last_native_submit_monotonic != anchor
+                    or _owner_is_stale()
+                ):
+                    return
+                await self.model.maybe_continue_response(
+                    expected_epoch=expected_epoch,
+                    expected_response_id=response_id,
+                    expected_model_turn_id=expected_model_turn_id,
+                )
+
+            def _recheck_after_skip(done: asyncio.Task[bool]) -> None:
+                if recheck_tail and not done.cancelled() and done.exception() is None:
+                    self.spawn(_recheck_silent_tail(), name="duplex-continue")
+
+            task.add_done_callback(_recheck_after_skip)
         if fast_path or pad_tail:
             # Creating a wire-order task is not acceptance: its validity guard
             # or the preceding append can still refuse it. A refused fast unit
             # must release client input instead of leaving the session dropping.
             await task
-            if recheck_tail:
-
-                async def _recheck_silent_tail() -> None:
-                    # A segment may have queued its own continuation while
-                    # this append was settling. Do not retry from its anchor.
-                    if self.tasks.append_tail is not task or model_state.last_native_submit_monotonic != anchor:
-                        return
-                    await self.model.maybe_continue_response(
-                        expected_epoch=expected_epoch,
-                        expected_response_id=response_id,
-                        expected_model_turn_id=expected_model_turn_id,
-                    )
-
-                self.spawn(_recheck_silent_tail(), name="duplex-continue")
             return append_accepted
         return task is not None
 

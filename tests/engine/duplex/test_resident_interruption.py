@@ -125,6 +125,122 @@ async def test_continue_with_an_idle_digital_silence_tail(h, monkeypatch, tail):
 
 
 @pytest.mark.parametrize("h", [{"stages": 3, "extra_body": {"silence_continuation": True}}], indirect=True)
+@pytest.mark.parametrize("hold_input", [False, True], ids=["buffered", "queued"])
+async def test_rearm_silence_after_first_short_zero_packet(h, monkeypatch, hold_input):
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    await h.deliver_and_settle(tts_output(request_id), stage_id=2)
+    runner = h.runner
+    response_id = h.session.active_response_id
+    assert response_id and not runner.model_state.audio_buffer.has_pending()
+    _expired_silent_tail_deadline(h, monkeypatch)
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    input_entered, input_release = asyncio.Event(), asyncio.Event()
+    append_run = AppendAttempt._run
+    append_audio_command = runner._on_append_audio
+
+    async def hold_silence(attempt, predecessor):
+        if attempt.ctx.model_state.pending_silence_task is asyncio.current_task() and not entered.is_set():
+            entered.set()
+            await release.wait()
+        return await append_run(attempt, predecessor)
+
+    async def hold_client_input(event, *, release_queued_input=None):
+        if hold_input:
+            input_entered.set()
+            await input_release.wait()
+        await append_audio_command(event, release_queued_input=release_queued_input)
+
+    async def wait_for_client_input():
+        while runner._pending_input_appends:
+            await asyncio.sleep(0)
+
+    monkeypatch.setattr(AppendAttempt, "_run", hold_silence)
+    monkeypatch.setattr(runner, "_on_append_audio", hold_client_input)
+    before = len(h.port.submissions)
+    continuation = asyncio.create_task(
+        runner.model.maybe_continue_response(expected_epoch=h.session.epoch, expected_response_id=response_id)
+    )
+    tail = append_audio(samples=4800, value=0.0, is_speech=False)
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        skipped_unit = runner.model_state.pending_silence_task
+        assert skipped_unit is not None
+        h.submit(tail)
+        if hold_input:
+            await asyncio.wait_for(input_entered.wait(), 2)
+        else:
+            await asyncio.wait_for(wait_for_client_input(), 2)
+        release.set()
+        await asyncio.wait_for(skipped_unit, 2)
+        await asyncio.wait_for(continuation, 2)
+        assert len(h.port.submissions) == before
+        assert runner.model_state.continuation_units == 0
+    finally:
+        release.set()
+        input_release.set()
+        await continuation
+
+    await h.settle()
+    assert h.session.active_response_id == response_id
+    assert len(h.port.submissions) == before + 1
+    assert runner.model_state.continuation_units == 1
+    assert h.session.pending_input_bytes == 0
+    payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert base64.b64decode(payload["audio"]) == bytes(64_000)
+    events = await h.deliver_and_settle(tts_output(request_id, tts_is_last_chunk=True, turn_end=True), stage_id=2)
+    done = find(events, "response.done")
+    assert done.response_id == response_id and done.status == "completed"
+
+
+@pytest.mark.parametrize("h", [{"stages": 3, "extra_body": {"silence_continuation": True}}], indirect=True)
+@pytest.mark.parametrize("remaining_units", [1, 2])
+async def test_overlapping_silence_checks_use_the_accepted_budget(h, remaining_units):
+    await h.run(append_audio())
+    await h.deliver_and_settle(tts_output(h.stage0_request_id()), stage_id=2)
+    response_id = h.session.active_response_id
+    assert response_id is not None
+    runner = h.runner
+    state = runner.model_state
+    limit = runner.model._AUTO_RESPONSE_MAX_CONTINUATION_UNITS
+    state.continuation_owner_id = f"response:{response_id}"
+    state.continuation_units = limit - remaining_units
+    state.last_native_submit_monotonic = time.monotonic() - 2.0
+    before = len(h.port.submissions)
+    h.port.submit_gate = asyncio.Event()
+
+    def continue_reply():
+        return runner.model.maybe_continue_response(expected_epoch=h.session.epoch, expected_response_id=response_id)
+
+    first = asyncio.create_task(continue_reply())
+    second = None
+    try:
+        await asyncio.wait_for(h.port.submit_started.wait(), 2)
+        second = asyncio.create_task(continue_reply())
+        await asyncio.sleep(0)
+        assert not second.done()
+    finally:
+        h.port.submit_gate.set()
+        await asyncio.wait_for(first, 3)
+        if second is not None:
+            await asyncio.wait_for(second, 3)
+
+    events = await h.settle()
+    submitted = h.port.submissions[before:]
+    assert len(submitted) == remaining_units
+    payload = submitted[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert payload["force_listen"] is True
+    if remaining_units == 1:
+        done = find(events, "response.done")
+        assert done.response_id == response_id and done.status == "incomplete"
+        assert state.continuation_units == 0
+    else:
+        assert h.session.active_response_id == response_id
+        assert state.continuation_units == limit
+
+
+@pytest.mark.parametrize("h", [{"stages": 3, "extra_body": {"silence_continuation": True}}], indirect=True)
 @pytest.mark.parametrize(
     "arrival", ["full_frame", "queued_full_frame", "partial_speech", "partial_silence", "clear", "clear_stage_progress"]
 )

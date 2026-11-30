@@ -146,6 +146,8 @@ class PcmAppendReservation(ABC):
 
 
 class PcmAppendBuffer(ABC):
+    supports_silent_tail_padding = False
+
     @property
     @abstractmethod
     def pending_byte_count(self) -> int: ...

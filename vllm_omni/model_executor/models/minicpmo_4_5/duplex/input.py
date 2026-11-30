@@ -156,6 +156,8 @@ def decode_native_ref_audio_from_config(session_config: dict[str, object]) -> ND
 class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
     """Accumulates short native-duplex PCM chunks into model-sized appends."""
 
+    supports_silent_tail_padding = True
+
     def __init__(self) -> None:
         self._buffer = bytearray()
         self._spans: list[_PcmSpan] = []
