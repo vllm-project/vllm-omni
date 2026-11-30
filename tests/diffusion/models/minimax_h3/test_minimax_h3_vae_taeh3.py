@@ -295,6 +295,24 @@ def test_adapter_rejects_conflicting_decoders_before_loading(monkeypatch, confli
         MiniMaxH3VideoVAE("unused", device=CPU, tae_decoder_path="taeh3.safetensors", **conflict)
 
 
+def test_adapter_rejects_mxfp8_alongside_the_tiny_decoder(monkeypatch):
+    # MXFP8 quantizes the checkpoint's own decoder, which the tiny decoder
+    # removes outright, so the two cannot both apply. The upstream guard lists
+    # the other decoder replacements; this pins that the tiny one is on it.
+    def unexpected_load(*args, **kwargs):
+        pytest.fail("An MXFP8 conflict must fail before loading assets")
+
+    monkeypatch.setattr(vae_module, "_load_component_config", unexpected_load)
+    monkeypatch.setattr(vae_module, "resolve_h3_vae_mxfp8", lambda *args, **kwargs: object())
+    with pytest.raises(ValueError, match="MXFP8 requires the native MiniMax H3 video decoder"):
+        MiniMaxH3VideoVAE(
+            "unused",
+            device=CPU,
+            tae_decoder_path="taeh3.safetensors",
+            quantization_config=object(),
+        )
+
+
 def test_encode_only_adapter_ignores_the_tiny_decoder(monkeypatch):
     remote = nn.Module()
     remote.model = nn.Module()
