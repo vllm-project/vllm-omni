@@ -94,7 +94,7 @@ def _any_rank_failed(local_failed: bool) -> bool:
         return local_failed
     from vllm_omni.diffusion.distributed import parallel_state
 
-    if parallel_state._PP is not None and parallel_state.get_pipeline_parallel_world_size() > 1:
+    if parallel_state.is_pp_group_initialized() and parallel_state.get_pipeline_parallel_world_size() > 1:
         # Cross-PP-stage all-reduce would serialize pipelined stages on every
         # MixFusion step. Only synchronize intra-stage TP peers (SP and CFG
         # parallel already disable MixFusion); stage-local errors propagate via
