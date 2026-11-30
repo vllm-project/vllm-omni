@@ -174,9 +174,9 @@ class _MiniCPMO45Stage0SessionState(MiniCPMO45TurnState):
     last_terminator_token: int | None = None
     #: Set from the server-owned ``duplex_token_log`` runtime key; ``None`` keeps the log off.
     token_log: TokenLogConfig | None = None
-    #: ``(epoch, seq, len(token_ids))`` of the last logged append; deduplicates
-    #: replays while still logging preemption-restart rebuilds.
-    token_log_last_identity: tuple[int | None, int | None, int] | None = None
+    #: ``(epoch, seq)`` of the last logged append; deduplicates chunked prefill
+    #: slices and replays unless a preemption rebuild forces a fresh record.
+    token_log_last_identity: tuple[int | None, int | None] | None = None
     quiet_audio_units: int = 0
     speech_after_idle: bool = False
     idle_reply_due: bool = False
@@ -815,7 +815,8 @@ class MiniCPMO45Stage0DuplexRuntime:
                     pending_terminator = self.listen_token_id
                 if pending_terminator is not None and units_built == 0:
                     state.pending_terminator_token = None
-                    carried_terminator = int(pending_terminator)
+                    if not close_interrupted_unit:
+                        carried_terminator = int(pending_terminator)
                     embed_parts.append(self._embed_token(pending_terminator))
                     token_ids.append(int(pending_terminator))
                     closure_token_ids.append(int(pending_terminator))
@@ -1267,19 +1268,21 @@ class MiniCPMO45Stage0DuplexRuntime:
         epoch: int | None,
         seq: int | None,
         force_listen: bool,
+        turn: int | None = None,
         token_ids: Sequence[int] | None = None,
         window_replaced: bool | None = None,
+        force_log: bool = False,
     ) -> None:
         """Log one finished append's input ids (after any window/preemption rebuild) with their decoded text."""
         config = state.token_log
         if config is None or result.get("success") is not True:
             return
-        raw_ids = result.get("input_token_ids") or () if token_ids is None else token_ids
-        logged_ids = [int(token_id) for token_id in raw_ids]
-        identity = (epoch, seq, len(logged_ids))
-        if seq is not None and state.token_log_last_identity == identity:
+        identity = (epoch, seq)
+        if seq is not None and not force_log and state.token_log_last_identity == identity:
             return
         state.token_log_last_identity = identity
+        raw_ids = result.get("input_token_ids") or () if token_ids is None else token_ids
+        logged_ids = [int(token_id) for token_id in raw_ids]
         decode = self._token_log_decode
         carried = result.get("carried_terminator_token_id")
         replaced = (result.get("stage0_window_replaced") is True) if window_replaced is None else window_replaced
@@ -1303,6 +1306,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 "request": request_id,
                 "stage": 0,
                 "epoch": epoch,
+                "turn": turn,
                 "seq": seq,
                 "units": result.get("units_built"),
                 "force_listen": force_listen,

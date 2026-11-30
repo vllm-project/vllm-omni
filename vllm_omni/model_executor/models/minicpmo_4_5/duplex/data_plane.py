@@ -69,6 +69,8 @@ class _RequestState:
     stage0_decoder: DecodeStream | None = None
     #: A skipped stale snapshot ended inside a unit; drop the rest of it up to its terminator.
     stage0_skip_open_unit: bool = False
+    #: Producing turn of the skipped open unit so the token log preserves it when it closes.
+    stage0_skip_open_unit_turn: int | None = None
     #: Cumulative Stage0 offset past the last unit the token log recorded.
     token_log_offset: int = 0
     eos_cursors: dict[int | None, _EOSCursor] = field(default_factory=dict)
@@ -280,6 +282,8 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                     text_input=text_input,
                     context=context,
                     runtime_result=runtime_result,
+                    stale=stale,
+                    stale_turn_id=output_turn_id,
                 )
                 if stale:
                     # Consume skipped tokens so their text and boundaries do not reach the next reply.
@@ -289,6 +293,8 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                     if snapshot_len > request_state.stage0_consumed_tokens:
                         request_state.stage0_consumed_tokens = snapshot_len
                         request_state.stage0_skip_open_unit = True
+                        if request_state.stage0_skip_open_unit_turn is None:
+                            request_state.stage0_skip_open_unit_turn = output_turn_id
                 elif interruption:
                     # Advance the decoder, but only the Stage 0 routing decision
                     # can confirm the control and advance the producer turn.
@@ -662,6 +668,8 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         text_input: bool,
         context: DuplexDataPlaneContext,
         runtime_result: Callable[..., dict[str, object]],
+        stale: bool = False,
+        stale_turn_id: int | None = None,
     ) -> Iterator[dict[str, object]]:
         if request_state.terminal:
             return
@@ -705,15 +713,8 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         turn_id = context.active_response_turn_id if context.active_response_turn_id is not None else context.turn_id
         if text_input and context.model_turn_id is not None:
             turn_id = context.model_turn_id
+        log_turn_id = stale_turn_id if stale and stale_turn_id is not None else turn_id
         special_token_ids = _special_token_ids(mm_output)
-        if self.token_log is not None:
-            self.log_stage0_units(
-                request_id=request_id,
-                completion=completion,
-                special_token_ids=special_token_ids,
-                turn=turn_id,
-                finished=finished,
-            )
         listen_id = special_token_ids.get("listen_token_id")
         turn_eos_id = special_token_ids.get("turn_eos_token_id")
         terminators = {
@@ -729,9 +730,36 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         if request_state.stage0_skip_open_unit:
             terminator = next((i for i, token_id in enumerate(new_token_ids) if token_id in terminators), None)
             if terminator is None:
+                if (finished or getattr(completion, "finish_reason", None) is not None) and self.token_log is not None:
+                    stale_end = start + len(new_token_ids)
+                    if stale_end > request_state.token_log_offset:
+                        _, stale_ids = _stage0_snapshot_ids(completion, request_state.token_log_offset)
+                        self._log_output_unit(
+                            "unterminated",
+                            request_id,
+                            stale_ids[: stale_end - request_state.token_log_offset],
+                            turn=request_state.stage0_skip_open_unit_turn,
+                            start=request_state.token_log_offset,
+                        )
+                        request_state.token_log_offset = stale_end
+                    request_state.stage0_skip_open_unit = False
+                    request_state.stage0_skip_open_unit_turn = None
                 request_state.stage0_consumed_tokens = start + len(new_token_ids)
                 return
+            stale_turn = request_state.stage0_skip_open_unit_turn
             request_state.stage0_skip_open_unit = False
+            request_state.stage0_skip_open_unit_turn = None
+            stale_end = start + terminator + 1
+            if self.token_log is not None and stale_end > request_state.token_log_offset:
+                _, stale_ids = _stage0_snapshot_ids(completion, request_state.token_log_offset)
+                self._log_output_unit(
+                    "unit",
+                    request_id,
+                    stale_ids[: stale_end - request_state.token_log_offset],
+                    turn=stale_turn,
+                    start=request_state.token_log_offset,
+                )
+                request_state.token_log_offset = stale_end
             unit_start = terminator + 1
         has_text = any(decoded_text[unit_start:])
         text_parts: list[str] = []
@@ -740,6 +768,16 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                 text_parts.append(decoded_text[index])
             if token_id not in terminators:
                 continue
+            unit_end = start + index + 1
+            if self.token_log is not None and unit_end > request_state.token_log_offset:
+                self._log_output_unit(
+                    "unit",
+                    request_id,
+                    new_token_ids[unit_start : index + 1],
+                    turn=log_turn_id,
+                    start=start + unit_start,
+                )
+                request_state.token_log_offset = unit_end
             if text_parts:
                 yield make_result(is_listen=False, text="".join(text_parts), end_of_turn=False, model_turn_id=turn_id)
                 text_parts.clear()
@@ -749,6 +787,7 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             if ends_turn:
                 yield make_result(is_listen=False, text="", end_of_turn=True, model_turn_id=turn_id)
                 turn_id += 1
+                log_turn_id += 1
             elif token_id == listen_id:
                 yield make_result(
                     is_listen=True,
@@ -766,6 +805,16 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         # A resumable stop leaves ``finished`` false and sets finish_reason. An
         # unterminated tail (e.g. a length cap) fails, even if it holds turn_eos.
         if (finished or getattr(completion, "finish_reason", None) is not None) and unit_start < len(new_token_ids):
+            unit_end = start + len(new_token_ids)
+            if self.token_log is not None and unit_end > request_state.token_log_offset:
+                self._log_output_unit(
+                    "unterminated",
+                    request_id,
+                    new_token_ids[unit_start:],
+                    turn=log_turn_id,
+                    start=start + unit_start,
+                )
+                request_state.token_log_offset = unit_end
             unit_start = len(new_token_ids)
             yield make_result(
                 error_code="runtime_data_plane_unterminated_unit",

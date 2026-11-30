@@ -263,9 +263,11 @@ lifecycle only; semantic correctness must be assessed separately.
 
 To see exactly what each full-duplex unit fed the model and what the model
 generated, enable the server-side token log in the deploy YAML. It is off by
-default; when off, no ids are copied or decoded. Although `duplex_session.token_log`
-is a shared `duplex_session` option, capture points are currently installed for
-MiniCPM-o 4.5 only (other duplex models ignore the flag).
+default; when off, no ids are copied or decoded. Capture hooks live on
+`MiniCPMO45DuplexPlugin` and its Stage0 runtime, so enabling
+`duplex_session.token_log` also logs decoded Stage0 tokens on subclasses that
+inherit them (such as Realtime Venus and Sage-Interaction); other duplex models
+ignore the flag.
 
 ```yaml
 duplex_session:
@@ -278,10 +280,11 @@ duplex_session:
 Every record is one INFO line on the `vllm_omni.duplex_tokens` logger, with the
 raw `token_ids` and the same ids decoded with special tokens kept:
 
-- `direction=input kind=append`: the finished Stage0 input of one append, after
-  any window replacement, with `session`, `request`, `epoch`, `seq`, `units`
-  and `force_listen`. `carried_terminator` names the previous unit's
-  terminator that was fed back in; it is not a token this unit generated.
+- `direction=input kind=append`: the effective scheduled Stage0 input of one
+  append (after any window/preemption rebuild and scheduler reservation), with
+  `session`, `request`, `epoch`, `turn`, `seq`, `units` and `force_listen`.
+  `carried_terminator` names the previous unit's terminator that was fed back
+  in; it is not a token this unit generated (nor a forced interruption marker).
 - `direction=output kind=unit`: one complete Stage0 unit as the model
   generated it, up to and including its terminator, before it becomes protocol
   events or hands off to the Talker. `offset` is the unit's position in the

@@ -24,6 +24,7 @@ from vllm_omni.engine.duplex.token_log import (
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane import MiniCPMO45DataPlaneSession
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import INTERRUPTION_KEY
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
     MiniCPMO45Stage0DuplexRuntime,
     _MiniCPMO45Stage0SessionState,
@@ -121,8 +122,12 @@ def _snapshot(token_ids: list[int], *, finished: bool = False, **metadata: objec
     )
 
 
-def _project(plane: MiniCPMO45DataPlaneSession, output: SimpleNamespace) -> list[dict[str, object]]:
-    context = DuplexDataPlaneContext(auto_responds=True, modalities=("text",))
+def _project(
+    plane: MiniCPMO45DataPlaneSession,
+    output: SimpleNamespace,
+    **context_kwargs: object,
+) -> list[dict[str, object]]:
+    context = DuplexDataPlaneContext(auto_responds=True, modalities=("text",), **context_kwargs)
     return list(plane.project_output(output, context=context))
 
 
@@ -263,8 +268,8 @@ def test_preemption_restart_logs_rebuilt_prompt_not_suffix(records: list[str]) -
     state = _MiniCPMO45Stage0SessionState(session_id="session")
     state.window_enabled = True
     state.token_log = TokenLogConfig(max_ids=0)
-    # Pretend the 2-token suffix for (epoch=1, seq=3) was already logged before preemption.
-    state.token_log_last_identity = (1, 3, 2)
+    # Pretend (epoch=1, seq=3) was already logged before preemption.
+    state.token_log_last_identity = (1, 3)
     state.context_token_ids = [10, 11]
     state.context_embeds = unit_of([10, 11]).embeds
     state.window_units = [unit_of([12, 13])]
@@ -320,6 +325,175 @@ def test_preemption_restart_logs_rebuilt_prompt_not_suffix(records: list[str]) -
         duplex=duplex_info,
     )
     assert len(records) == 1
+
+
+@pytest.mark.parametrize("previous_terminator", [CHUNK_EOS, None])
+def test_forced_interruption_listen_is_not_labelled_carried_terminator(
+    records: list[str], previous_terminator: int | None
+) -> None:
+    decoder = _Decoder()
+    runtime, state = _stage0(decoder, enabled=True)
+    state.context_token_ids = [200, 201]
+    state.context_embeds = [runtime._embed_token(i) for i in state.context_token_ids]
+
+    # Unit 1 establishes the open chunk; unit 2 is a server-forced interruption.
+    payload_1 = {"type": "text", "text_token_ids": [21, 22], "force_listen": False, INTERRUPTION_KEY: False}
+    kwargs_1 = MiniCPMO45OmniForConditionalGeneration._minicpmo45_duplex_prefill_kwargs(
+        {"epoch": 0, "seq": 1}, payload_1
+    )
+    result_1 = runtime._stage_prefill_embeddings_only(state, np.empty(0, dtype=np.float32), **kwargs_1)
+    assert result_1["success"]
+    runtime.log_input_tokens(state, result_1, request_id="r1", epoch=0, seq=1, turn=0, force_listen=False)
+
+    state.pending_terminator_token = previous_terminator
+    payload_2 = {"type": "text", "force_listen": True, INTERRUPTION_KEY: True}
+    kwargs_2 = MiniCPMO45OmniForConditionalGeneration._minicpmo45_duplex_prefill_kwargs(
+        {"epoch": 0, "seq": 2}, payload_2
+    )
+    result_2 = runtime._stage_prefill_embeddings_only(state, np.empty(0, dtype=np.float32), **kwargs_2)
+    assert result_2["success"]
+    runtime.log_input_tokens(state, result_2, request_id="r1", epoch=0, seq=2, turn=1, force_listen=True)
+
+    assert len(records) == 2
+    assert _token_ids(records[1]) == [TURN_EOS, LISTEN, UNIT_END, UNIT]
+    assert "carried_terminator" not in records[1]
+
+
+def test_stale_open_unit_preserves_producing_turn_when_closed(records: list[str]) -> None:
+    decoder = _Decoder()
+    plane = _plane(thinker_only=True, config=TokenLogConfig(max_ids=0), decoder=decoder)
+    ctx = {"active_response_id": "response", "active_response_turn_id": 1, "turn_id": 1}
+
+    old = _snapshot([SPEAK, TEXT, TURN_EOS])
+    old.multimodal_output["meta.duplex_turn_id"] = 0
+    assert _project(plane, old, **ctx) == []
+    assert records == []
+
+    # Turn 0's open stale unit closes with LISTEN; a complete turn-1 unit follows in the same snapshot.
+    current = _snapshot([SPEAK, TEXT, TURN_EOS, LISTEN, SPEAK, TEXT, CHUNK_EOS])
+    current.multimodal_output["meta.duplex_turn_id"] = 1
+    _project(plane, current, **ctx)
+
+    assert [_token_ids(line) for line in records] == [
+        [SPEAK, TEXT, TURN_EOS, LISTEN],
+        [SPEAK, TEXT, CHUNK_EOS],
+    ]
+    assert "turn=0 " in records[0] and "offset=0 " in records[0]
+    assert "turn=1 " in records[1] and "offset=4 " in records[1]
+
+
+def test_first_prefill_logs_effective_scheduled_prompt_rows(records: list[str]) -> None:
+    decoder = _Decoder()
+
+    def _make_model(token_ids: list[int], *, seq: int = 1):
+        helper = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
+        helper.unit_token_id = UNIT
+        helper.stage_padding_token_id = lambda: 99
+        helper.tokenizer = SimpleNamespace(decode=decoder)
+        state = _MiniCPMO45Stage0SessionState(session_id="session")
+        state.token_log = TokenLogConfig(max_ids=0)
+        embeds = torch.stack([torch.full((4,), float(i)) for i in token_ids])
+        helper.take_staged_prefill = lambda *args: {
+            "success": True,
+            "inputs_embeds": embeds,
+            "input_token_ids": list(token_ids),
+            "units_built": 1,
+        }
+        return SimpleNamespace(
+            model_stage="llm",
+            _duplex_data_plane_helper=lambda: helper,
+            _minicpmo45_duplex_session_state=lambda *args: state,
+            _minicpmo45_duplex_prefill_kwargs=lambda *args: {"epoch": 0, "seq": seq, "force_listen": False},
+            _commit_minicpmo45_duplex_pending_samples=lambda **kwargs: None,
+            get_input_embeddings=lambda ids: ids.float().reshape(-1, 1).expand(-1, 4),
+        )
+
+    duplex_info = {"session_id": "session", "request_id": REQUEST_ID, "data_plane": True, "payload": {}, "turn_id": 0}
+    # 3-ID prompt with only 2 reserved rows: tail token 12 never reaches Stage0.
+    req_ids, _, _ = MiniCPMO45OmniForConditionalGeneration.preprocess(
+        _make_model([10, 11, 12]),
+        torch.zeros(2, dtype=torch.long),
+        _omni_prompt_len=2,
+        _omni_num_computed_tokens=0,
+        duplex=duplex_info,
+    )
+    assert req_ids.tolist() == [10, 11]
+    assert len(records) == 1
+    assert _token_ids(records[0]) == req_ids.tolist()
+
+    # Surplus reservation at offset 0 puts real pad rows into KV; chunked prefill still logs once.
+    surplus_model = _make_model([10, 11, 12])
+    chunk1, _, _ = MiniCPMO45OmniForConditionalGeneration.preprocess(
+        surplus_model,
+        torch.zeros(3, dtype=torch.long),
+        _omni_prompt_len=5,
+        _omni_num_computed_tokens=0,
+        duplex=duplex_info,
+    )
+    chunk2, _, _ = MiniCPMO45OmniForConditionalGeneration.preprocess(
+        surplus_model,
+        torch.zeros(2, dtype=torch.long),
+        _omni_prompt_len=5,
+        _omni_num_computed_tokens=3,
+        duplex=duplex_info,
+    )
+    assert chunk1.tolist() + chunk2.tolist() == [99, 99, 10, 11, 12]
+    assert len(records) == 2
+    assert "token_ids=[99×2, 10, 11, 12]" in records[1]
+
+
+def test_input_append_logs_envelope_turn_across_multiple_turns(records: list[str]) -> None:
+    decoder = _Decoder()
+    helper = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
+    helper.unit_token_id = UNIT
+    helper.stage_padding_token_id = lambda: 99
+    helper.tokenizer = SimpleNamespace(decode=decoder)
+    state = _MiniCPMO45Stage0SessionState(session_id="session")
+    state.token_log = TokenLogConfig(max_ids=0)
+
+    current_seq = {"seq": 1, "ids": [10, 11]}
+    helper.take_staged_prefill = lambda *args: {
+        "success": True,
+        "inputs_embeds": torch.stack([torch.full((4,), float(i)) for i in current_seq["ids"]]),
+        "input_token_ids": list(current_seq["ids"]),
+        "units_built": 1,
+    }
+    model = SimpleNamespace(
+        model_stage="llm",
+        _duplex_data_plane_helper=lambda: helper,
+        _minicpmo45_duplex_session_state=lambda *args: state,
+        _minicpmo45_duplex_prefill_kwargs=lambda *args: {
+            "epoch": 0,
+            "seq": current_seq["seq"],
+            "force_listen": False,
+        },
+        _commit_minicpmo45_duplex_pending_samples=lambda **kwargs: None,
+        _minicpmo45_duplex_request_session_map=lambda: {},
+        get_input_embeddings=lambda ids: ids.float().reshape(-1, 1).expand(-1, 4),
+    )
+
+    MiniCPMO45OmniForConditionalGeneration.preprocess(
+        model,
+        torch.zeros(2, dtype=torch.long),
+        req_id=REQUEST_ID,
+        _omni_prompt_len=2,
+        _omni_num_computed_tokens=0,
+        duplex={"session_id": "session", "data_plane": True, "payload": {}, "turn_id": 0},
+    )
+    current_seq.update(seq=2, ids=[LISTEN, UNIT_END, UNIT])
+    MiniCPMO45OmniForConditionalGeneration.preprocess(
+        model,
+        torch.zeros(3, dtype=torch.long),
+        req_id=REQUEST_ID,
+        _omni_prompt_len=5,
+        _omni_num_computed_tokens=2,
+        duplex={"session_id": "session", "data_plane": True, "payload": {}, "turn_id": 1},
+    )
+
+    assert len(records) == 2
+    assert "turn=0 seq=1 " in records[0] and f"request='{REQUEST_ID}'" in records[0]
+    assert "turn=1 seq=2 " in records[1] and f"request='{REQUEST_ID}'" in records[1]
+    assert _token_ids(records[1]) == [LISTEN, UNIT_END, UNIT]
 
 
 def test_buffering_listen_has_no_model_output_record(records: list[str]) -> None:
