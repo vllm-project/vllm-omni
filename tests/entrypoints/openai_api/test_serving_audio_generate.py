@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from vllm.v1.engine.exceptions import EngineGenerateError
 
@@ -119,7 +119,7 @@ def client(test_app):
     return TestClient(test_app)
 
 
-def _make_api_server_test_app(handler, *, request_id: str = "audio-gen-req-1", inject_request_id: bool = True):
+def _make_api_server_test_app(handler):
     app = FastAPI()
     app.state.openai_serving_audio_generate = handler
     app.state.engine_client = SimpleNamespace(
@@ -127,13 +127,6 @@ def _make_api_server_test_app(handler, *, request_id: str = "audio-gen-req-1", i
         errored=True,
     )
     app.state.server = SimpleNamespace()
-
-    if inject_request_id:
-
-        @app.middleware("http")
-        async def add_request_metadata(request: Request, call_next):
-            request.state.request_metadata = SimpleNamespace(request_id=request_id)
-            return await call_next(request)
 
     app.add_api_route(
         "/v1/audio/generate",
@@ -687,14 +680,14 @@ class TestErrorHandling:
         failure_in_generator,
         mocker,
     ):
-        async def failed_generator(*args, **kwargs):
-            raise exc
-            yield  # unreachable: exercise a failure while consuming the generator
-
         engine = _make_engine_client()
+
+        async def failed_generator(*args, request_id, **kwargs):
+            yield create_mock_audio_output(request_id=request_id)
+            raise exc
+
         engine.generate = mocker.MagicMock(side_effect=failed_generator if failure_in_generator else exc)
-        handler = _make_server(engine_client=engine)
-        app = _make_api_server_test_app(handler, inject_request_id=False)
+        app = _make_api_server_test_app(_make_server(engine_client=engine))
 
         with patch.object(serve_errors, "terminate_if_errored") as terminate_mock:
             with TestClient(app) as client:
@@ -702,11 +695,12 @@ class TestErrorHandling:
 
         assert response.status_code == 500
         payload = response.json()
-        captured_request_id = engine.generate.call_args.kwargs["request_id"]
-        assert captured_request_id
         assert payload["error"]["message"] == expected_message
         assert payload["error"]["code"] == 500
-        assert payload["error"]["request_id"] == captured_request_id
+        engine.generate.assert_called_once()
+        engine_request_id = engine.generate.call_args.kwargs["request_id"]
+        assert engine_request_id.startswith("audiogen-")
+        assert payload["error"]["request_id"] == engine_request_id
         assert payload["error"]["error_stage_id"] == expected_stage_id
         terminate_mock.assert_called_once()
 

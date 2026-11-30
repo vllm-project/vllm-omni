@@ -63,14 +63,12 @@ class OmniOpenAIServingAudioGenerate(OpenAIServing, AudioMixin):
             logger.error("Error with model %s", error_check_ret)
             return error_check_ret
 
-        if self.engine_client.errored:
-            raise self.engine_client.dead_error
-
         request_id = f"audiogen-{random_uuid()}"
         if raw_request is not None:
-            # Keep the engine request id on the HTTP request so the engine-error
-            # handler can return it to the client.
             raw_request.state.request_metadata = RequestResponseMetadata(request_id=request_id)
+
+        if self.engine_client.errored:
+            raise self.engine_client.dead_error
 
         try:
             default_sr = 44100  # Default sample rate for Stable Audio
