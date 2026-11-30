@@ -11,6 +11,7 @@ import torch.nn as nn
 from vllm_omni.diffusion.vae_fast_path import VaeFastPathContext
 
 from .families import find_family
+from .install import SPATIAL_LEVEL_ATTR
 
 
 class WanFamilyVaeFastPath:
@@ -35,6 +36,15 @@ class WanFamilyVaeFastPath:
         platform = ctx.platform
         is_npu = platform is not None and not (platform.is_cuda() or platform.is_xpu()) and bool(platform.is_npu())
         if component == "decoder":
+            # LingBot-World installs its own spatial decoder before registry discovery.
+            if (
+                getattr(vae, "_vllm_omni_wan_spatial_shard_installed", False)
+                and getattr(vae, SPATIAL_LEVEL_ATTR, None) is None
+                and not package.is_installed(vae)
+            ):
+                return package.WanVaeFastPathReport(
+                    level=level, installed=False, reason="pipeline owns spatial decoder"
+                )
             if is_npu:
                 return package.install_wan_vae_fastpath(vae, level=level, npu_spatial_padding_only=True)
             return package.install_wan_vae_fastpath(vae, level=level)

@@ -17,6 +17,7 @@ from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from vllm.config import LoadConfig
 
+from tests.diffusion.models.hy_nomas import conftest as hy_nomas_conftest
 from tests.diffusion.models.hy_nomas.test_native_runtime import _small_transformer
 from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig, resolve_model_class_name
 from vllm_omni.diffusion.executor.uniproc_executor import UniProcDiffusionExecutor
@@ -43,6 +44,51 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_extras import get_extra_body_params, get_video_generation_defaults
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
+
+
+def test_single_rank_parallel_uses_file_rendezvous(monkeypatch, mocker):
+    get_file_store_init_method = mocker.patch.object(
+        hy_nomas_conftest,
+        "get_file_store_init_method",
+        return_value="file:///tmp/hy-nomas-rendezvous",
+    )
+    init_distributed_environment = mocker.patch.object(hy_nomas_conftest, "init_distributed_environment")
+    initialize_model_parallel = mocker.patch.object(hy_nomas_conftest, "initialize_model_parallel")
+    cleanup_dist_env_and_memory = mocker.patch.object(hy_nomas_conftest, "cleanup_dist_env_and_memory")
+
+    fixture = hy_nomas_conftest.single_rank_parallel.__wrapped__(monkeypatch)
+    next(fixture)
+    try:
+        get_file_store_init_method.assert_called_once_with()
+        init_distributed_environment.assert_called_once_with(
+            world_size=1,
+            rank=0,
+            local_rank=0,
+            distributed_init_method="file:///tmp/hy-nomas-rendezvous",
+            backend="gloo",
+        )
+        initialize_model_parallel.assert_called_once_with(backend="gloo")
+    finally:
+        fixture.close()
+    cleanup_dist_env_and_memory.assert_called_once_with()
+
+
+def test_single_rank_parallel_cleans_up_after_initialization_failure(monkeypatch, mocker):
+    mocker.patch.object(hy_nomas_conftest, "get_file_store_init_method", return_value="file:///tmp/hy-nomas-failure")
+    mocker.patch.object(hy_nomas_conftest, "init_distributed_environment")
+    initialize_model_parallel = mocker.patch.object(
+        hy_nomas_conftest,
+        "initialize_model_parallel",
+        side_effect=RuntimeError("injected initialization failure"),
+    )
+    cleanup_dist_env_and_memory = mocker.patch.object(hy_nomas_conftest, "cleanup_dist_env_and_memory")
+
+    fixture = hy_nomas_conftest.single_rank_parallel.__wrapped__(monkeypatch)
+    with pytest.raises(RuntimeError, match="injected initialization failure"):
+        next(fixture)
+
+    initialize_model_parallel.assert_called_once_with(backend="gloo")
+    cleanup_dist_env_and_memory.assert_called_once_with()
 
 
 TRANSFORMER_CONFIG = {
@@ -609,7 +655,7 @@ def test_module_offload_rejects_unsupported_components(components, mocker):
         ({"parallel_config": DiffusionParallelConfig(allgather_degree=2)}, "only supports Ulysses"),
         ({"parallel_config": DiffusionParallelConfig(ulysses_degree=3)}, "16 attention heads"),
         ({"parallel_config": DiffusionParallelConfig(ulysses_mode="advanced_uaa")}, "strict Ulysses"),
-        ({"parallel_config": DiffusionParallelConfig(ulysses_a2a_permute=True)}, "strict Ulysses"),
+        ({"parallel_config": DiffusionParallelConfig(ulysses_a2a_backend="copy_engine")}, "ulysses_a2a_backend='nccl'"),
         ({"parallel_config": DiffusionParallelConfig(vae_patch_parallel_size=2)}, "VAE"),
         ({"dtype": torch.float32}, "bfloat16"),
         ({"cache_backend": "cache_dit"}, "cache backend"),
@@ -650,13 +696,14 @@ def test_unsupported_engine_features(overrides, match):
 
 @pytest.mark.parametrize("sp_size", [1, 2, 4, 8, 16])
 def test_supported_ulysses_config(sp_size):
-    validate_config(
-        OmniDiffusionConfig(
-            distributed_executor_backend="mp",
-            parallel_config=DiffusionParallelConfig(ulysses_degree=sp_size),
-            dtype=torch.bfloat16,
-        )
+    config = OmniDiffusionConfig(
+        distributed_executor_backend="mp",
+        parallel_config=DiffusionParallelConfig(ulysses_degree=sp_size),
+        dtype=torch.bfloat16,
     )
+    validate_config(config)
+    # The default "auto" transport is pinned to NCCL before any Attention layer is built.
+    assert config.parallel_config.ulysses_a2a_backend == "nccl"
 
 
 @pytest.mark.parametrize("sp_size", [2, 4, 8, 16])
