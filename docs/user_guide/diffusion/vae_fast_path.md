@@ -156,9 +156,13 @@ Requirements and behavior:
   `$VLLM_CACHE_ROOT/vllm_omni/` (or `~/.cache/vllm_omni/`).
 
 Measured on one B200, Cosmos3-Nano VAE, bf16, with
-`benchmarks/diffusion/bench_wan_vae_levels.py` and `bench_wan_vae_sharded.py`
-at branch revision c198445e4, plus the next commit's filter-transform and
-batch-gather changes, which no timed call here runs. Each level is installed on
+`benchmarks/diffusion/bench_wan_vae_levels.py` and `bench_wan_vae_sharded.py`,
+from a working tree based on revision c198445e4 that carried the filter-transform
+and batch-gather changes later committed as 2ae3a3987 (the filter transforms run
+once, at first use; a timed sharded call enters the batch gather but returns at
+its batch-one branch), on the Cosmos3-Nano VAE with checkpoint fingerprint
+1d46cf29b9c7. The models are freed before the fp32 reference loads, outside the
+timed calls. Each level is installed on
 its own copy of the loaded VAE, and the sharded script stops unless the `wino`
 call went through the sharded WinoVae. Software: torch 2.14.0+cu130, diffusers
 0.42.0, vllm 0.34.0, nvidia-cutlass-dsl 4.8.0, nvidia-cudnn-frontend 1.33.0,
