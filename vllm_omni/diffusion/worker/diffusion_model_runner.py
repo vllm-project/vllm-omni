@@ -69,6 +69,8 @@ from vllm_omni.diffusion.models.interface import (
     SupportsSamplingStep,
     adopt_request_scoped_cache_dit,
     is_request_scoped_cache_dit_enabled,
+    step_resume_hook,
+    step_wait_hook,
     supports_chunk_step_grouping,
     supports_interaction_apply,
     supports_step_execution,
@@ -1591,19 +1593,77 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 if new_req.diffusion_kv_metadata is not None:
                     self.install_diffusion_kv_metadata(new_req.diffusion_kv_metadata)
                     installed_request_ids.append(new_req.request_id)
+            # Resume once per scheduler call before batching and inside whatever
+            # binding the runner wraps around the call (for AR-Diffusion, the
+            # bound KV session), so the pipeline installs the woken input before
+            # the first step builds its batch and grouped continuations inside
+            # ``execute_chunk`` do not re-enter resume dispatch.
+            self._dispatch_step_resumes(scheduler_output)
             run_step = partial(
                 self._execute_stepwise_core,
                 record_output_peak_memory=record_output_peak_memory,
                 in_diffusion_kv_memory_profile=in_diffusion_kv_memory_profile,
             )
-            if self._groups_chunk_steps(scheduler_output):
-                return execute_chunk(scheduler_output, self.state_cache, run_step)
-            return run_step(scheduler_output)
+            output = (
+                execute_chunk(scheduler_output, self.state_cache, run_step)
+                if self._groups_chunk_steps(scheduler_output)
+                else run_step(scheduler_output)
+            )
+            self._apply_step_wait(output, scheduler_output)
+            return output
         except Exception:
             self.release_step_requests(scheduler_output.scheduled_request_ids)
             if installed_request_ids:
                 self.remove_diffusion_kv_requests(installed_request_ids)
             raise
+
+    def _dispatch_step_resumes(self, scheduler_output: DiffusionSchedulerOutput) -> None:
+        """Hand each scheduled request's wake reason to the pipeline before batching.
+
+        The scheduler decides when a suspended request may continue and records why
+        in ``step_resumes``; the pipeline owns what continuing means.
+        """
+        resumes = getattr(scheduler_output, "step_resumes", None)
+        if not resumes:
+            return
+        pipeline = self.pipeline
+        assert pipeline is not None, "Model not loaded. Call load_model() first."
+        for request_id in scheduler_output.scheduled_request_ids:
+            reason = resumes.get(request_id)
+            if reason is None:
+                continue
+            resume = step_resume_hook(pipeline)
+            if resume is None:
+                raise RuntimeError(f"Scheduler resumed {request_id} but the pipeline implements no step resume hook")
+            # A failure here propagates through the caller's ``except``, which
+            # releases the wave's step requests through the runner-owned boundary.
+            resume(self.state_cache[request_id], reason)
+
+    def _apply_step_wait(self, output: BatchRunnerOutput, scheduler_output: DiffusionSchedulerOutput) -> None:
+        """Let the pipeline suspend a request that just finished a chunk cleanly.
+
+        Only a successful, non-terminal chunk may wait again: a finished request has
+        nothing left to resume, a chunk that returned no result has not reached a
+        boundary, and a failed chunk is already being cleaned up.
+        """
+        pipeline = self.pipeline
+        if pipeline is None:
+            return
+        wait_hook = step_wait_hook(pipeline)
+        if wait_hook is None:
+            return
+        for request_id in scheduler_output.scheduled_request_ids:
+            state = self.state_cache.get(request_id)
+            if state is None:
+                continue
+            request_output = output.get_request_output(request_id)
+            if (
+                request_output is not None
+                and not request_output.finished
+                and request_output.result is not None
+                and not request_output.result.error
+            ):
+                request_output.wait_for_interaction = wait_hook(state)
 
     def _step_execution_batch(self, states: Sequence[StepRequestState]) -> ExecutionBatch:
         """Describe independent step members before packing model-specific tensors."""

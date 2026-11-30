@@ -267,6 +267,16 @@ through the penultimate step and returns control to the scheduler before the
 final step, so new input can take effect at the chunk boundary. A one-step
 chunk finishes in the first call.
 
+A pipeline that declares `SupportsStepWait` can pause at a clean, non-terminal
+chunk boundary instead of polling inside a step. After a call emits a chunk,
+`_apply_step_wait()` records the pipeline's `step_wait()` result on
+`wait_for_interaction`, while `StepScheduler` owns the wait deadline and wakes
+the request on an interaction or timeout via `step_resumes`. On that wake wave,
+`_dispatch_step_resumes()` runs `resume_step()` once before batching—inside any
+runner-owned session binding—so resumed inputs feed the first step and grouped
+continuations do not re-enter resume dispatch; aborting a held request discards
+the wait in the scheduler.
+
 **Step mode is also the path for streaming diffusion output**. Enabling
 `streaming_output` turns on step execution if needed. Chunk-capable pipelines
 can emit intermediate outputs through the same request stream; final-only step
