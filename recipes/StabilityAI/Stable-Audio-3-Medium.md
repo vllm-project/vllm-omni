@@ -17,14 +17,15 @@ Use this recipe to generate stereo 44.1 kHz audio (music / SFX / ambient) from a
 text prompt with Stable Audio 3 medium -- a 1.4B-parameter DiT diffusion model
 that scales to long clips (up to 380 s). It is the direct successor to
 stable-audio-open-1.0. The small variants (`-small-music`, `-small-sfx`) are
-CPU-targeted and lower quality; Large (2.7B) is API-only and out of scope.
+CPU-targeted and lower quality, and load from their bare Hub IDs the same way;
+Large (2.7B) is API-only and out of scope.
 
 ## References
 
 - Upstream reference: <https://github.com/Stability-AI/stable-audio-3> (MIT)
 - Model card (gated): <https://huggingface.co/stabilityai/stable-audio-3-medium>
 - Pipeline: `vllm_omni.diffusion.models.stable_audio_3.pipeline_stable_audio_3.StableAudio3Pipeline`
-- Offline example: [`examples/offline_inference/stable_audio_3/`](../../examples/offline_inference/stable_audio_3/) (download helper) plus the shared [`examples/offline_inference/text_to_audio/`](../../examples/offline_inference/text_to_audio/) driver
+- Offline example: [`examples/offline_inference/stable_audio_3/`](../../examples/offline_inference/stable_audio_3/) plus the shared [`examples/offline_inference/text_to_audio/`](../../examples/offline_inference/text_to_audio/) driver
 - Online example: the `vllm-omni serve` + `curl` steps under [Command](#command) below
 - Related issue: <https://github.com/vllm-project/vllm-omni/issues/3787>
 

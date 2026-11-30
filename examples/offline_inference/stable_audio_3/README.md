@@ -15,6 +15,8 @@ Small variants are CPU-targeted and **not** the primary serving target:
 - [`stabilityai/stable-audio-3-small-music`](https://huggingface.co/stabilityai/stable-audio-3-small-music) — 433M params, up to 120 s
 - [`stabilityai/stable-audio-3-small-sfx`](https://huggingface.co/stabilityai/stable-audio-3-small-sfx) — 433M params, up to 120 s
 
+They load the same way as medium: pass the bare Hub ID, no `--model-class-name` needed.
+
 Stable Audio 3 **Large** (2.7B) is API-only and out of scope.
 
 ## Architecture

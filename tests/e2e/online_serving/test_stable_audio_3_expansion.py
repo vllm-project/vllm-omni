@@ -3,10 +3,9 @@
 """Stable Audio 3 online e2e: text-to-audio via the /v1/audio/generate endpoint.
 
 Mirrors the audio-diffusion serving path used by stable-audio-open
-(see tests/e2e/online_serving/test_stable_audio_online_expansion.py). Point ``STABLE_AUDIO_3_TEST_MODEL``
-at a directory prepared by
-``tools/download_stable_audio_3.py`` (which
-writes the ``model_index.json`` / ``transformer/config.json`` the engine needs).
+(see tests/e2e/online_serving/test_stable_audio_online_expansion.py). The server is
+started from the bare Hub ID with no ``--model-class-name``, as in #11018;
+``STABLE_AUDIO_3_TEST_MODEL`` can point at a local copy instead.
 """
 
 from __future__ import annotations
@@ -28,8 +27,6 @@ _PARAMS = [
             server_args=[
                 "--trust-remote-code",
                 "--enforce-eager",
-                "--model-class-name",
-                "StableAudio3Pipeline",
             ],
         ),
         id="stable_audio_3_medium",

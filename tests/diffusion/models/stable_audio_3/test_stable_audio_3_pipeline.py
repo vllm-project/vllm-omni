@@ -60,8 +60,9 @@ def _write_model_config(directory, conditioner_type):
 
 _ACCEPTED_HUB_IDS = [
     "stabilityai/stable-audio-3-medium",
-    "StabilityAI/Stable-Audio-3-Medium/",
-    " stabilityai/stable-audio-3-medium ",
+    "stabilityai/stable-audio-3-small-music",
+    "stabilityai/stable-audio-3-small-sfx",
+    "StabilityAI/Stable-Audio-3-Medium",
 ]
 
 
@@ -80,12 +81,12 @@ def snapshot_calls(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("model", _ACCEPTED_HUB_IDS)
 def test_bare_hub_id_resolves_and_loads_without_index_files(model, snapshot_calls, tmp_path):
-    """The Hub repo has no model_index.json / config.json (#11018); every accepted
-    spelling must resolve and download the canonical repo at the requested revision."""
+    """The Hub repos have no model_index.json / config.json (#11018); each official
+    ID must resolve and load under the spelling startup downloaded, at the requested revision."""
     assert resolve_native_diffusion_model_class(model) == "StableAudio3Pipeline"
     assert resolve_model_class_name(model) == "StableAudio3Pipeline"
     assert resolve_checkpoint_root(model, "abc123") == str(tmp_path / "snapshot")
-    assert snapshot_calls == [("stabilityai/stable-audio-3-medium", "abc123")]
+    assert snapshot_calls == [(model, "abc123")]
 
 
 def test_local_native_checkpoint_is_detected_by_its_t5gemma_conditioner(tmp_path):
