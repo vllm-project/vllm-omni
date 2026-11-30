@@ -43,7 +43,7 @@ from cutlass.cute.runtime import from_dlpack, make_fake_stream
 from cutlass.cutlass_dsl import Int32, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
-from ..common import CHANNELS_PER_VECTOR
+from ..common import CHANNELS_PER_VECTOR, check_aligned, check_device, check_disjoint
 
 RC = 8  # output rows per CTA block
 WT = 16  # Winograd tiles per row (2 px each)
@@ -1495,13 +1495,37 @@ def prepare(weight):
     return u.permute(2, 1, 0)
 
 
+def _check_prepared(x: torch.Tensor, ut: torch.Tensor, y: torch.Tensor) -> None:
+    """The operand rules of :func:`run_prepared`. The kernel is compiled for the shapes and dtypes only, so the
+    layouts are fixed here: contiguous ``[N, H, W, C]`` frames and the ``[Cout, Cin, 12]`` view :func:`prepare`
+    returns, all on one CUDA device, 16-byte aligned, the output overlapping neither input."""
+    for name, t in (("x", x), ("y", y)):
+        if t.dim() != 4 or t.dtype not in (torch.bfloat16, torch.float16) or not t.is_contiguous():
+            raise ValueError(f"{name} must be a contiguous bf16 or fp16 [N, H, W, C] tensor")
+    n_img, h, w, cin = x.shape
+    cout = ut.shape[0] if ut.dim() == 3 else -1
+    if not supports(cin, cout, h, w):
+        raise ValueError(f"the fused conv does not cover Cin={cin}, Cout={cout}, {h} x {w}")
+    if (
+        ut.dtype != torch.float16
+        or tuple(ut.shape) != (cout, cin, NPASS * NACC * NTAP)
+        or ut.stride() != (1, cout, cin * cout)
+    ):
+        raise ValueError("ut must be the fp16 [Cout, Cin, 12] view prepare() returns")
+    if tuple(y.shape) != (n_img, h, w, cout):
+        raise ValueError(f"y must be [{n_img}, {h}, {w}, {cout}], got {list(y.shape)}")
+    check_device(x.device, x=x, ut=ut, y=y)
+    check_aligned(16, x=x, ut=ut, y=y)
+    check_disjoint({"y": y}, {"x": x, "ut": ut})
+
+
 def run_prepared(x, ut, y):
     """``y = conv3x3(x, weight)`` (padding 1) with ``ut`` from :func:`prepare`; x, y
     channels-last ``[N, H, W, C]`` (bf16 or fp16 x, y in its own dtype), shapes as accepted
     by :func:`supports`; launches on the current torch stream."""
+    _check_prepared(x, ut, y)
     n_img, h, w, cin = x.shape
     cout = ut.shape[0]
-    assert supports(cin, cout, h, w)
 
     def compile_conv():
         # one slot per two co-resident 2-CTA clusters

@@ -220,11 +220,14 @@ def main() -> None:
     vaes: dict[str, AutoencoderKLWan] = {}
     notes: dict[str, str] = {}
     for level in args.levels:
-        vae = base if not vaes else copy.deepcopy(base)
+        # Each level patches its own copy of the untouched load: a copy of a patched VAE would carry the earlier
+        # level's forwards (and closures over that VAE) into this one.
+        vae = copy.deepcopy(base)
         reason = install(vae, level, args.op)
         if reason is not None:
             notes[level] = f"not installed: {reason}"
         vaes[level] = vae
+    del base
 
     calls: dict[str, Callable[[], object]] = {}
     outputs: dict[str, torch.Tensor] = {}

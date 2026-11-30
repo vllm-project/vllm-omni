@@ -30,6 +30,7 @@ from .common import (
     THREADS,
     check_aligned,
     check_bias,
+    check_device,
     compile_cached,
     current_stream,
     flat_view,
@@ -297,6 +298,7 @@ def upsample_gather(
         _check_shortcut(shortcut, temp.dtype, batch, height, width, expanded, want)
     cin = shortcut.shape[1] if shortcut is not None else 0
     check_bias(bias, cout, temp.dtype, "Cout")
+    check_device(temp.device, temp=temp, shortcut=shortcut, bias=bias)
     check_aligned(16, temp=temp, shortcut=shortcut, bias=bias)
     out = torch.empty(
         (batch, cout, frames, 2 * height, 2 * width),

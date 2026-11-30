@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -98,19 +99,19 @@ def _compile_probe(device: int) -> str | None:
     """Compile and run one kernel of each CuTe DSL family (the norm, the frame ops, the portable spatial Winograd) on
     a few KiB, so a DSL that imports but cannot build (too old, broken toolchain) refuses the install at load
     instead of failing a request. The load warm-up decodes a single frame, which never reaches most of them."""
-    from .kernels.frame_ops import interleave_bias
-    from .kernels.spatial_winograd import wino_spatial_in
-    from .wino_vae_kernels import rms_norm_silu
-
     dev = torch.device("cuda", device)
     try:
+        from .kernels.frame_ops import interleave_bias
+        from .kernels.spatial_winograd import wino_spatial_in
+        from .wino_vae_kernels import rms_norm_silu
+
         with torch.inference_mode():
             x = torch.zeros(1, 16, 2, 4, 4, dtype=torch.bfloat16, device=dev).to(memory_format=torch.channels_last_3d)
             rms_norm_silu(x, torch.ones(16, 1, 1, 1, dtype=torch.bfloat16, device=dev), None, 4.0)
             interleave_bias(torch.zeros(2, 16, 32, dtype=torch.bfloat16, device=dev), None)
             wino_spatial_in(torch.zeros(1, 4, 4, 16, dtype=torch.bfloat16, device=dev), 1, 0, 2, 2)
             torch.accelerator.synchronize(dev)
-    except Exception as exc:  # noqa: BLE001 - any build or launch failure means the kernels cannot serve
+    except Exception as exc:  # noqa: BLE001 - any import, build or launch failure means the kernels cannot serve
         return f"the CuTe DSL kernels failed to compile: {type(exc).__name__}: {exc}"
     return None
 
@@ -152,9 +153,11 @@ def _build(vae: AutoencoderKLWan, encode_chunk_frames: int | None = None):
     return model.eval()
 
 
-def _to_channels_last(vae: AutoencoderKLWan, component: str, state: _WinoState) -> None:
-    """Channels-last conv weights for ``component`` (WinoVae's layout), converted in place."""
+def _to_channels_last(vae: AutoencoderKLWan, component: str, state: _WinoState, rollback: ExitStack) -> None:
+    """Channels-last conv weights for ``component`` (WinoVae's layout), converted in place. ``rollback`` gets what
+    puts the original tensors back without allocating (a conversion can run out of memory part way)."""
     relaid = state.relaid.setdefault(component, [])
+    rollback.callback(state.relaid.pop, component, None)
     for root in _COMPONENT_MODULES[component]:
         module = getattr(vae, root, None)
         if module is None:
@@ -167,6 +170,8 @@ def _to_channels_last(vae: AutoencoderKLWan, component: str, state: _WinoState) 
             else:
                 continue
             if not conv.weight.is_contiguous(memory_format=fmt):
+                for param in conv.parameters(recurse=False):
+                    rollback.callback(setattr, param, "data", param.data)
                 conv.to(memory_format=fmt)  # type: ignore[call-overload]
                 relaid.append(conv)
 
@@ -330,23 +335,39 @@ def install_wino_vae(vae: nn.Module, component: str, *, encode_chunk_frames: int
         reason = f"the VAE has no {component}"
         logger.info("WinoVae %s not installed: %s", component, reason)
         return WinoVaeReport(component, installed=False, reason=reason)
-    if getattr(vae, _SPATIAL_SHARD_PATCHED, False) and component == "decoder":
-        reason = "the decoder was patched for the reference spatial-shard decode"
-    else:
-        reason = _unsupported_reason(vae)
-    if reason is None and state is None:
+    with ExitStack() as rollback:
+        # Everything that can fail on this rank alone runs before the agreement below; what it changed is undone
+        # unless the install commits.
         try:
-            state = _WinoState(model=_build(vae, encode_chunk_frames))
-        except ValueError as exc:
-            reason = str(exc)
-    if reason is not None:
-        logger.warning("WinoVae %s not installed; the %s keeps its reference path: %s", component, component, reason)
-        return WinoVaeReport(component, installed=False, reason=reason)
-    assert state is not None
-    vae.__dict__[_ATTR] = state
-    _to_channels_last(vae, component, state)
-    (_install_decoder if component == "decoder" else _install_encoder)(vae, state)
-    state.components.add(component)
+            if getattr(vae, _SPATIAL_SHARD_PATCHED, False) and component == "decoder":
+                reason = "the decoder was patched for the reference spatial-shard decode"
+            else:
+                reason = _unsupported_reason(vae)
+            if reason is None and state is None:
+                state = _WinoState(model=_build(vae, encode_chunk_frames))
+            if reason is None:
+                assert state is not None
+                _to_channels_last(vae, component, state, rollback)
+        except Exception as exc:  # noqa: BLE001 - a rank that fails here must still reach the agreement below
+            reason = str(exc) if isinstance(exc, ValueError) else f"{type(exc).__name__}: {exc}"
+        if _spatial_shard_mode(vae) and _distributed(vae):
+            # Installed or not decides which collectives this rank runs at decode time (WinoVae's halo exchange or
+            # the reference spatial-shard decode's): the VAE group installs on every rank or on none.
+            from .wino_vae_shard import all_ranks_agree
+
+            if not all_ranks_agree(reason is None, vae.distributed_executor.group) and reason is None:
+                reason = "another rank of the VAE group cannot run WinoVae"
+        if reason is not None:
+            logger.warning(
+                "WinoVae %s not installed; the %s keeps its reference path: %s", component, component, reason
+            )
+            return WinoVaeReport(component, installed=False, reason=reason)
+        assert state is not None
+        # Commit: attribute stores only, nothing here can fail part way.
+        vae.__dict__[_ATTR] = state
+        (_install_decoder if component == "decoder" else _install_encoder)(vae, state)
+        state.components.add(component)
+        rollback.pop_all()
     return WinoVaeReport(component, installed=True)
 
 

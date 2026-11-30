@@ -15,6 +15,7 @@ peak memory is the most one call allocates on rank 0 above what was allocated be
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import os
 import statistics
@@ -34,10 +35,29 @@ from benchmarks.diffusion.bench_wan_vae_levels import (
 from vllm_omni.diffusion import vae_fast_path as vfp
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
+from vllm_omni.diffusion.distributed.autoencoders.wino_vae import entry as wino_entry
+from vllm_omni.diffusion.distributed.autoencoders.wino_vae.sharding import WinoVaeSharding
 from vllm_omni.diffusion.distributed.parallel_state import init_distributed_environment, initialize_model_parallel
 from vllm_omni.platforms import current_omni_platform
 
 LEVELS = ("channels_last", "wino")
+
+
+@contextlib.contextmanager
+def _counting(cls: type, name: str):
+    """The calls to ``cls.name`` inside the block, as a list that is empty when there were none."""
+    original = getattr(cls, name)
+    calls: list[None] = []
+
+    def counted(self, *args, **kwargs):
+        calls.append(None)
+        return original(self, *args, **kwargs)
+
+    setattr(cls, name, counted)
+    try:
+        yield calls
+    finally:
+        setattr(cls, name, original)
 
 
 def main() -> None:
@@ -79,11 +99,25 @@ def main() -> None:
         vfp.apply_vae_fast_paths(pipeline, config, platform=current_omni_platform)
         vaes[level] = vae
     del base
+    component = "decoder" if args.op == "decode" else "encoder"
+    if not wino_entry.is_wino_installed(vaes["wino"], component):
+        # The ranks agree on the install, so every rank stops here together.
+        raise SystemExit(f"wino is not installed on the {component} (see the warning above); no wino row to measure")
 
     outputs = {}
     with torch.inference_mode():
         for level, vae in vaes.items():
-            outputs[level] = run_fn(vae, args.op, x)().float().cpu()
+            if level == "wino":
+                with _counting(WinoVaeSharding, args.op) as sharded:
+                    outputs[level] = run_fn(vae, args.op, x)().float().cpu()
+                if not sharded:
+                    # Same shapes on every rank, so the same route: every rank stops here together.
+                    raise SystemExit(
+                        f"the sharded WinoVae did not serve this {args.op} (the shape takes the reference "
+                        "spatial-shard path); the wino row would measure the reference"
+                    )
+            else:
+                outputs[level] = run_fn(vae, args.op, x)().float().cpu()
     l2 = torch.empty(128 * 1024 * 1024 // 4, dtype=torch.float32, device=device)
     spans = {level: [] for level in LEVELS}
     with torch.inference_mode():

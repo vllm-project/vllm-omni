@@ -282,6 +282,31 @@ def test_released_caches_follow_weights_copied_through_data() -> None:
         _assert_close(fast.encode(pixels).latent_dist.mode(), reference.encode(pixels).latent_dist.mode())
 
 
+def test_a_failed_relayout_is_rolled_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The weight relayout can run out of memory part way: the install declines and every conv gets its original
+    tensors back (the same storage, not a copy), with no hooks or state left on the VAE."""
+    _, fast = _pair()
+    convs = [m for m in fast.modules() if isinstance(m, (torch.nn.Conv2d, torch.nn.Conv3d))]
+    before = {id(p): (p, p.data_ptr(), p.stride()) for conv in convs for p in conv.parameters(recurse=False)}
+    original_to = torch.nn.Module.to
+    calls = []
+
+    def to(module, *args, **kwargs):
+        calls.append(module)
+        if len(calls) == 3:
+            raise torch.OutOfMemoryError("injected: out of memory during the relayout")
+        return original_to(module, *args, **kwargs)
+
+    monkeypatch.setattr(torch.nn.Module, "to", to)
+    report = install_wino_vae(fast, "decoder")
+    monkeypatch.undo()
+    assert not report.installed and "OutOfMemoryError" in (report.reason or ""), report
+    assert len(calls) == 3  # two convs converted before the failure, so there was something to roll back
+    for param, ptr, stride in before.values():
+        assert param.data_ptr() == ptr and param.stride() == stride
+    assert entry._ATTR not in fast.__dict__ and "_decode" not in fast.__dict__
+
+
 def test_ineligible_calls_take_the_reference_path(monkeypatch: pytest.MonkeyPatch) -> None:
     """Autograd and a spatially tiled decode run diffusers' own decode (on the channels-last weights the install
     left, so within tolerance of the reference rather than bitwise)."""

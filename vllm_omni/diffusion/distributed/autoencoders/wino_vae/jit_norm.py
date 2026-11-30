@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 
 import torch
 
+from .operands import check_aligned, check_device, check_disjoint
+
 BLOCK_THREADS = 256  # threads per block of the norm kernel
 _WARPS = BLOCK_THREADS // 32
 _VEC = 8  # bf16 / fp16 channels per 16-byte vector
@@ -78,6 +80,8 @@ class FrameGeometry:
         return self.rows == self.height and self.cols == self.width and self.offset == 0 and self.push is None
 
     def __post_init__(self) -> None:
+        if min(self.height, self.width) < 1 or min(self.row0, self.col0) < 0:
+            raise ValueError("a frame has at least one logical row and column and non-negative offsets")
         if self.row0 + self.height > self.rows or self.col0 + self.width > self.cols:
             raise ValueError("the logical frame must fit inside the physical one")
 
@@ -200,11 +204,19 @@ def _addr(t: torch.Tensor | None) -> int:
     return 0 if t is None else t.data_ptr()
 
 
-def _halo_args(push: HaloPush | None, channels: int) -> dict:
+def _halo_args(
+    push: HaloPush | None, channels: int, lines: tuple[int, int, int, int] = (0, 0, 0, 0), dtype=None
+) -> dict:
     """The kernel's halo-push arguments: per side (``_l`` / ``_r``) the destination's address,
     positions per frame, vectors between components, positions between line positions and
     whether the side is present; then the axis. All zero without a push or a neighbour on that
-    side."""
+    side.
+
+    A destination is a view of a neighbour's buffer mapped into this process (symmetric memory),
+    so it is not on this device's allocator and may not be compared against the local operands.
+    It is restricted instead to exactly what the kernel stores: ``lines`` ``(comps, groups,
+    positions of the line, channels)``, ``dtype``, a CUDA tensor, 16-byte aligned, whole
+    positions between lines."""
     sides = (None, None) if push is None else (push.left, push.right)
     args = {"halo_axis": 0 if push is None else push.axis}
     for name, side in zip(("l", "r"), sides):
@@ -212,6 +224,13 @@ def _halo_args(push: HaloPush | None, channels: int) -> dict:
         if side is not None:
             if side.shape[3] != channels:
                 raise ValueError("the halo destination does not match the channel count")
+            if tuple(side.shape) != lines:
+                raise ValueError(f"the halo destination must be {list(lines)}, got {list(side.shape)}")
+            if side.dtype != dtype or not side.is_cuda:
+                raise ValueError(
+                    f"the halo destination must be a CUDA {dtype} tensor, got {side.dtype} on {side.device}"
+                )
+            check_aligned(16, halo_destination=side)
             for d in (0, 1, 2):
                 if side.stride(d) % channels:
                     raise ValueError("the halo destination strides must be whole positions")
@@ -229,9 +248,10 @@ def _halo_args(push: HaloPush | None, channels: int) -> dict:
 
 def _launch(
     variant: Variant,
-    device: int,
+    device: torch.device,
     *,
     x,
+    m: list[torch.Tensor] | None,
     m_ptr: int,
     d,
     comp_stride: int,
@@ -256,18 +276,41 @@ def _launch(
     in_geo: FrameGeometry | None = None,
     out_geo: FrameGeometry | None = None,
 ) -> None:
+    reads = dict(
+        x=x,
+        residual=residual,
+        in_bias=in_bias,
+        cache=cache if cache_frames else None,
+        gamma=gamma,
+        bias=bias,
+        **{f"m[{k}]": mk for k, mk in enumerate(m or ())},
+    )
+    writes = dict(inputs=d, sum=out_sum, y_tail=y_tail, out=y)
+    # Every operand goes by raw address into a kernel compiled for 16-byte aligned pointers.
+    index = check_device(device, **reads, **writes)
+    check_aligned(16, **reads, **writes)
+    check_disjoint(writes, reads)
     norm_kernel, current_stream = _kernel_api()
     out_positions = (height + pad_h) * (width + pad_w) if variant.padded else positions
     if out_positions <= 0:
         return
-    halo = _halo_args(out_geo.push if out_geo is not None else None, channels)
+    push = out_geo.push if out_geo is not None else None
+    lines = (0, 0, 0, 0)
+    if push is not None:
+        assert out_geo is not None
+        line = out_geo.width if push.axis == 0 else out_geo.height
+        if variant.out == OUT_WINOGRAD:
+            lines = (variant.order + 2, frames // variant.order, line, channels)
+        else:
+            lines = (1, frames, line, channels)
+    halo = _halo_args(push, channels, lines, (d if variant.out == OUT_WINOGRAD else y).dtype if push else None)
     in_map, out_map = _map_args(in_geo), _map_args(out_geo)
     norm_kernel.launch(
         variant,
-        device,
+        index,
         out_sum is not None,
         -(-out_positions // variant.positions_per_block),
-        _sm_count(device),
+        _sm_count(index),
         dict(
             x=_addr(x),
             m=m_ptr,
@@ -299,7 +342,7 @@ def _launch(
             scale=float(scale),
             eps=1e-12,
         ),
-        current_stream(device),
+        current_stream(index),
     )
 
 
@@ -371,7 +414,7 @@ def wino_norm_silu(
     src = _frames_source(x, m)
     channels = src.shape[-1]
     _check_frames(frames, positions, channels, order, x, residual, cache, m)
-    device = src.device.index
+    _check_vectors(channels, gamma=gamma, bias=bias, in_bias=in_bias)
     opts = dict(device=src.device, dtype=torch.bfloat16)
     want_sum = return_sum and (residual is not None or in_bias is not None or x is None)
     out_sum = torch.empty((frames, positions, channels), **opts) if want_sum else None
@@ -405,8 +448,9 @@ def wino_norm_silu(
     )
     _launch(
         variant,
-        device,
+        src.device,
         x=x,
+        m=m,
         m_ptr=m_ptr,
         d=d,
         comp_stride=d[0].numel(),
@@ -503,8 +547,18 @@ def _check_frames(
         )
     ):
         raise ValueError(f"cache must be a contiguous [0..2, {positions}, {channels}] tensor")
-    if m is not None and any(mk.dim() != 3 or mk.shape[0] != frames // order or mk.shape[2] != channels for mk in m):
-        raise ValueError(f"each product must be [{frames // order}, positions, {channels}]")
+    if m is not None and any(
+        mk.dim() != 3 or tuple(mk.shape) != (frames // order, m[0].shape[1], channels) for mk in m
+    ):
+        raise ValueError(f"each product must be [{frames // order}, positions, {channels}], all the same shape")
+
+
+def _check_vectors(channels: int, **tensors: torch.Tensor | None) -> None:
+    """Per-channel operands (norm scale and shift, biases): contiguous, one value per channel (the kernel reads
+    ``channels`` of them)."""
+    for name, t in tensors.items():
+        if t is not None and (t.numel() != channels or not t.is_contiguous()):
+            raise ValueError(f"{name} must be a contiguous [{channels}] tensor, got {list(t.shape)}")
 
 
 def _wino_layout(
@@ -583,9 +637,7 @@ def rms_norm_silu_rows(
     rows, channels = x.shape
     if residual is not None and (tuple(residual.shape) != (rows, channels) or not residual.is_contiguous()):
         raise ValueError(f"residual must be a contiguous [{rows}, {channels}] tensor")
-    for name, t in (("gamma", gamma), ("bias", bias), ("in_bias", in_bias)):
-        if t is not None and (t.numel() != channels or not t.is_contiguous()):
-            raise ValueError(f"{name} must be a contiguous [{channels}] tensor")
+    _check_vectors(channels, gamma=gamma, bias=bias, in_bias=in_bias)
     out_geometry, frames = _rows_geometry(out_geometry, out, rows, frames)
     height, width = (out_geometry.height, out_geometry.width) if out_geometry else (0, 0)
     out_rows = frames * out_geometry.frame if out_geometry is not None else rows
@@ -612,8 +664,9 @@ def rms_norm_silu_rows(
     )
     _launch(
         variant,
-        x.device.index,
+        x.device,
         x=x,
+        m=None,
         m_ptr=0,
         d=None,
         comp_stride=0,
@@ -670,6 +723,7 @@ def add_bias_and_residual(
     channels = src.shape[2]
     order, m_ptr, stride = _products_layout(m, frames) if m is not None else (1, 0, 0)
     _check_frames(frames, height * width, channels, order, x, residual, None, m)
+    _check_vectors(channels, bias=bias)
     fp16_winograd = m is not None and m[0].dtype == torch.float16
     padded = pad_h > 0 or pad_w > 0
     y = _destination(out, (frames, (height + pad_h) * (width + pad_w), channels), src.device)
@@ -691,8 +745,9 @@ def add_bias_and_residual(
     )
     _launch(
         variant,
-        src.device.index,
+        src.device,
         x=x,
+        m=m,
         m_ptr=m_ptr,
         d=None,
         comp_stride=0,

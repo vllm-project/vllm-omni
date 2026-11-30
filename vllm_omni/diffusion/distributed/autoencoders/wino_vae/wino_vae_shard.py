@@ -112,6 +112,19 @@ def push_border(push: HaloPush, phys: torch.Tensor, geo: FrameGeometry) -> None:
         push.right.copy_(last)
 
 
+def all_ranks_agree(ok: bool, group: dist.ProcessGroup) -> bool:
+    """Whether ``ok`` holds on every rank of ``group`` (a collective: every rank calls it). For choices that pick
+    between paths with different collectives, so no rank takes one its peers do not."""
+    device = (
+        torch.device("cuda", torch.accelerator.current_device_index())
+        if dist.get_backend(group) == "nccl"
+        else torch.device("cpu")
+    )
+    flag = torch.tensor([int(ok)], dtype=torch.int32, device=device)
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group)
+    return bool(flag.item())
+
+
 class Shard:
     """This rank's place in the spatial split and the exchanges it needs.
 
@@ -167,20 +180,33 @@ class Shard:
     def _enable_direct(self, required: bool) -> bool:
         """Symmetric memory over the VAE group: a rendezvous maps every rank's buffer into
         every other rank (one peer-access domain). When it fails the exchanges use NCCL,
-        unless the direct way was asked for explicitly."""
+        unless the direct way was asked for explicitly.
+
+        Every rank takes the same way: the rendezvous is a collective, so a rank whose local
+        allocation fails must not leave its peers waiting inside it. The ranks agree on the
+        allocation before the rendezvous and on the rendezvous after it."""
+        failure: BaseException | None = None
         try:
             name = str(self.pg.group_name)
             probe = symm.empty(1024, dtype=torch.uint8, device=torch.accelerator.current_device_index())
-            symm.rendezvous(probe, name)
         except (RuntimeError, AttributeError) as exc:
-            if required:
-                raise RuntimeError(
-                    "halo_exchange='direct' needs the VAE ranks in one peer-access domain "
-                    "(symmetric memory rendezvous failed)"
-                ) from exc
-            return False
-        self._group_name = name
-        return True
+            failure = exc
+        if all_ranks_agree(failure is None, self.pg):
+            try:
+                symm.rendezvous(probe, name)
+            except (RuntimeError, AttributeError) as exc:
+                failure = exc
+            if all_ranks_agree(failure is None, self.pg):
+                self._group_name = name
+                return True
+        if required:
+            raise RuntimeError(
+                "halo_exchange='direct' needs the VAE ranks in one peer-access domain "
+                "(symmetric memory allocation or rendezvous failed on "
+                + ("this rank" if failure is not None else "another rank")
+                + ")"
+            ) from failure
+        return False
 
     def begin_call(self) -> None:
         """Start of a model call: every input-buffer ring hands out its buffers from the first again,

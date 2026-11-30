@@ -18,6 +18,8 @@ import functools
 import torch
 from vllm.logger import init_logger
 
+from ...operands import check_aligned, check_device
+
 logger = init_logger(__name__)
 
 
@@ -65,8 +67,15 @@ def wino_spatial_conv(d: torch.Tensor, u: torch.Tensor, height: int, width: int)
     """3x3 conv (padding 1) of the component inputs by their filters: ``D [components, pairs,
     H*W, Cin]`` (bf16 or fp16) -> ``M [components, pairs, H*W, Cout]`` (bias-free, in ``D``'s
     dtype), ``u`` from :func:`spatial_filters`. ``width`` must be a multiple of 4."""
+    _check_components(d, height, width)
     comps, pairs, positions, cin = d.shape
     cout = u.shape[2]
+    if u.dtype != torch.float16 or u.dim() != 4 or tuple(u.shape[:2]) != (36, comps) or u.shape[3] != cin:
+        raise ValueError(f"u must be spatial_filters' fp16 [36, {comps}, Cout, {cin}], got {list(u.shape)}")
+    if not u.is_contiguous() or width % 4:
+        raise ValueError("u must be contiguous and the width a multiple of 4")
+    check_device(d.device, d=d, u=u)
+    check_aligned(16, d=d, u=u)
     x = d.view(comps * pairs, height, width, cin)
     y = torch.empty((comps * pairs, height, width, cout), dtype=d.dtype, device=d.device)
     _run(x, u, y, comps, pairs)
@@ -157,6 +166,15 @@ def _run(x: torch.Tensor, u: torch.Tensor, y: torch.Tensor, comps: int, pairs: i
     _transform("out", transforms.out_xform, [m, y], (frames, height, width, cout))(stream)
 
 
+def _check_components(d: torch.Tensor, height: int, width: int) -> None:
+    """``D`` is a contiguous bf16 / fp16 ``[components, pairs, height * width, Cin]`` (the launchers view it as
+    frames)."""
+    if d.dim() != 4 or d.dtype not in (torch.bfloat16, torch.float16) or not d.is_contiguous():
+        raise ValueError("d must be a contiguous bf16 or fp16 [components, pairs, H*W, Cin] tensor")
+    if d.shape[2] != height * width:
+        raise ValueError(f"d holds {d.shape[2]} positions per frame, not {height} x {width}")
+
+
 def fused_eligible(cin: int, cout: int, height: int, width: int) -> bool:
     """Shapes the fused conv covers (:func:`fused_conv.supports`)."""
     from . import fused_conv
@@ -178,7 +196,10 @@ def wino_spatial_conv_fused(d: torch.Tensor, filters: list[torch.Tensor], height
     one stacked buffer (the consumer norm kernel reads the components at one stride)."""
     from . import fused_conv
 
+    _check_components(d, height, width)
     comps, pairs, positions, cin = d.shape
+    if len(filters) != comps:
+        raise ValueError(f"{comps} components need {comps} filters, got {len(filters)}")
     cout = filters[0].shape[0]
     y = torch.empty((comps, pairs, height, width, cout), dtype=d.dtype, device=d.device)
     x = d.view(comps, pairs, height, width, cin)

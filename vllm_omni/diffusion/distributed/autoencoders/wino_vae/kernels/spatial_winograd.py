@@ -40,6 +40,8 @@ from .common import (
     THREADS,
     check_aligned,
     check_bias,
+    check_device,
+    check_disjoint,
     compile_cached,
     current_stream,
     flat_view,
@@ -591,6 +593,7 @@ def _check_frames(frames: torch.Tensor, tile: int, row0: int, row1: int) -> None
         raise ValueError("frames must be [N, H, W, C] bf16 or fp16")
     if not frames.is_contiguous():
         raise ValueError("frames must be contiguous")
+    check_device(frames.device, frames=frames)
     check_aligned(16, frames=frames)
     if tile not in (2, 4) or frames.shape[3] % CHANNELS_PER_VECTOR:
         raise ValueError("tile must be 2 or 4 and the channel count a multiple of 8")
@@ -685,6 +688,7 @@ def wino_spatial_in_taps(
         _check_frames(t, tile, row0, row1)
         if t.shape[1:] != taps[0].shape[1:] or t.dtype != taps[0].dtype:
             raise ValueError("every tap must be [n, H, W, C] of the same shape and dtype")
+    check_device(taps[0].device, **{f"taps[{i}]": t for i, t in enumerate(taps)})
     segments = ([(0, zero_front)] if zero_front else []) + [(t.data_ptr(), t.shape[0]) for t in taps]
     if len(segments) > 3:
         raise ValueError("at most three frame segments (zero frames, history, new frame)")
@@ -721,8 +725,10 @@ def wino_spatial_out(
         raise ValueError("m must be contiguous fp16 [components*(tile+2)^2, (N/components)*tiles, C]")
     check_bias(bias, c, frames.dtype, "C")
     _check_grid(n, row0, row1)
+    check_device(frames.device, m=m, bias=bias)
     check_aligned(16, m=m)
     check_aligned(2 * _lanes(tile), bias=bias)
+    check_disjoint({"frames": frames}, {"m": m, "bias": bias})
     device = frames.device.index
     _output_kernel(device, tile, frames.dtype == torch.float16, bias is not None)(
         m.data_ptr(),

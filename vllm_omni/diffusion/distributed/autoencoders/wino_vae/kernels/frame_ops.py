@@ -21,6 +21,8 @@ from .common import (
     THREADS,
     check_aligned,
     check_bias,
+    check_device,
+    check_disjoint,
     compile_cached,
     current_stream,
     flat_1d,
@@ -250,6 +252,7 @@ def avg_down_add(
     out_frames, out_positions, cout = x.shape
     cin = r.shape[2]
     check_bias(bias, cout, torch.bfloat16, "Cout")
+    check_device(x.device, x=x, r=r, bias=bias)
     check_aligned(16, x=x, r=r, bias=bias)
     y = torch.empty_like(x)
     items = out_frames * out_positions * (cin // CHANNELS_PER_VECTOR)
@@ -356,6 +359,7 @@ def interleave_bias(u: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
         raise ValueError("u must be contiguous bf16 [T, P, 2C] with C a multiple of 8")
     frames, positions, c2 = u.shape
     check_bias(bias, c2, torch.bfloat16, "2C")
+    check_device(u.device, u=u, bias=bias)
     check_aligned(16, u=u, bias=bias)
     y = torch.empty((2 * frames, positions, c2 // 2), dtype=u.dtype, device=u.device)
     items = 2 * frames * positions * (c2 // 2 // CHANNELS_PER_VECTOR)
@@ -511,7 +515,9 @@ def unpatchify_clamp_into(chunk: torch.Tensor, out: torch.Tensor, frame0: int, p
         raise ValueError("chunk must hold C*patch^2 channels at 1/patch of out's spatial size")
     if frame0 < 0 or frame0 + frames > out.shape[2]:
         raise ValueError(f"frames [{frame0}, {frame0 + frames}) of chunk do not fit in out's {out.shape[2]}")
+    check_device(out.device, chunk=chunk, out=out)
     check_aligned(8 if _unpatchify_packed(channels, patch) else 2, chunk=chunk, out=out)
+    check_disjoint({"out": out}, {"chunk": chunk})
     items = frames * height * width
     if items == 0:
         return

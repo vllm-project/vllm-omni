@@ -25,6 +25,8 @@ import time
 
 import torch
 
+from .operands import check_device, check_disjoint
+
 
 @functools.cache
 def cudnn_frontend_available() -> bool:
@@ -45,11 +47,15 @@ def _cache_file() -> pathlib.Path:
 
 
 @functools.cache
-def _handle(device: int):
+def _handle(device: int, stream: int):
+    """A cuDNN handle bound to one stream of ``device`` for good. A handle carries its stream, so sharing one
+    between streams would mean re-pointing it per launch; one per stream needs no such step."""
     import cudnn
 
-    torch.accelerator.set_device_index(device)
-    return cudnn.create_handle()
+    with torch.cuda.device(device):
+        handle = cudnn.create_handle()
+    cudnn.set_stream(handle=handle, stream=stream)
+    return handle
 
 
 @functools.cache
@@ -109,7 +115,8 @@ class _Conv:
         import cudnn
 
         dt = {torch.bfloat16: cudnn.data_type.BFLOAT16, torch.float16: cudnn.data_type.HALF}[x.dtype]
-        self.handle = _handle(device)
+        self.device = torch.device("cuda", device)
+        self.handle = _handle(device, torch.cuda.current_stream(self.device).cuda_stream)
         self.graph = cudnn.pygraph(
             io_data_type=dt,
             intermediate_data_type=cudnn.data_type.FLOAT,
@@ -142,7 +149,10 @@ class _Conv:
         self.graph.check_support()
         self.plan_count = self.graph.get_execution_plan_count()
         self.plan: int | None = None
-        self.workspace: torch.Tensor | None = None
+        # The chosen plan's scratch, one per stream that ran it: launches on different streams are unordered on
+        # the GPU, so they must not share one.
+        self.workspace_bytes = 0
+        self.workspaces: dict[int, torch.Tensor] = {}
 
     @staticmethod
     def _bias_stride(dim: list[int]) -> list[int]:
@@ -156,21 +166,33 @@ class _Conv:
     def _build(self, index: int) -> torch.Tensor:
         self.graph.build_plan_at_index(index)
         size = max(int(self.graph.get_workspace_size_plan_at_index(index)), 16)
-        return torch.empty(size, dtype=torch.uint8, device=self.x_device)
+        return torch.empty(size, dtype=torch.uint8, device=self.device)
+
+    def _stream(self) -> int:
+        return torch.cuda.current_stream(self.device).cuda_stream
 
     def _run(self, index: int, workspace: torch.Tensor, x, w, b, y) -> None:
-        import cudnn
-
-        cudnn.set_stream(handle=self.handle, stream=torch.cuda.current_stream().cuda_stream)
+        """Plan ``index`` on the current stream of the conv's device, through that stream's own handle;
+        ``workspace`` must belong to that stream as well."""
         feeds = {self.x: x, self.w: w, self.y: y}
         if self.b is not None:
             feeds[self.b] = b
-        self.graph.execute_plan_at_index(feeds, workspace, index, handle=self.handle)
+        handle = _handle(self.device.index, self._stream())
+        self.graph.execute_plan_at_index(feeds, workspace, index, handle=handle)
+
+    def run(self, x, w, b, y) -> None:
+        """The chosen plan on the current stream, with that stream's workspace (allocated on its first launch)."""
+        assert self.plan is not None  # select() sets it or raises
+        stream = self._stream()
+        workspace = self.workspaces.get(stream)
+        if workspace is None:
+            workspace = torch.empty(self.workspace_bytes, dtype=torch.uint8, device=self.device)
+            self.workspaces[stream] = workspace
+        self._run(self.plan, workspace, x, w, b, y)
 
     def select(self, key: str, x, w, b, y) -> None:
         """Pick the plan: the remembered one, else benchmark the supported plans and keep the
         fastest one whose output is finite."""
-        self.x_device = x.device
         if self._restore(_load_choices().get(key)):
             return
         best = None
@@ -180,20 +202,24 @@ class _Conv:
                 best = (*timed, index)
         if best is None:
             raise RuntimeError("cuDNN frontend: no plan produced a finite output")
-        _, self.workspace, self.plan = best
+        _, workspace, self.plan = best
+        self.workspace_bytes = workspace.numel()
+        self.workspaces[self._stream()] = workspace
         _save_choice(key, self.plan)
         # The caller's output must hold the chosen plan's result, not the last candidate's.
-        self._run(self.plan, self.workspace, x, w, b, y)
+        self._run(self.plan, workspace, x, w, b, y)
 
     def _restore(self, remembered: int | None) -> bool:
         """Take the plan remembered for this key, if it still builds."""
         if remembered is None or remembered >= self.plan_count:
             return False
         try:
-            self.workspace = self._build(remembered)
+            workspace = self._build(remembered)
         except Exception:  # noqa: BLE001 - a stale plan index from another cuDNN build
             return False
         self.plan = remembered
+        self.workspace_bytes = workspace.numel()
+        self.workspaces[self._stream()] = workspace
         return True
 
     def _time_plan(self, index: int, x, w, b, y) -> tuple[float, torch.Tensor] | None:
@@ -251,7 +277,7 @@ def conv_frontend(
     this shape. ``x`` and ``w`` channels-last; ``bias`` [Cout] or None; ``out`` an optional
     destination of the output shape (any strides, e.g. one slice of a stacked buffer)."""
     dims = x.dim() - 2
-    device = x.device.index
+    device = check_device(x.device, x=x, w=w, bias=bias, out=out)
     out_shape = [x.shape[0], w.shape[0]] + [
         (x.shape[2 + i] + 2 * padding[i] - dilation[i] * (w.shape[2 + i] - 1) - 1) // stride[i] + 1 for i in range(dims)
     ]
@@ -261,6 +287,7 @@ def conv_frontend(
     else:
         if list(out.shape) != out_shape or out.dtype != x.dtype:
             raise ValueError("out must have the conv's output shape and dtype")
+        check_disjoint({"out": out}, {"x": x, "w": w, "bias": bias})
         y = out
     key_t = (
         device,
@@ -277,16 +304,16 @@ def conv_frontend(
     )
     entry = _convs.get(key_t)
     b = bias.reshape([1, -1] + [1] * dims).contiguous() if bias is not None else None
-    if entry is None:
-        entry = _Conv(device, x, w, y, bias is not None, padding, stride, dilation)
-        key = hashlib.sha256(("|".join(map(str, key_t[1:])) + "|" + _device_key(device)).encode()).hexdigest()[:24]
-        entry.select(key, x, w, b, y)
-        _convs[key_t] = entry
-        while len(_convs) > _MAX_CONVS:
-            _convs.popitem(last=False)
-    else:
-        _convs.move_to_end(key_t)
-    # select() sets both or raises.
-    assert entry.plan is not None and entry.workspace is not None
-    entry._run(entry.plan, entry.workspace, x, w, b, y)
+    # The tensors' device, not whichever one is current: plan builds, workspaces and the stream all follow it.
+    with torch.cuda.device(device):
+        if entry is None:
+            entry = _Conv(device, x, w, y, bias is not None, padding, stride, dilation)
+            key = hashlib.sha256(("|".join(map(str, key_t[1:])) + "|" + _device_key(device)).encode()).hexdigest()
+            entry.select(key[:24], x, w, b, y)
+            _convs[key_t] = entry
+            while len(_convs) > _MAX_CONVS:
+                _convs.popitem(last=False)
+        else:
+            _convs.move_to_end(key_t)
+        entry.run(x, w, b, y)
     return y

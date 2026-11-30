@@ -221,3 +221,24 @@ def test_spatial_winograd_fused_matches_reference(dtype: torch.dtype, cin_comps:
     assert got.dtype == dtype and got.shape == (comps, pairs, h * w, cout)
     rel = ((got.float() - ref).norm() / ref.norm()).item()
     assert rel < 1e-2, f"rel_l2={rel:.2e}"
+
+
+def test_fused_conv_refuses_bad_operands_before_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fused conv is compiled for shapes and dtypes only: a strided output, one overlapping the input, or a
+    filter that is not prepare()'s layout is refused before anything compiles or launches."""
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae.kernels.blackwell import fused_conv
+
+    def never(*args, **kwargs):
+        raise AssertionError("the fused conv was compiled or launched with refused operands")
+
+    weight = (0.1 * torch.randn(256, 64, 3, 3, device="cuda")).to(torch.bfloat16)
+    ut = fused_conv.prepare(weight)
+    monkeypatch.setattr(fused_conv, "_compiled", never)
+    x = torch.randn(1, 8, 32, 64, device="cuda").to(torch.bfloat16)
+    with pytest.raises(ValueError, match="y must be a contiguous"):
+        fused_conv.run_prepared(x, ut, torch.empty(1, 8, 64, 256, device="cuda", dtype=torch.bfloat16).transpose(1, 2))
+    buf = torch.empty(8 * 32 * 256, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="y overlaps the input x"):
+        fused_conv.run_prepared(buf[: 8 * 32 * 64].view(1, 8, 32, 64), ut, buf.view(1, 8, 32, 256))
+    with pytest.raises(ValueError, match="ut must be the fp16"):
+        fused_conv.run_prepared(x, ut.contiguous(), torch.empty(1, 8, 32, 256, device="cuda", dtype=torch.bfloat16))

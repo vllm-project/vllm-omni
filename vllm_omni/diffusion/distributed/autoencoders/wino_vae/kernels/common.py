@@ -17,6 +17,8 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 from cutlass._mlir_helpers.op import dsl_user_op
 
+from ..operands import check_aligned, check_device, check_disjoint  # noqa: F401 - shared with the launchers
+
 # bf16 / fp16 channels in one 16-byte load or store; the kernels are channels-last, so a vector
 # is 8 consecutive channels of one pixel.
 CHANNELS_PER_VECTOR = 8
@@ -130,14 +132,6 @@ def linear_thread_index():
 def current_stream(device: int) -> cuda.CUstream:
     """The current torch stream of ``device`` as a driver stream handle."""
     return cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
-
-
-def check_aligned(align: int, **tensors: torch.Tensor | None) -> None:
-    """Reject tensors whose data does not start on an ``align``-byte boundary (the kernels
-    load and store whole vectors)."""
-    for name, t in tensors.items():
-        if t is not None and t.data_ptr() % align:
-            raise ValueError(f"{name} must be {align}-byte aligned")
 
 
 def check_bias(bias: torch.Tensor | None, values: int, dtype: torch.dtype, what: str) -> None:

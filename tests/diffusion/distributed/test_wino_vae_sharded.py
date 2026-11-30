@@ -300,3 +300,99 @@ def test_shard_extents() -> None:
         shard_extents(200, 4, align=16)  # not a multiple of the unit
     with pytest.raises(ValueError):
         shard_extents(48, 4, align=16)  # fewer units than ranks
+
+
+def _rank_local_failure_worker(rank: int, world_size: int, port: int, failure: str, results) -> None:
+    """Rank 1 alone cannot run part of WinoVae. ``compile``: its kernels fail the load-time compile check, so it
+    would keep the reference spatial-shard decode while rank 0 entered WinoVae's halo exchange; every rank must
+    decline instead and the decode still run. ``symmetric memory``: its symmetric allocation fails before the
+    rendezvous; every rank must fall back to NCCL (``auto``) or refuse together (``direct``)."""
+    from vllm_omni.diffusion import vae_fast_path as vfp
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae import entry, wino_vae_shard
+    from vllm_omni.diffusion.distributed.parallel_state import (
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm_omni.platforms import current_omni_platform
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    torch.accelerator.set_device_index(rank)
+    init_distributed_environment(world_size=world_size, rank=rank, local_rank=rank, backend="nccl")
+    initialize_model_parallel(sequence_parallel_size=world_size, ulysses_degree=world_size, backend="nccl")
+    try:
+        if failure == "compile":
+            if rank == 1:
+                entry._compile_probe = lambda device: "the CuTe DSL kernels failed to compile: injected"
+            torch.manual_seed(0)
+            reference = DistributedAutoencoderKLWan(**CONFIG).to("cuda").eval()
+            vae = copy.deepcopy(reference).to(torch.bfloat16)
+            vae.init_distributed()
+            vae.set_parallel_size(world_size, mode="spatial_shard_height")
+            pipeline = torch.nn.Module()
+            pipeline.vae = vae
+            vfp.apply_vae_fast_paths(
+                pipeline,
+                OmniDiffusionConfig(vae_fast_path="wino", vae_encode_fast_path="wino"),
+                platform=current_omni_platform,
+            )
+            assert not entry.is_wino_installed(vae, "decoder") and not entry.is_wino_installed(vae, "encoder")
+            gen = torch.Generator().manual_seed(1)
+            latents = torch.randn(1, CONFIG["z_dim"], 2, 8, 12, generator=gen).to("cuda", torch.bfloat16)
+            with torch.inference_mode():
+                video = vae.decode(latents).sample
+                ref_video = reference.decode(latents.float()).sample
+            if rank == 0:
+                assert _rel_l2(video, ref_video) < 2e-2, _rel_l2(video, ref_video)
+        else:
+            if rank == 1:
+
+                def no_symmetric_memory(*args, **kwargs):
+                    raise RuntimeError("injected: no symmetric memory on this rank")
+
+                wino_vae_shard.symm.empty = no_symmetric_memory
+            group = dist.group.WORLD
+            assert not wino_vae_shard.Shard(rank, world_size, "h", group, halo="auto").direct
+            with pytest.raises(RuntimeError, match="this rank" if rank == 1 else "another rank"):
+                wino_vae_shard.Shard(rank, world_size, "h", group, halo="direct")
+        results[rank] = "ok"
+    except BaseException as exc:
+        results[rank] = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        destroy_model_parallel()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+@pytest.mark.core_model
+@pytest.mark.diffusion
+@pytest.mark.parallel
+@pytest.mark.nvidia_only
+@pytest.mark.parametrize(
+    "world_size", [pytest.param(2, marks=hardware_marks(res={"cuda": ["L4", "H100", "B200"]}, num_cards=2))]
+)
+@pytest.mark.parametrize("failure", ["compile", "symmetric memory"])
+def test_a_rank_local_failure_keeps_the_ranks_together(world_size: int, failure: str) -> None:
+    """Bounded: ranks that took different collectives would wait on each other forever."""
+    import time
+
+    if torch.accelerator.device_count() < world_size:
+        pytest.skip(f"needs {world_size} GPUs")
+    results = mp.get_context("spawn").Manager().dict()
+    ctx = mp.spawn(
+        _rank_local_failure_worker,
+        args=(world_size, _free_port(), failure, results),
+        nprocs=world_size,
+        join=False,
+    )
+    deadline = time.monotonic() + 300
+    while not ctx.join(timeout=5):
+        if time.monotonic() > deadline:
+            for proc in ctx.processes:
+                proc.kill()
+            pytest.fail(f"the ranks did not finish within 300 s: {dict(results)}")
+    assert dict(results) == {r: "ok" for r in range(world_size)}, dict(results)
