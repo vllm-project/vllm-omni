@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Owner placement and failures, and the single-rank VAE path against the original serial code."""
 
+import os
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -59,12 +61,16 @@ def test_owner_failure_joins_every_collective_then_raises_everywhere(monkeypatch
     def missing():
         raise FileNotFoundError("control.mp4")
 
+    def record_d(_unused: object) -> torch.Tensor:
+        ran.append("d")
+        return torch.zeros(1)
+
     # Owners on the 2-rank grid: a -> 0, b -> 1, c -> 1, d -> 0.
     tasks = [
         VaeTask("a", 5.0, (1,), torch.float32, run=lambda _: torch.zeros(1), prepare=missing),
         _task("b", 4.0),
         _task("c", 3.0),
-        VaeTask("d", 1.0, (1,), torch.float32, run=lambda _: ran.append("d") or torch.zeros(1)),
+        VaeTask("d", 1.0, (1,), torch.float32, run=record_d),
     ]
     with pytest.raises(RuntimeError, match="'a' failed on grid rank 0: FileNotFoundError") as raised:
         scheduler.run_on_all(tasks)
@@ -136,6 +142,54 @@ def _single_rank_pipeline():
     pipeline.lidar_encoder = _LidarEncoder()
     pipeline.lidar_decoder = _LidarDecoder()
     return pipeline
+
+
+def _encode_control_with_loader(monkeypatch, load_frames) -> None:
+    from vllm_omni.diffusion.models.cosmos3 import multiview_vae
+
+    monkeypatch.setattr(multiview_vae, "stream_media_to_uint8_cthw", load_frames)
+    pipeline = _single_rank_pipeline()
+    pipeline._encode_inputs(
+        views=[{"camera_key": "camera_0", "control_path": "camera.mp4"}],
+        height=HEIGHT,
+        width=WIDTH,
+        num_frames=NUM_FRAMES,
+        frame_rate=30.0,
+        vision_views=[],
+        keep_first=False,
+        require_complete=False,
+        encode_control=True,
+        lidar_request=None,
+    )
+
+
+def test_encode_disables_imageio_ffmpeg_sigint_prevention_before_threaded_load(monkeypatch) -> None:
+    monkeypatch.delenv("IMAGEIO_FFMPEG_NO_PREVENT_SIGINT", raising=False)
+    caller_thread = threading.current_thread()
+    observed_settings: list[str | None] = []
+    observed_threads: list[threading.Thread] = []
+
+    def load_frames(*args, **kwargs):
+        observed_settings.append(os.environ.get("IMAGEIO_FFMPEG_NO_PREVENT_SIGINT"))
+        observed_threads.append(threading.current_thread())
+        return torch.zeros((3, NUM_FRAMES, HEIGHT, WIDTH), dtype=torch.uint8)
+
+    _encode_control_with_loader(monkeypatch, load_frames)
+
+    assert observed_settings == ["1"]
+    assert observed_threads[0] is not caller_thread
+    assert observed_threads[0].name.startswith("cosmos3_vae_prepare")
+
+
+def test_encode_preserves_explicit_imageio_ffmpeg_sigint_setting(monkeypatch) -> None:
+    monkeypatch.setenv("IMAGEIO_FFMPEG_NO_PREVENT_SIGINT", "0")
+
+    def load_frames(*args, **kwargs):
+        return torch.zeros((3, NUM_FRAMES, HEIGHT, WIDTH), dtype=torch.uint8)
+
+    _encode_control_with_loader(monkeypatch, load_frames)
+
+    assert os.environ["IMAGEIO_FFMPEG_NO_PREVENT_SIGINT"] == "0"
 
 
 def _original_encode(pipeline, views, field: str) -> torch.Tensor:
