@@ -300,12 +300,15 @@ def _own_reuseport_socket(sock: socket.socket, client_count: int) -> socket.sock
         return sock
     if sock.family not in (socket.AF_INET, socket.AF_INET6):
         return sock
+    reuseport = getattr(socket, "SO_REUSEPORT", None)
+    if reuseport is None:
+        return sock
     try:
-        if not sock.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT):
+        if not sock.getsockopt(socket.SOL_SOCKET, reuseport):
             return sock
         own = socket.socket(family=sock.family, type=socket.SOCK_STREAM)
         own.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        own.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        own.setsockopt(socket.SOL_SOCKET, reuseport, 1)
         own.bind(sock.getsockname()[:2])
     except OSError as e:
         logger.warning("Per-server reuseport listener unavailable (%s); sharing the inherited socket", e)
@@ -457,6 +460,10 @@ async def omni_run_server_worker(
         get_od_config = getattr(engine_client, "get_diffusion_od_config", None)
         od_config = get_od_config() if callable(get_od_config) else None
         model_class_name = getattr(od_config, "model_class_name", None) or getattr(args, "model_class_name", None)
+        if model_class_name == "Motubrain2Pipeline":
+            from vllm_omni.entrypoints.motubrain2 import router as motubrain2_router
+
+            app.include_router(motubrain2_router)
         if model_class_name == "SeedVR2Pipeline":
             from vllm_omni.diffusion.models.seedvr2.long_video import register_routes
 
@@ -478,6 +485,14 @@ async def omni_run_server_worker(
         _register_omni_exception_handlers(app)
 
         await omni_init_app_state(engine_client, app.state, args)
+
+        if os.getenv("MINICPMO_NPU_THINKER_PREFILL_STARTUP") or os.getenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP"):
+            if getattr(engine_client, "session_only", False):
+                logger.info("Skipping prefill precapture on the session-only frontend")
+            else:
+                from vllm_omni.platforms.npu.worker.prefill_startup import precapture_prefill
+
+                await precapture_prefill(engine_client, shared_dir=getattr(args, "_omni_api_server_shared_dir", None))
 
         # Complete the configured video request before serve_http can expose
         # /health or admit user traffic. Failure unwinds the engine context.
@@ -559,6 +574,15 @@ async def omni_run_server_worker(
                 vllm_config.parallel_config._api_process_rank,
                 listen_address,
             )
+
+        if (idle_timeout := getattr(args, "idle_sleep_timeout", None)) is not None:
+            if (
+                not isinstance(engine_client, AsyncOmni)
+                or isinstance(engine_client, DuplexOmni)
+                or api_server_count != 1
+            ):
+                raise ValueError("Idle sleep requires AsyncOmni with one frontend; duplex is unsupported")
+            engine_client.enable_idle_sleep(idle_timeout)
 
         class _TimestampMiddleware:
             """Pure-ASGI outermost wrapper that stamps HTTP request arrival time.
@@ -666,13 +690,22 @@ async def build_async_omni(
         forkserver.ensure_running()
         logger.debug("Forkserver setup complete!")
 
-    # Context manager to handle async_omni lifecycle
-    # Ensures everything is shutdown and cleaned up on error/exit
-    async with build_async_omni_from_stage_config(
-        args,
-        disable_frontend_multiprocessing=bool(disable_frontend_multiprocessing),
-        client_config=client_config,
-    ) as async_omni:
+    async with AsyncExitStack() as stack:
+        deploy_config = getattr(args, "deploy_config", None)
+        if deploy_config and not getattr(args, "_omni_api_server_shared_dir", None):
+            from vllm_omni.platforms import current_omni_platform
+
+            if current_omni_platform.is_npu():
+                from vllm_omni.model_executor.models.minicpmo_4_5.config import npu_prefill_startup_environment
+
+                stack.enter_context(npu_prefill_startup_environment(deploy_config))
+        async_omni = await stack.enter_async_context(
+            build_async_omni_from_stage_config(
+                args,
+                disable_frontend_multiprocessing=bool(disable_frontend_multiprocessing),
+                client_config=client_config,
+            )
+        )
         yield async_omni
 
 
@@ -685,6 +718,7 @@ def _should_serve_duplex(model: str, kwargs: dict[str, Any]) -> bool:
         model=model,
         trust_remote_code=bool(kwargs.get("trust_remote_code")),
         deploy_config_path=kwargs.get("deploy_config"),
+        revision=kwargs.get("revision"),
     )
     if pipeline_config is None or not getattr(pipeline_config, "duplex_plugin", None):
         return False
@@ -755,7 +789,7 @@ async def build_async_omni_from_stage_config(
             saved = os.environ.get("CUDA_VISIBLE_DEVICES")
             os.environ["CUDA_VISIBLE_DEVICES"] = ""
             try:
-                AutoConfig.from_pretrained(args.model, trust_remote_code=True)
+                AutoConfig.from_pretrained(args.model, trust_remote_code=True, revision=getattr(args, "revision", None))
             finally:
                 if saved is not None:
                     os.environ["CUDA_VISIBLE_DEVICES"] = saved
@@ -768,6 +802,7 @@ async def build_async_omni_from_stage_config(
         kwargs = args.get_explicit_kwargs_dict()
         # This controls only the API-process WebSocket and is not an AsyncOmni option.
         kwargs.pop("robot_openpi_idle_timeout", None)
+        kwargs.pop("idle_sleep_timeout", None)
         model = kwargs.pop("model", None) or args.model
         if args.disable_log_stats:
             kwargs["log_stats"] = False
@@ -3648,6 +3683,8 @@ async def omni_sleep(request: OmniSleepRequest, raw_request: Request):
     sleeping_set = raw_request.app.state.sleeping_stages
     if not hasattr(engine_client, "sleep"):
         raise HTTPException(status_code=501, detail="Engine does not support sleep")
+    if isinstance(getattr(engine_client, "_idle_timeout_s", None), (int, float)):
+        raise HTTPException(status_code=409, detail="Automatic idle sleep owns the lifecycle")
     try:
         acks = await engine_client.sleep(stage_ids=request.stage_ids, level=request.level)
     except ValueError as e:
@@ -3668,6 +3705,8 @@ async def omni_wakeup(request: OmniWakeupRequest, raw_request: Request):
     _reject_process_local_state_with_multiple_api_workers(raw_request, "Wakeup")
     engine_client = raw_request.app.state.engine_client
     sleeping_set = raw_request.app.state.sleeping_stages
+    if isinstance(getattr(engine_client, "_idle_timeout_s", None), (int, float)):
+        raise HTTPException(status_code=409, detail="Automatic idle sleep owns the lifecycle")
     if not any(sid in sleeping_set for sid in request.stage_ids):
         return {"status": "SKIPPED", "reason": "Target stages are not sleeping."}
     if not hasattr(engine_client, "wake_up"):
