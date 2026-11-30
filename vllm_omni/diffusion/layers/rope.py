@@ -28,8 +28,6 @@ def apply_rotary_emb_torch(x, cos, sin, interleaved=False):
     x: (batch_size, seqlen, nheads, headdim)
     cos, sin: (seqlen, rotary_dim / 2) or (batch_size, seqlen, rotary_dim / 2)
     """
-    if cos.dim() == 3 and cos.shape[0] not in (1, x.shape[0] if x.dim() == 4 else 1):
-        raise ValueError("cos/sin batch size must be 1 or match x's batch size")
     ro_dim = cos.shape[-1] * 2
     assert ro_dim <= x.shape[-1]
     cos = repeat(cos, "... d -> ... 1 (2 d)" if not interleaved else "... d -> ... 1 (d 2)")
@@ -226,8 +224,6 @@ class RotaryEmbedding(CustomOp):
         # Other layouts use the shared native implementation.
         if self.half_head_dim or self.interleaved:
             return self.forward_native(x, cos, sin)
-        if cos.dim() == 3 and cos.shape[0] not in (1, x.shape[0] if x.dim() == 4 else 1):
-            raise ValueError("cos/sin batch size must be 1 or match x's batch size")
         if cos.dim() == 3 and cos.shape[0] == 1:
             cos, sin = cos[0], sin[0]
         cos = cos.unsqueeze(-2)
@@ -426,7 +422,6 @@ class RotaryEmbeddingS2VGrid(torch.nn.Module):
                             dim=-1,
                         ).reshape(seg_len, 1, -1)
                     elif t_f < 0:
-                        assert trainable_freqs is not None
                         freqs_i = trainable_freqs.unsqueeze(1)
                     precomputed[i, seq_bucket[-1] : seq_bucket[-1] + seg_len] = freqs_i
             seq_bucket.append(seq_bucket[-1] + seg_len)
