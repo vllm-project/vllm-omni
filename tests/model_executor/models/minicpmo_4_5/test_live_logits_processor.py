@@ -4,9 +4,11 @@
 
 from collections import OrderedDict
 
+import numpy as np
 import pytest
 import torch
 from vllm import SamplingParams
+from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext
 
 from vllm_omni.model_executor.models.minicpmo_4_5.live import logits_processor as lp
 from vllm_omni.model_executor.models.minicpmo_4_5.live.logits_processor import (
@@ -34,6 +36,7 @@ class _Tokenizer:
 def _processor() -> MiniCPMOLiveLogitsProcessor:
     proc = object.__new__(MiniCPMOLiveLogitsProcessor)
     proc.device = torch.device("cpu")
+    proc._speculative = False
     proc._rows = {}
     proc._sessions = OrderedDict()
     proc._tokenizer = _Tokenizer()
@@ -59,6 +62,19 @@ def _logits(**scores) -> torch.Tensor:
     for token, score in scores.items():
         logits[globals()[token]] = score
     return logits
+
+
+def _context(slots: list[int]) -> LogitsContext:
+    mapping = torch.tensor(slots, dtype=torch.long)
+    return LogitsContext(
+        expanded_idx_mapping=mapping,
+        idx_mapping=mapping,
+        idx_mapping_np=np.asarray(slots, dtype=np.int64),
+        expanded_local_pos=torch.zeros(len(slots), dtype=torch.long),
+        input_ids=torch.zeros(len(slots), dtype=torch.long),
+        pos=torch.zeros(len(slots), dtype=torch.long),
+        seq_lens_upper_bound_np=np.ones(len(slots), dtype=np.int64),
+    )
 
 
 def test_prefix_rows_always_listen():
@@ -175,7 +191,7 @@ def test_apply_writes_one_hot_rows_and_marks_terminated_rows_done():
     logits = torch.stack([_logits(TEXT_A=9.0), _logits(TEXT_B=9.0), _logits(TEXT_C=9.0)])
     untouched = logits[1].clone()
 
-    out = proc.apply(logits)
+    out = proc.apply(logits, _context([0, 1, 2]))
 
     assert torch.argmax(out[0]) == TEXT_A
     assert torch.isinf(out[0]).sum() == VOCAB - 1
@@ -192,7 +208,7 @@ def test_apply_gives_a_masked_choice_a_finite_logit():
     proc._rows[0] = _row(proc, max_unit_tokens=1)
     logits = _logits(TEXT_A=9.0).unsqueeze(0)
     logits[0, CHUNK_EOS] = float("-inf")
-    out = proc.apply(logits)
+    out = proc.apply(logits, _context([0]))
     assert out[0, CHUNK_EOS] == 0.0
     assert torch.isinf(out[0]).sum() == VOCAB - 1
 
@@ -204,27 +220,39 @@ def test_apply_skips_done_rows_and_rows_beyond_the_batch():
     proc._rows[0] = done
     proc._rows[5] = _row(proc)
     logits = _logits(TEXT_A=9.0).unsqueeze(0)
-    out = proc.apply(logits.clone())
+    out = proc.apply(logits.clone(), _context([0]))
     assert torch.equal(out, logits)
     assert done.step == 0 and proc._rows[5].step == 0
 
 
-def test_requests_without_the_live_spec_get_no_row():
+def test_add_request_without_the_live_spec_clears_the_slot():
     proc = _processor()
     proc._tokenizer = None
-    assert proc._new_row(SamplingParams(), None, []) is None
-    assert proc._new_row(SamplingParams(extra_args={"other": 1}), None, []) is None
-    assert proc._new_row(None, None, []) is None
+    assert proc.add_request(0, SamplingParams()) is False
+    assert proc.add_request(0, SamplingParams(extra_args={"other": 1})) is False
+    assert proc.add_request(0, None) is False
     assert proc._tokenizer is None
 
 
-def test_new_row_reads_the_live_spec():
+def test_add_request_reads_the_live_spec():
     proc = _processor()
     spec = {"session": "s1", "unit_index": 4, "max_unit_tokens": 7}
-    row = proc._new_row(SamplingParams(extra_args={"minicpmo_live": spec}), None, [])
+    assert proc.add_request(3, SamplingParams(extra_args={"minicpmo_live": spec}))
+    row = proc._rows[3]
     assert (row.prefix, row.unit_index, row.max_unit_tokens, row.step) == (False, 4, 7, 0)
-    prefix = proc._new_row(SamplingParams(extra_args={"minicpmo_live": {"session": "s1", "prefix": True}}), None, [])
+    assert proc.add_request(4, SamplingParams(extra_args={"minicpmo_live": {"session": "s1", "prefix": True}}))
+    prefix = proc._rows[4]
     assert prefix.prefix and prefix.session is row.session
+    assert proc.add_request(3, SamplingParams()) is False
+    assert 3 not in proc._rows
+
+
+def test_add_request_rejects_speculative_live():
+    proc = _processor()
+    proc._speculative = True
+    assert proc.add_request(1, SamplingParams()) is False
+    with pytest.raises(ValueError, match="non-speculative"):
+        proc.add_request(0, SamplingParams(extra_args={"minicpmo_live": {"session": "s", "max_unit_tokens": 2}}))
 
 
 def test_oldest_session_is_evicted(monkeypatch):
@@ -235,10 +263,6 @@ def test_oldest_session_is_evicted(monkeypatch):
     assert proc._session("a") is first
     proc._session("c")
     assert list(proc._sessions) == ["a", "c"]
-
-
-def test_is_not_argmax_invariant():
-    assert _processor().is_argmax_invariant() is False
 
 
 @pytest.mark.parametrize(

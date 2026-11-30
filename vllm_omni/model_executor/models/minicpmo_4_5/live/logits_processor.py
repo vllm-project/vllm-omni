@@ -35,8 +35,7 @@ from dataclasses import dataclass, field
 import torch
 from vllm import SamplingParams
 from vllm.config import VllmConfig
-from vllm.v1.sample.logits_processor import BatchUpdate, LogitsProcessor
-from vllm.v1.sample.logits_processor.builtin import process_dict_updates
+from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext, LogitsProcessor, LogitsProcRequestState
 
 REPETITION_PENALTY = 1.05
 REPETITION_WINDOW = 512
@@ -77,15 +76,13 @@ class MiniCPMOLiveLogitsProcessor(LogitsProcessor):
         if not spec.get("prefix") and int(spec.get("max_unit_tokens", 0)) < 1:
             raise ValueError("extra_args.minicpmo_live.max_unit_tokens must be >= 1")
 
-    def __init__(self, vllm_config: VllmConfig, device: torch.device, is_pin_memory: bool) -> None:
-        self.device = device
+    def __init__(self, vllm_config: VllmConfig, req_states: LogitsProcRequestState) -> None:
+        self.device = req_states.device
         self._model_config = vllm_config.model_config
+        self._speculative = vllm_config.speculative_config is not None
         self._rows: dict[int, _RowState] = {}
         self._sessions: OrderedDict[str, _SessionState] = OrderedDict()
         self._tokenizer = None
-
-    def is_argmax_invariant(self) -> bool:
-        return False
 
     def _load_tokenizer(self) -> None:
         from transformers import AutoTokenizer
@@ -127,21 +124,23 @@ class MiniCPMOLiveLogitsProcessor(LogitsProcessor):
             self._sessions.move_to_end(key)
         return state
 
-    def _new_row(self, params: SamplingParams, _prompt: list[int] | None, _output: list[int]) -> _RowState | None:
-        spec = (params.extra_args or {}).get("minicpmo_live") if params is not None else None
+    def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
+        """Initialize the request slot's unit state; slots are recycled by vLLM."""
+        self._rows.pop(req_idx, None)
+        spec = (sampling_params.extra_args or {}).get("minicpmo_live") if sampling_params is not None else None
         if not spec:
-            return None
+            return False
+        if self._speculative:
+            raise ValueError("MiniCPM-o Live requires non-speculative decoding")
         if self._tokenizer is None:
             self._load_tokenizer()
-        return _RowState(
+        self._rows[req_idx] = _RowState(
             session=self._session(str(spec["session"])),
             prefix=bool(spec.get("prefix")),
             unit_index=int(spec.get("unit_index", 0)),
             max_unit_tokens=int(spec.get("max_unit_tokens", 1)),
         )
-
-    def update_state(self, batch_update: BatchUpdate | None) -> None:
-        process_dict_updates(self._rows, batch_update, self._new_row)
+        return True
 
     def _decode(self, row: _RowState, logits: torch.Tensor) -> int:
         """One official decision; updates the session's history and turn."""
@@ -179,9 +178,10 @@ class MiniCPMOLiveLogitsProcessor(LogitsProcessor):
             session.turn_ended = True
         return token
 
-    def apply(self, logits: torch.Tensor) -> torch.Tensor:
-        for index, row in self._rows.items():
-            if index >= logits.shape[0] or row.done:
+    def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
+        for index, slot in enumerate(ctx.idx_mapping_np):
+            row = self._rows.get(int(slot))
+            if index >= logits.shape[0] or row is None or row.done:
                 continue
             token = self._decode(row, logits[index])
             row.step += 1
