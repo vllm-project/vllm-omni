@@ -116,7 +116,6 @@ omni = Omni(
 Only add a new model to the supported table after comparing the Int8 output
 against a BF16 baseline and documenting any required `ignored_layers`.
 
-
 ## MiniMax H3 Video VAE on Ascend NPU (experimental)
 
 The native H3 video decoder has an explicit online W8A8 path that reuses
