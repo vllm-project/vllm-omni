@@ -598,7 +598,8 @@ class HeliosTransformerBlock(nn.Module):
 
         def apply_modulation(x_f32: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
             if modulation_history_length is None:
-                return x_f32 * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)
+                # scale/shift are [B, 1, D] segment vectors; they broadcast over S directly.
+                return x_f32 * (1 + scale) + shift
             history = modulation_history_length
             return torch.cat(
                 (
@@ -610,7 +611,7 @@ class HeliosTransformerBlock(nn.Module):
 
         def apply_gate(x_f32: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
             if modulation_history_length is None:
-                return x_f32 * gate.unsqueeze(1)
+                return x_f32 * gate
             history = modulation_history_length
             return torch.cat(
                 (
