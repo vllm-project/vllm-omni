@@ -9,6 +9,7 @@ Usage: `vllm bench startup <opts> --omni`
 import argparse
 import json
 import multiprocessing
+import os
 import time
 from typing import Any
 
@@ -24,8 +25,27 @@ from vllm.benchmarks.startup import (
 
 from vllm_omni.entrypoints.cli.benchmark.base import OmniBenchmarkSubcommandBase
 from vllm_omni.entrypoints.omni import Omni
-from vllm_omni.entrypoints.omni_base import omni_snapshot_download
 from vllm_omni.utils.tracking_parser import TrackingNamespace
+
+
+def run_prestage(args: TrackingNamespace) -> None:
+    eager_args = TrackingNamespace(args.unfiltered_ns, args.explicit_keys | {"enforce_eager"})
+    eager_args.enforce_eager = True
+    Omni.from_cli_args(eager_args).close()
+
+
+def prestage_in_subprocess(args: TrackingNamespace) -> None:
+    """Run an untimed eager Omni init so every remote artifact is fetched before timing.
+
+    NOTE: omni_snapshot_download skips modular checkpoints (e.g. modular diffusers), whose
+    components are only fetched during construction, but it would be better to ensure it
+    handles all cases and just use that here instead.
+    """
+    process = multiprocessing.Process(target=run_prestage, args=(args,))
+    process.start()
+    process.join()
+    if process.exitcode != 0:
+        raise RuntimeError(f"Pre-download subprocess failed (exit code {process.exitcode})")
 
 
 def run_startup_in_subprocess(args: TrackingNamespace, result_queue: multiprocessing.Queue) -> None:
@@ -81,7 +101,9 @@ class OmniBenchmarkStartupSubcommand(OmniBenchmarkSubcommandBase):
         multiprocessing.set_start_method("spawn", force=True)
 
         # Ensure that if it's a remote model, we download it ahead of time
-        omni_snapshot_download(args.model, revision=args.revision)
+        if not os.path.exists(args.model):
+            print("Model doesn't exist locally; running untimed eager initialization to download.")
+            prestage_in_subprocess(args)
 
         # Collect cold startup iterations
         print("Measuring cold startup time...\n")
