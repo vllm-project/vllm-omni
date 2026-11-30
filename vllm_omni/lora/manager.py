@@ -895,7 +895,16 @@ class LoRAManager:
                     raise ValueError(f"LoRA factor rank does not match PEFT config: {weights.module_name}")
             return lora_model, peft_helper
 
-        lora_model, peft_helper = self._lora_loader.load(lora_request)
+        loader = getattr(self, "_lora_loader", None)
+        if loader is None:
+            # Some legacy integrations construct the manager with object.__new__.
+            # Preserve their pipeline-owned loading path without requiring __init__.
+            loader = FilesystemLoRALoader(
+                pipeline=self.pipeline,
+                expected_lora_modules=self._expected_lora_modules,
+                dtype=self.dtype,
+            )
+        lora_model, peft_helper = loader.load(lora_request)
 
         logger.info(
             "Loaded PEFT config: r=%d, lora_alpha=%d, target_modules=%s",
