@@ -204,6 +204,12 @@ class OmniServeCommand(CLISubcommand):
             uvloop.run(omni_run_server(args))
 
     def validate(self, args: argparse.Namespace) -> None:
+        idle_timeout = getattr(args, "idle_sleep_timeout", None)
+        if idle_timeout is not None:
+            if not math.isfinite(idle_timeout) or idle_timeout <= 0:
+                raise ValueError("--idle-sleep-timeout must be finite and positive")
+            if args.headless or args.stage_id is not None or (getattr(args, "api_server_count", None) or 1) != 1:
+                raise ValueError("--idle-sleep-timeout requires one frontend with the full local pipeline")
         # Only the head owns stage-metric collection; API statistics default on.
         if (
             not bool(getattr(args, "headless", False))
@@ -214,8 +220,16 @@ class OmniServeCommand(CLISubcommand):
                 "--no-collect-stage-metrics requires --disable-log-stats when statistics logging is enabled"
             )
 
-        if args.stage_id is not None and (args.omni_master_address is None or args.omni_master_port is None):
-            raise ValueError("--stage-id requires both --omni-master-address and --omni-master-port to be set")
+        # Without a master, --stage-id N serves only stage N with the frontend,
+        # which should only be used for Run requests. A master must be set for
+        # remote stages and extra local replicas.
+        has_master = args.omni_master_address is not None and args.omni_master_port is not None
+        needs_master = is_frontend_only(args.stage_id) or args.omni_dp_size_local != 1
+        if args.stage_id is not None and needs_master and not has_master:
+            raise ValueError(
+                "--stage-id none or --omni-dp-size-local != 1 require --omni-master-address and "
+                "--omni-master-port to be set"
+            )
         if args.headless and is_frontend_only(args.stage_id):
             raise ValueError("--stage-id none cannot be used with --headless")
 
@@ -429,6 +443,13 @@ class OmniServeCommand(CLISubcommand):
             help=_WATERMARK_CONFIG_HELP,
         )
 
+        omni_config_group.add_argument(
+            "--idle-sleep-timeout",
+            type=float,
+            default=None,
+            metavar="SECONDS",
+            help="Automatically sleep idle stages at level 1; omitted disables the policy.",
+        )
         try:
             omni_config_group.add_argument(
                 "--enable-sleep-mode",
@@ -516,7 +537,9 @@ class OmniServeCommand(CLISubcommand):
             default=None,
             help=(
                 "Select and launch a single stage by stage_id. Pass 'none' on the "
-                "head to launch no local stage (API server + orchestrator only)."
+                "head to launch no local stage (API server + orchestrator only). "
+                "Without --omni-master-address, the server runs only this stage "
+                "and serves /v1/run calls for it."
             ),
         )
         omni_config_group.add_argument(
@@ -744,6 +767,19 @@ class OmniServeCommand(CLISubcommand):
                 "Capture fixed-shape KV-cache decode steps into CUDA graphs on models that implement them "
                 "(currently Qwen-Image-2.1). Independent of compilation_config.cudagraph_mode; "
                 "disable with --no-enable-cuda-graph-decode. --enforce-eager also disables it."
+            ),
+        )
+        omni_config_group.add_argument(
+            "--cuda-graph-persistent-decode",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help=(
+                "Retain captured KV-cache decode-graph entries across requests on models that implement "
+                "them (currently Qwen-Image-2.1), so a repeated request key replays without recapture. "
+                "Off by default: retention trades VRAM (one prefix K/V copy per retained entry, bounded "
+                "by the transformer's cuda_graph_max_decode_graphs LRU cap on entries, not bytes) for "
+                "recapture latency. Requires --enable-cuda-graph-decode; disable with "
+                "--no-cuda-graph-persistent-decode."
             ),
         )
         omni_config_group.add_argument(
@@ -1094,6 +1130,16 @@ class OmniServeCommand(CLISubcommand):
                 "encoder convolution layouts and fuses reductions (not bit-exact); 'off' uses "
                 "the reference encoder."
             ),
+        )
+
+        omni_config_group.add_argument(
+            "--vae-spatial-temporal-chunk-size",
+            type=int,
+            default=None,
+            help="Latent frames per Wan spatial-shard VAE decode chunk after the first frame. "
+            "Default: min(4, SP GPU count) for channels_last; 1 for off or lossless. "
+            "Larger chunks use more memory and may change rounding; use 1 for the original chunking. "
+            "Does not affect single-GPU or tile decode.",
         )
 
         # Parallel weight loading (faster diffusion startup)

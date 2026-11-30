@@ -370,6 +370,13 @@ class OmniPlatform(Platform):
         return True
 
     @classmethod
+    def supports_device_tensor_ipc(cls) -> bool:
+        """Whether small device tensors may be pickled inline across the diffusion
+        IPC queue with their device intact. Platforms that return False have them
+        moved to CPU before pickling."""
+        return True
+
+    @classmethod
     def supports_signal_window_ops(cls) -> bool:
         """Whether the device implements the window/sinc kernels (torch.kaiser_window,
         torch.sinc) used to build audio resampling filters. Platforms that return
