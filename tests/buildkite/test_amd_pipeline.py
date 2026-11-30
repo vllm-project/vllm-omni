@@ -854,7 +854,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "Diffusion · Model Test",
         AMD_READY_PIPELINE,
         "Blocking",
-        121,
+        118,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
     ),
@@ -958,6 +958,50 @@ def test_migrated_amd_gpu_jobs_select_exact_rocm_collections() -> None:
         assert collect_argv[bash_at + 2] == str(expected_count)
         if "Shard %N/%t" in label:
             assert '$${BUILDKITE_PARALLEL_JOB:-0}" == "0"' in collect_commands[0]
+
+
+def test_diffusion_model_ready_excludes_platform_only_collection() -> None:
+    step = _find_step("Diffusion · Model Test", AMD_READY_PIPELINE)
+    platform_only_paths = (
+        "tests/diffusion/models/magi2/test_npu_attention.py",
+        "tests/diffusion/models/magi2/test_npu_layers.py",
+        "tests/diffusion/models/magi2/test_npu_moe.py",
+    )
+    model_commands = [
+        command
+        for command in step["commands"]
+        if "tests/diffusion/models/" in command and "core_model and rocm and MI325" in command
+    ]
+    assert len(model_commands) == 2
+    for command in model_commands:
+        for path in platform_only_paths:
+            assert f"--ignore={path}" in command
+
+    source = Path("tests/diffusion/models/sensenova_u1/test_sensenova_u1_paged_decode.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    flash_attention_tests = (
+        "test_paged_attention_matches_sdpa_over_the_same_buffer",
+        "test_a_captured_graph_follows_a_later_length",
+        "test_a_captured_graph_writes_each_step_to_its_own_slot",
+        "test_a_whole_decode_loop_matches_the_unpaged_path",
+    )
+    for name in flash_attention_tests:
+        decorators = functions[name].decorator_list
+        assert "pytest.mark.nvidia_only" in {ast.unparse(decorator) for decorator in decorators}
+        hardware_mark = next(
+            decorator
+            for decorator in decorators
+            if isinstance(decorator, ast.Call)
+            and isinstance(decorator.func, ast.Name)
+            and decorator.func.id == "hardware_test"
+        )
+        resources = next(keyword.value for keyword in hardware_mark.keywords if keyword.arg == "res")
+        assert isinstance(resources, ast.Dict)
+        resource_keys = [key for key in resources.keys if key is not None]
+        assert len(resource_keys) == len(resources.keys)
+        assert [ast.literal_eval(key) for key in resource_keys] == ["cuda"]
+        assert [ast.literal_eval(value) for value in resources.values] == ["L4"]
 
 
 def test_amd_collection_guard_rejects_empty_and_changed_collections() -> None:
