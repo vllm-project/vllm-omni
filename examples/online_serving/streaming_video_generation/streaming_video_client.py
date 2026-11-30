@@ -548,7 +548,11 @@ async def _send_heartbeats(websocket: Any, send_lock: asyncio.Lock) -> None:
 
 
 def _remux_timeline(segments: list[tuple[int, int, Path]], target: Path, fps: int) -> None:
-    """Place independently encoded segments on a common clock without re-encoding."""
+    """Place fMP4 segments on a common clock without re-encoding.
+
+    Each segment starts at PTS zero and uses one H.264 packet per frame in
+    presentation order.
+    """
     with av.open(str(target), "w", format="mp4") as output:
         track = None
         for start, count, path in segments:
@@ -562,8 +566,6 @@ def _remux_timeline(segments: list[tuple[int, int, Path]], target: Path, fps: in
                 for packet in source.demux(video):
                     if packet.dts is None:
                         continue
-                    # Each independent fMP4 starts at PTS zero, has one H.264
-                    # packet per frame and contains no reordered pictures.
                     if packet.pts != packet.dts or packet.pts * packet.time_base != Fraction(seen, fps):
                         raise ValueError("Timeline segment has unexpected frame timestamps.")
                     offset = Fraction(start, fps) / packet.time_base

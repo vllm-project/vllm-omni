@@ -387,7 +387,9 @@ class OmniStreamingVideoOutputHandler:
         prompt, params, vp = await self._build_prompt_and_sampling_params(request)
         if params.extra_args.keys() & {"session_id", "reset", "close_session", "ar_diffusion_tick"}:
             raise ValueError("Timeline lifecycle fields are owned by the WebSocket session.")
-        codec_options = params.extra_args.pop("video_codec_options", {"preset": "ultrafast", "tune": "zerolatency"})
+        if "video_codec_options" in params.extra_args:
+            raise ValueError("Timeline sessions require the fixed H.264 codec profile.")
+        codec_options = {"preset": "ultrafast", "tune": "zerolatency"}
         if vp.num_frames is None and params.num_frames in (None, 1) and "duration" not in params.extra_args:
             params.num_frames = 4 * (ar.chunk_latent_frames - 1) + 1
         normalized = normalize_request(prompt, params)

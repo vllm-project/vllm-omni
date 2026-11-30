@@ -290,6 +290,7 @@ stale undo leaves the current timeline in place. After an undo, the session
 must generate a new segment before undo can be used again. Each nonempty
 response is a separate fMP4 file with local timestamps. Empty media preserves
 the metadata/binary message pair when the decoder has no stable frames yet.
+Timeline sessions use a fixed H.264 profile for reliable client remuxing.
 Send the next command only after the current reply and its media arrive.
 `session.stop` keeps delivered stable frames and releases the session,
 including any decoder tail that has not been delivered.

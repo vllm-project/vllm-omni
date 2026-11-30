@@ -110,9 +110,9 @@ def test_timeline_client_replaces_received_segment_and_preserves_every_pts(monke
     commands = [
         {"type": "session.next", "camera_trajectory": "pan_left"},
         {"type": "session.next", "prompt": "B", "camera_trajectory": "pan_right"},
-        {"type": "session.undo", "timeline_revision": 1},  # Stale: B remains visible.
+        {"type": "session.undo", "timeline_revision": 1},
         {"type": "session.undo"},
-        {"type": "session.undo"},  # Only the immediately preceding commit can be undone.
+        {"type": "session.undo"},
         {"type": "session.next", "prompt": "C"},
     ]
     with TestClient(app_for(engine)).websocket_connect("/v1/realtime/video", subprotocols=[_PROTOCOL]) as ws:
@@ -192,6 +192,7 @@ def test_undo_before_first_stable_frame_keeps_metadata_and_binary_paired():
         ({"width": 2048, "height": 704}, "resolution"),
         ({"streaming_buffer_seconds": 2}, "pacing"),
         ({"extra_params": {"close_session": True}}, "lifecycle"),
+        ({"extra_params": {"video_codec_options": {"preset": "medium", "bf": "2"}}}, "fixed H.264"),
     ],
 )
 def test_timeline_rejects_invalid_start_before_generation(overrides, reason):
