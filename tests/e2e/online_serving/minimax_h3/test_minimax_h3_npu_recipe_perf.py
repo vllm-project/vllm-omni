@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import av
 import numpy as np
 import pytest
-from huggingface_hub import hf_hub_download
+from huggingface_hub import hf_hub_download, snapshot_download
 
 from tests.helpers.mark import hardware_marks
 from tests.helpers.media import generate_synthetic_image
@@ -32,9 +32,15 @@ HARDWARE = [
 SIZES = [(832, 480), (1344, 768)]
 PROMPT = "A small boat rocks gently as waves lap against a wooden dock. Include the sound of the waves."
 BASE_MODEL = "MiniMaxAI/MiniMax-H3"
-BASE_REVISION = "12253298adb81e36757eabebb81d2ba1c0cc70cc"
 TURBO_REPO = "lightx2v/Minimax-h3-Turbo"
-TURBO_REVISION = "ff0edf44b7a96e1b1b4a0c84287dfe9f6a7d133e"
+
+
+def resolve_model(model, partition):
+    root = Path(model).expanduser()
+    if not root.is_dir():
+        root = Path(snapshot_download(model, local_files_only=True))
+    local_partition = root / partition
+    return str(local_partition if local_partition.is_dir() else root)
 
 
 def turbo_artifact(task, height):
@@ -133,9 +139,6 @@ def test_minimax_h3_npu_recipe_perf(chip, cards, task, reference, mode, width, h
         or os.environ.get("VLLM_TEST_MINIMAX_H3_MODEL")
         or BASE_MODEL
     )
-    local_partition = Path(model) / partition
-    if local_partition.is_dir():
-        model = str(local_partition)
 
     count = str(cards)
     serve_args = [
@@ -164,8 +167,6 @@ def test_minimax_h3_npu_recipe_perf(chip, cards, task, reference, mode, width, h
         "--init-timeout",
         "2400",
     ]
-    if model == BASE_MODEL:
-        serve_args.extend(("--revision", BASE_REVISION))
     os.environ["VLLM_OMNI_VIDEO_SYNC_TIMEOUT"] = "3600"
     os.environ["PYTORCH_NPU_ALLOC_CONF"] = "expandable_segments:True"
     if chip in ("A2", "A3"):
@@ -193,7 +194,7 @@ def test_minimax_h3_npu_recipe_perf(chip, cards, task, reference, mode, width, h
         "audio_flow_shift": 3,
         "model": model,
         "adapter": adapter,
-        "adapter_revision": TURBO_REVISION if adapter else None,
+        "adapter_path": None,
         "serve_args": args,
         "commit": os.environ.get("BUILDKITE_COMMIT"),
         "warmup_s": None,
@@ -203,6 +204,8 @@ def test_minimax_h3_npu_recipe_perf(chip, cards, task, reference, mode, width, h
     workload = f"{task}-{reference}" if reference else task
     case = f"{chip}-{cards}card-{workload}-{height}p-{mode}"
     try:
+        model = resolve_model(model, partition)
+        result["model"] = model
         files = None
         if reference == "long-video":
             files = request.getfixturevalue("video_reference")
@@ -210,7 +213,8 @@ def test_minimax_h3_npu_recipe_perf(chip, cards, task, reference, mode, width, h
             image_count = 1 if reference == "single-image" else 5
             files = request.getfixturevalue("image_references")[:image_count]
         if adapter:
-            lora_path = hf_hub_download(TURBO_REPO, adapter, revision=TURBO_REVISION)
+            lora_path = hf_hub_download(TURBO_REPO, adapter, local_files_only=True)
+            result["adapter_path"] = lora_path
             args.extend(("--lora-backend", "peft", "--lora-path", lora_path))
         with OmniServer(model, args, startup_timeout=2700) as server:
             client = SimpleNamespace(base_url=f"http://{server.host}:{server.port}")
