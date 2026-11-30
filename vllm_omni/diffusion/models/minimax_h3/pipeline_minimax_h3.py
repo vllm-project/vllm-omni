@@ -1360,23 +1360,6 @@ class MiniMaxH3Pipeline(
             quant_config=transformer_quant_config,
             diffusers_weights=modular,
         )
-        self._denoise_graph_runner = None
-        graph_requested = getattr(od_config, "diffusion_use_graph", False) or (
-            os.getenv("VLLM_OMNI_H3_RAINFUSION_ACLGRAPH") == "1"
-        )
-        if graph_requested and self.device.type == "npu":
-            from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
-
-            if NPUExactGraphRunner.is_supported():
-                self._denoise_graph_runner = NPUExactGraphRunner(
-                    max_graphs=8,
-                    component_name="MiniMax-H3 RainFusion mix EagleQBSA",
-                    disable_config_hint="turn off the H3 RainFusion ACLGraph option",
-                    use_shared_pool=False,
-                )
-                self.transformer.rainfusion_graph_runner = self._denoise_graph_runner
-        if graph_requested and self._denoise_graph_runner is None:
-            logger.warning("MiniMax-H3 RainFusion mix NPUGraph is unavailable on %s", self.device)
         if self._fasth3_checkpoint is not None:
             spec = self._fasth3_checkpoint
             if isinstance(spec, FastH3OmniCheckpointSpec) and self.transformer.arch.pdd_steps != 32:

@@ -156,9 +156,7 @@ def native_mix(
         quantized_kv = _QuantizedMixKV(key, value, key_scale, value_scale)
     else:
         query, query_scale = _perblock_quant(q.transpose(1, 2).contiguous(), block_size=64, dst_type=torch.int8)
-    from mindiesd.layers.rainfusion_graph import run_eagle_qbsa
-
-    out, _ = run_eagle_qbsa(
+    out, _ = torch.ops.mindiesd.eagle_quant_block_sparse_attention(
         query=query,
         key=quantized_kv.key,
         value=quantized_kv.value.view(torch.int8),

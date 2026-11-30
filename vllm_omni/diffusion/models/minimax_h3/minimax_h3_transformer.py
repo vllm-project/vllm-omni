@@ -1489,23 +1489,6 @@ class MiniMaxH3DiTModel(nn.Module):
         refined_text: MiniMaxH3RefinedText | None = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        runner = getattr(self, "rainfusion_graph_runner", None)
-        if runner is None:
-            return self._forward_packed(pdd_step=pdd_step, refined_text=refined_text, **kwargs)
-        from mindiesd.layers.rainfusion_graph import rainfusion_graph_scope
-
-        # Capture at the tensor-only RainFusion kernel boundary. Ref packet
-        # bookkeeping and communication events execute on each actual step.
-        with rainfusion_graph_scope(runner):
-            return self._forward_packed(pdd_step=pdd_step, refined_text=refined_text, **kwargs)
-
-    def _forward_packed(
-        self,
-        *,
-        pdd_step: int | None = None,
-        refined_text: MiniMaxH3RefinedText | None = None,
-        **kwargs: Any,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Packed inference forward.
 
         Keyword names follow the checkpoint's serving contract.
