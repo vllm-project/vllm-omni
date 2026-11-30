@@ -138,11 +138,13 @@ Requirements and behavior:
   buffers through symmetric memory when the GPUs share NVLink, else over NCCL.
   The bands need not be equal. Decode returns the video on rank 0 (the
   spatial-shard contract; only rank 0 assembles it); encode returns the
-  latents on every rank. A decode the sharded WinoVae does not take (a latent
-  narrower than the group, a streamed chunk decode) runs the reference
-  spatial-shard decode, which replaces the decoder's convolutions with copies:
-  from then on the decoder stays on the reference path (logged as a warning)
-  and the encoder stays on WinoVae.
+  latents on every rank. A decode the sharded WinoVae does not take runs the
+  VAE's own decode. When that is the reference spatial-shard decode (a latent
+  narrower than the group, or a streamed chunk decode), it replaces the
+  decoder's convolutions with copies: from then on the decoder stays on the
+  reference path (logged as a warning) and the encoder stays on WinoVae. A
+  VAE group that is not the configured size falls back to tile-parallel or
+  plain decode instead, replaces nothing, and keeps WinoVae for later calls.
 - Activations are freed at the end of every call. Symmetric-memory buffers of
   the sharded path are kept for the current frame size and freed when the size
   changes.

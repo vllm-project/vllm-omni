@@ -23,9 +23,13 @@ serves a call only when all of these hold:
   the group receives the video, the other ranks an empty placeholder); encode returns the latents on every rank.
 
 Streamed chunk decode (``decode_with_chunks``) calls the decoder modules directly, not ``_decode``, and keeps the
-reference path. A spatial-shard encode WinoVae declines runs the VAE's own encode. A spatial-shard decode it
-declines takes the reference spatial-shard decode, which replaces the decoder's convolutions with copies; WinoVae
-then drops its decoder and the decoder stays on the reference path.
+reference path. A spatial-shard encode WinoVae declines runs the VAE's own encode, and a spatial-shard decode it
+declines the VAE's own ``_decode``. That one runs the reference spatial-shard decode when the group can shard the
+call (a latent narrower than the group, say), and the reference spatial-shard decode replaces the decoder's
+convolutions with copies: once that has happened (by this call or a streamed chunk decode), WinoVae drops its
+decoder at its next decode and the decoder stays on the reference path. When the group cannot shard (it is not
+the size the mode was configured for), the VAE's own ``_decode`` takes tile-parallel or plain decode without
+replacing anything, and WinoVae keeps its decoder.
 
 A stage that holds one half of the VAE (``retain_stage_components``) gets WinoVae for that half.
 
