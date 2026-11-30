@@ -43,6 +43,7 @@ validation_paths:
   - tests/engine/test_data_entry_keys.py
   - tests/engine/test_omni_request.py
   - tests/engine/test_omni_request_output.py
+  - tests/engine/test_ar_routed_experts_output.py
   - tests/engine/test_multimodal_accumulation.py
   - tests/engine/test_output_modality.py
   - tests/engine/test_output_processor.py
@@ -153,6 +154,14 @@ streaming updates, cancellation, and errors.
 
 **Rule:** Producers MUST distinguish partial updates from the terminal update
 for every output modality.
+
+For AR text generation with routed-expert capture enabled, the output processor
+accumulates each request's accepted routing rows from `EngineCoreOutput`.
+It exposes the complete array on the terminal `CompletionOutput.routed_experts`
+for `FINAL_ONLY`, `CUMULATIVE` and `DELTA`. Stage wrapping preserves this
+field on each completion in `OmniRequestOutput.outputs`. The
+[routed experts guide](../../user_guide/routed_experts.md) defines the token
+positions for replay.
 
 ### IO-INV-102: Streaming TTS text commitment is irreversible
 

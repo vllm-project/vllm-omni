@@ -90,6 +90,12 @@ constructed, so downstream consumers see one resolved representation.
 Prebuilt upstream objects retain their type across the structured projection
 boundary.
 
+AR stages also forward `aux_output_config` and `enable_return_routed_experts`
+to vLLM. A single-stage MoE rollout can enable capture at engine creation.
+In a multi-stage deployment, set the option on the AR stage that produces the
+tokens for replay. vLLM validates the model, prefix cache and parallel settings
+when it builds the stage engine.
+
 Quantization remains on its existing Omni-owned transport contract. This
 reuse step does not adopt upstream `QuantizationConfigArgs`, because the
 current engine-specific quantization split needs to be resolved separately.
