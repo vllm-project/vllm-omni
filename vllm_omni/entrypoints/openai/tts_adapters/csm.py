@@ -25,8 +25,15 @@ if TYPE_CHECKING:
 
 # ``speaker_id`` labels the turn; the sampling values apply to the first codebook only.
 _EXTRA_PARAMS = frozenset({"speaker_id", "temperature", "top_k", "top_p"})
-# Conditioning this adapter does not consume; a request that sets one is rejected rather than silently ignored.
-_UNSUPPORTED_FIELDS = ("instructions", "language", "ref_audio_2", "speaker_embedding", "x_vector_only_mode")
+# Fields this adapter does not consume; a request that sets one is rejected rather than silently ignored.
+_UNSUPPORTED_FIELDS = (
+    "instructions",
+    "language",
+    "ref_audio_2",
+    "speaker_embedding",
+    "x_vector_only_mode",
+    "initial_codec_chunk_frames",
+)
 
 
 def _has_error_flag(value: Any) -> bool:

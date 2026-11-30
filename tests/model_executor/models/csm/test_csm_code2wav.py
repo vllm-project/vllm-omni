@@ -369,6 +369,11 @@ def test_declared_decoder_kv_is_what_a_long_request_holds(
     assert held == spec.bytes_per_row
 
 
+def test_a_chunk_size_of_zero_is_rejected_when_the_stage_is_built(config: CsmConfig) -> None:
+    with pytest.raises(ValueError, match="Invalid codec chunk config"):
+        _build(config, chunk_frames=0)
+
+
 def test_non_sampling_stage_contract(model: CsmCode2Wav) -> None:
     empty = model(input_ids=torch.zeros(0, dtype=torch.long))
     assert _audios(empty)[0].numel() == 0

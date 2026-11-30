@@ -21,7 +21,8 @@ def _chunk_sizes(transfer_manager: Any) -> tuple[int, int]:
     config = getattr(getattr(transfer_manager, "connector", None), "config", None) or {}
     extra = config.get("extra", config)
     chunk = int(extra.get("codec_chunk_frames", DEFAULT_CHUNK_FRAMES))
-    initial = int(extra.get("initial_codec_chunk_frames") or chunk)
+    raw_initial = extra.get("initial_codec_chunk_frames")
+    initial = chunk if raw_initial is None else int(raw_initial)
     left_context = int(extra.get("codec_left_context_frames") or 0)
     if chunk <= 0 or initial <= 0:
         raise ValueError(

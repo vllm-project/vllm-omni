@@ -15,7 +15,7 @@ import pytest
 import torch
 import vllm.distributed.parallel_state as parallel_state
 from transformers import CsmConfig, CsmForConditionalGeneration
-from vllm.config import CacheConfig, VllmConfig, set_current_vllm_config
+from vllm.config import CacheConfig, ParallelConfig, VllmConfig, set_current_vllm_config
 
 from vllm_omni.engine.serialization import serialize_additional_information
 from vllm_omni.entrypoints.openai.tts_adapters.base import SpeechServingContext
@@ -90,12 +90,20 @@ def _config(**overrides) -> CsmConfig:
 
 
 def _build_talker(
-    config: CsmConfig, monkeypatch: pytest.MonkeyPatch, *, enable_prefix_caching: bool = False, **model_config
+    config: CsmConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    enable_prefix_caching: bool = False,
+    tensor_parallel_size: int = 1,
+    **model_config,
 ) -> CsmTalkerForConditionalGeneration:
     single_rank = SimpleNamespace(rank_in_group=0, world_size=1, is_first_rank=True, is_last_rank=True)
     monkeypatch.setattr(parallel_state, "_PP", single_rank)
     monkeypatch.setattr(parallel_state, "_TP", single_rank)
-    vllm_config = VllmConfig(cache_config=CacheConfig(enable_prefix_caching=enable_prefix_caching))
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(enable_prefix_caching=enable_prefix_caching),
+        parallel_config=ParallelConfig(tensor_parallel_size=tensor_parallel_size),
+    )
     object.__setattr__(
         vllm_config,
         "model_config",
@@ -240,6 +248,11 @@ def test_untied_codebook_embeddings_are_rejected(monkeypatch: pytest.MonkeyPatch
 def test_prefix_caching_is_rejected_when_the_model_is_built(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match="enable_prefix_caching=False"):
         _build_talker(_config(), monkeypatch, enable_prefix_caching=True)
+
+
+def test_tensor_parallelism_is_rejected_when_the_model_is_built(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ValueError, match="tensor_parallel_size=1"):
+        _build_talker(_config(), monkeypatch, tensor_parallel_size=2)
 
 
 def test_stop_frame_rule() -> None:

@@ -1306,6 +1306,7 @@ CSM request fields:
 | `max_new_tokens` | Token budget. One token is one 80 ms frame. A response that ends on its own spends two more tokens, on the end frame and the stop token, so N frames of audio need a budget of N + 2 to finish without being reported as [truncated](#truncated-audio). Default 125 from the deploy YAML (at most 10 s); adapter bounds 1..2048. |
 | `seed` | Optional. Reaches both the first-codebook sampler and the depth decoder. |
 | `sample_rate` | Not supported; output is 24 kHz. |
+| `initial_codec_chunk_frames` | Returns 400. The size of the first chunk is set in the deploy YAML, not per request. |
 | Other conditioning fields | `instructions`, `language`, `ref_audio_2`, `speaker_embedding`, `x_vector_only_mode` and `ref_audio_codes` return 400. |
 
 Codebooks 1-31 are sampled by the depth decoder with model-wide settings from the deploy YAML (`subtalker_sampling_params`: `do_sample`, `temperature`, `top_k`, `top_p`); a request cannot change them. For repeatable output pass `seed`, or turn sampling off in the deploy YAML.

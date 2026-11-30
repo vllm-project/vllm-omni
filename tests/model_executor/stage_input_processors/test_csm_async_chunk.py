@@ -153,6 +153,7 @@ def test_requests_keep_separate_buffers() -> None:
     ("extra", "message"),
     [
         ({"codec_chunk_frames": 0}, "Invalid codec chunk config"),
+        ({"codec_chunk_frames": 5, "initial_codec_chunk_frames": 0}, "Invalid codec chunk config"),
         ({"codec_chunk_frames": 5, "initial_codec_chunk_frames": -1}, "Invalid codec chunk config"),
         ({"codec_chunk_frames": 5, "codec_left_context_frames": 25}, "keeps its decoder state"),
     ],

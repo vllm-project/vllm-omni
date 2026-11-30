@@ -211,6 +211,7 @@ def test_supported_requests_pass_validation(adapter: CsmAdapter, fields) -> None
         ({"ref_audio_2": REFERENCE}, "'ref_audio_2'"),
         ({"speaker_embedding": [0.0] * 4}, "'speaker_embedding'"),
         ({"x_vector_only_mode": True}, "'x_vector_only_mode'"),
+        ({"initial_codec_chunk_frames": 8}, "'initial_codec_chunk_frames'"),
         # Depth-decoder sampling is a deploy setting, not a request parameter.
         ({"extra_params": {"depth_decoder_temperature": 0.5}}, "Unsupported CSM parameters"),
         ({"extra_params": {"speaker_id": -1}}, "non-negative integer"),

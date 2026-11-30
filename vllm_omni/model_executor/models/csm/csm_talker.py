@@ -111,6 +111,9 @@ class CsmTalkerForConditionalGeneration(nn.Module):
         if vllm_config.cache_config.enable_prefix_caching:
             # A prefix hit skips prompt tokens, and reference audio is embedded as the prompt passes preprocess.
             raise ValueError("CSM requires enable_prefix_caching=False")
+        if vllm_config.parallel_config.tensor_parallel_size != 1:
+            # The depth decoder is not tensor-parallel, and CSM has only been run on one rank.
+            raise ValueError("CSM requires tensor_parallel_size=1")
         self.config = config
         self.num_codebooks = int(config.num_codebooks)
         self.codebook_vocab_size = int(config.vocab_size)

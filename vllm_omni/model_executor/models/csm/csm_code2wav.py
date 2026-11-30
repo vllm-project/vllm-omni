@@ -46,7 +46,10 @@ def _chunk_frames(vllm_config: VllmConfig) -> int:
     """Frames in the largest chunk the talker stage sends, from this stage's connector config."""
     connector = getattr(vllm_config.model_config, "stage_connector_config", None)
     extra = connector.get("extra", connector) if isinstance(connector, Mapping) else {}
-    return int(extra.get("codec_chunk_frames") or DEFAULT_CHUNK_FRAMES)
+    frames = int(extra.get("codec_chunk_frames", DEFAULT_CHUNK_FRAMES))
+    if frames <= 0:
+        raise ValueError(f"Invalid codec chunk config: codec_chunk_frames={frames}")
+    return frames
 
 
 def _payload_codes(info: Any) -> torch.Tensor | None:
