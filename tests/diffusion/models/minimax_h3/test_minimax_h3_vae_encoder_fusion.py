@@ -11,7 +11,7 @@ import torch.nn.functional as F
 
 from tests.diffusion.models.minimax_h3.h3_vae_encoder_replica import checkpoint_pad_chain, make_encoder
 from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
-from vllm_omni.diffusion.models.minimax_h3.ops.vae import dispatch
+from vllm_omni.diffusion.models.minimax_h3.ops.vae import causal_reflect_pad, dispatch
 from vllm_omni.diffusion.models.minimax_h3.ops.vae import encoder as encoder_ops
 from vllm_omni.diffusion.models.minimax_h3.ops.vae.causal_reflect_pad import try_causal_reflect_pad_exact
 
@@ -226,6 +226,19 @@ def test_encoder_operator_is_registered_for_sm90_only(monkeypatch):
         platform.get_device_capability.return_value.to_int.return_value = capability
         selected[capability] = dispatch.resolve_h3_vae_operators(torch.device("cuda:0")).causal_reflect_pad
     assert selected == {89: None, 90: try_causal_reflect_pad_exact, 100: None, 103: None}
+
+
+def test_fused_padding_logs_declines_outside_torch_compile(monkeypatch):
+    debug_once = Mock()
+    monkeypatch.setattr(causal_reflect_pad.logger, "debug_once", debug_once)
+    pads = {"front": 2, "top": 1, "bottom": 1, "left": 1, "right": 1, "apply_silu": True}
+    compiled = torch.compile(lambda x: try_causal_reflect_pad_exact(x, **pads), backend="eager", fullgraph=True)
+    source = torch.randn(1, 2, 3, 4, 5)
+    with torch.inference_mode():
+        assert compiled(source) is None
+        assert debug_once.call_count == 0
+        assert try_causal_reflect_pad_exact(source, **pads) is None
+    assert debug_once.call_args.args[1:] == (torch.float32, 5, torch.device("cpu"), False)
 
 
 @pytest.mark.parametrize(

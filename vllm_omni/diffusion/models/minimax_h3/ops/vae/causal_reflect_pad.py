@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import torch
+from vllm.logger import init_logger
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.triton_utils import tldevice as libdevice
+
+logger = init_logger(__name__)
 
 if HAS_TRITON:
 
@@ -95,6 +98,10 @@ if HAS_TRITON:
             )
 
 
+def _decline(reason: str, *args: object) -> None:
+    logger.debug_once("MiniMax-H3 fused VAE encoder padding declined: " + reason, *args, scope="process")
+
+
 def try_causal_reflect_pad_exact(
     source: torch.Tensor,
     *,
@@ -105,11 +112,12 @@ def try_causal_reflect_pad_exact(
     right: int,
     apply_silu: bool,
 ) -> torch.Tensor | None:
+    if torch.compiler.is_compiling():
+        return None
     if not (
         HAS_TRITON
         and torch.version.hip is None
         and not torch.is_grad_enabled()
-        and not torch.compiler.is_compiling()
         and source.is_cuda
         and source.device.index == torch.accelerator.current_device_index()
         and source.dtype == torch.float32
@@ -117,10 +125,10 @@ def try_causal_reflect_pad_exact(
         and source.numel() > 0
         and all(type(pad) is int and pad >= 0 for pad in (front, top, bottom, left, right))
     ):
-        return None
+        return _decline("%s %s-D on %s, grad %s", source.dtype, source.ndim, source.device, torch.is_grad_enabled())
     batch, channels, frames, height, width = source.shape
     if max(top, bottom) >= height or max(left, right) >= width or (width - 1) * source.stride(4) >= 2**31:
-        return None
+        return _decline("pad not smaller than its dimension or 32-bit column offset")
 
     output_frames = frames + front
     output_height = height + top + bottom
@@ -131,7 +139,7 @@ def try_causal_reflect_pad_exact(
     column_blocks = triton.cdiv(width, block_w)
     plane_tiles = triton.cdiv(output_height, block_h) * column_blocks
     if planes * plane_tiles >= 2**31:
-        return None
+        return _decline("32-bit grid")
 
     output = source.new_empty((batch, channels, output_frames, output_height, output_width))
     _causal_reflect_pad_kernel[(planes * plane_tiles,)](
