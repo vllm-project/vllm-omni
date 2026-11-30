@@ -91,21 +91,32 @@ def test_streaming_decode_stages_only_decoder(monkeypatch, fail_decode):
     assert ("offload", "encoder") not in events
 
 
-def test_streaming_decode_releases_stage_cache_after_the_chunks(monkeypatch):
+@pytest.mark.parametrize("fail_decode", [False, True])
+def test_streaming_decode_releases_stage_cache_after_the_chunks(monkeypatch, fail_decode):
     # The per-request peak counter resets but keeps the reserved pool, so the
     # pages this stage frees must go back to the allocator before the method
-    # returns; otherwise the next request starts its peak on top of them.
+    # returns or raises; otherwise the next request starts its peak on top of
+    # them. The stub has no DLO component cache, so on failure nothing else on
+    # the path releases them.
     events = []
     pipeline, _vae, Session = _stub_pipeline(monkeypatch, events)
 
     def decode(video_vae, latent, **kwargs):
         events.append(("decoded", "chunks"))
+        if fail_decode:
+            raise RuntimeError("decode failed")
         return [b"mp4"]
 
     monkeypatch.setattr("vllm_omni.diffusion.utils.chunked_video.ChunkedVideoMP4Session", Session)
     monkeypatch.setattr("vllm_omni.diffusion.utils.chunked_video.decode_to_mp4", decode)
 
-    assert pipeline.decode_to_mp4(torch.zeros(1), torch.zeros(1), height=2, width=2) == b"mp4"
+    if fail_decode:
+        with pytest.raises(RuntimeError, match="decode failed"):
+            pipeline.decode_to_mp4(torch.zeros(1), torch.zeros(1), height=2, width=2)
+    else:
+        assert pipeline.decode_to_mp4(torch.zeros(1), torch.zeros(1), height=2, width=2) == b"mp4"
     order = [name for name, _ in events]
-    assert "release" in order
+    assert order.count("release") == 1
     assert order.index("decoded") < order.index("release")
+    if fail_decode:
+        assert order.index("abort") < order.index("release")
