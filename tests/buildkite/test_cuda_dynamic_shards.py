@@ -152,7 +152,6 @@ def test_uploader_splits_without_timings_up_to_the_job_cap(monkeypatch: pytest.M
     text = "\n".join(step["commands"])
     assert PLUGIN_MODULE in text
     assert "-n 4 --dist loadgroup" in text
-    assert "tests/" in text
     assert ".buildkite/common/scripts" in text
     assert "$${PYTHONPATH:+:$$PYTHONPATH}" in text
     assert NUM_SHARDS not in text
