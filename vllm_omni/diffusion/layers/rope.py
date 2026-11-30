@@ -28,6 +28,8 @@ def apply_rotary_emb_torch(x, cos, sin, interleaved=False):
     x: (batch_size, seqlen, nheads, headdim)
     cos, sin: (seqlen, rotary_dim / 2) or (batch_size, seqlen, rotary_dim / 2)
     """
+    if cos.dim() == 3 and cos.shape[0] not in (1, x.shape[0] if x.dim() == 4 else 1):
+        raise ValueError("cos/sin batch size must be 1 or match x's batch size")
     ro_dim = cos.shape[-1] * 2
     assert ro_dim <= x.shape[-1]
     cos = repeat(cos, "... d -> ... 1 (2 d)" if not interleaved else "... d -> ... 1 (d 2)")
@@ -144,9 +146,9 @@ class RotaryEmbedding(CustomOp):
         cos: torch.Tensor,
         sin: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Normalize shared cos/sin to the half-dim layout used by CUDA/native kernels."""
-        if cos.dim() == 3:
-            # All batch elements share the same rotary position encoding.
+        """Normalize cos/sin to half width, preserving per-request position tables."""
+        if cos.dim() == 3 and cos.shape[0] == 1:
+            # Only a singleton batch represents a shared position table.
             cos = cos[0]
             sin = sin[0]
         if not self.half_head_dim:
@@ -161,6 +163,10 @@ class RotaryEmbedding(CustomOp):
         sin: torch.Tensor,
     ) -> torch.Tensor:
         cos, sin = self._prepare_half_head_dim_cos_sin(cos, sin)
+
+        # Fused rotary kernels accept only shared 2-D position tables.
+        if cos.dim() == 3:
+            return apply_rotary_emb_torch(x, cos, sin, interleaved=self.interleaved).to(x.dtype)
 
         if self.apply_rotary_emb_vllm_flash_attn is None:
             return apply_rotary_emb_torch(
@@ -190,6 +196,9 @@ class RotaryEmbedding(CustomOp):
 
         cos, sin = self._prepare_half_head_dim_cos_sin(cos, sin)
 
+        if cos.dim() == 3:
+            return apply_rotary_emb_torch(x, cos, sin, interleaved=self.interleaved).to(x.dtype)
+
         x, squeezed = _ensure_batch_dim(x)
         output = self.apply_rotary_emb_flash_attn(
             x,
@@ -217,7 +226,9 @@ class RotaryEmbedding(CustomOp):
         # Other layouts use the shared native implementation.
         if self.half_head_dim or self.interleaved:
             return self.forward_native(x, cos, sin)
-        if cos.dim() == 3:
+        if cos.dim() == 3 and cos.shape[0] not in (1, x.shape[0] if x.dim() == 4 else 1):
+            raise ValueError("cos/sin batch size must be 1 or match x's batch size")
+        if cos.dim() == 3 and cos.shape[0] == 1:
             cos, sin = cos[0], sin[0]
         cos = cos.unsqueeze(-2)
         sin = sin.unsqueeze(-2)
@@ -230,9 +241,6 @@ class RotaryEmbedding(CustomOp):
         cos: torch.Tensor,
         sin: torch.Tensor,
     ) -> torch.Tensor:
-        # All batch elements share the same rotary position encoding.
-        # Strip the batch dim so the underlying op broadcasts over the batch,
-        # consistent with forward_cuda / forward_hip / apply_rotary_emb_torch_npu.
         cos, sin = self._prepare_half_head_dim_cos_sin(cos, sin)
         return apply_rotary_emb_torch(
             x,
@@ -418,6 +426,7 @@ class RotaryEmbeddingS2VGrid(torch.nn.Module):
                             dim=-1,
                         ).reshape(seg_len, 1, -1)
                     elif t_f < 0:
+                        assert trainable_freqs is not None
                         freqs_i = trainable_freqs.unsqueeze(1)
                     precomputed[i, seq_bucket[-1] : seq_bucket[-1] + seg_len] = freqs_i
             seq_bucket.append(seq_bucket[-1] + seg_len)

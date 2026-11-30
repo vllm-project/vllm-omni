@@ -86,6 +86,72 @@ def _state(request_id: str, step_index: int) -> StepRequestState:
     return state
 
 
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [(True, [0, 1])],
+        [(True, [0]), (True, [1]), (False, [0]), (False, [1])],
+        [(True, [1]), (False, [0]), (False, [0, 1])],
+        [(False, [0, 1]), (False, [1, 0])],
+    ],
+    ids=["first_step_batch", "interleaved_requests", "joining_request", "reordered_group"],
+)
+def test_rope_uses_current_request_positions(monkeypatch: pytest.MonkeyPatch, steps) -> None:
+    """Batching and earlier forwards must not change a request's rotated Q/K."""
+    monkeypatch.setattr(
+        hy3_transformer_module.RotaryEmbedding,
+        "forward",
+        hy3_transformer_module.RotaryEmbedding.forward_native,
+    )
+    pipeline = object.__new__(HunyuanImage3Pipeline)
+    starts, image_tokens, head_dim = (4, 8), 16, 16
+    tables = [
+        hy3_transformer_module.build_batch_2d_rope(
+            seq_len=start + image_tokens,
+            n_elem=head_dim,
+            image_infos=[[(slice(start, start + image_tokens), (4, 4))]],
+        )
+        for start in starts
+    ]
+    embedder = hy3_transformer_module.HunYuanRotary2DEmbedder(1, 1, head_dim)
+    generator = torch.Generator().manual_seed(42)
+    for first_step, rows in steps:
+        positions = [torch.arange(0 if first_step else starts[i], starts[i] + image_tokens).unsqueeze(0) for i in rows]
+        merged_table = pipeline._merge_rows(
+            [tables[i] for i in rows], [0] * len(rows), "custom_pos_emb", first_step=first_step, prefix_lens=None
+        )
+        position_ids = pipeline._pad_tensor_rows(positions)
+        cos, sin = pipeline.get_pos_emb(merged_table, position_ids)
+        batch, seq_len = position_ids.shape
+        q = torch.randn(batch, seq_len, head_dim, generator=generator).bfloat16()
+        k = torch.randn(batch, seq_len, head_dim, generator=generator).bfloat16()
+        actual = embedder(
+            q.flatten(0, 1),
+            k.flatten(0, 1),
+            q,
+            (cos, sin),
+            mode="gen_image",
+            first_step=first_step,
+            query_lens=[seq_len] * batch,
+        )
+        expected = []
+        for i in range(batch):
+            reference = hy3_transformer_module.HunYuanRotary2DEmbedder(1, 1, head_dim)
+            expected.append(
+                reference(
+                    q[i],
+                    k[i],
+                    q[i : i + 1],
+                    (cos[i : i + 1], sin[i : i + 1]),
+                    mode="gen_image",
+                    first_step=True,
+                    query_lens=[seq_len],
+                )
+            )
+        for index in (0, 1):
+            torch.testing.assert_close(actual[index], torch.cat([item[index] for item in expected]), atol=0, rtol=0)
+
+
 def _sampling_params(**extra_args):
     return SimpleNamespace(
         timesteps=None,

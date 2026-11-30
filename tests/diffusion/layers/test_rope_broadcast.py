@@ -1,11 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """
-Shape broadcasting regression tests for RotaryEmbedding.forward_native.
-
-Covers the batch-dimension shape mismatch fix: forward_native now strips the
-batch dim from 3D cos/sin before applying RoPE, consistent with forward_cuda,
-forward_hip, and apply_rotary_emb_torch_npu paths.
+Shared and per-request position-table regression tests for RotaryEmbedding.
 """
 
 from __future__ import annotations
@@ -19,6 +15,7 @@ import torch
 from vllm_omni.diffusion.layers.rope import (
     RotaryEmbedding,
     RotaryEmbeddingWan,
+    apply_rotary_emb_torch,
     apply_rotary_emb_torch_npu,
 )
 
@@ -80,14 +77,31 @@ class TestRotaryEmbeddingNativeShapeRegression:
         assert not torch.isnan(output).any()
         assert not torch.isinf(output).any()
 
-    # ── 3D cos/sin — batch-dim stripping ──────────────────────────────
+    # ── 3D cos/sin — preserve per-request angles ─────────────────────
 
-    @pytest.mark.parametrize("cos_batch", [1, 2, 4])
-    def test_3d_cos_sin_no_error(self, rope_neox: RotaryEmbedding, cos_batch: int) -> None:
-        """3D cos/sin with batch dim should not raise errors."""
-        x, cos, sin = _make_inputs(batch=2, seq_len=16, num_heads=8, head_dim=64, cos_batch=cos_batch)
-        output = rope_neox.forward_native(x, cos, sin)
-        assert output.shape == x.shape
+    @pytest.mark.parametrize("backend", ["native", "cuda", "hip", "musa"])
+    @pytest.mark.parametrize("half_head_dim", [False, True])
+    @pytest.mark.parametrize("interleaved", [False, True])
+    def test_3d_cos_sin_matches_individual_rows(
+        self, monkeypatch: pytest.MonkeyPatch, backend: str, half_head_dim: bool, interleaved: bool
+    ) -> None:
+        rope = RotaryEmbedding(is_neox_style=not interleaved, half_head_dim=half_head_dim)
+        x, angles, _ = _make_inputs(batch=2, seq_len=16, num_heads=8, head_dim=64)
+        cos, sin = angles.cos(), angles.sin()
+        if not half_head_dim:
+            if interleaved:
+                cos, sin = cos.repeat_interleave(2, -1), sin.repeat_interleave(2, -1)
+            else:
+                cos, sin = torch.cat((cos, cos), -1), torch.cat((sin, sin), -1)
+
+        def reject_fused(*args, **kwargs):
+            pytest.fail("Per-request tables must not enter the shared-table fused kernel")
+
+        monkeypatch.setattr(rope, "apply_rotary_emb_flash_attn", reject_fused)
+        monkeypatch.setattr(rope, "apply_rotary_emb_vllm_flash_attn", reject_fused)
+        output = getattr(rope, f"forward_{backend}")(x, cos, sin)
+        expected = torch.cat([rope.forward_native(x[i : i + 1], cos[i], sin[i]) for i in range(len(x))])
+        torch.testing.assert_close(output, expected, atol=0, rtol=0)
 
     @pytest.mark.parametrize("interleaved", [False, True])
     def test_3d_cos_identical_to_2d(self, interleaved: bool) -> None:
@@ -112,9 +126,9 @@ class TestRotaryEmbeddingNativeShapeRegression:
     @pytest.mark.parametrize(
         "x_batch,cos_batch",
         [
-            (2, 1),  # cos has fewer batch elements
-            (1, 2),  # cos has more batch elements (takes [0])
-            (4, 1),  # large x batch, single cos
+            (1, 2),  # Must not expand the activation batch.
+            (2, 4),
+            (4, 2),  # CFG row order must be supplied explicitly.
         ],
     )
     def test_batch_size_mismatch_regression(
@@ -123,16 +137,10 @@ class TestRotaryEmbeddingNativeShapeRegression:
         x_batch: int,
         cos_batch: int,
     ) -> None:
-        """forward_native works when cos batch dim differs from x batch dim.
-
-        This is the exact regression scenario — before the fix, a 3D cos/sin
-        with a different batch size than x would cause a shape mismatch error
-        inside apply_rotary_emb_torch during broadcast.
-        """
+        """Incompatible batch sizes must not silently discard position rows."""
         x, cos, sin = _make_inputs(batch=x_batch, seq_len=16, num_heads=8, head_dim=64, cos_batch=cos_batch)
-        output = rope_neox.forward_native(x, cos, sin)
-        assert output.shape == x.shape
-        assert output.dtype == x.dtype
+        with pytest.raises(ValueError, match="cos/sin batch size"):
+            rope_neox.forward_native(x, cos, sin)
 
     # ── Batch consistency — all elements get same rotation ────────────
 
@@ -213,14 +221,14 @@ class TestRotaryEmbeddingNativeShapeRegression:
     # ── CFG-style doubled batch ───────────────────────────────────────
 
     def test_cfg_style_doubled_batch(self, rope_neox: RotaryEmbedding) -> None:
-        """CFG (classifier-free guidance) doubles batch — cos may have
-        original batch size while x has 2× batch."""
+        """CFG position rows follow the explicit cond/uncond activation order."""
         B, S, H, D = 2, 16, 8, 64
         # Simulate CFG: x has 2× batch (cond + uncond concatenated)
         x = torch.randn(B * 2, S, H, D)
-        # cos/sin only have the original batch
+        # Repeat the request tables in the same cond/uncond order as x.
         cos = torch.randn(B, S, D // 2)
         sin = torch.randn(B, S, D // 2)
+        cos, sin = torch.cat((cos, cos)), torch.cat((sin, sin))
 
         output = rope_neox.forward_native(x, cos, sin)
         assert output.shape == (B * 2, S, H, D)
@@ -265,6 +273,43 @@ class TestRotaryEmbeddingNativeShapeRegression:
         assert torch.equal(output_2d, output_expanded)
 
 
+@pytest.mark.parametrize("backend", ["cuda", "hip"])
+@pytest.mark.parametrize("singleton_batch", [False, True])
+def test_shared_tables_keep_fused_path(monkeypatch: pytest.MonkeyPatch, backend: str, singleton_batch: bool) -> None:
+    rope = RotaryEmbedding(is_neox_style=True)
+    x, cos, sin = _make_inputs(batch=2, seq_len=5, num_heads=2, head_dim=8, cos_batch=1)
+    if not singleton_batch:
+        cos, sin = cos[0], sin[0]
+    calls = []
+
+    def fused(x, cos, sin, interleaved):
+        assert cos.dim() == sin.dim() == 2
+        calls.append(True)
+        return apply_rotary_emb_torch(x, cos, sin, interleaved)
+
+    monkeypatch.setattr(rope, "apply_rotary_emb_flash_attn", fused)
+    monkeypatch.setattr(rope, "apply_rotary_emb_vllm_flash_attn", fused)
+    output = getattr(rope, f"forward_{backend}")(x, cos, sin)
+    torch.testing.assert_close(output, rope.forward_native(x, cos, sin), atol=0, rtol=0)
+    assert calls == [True]
+
+
+@pytest.mark.parametrize("backend", ["cuda", "hip"])
+def test_batched_fallback_preserves_activation_dtype(monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
+    rope = RotaryEmbedding(is_neox_style=True)
+    x, cos, sin = _make_inputs(batch=2, seq_len=5, num_heads=2, head_dim=8)
+    x = x.bfloat16()
+
+    def reject_fused(*args, **kwargs):
+        pytest.fail("Per-request tables must use the batched fallback")
+
+    monkeypatch.setattr(rope, "apply_rotary_emb_flash_attn", reject_fused)
+    monkeypatch.setattr(rope, "apply_rotary_emb_vllm_flash_attn", reject_fused)
+    output = getattr(rope, f"forward_{backend}")(x, cos, sin)
+    assert output.dtype == x.dtype
+    torch.testing.assert_close(output, rope.forward_native(x, cos, sin).to(x.dtype), atol=0, rtol=0)
+
+
 def test_cuda_paths_fall_back_without_vendored_rotary_kernel() -> None:
     """Source/CPU installs need not contain the wheel-vendored CUDA kernel."""
     x = torch.randn(1, 5, 2, 8)
@@ -305,6 +350,8 @@ def test_torch_npu_full_dim_rope_keeps_h3_cos_sin_layout(monkeypatch: pytest.Mon
 
     # A 2D (S, D) table is lifted to (1, S, 1, D) so it broadcasts against
     # the kernel's BSND axes; values pass through unchanged.
+    assert isinstance(captured["cos"], torch.Tensor)
+    assert isinstance(captured["sin"], torch.Tensor)
     assert captured["cos"].shape == (1, 11, 1, 96)
     assert torch.equal(captured["cos"].reshape(cos.shape), cos)
     assert torch.equal(captured["sin"].reshape(sin.shape), sin)
@@ -336,6 +383,8 @@ def test_torch_npu_rope_normalizes_4d_wan_angles(monkeypatch: pytest.MonkeyPatch
 
     apply_rotary_emb_torch_npu(x, cos, sin, interleaved=True, half_head_dim=True)
 
+    assert isinstance(captured["x"], torch.Tensor)
+    assert isinstance(captured["cos"], torch.Tensor)
     assert captured["x"].shape == (B, S, H, D)
     # The (S, D/2) table is interleave-expanded to (1, S, 1, D).
     assert captured["cos"].shape == (1, S, 1, D)
@@ -405,6 +454,7 @@ def test_torch_npu_rope_keeps_hunyuan_batch_axis(monkeypatch: pytest.MonkeyPatch
     actual = apply_rotary_emb_torch_npu(x, cos, sin, interleaved=False, half_head_dim=True)
 
     # The batch axis survives: (B, S, D/2) -> (B, S, 1, D), never (1, B*S, ...).
+    assert isinstance(captured["cos"], torch.Tensor)
     assert captured["cos"].shape == (B, S, 1, D)
     assert captured["mode"] is None
 
