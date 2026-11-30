@@ -951,6 +951,7 @@ def test_vae_encode_patch_does_not_hide_other_errors(monkeypatch: pytest.MonkeyP
         vae.encode("image")
     assert vae.encode_calls == [False]
     assert vae.use_tiling is True
+<<<<<<< HEAD
 
 
 def test_prefix_shard_patch_opts_transformer_in(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1013,24 +1014,69 @@ def test_is_310p_helper_falls_back_to_device_config(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(device_config, "is_310p", lambda: False, raising=False)
     assert registry.is_310p() is False
+=======
+>>>>>>> test: rewrite 310P regression tests to run on CPU-only lanes
 
 
 def test_worker_base_applies_model_patches_on_310p(monkeypatch: pytest.MonkeyPatch) -> None:
     """Regression: the worker base must install the 310P per-model patches
     (Qwen3-TTS talker/code2wav/builder specializations) before the model is
-    instantiated. Without this gate the AR worker path loads the base
-    builder — stage-0 Qwen3-TTS silently ran the CPU mel front-end.
+    instantiated, only when is_310p() is True.
+
+    Loads worker/base.py against fakes so the gate is exercised
+    behaviorally, not by substring matching.
     """
     calls: list[object] = []
-    fake_patch = types.ModuleType("vllm_omni.platforms.npu._310p.patch")
-    fake_patch.apply_model_patches = lambda model_config: calls.append(model_config)
-    fake_pkg = types.ModuleType("vllm_omni.platforms.npu._310p")
-    fake_pkg.patch = fake_patch
-    monkeypatch.setitem(sys.modules, "vllm_omni.platforms.npu._310p", fake_pkg)
-    monkeypatch.setitem(sys.modules, "vllm_omni.platforms.npu._310p.patch", fake_patch)
+    marker_config = object()
 
-    source = (_repo_root() / "vllm_omni" / "platforms" / "npu" / "worker" / "base.py").read_text()
-    assert "apply_model_patches" in source, "worker base lost the 310P patch gate"
+    fake_patch = _install_fake_module(
+        monkeypatch,
+        "vllm_omni.platforms.npu._310p.patch",
+        apply_model_patches=lambda model_config: calls.append(model_config),
+    )
+    fake_310p = _install_fake_module(monkeypatch, "vllm_omni.platforms.npu._310p", patch=fake_patch)
+    # base.py imports is_310p at module scope from the package __init__, then
+    # selects NPUWorker310 vs NPUWorker by calling it at import time.
+    fake_310p.is_310p = lambda: False  # default; flipped per case below
+    _install_fake_module(monkeypatch, "vllm_ascend")
 
-    # And the gate is conditioned on is_310p (defined at module scope in base.py)
-    assert "if is_310p():" in source
+    class _FakeNPUWorker:  # noqa: D401 - minimal stand-in for both branches
+        def __init__(self, *args, **kwargs):
+            pass
+
+    _install_fake_module(monkeypatch, "vllm_ascend._310p.worker_310p", NPUWorker310=_FakeNPUWorker)
+    _install_fake_module(monkeypatch, "vllm_ascend._310p")
+    _install_fake_module(monkeypatch, "vllm_ascend.worker.worker", NPUWorker=_FakeNPUWorker)
+    _install_fake_module(monkeypatch, "vllm_ascend.worker")
+
+    registry_path = _repo_root() / "vllm_omni" / "platforms" / "npu" / "worker" / "base.py"
+
+    def _make_worker():
+        """Load base.py fresh so its module-scope is_310p binding picks up
+        the current fake value, then return a worker instance."""
+        base = _load_source_module(f"vllm_omni_test_310p_worker_base_{len(calls)}", registry_path)
+
+        class _Worker(base.OmniNPUWorkerBase):
+            def __init__(self):
+                # vllm_config is normally set by NPUWorker.__init__ before
+                # OmniNPUWorkerBase.__init__ runs; set it first so the gate
+                # in the parent sees it. profiler config None skips the
+                # omni-profiler branch.
+                self.vllm_config = types.SimpleNamespace(
+                    model_config=marker_config,
+                    profiler_config=None,
+                )
+                super().__init__()
+
+        return _Worker()
+
+    # Gate wired: patch applied with the worker's model config.
+    fake_310p.is_310p = lambda: True
+    _make_worker()
+    assert calls == [marker_config]
+
+    # Gate off when is_310p() is False.
+    calls.clear()
+    fake_310p.is_310p = lambda: False
+    _make_worker()
+    assert calls == []

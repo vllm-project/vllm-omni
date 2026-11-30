@@ -164,41 +164,34 @@ def test_fft_ops_module_is_import_safe_and_non_invasive():
 
 
 def test_310p_builder_mel_front_end_binding():
-    """Regression: the 310P builder overrides mel locally, not via torch patches.
-
-    Verifies (in a fresh subprocess, as the review requested) that:
-    1. stock torch.hann_window still works after the 310P talker patch chain
-       is exercised (no recursion, no replacement), and
-    2. the 310P builder class exists with _mel_spectrogram_on_cpu=True so the
-       NPU-native override in extract_speaker_embedding is the only on-device
-       mel path.
+    """Regression: the 310P builder must keep the CPU-mel fallback flag and
+    bind fft_ops inside extract_speaker_embedding (the only on-device mel
+    path). Source-level assertion: the real builder module imports
+    torch_npu at module scope, so a subprocess check would require the
+    Ascend stack; the behavioral wiring is covered by the real-device
+    serving run recorded in the PR.
     """
-    import subprocess
-    import sys
-    import textwrap
+    from pathlib import Path
 
-    code = textwrap.dedent(
-        """
-        import torch
-        # 1. native window API works and is not a wrapper that recurses
-        w = torch.hann_window(64)
-        assert w.shape == (64,) and float(w.sum()) > 0.5
-        # 2. the 310P builder specialization keeps CPU mel as the fallback flag
-        from vllm_omni.platforms.npu._310p.patch.qwen3_tts import (
-            _Qwen3TTSPromptEmbedsBuilder310P,
-        )
-        assert _Qwen3TTSPromptEmbedsBuilder310P._mel_spectrogram_on_cpu is True
-        assert "fft_ops" in __import__("inspect").getsource(
-            _Qwen3TTSPromptEmbedsBuilder310P.extract_speaker_embedding
-        )
-        print("SUBPROCESS-OK")
-        """
+    qwen3_tts_py = (
+        Path(__file__).resolve().parents[2] / "vllm_omni" / "platforms" / "npu" / "_310p" / "patch" / "qwen3_tts.py"
     )
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert proc.returncode == 0, f"subprocess failed:\n{proc.stderr[-2000:]}"
-    assert "SUBPROCESS-OK" in proc.stdout
+    src = qwen3_tts_py.read_text()
+
+    # 1. the 310P builder keeps the CPU fallback flag (used when fft_ops is
+    #    unavailable)
+    assert "_mel_spectrogram_on_cpu = True" in src
+
+    # 2. the on-device mel path binds fft_ops inside
+    #    extract_speaker_embedding, not via any global torch replacement
+    override = src[src.find("def extract_speaker_embedding") :]
+    assert "fft_ops.stft(" in override
+    assert "fft_ops.hann_window(" in override
+    assert "super().extract_speaker_embedding" in override  # ImportError fallback
+
+    # 3. no global torch API replacement anywhere in the patch module
+    patch_init = (
+        Path(__file__).resolve().parents[2] / "vllm_omni" / "platforms" / "npu" / "_310p" / "patch" / "__init__.py"
+    ).read_text()
+    assert "torch.stft =" not in patch_init
+    assert "torch.hann_window =" not in patch_init
