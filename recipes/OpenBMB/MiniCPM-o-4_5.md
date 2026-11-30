@@ -42,7 +42,7 @@ placing Code2Wav on the device; its batched backend owns the active caches.
 
 ```bash
 vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
-  --stage-configs-path vllm_omni/deploy/minicpmo_4_5_turn.yaml
+  --deploy-config vllm_omni/deploy/minicpmo_4_5_turn.yaml
 ```
 
 See the [performance contract](../../docs/design/minicpm_o45_mrv2_performance.md#seed-tts-experimental-optimization-bundle)
@@ -50,6 +50,8 @@ for controls and performance-evidence limits. CPU background
 reference extraction remains disabled because it regressed the C16 screen.
 
 ## References
+
+- [Two-card Ascend features and serving](MiniCPM-o-4_5-Ascend.md).
 
 - Default deploy configs (auto-loaded by HF `model_type=minicpmo` +
   `hf_config.version="4.5"`):
