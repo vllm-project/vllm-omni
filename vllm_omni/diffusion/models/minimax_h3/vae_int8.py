@@ -32,6 +32,15 @@ _INPUT_DTYPES = (*_COMPUTE_DTYPES, torch.float32)
 _LEAVES = (("attn", "to_qkv"), ("attn", "to_out"), ("ff", "w1"), ("ff", "w2"))
 
 
+def select_h3_video_vae_quant_config(config: QuantizationConfig | None) -> QuantizationConfig | None:
+    """Select an active decoder override without changing disabled routes."""
+    from vllm_omni.quantization.component_config import ComponentQuantizationConfig
+
+    if not isinstance(config, ComponentQuantizationConfig) or config.component_configs.get("video_vae") is None:
+        return None
+    return resolve_h3_video_vae_quant_config(config)
+
+
 def resolve_h3_video_vae_quant_config(config: QuantizationConfig | None) -> QuantizationConfig | None:
     """Opt in only through an explicit, exact ``video_vae`` component key.
 

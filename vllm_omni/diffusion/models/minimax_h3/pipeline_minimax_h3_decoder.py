@@ -29,7 +29,7 @@ from .pipeline_minimax_h3 import (
     get_minimax_h3_post_process_func,
 )
 from .vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE
-from .vae_int8 import owns_h3_eager_quantization, resolve_h3_video_vae_quant_config
+from .vae_int8 import owns_h3_eager_quantization, select_h3_video_vae_quant_config
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
 
 
@@ -84,7 +84,7 @@ class MiniMaxH3DecoderPipeline(
         self.parallel_config = od_config.parallel_config
         self.device = get_local_device()
         quantization_config = od_config.quantization_config
-        video_vae_quant_config = resolve_h3_video_vae_quant_config(quantization_config)
+        video_vae_quant_config = select_h3_video_vae_quant_config(quantization_config)
         legacy_manual_components = getattr(od_config, "diffusion_offload_config", None) is None and (
             offload_streams_blocks(od_config)
         )

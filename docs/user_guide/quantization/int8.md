@@ -143,6 +143,10 @@ An explicit `video_vae` MXFP8 configuration uses the existing H3 MXFP8 path
 and its Ascend A5 requirements. It does not enter the INT8 converter; the
 INT8 path likewise does not run MXFP8 validation or installation.
 
+Missing or null `video_vae` overrides leave the native decoder unquantized,
+including upstream null child overrides. An active INT8 override still rejects
+nested `video_vae.*` routes; use `ignored_layers` for INT8 exclusions.
+
 Only these native decoder Transformer-block projections are replaced:
 
 - `video_vae.decoder.transformer_blocks.<i>.attn.to_qkv`
