@@ -19,6 +19,13 @@ The public wire contract lives in
 [`docs/serving/realtime_duplex_api.md`](../serving/realtime_duplex_api.md);
 this page describes how it is produced.
 
+Client-side camera-frame tiling lives in `vllm_omni.clients.video_stacking`.
+The benchmark wire probe in `vllm_omni.clients.realtime` reuses the public
+`EventCollector`; application sessions use `DuplexClient`. JoyAI's shared action
+parser and prompts live under its model's `duplex` package. Standalone JoyVL and
+Mage-VL services are owned by `entrypoints/joyvl` and `entrypoints/mage_vl`; see
+the [standalone serving guide](../serving/standalone_servers.md).
+
 ## Purpose
 
 A full-duplex model listens and speaks at the same time: audio streams into
@@ -95,8 +102,73 @@ Cancellation of a retained model stream identifies the response owning its
 queued audio, even after generation completes. The Realtime projection clears
 that playback without emitting a second terminal for the completed response.
 
+Deployment output capabilities are resolved after `configure_pipeline` using
+`deployment_capabilities`. A topology consisting of one final text stage
+advertises text output only and no playback ACK, audio truncation, or stage
+handoff. Other topologies retain their model plugin's output contract.
+`DuplexCapabilities.emits_audio` is the shared deployment predicate for output
+projection, history, synthesis parameters and calibration. Both typed and
+native truncation commands use one control-layer check of
+`supports_audio_truncate`, including audio-capable models that disable it.
+The engine capability property and session admission share this resolution.
+Startup warmup uses the engine's output defaults and, for text output, seeds
+an opening user turn and waits for a completed response containing text.
+
+`DuplexSessionConfig.modalities=None` preserves omission until admission.
+Both wire aliases are validated before defaults; unavailable output is rejected
+before reserving a session replica or creating a stage request. Live updates
+and response overrides validate a candidate before adopting configuration or
+reserving response options. Modality names are normalized to lowercase before
+validation. Explicit empty lists, normalized duplicates and conflicting aliases
+fail.
+
+A text-only deployment projects model results through existing text events.
+Its data plane still owns native unit and turn boundaries. Text responses
+reserve their history position before continued input, commit emitted text
+on completion or cancellation regardless of playback policy, and release
+playback bookkeeping without ACKs. Whitespace-only output creates no assistant
+history item or snapshot; meaningful emitted text is preserved verbatim.
+On text-only deployments, a response that starts while its user input is
+still being received binds to that input's next commit. History places
+that owning input before the reserved assistant slot, and later input
+after it. A terminal native LISTEN follows normal response completion,
+including when the continuation budget is exhausted.
+The unconditional bypass is deployment-scoped. On audio-capable deployments,
+a reply with zero generated/sent audio and no audio-completion dependency
+commits text without an ACK through the zero-audio fallback. Replies whose
+text depends on complete audio still follow alignment and playback checks.
+Selecting text output alone does not implement per-request TTS skipping.
+Cancellation rejects old-epoch results
+through the existing fence. Audio calibration is not started for deployments
+without audio output.
+
+MiniCPM-o 4.5 registers `minicpmo_4_5_thinker_only`, a Stage 0-only pipeline
+selected by a deploy config's `pipeline` key. Its data plane sends Stage 0
+output as text and ends a unit at LISTEN, `chunk_eos` or `chunk_tts_eos`; a
+unit ends the turn only when its final token before the terminator is
+`<|turn_eos|>`. Later text or a speak decision keeps the response open.
+The session requires a fast tokenizer and decodes cumulative tokens
+in unit order, so a snapshot spanning turns keeps each turn's text separate.
+Stage 0 metrics are cumulative snapshots under
+`metadata.vllm_omni.stage_metrics`. `response.speak` carries the running
+totals and text deltas omit them; the event that ends the response carries the
+final values: `response.done`, or `audio.cancelled` when it is cancelled.
+A snapshot that spans two turns is charged to the first reply, since the
+engine reports one set of metrics per snapshot.
+The first text delta carries server TTFT under
+`metadata.vllm_omni.response_request_metrics`, including responses already
+opened by `response.create` or `input_audio_buffer.commit`.
+
 `DuplexEngineSession` owns response snapshots and playback cursors. Output
 completion and a client's full `playback.ack` can arrive in either order.
+On all deployments, continuation-limit endings discard uncommitted text and
+release response state if the reply produced no audio. Failed responses and
+`conversation: "none"` endings also release zero-audio state without committing
+text to history. On audio-capable
+deployments, a later ACK for that released response fails with
+`playback_item_not_found` without restoring its state. Text-only deployments
+reject ACKs with `unsupported_operation`. The built-in playback helper skips
+finished replies with no audio.
 `finalize_response_playback` is the shared check used by ACK processing,
 normal response completion, draining response completion, and cancellation.
 It retains state while that response is active, any of its requests are still
@@ -173,6 +245,11 @@ playback calibration still determine the effective Session records.
 | `bounded_recent` | Recent complete turns under the configured context/media budget. | Remove older turns until the request fits. |
 | `incremental` | Published memory plus selected uncompressed turns. | Compress older sources and fit the foreground request to budget. |
 
+Only `recent` applies the legacy four-audio/eight-image window. The budgeted
+policies use the deployment's media counts, with audio additionally bounded by
+`history_limits.max_audio_items`. Their retained-media byte budgets and
+compression triggers remain separate from these per-request counts.
+
 The default now changes from `recent` to `full_history`. Deployments that need the
 previous bounded window must explicitly set `history_policy: recent`. Full-history
 requests preserve system-message order and the existing tool-call protocol. They
@@ -189,8 +266,10 @@ limit includes `max_context_tokens` when configured. Overflow
 raises a recoverable `input_capacity_exceeded` error without submitting a partial
 request or deleting history. Clients can delete source items and retry. Session
 input-admission limits still reject additional material before it is accepted.
-The base deployment permits four audio inputs and eight images per request;
-full history does not raise these deployment limits automatically. Direct plugin
+The MRv2 duplex deployment leaves per-request media counts at vLLM defaults
+(currently 999 per modality). Deployments can set `limit_mm_per_prompt` explicitly;
+full history does not raise those limits automatically. Session image admission
+remains bounded separately, as described below. Direct plugin
 calls without a resolved model configuration leave validation to the downstream
 engine.
 
@@ -223,8 +302,9 @@ Existing custom bounded/compression strategies retain the four required hooks.
 
 Audio retention is selected explicitly with `audio_retention`. `original` keeps
 PCM until source deletion and requires both audio cache limits to be `None`.
-`bounded` requires a positive `audio_cache_items` limit and accepts an optional
-`audio_cache_bytes` target; it keeps at least the newest binding, including when
+`bounded` inherits `history_limits.max_audio_items` and `max_audio_bytes` when its
+cache limits are `None`. A policy can set positive `audio_cache_items` and
+`audio_cache_bytes` overrides; it keeps at least the newest binding, including when
 that binding exceeds the byte target. Unsupported combinations fail at policy
 construction. With original-message rendering, `original` also rejects selected
 sources whose PCM is unavailable, independently of the context overflow action.
@@ -360,7 +440,7 @@ and combines repeated observations across frames into one memory.
 Configure the policy in a deployment overlay:
 
 ```yaml
-base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex.yaml
+base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml
 duplex_session:
   model_custom_options:
     history_policy: incremental
@@ -385,7 +465,7 @@ selection/compression interface. They independently replace message-count
 triggering and batching:
 
 ```yaml
-base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex.yaml
+base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml
 duplex_session:
   model_custom_options:
     history_policy: incremental
@@ -655,8 +735,8 @@ vllm_omni/
 │   └── openai/api_server.py         builds DuplexOmni for duplex models; session-backed app state
 ├── protocol/                        SHARED WIRE CODEC (no engine / no model / no transport)
 │   ├── realtime/                    the OpenAI Realtime API itself
-│   │   ├── events.py                RealtimeEvent + OpenAI's 30 server events (21 ship as Tier 1;
-│   │   │                            9 have a Tier 2 twin in protocol/duplex)
+│   │   ├── events.py                RealtimeEvent + OpenAI's 30 server events (20 ship as Tier 1;
+│   │   │                            10 have a Tier 2 twin in protocol/duplex)
 │   │   ├── commands.py              RealtimeCommand + OpenAI's 10 client commands (8 Tier 1,
 │   │   │                            2 with a Tier 2 twin) --- wire_type + fields, no payload()
 │   │   ├── formats.py               audio format spellings, what is supported, per-session validation
@@ -670,8 +750,8 @@ vllm_omni/
 │       ├── __init__.py              re-exports the Tier 1 helper functions (audio, formats,
 │       │                            items, session, capabilities) so the engine never
 │       │                            imports protocol/realtime directly
-│       ├── events.py                the whole 44-event vocabulary: 21 Tier-1 re-exports,
-│       │                            9 Tier-2 subclasses (session.created + resume_token, ...),
+│       ├── events.py                the whole 44-event vocabulary: 20 Tier-1 re-exports,
+│       │                            10 Tier-2 subclasses (session.created + resume_token, ...),
 │       │                            14 Tier-3 events (listen/speak, playback, resume, ...);
 │       │                            DuplexEvent = RealtimeEvent
 │       ├── commands.py              the whole 17-command vocabulary: 8 Tier-1 re-exports,
@@ -741,10 +821,12 @@ vllm_omni/
   `duplex-s.<b64 session id>.e.<epoch>.r.<role>`, model-side per-session state
   is keyed by `session_id` alone, and a command, close, touch or resume for an
   id the manager no longer holds is answered with `unknown_session`.
-- **Staleness inside a live session is epoch-based.** `DuplexFence
+- **Request staleness inside a live session is epoch-based.** `DuplexFence
   (session_id, epoch, turn_id)` is an engine-internal identity: every stage
-  request is bound to the fence it was submitted under, cancels advance the
-  epoch, and tracked tasks re-check the epoch after each `await`.
+  request is bound to the fence it was submitted under, destructive cancels
+  advance the epoch, and tracked tasks re-check the epoch after each `await`.
+  Native MiniCPM interruption retains the request and epoch; an ordered
+  control unit and model-turn filtering isolate cancelled output instead.
 - **Resume identity** is `(session_id, resume_token, expected_lease_generation)`:
   the token belongs to the attachment registry, the lease generation is the
   engine-side compare-and-swap.
@@ -872,7 +954,7 @@ audio-slot limits and the no-empty-run fallback are unchanged.
 ```text
 open   DuplexOmni.open_session(config)
          -> engine.open_session_async(session_id, DuplexSessionConfig)      [RPC]
-         -> DuplexSessionManager.open: admission (max_sessions, closing sessions keep their slot),
+         -> DuplexSessionManager.open: admission (max_sessions, bounded wait for closing slots),
             plugin.validate_client_extra_body / prepare_runtime_config, DuplexEngineSession,
             Stage0 request id reserved (ensure_stage_request), DuplexSessionRunner.start()
          -> first event: SessionCreated (announces the allocated id)
@@ -893,8 +975,9 @@ close    DuplexOmni.close_session -> close RPC; the manager tears the runner dow
          (abort submitted requests, release reserved ids), then SessionClosed, then the RPC result.
          SessionClosed is emitted after the cleanup attempt (in a finally), so it is also sent when the
          stage cleanup failed; in that case the admission slot is intentionally retained and the cleanup
-         is retried by the reaper, and opening a replacement session can still be refused with
-         resource_exhausted. Seeing the event therefore does not by itself guarantee a free slot.
+         is retried by the reaper. When the frontend is full, up to one open per closing slot
+         can wait up to 15 seconds for actual release. An open that finds no available slot
+         after that wait can still be refused with resource_exhausted.
 reap     DuplexSessionManager.reaper_loop: idle TTL / disconnect grace expiry, cleanup retries
 ```
 
@@ -941,12 +1024,73 @@ for queue updates and the final validity check before delivery.
   memory. Retained frames continue to consume the pending-input byte budget
   until submission or cleanup. Before commit, the model's frame buffer applies
   its sampling policy, such as retaining only the latest camera frame.
-- **Cancel is atomic at the session.** `CancelResponse` / `BargeIn` advance
+- **Destructive cancel is atomic at the session.** By default, `CancelResponse` / `BargeIn` advance
   the epoch, cancel tracked append tasks, abort the owned stage bindings
   through the stage port and emit the cancelled terminal events before
   yielding. An append task already past its last check is harmless: its stage
   request is bound to the old epoch's request id, which the abort covers, and
   the base never emits session-owned outputs to a client.
+- **Native MiniCPM interruption retains the Thinker.** For automatic resumable
+  sessions, `response.cancel`, `output_audio_buffer.clear`, explicit barge-in
+  and overlap-policy barge-in stop the response and invalidate its queued
+  audio immediately. Through the existing append tail, the plugin inserts
+  `<|turn_eos|><|listen|></unit>` to close the preceding unit, replacing its
+  uncomputed speech terminator, then opens an empty `<unit>` with forced LISTEN.
+  Stage 0 uses its own EOS token ID, so audio-only sessions can interrupt
+  without an orchestrator tokenizer. EOS must close the interrupted speech
+  unit. Placing it in the new control unit can make the model continue the
+  cancelled answer after a follow-up. Window accounting includes EOS in the
+  closed unit rather than the new control unit. No request is aborted,
+  no epoch is advanced, and no system/reference prefix or retained history is
+  replayed. Buffered and already submitted input remains owned by that stream.
+  Stage 0 confirms the marked control when its segment stops on LISTEN, even
+  if the previous segment reached its length limit immediately after turn EOS.
+  This routing decision advances the bridge and releases output suppression
+  for the next model turn. Late output from cancelled turns stays suppressed,
+  including a Thinker length error from a cancelled unit. Audio waiting for
+  its transcript can be delivered with terminal text on the same turn. The
+  projector releases any remaining buffered audio when that turn closes.
+  Late cumulative PCM advances the cursor only while it still belongs to the
+  same waveform. When a restarted waveform grows past its first real prefix,
+  delivery resumes at the end of that prefix even if the new snapshot has
+  reached the old waveform's length. Older turns can no longer advance its
+  cursor. The next Talker handoff starts its normal new-turn state. The
+  session advances its output turn without invalidating input reservations
+  already inside `submit`.
+  Repeated interruptions retain their order relative to intervening inputs;
+  output stays suppressed until all queued controls finish. An unforced text
+  append or explicit audio commit can reserve a cancellable response during
+  suppression. It keeps its ID and response options; the last control
+  completion binds it to the confirmed next model turn before output resumes.
+  It must not complete empty merely because admission captured the cancelled
+  turn. Input-clocked
+  sessions keep accounting for submitted units; the control carries zero input
+  duration. Pending audio awaiting transcript belongs to its model turn;
+  control completion discards cancelled turns' pending audio so it cannot
+  consume the next turn's text. The Talker-to-Code2Wav bridge also discards
+  buffered codec frames, transcript and left context when the model turn
+  advances without a normal turn end. It starts a fresh vocoder cache epoch
+  if the previous turn sent payloads, and rejects late older-turn callbacks.
+  If no payload was sent, the next turn still owns the initial reference-audio
+  payload. Normal turn ends advance the cache epoch only once.
+  The first unforced text append that opens a response
+  after interruption uses the seeded user/assistant role delimiters. Its
+  user text follows the closed control unit and precedes the new assistant
+  `<unit>`. This boundary distinguishes the question from speech already in KV
+  if the cancelled reply spanned multiple units.
+  The first unforced text reply after interruption starts with `<|tts_bos|>`:
+  the text API requests an answer, rather than a continuation of the old speech
+  or an empty turn. Forced-listen inputs retain this restart until a reply;
+  generated speech consumes it, so later text does not restart an active turn.
+  Audio input retains the native listen/speak decision.
+  If control submission fails, including behind
+  a rejected append, the runner uses destructive input cancellation with
+  reason `interruption_control_failed`. This retires the epoch and queued
+  input before allowing new replies; it does not wait indefinitely for LISTEN.
+  `input.cancel`, manual response sessions, context invalidation and
+  teardown retain destructive cancellation. Other plugins must explicitly opt
+  in via `interruption_payload`; MiniCPM-derived tool plugins retain their
+  epoch cancellation contract.
 - **Tool calls settle once, and the epoch settles them.** A function call the
   runtime exposes to the client (`response.function_call_arguments.done`) is
   recorded in a session-owned ledger before it is emitted, and its
@@ -1683,6 +1827,30 @@ and keep empty slots in mixed batches. The final prefill chunk and decode frames
 can expose function tokens. Model-local postprocess feedback alone does not
 expose a client tool call. Forced feedback remains queued until an eligible
 frame's postprocess consumes it once.
+
+Inside a call, Nemotron decodes back to back. The thinker publishes
+`nvc_function_fast_path` on frames decoded while its function head is inside a
+tool call, using the current frame's function decision before MRv2 sampling
+commits the call state. The session's plugin reports `fast_path_active` only
+for continuation scheduling. When synthetic silence continuation is permitted,
+the session then
+answers each such frame with its own silence unit at once instead of waiting for
+the client's next 80 ms unit. One token per append still holds; only the frame
+that feeds it changes. Client appends that arrive meanwhile are dropped and
+are never buffered, appended or replayed. Disabling
+`silence_continuation`, using the input clock, or failing to schedule the next
+synthetic unit preserves client-paced decoding instead. Session updates invalidate
+queued fast appends, including an off/on update before that append runs.
+Stage-2 suppression follows each originating Stage-0 acoustic frame, not the
+current scheduling flag: delayed call audio remains silent after `EOTC`, while
+earlier speech still plays during a call. Suppressed frames still count toward
+audio coverage and response completion. Coalesced codec chunks filter only the
+call's frames. Fast steps do not
+count against the response continuation limit: the plugin caps them
+(`_FAST_PATH_MAX_STEPS`, like NVIDIA's `MAX_TOOL_TOKENS`) and the frame that
+decodes `EOTC` clears the flag, after which client-paced continuation resumes.
+A finished or failed call request ends the fast path even when its last frame
+still carried the flag, so the session returns to appending client frames.
 
 Turn plugins may bind their stage identities in `configure_pipeline` and select
 an append's entry with `input_stage_id(payload)` (default 0). The request context
