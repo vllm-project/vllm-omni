@@ -8,6 +8,7 @@ import itertools
 import json
 import os
 import statistics
+import subprocess
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,9 +19,10 @@ import pytest
 from huggingface_hub import hf_hub_download
 
 from tests.helpers.mark import hardware_marks
+from tests.helpers.media import generate_synthetic_image
 from tests.helpers.runtime import OmniServer
 
-from ._common import _REF2VA_IMAGE, assert_h3_video, post_sync
+from ._common import assert_h3_video, post_sync
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 HARDWARE = [
@@ -67,11 +69,64 @@ def validate_output(video, width, height):
     assert audible, "Silent audio"
 
 
+@pytest.fixture(scope="session")
+def image_references(tmp_path_factory):
+    root = tmp_path_factory.mktemp("h3-image-references")
+    images = []
+    for index in range(5):
+        image = generate_synthetic_image(1344, 768, seed=43 + index, cache_dir=root / f"image-{index}")
+        payload = Path(image["file_path"]).read_bytes()
+        images.append(("input_references", (f"reference-{index + 1}.jpg", payload, "image/jpeg")))
+
+    return images
+
+
+@pytest.fixture(scope="session")
+def video_reference(tmp_path_factory):
+    video = tmp_path_factory.mktemp("h3-video-reference") / "reference-15s.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1344x768:rate=24:duration=15",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=32000:duration=15",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            str(video),
+        ],
+        check=True,
+    )
+    return [("input_references", (video.name, video.read_bytes(), "video/mp4"))]
+
+
 @pytest.mark.parametrize(("chip", "cards"), HARDWARE)
-@pytest.mark.parametrize("task", ["t2va", "ref2va"])
+@pytest.mark.parametrize(
+    ("task", "reference"),
+    [
+        pytest.param("t2va", None, id="t2va"),
+        pytest.param("ref2va", "single-image", id="ref2va-single-image"),
+        pytest.param("ref2va", "five-images", id="ref2va-five-images"),
+        pytest.param("ref2va", "long-video", id="ref2va-long-video"),
+    ],
+)
 @pytest.mark.parametrize("mode", ["lossless", "lightx2v"])
 @pytest.mark.parametrize(("width", "height"), SIZES, ids=["480p", "768p"])
-def test_minimax_h3_npu_recipe_perf(chip, cards, task, mode, width, height):
+def test_minimax_h3_npu_recipe_perf(chip, cards, task, reference, mode, width, height, request):
     partition = "FL2VA" if task == "t2va" else "Ref2VA"
     model = (
         os.environ.get(f"VLLM_TEST_MINIMAX_H3_{partition.upper()}_MODEL")
@@ -127,6 +182,7 @@ def test_minimax_h3_npu_recipe_perf(chip, cards, task, mode, width, height):
         "chip": chip,
         "cards": cards,
         "task": task,
+        "reference": reference,
         "mode": mode,
         "width": width,
         "height": height,
@@ -144,8 +200,15 @@ def test_minimax_h3_npu_recipe_perf(chip, cards, task, mode, width, height):
         "samples_s": [],
         "status": "failed",
     }
-    case = f"{chip}-{cards}card-{task}-{height}p-{mode}"
+    workload = f"{task}-{reference}" if reference else task
+    case = f"{chip}-{cards}card-{workload}-{height}p-{mode}"
     try:
+        files = None
+        if reference == "long-video":
+            files = request.getfixturevalue("video_reference")
+        elif reference:
+            image_count = 1 if reference == "single-image" else 5
+            files = request.getfixturevalue("image_references")[:image_count]
         if adapter:
             lora_path = hf_hub_download(TURBO_REPO, adapter, revision=TURBO_REVISION)
             args.extend(("--lora-backend", "peft", "--lora-path", lora_path))
@@ -173,9 +236,6 @@ def test_minimax_h3_npu_recipe_perf(chip, cards, task, mode, width, height):
                 }
                 if lora_path:
                     form["lora"] = json.dumps({"name": "h3-turbo-8step", "path": lora_path, "scale": 1.0})
-                files = None
-                if task == "ref2va":
-                    files = [("input_references", ("reference.jpg", _REF2VA_IMAGE, "image/jpeg"))]
                 start = time.perf_counter()
                 video = post_sync(client, form, files, timeout=3600)
                 elapsed = round(time.perf_counter() - start, 3)
