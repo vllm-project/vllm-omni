@@ -61,6 +61,13 @@ native graph buffers; FULL replay restores the tree before postprocessing.
 Both paths therefore publish the same named hidden-state fields to prefix
 caching and downstream stages.
 
+OmniModelState adds forward metadata only when the model's signature accepts
+it. Real inputs and capture dummy inputs share this contract, resolved before
+capture temporarily wraps the model's forward method. Models accepting
+`**kwargs`, or whose signature cannot be inspected, retain all three metadata
+fields. This does not filter upstream inputs or remove the intermediate buffers
+used by preprocess and postprocess hooks.
+
 Models such as Qwen3-TTS whose `forward()` returns a tensor and whose
 `make_omni_output()` builds the multimodal payload afterward declare
 `mrv2_forward_returns_tensor = True`. Their multimodal-output capability does
