@@ -1359,6 +1359,7 @@ async def _generate_live_sample(
     Live is audio-only, so the clip's video frames are not sent.
     """
     from vllm_omni.benchmarks.duplex_session_metrics import collect_duplex_session_metrics
+    from vllm_omni.clients.duplex import PCM16_BYTES_PER_SAMPLE, PCM16_SAMPLE_RATE
     from vllm_omni.clients.live import LiveClient
 
     realtime = pace == "realtime"

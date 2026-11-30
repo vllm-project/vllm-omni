@@ -2206,19 +2206,28 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         native_duplex_batch = any(
             isinstance(info, dict) and info.get("native_duplex") is True for info in model_intermediate_buffer
         )
+        live_batch = any(
+            isinstance(info, dict) and isinstance(info.get("minicpmo_live"), Mapping)
+            for info in model_intermediate_buffer
+        )
         remaining = int(self._tts_config.max_position_embeddings) - prompt_len
-        if not native_duplex_batch:
+        if not native_duplex_batch and not live_batch:
             limit = torch.clamp(remaining, min=1, max=_OFFLINE_CODEC_MAX_NEW_TOKENS) - 1
             self._mrv2_forced_eos = empty | eos_input | (step >= limit)
             self._mrv2_masked_eos = None
         else:
             if num_rows != num_reqs:
-                raise NotImplementedError("MiniCPM-o native duplex Talker does not verify draft codes")
+                raise NotImplementedError("MiniCPM-o duplex/Live Talker does not verify draft codes")
             limits, minimums, drains = [], [], []
             for i in range(num_reqs):
                 info = model_intermediate_buffer[i] if i < len(model_intermediate_buffer) else {}
                 info_dict = info if isinstance(info, dict) else {}
-                if info_dict.get("native_duplex") is True:
+                live = info_dict.get("minicpmo_live")
+                if isinstance(live, Mapping):
+                    limits.append(int(live["codec_max"]) - 1)
+                    minimums.append(int(live["codec_min"]))
+                    drains.append(_DRAIN_NONE)
+                elif info_dict.get("native_duplex") is True:
                     meta = info_dict.get("meta") if isinstance(info_dict.get("meta"), dict) else {}
                     max_tok, min_tok = _native_duplex_chunk_budget(meta)
                     limits.append(max_tok - 1)
