@@ -718,6 +718,24 @@ steps:
             tail -n 100 "$$PERSONAPLEX_TEMPORAL_ARTIFACT_DIR/pytest.log" >
             "$$PERSONAPLEX_TEMPORAL_ARTIFACT_DIR/pytest-summary.txt"
 
+  - group: ":full_moon: LingBot World MI300 Nightly"
+    steps:
+      - label: "LingBot World Accuracy Capture · 2-GPU"
+        key: rocm-lingbot-world-capture
+        agent_pool: mi300_2
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        source_file_dependencies: lingbot_world_accuracy
+        timeout_in_minutes: 120
+        artifact_paths:
+          - artifacts/rocm-lingbot-world-capture/**/*
+        commands:
+          - >-
+            python -m tests.e2e.accuracy.lingbot_world.prepare capture
+            --profile tests/e2e/accuracy/lingbot_world/configs/rocm.json
+            --output "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-lingbot-world-capture"
+
   - group: ":full_moon: LingBot-Video MI300 Nightly"
     steps:
       - label: "LingBot-Video Dense CFG-off Smoke"
