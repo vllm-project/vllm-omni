@@ -47,7 +47,7 @@ def test_duplex_kstep_returns_no_speculator(monkeypatch):
 def test_thinker_ngram_verifies_with_underlying_sampler(monkeypatch, device_type, spec_method):
     from vllm.v1.worker.gpu.spec_decode import rejection_sampler
 
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.mrv2_sampling import MiniCPMO45DuplexSampler
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import MiniCPMO45DuplexSampler
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
 
     spec = SimpleNamespace(method=spec_method) if spec_method else None

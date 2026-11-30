@@ -11,7 +11,7 @@ pytest.importorskip("vllm_ascend")
 
 from vllm.config import CUDAGraphMode
 
-from vllm_omni.platforms.npu.worker.npu_generation_model_runner_v2 import NPUGenerationModelRunnerV2
+from vllm_omni.platforms.npu.worker.npu_generation_model_runner import NPUGenerationModelRunnerV2
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 

@@ -125,7 +125,7 @@ class HiggsModelState(OmniModelState):
             or params.min_p != 0
         ):
             raise ValueError(
-                "Higgs Audio v3 model_runner: v2 supports temperature/top-k/top-p/seed sampling only; "
+                "The Higgs Audio v3 sampler supports temperature/top-k/top-p/seed sampling only; "
                 f"request {new_req_data.req_id} set a text-generation sampling parameter "
                 "(frequency/presence/repetition penalty, logprobs, min_tokens, min_p, "
                 "allowed/bad token ids, or logit_bias). "

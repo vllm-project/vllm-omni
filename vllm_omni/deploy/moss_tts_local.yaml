@@ -1,5 +1,5 @@
 # MOSS-TTS-Local-Transformer-v1.5: one single-GPU deploy profile.
-# CUDA: MRV2, 128 stream slots, full-quota private MPS, 32 GiB Talker KV.
+# CUDA: 128 stream slots, full-quota private MPS, 32 GiB Talker KV.
 # Validated on H200; budget room for the codec and first-audio graphs.
 # NPU uses its codec graph override.
 # Stage0 sends the first frame directly; Stage1 streams subsequent chunks.
@@ -70,9 +70,9 @@ platforms:
         max_num_batched_tokens: 512
         max_num_seqs: 128
         hf_overrides:
-          mrv2_batch_prefill: true
-          mrv2_direct_tokens: true
-          mrv2_eager_mtp: true
+          local_batch_prefill: true
+          local_direct_tokens: true
+          local_eager_mtp: true
         compilation_config:
           mode: 0
           cudagraph_mode: FULL

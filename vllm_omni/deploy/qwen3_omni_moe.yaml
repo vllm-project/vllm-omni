@@ -1,7 +1,6 @@
 # Qwen3-Omni-MoE default deploy with streaming codec tuning.
 # Two-GPU placement: stage 0 on cuda:0, stages 1+2 on cuda:1.
 #
-# All LLM stages use Model Runner V2.
 #   Prefix caching is disabled on all three stages.
 #   qwen3_omni_duplex.yaml selects duplex sessions.
 #   When colocating all stages on one CUDA GPU, run under NVIDIA MPS;

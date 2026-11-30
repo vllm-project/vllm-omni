@@ -695,26 +695,25 @@ vllm serve Qwen/Qwen2.5-Omni-7B --omni --port 8091 --deploy-config /path/to/depl
 !!! important
     We are actively iterating on the definition of deployment configurations, and we welcome feedback from users and developers.
 
-## Higgs-Audio V3 with Model Runner V2
+## Higgs-Audio V3 deployment
 
-Higgs-Audio V3 uses Model Runner V2, the only runner available with vLLM
-0.34. Its `audio_mrv2_*` and `audio_async_*` switches are tri-state fields of
-`HiggsAudioV3Config`: omitted values use the V2 defaults, and explicit
-values remain tuning overrides. `audio_async_payload` and
-`audio_async_prompt_mode` are structural under V2 and cannot be disabled.
-The talker requires `async_scheduling: true`.
+The Higgs-Audio V3 Talker requires `async_scheduling: true`,
+`audio_async_payload` and `audio_async_prompt_mode`. Its six tuning switches
+are `audio_static_inputs`, `audio_slot_parameters`, `audio_direct_payload`,
+`audio_sample_graph_buckets`, `audio_async_state_indices` and `audio_fused_state`.
+Each defaults to enabled. Checkpoints and custom overrides using the former
+`audio_mrv2_*` names are still accepted.
 
-| Profile | Runner | Intended use |
-| --- | --- | --- |
-| `higgs_multimodal_qwen3.yaml` | V2 | Default CUDA graph shape scaled to 16 sequences |
-| `higgs_multimodal_qwen3_h200.yaml` | V2 | Large-card tuning (64-sequence capacities, MPS) |
+| Profile | Intended use |
+| --- | --- |
+| `higgs_multimodal_qwen3.yaml` | Default CUDA graph shape scaled to 16 sequences |
+| `higgs_multimodal_qwen3_h200.yaml` | Large-card tuning (64-sequence capacities, MPS) |
 
 The default CUDA connector uses 25-frame chunks, 8-frame left context, and an
 8-frame first chunk, matching the Stage-1 codec graph windows `[8, 33]`.
 Non-CUDA platform overrides retain eager execution, prefix caching and the
 previous connector geometry (25-frame context, 4-frame holdback, 1-frame first
-chunk). They keep V2 and async scheduling enabled, but disable the six new
-CUDA-tuned `audio_mrv2_*` optimizations. This preserves configuration behavior;
+chunk). They keep async scheduling enabled and disable the six CUDA optimizations.
 NPU, XPU, ROCm and MUSA hardware validation remains separate.
 
 The `_high_throughput.yaml` and `_low_latency.yaml` names are retained for
@@ -728,7 +727,7 @@ are rejected at startup when present in `default_sampling_params`, or before
 queue admission for individual requests. Remove unsupported parameters;
 there is no V1 fallback.
 
-## Qwen3-TTS with Model Runner V2
+## Qwen3-TTS deployment
 
 Qwen3-TTS selects Model Runner V2 by default on CUDA, ROCm, NPU and XPU. With
 vLLM 0.34.0, V2 is the only supported model runner. MRV2 remains experimental for this model.
@@ -948,7 +947,7 @@ for that comparison; this switch only controls automatic MPS management.
 MPS does not reserve a GPU. Use only assigned GPUs, explicitly place stages on
 the intended GPU, and warm the complete pipeline before measuring performance.
 
-## MOSS-TTS Local 1.5 with Model Runner V2
+## MOSS-TTS Local 1.5 deployment
 
 `OpenMOSS-Team/MOSS-TTS-Local-Transformer-v1.5` uses one default deployment,
 `moss_tts_local.yaml`. Omitting `--deploy-config` selects the same file:
@@ -990,7 +989,7 @@ stereo; benchmark raw PCM with `VLLM_OMNI_BENCH_AUDIO_SAMPLE_RATE=48000` and
 [MOSS recipe](gh-file:recipes/OpenMOSS/MOSS-TTS.md#local-15-unified-deployment-and-slot-attention)
 for the execution path and configuration overrides.
 
-## MiniMax-Music3 with Model Runner V2
+## MiniMax-Music3 deployment
 
 `minimax_music3.yaml` and `minimax_music3_2gpu.yaml` inherit the vLLM 0.34 MRV2
 default for both stages. The serving validation for these profiles used CUDA. The MRV2 model state passes the batch rows, counts and per-request

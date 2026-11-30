@@ -48,7 +48,7 @@ With `async_chunk: false`, codec v2 uses eager whole-sequence decoding; the
 legacy offline CUDA Graph wrapper supports codec v1 only.
 
 For the supported deployment platforms, see the
-[Local 1.5 deployment profile](../../docs/configuration/stage_configs.md#moss-tts-local-15-with-model-runner-v2).
+[Local 1.5 deployment profile](../../docs/configuration/stage_configs.md#moss-tts-local-15-deployment).
 Local 1.5 uses MRV2 on CUDA and NPU.
 
 ## References
@@ -195,7 +195,7 @@ graphs, and speech requests use NPUGraph replay. Validation requests set
 `seed: 42`; non-streaming WAV and streaming PCM return 48 kHz stereo audio
 and pass transcription checks.
 
-The default NPU profile continues to use V1 for Stage0. Historical vLLM
+The default NPU profile uses the Ascend AR worker for Stage 0. Historical vLLM
 v0.32.0 validation and benchmark results, including the V1 graph-mode
 comparison, are recorded in the
 [PR evidence](https://github.com/vllm-project/vllm-omni/pull/9953#issuecomment-6676396983).
@@ -279,16 +279,21 @@ not an execution cap. Pending outputs retire before waiting; cancellation
 and input notifications keep their scheduler bookkeeping. Set the wait to
 `0` in a custom deployment to disable coalescing.
 
-Two Talker HF overrides reduce CPU and sampler work:
+The Local Talker accepts three HF overrides:
 
-- `mrv2_batch_prefill: true` reuses the batch's text embeddings and combines
+- `local_batch_prefill: true` reuses the batch's text embeddings and combines
   CPU reference-code slices and positions into one pinned upload. Host
   staging is reused only after the upload event completes.
-- `mrv2_direct_tokens: true` returns the determined text token after the
+- `local_direct_tokens: true` returns the determined text token after the
   Local audio/stop decision, avoiding a full text-vocabulary sampling pass.
   Audio-code and binary-stop sampling retain their original algorithm;
   requests needing distribution metadata or token constraints use the normal
   sampler.
+- `local_eager_mtp: true` finishes residual codebooks in the same step as
+  the first codebook sample.
+
+Existing checkpoints and custom overrides may use the former `mrv2_batch_prefill`,
+`mrv2_direct_tokens` and `mrv2_eager_mtp` names.
 
 When editing a stage's `hf_overrides`, retain the other required entries:
 deployment inheritance replaces this mapping as a whole. Measure first-packet

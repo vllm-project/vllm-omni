@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""CUDA MRV2 integration coverage for Voxtral TTS."""
+"""CUDA streaming integration coverage for Voxtral TTS."""
 
 import os
 
@@ -29,7 +29,7 @@ pytestmark = [
 
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
-def test_voxtral_tts_mrv2_long_stream_completes(omni_server, online_client) -> None:
+def test_voxtral_tts_long_stream_completes(omni_server, online_client) -> None:
     text = " ".join(["Voxtral should read every sentence clearly and naturally."] * 12)
     online_client.send_audio_speech_request(
         {
@@ -47,7 +47,7 @@ def test_voxtral_tts_mrv2_long_stream_completes(omni_server, online_client) -> N
 
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
-def test_voxtral_tts_mrv2_abort_then_followup_succeeds(omni_server, openai_client) -> None:
+def test_voxtral_tts_abort_then_followup_succeeds(omni_server, openai_client) -> None:
     import requests
 
     url = f"{openai_client.base_url.rstrip('/')}/v1/audio/speech"
@@ -85,7 +85,7 @@ def test_voxtral_tts_mrv2_abort_then_followup_succeeds(omni_server, openai_clien
 
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
-def test_voxtral_tts_mrv2_concurrent_requests_keep_audio(omni_server, openai_client) -> None:
+def test_voxtral_tts_concurrent_requests_keep_audio(omni_server, openai_client) -> None:
     import concurrent.futures
 
     import requests

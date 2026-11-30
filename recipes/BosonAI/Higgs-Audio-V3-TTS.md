@@ -115,7 +115,7 @@ python examples/online_serving/text_to_speech/higgs_audio_v3/batch_speech_client
     - CUDA streaming uses 25-frame chunks with 8-frame left context and an 8-frame first chunk (~320 ms of audio).
     - Non-CUDA overrides preserve eager execution and the earlier streaming
       geometry, use V2 with async scheduling, and disable the six CUDA-tuned
-      `audio_mrv2_*` optimizations. ROCm, NPU, XPU, and MUSA are not supported
+      Talker optimizations. ROCm, NPU, XPU, and MUSA are not supported
       on this vLLM 0.34 head; these overrides are retained only for
       configuration/test coverage until platform-specific quality and
       performance validation is available.

@@ -1083,7 +1083,7 @@ def test_rejected_rows_trim_latent_and_ledger_together_and_spare_prefill(monkeyp
 
 @pytest.mark.cpu
 def test_finalized_full_payload_latent_ledger_is_accumulated_once(monkeypatch):
-    from tests.engine.test_output_processor_mrv2_text import (
+    from tests.engine.test_output_processor_text_and_payload import (
         _Detokenizer,
         _make_processor,
         _rehydrated_output,

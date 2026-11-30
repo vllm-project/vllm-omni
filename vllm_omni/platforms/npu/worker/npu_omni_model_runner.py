@@ -461,8 +461,8 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
             and input_batch.num_reqs == 1
             and 2 <= input_batch.num_tokens <= 32
         ):
-            infos = model_inputs.get("model_intermediate_buffer") or ()
-            if len(infos) == 1 and isinstance(infos[0], dict):
+            infos = model_inputs.get("model_intermediate_buffer")
+            if infos is not None and len(infos) == 1 and isinstance(infos[0], dict):
                 duplex = infos[0].get("duplex")
                 use_eager = not infos[0].get("native_duplex") and not (
                     isinstance(duplex, dict) and duplex.get("data_plane") is True

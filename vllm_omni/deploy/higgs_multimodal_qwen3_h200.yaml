@@ -1,4 +1,4 @@
-# Higgs v3 Model Runner V2 streaming profile, validated on one H200.
+# Higgs v3 streaming profile, validated on one H200.
 # Select an available physical GPU with CUDA_VISIBLE_DEVICES before launch.
 # First audio: 8 frames (320 ms); following chunks: 25 frames (1 s).
 # Codec graph windows are exact: 8 first frames, 25 + 8 left context.
@@ -71,12 +71,12 @@ stages:
   hf_overrides:
     audio_async_prompt_mode: true
     audio_async_payload: true
-    audio_mrv2_static_inputs: true
-    audio_mrv2_slot_parameters: true
-    audio_mrv2_direct_payload: true
-    audio_mrv2_sample_graph_buckets: true
-    audio_mrv2_async_state_indices: true
-    audio_mrv2_fused_state: true
+    audio_static_inputs: true
+    audio_slot_parameters: true
+    audio_direct_payload: true
+    audio_sample_graph_buckets: true
+    audio_async_state_indices: true
+    audio_fused_state: true
 - stage_id: 1
   max_num_seqs: 64
   gpu_memory_utilization: 0.25

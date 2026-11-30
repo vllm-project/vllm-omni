@@ -248,10 +248,12 @@ def _make_mrv2_data_plane_with_indextts():
     plane._next_stage_id = "1"
     plane.is_data_transfer_rank = lambda: True
     plane._return_stage_payload = lambda *_a, **_kw: False
-    plane._enqueue_chunk_payload = lambda req, payload, **_kw: (
-        sent_packets.append((req.external_req_id, payload)) is None,
-        None,
-    )
+
+    def enqueue(req, payload, **_kw):
+        sent_packets.append((req.external_req_id, payload))
+        return True, None
+
+    plane._enqueue_chunk_payload = enqueue
     plane.cleanup_finished_request = cleaned_reqs.append
     plane.get_omni_connector_output = lambda: None
     return plane, sent_packets, cleaned_reqs
@@ -925,7 +927,7 @@ def test_mrv2_batched_decode_preprocess_and_postprocess_match_serial(use_gpt_lat
     batch_size = 3
     input_ids = torch.tensor([7, 19, 41], dtype=torch.long)
     prev_latents = [torch.randn(1, HIDDEN) for _ in range(batch_size)]
-    req_infos = [
+    req_infos: list[dict[str, Any]] = [
         {
             "req_id": f"req-{i}",
             "meta": {

@@ -355,6 +355,7 @@ def test_partial_audio_emits_on_sampled_stop(monkeypatch: pytest.MonkeyPatch) ->
     assert _audio_output(state, [1, 0], [0, 0]) == [None, None]
     output = _audio_output(state, [1, 0], [0, 1])
     assert output[0] is None
+    assert output[1] is not None
     assert output[1]["model_outputs"].tolist() == list(range(17))
     assert model._audio_queue == []
 
@@ -374,11 +375,14 @@ def test_full_chunk_emits_and_then_accumulates_next_chunk(monkeypatch: pytest.Mo
     model.make_omni_output(torch.zeros(2, 4))
     output = _audio_output(state, [1, 0], [0, 0])
     assert output[0] is None
+    assert output[1] is not None
     assert output[1]["model_outputs"].tolist() == list(range(64))
     assert state.audio_output_lengths[0] == 0
     model._audio_queue = [("first", torch.tensor([7.0, 8.0]))]
     model.make_omni_output(torch.zeros(2, 4))
-    assert _audio_output(state, [1, 0], [0, 1])[1]["model_outputs"].tolist() == [7.0, 8.0]
+    tail = _audio_output(state, [1, 0], [0, 1])[1]
+    assert tail is not None
+    assert tail["model_outputs"].tolist() == [7.0, 8.0]
 
 
 def test_length_limit_flushes_partial_chunk(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -389,7 +393,9 @@ def test_length_limit_flushes_partial_chunk(monkeypatch: pytest.MonkeyPatch) -> 
     model._audio_queue = [("first", torch.tensor([2.0, 3.0]))]
     model._last_audio_output_req_ids = ["first"]
     model.make_omni_output(torch.zeros(1, 4))
-    assert _audio_output(state, [0], [0], max_seq_len=2)[0]["model_outputs"].tolist() == [2.0, 3.0]
+    tail = _audio_output(state, [0], [0], max_seq_len=2)[0]
+    assert tail is not None
+    assert tail["model_outputs"].tolist() == [2.0, 3.0]
 
 
 @pytest.mark.parametrize(
@@ -534,7 +540,9 @@ def test_partial_chunk_follows_request_to_new_slot_after_preemption(monkeypatch:
     state.add_request(1, SimpleNamespace(req_id="first"))
     model._audio_queue = [("first", torch.arange(32, 64, dtype=torch.float32))]
     model.make_omni_output(torch.zeros(1, 4))
-    assert _audio_output(state, [1], [0])[0]["model_outputs"].tolist() == list(range(64))
+    resumed = _audio_output(state, [1], [0])[0]
+    assert resumed is not None
+    assert resumed["model_outputs"].tolist() == list(range(64))
 
 
 @pytest.mark.parametrize(
@@ -783,7 +791,7 @@ def test_voice_clone_individual_encode_and_batched_embeddings_match_individual(m
     model._pending_requests = []
     model._tts = tts
     model.config.bos_token_id = 1
-    speaker_cache = {}
+    speaker_cache: dict[tuple[str, str, int], dict[str, torch.Tensor]] = {}
     model._speaker_cache = SimpleNamespace(
         make_cache_key=lambda name, *, model_type, created_at: (name, model_type, created_at),
         get=speaker_cache.get,

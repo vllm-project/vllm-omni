@@ -138,7 +138,7 @@ def test_mrv2_thinker_keeps_native_multimodal_embeddings_and_raw_ids(mocker):
 def test_turn_prefix_hit_restores_latent_ledger_before_talker(mocker, monkeypatch, async_chunk, shared_tokens):
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
-    from tests.core.test_prefix_cache_mrv2 import input_batch, sched_output
+    from tests.core.test_prefix_cache_block_ledger import input_batch, sched_output
     from tests.worker_v2.test_omni_ar_model_runner import _async_output
     from vllm_omni.core.prefix_cache.adapter import PrefixCacheSchedulerAdapter
     from vllm_omni.core.prefix_cache.group_view import MRv2FullAttentionGroupView
@@ -330,7 +330,7 @@ def test_mrv2_turn_thinker_retains_native_multimodal_path(mocker):
 
 
 def test_mrv2_thinker_custom_sampler_and_lifecycle(mocker):
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.mrv2_sampling import (
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import (
         MiniCPMO45DuplexSampler,
     )
     from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
@@ -411,7 +411,7 @@ def test_mrv2_staged_duplex_prefill_preserves_explicit_reply(mocker, final, expl
     assert update["duplex"]["duplex_explicit_reply"] is explicit
 
 
-def test_mrv2_duplex_thinker_batches_prefill_appends(mocker):
+def test_duplex_thinker_batches_prefill_appends(mocker):
     """MRv2 hands its prefill rows to the cross-session ``preprocess_batch``."""
     model = _model(mocker, session="duplex")
     batch = mocker.patch.object(model, "preprocess_batch")

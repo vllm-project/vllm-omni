@@ -1,12 +1,10 @@
-# MiniCPM-o 4.5 MRv2 profiles
+# MiniCPM-o 4.5 turn-mode performance
 
-The default `minicpmo_4_5.yaml` selects MRv2 for all three stages on CUDA,
-ROCm and NPU. CUDA additionally selects FlashAttention for the Talker. All
+The default `minicpmo_4_5.yaml` uses the native runner for all three stages.
+CUDA selects FlashAttention for the Talker. All
 three duplex stages keep `async_chunk: true`. CUDA turn serving sends the
 completed Thinker payload to the Talker. Turn profiles inherit Thinker ngram
-speculation and disabled prefix caching. XPU and MUSA retain the deferred V1
-default and are rejected by vLLM 0.34 rather than being implicitly qualified
-for V2. MRv2 can restore cached Thinker outputs when an
+speculation and disabled prefix caching. XPU and MUSA remain unqualified. The Thinker can restore cached outputs when an
 overlay disables speculation and enables caching. MRv2 restores `latent`,
 `latent_input_ids` and `latent_positions` together. Duplex profiles keep
 caching disabled for their mutable KV window.
@@ -170,7 +168,6 @@ layers use the Thinker MRv2 auxiliary-hidden-state interface.
 CUDA turn sessions support DSpark with greedy text and speech output. Ascend
 MRv2 also supports DSpark for ordinary chat, including chat served by a duplex
 deployment. Native duplex requests keep their own sampler and skip drafts.
-ROCm uses MRv2. XPU and MUSA retain the deferred V1 default.
 Greedy text can differ from decoding without drafts at near-tied tokens.
 
 The default single-card and two-card Ascend YAMLs use synchronous MRv2

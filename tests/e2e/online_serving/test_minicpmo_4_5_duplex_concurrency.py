@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Real-weight duplex concurrency guard for CUDA and ROCm MRv2 defaults."""
+"""Real-weight duplex concurrency guard for the default CUDA and ROCm profiles."""
 
 import asyncio
 import base64
@@ -211,7 +211,7 @@ def _recalls_own_secret(transcript: str, secret: str, session_secrets: tuple[str
 
 
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("omni_server", [pytest.param(_SERVER, id="mrv2-real-weights")], indirect=True)
+@pytest.mark.parametrize("omni_server", [pytest.param(_SERVER, id="real-weights")], indirect=True)
 @pytest.mark.parametrize(
     "cancel,sessions,interruptions",
     [
@@ -220,7 +220,7 @@ def _recalls_own_secret(transcript: str, secret: str, session_secrets: tuple[str
         ("response.cancel", 1, 2),
     ],
 )
-def test_mrv2_duplex_immediate_recall_after_interrupt(
+def test_duplex_immediate_recall_after_interrupt(
     omni_server, tmp_path: Path, cancel: str, sessions: int, interruptions: int
 ):
     secrets = ("robin", "squirrel")[:sessions]
@@ -272,15 +272,13 @@ def test_thinker_only_recall_after_interrupted_continuation(omni_server, tmp_pat
     assert _recalls_own_secret(transcript, "robin", ("robin",)), transcript
 
 
-# ``minicpmo_4_5.yaml`` resolves all three stages to MRv2 on CUDA and ROCm.
-# The AMD READY lane executes the resolver contract before selecting these
-# real-weight cases.
+# The AMD READY lane checks the resolved stage configuration before running these real-weight cases.
 
 
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("omni_server", [pytest.param(_SERVER, id="mrv2-real-weights")], indirect=True)
+@pytest.mark.parametrize("omni_server", [pytest.param(_SERVER, id="real-weights")], indirect=True)
 @pytest.mark.parametrize("sessions", [1, 2, 4])
-def test_mrv2_duplex_overlapping_turns(omni_server, tmp_path: Path, sessions: int):
+def test_duplex_overlapping_turns(omni_server, tmp_path: Path, sessions: int):
     args = multi_session_args(
         omni_server=omni_server,
         input_wav=validated_input_wav(),
@@ -315,8 +313,8 @@ def test_mrv2_duplex_overlapping_turns(omni_server, tmp_path: Path, sessions: in
 
 
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("omni_server", [pytest.param(_SERVER, id="mrv2-real-weights")], indirect=True)
-def test_mrv2_duplex_new_session_during_long_response(omni_server):
+@pytest.mark.parametrize("omni_server", [pytest.param(_SERVER, id="real-weights")], indirect=True)
+def test_duplex_new_session_during_long_response(omni_server):
     # Unequal prompts and a delayed second session prevent identical clients
     # from advancing in lockstep and hiding shared condition-state bugs.
     ref_audio = resolve_ref_audio()
@@ -347,8 +345,8 @@ def test_mrv2_duplex_new_session_during_long_response(omni_server):
 
 
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("omni_server", [pytest.param(_SERVER, id="mrv2-real-weights")], indirect=True)
-def test_mrv2_duplex_server_answers_image_chat_from_the_image(omni_server, openai_client):
+@pytest.mark.parametrize("omni_server", [pytest.param(_SERVER, id="real-weights")], indirect=True)
+def test_duplex_server_answers_image_chat_from_the_image(omni_server, openai_client):
     """The duplex Thinker also serves /v1/chat/completions: its image features must reach the prompt."""
     import base64
     import io

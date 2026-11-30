@@ -7,7 +7,7 @@ from vllm.v1.worker.workspace import init_workspace_manager
 from vllm_omni.platforms.npu.ascend_warmup_patch import apply_ascend_warmup_patch
 from vllm_omni.platforms.npu.minicpmo_shared_kv import install_minicpmo_shared_kv
 from vllm_omni.platforms.npu.worker.base import OmniNPUWorkerBase
-from vllm_omni.platforms.npu.worker.npu_omni_v2_model_runner import NPUOmniARModelRunner
+from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniARModelRunner
 from vllm_omni.worker.mixins import OmniWorkerMixin
 
 logger = init_logger(__name__)

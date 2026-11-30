@@ -183,7 +183,7 @@ class StageSharingHost:
                     raise ValueError("sharing provider must be an AR EngineCore stage")
                 parallel = config.parallel_config
                 if not config.model_config.use_v2_model_runner:
-                    raise ValueError("weight sharing requires model_runner: v2")
+                    raise ValueError("weight sharing requires the native model runner")
                 if parallel.distributed_executor_backend != "mp":
                     raise ValueError("sharing requires the AR multiprocessing executor")
                 if (

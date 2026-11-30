@@ -1436,10 +1436,7 @@ def validate_native_mrv2_session(deploy: DeployConfig, ps: StagePipelineConfig) 
     if deploy.session_mode == "duplex" and ps.supports_duplex_mrv2:
         return
     if deploy.session_mode != "turn":
-        raise ValueError(
-            f"stage {ps.stage_id}: model_runner v2 supports session_mode 'turn' only, got "
-            f"{deploy.session_mode!r}; this stage does not support streaming sessions with Model Runner V2."
-        )
+        raise ValueError(f"stage {ps.stage_id} supports session_mode 'turn' only, got {deploy.session_mode!r}")
 
 
 def resolve_stage_async_chunk(deploy: DeployConfig, stage: StageDeployConfig | None) -> bool:

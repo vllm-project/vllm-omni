@@ -45,7 +45,7 @@ vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
   --deploy-config vllm_omni/deploy/minicpmo_4_5_turn.yaml
 ```
 
-See the [performance contract](../../docs/design/minicpm_o45_mrv2_performance.md#seed-tts-experimental-optimization-bundle)
+See the [performance contract](../../docs/design/minicpm_o45_turn_performance.md#seed-tts-experimental-optimization-bundle)
 for controls and performance-evidence limits. CPU background
 reference extraction remains disabled because it regressed the C16 screen.
 
@@ -115,7 +115,7 @@ number of blocks as the Thinker KV pool, with no independent block limit.
 It stores hidden states, `latent`, token ids and positions. Temporary GPU rows
 awaiting a host copy use a 512 MiB flush threshold, not a hard allocation cap.
 The H200 turn profile's 4 GiB Talker KV reservation does not budget these buffers.
-See [cache memory sizing](../../docs/design/minicpm_o45_mrv2_performance.md#turn-prefix-cache-memory)
+See [cache memory sizing](../../docs/design/minicpm_o45_turn_performance.md#turn-prefix-cache-memory)
 before enabling large Thinker KV pools or increasing concurrency.
 
 ### Migration from the fused deployment

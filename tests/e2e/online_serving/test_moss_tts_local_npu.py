@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""E2E online tests for MOSS-TTS Local 1.5 on Ascend NPU with both stages on MRV2.
+"""E2E online tests for MOSS-TTS Local 1.5 on Ascend NPU.
 
 Uses the default ``moss_tts_local.yaml`` profile with codec graphs
 through /v1/audio/speech. The reference audio is inlined as a base64
@@ -34,7 +34,7 @@ tts_server_params = [
             server_args=["--disable-log-stats"],
             stage_init_timeout=1200,
         ),
-        id="moss_tts_local_npu_mrv2",
+        id="moss_tts_local_npu",
     )
 ]
 
@@ -64,7 +64,7 @@ def _request_config(omni_server, *, run_level: str = "full_model", **overrides) 
 @hardware_test(res={"npu": "A3"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
 def test_text_to_audio_001(omni_server, openai_client, run_level: str) -> None:
-    """Non-streaming WAV with both stages on MRV2.
+    """Non-streaming WAV through both stages.
 
     Deploy Setting: moss_tts_local.yaml
     Input Modal: text + reference audio

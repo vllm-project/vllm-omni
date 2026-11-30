@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Model Runner V2 sampler of MiniCPM-o 4.5's Talker on CUDA. The CPU cases are
-in ``test_talker_mrv2.py``."""
+in ``test_minicpmo_talker_output.py``."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import torch
 
 from tests.helpers.mark import hardware_test
 from tests.model_executor.models.minicpmo_4_5.helpers import reference_codec_penalty
-from tests.model_executor.models.minicpmo_4_5.test_talker_mrv2 import _talker
+from tests.model_executor.models.minicpmo_4_5.test_minicpmo_talker_output import _talker
 
 pytestmark = [pytest.mark.core_model]
 

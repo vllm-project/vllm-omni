@@ -781,13 +781,14 @@ def test_source_file_dependencies_list_of_keys_concatenates() -> None:
 @pytest.mark.parametrize(
     "changed_file,expected_keys",
     [
-        ("vllm_omni/worker_v2/output_snapshot.py", {"ready"}),
-        ("vllm_omni/outputs/output_processor.py", {"ready"}),
+        ("vllm_omni/worker_v2/output_snapshot.py", {"ready", "merge"}),
+        ("vllm_omni/outputs/output_processor.py", {"ready", "merge"}),
+        ("tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py", {"ready"}),
         ("tests/worker_v2/test_omni_model_runner.py", {"ready"}),
         ("vllm_omni/outputs/duplex.py", {"ready", "merge"}),
     ],
 )
-def test_minicpmo_mrv2_dependencies_do_not_expand_shared_duplex_jobs(changed_file, expected_keys):
+def test_minicpmo_duplex_jobs_track_their_runtime_and_tests(changed_file, expected_keys):
     steps = []
     for key, path in [("ready", CUDA_READY_YAML), ("merge", Path(".buildkite/cuda/test-merge.yml"))]:
         doc = yaml.safe_load(path.read_text())

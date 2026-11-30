@@ -1,4 +1,4 @@
-# Qwen3-Omni MRv2 performance
+# Qwen3-Omni streaming performance
 
 The default `qwen3_omni_moe.yaml` includes the streaming codec tuning: one-frame
 first audio on eligible CUDA Talkers, a `[1, 2, 4, 8, 16, 25]` chunk ramp,

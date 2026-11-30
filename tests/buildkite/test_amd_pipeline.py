@@ -4248,8 +4248,7 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
         assert "vllm_omni/metrics/utils.py" in dependency_paths
         assert "vllm_omni/outputs/" in dependency_paths
         if dependency == "tts_breeze_tts2_weekly":
-            # This focused ROCm key excludes CUDA-specific MRv2 dependency paths.
-            assert not any(path.startswith("vllm_omni/worker_v2/") for path in dependency_paths)
+            assert "vllm_omni/worker_v2/" in dependency_paths
 
         for pipeline_path in (AMD_READY_PIPELINE, AMD_MERGE_PIPELINE, AMD_NIGHTLY_PIPELINE):
             assert label not in pipeline_path.read_text(encoding="utf-8")
@@ -5874,7 +5873,7 @@ def test_minicpmo_ready_jobs_select_marked_core_model_nodes() -> None:
         run_level = "advanced_model" if label == "ROCm · MiniCPM-o 4.5 Duplex Coverage" else "core_model"
         assert f"--run-level {run_level}" in command
         assert command.count("--shard-id=0 --num-shards=1") == 2
-        assert "test_minicpmo_4_5_duplex_mrv2.py" not in command
+        assert "test_minicpmo_4_5_duplex_concurrency.py" not in command
         assert "test_minicpmo_4_5_ready.json" not in command
         assert "test_minicpmo_4_5_duplex_expansion.py" not in command
         assert junit_message in command
@@ -5940,7 +5939,7 @@ def test_minicpmo_merge_jobs_repeat_the_ready_nodes() -> None:
         assert "--run-level advanced_model" in command
         assert "--run-level core_model" not in command
         assert _MINICPMO_READY_MARKER not in command
-        assert "test_minicpmo_4_5_duplex_mrv2.py" not in command
+        assert "test_minicpmo_4_5_duplex_concurrency.py" not in command
         assert "--junitxml=" in command
         for node in nodes:
             assert command.count(node) == 2
@@ -5953,7 +5952,7 @@ def test_minicpmo_merge_jobs_repeat_the_ready_nodes() -> None:
     assert _MINICPMO_READY_MARKER in command
     assert "--run-level core_model" in command
     assert "advanced_model" not in command
-    assert "test_minicpmo_4_5_duplex_mrv2.py" not in command
+    assert "test_minicpmo_4_5_duplex_concurrency.py" not in command
     for node in nodes:
         assert command.count(node) == 2
 

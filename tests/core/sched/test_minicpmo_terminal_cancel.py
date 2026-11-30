@@ -14,7 +14,7 @@ import pytest
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.request import RequestStatus
 
-from tests.core.sched.test_minicpmo_mrv2_terminal_row import _payload, _Request, _scheduler, _step
+from tests.core.sched.test_minicpmo_terminal_row import _payload, _Request, _scheduler, _step
 from vllm_omni.core.sched.omni_scheduler_mixin import OmniSchedulerMixin
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

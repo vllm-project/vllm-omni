@@ -16,6 +16,27 @@ from vllm_omni.config.stage_config import (
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize("model", ["higgs", "moss"])
+def test_legacy_talker_tuning_keys_round_trip_as_canonical_names(model):
+    from vllm_omni.model_executor.models.moss_tts.configuration_moss_tts import MossTTSLocalConfig
+    from vllm_omni.transformers_utils.configs.higgs_audio_v3 import HiggsAudioV3Config
+
+    config_cls = HiggsAudioV3Config if model == "higgs" else MossTTSLocalConfig
+    aliases = config_cls.attribute_map
+    legacy = dict.fromkeys(aliases, False)
+    canonical = dict.fromkeys(aliases.values(), True)
+    config = config_cls.from_dict(legacy)
+    assert all(getattr(config, name) is False for name in canonical)
+    config.update(canonical)
+    saved = config.to_dict()
+    assert all(saved[name] is True for name in canonical)
+    assert not legacy.keys() & saved.keys()
+    mixed = config_cls(**(canonical | legacy))
+    assert all(getattr(mixed, name) is True for name in canonical)
+    config.update(legacy)
+    assert all(getattr(config, name) is False for name in canonical)
+
+
 def test_selected_fields_merge_recursively_without_mutating_inputs():
     base = {"section": {"nested": {"a": 1, "b": 2}}, "replace": {"old": 1}}
     overlay = {"section": {"nested": {"b": 0}}, "replace": {"new": 2}}

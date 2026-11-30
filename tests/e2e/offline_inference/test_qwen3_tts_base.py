@@ -62,8 +62,8 @@ tts_server_params = [
     ),
     pytest.param(
         (MODEL, get_deploy_config_path("qwen3_tts.yaml")),
-        id="async_chunk_mrv2",
-        marks=pytest.mark.skipif(not current_platform.is_cuda(), reason="MRV2 validation is CUDA-only"),
+        id="async_chunk",
+        marks=pytest.mark.skipif(not current_platform.is_cuda(), reason="This async chunk profile is tested on CUDA"),
     ),
 ]
 

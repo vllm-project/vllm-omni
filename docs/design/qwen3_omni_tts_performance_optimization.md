@@ -773,14 +773,7 @@ Validate normal termination, ASR error and speaker similarity for the deployed
 model and workload rather than assuming byte-identical audio.
 
 This combination was exercised with Qwen3-TTS 1.7B CustomVoice and Base on
-Ascend 910B1. It does not qualify other Ascend SKUs or Model Runner V1. To use
-V1 on NPU, also set stage 0 `cudagraph_mode: PIECEWISE` in the NPU platform
-section of a copied deployment configuration. V1 full decode graphs can start
-and replay but exhaust generation limits: a matched short-input smoke test
-with `FULL_AND_PIECEWISE` reached the token ceiling, while `PIECEWISE` completed
-normally. The Talker now rejects NPU V1 full decode modes before loading
-weights. V1 `PIECEWISE`, `NONE` and eager execution remain available. This
-configuration check does not qualify V1 performance or audio quality.
+Ascend 910B1. The measurements apply to that SKU.
 
 ### NPU Model Runner V2 sampling inputs
 

@@ -1,7 +1,7 @@
 # Qwen3-Omni (and Qwen2.5-Omni)
 
 Code: `vllm_omni/model_executor/models/qwen3_omni/`. Recipe: `recipes/Qwen/Qwen3-Omni.md`.
-Design: `docs/design/qwen3_omni_mrv2_performance.md`,
+Design: `docs/design/qwen3_omni_streaming_performance.md`,
 `docs/design/qwen3_omni_tts_performance_optimization.md`.
 
 ## Stages

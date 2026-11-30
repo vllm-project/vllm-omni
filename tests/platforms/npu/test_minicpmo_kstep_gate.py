@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Gate tests for the MRv2 K-step frame loop (npu_omni_v2_model_runner).
+"""Gate tests for the MRv2 K-step frame loop (npu_omni_model_runner).
 
 The gate must separate benign declines (prefill steps, warmup/sizing batches,
 one-token decode rows) -- where a single forward is the correct path -- from
@@ -17,7 +17,7 @@ import pytest
 pytest.importorskip("vllm_ascend")
 
 from tests.helpers.mark import hardware_marks
-from vllm_omni.platforms.npu.worker import npu_omni_v2_model_runner as runner_mod
+from vllm_omni.platforms.npu.worker import npu_omni_model_runner as runner_mod
 
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
 

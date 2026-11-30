@@ -1,10 +1,10 @@
-# Opt-in single-H200 MRv2 profile, measured at client concurrency 32/64.
+# Opt-in single-H200 profile, measured at client concurrency 32/64.
 # Run all stages under NVIDIA MPS and warm representative shapes first.
 # Retains Triton MoE and native nucleus reductions, fusing only the final
 # sampling mask/Gumbel selection. cuDNN searches convolution algorithms
 # during warmup; short-KV attention and convolution selection change rounding.
 # This is not a claim of bitwise audio or universal P99/throughput improvement.
-# Evidence: docs/design/qwen3_omni_mrv2_performance.md
+# Evidence: docs/design/qwen3_omni_streaming_performance.md
 base_config: qwen3_omni_moe.yaml
 
 connectors:

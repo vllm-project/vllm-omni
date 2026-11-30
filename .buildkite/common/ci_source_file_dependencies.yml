@@ -347,8 +347,8 @@ x-qwen3-omni-evaluation: &qwen3_omni_evaluation
   - requirements/common.txt
   - .buildkite/common/ci_mirror_hardwares.yml
 
-# GPU V1 workers are shared by CUDA/ROCm; NPU has its own workers/runners.
-x-gpu-v1-workers: &gpu_v1_workers
+# Shared CUDA and ROCm workers.
+x-gpu-workers: &gpu_workers
   - vllm_omni/worker/base.py
   - vllm_omni/worker/encoder_cudagraph.py
   - vllm_omni/worker/gpu_ar_worker.py
@@ -807,7 +807,7 @@ source_file_dependencies:
     - tests/dfx/perf/tests/test_qwen3_omni_duplex_omni_duplex_eval.json
 
   # Shared by Qwen CUDA nightly jobs and the A3 DuplexEval job.
-  omni_v2_runtime:
+  omni_worker_runtime:
     - vllm_omni/core/prefix_cache/
     - vllm_omni/worker_v2/__init__.py
     - vllm_omni/worker_v2/delivery.py
@@ -831,7 +831,7 @@ source_file_dependencies:
 
   # Reusable platform dependencies, composed explicitly by each model job.
   ci_cuda:
-    - *gpu_v1_workers
+    - *gpu_workers
     - vllm_omni/platforms/cuda/platform.py
     - docker/Dockerfile.ci
     - docker/Dockerfile.ci.dockerignore
@@ -860,7 +860,7 @@ source_file_dependencies:
     - .buildkite/npu/test-npu-nightly.yml
 
   ci_rocm:
-    - *gpu_v1_workers
+    - *gpu_workers
     - vllm_omni/platforms/rocm/platform.py
     - vllm_omni/platforms/rocm/patch/
     - docker/Dockerfile.rocm
@@ -1032,7 +1032,7 @@ source_file_dependencies:
     - vllm_omni/core/sched/omni_ar_scheduler.py
     - vllm_omni/deploy/minicpmo_4_5_2gpu.yaml
     - vllm_omni/patch.py
-    - vllm_omni/platforms/npu/worker/npu_omni_v2_model_runner.py
+    - vllm_omni/platforms/npu/worker/npu_omni_model_runner.py
     - vllm_omni/worker_v2/ngram_adapter.py
 
   omni_minicpmo_4_5_doc:
@@ -1071,13 +1071,11 @@ source_file_dependencies:
     - tests/entrypoints/openai_api/test_duplex_api_server.py
     - tests/model_executor/models/minicpmo_4_5/duplex/
     - tests/protocol/
-
-  # Runner-specific paths supplement the shared duplex dependencies in CUDA
-  # ready without widening the V1 jobs that consume the shared key.
-  omni_minicpmo_4_5_duplex_mrv2_function:
     - vllm_omni/worker_v2/
     - vllm_omni/outputs/
-    - tests/e2e/online_serving/test_minicpmo_4_5_duplex_mrv2.py
+
+  omni_minicpmo_4_5_duplex_concurrency:
+    - tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py
     - tests/worker_v2/
 
   tts_kimi_audio_function:
@@ -1371,10 +1369,6 @@ source_file_dependencies:
     - vllm_omni/model_executor/models/breeze_tts_2/
     - vllm_omni/model_executor/stage_input_processors/breeze_tts_2.py
     - vllm_omni/outputs/
-
-  # MRv2 paths for the CUDA Breeze weekly step only. The ROCm step shares
-  # tts_breeze_tts2_weekly but still runs on V1.
-  tts_breeze_tts2_mrv2_weekly:
     - vllm_omni/worker_v2/
 
   tts_gepard_weekly:
@@ -1472,10 +1466,9 @@ source_file_dependencies:
   tts_drama_3_function:
     - *fish_omni
     - tests/e2e/online_serving/test_drama_3.py
-    # Stage 0 stays on Model Runner V2. A change there, or in the NPU runner
-    # that builds Ascend attention metadata, must run the Drama 3 jobs.
+    # Stage 0 uses the shared worker and the NPU runner builds its Ascend attention metadata.
     - vllm_omni/worker_v2/
-    - vllm_omni/platforms/npu/worker/npu_omni_v2_model_runner.py
+    - vllm_omni/platforms/npu/worker/npu_omni_model_runner.py
 
   # CosyVoice3 cross-request voice isolation (nightly TTS L4 step, listed next to
   # tts_qwen3_tts_function). Covers the model, its stage processor, the deploy
@@ -1503,8 +1496,8 @@ source_file_dependencies:
     - tests/assets/semantic_vad/complete.wav
     - tests/helpers/assertions.py
 
-  tts_moss_tts_local_npu_mrv2_function:
-    - tests/e2e/online_serving/test_moss_tts_local_npu_mrv2.py
+  tts_moss_tts_local_npu_function:
+    - tests/e2e/online_serving/test_moss_tts_local_npu.py
     - tests/platforms/npu/test_moss_tts_local_model_state.py
     - tests/helpers/client.py
     - tests/helpers/assertions.py
@@ -1513,9 +1506,9 @@ source_file_dependencies:
     - vllm_omni/model_executor/models/moss_tts/
     - vllm_omni/model_executor/stage_input_processors/moss_tts.py
     - vllm_omni/platforms/npu/models/moss_tts_local_model_state.py
-    - vllm_omni/platforms/npu/worker/npu_omni_v2_model_runner.py
+    - vllm_omni/platforms/npu/worker/npu_omni_model_runner.py
     - vllm_omni/platforms/npu/worker/npu_generation_worker.py
-    - vllm_omni/platforms/npu/worker/npu_generation_model_runner_v2.py
+    - vllm_omni/platforms/npu/worker/npu_generation_model_runner.py
     - vllm_omni/platforms/npu/models/moss_tts_streaming_decode_wrapper.py
     - vllm_omni/platforms/npu/graph_tools.py
     - vllm_omni/worker_v2/

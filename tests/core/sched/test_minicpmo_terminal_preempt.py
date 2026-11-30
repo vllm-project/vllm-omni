@@ -14,8 +14,8 @@ import torch
 from vllm.v1.request import RequestStatus
 
 import vllm_omni.core.sched.omni_ar_scheduler as ar_sched_mod
-from tests.core.sched.test_minicpmo_mrv2_terminal_cancel import _book_terminal_forward, _cancellable
-from tests.core.sched.test_minicpmo_mrv2_terminal_row import _step, _StepCompleteError
+from tests.core.sched.test_minicpmo_terminal_cancel import _book_terminal_forward, _cancellable
+from tests.core.sched.test_minicpmo_terminal_row import _step, _StepCompleteError
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -186,7 +186,7 @@ def test_overlapping_recompute_publishes_the_recomputed_final_row():
     """
     from vllm.v1.engine import FinishReason
 
-    from tests.core.sched.test_minicpmo_mrv2_terminal_prefix_hit import (
+    from tests.core.sched.test_minicpmo_terminal_prefix_hit import (
         DRAFT_ID,
         FINAL,
         NUM_BLOCKS,

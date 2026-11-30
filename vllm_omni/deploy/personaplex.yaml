@@ -1,4 +1,4 @@
-# CUDA Model Runner V2 profile; requires duplex mode and async_chunk.
+# CUDA deployment requires duplex mode and async_chunk.
 # PersonaPlex deploy: talker -> code2wav (Mimi) via shared-memory chunk streaming.
 #
 # PersonaPlex is a Moshi finetune (full-duplex S2S), served offline as a 2-stage

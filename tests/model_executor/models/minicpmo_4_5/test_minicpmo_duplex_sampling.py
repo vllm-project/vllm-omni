@@ -10,7 +10,7 @@ from vllm.sampling_params import SamplingParams
 from tests.helpers.device import DEVICE_MODULE, DEVICE_TYPE
 from tests.helpers.mark import hardware_test
 from vllm_omni.model_executor.duplex_sampling import DuplexSamplingHelper
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.mrv2_sampling import (
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import (
     MiniCPMO45DuplexSampler,
     _sampling_context,
 )

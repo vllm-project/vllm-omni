@@ -33,7 +33,7 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
     return config, merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)
 
 
-def test_duplex_mrv2_cuda_profile(monkeypatch) -> None:
+def test_duplex_cuda_profile(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "cuda")
     assert config.session_mode == "duplex"
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
@@ -49,7 +49,7 @@ def test_duplex_mrv2_cuda_profile(monkeypatch) -> None:
     assert stages[1].yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
 
 
-def test_duplex_mrv2_rocm_profile_preserves_shared_contract(monkeypatch) -> None:
+def test_duplex_rocm_profile_preserves_shared_contract(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "rocm")
     assert config.session_mode == "duplex"
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]

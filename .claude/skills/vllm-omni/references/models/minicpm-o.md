@@ -2,7 +2,7 @@
 
 Code: `vllm_omni/model_executor/models/minicpmo_4_5/`. Recipe:
 `recipes/OpenBMB/MiniCPM-o-4_5.md`. Design:
-`docs/design/minicpm_o45_mrv2_performance.md`,
+`docs/design/minicpm_o45_turn_performance.md`,
 `docs/design/minicpmo_encoder_cuda_graph.md`, `docs/design/fullduplex.md`.
 
 ## Stages

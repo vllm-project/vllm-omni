@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Ming-3.0-audio-flash: audio understanding plus optional speech output.
 #
-# Concurrent serving on 2x H200 with CUDA Model Runner V2. The TP=2 Thinker
+# Concurrent serving on 2x H200. The TP=2 Thinker
 # shares GPU 1 with the batched Talker; both stages schedule up to 32 requests.
 # Use the ASR or thinker-only profiles when speech output is not needed.
 pipeline: bailing_moe_v3_audio

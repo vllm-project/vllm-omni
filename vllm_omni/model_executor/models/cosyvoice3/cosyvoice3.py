@@ -900,7 +900,7 @@ class CosyVoice3Model(
             if vllm_config.model_config.model_stage != "cosyvoice3_talker":
                 raise ValueError("CosyVoice3 DSpark must be configured on the Talker stage only")
             if not getattr(vllm_config.model_config, "use_v2_model_runner", True):
-                raise ValueError("CosyVoice3 DSpark requires model_runner: v2")
+                raise ValueError("CosyVoice3 DSpark requires the native model runner")
             if vllm_config.parallel_config.tensor_parallel_size != 1:
                 raise ValueError("CosyVoice3 DSpark currently supports one GPU (TP=1)")
             draft_config = self._dspark_config.draft_model_config.hf_config

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 # Copyright 2026 OpenMOSS and the vLLM-Omni team. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -247,6 +250,11 @@ class MossTTSLocalConfig(PretrainedConfig):
     """
 
     model_type = "moss_tts_local"
+    attribute_map = {
+        "mrv2_batch_prefill": "local_batch_prefill",
+        "mrv2_direct_tokens": "local_direct_tokens",
+        "mrv2_eager_mtp": "local_eager_mtp",
+    }
 
     def __init__(
         self,
@@ -283,6 +291,8 @@ class MossTTSLocalConfig(PretrainedConfig):
         else:
             self.gpt2_config = gpt2_config
 
+        for legacy, canonical in self.attribute_map.items():
+            kwargs.setdefault(canonical, kwargs.pop(legacy, False))
         super().__init__(pad_token_id=pad_token_id, **kwargs)
 
         self.n_vq = n_vq

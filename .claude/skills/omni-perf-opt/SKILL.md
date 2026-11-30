@@ -196,8 +196,8 @@ Isolation: [metric that stayed unchanged, isolating the gain to <stage>]
 - `.claude/skills/vllm-omni/references/models/qwen3-omni.md`,
   `.claude/skills/vllm-omni/references/models/minicpm-o.md`: model profiles
 - `docs/design/qwen3_omni_tts_performance_optimization.md`,
-  `docs/design/qwen3_omni_mrv2_performance.md`,
-  `docs/design/minicpm_o45_mrv2_performance.md`: design evidence
+  `docs/design/qwen3_omni_streaming_performance.md`,
+  `docs/design/minicpm_o45_turn_performance.md`: design evidence
 - `docs/contributing/profiling.md` (sections on Omni AR/TTS stages and the
   orchestrator monitor), `docs/contributing/metrics.md`
 - `.claude/skills/review-pr/references/checks/perf-verification.md`: what

@@ -96,6 +96,14 @@ class HiggsAudioV3Config(PretrainedConfig):
 
     model_type: str = "higgs_multimodal_qwen3"
     is_composition = True
+    attribute_map = {
+        "audio_mrv2_static_inputs": "audio_static_inputs",
+        "audio_mrv2_slot_parameters": "audio_slot_parameters",
+        "audio_mrv2_direct_payload": "audio_direct_payload",
+        "audio_mrv2_sample_graph_buckets": "audio_sample_graph_buckets",
+        "audio_mrv2_async_state_indices": "audio_async_state_indices",
+        "audio_mrv2_fused_state": "audio_fused_state",
+    }
 
     def __init__(
         self,
@@ -118,12 +126,12 @@ class HiggsAudioV3Config(PretrainedConfig):
         codec_cuda_graph: bool | None = None,
         audio_async_prompt_mode: bool | None = None,
         audio_async_payload: bool | None = None,
-        audio_mrv2_static_inputs: bool | None = None,
-        audio_mrv2_slot_parameters: bool | None = None,
-        audio_mrv2_direct_payload: bool | None = None,
-        audio_mrv2_sample_graph_buckets: bool | None = None,
-        audio_mrv2_async_state_indices: bool | None = None,
-        audio_mrv2_fused_state: bool | None = None,
+        audio_static_inputs: bool | None = None,
+        audio_slot_parameters: bool | None = None,
+        audio_direct_payload: bool | None = None,
+        audio_sample_graph_buckets: bool | None = None,
+        audio_async_state_indices: bool | None = None,
+        audio_fused_state: bool | None = None,
         **kwargs: Any,
     ) -> None:
         # Legacy perf knob removed: Higgs v3 scheduler tokens now come from
@@ -165,13 +173,17 @@ class HiggsAudioV3Config(PretrainedConfig):
         # Unset MRV2 options default to enabled at model initialization.
         self.audio_async_prompt_mode = audio_async_prompt_mode
         self.audio_async_payload = audio_async_payload
-        self.audio_mrv2_static_inputs = audio_mrv2_static_inputs
-        self.audio_mrv2_slot_parameters = audio_mrv2_slot_parameters
-        self.audio_mrv2_direct_payload = audio_mrv2_direct_payload
-        self.audio_mrv2_sample_graph_buckets = audio_mrv2_sample_graph_buckets
-        self.audio_mrv2_async_state_indices = audio_mrv2_async_state_indices
-        self.audio_mrv2_fused_state = audio_mrv2_fused_state
+        self.audio_static_inputs = audio_static_inputs
+        self.audio_slot_parameters = audio_slot_parameters
+        self.audio_direct_payload = audio_direct_payload
+        self.audio_sample_graph_buckets = audio_sample_graph_buckets
+        self.audio_async_state_indices = audio_async_state_indices
+        self.audio_fused_state = audio_fused_state
 
+        # Canonical overrides take precedence over names from older checkpoints.
+        for legacy, canonical in self.attribute_map.items():
+            if getattr(self, canonical) is not None:
+                kwargs.pop(legacy, None)
         super().__init__(**kwargs)
 
     def resolve_graph_defaults(self) -> tuple[bool, bool]:
@@ -187,7 +199,7 @@ class HiggsAudioV3Config(PretrainedConfig):
         for name in _MRV2_FLAG_FIELDS:
             explicit = getattr(self, name)
             if explicit is False and name in _MRV2_STRUCTURAL_FLAGS:
-                raise ValueError(f"{name} cannot be disabled: the Higgs v3 V2 sampler requires it")
+                raise ValueError(f"{name} cannot be disabled: the Higgs v3 sampler requires it")
             resolved[name] = True if explicit is None else bool(explicit)
         return HiggsMrv2Options(**resolved)
 

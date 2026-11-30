@@ -3294,7 +3294,7 @@ def test_async_chunk_auto_disabled_without_processor():
     assert not deploy.async_chunk
 
 
-def test_mrv2_duplex_session_validation():
+def test_duplex_session_validation():
     from vllm_omni.config.stage_config import validate_native_mrv2_session
 
     ps = StagePipelineConfig(

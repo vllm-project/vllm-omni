@@ -3364,12 +3364,12 @@ class TestPlatformOverrides:
             assert "hf_overrides" not in deploy.stages[1].engine_extras, platform
             flags = stage0.engine_extras["hf_overrides"]
             for name in (
-                "audio_mrv2_static_inputs",
-                "audio_mrv2_slot_parameters",
-                "audio_mrv2_direct_payload",
-                "audio_mrv2_sample_graph_buckets",
-                "audio_mrv2_async_state_indices",
-                "audio_mrv2_fused_state",
+                "audio_static_inputs",
+                "audio_slot_parameters",
+                "audio_direct_payload",
+                "audio_sample_graph_buckets",
+                "audio_async_state_indices",
+                "audio_fused_state",
             ):
                 assert flags[name] is False, (platform, name)
             pipeline = resolve_pipeline_config("higgs_multimodal_qwen3")
@@ -3725,8 +3725,8 @@ class TestPlatformOverrides:
         if is_cuda:
             args = stages[0].yaml_engine_args
             assert args["enable_prefix_caching"] is True
-            assert args["hf_overrides"]["mrv2_batch_prefill"] is True
-            assert args["hf_overrides"]["mrv2_direct_tokens"] is True
+            assert args["hf_overrides"]["local_batch_prefill"] is True
+            assert args["hf_overrides"]["local_direct_tokens"] is True
             assert "local_compile_audio_sampler" not in args["hf_overrides"]
             extra = deploy.connectors["shm"]["extra"]
             assert extra["generation_min_batch_size"] == 16
@@ -3747,9 +3747,9 @@ class TestPlatformOverrides:
         assert args["max_num_seqs"] == 128
         assert args["max_num_batched_tokens"] == 512
         assert args["hf_overrides"] == {
-            "mrv2_batch_prefill": True,
-            "mrv2_direct_tokens": True,
-            "mrv2_eager_mtp": True,
+            "local_batch_prefill": True,
+            "local_direct_tokens": True,
+            "local_eager_mtp": True,
         }
         # Both CUDA stages run without torch.compile; explicit kernels replace the fusions.
         assert args["compilation_config"]["mode"] == 0

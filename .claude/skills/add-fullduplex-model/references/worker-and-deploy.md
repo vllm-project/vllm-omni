@@ -98,7 +98,7 @@ return OmniSamplingOutput(
 8. **Accept `**kwargs` in `model.forward()`**:
    - `OmniModelRunner._call_model()` invokes `self.model(**model_inputs)` and includes `model_intermediate_buffer` even during `_dummy_run` profiling. Any MRv2 model class wrapping a backbone must accept `**kwargs` (or `model_intermediate_buffer=None`) in `forward()`.
 9. **Optional `prepare_duplex_sampling()` via `mrv2_custom_sampler` (Pattern A)**:
-   - On MRv2, expose `mrv2_custom_sampler(self, sampler) -> tuple[Any, Any] | None` returning `(duplex_sampler, rejection_sampler)` (e.g., `(MiniCPMO45DuplexSampler(sampler, self), None)` when `speculative_config is None` in `minicpmo_4_5/minicpmo_4_5_omni.py:1105–1124`) where `MiniCPMO45DuplexSampler` (`minicpmo_4_5/duplex/mrv2_sampling.py`) invokes `prepare_duplex_sampling()` using `DuplexSamplingRow` (`vllm_omni/model_executor/duplex_sampling.py`).
+   - On MRv2, expose `mrv2_custom_sampler(self, sampler) -> tuple[Any, Any] | None` returning `(duplex_sampler, rejection_sampler)` (e.g., `(MiniCPMO45DuplexSampler(sampler, self), None)` when `speculative_config is None` in `minicpmo_4_5/minicpmo_4_5_omni.py:1105–1124`) where `MiniCPMO45DuplexSampler` (`minicpmo_4_5/duplex/sampling.py`) invokes `prepare_duplex_sampling()` using `DuplexSamplingRow` (`vllm_omni/model_executor/duplex_sampling.py`).
 
 ### `on_requests_finished()` Cleanup Contract
 

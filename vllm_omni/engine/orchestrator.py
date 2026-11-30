@@ -4558,9 +4558,8 @@ class Orchestrator(OrchestratorBase):
                 await self._fail_request_client_error(
                     request_id,
                     stage_id,
-                    f"streaming (resumable) input is not supported: stage {mrv2_stage_id} runs on "
-                    "model_runner v2, which supports turn-based requests only; select a V2 duplex profile "
-                    "for that stage",
+                    f"streaming (resumable) input is not supported: stage {mrv2_stage_id} supports turn-based "
+                    "requests only. Select a deployment with duplex support for that stage.",
                 )
                 return
 

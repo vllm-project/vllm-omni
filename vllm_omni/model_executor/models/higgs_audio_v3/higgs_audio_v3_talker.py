@@ -554,7 +554,7 @@ class HiggsAudioV3TalkerForConditionalGeneration(nn.Module):
             and self.mrv2_options.audio_mrv2_fused_state
             and (previous_req_ids != req_ids or any(r not in self._state_pool_indices for r in req_ids))
         ):
-            from .mrv2_state_kernels import sync_state
+            from .audio_state_kernels import sync_state
 
             previous_rows = [row for row, req_id in enumerate(previous_req_ids) if req_id in self._state_pool_indices]
             pool_rows = [self._state_pool_indices[previous_req_ids[row]] for row in previous_rows]

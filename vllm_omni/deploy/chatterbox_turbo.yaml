@@ -4,10 +4,7 @@
 # ``--no-async-chunk`` to the serve CLI to have stage 1 decode each finished
 # utterance once instead.
 #
-# Runner: both stages run on Model Runner V2 with its native data plane on
-# CUDA, where it was measured: with and without streaming, at 1 and at 8
-# concurrent streams, V2 and the default runner are within run-to-run
-# variation of each other.
+# Both stages use the native data plane on CUDA.
 #
 # Stage 0 runs in bfloat16 with CUDA graphs. Stage 1 keeps float32 weights
 # for HiFT, which is not half-precision safe, runs the flow decoder under

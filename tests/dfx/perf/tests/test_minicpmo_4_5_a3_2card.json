@@ -1,7 +1,7 @@
 [
   {
     "test_name": "test_minicpmo_4_5_a3_2card",
-    "description": "Seed-TTS EN concurrency sweep for A3 two-card MRv2 Thinker Ngram.",
+    "description": "Seed-TTS EN concurrency sweep for A3 two-card Thinker Ngram.",
     "mark": [
       {
         "hardware_marks": {
