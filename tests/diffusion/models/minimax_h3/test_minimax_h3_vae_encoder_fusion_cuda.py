@@ -26,6 +26,8 @@ def _pad_operator():
     device = current_omni_platform.get_torch_device()
     pad_op = getattr(resolve_h3_vae_operators(device), "causal_reflect_pad", None)
     if pad_op is None:
+        capability = current_omni_platform.get_device_capability(torch.accelerator.current_device_index())
+        assert not (current_omni_platform.is_cuda() and capability is not None and capability.to_int() == 90)
         pytest.skip("No exact H3 VAE encoder operator is registered for this target")
     return device, pad_op
 
