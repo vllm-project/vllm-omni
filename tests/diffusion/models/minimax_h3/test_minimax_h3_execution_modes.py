@@ -131,7 +131,9 @@ def test_continuation_validation_error_reaches_all_ranks_before_encoder_collecti
     broadcast = mocker.patch.object(module.dist, "broadcast_object_list", side_effect=broadcast_error)
     message = "not step execution" if step_execution else "overlap must be an integer"
     for rank in (0, 1):
-        monkeypatch.setattr(module, "_dit_rank_world", lambda rank=rank: (rank_group, rank, 2))
+        # Object payloads ride the CPU group; patch both views so neither falls back to world size 1.
+        for name in ("_dit_rank_world", "_dit_cpu_rank_world"):
+            monkeypatch.setattr(module, name, lambda rank=rank: (rank_group, rank, 2))
         with pytest.raises(OmniClientError, match=message) as error:
             pipeline._prepare_local_conditioning(request.prompts[0], request.sampling_params)
         assert error.value.status_code == 400
