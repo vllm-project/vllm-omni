@@ -812,6 +812,7 @@ DIFFUSION_NON_PARALLEL_ENGINE_ARGS = [
     ("diffusion_compile_granularity", "whole"),
     ("diffusion_compile_dynamic", False),
     ("enable_cuda_graph_decode", False),
+    ("cuda_graph_persistent_decode", True),
     ("enable_cfg_batching", True),
     ("cache_backend", "tea_cache"),
     ("cache_config", '{"steps": [1, 2]}'),
@@ -830,6 +831,7 @@ DIFFUSION_NON_PARALLEL_ENGINE_ARGS = [
     ("enable_cpu_offload", True),
     ("enable_layerwise_offload", True),
     ("enable_distributed_layerwise_offload", True),
+    ("enable_submodule_offload", True),
     ("dlo_use_allgather", False),
     ("dlo_resident_layers", 2),
     ("host_weight_runtime_mode", "preferred"),
@@ -878,8 +880,10 @@ def test_non_parallel_diffusion_engine_args_reach_default_diffusion_config():
         "flow_shift": 12.0,
         "num_gpus": 2,
         "enable_cuda_graph_decode": False,
+        "cuda_graph_persistent_decode": True,
         "enable_cfg_batching": True,
         "vae_encode_fast_path": "off",
+        "enable_submodule_offload": True,
     }
     engine_args = OmniEngineArgs.from_cli_args(SimpleNamespace(**overrides))
     stage_cfg = StageConfigFactory.create_default_diffusion(
@@ -892,8 +896,10 @@ def test_non_parallel_diffusion_engine_args_reach_default_diffusion_config():
     assert resolved["flow_shift"] == 12.0
     assert resolved["parallel_config"]["data_parallel_size"] == 2
     assert resolved["enable_cuda_graph_decode"] is False
+    assert resolved["cuda_graph_persistent_decode"] is True
     assert resolved["enable_cfg_batching"] is True
     assert resolved["vae_encode_fast_path"] == "off"
+    assert resolved["enable_submodule_offload"] is True
 
 
 @pytest.mark.parametrize(
@@ -913,8 +919,8 @@ def test_native_mrv2_worker_provides_connector_without_legacy_mixin(worker_cls):
 DIFFUSION_PARALLEL_KNBS = [
     ("ulysses_degree", 4),
     ("ulysses_mode", "advanced_uaa"),
-    ("ulysses_a2a_permute", True),
     ("ulysses_overlap_chunks", 2),
+    ("ulysses_a2a_backend", "copy_engine"),
     ("ring_degree", 2),
     ("allgather_degree", 8),
     ("use_hsdp", True),
@@ -951,7 +957,7 @@ def test_from_cli_args_applies_diffusion_parallel_knobs():
             factory_kwargs["hsdp_shard_size"] = 2048
         if knob == "ulysses_overlap_chunks":
             # The overlap runs on the copy-engine exchange.
-            factory_kwargs["ulysses_a2a_permute"] = True
+            factory_kwargs["ulysses_a2a_backend"] = "copy_engine"
         stage_cfg = StageConfigFactory.create_default_diffusion(factory_kwargs)[0]
         parallel_config = stage_cfg["engine_args"]["parallel_config"]
         assert parallel_config[knob] == value, f"{knob} did not reach parallel_config"
