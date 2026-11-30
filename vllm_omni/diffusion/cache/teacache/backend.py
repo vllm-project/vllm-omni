@@ -259,6 +259,13 @@ class TeaCacheBackend(CacheBackend):
                 f"transformer_class={teacache_config.transformer_type}"
             )
 
+        # Let pipelines with several schedules per request reset the hook
+        # state at every boundary (Helios: one schedule per video chunk).
+        def refresh_for_chunk(num_steps: int) -> None:
+            self.refresh(pipeline, num_inference_steps=num_steps, verbose=False)
+
+        pipeline._cache_chunk_refresh = refresh_for_chunk
+
         # Mark as enabled
         self.enabled = True
 

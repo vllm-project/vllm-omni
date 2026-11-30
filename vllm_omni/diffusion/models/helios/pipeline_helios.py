@@ -702,6 +702,21 @@ class HeliosPipeline(
             num_latent_frames=num_latent_frames,
         )
 
+    def _refresh_step_cache(self, num_steps: int) -> None:
+        """Restart a configured step cache at a schedule boundary.
+
+        Cache-DiT and TeaCache count denoise steps against the request's
+        ``num_inference_steps`` and assume a single monotone schedule. Helios
+        runs ``num_chunks`` independent schedules back to back (and the pyramid
+        path reschedules once per stage), so without an explicit reset a later
+        schedule would reuse the previous schedule's final-step residual. Both
+        backends install ``_cache_chunk_refresh`` when enabled; when neither is,
+        this is a no-op and the default path is untouched.
+        """
+        refresh = getattr(self, "_cache_chunk_refresh", None)
+        if callable(refresh) and num_steps > 0:
+            refresh(int(num_steps))
+
     @override
     def prepare_next_chunk(self, state: StepRequestState) -> None:
         extra = state.extra
@@ -773,6 +788,7 @@ class HeliosPipeline(
         else:
             self._prepare_stage2_chunk(state)
 
+        self._refresh_step_cache(state.chunk_num_steps)
         state.step_in_chunk = 0
         state.step_index = 0
         self._num_timesteps = state.chunk_num_steps
@@ -1029,6 +1045,7 @@ class HeliosPipeline(
         if self.is_distilled and extra["stage2_start_point_list"] is not None:
             extra["stage2_start_point_list"].append(state.latents)
         self._set_stage2_timesteps(state)
+        self._refresh_step_cache(len(state.timesteps))
 
     def post_decode(
         self,
