@@ -609,7 +609,12 @@ def test_mrv2_thinker_only_skips_latent_and_preserves_control_meta(mocker):
     assert out.text_hidden_states is hidden
     for dropped_key in ("latent", "latent_input_ids", "latent_positions", "duplex_prompt_token_ids"):
         assert dropped_key not in out.multimodal_outputs
-    assert set(out.multimodal_outputs.keys()) == {"duplex_text_input", "duplex_explicit_reply", "meta"}
+    assert set(out.multimodal_outputs.keys()) == {
+        "duplex_text_input",
+        "duplex_explicit_reply",
+        "duplex_interruption",
+        "meta",
+    }
     assert out.multimodal_outputs["meta"]["listen_token_id"][0].item() == 151705
     assert out.multimodal_outputs["meta"]["turn_eos_token_id"][1].item() == 151704
     assert out.multimodal_outputs["meta"]["listen_token_id"][0].device.type == "cpu"
