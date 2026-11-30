@@ -17,7 +17,7 @@ the [GLM-Image serving guide](../../docs/user_guide/examples/online_serving/glm_
 
 | Component | Tested configuration |
 | --- | --- |
-| GPU | 1× NVIDIA B200, 178 GiB visible |
+| GPU | 1× NVIDIA B200 ([180 GB HBM3e](https://docs.nvidia.com/enterprise-reference-architectures/hgx-ai-factory/latest/components.html)) |
 | OS and driver | Ubuntu 22.04, NVIDIA driver 580.173.02 |
 | Python and PyTorch | Python 3.12.16, PyTorch 2.13.0+cu130 |
 | Serving runtime | vLLM 0.32.0 and vLLM-Omni 0.32.0 release wheels |
