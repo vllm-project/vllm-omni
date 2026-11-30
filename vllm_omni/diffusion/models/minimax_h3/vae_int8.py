@@ -43,9 +43,12 @@ def resolve_h3_video_vae_quant_config(config: QuantizationConfig | None) -> Quan
     if not isinstance(config, ComponentQuantizationConfig):
         return None
     components = config.component_configs
+    video_config = components.get("video_vae")
+    if video_config is not None and video_config.get_name() == "mxfp8":
+        return None
     if any(key.startswith("video_vae.") for key in components):
         raise ValueError("H3 VAE INT8 requires the exact video_vae component key; use ignored_layers for exclusions")
-    return components.get("video_vae")
+    return video_config
 
 
 def owns_h3_eager_quantization(component: str, config: QuantizationConfig) -> bool:

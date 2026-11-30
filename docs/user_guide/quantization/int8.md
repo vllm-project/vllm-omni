@@ -139,6 +139,10 @@ To quantize both DiT and Video VAE, replace `"transformer":null` with
 through the Python `quantization_config` argument and by the H3 decoder-only
 pipeline's diffusion-stage configuration.
 
+An explicit `video_vae` MXFP8 configuration uses the existing H3 MXFP8 path
+and its Ascend A5 requirements. It does not enter the INT8 converter; the
+INT8 path likewise does not run MXFP8 validation or installation.
+
 Only these native decoder Transformer-block projections are replaced:
 
 - `video_vae.decoder.transformer_blocks.<i>.attn.to_qkv`
