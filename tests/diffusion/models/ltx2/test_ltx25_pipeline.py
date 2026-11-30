@@ -63,7 +63,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 @pytest.mark.parametrize("model_version", ["2", "2.3", "2.5"])
-def test_ltx_timestep_adaln_expands_per_token_like_official_without_sp(model_version):
+def test_ltx_denoise_timestep_kwargs_keeps_unconditioned_per_batch(model_version):
     pipe = object.__new__(LTX2Pipeline)
     pipe.model_version = model_version
     pipe.od_config = SimpleNamespace(parallel_config=SimpleNamespace(sequence_parallel_size=1))
@@ -78,8 +78,8 @@ def test_ltx_timestep_adaln_expands_per_token_like_official_without_sp(model_ver
         audio_token_count=3,
     )
 
-    torch.testing.assert_close(kwargs["timestep"], ts[:, None].expand(-1, 4))
-    torch.testing.assert_close(kwargs["audio_timestep"], ts[:, None].expand(-1, 3))
+    assert kwargs["timestep"] is ts
+    assert kwargs["audio_timestep"] is ts
     assert kwargs["sigma"] is ts
     assert kwargs["audio_sigma"] is ts
 
