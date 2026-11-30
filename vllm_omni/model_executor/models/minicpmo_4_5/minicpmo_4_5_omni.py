@@ -35,6 +35,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.outputs import SamplerOutput
 from vllm.v1.sample.metadata import SamplingMetadata
 
+from vllm_omni.engine.duplex.raw_logits import RAW_LOGITS_DIR, dump_capture_logits
 from vllm_omni.model_executor.duplex_sampling import DuplexSamplingRow
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import MiniCPMO45DuplexPolicy
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
@@ -1389,7 +1390,12 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 if row_idx in capture_rows:
                     # Re-emission without a draw: a record implying a draw
                     # breaks fixed-seed replay.
-                    self._minicpmo45_duplex_capture_reemit(row_idx, last_accepted, token_ids)
+                    self._minicpmo45_duplex_capture_reemit(
+                        row_idx,
+                        last_accepted,
+                        token_ids,
+                        logits_row=logits[row_idx] if RAW_LOGITS_DIR is not None else None,
+                    )
             else:
                 pending_rows.append(row_idx)
 
@@ -1700,10 +1706,13 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                     boundary_prob=None if forced_listen else boundary_probs.get(row_idx),
                     stage2_logprob=None if forced_listen else stage2_logprobs.get(row_idx),
                     raw_sampled=None if forced_listen else raw_sampled.get(row_idx),
+                    logits_row=logits[row_idx] if RAW_LOGITS_DIR is not None else None,
                 )
         return [int(resolved[row_idx]) for row_idx in row_idxs]
 
-    def _minicpmo45_duplex_capture_reemit(self, row_idx: int, token: int, token_ids: dict[str, int]) -> None:
+    def _minicpmo45_duplex_capture_reemit(
+        self, row_idx: int, token: int, token_ids: dict[str, int], *, logits_row: Any | None = None
+    ) -> None:
         """Stash the terminator lookahead's re-emission: same action, no draw."""
         from vllm_omni.protocol.duplex.action_records import ACTION_REEMIT, build_unit_payload
 
@@ -1714,23 +1723,23 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if not session_id or seq is None:
             return
         seq = self._minicpmo45_duplex_next_capture_seq(session_id, epoch, seq)
-        self._minicpmo45_duplex_capture_stash(
-            row_idx,
-            build_unit_payload(
-                session_id=session_id,
-                stage_id=0,
-                unit_index=self._minicpmo45_duplex_capture_unit_index(row_idx),
-                seq=seq,
-                epoch=epoch if epoch is not None else 0,
-                token_ids=[int(token)],
-                logprobs=[None],
-                action_kinds=[ACTION_REEMIT],
-                reason_codes=["terminator_reemit"],
-                stream_names=["boundary"],
-                terminators=[{"token_id": int(token), "kind": self._minicpmo45_terminator_kind(token, token_ids)}],
-                response_index=self._minicpmo45_duplex_capture_response_index(row_idx),
-            ),
+        payload = build_unit_payload(
+            session_id=session_id,
+            stage_id=0,
+            unit_index=self._minicpmo45_duplex_capture_unit_index(row_idx),
+            seq=seq,
+            epoch=epoch if epoch is not None else 0,
+            token_ids=[int(token)],
+            logprobs=[None],
+            action_kinds=[ACTION_REEMIT],
+            reason_codes=["terminator_reemit"],
+            stream_names=["boundary"],
+            terminators=[{"token_id": int(token), "kind": self._minicpmo45_terminator_kind(token, token_ids)}],
+            response_index=self._minicpmo45_duplex_capture_response_index(row_idx),
         )
+        self._minicpmo45_duplex_capture_stash(row_idx, payload)
+        if RAW_LOGITS_DIR is not None and logits_row is not None:
+            dump_capture_logits(payload, logits_row)
 
     def _minicpmo45_duplex_capture_targets(self, row_idxs: list[int]) -> list[int]:
         """The rows whose sessions have capture on this step (fast empty when off)."""
@@ -1796,6 +1805,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         boundary_prob: float | None,
         stage2_logprob: float | None,
         raw_sampled: int | None = None,
+        logits_row: Any | None = None,
     ) -> None:
         """Stash the synchronous path's unit capture payload for one row."""
         identity = (getattr(self, "_minicpmo45_duplex_row_identity", None) or {}).get(row_idx)
@@ -1817,6 +1827,8 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         )
         if payload is not None:
             self._minicpmo45_duplex_capture_stash(row_idx, payload)
+            if RAW_LOGITS_DIR is not None and logits_row is not None:
+                dump_capture_logits(payload, logits_row)
 
     def _minicpmo45_duplex_build_capture_payload(
         self,

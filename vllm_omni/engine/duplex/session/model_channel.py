@@ -571,6 +571,9 @@ class ModelChannel:
                 )
                 if remaining_transcription_input is not None:
                     self._input_transcriptions[request_id] = remaining_transcription_input
+                reject_append = getattr(self._ctx.manager, "reject_append_during_weight_update", None)
+                if callable(reject_append):
+                    reject_append()
                 submission_result = await self._ctx.stage_port.submit(submission)
                 # the session now holds appended data; the
                 # weight-sync fence refuses updates until it closes.

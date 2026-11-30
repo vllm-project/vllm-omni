@@ -39,6 +39,23 @@ CODE_RETENTION_OVERFLOW = "action_capture_retention_overflow"
 CODE_NOT_RETAINED = "action_capture_not_retained"
 
 
+def _merge_model_extension(destination: dict[str, Any], incoming: Mapping[str, Any]) -> None:
+    """Keep keys a later empty payload would otherwise erase.
+
+    A mid-turn listen rewrite stores ``sampled_token`` here. The next content
+    step sends the same namespace with an empty body; replacing the dict drops
+    the only copy of the policy token.
+    """
+    for key, value in incoming.items():
+        if value is None or value == {}:
+            continue
+        current = destination.get(key)
+        if isinstance(value, Mapping) and isinstance(current, dict):
+            _merge_model_extension(current, value)
+            continue
+        destination[key] = value
+
+
 class ActionLedgerError(ValueError):
     """A capture-ledger invariant was violated (session-fatal unless noted)."""
 
@@ -155,6 +172,13 @@ class SessionActionLedger:
             self._input_annotations.pop(epoch, None)
         return modality, origin, commit_ns
 
+    def capture_account(self) -> tuple[int, int]:
+        """``(recorded units, input notes not yet claimed by a unit)``."""
+        recorded = len(self._open.units) if self._open is not None else 0
+        recorded += sum(record_set.num_units() for record_set in self._sealed.values())
+        unclaimed = sum(len(queue) for queue in self._input_annotations.values())
+        return recorded, unclaimed
+
     # ---- scope lifecycle ----
 
     def bind_response(self, response_id: str, *, epoch: int, turn_id: int) -> None:
@@ -267,7 +291,7 @@ class SessionActionLedger:
             scope.effective_seed = seed
         model_extension = record.get("model") or {}
         if model_extension:
-            scope.model.update(model_extension)
+            _merge_model_extension(scope.model, model_extension)
         if last is not None and unit_index == last.unit_index:
             last.terminators += tuple(dict(term) for term in record.get("terminators") or ())
             return len(scope.units) - 1
@@ -365,7 +389,7 @@ class SessionActionLedger:
             key = (str(stream["name"]), int(stream["stage"]), str(stream["modality"]))
             streams.setdefault(key, DuplexActionStream(name=key[0], stage=key[1], modality=key[2]))
         model = dict(sealed.model)
-        model.update(record.get("model") or {})
+        _merge_model_extension(model, record.get("model") or {})
         stream_values = tuple(streams.values())
         if unit_index == last_unit:
             offsets = sealed.unit_offsets[:-1] + (sealed.unit_offsets[-1] + count,)

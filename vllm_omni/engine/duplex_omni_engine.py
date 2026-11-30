@@ -274,6 +274,22 @@ class DuplexOmniEngine(AsyncOmniEngine):
         manager = getattr(self, "_duplex_session_manager", None)
         return list(manager.open_sessions_with_appended_data()) if manager is not None else []
 
+    def arm_duplex_weight_update(self) -> None:
+        manager = getattr(self, "_duplex_session_manager", None)
+        if manager is not None:
+            manager.arm_weight_update()
+
+    def disarm_duplex_weight_update(self) -> None:
+        manager = getattr(self, "_duplex_session_manager", None)
+        if manager is not None:
+            manager.disarm_weight_update()
+
+    def duplex_weight_update_active(self) -> bool:
+        manager = getattr(self, "_duplex_session_manager", None)
+        if manager is None:
+            return False
+        return bool(manager.weight_update_active())
+
     def collect_terminal_action_records(
         self,
         session_id: str,

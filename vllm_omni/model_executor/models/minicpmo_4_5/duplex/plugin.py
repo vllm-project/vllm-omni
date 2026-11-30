@@ -590,8 +590,8 @@ def _apply_default_scheduler_policy(
     runtime_config["duplex_stage_max_tokens"] = {"0": stage0_max_tokens, "1": 8192}
     stage0_params: dict[str, object] = {
         "temperature": config.temperature if config.temperature is not None else 0.7,
-        "top_p": 0.8,
-        "top_k": 20,
+        "top_p": config.top_p if config.top_p is not None else 0.8,
+        "top_k": config.top_k if config.top_k is not None else 20,
         "repetition_penalty": 1.05,
     }
     stop_token_ids = _stage0_stop_token_ids(tokenizer)

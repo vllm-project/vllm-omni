@@ -305,7 +305,21 @@ class OmniARModelRunner(OmniGPUModelRunner):
         if sampling_output.multimodal_outputs is not None:
             multimodal_outputs = sampling_output.multimodal_outputs
         if sampling_output.action_capture is not None:
-            self._action_capture_step = encode_action_capture_entries(sampling_output.action_capture)
+            entries = sampling_output.action_capture
+            expected_ids = {req_id for req_id in entries if isinstance(req_id, str)}
+            encoded = encode_action_capture_entries(entries)
+            missing = sorted(expected_ids - set(encoded))
+            if missing:
+                raise RuntimeError(
+                    "duplex action capture did not encode for "
+                    + ", ".join(missing)
+                    + "; a unit-bearing step cannot be reported as sampled-nothing"
+                )
+            self._action_capture_step = encoded
+            self._action_capture_expected_ids = expected_ids
+        else:
+            self._action_capture_step = {}
+            self._action_capture_expected_ids = set()
         post_sample = getattr(self.model_state, "post_sample", None)
         if post_sample is not None:
             post_sample(
@@ -372,12 +386,14 @@ class OmniARModelRunner(OmniGPUModelRunner):
         )
         model_runner_output.kv_extracted_req_ids = kv_extracted
         model_runner_output._async_chunk = bool(getattr(self.model_config, "async_chunk", False))
-        # A request absent from this step's stash sampled nothing; one present that loses its bytes stays expected.
+        # Expected ids are the requests that sampled a capture unit, fixed before encoding.
         step = getattr(self, "_action_capture_step", None) or {}
+        expected_ids = getattr(self, "_action_capture_expected_ids", None) or set()
         self._action_capture_step = {}
+        self._action_capture_expected_ids = set()
         if step:
             model_runner_output.action_capture_payloads = [step.get(req_id) for req_id in input_batch.req_ids]
-        model_runner_output.action_capture_expected = [req_id in step for req_id in input_batch.req_ids]
+        model_runner_output.action_capture_expected = [req_id in expected_ids for req_id in input_batch.req_ids]
 
         prepare_streaming = getattr(self.model_state, "prepare_streaming_audio_output", None)
         streaming_audio = (

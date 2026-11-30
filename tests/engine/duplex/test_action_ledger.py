@@ -506,3 +506,32 @@ def test_take_terminal_sets_drains_everything() -> None:
     sets = ledger.take_terminal_sets()
     assert [set_.response_id for set_ in sets] == [None, "r1"]
     assert ledger.take_terminal_sets() == []
+
+
+def test_empty_model_namespace_keeps_an_earlier_sampled_token() -> None:
+    ledger = SessionActionLedger(session_id="s1")
+    ledger.bind_response("r1", epoch=0, turn_id=1)
+    ledger.note_input_unit(0, 1, modality="audio", origin="client", commit_ns=1)
+    _ingest_r1(
+        ledger,
+        _payload(seq=1, unit_index=1, model={"minicpmo_duplex": {"sampled_token": 7}}),
+    )
+    ledger.note_input_unit(0, 2, modality="audio", origin="client", commit_ns=2)
+    _ingest_r1(
+        ledger,
+        _payload(seq=2, unit_index=2, token_ids=(12,), logprobs=(-0.1,), model={"minicpmo_duplex": {}}),
+    )
+    recorded, unclaimed = ledger.capture_account()
+    assert recorded == 2
+    assert unclaimed == 0
+    ledger.seal_active_response("r1")
+    [set_] = ledger.take_terminal_sets()
+    assert set_.model["minicpmo_duplex"]["sampled_token"] == 7
+
+
+def test_capture_account_counts_notes_not_yet_claimed() -> None:
+    ledger = SessionActionLedger(session_id="s1")
+    ledger.bind_response("r1", epoch=0, turn_id=1)
+    assert ledger.capture_account() == (0, 0)
+    ledger.note_input_unit(0, 1, modality="audio", origin="client", commit_ns=1)
+    assert ledger.capture_account() == (0, 1)

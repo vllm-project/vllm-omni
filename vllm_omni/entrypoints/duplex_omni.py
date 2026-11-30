@@ -365,8 +365,46 @@ class DuplexOmni(AsyncOmni):
             )
 
     async def start_weight_update(self) -> None:
-        self._reject_weight_sync_with_open_sessions("start_weight_update")
-        await super().start_weight_update()
+        already = self.engine.duplex_weight_update_active()
+        self._hold_weight_fence("start_weight_update")
+        try:
+            await super().start_weight_update()
+        except BaseException:
+            if not already:
+                self.engine.disarm_duplex_weight_update()
+            raise
+
+    async def update_weights(self, update_info: dict) -> None:
+        already = self.engine.duplex_weight_update_active()
+        self._hold_weight_fence("update_weights")
+        try:
+            await super().update_weights(update_info)
+        except BaseException:
+            if not already:
+                self.engine.disarm_duplex_weight_update()
+            raise
+
+    async def finish_weight_update(self, weight_version: str | None = None) -> None:
+        already = self.engine.duplex_weight_update_active()
+        self._hold_weight_fence("finish_weight_update")
+        try:
+            await super().finish_weight_update(weight_version)
+        except BaseException:
+            if not already:
+                self.engine.disarm_duplex_weight_update()
+            raise
+        self.engine.disarm_duplex_weight_update()
+
+    def _hold_weight_fence(self, operation: str) -> None:
+        """Arm first, then refuse. An append that arrives after the check is refused too."""
+        already = self.engine.duplex_weight_update_active()
+        self.engine.arm_duplex_weight_update()
+        try:
+            self._reject_weight_sync_with_open_sessions(operation)
+        except Exception:
+            if not already:
+                self.engine.disarm_duplex_weight_update()
+            raise
 
     async def add_lora(self, lora_request: Any) -> bool:
         self._reject_weight_sync_with_open_sessions("add_lora")

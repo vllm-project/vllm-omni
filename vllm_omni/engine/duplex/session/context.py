@@ -50,6 +50,13 @@ class DuplexRunState:
 
     #: An irreversible close has begun: commands and control ops are refused.
     closing: bool = False
+    #: Admitted input is still being recorded. New commands are refused, but
+    #: ``closing`` stays false so the mailbox can finish those units.
+    draining: bool = False
+    #: The client's close command is already the current mailbox item. Commands
+    #: queued behind it are dropped. A control-RPC close does not set this, so
+    #: audio queued before that close is still ingested.
+    refuse_queued_commands: bool = False
     #: ``session.closed`` / ``session.expired`` already left the runner.
     closed_emitted: bool = False
     #: The terminal event is deferred to the manager, which emits it after the

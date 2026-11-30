@@ -44,6 +44,27 @@ class DuplexConfigError(ValueError):
         self.param = param
 
 
+def _session_top_p(value: object) -> float | None:
+    """``top_p`` in ``(0, 1]``. ``None`` keeps the plugin default."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise DuplexConfigError("top_p must be a number in (0, 1]", code="invalid_top_p", param="top_p")
+    top_p = float(value)
+    if not 0.0 < top_p <= 1.0:
+        raise DuplexConfigError(f"top_p must be in (0, 1], got {top_p}", code="invalid_top_p", param="top_p")
+    return top_p
+
+
+def _session_top_k(value: object) -> int | None:
+    """A positive ``top_k``, or ``-1`` for the full vocabulary. ``None`` keeps the plugin default."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value == 0 or value < -1:
+        raise DuplexConfigError("top_k must be a positive integer or -1", code="invalid_top_k", param="top_k")
+    return value
+
+
 class DuplexOverlapPolicy(str, Enum):
     LISTEN_ONLY = "listen_only"
     BARGE_IN_ON_SPEECH = "barge_in_on_speech"
@@ -422,6 +443,9 @@ class DuplexSessionConfig:
     ref_audio: str | None = None
     response_format: str = "wav"
     temperature: float | None = None
+    #: Stage-0 truncation. ``None`` keeps the duplex plugin default (``top_p=0.8``, ``top_k=20``).
+    top_p: float | None = None
+    top_k: int | None = None
     max_tokens: int | None = None
     #: Record per-step policy payloads with pre-truncation joint logprobs;
     #: set when the session opens and immutable afterwards.
@@ -456,6 +480,8 @@ class DuplexSessionConfig:
             "ref_audio": self.ref_audio,
             "response_format": self.response_format,
             "temperature": self.temperature,
+            "top_p": self.top_p,
+            "top_k": self.top_k,
             "max_tokens": self.max_tokens,
             "action_capture": self.action_capture,
             "seed": self.seed,
@@ -500,6 +526,10 @@ class DuplexSessionConfig:
             config.use_tts_template = bool(source["use_tts_template"])
         if isinstance(source.get("temperature"), int | float):
             config.temperature = float(source["temperature"])
+        if "top_p" in source:
+            config.top_p = _session_top_p(source.get("top_p"))
+        if "top_k" in source:
+            config.top_k = _session_top_k(source.get("top_k"))
         if isinstance(source.get("max_tokens"), int):
             config.max_tokens = int(source["max_tokens"])
         if isinstance(source.get("action_capture"), bool):
@@ -651,6 +681,8 @@ class DuplexSessionConfig:
             "ref_audio": payload.get("ref_audio"),
             "response_format": duplex_response_format(defaults.output_audio_format),
             "temperature": payload.get("temperature"),
+            "top_p": payload.get("top_p"),
+            "top_k": payload.get("top_k"),
             "max_tokens": realtime_max_output_tokens(
                 payload.get("max_response_output_tokens")
                 or payload.get("max_output_tokens")
@@ -763,6 +795,10 @@ class DuplexSessionConfig:
             self.response_format = duplex_response_format(response_format)
         if isinstance(payload.get("temperature"), int | float):
             self.temperature = float(payload["temperature"])
+        if "top_p" in payload:
+            self.top_p = _session_top_p(payload.get("top_p"))
+        if "top_k" in payload:
+            self.top_k = _session_top_k(payload.get("top_k"))
         action_capture_patch = payload.get("action_capture")
         if isinstance(action_capture_patch, bool) and action_capture_patch != self.action_capture:
             raise DuplexConfigError(

@@ -138,6 +138,29 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# A close waits this long for admitted audio to reach the ledger, and this long
+# when nothing has been recorded at all (the stage never opened a row).
+GRACEFUL_CLOSE_FLUSH_TIMEOUT_S = 5.0
+GRACEFUL_CLOSE_FIRST_UNIT_TIMEOUT_S = 2.0
+
+
+def capture_flush_status(recorded: int, unclaimed: int, *, elapsed: float) -> str:
+    """Whether a capture close may seal.
+
+    ``wait`` while a submitted note can still be claimed. ``ready`` when nothing
+    is outstanding, or when the 5 s budget expires one note short after something
+    was recorded. ``incomplete`` when the stage never opened a row (2 s) or more
+    than that one note is still missing at 5 s.
+    """
+    if unclaimed <= 0:
+        return "ready"
+    if recorded == 0 and elapsed >= GRACEFUL_CLOSE_FIRST_UNIT_TIMEOUT_S:
+        return "incomplete"
+    if elapsed >= GRACEFUL_CLOSE_FLUSH_TIMEOUT_S:
+        return "ready" if recorded > 0 and unclaimed <= 1 else "incomplete"
+    return "wait"
+
+
 _OffloadT = TypeVar("_OffloadT")
 
 
@@ -510,10 +533,44 @@ class DuplexSessionRunner:
         self.run.closed_emitted = True
         self.run.closed_deferred = False
 
+    async def flush_capture_before_close(self) -> None:
+        """Let admitted audio reach the ledger before the close seal.
+
+        New commands are refused (``draining``). ``run.closing`` stays false,
+        so the mailbox still ingests what was already accepted. One note still
+        outstanding is waited out; only the 5 s deadline may leave that single
+        note unrecorded. A session that recorded nothing stops at 2 s.
+        """
+        ledger = getattr(self.session, "actions", None)
+        config = getattr(self.session, "config", None)
+        if ledger is None or not getattr(config, "action_capture", False):
+            return
+        self.run.draining = True
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        while True:
+            recorded, unclaimed = ledger.capture_account()
+            status = capture_flush_status(recorded, unclaimed, elapsed=loop.time() - started)
+            if status == "wait":
+                await asyncio.sleep(0.01)
+                continue
+            if status == "incomplete":
+                logger.error(
+                    "action_capture_incomplete session %s: %s unit(s) recorded, %s submitted unit(s) unrecorded",
+                    self.session.session_id,
+                    recorded,
+                    unclaimed,
+                )
+            return
+
     @property
     def closing(self) -> bool:
-        """Whether an irreversible close has begun (commands and control ops are refused)."""
-        return self.run.closing or self.session.state != DuplexSessionState.OPEN
+        """Whether new commands are refused.
+
+        True once a drain or an irreversible close has begun. ``run.closing``
+        stays false during the drain so admitted audio still reaches the ledger.
+        """
+        return self.run.draining or self.run.closing or self.session.state != DuplexSessionState.OPEN
 
     async def close(self, reason: str, *, emit_closed: bool = True) -> None:
         """Graceful close: cancel work, release the data plane, emit ``session.closed``.
@@ -673,7 +730,7 @@ class DuplexSessionRunner:
         if isinstance(item, _Internal):
             await self._on_internal(item)
             return
-        if self.run.closing or session.state == DuplexSessionState.CLOSED:
+        if self.run.refuse_queued_commands or self.run.closing or session.state == DuplexSessionState.CLOSED:
             if isinstance(item, Commit):
                 session.release_pending_turn()
             elif isinstance(item, AppendAudio):
@@ -917,14 +974,11 @@ class DuplexSessionRunner:
                 self.ctx.history_calibration.request_ready()
 
     async def _on_close_command(self, reason: str) -> None:
-        # A close requested through the ordered command stream (the client's
-        # ``session.close``) tears the runner down here; the manager then
-        # aborts the stage requests, frees the admission slot and emits
-        # ``session.closed`` exactly like a close through the control RPC.
-        # Mark the session closing before the first await so a concurrent
-        # resume / touch / command is refused instead of racing the teardown.
-        self._begin_close(reason)
-        await self.close(reason, emit_closed=False)
+        # The client's ``session.close`` is a mailbox item. Draining here refuses
+        # new commands but leaves ``run.closing`` false, and the manager task
+        # (not this worker) waits for admitted audio before ``runner.close``.
+        self.run.draining = True
+        self.run.refuse_queued_commands = True
         self.manager.close_from_runner(self, reason)
 
     def _on_get_session_stats(self, command: GetSessionStats) -> None:

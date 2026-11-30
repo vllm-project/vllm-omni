@@ -1123,12 +1123,16 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                             self.vllm_config.model_config, stopped=False, has_control=False
                         )
                     if emit_every_step:
+                        capture_output = capture_outputs[req_index] if capture_outputs else None
+                        capture_expected = bool(capture_expected_flags[req_index]) if capture_expected_flags else False
                         OmniSchedulerMixin._append_request_output(
                             self,
                             outputs,
                             request,
                             new_token_ids=new_token_ids,
                             multimodal_output=mm_outputs[req_index] if mm_outputs else None,
+                            action_capture_payload=capture_output,
+                            action_capture_expected=capture_expected,
                             stop_reason=request.stop_reason,
                             prefill_stats=prefill_stats,
                             num_nans_in_logits=request.num_nans_in_logits,

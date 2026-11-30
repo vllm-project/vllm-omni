@@ -213,6 +213,7 @@ class DuplexSessionManager:
         # fence reads this cross-thread; the set itself is lock-guarded.
         self._appended_session_ids: set[str] = set()
         self._appended_sessions_lock = threading.Lock()
+        self._weight_update_active = False
 
     # ------------------------------------------------------------------ #
     # Views                                                              #
@@ -868,6 +869,8 @@ class DuplexSessionManager:
         ``resource_exhausted``.
         """
         session = runner.session
+        if kind == "close":
+            await runner.flush_capture_before_close()
         submitted = tuple(session.resource_request_ids(submitted=True))
         reserved = tuple(session.resource_request_ids(submitted=False))
         session.begin_close(reason=reason)
@@ -905,6 +908,29 @@ class DuplexSessionManager:
                     SessionExpired(reason=reason) if kind == "expired" else SessionClosed(reason=reason)
                 )
                 self.emit(session, [terminal])
+
+    def arm_weight_update(self) -> None:
+        """Refuse new appends until :meth:`disarm_weight_update`."""
+        with self._appended_sessions_lock:
+            self._weight_update_active = True
+
+    def disarm_weight_update(self) -> None:
+        with self._appended_sessions_lock:
+            self._weight_update_active = False
+
+    def reject_append_during_weight_update(self) -> None:
+        """A session must not sample across a weight swap."""
+        with self._appended_sessions_lock:
+            active = self._weight_update_active
+        if active:
+            raise DuplexSessionError(
+                "append refused: a weight update is in progress; close it with finish_weight_update first",
+                code="weight_sync_in_progress",
+            )
+
+    def weight_update_active(self) -> bool:
+        with self._appended_sessions_lock:
+            return self._weight_update_active
 
     def note_session_appended(self, session_id: str) -> None:
         """Record that a session submitted input (its KV now depends on weights)."""
