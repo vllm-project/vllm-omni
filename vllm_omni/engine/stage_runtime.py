@@ -115,6 +115,7 @@ class OmniClientConfig(TypedDict, total=False):
     client_count: int
     client_index: int
     stage_addresses: dict[int | str, dict[int | str, dict[str, Any]]]
+    first_frame_codec_stages: dict[str, int]
     input_address: str
     output_address: str
     stats_update_address: str
@@ -236,6 +237,7 @@ class StageRuntime:
         if self._client_index != -1 and not 0 <= self._client_index < self._client_count:
             raise ValueError(f"client_index must be in [0, {self._client_count}), got {self._client_index}")
         self._external_stage_addresses = (client_config or {}).get("stage_addresses")
+        self._launched_first_frame_codecs = (client_config or {}).get("first_frame_codec_stages")
         self._api_process_rank = self._client_index
 
         # Populated by initialize()
@@ -425,11 +427,19 @@ class StageRuntime:
             self._reject_unguardable_executors(stage_plans)
             self._run_stage_admission(stage_plans)
 
+        # API frontends attach to these workers and may resolve model refs later.
+        first_frame_codec_stages = {
+            str(plan.stage_id): replica.stage_connector_spec["first_frame_codec_stage_id"]
+            for plan in stage_plans
+            for replica in plan.replicas
+            if "first_frame_codec_stage_id" in replica.stage_connector_spec
+        }
         client_configs: list[OmniClientConfig] = [
             OmniClientConfig(
                 client_count=num_api_servers,
                 client_index=client_index,
                 stage_addresses={},
+                first_frame_codec_stages=first_frame_codec_stages,
             )
             for client_index in range(num_api_servers)
         ]
@@ -1048,6 +1058,13 @@ class StageRuntime:
                 )
             )
 
+        for plan in stage_plans:
+            for replica in plan.replicas:
+                codec_id = replica.stage_connector_spec.get("first_frame_codec_stage_id")
+                if codec_id is not None:
+                    from vllm_omni.model_executor.models.qwen3_omni.codec_config import finalize_first_frame_decoder
+
+                    finalize_first_frame_decoder(replica, stage_plans[codec_id].replicas[0])
         return stage_plans
 
     def _get_launch_mode(self, stage_id: int) -> str:
@@ -1546,7 +1563,13 @@ class StageRuntime:
                     output_processor=output_processor,
                     stage_vllm_config=stage_vllm_config,
                     watermarkers=watermarkers,
-                    first_frame_codec_stage_id=plan.replicas[0].stage_connector_spec.get("first_frame_codec_stage_id"),
+                    # Attached API frontends can resolve a moving ref again. Use the
+                    # dependency confirmed by the process that spawned the workers.
+                    first_frame_codec_stage_id=(
+                        self._launched_first_frame_codecs.get(str(plan.stage_id))
+                        if self._launched_first_frame_codecs is not None
+                        else plan.replicas[0].stage_connector_spec.get("first_frame_codec_stage_id")
+                    ),
                     strict_watermarking=self._watermark_config is not None and self._watermark_config.strict,
                 )
             )

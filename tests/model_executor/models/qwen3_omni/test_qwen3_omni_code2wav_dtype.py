@@ -131,7 +131,6 @@ def test_deploy_option_reaches_both_decoder_placements(
     from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
     from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
 
-    mocker.patch.dict("os.environ", {"VLLM_OMNI_TALKER_FIRST_AUDIO": "1"})
     overlay = tmp_path / "deploy.yaml"
     overlay.write_text(
         f"base_config: {get_deploy_config_path('qwen3_omni_moe.yaml')}\n"

@@ -1741,6 +1741,28 @@ def test_first_frame_respects_worker_hub_cache(monkeypatch, modelscope, override
     assert spec.get("first_frame_codec_stage_id") == (2 if enabled else None)
 
 
+def _first_audio_test_config(stage, model, stage_connector_spec, **kwargs):
+    # Mirror the copy EngineArgs makes for a worker. Device eligibility can be
+    # exercised on CPU without allocating a CUDA context.
+    return SimpleNamespace(
+        model_config=SimpleNamespace(
+            model=model,
+            model_weights="",
+            revision=stage.model_config.revision,
+            stage_connector_config={"extra": dict(stage_connector_spec.get("extra", {}))},
+            async_chunk=stage.connector_config.async_chunk,
+            use_v2_model_runner=True,
+        ),
+        additional_config=stage.runtime_config.additional_config,
+        device_config=SimpleNamespace(device="cuda"),
+        cache_config=SimpleNamespace(enable_prefix_caching=stage.cache_config.enable_prefix_caching),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1, pipeline_parallel_size=1, distributed_executor_backend="uni"
+        ),
+    ), None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("distributed", "opt_in", "additional_opt_in", "talker_replicas", "codec_replicas", "enabled"),
     [
@@ -1755,12 +1777,14 @@ def test_first_frame_respects_worker_hub_cache(monkeypatch, modelscope, override
         (False, True, None, 1, 2, False),
     ],
 )
-def test_first_frame_stage_plans_require_static_membership(
-    distributed, opt_in, additional_opt_in, talker_replicas, codec_replicas, enabled, monkeypatch
+async def test_first_frame_stage_plans_require_static_membership(
+    distributed, opt_in, additional_opt_in, talker_replicas, codec_replicas, enabled, monkeypatch, tmp_path, mocker
 ):
     from vllm_omni.engine import stage_runtime
     from vllm_omni.engine.stage_init_utils import compute_replica_layout, load_omni_transfer_config_for_model
-    from vllm_omni.model_executor.models.qwen3_omni import first_frame_decoder
+    from vllm_omni.engine.stage_pool import StagePool
+    from vllm_omni.model_executor.models.qwen3_omni.codec_config import talker_first_audio_enabled
+    from vllm_omni.platforms import current_omni_platform
 
     deploy = str(_DEPLOY_DIR / "qwen3_omni_moe.yaml")
     config = VllmOmniConfig.from_pipeline_config(
@@ -1776,7 +1800,7 @@ def test_first_frame_stage_plans_require_static_membership(
     )
     params = dict(
         stage_configs=config.stage_configs,
-        model="/checkpoint",
+        model=str(tmp_path),
         config_path=deploy,
         stage_init_timeout=1,
         async_chunk=True,
@@ -1787,9 +1811,8 @@ def test_first_frame_stage_plans_require_static_membership(
         )
     else:
         runtime = stage_runtime.StageRuntime(**params)
-    monkeypatch.setattr(stage_runtime, "build_vllm_config", lambda *args, **kwargs: (None, None))
-    monkeypatch.setattr(first_frame_decoder, "supports_talker_first_audio", lambda _: True)
-    monkeypatch.setenv("VLLM_OMNI_TALKER_FIRST_AUDIO", "1")
+    monkeypatch.setattr(stage_runtime, "build_vllm_config", _first_audio_test_config)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
     transfer = load_omni_transfer_config_for_model("/checkpoint", deploy)
     extra = transfer.connectors[("0", "1")].extra
     if opt_in is None:
@@ -1802,12 +1825,83 @@ def test_first_frame_stage_plans_require_static_membership(
         assert devices == [str(i) for i in range(count)]
     for replica in plans[1].replicas:
         assert replica.launch_mode == "local"
-        worker_config = SimpleNamespace(
-            model_config=SimpleNamespace(stage_connector_config=replica.stage_connector_spec),
-            additional_config=replica.stage_cfg.runtime_config.additional_config,
-        )
-        assert first_frame_decoder.talker_first_audio_enabled(worker_config) is enabled
-        assert replica.stage_connector_spec.get("first_frame_codec_stage_id") == (2 if enabled else None)
+        assert talker_first_audio_enabled(replica.stage_vllm_config) is enabled
+        codec_id = replica.stage_connector_spec.get("first_frame_codec_stage_id")
+        assert codec_id == (2 if enabled else None)
+        pool = StagePool(1, mocker.Mock(), first_frame_codec_stage_id=codec_id)
+        rpc = mocker.patch.object(pool, "collective_rpc", return_value=[True])
+        assert await pool.prepare_first_frame_weight_change({2}, False, None) is None
+        assert rpc.await_count == int(enabled)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "advance_ref", "enabled"),
+    [
+        ("hub", False, True),
+        ("hub", True, False),
+        ("path", False, True),
+        ("path", True, False),
+        ("unresolved", False, False),
+    ],
+)
+async def test_first_audio_uses_resolved_worker_checkpoints(
+    tmp_path, monkeypatch, mocker, source, advance_ref, enabled
+):
+    from huggingface_hub import constants
+    from vllm.transformers_utils.repo_utils import get_model_path, resolve_revision
+
+    from vllm_omni.engine import stage_runtime
+    from vllm_omni.engine.stage_init_utils import compute_replica_layout, load_omni_transfer_config_for_model
+    from vllm_omni.engine.stage_pool import StagePool
+    from vllm_omni.model_executor.models.qwen3_omni.codec_config import talker_first_audio_enabled
+    from vllm_omni.platforms import current_omni_platform
+
+    model = "test/Qwen3-Omni"
+    hub = tmp_path / "models--test--Qwen3-Omni"
+    ref = hub / "refs" / "main"
+    ref.parent.mkdir(parents=True)
+    old, new = "a" * 40, "b" * 40
+    for commit in (old, new):
+        (hub / "snapshots" / commit).mkdir(parents=True)
+    ref.write_text(old)
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
+    monkeypatch.setenv("VLLM_USE_MODELSCOPE", "0")
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+
+    def build(stage, model, **kwargs):
+        if advance_ref and stage.stage_id == 2:
+            ref.write_text(new)
+        config, executor = _first_audio_test_config(stage, model, **kwargs)
+        if source == "path":
+            config.model_config.model = get_model_path(model, None)
+        elif source == "hub":
+            config.model_config.revision = resolve_revision(model, None)
+            assert config.model_config.revision.resolved == ref.read_text()
+        return config, executor
+
+    monkeypatch.setattr(stage_runtime, "build_vllm_config", build)
+    deploy = str(_DEPLOY_DIR / "qwen3_omni_moe.yaml")
+    stages = VllmOmniConfig.from_pipeline_config(
+        _qwen3_omni_pipeline(), deploy_config_path=deploy, cli_overrides={"model": model}
+    ).stage_configs
+    runtime = stage_runtime.StageRuntime(stages, model, deploy, stage_init_timeout=1, async_chunk=True)
+    transfer = load_omni_transfer_config_for_model(model, deploy)
+    plans = runtime._build_logical_stage_init_plans(transfer, *compute_replica_layout(stages))
+    talker, codec = (plans[idx].replicas[0] for idx in (1, 2))
+    assert talker_first_audio_enabled(talker.stage_vllm_config) is enabled
+    codec_id = talker.stage_connector_spec.get("first_frame_codec_stage_id")
+    assert codec_id == (2 if enabled else None)
+    if enabled:
+        ref.write_text(new)
+        for replica in (talker, codec):
+            loaded = replica.stage_vllm_config.model_config
+            assert Path(get_model_path(loaded.model, loaded.revision)).name == old
+    pool = StagePool(1, mocker.Mock(), first_frame_codec_stage_id=codec_id)
+    rpc = mocker.patch.object(pool, "collective_rpc", return_value=[True])
+    assert await pool.prepare_first_frame_weight_change({2}, False, None) is None
+    assert rpc.await_count == int(enabled)
 
 
 @pytest.mark.parametrize(

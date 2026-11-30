@@ -35,9 +35,15 @@ For remote weights, both workers must use the same download backend and endpoint
 Hugging Face workers resolving a mutable revision must share a download directory
 or Hub cache. ModelScope workers must share their ModelScope cache even with an
 explicit download directory or commit hash, because offline loading reads the
-cached repository. A shared local model directory bypasses both backends. Externally placed
-Code2Wav workers, deployments with dynamic replica membership and stages configured
-for independent weight updates use Code2Wav for the entire stream. With one API
+cached repository. Before starting workers, the launcher compares the actual
+model paths from vLLM. Both stages must load the same local checkpoint directory
+or the same resolved Hugging Face commit. For a matching remote commit, both
+loaders receive its full hash. If the snapshots differ or a remote commit cannot
+be verified, Code2Wav decodes the entire stream. Each API frontend uses the
+weight-update dependency established by the process that launched the workers.
+Externally placed Code2Wav workers, deployments with dynamic replica membership
+and stages configured for independent weight updates use Code2Wav for the entire
+stream. With one API
 frontend, drain requests before calling `reload_weights` or `reset_weights` on
 either stage. Both operations release the Talker's first-frame graphs before
 changing weights. Subsequent requests use Code2Wav for the entire stream until
@@ -49,7 +55,7 @@ Graph memory estimation and warmup both cap the Talker's first-frame graph
 batch sizes at its scheduler's `max_num_seqs`.
 The extensible KV cache measures available memory with the serving graphs resident.
 Other deployments retain the regular Code2Wav path.
-Set `talker_first_audio: false` (or `VLLM_OMNI_TALKER_FIRST_AUDIO=0`) to disable
+Set `talker_first_audio: false` in connector extra to disable
 first-frame delivery. To restore the previous codec defaults, also set
 `codec_chunk_ramp: null`, `codec_graph_batch_sizes: []` and
 `codec_fused_snake: false` in connector extra. Thinker prefix caching can be

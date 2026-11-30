@@ -12,8 +12,16 @@ from typing import TYPE_CHECKING, Any
 
 from huggingface_hub.file_download import REGEX_COMMIT_HASH
 
+from vllm_omni.model_executor.models.common.qwen3_config import parse_bool_config, stage_options
+from vllm_omni.model_executor.models.common.talker_first_audio import supports_talker_first_audio
+from vllm_omni.model_executor.stage_input_processors.chunk_size_utils import parse_chunk_ramp
+
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
+    from vllm_omni.config.model import OmniModelConfig
     from vllm_omni.config.omni_config import BaseVllmOmniStageConfig
+    from vllm_omni.engine.stage_init_utils import ReplicaInitPlan
 
 _CODEC_KERNEL_DEFAULTS = {
     "codec_cudnn_fp32_fallback": True,
@@ -24,6 +32,19 @@ _CODEC_KERNEL_DEFAULTS = {
 
 def codec_kernel_options(extra: Mapping[str, Any]) -> dict[str, bool]:
     return {key: extra.get(key, default) for key, default in _CODEC_KERNEL_DEFAULTS.items()}
+
+
+def talker_first_audio_enabled(vllm_config: VllmConfig) -> bool:
+    """The launcher and worker use the same resolved configuration."""
+    options = stage_options(
+        getattr(vllm_config.model_config, "stage_connector_config", None),
+        getattr(vllm_config, "additional_config", None),
+    )
+    if not parse_bool_config(options.get("talker_first_audio")):
+        return False
+    ramp = parse_chunk_ramp(options)
+    initial_frames = ramp[0] if ramp else int(options.get("initial_codec_chunk_frames") or 0)
+    return initial_frames == 1 and supports_talker_first_audio(vllm_config)
 
 
 def _remote_weight_source(stage: BaseVllmOmniStageConfig) -> tuple[tuple[str, ...], Path | None] | None:
@@ -111,3 +132,40 @@ def first_frame_decoders_match(
         and talker.load_config.model_loader_extra_config == codec.load_config.model_loader_extra_config
         and codec_kernel_options(talker_extra) == codec_kernel_options(codec_extra)
     )
+
+
+def finalize_first_frame_decoder(talker: ReplicaInitPlan, codec: ReplicaInitPlan) -> None:
+    """Confirm the actual worker settings and checkpoint after both stages resolve."""
+    config = talker.stage_vllm_config
+    assert config is not None and codec.stage_vllm_config is not None and talker.engine_args_dict is not None
+    if talker_first_audio_enabled(config) and _pin_matching_checkpoints(
+        config.model_config, codec.stage_vllm_config.model_config, talker.stage_cfg
+    ):
+        return
+
+    # EngineArgs copied the connector extra into ModelConfig. Disable the
+    # worker decoder and the pool's preflight dependency together before spawn.
+    config.model_config.stage_connector_config["extra"]["talker_first_audio"] = False
+    spec = talker.stage_connector_spec
+    spec["extra"] = {**spec.get("extra", {}), "talker_first_audio": False}
+    del spec["first_frame_codec_stage_id"]
+    talker.engine_args_dict["stage_connector_spec"] = spec
+
+
+def _pin_matching_checkpoints(first: OmniModelConfig, second: OmniModelConfig, stage: BaseVllmOmniStageConfig) -> bool:
+    if first.model != second.model or first.model_weights or second.model_weights:
+        return False
+    # Offline vLLM replaces Hub IDs with the resolved snapshot directory.
+    # This also covers explicitly shared local checkpoints and model subdirs.
+    if Path(first.model).is_dir():
+        return True
+    source = _remote_weight_source(stage)
+    if source is None or source[0][0] != "huggingface":
+        return False
+    # Online vLLM keeps the requested branch as the revision's string value.
+    # Pin the actual weight loaders to the commit resolved for the model repo.
+    commit = getattr(first.revision, "resolved", first.revision)
+    if not REGEX_COMMIT_HASH.fullmatch(commit or "") or commit != getattr(second.revision, "resolved", second.revision):
+        return False
+    first.revision = second.revision = commit
+    return True
