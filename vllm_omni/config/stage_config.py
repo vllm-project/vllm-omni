@@ -42,7 +42,12 @@ _RUNTIME_ONLY_OVERRIDE_FIELDS = frozenset(
     }
 )
 
-_STAGE_RUNNER_FIELDS = ("use_v2_model_runner", "supports_native_mrv2_data_plane", "supports_duplex_mrv2")
+_STAGE_RUNNER_FIELDS = (
+    "use_v2_model_runner",
+    "supports_native_mrv2_data_plane",
+    "supports_duplex_mrv2",
+    "supports_live_sessions",
+)
 
 _TOPOLOGY_OWNED_ENGINE_FIELDS = frozenset(
     {
@@ -1759,6 +1764,7 @@ def _build_engine_args(
         validate_stage_runner_overrides(ps.stage_id, ds.engine_extras)
     engine_args.update(resolve_stage_runner_args(deploy, ps))
     engine_args["supports_duplex_mrv2"] = bool(ps.supports_duplex_mrv2)
+    engine_args["supports_live_sessions"] = live_session_capacity(deploy) is not None
     if engine_args["use_v2_model_runner"] and not ps.supports_native_mrv2_data_plane:
         logger.warning(
             "Stage %s (%s) uses Model Runner V2 without declaring "

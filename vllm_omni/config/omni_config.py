@@ -62,6 +62,7 @@ from vllm_omni.config.stage_config import (
     add_live_session_logits_processor,
     build_stage_runtime_overrides,
     derive_dtps_config,
+    live_session_capacity,
     load_deploy_config,
     merge_pipeline_deploy,
     normalize_pipeline_cli_overrides,
@@ -229,6 +230,7 @@ class _ModelEngineOverrides(TypedDict, total=False):
     use_v2_model_runner: bool
     supports_native_mrv2_data_plane: bool
     supports_duplex_mrv2: bool
+    supports_live_sessions: bool
     enable_sleep_mode: bool
     subtalker_sampling_params: dict[str, Any]
     silence_ban_frames: int
@@ -684,6 +686,7 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
     supports_duplex_mrv2: bool = False
+    supports_live_sessions: bool = False
     enable_sleep_mode: bool = False
     default_sampling_params: dict[str, Any] | None = None
     subtalker_sampling_params: dict[str, Any] | None = None
@@ -2425,6 +2428,7 @@ def _build_model_config(
         kwargs["custom_voice_dir"] = _copy_value(deploy.custom_voice_dir)
     kwargs.update(resolve_stage_runner_args(deploy, topology))
     kwargs.setdefault("supports_duplex_mrv2", topology.supports_duplex_mrv2)
+    kwargs.setdefault("supports_live_sessions", live_session_capacity(deploy) is not None)
     if "has_sampling_extra_args" not in kwargs:
         kwargs["has_sampling_extra_args"] = bool((default_sampling_params or {}).get("extra_args"))
     if "model_subdir" not in kwargs and topology.model_subdir is not None:
