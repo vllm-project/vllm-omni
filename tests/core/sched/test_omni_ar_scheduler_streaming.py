@@ -242,6 +242,80 @@ def test_finish_only_first_input_finishes_consecutive_empty_turns_without_prefil
         assert terminal[0].finish_reason == FinishReason.STOP
 
 
+def test_finish_only_stop_reaches_downstream_receiver(tmp_path):
+    from tests.worker_v2.test_omni_data_plane import _bare_plane
+    from vllm_omni.core.sched.output import OmniChunkRecvHandle
+    from vllm_omni.data_entry_keys import to_dict
+    from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+    from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
+
+    sched = _make_native_terminal_scheduler(tmp_path)
+    req_id = "empty-turn-downstream"
+    external_req_id = "empty-turn-external"
+    request = _make_terminal_request(req_id, None)
+    sched.add_request(request)
+    sched._latest_omni_connector_output = OmniConnectorOutput(
+        chunk_finished_req_ids={req_id},
+        request_metadata={req_id: SchedulingMetadataUpdate(input_terminal=True, finish_only=True)},
+    )
+    scheduled = sched.schedule()
+    sched.update_from_output(scheduled, _empty_model_runner_output())
+    scheduled = sched.schedule()
+    assert scheduled.data_plane_terminal_req_ids == {req_id}
+
+    connector = SharedMemoryConnector({})
+    producer = _bare_plane()
+    producer.init_omni_connectors(SimpleNamespace(stage_id=0, async_chunk=True, worker_type="ar"))
+    producer._omni_connector = connector
+    producer._can_send = True
+    producer._custom_process_func = lambda transfer_manager, multimodal_output, request, is_finished=False: None
+    producer._custom_process_batch_func = None
+    producer.request_payload = {}
+    producer.register_receivers([OmniChunkRecvHandle(request_id=req_id, external_req_id=external_req_id)])
+
+    def enqueue(_request, payload_data, **_kwargs):
+        chunk_id = producer._put_req_chunk[external_req_id]
+        payload_dict = payload_data if isinstance(payload_data, dict) else to_dict(payload_data)
+        assert connector.put("0", "1", f"{external_req_id}_0_{chunk_id}", payload_dict)[0]
+        producer._put_req_chunk[external_req_id] += 1
+        return True, None
+
+    producer._enqueue_chunk_payload = enqueue
+    assert producer.request_terminal(set(scheduled.data_plane_terminal_req_ids)) == 1
+
+    receiver = _bare_plane()
+    receiver.init_omni_connectors(SimpleNamespace(stage_id=1, async_chunk=True, worker_type="ar"))
+    receiver._omni_connector = connector
+    receiver.register_receivers([OmniChunkRecvHandle(request_id=req_id, external_req_id=external_req_id)])
+    try:
+        assert receiver._poll_single_request(req_id, publish_ready=False)
+        payload = receiver.pop_local_stage_payload(req_id)
+        assert payload["meta"]["finished"].item() is True
+        metadata = receiver.get_omni_connector_output().request_metadata[req_id]
+        assert metadata.input_terminal and metadata.finish_only
+    finally:
+        receiver.shutdown_omni_connectors()
+
+
+def test_finish_only_does_not_change_non_native_scheduling(tmp_path):
+    from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
+
+    sched = _make_native_terminal_scheduler(tmp_path)
+    sched._native_data_plane = False
+    sched.input_coordinator._async_chunk = False
+    req_id = "full-payload-finish-only"
+    request = _make_terminal_request(req_id, {"meta": {"finished": True}})
+    sched.add_request(request)
+    sched._latest_omni_connector_output = OmniConnectorOutput(
+        stage_recv_req_ids={req_id},
+        request_metadata={req_id: SchedulingMetadataUpdate(input_terminal=True, finish_only=True)},
+    )
+
+    scheduled = sched.schedule()
+
+    assert scheduled.num_scheduled_tokens == {req_id: 129}
+
+
 @pytest.mark.parametrize(
     "payload",
     [

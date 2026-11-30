@@ -262,6 +262,17 @@ def test_talker_prefill_finish_only_payload_returns_request_error():
     assert "embed.prefill" in updates["request_error"]
 
 
+def test_merged_prefill_without_prompt_ids_returns_request_error_for_missing_hidden_states():
+    embed, hidden, sampled, tts = _thinker_rows()
+    merged = to_dict(_chunk0(embed, hidden, sampled, tts, (len(PROMPT),)))
+    merged["ids"].pop("prompt")
+    merged["hidden_states"] = {}
+    ids = torch.zeros(len(PROMPT) + 1, dtype=torch.long)
+    span = torch.zeros(len(PROMPT) + 1, TALKER_HIDDEN, dtype=torch.bfloat16)
+    _ids, _embeds, updates = _model().talker_preprocess_prefill(ids, span, merged)
+    assert "hidden_states.output" in updates["request_error"]
+
+
 def test_talker_prefill_malformed_embed_returns_request_error():
     embed, hidden, sampled, tts = _thinker_rows()
     merged = to_dict(_chunk0(embed, hidden, sampled, tts, (len(PROMPT),)))

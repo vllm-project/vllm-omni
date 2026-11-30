@@ -1322,17 +1322,21 @@ class Qwen3OmniMoeForConditionalGeneration(
             missing_conditioning.extend(
                 f"embed.{key}" for key in ("prefill", "tts_bos", "tts_eos", "tts_pad") if embed.get(key) is None
             )
+        uses_merged_prefill = (
+            isinstance(meta, dict)
+            and bool(meta.get("prefill_holds_accept_hidden"))
+            and isinstance(ids, dict)
+            and ids.get("prompt") is not None
+        )
         if not isinstance(hs, dict):
             missing_conditioning.append("hidden_states")
-        elif (not isinstance(meta, dict) or not meta.get("prefill_holds_accept_hidden")) and hs.get("output") is None:
+        elif not uses_merged_prefill and hs.get("output") is None:
             missing_conditioning.append("hidden_states.output")
         if not isinstance(ids, dict):
             missing_conditioning.append("ids")
         if not isinstance(meta, dict):
             missing_conditioning.append("meta")
         if missing_conditioning:
-            # OmniModelState converts this update into a per-request error mask.
-            # Do not let one malformed stage payload abort the whole engine core.
             update_dict["request_error"] = "Talker prefill is missing required conditioning: " + ", ".join(
                 missing_conditioning
             )
