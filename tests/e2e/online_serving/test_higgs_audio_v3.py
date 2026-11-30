@@ -33,8 +33,10 @@ STAGE_CONFIG = get_deploy_config_path("higgs_multimodal_qwen3.yaml")
 SERVER_ARGS = ["--trust-remote-code", "--disable-log-stats"]
 SERVER_ENV = {"VLLM_USE_DEEP_GEMM": "0", "VLLM_MOE_USE_DEEP_GEMM": "0"}
 
-# Both profiles use V2. The H200-tuned profile is CUDA-only; the default
-# retains the existing non-CUDA eager settings through platform overrides.
+# Both profiles use V2. The H200-tuned profile is CUDA-only; add it only on
+# CUDA because fail-closed non-CUDA CI collection counts skipif parameters
+# before pytest can skip them. The default retains the existing non-CUDA eager
+# settings through platform overrides.
 TEST_PARAMS = [
     pytest.param(
         OmniServerParams(
@@ -44,18 +46,20 @@ TEST_PARAMS = [
             env_dict=SERVER_ENV,
         ),
         id="higgs_audio_v3_plain_text",
-    ),
-    pytest.param(
-        OmniServerParams(
-            model=MODEL,
-            stage_config_path=get_deploy_config_path("higgs_multimodal_qwen3_mrv2_h200.yaml"),
-            server_args=SERVER_ARGS,
-            env_dict=SERVER_ENV,
-        ),
-        id="higgs_audio_v3_mrv2_h200",
-        marks=pytest.mark.skipif(not current_platform.is_cuda(), reason="MRV2 validation is CUDA-only"),
-    ),
+    )
 ]
+if current_platform.is_cuda():
+    TEST_PARAMS.append(
+        pytest.param(
+            OmniServerParams(
+                model=MODEL,
+                stage_config_path=get_deploy_config_path("higgs_multimodal_qwen3_mrv2_h200.yaml"),
+                server_args=SERVER_ARGS,
+                env_dict=SERVER_ENV,
+            ),
+            id="higgs_audio_v3_mrv2_h200",
+        )
+    )
 
 # The explicit CUDA profiles must boot the same MRV2 audio path as the
 # auto-discovered default; a valid request also checks codec payload delivery.
