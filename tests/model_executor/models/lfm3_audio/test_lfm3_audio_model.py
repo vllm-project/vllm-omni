@@ -80,6 +80,8 @@ def test_audio_pipelines_reuse_codec_and_override_speech_sampling():
 def test_checkpoint_config_wins_over_the_vllm_one(tmp_path):
     from vllm.transformers_utils.config import get_config
 
+    import vllm_omni.transformers_utils.configs  # noqa: F401
+
     (tmp_path / "config.json").write_text(
         json.dumps(
             {
