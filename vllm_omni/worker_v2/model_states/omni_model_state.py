@@ -256,6 +256,7 @@ class OmniModelState(DefaultModelState):
         if sender is not None:
             sender.close()
             self._mtp_state.first_audio_sender = None
+        self._mtp_state._first_audio_valid = None
 
     def post_sample(
         self,

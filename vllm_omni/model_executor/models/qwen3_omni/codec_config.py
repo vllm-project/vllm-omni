@@ -4,8 +4,13 @@
 
 from __future__ import annotations
 
+import os
+from collections import ChainMap
 from collections.abc import Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from huggingface_hub.file_download import REGEX_COMMIT_HASH
 
 if TYPE_CHECKING:
     from vllm_omni.config.omni_config import BaseVllmOmniStageConfig
@@ -19,6 +24,39 @@ _CODEC_KERNEL_DEFAULTS = {
 
 def codec_kernel_options(extra: Mapping[str, Any]) -> dict[str, bool]:
     return {key: extra.get(key, default) for key, default in _CODEC_KERNEL_DEFAULTS.items()}
+
+
+def _hub_cache_dir(stage_env: dict[str, Any]) -> Path | None:
+    # The Hub reads these in precedence order when the worker starts.
+    env = ChainMap(stage_env, os.environ)
+    for key, suffix in (
+        ("HF_HUB_CACHE", ""),
+        ("HUGGINGFACE_HUB_CACHE", ""),
+        ("HF_HOME", "hub"),
+        ("XDG_CACHE_HOME", "huggingface/hub"),
+        ("HOME", ".cache/huggingface/hub"),
+    ):
+        if key in env:
+            value = str(env[key])
+            # Worker-specific expansions cannot be resolved in the launcher's environment.
+            if "$" in value or value.startswith("~"):
+                return None
+            return Path(value) / suffix
+    return Path.home() / ".cache/huggingface/hub"
+
+
+def _same_weight_cache(talker: BaseVllmOmniStageConfig, codec: BaseVllmOmniStageConfig) -> bool:
+    if talker.load_config.download_dir is not None or codec.load_config.download_dir is not None:
+        return talker.load_config.download_dir == codec.load_config.download_dir
+    talker_env, codec_env = talker.runtime_config.env or {}, codec.runtime_config.env or {}
+    if talker_env == codec_env:
+        return True
+    model = talker.model_config
+    if (model.model and Path(model.model).is_dir()) or REGEX_COMMIT_HASH.fullmatch(model.revision or ""):
+        return True
+    # The same mutable revision can refer to different snapshots in two offline caches.
+    talker_cache = _hub_cache_dir(talker_env)
+    return talker_cache is not None and talker_cache == _hub_cache_dir(codec_env)
 
 
 def first_frame_decoders_match(
@@ -58,7 +96,7 @@ def first_frame_decoders_match(
         and not callable(talker_model.hf_overrides)
         and (talker_model.hf_overrides or {}) == (codec_model.hf_overrides or {})
         and talker.load_config.config_format == codec.load_config.config_format
-        and talker.load_config.download_dir == codec.load_config.download_dir
+        and _same_weight_cache(talker, codec)
         and talker.load_config.load_format == codec.load_config.load_format != "dummy"
         and talker.load_config.model_loader_extra_config == codec.load_config.model_loader_extra_config
         and codec_kernel_options(talker_extra) == codec_kernel_options(codec_extra)

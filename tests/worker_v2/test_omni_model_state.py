@@ -1365,7 +1365,16 @@ def test_first_audio_marker_requires_accepted_delivery(monkeypatch, accepted, re
     stream = state._mtp_state.first_audio_stream = MagicMock()
     sender = state._mtp_state.first_audio_sender = MagicMock()
     sender.submit.return_value = accepted
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, stream: None)
     if reloaded:
+        sender.submit.return_value = ["previous"]
+        state._mtp_state._publish_first_audio(
+            _EagerBatch([1]), [(0, 0, "previous", True)], torch.zeros(1, 1), torch.tensor([True])
+        )
+        assert state._mtp_state.first_audio_requests == {"previous"}
+        assert state._mtp_state._first_audio_valid is not None
         worker = SimpleNamespace(
             model_runner=SimpleNamespace(get_model=lambda: state.model, model_state=state),
             parallel_config=SimpleNamespace(_api_process_count=1),
@@ -1376,6 +1385,7 @@ def test_first_audio_marker_requires_accepted_delivery(monkeypatch, accepted, re
         stream.synchronize.assert_not_called()
         sender.close.assert_not_called()
         decoder.release.assert_not_called()
+        state._mtp_state.release_request("previous", 0)
         assert OmniWorkerMixin.prepare_first_frame_weight_change(worker, False)
         assert OmniWorkerMixin.prepare_first_frame_weight_change(worker, True)
         state.close_first_audio_sender()
@@ -1383,9 +1393,7 @@ def test_first_audio_marker_requires_accepted_delivery(monkeypatch, accepted, re
         sender.close.assert_called_once_with()
         decoder.release.assert_called_once_with()
         assert state.model.first_frame_decoder is None
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: None)
-    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
-    monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, stream: None)
+        assert state._mtp_state._first_audio_valid is None
     batch = _EagerBatch([1, 1])
     state._mtp_state.recorded = (
         batch,

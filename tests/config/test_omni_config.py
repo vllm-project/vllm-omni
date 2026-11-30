@@ -1671,6 +1671,39 @@ def test_qwen3_omni_first_frame_requires_matching_codec(tmp_path, talker_model, 
 
 
 @pytest.mark.parametrize(
+    ("overrides", "enabled"),
+    [
+        ({"stage_2_env": {"HF_HUB_CACHE": "/other/hub"}}, False),
+        ({"stage_2_env": {"HUGGINGFACE_HUB_CACHE": "/other/hub"}}, False),
+        ({"stage_2_env": {"HF_HOME": "/other"}}, False),
+        ({"stage_2_env": {"HF_HUB_CACHE": "/shared/hub"}}, True),
+        ({"stage_2_env": {"OMP_NUM_THREADS": "2"}}, True),
+        ({"stage_2_env": {"HF_HOME": "/other"}, "download_dir": "/weights"}, True),
+        ({"stage_2_env": {"HF_HOME": "/other"}, "revision": "a" * 40}, True),
+        ({"stage_2_env": {"HF_HOME": "/other"}, "revision": "abcde"}, False),
+        ({"stage_2_env": {"HF_HOME": "/other"}, "model": "."}, True),
+    ],
+)
+def test_first_frame_respects_worker_hub_cache(monkeypatch, overrides, enabled):
+    from vllm_omni.engine.stage_init_utils import get_stage_connector_spec, load_omni_transfer_config_for_model
+
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_HUB_CACHE", raising=False)
+    monkeypatch.setenv("HF_HOME", "/shared")
+    model = overrides.get("model", "org/Qwen3-Omni")
+    deploy = str(_DEPLOY_DIR / "qwen3_omni_moe.yaml")
+    config = VllmOmniConfig.from_pipeline_config(
+        _qwen3_omni_pipeline(), deploy_config_path=deploy, cli_overrides={"model": model, **overrides}
+    )
+    transfer = load_omni_transfer_config_for_model(model, deploy)
+    spec = get_stage_connector_spec(
+        transfer, 1, True, stage_config=config.stage_configs[1], local_stages=config.stage_configs
+    )
+    assert spec["extra"]["talker_first_audio"] is enabled
+    assert spec.get("first_frame_codec_stage_id") == (2 if enabled else None)
+
+
+@pytest.mark.parametrize(
     ("distributed", "opt_in", "additional_opt_in", "talker_replicas", "codec_replicas", "enabled"),
     [
         (False, True, None, 1, 1, True),

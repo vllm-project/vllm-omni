@@ -30,7 +30,10 @@ First-frame delivery requires `talker_first_audio: true` in connector extra,
 a one-frame initial codec chunk, CUDA and Talker prefix caching disabled.
 The Talker and Code2Wav must each have one single-rank replica on the same local GPU.
 The launcher also checks that both stages share a weight source,
-download directory, Hugging Face configuration, dtype and codec kernel settings. Externally placed
+download directory, Hugging Face configuration, dtype and codec kernel settings.
+When workers resolve a mutable Hub revision without an explicit download directory,
+they must also use the same Hub cache. A shared local model directory or a full
+Hub commit hash identifies the weights across different cache environments. Externally placed
 Code2Wav workers, deployments with dynamic replica membership and stages configured
 for independent weight updates use Code2Wav for the entire stream. With one API
 frontend, drain requests before calling `reload_weights` or `reset_weights` on
