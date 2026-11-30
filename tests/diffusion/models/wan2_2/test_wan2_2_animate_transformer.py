@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+import json
+import os
+from pathlib import Path
+
+import pytest
+import torch
+
+from vllm_omni.diffusion.models.wan2_2.wan2_2_animate_transformer import (
+    WanAnimate2KVCache,
+    WanAnimate2Transformer3DModel,
+)
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
+
+
+def _make_tiny_model(num_layers: int = 2, slg_layer_idx: int = 1) -> WanAnimate2Transformer3DModel:
+    return WanAnimate2Transformer3DModel(
+        patch_size=(1, 2, 2),
+        text_len=8,
+        in_dim=36,
+        dim=48,
+        ffn_dim=96,
+        freq_dim=16,
+        text_dim=32,
+        out_dim=16,
+        num_heads=2,
+        num_layers=num_layers,
+        use_img_emb=True,
+        img_emb_dim=16,
+        img_context_len=4,
+        refer_offset_t=1,
+        refer_offset_h=0,
+        refer_offset_w=-1,
+        refer_stride=1,
+        log_scale=-1.3,
+        slg_layer_idx=slg_layer_idx,
+    ).eval()
+
+
+def _make_inputs(device: torch.device, dtype: torch.dtype):
+    # origin_len=4 -> origin_latent_f=2; origin_area=(32, 32) -> origin_latent_hw=4
+    # Patch size (1,2,2) on latent spatial (4,4) gives (h=2, w=2) -> hw=4.
+    # gen has f=3 (origin_latent_f + 1), ref has f=2 (origin_latent_f).
+    x_ref = torch.randn(1, 36, 2, 4, 4, device=device, dtype=dtype)
+    x_gen = torch.randn(1, 36, 3, 4, 4, device=device, dtype=dtype)
+    grid_sizes = torch.tensor([[3, 2, 2]], dtype=torch.long, device=device)
+    context = torch.randn(1, 8, 32, device=device, dtype=dtype)
+    clip_fea = torch.randn(1, 4, 16, device=device, dtype=dtype)
+    t = torch.tensor([500.0], device=device, dtype=torch.float32)
+    return x_ref, x_gen, grid_sizes, context, clip_fea, t
+
+
+@pytest.mark.parametrize(
+    "device_str",
+    ["cpu"] + (["cuda"] if torch.cuda.is_available() else []),
+)
+def test_optimized_path_matches_reference(device_str: str) -> None:
+    torch.manual_seed(0)
+    device = torch.device(device_str)
+    dtype = torch.float32
+    model = _make_tiny_model().to(device=device, dtype=dtype)
+    x_ref, x_gen, grid_sizes, context, clip_fea, t = _make_inputs(device, dtype)
+
+    with torch.no_grad():
+        cache_ref = WanAnimate2KVCache()
+        model.forward_ref(x_ref, grid_sizes, cache_ref, context, t, clip_fea_ref=clip_fea, cache_post_rope_k=False)
+        out_ref = model.forward_gen(
+            x_gen,
+            cache_ref,
+            context,
+            t,
+            origin_len=4,
+            origin_area=(32, 32),
+            clip_fea=clip_fea,
+            reuse_workspace=False,
+        )
+
+        cache_opt = WanAnimate2KVCache()
+        model.forward_ref(x_ref, grid_sizes, cache_opt, context, t, clip_fea_ref=clip_fea, cache_post_rope_k=True)
+        out_opt = model.forward_gen(
+            x_gen,
+            cache_opt,
+            context,
+            t,
+            origin_len=4,
+            origin_area=(32, 32),
+            clip_fea=clip_fea,
+            reuse_workspace=True,
+        )
+
+    assert out_opt.shape == (1, 16, 3, 4, 4)
+    torch.testing.assert_close(out_opt, out_ref, rtol=1e-4, atol=1e-4)
+
+    cache_opt.clear()
+    assert len(cache_opt.k_cache) == 0
+    assert len(cache_opt.v_cache) == 0
+    assert cache_opt.grid_sizes_ref is None
+    assert cache_opt._q_buf is None
+    assert cache_opt._k_buf is None
+    assert cache_opt._v_buf is None
+
+
+def test_slg_skips_target_layer_on_uncond() -> None:
+    torch.manual_seed(1)
+    device = torch.device("cpu")
+    model = _make_tiny_model(num_layers=2, slg_layer_idx=1)
+    x_ref, x_gen, grid_sizes, context, clip_fea, t = _make_inputs(device, torch.float32)
+
+    with torch.no_grad():
+        cache = WanAnimate2KVCache()
+        model.forward_ref(x_ref, grid_sizes, cache, context, t, clip_fea_ref=clip_fea)
+        out_cond = model.forward_gen(
+            x_gen,
+            cache,
+            context,
+            t,
+            origin_len=4,
+            origin_area=(32, 32),
+            clip_fea=clip_fea,
+            is_uncondition=False,
+        )
+        out_uncond = model.forward_gen(
+            x_gen,
+            cache,
+            context,
+            t,
+            origin_len=4,
+            origin_area=(32, 32),
+            clip_fea=clip_fea,
+            is_uncondition=True,
+        )
+
+    assert not torch.allclose(out_cond, out_uncond)
+
+
+def test_default_14b_state_dict_key_count_and_structure() -> None:
+    with torch.device("meta"):
+        model = WanAnimate2Transformer3DModel()
+    actual_keys = set(model.state_dict().keys())
+    assert len(actual_keys) == 1303
+    assert "patch_embedding.weight" in actual_keys
+    assert "blocks.0.self_attn.to_k.weight" in actual_keys
+    assert "blocks.39.cross_attn.add_k_proj.weight" in actual_keys
+    assert "head.head.weight" in actual_keys
+
+    index_env = os.environ.get("WAN_ANIMATE2_INDEX_JSON")
+    if index_env:
+        index_path = Path(index_env)
+        expected_keys = set(json.loads(index_path.read_text())["weight_map"].keys())
+        missing = sorted(expected_keys - actual_keys)
+        unexpected = sorted(actual_keys - expected_keys)
+        assert not missing and not unexpected, f"missing={missing[:10]} unexpected={unexpected[:10]}"
