@@ -16,6 +16,7 @@ valid CUDA IPC payloads from the live model.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
 
@@ -32,8 +33,8 @@ SERVER_STARTUP_TIMEOUT = 300  # seconds
 IPC_INIT_INFO = {"packed": False}
 
 
-@pytest.fixture(scope="module")
-def server(tmp_path_factory):
+@pytest.fixture(scope="module", params=["0", "1"], ids=["normal", "dev"])
+def server(tmp_path_factory, request):
     """Start vllm-omni server with weight transfer enabled."""
     cmd = [
         "python",
@@ -61,7 +62,9 @@ def server(tmp_path_factory):
     # fill up and block the server in the middle of the next request.
     log_path = tmp_path_factory.mktemp("weight-transfer") / "server.log"
     with log_path.open("wb") as log:
-        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(
+            cmd, stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "VLLM_SERVER_DEV_MODE": request.param}
+        )
 
     base_url = f"http://localhost:{SERVER_PORT}"
 

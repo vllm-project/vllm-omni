@@ -103,8 +103,14 @@ To enable abort recovery, send `{"update_id": "<unique ID>"}` to
 send the same ID to `/abort_weight_update`. A successful response contains
 `{"aborted": true}` if any worker closed that session, or `{"aborted": false}`
 if none matched. You can retry with the original ID after a lost response.
-For dense updates, recreate the rollout after an interrupted reload because
-some weights may already have changed.
+If start loses its reply or finish fails after a replica detaches, abort with
+the original ID to release sessions on the surviving workers. Retry the abort
+if a detached worker reconnects with the old session still active.
+
+For a failed dense transfer, keep generation paused. Abort releases session
+state but cannot restore weights already copied. Stop the affected rollout,
+recreate it from the last known-good checkpoint, and reinitialize the
+weight-transfer engine before resuming generation.
 
 ### Python API (orchestrator level)
 

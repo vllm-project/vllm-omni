@@ -88,7 +88,11 @@ The frontend checks ownership under the start/finish lock before dispatch.
 Workers check their own session ID and acknowledge the trainer-supplied version after
 their local finish succeeds. The frontend checks replies against the replica
 counts and membership generations recorded at start. A replacement in the
-same slot invalidates the receipt. This receipt covers the finish call only.
+same slot invalidates the receipt. Required stages come from resolved deploy
+configuration. Protected start checks that every required stage has a live
+replica before dispatch and checks its acknowledgements before returning.
+After a lost start reply or a failed finish, the trainer can still abort the
+original ID on the surviving replicas. This receipt covers the finish call only.
 
 For an interrupted tagged session, `abort_weight_update(update_id)` forwards the
 original ID to each configured worker. An idle worker or one serving a different
