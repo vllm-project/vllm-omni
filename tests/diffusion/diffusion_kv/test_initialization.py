@@ -484,6 +484,8 @@ def test_modelopt_nvfp4_moe_lora_requires_a_startup_adapter_on_native_devices(
 ) -> None:
     from vllm.model_executor.layers.quantization.utils import nvfp4_utils
 
+    # Exercise the CUDA NVFP4 policy independently of the XPU startup-adapter gate.
+    monkeypatch.setattr(diffusion_vllm_config.current_omni_platform, "is_xpu", lambda: False)
     monkeypatch.setattr(nvfp4_utils, "cutlass_fp4_supported", lambda: native_fp4)
     config = diffusion_vllm_config.create_diffusion_vllm_config(
         torch.device("cpu"),

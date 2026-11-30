@@ -29,6 +29,7 @@ from vllm_omni.diffusion.attention.capabilities import (
 )
 from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.data import BlockSparseAttentionSpec
+from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
 
 # Compiled graphs receive a CPU scalar owner handle as a runtime tensor input,
 # never a per-layer Python constant or a snapshot of readiness.
@@ -66,10 +67,13 @@ def validate_block_sparse_parallel(config):
     if degree > 1:
         if getattr(parallel, "ulysses_mode", "strict") != "strict":
             raise ValueError("Block-sparse attention requires strict Ulysses mode")
-        if any(
-            (getattr(parallel, name, 1) or 1) != 1
-            for name in ("tensor_parallel_size", "pipeline_parallel_size", "data_parallel_size")
-        ) or getattr(config, "enable_distributed_layerwise_offload", False):
+        if (
+            any(
+                (getattr(parallel, name, 1) or 1) != 1
+                for name in ("tensor_parallel_size", "pipeline_parallel_size", "data_parallel_size")
+            )
+            or resolve_offload_strategy(config) is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+        ):
             raise ValueError("Block-sparse Ulysses does not support combined parallel modes")
     return degree
 

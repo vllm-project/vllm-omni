@@ -226,7 +226,18 @@ def test_checkpoint_calibration_preserves_block_sparse_spec():
     assert isinstance(cfg.diffusion_attention_config.default, BlockSparseAttentionSpec)
 
 
+@pytest.fixture
+def cuda_selector_platform(monkeypatch):
+    from vllm_omni.platforms.interface import OmniPlatform, OmniPlatformEnum
+
+    class Platform(OmniPlatform):
+        _omni_enum = OmniPlatformEnum.CUDA
+
+    monkeypatch.setattr("vllm_omni.platforms.current_omni_platform", Platform)
+
+
 @pytest.mark.cpu
+@pytest.mark.usefixtures("cuda_selector_platform")
 def test_provider_neutral_config_and_missing_adapter():
     from vllm_omni.diffusion.attention.selector import get_attn_backend_for_role
 
@@ -255,6 +266,7 @@ def test_provider_neutral_config_and_missing_adapter():
 
 
 @pytest.mark.cpu
+@pytest.mark.usefixtures("cuda_selector_platform")
 def test_new_provider_adapter_receives_opaque_id(monkeypatch):
     from vllm_omni.diffusion.attention import selector
     from vllm_omni.diffusion.attention.backends.flashinfer_attn import FlashInferAttentionBackend
@@ -317,6 +329,7 @@ def test_provider_preference_is_rejected_before_loading(monkeypatch, providers, 
 
 @pytest.mark.cpu
 @pytest.mark.parametrize("error_type", [ImportError, ValueError, RuntimeError])
+@pytest.mark.usefixtures("cuda_selector_platform")
 def test_pinned_provider_errors_propagate(monkeypatch, error_type):
     from vllm_omni.diffusion.attention.backends.flash_attn import FA4SparseAdapter
     from vllm_omni.diffusion.attention.selector import get_attn_backend_for_role
@@ -617,6 +630,7 @@ def test_compiled_first_request_prepares_without_graph_break(hopper, isolated_co
 
 
 @pytest.mark.cpu
+@pytest.mark.usefixtures("cuda_selector_platform")
 def test_sparse_preflight_does_not_inherit_dense_provider_capabilities():
     from vllm_omni.diffusion.attention.block_sparse import BlockSparseAttention, BlockSparseBackend
     from vllm_omni.diffusion.attention.selector import get_attn_backend_for_capability
