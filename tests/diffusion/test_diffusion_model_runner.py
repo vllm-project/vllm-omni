@@ -1361,8 +1361,8 @@ def test_execute_model_batch_uses_runner_output_helper(monkeypatch):
 
 @pytest.mark.core_model
 @pytest.mark.cpu
-@pytest.mark.parametrize("release_cache", [False, True])
-def test_execute_model_releases_requested_cache_before_stage_handoff(monkeypatch, release_cache):
+@pytest.mark.parametrize(("enabled", "aborted"), [(False, False), (True, False), (True, True)])
+def test_execute_model_empty_cache_before_stage_end(monkeypatch, enabled, aborted):
     calls = []
     platform = _fake_platform_for_peak_memory()
     platform.empty_cache = lambda: calls.append("release")
@@ -1371,9 +1371,12 @@ def test_execute_model_releases_requested_cache_before_stage_handoff(monkeypatch
     output = DiffusionOutput(
         output={"payload": torch.ones(1)},
         to_cpu=True,
-        release_cache_before_transport=release_cache,
+        aborted=aborted,
     )
     runner = _make_batch_runner(_BatchPipeline(outputs=[output]))
+    runner.od_config.stage_id = 1
+    if enabled:
+        runner.od_config.empty_cache_before_stage_end = True
 
     def send_stage_payload(_, outputs):
         assert len(outputs) == 1 and outputs[0] is output
@@ -1383,7 +1386,7 @@ def test_execute_model_releases_requested_cache_before_stage_handoff(monkeypatch
     monkeypatch.setattr(runner, "_maybe_send_stage_payload", send_stage_payload)
     DiffusionModelRunner.execute_model_batch(runner, _make_scheduler_output(num_reqs=1), runner.od_config)
 
-    assert calls == (["release", "send"] if release_cache else ["send"])
+    assert calls == (["release", "send"] if enabled and not aborted else ["send"])
 
 
 @pytest.mark.core_model

@@ -462,6 +462,24 @@ Each entry under `stages:` accepts any `StageDeployConfig` field directly (no ne
 
 **Note:** a stage's `devices` count must equal its local world size (`tensor_parallel_size` × `data_parallel_size_local` × `pipeline_parallel_size`, falling back to global `data_parallel_size` when the local size is unset), or `num_replicas` × that product for a replica pool. A mismatch fails early and names the offending stage. Use `--stage-overrides` or the stage's deploy entry to set `tensor_parallel_size` and `devices` together per stage.
 
+### Diffusion stage cache release
+
+A diffusion stage can opt in to returning idle device allocator blocks before it
+publishes completed results. Set `empty_cache_before_stage_end` under the
+stage's `engine_extras`. The default is `false`.
+
+```yaml
+stages:
+  - stage_id: 1
+    engine_extras:
+      empty_cache_before_stage_end: true
+```
+
+For a disaggregated MiniMax-H3 deployment, Stage 1 is the DiT producer. Its
+workers release idle blocks after denoising and output preparation, before
+handing the latents to the VAE. Workers may need to allocate those blocks
+again on the next request.
+
 ### Connector schema
 
 Each entry under top-level `connectors:` follows this shape:

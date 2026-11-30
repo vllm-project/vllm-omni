@@ -1153,6 +1153,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     stage_input_optional_payload_keys: tuple[str, ...] = ()
     stage_role: str | None = None
     stage_output_payload_keys: tuple[str, ...] = ()
+    empty_cache_before_stage_end: bool = False
     enable_stage_verification: bool = True
     prompt_file_path: str | None = None
     quantization_config: _QuantizationConfigType = None

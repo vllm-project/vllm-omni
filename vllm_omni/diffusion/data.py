@@ -1296,6 +1296,7 @@ class OmniDiffusionConfig:
     # Keys handed to the next stage over the omni connector. Empty disables the
     # worker-side connector send path.
     stage_output_payload_keys: tuple[str, ...] = ()
+    empty_cache_before_stage_end: bool = False
 
     # Quantization: str method name, dict config, QuantizationConfig, or None.
     # str is resolved to {"method": <str>} internally.
@@ -2219,9 +2220,6 @@ class DiffusionOutput:
 
     # Host-side playback diagnostics; carried through the existing output metadata.
     streaming_metrics: dict[str, float | int] = field(default_factory=dict)
-
-    # Release idle device allocations on the producer before handing off this output.
-    release_cache_before_transport: bool = False
 
     # In-process ownership only; never part of the pipeline constructor contract.
     _ready_event: torch.Event | None = field(default=None, init=False, repr=False, compare=False)
