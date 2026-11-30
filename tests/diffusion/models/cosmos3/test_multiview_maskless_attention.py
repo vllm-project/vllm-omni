@@ -519,3 +519,16 @@ def test_same_view_planning_preserves_targets_and_kv_order():
     assert all(a is b for a, b in zip(trimmed.plan[5:], runtime.plan[5:], strict=True))
     assert not trimmed.plan[4][META_IDENTITY_Q]
     assert torch.unique(trimmed.plan[0]).numel() == trimmed.plan[0].numel()
+
+
+@hardware_test(res={"npu": "A3"}, num_cards=1)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_npu_maskless_matches_dense(dtype: torch.dtype) -> None:
+    """Per-segment BSND ``npu_fusion_attention`` passes plus the FP32 merge match the dense predicate."""
+    spec = layout(views=3)
+    num_und = sum(spec.caption_lengths)
+    qkv = tensors(spec, num_und, dtype=dtype, head_dim=128, kv_heads=2, device="npu")
+    tolerance = 2e-2 if dtype == torch.bfloat16 else 5e-3
+    with torch.inference_mode():
+        maskless = multiview_attention(*qkv, prepared_context(spec, num_und, kernel="npu", device="npu"))
+        torch.testing.assert_close(maskless.double(), dense_reference(spec, *qkv), atol=tolerance, rtol=tolerance)

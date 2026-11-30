@@ -55,6 +55,15 @@ DEFAULT_MAX_UND_TOKENS = 4096 + 2
 MULTIVIEW_BACKENDS: tuple[str, ...] = ("maskless", "triton")
 
 
+def npu_available() -> bool:
+    """Whether this process is an Ascend TorchNPU build with a live device.
+
+    ``torch.npu`` exists only in TorchNPU builds, so the attribute probe keeps
+    CUDA hosts from importing or probing the NPU backend.
+    """
+    return hasattr(torch, "npu") and torch.npu.is_available()
+
+
 def validate_multiview_backend(backend: str) -> str:
     """Reject an unknown backend name.
 
