@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 import torch.nn as nn
@@ -92,6 +94,57 @@ def test_denoise_branch_keeps_fast_h3_prefix_geometry_model_local():
     layout = branch.static_kwargs["video_token_layout"]
     assert not hasattr(layout, "prefix_segments")
     assert branch.static_kwargs["packed_seq_params"]["vsa_prefix_segments"] == (2, 3)
+
+
+@pytest.mark.parametrize("has_vdn", [False, True])
+@pytest.mark.parametrize("route", ["eagle", "fallback", "no_rope"])
+def test_h3_project_qkv_retains_raw_qk_for_vdn(monkeypatch, has_vdn, route):
+    from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
+
+    tokens, head_dim = 5, 16
+    num_heads, num_kv_heads = 4, 2
+    qkv = torch.randn(tokens, (num_heads + 2 * num_kv_heads) * head_dim, dtype=torch.bfloat16)
+    q, k, v = qkv.unflatten(-1, (-1, head_dim)).split([num_heads, num_kv_heads, num_kv_heads], dim=1)
+    q_weight = torch.ones(head_dim, dtype=torch.bfloat16)
+    k_weight = torch.ones(head_dim, dtype=torch.bfloat16)
+    rope_table = None if route == "no_rope" else torch.zeros(tokens, head_dim, dtype=torch.bfloat16)
+
+    raw_pair = (None, None) if route == "eagle" else (q, k)
+    fused_mock = Mock(return_value=(q.neg(), k.square(), v.clone(), *raw_pair))
+    monkeypatch.setattr(blocks, "fused_qkv_split_norm_rope", fused_mock)
+
+    attention = object.__new__(blocks.MiniMaxH3Attention)
+    nn.Module.__init__(attention)
+    attention.num_heads = num_heads
+    attention.num_kv_heads = num_kv_heads
+    attention.head_dim = head_dim
+    attention._prefix = "test.attn"
+    attention.vdn = nn.Identity() if has_vdn else None
+    attention.qkv_proj = Mock(return_value=(qkv, None))
+    attention.q_norm = Mock(side_effect=torch.neg, weight=q_weight, variance_epsilon=1e-5)
+    attention.k_norm = Mock(side_effect=torch.square, weight=k_weight)
+    x = torch.empty(tokens, 8)
+
+    q_out, k_out, v_out, q_raw, k_raw = attention._project_qkv(x, rope_table, vdn_window=object())
+
+    torch.testing.assert_close(q_out, q.neg(), atol=0, rtol=0)
+    torch.testing.assert_close(k_out, k.square(), atol=0, rtol=0)
+    torch.testing.assert_close(v_out, v, atol=0, rtol=0)
+    if route == "no_rope":
+        fused_mock.assert_not_called()
+        attention.q_norm.assert_called_once()
+        attention.k_norm.assert_called_once()
+    else:
+        fused_mock.assert_called_once()
+    if has_vdn:
+        assert q_raw is not None and k_raw is not None
+        assert q_raw.data_ptr() == qkv.data_ptr()
+        torch.testing.assert_close(q_raw, q, atol=0, rtol=0)
+        torch.testing.assert_close(k_raw, k, atol=0, rtol=0)
+        with pytest.raises(ValueError, match="received no VDN window"):
+            attention._project_qkv(x, rope_table)
+    elif route == "eagle":
+        assert q_raw is None and k_raw is None
 
 
 def test_h3_fused_rope_matches_reference_and_preserves_unrotated_dims():
@@ -398,6 +451,69 @@ def test_local_embedding_spans_reassemble_multimodal_rows():
         local_spans.append(local)
 
     torch.testing.assert_close(torch.cat(local_spans), full, atol=0, rtol=0)
+
+
+@torch.no_grad()
+def test_refined_text_reuse_preserves_new_latents_spans_and_request_text():
+    from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as h3
+
+    class _Projection(nn.Module):
+        def forward(self, x):
+            return x * 2 + 1, None
+
+    class _Refiner(nn.Module):
+        calls = 0
+
+        def forward(self, x, **kwargs):
+            self.calls += 1
+            return x + x.mean(dim=0, keepdim=True) + x.square() / 128
+
+    model = object.__new__(h3.MiniMaxH3DiTModel)
+    nn.Module.__init__(model)
+    model.hidden_size = 2
+    model.video_patch_proj = _Projection()
+    model.audio_patch_proj = _Projection()
+    model.condition_proj = _Projection()
+    model.token_refiner = _Refiner()
+    model.time_embedder = nn.Identity()
+    text = torch.arange(8, dtype=torch.bfloat16).reshape(4, 2)
+    slot = h3.MiniMaxH3RefinedText()
+    saved_rows = None
+    for step, span in enumerate(((0, 8), (8, 8))):
+        x = torch.arange(32, dtype=torch.float32).reshape(1, 16, 2) + step
+        arguments = {
+            "x": x,
+            "audio_x": x + 100,
+            "text_embeddings_selected": text,
+            "unique_timesteps": torch.tensor([0.2 + step, 0.3 + step]),
+            "img_pos": torch.tensor([1, 2, 6, 7, 11, 12]),
+            "audio_pos": torch.tensor([3, 4, 8, 9, 13, 14]),
+            "text_pos": torch.tensor([0, 5, 10, 15]),
+            "refiner_cu_seqlens": torch.tensor([0, 4, 4], dtype=torch.int32),
+            "refiner_max_seqlen": 4,
+            "seq_len": 16,
+            "device": torch.device("cpu"),
+            "local_span": span,
+        }
+        expected = model._embed(**arguments)
+        actual = model._embed(**arguments, refined_text=slot)
+        for result, reference in zip(actual, expected):
+            torch.testing.assert_close(result, reference, atol=0, rtol=0)
+        assert slot.rows.shape == (4, 2)
+        if saved_rows is None:
+            saved_rows = slot.rows.clone()
+        torch.testing.assert_close(slot.rows, saved_rows, atol=0, rtol=0)
+    assert model.token_refiner.calls == 3
+
+    arguments["text_embeddings_selected"] = text + 16
+    fresh = h3.MiniMaxH3RefinedText()
+    expected = model._embed(**arguments)
+    actual = model._embed(**arguments, refined_text=fresh)
+    for result, reference in zip(actual, expected):
+        torch.testing.assert_close(result, reference, atol=0, rtol=0)
+    assert model.token_refiner.calls == 5
+    assert not torch.equal(fresh.rows, slot.rows)
+    torch.testing.assert_close(slot.rows, saved_rows, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(
