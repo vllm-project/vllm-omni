@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import asyncio
 from collections.abc import Iterator
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -12,13 +13,15 @@ from vllm.config import KVTransferConfig
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, KVCacheTensor
 from vllm.v1.outputs import KVConnectorOutput
 
+from tests.diffusion.test_diffusion_engine_cleanup import _make_engine
+from tests.diffusion.test_diffusion_engine_pipeline import _running_engine, _step_output, _wait_until
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.kv_connector import KVReceiveProgress, native_prefetch_enabled
 from vllm_omni.diffusion.diffusion_kv.request import DiffusionKVRequest
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
 from vllm_omni.diffusion.request import OmniDiffusionRequest
-from vllm_omni.diffusion.sched import DiffusionRequestStatus, RequestScheduler
+from vllm_omni.diffusion.sched import DiffusionRequestStatus, RequestScheduler, StepScheduler
 from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -161,7 +164,7 @@ def test_executor_submits_prefetch_after_current_rank_barrier():
     assert len(calls) == 2
 
 
-def _config():
+def _config(*, native_prefetch=True):
     return SimpleNamespace(
         stage_role=None,
         model_stage=None,
@@ -170,7 +173,7 @@ def _config():
             kv_connector="MooncakeConnector",
             kv_role="kv_consumer",
             engine_id="prefetch-test",
-            kv_connector_extra_config={"mooncake_protocol": "tcp", "enable_kv_async_prefetch": True},
+            kv_connector_extra_config={"mooncake_protocol": "tcp", "enable_kv_async_prefetch": native_prefetch},
         ),
         diffusion_kv_mode=DiffusionKVCacheMode.PAGED_SCHEDULER,
         max_num_seqs=1,
@@ -233,8 +236,11 @@ class _Connector:
     def request_finished(self, request, blocks):
         return False, None
 
+    def shutdown(self):
+        pass
 
-def _scheduler(monkeypatch, num_blocks=24):
+
+def _scheduler(monkeypatch, num_blocks=24, *, scheduler_cls=RequestScheduler, native_prefetch=True):
     monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.is_cuda", lambda: True)
     connector = _Connector()
     monkeypatch.setattr(
@@ -254,9 +260,9 @@ def _scheduler(monkeypatch, num_blocks=24):
         ],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer0"], kv_cache_spec=spec)],
     )
-    scheduler = RequestScheduler()
+    scheduler = scheduler_cls()
     scheduler.initialize(
-        _config(),
+        _config(native_prefetch=native_prefetch),
         kv_cache_config=config,
         scheduler_block_size=4,
         hash_block_size=4,
@@ -288,6 +294,84 @@ def _request(rid):
             "num_transfer_tokens": 4,
         },
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("num_blocks", "queue_b_immediately"), [(5, False), (5, True), (9, True)])
+async def test_step_pipeline_drains_timed_out_receive_before_reusing_pages(
+    monkeypatch, num_blocks, queue_b_immediately
+):
+    # One sentinel plus four pages per request.
+    scheduler, connector = _scheduler(monkeypatch, num_blocks, scheduler_cls=StepScheduler, native_prefetch=False)
+    manager = scheduler._diffusion_kv_manager
+    polls = iter([_completed(), _completed("A/1")])
+    retired = set()
+
+    def pages(rid):
+        return {block for row in manager.get_metadata(rid).sequences for group in row.block_ids for block in group}
+
+    def prepare(output):
+        assert output.kv_required_request_ids is None
+        assert output.kv_connector_metadata is not None
+        retired.update(output.kv_finished_request_ids)
+        if output.scheduled_request_ids == ["A"]:
+            return _completed("A/0")
+        if output.scheduled_request_ids == ["B"]:
+            if num_blocks == 9:
+                assert pages("A").isdisjoint(pages("B"))
+            else:
+                assert not manager.has_request("A")
+            return _completed("B/0", "B/1")
+        assert not output.scheduled_request_ids and not output.kv_transfer_request_ids
+        if output.kv_finished_request_ids:
+            return _completed()
+        assert manager.has_request("A") and not manager.has_request("B")
+        return next(polls)
+
+    def cleanup(targets):
+        assert targets == [("A", manager.get_metadata("A").allocation_generation)]
+        assert "A" in scheduler.completed_kv_drains()
+
+    with _running_engine(scheduler=scheduler) as engine:
+        engine.executor.prepare_kv_for_forward = prepare
+        engine.executor.remove_diffusion_kv_requests = Mock(side_effect=cleanup)
+        with engine._cv:
+            engine.add_request(_request("A"))
+            output_a = engine._out_streams["A"]
+            if queue_b_immediately:
+                engine.add_request(_request("B"))
+
+        assert "Timed out receiving diffusion KV" in (await asyncio.wait_for(output_a.get(), 2)).error
+        if not queue_b_immediately:
+            await _wait_until(lambda: retired == {"A/0", "A/1"})
+            engine.add_request(_request("B"))
+        output_b = engine._out_streams["B"]
+        await _wait_until(lambda: bool(engine.executor.batches))
+        [(batch, pp0_done, step_done)] = engine.executor.batches
+        assert batch.scheduled_request_ids == ["B"]
+        assert connector.commits == ["A/0", "A/1", "B/0", "B/1"]
+        pp0_done.set_result(None)
+        step_done.set_result(_step_output("B"))
+        assert (await asyncio.wait_for(output_b.get(), 2)).finished
+        await _wait_until(lambda: {"A/0", "A/1"} <= retired)
+        engine.executor.remove_diffusion_kv_requests.assert_called_once()
+
+
+def test_close_retains_draining_pages_until_executor_shutdown_succeeds(monkeypatch):
+    scheduler, _ = _scheduler(monkeypatch, native_prefetch=False)
+    scheduler.add_request(_request("A"))
+    scheduler.schedule()
+    scheduler.fail_incomplete_kv_loads({"A/1"})
+    manager = scheduler._diffusion_kv_manager
+    engine = _make_engine()
+    engine.scheduler = scheduler
+    engine.executor.shutdown.side_effect = [RuntimeError("worker shutdown failed"), None]
+
+    with pytest.raises(RuntimeError, match="worker shutdown failed"):
+        engine.close()
+    assert manager.has_request("A")
+    engine.close()
+    assert not manager.has_request("A")
 
 
 def test_scheduler_prefetches_one_waiting_request_and_reuses_allocation(monkeypatch):

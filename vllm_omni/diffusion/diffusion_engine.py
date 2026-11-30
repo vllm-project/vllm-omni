@@ -814,7 +814,6 @@ class DiffusionEngine:
                 if self._pipeline_async_enabled and (
                     not self._can_submit_batch_locked()
                     or self.scheduler.get_execution_wait_timeout(time.monotonic()) != 0.0
-                    or getattr(self.scheduler, "_kv_draining_requests", None)
                 ):
                     continue
 
@@ -855,8 +854,8 @@ class DiffusionEngine:
                 self._emit_finished_outputs(finished_ids, None)
                 continue
 
-            if self._pipeline_async_enabled:
-                # PP async: submit and loop back immediately
+            # A sync KV-only poll uses the preparation and idle wait below.
+            if self._pipeline_async_enabled and sched_output.scheduled_request_ids:
                 try:
                     self._submit_pipeline_batch(sched_output)
                 except Exception as exc:
@@ -916,11 +915,10 @@ class DiffusionEngine:
                 # on the next iteration. Do not mutate the shared result.
                 del runner_output
 
-            if not sched_output.scheduled_request_ids and self.scheduler._kv_draining_requests:
-                # Only exceptional in-flight receives need idle polling. New
-                # requests / aborts wake this wait immediately.
+            if not sched_output.scheduled_request_ids and getattr(self.scheduler, "_kv_draining_requests", None):
                 with self._cv:
-                    self._cv.wait(timeout=0.01)
+                    if self._rpc_queue.empty() and self.abort_queue.empty() and not self.stop_event.is_set():
+                        self._cv.wait(timeout=0.01)
 
         # Phase 6: Shared exit cleanup
         self._fail_pending_rpcs(RuntimeError("DiffusionEngine is shutting down."))
@@ -952,7 +950,8 @@ class DiffusionEngine:
         if not sched_output.scheduled_request_ids:
             runner_output = BatchRunnerOutput.from_list([])
             self._poll_native_kv()
-            finished_ids = self.scheduler.update_from_output(sched_output, runner_output)
+            with self._cv:
+                finished_ids = self.scheduler.update_from_output(sched_output, runner_output)
             self._emit_outputs(finished_ids, [], runner_output, worker_execution_completed=True)
             return
 
@@ -975,8 +974,6 @@ class DiffusionEngine:
             # PP mode: consider scheduler + pending batches
             if self._can_submit_batch_locked() and self.scheduler.has_requests():
                 timeout = self.scheduler.get_execution_wait_timeout(now)
-                if timeout == 0.0 and getattr(self.scheduler, "_kv_draining_requests", None):
-                    timeout = 0.01
         else:
             # Sync mode
             if self._scheduling_paused or self._playback_blocked() or not self.scheduler.has_requests():
@@ -1643,8 +1640,8 @@ class DiffusionEngine:
             # Detach output state before finalization permits request-id reuse.
             # Waiting on final packing must never pop a newly admitted stream.
             chunk_state = self._request_chunk_states.pop(request_id, None)
-        out = self._finalize_finished_request(request_id, runner_output, missing_result_error)
-        out = self._finish_request_stream(chunk_state, out)
+        result = self._finalize_finished_request(request_id, runner_output, missing_result_error)
+        out = self._finish_request_stream(chunk_state, result)
         if out is None:
             return
         self._put_stream_output(stream, out)
@@ -2524,14 +2521,10 @@ class DiffusionEngine:
             self._loop_started = False
 
         if getattr(self.scheduler, "_native_prefetch_enabled", False):
-            # No new schedules after the busy loop exits. Finish outstanding
-            # writes before shutting down consumers and releasing reservations.
             self._poll_native_kv(drain_request_ids=list(self.scheduler._kv_loading_request_ids))
-            self.executor.shutdown()
-            self.scheduler.close()
-        else:
-            self.scheduler.close()
-            self.executor.shutdown()
+        # A timed-out receive may still own pages even when prefetch is disabled.
+        self.executor.shutdown()
+        self.scheduler.close()
         if self._request_cancellations is not None:
             self._request_cancellations.close()
         self._shutdown_complete = True
