@@ -156,24 +156,29 @@ Requirements and behavior:
   `$VLLM_CACHE_ROOT/vllm_omni/` (or `~/.cache/vllm_omni/`).
 
 Measured on one B200, Cosmos3-Nano VAE, bf16, with
-`benchmarks/diffusion/bench_wan_vae_levels.py` and `bench_wan_vae_sharded.py`.
-Software: torch 2.14.0+cu130, diffusers 0.42.0, vllm 0.34.0,
-nvidia-cutlass-dsl 4.8.0, nvidia-cudnn-frontend 1.33.0, cuDNN 9.24. Each time
-is the median of 5 calls (range in parentheses), measured as the GPU kernel
-span, with L2 flushed before each call and the levels interleaved in one
-process. Peak is the most one call allocates above the resident weights. Decode
-inputs are random latents at the checkpoint's latent statistics; encode inputs
-are random pixels.
+`benchmarks/diffusion/bench_wan_vae_levels.py` and `bench_wan_vae_sharded.py`
+at branch revision c198445e4, plus the next commit's filter-transform and
+batch-gather changes, which no timed call here runs. Each level is installed on
+its own copy of the loaded VAE, and the sharded script stops unless the `wino`
+call went through the sharded WinoVae. Software: torch 2.14.0+cu130, diffusers
+0.42.0, vllm 0.34.0, nvidia-cutlass-dsl 4.8.0, nvidia-cudnn-frontend 1.33.0,
+cuDNN 9.24. Each time is the median of 5 calls (range in parentheses), measured
+as the GPU kernel span, with L2 flushed before each call and the levels
+interleaved in one process. Peak is the most one call allocates above the
+resident weights. Decode inputs are random latents at the checkpoint's latent
+statistics; encode inputs are random pixels. Encode runs the default 12 frames
+per pass.
 
 | Workload | `channels_last` | `wino` | Speedup | Peak GiB, `channels_last` / `wino` | Rel. L2 vs fp32, `channels_last` / `wino` |
 | --- | --- | --- | --- | --- | --- |
-| Decode 1280x720, 189 frames | 2787 ms (2778-2794) | 1302 ms (1299-1308) | 2.14x | 8.0 / 11.4 | 4.64e-3 / 4.39e-3 |
-| Decode 832x480, 121 frames | 776 ms (773-778) | 364 ms (362-369) | 2.13x | 3.3 / 4.8 | 4.71e-3 / 4.45e-3 |
-| Encode 1280x720, 121 frames | 703 ms (701-711) | 272 ms (270-277) | 2.58x | 3.2 / 19.3 | 6.49e-3 / 4.72e-3 |
+| Decode 1280x720, 189 frames | 2803 ms (2796-2807) | 1304 ms (1299-1304) | 2.15x | 8.0 / 11.4 | 4.64e-3 / 4.39e-3 |
+| Decode 832x480, 121 frames | 781 ms (779-782) | 369 ms (364-372) | 2.12x | 3.3 / 4.8 | 4.71e-3 / 4.45e-3 |
+| Encode 1280x720, 121 frames | 714 ms (711-718) | 286 ms (281-287) | 2.50x | 3.2 / 10.9 | 6.49e-3 / 4.58e-3 |
 
-The encode row above runs 24 frames per pass, which is where its peak comes
-from; the default is 12. `--wino-encode-chunk-frames N` (a multiple of 4;
-`wino_encode_chunk_frames` in a stage config) trades peak memory for speed:
+`--wino-encode-chunk-frames N` (a multiple of 4; `wino_encode_chunk_frames` in
+a stage config) trades peak memory for speed. This table is from an earlier run
+at revision 6635a3c1d, before the benchmark corrections above; its 12-frame row
+agrees with the rerun (287 vs 286 ms, 10.9 GiB both):
 
 | `--wino-encode-chunk-frames`, encode 1280x720, 121 frames | Time | Peak GiB |
 | --- | --- | --- |
@@ -190,12 +195,12 @@ halo buffers are allocated outside PyTorch's allocator and are not included.
 
 | Workload | Reference | `wino` sharded | Speedup | Peak GiB, reference / `wino` |
 | --- | --- | --- | --- | --- |
-| Decode 1280x720, 189 frames, `spatial_shard_height` | 3434 ms (3431-3437) | 786 ms (783-787) | 4.37x | 6.2 / 3.9 |
-| Decode 1280x720, 189 frames, `spatial_shard_width` | 3317 ms (3314-3321) | 782 ms (778-785) | 4.24x | 6.1 / 3.9 |
-| Encode 1280x720, 121 frames, `spatial_shard_height` | 705 ms (703-705) | 156 ms (154-157) | 4.53x | 2.6 / 7.3 |
+| Decode 1280x720, 189 frames, `spatial_shard_height` | 3446 ms (3440-3450) | 786 ms (785-791) | 4.38x | 6.2 / 3.9 |
+| Decode 1280x720, 189 frames, `spatial_shard_width` | 3358 ms (3357-3368) | 786 ms (781-788) | 4.27x | 6.1 / 3.9 |
+| Encode 1280x720, 121 frames, `spatial_shard_height` | 712 ms (709-713) | 170 ms (167-178) | 4.20x | 2.6 / 4.0 |
 
 Compare the two-GPU `wino` decode (786 ms) with the one-GPU `channels_last`
-decode (2787 ms) for the gain over the fastest configuration without `wino`.
+decode (2803 ms) for the gain over the fastest configuration without `wino`.
 
 ```bash
 # One GPU: the levels side by side

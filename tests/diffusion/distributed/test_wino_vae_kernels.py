@@ -1392,3 +1392,36 @@ def test_push_of_a_window_addresses_its_frames(axis: str) -> None:
     narrow = deep.push(1, T - 2)
     assert narrow.left.shape[1] == T - 2
     assert narrow.left.data_ptr() == deep.push().left[:, 1].data_ptr()
+
+
+@cuda_op
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_filter_transforms_round_once_without_wide_copies(dtype: torch.dtype) -> None:
+    """The filter transforms convert dtype and layout in one step (no fp64 / fp32 copy of the re-laid-out filters):
+    the same bits and strides as converting after the re-layout."""
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae.wino_tables import SPATIAL_WINO
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae.wino_vae_kernels import (
+        winograd_spatial_taps_weights,
+        winograd_spatial_weights,
+        winograd_weights,
+    )
+
+    torch.manual_seed(0)
+    weight = (0.1 * torch.randn(48, 32, 3, 3, 3, device="cuda")).to(torch.bfloat16)
+    gm_t = torch.tensor(TEMPORAL_WINO[2]["G"], dtype=torch.float32, device="cuda")
+    gs = torch.einsum("kt,oitab->koiab", gm_t, weight.float())
+    for got, g in zip(winograd_weights(weight, 2, dtype), gs, strict=True):
+        want = g.to(dtype).contiguous(memory_format=torch.channels_last)
+        assert got.dtype == dtype and got.stride() == want.stride() and torch.equal(got, want)
+
+    gm = torch.tensor(SPATIAL_WINO[2]["G"], dtype=torch.float64, device="cuda")
+    comps = torch.einsum("kt,oitab->koiab", gm_t.double(), weight.double())
+    u = torch.einsum("xa,noiab,yb->nxyoi", gm, comps, gm)
+    want = u.reshape(4 * 16, 48, 32).transpose(1, 2).contiguous().to(torch.float16)
+    got = winograd_spatial_weights(weight, 2, 2)
+    assert got.stride() == want.stride() and torch.equal(got, want)
+
+    u = torch.einsum("xa,oitab,yb->xytio", gm, weight.double(), gm)
+    want = u.reshape(16, 3 * 32, 48).contiguous().to(torch.float16)
+    got = winograd_spatial_taps_weights(weight, 2, 3)
+    assert got.stride() == want.stride() and torch.equal(got, want)

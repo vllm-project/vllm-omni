@@ -206,7 +206,7 @@ def winograd_weights(weight: torch.Tensor, order: int = 2, dtype: torch.dtype | 
     gm = torch.tensor(TEMPORAL_WINO[order]["G"], dtype=torch.float32, device=weight.device)
     gs = torch.einsum("kt,oitab->koiab", gm, taps)  # [comps, Cout, Cin, kh, kw]
     out_dtype = weight.dtype if dtype is None else dtype
-    return [g.to(out_dtype).contiguous(memory_format=torch.channels_last) for g in gs]
+    return [g.to(dtype=out_dtype, memory_format=torch.channels_last) for g in gs]
 
 
 # Spatial filter transforms G of F(2x2, 3x3) and F(4x4, 3x3) (:mod:`wino_tables`, shared with
@@ -227,7 +227,8 @@ def winograd_spatial_weights(weight: torch.Tensor, tile: int = 2, order: int = 2
     u = torch.einsum("xa,noiab,yb->nxyoi", gm, comps, gm)  # [comps, a, a, Cout, Cin]
     cout, cin = weight.shape[:2]
     coords = (tile + 2) ** 2
-    return u.reshape((order + 2) * coords, cout, cin).transpose(1, 2).contiguous().to(torch.float16)
+    # Rounded to fp16 before any re-layout, so no copy is made in fp64 (rounding is per element: the same values).
+    return u.to(torch.float16).reshape((order + 2) * coords, cout, cin).transpose(1, 2).contiguous()
 
 
 def winograd_spatial_taps_weights(weight: torch.Tensor, tile: int, taps: int) -> torch.Tensor:
@@ -239,7 +240,7 @@ def winograd_spatial_taps_weights(weight: torch.Tensor, tile: int, taps: int) ->
     gm = _WINO_G[tile].to(weight.device)
     u = torch.einsum("xa,oitab,yb->xytio", gm, g, gm)  # [a, a, taps, Cin, Cout]
     cout, cin = weight.shape[:2]
-    return u.reshape((tile + 2) ** 2, taps * cin, cout).contiguous().to(torch.float16)
+    return u.to(torch.float16).reshape((tile + 2) ** 2, taps * cin, cout).contiguous()
 
 
 def wino_spatial_conv_taps(

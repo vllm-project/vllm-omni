@@ -251,13 +251,21 @@ def _vae_worker(rank: int, world_size: int, port: int, split_dim: str, results) 
             ref_video = reference.decode(latents.float()).sample
             ref_mean = reference.encode(pixels.float()).latent_dist.mode()
             assert sharded_calls == ["decode", "encode", "encode"], sharded_calls
+            # A batch of two on every rank: the gathered posterior parameters are one channels-last batch (the
+            # mean is a channel-half view of them, so the layout is checked on the parameters) and each sample's
+            # mean is the single-sample encode's.
+            params = vae._encode(torch.cat([pixels, pixels]))
+            assert params.shape[0] == 2 and params.is_contiguous(memory_format=torch.channels_last_3d)
+            for sample in params.split(1):
+                pair_mean = sample.chunk(2, dim=1)[0]
+                assert _rel_l2(pair_mean, mean) < 1e-3, _rel_l2(pair_mean, mean)
             # Narrower than the group on both axes: the reference spatial-shard decode patches the decoder.
             vae.decode(narrow)
             assert not entry.is_wino_installed(vae, "decoder") and entry.is_wino_installed(vae, "encoder")
             assert entry._ATTR in vae.__dict__ and vae.__dict__[entry._ATTR].model.decoder is None
             vae.decode(latents[:1])
             vae.encode(pixels)
-        assert sharded_calls == ["decode", "encode", "encode", "encode"], sharded_calls
+        assert sharded_calls == ["decode", "encode", "encode", "encode", "encode"], sharded_calls
         if rank == 0:
             assert _rel_l2(video, ref_video) < 2e-2, _rel_l2(video, ref_video)
         else:

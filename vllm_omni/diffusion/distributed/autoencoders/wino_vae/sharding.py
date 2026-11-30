@@ -11,6 +11,8 @@ downsampling stride lands the same on every rank.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 import torch.distributed as dist
 
@@ -134,19 +136,41 @@ class WinoVaeSharding:
         """The video of ``z`` (one sample at a time): on every rank, or on rank ``dst`` of the group only (the
         others get an empty tensor)."""
         self._activate(z)
-        videos = [
-            self._gather(self.model.decode(self._split(z[i : i + 1], 1), return_dict=False)[0], dst)
-            for i in range(z.shape[0])
-        ]
-        return videos[0] if len(videos) == 1 else torch.cat(videos)
+        return _batched(
+            lambda i: self._gather(self.model.decode(self._split(z[i : i + 1], 1), return_dict=False)[0], dst),
+            z.shape[0],
+        )
 
     def encode(self, x: torch.Tensor) -> torch.Tensor:
         """The posterior parameters ``[N, 2 z, T', H', W']`` of ``x`` (one sample at a time), on every rank."""
         self._activate(x)
         unit = self.model.config.scale_factor_spatial
         assert unit is not None
-        latents = [self._gather(self.model._encode(self._split(x[i : i + 1], unit))) for i in range(x.shape[0])]
-        return latents[0] if len(latents) == 1 else torch.cat(latents)
+        return _batched(lambda i: self._gather(self.model._encode(self._split(x[i : i + 1], unit))), x.shape[0])
+
+
+def _batched(sample: Callable[[int], torch.Tensor], batch: int) -> torch.Tensor:
+    """``sample(0) .. sample(batch - 1)`` (each a ``[1, ...]`` result, or the empty placeholder on a rank that does
+    not receive) as one ``[batch, ...]`` channels-last tensor, each written into it as it arrives: one sample is
+    alive besides the result, not the whole batch twice. Every rank calls ``sample`` for every index, in order (each
+    call runs collectives); a rank that receives nothing returns the first placeholder."""
+    first = sample(0)
+    if batch == 1:
+        return first
+    out = placeholder = None
+    if first.numel():
+        layout = torch.channels_last_3d if first.dim() == 5 else torch.contiguous_format
+        out = torch.empty((batch, *first.shape[1:]), dtype=first.dtype, device=first.device, memory_format=layout)
+        out[:1].copy_(first)
+    else:
+        placeholder = first
+    del first  # copied: not alive while the next sample decodes
+    for i in range(1, batch):
+        part = sample(i)
+        if out is not None:
+            out[i : i + 1].copy_(part)
+        del part
+    return placeholder if out is None else out
 
 
 __all__ = ["WinoVaeSharding", "shard_extents"]

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import gc
 import hashlib
 import importlib.metadata
 import json
@@ -43,6 +44,7 @@ from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import (
     install_wan_vae_fastpath,
 )
 from vllm_omni.diffusion.distributed.autoencoders.wino_vae.entry import install_wino_vae
+from vllm_omni.diffusion.vae_fast_path import release_vae_fast_path_caches
 
 LEVELS = ("off", "lossless", "channels_last", "wino")
 _L2_FLUSH_BYTES = 128 * 1024 * 1024
@@ -304,18 +306,29 @@ def timed_rounds(
     return spans
 
 
-def reference_accuracy(
-    args: argparse.Namespace,
-    vaes: dict[str, AutoencoderKLWan],
-    x_cpu: torch.Tensor,
-    outputs: dict[str, torch.Tensor],
-    device: torch.device,
-) -> dict[str, dict[str, float]]:
-    """Each level's output against a fresh fp32 load with the reference forwards (the levels' VAEs move to the CPU
-    to make room)."""
+def retire(vaes: dict, device: torch.device) -> float:
+    """Free the measured VAEs' device memory before the fp32 reference loads: each fast path's memory outside the
+    parameters (weight-derived tensors, frame buffers, cuDNN workspaces) through the registry, then the parameters,
+    moved to the CPU (an installed wrapper and its VAE reference each other, so dropping the dict alone would leave
+    them to the cycle collector). The caller drops its own references (inputs, graph replays) first. Returns what is
+    still allocated on ``device``, in GiB."""
     for vae in vaes.values():
+        holder = torch.nn.Module()
+        holder.vae = vae
+        release_vae_fast_path_caches(holder)
         vae.to("cpu")
+    del holder, vae
+    vaes.clear()
+    gc.collect()
+    torch.accelerator.synchronize()
     torch.accelerator.empty_cache()
+    return torch.accelerator.memory_allocated(device) / 2**30
+
+
+def reference_accuracy(
+    args: argparse.Namespace, x_cpu: torch.Tensor, outputs: dict[str, torch.Tensor], device: torch.device
+) -> dict[str, dict[str, float]]:
+    """Each level's output against a fresh fp32 load with the reference forwards."""
     reference = AutoencoderKLWan.from_pretrained(args.model, subfolder=args.subfolder, torch_dtype=torch.float32)
     reference = reference.to(device).eval().requires_grad_(False)
     with torch.inference_mode():
@@ -397,7 +410,12 @@ def main() -> None:
     with torch.inference_mode():
         peaks = {level: call_peak_gib(run_fn(vae, args.op, x), device) for level, vae in vaes.items()}
     env = environment(args.model, args.subfolder)
-    accuracy = {} if args.no_accuracy else reference_accuracy(args, vaes, x_cpu, outputs, device)
+    accuracy = {}
+    if not args.no_accuracy:
+        # The reference gets the device to itself: no graph pools, measured VAEs or bf16 input left resident.
+        del calls, x
+        print(f"after retiring the measured VAEs: {retire(vaes, device):.3f} GiB allocated")
+        accuracy = reference_accuracy(args, x_cpu, outputs, device)
 
     gpu = torch.cuda.get_device_name(device)
     rows = result_rows(args.levels, spans, first_ms, peaks, accuracy, notes)

@@ -31,6 +31,7 @@ from benchmarks.diffusion.bench_wan_vae_levels import (
     metrics,
     nonnegative_int,
     positive_int,
+    retire,
     run_fn,
     size_text,
     span_us,
@@ -148,19 +149,16 @@ def report(
     args: argparse.Namespace,
     world: int,
     device: torch.device,
-    vaes: dict[str, DistributedAutoencoderKLWan],
     x_cpu: torch.Tensor,
     outputs: dict[str, torch.Tensor],
     spans: dict[str, list[float]],
     peaks: dict[str, float],
 ) -> None:
-    """Rank 0: accuracy against a fresh fp32 load (the levels' VAEs move to the CPU), then the table."""
+    """Rank 0: accuracy against a fresh fp32 load (the measured VAEs are already retired), then the table."""
     env = environment(args.model, args.subfolder)
     reference = DistributedAutoencoderKLWan.from_pretrained(
         args.model, subfolder=args.subfolder, torch_dtype=torch.float32
     ).to(device)
-    for vae in vaes.values():
-        vae.to("cpu")
     with torch.inference_mode():
         expected = run_fn(reference.eval(), args.op, x_cpu.to(device, torch.float32))().float().cpu()
     print(
@@ -199,8 +197,14 @@ def main() -> None:
 
     outputs = first_outputs(vaes, args.op, x)
     spans, peaks = timed_rounds(vaes, args.op, x, args.warmup, args.iters, device)
+    # Every rank frees the measured VAEs (symmetric halo buffers included) before rank 0 loads the reference.
+    del x
+    left = retire(vaes, device)
     if rank == 0:
-        report(args, world, device, vaes, x_cpu, outputs, spans, peaks)
+        print(f"after retiring the measured VAEs: {left:.3f} GiB allocated on rank 0")
+    dist.barrier()
+    if rank == 0:
+        report(args, world, device, x_cpu, outputs, spans, peaks)
     dist.barrier()
 
 
