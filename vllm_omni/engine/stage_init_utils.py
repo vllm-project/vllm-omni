@@ -54,7 +54,7 @@ from vllm_omni.config.omni_config import (
 )
 from vllm_omni.config.stage_config import StageType
 from vllm_omni.config.watermarking import WatermarkConfig
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import OmniDiffusionConfig, validate_diffusion_sleep
 from vllm_omni.distributed.omni_connectors.utils.config import (
     TRANSFER_ENGINE_CONNECTOR_NAMES,
 )
@@ -592,6 +592,9 @@ class StageMetadata:
     prompt_expand_func: Callable | None = None
     cfg_kv_collect_func: Callable | None = None
     async_chunk_prewarm_payload_func: Callable | None = None
+    # Sampling keys that the stage's MRV2 sampler cannot honor. The frontend
+    # uses this declaration to reject active values before queue admission.
+    mrv2_unsupported_sampling_params: tuple[str, ...] = ()
     # Multi-replica: replica_id distinguishes replicas of the same stage.
     # For single-replica stages this defaults to 0.
     replica_id: int = 0
@@ -684,6 +687,11 @@ def extract_legacy_stage_metadata(stage_config: Any) -> StageMetadata:
         async_chunk_prewarm_payload_func = getattr(importlib.import_module(_mod), _fn)
 
     model_stage = engine_args.get("model_stage")
+    mrv2_unsupported_sampling_params = (
+        tuple(_get_attr_or_item(stage_config, "mrv2_unsupported_sampling_params", ()))
+        if _get_attr_or_item(engine_args, "use_v2_model_runner", False)
+        else ()
+    )
 
     if stage_type == "diffusion":
         return StageMetadata(
@@ -701,6 +709,7 @@ def extract_legacy_stage_metadata(stage_config: Any) -> StageMetadata:
             runtime_cfg=runtime_cfg,
             prompt_transform_func=prompt_transform_func,
             cfg_kv_collect_func=cfg_kv_collect_func,
+            mrv2_unsupported_sampling_params=mrv2_unsupported_sampling_params,
         )
 
     engine_output_type = engine_args.get("engine_output_type")
@@ -723,6 +732,7 @@ def extract_legacy_stage_metadata(stage_config: Any) -> StageMetadata:
         prompt_transform_func=prompt_transform_func,
         prompt_expand_func=prompt_expand_func,
         async_chunk_prewarm_payload_func=async_chunk_prewarm_payload_func,
+        mrv2_unsupported_sampling_params=mrv2_unsupported_sampling_params,
     )
 
 
@@ -769,6 +779,11 @@ def extract_stage_metadata_from_omni_stage_config(
             runtime_cfg=stage_config.runtime_config,
             prompt_transform_func=_resolve_omni_metadata_hook(stage_config.prompt_transform_func),
             cfg_kv_collect_func=_resolve_omni_metadata_hook(stage_config.cfg_kv_collect_func),
+            mrv2_unsupported_sampling_params=(
+                tuple(stage_config.stage_pipeline_config.mrv2_unsupported_sampling_params)
+                if stage_config.model_config.use_v2_model_runner
+                else ()
+            ),
         )
 
     return StageMetadata(
@@ -787,6 +802,11 @@ def extract_stage_metadata_from_omni_stage_config(
         prompt_transform_func=_resolve_omni_metadata_hook(stage_config.prompt_transform_func),
         prompt_expand_func=_resolve_omni_metadata_hook(stage_config.prompt_expand_func),
         async_chunk_prewarm_payload_func=_resolve_omni_metadata_hook(stage_config.async_chunk_prewarm_payload_func),
+        mrv2_unsupported_sampling_params=(
+            tuple(stage_config.stage_pipeline_config.mrv2_unsupported_sampling_params)
+            if stage_config.model_config.use_v2_model_runner
+            else ()
+        ),
     )
 
 
@@ -2101,6 +2121,17 @@ def get_stage_connector_spec(
         # is orchestrator-only and must neither wait for nor send connector chunks.
         return {"extra": {"role": "none"}}
     return {}
+
+
+def validate_diffusion_stage_sleep(stage_cfg: Any) -> None:
+    """Check the target stage's resolved options before pausing frontend admission."""
+    config = getattr(stage_cfg, "diffusion_config", None)
+    if config is None:
+        config = _get_attr_or_item(stage_cfg, "engine_args")
+    validate_diffusion_sleep(
+        _get_attr_or_item(config, "model_class_name"),
+        _get_attr_or_item(config, "additional_config") or {},
+    )
 
 
 def build_diffusion_config(
