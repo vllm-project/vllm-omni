@@ -2432,14 +2432,10 @@ class ModelChannel:
                 unit["force_listen"] = True
             explicit_create_id = model_state.explicit_response_create_id if response_owned else None
             if count == 0 and explicit_create_id is not None and owner_id == f"response:{explicit_create_id}":
-                # The first unit of an explicit reply releases the previous
-                # turn's turn-ended latch so the model can speak again.
                 unit["open_assistant_turn"] = True
             unit["duplex_turn_id"] = payload_turn_id_value
             return unit
 
-        # A tail-capable reply may skip a unit after queuing it. Build its
-        # payload once the predecessor settles and count it at acceptance.
         count_on_acceptance = response_owned and auto_response and model_state.audio_buffer.supports_silent_tail_padding
         budget_exhausted = model_state.continuation_owner_id == owner_id and model_state.continuation_units >= limit
         payload = _continuation_payload if count_on_acceptance and not budget_exhausted else _continuation_payload()

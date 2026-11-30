@@ -76,7 +76,6 @@ class AppendAttempt:
     on_append_prepared: Callable[[], None] | None = None
     #: Last chance to call the append off, checked once the predecessor is done.
     before_append: Callable[[], bool] | None = None
-    #: Reserve a padded media tail only after the final wire-order validity check.
     prepare_pcm_reservation: Callable[[], PcmAppendReservation | None] | None = None
     #: Input eligibility consumed before this append; restored only on capacity rejection.
     unanswered_source_ids: tuple[int, ...] = ()

@@ -445,8 +445,6 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
             and not self._frame_queue
             and not self.has_ready_unit(chunk_period_ms=chunk_period_ms)
             and all(not span.is_speech and not span.force_listen for span in self._spans)
-            # A partial VAD frame can contain speech that has not been scored.
-            # Require digital silence in the PCM itself before advancing it.
             and self._buffer.count(b"\x00") == len(self._buffer)
         )
 

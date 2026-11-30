@@ -2776,8 +2776,6 @@ class DuplexSessionRunner:
                 waiting_for_input = self._real_input_waiting()
                 if not pad_tail and not waiting_for_input:
                     return True
-                # A successor already owns progress if it took our place in
-                # the chain, even before the stage accepts it.
                 if not can_recheck_tail or self.tasks.append_tail is not asyncio.current_task():
                     return False
                 can_pad = self._can_pad_silent_tail(response_owned=response_owned)
@@ -2785,8 +2783,6 @@ class DuplexSessionRunner:
                 if pad_tail and can_pad and last_input is not None and time.monotonic() >= last_input + chunk_period_s:
                     return True
                 if can_pad or not waiting_for_input:
-                    # A first or newer zero-only packet starts an idle wait.
-                    # A clear leaves no PCM and can use standard silence.
                     recheck_tail = True
                     return False
                 self._defer_silence_continuation(
@@ -2812,9 +2808,6 @@ class DuplexSessionRunner:
             # Commit timing state once the runtime accepts the append.
             model_state.last_native_submit_monotonic = submit_time
             if not fast_path:
-                # Padding submits buffered audio after its own idle deadline,
-                # so the next synthetic unit starts a fresh period. Ordinary
-                # silence keeps its planned cadence unless it is over a period late.
                 model_state.silence_deadline_monotonic = (
                     submit_time + chunk_period_s
                     if pad_tail or submit_time > next_silence_deadline
@@ -2838,8 +2831,6 @@ class DuplexSessionRunner:
         if can_recheck_tail:
 
             async def _recheck_silent_tail() -> None:
-                # Another append or turn may have taken over before the
-                # skipped task settled.
                 if (
                     self.tasks.append_tail is not task
                     or model_state.last_native_submit_monotonic != anchor
