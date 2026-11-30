@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import importlib.util
 import sys
-from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 
 import pytest
 import torch
@@ -14,11 +12,9 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
 def _adapter():
-    path = Path(__file__).resolve().parents[4] / "vllm_omni/diffusion/models/minimax_h3/vae_w8a8_swiglu.py"
-    spec = importlib.util.spec_from_file_location("vae_w8a8_swiglu_contract", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    from vllm_omni.diffusion.models.minimax_h3 import vae_w8a8_swiglu
+
+    return vae_w8a8_swiglu
 
 
 def _decoder():
@@ -37,7 +33,7 @@ def _decoder():
 def native(monkeypatch):
     module = ModuleType("mindiesd")
     layers = ModuleType("mindiesd.layers")
-    layers._custom_ops = ModuleType("mindiesd.layers._custom_ops")
+    monkeypatch.setattr(layers, "_custom_ops", ModuleType("mindiesd.layers._custom_ops"), raising=False)
     monkeypatch.setitem(sys.modules, "mindiesd", module)
     monkeypatch.setitem(sys.modules, "mindiesd.layers", layers)
     monkeypatch.setattr(torch.ops.mindiesd, "eagle_quant_batch_matmul_swiglu_vae", lambda *a, **k: None, raising=False)
@@ -87,17 +83,19 @@ def test_forward_preserves_shape_and_buffer_identity(monkeypatch):
     adapter = _adapter()._W8A8SwiGLU(nn.Linear(32, 64))
     weight = adapter.weight
     casts = []
-    state = SimpleNamespace(format=2)
+    state = {"format": 2}
     npu = ModuleType("torch_npu")
-    npu.get_npu_format = lambda tensor: state.format
+    monkeypatch.setattr(npu, "get_npu_format", lambda tensor: state["format"], raising=False)
 
     def cast(tensor, layout):
         casts.append(layout)
-        state.format = layout
+        state["format"] = layout
         return tensor
 
-    npu.npu_format_cast = cast
-    npu.npu_dynamic_quant = lambda tensor: (tensor.to(torch.int8), torch.ones(tensor.shape[0]))
+    monkeypatch.setattr(npu, "npu_format_cast", cast, raising=False)
+    monkeypatch.setattr(
+        npu, "npu_dynamic_quant", lambda tensor: (tensor.to(torch.int8), torch.ones(tensor.shape[0])), raising=False
+    )
     monkeypatch.setitem(sys.modules, "torch_npu", npu)
 
     def fused(x, weight, scale, offset, bias, token, output_dtype, *, transpose_x2):
@@ -112,14 +110,14 @@ def test_forward_preserves_shape_and_buffer_identity(monkeypatch):
     assert adapter(x).dtype == torch.float16
     assert adapter.weight is weight
     assert casts == [29]
-    state.format = 2
+    state["format"] = 2
     adapter(x)
     assert adapter.weight is weight
     assert casts == [29, 29]
 
 
 def test_missing_native_operator_has_actionable_error(native, monkeypatch):
-    monkeypatch.setattr(torch.ops, "mindiesd", SimpleNamespace())
+    monkeypatch.setattr(torch.ops, "mindiesd", ModuleType("unavailable_mindie_ops"))
     with pytest.raises(RuntimeError, match="MindIE-SD VAE fused operator"):
         _adapter().install_video_vae_w8a8_swiglu(_decoder())
 
