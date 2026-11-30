@@ -202,6 +202,9 @@ def test_minimax_h3_rejects_cache_dit_with_file_backed_offload():
     pipeline.default_video_shift = 12.0
     pipeline.default_audio_shift = 3.0
     pipeline.device = torch.device("cpu")
+    # The request guard reads the transformer before planning; this double only
+    # exercises the file-backed Cache-DiT rejection.
+    pipeline.transformer = object()
     pipeline.od_config = SimpleNamespace(step_execution=False, diffusion_attention_schedule=None)
     pipeline._file_backed_offload = True
     pipeline._quality_policy = Mock()
