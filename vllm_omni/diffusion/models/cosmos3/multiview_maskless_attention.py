@@ -24,7 +24,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from .multiview_flex_attention import MultiviewAttentionContext
+from .multiview_flex_attention import MultiviewAttentionContext, MultiviewLayout
 from .multiview_maskless_plan import (
     META_GEN_TOKENS,
     META_K_START,
@@ -36,6 +36,7 @@ from .multiview_maskless_plan import (
     TENSORS_PER_PASS,
     MultiviewMasklessPlan,
     build_multiview_maskless_plan,
+    contiguous_start,
 )
 
 logger = logging.getLogger(__name__)
@@ -78,7 +79,7 @@ def normalize_varlen_lse(lse: torch.Tensor, tokens: int, query_heads: int) -> to
     return lse.transpose(0, 1).float().contiguous()
 
 
-def _make_vllm_flash_attn_kernel(fa_version: int) -> PassKernel:
+def _make_vllm_flash_attn_kernel(fa_version: int, num_splits: int = 0) -> PassKernel:
     def kernel(
         q: torch.Tensor,
         k: torch.Tensor,
@@ -103,6 +104,7 @@ def _make_vllm_flash_attn_kernel(fa_version: int) -> PassKernel:
             softmax_scale=softmax_scale,
             causal=False,
             fa_version=fa_version,
+            num_splits=num_splits,
         )
         return out, normalize_varlen_lse(lse, q.shape[0], q.shape[1])
 
@@ -141,6 +143,7 @@ def torch_reference_pass_kernel(
 for _version in (2, 3, 4):
     register_pass_kernel(f"fa{_version}", lambda version=_version: _make_vllm_flash_attn_kernel(version))
 register_pass_kernel("torch", lambda: torch_reference_pass_kernel)
+register_pass_kernel("fa3_single_split", lambda: _make_vllm_flash_attn_kernel(3, num_splits=1))
 
 
 @cache
@@ -256,6 +259,30 @@ def _append_staged_stream(
     return [*key_streams, keys], [*value_streams, values]
 
 
+def _merge_pass(
+    acc: torch.Tensor,
+    acc_lse: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    q_rows: Rows,
+    first_pass: bool,
+    result: torch.Tensor | None = None,
+) -> None:
+    """Fuse one pass's FP32 recurrence and indexed writes, in plan order."""
+    if first_pass:
+        merged, merged_lse = out.float(), lse.float()
+    else:
+        merged, merged_lse = merge_step(_gather(acc, q_rows), _gather(acc_lse, q_rows), out, lse)
+    _scatter(acc, q_rows, merged)
+    _scatter(acc_lse, q_rows, merged_lse)
+    if result is not None:
+        # Partial final passes must preserve rows last touched by earlier passes.
+        result.copy_(acc)
+
+
+_compiled_merge_pass = torch.compile(_merge_pass, fullgraph=True, dynamic=True)
+
+
 def _maskless_attention_impl(
     q: torch.Tensor,
     key_streams: list[torch.Tensor],
@@ -263,6 +290,8 @@ def _maskless_attention_impl(
     plan: list[torch.Tensor],
     num_passes: int,
     kernel_name: str,
+    *,
+    bidirectional: bool = False,
 ) -> torch.Tensor:
     """Run the planned passes over ``q[0]`` and merge them.
 
@@ -282,7 +311,7 @@ def _maskless_attention_impl(
         raise ValueError("Maskless attention needs matching non-empty key and value stream lists.")
     first_meta = plan[TENSORS_PER_PASS - 1]
     planned_tokens = int(first_meta[META_GEN_TOKENS])
-    if q.shape[1] != planned_tokens or plan[0].numel() != planned_tokens:
+    if q.shape[1] != planned_tokens or plan[0].numel() > planned_tokens:
         raise ValueError(
             "Cosmos3 maskless packed GEN length does not match the request plan: "
             f"attention={q.shape[1]}, plan={planned_tokens}."
@@ -297,6 +326,17 @@ def _maskless_attention_impl(
     if kv_heads <= 0 or heads % kv_heads:
         raise ValueError("Maskless attention requires an integral GQA ratio.")
     kernel = get_pass_kernel(kernel_name)
+    same_view_fa3 = bidirectional and kernel_name == "fa3"
+    same_view_kernel = get_pass_kernel("fa3_single_split") if same_view_fa3 else kernel
+    fused_merge = same_view_fa3 and q.device.type == "cuda"
+    direct_merge = None
+    if fused_merge:
+        from .multiview_lse_store import direct_store
+
+        direct_merge = direct_store
+    trimmed_queries = plan[0].numel() < planned_tokens
+    if trimmed_queries and not (fused_merge and head_dim == 128 and q.dtype == torch.bfloat16):
+        raise ValueError("Trimmed same-view queries require BF16 FA3 with head_dim=128 on CUDA.")
     merge = _merge_rows_for(q.device)
     # Preserve the caller's tensor mode: HSDP/offload use no_grad() and need
     # outputs with version counters.  Only the passes and the accumulators are
@@ -306,15 +346,6 @@ def _maskless_attention_impl(
     with torch.inference_mode():
         if staged:
             key_streams, value_streams = _append_staged_stream(key_streams, value_streams, plan[-1])
-        # The first pass covers every row and seeds the accumulators. With at
-        # most one merge, rows go straight to the output: the merge runs in FP32
-        # and rounds once, exactly as an FP32 accumulator would. Longer plans
-        # keep FP32 rows between merges.
-        if num_passes <= 2:
-            acc = result_rows
-        else:
-            acc = torch.empty((planned_tokens, heads, head_dim), dtype=torch.float32, device=q.device)
-        acc_lse = torch.empty((planned_tokens, heads), dtype=torch.float32, device=q.device)
         for index in range(num_passes):
             q_index, k_index, cu_seqlens_q, cu_seqlens_k, meta = plan[
                 index * TENSORS_PER_PASS : (index + 1) * TENSORS_PER_PASS
@@ -335,7 +366,8 @@ def _maskless_attention_impl(
             validate_indexing([max_seqlen_k], kv_heads, head_dim)
             queries = _gather(q[0], q_rows)
             keys, values = _gather(key_streams[stream], k_rows), _gather(value_streams[stream], k_rows)
-            out, lse = kernel(
+            pass_kernel = same_view_kernel if index == 0 else kernel
+            out, lse = pass_kernel(
                 queries,
                 keys,
                 values,
@@ -351,6 +383,34 @@ def _maskless_attention_impl(
                     f"Maskless pass kernel returned output {tuple(out.shape)} and LSE {tuple(lse.shape)} "
                     f"for {rows} rows × {heads} heads × {head_dim}."
                 )
+            if index == 0:
+                # With at most one chunked merge, the first pass seeds the
+                # output directly and the FP32 recurrence rounds only once.
+                if not fused_merge and num_passes <= 2:
+                    acc = result_rows
+                else:
+                    acc = torch.empty((planned_tokens, heads, head_dim), dtype=torch.float32, device=q.device)
+                acc_lse = torch.empty((planned_tokens, heads), dtype=torch.float32, device=q.device)
+                if trimmed_queries:
+                    # Dead terminal control rows need finite seeds for later passes.
+                    acc.zero_()
+                    acc_lse.zero_()
+            if fused_merge:
+                final_result = result_rows if index == num_passes - 1 else None
+                assert direct_merge is not None
+                if not direct_merge(
+                    acc,
+                    acc_lse,
+                    out,
+                    lse,
+                    q_index,
+                    start=q_rows.start if isinstance(q_rows, slice) else -1,
+                    seed=index == 0,
+                    result=final_result,
+                ):
+                    _compiled_merge_pass(acc, acc_lse, out, lse, q_rows, index == 0, final_result)
+                del out, lse
+                continue
             for start in range(0, rows, MERGE_CHUNK_SIZE):
                 chunk = slice(start, start + MERGE_CHUNK_SIZE)
                 target = _chunk_rows(q_rows, chunk)
@@ -362,7 +422,7 @@ def _maskless_attention_impl(
                     _scatter(acc, target, merged)
                     _scatter(acc_lse, target, merged_lse)
             del out, lse
-        if acc is not result_rows:
+        if not fused_merge and acc is not result_rows:
             for start in range(0, planned_tokens, MERGE_CHUNK_SIZE):
                 chunk = slice(start, start + MERGE_CHUNK_SIZE)
                 result_rows[chunk].copy_(acc[chunk])
@@ -390,7 +450,9 @@ if not hasattr(torch.ops.vllm_omni, "cosmos3_maskless_attention"):
             raise ValueError("Maskless Q/K/V geometry mismatch.")
         if k_und.shape[0] != 1 or k_und.shape[2:] != k.shape[2:] or q.shape[-1] != k.shape[-1]:
             raise ValueError("Maskless GEN/UND head geometry mismatch.")
-        return _maskless_attention_impl(q, [k[0], k_und[0]], [v[0], v_und[0]], plan, num_passes, kernel)
+        return _maskless_attention_impl(
+            q, [k[0], k_und[0]], [v[0], v_und[0]], plan, num_passes, kernel, bidirectional=True
+        )
 
     @_cosmos3_maskless_attention_op.register_fake
     def _(q, k, v, k_und, v_und, plan, num_passes, kernel):
@@ -453,6 +515,101 @@ def prepare_maskless_context(
     plan = get_maskless_plan(context, num_und_tokens=num_und_tokens, device=device)
     runtime = MasklessRuntime(plan.flatten(), len(plan.passes), kernel or resolve_maskless_kernel())
     return replace(context, maskless=runtime)
+
+
+def prepare_long_first_same_view_context(
+    context: MultiviewAttentionContext, *, head_dim: int, dtype: torch.dtype
+) -> MultiviewAttentionContext:
+    """Schedule longer independent same-view sequences first, preserving KV order."""
+    runtime = context.maskless
+    if runtime is None or runtime.kernel != "fa3" or head_dim != 128 or dtype != torch.bfloat16:
+        return context
+    if runtime.plan[0].device.type != "cuda":
+        return context
+    key = ("same_view_long_first", context.layout, runtime.plan[0].data_ptr())
+    cached = context.mask_cache.get(key)
+    if cached is None:
+        cached = _sort_same_view_sequences(runtime)
+        context.mask_cache[key] = cached
+    return replace(context, maskless=cached)
+
+
+def _sort_same_view_sequences(runtime: MasklessRuntime) -> MasklessRuntime:
+    """Reorder complete descriptors; never reorder a sequence's key/value rows."""
+    q_index, k_index = (tensor.cpu() for tensor in runtime.plan[:2])
+    cu_q, cu_k = (tensor.cpu().tolist() for tensor in runtime.plan[2:4])
+    order = sorted(range(len(cu_k) - 1), key=lambda i: cu_k[i + 1] - cu_k[i], reverse=True)
+    if order == list(range(len(order))):
+        return runtime
+    device = runtime.plan[0].device
+    plan = list(runtime.plan)
+    plan[4] = plan[4].clone()
+    for slot, indices, offsets, start_meta in (
+        (0, q_index, cu_q, META_Q_START),
+        (1, k_index, cu_k, META_K_START),
+    ):
+        selected = torch.cat([indices[offsets[i] : offsets[i + 1]] for i in order])
+        lengths = [offsets[i + 1] - offsets[i] for i in order]
+        plan[slot] = selected.to(device)
+        plan[slot + 2] = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int32, device=device)
+        plan[4][start_meta] = contiguous_start(selected)
+    return MasklessRuntime(plan, runtime.num_passes, runtime.kernel)
+
+
+def prepare_last_layer_same_view_context(
+    context: MultiviewAttentionContext, *, head_dim: int, dtype: torch.dtype
+) -> MultiviewAttentionContext | None:
+    """Omit whole control query tiles only in the terminal GEN layer.
+
+    The 128-row alignment preserves FA3 d128 query MMA positions, including
+    mixed boundary tiles. K/V and subsequent pass ordering stay unchanged.
+    """
+    runtime = context.maskless
+    if runtime is None or runtime.kernel != "fa3" or head_dim != 128 or dtype != torch.bfloat16:
+        return None
+    if runtime.plan[0].device.type != "cuda":
+        return None
+    key = ("last_layer_same_view_trim", context.layout, runtime.plan[0].data_ptr())
+    cached = context.mask_cache.get(key)
+    if cached is None:
+        cached = _trim_same_view_queries(runtime, context.layout)
+        context.mask_cache[key] = cached
+    return replace(context, maskless=cached)
+
+
+def _trim_same_view_queries(runtime: MasklessRuntime, layout: MultiviewLayout) -> MasklessRuntime:
+    """Host planner; its CPU form also validates arbitrary layout geometry."""
+    device = runtime.plan[0].device
+    target = torch.empty(layout.gen_tokens, dtype=torch.bool)
+    start = 0
+    for item in layout.items:
+        target[start : start + item.num_tokens] = not item.is_control
+        start += item.num_tokens
+    q_index = runtime.plan[0].cpu()
+    offsets = runtime.plan[2].cpu().tolist()
+    selected, lengths = [], []
+    for lo, hi in zip(offsets, offsets[1:]):
+        segment = q_index[lo:hi]
+        keep = []
+        for begin in range(0, hi - lo, 128):
+            tile = segment[begin : begin + 128]
+            if target[tile].any():
+                keep.append(tile)
+        # Control-only view: preserve it to keep the varlen KV pairing valid.
+        retained = torch.cat(keep) if keep else segment
+        selected.append(retained)
+        lengths.append(retained.numel())
+    if sum(lengths) == q_index.numel() or max(lengths) <= 64:
+        return runtime
+    plan = list(runtime.plan)
+    selected_index = torch.cat(selected)
+    plan[0] = selected_index.to(device)
+    plan[2] = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int32, device=device)
+    plan[4] = plan[4].clone()
+    plan[4][META_MAX_SEQLEN_Q] = max(lengths)
+    plan[4][META_Q_START] = contiguous_start(selected_index)
+    cached = MasklessRuntime(plan, runtime.num_passes, runtime.kernel)
+    return cached
 
 
 def maskless_multiview_attention(
