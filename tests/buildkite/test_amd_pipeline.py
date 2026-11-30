@@ -75,9 +75,13 @@ NIGHTLY_CROSS_PIPELINE_PARITY_OWNER_LABELS = (
     "Qwen-Image Diffusers Accuracy",
 )
 NIGHTLY_BLOCKING_COLLECTIVE_JOBS = (
-    ("Diffusion Exchange, Ring and CFG Parity · 2 GPUs", "mi300_2"),
-    ("Diffusion Exchange and Ring Parity · 4 GPUs", "mi300_4"),
-    ("Diffusion CFG Parity · 3 Ranks on 4 GPUs", "mi300_4"),
+    ("Diffusion Exchange, Ring and CFG Parity · 2 GPUs", "mi300_2", "diffusion_collective_parity"),
+    ("Diffusion Exchange and Ring Parity · 4 GPUs", "mi300_4", "diffusion_collective_parity"),
+    (
+        "Diffusion CFG and Pipeline Parallel Parity · 3 Ranks on 4 GPUs",
+        "mi300_4",
+        ["diffusion_collective_parity", "diffusion_pipeline_parallel_parity"],
+    ),
 )
 NIGHTLY_BLOCKING_FULL_MODEL_LABELS = (
     "Qwen3-TTS Base Full-Model Expansion",
@@ -232,8 +236,8 @@ def test_cross_pipeline_parity_nightly_owner_is_blocking(label: str) -> None:
     assert "retry" not in step
 
 
-@pytest.mark.parametrize(("label", "agent_pool"), NIGHTLY_BLOCKING_COLLECTIVE_JOBS)
-def test_nightly_collective_owner_is_blocking(label: str, agent_pool: str) -> None:
+@pytest.mark.parametrize(("label", "agent_pool", "dependencies"), NIGHTLY_BLOCKING_COLLECTIVE_JOBS)
+def test_nightly_collective_owner_is_blocking(label: str, agent_pool: str, dependencies: str | list[str]) -> None:
     pipeline = yaml.safe_load(AMD_NIGHTLY_PIPELINE.read_text(encoding="utf-8"))
     matches = [step for step in _walk_steps(pipeline["steps"]) if step.get("label") == label]
 
@@ -244,7 +248,7 @@ def test_nightly_collective_owner_is_blocking(label: str, agent_pool: str) -> No
     assert step["mirror_hardwares"] == ["amdproduction"]
     assert step["grade"] == "Blocking"
     assert step["timeout_in_minutes"] == 60
-    assert step["source_file_dependencies"] == "diffusion_collective_parity"
+    assert step["source_file_dependencies"] == dependencies
     assert "retry" not in step
 
 
