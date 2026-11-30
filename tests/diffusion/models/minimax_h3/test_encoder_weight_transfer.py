@@ -63,6 +63,7 @@ def _bare_layerwise_encoder(mocker):
     encoder = MiniMaxH3Qwen3VLEncoder.__new__(MiniMaxH3Qwen3VLEncoder)
     torch.nn.Module.__init__(encoder)
     encoder.text_model = torch.nn.Identity()
+    encoder.text_model.block_offloader = None
     encoder.device_target = mocker.Mock(type="npu")
     encoder._omni_non_block_stager = None
     encoder._omni_layerwise_enabled = True
@@ -106,3 +107,22 @@ def test_default_unpacked_layerwise_staging_does_not_enable_new_cache_policy(moc
     assert "pack_by_dtype" not in stager.call_args.kwargs
     factory.assert_not_called()
     stager.return_value.load.assert_called_once_with()
+
+
+@pytest.mark.parametrize("has_stager", [False, True])
+def test_file_backed_encoder_uses_its_own_residency_path(mocker, has_stager):
+    encoder = _bare_layerwise_encoder(mocker)
+    offloader = mocker.Mock()
+    encoder.text_model.block_offloader = offloader
+    stager = mocker.Mock()
+    encoder._omni_non_block_stager = stager if has_stager else None
+    create_stager = mocker.patch.object(encoder_module, "PinnedModuleStager")
+
+    encoder.load_to_device()
+    encoder.offload_to_cpu()
+
+    offloader.activate.assert_called_once_with()
+    offloader.deactivate.assert_called_once_with()
+    create_stager.assert_not_called()
+    stager.load.assert_not_called()
+    stager.offload.assert_not_called()
