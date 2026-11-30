@@ -1630,6 +1630,7 @@ def _build_engine_args(
             "use_v2_model_runner",
             "supports_native_mrv2_data_plane",
             "supports_duplex_mrv2",
+            "supports_live_sessions",
         ):
             if reserved in ds.engine_extras:
                 raise ValueError(
@@ -1644,6 +1645,7 @@ def _build_engine_args(
     engine_args["use_v2_model_runner"] = stage_runner == "v2" and ps.execution_type is not StageExecutionType.DIFFUSION
     engine_args["supports_native_mrv2_data_plane"] = bool(ps.supports_native_mrv2_data_plane)
     engine_args["supports_duplex_mrv2"] = bool(ps.supports_duplex_mrv2)
+    engine_args["supports_live_sessions"] = live_session_capacity(deploy) is not None
     if engine_args["use_v2_model_runner"] and not ps.supports_native_mrv2_data_plane:
         logger.warning(
             "Stage %s (%s) selects model_runner=v2 without declaring "

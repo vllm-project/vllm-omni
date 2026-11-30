@@ -134,10 +134,10 @@ def apply_live_audio(
     return embeds, {LIVE_ENCODER_KEY: state}
 
 
-def live_preempted_rows(request_infos: list[Any]) -> dict[str, Any]:
+def live_preempted_rows(request_infos: list[Any] | None) -> dict[str, Any]:
     """Stage-0 output rows (batch order) flagging preempted Live requests."""
     flags = [
         isinstance(info, dict) and isinstance(state := info.get(LIVE_ENCODER_KEY), LiveEncoderState) and state.preempted
-        for info in request_infos
+        for info in request_infos or ()
     ]
     return {LIVE_PREEMPTED_KEY: flags} if any(flags) else {}

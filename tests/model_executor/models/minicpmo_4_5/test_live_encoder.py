@@ -88,3 +88,5 @@ def test_recompute_of_earlier_units_flags_preemption():
 
 def test_rows_without_live_state_report_nothing():
     assert live_preempted_rows([{}, {"request_id": "chat"}]) == {}
+    # MRv2 passes None when a forward step has no intermediate buffers.
+    assert live_preempted_rows(None) == {}
