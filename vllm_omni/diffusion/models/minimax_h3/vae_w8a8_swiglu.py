@@ -24,7 +24,7 @@ class _W8A8SwiGLU(nn.Module):
         import torch_npu
 
         if torch_npu.get_npu_format(self.weight) != 29:
-            self.weight.data = torch_npu.npu_format_cast(self.weight.clone(), 29)
+            self.weight.data = torch_npu.npu_format_cast(self.weight, 29)
         quantized, token_scale = torch_npu.npu_dynamic_quant(x.reshape(-1, x.shape[-1]).to(torch.float16).contiguous())
         output = torch.ops.mindiesd.eagle_quant_batch_matmul_swiglu_vae(
             quantized, self.weight, self.scale, None, self.bias, token_scale, torch.float16, transpose_x2=True
