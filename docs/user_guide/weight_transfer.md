@@ -84,13 +84,16 @@ POST /finish_weight_update
 
 The `init_info` / `update_info` bodies are opaque to the HTTP layer; their schema is defined by the chosen backend (see `IPCWeightTransferInitInfo` / `IPCWeightTransferUpdateInfo` in upstream vLLM for the IPC shapes). Use the trainer-side engines above to produce them.
 
-To receive a finish receipt over HTTP, start each update with a fresh
-`update_id`, then send that ID and the version, e.g. `{"update_id": "B", "weight_version": "v2"}`, to
+For a finish receipt protected against delayed retries, start each update with
+a fresh ID and opt in to requiring it at finish, e.g.
+`{"update_id": "B", "require_update_id_on_finish": true}`. Then send
+`{"update_id": "B", "weight_version": "v2"}` to
 `POST /finish_weight_update`. The response includes `"weight_version": "v2"`
-after every participating replica finishes. A stale ID returns HTTP 409.
+after every participating replica finishes. An empty finish or a stale ID returns HTTP 409 for that session.
 A worker failure or a change in
-replica membership returns an error. An empty request body still returns the
-original message-only response. Upstream vLLM clients can also finish an untagged
+replica membership returns an error. Sessions started without the opt-in still
+accept an empty finish, including sessions tagged for abort recovery.
+Upstream vLLM clients can also finish an untagged
 update with just `{"weight_version": "v2"}` and receive the same message-only
 response. Sending that payload during a tagged update returns HTTP 409.
 

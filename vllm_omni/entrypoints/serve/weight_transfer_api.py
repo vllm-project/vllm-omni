@@ -80,8 +80,11 @@ async def start_weight_update(request: Request):
 
     Accepts either an empty body (standard upstream ``HTTPVLLMWeightSyncClient``)
     or a JSON object ``{"update_id": "<token>"}`` for session-scoped abort recovery.
+    Include ``"require_update_id_on_finish": true`` to protect the tagged session
+    from empty-body finish retries.
     """
     update_id: str | None = None
+    require_update_id_on_finish = False
     raw_body = await request.body()
     if raw_body and raw_body.strip():
         try:
@@ -104,10 +107,17 @@ async def start_weight_update(request: Request):
                     detail="'update_id' must be a non-empty string",
                 )
             update_id = raw_update_id
+        require_update_id_on_finish = body.get("require_update_id_on_finish", False)
+        if not isinstance(require_update_id_on_finish, bool):
+            raise HTTPException(HTTPStatus.BAD_REQUEST, detail="'require_update_id_on_finish' must be a boolean")
+        if require_update_id_on_finish and update_id is None:
+            raise HTTPException(HTTPStatus.BAD_REQUEST, detail="'require_update_id_on_finish' requires an update_id")
 
     try:
         engine = _get_engine_client(request)
-        if update_id is not None:
+        if require_update_id_on_finish:
+            await engine.start_weight_update(update_id=update_id, require_update_id_on_finish=True)
+        elif update_id is not None:
             await engine.start_weight_update(update_id=update_id)
         else:
             await engine.start_weight_update()

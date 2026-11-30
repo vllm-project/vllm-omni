@@ -170,9 +170,19 @@ def test_finish_reports_acknowledged_version(server: str):
     legacy = requests.post(f"{server}/finish_weight_update", json={"weight_version": "v0"}, timeout=60)
     legacy.raise_for_status()
     assert legacy.json() == {"message": "Weight update finished"}
+    requests.post(f"{server}/start_weight_update", json={"update_id": "legacy"}, timeout=60).raise_for_status()
+    legacy_finish = requests.post(f"{server}/finish_weight_update", timeout=60)
+    legacy_finish.raise_for_status()
+    assert legacy_finish.json() == {"message": "Weight update finished"}
     for update_id, version in (("A", "v1"), ("B", "v2")):
-        requests.post(f"{server}/start_weight_update", json={"update_id": update_id}, timeout=60).raise_for_status()
+        requests.post(
+            f"{server}/start_weight_update",
+            json={"update_id": update_id, "require_update_id_on_finish": True},
+            timeout=60,
+        ).raise_for_status()
         if update_id == "B":
+            empty_retry = requests.post(f"{server}/finish_weight_update", timeout=60)
+            assert empty_retry.status_code == 409
             untagged = requests.post(f"{server}/finish_weight_update", json={"weight_version": "v0"}, timeout=60)
             assert untagged.status_code == 409
             stale = requests.post(

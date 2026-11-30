@@ -369,6 +369,7 @@ def _omni_with_stages(stage_configs):
     omni.engine = SimpleNamespace(stage_pools=pools)
     omni._weight_update_lock = asyncio.Lock()
     omni._weight_update_id = None
+    omni._require_update_id_on_finish = False
     omni._weight_update_membership = None
     return omni
 
@@ -471,6 +472,10 @@ def test_weight_transfer_api_start_weight_update_optional_update_id():
     assert resp_bad.status_code == 400
     engine.start_weight_update.assert_not_awaited()
 
+    for invalid in ({"require_update_id_on_finish": True}, {"update_id": "B", "require_update_id_on_finish": "true"}):
+        assert client.post("/start_weight_update", json=invalid).status_code == 400
+    engine.start_weight_update.assert_not_awaited()
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -483,7 +488,10 @@ async def test_versioned_finish_requires_every_replica(failure):
     pool = omni.engine.stage_pools[1]
     pool.add_client("second", MagicMock(), replica_id=1)
     omni.collective_rpc = AsyncMock(return_value=[[None]] * (2 if failure == "missing_start" else 3))
-    await omni.start_weight_update(update_id="B")
+    await omni.start_weight_update(update_id="B", require_update_id_on_finish=True)
+    omni.collective_rpc.assert_awaited_once_with(
+        method="start_weight_update_with_id", args=("B", True), stage_ids=[0, 1]
+    )
 
     replies: list[object] = [["v2"], ["v2"], ["v2"]]
     if failure == "missing":
@@ -515,6 +523,9 @@ async def test_versioned_finish_requires_every_replica(failure):
     else:
         from vllm_omni.errors import OmniClientError
 
+        with pytest.raises(OmniClientError) as empty_finish:
+            await omni.finish_weight_update()
+        assert empty_finish.value.status_code == 409
         with pytest.raises(OmniClientError) as exc:
             await omni.finish_weight_update("v1", update_id="A")
         assert exc.value.status_code == 409
@@ -533,12 +544,15 @@ def test_worker_rejects_finish_for_different_update_id(stage):
     worker_cls = OmniGPUWorkerBase if stage == "ar" else DiffusionWorker
     worker = object.__new__(worker_cls)
     worker._weight_update_id = "B"
+    worker._required_finish_id = "B"
+    with pytest.raises(ValueError, match="requires its update_id"):
+        worker.finish_weight_update()
     worker.finish_weight_update = MagicMock()
     with pytest.raises(ValueError, match="No active update matches"):
         worker.finish_weight_update_with_version("v1", "A")
     worker.finish_weight_update.assert_not_called()
     assert worker.finish_weight_update_with_version("v2", "B") == "v2"
-    worker.finish_weight_update.assert_called_once_with()
+    worker.finish_weight_update.assert_called_once_with(update_id="B")
 
 
 def _reload_config(**overrides):

@@ -141,6 +141,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         self._paused: bool = False
         self._weight_update_lock = asyncio.Lock()
         self._weight_update_id: str | None = None
+        self._require_update_id_on_finish = False
         self._weight_update_membership: dict[int, tuple[int, int]] | None = None
         # In-flight EngineCore submits (non-streaming add_request, or each
         # streaming ADD/update/final marker). sleep() waits for this to hit
@@ -2027,24 +2028,31 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             for i in self._weight_transfer_stage_ids()
         }
 
-    async def start_weight_update(self, update_id: str | None = None) -> None:
+    async def start_weight_update(
+        self, update_id: str | None = None, *, require_update_id_on_finish: bool = False
+    ) -> None:
         """Start a new weight update session across configured stages.
 
         Each worker delegates preparation to its configured WTE backend,
         which owns whether the update uses layerwise reload. When ``update_id``
         is supplied, workers tag the active session so an interrupted start can
-        be aborted only by the matching caller.
+        be aborted only by the matching caller. Set ``require_update_id_on_finish``
+        to require the same ID on finish as well.
         """
         if update_id is not None and (not isinstance(update_id, str) or not update_id.strip()):
             raise ValueError("update_id must be a non-empty string")
+        if not isinstance(require_update_id_on_finish, bool) or (require_update_id_on_finish and update_id is None):
+            raise ValueError("require_update_id_on_finish must be a boolean and requires an update_id when enabled")
         async with self._weight_update_lock:
             membership = self._weight_transfer_membership()
             if update_id is None:
                 replies = await self._weight_transfer_rpc("start_weight_update")
             else:
-                replies = await self._weight_transfer_rpc("start_weight_update_with_id", (update_id,))
+                args = (update_id, True) if require_update_id_on_finish else (update_id,)
+                replies = await self._weight_transfer_rpc("start_weight_update_with_id", args)
             expected = sum(count for _, count in membership.values())
             self._weight_update_id = update_id
+            self._require_update_id_on_finish = require_update_id_on_finish
             self._weight_update_membership = membership if len(replies) == expected else None
         logger.info("[%s] Weight update session started", self._name)
 
@@ -2067,7 +2075,9 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             raise ValueError("Finishing by update_id requires weight_version")
         async with self._weight_update_lock:
             membership = self._weight_update_membership
-            if weight_version is not None and update_id != self._weight_update_id:
+            if (
+                self._require_update_id_on_finish or weight_version is not None
+            ) and update_id != self._weight_update_id:
                 raise OmniClientError("No active update matches this update_id", status_code=HTTPStatus.CONFLICT)
             if update_id is None:
                 await self._weight_transfer_rpc("finish_weight_update")
@@ -2088,6 +2098,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                         raise RuntimeError("Worker did not acknowledge the requested weight version")
             self._weight_update_membership = None
             self._weight_update_id = None
+            self._require_update_id_on_finish = False
         logger.info("[%s] Weight update session finished", self._name)
 
     async def do_log_stats(self) -> None:

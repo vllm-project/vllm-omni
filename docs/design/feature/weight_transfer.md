@@ -80,7 +80,10 @@ flag alone does not establish support for every DiT model or backend.
 
 An untagged session accepts the upstream client's version-only finish payload
 and returns the legacy message-only response. For a version receipt, the caller
-supplies both the version and the unique ID used at start.
+supplies both the version and the unique ID used at start. Setting
+`require_update_id_on_finish=true` at start prevents a delayed empty finish
+from closing that session. The default preserves the empty finish used by
+trainers that tag their updates for abort recovery.
 The frontend checks ownership under the start/finish lock before dispatch.
 Workers check their own session ID and acknowledge the trainer-supplied version after
 their local finish succeeds. The frontend checks replies against the replica
