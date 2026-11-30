@@ -1,7 +1,7 @@
 # MiniMax H3 on Ascend 950PR / 950DT
 
-> Joint video and audio generation — Ascend NPU deployment guide for
-> four-card and eight-card Ascend 950PR / 950DT routes
+> Joint video and audio generation — Ascend NPU deployment guide for the
+> four-card Ascend 950PR / 950DT and eight-card Ascend 950PR routes
 
 ## Summary
 
@@ -9,13 +9,13 @@
 - Model: [`MiniMaxAI/MiniMax-H3`](https://huggingface.co/MiniMaxAI/MiniMax-H3)
 - Tasks: T2VA, FL2VA, and Ref2VA
 - Mode: OpenAI-compatible `/v1/videos` HTTP serving
-- Hardware: Ascend 950PR / Ascend 950DT, 4x or 8x NPU
+- Hardware: 4x Ascend 950PR / 950DT, or 8x Ascend 950PR
   (128 GB HBM per device)
 - Maintainer: Community
 
-This recipe covers four-card and eight-card 950PR / 950DT configurations at
-1344x768. The eight-card profile was qualified on a host with two four-NPU
-UB domains.
+This recipe covers four-card 950PR / 950DT and eight-card 950PR
+configurations at 1344x768. The eight-card profile was qualified on a host
+with two four-NPU UB domains; it has not been qualified on 950DT.
 For the eight-card Atlas 800I A2 / A3 route, see
 [MiniMax-H3-NPU.md](MiniMax-H3-NPU.md); checkpoint layout, container
 preparation, MindIE-SD installation, and the ffmpeg/decord dependencies are
@@ -37,9 +37,11 @@ Ref2VA media dependencies as described in
 
 ## Start a server
 
-Task selection follows the eight-card recipe: pass `--task-type fl2va` or
-`--task-type ref2va` to pick the task partition. The configurations below use
-4-card USP, 4-card text-encoder TP, and VAE `tile` parallelism.
+Task selection follows the Atlas 800I recipe: pass `--task-type fl2va` or
+`--task-type ref2va` to pick the task partition. The two four-card
+configurations immediately below use 4-card USP, 4-card text-encoder TP, and
+VAE `tile` parallelism. The later split-domain profile has separate eight-card
+layouts.
 
 The two recommended configurations differ in how they fit memory: the
 lossless configuration enables distributed layerwise offload (DLO) to avoid
@@ -146,17 +148,19 @@ This profile was qualified on an x86_64 Atlas 150 host with eight 128 GB
 Ascend 950PR NPUs. NPU 0-3 form one UB domain and NPU 4-7 form the other;
 communication between the domains traverses SYS/NUMA.
 
-On this tested topology, do not set `HCCL_NPU_SOCKET_PORT_RANGE=auto`. With
-automatic NPU-side socket-port allocation enabled, startup and `/health`
-succeeded, but the first video request failed during `HcclBroadcast` on the
-rank 0 to rank 4 path. Leaving the variable unset restored successful
-generation. See
+On this topology, `HCCL_NPU_SOCKET_PORT_RANGE=auto` let startup and `/health`
+succeed but made the first request time out in `HcclBroadcast` from rank 0 to
+rank 4. Leave it unset; see
 [#10645](https://github.com/vllm-project/vllm-omni/issues/10645).
 
 The following T2VA BF16 command was qualified with the software environment
-listed in the eight-card evidence section below:
+listed in the eight-card evidence section below. Use the qualified image,
+not the `v0.29.0-a5` image from the general environment section. When creating
+the container, mount all eight devices (`/dev/davinci0` through
+`/dev/davinci7`); the four-device A5 container example is insufficient.
 
 ```bash
+export IMAGE=quay.io/ascend/vllm-omni:v0.33.0rc1-a5
 export PORT=9098
 export MODEL=/path/to/MiniMax-H3
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
@@ -189,10 +193,38 @@ vllm serve "${MODEL}" \
   --enable-diffusion-pipeline-profiler
 ```
 
-The `--task-type fl2va` partition serves both T2VA and FL2VA. Restart with
-`--task-type ref2va` and the Ref2VA checkpoint for Ref2VA requests. The
-qualification matrix records each task's tested DiT parallel layout; do not
-assume that one layout is interchangeable across all three tasks.
+The command above is the T2VA BF16/USP8 baseline. Apply exactly one of the
+following variants to reproduce the other rows; never combine `--usp 8` with
+`--tensor-parallel-size 8` on eight devices.
+
+- **FL2VA BF16:** replace `--usp 8` with `--tensor-parallel-size 8 --usp 1`.
+- **FL2VA RainFusion + MXFP8:** use the FL2VA BF16 layout and append the
+  50-step attention and quantization flags below.
+- **Ref2VA BF16:** use the Ref2VA checkpoint, set `--task-type ref2va`, and
+  replace `--usp 8` with `--tensor-parallel-size 8 --usp 1`.
+- **Ref2VA RainFusion + MXFP8:** use the Ref2VA checkpoint, set
+  `--task-type ref2va`, keep `--usp 8`, and append the 50-step flags below.
+
+```bash
+--diffusion-attention-config '{"default":{"backend":"RAINFUSION_ATTN","block_sparse":{"sparsity":0.8,"start_step":8,"end_step":12,"precision":"mix"}}}' \
+--diffusion-quantization-config '{"transformer":{"method":"mxfp8"}}'
+```
+
+The four-step T2VA FlashGen4 rows used an offline merged checkpoint rather
+than online LoRA loading. Set `MODEL` to that merged checkpoint, retain the
+T2VA USP8 layout, append these flags, and send `num_inference_steps=4`:
+
+```bash
+export MODEL=/path/to/MiniMax-H3-FlashGen4-Merged
+
+--diffusion-attention-config '{"default":{"backend":"RAINFUSION_ATTN","block_sparse":{"sparsity":0.9,"start_step":0,"precision":"mix"}}}' \
+--diffusion-quantization-config '{"transformer":{"method":"mxfp8"},"video_vae":{"method":"mxfp8"}}'
+```
+
+If the FlashGen adapter has not been merged into the checkpoint, use the
+online-LoRA path instead (`--lora-backend peft --lora-path /path/to/adapter`)
+and pass the adapter in the request. Do not combine the merged and online
+paths.
 
 ### Ref2VA on a 950PR that reports ~86 GB HBM
 
@@ -332,8 +364,8 @@ MindIE-SD `3.2.0`. Output resolution was 1344x768. The 124-frame and
 
 Each row is one representative successful run. Run-to-run variance and a
 quality comparison were not measured. Peak memory is reported per NPU. The
-T2VA FlashGen4 rows use four denoising steps, so they are not an equal-step
-comparison against the 50-step BF16 rows.
+T2VA FlashGen4 rows use an offline merged adapter and four denoising steps,
+so they are not an equal-step comparison against the 50-step BF16 rows.
 
 | Task | Frames | Configuration | DiT layout | Steps | E2E (s) | DiT (s) | DiT/step (s) | Peak memory (MB) |
 | --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -360,8 +392,10 @@ comparison against the 50-step BF16 rows.
   in steady-state performance measurements.
 - VAE patch parallelism requires size 1 or the full DiT group size and
   supports the H3 native `tile` mode only.
-- The lossy configuration (EQBSA + MXFP8) is validated for T2VA and Ref2VA;
-  use the lossless configuration for FL2VA or re-validate first.
+- The four-card lossy configuration (EQBSA + MXFP8, start=8/end=12) is
+  validated for T2VA and Ref2VA; use four-card lossless for FL2VA or
+  re-validate first. The eight-card FL2VA RainFusion + MXFP8 rows are separate
+  single runs and do not replace that four-card validation.
 - The lossless configuration trades throughput for activation headroom via
   DLO; if your workload never approaches the maximum duration, dropping
   `--enable-distributed-layerwise-offload` may improve latency at the risk of
