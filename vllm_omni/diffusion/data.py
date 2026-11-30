@@ -1115,7 +1115,7 @@ class OmniDiffusionConfig:
     # Independent encoder fast path for the residual, patchified Wan VAE used
     # by Cosmos3. Levels have the same numerical contract as the decoder.
     vae_encode_fast_path: str = "lossless"
-    # ``wino`` encoder: pixel frames per encoder pass (a multiple of 4; default 24).
+    # ``wino`` encoder: pixel frames per encoder pass (a multiple of 4; default 12).
     # Fewer frames lower the encode's peak memory and cost some speed.
     wino_encode_chunk_frames: int | None = None
 

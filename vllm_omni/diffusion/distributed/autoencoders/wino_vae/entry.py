@@ -75,6 +75,33 @@ class _WinoState:
     relaid: dict[str, list[nn.Module]] = field(default_factory=dict)
     # The sharded model under spatial_shard_*, built on first use (a collective over the VAE group).
     sharding: Any = None
+    # Per component, the instance attribute WinoVae set (``_decode`` / ``_encode``): (its wrapper, whether the
+    # instance had that attribute before, the value it had). Uninstall puts back exactly that, and only while the
+    # wrapper is still WinoVae's.
+    wrappers: dict[str, tuple[Callable, bool, Any]] = field(default_factory=dict)
+
+
+_WRAPPED = {"decoder": "_decode", "encoder": "_encode"}
+
+
+def _wrap(vae: nn.Module, state: _WinoState, component: str, wrapper: Callable) -> None:
+    attr = _WRAPPED[component]
+    state.wrappers[component] = (wrapper, attr in vae.__dict__, vae.__dict__.get(attr))
+    setattr(vae, attr, wrapper)
+
+
+def _unwrap(vae: nn.Module, state: _WinoState, component: str) -> None:
+    """Undo :func:`_wrap`: the instance attribute it replaced comes back (a compiled ``_encode``, say), or none when
+    there was none. Left alone when something else has replaced WinoVae's wrapper since."""
+    owned = state.wrappers.pop(component, None)
+    attr = _WRAPPED[component]
+    if owned is None or vae.__dict__.get(attr) is not owned[0]:
+        return
+    _, had, previous = owned
+    if had:
+        vae.__dict__[attr] = previous
+    else:
+        del vae.__dict__[attr]
 
 
 def _unsupported_reason(vae: nn.Module) -> str | None:
@@ -250,7 +277,7 @@ def _drop_patched_decoder(vae: AutoencoderKLWan, state: _WinoState) -> None:
     )
     state.components.discard("decoder")
     state.relaid.pop("decoder", None)
-    vae.__dict__.pop("_decode", None)
+    _unwrap(vae, state, "decoder")
     _unshard(state)
     state.model.release_frame_buffers("decoder", direct=True)
     _drop(state.model, "decoder")
@@ -296,7 +323,7 @@ def _install_decoder(vae: AutoencoderKLWan, state: _WinoState) -> None:
                 out = _per_sample(lambda sample: state.model.decode(sample, return_dict=False)[0], z)
         return DecoderOutput(sample=out) if return_dict else (out,)
 
-    vae._decode = _decode
+    _wrap(vae, state, "decoder", _decode)
 
 
 def _install_encoder(vae: AutoencoderKLWan, state: _WinoState) -> None:
@@ -313,21 +340,36 @@ def _install_encoder(vae: AutoencoderKLWan, state: _WinoState) -> None:
             _unshard(state)
             return _per_sample(state.model._encode, x)
 
-    vae._encode = _encode
+    _wrap(vae, state, "encoder", _encode)
+
+
+def _set_encode_chunk_frames(state: _WinoState, frames: int | None) -> None:
+    """A successful install's explicit chunk size applies to the model both components share; None keeps it. A
+    refused install changes nothing."""
+    if frames is not None:
+        state.model.encode_chunk_frames = frames
 
 
 def install_wino_vae(vae: nn.Module, component: str, *, encode_chunk_frames: int | None = None) -> WinoVaeReport:
     """Route ``component`` (``"decoder"`` / ``"encoder"``) of a loaded ``AutoencoderKLWan`` through WinoVae.
 
-    Idempotent per component; both components share one WinoVae, built by the first install (``encode_chunk_frames``:
-    pixel frames per encoder pass, see ``wino_encode_chunk_frames``; None keeps the default). Not installed (with the
-    reason) for a VAE that is not a bf16 CUDA ``AutoencoderKLWan``, lacks the component, or whose structure WinoVae
-    does not mirror.
+    Idempotent per component; both components share one WinoVae, built by the first install. ``encode_chunk_frames``:
+    pixel frames per encoder pass (a positive multiple of 4, see ``wino_encode_chunk_frames``; anything else raises
+    ``ValueError``). A value given to a successful install (an idempotent one included) applies to the shared model
+    from then on; a refused install leaves it as it was, and None keeps the current one (the default on the first
+    install). Not installed (with the reason) for a VAE that is not a bf16 CUDA
+    ``AutoencoderKLWan``, lacks the component, or whose structure WinoVae does not mirror. Installing sets the
+    instance's ``_decode`` / ``_encode``; :func:`uninstall_wino_vae` puts back exactly what the instance had.
     """
     if component not in COMPONENTS:
         raise ValueError(f"component must be one of {COMPONENTS}, got {component!r}")
     state: _WinoState | None = vae.__dict__.get(_ATTR)
+    if encode_chunk_frames is not None:
+        from .wino_vae import check_encode_chunk_frames
+
+        check_encode_chunk_frames(encode_chunk_frames)
     if state is not None and component in state.components:
+        _set_encode_chunk_frames(state, encode_chunk_frames)
         return WinoVaeReport(component, installed=True)
     reason: str | None
     if not _present(vae, component):
@@ -364,6 +406,7 @@ def install_wino_vae(vae: nn.Module, component: str, *, encode_chunk_frames: int
             return WinoVaeReport(component, installed=False, reason=reason)
         assert state is not None
         # Commit: attribute stores only, nothing here can fail part way.
+        _set_encode_chunk_frames(state, encode_chunk_frames)
         vae.__dict__[_ATTR] = state
         (_install_decoder if component == "decoder" else _install_encoder)(vae, state)
         state.components.add(component)
@@ -397,8 +440,8 @@ def uninstall_wino_vae(vae: nn.Module) -> None:
     if state is None:
         return
     _unshard(state)
-    vae.__dict__.pop("_decode", None)
-    vae.__dict__.pop("_encode", None)
+    for component in list(state.wrappers):
+        _unwrap(vae, state, component)
     for convs in state.relaid.values():
         for conv in convs:
             conv.to(memory_format=torch.contiguous_format)  # type: ignore[call-overload]

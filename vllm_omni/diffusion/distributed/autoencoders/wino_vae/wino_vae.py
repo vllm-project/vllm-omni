@@ -94,6 +94,13 @@ from .wino_vae_shard import DirectFrames, Shard, push_border
 CacheEntry: TypeAlias = "torch.Tensor | WinoVaeCausalConv3d | Literal['Rep'] | None"
 
 
+def check_encode_chunk_frames(frames: object) -> int:
+    """``frames`` as a pixel-frames-per-encoder-pass setting: a positive multiple of 4."""
+    if type(frames) is not int or frames < 4 or frames % 4:
+        raise ValueError(f"encode_chunk_frames must be a positive multiple of 4, got {frames!r}")
+    return frames
+
+
 # Pixel frames per encoder pass after the first one-frame pass, by default (the ``wino_encode_chunk_frames`` setting):
 # a multiple of 4, so every pass ends at the same temporal-downsampler parity. Longer passes give the convs more rows
 # and fewer launches at the price of peak memory; from 8 frames up the deepest levels see frame pairs and take the
@@ -1917,9 +1924,7 @@ class WinoVae(WanVAE):
                 f"temperal_downsample={self.config.temperal_downsample}, which compresses time "
                 f"by {2**time_stages}."
             )
-        if type(encode_chunk_frames) is not int or encode_chunk_frames < 4 or encode_chunk_frames % 4:
-            raise ValueError(f"encode_chunk_frames must be a positive multiple of 4, got {encode_chunk_frames!r}")
-        self.encode_chunk_frames = encode_chunk_frames
+        self.encode_chunk_frames = check_encode_chunk_frames(encode_chunk_frames)
         # The fused kernels move channels in 16-byte vectors (8 bf16), and several of them have no eager fallback.
         widths = {m.gamma.shape[0] for m in self.modules() if isinstance(m, WinoVaeRMSNorm)}
         odd = sorted(c for c in widths if c % 8)

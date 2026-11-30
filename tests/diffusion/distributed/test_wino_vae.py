@@ -419,6 +419,66 @@ def test_uninstall_restores_the_reference() -> None:
         assert torch.equal(fast.decode(latents).sample, reference.decode(latents).sample)
 
 
+def test_uninstall_puts_back_only_what_wino_replaced() -> None:
+    """Installation is per component: a decoder-only install leaves an instance ``_encode`` (a compiled encoder,
+    say) alone, and uninstalling puts back exactly the instance attributes the install replaced."""
+    _, fast = _pair()
+
+    def compiled_encode(x):
+        raise AssertionError("not called here")
+
+    fast._encode = compiled_encode
+    assert install_wino_vae(fast, "decoder").installed
+    assert fast.__dict__["_encode"] is compiled_encode
+    uninstall_wino_vae(fast)
+    assert fast.__dict__["_encode"] is compiled_encode and "_decode" not in fast.__dict__
+
+    # Both halves over the compiled encoder: the encoder wrapper replaces it while installed, uninstall restores it.
+    assert install_wino_vae(fast, "decoder").installed and install_wino_vae(fast, "encoder").installed
+    assert fast.__dict__["_encode"] is not compiled_encode
+    uninstall_wino_vae(fast)
+    assert fast.__dict__["_encode"] is compiled_encode and "_decode" not in fast.__dict__
+
+
+def test_the_patched_decoder_hand_off_keeps_the_encoder_and_the_prior_decode() -> None:
+    """When the reference spatial-shard decode patches the decoder, WinoVae lets go of the decoder only: the
+    instance ``_decode`` it replaced comes back and the encoder stays on WinoVae."""
+    _, fast = _pair()
+    prior_decode = fast._decode  # a bound method stored on the instance, as a wrapper from elsewhere would be
+    fast._decode = prior_decode
+    for component in entry.COMPONENTS:
+        assert install_wino_vae(fast, component).installed
+    encode_wrapper = fast.__dict__["_encode"]
+    entry._drop_patched_decoder(fast, fast.__dict__[entry._ATTR])
+    assert fast.__dict__["_decode"] is prior_decode and fast.__dict__["_encode"] is encode_wrapper
+    assert not is_wino_installed(fast, "decoder") and is_wino_installed(fast, "encoder")
+
+
+def test_an_explicit_chunk_size_applies_whichever_half_installs_first() -> None:
+    _, fast = _pair()
+    assert install_wino_vae(fast, "decoder").installed
+    model = fast.__dict__[entry._ATTR].model
+    assert model.encode_chunk_frames == 12
+    assert install_wino_vae(fast, "encoder", encode_chunk_frames=4).installed
+    assert model.encode_chunk_frames == 4
+    assert install_wino_vae(fast, "encoder").installed and model.encode_chunk_frames == 4  # None keeps it
+    with pytest.raises(ValueError, match="positive multiple of 4"):
+        install_wino_vae(fast, "encoder", encode_chunk_frames=6)
+    assert model.encode_chunk_frames == 4
+    assert install_wino_vae(fast, "decoder", encode_chunk_frames=8).installed  # idempotent, still applies
+    assert model.encode_chunk_frames == 8
+
+
+def test_a_refused_install_keeps_the_chunk_size() -> None:
+    """An encoder-only stage: the refused decoder install must not change the working encoder's pass length."""
+    _, fast = _pair()
+    assert install_wino_vae(fast, "encoder", encode_chunk_frames=4).installed
+    model = fast.__dict__[entry._ATTR].model
+    fast.decoder = None  # the stage pruned the decoder
+    report = install_wino_vae(fast, "decoder", encode_chunk_frames=16)
+    assert not report.installed and model.encode_chunk_frames == 4
+
+
 def test_registry_installs_wino_only_for_the_wino_level() -> None:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.platforms import current_omni_platform
