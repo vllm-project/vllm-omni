@@ -156,23 +156,14 @@ plugins cannot load, add `--noconftest` and omit `--run-level`.
 
 ## Recorded validation
 
-### Post-merge compatibility (October 17)
+Performance numbers are bound to the source revision they were measured on;
+later commits are covered by functional smokes, not by new measurements.
 
-With upstream main `b164fea797531c1fa10f8b87829632cad006b9fc` (including
-merged PR #8282), 20 CPU checks and 3 CUDA BF16 kernel checks passed. A real
-four-H200 T3/S4/G1, shift8, eight-chunk smoke ran all four variants with clean
-process exits. All complete latent hashes matched
-`4e34a83a4592b47ed2341f31e61455635c0973efa98bad901065f2ec246e49d4`.
-This confirms compatibility after branch synchronization; it is not a new
-steady-throughput measurement. Runtime benchmark code is unchanged from
-`a93668047`. Evidence is under
-`/data/dxw/outputs/pr8728-postmerge-20261017/results/` on the validation host.
+### CausVid steady throughput (benchmark `a54c13cd1`)
 
-### CausVid/cell validation (October 15)
-
-On four H200 GPUs with dependency `80d6d53` and benchmark `a54c13cd1`, BF16,
-T3/S4/G1, shift8, q3/H6,
-128 chunks and skip64/measure32, one warmup plus three measured requests gave:
+On four NVIDIA L20X GPUs with dependency `80d6d53`, BF16, T3/S4/G1, shift8,
+q3/H6, 128 chunks and skip64/measure32, one warmup plus three measured
+requests gave:
 
 | Variant | Median DiT FPS | KV reservation per rank |
 | --- | ---: | ---: |
@@ -182,32 +173,40 @@ T3/S4/G1, shift8, q3/H6,
 All eight complete latent hashes matched. The 23 CPU contracts and 3 CUDA
 kernel checks passed. Eight-chunk smokes also passed for all four variants
 at T3/G1 and for baseline/hybrid_fused at T1/G2 (four GPUs in both cases).
-The fused block now reuses native AdaLayerNorm; bypassing its CUDA path had
-caused a hash mismatch. This is single-node DiT validation, not E2E or DMD parity.
-Raw events, source snapshots and the independent timing/hash audit are under
-`/data/dxw/outputs/pr8728-causvid-cell-20261015/results/` on the validation host.
+The fused block reuses native AdaLayerNorm; bypassing its CUDA path had
+caused a hash mismatch. This is single-node DiT validation, not E2E or DMD
+parity.
 
-A subsequent cleanup removed the redundant condition-embedding wrapper:
-20 CPU checks and a two-GPU T1/G1 before/after smoke passed, with all eight
-complete outputs matching across the four variants. The performance table
-remains bound to `a54c13cd1`.
+Removing the redundant condition-embedding wrapper afterwards kept 20 CPU
+checks and a two-GPU T1/G1 before/after smoke passing, with all eight complete
+outputs matching across the four variants.
 
-### Historical RF validation (October 10)
+### Compatibility after synchronizing with main
+
+With upstream main `b164fea797531c1fa10f8b87829632cad006b9fc` (including
+merged PR #8282), 20 CPU checks and 3 CUDA BF16 kernel checks passed, and a
+four-GPU T3/S4/G1, shift8, eight-chunk smoke ran all four variants with clean
+process exits (GPU model not recorded in the saved evidence). All complete
+latent hashes matched
+`4e34a83a4592b47ed2341f31e61455635c0973efa98bad901065f2ec246e49d4`.
+This is a compatibility check, not a steady-throughput measurement.
+
+### Historical RF validation (benchmark `ef5f8c8c`)
 
 The following measurements used the earlier RF checkpoint, T=4, shift=5 and
 chunk APIs, rather than the current CausVid benchmark.
 
-Independent five-H200 validation measured baseline **120.589275 DiT FPS** and
-`hybrid_fused` **133.678281 DiT FPS** (+10.85%), with matching full latent hashes
-across one warmup and three measured requests per variant. The four-variant
-smoke, 23 CPU contracts and 3 CUDA kernel checks also passed. Performance is
-bound to dependency `86490bab` plus benchmark `ef5f8c8c`; the later import fixes
-were checked with another five-GPU smoke. These are single-node DiT results.
+A five-GPU validation (GPU model not recorded in the saved evidence) measured
+baseline **120.589275 DiT FPS** and `hybrid_fused` **133.678281 DiT FPS**
+(+10.85%), with matching full latent hashes across one warmup and three
+measured requests per variant. The four-variant smoke, 23 CPU contracts and
+3 CUDA kernel checks also passed. Performance is bound to dependency
+`86490bab` plus benchmark `ef5f8c8c`. These are single-node DiT results.
 
 The complete evidence and audit scripts are preserved at the fixed archive
 commit `72d0a1a0ae92157d3aa1d5156eadad5dfb2696fe`, outside the active benchmark:
 
-- [Independent H200 report and raw evidence](https://github.com/Dong1017/vllm-omni/tree/72d0a1a0ae92157d3aa1d5156eadad5dfb2696fe/benchmarks/ar_diffusion/results/h200-validation-20261010)
+- [Independent validation report and raw evidence](https://github.com/Dong1017/vllm-omni/tree/72d0a1a0ae92157d3aa1d5156eadad5dfb2696fe/benchmarks/ar_diffusion/results/h200-validation-20261010)
 - [Original contributor's H800 report and raw evidence](https://github.com/Dong1017/vllm-omni/tree/72d0a1a0ae92157d3aa1d5156eadad5dfb2696fe/benchmarks/ar_diffusion/results/h800-q3-20261009)
 - [H800 archive audit script](https://github.com/Dong1017/vllm-omni/blob/72d0a1a0ae92157d3aa1d5156eadad5dfb2696fe/benchmarks/ar_diffusion/audit_results.py)
 
