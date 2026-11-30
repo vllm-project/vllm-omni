@@ -30,8 +30,10 @@ def _make_feat_rep(x: torch.Tensor) -> torch.Tensor:
     return torch.zeros(1, device=x.device, dtype=torch.int8)
 
 
-def _wan_resample_forward_tensorized(self, x, feat_cache=None, feat_idx=[0]):
+def _wan_resample_forward_tensorized(self, x, feat_cache=None, feat_idx=None):
     """``WanResample.forward`` with tensor feat_cache sentinel (no ``"Rep"`` string)."""
+    if feat_idx is None:
+        feat_idx = [0]
     from diffusers.models.autoencoders.autoencoder_kl_wan import CACHE_T
 
     b, c, t, h, w = x.size()
