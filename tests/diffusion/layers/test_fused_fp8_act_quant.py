@@ -104,3 +104,13 @@ def test_add_rms_norm_fused(device_name, shape):
     qa, residual = add_rms_norm_fp8_per_token(x, r, norm, (_Linear(kFp8DynamicTokenSym),) * 2)
     torch.testing.assert_close(residual, r + x, rtol=0, atol=0)
     _check(qa, norm(r + x))
+
+
+@pytest.mark.parametrize("device_name", GPU_DEVICES)
+def test_add_rms_norm_fused_non_contiguous(device_name):
+    device = _require_device(device_name)
+    x, r = (torch.randn(3, 5, 4096, device=device).to(torch.bfloat16).transpose(0, 1) for _ in range(2))
+    norm = _RMSNorm(4096, device)
+    qa, residual = add_rms_norm_fp8_per_token(x, r, norm, (_Linear(kFp8DynamicTokenSym),))
+    torch.testing.assert_close(residual, r + x, rtol=0, atol=0)
+    _check(qa, norm(r + x))
