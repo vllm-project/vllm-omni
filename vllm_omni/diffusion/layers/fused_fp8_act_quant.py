@@ -104,7 +104,8 @@ def _add_rms_norm_fp8_impl(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     n = x.shape[-1]
     x2, r2 = x.reshape(-1, n).contiguous(), residual.reshape(-1, n).contiguous()
-    r_out = torch.empty_like(x)
+    # Contiguous like the packed rows the kernel writes, whatever the input strides.
+    r_out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     q = torch.empty(x.shape, dtype=current_platform.fp8_dtype(), device=x.device)
     s = torch.empty(x2.shape[0], 1, dtype=torch.float32, device=x.device)
     if x2.shape[0]:
@@ -119,7 +120,7 @@ def _add_rms_norm_fp8_fake(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     rows = x.numel() // x.shape[-1]
     return (
-        torch.empty_like(x),
+        torch.empty(x.shape, dtype=x.dtype, device=x.device),
         torch.empty(x.shape, dtype=current_platform.fp8_dtype(), device=x.device),
         torch.empty(rows, 1, dtype=torch.float32, device=x.device),
     )
