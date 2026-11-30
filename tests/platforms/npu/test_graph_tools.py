@@ -195,7 +195,8 @@ def test_code2wav_removed_qkv_switch_warns_without_changing_dispatch(monkeypatch
         warning.assert_called_once()
         message = warning.call_args.args[0]
         assert "including false" in message
-        assert "automatically" in message and "native fallback" in message
+        assert "Eligible FP32 and FP16 inputs automatically use fused QKV normalization" in message
+        assert "native fallback" in message
     else:
         warning.assert_not_called()
 

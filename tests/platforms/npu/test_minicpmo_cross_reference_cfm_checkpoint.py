@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Opt-in trained-weight CFM integration; no HiFT or audio-quality assertions.
+"""FP16 QKV fusion and opt-in trained-weight CFM integration.
 
-Set VLLM_TEST_MINICPMO_4_5_MODEL to a local model directory. This test uses
-the production flow configuration and weights with deterministic synthetic
-conditioning, not a text-to-speech quality corpus or a model download.
+The operator test uses synthetic tensors. Set VLLM_TEST_MINICPMO_4_5_MODEL
+to a local model directory for CFM integration using the production flow
+configuration and weights with deterministic synthetic conditioning.
 """
 
 import os
@@ -33,6 +33,7 @@ pytestmark = [
 ]
 
 
+@pytest.mark.core_model
 @torch.inference_mode()
 def test_fp16_qkv_fusion_matches_fp32_layer_norm():
     batch, frames, heads, head_dim, capacity = 8, 50, 8, 64, 450
