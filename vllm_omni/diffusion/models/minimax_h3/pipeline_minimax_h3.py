@@ -1625,6 +1625,7 @@ class MiniMaxH3Pipeline(
                     else None,
                 ),
                 lightvae_decoder_path=lightvae_decoder_path,
+                use_w8a8_swiglu=additional_config.get("video_vae_w8a8_swiglu", False),
                 stack_decode_tiles=od_config.vae_stack_tiles,
                 quantization_config=od_config.quantization_config,
                 allow_decoder_compile=vae_compile_allowed(
