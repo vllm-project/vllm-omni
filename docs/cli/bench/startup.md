@@ -8,7 +8,7 @@ vllm bench startup --omni --model Qwen/Qwen3-Omni-30B-A3B-Instruct \
   --output-json startup.json
 ```
 
-If `--model` is not a local path, an untimed eager initialization runs first so that every remote artifact needed will be downloaded before timing. If the repo is already fully downloaded, you skip by setting the environment variable `HF_HUB_OFFLINE=1`.
+If `--model` is not a local path, an untimed eager initialization runs first so that every remote artifact needed will be downloaded before timing. If the repo is already fully downloaded, you can skip this by setting the environment variable `HF_HUB_OFFLINE=1`.
 
 Each iteration constructs the pipeline in a new process and times the initialization for creating the `Omni` instance given the pre-downloaded model. Cold iterations reuse vLLM's helpers to run each iteration with a fresh Inductor & vLLM cache.
 
