@@ -125,7 +125,16 @@ elif current_omni_platform.is_xpu():
         flash_attn_varlen_func = xpu_ops.flash_attn_varlen_func
     except (ImportError, ModuleNotFoundError):
         pass
-elif current_omni_platform.is_musa() or current_omni_platform.is_ppu():
+elif current_omni_platform.is_musa():
+    try:
+        from flash_attn_interface import flash_attn_func as _fa_func
+        from flash_attn_interface import flash_attn_varlen_func as _fa_varlen
+
+        flash_attn_func = _fa_func
+        flash_attn_varlen_func = _fa_varlen
+    except (ImportError, ModuleNotFoundError):
+        pass
+elif current_omni_platform.is_ppu():
     try:
         from flash_attn_interface import flash_attn_func as _fa_func
         from flash_attn_interface import flash_attn_varlen_func as _fa_varlen
@@ -275,7 +284,9 @@ def _choose_vllm_flash_attn_version(
 def resolve_vllm_flash_attn_version(requested: str | int | None = None) -> int:
     """Resolve an available vLLM-bundled FA2/FA3/FA4 implementation."""
 
-    if not current_omni_platform.is_cuda() or current_omni_platform.is_ppu():
+    if current_omni_platform.is_ppu():
+        raise RuntimeError("SAIL PPU uses the SDK's FlashAttention 3 interface")
+    if not current_omni_platform.is_cuda():
         raise RuntimeError("vLLM-bundled versioned FlashAttention requires CUDA")
 
     from vllm.vllm_flash_attn.flash_attn_interface import is_fa_version_supported
@@ -318,7 +329,9 @@ def vllm_varlen_version_kwargs(attn_func: FlashAttnFn | None) -> dict[str, int]:
     the version from :func:`resolve_vllm_flash_attn_version`, or dense diffusion
     attention stays on FA2. Other backends do not accept the argument.
     """
-    if attn_func is None or current_omni_platform.is_ppu() or not _is_vllm_flash_attn_varlen(attn_func):
+    if current_omni_platform.is_ppu():
+        return {}
+    if attn_func is None or not _is_vllm_flash_attn_varlen(attn_func):
         return {}
     return {"fa_version": resolve_vllm_flash_attn_version()}
 

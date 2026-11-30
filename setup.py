@@ -14,8 +14,6 @@ from pathlib import Path
 from setuptools import setup
 from setuptools_scm import get_version
 
-TARGET_DEVICES = ("cuda", "rocm", "npu", "xpu", "musa", "sail", "cpu")
-
 
 def uninstall_onnxruntime() -> None:
     """
@@ -52,12 +50,13 @@ def detect_target_device() -> str:
     3. CPU fallback (default)
 
     Returns:
-        str: Device name from TARGET_DEVICES.
+        str: Device name ('cuda', 'rocm', 'npu', 'xpu', 'musa', 'cpu', or 'sail')
     """
     # Priority 1: Explicit override via environment variable
     target_device = os.environ.get("VLLM_OMNI_TARGET_DEVICE")
     if target_device:
-        if target_device.lower() in TARGET_DEVICES:
+        valid_devices = ["cuda", "rocm", "npu", "xpu", "musa", "cpu", "sail"]
+        if target_device.lower() in valid_devices:
             print(f"Using target device from VLLM_OMNI_TARGET_DEVICE: {target_device.lower()}")
             return target_device.lower()
         else:
@@ -158,7 +157,7 @@ def get_vllm_omni_version() -> str:
         # Append device-specific suffix
         device = detect_target_device()
 
-        if device not in TARGET_DEVICES:
+        if device not in ("cuda", "rocm", "npu", "xpu", "musa", "cpu", "sail"):
             raise RuntimeError(f"Unknown target device: {device}")
         # CUDA has no suffix, following vLLM. When building a wheel from an
         # sdist (`python -m build`), the version comes from PKG-INFO and

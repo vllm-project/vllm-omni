@@ -143,12 +143,11 @@ def resolve_current_omni_platform_cls_qualname() -> str:
     """Resolve the current OmniPlatform class qualified name."""
     platform_plugins = load_omni_plugins_by_group(OMNI_PLATFORM_PLUGINS_GROUP)
     sail_platform = sail_omni_platform_plugin()
-    # SAIL exposes NVML compatibility, so a CUDA probe can also succeed on PPU.
-    builtin_plugins = {} if sail_platform else builtin_omni_platform_plugins
 
     activated_plugins = []
 
-    for name, func in chain(builtin_plugins.items(), platform_plugins.items()):
+    # Skip built-in probes on SAIL, where the CUDA probe can also succeed.
+    for name, func in chain(() if sail_platform else builtin_omni_platform_plugins.items(), platform_plugins.items()):
         try:
             assert callable(func)
             platform_cls_qualname = func()
@@ -161,7 +160,7 @@ def resolve_current_omni_platform_cls_qualname() -> str:
                 exc_info=True,
             )
 
-    activated_builtin_plugins = list(set(activated_plugins) & set(builtin_plugins.keys()))
+    activated_builtin_plugins = list(set(activated_plugins) & set(builtin_omni_platform_plugins.keys()))
     activated_oot_plugins = list(set(activated_plugins) & set(platform_plugins.keys()))
 
     if len(activated_oot_plugins) >= 2:
@@ -175,7 +174,7 @@ def resolve_current_omni_platform_cls_qualname() -> str:
     elif len(activated_builtin_plugins) >= 2:
         raise RuntimeError(f"Only one OmniPlatform plugin can be activated, but got: {activated_builtin_plugins}")
     elif len(activated_builtin_plugins) == 1:
-        platform_cls_qualname = builtin_plugins[activated_builtin_plugins[0]]()
+        platform_cls_qualname = builtin_omni_platform_plugins[activated_builtin_plugins[0]]()
         logger.debug("Automatically detected OmniPlatform %s.", activated_builtin_plugins[0])
     else:
         platform_cls_qualname = "vllm_omni.platforms.interface.UnspecifiedOmniPlatform"

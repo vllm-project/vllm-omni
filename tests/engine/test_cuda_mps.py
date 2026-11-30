@@ -188,9 +188,7 @@ def test_runtime_opt_in_and_shared_gpu_ownership(monkeypatch):
     )
     monkeypatch.setattr(stage_runtime, "CudaMPSServer", create)
     monkeypatch.setattr(stage_runtime, "physical_gpu_uuid", lambda device: "GPU-example")
-    monkeypatch.setattr(
-        stage_runtime, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True, is_ppu=lambda: False)
-    )
+    monkeypatch.setattr(stage_runtime, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
     assert runtime._mps_environment("0", {}) == {}
     assert create.call_count == 0
     for _ in range(2):
@@ -201,16 +199,26 @@ def test_runtime_opt_in_and_shared_gpu_ownership(monkeypatch):
     create.return_value.close.assert_called_once()
 
 
-@pytest.mark.parametrize(("devices", "is_ppu"), [(None, False), ("0,1", False), ("0", True)])
-def test_runtime_skips_unsupported_mps_placement(devices, is_ppu, monkeypatch):
+@pytest.mark.parametrize("devices", [None, "0,1"])
+def test_runtime_skips_ambiguous_placement(devices, monkeypatch):
+    from vllm_omni.engine import stage_runtime
+
+    runtime = StageRuntime.__new__(StageRuntime)
+    monkeypatch.setattr(stage_runtime, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
+    config = {"cuda_mps": True}
+    assert runtime._mps_environment(devices, config) == {}
+    assert config["cuda_mps"] is False
+
+
+def test_runtime_skips_mps_on_ppu(monkeypatch):
     from vllm_omni.engine import stage_runtime
 
     runtime = StageRuntime.__new__(StageRuntime)
     monkeypatch.setattr(
-        stage_runtime, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True, is_ppu=lambda: is_ppu)
+        stage_runtime, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True, is_ppu=lambda: True)
     )
     config = {"cuda_mps": True}
-    assert runtime._mps_environment(devices, config) == {}
+    assert runtime._mps_environment("0", config) == {}
     assert config["cuda_mps"] is False
 
 
