@@ -39,7 +39,7 @@ with vLLM 0.34.0 (generation time; Boogu-Image quantizes the DiT only):
 | Model | BF16 | `fp8` | `int8` |
 | ----- | ---- | ----- | ------ |
 | Qwen-Image-2.1-Turbo, 8 steps | 5.0 s | 6.0 s | 4.1 s |
-| Boogu-Image-0.1-Base, 28 steps | 20.4 s | 28.5 s | 14.6 s |
+| Boogu-Image-0.1-Base, 28 steps | 20.5 s | 28.5 s | 14.6 s |
 
 FP8 and Int8 both cut the loaded weights by about 9 GiB on Boogu-Image and
 peak memory from ~42 GB to ~25 GB on Qwen-Image-2.1-Turbo.
