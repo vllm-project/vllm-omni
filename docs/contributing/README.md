@@ -19,7 +19,7 @@ source .venv/bin/activate
 vLLM-Omni is quickly evolving, please see the [installation guide](../getting_started/installation/README.md) for details. It's recommended to build from source to provide the latest development environment.
 
 !!! tip
-    This source checkout requires Python 3.11 to 3.13, matching the Python floor of vLLM 0.33. We recommend developing with Python 3.12 to match our CI environment.
+    This source checkout requires Python 3.11 to 3.13, matching the Python floor of vLLM 0.34. We recommend developing with Python 3.12 to match our CI environment.
 
 ### Adding a new model to vLLM-Omni
 
@@ -250,7 +250,7 @@ Use the following workflow when collaborating with a coding agent:
 2. **Select the narrowest applicable skills.** Start with the domain skill that owns the change. Add `vllm-omni-test` whenever production behavior or tests change. For a bug fix, ask for the smallest reproducer and a regression test tied to the original symptom.
 3. **Require executable evidence.** Ask the agent to run the narrowest relevant checks and report the exact commands and results. It must identify tests it could not run because of unavailable hardware, model weights, credentials, or dependencies; an unrun check is not a pass.
 4. **Inspect the resulting diff.** Confirm that the implementation stays within the issue or RFC, does not overwrite unrelated work, and includes the required tests, documentation, and benchmark or accuracy evidence.
-5. **Run the pre-submit workflow.** Use `precheck-pr`, then run the applicable local tests and pre-commit hooks before opening the pull request.
+5. **Run the pre-submit workflow.** Finish applicable local tests and pre-commit hooks on the candidate. Run `precheck-pr` before opening the pull request, including independent scoring for AI-authored changes.
 
 For example:
 
