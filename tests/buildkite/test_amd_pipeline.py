@@ -1680,6 +1680,25 @@ def test_diffusion_perf_nightly_jobs_mirror_cuda_perf(
     ) in command
 
 
+@pytest.mark.parametrize("missing", [None, "mean_e2el_ms", "mean_peak_memory_mb", "request_throughput"])
+def test_lingbot_perf_qualification_requires_complete_mi300_measurements(tmp_path, monkeypatch, missing):
+    step = _find_step("Diffusion X2V · Perf · LingBot-Video Dense · 1-GPU", AMD_NIGHTLY_PIPELINE)
+    command = " ".join(step["commands"])
+    assert step["agent_pool"] == "mi300_1" and step["grade"] == "NonBlocking"
+    assert "1 1 75m rocm-perf-lingbot-dense" in command and "--assert-baseline" in command
+    config = json.loads(Path("tests/dfx/perf/tests/test_lingbot_video_vllm_omni.json").read_text())
+    assert config[0]["mark"][0]["hardware_marks"]["res"]["rocm"] == "MI325"
+    metrics = dict.fromkeys(config[0]["benchmark_params"][0]["baseline"]["H100"], 1)
+    if missing:
+        metrics.pop(missing)
+    result = {"Hardware": "MI300", "completed": 3, "baseline": {}, **metrics}
+    (tmp_path / "result_test_lingbot_video_single_device_sample.json").write_text(json.dumps(result))
+    monkeypatch.setenv("BENCHMARK_DIR", str(tmp_path))
+    guard = step["commands"][-1].split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    checked = subprocess.run([sys.executable, "-c", guard], capture_output=True, text=True)
+    assert (checked.returncode == 0) == (missing is None), checked.stderr
+
+
 def test_chatterbox_perf_nightly_job_collects_until_mi300_baselines() -> None:
     step = _find_step("Chatterbox TTS Perf", AMD_NIGHTLY_PIPELINE)
     command = " ".join("\n".join(step["commands"]).split())
