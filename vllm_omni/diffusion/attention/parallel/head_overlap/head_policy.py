@@ -4,6 +4,7 @@
 
 import math
 import statistics
+import time
 from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -17,7 +18,7 @@ from vllm.logger import init_logger
 from vllm_omni.diffusion.cuda_graph import kwargs_signature
 
 from ..ulysses_ce_overlap import CEOverlapUlysses, PreparationError, prepare_local
-from .query_tail import candidate, eligible
+from .head_candidates import candidates, eligible
 
 
 def canonical_strides(value):
@@ -34,16 +35,24 @@ def tensor_spec(value):
     return tuple(value.shape), canonical_strides(value), str(value.dtype), value.device.type
 
 
-def qualified_cycles(choices):
-    """Pair complete rotations, discarding a cycle if any rank/choice starves.
+def layout_family(signature):
+    """A dense layer group's structure, independent of Q/KV lengths and grid size."""
+    world, qkv, joint, placement, grid, scale, borrowed, packing = signature
 
-    Filtering each choice independently would compare different layer
-    neighborhoods and reintroduce position/frequency bias.
-    """
-    count = min(len(rows) for rows in choices)
-    discard = 2 if count >= 10 else 1
-    valid = [index for index in range(discard, count) if all(row[1] for rows in choices for row in rows[index])]
-    return [[max(row[0] for row in rows[index]) for index in valid] for rows in choices]
+    def family(spec):
+        shape, strides, dtype, device = spec
+        return (shape[0], *shape[2:]), strides, dtype, device
+
+    return (
+        world,
+        tuple(map(family, qkv)),
+        tuple(map(family, joint)),
+        placement,
+        grid is not None,
+        scale,
+        borrowed,
+        packing is not None,
+    )
 
 
 def choose(samples, *, minimum=6, relative_margin=0.015, absolute_margin_us=5.0):
@@ -66,17 +75,17 @@ def choose(samples, *, minimum=6, relative_margin=0.015, absolute_margin_us=5.0)
     return best
 
 
-def candidate_index(index):
-    # Repeat the original two-choice rotation in both directions.
-    cycle, position = divmod(index, 2)
-    return position ^ (cycle % 2) ^ ((cycle // 2) % 2)
+def candidate_index(index, count):
+    """Rotate and reverse complete native/candidate cycles across real layers."""
+    cycle, position = divmod(index, count)
+    position = (position + cycle // 2) % count
+    return count - 1 - position if cycle % 2 else position
 
 
-# Experiment defaults for a 32-layer denoiser: leave six visits untimed, then
-# sample twelve position-balanced pairs. The 80% win rate and median/MAD
-# margins prevent a single fast pair from enabling a split.
-_UNTIMED = 6
-_SAMPLES = 24
+# Three complete rotations fit all eight pairs plus native into 27 real calls.
+# A native lead call lets launches get ahead; require all three valid rotations
+# and unanimous positive paired gains. A cold/noisy request stays native.
+_ROTATIONS = 3
 
 logger = init_logger(__name__)
 _OWNERS = WeakSet()
@@ -93,6 +102,10 @@ def clear():
         policy.discovered.clear()
         policy.visits.clear()
         policy.slots.clear()
+        policy.workspace = None
+        policy.prepared = None
+        policy.layer_group = None
+        policy.probe_name = None
 
 
 _PREPARING_GRAPH = ContextVar("ulysses_preparing_graph", default=False)
@@ -112,22 +125,29 @@ def frozen_graph_policy(original_context):
 @dataclass
 class Trial:
     widths: tuple
-    tail_rows: int
     signature: tuple = ()
+    alternatives: tuple = ()
     example: tuple = ()
     observations: dict = field(default_factory=dict)
     timers: list = field(default_factory=list)
     plan: CEOverlapUlysses | None = None
-    seen: int = 0
+    plans: tuple = ()
+    report: torch.Tensor | None = None
+    work: object = None
+    commit_at: int | None = None
+    seen: int = -1  # Unassigned: leave spare real layers native before sampling.
     selected: bool | None = None
+    valid_rotations: int = 0
+    retries: int = 0
 
 
 class HeadPolicy:
     """Owned by one DiT component and shared by its eligible Ulysses layers."""
 
-    def __init__(self, group, sms):
+    def __init__(self, group, sms, sample_group=None):
         _OWNERS.add(self)
         self.group = group
+        self.sample_group = sample_group if sample_group is not None else group
         self.sms = sms
         self.layouts = {}
         self.pending = set()
@@ -140,31 +160,145 @@ class HeadPolicy:
         self.routes = {}
         self.visits = {}
         self.slots = {}
+        self.step = 0
+        self.request_scoped = True
+        self.workspace = None
+        self.prepared = None
+        self.layer_group = None  # Validated layer names/structure, never a choice or samples.
+        self.probe_name = None
+        self.active = False
+
+    def begin_request(self):
+        """Reuse agreed geometry and completed choices across real requests."""
+        self.active = True
+        # Growth drains the previous allocation. Retire its cached views
+        # together before another component can use them.
+        stale = (
+            set()
+            if self.workspace is None
+            else {
+                key
+                for key, trial in self.layouts.items()
+                if any(
+                    plan.alloc is not self.workspace.alloc
+                    for plan in ((trial.plan,) if trial.plan is not None else trial.plans)
+                )
+            }
+        )
+        for key in stale:
+            del self.layouts[key]
+            self.pending.discard(key)
+        if stale and self.prepared is not None and self.prepared[0] in stale:
+            self.prepared = None
+        for component, keys in tuple(self.component_layouts.items()):
+            if any(key in stale for key in keys):
+                del self.component_layouts[component]
+                self.visits.pop(component, None)
+        for key, trial in self.layouts.items():
+            if trial.selected is False and trial.plans and trial.valid_rotations < _ROTATIONS:
+                trial.selected, trial.seen, trial.commit_at = None, -1, None
+                trial.plan = trial.plans[0]
+                trial.widths = trial.plan.widths
+                trial.retries = 0
+                self.pending.add(key)
+            elif trial.selected is None and trial.commit_at is not None:
+                trial.commit_at = 1
+        self.routes = {}
+        self.discovered.clear()
+        self.slots.clear()
+        self.discovery = None
+        self.probe_name = None
+        self.step = 0
+
+    def end_request(self):
+        # A rank may have submitted an asynchronous reduction before its peer.
+        # Drain complete sample batches on every rank before another request;
+        # never leave an unmatched collective behind. Partial batches submit none.
+        self.resolve_pending(force=True)
+        for trial in self.layouts.values():
+            if trial.work is not None:
+                trial.work.wait()
+                trial.work = None
+        self.active = False
 
     def begin_component(self, module, args, kwargs):
         # Component inputs precede sequence sharding. All SP peers enter a new
         # shape's discovery pass even if a local core is ineligible.
+        if not self.active:
+            self.enabled_for_call = False
+            self.discovery = None
+            self.routes = {}
+            self.probe_name = None
+            return
+        self.step += 1
+        self.resolve_pending(commit=True)
         self.component_key = kwargs_signature((args, kwargs))
         keys = self.component_layouts.get(self.component_key)
         frozen = _PREPARING_GRAPH.get() or torch.cuda.is_current_stream_capturing()
         discover = keys is None and not frozen and len(self.component_layouts) < 16
         self.discovered.clear()
         self.discovery = [] if discover else None
+        self.probe_name = self.layer_group[1][0] if discover and self.layer_group is not None else None
         self.routes = self.visits.get(self.component_key, {})
         self.enabled_for_call = discover or any(
             self.layouts[key].selected or (not frozen and key in self.pending) for key in keys or ()
         )
 
+        self._assign_slots(frozen)
+
+    def _assign_slots(self, frozen=False):
         self.slots = {}
         if self.pending and not frozen:
+            visits = Counter(id(trial) for trial in self.routes.values())
+            lead = {}
+            for trial in self.routes.values():
+                if trial.selected is None and trial.seen < 0:
+                    # Preparation/agreement can drain the launch queue. Use
+                    # spare layers as lead, without adding calls or delaying
+                    # the commit beyond the next component boundary.
+                    lead[id(trial)] = max(1, visits[id(trial)] - len(trial.timers))
+                    trial.seen = 0
             for name, trial in self.routes.items():
-                if trial.selected is None and trial.seen < _UNTIMED + _SAMPLES:
-                    index = trial.seen - _UNTIMED
+                if lead.get(id(trial), 0):
+                    lead[id(trial)] -= 1
+                    continue
+                if trial.selected is None and trial.seen < len(trial.timers):
+                    index = trial.seen
                     trial.seen += 1
-                    if index >= 0:
-                        self.slots[name] = index
+                    self.slots[name] = index
 
     def try_run(self, strategy, layer, q, k, v, md):
+        """First visit confirms a learned group; subsequent visits can sample now."""
+        result = self._try_run(strategy, layer, q, k, v, md)
+        if self.probe_name == strategy.head_layer_name:
+            # Every peer visits this agreed layer, even if its actual metadata
+            # is ineligible. Do not put the collective behind local eligibility.
+            self._probe_group(strategy.head_layer_name)
+        return result
+
+    def _probe_group(self, name):
+        self.probe_name = None
+        signature = next((key for visit, key in self.discovery if visit == name), None)
+        family, names = self.layer_group
+        proposal = None
+        if signature is not None and layout_family(signature) == family:
+            trial = self.layouts.get(signature) or self.discovered[signature]
+            if trial.selected is not False:
+                proposal = signature, trial.widths, trial.alternatives, names
+        peers = [None] * dist.get_world_size(self.group)
+        dist.all_gather_object(peers, proposal, group=self.group)
+        if proposal is None or any(peer != proposal for peer in peers):
+            return  # Whole-component discovery remains native on every rank.
+        trial = self.layouts.setdefault(signature, trial)
+        self.routes = self.visits[self.component_key] = {visit: trial for visit in names}
+        self.component_layouts[self.component_key] = (signature,)
+        self.discovery = None
+        self.discovered.clear()
+        self._prepare_trial(signature, trial)
+        self._assign_slots()
+        logger.info("Ulysses inline preparation: step=%d layers=%d Q=%s", self.step, len(names), signature[1][0][0])
+
+    def _try_run(self, strategy, layer, q, k, v, md):
         """Return None to execute the normal attention path, including native CE."""
         name = strategy.head_layer_name
         trial = self.routes.get(name)
@@ -215,6 +349,10 @@ class HeadPolicy:
         # A cached signature describes every participating Q/K/V layout, including the prefix KV.
         placement = md.joint_strategy if joint else None
         grid = md.video_layout.latent_grid if md is not None and md.video_layout else None
+        packed = md.packed_padding if md is not None else None
+        packing = (packed.q_length, packed.kv_length) if packed is not None else None
+        if md is not None and md.full_attn_spans is not None:
+            packing = ("piecewise", tuple(tuple(tuple(span) for span in row) for row in md.full_attn_spans))
         if self.discovery is not None:
             signature = (
                 world,
@@ -224,12 +362,18 @@ class HeadPolicy:
                 grid,
                 layer.softmax_scale,
                 layer.borrow_ulysses_output,
+                packing,
             )
             trial = self.layouts.get(signature) or self.discovered.get(signature)
             if trial is None and len(self.layouts) + len(self.discovered) < 16:
-                choices, tail = candidate(q.shape[2] // world, q.shape[1] * world, world, self.sms)
-                trial = self.discovered[signature] = Trial(choices[-1], tail, signature)
-                if len(choices) == 1:
+                heads = q.shape[2] // world
+                # Independent prefix queries keep all heads; only image-query
+                # tiles participate in the head-split efficiency estimate.
+                choices = candidates(heads, q.shape[1] * world, self.sms)
+                trial = self.discovered[signature] = Trial(
+                    choices[0] if choices else (heads,), signature, alternatives=choices[1:]
+                )
+                if not choices:
                     trial.selected = False
                 else:
                     trial.example = (q.device, strategy._ulysses_pg)
@@ -239,11 +383,12 @@ class HeadPolicy:
         # All admitted tensors have batch one, dense heads, BF16 and the same
         # device. Validate the variable geometry without rebuilding/hashing the
         # discovery signature or recursively walking the metadata every layer.
-        _, input_specs, joint_specs, expected_placement, expected_grid, _, _ = trial.signature
+        _, input_specs, joint_specs, expected_placement, expected_grid, _, _, expected_packing = trial.signature
         if (
             q.shape != input_specs[0][0]
             or placement != expected_placement
             or grid != expected_grid
+            or packing != expected_packing
             or any(x.stride(1) != spec[1][1] for x, spec in zip((q, k, v), input_specs))
             or any(x.shape != spec[0] or x.stride(1) != spec[1][1] for x, spec in zip(joint, joint_specs))
         ):
@@ -251,23 +396,29 @@ class HeadPolicy:
 
         kernel = layer._run_local_attention
 
-        def split():
+        def split(plan):
             metadata = replace(md, joint_query=None, joint_key=None, joint_value=None) if joint else md
-            out = trial.plan.run(
-                q, k, v, lambda a, b, c: kernel(a, b, c, metadata), joint_kv=joint[1:] if trial.plan.prefix else ()
+            out = plan.run(
+                q,
+                k,
+                v,
+                lambda a, b, c: kernel(a, b, c, metadata),
+                joint_kv=joint[1:] if plan.prefix else (),
+                joint_query=joint[0] if plan.query_prefix else None,
             )
             return out if layer.borrow_ulysses_output else out.clone()
 
         if trial.selected:
-            return split()
+            return split(trial.plan)
         index = self.slots.pop(name, None)
         if index is None:
             return None
         start, end = trial.timers[index]
-        choice = candidate_index(index)
+        choice = candidate_index(index, len(trial.plans) + 1)
+        plan = trial.plans[choice - 1] if choice else None
         start.record()
-        if choice:
-            result = split()
+        if plan is not None:
+            result = split(plan)
         else:
             qq, kk, vv, native_md, ctx = strategy.pre_attention(q, k, v, md)
             result = strategy.post_attention(kernel(qq, kk, vv, native_md), ctx)
@@ -286,7 +437,7 @@ class HeadPolicy:
             # native/split collectives even if the set of layouts agreed.
             trials = self.layouts | self.discovered
             self.discovered.clear()
-            info = [(name, key, trials[key].widths, trials[key].tail_rows) for name, key in order]
+            info = [(name, key, trials[key].widths, trials[key].alternatives) for name, key in order]
             peers = [None] * dist.get_world_size(self.group)
             dist.all_gather_object(peers, info, group=self.group)
             agreed = all(peer == info for peer in peers)
@@ -296,105 +447,205 @@ class HeadPolicy:
             visits = {name: key for name, key in order if agreed and names[name] == 1}
             self.visits[self.component_key] = {name: trials[key] for name, key in visits.items()}
             keys = self.component_layouts[self.component_key] = tuple(dict.fromkeys(visits.values()))
+            # Reuse only an agreed homogeneous group. Its first real layer
+            # will confirm new Q/KV geometry before any future request samples.
+            if len(keys) == 1 and len(visits) == len(order) and trials[keys[0]].selected is not False:
+                self.layer_group = layout_family(keys[0]), tuple(visits)
             for key in keys:
                 trial = self.layouts.setdefault(key, trials[key])
-                if not trial.example:
-                    continue
-                device, pg = trial.example
-                trial.example = ()
-                try:
-                    trial.plan, trial.timers = prepare_local(lambda: self._prepare(key, trial, device, pg), self.group)
-                except PreparationError as exc:
-                    logger.warning("Keeping native Ulysses: %s", exc)
-                    trial.selected = False
-                    continue
-                trial.plan.connect()
-                self.pending.add(key)
+                self._prepare_trial(key, trial)
             return
-        self.resolve_pending(self.component_key)
+        for key in self.pending:
+            trial = self.layouts[key]
+            if trial.seen == len(trial.timers) and trial.commit_at is None:
+                # Commit at the very next component, not after a native grace
+                # step. All peers reach the same boundary even if CPU launches
+                # have outrun the GPU; only this boundary may wait for samples.
+                trial.commit_at = self.step + 1
+        self.resolve_pending()
 
-    @staticmethod
-    def _prepare(key, trial, device, pg):
+    def _prepare_trial(self, key, trial):
+        if not trial.example:
+            return
+        device, pg = trial.example
+        trial.example = ()
+        started = time.perf_counter()
+        try:
+            plans, trial.timers, reconnect = prepare_local(lambda: self._prepare(key, trial, device, pg), self.group)
+        except PreparationError as exc:
+            logger.warning("Keeping native Ulysses: %s", exc)
+            trial.selected = False
+            return
+        if reconnect:
+            self.workspace.connect()
+        for plan in plans:
+            plan.handle = self.workspace.handle
+            plan.peer_base = self.workspace.peer_base
+            plan.bind_flags()
+        trial.plans = tuple(plans)
+        trial.plan = plans[0]
+        self.prepared = key, trial.plans, trial.timers
+        logger.info(
+            "Ulysses head preparation: Q=%s candidates=%s prepare_agree_connect_ms=%.3f workspace_mib=%.3f",
+            key[1][0][0],
+            [plan.widths for plan in plans],
+            (time.perf_counter() - started) * 1000,
+            self.workspace.capacity / 2**20,
+        )
+        self.pending.add(key)
+
+    def _prepare(self, key, trial, device, pg):
+        if self.prepared is not None and self.prepared[0] == key:
+            return self.prepared[1], self.prepared[2], False
+        self.prepared = None
         _, qkv, joint, placement, *_ = key
         _, rows, heads, dim = qkv[0][0]
-        plan = CEOverlapUlysses(pg, device=device)
-        plan._configure(
+        if self.workspace is None:
+            self.workspace = CEOverlapUlysses(pg, device=device)
+        pool = self.workspace
+        pool._configure(
             rows,
             heads,
             dim,
             trial.widths,
             torch.bfloat16,
             prefix=joint[1][0][1] if joint else 0,
+            query_prefix=joint[0][0][1] if joint else 0,
             front=placement == "front",
-            tail=trial.tail_rows,
             defer_rendezvous=True,
         )
-        if not plan.self_inputs:
+        plans = tuple(pool.partition_view(widths) for widths in (trial.widths, *trial.alternatives))
+        prepared_attention = None
+        if len(key) > 7 and key[7] is not None and key[7][0] == "piecewise":
+            from .piecewise import prepare_prefix_attention
+
+            prepared_attention = prepare_prefix_attention(key, device)
+            if prepared_attention is None:
+                raise PreparationError("Piecewise prefix attention cannot run independently on this backend/layout")
+        for plan in plans:
+            plan.prepared_attention = prepared_attention
+            if prepared_attention is not None:
+                plan.attention_outputs = tuple(
+                    prepared_attention.output[:, :, first : first + width]
+                    for first, width in zip(plan.offsets, plan.widths, strict=True)
+                )
+            if plan.self_inputs:
+                continue
             from .staging import prepare_staging
 
-            pitches = tuple(spec[1][1] for spec in (*qkv, *(joint[1:] if plan.prefix else ())))
+            pitches = tuple(spec[1][1] for spec in qkv) + (tuple(spec[1][1] for spec in joint) if joint else (0, 0, 0))
             try:
-                plan.staging = tuple(
-                    prepare_staging((*parts, *prefix), pitches, (plan.rank * sum(trial.widths) + offset) * dim)
-                    for parts, prefix, offset in zip(plan.local_inputs, plan.prefix_inputs, plan.offsets, strict=True)
-                )
+                plan.staging = (prepare_staging(plan, pitches),)
             except torch.AcceleratorError:
                 raise
             except Exception as exc:
-                # The optional staging compiler has not issued peer work yet.
                 raise PreparationError(f"Could not compile local Ulysses staging: {exc}") from exc
-        timers = [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(_SAMPLES)]
-        for event in (*plan.ev_attn, *plan.ev_in_done.values(), *plan.ev_out_done.values(), plan.ev_inputs):
+        timers = [
+            (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+            for _ in range(_ROTATIONS * (len(plans) + 1))
+        ]
+        for event in (*pool.ev_attn, *pool.ev_in_done.values(), *pool.ev_out_done.values(), pool.ev_inputs):
             event.record()
         for start, end in timers:
             start.record()
             end.record()
-        return plan, timers
+        return plans, timers, getattr(pool, "connected_alloc", None) is not pool.alloc
 
-    def resolve_pending(self, component_key):
-        """Read completed measurements without waiting on the GPU."""
-        keys = [key for key in self.component_layouts.get(component_key, ()) if key in self.pending]
-        if not keys:
-            return
-        reports = {}
-        for key in keys:
-            observations = self.layouts[key].observations
-            if self.layouts[key].seen >= _UNTIMED + _SAMPLES and len(observations) < _SAMPLES:
-                reports[key] = []  # A discovered layer changed layout or skipped a visit.
-            elif len(observations) == _SAMPLES and all(end.query() for _, end, _ in observations.values()):
-                reports[key] = [
-                    (start.elapsed_time(end) * 1000, queued)
-                    for start, end, queued in (observations[i] for i in range(_SAMPLES))
-                ]
-            else:
-                reports[key] = None
-        peers = [None] * dist.get_world_size(self.group)
-        dist.all_gather_object(peers, reports, group=self.group)
-        for key in keys:
-            trial = self.layouts[key]
-            rows = [peer[key] for peer in peers]
-            choices = [[], []]
-            if not any(row == [] for row in rows):
-                if any(row is None for row in rows):
-                    continue
-                # Every peer reports the same preassigned slot order.
-                for i, values in enumerate(zip(*rows, strict=True)):
-                    choices[candidate_index(i)].append(values)
-            samples = qualified_cycles(choices)
-            trial.selected = bool(choose(samples))
+    def resolve_pending(self, *, commit=False, force=False):
+        """One asynchronous MAX per sample batch, one deterministic commit.
+
+        Local event queries never initiate a per-step readiness collective.
+        A separate CPU group isolates delayed reports from layout preparation.
+        Submission follows discovery order even when event readiness differs.
+        """
+        for key, trial in self.layouts.items():
+            if key not in self.pending or trial.commit_at is None:
+                continue
+            due = force or (commit and self.step >= trial.commit_at)
+            if trial.report is None:
+                if not (force or due) and not all(end.query() for _, end, _ in trial.observations.values()):
+                    break
+                started = time.perf_counter()
+                if force or due:
+                    # Only the fixed commit/drain boundary can wait. Never wait
+                    # after a layer, and never switch just because one rank is ready.
+                    for _, end, _ in trial.observations.values():
+                        if not end.query():
+                            end.synchronize()
+                rows = []
+                for index in range(len(trial.timers)):
+                    observation = trial.observations.get(index)
+                    if observation is None:
+                        rows.append(float("inf"))
+                    else:
+                        begin, end, queued = observation
+                        rows.append(begin.elapsed_time(end) * 1000 if queued else float("inf"))
+                trial.report = torch.tensor(rows, dtype=torch.float64, device="cpu")
+                trial.work = dist.all_reduce(trial.report, op=dist.ReduceOp.MAX, group=self.sample_group, async_op=True)
+                logger.info(
+                    "Ulysses sample submission: step=%d values=%d host_ms=%.3f",
+                    self.step,
+                    len(rows),
+                    (time.perf_counter() - started) * 1000,
+                )
+            if not due:
+                continue
+            started = time.perf_counter()
+            trial.work.wait()
+            wait_ms = (time.perf_counter() - started) * 1000
+            count = len(trial.plans) + 1
+            samples = [[] for _ in range(count)]
+            rows = trial.report.tolist()
+            # Do not spend a whole rotation warming every request. Kernels and
+            # launchers are prepared before sampling. Invalidate a whole
+            # rotation if any choice/rank had an unqueued or missing call.
+            for cycle in range(_ROTATIONS):
+                values = rows[cycle * count : (cycle + 1) * count]
+                if all(math.isfinite(value) for value in values):
+                    for position, value in enumerate(values):
+                        samples[candidate_index(cycle * count + position, count)].append(value)
+            best = choose(samples, minimum=_ROTATIONS)
+            trial.valid_rotations = len(samples[0])
+            if trial.valid_rotations < _ROTATIONS and trial.retries < 1:
+                trial.retries += 1
+                trial.work = trial.report = None
+                trial.observations.clear()
+                trial.seen, trial.commit_at = -1, None
+                continue
+            trial.plan = trial.plans[best - 1] if best else None
+            trial.selected = bool(best)
+            trial.widths = trial.plan.widths if best else (sum(trial.widths),)
             self.generation += int(trial.selected)
             logger.info(
-                "Ulysses head overlap: Q=%s heads=%s local_query_tail=%d qualified_pairs=%d",
+                "Ulysses request decision: step=%d Q=%s heads=%s samples=%d "
+                "costs_us=%s commit_wait_ms=%.3f query_tail=0",
+                self.step,
                 key[1][0][0],
-                trial.widths if trial.selected else (sum(trial.widths),),
-                trial.tail_rows if trial.selected else 0,
+                trial.widths,
                 len(samples[0]),
+                [statistics.median(values) if values else None for values in samples],
+                wait_ms,
             )
-            self.pending.discard(key)
+            trial.work = None
+            trial.report = None
             trial.observations.clear()
-            trial.timers.clear()
-            if not trial.selected:
-                trial.plan = None
+            if trial.valid_rotations >= _ROTATIONS:
+                trial.timers = []  # Frozen choices have no sampling in their execution path.
+                trial.plans = ()
+            self.pending.remove(key)
+
+
+@contextmanager
+def request_head_overlap(pipeline):
+    """Scope real-layer trials; completed layout decisions belong to the component."""
+    policies = getattr(pipeline, "_head_overlap_policies", ())
+    for policy in policies:
+        policy.begin_request()
+    try:
+        yield
+    finally:
+        for policy in policies:
+            policy.end_request()
 
 
 def configure_head_overlap(pipeline):
@@ -414,6 +665,7 @@ def configure_head_overlap(pipeline):
     if any(peer != signature for peer in peers) or props.major != 9 or backend != "fa3_fwd_interface":
         logger.info("Automatic Ulysses head overlap uses native attention on this GPU/backend")
         return
+    policies = []
     for name in getattr(pipeline, "_dit_modules", ("transformer", "transformer_2")):
         module = getattr(pipeline, name, None)
         if module is None:
@@ -422,10 +674,18 @@ def configure_head_overlap(pipeline):
         enabled = [(key, strategy) for key, strategy in strategies if getattr(strategy, "auto_head_overlap", False)]
         if not enabled:
             continue
-        policy = HeadPolicy(group, props.multi_processor_count)
+        sample_group = dist.new_group(
+            ranks=dist.get_process_group_ranks(group), backend="gloo", use_local_synchronization=True
+        )
+        policy = HeadPolicy(group, props.multi_processor_count, sample_group)
+        policies.append(policy)
         for layer_name, strategy in enabled:
             strategy.head_layer_name = layer_name
             strategy.head_policy = policy
         module._ulysses_head_policy = policy
         module.register_forward_pre_hook(policy.begin_component, with_kwargs=True)
         module.register_forward_hook(policy.finish_component)
+
+    pipeline._head_overlap_policies = tuple(policies)
+    if policies:
+        logger.info("Ulysses head trials use real eager DiT layers; completed layout decisions are reused")

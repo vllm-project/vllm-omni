@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Workspace sizing and teardown of the copy-engine overlap runners, without GPUs."""
 
+import ctypes
 import sys
 
 import pytest
@@ -11,6 +12,12 @@ from vllm_omni.diffusion.attention.parallel import ulysses_ce_overlap
 from vllm_omni.diffusion.distributed import a2a_permute
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+def test_stream_memop_driver_abi():
+    assert ctypes.sizeof(ulysses_ce_overlap._MemOp) == 48
+    assert ulysses_ce_overlap._ValueOp.address.offset == 8
+    assert ulysses_ce_overlap._ValueOp.value.offset == 16
 
 
 class _Group:
@@ -104,3 +111,35 @@ def test_a2a_permute_teardown_releases_the_runners(fake_runtime, monkeypatch):
     a2a_permute.clear_a2a_permute_workspaces()
     assert not ulysses_ce_overlap._RUNNERS
     assert events == ["sync"]
+
+
+def test_partition_views_share_allocation_without_connect_or_sync(fake_runtime):
+    allocations, events = fake_runtime
+    runner = _configure((384, 32, 2))
+    before = list(events)
+    views = [runner.partition_view((h, 16 - h)) for h in range(1, 9)]
+    assert len(allocations) == 1 and events == before
+    for plan in views:
+        assert plan.alloc is runner.alloc and plan.handle is runner.handle
+        assert plan.epoch is runner.epoch
+        assert plan.t_in is runner.t_in and plan.ev_attn is runner.ev_attn
+        assert plan.output.data_ptr() == runner.output.data_ptr()
+        assert plan.out_off == runner.out_off
+    assert runner.widths == (8, 8)
+
+
+@pytest.mark.parametrize("front", [False, True])
+def test_joint_query_views_cover_prefix_and_target_without_copy_out(fake_runtime, front):
+    runner = _configure((127, 32, 2))
+    runner._configure(127, 32, 128, (1, 15), torch.bfloat16, prefix=19, query_prefix=11, front=front)
+    assert runner.output.shape == (1, 138, 32, 128)
+    assert runner.output_image.shape == (1, 127, 32, 128)
+    assert runner.output_joint.shape == (1, 11, 32, 128)
+    assert runner.image_row == (11 if front else 0)
+    assert runner.joint_row == (0 if front else 127)
+    for qkv, local, replicated in zip(runner.inputs, runner.local_inputs, runner.prefix_inputs, strict=True):
+        assert [x.shape[1] for x in qkv] == [265, 273, 273]
+        assert [x.shape[1] for x in local] == [127, 127, 127]
+        assert [x.shape[1] for x in replicated] == [11, 19, 19]
+    view = runner.partition_view((3, 13))
+    assert view.query_prefix == 11 and view.output.data_ptr() == runner.output.data_ptr()

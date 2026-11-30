@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import ctypes
 from collections.abc import Callable
+from copy import copy
 from functools import cache
 from itertools import accumulate
 
@@ -42,6 +43,20 @@ _COPY_DEFAULT = 4  # cudaMemcpyDefault: peer pointers come from the symmetric-me
 _ALIGN = 4096
 
 
+class _ValueOp(ctypes.Structure):
+    _fields_ = [
+        ("operation", ctypes.c_int),
+        ("address", ctypes.c_uint64),
+        ("value", ctypes.c_uint64),
+        ("flags", ctypes.c_uint),
+        ("alias", ctypes.c_uint64),
+    ]
+
+
+class _MemOp(ctypes.Union):
+    _fields_ = [("value_op", _ValueOp), ("padding", ctypes.c_uint64 * 6)]
+
+
 @cache
 def _driver() -> ctypes.CDLL:
     lib = ctypes.CDLL("libcuda.so.1")
@@ -49,6 +64,10 @@ def _driver() -> ctypes.CDLL:
         fn = getattr(lib, name)
         fn.restype = ctypes.c_int
         fn.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint]
+    batch = getattr(lib, "cuStreamBatchMemOp_v2", None)
+    if batch is not None:
+        batch.restype = ctypes.c_int
+        batch.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(_MemOp), ctypes.c_uint]
     return lib
 
 
@@ -103,15 +122,32 @@ class CEOverlapUlysses:
         self.ev_attn: list[torch.cuda.Event] = []
         self.ev_in_done = {p: torch.cuda.Event() for p in self.peers}
         self.ev_out_done = {p: torch.cuda.Event() for p in self.peers}
-        _driver()
+        self.driver = _driver()
+        self.epoch = [0]  # Shared by every serial partition view of this allocation.
+        self.active_epoch = None
         _ce_runtime()
 
-    def _flag_bytes(self, chunks: int) -> int:
-        # READY[N], OUT[N], IN[chunks][N] at the start of the workspace, so their addresses never hold data.
+    def _epoch_offset(self, chunks):
         return -(-4 * self.n * (chunks + 2) // _ALIGN) * _ALIGN
 
+    def _flag_bytes(self, chunks: int) -> int:
+        # Graph replay uses immediate/reset flags; eager uses cyclic epochs in
+        # an independent region. Neither protocol can consume the other's flags.
+        return 2 * self._epoch_offset(chunks)
+
     def _configure(
-        self, seq_local, heads, head_dim, chunks, dtype, *, prefix=0, front=True, tail=0, defer_rendezvous=False
+        self,
+        seq_local,
+        heads,
+        head_dim,
+        chunks,
+        dtype,
+        *,
+        prefix=0,
+        query_prefix=0,
+        front=True,
+        tail=0,
+        defer_rendezvous=False,
     ) -> None:
         n, rank = self.n, self.rank
         if isinstance(chunks, int):
@@ -122,20 +158,24 @@ class CEOverlapUlysses:
             widths = tuple(chunks)
         if not widths or min(widths) <= 0 or sum(widths) * n != heads or not 0 <= tail <= seq_local:
             raise ValueError("Head widths must cover each rank's heads and the tail must fit its local query")
-        layout = (seq_local, heads, head_dim, widths, dtype, prefix, front, tail)
+        if min(prefix, query_prefix) < 0 or (tail and query_prefix):
+            raise ValueError("Replicated query rows cannot be combined with query-tail permutation")
+        layout = (seq_local, heads, head_dim, widths, dtype, prefix, front, tail, query_prefix)
         if layout == self.layout:
             return
         es = dtype.itemsize
         rows = n * seq_local
-        input_rows = (rows, rows + prefix, rows + prefix)
+        prefix_rows = (query_prefix, prefix, prefix)
+        input_rows = tuple(rows + length for length in prefix_rows)
         input_bytes = sum(input_rows) * sum(widths) * head_dim * es
         max_chunks = max(len(widths), self.max_chunks)
-        required = self._flag_bytes(max_chunks) + input_bytes + seq_local * heads * head_dim * es
+        output_rows = seq_local + query_prefix
+        required = self._flag_bytes(max_chunks) + input_bytes + output_rows * heads * head_dim * es
         if self.alloc is None or required > self.capacity or max_chunks > self.max_chunks:
             self._grow(max(required, self.capacity), max_chunks, defer_rendezvous)
         self.s, self.h, self.d, self.k, self.es, self.dtype = seq_local, heads, head_dim, len(widths), es, dtype
         self.widths, self.offsets = widths, tuple(accumulate((0, *widths[:-1])))
-        self.tail, self.prefix = tail, prefix
+        self.tail, self.prefix, self.query_prefix = tail, prefix, query_prefix
         self.data_off = offset = self._flag_bytes(self.max_chunks)
         self.inputs, self.peer_inputs, self.local_inputs, self.prefix_inputs = [], [], [], []
         # Store offsets relative to a peer's mapped base. Q may place the owner's
@@ -148,7 +188,8 @@ class CEOverlapUlysses:
                 end = offset + length * pitch
                 part = self.alloc[offset:end].view(dtype).view(1, length, hc, head_dim)
                 parts.append(part)
-                start = prefix if t and front else 0
+                length_prefix = prefix_rows[t]
+                start = length_prefix if front else 0
                 for peer in (*self.peers, rank):
                     row = self._query_row(rank, peer) if tail and c == self.k - 1 and t == 0 else rank
                     first = start + row * seq_local
@@ -156,8 +197,8 @@ class CEOverlapUlysses:
                         local.append(part[:, first : first + seq_local])
                     else:
                         destinations[peer].append(offset + first * pitch)
-                if t and prefix:
-                    replicated.append(part[:, :prefix] if front else part[:, rows:])
+                if length_prefix:
+                    replicated.append(part[:, :length_prefix] if front else part[:, rows:])
                 offset = end
             self.inputs.append(parts)
             self.local_inputs.append(local)
@@ -165,13 +206,19 @@ class CEOverlapUlysses:
             self.prefix_inputs.append(replicated)
         self.out_off = offset
         self.output = (
-            self.alloc[offset : offset + seq_local * heads * head_dim * es]
+            self.alloc[offset : offset + output_rows * heads * head_dim * es]
             .view(dtype)
-            .view(1, seq_local, heads, head_dim)
+            .view(1, output_rows, heads, head_dim)
         )
+        self.image_row = query_prefix if front else 0
+        self.joint_row = 0 if front else seq_local
+        self.output_image = self.output[:, self.image_row : self.image_row + seq_local]
+        self.output_joint = self.output[:, self.joint_row : self.joint_row + query_prefix]
         self.staging = ()
+        self.prepared_attention = None
+        self.attention_outputs = ()
         self.self_inputs = []
-        if not prefix and not tail and len(set(widths)) == 1:
+        if not prefix and not query_prefix and not tail and len(set(widths)) == 1:
             # Uniform groups can stage all chunks in one strided copy per field.
             hc = widths[0]
             self.self_inputs = [
@@ -180,7 +227,27 @@ class CEOverlapUlysses:
             ]
         while len(self.ev_attn) < self.k:
             self.ev_attn.append(torch.cuda.Event())
+        self.flag_ops = {}
+        if getattr(self.driver, "cuStreamBatchMemOp_v2", None) is not None:
+            for kind, chunk in (("ready", 0), ("out", 0), *(("in", c) for c in range(self.k))):
+                operations = (_MemOp * len(self.peers))()
+                for operation, peer in zip(operations, self.peers, strict=True):
+                    operation.value_op.operation = 2 if kind == "ready" else 1
+                    if kind != "ready":
+                        operation.value_op.address = (
+                            self.local_base + self._epoch_offset(self.max_chunks) + self._slot(kind, peer, chunk)
+                        )
+                self.flag_ops[kind, chunk] = operations
+            if getattr(self, "connected_alloc", None) is self.alloc:
+                self.bind_flags()
         self.layout = layout
+
+    def bind_flags(self):
+        """Bind already allocated CPU submission tables after peer connection."""
+        for operation, peer in zip(self.flag_ops.get(("ready", 0), ()), self.peers):
+            operation.value_op.address = (
+                self.peer_base[peer] + self._epoch_offset(self.max_chunks) + self._slot("ready", self.rank)
+            )
 
     def _query_row(self, source, owner):
         if source == owner:
@@ -199,6 +266,7 @@ class CEOverlapUlysses:
         alloc[: self._flag_bytes(max_chunks)].zero_()
         torch.accelerator.synchronize(self.device)
         self.alloc, self.capacity, self.max_chunks = alloc, capacity, max_chunks
+        self.epoch[0] = 0
         self.local_base = alloc.data_ptr()
         self.layout = None
         if not defer_rendezvous:
@@ -207,16 +275,63 @@ class CEOverlapUlysses:
     def connect(self):
         self.handle = symm_mem.rendezvous(self.alloc, self.group.group_name)
         self.peer_base = tuple(self.handle.buffer_ptrs)
+        self.connected_alloc = self.alloc
+
+    def partition_view(self, widths):
+        """Prepare another partition on the same allocation, streams and flags.
+
+        Views are used serially on the same compute stream. run()'s READY and
+        final joins protect reuse even when the next call has different widths.
+        All ranks must switch partitions at the same logical invocation.
+        """
+        if len(widths) > self.max_chunks or sum(widths) != self.h // self.n:
+            raise ValueError("A partition view must fit the existing workspace")
+        plan = copy(self)
+        plan.layout = None
+        plan._configure(
+            self.s,
+            self.h,
+            self.d,
+            widths,
+            self.dtype,
+            prefix=self.prefix,
+            query_prefix=self.query_prefix,
+            front=self.layout[6],
+            tail=self.tail,
+        )
+        return plan
 
     def _slot(self, kind: str, writer: int, chunk: int = 0) -> int:
         n = self.n
         return 4 * {"ready": writer, "out": n + writer, "in": 2 * n + chunk * n + writer}[kind]
 
     def _signal(self, stream: torch.cuda.Stream, peer: int, kind: str, chunk: int = 0) -> None:
+        if self.active_epoch is not None:
+            if kind == "ready" and self.flag_ops:
+                if peer == self.peers[-1]:
+                    self._submit_flags(stream, kind, chunk)
+                return
+            address = self.peer_base[peer] + self._epoch_offset(self.max_chunks) + self._slot(kind, self.rank, chunk)
+            _check(
+                self.driver.cuStreamWriteValue32_v2(stream.cuda_stream, address, self.active_epoch, 0),
+                "cuStreamWriteValue32",
+            )
+            return
         address = self.peer_base[peer] + self._slot(kind, self.rank, chunk)
         _check(_driver().cuStreamWriteValue32_v2(stream.cuda_stream, address, 1, 0), "cuStreamWriteValue32")
 
     def _wait(self, stream: torch.cuda.Stream, writer: int, kind: str, chunk: int = 0) -> None:
+        if self.active_epoch is not None:
+            if kind != "ready" and self.flag_ops:
+                if writer == self.peers[-1]:
+                    self._submit_flags(stream, kind, chunk)
+                return
+            address = self.local_base + self._epoch_offset(self.max_chunks) + self._slot(kind, writer, chunk)
+            _check(
+                self.driver.cuStreamWaitValue32_v2(stream.cuda_stream, address, self.active_epoch, _WAIT_GEQ),
+                "cuStreamWaitValue32",
+            )
+            return
         address = self.local_base + self._slot(kind, writer, chunk)
         _check(
             _driver().cuStreamWaitValue32_v2(stream.cuda_stream, address, 1, _WAIT_GEQ),
@@ -225,6 +340,15 @@ class CEOverlapUlysses:
         # Consume the signal. Replaying a captured graph uses the same immediate
         # value each time. The next READY/IN/OUT round cannot overtake this reset.
         _check(_driver().cuStreamWriteValue32_v2(stream.cuda_stream, address, 0, 0), "cuStreamWriteValue32")
+
+    def _submit_flags(self, stream, kind, chunk):
+        operations = self.flag_ops[kind, chunk]
+        for operation in operations:
+            operation.value_op.value = self.active_epoch
+        # Keep default system-scope publication fences and cyclic GEQ waits.
+        _check(
+            self.driver.cuStreamBatchMemOp_v2(stream.cuda_stream, len(operations), operations, 0), "cuStreamBatchMemOp"
+        )
 
     def _copy(self, stream, dst, dpitch, src, spitch, width, height) -> None:
         runtime = _ce_runtime()
@@ -241,11 +365,14 @@ class CEOverlapUlysses:
         attn_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
         *,
         joint_kv=(),
+        joint_query=None,
     ) -> torch.Tensor:
         """(1, s, H, D) local Q/K/V -> (1, s, H, D) attention output (a view into the workspace)."""
         rank, s, h, d, es = self.rank, self.s, self.h, self.d, self.es
         if len(joint_kv) != (2 if self.prefix else 0):
             raise ValueError("Replicated K/V must match the configured prefix")
+        if (joint_query is not None) != bool(self.query_prefix):
+            raise ValueError("Replicated query rows must match the configured query prefix")
         expected = (1, s, h, d)
         for x in (query, key, value):
             if tuple(x.shape) != expected or x.dtype != self.dtype or x.stride(-1) != 1 or x.stride(-2) != d:
@@ -254,6 +381,10 @@ class CEOverlapUlysses:
                 )
         compute = torch.cuda.current_stream(self.device)
         hpr = h // self.n
+        self.active_epoch = None
+        if not torch.cuda.is_current_stream_capturing():
+            self.epoch[0] = (self.epoch[0] + 1) & 0xFFFFFFFF
+            self.active_epoch = self.epoch[0]
 
         # Publish READY: everything earlier on this stream (previous attention and output consumers) has finished.
         for p in self.peers:
@@ -275,12 +406,15 @@ class CEOverlapUlysses:
             self.ev_in_done[p].record(stream)
 
         local_head = rank * hpr
+        if self.prepared_attention is not None:
+            self.prepared_attention.stage(joint_query, *joint_kv, local_head)
         if self.self_inputs:
             hc = self.widths[0]
             for dst, x in zip(self.self_inputs, (query, key, value)):
                 dst.copy_(x[0, :, local_head : local_head + hpr].view(s, self.k, hc, d).permute(1, 0, 2, 3))
         if self.staging:
-            pointers = tuple(ptr for ptr, _ in sources) + tuple(x.data_ptr() for x in joint_kv)
+            pointers = tuple(ptr for ptr, _ in sources) + (joint_query.data_ptr() if joint_query is not None else 0,)
+            pointers += tuple(x.data_ptr() for x in joint_kv) if joint_kv else (0, 0)
             for stage in self.staging:
                 stage(pointers)
         pending = []
@@ -290,13 +424,17 @@ class CEOverlapUlysses:
             if not self.self_inputs and not self.staging:
                 for dst, x in zip(self.local_inputs[c], (query, key, value)):
                     dst.copy_(x[:, :, columns])
-                for dst, x in zip(self.prefix_inputs[c], joint_kv, strict=True):
+                replicated = ((joint_query,) if joint_query is not None else ()) + tuple(joint_kv)
+                for dst, x in zip(self.prefix_inputs[c], replicated, strict=True):
                     dst.copy_(x[:, :, columns])
             for p in self.peers:
                 self._wait(compute, p, "in", c)
             q, kk, v = self.inputs[c]
             tail = self.tail if c == self.k - 1 else 0
-            out = attn_fn(q[:, :-tail] if tail else q, kk, v)
+            if self.prepared_attention is not None:
+                out = self.prepared_attention.run(q, kk, v, self.attention_outputs[c])
+            else:
+                out = attn_fn(q[:, :-tail] if tail else q, kk, v)
             if out.stride(-1) != 1 or out.stride(-2) != d:
                 out = out.contiguous()
             pending.append(out)
@@ -308,21 +446,36 @@ class CEOverlapUlysses:
                 stream.wait_event(self.ev_attn[c])
                 row = self._query_row(p, rank) if tail else p
                 pitch = out.stride(1) * es
+                image_start = self.query_prefix if self.layout[6] else 0
                 self._copy(
                     stream,
-                    self.peer_base[p] + self.out_off + head * d * es,
+                    self.peer_base[p] + self.out_off + (self.image_row * h + head) * d * es,
                     h * d * es,
-                    out.data_ptr() + row * s * pitch,
+                    out.data_ptr() + (image_start + row * s) * pitch,
                     pitch,
                     hc * d * es,
                     s,
                 )
-            own = self.output[:, :, columns]
-            row = (self.n - 1 if tail else rank) * s
+                if self.query_prefix:
+                    joint_start = 0 if self.layout[6] else self.n * s
+                    self._copy(
+                        stream,
+                        self.peer_base[p] + self.out_off + (self.joint_row * h + head) * d * es,
+                        h * d * es,
+                        out.data_ptr() + joint_start * pitch,
+                        pitch,
+                        hc * d * es,
+                        self.query_prefix,
+                    )
+            own = self.output_image[:, :, columns]
+            row = (self.query_prefix if self.layout[6] else 0) + (self.n - 1 if tail else rank) * s
             if s > tail:
                 own[:, : s - tail].copy_(out[:, row : row + s - tail])
             if tail:
                 own[:, -tail:].copy_(attn_fn(q[:, -tail:], kk, v))
+            if self.query_prefix:
+                joint_start = 0 if self.layout[6] else self.n * s
+                self.output_joint[:, :, columns].copy_(out[:, joint_start : joint_start + self.query_prefix])
         for p in self.peers:
             self._signal(self.t_out[p], p, "out")
             self.ev_out_done[p].record(self.t_out[p])

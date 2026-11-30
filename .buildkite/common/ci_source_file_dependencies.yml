@@ -569,6 +569,7 @@ source_file_dependencies:
 
   diffusion_ulysses_ce_overlap:
     - tests/diffusion/distributed/test_ulysses_ce_overlap.py
+    - tests/diffusion/distributed/test_ulysses_packed_head_overlap.py
     - vllm_omni/diffusion/attention/parallel/ulysses_ce_overlap.py
     - vllm_omni/diffusion/attention/parallel/head_overlap/
     - vllm_omni/diffusion/attention/layer.py

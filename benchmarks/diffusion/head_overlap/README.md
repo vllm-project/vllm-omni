@@ -3,17 +3,35 @@
 This offline experiment compares native Ulysses with an adaptive head split on a single NVLink node.
 Both engines use `ulysses_a2a_backend="copy_engine"` and set `VLLM_OMNI_PACKED_QKV=1`. With this transport,
 the native baseline uses the grouped Q/K/V CE exchange. A selected split sends the Q, K and V head
-slices for each peer through the fixed-chunk CE runner. Both engines use the same graph boundary and inputs.
+slices for each peer through the fixed-chunk CE runner. Both engines receive the same inputs.
+The current adaptive full-request route executes eagerly; automatic learn-then-capture is not yet validated.
 
 Enable the runtime policy with `--ulysses-a2a-backend copy_engine --ulysses-overlap-chunks auto`. The worker attaches
 one policy to each declared DiT component. An eligible native forward discovers actual layouts. Later real
-layers time native attention and one uneven split, including both exchanges and output ownership.
+layers time native attention and candidate uneven splits, including both exchanges and output ownership.
 The ranks agree on a choice at a component boundary and keep native attention when evidence is weak.
 
-The leading head group is chosen from an estimate of query tile waves. Where the estimate permits it,
-the final group returns remote output while its remaining local query rows attend to the complete K/V.
-New layouts during capture, compiled attention, incompatible metadata, and unsupported GPUs use native attention.
-The worker writes its chosen widths, local query tail and number of valid timing pairs to the normal log.
+Completed, agreed decisions persist across requests with the same execution signature. Workspace growth
+invalidates views of the old allocation. Frozen layouts retain no sampling events; unseen layouts can
+still require preparation and exploration. All small-first two-way partitions (up to 32
+rank-local heads) are tried in three rotations. The query-wave estimate only orders those candidates;
+it is not an asserted kernel grid. There is no query-tail split. Spare real layers remain native before
+sampling so the host can build launch lead after preparation. Sampling still commits at the next
+component boundary, which may wait for device events and one asynchronous rank-MAX reduction.
+No probe forward is added, but first-use preparation and slow trial choices have real costs.
+
+For a supported front prefix whose queries read only replicated prefix KV, the original full-head
+prefix attention runs while image inputs are in flight. Only the image-query span is split into head
+groups. Prefix Q is read directly, candidate groups share an output slot, and all local staging for
+the selected partition uses one BF16 launch. Original causal/full spans and packed document boundaries
+remain unchanged. Unsupported prefix dependencies keep native attention.
+
+Producer-validated `[real, pad]` FlashAttention layouts retain their original cumulative lengths and
+packed-varlen kernel when heads are partitioned. Masks, multi-document batches, sparse gates,
+reference-cache hooks and quantized KV remain outside this experiment. Numerical coverage includes
+`tests/diffusion/distributed/test_ulysses_packed_head_overlap.py` on two and four ranks. This is not a
+claim that every packed model has an end-to-end speedup. New layouts during capture, compiled attention,
+incompatible metadata, and unsupported GPUs use native attention.
 
 ## Run
 
