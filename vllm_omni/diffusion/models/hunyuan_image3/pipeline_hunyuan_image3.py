@@ -3,7 +3,7 @@
 
 import copy
 import logging
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -18,7 +18,7 @@ from transformers.generation.configuration_utils import GenerationConfig
 from transformers.generation.utils import ALL_CACHE_NAMES, GenerationMixin
 from transformers.utils.generic import ModelOutput
 from vllm.config.vllm import get_current_vllm_config
-from vllm.model_executor.models.utils import AutoWeightsLoader, PPMissingLayer, WeightsMapper
+from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.config import get_config
 
@@ -667,13 +667,6 @@ class HunyuanImage3Pipeline(
         if getattr(self.od_config, "diffusion_kv_cache_skip_step_indices", None):
             raise ValueError("HunyuanImage3 step execution does not support diffusion KV cache step skips yet.")
 
-    def _iter_local_model_layers(self) -> Iterator[tuple[int, nn.Module]]:
-        """Yield this stage's real decoder layers with their global layer indexes."""
-        for layer_idx in range(self.model.start_layer, self.model.end_layer):
-            layer = self.model.layers[layer_idx]
-            if not isinstance(layer, PPMissingLayer):
-                yield layer_idx, layer
-
     def predict_noise(
         self,
         intermediate_tensors: IntermediateTensors | None = None,
@@ -688,7 +681,7 @@ class HunyuanImage3Pipeline(
     def _snapshot_injected_ar_kv(self) -> list[list[tuple[torch.Tensor, torch.Tensor]] | None] | None:
         snapshot: list[list[tuple[torch.Tensor, torch.Tensor]] | None] = [None] * len(self.model.layers)
         found = False
-        for layer_idx, layer in self._iter_local_model_layers():
+        for layer_idx, layer in self.model.iter_local_decoder_layers():
             mgr = layer.self_attn.image_attn
             injected = mgr._injected_ar_kv
             if injected is None:
@@ -708,11 +701,11 @@ class HunyuanImage3Pipeline(
         if any(snapshot is None for snapshot in snapshots):
             if any(snapshot is not None for snapshot in snapshots):
                 raise ValueError("Cannot mix Hunyuan AR-KV reuse and non-reuse requests in one step batch yet.")
-            for _, layer in self._iter_local_model_layers():
+            for _, layer in self.model.iter_local_decoder_layers():
                 layer.self_attn.image_attn._injected_ar_kv = None
             return
 
-        for layer_idx, layer in self._iter_local_model_layers():
+        for layer_idx, layer in self.model.iter_local_decoder_layers():
             injected_rows = []
             for state_idx, branch in zip(row_state_indexes, row_branches):
                 layer_snapshot = snapshots[state_idx][layer_idx]
@@ -933,13 +926,13 @@ class HunyuanImage3Pipeline(
         row_branches: list[int],
     ) -> None:
         if states[0].step_index == 0:
-            for _, layer in self._iter_local_model_layers():
+            for _, layer in self.model.iter_local_decoder_layers():
                 mgr = layer.self_attn.image_attn
                 mgr.image_kv_cache_map = None
                 mgr.image_kv_cache_lens = None
             return
 
-        for layer_idx, layer in self._iter_local_model_layers():
+        for layer_idx, layer in self.model.iter_local_decoder_layers():
             rows_k, rows_v, lens = [], [], []
             for state_idx, branch in zip(row_state_indexes, row_branches):
                 cache = states[state_idx].extra[_STEP_PROMPT_KV][layer_idx]
@@ -964,7 +957,7 @@ class HunyuanImage3Pipeline(
         by_state: dict[int, list[dict[str, torch.Tensor] | None]] = {
             i: [None] * len(self.model.layers) for i in range(len(states))
         }
-        for layer_idx, layer in self._iter_local_model_layers():
+        for layer_idx, layer in self.model.iter_local_decoder_layers():
             mgr = layer.self_attn.image_attn
             if mgr.image_kv_cache_map is None or mgr.image_kv_cache_lens is None:
                 raise ValueError("Hunyuan first step did not produce prompt KV cache.")
@@ -2149,7 +2142,7 @@ class HunyuanImage3Pipeline(
 
         Truncates to positive_reuse_len and sets image_kv_cache_map directly.
         """
-        for _, layer in self._iter_local_model_layers():
+        for _, layer in self.model.iter_local_decoder_layers():
             layer_idx = layer.layer_idx
             if layer_idx not in ar_kv_data:
                 continue

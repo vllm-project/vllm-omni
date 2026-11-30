@@ -836,7 +836,7 @@ def test_update_states_after_list_latents_releases_finished_step_requests():
 @pytest.mark.cpu
 @pytest.mark.parametrize("need_recv_cache, payload_available", [(False, False), (True, True), (True, False)])
 @pytest.mark.parametrize("rank", [0, 1])
-@pytest.mark.parametrize("topology", ["local", "world", "tp", "tp_cfg", "tp_sp", "tp_cfg_sp"])
+@pytest.mark.parametrize("topology", ["local", "world", "tp", "tp_cfg", "tp_sp", "tp_cfg_sp", "tp_pp"])
 def test_update_states_only_receives_configured_kv(need_recv_cache, payload_available, rank, topology):
     """Disabled receive must never reach collectives, including on PP followers."""
     runner = _make_runner(cache_backend=None, cache_backend_name=None)
@@ -845,13 +845,15 @@ def test_update_states_only_receives_configured_kv(need_recv_cache, payload_avai
     local = topology in ("local", "tp")
     cfg_size = 2 if "cfg" in topology else 1
     sp_size = 2 if "sp" in topology else 1
+    pp_size = 2 if "pp" in topology else 1
     kv = SimpleNamespace(key_cache=[torch.ones(1, 2)], value_cache=[torch.zeros(1, 2)])
     metadata = {"seq_len": 1}
     payload = {"past_key_values": kv, "sp.past_key_values": kv, "kv_metadata": metadata, "sp.kv_metadata": metadata}
     world = Mock(rank_in_group=rank)
     cfg_group = Mock(rank_in_group=rank)
     sp_group = Mock(rank_in_group=rank)
-    for group in (world, cfg_group, sp_group):
+    pp_group = Mock(rank_in_group=rank)
+    for group in (world, cfg_group, sp_group, pp_group):
         group.broadcast_object.return_value = payload if payload_available else None
         group.recv_object.return_value = payload if payload_available else None
     manager._topo_config = _TransferTopoConfig(
@@ -863,6 +865,9 @@ def test_update_states_only_receives_configured_kv(need_recv_cache, payload_avai
         sp_size=sp_size,
         sp_rank=rank if sp_size > 1 and cfg_size == 1 else 0,
         sp_group=sp_group,
+        pp_size=pp_size,
+        pp_rank=rank if pp_size > 1 else 0,
+        pp_group=pp_group,
         world=world,
     )
     # Exercise object transport with CPU tensors, without starting a process group.
@@ -870,6 +875,8 @@ def test_update_states_only_receives_configured_kv(need_recv_cache, payload_avai
     manager.receive_kv_cache_for_request = Mock(
         return_value=({"layer_blocks": vars(kv), "metadata": metadata}, 16) if payload_available else (None, 0)
     )
+    distribute = Mock(wraps=manager.distribute_kv_cache)
+    manager.distribute_kv_cache = distribute
     receive = Mock(wraps=manager.receive_multi_kv_cache_distributed)
     manager.receive_multi_kv_cache_distributed = receive
     request = _make_request()
@@ -887,14 +894,14 @@ def test_update_states_only_receives_configured_kv(need_recv_cache, payload_avai
     assert new_ids == [request.request_id]
     assert runner.state_cache[request.request_id] is states[0]
     assert not hasattr(request.sampling_params, "past_key_values") or request.sampling_params.past_key_values is None
+    receive.assert_called_once()
     if not need_recv_cache:
-        world.broadcast_object.assert_not_called()
-        receive.assert_not_called()
+        distribute.assert_not_called()
         manager.receive_kv_cache_for_request.assert_not_called()
-        assert not any(group.mock_calls for group in (world, cfg_group, sp_group))
+        assert not any(group.mock_calls for group in (world, cfg_group, sp_group, pp_group))
         return
 
-    receive.assert_called_once()
+    distribute.assert_called_once()
     if payload_available:
         assert torch.equal(states[0].sampling.past_key_values.key_cache[0], kv.key_cache[0])
         assert states[0].sampling.kv_metadata == metadata
@@ -905,6 +912,7 @@ def test_update_states_only_receives_configured_kv(need_recv_cache, payload_avai
     assert cfg_group.send_object.call_count == int(cfg_size > 1 and rank == 0)
     assert cfg_group.recv_object.call_count == int(cfg_size > 1 and rank == 1)
     assert sp_group.broadcast_object.call_count == int(sp_size > 1)
+    assert pp_group.broadcast_object.call_count == int(pp_size > 1)
 
 
 @pytest.mark.core_model

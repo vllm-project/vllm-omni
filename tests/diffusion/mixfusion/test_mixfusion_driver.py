@@ -137,7 +137,8 @@ def test_remote_contract_failure_prevents_local_forward(monkeypatch):
         _driver().run(batch, states, lambda *a, **k: pytest.fail("must not enter model collectives"))
 
 
-def test_contract_failure_reduction_uses_cpu_group(monkeypatch):
+@pytest.mark.parametrize("pp_world_size", [None, 1])
+def test_contract_failure_reduction_uses_cpu_group(monkeypatch, pp_world_size):
     import vllm_omni.diffusion.distributed.parallel_state as parallel_state
     import vllm_omni.diffusion.mixfusion.driver as driver_module
 
@@ -148,6 +149,9 @@ def test_contract_failure_reduction_uses_cpu_group(monkeypatch):
 
     group = object()
     monkeypatch.setattr(driver_module.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(parallel_state, "is_pp_group_initialized", lambda: pp_world_size is not None)
+    if pp_world_size is not None:
+        monkeypatch.setattr(parallel_state, "get_pipeline_parallel_world_size", lambda: pp_world_size)
     monkeypatch.setattr(parallel_state, "get_world_group", lambda: World(cpu_group=group))
     calls = []
 
@@ -174,7 +178,8 @@ def test_contract_failure_reduction_avoids_cross_pp_stage_sync(monkeypatch, tp_s
 
     tp_cpu_group = object()
     monkeypatch.setattr(driver_module.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(parallel_state, "_PP", Group(world_size=2))
+    monkeypatch.setattr(parallel_state, "is_pp_group_initialized", lambda: True)
+    monkeypatch.setattr(parallel_state, "get_pipeline_parallel_world_size", lambda: 2)
     monkeypatch.setattr(vllm_ps, "get_tp_group", lambda: Group(world_size=tp_size, cpu_group=tp_cpu_group))
     monkeypatch.setattr(
         parallel_state,
