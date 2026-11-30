@@ -36,6 +36,7 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
 def test_duplex_mrv2_cuda_profile(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "cuda")
     assert config.session_mode == "duplex"
+    assert stages[0].yaml_engine_args["hf_overrides"]["vision_cuda_graph"] is True
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
     assert stages[1].yaml_engine_args["attention_backend"] == "FLASH_ATTN"
     assert [s.yaml_engine_args["async_chunk"] for s in stages] == [True, True, True]
