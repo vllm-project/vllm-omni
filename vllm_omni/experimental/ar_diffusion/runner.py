@@ -648,7 +648,10 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         if capability is None:
             raise RuntimeError("AR-Diffusion capability missing after KV cache initialization")
 
-        session_id, extra_args, tick = self._request_session(req)
+        try:
+            session_id, extra_args, tick = self._request_session(req)
+        except ARDiffusionRequestRejectedError as exc:
+            return DiffusionOutput.from_exception(exc)
         reset = tick.reset if tick is not None else bool(extra_args.get("reset", False))
         close_session = tick.close_session if tick is not None else bool(extra_args.get("close_session", False))
         started = time.perf_counter()

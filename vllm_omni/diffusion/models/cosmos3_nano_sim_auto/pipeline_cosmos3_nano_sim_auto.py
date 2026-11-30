@@ -48,6 +48,7 @@ from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import (
 from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import (
     COSMOS3_MULTIVIEW_MAX_SEQUENCE_LENGTH,
     _media_kind,
+    _normalize_local_condition_indexes,
     _pad_multiview_view_video,
     _resolve_multiview_frame_rate,
     _resolve_multiview_geometry,
@@ -497,14 +498,9 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
             latents.append(self._encode_video_tensor(uint8_cthw_to_normalized_5d(frames, dtype=self.dtype))[:, :, :1])
         return torch.cat(latents, dim=2)
 
-    def _encode_lidar_condition(self, lidar_request: Mapping[str, Any], *, num_sweeps: int) -> torch.Tensor:
+    def _encode_lidar_condition(self, frames: torch.Tensor, *, num_sweeps: int) -> torch.Tensor:
         assert self.lidar_encoder is not None
-        count = int(lidar_request.get("num_conditional_sweeps", 1))
-        if count != 1:
-            raise ValueError("Cosmos3-Nano-Sim-Auto supports exactly one measured LiDAR condition sweep.")
-        if num_sweeps <= count:
-            raise ValueError("The request must generate at least one LiDAR sweep beyond the condition.")
-        frames = load_lidar_frames(lidar_request["condition_path"], num_sweeps=count)
+        count = frames.shape[1]
         chunk = int(self.lidar_encoder.config["streaming_chunk_frames"])
         padded = min(math.ceil(count / chunk) * chunk, num_sweeps)
         if padded > count:
@@ -530,10 +526,12 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
             raise _reject("exactly one prompt per request is supported.")
         prompt_data = req.prompts[0]
         sp = req.sampling_params
+        if sp.num_outputs_per_prompt != 1:
+            raise _reject("num_outputs_per_prompt must be 1.")
         extra = sp.extra_args if isinstance(sp.extra_args, Mapping) else {}
         if sp.extra_args is not None and not isinstance(sp.extra_args, Mapping):
             raise _reject(f"extra_args must be a mapping, got {type(sp.extra_args).__name__}.")
-        if extra.get(_TICK_KEY) is not None:
+        if _TICK_KEY in extra:
             raise _reject("typed tick sessions are not supported yet; submit a full rollout request.")
         try:
             if isinstance(prompt_data, Mapping):
@@ -554,13 +552,19 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
             joint = lidar_request is not None
             if joint and not self.manifest.joint:
                 raise ValueError("Joint camera+LiDAR requests require a joint checkpoint with LiDAR metadata.")
-            num_frames = _resolve_multiview_num_frames(
-                _first_not_none(multiview.get("num_frames"), sp.num_frames), self.manifest.temporal_compression_factor
-            )
+            fps = self._request_fps(sp)
+            frame_count = multiview.get("num_frames")
+            if frame_count is None:
+                frame_count = sp.num_frames
+                if frame_count in (None, 1) and (duration := extra.get("duration")) is not None:
+                    frames = float(duration) * fps
+                    if not math.isfinite(frames) or frames < 2:
+                        raise ValueError("Video duration must cover at least two frames at the requested FPS.")
+                    frame_count = int(frames)
+            num_frames = _resolve_multiview_num_frames(frame_count, self.manifest.temporal_compression_factor)
             resolution, aspect_ratio, width, height = _resolve_multiview_geometry(
                 sp, multiview, views, default_resolution=self.manifest.default_resolution
             )
-            fps = self._request_fps(sp)
             if joint and not math.isclose(fps, self.manifest.default_fps):
                 raise ValueError(
                     f"Joint inference requires fps={self.manifest.default_fps:g} to match the LiDAR source clock, "
@@ -582,6 +586,11 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
                 raise ValueError(
                     "Cosmos3-Nano-Sim-Auto conditions on each camera's first frame only (condition_video_as_image)."
                 )
+            raw_indexes = multiview.get("condition_frame_indexes_vision")
+            if raw_indexes is not None and _normalize_local_condition_indexes(raw_indexes) != (
+                [0] if has_condition else []
+            ):
+                raise ValueError("condition_frame_indexes_vision must select frame 0 with RGB conditioning.")
             lidar_condition = bool(joint and lidar_request.get("condition_path") is not None)
             if joint and lidar_request.get("num_conditional_sweeps", 1) != 1:
                 raise ValueError("Cosmos3-Nano-Sim-Auto supports exactly one measured LiDAR condition sweep.")
@@ -665,6 +674,19 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
             ).encode()
         ).hexdigest()
 
+        lidar_control_frames = lidar_condition_frames = None
+        if lidar_request is not None:
+            assert self.manifest.lidar_fps is not None
+            try:
+                sweeps = lidar_num_sweeps(num_frames, camera_fps=fps, lidar_fps=self.manifest.lidar_fps)
+                if lidar_condition and sweeps <= 1:
+                    raise ValueError("The request must generate at least one LiDAR sweep beyond the condition.")
+                lidar_control_frames = load_lidar_frames(lidar_request["control_path"], num_sweeps=sweeps)
+                if lidar_condition:
+                    lidar_condition_frames = load_lidar_frames(lidar_request["condition_path"], num_sweeps=1)
+            except ValueError as exc:
+                raise _reject(str(exc)) from exc
+
         # ---- Side effects begin ---------------------------------------------------
         if admission is not None:
             admission.admit()
@@ -674,9 +696,8 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
             state,
             views=views,
             cameras=cameras,
-            joint=joint,
-            lidar_request=lidar_request,
-            lidar_condition=lidar_condition,
+            lidar_control_frames=lidar_control_frames,
+            lidar_condition_frames=lidar_condition_frames,
             has_condition=has_condition,
             height=height,
             width=width,
@@ -687,6 +708,7 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
             sink_tokens=sink_tokens,
             bound=bound,
         )
+        del lidar_control_frames, lidar_condition_frames
         state.fingerprint = fingerprint
         for chunk in state.schedule[state.next_chunk :]:
             self._run_chunk(state, chunk, bound)
@@ -750,9 +772,8 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
         *,
         views: Sequence[Mapping[str, Any]],
         cameras: list[str],
-        joint: bool,
-        lidar_request: Mapping[str, Any] | None,
-        lidar_condition: bool,
+        lidar_control_frames: torch.Tensor | None,
+        lidar_condition_frames: torch.Tensor | None,
         has_condition: bool,
         height: int,
         width: int,
@@ -765,10 +786,8 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
     ) -> None:
         num_views = len(views)
         latents_per_view = latent_frames_from_pixel_frames(num_frames, self.manifest.temporal_compression_factor)
-        sweeps = None
-        if joint:
-            assert self.manifest.lidar_fps is not None
-            sweeps = lidar_num_sweeps(num_frames, camera_fps=fps, lidar_fps=self.manifest.lidar_fps)
+        joint = lidar_control_frames is not None
+        sweeps = lidar_control_frames.shape[1] if lidar_control_frames is not None else None
         schedule = build_chunk_schedule(
             rgb_latents=latents_per_view,
             lidar_sweeps=sweeps,
@@ -796,14 +815,12 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
 
         lidar_control = lidar_target = None
         lidar_condition_sweeps: frozenset[int] = frozenset()
-        if joint:
-            assert self.lidar_encoder is not None and lidar_request is not None and sweeps is not None
-            frames = load_lidar_frames(lidar_request["control_path"], num_sweeps=sweeps)
-            lidar_control = self.lidar_encoder(frames).to(device=self.device, dtype=self.sampling_dtype)
-            del frames
+        if lidar_control_frames is not None:
+            assert self.lidar_encoder is not None and sweeps is not None
+            lidar_control = self.lidar_encoder(lidar_control_frames).to(device=self.device, dtype=self.sampling_dtype)
             lidar_target = torch.zeros_like(lidar_control)
-            if lidar_condition:
-                lidar_target[:, :, :1] = self._encode_lidar_condition(lidar_request, num_sweeps=sweeps)
+            if lidar_condition_frames is not None:
+                lidar_target[:, :, :1] = self._encode_lidar_condition(lidar_condition_frames, num_sweeps=sweeps)
                 lidar_condition_sweeps = frozenset({0})
 
         # Captions: one causal UND pass per camera (positions rewound to zero); the
@@ -1262,6 +1279,7 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
             if state.lidar_target_latents is not None:
                 payload["latents"]["lidar_latent"] = state.lidar_target_latents.detach().cpu().contiguous()
         metadata: dict[str, Any] = {
+            "video": {"fps": state.fps},
             "multiview": {
                 "cameras": list(state.cameras),
                 "frames_per_view": state.num_frames,

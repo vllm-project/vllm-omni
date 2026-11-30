@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.models.cosmos3_nano_sim_auto import pipeline_cosmos3_nano_sim_auto as pipeline
@@ -28,6 +29,8 @@ from vllm_omni.diffusion.models.cosmos3_nano_sim_auto.state_cosmos3_nano_sim_aut
 from vllm_omni.diffusion.output_formatter import format_diffusion_outputs, normalize_diffusion_postprocess_output
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.model_extras.cosmos3 import COSMOS3_MADS_CAMERAS
+from vllm_omni.model_extras.cosmos3_lidar import validate_lidar_header
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -149,15 +152,16 @@ def test_smaller_requests_run_on_the_worst_case_pool_with_its_frame_unit(
     own_unit = host._frame_unit(num_views=num_views, joint=joint, height=height, width=width, fps=30.0)
     assert own_unit <= pool_unit
     # The paged path uses the pool's unit; the dense path keeps the request geometry's own.
+    sweeps = pipeline.lidar_num_sweeps(num_frames, camera_fps=30.0, lidar_fps=10.0) if joint else None
+    control_frames = torch.empty(3, sweeps, 0, 0) if sweeps is not None else None
     for bound, expected in ((_bound_pool(pool_unit), pool_unit), (None, own_unit)):
         with pytest.raises(_EncodeReachedError):
             host._prepare_session(
                 Cosmos3NanoSimAutoSessionState(session_id="s"),
                 views=views,
                 cameras=[view["camera_key"] for view in views],
-                joint=joint,
-                lidar_request=None,
-                lidar_condition=False,
+                lidar_control_frames=control_frames,
+                lidar_condition_frames=None,
                 has_condition=False,
                 height=height,
                 width=width,
@@ -213,7 +217,7 @@ def test_a_request_larger_than_the_pool_is_rejected_at_admission(
     host._request_fps = lambda sp: 30.0
     host._get_sp_param = lambda sp, name, default: default
     host._view_value = pipeline.Cosmos3NanoSimAutoPipeline._view_value
-    sp = SimpleNamespace(extra_args={"wsm": "control", "session_id": "s"}, num_frames=9, num_inference_steps=None)
+    sp = OmniDiffusionSamplingParams(extra_args={"wsm": "control", "session_id": "s"}, num_frames=9)
     request = SimpleNamespace(prompts=["Driving."], sampling_params=sp)
 
     def admit():
@@ -238,6 +242,105 @@ def test_a_request_larger_than_the_pool_is_rejected_at_admission(
         with pytest.raises(pipeline.ARDiffusionRequestRejectedError, match=message):
             host._forward_impl(request)
     assert not host._states
+
+
+@pytest.fixture
+def admission_host():
+    host = _frame_unit_host()
+    host.manifest.cameras = COSMOS3_MADS_CAMERAS
+    host.manifest.validate_request_cameras = functools.partial(
+        pipeline.Cosmos3NanoSimAutoManifest.validate_request_cameras, host.manifest
+    )
+    host.manifest.t_list = (1.0, 0.5)
+    host.manifest.system_prompt_joint = "av_joint_camera_lidar_transfer"
+    host.manifest.system_prompt_rgb = "av_multiview_transfer"
+    host.manifest.fractional_duration = True
+    host.manifest.text_sink_tokens = 1
+    host.manifest.digest = "test-artifact"
+    host._states = OrderedDict()
+    host._view_value = pipeline.Cosmos3NanoSimAutoPipeline._view_value
+    host._get_sp_param = pipeline.Cosmos3NanoSimAutoPipeline._get_sp_param
+    host._resolve_seed = pipeline.Cosmos3NanoSimAutoPipeline._resolve_seed
+    tokens = torch.ones((1, 1), dtype=torch.long)
+    host._format_and_tokenize_prompts = lambda *args, **kwargs: (tokens, tokens, None, None)
+    return host
+
+
+def _sim_auto_admission_request(extra: dict, **sampling_params) -> pipeline.DiffusionRequestBatch:
+    view = {
+        "camera_key": COSMOS3_MADS_CAMERAS[0],
+        "prompt": "Driving.",
+        "control_path": "control.mp4",
+        "vision_path": "rgb.png",
+    }
+    extra_args = {"wsm": {}, "multiview": {"views": [view], "aspect_ratio": "16,9"}, **extra}
+    request = OmniDiffusionRequest(
+        prompt="Driving.",
+        request_id="sim-auto-admission",
+        sampling_params=OmniDiffusionSamplingParams(extra_args=extra_args, **sampling_params),
+    )
+    return pipeline.DiffusionRequestBatch(requests=[request])
+
+
+@pytest.mark.parametrize(("session_id", "reset"), [("fresh", False), ("existing", True)])
+@pytest.mark.parametrize("invalid_file", ["short-control", "nonfinite-condition"])
+def test_invalid_lidar_leaves_resident_session_untouched(admission_host, tmp_path, session_id, reset, invalid_file):
+    host = admission_host
+    state = Cosmos3NanoSimAutoSessionState(session_id="existing", fingerprint="resident", next_chunk=1)
+    host._states["existing"] = state
+    control_path = tmp_path / "control.safetensors"
+    condition_path = tmp_path / "condition.safetensors"
+    control = torch.zeros(3, 1 if invalid_file == "short-control" else 3, 128, 1800)
+    condition = torch.zeros(3, 1, 128, 1800)
+    if invalid_file == "nonfinite-condition":
+        condition[0, 0, 0, 0] = float("nan")
+    save_file({"frames": control}, control_path)
+    save_file({"frames": condition}, condition_path)
+    validate_lidar_header(control_path)
+    validate_lidar_header(condition_path)
+    extra = {
+        "session_id": session_id,
+        "reset": reset,
+        "lidar": {"control_path": str(control_path), "condition_path": str(condition_path)},
+    }
+    request = _sim_auto_admission_request(extra, num_frames=9)
+    admission = pipeline.ARDiffusionRequestAdmission(
+        session_id, host.ar_diffusion_kv_cache_spec().tokens_per_frame, lambda: host._drop_session("existing")
+    )
+    message = "requires 3 sweeps" if invalid_file == "short-control" else "must contain finite values"
+    with host.bind_ar_diffusion_request_admission(admission):
+        with pytest.raises(pipeline.ARDiffusionRequestRejectedError, match=message):
+            host.forward(request)
+
+    assert list(host._states) == ["existing"]
+    assert host._states["existing"] is state
+    assert state.fingerprint == "resident" and state.next_chunk == 1
+
+
+@pytest.mark.parametrize(("indexes", "num_outputs", "message"), [([1], 1, "select frame 0"), ([0], 2, "must be 1")])
+def test_unsupported_video_options_are_rejected_at_admission(admission_host, indexes, num_outputs, message):
+    request = _sim_auto_admission_request({}, num_frames=9, num_outputs_per_prompt=num_outputs)
+    request.sampling_params.extra_args["multiview"]["condition_frame_indexes_vision"] = indexes
+    with pytest.raises(pipeline.ARDiffusionRequestRejectedError, match=message):
+        admission_host._forward_impl(request)
+
+
+@pytest.mark.parametrize(("manifest_fps", "num_frames", "expected"), [(30, 1, 61), (20, 1, 41), (30, 13, 13)])
+def test_rollout_duration_uses_model_fps_and_respects_explicit_frames(
+    admission_host, manifest_fps, num_frames, expected
+):
+    host = admission_host
+    host.manifest.default_fps = float(manifest_fps)
+
+    def capture_frame_count(caption, negative, frames, fps, *args, **kwargs):
+        assert (frames, fps) == (expected, manifest_fps)
+        raise _AdmittedError
+
+    host._format_and_tokenize_prompts = capture_frame_count
+    request = _sim_auto_admission_request({"duration": 2.0}, num_frames=num_frames)
+    request.sampling_params.extra_args["multiview"]["condition_frame_indexes_vision"] = [0]
+    with pytest.raises(_AdmittedError):
+        host._forward_impl(request)
 
 
 @pytest.mark.parametrize(
@@ -342,6 +445,7 @@ def test_latents_are_opt_in_and_reach_offline_output(monkeypatch, joint: bool) -
         session_id="test",
         cameras=("front", "rear"),
         joint=joint,
+        fps=30.0,
         rgb_target_latents=rgb,
         lidar_target_latents=lidar,
     )
@@ -353,7 +457,10 @@ def test_latents_are_opt_in_and_reach_offline_output(monkeypatch, joint: bool) -
     monkeypatch.setattr(
         pipeline,
         "get_cosmos3_multiview_post_process_func",
-        lambda config: lambda output, **kwargs: {"payload": {"video": output["payload"]["video"]}},
+        lambda config: lambda output, **kwargs: {
+            "payload": {"video": output["payload"]["video"]},
+            "metadata": output["metadata"],
+        },
     )
     request = OmniDiffusionRequest(
         prompt="Driving.",
@@ -376,6 +483,7 @@ def test_latents_are_opt_in_and_reach_offline_output(monkeypatch, joint: bool) -
             postprocess_output=normalize_diffusion_postprocess_output(processed),
         )
         assert result.final_output_type == "video" and len(result.images) == 1
+        assert result.multimodal_output["fps"] == 30.0
         return result.latents
 
     assert format_rollout(False) is None

@@ -70,6 +70,11 @@ Guidance must be 1.0 and `num_inference_steps` either unset or the student's ste
 inference requires `fps` equal to the artifact's clock (30). Camera subsets of the artifact's rig are
 accepted in request order.
 
+Sim-Auto supports one rollout per request (`num_outputs_per_prompt=1`). With RGB conditioning,
+omit `multiview.condition_frame_indexes_vision` or select `[0]`. When a video API request supplies
+`seconds` without an FPS or frame count, Sim-Auto uses the checkpoint's FPS to calculate the
+frame count and encode the MP4. The model rounds frame counts up to its temporal grid.
+
 ## Offline rollout and latent parity
 
 Save this snippet locally as `sim_auto_rollout.py`. It uses the offline `Omni` API and writes a
