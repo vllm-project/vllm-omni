@@ -102,12 +102,17 @@ class PersonaPlexTalkerForConditionalGeneration(nn.Module):
         super().__init__()
         self.vllm_config = vllm_config
         model_config = vllm_config.model_config
-        if getattr(model_config, "session_mode", "turn") != "duplex" or not bool(
+        # Live deployments keep the turn-mode request lifecycle but stream one
+        # frame per update through ``preprocess``, so they are the other
+        # supported non-duplex Stage 0 mode on Model Runner V2.
+        self.supports_live_sessions = bool(getattr(model_config, "supports_live_sessions", False))
+        if (getattr(model_config, "session_mode", "turn") != "duplex" and not self.supports_live_sessions) or not bool(
             getattr(model_config, "async_chunk", False)
         ):
             raise ValueError(
                 "PersonaPlex Stage 0 Model Runner V2 requires session_mode='duplex' "
-                "and async_chunk=True; turn-mode codec handoff is not supported."
+                "(or a Live deployment) and async_chunk=True; "
+                "turn-mode codec handoff is not supported."
             )
         config: PersonaPlexConfig = vllm_config.model_config.hf_config  # type: ignore[assignment]
         self.config = config
@@ -235,7 +240,13 @@ class PersonaPlexTalkerForConditionalGeneration(nn.Module):
             per_request = []
             preempted = []
             for info in info_dicts:
-                request_id = info.get("request_id") if isinstance(info, dict) else None
+                # The MRv2 intermediate buffer keys live sessions by ``req_id``;
+                # V1 hook callers pass the same id as ``request_id``.
+                request_id = None
+                if isinstance(info, dict):
+                    request_id = info.get("request_id")
+                    if request_id is None:
+                        request_id = info.get("req_id")
                 codes = live.take_codes(request_id)
                 per_request.append(codes if codes is not None else empty)
                 preempted.append(live.is_preempted(request_id))
@@ -658,11 +669,18 @@ class PersonaPlexTalkerForConditionalGeneration(nn.Module):
         for request_id in finished_req_ids:
             runtime.close_request(request_id)
 
-    def postprocess(self, hidden_states: torch.Tensor, **_: Any) -> dict[str, Any]:
+    def postprocess(self, hidden_states: torch.Tensor, **info: Any) -> dict[str, Any]:
         """Capture this frame's last hidden for the next step's depformer (mtp)."""
         if hidden_states is None or hidden_states.numel() == 0:
             return {}
-        return {"hidden_states": {"last": hidden_states[-1, :].detach()}}
+        last = hidden_states[-1, :].detach()
+        live = getattr(self, "_personaplex_live_stage0", None)
+        if live is not None and info.get("req_id") is not None:
+            # MRv2 rebuilds a resumable session's buffer from each update, so
+            # the live runtime keeps the hidden until the next frame's
+            # preprocess consumes it.
+            live.record_last_hidden(str(info["req_id"]), last)
+        return {"hidden_states": {"last": last}}
 
     def talker_mtp(
         self,

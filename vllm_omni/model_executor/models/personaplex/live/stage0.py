@@ -10,10 +10,12 @@ the frame's user PCM and the text token stage 0 sampled for the previous frame
 The depformer step of frame ``t`` (its agent codes, conditioned on the frame's
 temporal hidden state and sampled text token) runs here, in the ``preprocess``
 of frame ``t + 1``: the hidden state is the one ``postprocess`` stored and the
-text token comes with the update. Frame ``t``'s codes are emitted to Code2Wav
-on that step, then frame ``t + 1``'s input embedding is built from them (Moshi
-lockstep: agent codes of ``t``, user codebook 0 of ``t`` and 1..7 of
-``t - 1``). Output audio therefore trails the input by one extra frame.
+text token comes with the update. The hidden stays on the session: MRv2
+rebuilds a resumable request's intermediate buffer from each update, so the
+buffer cannot carry it between frames. Frame ``t``'s codes are emitted to
+Code2Wav on that step, then frame ``t + 1``'s input embedding is built from
+them (Moshi lockstep: agent codes of ``t``, user codebook 0 of ``t`` and 1..7
+of ``t - 1``). Output audio therefore trails the input by one extra frame.
 """
 
 from __future__ import annotations
@@ -51,6 +53,10 @@ class _LiveSession:
     user_codes: list[torch.Tensor] = field(default_factory=list)
     last_text: int | None = None
     last_agent: torch.Tensor | None = None
+    # The temporal hidden this session's last step produced. MRv2 rebuilds a
+    # resumable request's intermediate buffer from each update, so the hidden
+    # cannot be left there for the next frame's depformer step.
+    last_hidden: torch.Tensor | None = None
     # Teacher forcing of the frame whose depformer step is still pending.
     forced_tokens: torch.Tensor | None = None
     forced_mask: torch.Tensor | None = None
@@ -108,6 +114,14 @@ class PersonaPlexLiveStage0:
             self._shared_codec().reset_slot(session.slot)
             self._free_slots.append(session.slot)
 
+    def record_last_hidden(self, request_id: str, hidden: torch.Tensor) -> None:
+        """Keep the step's last temporal hidden for the next frame's depformer."""
+        session = self.sessions.get(request_id)
+        if session is not None:
+            # The step may have replayed a static graph output buffer; keep a
+            # private copy, like the intermediate buffer does for non-owned rows.
+            session.last_hidden = hidden.detach().clone()
+
     def encode(self, appends: list[tuple[str, dict[str, Any]]]) -> None:
         """Mimi-encode the new user frame of every Live append of this step."""
         rows: list[tuple[_LiveSession, int, np.ndarray]] = []
@@ -164,11 +178,15 @@ class PersonaPlexLiveStage0:
         seq = int(live["seq"])
         first = session.seq == 0
         if not first:
-            hidden = (info.get("hidden_states") or {}).get("last")
+            hidden_states = info.get("hidden_states")
+            hidden = hidden_states.get("last") if isinstance(hidden_states, dict) else None
+            if not isinstance(hidden, torch.Tensor):
+                hidden = session.last_hidden
             previous_text = live.get("prev_text")
             if not isinstance(hidden, torch.Tensor) or previous_text is None:
                 raise ValueError(f"PersonaPlex Live frame {seq} of {request_id} lacks the previous frame's sample")
             self._finish_previous_frame(session, int(previous_text), hidden)
+            session.last_hidden = None
 
         if session.encoded_seq != seq:
             self.encode([(request_id, live)])

@@ -55,3 +55,58 @@ def test_span_past_the_frame_still_raises(tmp_path):
         _preprocess(stage0, computed=10, span=2)
 
     assert not stage0.is_preempted("r")
+
+
+class _PrepareModel:
+    """The talker pieces ``_prepare`` needs for a continuation frame."""
+
+    _dtype = torch.float32
+    num_active_codebooks = 8
+
+    def __init__(self):
+        self.seen_hidden = None
+
+    def parameters(self):
+        return iter([torch.zeros(1)])
+
+    def depformer(self, text, hidden, **kwargs):
+        self.seen_hidden = hidden
+        return torch.zeros(1, 16, dtype=torch.long)
+
+    def _build_frame_embed(self, text_token, last_agent, device, user_d0=None, user_d1=None):
+        return torch.zeros(1, HIDDEN)
+
+
+def _continuation_stage0(tmp_path):
+    model = _PrepareModel()
+    stage0 = PersonaPlexLiveStage0(model, model_path=str(tmp_path), max_sessions=1)
+    session = stage0.sessions["r"] = _LiveSession(
+        slot=0,
+        seq=1,
+        encoded=torch.zeros(8, dtype=torch.long),
+        encoded_seq=2,
+        forced_tokens=torch.zeros(16, dtype=torch.long),
+        forced_mask=torch.zeros(16, dtype=torch.bool),
+    )
+    return stage0, session, model
+
+
+def test_continuation_uses_the_hidden_recorded_by_postprocess(tmp_path):
+    stage0, session, model = _continuation_stage0(tmp_path)
+    hidden = torch.arange(HIDDEN, dtype=torch.float32).view(1, HIDDEN)
+    stage0.record_last_hidden("r", hidden)
+
+    # The buffer of a resumable append is rebuilt from the update, so the
+    # hidden captured by the previous step is not in it.
+    stage0._prepare("r", session, {"seq": 2, "prev_text": 7, "pcm": b""}, {})
+
+    assert torch.equal(model.seen_hidden, hidden.view(1, 1, HIDDEN))
+    assert session.last_hidden is None
+    assert session.seq == 2
+
+
+def test_continuation_without_a_hidden_still_raises(tmp_path):
+    stage0, session, _ = _continuation_stage0(tmp_path)
+
+    with pytest.raises(ValueError, match="lacks the previous frame's sample"):
+        stage0._prepare("r", session, {"seq": 2, "prev_text": 7, "pcm": b""}, {})
