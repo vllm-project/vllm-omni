@@ -1523,7 +1523,7 @@ def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
         ),
         (
             "TTS Full-Model Additions · 1-GPU",
-            "NonBlocking",
+            "Blocking",
             [
                 "tests/e2e/offline_inference/test_yue2.py",
                 "13",

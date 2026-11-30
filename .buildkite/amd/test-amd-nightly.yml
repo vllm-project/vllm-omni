@@ -602,16 +602,15 @@ steps:
             tests/e2e/online_serving/test_cosyvoice3_tts_expansion.py
             3 tts rocm-cosyvoice3-e2e-nightly
 
-  # One-card TTS cases from the CUDA "TTS · Function Test with L4" selection that
-  # no AMD job ran: YuE2 offline example (2), Chatterbox encoded audio (4) and
-  # CosyVoice3 voice isolation (7). Non-blocking until burn-in.
+  # One-card TTS cases from the CUDA "TTS · Function Test with L4" selection:
+  # YuE2 offline example (2), Chatterbox encoded audio (4) and CosyVoice3 voice isolation (7).
   - group: ":speaker: TTS Full-Model Additions MI300 Nightly"
     steps:
       - label: "TTS Full-Model Additions · 1-GPU"
         agent_pool: mi300_1
         depends_on: amd-build
         mirror_hardwares: [amdproduction]
-        grade: NonBlocking
+        grade: Blocking
         timeout_in_minutes: 150
         source_file_dependencies:
           - tts_yue2_function
