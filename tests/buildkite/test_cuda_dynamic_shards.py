@@ -415,6 +415,93 @@ def test_two_invocations_in_one_job_keep_both_measurements(tmp_path: Path, monke
     assert build_step_details(written) == {"Entrypoints Test": ({"tests/entrypoints/test_async_omni.py": 7}, "")}
 
 
+def test_xdist_worker_does_not_double_count_a_controller_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker subset under the same Buildkite job must not be summed onto the controller file."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BUILDKITE_JOB_ID", "job-1")
+    monkeypatch.setenv("BUILDKITE_LABEL", "Simple Test · Shard 1/2")
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    location = ("tests/a_test.py", 0, "test_a")
+    pytest_file_timings._timings.clear()
+    pytest_file_timings._started.clear()
+    try:
+        pytest_file_timings._timings["tests/a_test.py"] = 10
+        monkeypatch.setattr(pytest_file_timings.os, "getpid", lambda: 10)
+        pytest_file_timings._write()
+
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+        monkeypatch.setattr(pytest_file_timings.os, "getpid", lambda: 99)
+        pytest_file_timings._timings.clear()
+        pytest_file_timings._started.clear()
+        pytest_file_timings.pytest_runtest_logstart("tests/a_test.py::test_a", location)
+        pytest_file_timings.pytest_runtest_logfinish("tests/a_test.py::test_a", location)
+        pytest_file_timings.pytest_sessionfinish(session=None, exitstatus=0)
+
+        assert pytest_file_timings._timings == {}
+        assert pytest_file_timings._started == {}
+        written = sorted((tmp_path / "timings" / "jobs").glob("*.json"))
+        assert [path.name for path in written] == ["job-1-10.json"]
+        assert build_step_details(written) == {"Simple Test": ({"tests/a_test.py": 10}, "")}
+    finally:
+        pytest_file_timings._timings.clear()
+        pytest_file_timings._started.clear()
+
+
+def test_xdist_controller_writes_each_file_once(tmp_path: Path) -> None:
+    """The controller file is the whole shard. Workers must not add timings/jobs files."""
+    proj = tmp_path / "proj"
+    tests = proj / "tests"
+    tests.mkdir(parents=True)
+    (proj / "pyproject.toml").write_text("[tool.pytest.ini_options]\naddopts = []\n", encoding="utf-8")
+    for name in ("test_one.py", "test_two.py"):
+        (tests / name).write_text("import time\n\ndef test_sleep():\n    time.sleep(0.05)\n", encoding="utf-8")
+    env = os.environ.copy()
+    env["BUILDKITE_JOB_ID"] = "job-xdist"
+    env["BUILDKITE_LABEL"] = "Simple Test · Shard 1/5"
+    env.pop("PYTEST_XDIST_WORKER", None)
+    env.pop("PYTEST_XDIST_WORKER_COUNT", None)
+    env.pop("PYTEST_XDIST_TESTRUNUID", None)
+    scripts = Path(".buildkite/common/scripts").resolve()
+    env["PYTHONPATH"] = str(scripts) + os.pathsep + env.get("PYTHONPATH", "")
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-o",
+            "addopts=",
+            "-p",
+            "pytest_file_timings",
+            "-n",
+            "2",
+            "--dist",
+            "loadgroup",
+            "-q",
+            "tests",
+        ],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    output = completed.stdout + completed.stderr
+    assert completed.returncode == 0, output
+    written = sorted((proj / "timings" / "jobs").glob("*.json"))
+    assert len(written) == 1, output
+    assert written[0].name.startswith("job-xdist-"), written[0].name
+    payload = json.loads(written[0].read_text(encoding="utf-8"))
+    assert set(payload["file_seconds"]) == {"tests/test_one.py", "tests/test_two.py"}
+    observed, _queue = build_step_details(written)["Simple Test"]
+    assert set(observed) == {"tests/test_one.py", "tests/test_two.py"}
+    assert observed == {name: float(payload["file_seconds"][name]) for name in payload["file_seconds"]}
+
+
 def test_profile_uses_raw_job_files_not_a_previous_merged_profile(tmp_path: Path) -> None:
     def build(root: Path, raw_seconds: float, rolled_seconds: float) -> None:
         jobs = root / "timings" / "jobs"
