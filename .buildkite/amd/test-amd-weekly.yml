@@ -2301,7 +2301,6 @@ steps:
         timeout_in_minutes: 210
         source_file_dependencies: tts_voxtral_weekly
         env:
-          # Preserve the existing CUDA weekly runner contract on ROCm.
           OPENBLAS_NUM_THREADS: "1"
           OMP_NUM_THREADS: "1"
           MKL_NUM_THREADS: "1"

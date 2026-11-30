@@ -135,8 +135,8 @@ only on P0 measurement or instrumentation fixes.
   uses MRv2 and keeps prefix caching off on Thinker, Talker and Code2Wav.
   The duplex and H200 profiles inherit these defaults. Talker first-frame and fused MTP fast paths
   require caching off on the Talker, independently of Thinker caching.
-  MiniCPM-o's default duplex deploy keeps caching off; its CUDA turn profile
-  enables it for `llm` (stage 0), while the turn MRv2 overlay disables it again.
+  MiniCPM-o's default duplex and turn profiles both keep stage-0 prefix caching
+  off. The CUDA turn profile inherits ngram speculation from the duplex profile.
   Inspect the effective YAML before changing it.
 - MRv2 output is not bitwise identical to V1. Re-measure MRv2 numbers after
   any runner change; MiniCPM-o's earlier MRv2 numbers were invalidated. MRv2

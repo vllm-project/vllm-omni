@@ -323,6 +323,9 @@ exclusively.
 Every autoregressive and generation stage uses Model Runner V2. Diffusion stages
 use their own runner. Existing custom deploy files can omit `model_runner` at
 every level. Older pins are ignored, including in stage and platform overrides.
+When migrating a launch command or custom overlay that names a retired deployment
+file, update `--deploy-config` or `base_config` to the current filename.
+Relative `base_config` paths are resolved from the overlay's directory.
 
 Platform overrides still tune placement, memory, graphs and connectors. The same
 V2 startup path applies to Qwen3-Omni duplex on NPU and PersonaPlex on non-CUDA
@@ -335,8 +338,10 @@ request ID. Automatic ABC transitions reset the same request's phase state.
 The profile requires one GPU, synchronous scheduling, and disabled prefix
 caching and external KV transfer. See the [YuE2 recipe](gh-file:recipes/m-a-p/YuE2-3B.md).
 
-Drama 3 / Fish-Omni serving and the LFM3-Omni speech and text-only profiles
-are unavailable. LFM3-Omni and LFM3-Audio share a temporal stage whose
+The default Drama 3 / Fish-Omni profile resolves both the AR and DAC stages
+to Model Runner V2. End-to-end speech generation on this profile is unvalidated.
+
+LFM3-Omni and LFM3-Audio share a temporal stage whose
 per-request state cannot be initialized during V2 warmup. Configuration
 resolution rejects their speech and text profiles before loading weights.
 The retired Fish-Omni and LFM3-Omni serving E2E tests covered speech generation,
