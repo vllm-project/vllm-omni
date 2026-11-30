@@ -89,6 +89,12 @@ owns the semantics of its error fields. Route and serving files remain
 primarily owned by `entrypoints.md`; this page owns their rendering
 constraints.
 
+Audio generation forwards `EngineGenerateError` and `EngineDeadError` raised
+while starting or consuming generation to the existing HTTP engine-error
+handler. The handler preserves request and stage metadata and applies the
+existing engine termination policy; the serving layer does not convert these
+failures into ordinary audio validation responses.
+
 ## Candidate invariants
 
 The following topics require owner review before receiving stable IDs:

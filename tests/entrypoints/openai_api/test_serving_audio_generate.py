@@ -603,6 +603,27 @@ class TestErrorHandling:
             await server.create_audio_generate(req)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "exc",
+        [EngineGenerateError("generation failed"), OmniEngineDeadError("engine dead", error_stage_id=2)],
+    )
+    @pytest.mark.parametrize("failure_during_iteration", [False, True])
+    async def test_generation_engine_errors_propagate(self, mocker, exc, failure_during_iteration):
+        engine = _make_engine_client()
+
+        async def failed_generator(*args, **kwargs):
+            raise exc
+            yield  # unreachable: the failure occurs while consuming the generator
+
+        engine.generate = mocker.MagicMock(side_effect=failed_generator if failure_during_iteration else exc)
+        server = _make_server(engine_client=engine)
+
+        with pytest.raises(type(exc)) as raised:
+            await server.create_audio_generate(OpenAICreateAudioGenerateRequest(input="test"))
+
+        assert raised.value is exc
+
+    @pytest.mark.asyncio
     async def test_model_outputs_key_fallback(self):
         """Audio data under 'model_outputs' key should be accepted."""
         engine = _make_engine_client(audio_key="model_outputs")
@@ -655,14 +676,27 @@ class TestErrorHandling:
             (EngineGenerateError("engine generate failed"), "engine generate failed", None),
         ],
     )
+    @pytest.mark.parametrize("failure_in_generator", [False, True])
     def test_api_server_engine_error_response_includes_request_and_stage_id(
         self,
         exc,
         expected_message,
         expected_stage_id,
+        failure_in_generator,
+        mocker,
     ):
-        handler = MagicMock()
-        handler.create_audio_generate = AsyncMock(side_effect=exc)
+        if failure_in_generator:
+            engine = _make_engine_client()
+
+            async def failed_generator(*args, **kwargs):
+                raise exc
+                yield  # unreachable: exercise the real serving layer's error handling
+
+            engine.generate = mocker.MagicMock(side_effect=failed_generator)
+            handler = _make_server(engine_client=engine)
+        else:
+            handler = MagicMock()
+            handler.create_audio_generate = AsyncMock(side_effect=exc)
         app = _make_api_server_test_app(handler)
 
         with patch.object(serve_errors, "terminate_if_errored") as terminate_mock:
