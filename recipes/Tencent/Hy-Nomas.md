@@ -245,6 +245,9 @@ when sending protocol messages directly. A camera event uses
 `camera_trajectory` disables camera control. Composite prompt/camera updates
 are validated together. Chunk metadata acknowledges applied and coalesced event IDs.
 
+The [shared Gradio demo](../../examples/online_serving/streaming_video_generation/README.md#hy-nomas-camera-controls)
+also sends these camera events from arrow keys and on-screen directional buttons.
+
 PixelUMM emits stable frames and retains an overlapping tail between chunks.
 Short chunks may emit no frames. Completion flushes the tail; cancellation or
 disconnect releases the session and discards the withheld tail.
@@ -376,7 +379,8 @@ the recorded adapter revisions; native GPU requalification is pending. Relative 
 | A4 | Full/recent transactional retention; offline AR and normal realtime/typed output; 18/36 precision and 120+ second delivery | Remaining A4 service matrix, 72 precision, complete high-water accounting and broad W6/full-vs-recent quality |
 | B1–B9 | Basic SP/module offload; experimental window decoding | Window decoding needs real-model requalification, including sustained workloads, offload, and SP4/SP8/SP16; media/kernel/attention/staging optimization, chunk residency/prefetch, encoder sharding, regional compile/graphs and sparsity |
 | C1–C8 | Full/recent through AR state interfaces | CPU archival, other history sampling, KV/weight quantization, undo and pause/resume |
-| D1–D3 | Camera trajectory conditioning | Nomas-PE, official LoRA and browser camera UI |
+| D1–D2 | Camera trajectory conditioning | Nomas-PE and official LoRA |
+| D3 | [Keyboard and touch camera controls in the shared Gradio demo](../../examples/online_serving/streaming_video_generation/README.md#hy-nomas-camera-controls) | Remaining A4 service qualification, including cancellation during compute and blocked sends |
 
 The shared runtime retains its existing cancellation, timeout, quota and
 backpressure mechanisms. Their complete production qualification, including
