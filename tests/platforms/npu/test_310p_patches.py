@@ -951,7 +951,6 @@ def test_vae_encode_patch_does_not_hide_other_errors(monkeypatch: pytest.MonkeyP
         vae.encode("image")
     assert vae.encode_calls == [False]
     assert vae.use_tiling is True
-<<<<<<< HEAD
 
 
 def test_prefix_shard_patch_opts_transformer_in(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -983,39 +982,7 @@ def test_qwen_image_21_patches_enable_prefix_shard(monkeypatch: pytest.MonkeyPat
     assert calls == ["rotary", "dtype", "vae"]
 
 
-def test_is_310p_helper_falls_back_to_device_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Regression: the helper must find is_310p even when vllm_ascend.utils
-    does not export it (vllm-ascend 0.30.0rc2 ships it only in
-    vllm_ascend.device.device_config). A silent False here skips every 310P
-    model patch on the worker path.
-    """
-    import vllm_ascend.device.device_config as device_config
 
-    try:
-        import vllm_ascend.utils as ascend_utils
-    except ImportError:
-        ascend_utils = None
-
-    registry = _load_source_module(
-        "vllm_omni_test_310p_is310p", _repo_root() / "vllm_omni" / "platforms" / "npu" / "_310p" / "__init__.py"
-    )
-
-    # Case 1: vllm_ascend.utils has the symbol -> it wins.
-    if ascend_utils is not None:
-        monkeypatch.setattr(ascend_utils, "is_310p", lambda: True, raising=False)
-        assert registry.is_310p() is True
-
-    # Case 2: vllm_ascend.utils lacks it (the 0.30.0rc2 shape) -> fall back to
-    # device_config.is_310p instead of returning False.
-    if ascend_utils is not None:
-        monkeypatch.delattr(ascend_utils, "is_310p", raising=False)
-    monkeypatch.setattr(device_config, "is_310p", lambda: True, raising=False)
-    assert registry.is_310p() is True
-
-    monkeypatch.setattr(device_config, "is_310p", lambda: False, raising=False)
-    assert registry.is_310p() is False
-=======
->>>>>>> test: rewrite 310P regression tests to run on CPU-only lanes
 
 
 def test_worker_base_applies_model_patches_on_310p(monkeypatch: pytest.MonkeyPatch) -> None:
