@@ -1626,7 +1626,11 @@ def _build_engine_args(
     # ``model_runner`` field; do not let an opaque ``engine_extras`` entry
     # silently veto or force it per stage.
     if ds is not None:
-        for reserved in ("use_v2_model_runner", "supports_native_mrv2_data_plane"):
+        for reserved in (
+            "use_v2_model_runner",
+            "supports_native_mrv2_data_plane",
+            "supports_duplex_mrv2",
+        ):
             if reserved in ds.engine_extras:
                 raise ValueError(
                     f"stage {ds.stage_id}: {reserved!r} must not be set via engine_extras; "
@@ -1639,6 +1643,7 @@ def _build_engine_args(
     # This flag selects the LLM runner; diffusion stages own their runner.
     engine_args["use_v2_model_runner"] = stage_runner == "v2" and ps.execution_type is not StageExecutionType.DIFFUSION
     engine_args["supports_native_mrv2_data_plane"] = bool(ps.supports_native_mrv2_data_plane)
+    engine_args["supports_duplex_mrv2"] = bool(ps.supports_duplex_mrv2)
     if engine_args["use_v2_model_runner"] and not ps.supports_native_mrv2_data_plane:
         logger.warning(
             "Stage %s (%s) selects model_runner=v2 without declaring "

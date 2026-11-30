@@ -136,6 +136,7 @@ class OmniModelConfig(ModelConfig):
     recompute_preemption: Literal["allow", "fail"] = "allow"
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
+    supports_duplex_mrv2: bool = False
     # Stage-1 active stream slots; 0 keeps legacy chunk-level round-robin.
     active_stream_window: int = 0
     duplex_max_sessions: int = 1

@@ -54,6 +54,11 @@ def test_live_deploy_disables_thinker_speculation(monkeypatch) -> None:
     assert config.live_session_config is not None
     assert stages[0].yaml_engine_args.get("speculative_config") is None
     assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
+    # Live resumable requests cross MRv2 receivers, so every stage keeps the
+    # pipeline's native streaming-session declaration.
+    assert all(stage.yaml_engine_args["supports_duplex_mrv2"] for stage in stages)
+    structured = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=config)
+    assert all(stage.model_config.supports_duplex_mrv2 for stage in structured.stage_configs)
 
 
 def test_duplex_mrv2_rocm_profile_preserves_shared_contract(monkeypatch) -> None:
