@@ -18,9 +18,13 @@ Ordering is asymmetric because the two directions have different primitives. An 
 compute stream after a kernel is faithfully observed by the side stream, so attention completion is
 propagated with ``Event``. HCCL work submitted with ``async_op=True`` is *not* observable that way -- a
 stream event recorded after the submission does not wait for the transfer -- so the communication
-completion is taken from the returned ``Work`` objects with ``wait()``. That blocks the host, not the
-device: the next chunk's collective is already submitted, so the device stays busy while the host
-waits, and attention is enqueued immediately afterwards.
+completion is taken from the returned ``Work`` objects with ``wait()``. On the tested configuration
+(torch_npu 2.10.0.post7, torch 2.10.0, Ascend 910B, one HCCS domain, two ranks), ``wait()`` returns
+after the collective completes and orders later work on the calling stream; whether the host thread
+blocks or yields while waiting is runtime- and configuration-dependent. The pipeline only relies on
+that completion/stream-ordering guarantee, not on host blocking: this chunk's collective has already
+been submitted, so the device has queued work while the caller is inside ``wait()``, and the next
+attention is enqueued immediately afterwards.
 
 All staging buffers and the output are owned by the runner and reused across layers and calls. Reuse is
 safe because each call starts by ordering the side stream behind the compute stream, which already
