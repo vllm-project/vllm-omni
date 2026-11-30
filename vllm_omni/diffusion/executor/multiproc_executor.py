@@ -41,6 +41,7 @@ from vllm_omni.diffusion.sched.request_scheduler import (
     uses_text_encoder_allgather,
 )
 from vllm_omni.diffusion.utils.future_utils import try_set_exception, try_set_result
+from vllm_omni.diffusion.utils.pipeline_utils import validate_custom_pipeline_config
 from vllm_omni.diffusion.worker import WorkerProc
 from vllm_omni.platforms import current_omni_platform
 
@@ -153,6 +154,10 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         self._rpc_wave_id: int = 0
 
         num_workers = cast(int, self.od_config.num_gpus)
+        validate_custom_pipeline_config(
+            getattr(self.od_config, "custom_pipeline_args", None),
+            getattr(self.od_config, "worker_extension_cls", None),
+        )
         self.wake_events = [self._mp_context.Event() for _ in range(num_workers)]
 
         self._broadcast_mq = self._init_broadcast_queue(num_workers)
