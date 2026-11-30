@@ -118,8 +118,10 @@ _NPU_ROPE: dict[str, object] = {"freqs": None, "tables": None}
 def _npu_rope_tables(freqs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     if _NPU_ROPE["freqs"] is freqs:
         return _NPU_ROPE["tables"]  # type: ignore[return-value]
-    cos = torch.real(freqs).float().repeat_interleave(2, dim=-1).unsqueeze(0).unsqueeze(2)
-    sin = torch.imag(freqs).float().repeat_interleave(2, dim=-1).unsqueeze(0).unsqueeze(2)
+    # Interleaved npu_rotary_mul requires [1, tokens, 1, D] tables.
+    table_freqs = freqs.reshape(1, -1, 1, freqs.shape[-1])
+    cos = torch.real(table_freqs).float().repeat_interleave(2, dim=-1)
+    sin = torch.imag(table_freqs).float().repeat_interleave(2, dim=-1)
     tables = (cos, sin)
     _NPU_ROPE["freqs"] = freqs
     _NPU_ROPE["tables"] = tables
@@ -135,8 +137,12 @@ def _apply_qwen_image21_rotary_emb_npu(x: torch.Tensor, freqs: torch.Tensor) -> 
     import torch_npu
 
     rot_cos, rot_sin = _npu_rope_tables(freqs)
-    rotated = torch_npu.npu_rotary_mul(x.float(), rot_cos, rot_sin, rotary_mode="interleave")
-    return rotated.to(dtype=x.dtype)
+    values = x.float()
+    if freqs.ndim == 3:
+        # Fold batch and sequence together so each token uses its own row's frequencies.
+        values = values.reshape(1, -1, *x.shape[2:])
+    rotated = torch_npu.npu_rotary_mul(values, rot_cos, rot_sin, rotary_mode="interleave")
+    return rotated.reshape_as(x).to(dtype=x.dtype)
 
 
 def _apply_qwen_image21_rotary_emb_musa(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
@@ -986,10 +992,10 @@ def _qwen_image21_rope_text_mask(
 ) -> torch.Tensor | None:
     if text_mask is None:
         return None
-    if sp_active or device.type != "cuda":
+    if sp_active or device.type not in ("cuda", "npu"):
         if not bool(text_mask.all()):
             raise ValueError(
-                "Qwen-Image-2.1 mixed-length text padding requires CUDA without sequence parallelism "
+                "Qwen-Image-2.1 mixed-length text padding requires CUDA or NPU without sequence parallelism "
                 "for per-request image RoPE."
             )
         return None
@@ -1069,6 +1075,7 @@ class QwenImage21Transformer2DModel(CachedTransformer):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "transformer",
         cuda_graph_max_decode_graphs: int = 8,
+        cuda_graph_persistent_decode: bool = False,
     ):
         super().__init__()
         self.parallel_config = od_config.parallel_config
@@ -1172,8 +1179,17 @@ class QwenImage21Transformer2DModel(CachedTransformer):
         # on this top-level module rather than on individual blocks; graphs
         # stay eligible only when that hook keeps weights on persistent
         # staging storage (see QwenImage21DecodeGraphManager._offload_reason).
+        # Idle entries are dropped each request by default (#8831 reclaim).
+        # Opt-in retention (cuda_graph_persistent_decode=True, #8586 A2) keeps
+        # them for re-adoption so a repeated key replays without recapture,
+        # trading VRAM for recapture latency. The operator-facing knob
+        # (od_config.cuda_graph_persistent_decode, set via CLI or stage YAML)
+        # overrides the checkpoint-level constructor default when not None.
         self._enforce_eager = bool(od_config.enforce_eager)
         self.enable_cuda_graph_decode = getattr(od_config, "enable_cuda_graph_decode", True) and not self._enforce_eager
+        persistent_decode = getattr(od_config, "cuda_graph_persistent_decode", None)
+        if persistent_decode is None:
+            persistent_decode = cuda_graph_persistent_decode
         # Ascend does not torch.compile this transformer. CUDA graph capture
         # also refuses non-CUDA devices, so a default graph manager still
         # executes eagerly on NPU. NZ eligibility uses this fact directly.
@@ -1184,6 +1200,7 @@ class QwenImage21Transformer2DModel(CachedTransformer):
             QwenImage21DecodeGraphManager(
                 self,
                 max_entries=cuda_graph_max_decode_graphs,
+                persistent_entries=persistent_decode,
                 model_level_offload=resolve_offload_strategy(od_config)
                 in {OffloadStrategy.MODEL_LEVEL, OffloadStrategy.DISTRIBUTED_LAYER_WISE},
             )
