@@ -74,6 +74,11 @@ footprint: the first forward's activations are not included, so a tight fit
 logs a warning and the runtime OOM handling still applies behind it. Set
 `VLLM_OMNI_SKIP_FIT_CHECK=1` to bypass the guard.
 
+The guard compares against dedicated device memory. On WSL2 the driver can
+spill allocations into shared host memory, so a configuration that runs there
+through spilling now raises; size the configuration to the dedicated VRAM or
+set the bypass.
+
 Note that the `--enable-layerwise-offload` / `--enable-cpu-offload` aliases
 select the DiT only. A text encoder larger than the device must be named
 explicitly through `--diffusion-offload-config`, for example

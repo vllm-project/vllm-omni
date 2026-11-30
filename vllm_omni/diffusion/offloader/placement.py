@@ -23,7 +23,7 @@ stays in place behind it.
 from __future__ import annotations
 
 import os
-from typing import Any
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -32,11 +32,12 @@ from vllm.logger import init_logger
 from vllm_omni.diffusion.offloader.config import resolve_offload
 from vllm_omni.platforms import current_omni_platform
 
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
 logger = init_logger(__name__)
 
-# Escape hatch for tests and odd deployments that manage placement themselves.
 SKIP_FIT_CHECK_ENV = "VLLM_OMNI_SKIP_FIT_CHECK"
-# Warn (do not raise) when the weights leave less than this fraction free.
 TIGHT_FIT_RATIO = 0.9
 
 _GIB = float(1 << 30)
@@ -90,7 +91,11 @@ def check_component_fit(
     device: torch.device,
     model: str | None = None,
 ) -> None:
-    """Raise when the weights exceed free device memory; warn when close."""
+    """Raise :class:`ComponentFitError` when the weights exceed free memory.
+
+    Logs a warning instead when fewer than ``1 - TIGHT_FIT_RATIO`` of the free
+    memory would remain, since the first forward's activations are not counted.
+    """
     if weight_bytes > free_bytes:
         raise ComponentFitError(component, weight_bytes, free_bytes, total_bytes, device, model)
     if weight_bytes > TIGHT_FIT_RATIO * free_bytes:
@@ -107,7 +112,7 @@ def check_component_fit(
 def place_component(
     module: nn.Module,
     component: str,
-    od_config: Any,
+    od_config: OmniDiffusionConfig,
     device: torch.device | str,
     *,
     model: str | None = None,
@@ -115,21 +120,20 @@ def place_component(
     """Move a freshly loaded component to its serving device.
 
     Components selected by the offload policy stay where they were loaded
-    (host memory) so their hooks can stream them. Everything else is checked
-    against the device's free memory before the move, so an impossible
-    placement fails with an actionable error instead of a raw OOM.
+    (host memory) so their hooks can stream them; configs without offload
+    fields resolve to "not selected". Everything else is checked against the
+    device's free memory before the move, so an impossible placement fails
+    with an actionable error instead of a raw OOM.
+
+    Returns the module on ``device``, or unchanged when it is selected for
+    offload. Raises :class:`ComponentFitError` when the weights do not fit.
     """
     try:
         selected_for_offload = resolve_offload(od_config).offloads(component)
-    except (TypeError, ValueError, AttributeError):
-        # Configs that do not carry offload fields (unit tests, custom callers).
+    except (TypeError, AttributeError):
         selected_for_offload = False
     if selected_for_offload:
-        logger.info(
-            "place %s: kept on %s (offload selected; hooks stream it)",
-            component,
-            next(module.parameters()).device if any(True for _ in module.parameters()) else "host",
-        )
+        logger.info("place %s: kept on the host for offload streaming", component)
         return module
 
     target = torch.device(device)
