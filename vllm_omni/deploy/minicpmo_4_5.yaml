@@ -196,6 +196,9 @@ platforms:
     stages:
       - stage_id: 0
         kv_cache_memory_bytes: 8589934592
+        hf_overrides:
+          # Replay recurring camera patch grids through SigLIP and the resampler together.
+          vision_cuda_graph: true
         enable_prefix_caching: false
         speculative_config:
           method: ngram
