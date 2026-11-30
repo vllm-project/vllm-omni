@@ -193,6 +193,13 @@ MiniMax-H3 supplies `MiniMaxH3VSAImpl` through `impl_overrides`.
 learned compression gate. Pooling, block-map construction, and tile64 provider
 calls are shared through `attention/ops/block_sparse.py`.
 
+On eight gfx950 GPUs the H3 dense FLASH_ATTN override can schedule AITER's
+grouped BF16 workgroups in (query tile, segment, head) order. It specializes
+only the existing packed-varlen call after Ulysses exchanges sequence rows
+for head shards. Both segments use the original device boundaries. Other
+layouts, unrecognized AITER code objects and cold graph capture fall back to
+the selected FlashAttention implementation.
+
 ## CosyVoice3 Ascend graph region
 
 CosyVoice3 has an opt-in, model-owned NPU graph adapter around the complete

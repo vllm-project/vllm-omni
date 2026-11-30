@@ -22,6 +22,7 @@ from vllm.model_executor.layers.linear import (
 
 from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionBackend,
+    AttentionImpl,
     AttentionMetadata,
     PackedPaddingMetadata,
     VideoTokenLayout,
@@ -29,6 +30,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
 from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate
+from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION
 from vllm_omni.diffusion.layers.activation import SiluAndMul
@@ -41,6 +43,7 @@ from vllm_omni.diffusion.layers.indexed_modulation import (
 from vllm_omni.diffusion.layers.norm import RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbedding
 from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache, PinnedModuleStager
+from vllm_omni.platforms import current_omni_platform
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
 from .ops.fc1_swiglu import fc1_swiglu, fc1_swiglu_supported
@@ -259,6 +262,23 @@ class MiniMaxH3Attention(nn.Module):
         self._prefix = prefix
         from .attention.fastvideo_h3 import MiniMaxH3VSAImpl
 
+        cfg = get_current_diffusion_config_or_none()
+        perm210_sp8 = (
+            current_omni_platform.is_rocm()
+            and not skip_sequence_parallel
+            and self.num_heads == 56
+            and self.head_dim == 128
+            and cfg is not None
+            and cfg.parallel_config.ulysses_degree == 8
+            and cfg.parallel_config.ring_degree == cfg.parallel_config.allgather_degree == 1
+            and cfg.parallel_config.ulysses_mode == "strict"
+        )
+        impl_overrides: dict[str, type[AttentionImpl]] = {"FASTVIDEO_VSA": MiniMaxH3VSAImpl}
+        if perm210_sp8:
+            from .attention.perm210 import MiniMaxH3TileFirstFlashImpl
+
+            impl_overrides["FLASH_ATTN"] = MiniMaxH3TileFirstFlashImpl
+
         self.attention = Attention(
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
@@ -271,7 +291,7 @@ class MiniMaxH3Attention(nn.Module):
             role_category=role_category,
             skip_sequence_parallel=skip_sequence_parallel,
             prefix=prefix,
-            impl_overrides={"FASTVIDEO_VSA": MiniMaxH3VSAImpl},
+            impl_overrides=impl_overrides,
         )
 
     def enable_vsa_gate(self) -> None:
