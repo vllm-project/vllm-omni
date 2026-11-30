@@ -3,18 +3,28 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from vllm.config import ParallelConfig
 
 
 class OmniWorkerMixin:
     """Shared Omni plugin and native KV connector setup for workers."""
 
     model_runner: Any
+    parallel_config: ParallelConfig
 
     def prepare_first_frame_weight_reload(self, has_active_requests: bool) -> bool:
         """Switch future requests to the downstream codec before either copy changes."""
         decoder = getattr(self.model_runner.get_model(), "first_frame_decoder", None)
         if decoder is not None and decoder.delivery_enabled:
+            # Each API frontend can only attest to its own outstanding requests.
+            if self.parallel_config._api_process_count > 1:
+                raise RuntimeError(
+                    "Cannot reload Talker or Code2Wav weights with multiple API frontends "
+                    "while first-frame delivery is active"
+                )
             if has_active_requests:
                 raise RuntimeError("Drain active requests before reloading first-frame decoder weights")
             decoder.release()

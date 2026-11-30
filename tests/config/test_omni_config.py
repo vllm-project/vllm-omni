@@ -11,6 +11,7 @@ from dataclasses import asdict, fields, replace
 from inspect import Parameter, signature
 from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
+from types import SimpleNamespace
 
 import msgspec
 import pytest
@@ -1670,20 +1671,25 @@ def test_qwen3_omni_first_frame_requires_matching_codec(tmp_path, talker_model, 
 
 
 @pytest.mark.parametrize(
-    ("distributed", "opt_in", "talker_replicas", "codec_replicas", "enabled"),
+    ("distributed", "opt_in", "additional_opt_in", "talker_replicas", "codec_replicas", "enabled"),
     [
-        (False, True, 1, 1, True),
-        (True, True, 1, 1, False),
-        (False, False, 1, 1, False),
-        (False, True, 2, 1, False),
-        (False, True, 1, 2, False),
+        (False, True, None, 1, 1, True),
+        (True, True, None, 1, 1, False),
+        (False, False, None, 1, 1, False),
+        (False, "false", True, 1, 1, False),
+        (False, 0, True, 1, 1, False),
+        (False, None, None, 1, 1, False),
+        (False, None, "on", 1, 1, True),
+        (False, True, None, 2, 1, False),
+        (False, True, None, 1, 2, False),
     ],
 )
 def test_first_frame_stage_plans_require_static_membership(
-    distributed, opt_in, talker_replicas, codec_replicas, enabled, monkeypatch
+    distributed, opt_in, additional_opt_in, talker_replicas, codec_replicas, enabled, monkeypatch
 ):
     from vllm_omni.engine import stage_runtime
     from vllm_omni.engine.stage_init_utils import compute_replica_layout, load_omni_transfer_config_for_model
+    from vllm_omni.model_executor.models.qwen3_omni import first_frame_decoder
 
     deploy = str(_DEPLOY_DIR / "qwen3_omni_moe.yaml")
     config = VllmOmniConfig.from_pipeline_config(
@@ -1694,6 +1700,7 @@ def test_first_frame_stage_plans_require_static_membership(
             "stage_2_devices": "0",
             "stage_1_num_replicas": talker_replicas,
             "stage_2_num_replicas": codec_replicas,
+            "stage_1_additional_config": {"talker_first_audio": additional_opt_in},
         },
     )
     params = dict(
@@ -1710,15 +1717,25 @@ def test_first_frame_stage_plans_require_static_membership(
     else:
         runtime = stage_runtime.StageRuntime(**params)
     monkeypatch.setattr(stage_runtime, "build_vllm_config", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(first_frame_decoder, "supports_talker_first_audio", lambda _: True)
+    monkeypatch.setenv("VLLM_OMNI_TALKER_FIRST_AUDIO", "1")
     transfer = load_omni_transfer_config_for_model("/checkpoint", deploy)
-    transfer.connectors[("0", "1")].extra["talker_first_audio"] = opt_in
+    extra = transfer.connectors[("0", "1")].extra
+    if opt_in is None:
+        del extra["talker_first_audio"]
+    else:
+        extra["talker_first_audio"] = opt_in
     plans = runtime._build_logical_stage_init_plans(transfer, *compute_replica_layout(config.stage_configs))
     for stage_id, count in ((1, talker_replicas), (2, codec_replicas)):
         devices = [r.stage_cfg.runtime_config.devices for r in plans[stage_id].replicas]
         assert devices == [str(i) for i in range(count)]
     for replica in plans[1].replicas:
         assert replica.launch_mode == "local"
-        assert replica.stage_connector_spec["extra"]["talker_first_audio"] is enabled
+        worker_config = SimpleNamespace(
+            model_config=SimpleNamespace(stage_connector_config=replica.stage_connector_spec),
+            additional_config=replica.stage_cfg.runtime_config.additional_config,
+        )
+        assert first_frame_decoder.talker_first_audio_enabled(worker_config) is enabled
         assert replica.stage_connector_spec.get("first_frame_codec_stage_id") == (2 if enabled else None)
 
 

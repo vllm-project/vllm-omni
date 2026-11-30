@@ -2094,6 +2094,7 @@ def get_stage_connector_spec(
     if model_arch != "Qwen3OmniMoeForConditionalGeneration" or role != "talker":
         return spec
 
+    from vllm_omni.model_executor.models.common.qwen3_config import parse_bool_config, stage_options
     from vllm_omni.model_executor.models.qwen3_omni.codec_config import first_frame_decoders_match
 
     # The Talker loads code2wav.* from its own checkpoint. A separately
@@ -2115,7 +2116,8 @@ def get_stage_connector_spec(
     ):
         # The local control plane must retire the duplicate decoder before
         # either stage can change its weights independently.
-        if spec.get("extra", {}).get("talker_first_audio") is not False:
+        options = stage_options(spec, stage_config.runtime_config.additional_config)
+        if parse_bool_config(options.get("talker_first_audio")):
             spec["first_frame_codec_stage_id"] = codec.stage_id
         return spec
     spec["extra"] = {**spec.get("extra", {}), "talker_first_audio": False}

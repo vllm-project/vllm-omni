@@ -32,8 +32,11 @@ The Talker and Code2Wav must each have one single-rank replica on the same local
 The launcher also checks that both stages share a weight source,
 download directory, Hugging Face configuration, dtype and codec kernel settings. Externally placed
 Code2Wav workers, deployments with dynamic replica membership and stages configured
-for independent weight updates use Code2Wav for the entire stream. To reload weights in
-either stage while Talker first-frame delivery is active, drain requests first.
+for independent weight updates use Code2Wav for the entire stream. With one API
+frontend, drain requests before reloading weights in either stage. With multiple
+API frontends, each frontend tracks its own requests, so the shared Talker
+rejects reloads of either stage while first-frame delivery is active. Set
+`talker_first_audio: false` at startup if those deployments need weight reloads.
 Preparing the reload releases the Talker's first-frame graphs and switches
 subsequent requests to Code2Wav for the entire stream until restart,
 including when a worker fails to load the new weights. Graph memory estimation includes

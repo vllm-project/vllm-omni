@@ -1363,7 +1363,10 @@ def test_first_audio_marker_requires_accepted_delivery(monkeypatch, accepted, re
         release=MagicMock(),
     )
     if reloaded:
-        worker = SimpleNamespace(model_runner=SimpleNamespace(get_model=lambda: state.model))
+        worker = SimpleNamespace(
+            model_runner=SimpleNamespace(get_model=lambda: state.model),
+            parallel_config=SimpleNamespace(_api_process_count=1),
+        )
         with pytest.raises(RuntimeError, match="Drain active requests"):
             OmniWorkerMixin.prepare_first_frame_weight_reload(worker, True)
         assert state.model.first_frame_decoder.delivery_enabled

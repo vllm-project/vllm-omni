@@ -4047,17 +4047,18 @@ async def test_stage_pool_abort_requests_logs_when_binding_is_missing(caplog) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("targets", "ack", "expected"),
+    ("targets", "codec_stage_id", "ack", "expected"),
     [
-        ([2], [True], [(1, "prepare"), (2, "reload")]),
-        ([1], [True], [(1, "prepare"), (1, "reload")]),
-        (None, [True], [(1, "prepare"), (0, "reload"), (1, "reload"), (2, "reload")]),
-        ([0], [True], [(0, "reload")]),
-        ([0, 2], {"supported": False, "error": "timeout"}, [(1, "prepare")]),
+        ([2], 2, [True], [(1, "prepare"), (2, "reload")]),
+        ([1], 2, [True], [(1, "prepare"), (1, "reload")]),
+        (None, 2, [True], [(1, "prepare"), (0, "reload"), (1, "reload"), (2, "reload")]),
+        ([0], 2, [True], [(0, "reload")]),
+        ([0, 2], 2, {"supported": False, "error": "timeout"}, [(1, "prepare")]),
+        ([2], None, None, [(2, "reload")]),
     ],
 )
 async def test_reload_retires_first_frame_before_mutating_either_stage(
-    orchestrator_factory, targets, ack, expected
+    orchestrator_factory, targets, codec_stage_id, ack, expected
 ) -> None:
     calls = []
 
@@ -4076,7 +4077,7 @@ async def test_reload_retires_first_frame_before_mutating_either_stage(
     for stage_id, client in enumerate(clients):
         client.stage_id = stage_id
     pools = _build_stage_pools([[client] for client in clients])
-    pools[1].first_frame_codec_stage_id = 2
+    pools[1].first_frame_codec_stage_id = codec_stage_id
     fixture = orchestrator_factory([], stage_pools=pools)
     try:
         fixture.request_sync_q.put_nowait(
@@ -4091,6 +4092,47 @@ async def test_reload_retires_first_frame_before_mutating_either_stage(
             assert all(result["supported"] is False and "timeout" in result["error"] for result in msg.results)
     finally:
         await _shutdown_orchestrator(fixture)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("targets", [[1], [2], None])
+async def test_shared_talker_rejects_weight_reload_from_idle_frontend(targets, mocker):
+    from vllm_omni.worker.mixins import OmniWorkerMixin
+
+    decoder = SimpleNamespace(delivery_enabled=True, release=Mock())
+    worker = SimpleNamespace(
+        parallel_config=SimpleNamespace(_api_process_count=2),
+        model_runner=SimpleNamespace(get_model=lambda: SimpleNamespace(first_frame_decoder=decoder)),
+    )
+    clients = [FakeCollectiveRpcStageClient(rpc_result=[None]) for _ in range(3)]
+
+    def talker_rpc(*, method, args, **kwargs):
+        if method == "prepare_first_frame_weight_reload":
+            return [OmniWorkerMixin.prepare_first_frame_weight_reload(worker, *args)]
+        return [None]
+
+    talker_calls = mocker.patch.object(clients[1], "collective_rpc_async", side_effect=talker_rpc)
+
+    def frontend():
+        pools = _build_stage_pools([[client] for client in clients])
+        pools[1].first_frame_codec_stage_id = 2
+        return Orchestrator(asyncio.Queue(), asyncio.Queue(), asyncio.Queue(), pools, async_chunk=True)
+
+    busy, idle = frontend(), frontend()
+    busy.request_states["stream"] = OrchestratorRequestState("stream", final_stage_id=2, upstream_first_audio=True)
+    await idle._handle_collective_rpc(
+        CollectiveRPCRequestMessage(rpc_id="reload", method="reload_weights", stage_ids=targets, args=(), kwargs={})
+    )
+
+    result = await idle.rpc_async_queue.get()
+    assert result.stage_ids == (list(range(3)) if targets is None else targets)
+    assert all(isinstance(r, dict) and r["supported"] is False and "multiple API" in r["error"] for r in result.results)
+    talker_calls.assert_awaited_once_with(
+        method="prepare_first_frame_weight_reload", timeout=None, args=(False,), kwargs={}
+    )
+    assert not clients[0].collective_rpc_calls and not clients[2].collective_rpc_calls
+    assert decoder.delivery_enabled
+    decoder.release.assert_not_called()
 
 
 @pytest.mark.asyncio
