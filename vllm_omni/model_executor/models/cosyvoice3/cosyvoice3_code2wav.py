@@ -375,7 +375,7 @@ class CosyVoice3Code2Wav(nn.Module):
         *,
         n_timesteps: int = 10,
     ) -> list[tuple[torch.Tensor, StreamingHiFTState | None]]:
-        """Batch the flow-matching mel path, then run HiFT per request.
+        """Batch flow matching and decode compatible CUDA HiFT windows together.
 
         Items are grouped by prompt condition shape and finalization state.
         Codec tokens may have different lengths; those are padded within the
@@ -485,6 +485,7 @@ class CosyVoice3Code2Wav(nn.Module):
                     prompt_feat_lens=prompt_feat_lens,
                 )
 
+            hift_groups = {}
             for row, (index, item) in enumerate(group):
                 trim_mel = max(0, int(item.get("token_offset_tokens", 0))) * int(self.token_mel_ratio)
                 valid_tokens = int(token_lens[row].item())
@@ -494,11 +495,49 @@ class CosyVoice3Code2Wav(nn.Module):
                 row_feat = feat[row : row + 1, :, :valid_mel]
                 if trim_mel > 0:
                     row_feat = row_feat[:, :, trim_mel:]
-                results[index] = self._stream_hift_from_feat(
-                    row_feat,
-                    cache_state=item.get("cache_state"),
-                    finalize=finalize,
+                state = item.get("cache_state")
+                if row_feat.device.type != "cuda":
+                    results[index] = self._stream_hift_from_feat(row_feat, cache_state=state, finalize=finalize)
+                    continue
+                # One HiFT call shares its window length and absolute noise offset.
+                # Keep streams with a different history or phase layout separate.
+                mel = state.get("mel") if state else None
+                phase = state.get("phase_acc") if state else None
+                window_key = (
+                    row_feat.shape[-1],
+                    mel.shape[1:] if mel is not None else None,
+                    int(state.get("mel_offset", 0)) if state else 0,
+                    phase.shape[1:] if phase is not None else None,
                 )
+                hift_groups.setdefault(window_key, []).append((index, row_feat, state))
+
+            for rows in hift_groups.values():
+                if len(rows) == 1:
+                    index, row_feat, state = rows[0]
+                    results[index] = self._stream_hift_from_feat(row_feat, cache_state=state, finalize=finalize)
+                    continue
+                states = [state for _, _, state in rows if state]
+                batched_state: StreamingHiFTState | None = None
+                if states:
+                    batched_state = {"mel_offset": int(states[0].get("mel_offset", 0))}
+                    if "mel" in states[0]:
+                        batched_state["mel"] = torch.cat([state["mel"] for state in states])
+                    phases = [phase for state in states if (phase := state.get("phase_acc")) is not None]
+                    if phases:
+                        batched_state["phase_acc"] = torch.cat(phases)
+                speech, updated = self._stream_hift_from_feat(
+                    torch.cat([mel for _, mel, _ in rows]), cache_state=batched_state, finalize=finalize
+                )
+                for row, (index, _, _) in enumerate(rows):
+                    state = None
+                    if updated is not None:
+                        phase = updated.get("phase_acc")
+                        state = {
+                            "mel": updated["mel"][row : row + 1].clone(),
+                            "mel_offset": updated["mel_offset"],
+                            "phase_acc": phase[row : row + 1].clone() if phase is not None else None,
+                        }
+                    results[index] = speech[row : row + 1], state
 
         assert all(result is not None for result in results), "every streaming item must produce exactly one result"
         return cast(list[tuple[torch.Tensor, StreamingHiFTState | None]], results)
