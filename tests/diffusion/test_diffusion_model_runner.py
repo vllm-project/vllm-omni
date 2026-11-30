@@ -918,6 +918,49 @@ def test_execute_stepwise_streaming_returns_chunks_at_boundaries(monkeypatch):
 
 @pytest.mark.core_model
 @pytest.mark.cpu
+def test_execute_stepwise_empty_cache_before_final_handoff(monkeypatch):
+    output = DiffusionOutput(output="final")
+    runner = _make_runner(cache_backend=None, cache_backend_name=None)
+    runner.pipeline = _ChunkStepPipeline([output])
+    runner.od_config.streaming_output = True
+    runner.od_config.step_execution = True
+    runner.od_config.stage_id = 1
+    runner.od_config.additional_config = {"empty_cache_before_stage_end": True}
+
+    calls = []
+    platform = model_runner_module.current_omni_platform
+    monkeypatch.setattr(platform, "empty_cache", lambda: calls.append("release"))
+    monkeypatch.setattr(platform, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(platform, "max_memory_reserved", lambda: 0)
+    monkeypatch.setattr(platform, "max_memory_allocated", lambda: 0)
+    monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+    monkeypatch.setattr(runner, "_maybe_send_stage_payload", lambda _reqs, _outputs: calls.append("send"))
+
+    request = OmniDiffusionRequest(
+        prompt="a prompt",
+        sampling_params=OmniDiffusionSamplingParams(num_inference_steps=2),
+        request_id="req",
+    )
+    scheduler_output = DiffusionSchedulerOutput(
+        step_id=0,
+        finished_req_ids=set(),
+        scheduled_new_reqs=[NewRequestData(request_id=request.request_id, req=request)],
+        scheduled_cached_reqs=CachedRequestData.make_empty(),
+        num_running_reqs=1,
+        num_waiting_reqs=0,
+    )
+    DiffusionModelRunner.execute_stepwise(runner, scheduler_output)
+    assert calls == []
+
+    scheduler_output.step_id = 1
+    scheduler_output.scheduled_new_reqs = []
+    scheduler_output.scheduled_cached_reqs = CachedRequestData(request_ids=[request.request_id])
+    DiffusionModelRunner.execute_stepwise(runner, scheduler_output)
+    assert calls == ["release", "send"]
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_execute_stepwise_prepares_typed_media(monkeypatch):
     runner = _make_runner(cache_backend=None, cache_backend_name=None)
     runner.pipeline = _ChunkStepPipeline([DiffusionOutput(media=_raw_video_media())])
