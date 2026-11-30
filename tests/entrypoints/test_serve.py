@@ -779,8 +779,7 @@ def test_validate_warns_for_omni_diffusion_fields_in_additional_config(mocker: M
             "fake-model",
             "--omni",
             "--additional-config",
-            '{"vae_use_tiling":true,"parallel_config":'
-            '{"vae_patch_parallel_size":2,"ulysses_degree":2}}',
+            '{"vae_use_tiling":true,"parallel_config":{"vae_patch_parallel_size":2,"ulysses_degree":2}}',
         ]
     )
     original_config = args.additional_config.copy()

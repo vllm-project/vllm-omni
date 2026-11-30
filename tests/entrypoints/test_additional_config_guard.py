@@ -38,14 +38,11 @@ def test_reports_top_level_and_parallel_diffusion_fields() -> None:
 
 
 def test_reports_top_level_parallel_field_name() -> None:
-    assert (
-        misplaced_omni_fields(
-            {"vae_patch_parallel_size": 2},
-            top_level_fields=TOP_LEVEL_FIELDS | PARALLEL_FIELDS,
-            parallel_fields=PARALLEL_FIELDS,
-        )
-        == ("vae_patch_parallel_size",)
-    )
+    assert misplaced_omni_fields(
+        {"vae_patch_parallel_size": 2},
+        top_level_fields=TOP_LEVEL_FIELDS | PARALLEL_FIELDS,
+        parallel_fields=PARALLEL_FIELDS,
+    ) == ("vae_patch_parallel_size",)
 
 
 def test_does_not_report_parallel_config_container_itself() -> None:
