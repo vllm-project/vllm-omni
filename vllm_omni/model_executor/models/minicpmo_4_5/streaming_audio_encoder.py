@@ -428,6 +428,7 @@ class StreamingAudioGraphEncoder:
         self._cache = zeros((len(self.encoder.layers), 2, batch, total, self.embed_dim))
         self._mask = zeros((batch, 1, self.unit_length, total))
         self._position_ids = torch.zeros((batch, self.unit_length), dtype=torch.long, device=self.device)
+        self._positions = torch.arange(max(self.max_positions, self.unit_length), device=self.device)
         pool = current_platform.get_global_graph_pool()
         current_stream = torch.cuda.current_stream(self.device)
         for key in itertools.product(self.batch_sizes, self.cache_buckets):
@@ -526,7 +527,7 @@ class StreamingAudioGraphEncoder:
         mask.fill_(0.0)
         if len(group) < batch:
             mask[len(group) :, :, :, :cache_len].fill_(_NEG_INF)
-            position_ids[len(group) :].copy_(torch.arange(self.unit_length, device=self.device))
+            position_ids[len(group) :].copy_(self._positions[: self.unit_length])
         for slot, row in enumerate(group):
             feature = chunks[row.index].features
             feature = (feature[0] if feature.ndim == 3 else feature).to(dtype=self.dtype)
@@ -539,7 +540,7 @@ class StreamingAudioGraphEncoder:
                 mask[slot, :, :, :pad].fill_(_NEG_INF)
             if row.past:
                 cache[:, :, slot, pad:cache_len, :].copy_(row.cache_in.history(row.past))
-            position_ids[slot].copy_(torch.arange(row.past, row.past + self.unit_length, device=self.device))
+            position_ids[slot].copy_(self._positions[row.past : row.past + self.unit_length])
         graph, pooled = self._graphs[(batch, cache_len)]
         graph.replay()
         for slot, row in enumerate(group):
