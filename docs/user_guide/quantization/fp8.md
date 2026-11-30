@@ -33,15 +33,16 @@ vLLM's Marlin kernel. Weights take half the memory, but DiT generation can be
 slower than BF16: Marlin is built for memory-bound GEMMs with few tokens, while
 DiT GEMMs over thousands of image tokens are compute-bound. If speed matters on
 Ampere, compare with [Int8 W8A8](int8.md), which saves the same memory and runs
-on Ampere's INT8 tensor cores. Measured on one A100-SXM4-80GB with
-Qwen-Image-2.1-Turbo (1024×1024, 8 steps, vLLM 0.34.0), peak GPU memory and
-generation time:
+on Ampere's INT8 tensor cores. Measured on one A100-SXM4-80GB at 1024×1024
+with vLLM 0.34.0 (generation time; Boogu-Image quantizes the DiT only):
 
-| Quantization | Peak memory | Generation time |
-| ------------ | ----------- | --------------- |
-| BF16 | ~42 GB | 5.0 s |
-| `fp8` | ~25 GB | 6.0 s |
-| `int8` | ~25 GB | 4.1 s |
+| Model | BF16 | `fp8` | `int8` |
+| ----- | ---- | ----- | ------ |
+| Qwen-Image-2.1-Turbo, 8 steps | 5.0 s | 6.0 s | 4.1 s |
+| Boogu-Image-0.1-Base, 28 steps | 20.4 s | 28.5 s | 14.6 s |
+
+FP8 and Int8 both cut the loaded weights by about 9 GiB on Boogu-Image and
+peak memory from ~42 GB to ~25 GB on Qwen-Image-2.1-Turbo.
 
 ### Online blockwise FP8
 
