@@ -37,7 +37,7 @@ from tests.e2e.online_serving.run_minicpmo_realtime_duplex_multi_session import 
 )
 from tests.helpers.mark import hardware_test
 from vllm_omni.clients.duplex import build_realtime_url, metric_mean
-from vllm_omni.experimental.fullduplex.video_stacking import concat_frames_b64
+from vllm_omni.clients.video_stacking import concat_frames_b64
 
 pytestmark = pytest.mark.omni
 
@@ -966,8 +966,6 @@ async def _run_response_cancel_mid_reply(
     timeout_s: float = 120.0,
 ) -> list[dict[str, object]]:
     """Stream audio, wait for the reply's first output delta, then cancel (#5644 Q2)."""
-    import wave
-
     with wave.open(str(input_wav), "rb") as wav:
         assert wav.getframerate() == 16000 and wav.getnchannels() == 1
         pcm = wav.readframes(wav.getnframes())
@@ -1042,7 +1040,27 @@ async def _run_response_cancel_mid_reply(
         # Drain until the cancelled response completes. Match the captured id so
         # an unrelated response.done cannot satisfy the wait.
         while asyncio.get_event_loop().time() < deadline:
-            raw = await asyncio.wait_for(ws.recv(), timeout=deadline - asyncio.get_event_loop().time())
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=deadline - asyncio.get_event_loop().time())
+            except TimeoutError:
+                recorded_done = next(
+                    (
+                        event
+                        for event in reversed(events)
+                        if event.get("type") == "response.done" and _event_response_id(event) == response_id
+                    ),
+                    None,
+                )
+                if recorded_done is not None:
+                    recorded_status = recorded_done.get("response", recorded_done).get("status")
+                    raise AssertionError(
+                        f"The reply completed before response.cancel took effect: a response.done "
+                        f"with status {recorded_status!r} was already recorded"
+                    ) from None
+                raise AssertionError(
+                    f"No response.done for response {response_id!r} before the deadline; "
+                    f"last recorded event: {events[-1].get('type') if events else None}"
+                ) from None
             event = json.loads(raw)
             events.append(event)
             if event.get("type") == "response.done" and _event_response_id(event) == response_id:
@@ -1070,8 +1088,8 @@ def test_duplex_client_response_cancel(omni_server) -> None:
     The client streams a full utterance, waits for the created response to emit
     its first output delta, then sends response.cancel. The interrupted response
     must complete with status "cancelled", its response.done must carry the id
-    captured from response.created, and the session must stay open until the
-    client closes it.
+    captured from response.created, and the last recorded event is the
+    session.closed that follows the client's own session.close.
     """
     events = asyncio.run(
         _run_response_cancel_mid_reply(
