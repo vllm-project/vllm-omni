@@ -6,6 +6,7 @@ import asyncio
 import torch
 from fastapi import Request
 from fastapi.responses import Response
+from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
 from vllm.entrypoints.generate.base.serving import GenerateBaseServing as OpenAIServing
 from vllm.logger import init_logger
 from vllm.utils import random_uuid
@@ -66,6 +67,10 @@ class OmniOpenAIServingAudioGenerate(OpenAIServing, AudioMixin):
             raise self.engine_client.dead_error
 
         request_id = f"audiogen-{random_uuid()}"
+        if raw_request is not None:
+            # Keep the engine request id on the HTTP request so the engine-error
+            # handler can return it to the client.
+            raw_request.state.request_metadata = RequestResponseMetadata(request_id=request_id)
 
         try:
             default_sr = 44100  # Default sample rate for Stable Audio

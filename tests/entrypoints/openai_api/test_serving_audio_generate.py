@@ -119,7 +119,7 @@ def client(test_app):
     return TestClient(test_app)
 
 
-def _make_api_server_test_app(handler, *, request_id: str = "audio-gen-req-1"):
+def _make_api_server_test_app(handler, *, request_id: str = "audio-gen-req-1", inject_request_id: bool = True):
     app = FastAPI()
     app.state.openai_serving_audio_generate = handler
     app.state.engine_client = SimpleNamespace(
@@ -128,10 +128,12 @@ def _make_api_server_test_app(handler, *, request_id: str = "audio-gen-req-1"):
     )
     app.state.server = SimpleNamespace()
 
-    @app.middleware("http")
-    async def add_request_metadata(request: Request, call_next):
-        request.state.request_metadata = SimpleNamespace(request_id=request_id)
-        return await call_next(request)
+    if inject_request_id:
+
+        @app.middleware("http")
+        async def add_request_metadata(request: Request, call_next):
+            request.state.request_metadata = SimpleNamespace(request_id=request_id)
+            return await call_next(request)
 
     app.add_api_route(
         "/v1/audio/generate",
@@ -685,19 +687,14 @@ class TestErrorHandling:
         failure_in_generator,
         mocker,
     ):
-        if failure_in_generator:
-            engine = _make_engine_client()
+        async def failed_generator(*args, **kwargs):
+            raise exc
+            yield  # unreachable: exercise a failure while consuming the generator
 
-            async def failed_generator(*args, **kwargs):
-                raise exc
-                yield  # unreachable: exercise the real serving layer's error handling
-
-            engine.generate = mocker.MagicMock(side_effect=failed_generator)
-            handler = _make_server(engine_client=engine)
-        else:
-            handler = MagicMock()
-            handler.create_audio_generate = AsyncMock(side_effect=exc)
-        app = _make_api_server_test_app(handler)
+        engine = _make_engine_client()
+        engine.generate = mocker.MagicMock(side_effect=failed_generator if failure_in_generator else exc)
+        handler = _make_server(engine_client=engine)
+        app = _make_api_server_test_app(handler, inject_request_id=False)
 
         with patch.object(serve_errors, "terminate_if_errored") as terminate_mock:
             with TestClient(app) as client:
@@ -705,9 +702,11 @@ class TestErrorHandling:
 
         assert response.status_code == 500
         payload = response.json()
+        captured_request_id = engine.generate.call_args.kwargs["request_id"]
+        assert captured_request_id
         assert payload["error"]["message"] == expected_message
         assert payload["error"]["code"] == 500
-        assert payload["error"]["request_id"] == "audio-gen-req-1"
+        assert payload["error"]["request_id"] == captured_request_id
         assert payload["error"]["error_stage_id"] == expected_stage_id
         terminate_mock.assert_called_once()
 
