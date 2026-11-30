@@ -226,6 +226,9 @@ class _ModelEngineOverrides(TypedDict, total=False):
     media_io_kwargs: dict[str, Any]
     final_output: bool
     active_stream_window: int
+    use_v2_model_runner: bool
+    supports_native_mrv2_data_plane: bool
+    supports_duplex_mrv2: bool
     enable_sleep_mode: bool
     subtalker_sampling_params: dict[str, Any]
     silence_ban_frames: int
@@ -680,6 +683,7 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     duplex_max_sessions: int = Field(default=1, ge=1)
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
+    supports_duplex_mrv2: bool = False
     enable_sleep_mode: bool = False
     default_sampling_params: dict[str, Any] | None = None
     subtalker_sampling_params: dict[str, Any] | None = None
@@ -2420,6 +2424,7 @@ def _build_model_config(
     if "custom_voice_dir" not in kwargs and deploy.custom_voice_dir is not None:
         kwargs["custom_voice_dir"] = _copy_value(deploy.custom_voice_dir)
     kwargs.update(resolve_stage_runner_args(deploy, topology))
+    kwargs.setdefault("supports_duplex_mrv2", topology.supports_duplex_mrv2)
     if "has_sampling_extra_args" not in kwargs:
         kwargs["has_sampling_extra_args"] = bool((default_sampling_params or {}).get("extra_args"))
     if "model_subdir" not in kwargs and topology.model_subdir is not None:

@@ -248,6 +248,11 @@ def test_live_deploy_disables_thinker_speculation(monkeypatch) -> None:
     # duplex profile's Talker speculation, whatever upstream sets it to.
     _, duplex_stages = _resolve_stages(monkeypatch, "cuda", _DEPLOY)
     assert stages[1].yaml_engine_args["speculative_config"] == duplex_stages[1].yaml_engine_args["speculative_config"]
+    # Live resumable requests cross MRv2 receivers, so every stage keeps the
+    # pipeline's native streaming-session declaration.
+    assert all(stage.yaml_engine_args["supports_duplex_mrv2"] for stage in stages)
+    structured = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=config)
+    assert all(stage.model_config.supports_duplex_mrv2 for stage in structured.stage_configs)
 
 
 def test_duplex_rocm_profile_preserves_shared_contract(monkeypatch) -> None:
