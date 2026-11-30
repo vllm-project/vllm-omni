@@ -1329,19 +1329,12 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                     new_state.extra["kv_computed_tokens"] = tuple(
                         seq.num_computed_tokens for seq in sched_new_req.diffusion_kv_metadata.sequences
                     )
-                state_req = copy.copy(sched_new_req.req)
-                state_req.sampling_params = new_state.sampling
-                cfg_kv_collect_func = getattr(self.od_config, "cfg_kv_collect_func", None)
-                if self.kv_transfer_manager is not None and (
-                    self.kv_transfer_manager.config.need_recv_cache
-                    or (cfg_kv_collect_func is not None and getattr(new_state.sampling, "cfg_kv_request_ids", None))
-                ):
-                    # Disabled receive must skip distribution too: broadcasting
-                    # None on world would synchronize otherwise independent PP stages.
-                    # Keep configured receives on followers, which have no local payload yet.
+                if self.kv_transfer_manager is not None:
+                    state_req = copy.copy(sched_new_req.req)
+                    state_req.sampling_params = new_state.sampling
                     self.kv_transfer_manager.receive_multi_kv_cache_distributed(
                         state_req,
-                        cfg_kv_collect_func=cfg_kv_collect_func,
+                        cfg_kv_collect_func=getattr(self.od_config, "cfg_kv_collect_func", None),
                         target_device=self._target_device,
                     )
                 self.state_cache[request_id] = new_state

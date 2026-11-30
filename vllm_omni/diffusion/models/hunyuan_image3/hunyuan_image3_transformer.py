@@ -3,7 +3,7 @@
 
 import inspect
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
@@ -2238,6 +2238,15 @@ class HunyuanImage3Model(nn.Module):
         self.unifiled_cat = UnifiledCat()
         self.post_processor = HunyuanImagePostprocessor()
 
+    def iter_local_decoder_layers(self) -> Iterator[tuple[int, nn.Module]]:
+        """Yield this stage's real decoder layers with their global layer indexes."""
+        start_layer = getattr(self, "start_layer", 0)
+        end_layer = getattr(self, "end_layer", len(self.layers))
+        for layer_idx in range(start_layer, end_layer):
+            layer = self.layers[layer_idx]
+            if not isinstance(layer, PPMissingLayer):
+                yield layer_idx, layer
+
     def _split_qkv_weight(self, qkv: torch.Tensor):
         num_attention_heads = self.config.num_attention_heads
         num_kv_heads = getattr(self.config, "num_key_value_heads", self.config.num_attention_heads)
@@ -3072,21 +3081,11 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
             else None,
         )
 
-    def _iter_local_decoder_layers(self):
-        """Yield decoder layers hosted by this PP stage (skipping PPMissingLayer)."""
-        model = self.model.model
-        layers = model.layers
-        start_layer = getattr(model, "start_layer", 0)
-        end_layer = getattr(model, "end_layer", len(layers))
-        for layer in layers[start_layer:end_layer]:
-            if not isinstance(layer, PPMissingLayer):
-                yield layer
-
     # ==========================================================
     # Keep Negative KV Only
     # ==========================================================
     def _keep_negative_kv_only(self):
-        for layer in self._iter_local_decoder_layers():
+        for _, layer in self.model.model.iter_local_decoder_layers():
             mgr = layer.self_attn.image_attn
             mgr._injected_ar_kv = [mgr._injected_ar_kv[1]]
 
@@ -3172,7 +3171,7 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
 
         # Sampled tokens can extend beyond the prefix actually computed by
         # AR. Every local decoder layer must have KV for the prefix we remove.
-        for layer in self._iter_local_decoder_layers():
+        for _, layer in self.model.model.iter_local_decoder_layers():
             layer_kv = ar_kv_data.get(layer.layer_idx)
             if layer_kv is None or layer_kv.get("key") is None or layer_kv.get("value") is None:
                 raise ValueError(f"AR KV cache is missing key/value tensors for layer {layer.layer_idx}")

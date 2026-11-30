@@ -419,3 +419,91 @@ def test_hunyuan_posts_feedback_only_when_another_step_needs_it(monkeypatch, fir
     if not first_stage:
         assert state.latents.dtype == torch.bfloat16
         torch.testing.assert_close(state.latents, torch.ones_like(latents), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(("start_layer", "end_layer"), [(0, 2), (2, 4)], ids=["pp1", "non-zero-stage"])
+def test_hunyuan_local_decoder_layers_and_step_kv_round_trip(start_layer, end_layer):
+    class _KVLayer(torch.nn.Module):
+        def __init__(self, layer_idx: int) -> None:
+            super().__init__()
+            self.layer_idx = layer_idx
+            self.self_attn = SimpleNamespace(
+                image_attn=SimpleNamespace(
+                    _injected_ar_kv=None,
+                    image_kv_cache_map=None,
+                    image_kv_cache_lens=None,
+                )
+            )
+
+    model = torch.nn.Module.__new__(HunyuanImage3Model)
+    torch.nn.Module.__init__(model)
+    model.start_layer = start_layer
+    model.end_layer = end_layer
+    model.layers = torch.nn.ModuleList(
+        [_KVLayer(idx) if start_layer <= idx < end_layer else PPMissingLayer() for idx in range(4)]
+    )
+
+    local = list(model.iter_local_decoder_layers())
+    assert [idx for idx, _ in local] == list(range(start_layer, end_layer))
+    assert all(layer is model.layers[idx] for idx, layer in local)
+
+    pipeline = torch.nn.Module.__new__(HunyuanImage3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.model = model
+
+    ar_kv = {
+        idx: {
+            "key": torch.full((4, 1, 2), float(idx + 1)),
+            "value": torch.full((4, 1, 2), float(idx + 10)),
+        }
+        for idx in range(start_layer, end_layer)
+    }
+    pipeline.inject_ar_kv_into_layers(ar_kv, positive_reuse_len=3)
+    snapshot = pipeline._snapshot_injected_ar_kv()
+    assert snapshot is not None
+    assert len(snapshot) == 4
+    for idx in range(4):
+        if start_layer <= idx < end_layer:
+            assert snapshot[idx] is not None
+            assert snapshot[idx][0][0].shape == (3, 1, 2)
+            assert model.layers[idx].self_attn.image_attn._injected_ar_kv is None
+        else:
+            assert snapshot[idx] is None
+
+    state = StepRequestState(
+        request_id="req",
+        sampling=OmniDiffusionSamplingParams(),
+        step_index=1,
+        extra={pipeline_module._STEP_AR_KV: snapshot},
+    )
+    pipeline._restore_injected_ar_kv([state], [0], [0])
+    for idx, layer in local:
+        restored = layer.self_attn.image_attn._injected_ar_kv
+        assert restored is not None
+        torch.testing.assert_close(restored[0][0], torch.full((3, 1, 2), float(idx + 1)))
+
+    for idx, layer in local:
+        mgr = layer.self_attn.image_attn
+        mgr.image_kv_cache_map = (
+            torch.full((1, 3, 2), float(idx + 1)),
+            torch.full((1, 3, 2), float(idx + 10)),
+        )
+        mgr.image_kv_cache_lens = torch.tensor([3])
+    pipeline._capture_prompt_kv_cache([state], [0], [0])
+    captured = state.extra[pipeline_module._STEP_PROMPT_KV]
+    assert [idx for idx, entry in enumerate(captured) if entry is not None] == list(range(start_layer, end_layer))
+
+    state.step_index = 1
+    pipeline._restore_prompt_kv_cache([state], [0], [0])
+    for idx, layer in local:
+        mgr = layer.self_attn.image_attn
+        torch.testing.assert_close(mgr.image_kv_cache_map[0], torch.full((1, 3, 2), float(idx + 1)))
+
+    # Missing KV on a real local layer must raise instead of silently skipping.
+    state.extra[pipeline_module._STEP_PROMPT_KV][start_layer] = None
+    with pytest.raises(ValueError, match=f"layer {start_layer}"):
+        pipeline._restore_prompt_kv_cache([state], [0], [0])
+
+    state.extra[pipeline_module._STEP_AR_KV][start_layer] = None
+    with pytest.raises(ValueError, match="AR-KV snapshot is incomplete"):
+        pipeline._restore_injected_ar_kv([state], [0], [0])

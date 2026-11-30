@@ -448,10 +448,16 @@ class BaseScheduler(ABC):
                 sequence_ids.update(request.request_id for request in state.diffusion_kv_requests)
         return sequence_ids
 
-    def native_kv_poll_output(self, *, drain_request_ids: list[str] | None = None) -> DiffusionSchedulerOutput | None:
-        """Poll after compute; cancellation/close may wait for selected loads."""
+    def native_kv_poll_output(
+        self,
+        *,
+        drain_request_ids: list[str] | None = None,
+        drain_all: bool = False,
+    ) -> DiffusionSchedulerOutput | None:
+        """Poll after compute; cancellation/close may wait for selected or all loads."""
         if not self._native_prefetch_enabled or not self._kv_loading_request_ids:
             return None
+        required_ids = list(self._kv_loading_request_ids) if drain_all else (drain_request_ids or [])
         return DiffusionSchedulerOutput(
             step_id=self._step_id,
             scheduled_new_reqs=[],
@@ -459,7 +465,7 @@ class BaseScheduler(ABC):
             finished_req_ids=set(),
             num_running_reqs=len(self._running),
             num_waiting_reqs=len(self._waiting),
-            kv_required_request_ids=self._loading_sequence_ids(drain_request_ids or []),
+            kv_required_request_ids=self._loading_sequence_ids(required_ids),
             kv_poll_only=True,
         )
 
@@ -511,6 +517,10 @@ class BaseScheduler(ABC):
             if state is not None and any(req.request_id in transfer_ids for req in state.diffusion_kv_requests):
                 statuses[request_id] = DiffusionRequestStatus.FINISHED_ERROR
         return self._finish_requests(statuses, {rid: "Timed out receiving diffusion KV" for rid in statuses})
+
+    def has_pending_kv_drains(self) -> bool:
+        """Return whether finished requests are still draining native KV loads."""
+        return bool(self._kv_draining_requests)
 
     def completed_kv_drains(self) -> set[str]:
         return self._kv_draining_requests.keys() - self._kv_loading_request_ids

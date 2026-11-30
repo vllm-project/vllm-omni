@@ -915,7 +915,8 @@ class DiffusionEngine:
                 # on the next iteration. Do not mutate the shared result.
                 del runner_output
 
-            if not sched_output.scheduled_request_ids and getattr(self.scheduler, "_kv_draining_requests", None):
+            has_pending_kv_drains = getattr(self.scheduler, "has_pending_kv_drains", None)
+            if not sched_output.scheduled_request_ids and callable(has_pending_kv_drains) and has_pending_kv_drains():
                 with self._cv:
                     if self._rpc_queue.empty() and self.abort_queue.empty() and not self.stop_event.is_set():
                         self._cv.wait(timeout=0.01)
@@ -1544,11 +1545,16 @@ class DiffusionEngine:
             self._fail_engine(exc)
             raise
 
-    def _poll_native_kv(self, *, drain_request_ids: list[str] | None = None) -> None:
+    def _poll_native_kv(
+        self,
+        *,
+        drain_request_ids: list[str] | None = None,
+        drain_all: bool = False,
+    ) -> None:
         poll = getattr(self.scheduler, "native_kv_poll_output", None)
         if poll is None:
             return
-        output = poll(drain_request_ids=drain_request_ids)
+        output = poll(drain_all=True) if drain_all else poll(drain_request_ids=drain_request_ids)
         if output is not None:
             self._prepare_kv_for_forward(output)
 
@@ -2520,8 +2526,7 @@ class DiffusionEngine:
         else:
             self._loop_started = False
 
-        if getattr(self.scheduler, "_native_prefetch_enabled", False):
-            self._poll_native_kv(drain_request_ids=list(self.scheduler._kv_loading_request_ids))
+        self._poll_native_kv(drain_all=True)
         # A timed-out receive may still own pages even when prefetch is disabled.
         self.executor.shutdown()
         self.scheduler.close()

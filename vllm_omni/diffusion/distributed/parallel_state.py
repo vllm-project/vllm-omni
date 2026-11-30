@@ -298,6 +298,11 @@ def get_expert_parallel_group_ranks() -> list[list[int]]:
 
 
 # PP
+def is_pp_group_initialized() -> bool:
+    """Return whether the pipeline model parallel group has been created."""
+    return _PP is not None
+
+
 def get_pp_group() -> PipelineGroupCoordinator:
     assert _PP is not None, "pipeline model parallel group is not initialized"
     return _PP

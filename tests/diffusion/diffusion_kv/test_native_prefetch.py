@@ -367,11 +367,34 @@ def test_close_retains_draining_pages_until_executor_shutdown_succeeds(monkeypat
     engine.scheduler = scheduler
     engine.executor.shutdown.side_effect = [RuntimeError("worker shutdown failed"), None]
 
+    assert scheduler.has_pending_kv_drains()
     with pytest.raises(RuntimeError, match="worker shutdown failed"):
         engine.close()
     assert manager.has_request("A")
     engine.close()
     assert not manager.has_request("A")
+    assert not scheduler.has_pending_kv_drains()
+
+
+def test_close_drains_all_native_prefetch_loads_via_public_poll(monkeypatch):
+    scheduler, _ = _scheduler(monkeypatch, native_prefetch=True)
+    for rid in ("A", "B"):
+        scheduler.add_request(_request(rid))
+    scheduler.schedule()
+    engine = _make_engine()
+    engine.scheduler = scheduler
+    engine.abort_queue = SimpleNamespace(empty=lambda: True)
+    seen_required: list[set[str] | None] = []
+
+    def prepare(output):
+        seen_required.append(output.kv_required_request_ids)
+        return _completed("A/0", "A/1", "B/0", "B/1")
+
+    engine.executor.prepare_kv_for_forward = prepare
+    engine.close()
+    assert seen_required == [{"A/0", "A/1", "B/0", "B/1"}]
+    assert not scheduler._diffusion_kv_manager
+    engine.executor.shutdown.assert_called_once()
 
 
 def test_scheduler_prefetches_one_waiting_request_and_reuses_allocation(monkeypatch):
