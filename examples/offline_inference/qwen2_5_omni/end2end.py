@@ -330,6 +330,7 @@ def main(args):
     args.quantization_config = quantization_config
     # ``vars(args)`` forwards the parsed profiler_config to Omni.
     omni_kwargs = vars(args).copy()
+    output_dir = omni_kwargs.pop("output_dir", None) or args.output_wav
     # Override CLI --model with the derived model_name.
     omni_kwargs["model"] = model_name
     omni = Omni(**omni_kwargs)
@@ -388,8 +389,6 @@ def main(args):
         omni.start_profile(stages=[0])
     omni_generator = omni.generate(prompts, sampling_params_list, py_generator=args.py_generator)
 
-    # Determine output directory: prefer --output-dir; fallback to --output-wav
-    output_dir = args.output_dir if getattr(args, "output_dir", None) else args.output_wav
     os.makedirs(output_dir, exist_ok=True)
 
     total_requests = len(prompts)
@@ -481,9 +480,13 @@ def parse_args():
     )
     add_profiler_config_arg(parser)
     parser.add_argument(
+        "--output-dir",
+        help="Directory for generated text and WAV files. Takes precedence over --output-wav.",
+    )
+    parser.add_argument(
         "--output-wav",
         default="output_audio",
-        help="[Deprecated] Output wav directory (use --output-dir).",
+        help="[Deprecated] Output directory when --output-dir is omitted.",
     )
     parser.add_argument(
         "--num-prompts",
