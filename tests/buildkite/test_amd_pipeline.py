@@ -1507,10 +1507,11 @@ def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
 
 
 @pytest.mark.parametrize(
-    ("label", "argv"),
+    ("label", "expected_grade", "argv"),
     [
         (
             "Omni Full-Model Additions · 1-GPU",
+            "Blocking",
             [
                 "tests/e2e/offline_inference/test_qwen3_omni_colocate_async.py",
                 "13",
@@ -1522,6 +1523,7 @@ def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
         ),
         (
             "TTS Full-Model Additions · 1-GPU",
+            "NonBlocking",
             [
                 "tests/e2e/offline_inference/test_yue2.py",
                 "13",
@@ -1533,11 +1535,11 @@ def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
         ),
     ],
 )
-def test_cuda_function_gap_nightly_jobs_are_nonblocking_burn_in(label: str, argv: list[str]) -> None:
+def test_cuda_function_gap_nightly_jobs(label: str, expected_grade: str, argv: list[str]) -> None:
     step = _find_step(label, AMD_NIGHTLY_PIPELINE)
 
     assert step["agent_pool"] == "mi300_1"
-    assert step["grade"] == "NonBlocking"
+    assert step["grade"] == expected_grade
     assert step["timeout_in_minutes"] == 150
     assert step["env"]["ROCM_E2E_TIMEOUT_MINUTES"] == "135"
     assert step["retry"] == {"automatic": [{"exit_status": 134, "limit": 1}]}
