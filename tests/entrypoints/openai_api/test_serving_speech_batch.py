@@ -207,7 +207,7 @@ class TestSpeechBatchE2E:
     @pytest.mark.tts
     @hardware_test(res={"cuda": "L4"}, num_cards=1)
     @pytest.mark.parametrize("omni_server", default_server_params, indirect=True)
-    def test_batch_whisper_transcription(self, omni_server) -> None:
+    def test_batch_whisper_transcription(self, omni_server, run_level) -> None:
         """Whisper transcription of batch output matches input text."""
         input_text = "Good morning, welcome to the speech synthesis test."
         items = [{"input": input_text}]
@@ -224,19 +224,20 @@ class TestSpeechBatchE2E:
         audio_bytes = base64.b64decode(data["results"][0]["audio_data"])
         assert verify_wav_bytes(audio_bytes)
 
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-            f.write(audio_bytes)
-            wav_path = f.name
+        if run_level in ["advanced_model", "full_model"]:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+                f.write(audio_bytes)
+                wav_path = f.name
 
-        try:
-            transcript = convert_audio_file_to_text(wav_path)
-            print(f"Whisper transcript: {transcript}")
-            assert len(transcript.strip()) > 0, "Empty transcript — likely silence"
-            similarity = cosine_similarity_text(transcript.lower(), input_text.lower())
-            print(f"Cosine similarity: {similarity:.3f}")
-            assert similarity > 0.7, f"Transcript mismatch: similarity={similarity:.2f}, transcript='{transcript}'"
-        finally:
-            os.unlink(wav_path)
+            try:
+                transcript = convert_audio_file_to_text(wav_path)
+                print(f"Whisper transcript: {transcript}")
+                assert len(transcript.strip()) > 0, "Empty transcript — likely silence"
+                similarity = cosine_similarity_text(transcript.lower(), input_text.lower())
+                print(f"Cosine similarity: {similarity:.3f}")
+                assert similarity > 0.7, f"Transcript mismatch: similarity={similarity:.2f}, transcript='{transcript}'"
+            finally:
+                os.unlink(wav_path)
 
     @pytest.mark.advanced_model
     @pytest.mark.tts

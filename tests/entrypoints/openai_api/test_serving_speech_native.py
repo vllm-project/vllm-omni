@@ -19,6 +19,7 @@ from tokenizers import AddedToken, Regex, Tokenizer, decoders, normalizers, pre_
 from tokenizers.models import BPE
 from transformers import PreTrainedTokenizerFast
 from transformers.models.qwen2.tokenization_qwen2 import PRETOKENIZE_REGEX
+from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.sampling_params import SamplingParams
 
 from vllm_omni.entrypoints.openai import serving_speech_stream as stream_module
@@ -69,6 +70,7 @@ def native_app(text_tokenizer, mocker):
     server._tts_executor = None
     server._max_instructions_length = 512
     server.uploaded_speakers = {}
+    server.request_logger = RequestLogger(max_log_len=None)
     mocker.patch.object(server, "_refresh_uploaded_speakers")
     mocker.patch.object(server, "_get_available_speakers", return_value={"vivian"})
     mocker.patch.object(server, "_voice_created_at", return_value=0)
@@ -521,7 +523,10 @@ def test_native_completed_utterance_idle_uses_normal_session_timeout(native_app,
         client.portal.call(engine.drain_gate.set)
         events, _ = _finish_utterance(ws)
         assert not events[-2]["error"]
-        assert ws.receive_json() == {"type": "error", "message": "Idle timeout: no message received"}
+        assert ws.receive_json() == {
+            "type": "error",
+            "message": f"Idle timeout: no message received for the last {native_app.handler._idle_timeout} seconds",
+        }
     failure.assert_not_called()
     assert len(engine.submissions) == 1
     assert not engine.active and not engine.cancelled
@@ -1280,7 +1285,10 @@ def test_incremental_open_input_idle_uses_normal_session_timeout(native_app, tex
         if text == "Hello ":
             assert ws.receive_json()["type"] == "audio.start"
             assert ws.receive_bytes()
-        assert ws.receive_json() == {"type": "error", "message": "Idle timeout: no message received"}
+        assert ws.receive_json() == {
+            "type": "error",
+            "message": f"Idle timeout: no message received for the last {native_app.handler._idle_timeout} seconds",
+        }
     assert len(native_app.engine.submissions) == len(native_app.engine.cancelled) == int(text == "Hello ")
     assert not native_app.engine.active
 
