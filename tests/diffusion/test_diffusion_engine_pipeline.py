@@ -49,7 +49,7 @@ class _PipelineExecutor:
 
 
 @contextlib.contextmanager
-def _running_engine(*, max_concurrent_batches: int = 2, max_num_seqs: int = 1):
+def _running_engine(*, max_concurrent_batches: int = 2, max_num_seqs: int = 1, scheduler: StepScheduler | None = None):
     engine = DiffusionEngine.__new__(DiffusionEngine)
     engine.od_config = OmniDiffusionConfig(
         model="test",
@@ -57,11 +57,14 @@ def _running_engine(*, max_concurrent_batches: int = 2, max_num_seqs: int = 1):
         max_concurrent_batches=max_concurrent_batches,
         streaming_output=False,
         parallel_config={"pipeline_parallel_size": 2},
-        diffusion_kv_mode=DiffusionKVCacheMode.DENSE_LEGACY,
+        diffusion_kv_mode=scheduler.od_config.diffusion_kv_mode if scheduler else DiffusionKVCacheMode.DENSE_LEGACY,
+        diffusion_kv_max_rows_per_request=2 if scheduler else None,
     )
     engine.executor = _PipelineExecutor()
-    engine.scheduler = StepScheduler()
-    engine.scheduler.initialize(engine.od_config)
+    if scheduler is None:
+        scheduler = StepScheduler()
+        scheduler.initialize(engine.od_config)
+    engine.scheduler = scheduler
     engine.execution_mode = DiffusionExecutionMode.STEP_BATCH
     engine._pipeline_async_enabled = True
     engine._init_runtime_state()
