@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Real sparse MiniMax H3 execution with Ulysses and CPU offloading."""
 
+import json
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -267,3 +268,110 @@ def test_sparse_ulysses_offloading(tmp_path, offload_mode):
     if current_omni_platform.get_device_count() < 2:
         pytest.skip("Requires two Hopper GPUs")
     torch.multiprocessing.spawn(_worker, args=(offload_mode, f"file://{tmp_path / 'rendezvous'}"), nprocs=2)
+
+
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@torch.inference_mode()
+def test_minimax_sparse_recipe_constructs_model_and_dispatches(monkeypatch):
+    from pathlib import Path
+
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers import linear
+
+    from tests.helpers.block_sparse import selected_attention_reference
+    from vllm_omni.diffusion.attention import layer as layer_mod
+    from vllm_omni.diffusion.attention.block_sparse import BlockSparseAttention, BlockSparseBackend
+    from vllm_omni.diffusion.attention.parallel.base import NoParallelAttention
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import AttentionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as transformer
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import _attention_isolates_packed_requests
+
+    monkeypatch.setattr(linear, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(linear, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(transformer, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(layer_mod, "build_parallel_attention_strategy", lambda **kwargs: NoParallelAttention())
+    recipe = json.loads(
+        (Path(__file__).resolve().parents[4] / "recipes/attention/minimax-h3-fa4-subblock.json").read_text()
+    )
+    cfg = SimpleNamespace(
+        tf_model_config={
+            "num_layers": 1,
+            "token_refiner_num_layers": 1,
+            "hidden_size": 256,
+            "num_attention_heads": 2,
+            "attention_head_dim": 128,
+            "ffn_hidden_size": 512,
+            "latents_dim": 2,
+            "audio_latents_dim": 2,
+            "patch_size": (1, 1, 1),
+            "text_dim": 256,
+            "timestep_input_dim": 32,
+            "time_embed_hidden_size": 64,
+            "time_embed_dim": 128,
+            "adaln_out_features": 18 * 256,
+            "final_adaln_out_features": 2 * 256,
+            "rope_inv_freq_len": 16,
+        },
+        diffusion_attention_config=AttentionConfig(**recipe),
+        parallel_config=SimpleNamespace(ring_degree=1, ulysses_degree=1),
+        dtype=torch.bfloat16,
+        diffusion_kv_cache_dtype=None,
+        diffusion_kv_cache_skip_step_indices=None,
+        diffusion_kv_cache_skip_layer_indices=None,
+    )
+    with set_current_diffusion_config(cfg):
+        model = transformer.MiniMaxH3DiTModel(cfg).to(device="cuda")
+    # Real model construction and projections, with initialized tiny weights;
+    # no checkpoint, kernel substitute or hand-assigned attention role.
+    for weight in model.parameters():
+        weight.fill_(1) if weight.ndim == 1 else weight.normal_(std=0.02)
+    dit = model.blocks[0].attn
+    refiner = model.token_refiner.blocks[0].attn
+    assert dit.attention.role == "minimax_h3.dit" and dit.attention.role_category == "self"
+    assert refiner.attention.role == "minimax_h3.token_refiner" and refiner.attention.role_category == "self"
+    assert isinstance(dit.attention.attention, BlockSparseAttention)
+    assert dit.attention.attn_backend is BlockSparseBackend
+    assert not isinstance(refiner.attention.attention, BlockSparseAttention)
+    assert refiner.attention.attn_backend.get_name() == "FLASH_ATTN"
+    assert not _attention_isolates_packed_requests(dit.attention)
+    calls = []
+    real_length = 1089
+
+    def check_sparse_dispatch(layer, args, output):
+        q, k, v, metadata = args
+        calls.append(layer.role)
+        assert metadata.attn_mask is None
+        assert metadata.packed_padding.q_length == metadata.packed_padding.kv_length == real_length
+        assert metadata.extra["cu_seqlens_q"].shape == (3,)
+        assert metadata.extra["protected_kv_prefix"] == 0
+        impl = layer.attention
+        real = (q[:, :real_length], k[:, :real_length], v[:, :real_length])
+        selection = impl.selector.select(real[0], real[1], impl.scale, 0)
+        assert selection.indices.shape[-1] < (real_length + 63) // 64
+        reference = selected_attention_reference(*real, selection, impl.scale, impl.block_size)
+        torch.testing.assert_close(output[:, :real_length].float(), reference, atol=0.004, rtol=0.02)
+        assert torch.count_nonzero(output[:, real_length:]) == 0 and output.is_contiguous()
+
+    dit.attention.register_forward_hook(check_sparse_dispatch)
+    refiner.attention.register_forward_hook(lambda layer, args, output: calls.append(layer.role))
+    text = torch.randn(97, 256, device="cuda", dtype=cfg.dtype)
+    refined = model.token_refiner(
+        text,
+        cu_seqlens=torch.tensor([0, 97], device=text.device, dtype=torch.int32),
+        max_seqlen=97,
+    )
+    assert refined.shape == text.shape and calls == ["minimax_h3.token_refiner"]
+    hidden = torch.randn(1152, 256, device="cuda", dtype=cfg.dtype)
+    hidden[real_length:] = float("nan")
+    cu = torch.tensor([0, real_length, hidden.shape[0]], device=hidden.device, dtype=torch.int32)
+    calls.clear()
+    actual = dit(hidden, rope_table=None, cu_seqlens=cu, max_seqlen=real_length)
+    assert calls == ["minimax_h3.dit"] and actual.shape == hidden.shape
+    hidden[real_length:] = 10000
+    repeated = dit(hidden, rope_table=None, cu_seqlens=cu, max_seqlen=real_length)
+    torch.testing.assert_close(repeated[:real_length], actual[:real_length], atol=0, rtol=0)
+    with pytest.raises(ValueError, match="does not isolate multi-document"):
+        dit(hidden, rope_table=None, cu_seqlens=cu, max_seqlen=real_length, num_requests=2)
