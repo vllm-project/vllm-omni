@@ -21,5 +21,23 @@ live_session_config:
 
 stages:
   - stage_id: 0
+    # Live requests force every Thinker token through the per-session Live
+    # logits processor. Its turn and history state cannot be rolled back when
+    # a speculative draft is rejected. Model Runner V1 disabled speculation
+    # for non-argmax-invariant processors; MRv2 has no per-request switch, so
+    # opt this deployment out. Stage 1 keeps its K-step ngram layout.
+    speculative_config: null
     # A session trims its oldest units when it reaches this context.
     max_model_len: 16384
+
+platforms:
+  # Both platform profiles re-apply the base Thinker ngram config after the
+  # top-level stage override above, so clear it there as well.
+  cuda:
+    stages:
+      - stage_id: 0
+        speculative_config: null
+  npu:
+    stages:
+      - stage_id: 0
+        speculative_config: null

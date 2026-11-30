@@ -49,6 +49,13 @@ def test_duplex_mrv2_cuda_profile(monkeypatch) -> None:
     assert stages[1].yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
 
 
+def test_live_deploy_disables_thinker_speculation(monkeypatch) -> None:
+    config, stages = _resolve_stages(monkeypatch, "cuda", "minicpmo_4_5_live.yaml")
+    assert config.live_session_config is not None
+    assert stages[0].yaml_engine_args.get("speculative_config") is None
+    assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
+
+
 def test_duplex_mrv2_rocm_profile_preserves_shared_contract(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "rocm")
     assert config.model_runner == "v2"
