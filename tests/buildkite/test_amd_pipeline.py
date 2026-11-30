@@ -5131,7 +5131,6 @@ def test_nightly_smokes_promotion_execution_guard(
     tmp_path: Path, label: str, count: int, name: str, artifact_env: str, command_fragment: str, scenario: str
 ) -> None:
     assert _find_step(label, AMD_NIGHTLY_PIPELINE)["grade"] == "Blocking"
-    # LingBot has a step timeout instead of an inner timeout command.
     pytest_status = 1 if scenario == "pytest-failure" else 124 if scenario == "timeout" else 0
     timeout_status = 124 if scenario == "timeout" else None
     tests = 0 if scenario == "zero-tests" else count + int(scenario == "wrong-count")
