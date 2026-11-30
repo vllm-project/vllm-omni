@@ -246,13 +246,10 @@ class Wino23Conv:
     channels (see :func:`supports`). The grid is persistent: ``nslots`` (at most the number of
     work units) slots of 4 CTAs each walk the units ``slot, slot + nslots, ...``, one unit
     being 4 CTA blocks of 8 rows x 32 px. ``in_half`` / ``out_half``: the input / output
-    element type is fp16 instead of bf16. ``pdl``: launch with programmatic dependent launch
-    (the prologue overlaps the previous kernel's tail; every role that touches global memory
-    waits for the previous grid); without it the kernel has no grid-dependency waits."""
+    element type is fp16 instead of bf16."""
 
-    def __init__(self, n_img, h, w, cin, cout, nslots, in_half=False, out_half=False, pdl=False):
+    def __init__(self, n_img, h, w, cin, cout, nslots, in_half=False, out_half=False):
         assert supports(cin, cout, h, w)
-        self.pdl = pdl
         # trace-time constants: the input (bf16/fp16) and output element types
         self.in_dtype = cutlass.Float16 if in_half else cutlass.BFloat16
         self.out_dtype = cutlass.Float16 if out_half else cutlass.BFloat16
@@ -394,7 +391,6 @@ class Wino23Conv:
             fallback_cluster=(2, 1, 1),
             smem_merge_branch_allocs=True,
             min_blocks_per_mp=1,
-            use_pdl=self.pdl,
             stream=stream,
         )
 
@@ -708,10 +704,6 @@ class Wino23Conv:
     @cute.jit
     def _u_producer(self, u_pipe, u_loads, u_half_loads, mcast_mask, slot, rot):
         cute.arch.setmaxregister_decrease(56)
-        # Under programmatic dependent launch every role that touches global memory waits for
-        # the previous grid first (the wait is per thread).
-        if cutlass.const_expr(self.pdl):
-            cute.arch.griddepcontrol_wait()
         state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, NUM_U_STAGE)
         unit = slot
         while unit < self.nunit:
@@ -784,8 +776,6 @@ class Wino23Conv:
     @cute.jit
     def _x_producer(self, x_pipe, tma_atom_x, mX, sRaw, slot, cta_in_slot, rot):
         cute.arch.setmaxregister_decrease(56)
-        if cutlass.const_expr(self.pdl):
-            cute.arch.griddepcontrol_wait()  # x is written by the previous grid
         state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, NUM_RAW_STAGE)
         unit = slot
         while unit < self.nunit:
@@ -1375,8 +1365,6 @@ class Wino23Conv:
         with cute.arch.elect_one():
             acc_b_free_pipe.producer_commit(b_free_state)
         b_free_state.advance()
-        if cutlass.const_expr(self.pdl):
-            cute.arch.griddepcontrol_wait()  # y may still be read by the previous grid
         unit = slot
         while unit < self.nunit:
             acc_state, a_final_state, lo_state, hi_state, b_free_state = self._epilogue_block(
@@ -1407,7 +1395,6 @@ def _wt_kernel(mW: cute.Tensor, mU: cute.Tensor):
     # mW: (Cout, Cin*9) bf16 with (c, r, s) innermost; mU: (12, Cin, Cout) fp16 with row
     # l = pass*6 + jj*3 + r (pass 0: coords 1, 2; pass 1: coords 0, 3), Cout contiguous.
     # One block = 16 Cout x 16 Cin staged via SMEM so weight reads and U writes are coalesced.
-    cute.arch.griddepcontrol_launch_dependents()
     bx, by, _ = cute.arch.block_idx()
     tidx, _, _ = cute.arch.thread_idx()
     k0 = bx * FILTER_TILE

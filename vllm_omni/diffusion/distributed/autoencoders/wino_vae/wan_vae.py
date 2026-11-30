@@ -191,15 +191,6 @@ class WanVAEConfig:
         kwargs = {key: value for key, value in config_dict.items() if key in valid_names}
         return cls(**kwargs)
 
-    @property
-    def public_video_channels(self) -> int:
-        if self.patch_size is None:
-            return self.in_channels
-        patch_area = self.patch_size * self.patch_size
-        if self.in_channels % patch_area != 0:
-            raise ValueError(f"in_channels={self.in_channels} is not divisible by patch_size^2={patch_area}")
-        return self.in_channels // patch_area
-
 
 class AvgDown3D(nn.Module):
     def __init__(self, in_channels: int, out_channels: int, factor_t: int, factor_s: int = 1):
