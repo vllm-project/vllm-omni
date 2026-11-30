@@ -51,7 +51,7 @@ class DiffusionModelMetadata:
 
     def default_attention_backend(self, capability_major: int | None) -> str | None:
         """This model's default attention backend on a CUDA device of ``capability_major``, if it has one."""
-        return dict(self.default_attention_backends).get(capability_major)
+        return None if capability_major is None else dict(self.default_attention_backends).get(capability_major)
 
 
 # ``extra_args`` keys that only name a request (the video API's job-id tag for
@@ -112,6 +112,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=BOOGU_IMAGE_MAX_INPUT_IMAGES,
     ),
+    "DuoCodecPipeline": DiffusionModelMetadata(final_output_type="video"),
     "MiniMaxH3Pipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=9,
