@@ -64,7 +64,7 @@ def _counting(cls: type, name: str):
         setattr(cls, name, original)
 
 
-def main() -> None:
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", required=True)
     parser.add_argument("--subfolder", default="vae")
@@ -76,11 +76,115 @@ def main() -> None:
     parser.add_argument("--warmup", type=nonnegative_int, default=2)
     parser.add_argument("--iters", type=positive_int, default=5)
     parser.add_argument("--seed", type=int, default=0)
-    args = parser.parse_args()
+    return parser.parse_args()
 
+
+def build_levels(
+    base: DistributedAutoencoderKLWan, op: str, split: str, world: int
+) -> dict[str, DistributedAutoencoderKLWan]:
+    """One spatially sharded VAE per level, each a copy of ``base`` with the level installed through the registry
+    for ``op``'s component only. Stops every rank when wino did not install (the ranks agree on the install)."""
+    key = "vae_fast_path" if op == "decode" else "vae_encode_fast_path"
+    other = "vae_encode_fast_path" if op == "decode" else "vae_fast_path"
+    vaes = {}
+    for level in LEVELS:
+        vae = copy.deepcopy(base)
+        vae.init_distributed()
+        vae.set_parallel_size(world, mode=f"spatial_shard_{split}")
+        pipeline = torch.nn.Module()
+        pipeline.vae = vae
+        vfp.apply_vae_fast_paths(
+            pipeline, OmniDiffusionConfig(**{key: level, other: "off"}), platform=current_omni_platform
+        )
+        vaes[level] = vae
+    component = "decoder" if op == "decode" else "encoder"
+    if not wino_entry.is_wino_installed(vaes["wino"], component):
+        raise SystemExit(f"wino is not installed on the {component} (see the warning above); no wino row to measure")
+    return vaes
+
+
+def first_outputs(vaes: dict[str, DistributedAutoencoderKLWan], op: str, x: torch.Tensor) -> dict[str, torch.Tensor]:
+    """Each level's output (on the CPU). Stops every rank when the wino call did not go through the sharded WinoVae
+    (same shapes on every rank, so the same route), so the wino row cannot measure the reference path."""
+    outputs = {}
+    with torch.inference_mode():
+        for level, vae in vaes.items():
+            if level != "wino":
+                outputs[level] = run_fn(vae, op, x)().float().cpu()
+                continue
+            with _counting(WinoVaeSharding, op) as sharded:
+                outputs[level] = run_fn(vae, op, x)().float().cpu()
+            if not sharded:
+                raise SystemExit(
+                    f"the sharded WinoVae did not serve this {op} (the shape takes the reference "
+                    "spatial-shard path); the wino row would measure the reference"
+                )
+    return outputs
+
+
+def timed_rounds(
+    vaes: dict[str, DistributedAutoencoderKLWan], op: str, x: torch.Tensor, warmup: int, iters: int, device
+) -> tuple[dict[str, list[float]], dict[str, float]]:
+    """Rank 0's GPU spans (us) per level over ``iters`` rounds after ``warmup`` (the levels alternate which goes
+    first; L2 flushed and a barrier before every call), then each level's call peak (GiB)."""
+    l2 = torch.empty(128 * 1024 * 1024 // 4, dtype=torch.float32, device=device)
+    spans: dict[str, list[float]] = {level: [] for level in LEVELS}
+    peaks = {}
+    with torch.inference_mode():
+        for r in range(warmup + iters):
+            for level in LEVELS[r % 2 :] + LEVELS[: r % 2]:
+                flush_l2(l2)
+                dist.barrier()
+                span = span_us(run_fn(vaes[level], op, x))
+                if r >= warmup:
+                    spans[level].append(span)
+        for level in LEVELS:
+            dist.barrier()
+            peaks[level] = call_peak_gib(run_fn(vaes[level], op, x), device)
+    return spans, peaks
+
+
+def report(
+    args: argparse.Namespace,
+    world: int,
+    device: torch.device,
+    vaes: dict[str, DistributedAutoencoderKLWan],
+    x_cpu: torch.Tensor,
+    outputs: dict[str, torch.Tensor],
+    spans: dict[str, list[float]],
+    peaks: dict[str, float],
+) -> None:
+    """Rank 0: accuracy against a fresh fp32 load (the levels' VAEs move to the CPU), then the table."""
+    env = environment(args.model, args.subfolder)
+    reference = DistributedAutoencoderKLWan.from_pretrained(
+        args.model, subfolder=args.subfolder, torch_dtype=torch.float32
+    ).to(device)
+    for vae in vaes.values():
+        vae.to("cpu")
+    with torch.inference_mode():
+        expected = run_fn(reference.eval(), args.op, x_cpu.to(device, torch.float32))().float().cpu()
+    print(
+        f"\n{args.op} {size_text(args.size)} {args.frames} frames, {world}x {torch.cuda.get_device_name(device)}, "
+        f"spatial_shard_{args.split}, bf16, {args.iters} timed rounds, profiler GPU span on rank 0"
+    )
+    print("  " + ", ".join(f"{k} {v}" for k, v in env.items()))
+    base_ms = statistics.median(spans[LEVELS[0]])
+    for level in LEVELS:
+        med = statistics.median(spans[level])
+        acc = metrics(outputs[level], expected)
+        lo, hi = min(spans[level]) / 1e3, max(spans[level]) / 1e3
+        print(
+            f"{level:14} {med / 1e3:9.1f} ms  (min {lo:.1f}, max {hi:.1f})  {base_ms / med:5.2f}x  "
+            f"peak {peaks[level]:.2f} GiB  rel L2 fp32 {acc['rel_l2']:.2e}  PSNR {acc['psnr_db']:.1f} dB"
+        )
+
+
+def main() -> None:
+    args = parse_args()
     world, rank = int(os.environ["WORLD_SIZE"]), int(os.environ["RANK"])
-    torch.accelerator.set_device_index(int(os.environ.get("LOCAL_RANK", rank)))
-    init_distributed_environment(world_size=world, rank=rank, local_rank=int(os.environ.get("LOCAL_RANK", rank)))
+    local_rank = int(os.environ.get("LOCAL_RANK", rank))
+    torch.accelerator.set_device_index(local_rank)
+    init_distributed_environment(world_size=world, rank=rank, local_rank=local_rank)
     initialize_model_parallel(sequence_parallel_size=world, ulysses_degree=world)
     device = torch.device("cuda", torch.accelerator.current_device_index())
 
@@ -90,77 +194,13 @@ def main() -> None:
     base = base.to(device).eval().requires_grad_(False)
     x_cpu = make_input(base, args)
     x = x_cpu.to(device, torch.bfloat16)
-    vaes = {}
-    for level in LEVELS:
-        vae = copy.deepcopy(base)
-        vae.init_distributed()
-        vae.set_parallel_size(world, mode=f"spatial_shard_{args.split}")
-        pipeline = torch.nn.Module()
-        pipeline.vae = vae
-        key = "vae_fast_path" if args.op == "decode" else "vae_encode_fast_path"
-        other = "vae_encode_fast_path" if args.op == "decode" else "vae_fast_path"
-        config = OmniDiffusionConfig(**{key: level, other: "off"})
-        vfp.apply_vae_fast_paths(pipeline, config, platform=current_omni_platform)
-        vaes[level] = vae
+    vaes = build_levels(base, args.op, args.split, world)
     del base
-    component = "decoder" if args.op == "decode" else "encoder"
-    if not wino_entry.is_wino_installed(vaes["wino"], component):
-        # The ranks agree on the install, so every rank stops here together.
-        raise SystemExit(f"wino is not installed on the {component} (see the warning above); no wino row to measure")
 
-    outputs = {}
-    with torch.inference_mode():
-        for level, vae in vaes.items():
-            if level == "wino":
-                with _counting(WinoVaeSharding, args.op) as sharded:
-                    outputs[level] = run_fn(vae, args.op, x)().float().cpu()
-                if not sharded:
-                    # Same shapes on every rank, so the same route: every rank stops here together.
-                    raise SystemExit(
-                        f"the sharded WinoVae did not serve this {args.op} (the shape takes the reference "
-                        "spatial-shard path); the wino row would measure the reference"
-                    )
-            else:
-                outputs[level] = run_fn(vae, args.op, x)().float().cpu()
-    l2 = torch.empty(128 * 1024 * 1024 // 4, dtype=torch.float32, device=device)
-    spans = {level: [] for level in LEVELS}
-    with torch.inference_mode():
-        for r in range(args.warmup + args.iters):
-            order = list(LEVELS[r % 2 :] + LEVELS[: r % 2])
-            for level in order:
-                flush_l2(l2)
-                dist.barrier()
-                span = span_us(run_fn(vaes[level], args.op, x))
-                if r >= args.warmup:
-                    spans[level].append(span)
-        peaks = {}
-        for level in LEVELS:
-            dist.barrier()
-            peaks[level] = call_peak_gib(run_fn(vaes[level], args.op, x), device)
-
+    outputs = first_outputs(vaes, args.op, x)
+    spans, peaks = timed_rounds(vaes, args.op, x, args.warmup, args.iters, device)
     if rank == 0:
-        env = environment(args.model, args.subfolder)
-        reference = DistributedAutoencoderKLWan.from_pretrained(
-            args.model, subfolder=args.subfolder, torch_dtype=torch.float32
-        ).to(device)
-        for vae in vaes.values():
-            vae.to("cpu")
-        with torch.inference_mode():
-            expected = run_fn(reference.eval(), args.op, x_cpu.to(device, torch.float32))().float().cpu()
-        print(
-            f"\n{args.op} {size_text(args.size)} {args.frames} frames, {world}x {torch.cuda.get_device_name(device)}, "
-            f"spatial_shard_{args.split}, bf16, {args.iters} timed rounds, profiler GPU span on rank 0"
-        )
-        print("  " + ", ".join(f"{k} {v}" for k, v in env.items()))
-        base_ms = statistics.median(spans[LEVELS[0]])
-        for level in LEVELS:
-            med = statistics.median(spans[level])
-            acc = metrics(outputs[level], expected)
-            lo, hi = min(spans[level]) / 1e3, max(spans[level]) / 1e3
-            print(
-                f"{level:14} {med / 1e3:9.1f} ms  (min {lo:.1f}, max {hi:.1f})  {base_ms / med:5.2f}x  "
-                f"peak {peaks[level]:.2f} GiB  rel L2 fp32 {acc['rel_l2']:.2e}  PSNR {acc['psnr_db']:.1f} dB"
-            )
+        report(args, world, device, vaes, x_cpu, outputs, spans, peaks)
     dist.barrier()
 
 

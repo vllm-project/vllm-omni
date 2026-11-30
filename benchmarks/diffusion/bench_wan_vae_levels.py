@@ -242,32 +242,34 @@ def fmt_ms(us: float) -> str:
     return f"{us / 1e3:9.1f}"
 
 
-def main() -> None:
-    args = parse_args()
-    device = torch.device("cuda", torch.accelerator.current_device_index())
-    base = AutoencoderKLWan.from_pretrained(args.model, subfolder=args.subfolder, torch_dtype=torch.bfloat16)
-    base = base.to(device).eval().requires_grad_(False)
-    x_cpu = make_input(base, args)
-    x = x_cpu.to(device, torch.bfloat16)
-
+def build_levels(
+    base: AutoencoderKLWan, levels: list[str], op: str
+) -> tuple[dict[str, AutoencoderKLWan], dict[str, str]]:
+    """One VAE per level, each a copy of the untouched load with that level installed (a copy of a patched VAE
+    would carry the earlier level's forwards, and closures over that VAE, into this one); and per level the reason
+    it did not install."""
     vaes: dict[str, AutoencoderKLWan] = {}
     notes: dict[str, str] = {}
-    for level in args.levels:
-        # Each level patches its own copy of the untouched load: a copy of a patched VAE would carry the earlier
-        # level's forwards (and closures over that VAE) into this one.
+    for level in levels:
         vae = copy.deepcopy(base)
-        reason = install(vae, level, args.op)
+        reason = install(vae, level, op)
         if reason is not None:
             notes[level] = f"not installed: {reason}"
         vaes[level] = vae
-    del base
+    return vaes, notes
 
+
+def first_calls(
+    vaes: dict[str, AutoencoderKLWan], op: str, x: torch.Tensor, graph: bool, notes: dict[str, str]
+) -> tuple[dict[str, Callable[[], object]], dict[str, torch.Tensor], dict[str, float]]:
+    """Each level's first call (wall time, output kept on the CPU), and the call the timed rounds replay: the
+    captured CUDA graph with ``graph`` (a failed capture is noted and times the eager call)."""
     calls: dict[str, Callable[[], object]] = {}
     outputs: dict[str, torch.Tensor] = {}
     first_ms: dict[str, float] = {}
     with torch.inference_mode():
         for level, vae in vaes.items():
-            fn = run_fn(vae, args.op, x)
+            fn = run_fn(vae, op, x)
             torch.accelerator.synchronize()
             start = time.perf_counter()
             out = fn()
@@ -275,91 +277,133 @@ def main() -> None:
             first_ms[level] = (time.perf_counter() - start) * 1e3
             outputs[level] = out.detach().float().cpu()
             calls[level] = fn
-            if args.graph:
+            if graph:
                 replay, _, why = try_graph(fn)
                 calls[level] = replay
                 if why is not None:
                     notes[level] = f"{notes.get(level, '')} graph capture failed ({why}); eager".strip()
         torch.accelerator.synchronize()
+    return calls, outputs, first_ms
 
+
+def timed_rounds(
+    calls: dict[str, Callable[[], object]], levels: list[str], warmup: int, iters: int, device: torch.device
+) -> dict[str, list[float]]:
+    """GPU spans (us) per level over ``iters`` rounds after ``warmup``; every round runs each level once, rotating
+    which goes first, with L2 flushed before every call."""
     l2 = torch.empty(_L2_FLUSH_BYTES // 4, dtype=torch.float32, device=device)
-    spans: dict[str, list[float]] = {level: [] for level in args.levels}
+    spans: dict[str, list[float]] = {level: [] for level in levels}
     with torch.inference_mode():
-        for round_index in range(args.warmup + args.iters):
-            order = args.levels[round_index % len(args.levels) :] + args.levels[: round_index % len(args.levels)]
+        for round_index in range(warmup + iters):
+            order = levels[round_index % len(levels) :] + levels[: round_index % len(levels)]
             for level in order:
                 flush_l2(l2)
                 span = span_us(calls[level])
-                if round_index >= args.warmup:
+                if round_index >= warmup:
                     spans[level].append(span)
-        peaks = {level: call_peak_gib(run_fn(vae, args.op, x), device) for level, vae in vaes.items()}
-    env = environment(args.model, args.subfolder)
+    return spans
 
-    accuracy: dict[str, dict[str, float]] = {}
-    if not args.no_accuracy:
-        for vae in vaes.values():
-            vae.to("cpu")
-        torch.accelerator.empty_cache()
-        # A fresh fp32 load with the reference forwards (no level installed on it).
-        reference = AutoencoderKLWan.from_pretrained(args.model, subfolder=args.subfolder, torch_dtype=torch.float32)
-        reference = reference.to(device).eval().requires_grad_(False)
-        with torch.inference_mode():
-            expected = run_fn(reference, args.op, x_cpu.to(device, torch.float32))().float().cpu()
-        for level, out in outputs.items():
-            accuracy[level] = metrics(out, expected)
 
-    gpu = torch.cuda.get_device_name(device)
+def reference_accuracy(
+    args: argparse.Namespace,
+    vaes: dict[str, AutoencoderKLWan],
+    x_cpu: torch.Tensor,
+    outputs: dict[str, torch.Tensor],
+    device: torch.device,
+) -> dict[str, dict[str, float]]:
+    """Each level's output against a fresh fp32 load with the reference forwards (the levels' VAEs move to the CPU
+    to make room)."""
+    for vae in vaes.values():
+        vae.to("cpu")
+    torch.accelerator.empty_cache()
+    reference = AutoencoderKLWan.from_pretrained(args.model, subfolder=args.subfolder, torch_dtype=torch.float32)
+    reference = reference.to(device).eval().requires_grad_(False)
+    with torch.inference_mode():
+        expected = run_fn(reference, args.op, x_cpu.to(device, torch.float32))().float().cpu()
+    return {level: metrics(out, expected) for level, out in outputs.items()}
+
+
+def result_rows(
+    levels: list[str],
+    spans: dict[str, list[float]],
+    first_ms: dict[str, float],
+    peaks: dict[str, float],
+    accuracy: dict[str, dict[str, float]],
+    notes: dict[str, str],
+) -> list[dict]:
+    """One result per level; speedups are against the first level."""
+    baseline = levels[0]
+    base_us = statistics.median(spans[baseline])
+    rows = []
+    for level in levels:
+        times = spans[level]
+        median = statistics.median(times)
+        rows.append(
+            {
+                "level": level,
+                "median_us": median,
+                "min_us": min(times),
+                "max_us": max(times),
+                "speedup_vs_" + baseline: base_us / median,
+                "first_call_ms": first_ms[level],
+                "call_peak_gib": peaks[level],
+                **accuracy.get(level, {}),
+                "note": notes.get(level),
+            }
+        )
+    return rows
+
+
+def print_table(args: argparse.Namespace, gpu: str, env: dict[str, str], rows: list[dict]) -> None:
+    baseline = rows[0]["level"]
     print(
         f"\n{args.op} {size_text(args.size)} {args.frames} frames, {gpu}, bf16, "
         f"{'graph' if args.graph else 'eager'}, {args.iters} timed rounds (interleaved, L2 flushed), profiler GPU span"
     )
     print("  " + ", ".join(f"{k} {v}" for k, v in env.items()))
-    baseline = args.levels[0]
-    base_ms = statistics.median(spans[baseline])
     header = f"{'level':14} {'median ms':>9} {'min ms':>9} {'max ms':>9} {'vs ' + baseline:>12} {'first ms':>9}"
     header += f" {'peak GiB':>9} {'rel L2 fp32':>12} {'PSNR dB':>8}"
     print(header)
-    rows = []
-    for level in args.levels:
-        times = spans[level]
-        median = statistics.median(times)
-        acc = accuracy.get(level, {})
-        row = {
-            "level": level,
-            "median_us": median,
-            "min_us": min(times),
-            "max_us": max(times),
-            "speedup_vs_" + baseline: base_ms / median,
-            "first_call_ms": first_ms[level],
-            "call_peak_gib": peaks[level],
-            **acc,
-            "note": notes.get(level),
-        }
-        rows.append(row)
+    for row in rows:
         print(
-            f"{level:14} {fmt_ms(median)} {fmt_ms(min(times))} {fmt_ms(max(times))} {base_ms / median:11.2f}x "
-            f"{first_ms[level]:9.0f} {peaks[level]:9.2f} {acc.get('rel_l2', float('nan')):12.2e} "
-            f"{acc.get('psnr_db', float('nan')):8.1f}"
+            f"{row['level']:14} {fmt_ms(row['median_us'])} {fmt_ms(row['min_us'])} {fmt_ms(row['max_us'])} "
+            f"{row['speedup_vs_' + baseline]:11.2f}x {row['first_call_ms']:9.0f} {row['call_peak_gib']:9.2f} "
+            f"{row.get('rel_l2', float('nan')):12.2e} {row.get('psnr_db', float('nan')):8.1f}"
         )
-    for level, note in notes.items():
-        print(f"  {level}: {note}")
+    for row in rows:
+        if row["note"]:
+            print(f"  {row['level']}: {row['note']}")
+
+
+def write_json(args: argparse.Namespace, gpu: str, env: dict[str, str], rows: list[dict]) -> None:
+    args.json.parent.mkdir(parents=True, exist_ok=True)
+    workload = {"op": args.op, "size": size_text(args.size), "frames": args.frames, "gpu": gpu}
+    run = {"graph": args.graph, "iters": args.iters}
+    args.json.write_text(json.dumps({**workload, **env, **run, "results": rows}, indent=1))
+
+
+def main() -> None:
+    args = parse_args()
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    base = AutoencoderKLWan.from_pretrained(args.model, subfolder=args.subfolder, torch_dtype=torch.bfloat16)
+    base = base.to(device).eval().requires_grad_(False)
+    x_cpu = make_input(base, args)
+    x = x_cpu.to(device, torch.bfloat16)
+    vaes, notes = build_levels(base, args.levels, args.op)
+    del base
+
+    calls, outputs, first_ms = first_calls(vaes, args.op, x, args.graph, notes)
+    spans = timed_rounds(calls, args.levels, args.warmup, args.iters, device)
+    with torch.inference_mode():
+        peaks = {level: call_peak_gib(run_fn(vae, args.op, x), device) for level, vae in vaes.items()}
+    env = environment(args.model, args.subfolder)
+    accuracy = {} if args.no_accuracy else reference_accuracy(args, vaes, x_cpu, outputs, device)
+
+    gpu = torch.cuda.get_device_name(device)
+    rows = result_rows(args.levels, spans, first_ms, peaks, accuracy, notes)
+    print_table(args, gpu, env, rows)
     if args.json:
-        args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(
-            json.dumps(
-                {
-                    "op": args.op,
-                    "size": size_text(args.size),
-                    "frames": args.frames,
-                    "gpu": gpu,
-                    **env,
-                    "graph": args.graph,
-                    "iters": args.iters,
-                    "results": rows,
-                },
-                indent=1,
-            )
-        )
+        write_json(args, gpu, env, rows)
 
 
 if __name__ == "__main__":
