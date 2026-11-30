@@ -5,7 +5,7 @@ import asyncio
 import logging
 from inspect import Signature, signature
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
