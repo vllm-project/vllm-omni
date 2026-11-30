@@ -2720,3 +2720,212 @@ def test_failed_installation_keeps_earlier_wrappers_at_their_rank(monkeypatch):
     assert pipeline.transformer.b is layers["b"]
     # The buffers were rebuilt at the previous rank, so nothing is uploaded any more.
     assert manager._active_adapter_id is None
+
+
+class _AliasedComponentPipeline(torch.nn.Module):
+    """Mirrors SenseNovaU1Pipeline: the denoiser is reachable both as
+    ``transformer`` (a framework default) and as ``language_model.model`` (the
+    canonical path adapter checkpoint keys follow).
+    """
+
+    _dit_modules = ["language_model"]
+    _lora_components = ["language_model"]
+
+    def __init__(self):
+        super().__init__()
+        self.language_model = torch.nn.Module()
+        self.language_model.model = torch.nn.Module()
+        self.language_model.model.proj = _FakeLinearBase()
+        self.transformer = self.language_model.model
+
+
+def test_lora_manager_binds_nested_alias_under_canonical_component(monkeypatch):
+    """Regression (#4705): with an aliased denoiser, LoRA layers must register
+    under the canonical component path (``language_model.model.*``) so adapter
+    weights keyed by that path bind. Registering them under the inner alias
+    (``transformer.*``) made the adapter load and activate while applying to
+    zero layers.
+    """
+    import vllm_omni.lora.manager as manager_mod
+
+    monkeypatch.setattr(manager_mod, "BaseLayerWithLoRA", _DummyBaseLayerWithLoRA)
+
+    def _fake_from_layer(*, layer: torch.nn.Module, **_kwargs):
+        if isinstance(layer, _FakeLinearBase):
+            return _DummyBaseLayerWithLoRA(layer)
+        return layer
+
+    replace_calls: list[str] = []
+    monkeypatch.setattr(manager_mod, "from_layer", _fake_from_layer)
+    monkeypatch.setattr(
+        manager_mod,
+        "replace_submodule",
+        lambda root, name, sub: fake_replace_submodule(root, name, sub, replace_calls),
+    )
+
+    pipeline = _AliasedComponentPipeline()
+    manager = DiffusionLoRAManager(
+        pipeline=pipeline,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        max_cached_adapters=1,
+    )
+
+    manager._replace_layers_with_lora(type("PH", (), {"r": 2})())
+
+    canonical_name = "language_model.model.proj"
+    # The denoiser is scanned exactly once, under its canonical path.
+    assert set(manager._lora_modules) == {canonical_name}
+    assert replace_calls == ["model.proj"]
+    assert isinstance(pipeline.language_model.model.proj, _DummyBaseLayerWithLoRA)
+
+    def _adapter(adapter_id: int, module_name: str):
+        loras = {
+            module_name: LoRALayerWeights(
+                module_name=module_name,
+                rank=2,
+                lora_alpha=2,
+                lora_a=torch.ones((2, 4)),
+                lora_b=torch.ones((4, 2)),
+            )
+        }
+        return type("LM", (), {"id": adapter_id, "loras": loras, "get_lora": lambda self, k: self.loras.get(k)})()
+
+    # Weights keyed by the canonical path bind to that layer.
+    manager._registered_adapters = {1: _adapter(1, canonical_name)}
+    manager.set_active_adapter(_dummy_lora_request(1), lora_scale=1.0)
+
+    layer = manager._lora_modules[canonical_name]
+    assert manager._active_adapter_id == 1
+    assert len(layer.set_calls) == 1
+    assert layer.reset_calls == 0
+
+    # Weights keyed by the inner alias cannot match, so the adapter is
+    # rejected instead of being applied to zero layers.
+    manager._registered_adapters[2] = _adapter(2, "transformer.proj")
+    with pytest.raises(ValueError, match="binding is incomplete"):
+        manager.set_active_adapter(_dummy_lora_request(2), lora_scale=1.0)
+    assert manager._active_adapter_id is None
+
+
+def _startup_adapter_manager(startup_scale: float):
+    """Manager seeded the way ``--lora-path`` leaves it: one LoRA layer, the
+    startup adapter in the cache, and the startup scale recorded.
+    """
+    manager = DiffusionLoRAManager(
+        pipeline=torch.nn.Module(),
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        max_cached_adapters=2,
+    )
+    layer = _DummyLoRALayer(n_slices=1, output_slices=(2,))
+    manager._lora_modules = {"transformer.foo": layer}
+    request = LoRARequest(lora_name="static", lora_int_id=7, lora_path="/tmp/static_adapter")
+    loras = {
+        "transformer.foo": LoRALayerWeights(
+            module_name="transformer.foo",
+            rank=2,
+            lora_alpha=2,
+            lora_a=torch.full((2, 2), 3.0),
+            lora_b=torch.ones((2, 2)),
+        )
+    }
+    manager._registered_adapters = {
+        7: type("LM", (), {"id": 7, "loras": loras, "get_lora": lambda self, k: self.loras.get(k)})()
+    }
+    manager._static_adapter_request = request
+    manager._static_adapter_scale = startup_scale
+    manager.set_active_adapter(request, startup_scale)
+    return manager, layer, request
+
+
+def test_startup_adapter_survives_plain_requests_at_its_startup_scale():
+    """Regression: a plain request used to deactivate the startup ``lora_path``
+    adapter, and a fallback that kept the request scale rebound it at the
+    sampling-params default of 1.0. Both must be avoided.
+    """
+    manager, layer, request = _startup_adapter_manager(startup_scale=0.25)
+
+    # Startup activation applies the startup scale.
+    assert len(layer.set_calls) == 1
+    assert torch.all(layer.set_calls[0][1] == 0.25)
+
+    # A plain request resolves to the startup adapter at the startup scale.
+    assert manager.resolve_request_adapters(None, 1.0) == (request, 0.25)
+    manager.set_request_adapters(None, 1.0)
+    assert manager._active_adapter_id == request.lora_int_id
+    # Already active at that scale, so nothing is rebound.
+    assert len(layer.set_calls) == 1
+
+    # Explicit per-request overrides are still honored.
+    manager.set_request_adapters(None, 0.6)
+    assert len(layer.set_calls) == 2
+    assert torch.all(layer.set_calls[1][1] == 0.6)
+
+    # The explicit scale=0 opt-out still deactivates the startup adapter.
+    manager.set_request_adapters(None, 0.0)
+    assert manager._active_adapter_id is None
+    assert layer.suspend_calls == 1
+
+    # The next plain request brings it back at the startup scale, not at the
+    # sampling-params default of 1.0.
+    manager.set_request_adapters(None, 1.0)
+    assert manager._active_adapter_id == request.lora_int_id
+    assert torch.all(layer.set_calls[-1][1] == 0.25)
+
+
+def test_zero_startup_scale_keeps_the_startup_adapter_inactive():
+    """Regression: ``--lora-scale 0`` keeps the startup adapter disabled; a
+    plain request must not re-enable it at the sampling-params default of 1.0.
+    """
+    manager, layer, request = _startup_adapter_manager(startup_scale=0.0)
+
+    assert manager._active_adapter_id is None
+    assert layer.set_calls == []
+
+    # A plain request falls back to the startup scale (0) and stays inactive.
+    manager.set_request_adapters(None, 1.0)
+    assert manager._active_adapter_id is None
+    assert layer.set_calls == []
+
+    # An explicit non-zero override can still opt in per request.
+    manager.set_request_adapters(None, 0.5)
+    assert manager._active_adapter_id == request.lora_int_id
+    assert torch.all(layer.set_calls[0][1] == 0.5)
+
+
+def test_resolve_request_adapters_reports_the_effective_selection():
+    """The worker's error policy depends on knowing whether an adapter is
+    required, which the raw request alone cannot answer.
+    """
+    manager, _layer, request = _startup_adapter_manager(startup_scale=0.25)
+
+    assert manager.resolve_request_adapter(None, 1.0) == (request, 0.25)
+    assert manager.resolve_request_adapters(None, 1.0) == (request, 0.25)
+
+    # An explicit request (and its scale) is never overridden by the startup one.
+    explicit = _dummy_lora_request(3)
+    assert manager.resolve_request_adapter(explicit, 0.5) == (explicit, 0.5)
+    stack = [explicit]
+    assert manager.resolve_request_adapters(stack, [0.5]) == (stack, [0.5])
+
+    # A pipeline's fixed student wins over the request selection.
+    fixed_pipeline = torch.nn.Module()
+    fixed_pipeline.diffusion_lora_fixed_adapter = True
+    fixed = DiffusionLoRAManager(
+        pipeline=fixed_pipeline,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+    )
+    fixed_request = _dummy_lora_request(9)
+    fixed._fixed_adapter_request = fixed_request
+    assert fixed.resolve_request_adapters(None, 1.0) == (fixed_request, 1.0)
+    assert fixed.resolve_request_adapters(explicit, 0.5) == (fixed_request, 1.0)
+
+    # Without a startup adapter, a plain request requires no adapter at all.
+    plain = DiffusionLoRAManager(
+        pipeline=torch.nn.Module(),
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+    )
+    assert plain.resolve_request_adapters(None, 1.0) == (None, 1.0)
