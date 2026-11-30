@@ -5,6 +5,10 @@ conditioning through the native `POST /v1/run` endpoint. It does not create or
 execute a DiT or decoder stage. It reuses the unified text/video/audio encoder:
 video and audio VAEs are loaded with `encode_only=True` for conditioning.
 
+!!! note "Validation status"
+    The text-encoder path has been validated. The multimodal path
+    (image/video/audio conditioning) has not yet been validated.
+
 ## Start the service
 
 Use a Linux environment with matching vLLM-Omni, vLLM and, on Ascend,
