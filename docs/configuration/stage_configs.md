@@ -740,6 +740,20 @@ are rejected at startup when present in `default_sampling_params`, or before
 queue admission for individual requests. Remove unsupported parameters;
 there is no V1 fallback.
 
+## Higgs-Audio v2 with Model Runner V2
+
+Higgs-Audio v2 runs both stages on `model_runner: v2` by default. Under v2
+the talker delegates LM token sampling to the native staged sampler, keeping
+the full request surface, penalties and logprobs included.
+
+Select one of these deployment profiles:
+
+| Profile | Runner | Intended use |
+| --- | --- | --- |
+| `higgs_audio_v2.yaml` | V2 | Shipped default |
+
+With vLLM 0.34, V2 is the only supported model runner for this profile.
+
 ## Qwen3-TTS with Model Runner V2
 
 Qwen3-TTS selects Model Runner V2 by default on CUDA, ROCm, NPU and XPU. With
