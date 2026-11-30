@@ -52,11 +52,20 @@ class StepScheduler(BaseScheduler):
         deadlines = [p.wait_deadline for p in self._request_progress.values() if p.wait_deadline is not None]
         if not deadlines or any(self._request_progress[rid].wait_deadline is None for rid in self._running):
             return 0.0
-        if len(self._running) < self.max_num_running_reqs and any(
-            self._can_schedule_waiting(self._request_states[request_id]) for request_id in self._waiting
+        if len(self._running) < self.max_num_running_reqs:
+            for request_id in self._waiting:
+                state = self._request_states.get(request_id)
+                if state is None:
+                    continue
+                if self._can_schedule_waiting(state):
+                    return 0.0
+                break
+        if (
+            self._finished_req_ids
+            or self._kv_transfer_request_ids
+            or self._kv_finished_request_ids
+            or self._kv_draining_requests
         ):
-            return 0.0
-        if self._finished_req_ids or self._kv_transfer_request_ids or self._kv_draining_requests:
             return 0.0
         deadline = min(deadlines)
         return None if deadline == inf else max(deadline - now, 0.0)
