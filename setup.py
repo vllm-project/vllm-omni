@@ -3,7 +3,7 @@ Setup script for vLLM-Omni with hardware-dependent installation.
 
 This setup.py implements platform-aware dependency routing so users can run
 `pip install vllm-omni` and automatically receive the correct platform-specific
-dependencies (CUDA/ROCm/CPU/XPU/NPU/MUSA) without requiring extras like `[cuda]`.
+dependencies (CUDA/ROCm/CPU/XPU/NPU/MUSA/SAIL) without requiring extras like `[cuda]`.
 """
 
 import os
@@ -13,6 +13,8 @@ from pathlib import Path
 
 from setuptools import setup
 from setuptools_scm import get_version
+
+TARGET_DEVICES = ("cuda", "rocm", "npu", "xpu", "musa", "sail", "cpu")
 
 
 def uninstall_onnxruntime() -> None:
@@ -50,13 +52,12 @@ def detect_target_device() -> str:
     3. CPU fallback (default)
 
     Returns:
-        str: Device name ('cuda', 'rocm', 'npu', 'xpu', 'musa', or 'cpu')
+        str: Device name from TARGET_DEVICES.
     """
     # Priority 1: Explicit override via environment variable
     target_device = os.environ.get("VLLM_OMNI_TARGET_DEVICE")
     if target_device:
-        valid_devices = ["cuda", "rocm", "npu", "xpu", "musa", "cpu"]
-        if target_device.lower() in valid_devices:
+        if target_device.lower() in TARGET_DEVICES:
             print(f"Using target device from VLLM_OMNI_TARGET_DEVICE: {target_device.lower()}")
             return target_device.lower()
         else:
@@ -157,7 +158,7 @@ def get_vllm_omni_version() -> str:
         # Append device-specific suffix
         device = detect_target_device()
 
-        if device not in ("cuda", "rocm", "npu", "xpu", "musa", "cpu"):
+        if device not in TARGET_DEVICES:
             raise RuntimeError(f"Unknown target device: {device}")
         # CUDA has no suffix, following vLLM. When building a wheel from an
         # sdist (`python -m build`), the version comes from PKG-INFO and

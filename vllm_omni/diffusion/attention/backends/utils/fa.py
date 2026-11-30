@@ -125,7 +125,7 @@ elif current_omni_platform.is_xpu():
         flash_attn_varlen_func = xpu_ops.flash_attn_varlen_func
     except (ImportError, ModuleNotFoundError):
         pass
-elif current_omni_platform.is_musa():
+elif current_omni_platform.is_musa() or current_omni_platform.is_ppu():
     try:
         from flash_attn_interface import flash_attn_func as _fa_func
         from flash_attn_interface import flash_attn_varlen_func as _fa_varlen
@@ -275,7 +275,7 @@ def _choose_vllm_flash_attn_version(
 def resolve_vllm_flash_attn_version(requested: str | int | None = None) -> int:
     """Resolve an available vLLM-bundled FA2/FA3/FA4 implementation."""
 
-    if not current_omni_platform.is_cuda():
+    if not current_omni_platform.is_cuda() or current_omni_platform.is_ppu():
         raise RuntimeError("vLLM-bundled versioned FlashAttention requires CUDA")
 
     from vllm.vllm_flash_attn.flash_attn_interface import is_fa_version_supported
@@ -318,7 +318,7 @@ def vllm_varlen_version_kwargs(attn_func: FlashAttnFn | None) -> dict[str, int]:
     the version from :func:`resolve_vllm_flash_attn_version`, or dense diffusion
     attention stays on FA2. Other backends do not accept the argument.
     """
-    if attn_func is None or not _is_vllm_flash_attn_varlen(attn_func):
+    if attn_func is None or current_omni_platform.is_ppu() or not _is_vllm_flash_attn_varlen(attn_func):
         return {}
     return {"fa_version": resolve_vllm_flash_attn_version()}
 
@@ -513,6 +513,9 @@ def is_flash_attn_installed() -> bool:
 
     Shared by CUDA/ROCm/MUSA platforms.
     """
+    if current_omni_platform.is_ppu():
+        return HAS_FLASH_ATTN
+
     try:
         # Check for optional standalone FA4 first on Blackwell.
         if _is_blackwell() and is_flash_attn_4_available():
