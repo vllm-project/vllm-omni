@@ -908,7 +908,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         outputs: list[DiffusionOutput],
     ) -> None:
         """Release this worker's idle cache before returning completed stage outputs."""
-        if not getattr(self.od_config, "empty_cache_before_stage_end", False):
+        additional_config = getattr(self.od_config, "additional_config", None) or {}
+        if additional_config.get("empty_cache_before_stage_end") is not True:
             return
         completed = [
             req.request_id

@@ -466,12 +466,12 @@ Each entry under `stages:` accepts any `StageDeployConfig` field directly (no ne
 
 A diffusion stage can opt in to returning idle device allocator blocks before it
 publishes completed results. Set `empty_cache_before_stage_end` under the
-stage's `engine_extras`. The default is `false`.
+stage's `additional_config`. The default is `false`.
 
 ```yaml
 stages:
   - stage_id: 1
-    engine_extras:
+    additional_config:
       empty_cache_before_stage_end: true
 ```
 

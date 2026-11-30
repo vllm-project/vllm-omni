@@ -1376,7 +1376,7 @@ def test_execute_model_empty_cache_before_stage_end(monkeypatch, enabled, aborte
     runner = _make_batch_runner(_BatchPipeline(outputs=[output]))
     runner.od_config.stage_id = 1
     if enabled:
-        runner.od_config.empty_cache_before_stage_end = True
+        runner.od_config.additional_config = {"empty_cache_before_stage_end": True}
 
     def send_stage_payload(_, outputs):
         assert len(outputs) == 1 and outputs[0] is output

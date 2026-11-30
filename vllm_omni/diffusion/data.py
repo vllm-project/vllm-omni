@@ -1296,7 +1296,6 @@ class OmniDiffusionConfig:
     # Keys handed to the next stage over the omni connector. Empty disables the
     # worker-side connector send path.
     stage_output_payload_keys: tuple[str, ...] = ()
-    empty_cache_before_stage_end: bool = False
 
     # Quantization: str method name, dict config, QuantizationConfig, or None.
     # str is resolved to {"method": <str>} internally.
