@@ -1570,7 +1570,8 @@ def test_diffusion_quantization_nightly_jobs_mirror_cuda_scopes(label: str, expe
     command = "\n".join(commands)
 
     assert step["agent_pool"] == "mi300_1"
-    assert step["grade"] == "NonBlocking"
+    expected_grade = "Blocking" if label == "Diffusion · Quantization · 1-GPU" else "NonBlocking"
+    assert step["grade"] == expected_grade
     assert step["source_file_dependencies"] == ["diffusion_quantization", "rocm_diffusion_nightly_runner"]
     assert f"run-rocm-diffusion-nightly.sh {expected}" in " ".join(command.split())
     assert command.count(_QUANTIZATION_MARKER) == 1
