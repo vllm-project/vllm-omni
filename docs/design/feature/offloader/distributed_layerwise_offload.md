@@ -29,6 +29,7 @@ Legend: ✅ supported, ⚠️ compatibility path or limited validation, ❌ unsu
 | **Per-tensor online FP8 linears** | ✅ Ordinary loader finalizes weights and scales before DLO sharding. | ✅ Ordinary loader retains complete rank-local tensors. |
 | **Online INT8 linears** | ✅ Ordinary loader finalizes the int8 weight (contiguous or transposed view) and fp32 scale before DLO sharding. | ✅ Ordinary loader retains complete rank-local tensors. |
 | **Online MXFP8 linears** | ✅ Ordinary loader finalizes the fp8 weight (contiguous) and e8m0 block scale (contiguous or transposed view) before DLO sharding. | ✅ Ordinary loader retains complete rank-local tensors. |
+| **Online MXFP4 linears (vLLM XPU kernel)** | ✅ Ordinary loader finalizes the packed fp4 weight and e8m0 block scale before DLO sharding. | ✅ Ordinary loader retains complete rank-local tensors. |
 | **Other online quantization methods** | ❌ Rejected until runtime packing and scale layouts are validated. | ⚠️ Allowed through the ordinary loader; validation is method-specific. |
 | **Model-level or standard layerwise CPU offload** | ❌ Disabled because DLO takes priority. | ❌ Disabled because DLO takes priority. |
 | **Resident leading layers** | ❌ Rejected. | ✅ Requires eligible resident paths in the model's `OffloadPlan`. |
@@ -117,6 +118,18 @@ block's shard is copied to a device buffer and reconstructed with
 `all_gather_into_tensor` on a communication stream while the current block is
 executing.
 
+Weights are packed into chunk-major rank shards. `dlo_chunk_size_mb` (default
+64 MiB) bounds each collective, allowing the next chunk's host-to-device copy
+to overlap the current chunk's AllGather on separate streams. Two chunk-input
+buffers are reused only after their prior collective completes. The shared
+full-block buffers retain the existing compute-readiness and prefetch ordering.
+Chunk packing applies only when the effective weight-sharding group has more
+than one rank; rank-local mmap retains its bounded staging path.
+
+Packing preserves each parameter and buffer's physical layout, including
+strides. Loader-provided transforms may change strides but must preserve dtype
+and shape; invalid transforms raise before the source weights are released.
+
 ```text
 Compute:    [Block N]             [Block N+1]          [Block N+2]
 H2D:                      [shard N+1]           [shard N+2]
@@ -172,6 +185,54 @@ This mode means:
   mmap is selected; the ordinary-loader fallback keeps one private runtime
   copy per rank.
 - The scheduler does not require a synchronized DP request wave for DLO.
+
+### Independently staged CPU projections
+
+A pipeline may declare `OffloadPlan.independently_managed_submodules` for CPU
+weights that already have model-owned staging. The resolver builds one tensor
+inventory before DLO mutates storage. Hooks, non-block placement, and resident
+groups use that inventory so they do not move, shard, pin, or clear those
+weights. Registered parameter names remain intact for checkpoint loading.
+
+Independent roots must contain materialized CPU weights and must not overlap
+or alias another owner, including through shared storage. Their enclosing DiT
+must have a streamable block stack. A root cannot overlap a stackless
+on-demand component whose lifecycle DLO does not control. Unsupported topology,
+AllGather, HSDP, and loader-owned host plans fail before placement. Startup
+failure still releases any host lease already owned by the backend.
+
+Native MiniMax-H3-Image uses this boundary to compose its existing exact AdaLN
+cache with rank-local CUDA TP2 DLO. AdaLN projection masters stay on CPU and
+stage on cache misses. DLO owns the remaining block tensors. The qualified
+image path requires USP1, DP1, unquantized weights, exact caching, and disabled
+Host Weight Runtime. Other models and topologies keep their existing policy.
+
+### Resident-core device storage
+
+Resident layers normally release their device backing at denoise-stage exit.
+`OffloadPlan.retain_resident_storage` is an explicit exception for a pipeline
+with independent CPU staging and a positive resident-layer count. Its default
+is false. On scope exit, DLO restores placeholder parameter bindings while
+keeping the backing allocations. The next scope rebinds those allocations
+without another H2D copy.
+
+Retained backing stays allocated during subsequent encoder and VAE stages.
+The request-time allocations sit outside the sleep allocator's pools, so
+H3-Image rejects retention when sleep mode is enabled. A failed load drains pending transfers, restores placeholders,
+and discards partial backing. TP ranks agree on the load result on their CPU
+group before denoising. If any rank fails, its peers release their loaded
+backing so the next request can retry. If local rollback fails,
+disable restores ordinary CPU tensors, releases the backing, and clears the
+failure state. Base weights must stay immutable
+until this disable, update, and re-enable cycle completes.
+
+The H3-Image recipe validates this opt-in policy on two RTX 3090 GPUs. That
+measurement does not establish memory headroom for another workload, device,
+or resident-layer count. See the
+[user guide](../../../user_guide/diffusion/offloader/distributed_layerwise_offload.md#minimax-h3-image-exact-adaln-staging)
+for configuration and the
+[recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/MiniMax-H3-Image-RTX3090.md)
+for its validation limits.
 
 ### Component allocator-cache retention
 

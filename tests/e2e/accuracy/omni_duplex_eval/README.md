@@ -1,15 +1,23 @@
 # Omni-DuplexEval CI Guard
 
-The nightly runs **66 samples at concurrency 8**, generates responses once,
-then evaluates those same responses. Performance timing ends before judging.
-The DFX runner writes both performance and accuracy artifacts.
+The MiniCPM-o nightly runs **120 `PR_correction` samples at concurrency 8**,
+generates responses once, then evaluates those same responses. Performance
+timing ends before judging. MiniCPM requires complete generation and judging
+and a finite correction success rate. MiniCPM-o skips the per-session
+`client_ttft_ms` / `client_ttfp_ms` gates (native duplex may finish audio
+without a non-empty transcript); run-level `required_duplex_metrics` still
+require some samples for the batch.
+
+The shared `omni_duplex_eval_ci_config.json` still describes the earlier **66
+soundtrack IDs** (30 RTD + 36 PR) and their calibrated floors. Callers that set
+`duplex_eval_accuracy_config` keep that contract.
 
 ## Configuration and execution
 
 | File | Responsibility |
 | --- | --- |
 | `tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json` | Model, judge, benchmark parameters and hardware marks |
-| `omni_duplex_eval_ci_config.json` | Expected dataset, protocol pin, sample IDs and quality thresholds |
+| `omni_duplex_eval_ci_config.json` | Optional 66-ID soundtrack dataset, protocol pin, sample IDs and quality thresholds |
 | `validation.py` | Coverage, protocol, score-file and RTD/PR quality checks |
 | `test_omni_duplex_eval_ci.py` | CPU regressions for the accuracy contract |
 | `tests/dfx/conftest.py` | Common result metadata and artifact publication |
@@ -27,27 +35,44 @@ pytest -s -v tests/dfx/perf/scripts/run_benchmark.py \
 
 For A3, use `-m "full_model and npu and A3 and cards_2"`.
 The existing CUDA and NPU nightly jobs use this same JSON configuration.
-Setting `duplex_eval_accuracy_config` opts a DFX case into the accuracy
-artifact and CLI-exit guard. Existing evaluated cases such as Qwen3-Omni's
-`pr_correction` keep their current result and exit-code behavior.
+Setting `duplex_eval_evaluate: true` writes a separate accuracy artifact from
+the same responses and judge scores. The MiniCPM nightly records its
+120 correction scores on CUDA, NPU and AMD. The Qwen3-Omni nightly also
+checks a 70% correction success floor on H100 and A3.
+
+Local DFX configurations can set `duplex_eval_accuracy_config` to select the
+66-ID soundtrack contract and its CLI exit-code checks. Setting
+`duplex_eval_require_score_floors: true` requires a floor for the runtime
+hardware. The AMD queue reports MI300X (`MI300` in results) and uses the
+`MI325` pytest marker for scheduling.
+See [AMD qualification](../../../../.buildkite/amd/nightly-qualification.md)
+for the provisional MI300 floors used by the optional accuracy-config path.
 
 The model uses the first allocated device and the judge uses the second.
 DFX maps the judge's `device_index` through the platform's visible-device
 environment. The judge is `Qwen/Qwen2.5-VL-7B-Instruct`, with a 65,536-token
 context, video input at 2 FPS, and four evaluation workers. Its allowed
 media directory matches the configured response root.
+The judge shuts down without waiting for all visible devices to become empty,
+because the primary model is still running. The primary server performs that
+memory wait after both servers have exited.
 
 Input replay uses the real-time clock and 1 FPS. Warmups and request-based
 readiness probes are disabled; the server fixture waits for startup.
-MiniCPM uses its bundled `assets/HT_ref_audio.wav`. The benchmark parameters
-and accuracy reference must select the same 66 IDs: 30 RTD and 36 PR samples.
+MiniCPM uses its bundled `assets/HT_ref_audio.wav`. The MiniCPM nightly
+selects the same 120 `PR_correction` IDs as Qwen3-Omni and uses
+`duplex_eval_mix=question`. The optional accuracy-config guard still requires
+its 66 soundtrack IDs (30 RTD and 36 PR) when a caller sets
+`duplex_eval_accuracy_config`. That guard rejects a benchmark with another mix,
+and any score file whose response metadata records a different mix. Metadata
+without a mix counts as `question`.
 
 ## Results
 
-Performance and accuracy reports use their respective result directories.
-`BENCHMARK_DIR` selects the performance directory; `ACC_BENCH_RESULT_DIR`
-selects the accuracy directory, following the existing MiniCPM accuracy tests.
-The defaults are:
+The MiniCPM-o `PR_correction` nightly writes the performance JSON under
+`BENCHMARK_DIR` with embedded judge scores and publishes a separate accuracy JSON
+under `ACC_BENCH_RESULT_DIR`. The optional 66-ID soundtrack path uses the
+same artifact directories. The defaults are:
 
 ```text
 tests/dfx/perf/results/
@@ -105,40 +130,48 @@ The accuracy artifact uses this envelope:
 The `generation` object preserves publication coverage and artifact errors.
 The full `accuracy` object also contains RTD/PR scores, per-task results,
 coverage counts, errors and the score directory. `status` describes judge
-completion; the subsequent assertions enforce the recorded quality thresholds.
-Both result artifacts are saved before the assertions, preserving partial
-results when judging fails or a score falls below its threshold. Buildkite
-uploads JSON files from both directories and detailed artifacts even on test failure.
+completion. The MiniCPM-o nightly asserts complete judging and a finite
+correction score; the optional accuracy-config path still enforces the
+soundtrack floors below. When `duplex_eval_accuracy_config` is set, both result
+artifacts are saved before the assertions, preserving partial results when
+judging fails or a score falls below its threshold. Buildkite uploads JSON
+files from the configured directories even on test failure. The AMD job also
+retains pytest logs, JUnit results and runtime/process diagnostics. Intermediate
+judge inputs remain temporary and are removed when the test fixture exits.
 The CLI must exit successfully; the existing NPU SIGABRT-on-shutdown exception
 (`-6`) remains accepted when all artifact and score checks pass.
 
-## Accuracy metrics and fixed thresholds
+## Optional soundtrack accuracy-config thresholds
 
 RTD means **Real-Time Description**: content and temporal scores each use
 a 0–3 scale. PR means **Proactive Reminder**: `mean_all_success` is the
 fraction of samples for which every required event succeeded, on a 0–1 scale.
 
-| Metric | Minimum passing score | H800/C8 reference, 2026-10-20 |
-| --- | ---: | ---: |
-| RTD mean content score | 1.8 | 2.0167 |
-| RTD mean temporal score | 1.4 | 1.6667 |
-| PR mean all-success rate | 0.28 | 11/36 = 0.3056 |
+| Metric | Minimum passing score | `soundtrack`, L20X/C8, 2026-10-21 | `question`, H800/C8, 2026-10-20 |
+| --- | ---: | ---: | ---: |
+| RTD mean content score | 1.8 | 1.96 | 2.0167 |
+| RTD mean temporal score | 1.4 | 1.9361 | 1.6667 |
+| PR mean all-success rate | 0.28 | 11/36 = 0.3056 | 11/36 = 0.3056 |
 
-These fixed thresholds use the H800/C8 run at commit `2308562c` as the
-reference, with the same judge, protocol and 66 IDs. The RTD thresholds allow
-approximately 10.7% and 16% below that run's content and temporal scores.
-For the 36 PR samples, a threshold of 0.28 requires at least 11 successes:
-10/36 is approximately 0.2778, so one fewer success than this reference fails.
+The thresholds were set from the `question` run at commit `2308562c`, with
+the same judge, protocol and 66 IDs. The RTD thresholds allow approximately
+10.7% and 16% below that run's content and temporal scores. For the 36 PR
+samples, a threshold of 0.28 requires at least 11 successes: 10/36 is
+approximately 0.2778, so one fewer success than the reference fails. The
+`soundtrack` reference, which completed and judged all 66 sessions, meets the
+same thresholds with the same one-sample PR margin, so they are unchanged.
 Later runs compare against these checked-in
 values; changing the thresholds requires an explicit configuration update.
 The CUDA and NPU jobs share these thresholds. H100/B200 and NPU validation,
 repeated-run stability checks, and hardware-specific performance baseline
 calibration remain pending.
 
-Keep per-task results when interpreting the aggregate. The reference's PR
-correction score was 11/13; event reminder and post-event reminder each scored
-zero. Passing the aggregate establishes the stated aggregate threshold. Separate
-measured task baselines can track improvements in those two tasks.
+Keep per-task results when interpreting the aggregate. In the `soundtrack`
+reference, PR correction scored 8/13, event reminder 3/13 and post-event
+reminder 0/10. The model stayed silent for the whole clip in two correction
+sessions, which therefore score 0. The `question` reference scored 11/13, 0/13 and 0/10.
+Passing the aggregate establishes the stated aggregate threshold. Separate
+measured task baselines can track improvements in individual tasks.
 
 The guard checks complete generation, publication and evaluation; exact
 score-file count and split/ID membership; matching protocol pins in the
