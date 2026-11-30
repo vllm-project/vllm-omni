@@ -1192,15 +1192,14 @@ class TestRunner:
         assert seen[0] is wave
         assert seen[1] == _make_cached_scheduler_output(step_id=wave.step_id)
 
-        # Finish the first chunk, then start another with a scheduler wake.
+        # Finish the first chunk, then deliver the next chunk's boundary context once.
         runner.execute_stepwise(_make_cached_scheduler_output(step_id=1))
         seen.clear()
-        resumed = _make_cached_scheduler_output(step_id=2)
-        resumed.step_resumes = {"req-1": "interaction"}
-        resumed.interaction_boundaries = {"req-1": InteractionBoundaryContext(boundary_at=1.0)}
-        runner.execute_stepwise(resumed)
+        next_wave = _make_cached_scheduler_output(step_id=2)
+        next_wave.interaction_boundaries = {"req-1": InteractionBoundaryContext(boundary_at=1.0)}
+        runner.execute_stepwise(next_wave)
 
-        assert seen == [resumed, _make_cached_scheduler_output(step_id=2)]
+        assert seen == [next_wave, _make_cached_scheduler_output(step_id=2)]
         receive.assert_called_once()
         assert runner.pipeline.prepare_calls == 1
 
