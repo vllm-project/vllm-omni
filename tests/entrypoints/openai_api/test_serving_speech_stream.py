@@ -2007,7 +2007,7 @@ class TestStreamingSpeechWebSocket:
         [
             (0.2, {"type": "session.pong"}, True),
             (0.75, {"type": "session.pong"}, True),
-            (1.5, {"type": "error", "message": "Idle timeout: no message received"}, False),
+            (1.5, {"type": "error", "message": "Idle timeout: no message received for the last 1.0 seconds"}, False),
         ],
     )
     def test_session_ping_extends_idle_timeout(self, mocker: MockerFixture, delay, expected_response, extends_timeout):
