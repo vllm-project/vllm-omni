@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""CPU operator tests; the candidate's device guard is overridden explicitly.
+"""CPU operator tests for the device-independent H3 padding optimization.
 
 No serving stack, model weights, or accelerator is loaded. Actual CPU tensor
 operations check padding and downsampling equivalence, not NPU accuracy.
@@ -16,9 +16,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
-
-_FLAG = "VLLM_OMNI_H3_VAE_SKIP_NOOP_PAD"
-
 
 @pytest.fixture
 def ops() -> ModuleType:
@@ -79,8 +76,6 @@ def _model(**kwargs) -> nn.Module:
 
 
 def _install(ops: ModuleType, model: nn.Module, monkeypatch: pytest.MonkeyPatch) -> int:
-    monkeypatch.setenv(_FLAG, "1")
-    monkeypatch.setattr(ops, "_is_npu_device", lambda device: device.type == "cpu")
     return ops.install_npu_skip_noop_pad(model, device=torch.device("cpu"))
 
 
@@ -162,68 +157,12 @@ def test_nonzero_spatial_padding_is_not_installed(ops, monkeypatch):
     assert "_apply_padding" not in vars(model.encoder.downsample.conv)
 
 
-def test_cpu_is_not_admitted(ops, monkeypatch):
-    monkeypatch.setenv(_FLAG, "1")
+def test_cpu_is_admitted(ops):
     model = _model()
-    assert ops.install_npu_skip_noop_pad(model, device=torch.device("cpu")) == 0
-    assert "_apply_padding" not in vars(model.encoder.downsample.conv)
-
-
-@pytest.mark.parametrize("value", ["0", "false", "off", ""])
-def test_explicit_disabled_values_do_not_install(ops, monkeypatch, value):
-    monkeypatch.setattr(ops, "_is_npu_device", lambda device: True)
-    monkeypatch.setattr(ops, "_device_name", lambda device: "Ascend950PR")
-    monkeypatch.setenv(_FLAG, value)
-    assert ops.install_npu_skip_noop_pad(_model(), device=torch.device("cpu")) == 0
-
-
-def test_qualified_device_is_enabled_when_flag_is_unset(ops, monkeypatch):
-    monkeypatch.setattr(ops, "_is_npu_device", lambda device: True)
-    monkeypatch.setattr(ops, "_device_name", lambda device: "Ascend950PR")
-    monkeypatch.delenv(_FLAG, raising=False)
-    assert ops.install_npu_skip_noop_pad(_model(), device=torch.device("cpu")) == 1
-
-
-@pytest.mark.parametrize("device_name", ["Ascend910B1", "", "unknown"])
-def test_unqualified_device_is_disabled_when_flag_is_unset(ops, monkeypatch, device_name):
-    monkeypatch.setattr(ops, "_is_npu_device", lambda device: True)
-    monkeypatch.setattr(ops, "_device_name", lambda device: device_name)
-    monkeypatch.delenv(_FLAG, raising=False)
-    assert ops.install_npu_skip_noop_pad(_model(), device=torch.device("cpu")) == 0
-
-
-def test_qualified_device_can_be_explicitly_disabled(ops, monkeypatch):
-    monkeypatch.setattr(ops, "_is_npu_device", lambda device: True)
-    monkeypatch.setattr(ops, "_device_name", lambda device: "Ascend950PR")
-    monkeypatch.setenv(_FLAG, "0")
-    assert ops.install_npu_skip_noop_pad(_model(), device=torch.device("cpu")) == 0
-
-
-def test_unqualified_device_can_be_explicitly_enabled(ops, monkeypatch):
-    monkeypatch.setattr(ops, "_is_npu_device", lambda device: True)
-    monkeypatch.setattr(ops, "_device_name", lambda device: "Ascend910B1")
-    monkeypatch.setenv(_FLAG, "1")
-    assert ops.install_npu_skip_noop_pad(_model(), device=torch.device("cpu")) == 1
-
-
-@pytest.mark.parametrize("value", ["1", "true", "ON"])
-def test_enabled_values_install(ops, monkeypatch, value):
-    monkeypatch.setattr(ops, "_is_npu_device", lambda device: True)
-    monkeypatch.setattr(ops, "_device_name", lambda device: "Ascend910B1")
-    monkeypatch.setenv(_FLAG, value)
-    assert ops.install_npu_skip_noop_pad(_model(), device=torch.device("cpu")) == 1
-
-
-def test_invalid_flag_raises(ops, monkeypatch):
-    monkeypatch.setattr(ops, "_is_npu_device", lambda device: True)
-    monkeypatch.setenv(_FLAG, "maybe")
-    with pytest.raises(ValueError, match=_FLAG):
-        ops.install_npu_skip_noop_pad(_model(), device=torch.device("cpu"))
+    assert ops.install_npu_skip_noop_pad(model, device=torch.device("cpu")) == 1
 
 
 def test_unknown_encoder_and_decode_only_model_are_unchanged(ops, monkeypatch):
-    monkeypatch.setattr(ops, "_is_npu_device", lambda device: True)
-    monkeypatch.setenv(_FLAG, "1")
     assert ops.install_npu_skip_noop_pad(nn.Module(), device=torch.device("cpu")) == 0
     model = nn.Module()
     model.encoder = nn.Sequential(SpatialParallelConv3d())

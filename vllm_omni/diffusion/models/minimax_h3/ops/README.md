@@ -34,36 +34,29 @@ kept separate so the evidence remains clear.
 
 ## Extending platform support
 
-### Experimental NPU video encoder empty spatial padding
+### Experimental H3 video encoder empty spatial padding
 
-The validated `Ascend950PR` runtime enables removal of the encoder's all-zero
-spatial `F.pad` by default for convolutions whose padding is `(1, 0, 0)`.
-Other Ascend devices and unidentified runtimes require
-`VLLM_OMNI_H3_VAE_SKIP_NOOP_PAD=1`.
-The temporal pad is still required: the convolution's complete padding
-configuration is not zero. Downsampling's outer nonzero right/bottom spatial
-pad and the original Conv3D forward also remain in place.
-
-The switch is read at NPU video VAE construction. `true`/`on` enable it on any
-NPU device admitted by the existing guards, `0`/`false`/`off` or an empty value
-disable it, and any other value raises `ValueError`. Restart workers when
-changing it. The switch remains an explicit rollback and qualification escape
-hatch while more Ascend configurations are validated.
+The H3 encoder skips its all-zero spatial `F.pad` for every supported runtime
+when the loaded convolution has the validated temporal-only padding contract
+`(1, 0, 0)`. The skipped operation is an identity copy, so the optimization is
+device-independent. The temporal pad is still required because the
+convolution's complete padding configuration is not zero. Downsampling's outer
+nonzero right/bottom spatial pad and the original Conv3D forward also remain in
+place.
 
 Installation binds only the loaded `EncoderFCN3D`'s concrete
 `SpatialParallelConv3d`, after checking its padding on CPU. Eager,
-contiguous NCDHW FP32 NPU video tensors use the path. T=1 images retain the
-checkpoint path, avoiding overlap with the separate NPU image convolution
-optimization. Other devices, nonzero spatial padding, changed checkpoint
-contracts, spatial parallelism, strided tensors, training, gradients,
-autocast, hooks, and compilation retain the original method. Decoder and
-quant_conv modules are untouched.
+contiguous NCDHW FP32 video tensors use the path on CPU, CUDA, and NPU. T=1
+images retain the checkpoint path, avoiding overlap with the separate image
+convolution optimization. Nonzero spatial padding, changed checkpoint
+contracts, spatial parallelism, strided tensors, training, gradients, autocast,
+hooks, and compilation retain the original method. Decoder and quant_conv
+modules are untouched.
 
 CPU tests cover actual padding/convolution results, the removal of the empty
-pad call, the retained outer spatial and temporal pads, and fallbacks. The
-validated Ascend950PR configuration has passed direct padding, VAE output,
-and end-to-end evidence recorded with the PR. Other Ascend configurations
-remain opt-in until separately qualified.
+pad call, the retained outer spatial and temporal pads, and fallbacks. Direct
+padding, VAE output, and end-to-end evidence recorded with the PR was measured
+on the earlier candidate SHA `8c6f7b8aeef01413d772f58b6f9b07e8f3d4e194`.
 
 ### Platform qualification
 

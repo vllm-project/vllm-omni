@@ -4,45 +4,12 @@
 
 from __future__ import annotations
 
-import os
 import sys
 from types import MethodType
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
-_ENABLE_ENV = "VLLM_OMNI_H3_VAE_SKIP_NOOP_PAD"
-_DEFAULT_DEVICE_NAME = "Ascend950PR"
-
-
-def _device_name(device: torch.device) -> str:
-    """Return the exact runtime device name, or an empty value if unavailable."""
-    try:
-        import torch_npu
-
-        device_index = device.index
-        if device_index is None:
-            device_index = torch_npu.npu.current_device()
-        return str(torch_npu.npu.get_device_name(device_index))
-    except Exception:
-        return ""
-
-
-def _enabled(device: torch.device) -> bool:
-    value = os.environ.get(_ENABLE_ENV)
-    if value is None:
-        return _device_name(device) == _DEFAULT_DEVICE_NAME
-    value = value.strip().lower()
-    if value in ("0", "false", "off", ""):
-        return False
-    if value in ("1", "true", "on"):
-        return True
-    raise ValueError(f"{_ENABLE_ENV} must be 0/1, false/true, or off/on")
-
-
-def _is_npu_device(device: torch.device) -> bool:
-    return device.type == "npu"
 
 
 def _supported_conv(module: nn.Conv3d) -> bool:
@@ -84,7 +51,6 @@ def _eligible(module: nn.Conv3d, x: torch.Tensor) -> bool:
     if not (
         x.ndim == 5
         and x.shape[2] > 1
-        and _is_npu_device(x.device)
         and x.dtype == torch.float32
         and x.is_contiguous()
         and not torch.compiler.is_compiling()
@@ -118,8 +84,8 @@ def install_npu_skip_noop_pad(model: nn.Module, *, device: torch.device) -> int:
     The caller keeps downsampling's outer right/bottom pad and the original
     Conv3D forward. T=1 images, decoder, and quant_conv are out of scope.
     """
-    if not _is_npu_device(device) or not _enabled(device):
-        return 0
+    # Keep the device argument for compatibility with the VAE installer. The
+    # operation is valid on every device because the skipped pad is a copy.
     encoder = getattr(model, "encoder", None)
     if not isinstance(encoder, nn.Module):
         return 0
