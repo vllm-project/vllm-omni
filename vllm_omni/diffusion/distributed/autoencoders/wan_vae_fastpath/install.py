@@ -207,7 +207,7 @@ def install_wan_vae_fastpath(
     use_npu_spatial_padding_only = device.type == "npu" or npu_spatial_padding_only is True
     if use_npu_spatial_padding_only:
         if level == "channels_last":
-            return _skip(level, "channels_last is only supported on CUDA")
+            return _skip(level, "channels_last is only supported on CUDA and XPU")
         if family is not fam.WAN:
             return _skip(level, f"the Ascend fast path supports only the {fam.WAN.name!r} family, got {family.name!r}")
 

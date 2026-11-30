@@ -68,7 +68,9 @@ stages:
   bit-identical to `F.silu` on the running toolkit; otherwise SiLU stays a
   separate operation. The startup log reports `fused_silu=...`.
 - Spatially sharded VAE decode (`--vae-parallel-mode spatial_shard_height` or
-  `spatial_shard_width`) supports both fast-path levels. Installation is deferred
+  `spatial_shard_width`) supports both fast-path levels on CUDA and XPU; on
+  Ascend only `lossless` is installed and sharded convolution input assembly
+  stays on the reference path. Installation is deferred
   until the spatial wrappers exist for active multi-GPU execution. With one GPU,
   the normal decoder installs the selected fast path immediately, including the
   default `lossless` level. Halo exchange and global boundary trimming
@@ -333,7 +335,8 @@ gives Qwen-Image-2.1 no decode gain and a slower encode.
 load, `vllm_omni.diffusion.vae_fast_path.apply_vae_fast_paths` gives each
 pipeline VAE the most recently registered `VaeFastPath` that matches it, and
 installs its decoder and its encoder at the configured levels. The Wan-family
-fast path above is the built-in entry (`wan_family`, CUDA and XPU). A VAE with
+fast path above is the built-in entry (`wan_family`, CUDA and XPU, plus the
+decoder-only causal-Conv3D spatial padding on Ascend). A VAE with
 a different architecture gets its own entry instead of its own switches:
 
 ```python
@@ -384,7 +387,8 @@ activations and the cuDNN workspace, not by the output assembly.
 ### Spatial-sharded decode
 
 Wan spatial-shard decode supports both fast-path levels with height or width
-sharding. It reuses the single-GPU normalization, residual, upsampling, and
+sharding on CUDA and XPU; on Ascend the sharded wrappers keep the reference
+convolution input assembly and only `lossless` is installed. It reuses the single-GPU normalization, residual, upsampling, and
 causal-input kernels while keeping halo exchange inside distributed convolutions.
 Both Conv2d and Conv3d use shared halo exchange and output masking helpers.
 The channels-last path uses PyTorch tensor copies for halo exchange and retains

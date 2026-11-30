@@ -340,11 +340,23 @@ def is_device_oom(exc: BaseException) -> bool:
     Besides ``torch.OutOfMemoryError`` from the caching allocator, XPU raises a
     plain ``RuntimeError`` from Level Zero when an allocation made outside the
     allocator (e.g. by a reduction) fails because the allocator holds the rest.
+    Ascend also reports exhaustion as a plain ``RuntimeError`` whose text carries
+    "out of memory", which is how ``platforms/npu`` already recognises it.
+
+    A false positive costs only the fast path: the caller declines the probe,
+    counts it in ``probe_stats()["declined_oom"]`` and runs the reference
+    formulation, so the result is unchanged. A false negative aborts decode.
     """
     if isinstance(exc, torch.OutOfMemoryError):
         return True
-    message = str(exc) if isinstance(exc, RuntimeError) else ""
-    return "UR_RESULT_ERROR_OUT_OF_RESOURCES" in message or "UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY" in message
+    if not isinstance(exc, RuntimeError):
+        return False
+    message = str(exc)
+    return (
+        "out of memory" in message.lower()
+        or "UR_RESULT_ERROR_OUT_OF_RESOURCES" in message
+        or "UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY" in message
+    )
 
 
 def probe_stats() -> dict[str, int]:

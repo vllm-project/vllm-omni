@@ -879,3 +879,23 @@ def test_decode_releases_previous_chunk_before_next_decoder_call() -> None:
     latents = torch.rand(1, 2, 3, 2, 2)
     torch.testing.assert_close(decode_frames(vae, latents), latents, rtol=0, atol=0)
     assert all(ref() is None for ref in chunks)
+
+
+@pytest.mark.parametrize(
+    "exc,expected",
+    [
+        # Ascend reports exhaustion as a plain RuntimeError, the way
+        # vllm_omni/platforms/npu already recognises it.
+        (RuntimeError("NPU out of memory. Tried to allocate 2.00 GiB"), True),
+        (RuntimeError("CUDA out of memory. Tried to allocate 20.00 MiB"), True),
+        (torch.OutOfMemoryError("allocator"), True),
+        # XPU's Level Zero markers do not carry the phrase, so they stay listed.
+        (RuntimeError("native error: UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY"), True),
+        (RuntimeError("UR_RESULT_ERROR_OUT_OF_RESOURCES"), True),
+        # Anything else must still propagate out of the probe.
+        (RuntimeError("shape mismatch"), False),
+        (ValueError("out of memory"), False),
+    ],
+)
+def test_device_oom_classifier_covers_every_backend_that_declines_a_probe(exc, expected) -> None:
+    assert fastpath_forwards.is_device_oom(exc) is expected

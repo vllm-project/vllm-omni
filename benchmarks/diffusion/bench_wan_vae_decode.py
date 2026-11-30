@@ -195,6 +195,15 @@ def max_memory_allocated(device: torch.device) -> int:
     return int(torch.get_device_module(device).max_memory_allocated(device))
 
 
+def empty_cache(device: torch.device) -> None:
+    """Release cached blocks through the active device module.
+
+    Same reason as ``reset_peak_memory_stats``: ``torch.accelerator.empty_cache``
+    asserts "Allocator for npu is not a DeviceAllocator" on torch-npu.
+    """
+    torch.get_device_module(device).empty_cache()
+
+
 def psnr(a: torch.Tensor, b: torch.Tensor) -> float:
     mse = torch.mean((a.float() - b.float()) ** 2).item()
     return math.inf if mse == 0 else 10 * math.log10(4.0 / mse)  # outputs live in [-1, 1]
@@ -287,7 +296,7 @@ def run_level(
     assert output is not None
     del vae
     gc.collect()  # Patched bound forwards hold reference cycles.
-    torch.accelerator.empty_cache()
+    empty_cache(device)
     return output.detach(), stats
 
 
@@ -401,8 +410,8 @@ def main() -> None:
     device = torch.device(accelerator.type, torch.accelerator.current_device_index()) if world_size > 1 else accelerator
     dtype = DTYPES[args.dtype]
     if args.first_frame_ablation:
-        if accelerator.type != "cuda":
-            raise SystemExit("--first-frame-ablation requires CUDA")
+        if accelerator.type not in ("cuda", "xpu"):
+            raise SystemExit("--first-frame-ablation requires CUDA or XPU")
         if world_size != 1 or parallel:
             raise SystemExit("--first-frame-ablation requires one GPU")
         with torch.backends.cudnn.flags(benchmark=False, allow_tf32=False):
@@ -472,7 +481,7 @@ def main() -> None:
             print(line)
             print(f"[{level:13s}] raw_ms " + json.dumps([round(t * 1e3, 1) for t in times]))
             del output
-            torch.accelerator.empty_cache()
+            empty_cache(device)
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
