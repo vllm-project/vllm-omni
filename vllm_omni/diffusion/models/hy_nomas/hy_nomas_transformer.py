@@ -123,6 +123,7 @@ class MMDoubleStreamBlock(nn.Module):
         tokens_per_frame,
         *,
         block_masks: tuple[BlockMask | None, ...] | None = None,
+        parallel_strategy: UlyssesParallelAttention | NoParallelAttention | None = None,
     ):
         img_mod, txt_mod = self.img_mod(vec), self.txt_mod(vec)
         qkv = []
@@ -143,6 +144,7 @@ class MMDoubleStreamBlock(nn.Module):
             tuple(qkv),
             (text_mask, cache, history, update, cache_txt, cache_mask, layer_idx, attention, sp_size),
             (offsets, windows, tokens_per_frame, block_masks),
+            parallel_strategy=parallel_strategy,
         )
         results = []
         for name, x, attn, mod in (("img", img, image_attention, img_mod), ("txt", txt, text_attention, txt_mod)):
@@ -156,7 +158,14 @@ class MMDoubleStreamBlock(nn.Module):
         return tuple(results)
 
     @torch._dynamo.disable
-    def _attend_double_stream(self, qkv, ctx, mask_args) -> tuple[torch.Tensor, torch.Tensor]:
+    def _attend_double_stream(
+        self,
+        qkv,
+        ctx,
+        mask_args,
+        *,
+        parallel_strategy: UlyssesParallelAttention | NoParallelAttention | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         text_mask, cache, history, update, cache_txt, cache_mask, layer_idx, attention, sp_size = ctx
         offsets, windows, tokens_per_frame, block_masks = mask_args
         cache_dtype = cache.cache.dtype if isinstance(cache, ARDiffusionSegmentedKVState) else cache["k"].dtype
@@ -183,11 +192,12 @@ class MMDoubleStreamBlock(nn.Module):
         q, k, v = (
             (iq, ik, iv) if sp_size > 1 else (torch.cat((iq, tq), 1), torch.cat((ik, tk), 1), torch.cat((iv, tv), 1))
         )
-        strategy = (
-            UlyssesParallelAttention(get_sp_group(), scatter_idx=2, gather_idx=1, use_sync=False)
-            if sp_size > 1
-            else NoParallelAttention()
-        )
+        if parallel_strategy is not None:
+            strategy = parallel_strategy
+        elif sp_size > 1:
+            strategy = UlyssesParallelAttention(get_sp_group(), scatter_idx=2, gather_idx=1, use_sync=False)
+        else:
+            strategy = NoParallelAttention()
         q, k, v, _, context = strategy.pre_attention(q, k, v, metadata)
         k, v = assemble_kv(
             cache, layer_idx, k, v, history=history, media_tokens=image_tokens, cache_text=cache_txt, update=update
@@ -320,6 +330,8 @@ class HyNomasTransformer(nn.Module):
         self.patch_size = (1, 1, 1)
         self.camera_injection_mode = "extrinsics_attn"
         self.sp_size = sp_size
+        self._parallel_strategy_cache: tuple[int, UlyssesParallelAttention] | None = None
+        self._no_parallel_strategy = NoParallelAttention()
         kwargs = {"device": device, "dtype": dtype}
         self.img_in = PatchEmbed(self.in_channels, self.hidden_size, **kwargs)
         self.txt_in = SingleTokenRefiner(self.config.text_embed_dim, self.hidden_size, self.heads_num, **kwargs)
@@ -528,6 +540,16 @@ class HyNomasTransformer(nn.Module):
         values = self.extrinsics_embedding_camctrl(values)
         return values + self.c2ws_hidden_states_layer2(nn.functional.silu(self.c2ws_hidden_states_layer1(values)))
 
+    def _get_parallel_attention_strategy(self) -> UlyssesParallelAttention | NoParallelAttention:
+        if self.sp_size <= 1:
+            return self._no_parallel_strategy
+        # Hy-Nomas is pinned to the NCCL transport (see validate_config), so the strategy only depends on the group.
+        group = get_sp_group()
+        if self._parallel_strategy_cache is None or self._parallel_strategy_cache[0] != id(group):
+            strategy = UlyssesParallelAttention(group, scatter_idx=2, gather_idx=1, use_sync=False)
+            self._parallel_strategy_cache = (id(group), strategy)
+        return self._parallel_strategy_cache[1]
+
     def forward_with_cache(
         self,
         hidden_states,
@@ -552,11 +574,15 @@ class HyNomasTransformer(nn.Module):
             raise ValueError("Hy-Nomas uses local camera RoPE.")
         if kv_cache_state is None and kv_cache_list is None:
             raise ValueError("Hy-Nomas forward requires KV storage.")
-        batch, _, frames, height, width = hidden_states.shape
-        img = self.img_in(hidden_states)
+        batch, channels, frames, height, width = hidden_states.shape
         rank = get_sp_group().rank_in_group if self.sp_size > 1 else 0
         if self.sp_size > 1:
-            img = torch.chunk(img, self.sp_size, 1)[rank]
+            # PatchEmbed is a 1x1x1 pointwise Conv3d, so slicing tokens before projection avoids redundant
+            # full-sequence projection on every SP rank.
+            local_hidden = torch.chunk(hidden_states.flatten(2), self.sp_size, 2)[rank]
+            img = self.img_in(local_hidden.contiguous().view(batch, channels, 1, 1, -1))
+        else:
+            img = self.img_in(hidden_states)
         img = img.clone(memory_format=torch.contiguous_format)  # Normalize PatchEmbed/chunk view stride.
         tables = self._resolve_step_rope_tables(
             frames, height, width, global_frame_counter, rank, hidden_states.device, img.device
@@ -572,6 +598,7 @@ class HyNomasTransformer(nn.Module):
             cam_q, cam_k, cam_masks = self._resolve_step_camera_plan(
                 batch=batch, length=img.shape[1], frames=frames, height=height, width=width, device=img.device
             )
+        parallel_strategy = self._get_parallel_attention_strategy()
         cam_args = (frames, height, width, camera_embedding, self.camera_attention, self.sp_size, camera_has_mask)
         for index, block in enumerate(self.double_blocks):
             img, txt = block(
@@ -592,12 +619,15 @@ class HyNomasTransformer(nn.Module):
                 None,
                 height * width,
                 block_masks=layer_block_masks[index],
+                parallel_strategy=parallel_strategy,
             )
             if camera_embedding is not None:
                 img = self.action_modules[index](img, *cam_args, q_rotary=cam_q, k_rotary=cam_k, block_masks=cam_masks)
         if self.sp_size > 1:
             group = get_sp_group()
             img = group.all_gather(img, dim=1, group=group.ulysses_group)
+        # FinalLayer stays after the gather: running it per rank changes cuBLAS shapes and therefore bf16 rounding,
+        # which the sampler amplifies into a different video, for no measurable speedup.
         img = self.final_layer(img, vec)
         img = img.reshape(batch, frames, height, width, self.out_channels).permute(0, 4, 1, 2, 3)
         written = frames * height * width + (txt.shape[1] if cache_txt else 0)
