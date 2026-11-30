@@ -253,8 +253,6 @@ def test_h3_vae_only_quantization_keeps_cpu_initialization(monkeypatch, model_cl
 
     monkeypatch.setattr(loader, "_init_from_load_format", capture_initialization)
 
-    # Meta stands in for an accelerator without requiring physical hardware.
-    # Stop at construction so this tests the real load_model device decision.
     with pytest.raises(ConstructionInterceptError):
         loader.load_model(load_device="cpu", device=torch.device("meta"))
 

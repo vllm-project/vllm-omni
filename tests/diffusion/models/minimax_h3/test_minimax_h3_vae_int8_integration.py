@@ -123,8 +123,6 @@ def test_keyframe_encode_does_not_recast_quantized_decoder(quantized_vae, monkey
     vae, _ = quantized_vae
     vae.model.parallel_tiling = False
     vae.model.encode_images = lambda image, **kwargs: [torch.ones(1, 1, 2, 2)]
-    # The reference first parameter must stay FP32; otherwise encode_image's
-    # whole-adapter dtype conversion would recast the decoder scales/biases.
     monkeypatch.setattr(vae, "to", mocker.Mock(side_effect=AssertionError("whole VAE dtype cast")))
     monkeypatch.setattr(vae, "_encoder_tiling_context", lambda *args: nullcontext())
     monkeypatch.setattr(vae_module, "_minimax_h3_keyframe_encode_context", lambda *args: nullcontext())
@@ -138,7 +136,6 @@ def test_invalid_quantization_rejected_before_nvfp4_resolution_or_weight_load(mo
     loader = mocker.Mock(side_effect=AssertionError("should validate first"))
     monkeypatch.setattr(vae_nvfp4, "resolve_video_decoder_checkpoint", resolver)
     monkeypatch.setattr(vae_module, "_load_remote_component", loader)
-    # A CPU target cannot enable this NPU-only path. The actual validator runs.
     with pytest.raises(ValueError):
         vae_module.MiniMaxH3VideoVAE("unused", device=torch.device("cpu"), quant_config=DiffusionInt8Config())
     resolver.assert_not_called()
@@ -146,7 +143,6 @@ def test_invalid_quantization_rejected_before_nvfp4_resolution_or_weight_load(mo
 
 
 def test_mixed_int8_fp32_parameters_survive_residency_cycle():
-    # Exercise the real storage snapshot/bind logic on CPU without pinning.
     layer = _StoredInt8Linear()
     masters = {name: p.detach().clone() for name, p in layer.named_parameters()}
     parameter_ids = {name: id(p) for name, p in layer.named_parameters()}

@@ -224,7 +224,6 @@ def test_forward_preserves_leading_shape_and_parent_dtype(cpu_kernels, quant_con
     assert cpu_kernels.dynamic_inputs[-1].dtype == compute_dtype
     assert cpu_kernels.matmuls[-1][2] == compute_dtype
     torch.testing.assert_close(result, source(value), atol=0.04, rtol=0.04)
-    # Repeated execution does not reconvert weights.
     layer(value)
     assert len(cpu_kernels.dynamic_inputs) == 3
 
