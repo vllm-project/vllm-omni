@@ -13,6 +13,7 @@ import torch
 
 FILE = Path(__file__).resolve().parents[3] / "vllm_omni/diffusion/models/cosmos3/numerical_precision.py"
 spec = importlib.util.spec_from_file_location("numerical_precision", FILE)
+assert spec is not None and spec.loader is not None
 precision = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(precision)
 
@@ -38,7 +39,7 @@ def test_strict_cuda_disables_tf32(monkeypatch):
 
 
 def test_strict_ascend_disables_hf32_in_worker(monkeypatch):
-    options = []
+    options: list[dict[str, str]] = []
     npu = SimpleNamespace(
         set_option=options.append, matmul=SimpleNamespace(allow_hf32=True), conv=SimpleNamespace(allow_hf32=True)
     )

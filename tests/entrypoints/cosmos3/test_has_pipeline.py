@@ -121,10 +121,10 @@ def test_production_loop_streams_after_update_and_matches_nonstream(monkeypatch,
     closed = []
 
     class Session:
-        def post(self, url, *, json, timeout):
+        def post(self, url, *, json, timeout, allow_redirects):
             # Capture real publisher events during model execution.
             events.append((len(harness.calls), json))
-            return SimpleNamespace(raise_for_status=lambda: None)
+            return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
 
         def close(self):
             closed.append(True)
@@ -137,14 +137,12 @@ def test_production_loop_streams_after_update_and_matches_nonstream(monkeypatch,
         self.session = Session()
 
     monkeypatch.setattr(ActionReadyPublisher, "__init__", initialize)
-    _, actual = denoise(
-        harness, stream={"version": 1, "callback_url": "http://127.0.0.1/internal/action_events/test"}, device=device
-    )
+    _, actual = denoise(harness, stream={"version": 1, "token": "a" * 32}, device=device)
     assert len(harness.calls) == 10 and harness.reset_count == 1
     assert events[0][0] == 1 and events[0][1]["step"] == 1
     assert events[0][1]["action_indices"] == [0]
     merged = np.zeros((16, 10), dtype=np.float32)
-    seen = set()
+    seen: set[int] = set()
     for count, event in events:
         indices = event["action_indices"]
         assert count == event["step"]
@@ -168,9 +166,14 @@ def test_callback_failure_closes_publisher_and_resets_pipeline(monkeypatch):
         raise RuntimeError("callback failed")
 
     monkeypatch.setattr(ActionReadyPublisher, "after_step", fail)
-    monkeypatch.setattr(ActionReadyPublisher, "close", lambda self: (self.session.close(), closed.append(True)))
+
+    def close(self):
+        self.session.close()
+        closed.append(True)
+
+    monkeypatch.setattr(ActionReadyPublisher, "close", close)
     with pytest.raises(RuntimeError, match="callback failed"):
-        denoise(harness, stream={"version": 1, "callback_url": "http://127.0.0.1/internal/action_events/test"})
+        denoise(harness, stream={"version": 1, "token": "a" * 32})
     assert closed == [True] and harness.reset_count == 1
 
 

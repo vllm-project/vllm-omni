@@ -22,7 +22,7 @@ individual action-ready timestamps in addition to the full-call time.
 
 Both LIBERO client entry points record these fields:
 
-- `examples/cosmos3/closed_loop_eval.py` in this repository.
+- `benchmarks/cosmos3/closed_loop_eval.py` in this repository.
 - `cosmos_framework/simulation/libero/closed_loop_eval.py` in the infer_hw
   Cosmos Framework checkout.
 

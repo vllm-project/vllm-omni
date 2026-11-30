@@ -16,7 +16,7 @@ from vllm_omni.entrypoints.cosmos3.remote_action_stream import ActionStreamChann
 
 
 def enable_streaming(url, state):
-    state.service.cfg = replace(state.service.cfg, streaming_enabled=True, callback_base_url=url)
+    state.service.cfg = replace(state.service.cfg, streaming_enabled=True)
 
 
 def test_partial_arrives_before_job_completion_and_matches_final(bridge):
@@ -111,13 +111,13 @@ def test_callback_rejects_invalid_profile_indices_and_values(change):
 
 
 def test_publisher_observes_completed_steps_without_changing_latents():
-    publisher = ActionReadyPublisher("http://127.0.0.1/internal/action_events/test", 10)
+    publisher = ActionReadyPublisher("a" * 32, 10)
     events = []
 
     class Session:
-        def post(self, url, *, json, timeout):
+        def post(self, url, *, json, timeout, allow_redirects):
             events.append(json)
-            return type("Response", (), {"raise_for_status": lambda self: None})()
+            return type("Response", (), {"status_code": 200, "raise_for_status": lambda self: None})()
 
         def close(self):
             pass
@@ -140,13 +140,13 @@ def test_publisher_observes_completed_steps_without_changing_latents():
 
 
 def test_native_sampler_callback_publishes_after_update_without_duplicates():
-    publisher = ActionReadyPublisher("http://127.0.0.1/internal/action_events/test", 10)
+    publisher = ActionReadyPublisher("a" * 32, 10)
     events = []
 
     class Session:
-        def post(self, url, *, json, timeout):
+        def post(self, url, *, json, timeout, allow_redirects):
             events.append(json)
-            return type("Response", (), {"raise_for_status": lambda self: None})()
+            return type("Response", (), {"status_code": 200, "raise_for_status": lambda self: None})()
 
         def close(self):
             pass

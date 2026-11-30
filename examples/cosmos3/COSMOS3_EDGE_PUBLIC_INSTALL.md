@@ -270,7 +270,7 @@ export COSMOS3_NPU_DEVICES="$CHECK_NPU"
 source examples/cosmos3/env_public.sh
 source examples/cosmos3/env.sh
 mkdir -p "$REPRO_DIR/results"
-"$VLLM_PYTHON" examples/cosmos3/verify_environment.py \
+"$VLLM_PYTHON" tools/cosmos3/verify_environment.py \
  --device npu --output "$REPRO_DIR/results/environment.json"
 ```
 

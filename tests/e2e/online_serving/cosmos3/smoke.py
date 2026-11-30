@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Validate real-checkpoint baseline and HAS streaming, without Framework imports.
 
 This checks the inference/protocol path on deterministic pixels. It does not
@@ -142,7 +145,7 @@ def main():
     assert events[0]["type"] == "partial" and events[0]["step"] == 1
     assert events[0]["action_indices"] == [0]
     recovered = np.zeros((16, 10), dtype=np.float32)
-    seen = set()
+    seen: set[int] = set()
     for event in events[:-1]:
         assert event["type"] == "partial"
         indices = event["action_indices"]

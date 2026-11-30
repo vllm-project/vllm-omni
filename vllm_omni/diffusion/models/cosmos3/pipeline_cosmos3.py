@@ -3349,14 +3349,11 @@ class Cosmos3OmniDiffusersPipeline(
         if action_stream is not None:
             if action_schedule != "has_euler" or action_latents.shape[:2] != (1, 16):
                 raise ValueError("Action streaming requires batch=1, horizon=16 and HAS-Euler")
-            if not isinstance(action_stream, dict) or action_stream.get("version") != 1:
-                raise ValueError("Unsupported Cosmos3 action stream protocol")
-            if _is_rank_zero():
-                from vllm_omni.entrypoints.cosmos3.action_ready_stream import ActionReadyPublisher
+            from vllm_omni.entrypoints.cosmos3.action_ready_stream import ActionReadyPublisher, validate_action_stream
 
-                publisher = ActionReadyPublisher(
-                    action_stream["callback_url"], len(timesteps), early_stop_actions or action_latents.shape[1]
-                )
+            token = validate_action_stream(action_stream)
+            if _is_rank_zero():
+                publisher = ActionReadyPublisher(token, len(timesteps), early_stop_actions or action_latents.shape[1])
 
         def _prefix_complete() -> bool:
             return early_stop_actions is not None and bool(ready_schedule[current_step + 1, :early_stop_actions].all())

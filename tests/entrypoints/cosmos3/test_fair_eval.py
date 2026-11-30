@@ -10,7 +10,9 @@ from pathlib import Path
 
 import pytest
 
-SPEC = importlib.util.spec_from_file_location("fair_eval", Path(__file__).parents[1] / "fair_eval.py")
+SPEC = importlib.util.spec_from_file_location(
+    "fair_eval", Path(__file__).parents[3] / "benchmarks/cosmos3/fair_eval.py"
+)
 assert SPEC and SPEC.loader
 fair_eval = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(fair_eval)

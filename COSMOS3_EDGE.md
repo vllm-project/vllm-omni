@@ -360,7 +360,7 @@ cd "$COSMOS3_ROOT"
 source "$COSMOS3_ENV_SCRIPT"
 export COSMOS3_NPU_DEVICES="$CHECK_NPU"
 source examples/cosmos3/env.sh
-"$VLLM_PYTHON" examples/cosmos3/verify_environment.py \
+"$VLLM_PYTHON" tools/cosmos3/verify_environment.py \
  --device npu --output "$OUTPUT_ROOT/environment.json"
 ```
 

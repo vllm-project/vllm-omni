@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Serve synchronous LIBERO actions with a vLLM-Omni-owned HTTP frontend.
 
 Both this frontend and the GPU worker run from the same vLLM-Omni checkout.
@@ -19,7 +22,6 @@ def main() -> None:
     parser.add_argument("--vllm-base-url", default="http://127.0.0.1:8100")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8101)
-    parser.add_argument("--callback-base-url")
     parser.add_argument("--model")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--flow-shift", type=float, default=5.0)
@@ -33,8 +35,6 @@ def main() -> None:
     parser.add_argument("--early-stop-actions", type=int, help="Stop after the first K actions are ready (1..16)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
-    callback_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
-    callback_url = args.callback_base_url or f"http://{callback_host}:{args.port}"
     transport = VllmOmniActionTransport(
         args.vllm_base_url,
         model=args.model,
@@ -52,7 +52,6 @@ def main() -> None:
             dump_dir=args.dump_dir,
             dump_every=args.dump_every,
             streaming_enabled=not args.disable_streaming,
-            callback_base_url=callback_url,
         ),
     )
     try:

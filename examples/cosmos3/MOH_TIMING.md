@@ -151,7 +151,7 @@ Worker 的动作元数据携带 sampler `policy_timing` 与 `timing_contract`，
 1. 重启 worker 和策略 frontend，确认代码均来自本 checkout。
 2. `/info.timing_contract` 必须为 `moh_sample_actions_v1`，一次 `/predict` 的响应
    必须有非空 `policy_timing.infer_ms`。只有 frontend 新、worker 旧时仍会是 `null`。
-3. 运行 `examples/cosmos3/closed_loop_eval.py` 时不传 `--streaming`；保持相同预热、
+3. 运行 `benchmarks/cosmos3/closed_loop_eval.py` 时不传 `--streaming`；保持相同预热、
    batch size、权重、seed、采样/执行 horizon 与硬件设置。
 4. 对比 `metrics.json` 的 `policy_infer_ms` 延迟分布和
    `throughput.steady_state_inference`；保留原始 JSONL、配置与成功率。
@@ -176,11 +176,11 @@ schema v2 的 `policy_infer_ms` 是远端往返，`steady_state_inference` 是 H
 
 ```bash
 CUDA_VISIBLE_DEVICES= python -m pytest -o addopts='' -q \
-  examples/cosmos3/tests/test_eval_metrics.py \
-  examples/cosmos3/tests/test_fair_eval.py \
-  examples/cosmos3/tests/test_policy_http.py \
-  examples/cosmos3/tests/test_early_stop.py \
-  examples/cosmos3/tests/test_has_pipeline.py \
+  tests/entrypoints/cosmos3/test_eval_metrics.py \
+  tests/entrypoints/cosmos3/test_fair_eval.py \
+  tests/entrypoints/cosmos3/test_policy_http.py \
+  tests/entrypoints/cosmos3/test_early_stop.py \
+  tests/entrypoints/cosmos3/test_has_pipeline.py \
   tests/diffusion/models/cosmos3/test_cosmos3_pipeline.py
 ```
 

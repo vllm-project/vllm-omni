@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 # Start ONLY this profile's worker and policy frontend, directly as Python modules.
 set -euo pipefail
 if [[ "${1:-}" == --device ]]; then
@@ -12,6 +15,7 @@ for arg in "$@"; do
       exit 2 ;;
   esac
 done
+# shellcheck source=examples/cosmos3/env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 cd "$VLLM_OMNI_ROOT"
 if [[ " ${*} " == *" --help "* || " ${*} " == *" -h "* ]]; then
@@ -20,10 +24,17 @@ fi
 export COSMOS3_MODEL="${COSMOS3_MODEL:-$VLLM_OMNI_ROOT/models/cosmos3-edge-libero10-diffusers}"
 export COSMOS3_WORKER_PORT="${COSMOS3_WORKER_PORT:-8100}"
 export COSMOS3_POLICY_PORT="${COSMOS3_POLICY_PORT:-8101}"
+# Trusted startup origin, inherited by the diffusion worker; never taken from request metadata.
+export VLLM_OMNI_COSMOS3_ACTION_CALLBACK_BASE_URL="${VLLM_OMNI_COSMOS3_ACTION_CALLBACK_BASE_URL:-http://127.0.0.1:$COSMOS3_POLICY_PORT}"
 export COSMOS3_LOG_DIR="${COSMOS3_LOG_DIR:-$VLLM_OMNI_ROOT/outputs/cosmos3_baseline}"
 [[ -x "$VLLM_PYTHON" ]] || { echo "Python missing: $VLLM_PYTHON" >&2; exit 2; }
 [[ -f "$COSMOS3_MODEL/model_index.json" ]] || { echo "Diffusers model missing: $COSMOS3_MODEL" >&2; exit 2; }
+# Resolve user paths before changing the worker's working directory.
+COSMOS3_MODEL="$(realpath "$COSMOS3_MODEL")"
+export COSMOS3_MODEL
 mkdir -p "$COSMOS3_LOG_DIR"
+COSMOS3_LOG_DIR="$(cd "$COSMOS3_LOG_DIR" && pwd)"
+export COSMOS3_LOG_DIR
 exec 9>"$COSMOS3_LOG_DIR/server.lock"
 flock -n 9 || { echo "A server already owns $COSMOS3_LOG_DIR" >&2; exit 2; }
 for port in "$COSMOS3_WORKER_PORT" "$COSMOS3_POLICY_PORT"; do
@@ -40,6 +51,8 @@ export COSMOS3_WORKER_TIMELINE="$COSMOS3_LOG_DIR/worker_timeline.jsonl"
 export COSMOS3_SERVER_TIMELINE="$COSMOS3_LOG_DIR/server_timeline.jsonl"
 worker_pid=''
 policy_pid=''
+# Invoked by the EXIT trap.
+# shellcheck disable=SC2329
 cleanup() {
   trap - EXIT INT TERM
   for pid in "$policy_pid" "$worker_pid"; do
@@ -56,10 +69,14 @@ trap 'exit 143' TERM
 echo "$$" > "$COSMOS3_LOG_DIR/server.pid"
 echo "baseline server: $COSMOS3_DEVICE; source: $VLLM_OMNI_ROOT; Python: $VLLM_PYTHON"
 echo "Logs: $COSMOS3_LOG_DIR/worker.log and $COSMOS3_LOG_DIR/policy.log"
-setsid "$VLLM_PYTHON" -u -m vllm_omni.entrypoints.cli.main \
-  serve "$COSMOS3_MODEL" --omni --host 127.0.0.1 --port "$COSMOS3_WORKER_PORT" \
-  --init-timeout 1800 --no-guardrails "${COSMOS3_WORKER_ARGS[@]}" \
-  >"$COSMOS3_LOG_DIR/worker.log" 2>&1 &
+# Ascend and other backends may write runtime files relative to cwd.
+# Keep those writes in the configured output directory, including with read-only source.
+(
+  cd "$COSMOS3_LOG_DIR"
+  exec setsid "$VLLM_PYTHON" -u -m vllm_omni.entrypoints.cli.main \
+    serve "$COSMOS3_MODEL" --omni --host 127.0.0.1 --port "$COSMOS3_WORKER_PORT" \
+    --init-timeout 1800 --no-guardrails "${COSMOS3_WORKER_ARGS[@]}"
+) >"$COSMOS3_LOG_DIR/worker.log" 2>&1 &
 worker_pid=$!
 deadline=$((SECONDS + ${COSMOS3_STARTUP_TIMEOUT:-1800}))
 until curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$COSMOS3_WORKER_PORT/v1/models" >/dev/null 2>&1; do

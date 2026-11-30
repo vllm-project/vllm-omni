@@ -25,9 +25,9 @@
 ```bash
 python -m pytest -c /dev/null --noconftest \
   plugins/cosmos3_client/tests \
-  examples/cosmos3/tests/test_eval_metrics.py \
-  examples/cosmos3/tests/test_streaming_ready.py \
-  examples/cosmos3/tests/test_fair_eval.py -q
+  tests/entrypoints/cosmos3/test_eval_metrics.py \
+  tests/entrypoints/cosmos3/test_streaming_ready.py \
+  tests/entrypoints/cosmos3/test_fair_eval.py -q
 ```
 
 主框架已有的原生 sampler 数值对照测试属于可选外部交叉验证，只有显式设置 `COSMOS3_FRAMEWORK_ROOT` 才执行，不会自动搜索相邻目录。

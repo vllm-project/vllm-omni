@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[3] / "examples/cosmos3/compare_overlap.py"
+SCRIPT = Path(__file__).resolve().parents[3] / "benchmarks/cosmos3/compare_overlap.py"
 spec = importlib.util.spec_from_file_location("compare_overlap", SCRIPT)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)

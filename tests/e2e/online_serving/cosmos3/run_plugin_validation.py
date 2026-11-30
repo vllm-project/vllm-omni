@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Run B0 nonstreaming and F0 streaming, all LIBERO10 tasks once each."""
 
 import argparse
@@ -14,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[4]
 
 
 def write_json(path, data):
@@ -105,6 +108,7 @@ def main():
         )
         base_env = {
             "VLLM_PYTHON": str(args.server_python),
+            "VLLM_OMNI_COSMOS3_ACTION_CALLBACK_BASE_URL": f"http://127.0.0.1:{args.policy_port}",
             "PYTHONPATH": str(ROOT),
             "LD_LIBRARY_PATH": str(args.server_python.parent.parent / "lib"),
             "VLLM_PLUGINS": "vllm_omni_register_models",

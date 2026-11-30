@@ -7,7 +7,7 @@ import sys
 import threading
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parents[1]))
+sys.path.insert(0, str(Path(__file__).parents[3] / "benchmarks/cosmos3"))
 
 import pytest
 from closed_loop_eval import _BatchStreamingActionRequest

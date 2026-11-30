@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Export baseline/FASTER host timelines, measured overlap and comparison plots.
 
 No processes are launched here. Inputs are the files produced by separate
@@ -307,7 +310,8 @@ def plot(runs, output, full_episode=False):
         ax.set_yticks(range(len(stages)), [item[1] for item in stages])
         ax.invert_yaxis()
         ax.set_xlabel(
-            f"{'Seconds' if full_episode else 'Milliseconds'} of shared server/client time (camera / render RPC excluded)"
+            f"{'Seconds' if full_episode else 'Milliseconds'} of shared server/client time "
+            "(camera / render RPC excluded)"
         )
         ax.set_title(
             f"{name}: task {window['task_id']}, episode {window['episode']}; rendering excluded"
@@ -365,7 +369,9 @@ def main():
         "raw_evaluation_wall_speedup_including_render": base["evaluation_wall"]["elapsed_s"]
         / faster["evaluation_wall"]["elapsed_s"],
         "timing_scope": "host forward/control intervals; device substage spans are asynchronous unless synchronized",
-        "statistics_scope": "complete non-warmup windows, camera/render RPC excluded; raw episode wall times are diagnostic only",
+        "statistics_scope": (
+            "complete non-warmup windows, camera/render RPC excluded; raw episode wall times are diagnostic only"
+        ),
         "interpretation": "Measured overlap and wall-time changes are reported separately; no speedup is assumed.",
     }
     tasks = task_comparison(runs)

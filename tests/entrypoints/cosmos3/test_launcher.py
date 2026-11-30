@@ -12,13 +12,19 @@ from pathlib import Path
 
 import pytest
 
-EXAMPLES = Path(__file__).resolve().parents[1]
+EXAMPLES = Path(__file__).resolve().parents[3] / "examples/cosmos3"
 FAKE_PYTHON = """#!/usr/bin/env python3
 import os, sys
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 role = 'worker' if 'vllm_omni.entrypoints.cli.main' in sys.argv else 'policy'
+if role == 'worker':
+    expected = Path(os.environ['COSMOS3_LOG_DIR']).resolve()
+    assert Path.cwd() == expected, f'Worker writes runtime files outside logs: {Path.cwd()}'
+    Path('runtime').mkdir(exist_ok=True)
+    Path('runtime/worker-probe.txt').write_text('writable runtime')
 Path(os.environ['COSMOS3_LOG_DIR'], role + '.started').write_text(str(os.getpid()))
+Path(os.environ['COSMOS3_LOG_DIR'], role + '.origin').write_text(os.environ['VLLM_OMNI_COSMOS3_ACTION_CALLBACK_BASE_URL'])
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -89,8 +95,18 @@ def test_launch_lock_preserves_existing_logs(launch_env):
 
 
 @pytest.mark.parametrize("script", ["run_server.sh", "run_server_faster.sh"])
-def test_direct_servers_are_cleaned_up_on_interrupt(launch_env, script):
+@pytest.mark.parametrize("override", [False, True])
+@pytest.mark.parametrize("relative_paths", [False, True])
+def test_direct_servers_are_cleaned_up_on_interrupt(launch_env, script, override, relative_paths):
     logs, env = launch_env
+    env.pop("VLLM_OMNI_COSMOS3_ACTION_CALLBACK_BASE_URL", None)
+    expected_origin = f"http://127.0.0.1:{env['COSMOS3_POLICY_PORT']}"
+    if override:
+        expected_origin = "https://policy.example:8443"
+        env["VLLM_OMNI_COSMOS3_ACTION_CALLBACK_BASE_URL"] = expected_origin
+    if relative_paths:
+        env["COSMOS3_MODEL"] = os.path.relpath(env["COSMOS3_MODEL"], EXAMPLES.parents[1])
+        env["COSMOS3_LOG_DIR"] = os.path.relpath(env["COSMOS3_LOG_DIR"], EXAMPLES.parents[1])
     launcher = subprocess.Popen(["bash", str(EXAMPLES / script)], env=env)
     try:
         deadline = time.monotonic() + 12
@@ -103,10 +119,28 @@ def test_direct_servers_are_cleaned_up_on_interrupt(launch_env, script):
         launcher.wait(timeout=10)
     assert launcher.returncode == 143
     assert not (logs / "server.pid").exists()
+    assert (logs / "runtime/worker-probe.txt").read_text() == "writable runtime"
     for role in ("worker", "policy"):
+        assert (logs / f"{role}.origin").read_text() == expected_origin
         pid = int((logs / f"{role}.started").read_text())
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
+
+
+def test_direct_worker_uses_writable_log_directory(launch_env):
+    logs, env = launch_env
+    env["VLLM_OMNI_COSMOS3_ACTION_CALLBACK_BASE_URL"] = "http://127.0.0.1:8101"
+    worker = subprocess.Popen(["bash", str(EXAMPLES / "run_worker.sh")], env=env)
+    try:
+        deadline = time.monotonic() + 5
+        while not (logs / "worker.started").exists():
+            assert worker.poll() is None
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        assert (logs / "runtime/worker-probe.txt").read_text() == "writable runtime"
+    finally:
+        worker.terminate()
+        worker.wait(timeout=5)
 
 
 def test_managed_launcher_rejects_external_worker(launch_env):

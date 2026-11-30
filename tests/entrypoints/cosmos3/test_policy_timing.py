@@ -42,7 +42,7 @@ def test_policy_wall_includes_preparation_queue_cleanup_and_dump_but_not_request
             advance(0.030)  # The transport call includes job completion and cleanup.
             metrics["worker_inference_ms"] = 7.0
             if action_stream is not None:
-                token = action_stream["callback_url"].rsplit("/", 1)[-1]
+                token = action_stream["token"]
                 for step, indices in [(1, [0]), (10, list(range(1, 16)))]:
                     service.streams.accept(
                         token,
@@ -60,7 +60,7 @@ def test_policy_wall_includes_preparation_queue_cleanup_and_dump_but_not_request
 
     service = LiberoRemotePolicyService(
         Transport(),
-        RemotePolicyConfig(dump_dir=tmp_path, streaming_enabled=streaming, callback_base_url="http://callback"),
+        RemotePolicyConfig(dump_dir=tmp_path, streaming_enabled=streaming),
     )
     service._lock = QueueLock()
     pixels = np.zeros((256, 512, 3), dtype=np.uint8)

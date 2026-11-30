@@ -61,12 +61,14 @@ HAS K=4 相对 HAS 完整采样，worker 耗时降低 **44.10%**，端到端请�
 
 运行产物保存在 `/home/zeyu_bao/infer_hw/outputs/early_stop_framework_alignment_20261018/`：`replay.json`、`replay.log`、`worker.log`、`tests_server.log`、`tests_evaluator.log`。
 
-可复现回放（连接已经重启的 worker）：
+可复现回放：使用独立 worker，启动前设置
+`VLLM_OMNI_COSMOS3_ACTION_CALLBACK_BASE_URL=http://127.0.0.1:8121`，
+并将 8121 留给 benchmark 的 policy listener。不能复用已占用的 policy 端口。
 
 ```bash
 source examples/cosmos3/env.sh
-"$VLLM_PYTHON" examples/cosmos3/benchmark_early_stop.py \
-  --base-url http://127.0.0.1:8100 --warmup 2 --repeats 8 --seed 0 \
+"$VLLM_PYTHON" benchmarks/cosmos3/benchmark_early_stop.py \
+  --base-url http://127.0.0.1:8120 --callback-port 8121 --warmup 2 --repeats 8 --seed 0 \
   --output outputs/early_stop_replay.json
 ```
 

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).parents[1]))
+sys.path.insert(0, str(Path(__file__).parents[3] / "benchmarks/cosmos3"))
 
 from eval_metrics import (  # noqa: E402
     build_report,

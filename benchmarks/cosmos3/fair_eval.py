@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Preflight and run the same LIBERO evaluator against two Cosmos3 backends.
 
 Both servers must already be running. This tool refuses to start an evaluation

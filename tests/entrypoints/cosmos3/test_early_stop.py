@@ -29,6 +29,7 @@ def native_sampler():
     reference = os.environ.get("COSMOS3_FRAMEWORK_ROOT")
     if not reference:
         pytest.skip("Optional native numerical alignment requires explicit COSMOS3_FRAMEWORK_ROOT")
+    assert reference is not None
     root = Path(reference)
     path = root / "cosmos_framework/utils/action_euler.py"
     if not path.exists():
@@ -42,7 +43,7 @@ def native_sampler():
         progress_bar=lambda iterator, **kwargs: iterator,
     )
     tree = ast.parse(path.read_text())
-    nodes = [node for node in tree.body if isinstance(node, ast.ClassDef | ast.FunctionDef)]
+    nodes: list[ast.stmt] = [node for node in tree.body if isinstance(node, ast.ClassDef | ast.FunctionDef)]
     exec(compile(ast.Module(nodes, type_ignores=[]), str(path), "exec"), namespace)
     return namespace["ActionEulerSampler"](), namespace["ActionLayout"]
 
@@ -72,7 +73,8 @@ def test_native_numerics_and_real_forward_count(native_sampler, device, schedule
         schedule=schedule,
         early_stop_actions=count,
     )[0]
-    harness, metrics = Harness(), {}
+    harness = Harness()
+    metrics: dict[str, int] = {}
     video, actual = denoise(harness, device=device, schedule=schedule, early_stop=count, metrics=metrics)
     steps = {1: 1, 4: 5, 16: 10}[count] if schedule == "has_euler" else 10
     assert len(harness.calls) == len(calls) == steps
@@ -93,9 +95,9 @@ def test_stream_prefix_is_complete_before_early_return(monkeypatch, count):
         original(self, *args)
         self.session.close()
 
-        def post(url, *, json, timeout):
+        def post(url, *, json, timeout, allow_redirects):
             events.append(json)
-            return SimpleNamespace(raise_for_status=lambda: None)
+            return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
 
         self.session = SimpleNamespace(post=post, close=lambda: None)
 
@@ -103,7 +105,7 @@ def test_stream_prefix_is_complete_before_early_return(monkeypatch, count):
     _, actual = denoise(
         harness,
         early_stop=count,
-        stream={"version": 1, "callback_url": "http://127.0.0.1/internal/action_events/test"},
+        stream={"version": 1, "token": "a" * 32},
     )
     channel = ActionStreamChannel(lambda event: None, count)
     for event in events:
@@ -137,7 +139,7 @@ def test_http_prefix_reaches_worker_and_final_response(bridge, schedule, stream)
     if schedule == "constant_euler":
         transport.policy_profile = "libero10_native_constant_v1"
     if stream:
-        state.service.cfg = replace(state.service.cfg, streaming_enabled=True, callback_base_url=url)
+        state.service.cfg = replace(state.service.cfg, streaming_enabled=True)
     response = session.post(
         url + ("/predict_stream" if stream else "/predict_batch"),
         json=request_item() if stream else {"items": [request_item(), request_item(90)]},

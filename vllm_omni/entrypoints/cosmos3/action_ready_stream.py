@@ -3,6 +3,7 @@
 
 """Publish completed action positions without changing the model's denoising state."""
 
+import os
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -13,14 +14,53 @@ POLICY_PROFILE = "libero10_native_nonstream_v1"
 BASELINE_PROFILE = "libero10_native_constant_v1"
 
 
+CALLBACK_BASE_URL_ENV = "VLLM_OMNI_COSMOS3_ACTION_CALLBACK_BASE_URL"
+
+
+def validate_action_stream(stream: object) -> str:
+    """Public metadata may select a channel, never an HTTP destination."""
+    if (
+        not isinstance(stream, dict)
+        or set(stream) != {"version", "token"}
+        or type(stream["version"]) is not int
+        or stream["version"] != 1
+    ):
+        raise ValueError("Unsupported Cosmos3 action stream protocol; expected version and token only")
+    token = stream["token"]
+    if not isinstance(token, str) or len(token) != 32 or any(c not in "0123456789abcdef" for c in token):
+        raise ValueError("Invalid Cosmos3 action stream token")
+    return token
+
+
+def action_callback_url(token: str) -> str:
+    """Use only the administrator-configured worker origin for callbacks."""
+    validate_action_stream({"version": 1, "token": token})
+    base = os.environ.get(CALLBACK_BASE_URL_ENV, "")
+    url = urlsplit(base)
+    if (
+        url.scheme not in ("http", "https")
+        or not url.hostname
+        or url.username is not None
+        or url.password is not None
+        or url.path not in ("", "/")
+        or url.query
+        or url.fragment
+        or "?" in base
+        or "#" in base
+        or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in base)
+    ):
+        raise ValueError(f"Streaming requires a trusted HTTP(S) origin in {CALLBACK_BASE_URL_ENV}")
+    # Accessing .port also rejects malformed or out-of-range ports.
+    if url.port == 0:
+        raise ValueError("Invalid policy action callback port")
+    return f"{url.scheme}://{url.netloc}/internal/action_events/{token}"
+
+
 class ActionReadyPublisher:
     """Observe the latent *after* each previous Euler step, before the next forward."""
 
-    def __init__(self, callback_url: str, total_steps: int, action_count: int = 16) -> None:
-        url = urlsplit(callback_url)
-        if url.scheme not in ("http", "https") or not url.hostname or "/internal/action_events/" not in url.path:
-            raise ValueError("Invalid policy action callback URL")
-        self.callback_url = callback_url
+    def __init__(self, token: str, total_steps: int, action_count: int = 16) -> None:
+        self.callback_url = action_callback_url(token)
         self.total_steps = total_steps
         self.action_count = action_count
         self.seen = torch.zeros(16, dtype=torch.bool)
@@ -49,8 +89,11 @@ class ActionReadyPublisher:
                 "action_stream_version": 1,
             },
             timeout=10,
+            allow_redirects=False,
         )
         response.raise_for_status()
+        if not 200 <= response.status_code < 300:
+            raise RuntimeError(f"Policy action callback returned HTTP {response.status_code}; redirects are disabled")
         self.seen |= newly_ready
 
     def before_forward(self, _module: Any, _args: Any, kwargs: dict[str, Any]) -> None:

@@ -9,6 +9,7 @@ import json
 import threading
 from dataclasses import replace
 from email import policy
+from email.message import EmailMessage
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -67,14 +68,16 @@ def bridge(tmp_path):
 
         def do_POST(self):
             content_type = self.headers["Content-Type"]
-            message = BytesParser(policy=policy.default).parsebytes(
+            message = BytesParser(_class=EmailMessage, policy=policy.default).parsebytes(
                 f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode()
                 + self.rfile.read(int(self.headers["Content-Length"]))
             )
-            fields = {
-                part.get_param("name", header="content-disposition"): part.get_payload(decode=True)
-                for part in message.iter_parts()
-            }
+            fields: dict[str, bytes] = {}
+            for part in message.iter_parts():
+                name = part.get_param("name", header="content-disposition")
+                value = part.get_payload(decode=True)
+                assert isinstance(name, str) and isinstance(value, bytes)
+                fields[name] = value
             pixels = np.asarray(Image.open(io.BytesIO(fields["input_reference"]))).copy()
             state.posts.append((fields, pixels))
             job_id = f"job-{len(state.posts)}"
@@ -88,12 +91,14 @@ def bridge(tmp_path):
             if stream and state.stream_callbacks:
                 callback_session = requests.Session()
                 callback_session.trust_env = False
-                state.callback_urls.append(stream["callback_url"])
+                assert set(stream) == {"version", "token"}
+                callback_url = f"http://127.0.0.1:{server.server_port}/internal/action_events/{stream['token']}"
+                state.callback_urls.append(callback_url)
                 try:
                     final_step = 5 if count == 4 else 10
                     for step, indices in [(1, [0]), (final_step, list(range(1, count)))]:
                         response = callback_session.post(
-                            stream["callback_url"],
+                            callback_url,
                             json={
                                 "type": "partial",
                                 "step": step,
@@ -216,7 +221,7 @@ def test_three_terminal_http_path_preserves_inputs_and_denormalizes_once(bridge)
 @pytest.mark.parametrize("batch_size", [1, 2])
 def test_synthetic_warmup_uses_real_request_path_without_advancing_seed(bridge, streaming, batch_size):
     url, state, session, _ = bridge
-    state.service.cfg = replace(state.service.cfg, dump_dir=None, streaming_enabled=streaming, callback_base_url=url)
+    state.service.cfg = replace(state.service.cfg, dump_dir=None, streaming_enabled=streaming)
     rng_state = np.random.get_state()
     response = session.post(
         url + "/warmup", json={"requests": 2, "batch_size": batch_size, "streaming": streaming}, timeout=10
@@ -299,7 +304,7 @@ def test_shared_http_handler_preserves_native_service_and_stream_callback(endpoi
     class NativeService:
         cfg = SimpleNamespace(dump_dir=None, http_400_on_error=False)
 
-        def predict_distributed(self, req, *, is_batch, on_actions_ready):
+        def predict_distributed(self, req, *, is_batch, on_actions_ready) -> dict[str, object]:
             calls.append((is_batch, on_actions_ready is not None))
             if on_actions_ready is not None:
                 on_actions_ready({"type": "partial", "action_indices": [0], "actions": [[1.0]]})
@@ -318,10 +323,10 @@ def test_shared_http_handler_preserves_native_service_and_stream_callback(endpoi
             assert [event["type"] for event in events] == ["partial", "final"]
             assert events[0]["request_id"] == events[1]["request_id"] == 1
             assert events[1]["action"] == [[1.0]]
+        elif endpoint.endswith("_batch"):
+            assert response.json() == {"actions": [[[1.0]]]}
         else:
-            assert response.json() == (
-                {"actions": [[[1.0]]]} if endpoint.endswith("_batch") else {"action": [[1.0]], "video": []}
-            )
+            assert response.json() == {"action": [[1.0]], "video": []}
         assert calls == [(endpoint.endswith("_batch"), endpoint.endswith("_stream"))]
     finally:
         server.shutdown()

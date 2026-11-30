@@ -76,7 +76,7 @@ weights; verify the conversion separately.
 Example (replace paths and ports with those of the active services):
 
 ```bash
-python examples/cosmos3/fair_eval.py \
+python benchmarks/cosmos3/fair_eval.py \
   --framework-url http://127.0.0.1:8000 \
   --vllm-url http://127.0.0.1:8101 \
   --framework-checkpoint /path/to/dcp/checkpoint \
@@ -88,7 +88,7 @@ python examples/cosmos3/fair_eval.py \
   --render-gpu 7
 ```
 
-The default evaluator is `examples/cosmos3/closed_loop_eval.py` in this checkout.
+The default evaluator is `benchmarks/cosmos3/closed_loop_eval.py` in this checkout.
 It imports `eval_metrics.py` from the same directory and does not import
 `cosmos_framework`. Both backend services use that one client for measurement.
 

@@ -38,7 +38,6 @@ class RemotePolicyConfig:
     dump_every: int = 1
     http_400_on_error: bool = True
     streaming_enabled: bool = False
-    callback_base_url: str | None = None
 
 
 class LiberoRemotePolicyService:
@@ -239,9 +238,6 @@ class LiberoRemotePolicyService:
                 token = None
                 action_stream = None
                 if on_actions_ready is not None:
-                    if not self.cfg.callback_base_url:
-                        raise ValueError("Streaming requires a callback URL reachable from the vLLM worker")
-
                     # 处理提前就绪动作
                     def publish(event, index=sample_index):
                         nonlocal first_ready_ms, partial_events
@@ -292,7 +288,7 @@ class LiberoRemotePolicyService:
                     token = self.streams.add(channel)  # 生成
                     action_stream = {
                         "version": 1,
-                        "callback_url": f"{self.cfg.callback_base_url.rstrip('/')}/internal/action_events/{token}",
+                        "token": token,
                     }
                 try:
                     sample_metrics = {"sample_index": sample_index}

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-SCRIPTS = Path(__file__).resolve().parents[1]
+SCRIPTS = Path(__file__).resolve().parents[3] / "examples/cosmos3"
 
 
 class PublicInstallGuards(unittest.TestCase):

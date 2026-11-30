@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Replay a fixed observation to verify early-stop work and completed prefixes.
 
 This measures serial requests, not closed-loop LIBERO success or serving capacity.
@@ -25,6 +28,7 @@ from vllm_omni.entrypoints.cosmos3.vllm_omni_action import VllmOmniActionTranspo
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:8100")
+    parser.add_argument("--callback-port", type=int, default=8101, help="Must match the worker callback origin port")
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=8)
     parser.add_argument("--seed", type=int, default=0)
@@ -48,9 +52,8 @@ def main():
         for name, schedule, count, _ in variants
     }
     service = LiberoRemotePolicyService(transports[variants[0][0]], RemotePolicyConfig(streaming_enabled=True))
-    server = RemoteActionPolicyHTTPServer(("127.0.0.1", 0), service)
+    server = RemoteActionPolicyHTTPServer(("127.0.0.1", args.callback_port), service)
     url = f"http://127.0.0.1:{server.server_port}"
-    service.cfg = RemotePolicyConfig(streaming_enabled=True, callback_base_url=url)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     session = requests.Session()
@@ -119,7 +122,9 @@ def main():
         args.output.write_text(
             json.dumps(
                 {
-                    "scope": "serial fixed-observation replay; synthetic uint8 RGB=30, 256x512; not closed-loop evaluation",
+                    "scope": (
+                        "serial fixed-observation replay; synthetic uint8 RGB=30, 256x512; not closed-loop evaluation"
+                    ),
                     "seed": args.seed,
                     "warmup_per_variant": args.warmup,
                     "max_prefix_abs_difference": max(differences),
