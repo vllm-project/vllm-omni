@@ -10,7 +10,7 @@ checks first. Torch only, so the call-site modules import without the CuTe DSL.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 
 import torch
 
@@ -49,21 +49,10 @@ def _span(t: torch.Tensor) -> tuple[int, int] | None:
     return t.data_ptr() + lo * item, t.data_ptr() + (hi + 1) * item
 
 
-def _same_view(a: torch.Tensor, b: torch.Tensor) -> bool:
-    return a.data_ptr() == b.data_ptr() and a.shape == b.shape and a.stride() == b.stride() and a.dtype == b.dtype
-
-
-def check_disjoint(
-    writes: Mapping[str, torch.Tensor | None],
-    reads: Mapping[str, torch.Tensor | None],
-    in_place: Iterable[tuple[str, str]] = (),
-) -> None:
-    """No output shares a byte with an input or with another output. ``in_place`` names the
-    ``(output, input)`` pairs a kernel may run in place on: each thread reads its element before
-    it writes it, so the pair may be the very same view (any other overlap is still refused).
-    Conservative: two views interleaving without a common element (every other row of one
-    buffer, say) are refused too."""
-    allowed = set(in_place)
+def check_disjoint(writes: Mapping[str, torch.Tensor | None], reads: Mapping[str, torch.Tensor | None]) -> None:
+    """No output shares a byte with an input or with another output, the very same view included (no kernel here
+    runs in place). Conservative: two views interleaving without a common element (every other row of one buffer,
+    say) are refused too."""
     spans = {name: (t, _span(t)) for name, t in {**reads, **writes}.items() if t is not None}
     for out_name, out in writes.items():
         if out is None:
@@ -71,12 +60,10 @@ def check_disjoint(
         out_span = spans[out_name][1]
         if out_span is None:
             continue
-        for other_name, (other, other_span) in spans.items():
+        for other_name, (_, other_span) in spans.items():
             if other_name == out_name or other_span is None:
                 continue
             if out_span[0] >= other_span[1] or other_span[0] >= out_span[1]:
-                continue
-            if (out_name, other_name) in allowed and _same_view(out, other):
                 continue
             kind = "output" if other_name in writes else "input"
             raise ValueError(f"{out_name} overlaps the {kind} {other_name}; the kernel would race on it")

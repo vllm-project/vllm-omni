@@ -58,10 +58,9 @@ def test_disjoint_views_pass_and_overlaps_are_named() -> None:
     check_disjoint({"out": buf[31:40]}, {"x": buf[:31:2]})
     with pytest.raises(ValueError, match="overlaps"):
         check_disjoint({"out": buf[30:40]}, {"x": buf[:31:2]})
-    # Declared in-place pairs may be the very same view, nothing looser.
-    check_disjoint({"out": buf[:16]}, {"x": buf[:16]}, in_place=[("out", "x")])
-    with pytest.raises(ValueError, match="overlaps"):
-        check_disjoint({"out": buf[:16]}, {"x": buf[1:17]}, in_place=[("out", "x")])
+    # The very same view is an overlap too: no kernel runs in place.
+    with pytest.raises(ValueError, match="out overlaps the input x"):
+        check_disjoint({"out": buf[:16]}, {"x": buf[:16]})
     check_disjoint({"out": buf[:0]}, {"x": buf[:8]})  # an empty output touches nothing
 
 

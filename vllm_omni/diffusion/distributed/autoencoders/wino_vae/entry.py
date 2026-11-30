@@ -70,14 +70,13 @@ class WinoVaeReport:
 @dataclass
 class _WinoState:
     model: Any
-    components: set[str] = field(default_factory=set)
     # Per component, the convs whose weights were contiguous before the install (restored by uninstall_wino_vae).
     relaid: dict[str, list[nn.Module]] = field(default_factory=dict)
     # The sharded model under spatial_shard_*, built on first use (a collective over the VAE group).
     sharding: Any = None
-    # Per component, the instance attribute WinoVae set (``_decode`` / ``_encode``): (its wrapper, whether the
-    # instance had that attribute before, the value it had). Uninstall puts back exactly that, and only while the
-    # wrapper is still WinoVae's.
+    # Per installed component (the keys are what is installed), the instance attribute WinoVae set (``_decode`` /
+    # ``_encode``): (its wrapper, whether the instance had that attribute before, the value it had). Uninstall puts
+    # back exactly that, and only while the wrapper is still WinoVae's.
     wrappers: dict[str, tuple[Callable, bool, Any]] = field(default_factory=dict)
 
 
@@ -275,13 +274,12 @@ def _drop_patched_decoder(vae: AutoencoderKLWan, state: _WinoState) -> None:
         "The Wan VAE decoder was patched for the reference spatial-shard decode (a call the sharded WinoVae does "
         "not serve); the decoder keeps the reference path from now on"
     )
-    state.components.discard("decoder")
     state.relaid.pop("decoder", None)
     _unwrap(vae, state, "decoder")
     _unshard(state)
     state.model.release_frame_buffers("decoder", direct=True)
     _drop(state.model, "decoder")
-    if not state.components:
+    if not state.wrappers:
         uninstall_wino_vae(vae)
 
 
@@ -366,7 +364,7 @@ def install_wino_vae(vae: nn.Module, component: str, *, encode_chunk_frames: int
     state: _WinoState | None = vae.__dict__.get(_ATTR)
     if encode_chunk_frames is not None:
         check_encode_chunk_frames(encode_chunk_frames)
-    if state is not None and component in state.components:
+    if state is not None and component in state.wrappers:
         _set_encode_chunk_frames(state, encode_chunk_frames)
         return WinoVaeReport(component, installed=True)
     reason: str | None
@@ -407,14 +405,13 @@ def install_wino_vae(vae: nn.Module, component: str, *, encode_chunk_frames: int
         _set_encode_chunk_frames(state, encode_chunk_frames)
         vae.__dict__[_ATTR] = state
         (_install_decoder if component == "decoder" else _install_encoder)(vae, state)
-        state.components.add(component)
         rollback.pop_all()
     return WinoVaeReport(component, installed=True)
 
 
 def is_wino_installed(vae: nn.Module, component: str) -> bool:
     state: _WinoState | None = vae.__dict__.get(_ATTR)
-    return state is not None and component in state.components
+    return state is not None and component in state.wrappers
 
 
 def release_wino_vae_caches(vae: nn.Module) -> None:
