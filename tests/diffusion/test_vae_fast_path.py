@@ -172,6 +172,69 @@ def test_a_fast_path_with_its_own_level_serves_only_that_level(toy_fast_path) ->
         vfp.unregister_vae_fast_path(own.name)
 
 
+@dataclass(eq=False)
+class _SentinelFastPath(_ToyFastPath):
+    """Fails the test if anyone asks it whether it matches."""
+
+    name: str = "toy_sentinel"
+
+    def matches(self, vae: nn.Module) -> bool:
+        raise AssertionError("a lower-priority matcher was consulted after a winner")
+
+
+@pytest.mark.parametrize("decode, encode", [("own", "off"), ("own", "own"), ("lossless", "lossless")])
+def test_matching_stops_at_the_winner(decode: str, encode: str) -> None:
+    """A matcher is consulted only while no later registration serving the level has claimed the VAE: a winner for
+    every requested component leaves the earlier registrations alone (their matchers may import model families)."""
+    sentinel, shared, own = _SentinelFastPath(), _ToyFastPath(name="toy_shared"), _OwnLevelFastPath()
+    try:
+        for fast_path in (sentinel, shared, own):
+            vfp.register_vae_fast_path(fast_path)
+        vfp.apply_vae_fast_paths(
+            _pipeline(_ToyVae()), _Levels(vae_fast_path=decode, vae_encode_fast_path=encode), platform=None
+        )
+        expected = [(c, lvl) for c, lvl in (("decoder", decode), ("encoder", encode)) if lvl != "off"]
+        assert own.calls + shared.calls == expected
+        assert sentinel.calls == []
+        assert vfp.find_vae_fast_path(_ToyVae(), decode) is (own if decode == "own" else shared)
+    finally:
+        for fast_path in (sentinel, shared, own):
+            vfp.unregister_vae_fast_path(fast_path.name)
+
+
+@dataclass(eq=False)
+class _CachingFastPath(_ToyFastPath):
+    name: str = "toy_caching"
+    released: list[nn.Module] = field(default_factory=list)
+
+    def release_caches(self, vae: nn.Module) -> None:
+        self.released.append(vae)
+
+
+def test_release_reaches_every_vae_and_survives_failures(monkeypatch) -> None:
+    caching = _CachingFastPath()
+
+    @dataclass(eq=False)
+    class _Broken(_ToyFastPath):
+        name: str = "toy_broken"
+
+        def release_caches(self, vae: nn.Module) -> None:
+            raise RuntimeError("injected failure")
+
+    warnings = _warnings(monkeypatch)
+    try:
+        vfp.register_vae_fast_path(caching)
+        vfp.register_vae_fast_path(_Broken())
+        vae = _ToyVae()
+        vfp.release_vae_fast_path_caches(_pipeline(vae))
+        vfp.release_vae_fast_path_caches(None)
+        assert caching.released == [vae]
+        assert len(warnings) == 1 and "toy_broken" in warnings[0], warnings
+    finally:
+        vfp.unregister_vae_fast_path(caching.name)
+        vfp.unregister_vae_fast_path("toy_broken")
+
+
 def test_an_unsupported_own_level_warns_and_keeps_the_reference(toy_fast_path, monkeypatch) -> None:
     own = _OwnLevelFastPath(platform_ok=False)
     vfp.register_vae_fast_path(own)

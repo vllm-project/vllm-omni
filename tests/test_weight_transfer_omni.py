@@ -184,6 +184,28 @@ def _bare_diffusion_worker(engine=None, model=MagicMock()):
     return worker
 
 
+@pytest.mark.parametrize("finish_fails", [False, True])
+def test_diffusion_finish_releases_vae_fast_path_caches(monkeypatch, finish_fails):
+    """In-place weight copies leave tensors a VAE fast path derived from the old weights looking current: the
+    worker drops them once the update ends, committed or not."""
+    from vllm_omni.diffusion.worker import diffusion_worker
+
+    engine = MagicMock()
+    if finish_fails:
+        engine.finish_weight_update.side_effect = RuntimeError("finish failed")
+    worker = _bare_diffusion_worker(engine=engine)
+    released = []
+    monkeypatch.setattr(diffusion_worker, "release_vae_fast_path_caches", released.append)
+    worker.start_weight_update()
+    assert released == []
+    if finish_fails:
+        with pytest.raises(RuntimeError, match="finish failed"):
+            worker.finish_weight_update()
+    else:
+        worker.finish_weight_update()
+    assert released == [worker.model_runner.pipeline]
+
+
 def test_diffusion_lifecycle_requires_configured_engine():
     worker = _bare_diffusion_worker(engine=None)
 

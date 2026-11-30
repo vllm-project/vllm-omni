@@ -123,6 +123,13 @@ class WinoVaeSharding:
         if self.model.shard is self.shard:
             self.model.set_shard(None)
 
+    def free_buffers(self) -> None:
+        """Free the frame and communication buffers, symmetric memory included; the next call allocates them again
+        (a collective, as on a new frame size)."""
+        self.model.release_frame_buffers(direct=True)
+        self.shard.free_direct()
+        self._layout = None
+
     def decode(self, z: torch.Tensor, dst: int | None = None) -> torch.Tensor:
         """The video of ``z`` (one sample at a time): on every rank, or on rank ``dst`` of the group only (the
         others get an empty tensor)."""

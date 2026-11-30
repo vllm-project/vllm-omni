@@ -237,6 +237,51 @@ def test_weight_updates_reach_the_wino_model() -> None:
         _assert_close(fast.decode(latents).sample, reference.decode(latents).sample)
 
 
+def test_released_caches_follow_weights_copied_through_data() -> None:
+    """A weight loader's ``param.data.copy_`` does not move the version counter the derived filters are keyed on; the
+    release the worker runs after a weight update (and before a sleep) drops them, and the next call rebuilds them
+    from the new weights."""
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae.wino_vae import (
+        WinoVaeCausalConv3d,
+        WinoVaeResample,
+        WinoVaeResidualBlock,
+    )
+
+    def cached(model) -> dict[str, int]:
+        """How many of each weight-derived cache are populated."""
+        modules = list(model.modules())
+        return {
+            "conv": sum(bool(m._derived) for m in modules if isinstance(m, WinoVaeCausalConv3d)),
+            "resample": sum(
+                m._packed is not None or m._time_bias is not None for m in modules if isinstance(m, WinoVaeResample)
+            ),
+            "residual": sum(m._merged_bias is not None for m in modules if isinstance(m, WinoVaeResidualBlock)),
+            "folded_tail": int(model._folded_tail is not None),
+        }
+
+    reference, fast = _pair()
+    for component in entry.COMPONENTS:
+        assert install_wino_vae(fast, component).installed
+    model = fast.__dict__[entry._ATTR].model
+    pixels, latents = _inputs(9)
+    with torch.inference_mode():
+        fast.decode(latents)
+        fast.encode(pixels)
+    assert all(cached(model).values()), cached(model)
+    with torch.no_grad():
+        for vae in (reference, fast):
+            for param in vae.parameters():
+                param.data.copy_(param.data * 1.25)
+    vfp.vae_fast_paths()  # the registry as the worker has it after apply_vae_fast_paths
+    pipeline = torch.nn.Module()
+    pipeline.vae = fast
+    vfp.release_vae_fast_path_caches(pipeline)
+    assert not any(cached(model).values()), cached(model)
+    with torch.inference_mode():
+        _assert_close(fast.decode(latents).sample, reference.decode(latents).sample)
+        _assert_close(fast.encode(pixels).latent_dist.mode(), reference.encode(pixels).latent_dist.mode())
+
+
 def test_ineligible_calls_take_the_reference_path(monkeypatch: pytest.MonkeyPatch) -> None:
     """Autograd and a spatially tiled decode run diffusers' own decode (on the channels-last weights the install
     left, so within tolerance of the reference rather than bitwise)."""

@@ -157,6 +157,24 @@ class TestDiffusionWorkerSleep:
         mock_gpu_worker.model_runner.release_captured_graphs.assert_called_once_with()
         mock_gpu_worker.model_runner.pipeline.release_captured_graphs.assert_not_called()
 
+    @pytest.mark.parametrize("level", [1, 2])
+    def test_sleep_releases_vae_fast_path_caches_first(self, mocker: MockerFixture, mock_gpu_worker, level: int):
+        """VAE fast-path caches live outside the pools the allocator frees: the worker drops them before it sleeps."""
+        mock_platform = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform")
+        mock_platform.get_free_memory.side_effect = [10 * 1024**3, 12 * 1024**3]
+        mock_platform.get_device_total_memory.return_value = 80 * 1024**3
+        mock_gpu_worker.model_runner.pipeline.named_buffers = mocker.Mock(return_value=[])
+        order = mocker.Mock()
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.release_vae_fast_path_caches", order.release_vae_caches
+        )
+        self.mock_allocator.sleep = order.allocator_sleep
+
+        mock_gpu_worker.sleep(level=level)
+
+        assert [c[0] for c in order.mock_calls] == ["release_vae_caches", "allocator_sleep"]
+        order.release_vae_caches.assert_called_once_with(mock_gpu_worker.model_runner.pipeline)
+
     def test_sleep_memory_freed_validation(self, mocker: MockerFixture, mock_gpu_worker):
         """Test that sleep validates memory was actually freed."""
         mock_allocator = patch_cumem_allocator(mocker)

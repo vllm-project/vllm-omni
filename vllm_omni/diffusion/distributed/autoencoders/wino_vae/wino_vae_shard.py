@@ -199,6 +199,12 @@ class Shard:
         self._turn.clear()
         self._buffers.clear()
 
+    def free_direct(self) -> None:
+        """Free every communication buffer now, once the work queued so far has run (worker sleep)."""
+        self.release_direct()
+        torch.accelerator.synchronize()
+        self._retired.clear()
+
     def retire(self, buf: DirectFrames) -> None:
         """Keep ``buf`` alive until the work queued on the current stream so far (its last
         reads) has run; symmetric memory is unmapped on release, not stream-ordered."""

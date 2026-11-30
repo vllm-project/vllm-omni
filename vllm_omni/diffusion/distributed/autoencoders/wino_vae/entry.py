@@ -355,6 +355,21 @@ def is_wino_installed(vae: nn.Module, component: str) -> bool:
     return state is not None and component in state.components
 
 
+def release_wino_vae_caches(vae: nn.Module) -> None:
+    """Free WinoVae's device memory that lives outside the VAE's parameters: the tensors derived from the weights,
+    the frame buffers, the symmetric-memory halo buffers and the cuDNN graph workspaces. The next call rebuilds them
+    from the weights as they are then. Called on every rank of the VAE group (worker sleep, weight updates)."""
+    state: _WinoState | None = vae.__dict__.get(_ATTR)
+    if state is None:
+        return
+    if state.sharding is not None:
+        state.sharding.free_buffers()
+    state.model.release_caches()
+    from .cudnn_conv import clear_plans
+
+    clear_plans()
+
+
 def uninstall_wino_vae(vae: nn.Module) -> None:
     """Return both components to the VAE's own paths and their conv weights to the layout they had."""
     state: _WinoState | None = vae.__dict__.pop(_ATTR, None)
@@ -390,6 +405,9 @@ class WinoVaeFastPath:
             raise ValueError(f"the wino fast path has only the {WINO_LEVEL!r} level, got {level!r}")
         return install_wino_vae(vae, component, encode_chunk_frames=ctx.wino_encode_chunk_frames)
 
+    def release_caches(self, vae: nn.Module) -> None:
+        release_wino_vae_caches(vae)
+
 
 WINO_VAE_FAST_PATH = WinoVaeFastPath()
 
@@ -400,5 +418,6 @@ __all__ = [
     "WinoVaeReport",
     "install_wino_vae",
     "is_wino_installed",
+    "release_wino_vae_caches",
     "uninstall_wino_vae",
 ]

@@ -106,6 +106,10 @@ class VaeFastPath(Protocol):
         """Install ``component`` (``"decoder"`` / ``"encoder"``) at ``level`` (never ``"off"``). Idempotent."""
         ...
 
+    # Optional: ``release_caches(vae)`` frees device memory the fast path allocated outside the VAE's parameters and
+    # buffers (tensors derived from the weights, workspaces), to be rebuilt on the next call; a no-op for a VAE it
+    # did not install on. See :func:`release_vae_fast_path_caches`.
+
 
 # Built-ins are imported on first use so that importing this module pulls in no model code.
 _BUILTIN_FAST_PATHS: tuple[str, ...] = (
@@ -156,7 +160,7 @@ def fast_path_levels(fast_path: VaeFastPath) -> tuple[str, ...]:
 def find_vae_fast_path(vae: nn.Module, level: str = "lossless") -> VaeFastPath | None:
     """The fast path that serves ``vae`` at ``level``."""
     for fast_path in reversed(vae_fast_paths()):
-        if fast_path.matches(vae) and level in fast_path_levels(fast_path):
+        if level in fast_path_levels(fast_path) and fast_path.matches(vae):
             return fast_path
     return None
 
@@ -207,12 +211,20 @@ def apply_vae_fast_paths(model: nn.Module, od_config: Any, *, platform: Any) -> 
         logger.debug("No VAE fast path is supported on this platform")
         return
     for name, vae in _pipeline_vaes(model):
-        matching = [fast_path for fast_path in usable if fast_path.matches(vae)]
+        # Each matcher is asked at most once per VAE, and only while no later registration serving the level has
+        # claimed the VAE: a matcher may import model families or fail, so unrelated ones are left alone.
+        matched: dict[int, bool] = {}
+
+        def _matches(fast_path: VaeFastPath, vae: nn.Module = vae) -> bool:
+            if id(fast_path) not in matched:
+                matched[id(fast_path)] = bool(fast_path.matches(vae))
+            return matched[id(fast_path)]
+
         for component in COMPONENTS:
             level = ctx.level(component)
             if level == "off":
                 continue
-            fast_path = next((fp for fp in matching if level in fast_path_levels(fp)), None)
+            fast_path = next((fp for fp in usable if level in fast_path_levels(fp) and _matches(fp)), None)
             if fast_path is None:
                 if level not in SHARED_LEVELS and component not in warned:
                     logger.warning(
@@ -223,8 +235,8 @@ def apply_vae_fast_paths(model: nn.Module, od_config: Any, *, platform: Any) -> 
                         type(vae).__name__,
                         component,
                     )
-                elif matching:
-                    logger.info("No VAE %s fast path serves level %r on %s", component, level, name)
+                else:
+                    logger.debug("No VAE %s fast path serves level %r on %s", component, level, name)
                 continue
             try:
                 report = fast_path.install(vae, component, level, ctx)
@@ -242,6 +254,28 @@ def apply_vae_fast_paths(model: nn.Module, od_config: Any, *, platform: Any) -> 
                 logger.info("VAE %s fast path %s (%s) active on %s", component, fast_path.name, level, name)
 
 
+def release_vae_fast_path_caches(model: nn.Module | None) -> None:
+    """Have every fast path free the device memory it holds outside ``model``'s parameters and buffers.
+
+    The worker calls this before it sleeps (the sleep frees only the allocator pools the weights live in) and after a
+    weight update (in-place copies do not mark derived tensors stale). Fast paths rebuild what they need on the next
+    call. Failures are logged, never raised. Called on every rank: a fast path may free collective allocations."""
+    if model is None or not _BUILTINS_LOADED:
+        return  # no fast path was ever consulted in this process
+    releasers = [(fp.name, getattr(fp, "release_caches", None)) for fp in vae_fast_paths()]
+    releasers = [(fast_path_name, release) for fast_path_name, release in releasers if callable(release)]
+    if not releasers:
+        return
+    for name, vae in _pipeline_vaes(model):
+        for fast_path_name, release in releasers:
+            try:
+                release(vae)
+            except Exception:
+                logger.warning(
+                    "VAE fast path %s failed to release its caches on %s", fast_path_name, name, exc_info=True
+                )
+
+
 __all__ = [
     "COMPONENTS",
     "SHARED_LEVELS",
@@ -252,6 +286,7 @@ __all__ = [
     "fast_path_levels",
     "find_vae_fast_path",
     "register_vae_fast_path",
+    "release_vae_fast_path_caches",
     "unregister_vae_fast_path",
     "vae_compile_allowed",
     "vae_fast_paths",

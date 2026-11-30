@@ -193,7 +193,8 @@ class TestWinoVaeShardedEncode:
 def _vae_worker(rank: int, world_size: int, port: int, split_dim: str, results) -> None:
     """``DistributedAutoencoderKLWan`` under ``spatial_shard_*`` with ``wino`` installed through the registry:
     decode and encode go through the sharded WinoVae, a batch of two included; decode lands on rank 0 only (the
-    spatial-shard contract). A latent narrower than the group then takes the reference spatial-shard decode, which
+    spatial-shard contract). Releasing the caches (worker sleep) frees the symmetric-memory buffers and the next encode
+    allocates them again. A latent narrower than the group then takes the reference spatial-shard decode, which
     patches the decoder: WinoVae lets go of it and the encoder stays on WinoVae."""
     from vllm_omni.diffusion import vae_fast_path as vfp
     from vllm_omni.diffusion.data import OmniDiffusionConfig
@@ -241,17 +242,22 @@ def _vae_worker(rank: int, world_size: int, port: int, split_dim: str, results) 
         narrow = torch.randn(1, CONFIG["z_dim"], 2, 1, 1, generator=gen).to("cuda", torch.bfloat16)
         with torch.inference_mode():
             video = vae.decode(latents).sample
+            vae.encode(pixels)
+            # What a worker sleep does: every buffer, symmetric memory included, freed; the next call rebuilds them.
+            vfp.release_vae_fast_path_caches(pipeline)
+            shard = vae.__dict__[entry._ATTR].sharding.shard
+            assert not shard._rings and not shard._retired and not shard._buffers
             mean = vae.encode(pixels).latent_dist.mode()
             ref_video = reference.decode(latents.float()).sample
             ref_mean = reference.encode(pixels.float()).latent_dist.mode()
-            assert sharded_calls == ["decode", "encode"], sharded_calls
+            assert sharded_calls == ["decode", "encode", "encode"], sharded_calls
             # Narrower than the group on both axes: the reference spatial-shard decode patches the decoder.
             vae.decode(narrow)
             assert not entry.is_wino_installed(vae, "decoder") and entry.is_wino_installed(vae, "encoder")
             assert entry._ATTR in vae.__dict__ and vae.__dict__[entry._ATTR].model.decoder is None
             vae.decode(latents[:1])
             vae.encode(pixels)
-        assert sharded_calls == ["decode", "encode", "encode"], sharded_calls
+        assert sharded_calls == ["decode", "encode", "encode", "encode"], sharded_calls
         if rank == 0:
             assert _rel_l2(video, ref_video) < 2e-2, _rel_l2(video, ref_video)
         else:

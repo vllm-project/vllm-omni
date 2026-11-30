@@ -1975,6 +1975,22 @@ class WinoVae(WanVAE):
                 if isinstance(conv, WinoVaeCausalConv3d) and (direct or conv.frame_buffer._direct is None):
                     conv.frame_buffer.release()
 
+    def release_caches(self) -> None:
+        """Free every frame buffer and every tensor derived from the weights (transformed filters, the folded encoder
+        tail); the next call rebuilds them from the weights as they are then. For a worker going to sleep, which frees
+        only its own pools, and for weights replaced in place (``param.data.copy_`` does not move the version counter
+        the derived tensors are keyed on). Every cache keyed on :func:`_stamp` belongs here."""
+        self.release_frame_buffers(direct=True)
+        self._folded_tail = None
+        for module in self.modules():
+            if isinstance(module, WinoVaeCausalConv3d):
+                module._derived.clear()
+            elif isinstance(module, WinoVaeResample):
+                module._packed = None
+                module._time_bias = None
+            elif isinstance(module, WinoVaeResidualBlock):
+                module._merged_bias = None
+
     def _check_dtype(self, x: torch.Tensor) -> None:
         """The kernels read and write bf16 CUDA tensors."""
         if not x.is_cuda or x.dtype is not torch.bfloat16 or self.dtype is not torch.bfloat16:
