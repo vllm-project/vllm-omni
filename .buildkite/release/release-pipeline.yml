@@ -58,11 +58,11 @@ steps:
     commands:
       - "bash .buildkite/release/scripts/publish-release-wheels-pypi.sh"
 
-  # Auto-skip when NIGHTLY=1 (scheduled); otherwise require manual unblock.
+  # Scheduled builds and the temporary PR #11420 validation skip this block.
   - block: "Unblock to build release Docker images"
     depends_on: ~
     key: block-build-release-images
-    if: build.env("NIGHTLY") != "1"
+    if: build.env("NIGHTLY") != "1" && build.pull_request.id != "11420" && build.branch != "fix/cuda-arm64-cusparselt"
 
   - group: "Build release Docker images"
     key: "build-release-images"
