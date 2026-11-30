@@ -20,9 +20,9 @@ class _MiniMaxH3ImageNPUSDPA(SDPAImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
-        padding = attn_metadata.packed_padding if attn_metadata is not None else None
         if (
-            padding is None
+            attn_metadata is None
+            or (padding := attn_metadata.packed_padding) is None
             or self.causal
             or attn_metadata.attn_mask is not None
             or query.dtype != torch.bfloat16
