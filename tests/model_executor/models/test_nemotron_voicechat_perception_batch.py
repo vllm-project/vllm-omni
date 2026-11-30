@@ -206,6 +206,35 @@ def test_runner_hook_computes_once_and_scalar_fusion_reuses_it(thinker, monkeypa
     assert calls == [(2, 0), (2, steady_drop)]
 
 
+def test_mrv2_decode_hook_batches_perception_once(thinker, monkeypatch):
+    calls = []
+    original = thinker.perception.encoder.cache_aware_stream_step
+
+    def record(**kwargs):
+        calls.append(kwargs["processed_signal"].shape[0])
+        return original(**kwargs)
+
+    monkeypatch.setattr(thinker.perception.encoder, "cache_aware_stream_step", record)
+    req_infos = [
+        {"req_id": "a", "duplex": append(0, 1)},
+        {"req_id": "b", "duplex": append(1, 1)},
+    ]
+    input_ids = torch.zeros(len(req_infos), dtype=torch.long)
+    input_embeds = torch.zeros(len(req_infos), thinker._hidden)
+
+    out_ids, out_embeds, updates = thinker.preprocess_decode_batch_mrv2(
+        input_ids=input_ids,
+        input_embeds=input_embeds,
+        req_infos=req_infos,
+    )
+
+    assert calls == [2]
+    assert out_ids is input_ids
+    assert out_embeds.shape == (2, thinker._hidden)
+    assert len(updates) == 2
+    assert set(thinker._sessions) == {"a", "b"}
+
+
 def test_mixed_start_replay_and_finished_request_are_isolated(thinker):
     old: dict[str, Any] = {}
     thinker._duplex_stable_frames([(old, append(0, 1))], DEVICE)
