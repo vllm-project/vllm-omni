@@ -2812,12 +2812,13 @@ class DuplexSessionRunner:
             # Commit timing state once the runtime accepts the append.
             model_state.last_native_submit_monotonic = submit_time
             if not fast_path:
-                # If the submission is more than one chunk period past the
-                # planned deadline, the schedule is stale: restart from the
-                # actual submission. Small delays keep the planned cadence so
-                # ordinary jitter does not accumulate as drift.
+                # Padding submits buffered audio after its own idle deadline,
+                # so the next synthetic unit starts a fresh period. Ordinary
+                # silence keeps its planned cadence unless it is over a period late.
                 model_state.silence_deadline_monotonic = (
-                    submit_time + chunk_period_s if submit_time > next_silence_deadline else next_silence_deadline
+                    submit_time + chunk_period_s
+                    if pad_tail or submit_time > next_silence_deadline
+                    else next_silence_deadline
                 )
             # This unit is encoded outside the PCM buffer, so the buffer would
             # otherwise still treat the next speech as the 1035 ms first window.

@@ -85,6 +85,14 @@ waits for the previous response's final audio and `response.done` before opening
 the new response and continuing. Cancellation discards this deferred unit. The exception does not
 carry over to a later audio-only response or a new epoch. Disabling silence continuation or
 using the input clock still prevents synthetic units.
+
+For a running automatic MiniCPM-o audio reply whose first audio window has
+started, wall-clock continuation can pad a partial, all-zero 16 kHz PCM unit
+after one input period without new client audio. Queued input, reserved PCM,
+and buffered vision retain priority. Nonzero PCM remains buffered. After the
+runtime accepts the padded unit, its submission time anchors the next
+synthetic silence period. Client timestamps still count only received samples.
+
 An empty Talker segment, such as a unit containing only `<|speak|>` and a
 chunk terminator, uses the same deferred response transition when Stage 0 has
 confirmed its text turn. It retains its normal handoff and segment boundary;

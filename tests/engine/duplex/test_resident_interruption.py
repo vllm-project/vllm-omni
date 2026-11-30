@@ -10,6 +10,7 @@ from dataclasses import replace
 import pybase64 as base64
 import pytest
 
+from tests.engine.duplex.test_deadline_pacing_scheduler import FakeClock, _install_fake_clock
 from tests.engine.duplex.test_minicpmo_input_clock import _speak_segment_end
 from tests.engine.duplex.test_session_runner import (
     append_audio,
@@ -122,6 +123,29 @@ async def test_continue_with_an_idle_digital_silence_tail(h, monkeypatch, tail):
     else:
         assert len(h.port.submissions) == before
         assert h.session.pending_input_bytes == len(packet.audio)
+
+
+@pytest.mark.parametrize("h", [{"stages": 3, "extra_body": {"silence_continuation": True}}], indirect=True)
+async def test_padded_silence_tail_starts_a_new_continuation_period(h, monkeypatch):
+    await h.run(append_audio())
+    await h.deliver_and_settle(tts_output(h.stage0_request_id()), stage_id=2)
+    await h.run(append_audio(samples=4800, value=0.0, is_speech=False))
+    runner = h.runner
+    state = runner.model_state
+    clock = FakeClock(start=100.98)
+    _install_fake_clock(monkeypatch, clock=clock, real_sleep=asyncio.sleep)
+    state.last_native_submit_monotonic = 100.0
+    state.silence_deadline_monotonic = 101.0
+    runner._last_buffered_pcm_at = 100.95
+
+    assert await schedule_silence(h)
+    tail_submitted_at = state.last_native_submit_monotonic
+    assert tail_submitted_at == pytest.approx(101.95)
+    assert h.session.pending_input_bytes == 0
+
+    assert await schedule_silence(h)
+    assert await runner.tasks.append_tail
+    assert state.last_native_submit_monotonic == pytest.approx(tail_submitted_at + 1.0)
 
 
 @pytest.mark.parametrize("h", [{"stages": 3, "extra_body": {"silence_continuation": True}}], indirect=True)
