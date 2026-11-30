@@ -14,6 +14,7 @@ from fastapi import FastAPI, WebSocket
 from starlette.testclient import TestClient
 
 from vllm_omni.entrypoints.openai.serving_video_output_stream import OmniStreamingVideoOutputHandler
+from vllm_omni.entrypoints.openai.video.generation.timeline import TimelineSession
 from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionChunkMetadata, ARDiffusionTickRequest
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.outputs import OmniRequestOutput
@@ -97,6 +98,34 @@ def app_for(engine):
         await handler.handle_session(ws)
 
     return app
+
+
+@pytest.mark.asyncio
+async def test_timeline_bounds_an_invalid_command_reply():
+    async def receive():
+        return {"type": "websocket.receive", "text": "["}
+
+    async def send_json(payload):
+        if payload.get("code") == "invalid_command":
+            await asyncio.Event().wait()
+
+    timeline = TimelineSession(
+        SimpleNamespace(receive=receive, send_json=send_json),
+        SimpleNamespace(session_id="timeline"),
+        lambda _: (0, 0, b""),
+        max_command_size=128,
+        timeout=0.01,
+    )
+    task = asyncio.create_task(timeline.run({}))
+    try:
+        done, _ = await asyncio.wait({task}, timeout=1)
+        assert task in done
+        with pytest.raises(asyncio.TimeoutError):
+            task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.parametrize("model_class", ["HyNomasPipeline", "HyNomasModularPipeline"])

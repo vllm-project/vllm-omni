@@ -44,29 +44,34 @@ class TimelineSession:
         encode_segment: Callable[[OmniRequestOutput], tuple[int, int, bytes]],
         *,
         max_command_size: int,
+        timeout: float,
     ):
         self.websocket = websocket
         self.session = session
         self.encode_segment = encode_segment
         self.max_command_size = max_command_size
+        self.timeout = timeout
         self.revision = 0
         self.frame_end = 0
         self.last_frame_start: int | None = None
 
     async def send(self, message_type: str, **fields: Any) -> None:
-        await self.websocket.send_json(
-            {
-                "type": message_type,
-                "request_id": self.session.session_id,
-                "timeline_revision": self.revision,
-                **fields,
-            }
+        await asyncio.wait_for(
+            self.websocket.send_json(
+                {
+                    "type": message_type,
+                    "request_id": self.session.session_id,
+                    "timeline_revision": self.revision,
+                    **fields,
+                }
+            ),
+            timeout=self.timeout,
         )
 
-    async def run(self, config: dict[str, Any], *, idle_timeout: float) -> None:
+    async def run(self, config: dict[str, Any]) -> None:
         await self.send("video.start", format="m4s", fps=24, config=config)
         while True:
-            packet = await asyncio.wait_for(self.websocket.receive(), timeout=idle_timeout)
+            packet = await asyncio.wait_for(self.websocket.receive(), timeout=self.timeout)
             if packet["type"] == "websocket.disconnect":
                 raise WebSocketDisconnect(packet["code"])
             raw = packet.get("text")
@@ -82,9 +87,9 @@ class TimelineSession:
             elif msg.get("type") == "session.stop":
                 return
             elif msg.get("type") == "session.undo":
-                await asyncio.wait_for(self.undo(msg.get("timeline_revision")), timeout=idle_timeout)
+                await asyncio.wait_for(self.undo(msg.get("timeline_revision")), timeout=self.timeout)
             elif msg.get("type") == "session.next":
-                await asyncio.wait_for(self.next_segment(msg), timeout=idle_timeout)
+                await asyncio.wait_for(self.next_segment(msg), timeout=self.timeout)
             else:
                 await self.send("error", code="invalid_command", message="Unrecognized timeline command.")
 

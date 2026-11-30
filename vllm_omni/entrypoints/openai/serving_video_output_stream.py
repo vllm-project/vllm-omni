@@ -36,7 +36,7 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, cast
@@ -180,7 +180,8 @@ class OmniStreamingVideoOutputHandler:
                 await self._send_error(websocket, str(exc))
             finally:
                 if websocket.client_state == websocket.application_state == WebSocketState.CONNECTED:
-                    await websocket.close()
+                    with suppress(asyncio.TimeoutError, WebSocketDisconnect):
+                        await asyncio.wait_for(websocket.close(), timeout=self._stall_timeout)
             return
         await websocket.accept()
 
@@ -441,8 +442,14 @@ class OmniStreamingVideoOutputHandler:
             return start, frames, data
 
         try:
-            timeline = TimelineSession(websocket, session, encode_segment, max_command_size=_MAX_CONTROL_MESSAGE_SIZE)
-            await timeline.run(request.model_dump(exclude_none=True), idle_timeout=self._stall_timeout)
+            timeline = TimelineSession(
+                websocket,
+                session,
+                encode_segment,
+                max_command_size=_MAX_CONTROL_MESSAGE_SIZE,
+                timeout=self._stall_timeout,
+            )
+            await timeline.run(request.model_dump(exclude_none=True))
         finally:
             with anyio.CancelScope(shield=True):
                 await session.close()
