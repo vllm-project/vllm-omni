@@ -1083,11 +1083,6 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
             # Only the scheduler's whole-request terminal may reclaim shared
             # sender/receiver state; otherwise a late old-turn put can erase a
             # newly admitted turn for the same request.
-            #
-            # Reclaim the sender side only. This runs on the save thread, while
-            # the scheduler thread iterates and rebuilds the chunk-parking
-            # deques without a lock; the scheduler reclaims receiver state
-            # itself when it frees the request.
             if is_payload_finished and is_finished:
                 self.cleanup_sender(external_req_id)
         else:
@@ -1134,6 +1129,10 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
 
     def cleanup_receiver(self, request_id: str) -> None:
         """Reclaim receiver-side per-request state (keyed by internal id).
+
+        Scheduler thread only: the scheduler iterates and rebuilds the
+        chunk-parking deques without a lock. The save thread reclaims sender
+        state with ``cleanup_sender`` instead.
 
         Safe to call from the scheduler while ``connector.get()`` is in
         flight: cleanup and the post-get state commit are serialized, and a
