@@ -55,10 +55,13 @@ class Qwen3OmniFirstFrameDecoder(nn.Module):
         self.code2wav = code2wav
         self.num_quantizers = int(code2wav.config.num_quantizers)
         self.sample_rate = int(sample_rate)
+        self.delivery_enabled = True
         self._graphs: dict[int, tuple[CUDAGraph, torch.Tensor, torch.Tensor]] = {}
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load the checkpoint's ``code2wav.*`` weights as the Code2Wav stage does."""
+        # Captured kernels reference the old Snake buffers by address.
+        self.release()
         loaded = self.code2wav.load_weights(weights)
         if hasattr(self.code2wav, "precompute_snake_caches"):
             self.code2wav.precompute_snake_caches()
@@ -82,7 +85,7 @@ class Qwen3OmniFirstFrameDecoder(nn.Module):
         logger.info("Captured Qwen3-Omni Talker first-frame decoder graphs for batch sizes %s", sorted(self._graphs))
 
     def release(self) -> None:
-        """Drop graph pools and their static tensors after memory profiling."""
+        """Drop graph pools and fall back to eager decode until the next capture."""
         self._graphs.clear()
 
     @torch.inference_mode()

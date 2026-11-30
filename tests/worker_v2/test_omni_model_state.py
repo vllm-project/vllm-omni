@@ -1348,15 +1348,25 @@ def test_first_audio_requirement_survives_eos_only_if_audio_was_queued(first_was
     assert outputs["meta"]["first_audio"].tolist() == [first_was_valid]
 
 
-@pytest.mark.parametrize("accepted", [[], ["r1"], ["r0", "r1"]])
-def test_first_audio_marker_requires_accepted_delivery(monkeypatch, accepted):
+@pytest.mark.parametrize("accepted, reloaded", [([], False), (["r1"], False), (["r0", "r1"], False), ([], True)])
+def test_first_audio_marker_requires_accepted_delivery(monkeypatch, accepted, reloaded):
     from contextlib import nullcontext
+
+    from vllm_omni.worker.mixins import OmniWorkerMixin
 
     state = _make_mtp_state()
     _fill_buffers(state, "r0", "r1")
     state.model.first_frame_decoder = SimpleNamespace(
-        sample_rate=24000, decode=lambda codes: torch.ones(codes.shape[0], 2)
+        sample_rate=24000, delivery_enabled=True, decode=lambda codes: torch.ones(codes.shape[0], 2)
     )
+    if reloaded:
+        worker = SimpleNamespace(model_runner=SimpleNamespace(get_model=lambda: state.model))
+        with pytest.raises(RuntimeError, match="Drain active requests"):
+            OmniWorkerMixin.prepare_first_frame_weight_reload(worker, True)
+        assert state.model.first_frame_decoder.delivery_enabled
+        assert OmniWorkerMixin.prepare_first_frame_weight_reload(worker, False)
+        assert OmniWorkerMixin.prepare_first_frame_weight_reload(worker, True)
+        state.model.first_frame_decoder.decode = lambda _: pytest.fail("Retired decoder received the first frame")
     state._mtp_state.first_audio_stream = SimpleNamespace(wait_stream=lambda stream: None)
     state._mtp_state.first_audio_sender = SimpleNamespace(submit=lambda ids, pcm, sr, valid: accepted)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: None)

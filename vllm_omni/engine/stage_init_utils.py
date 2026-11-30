@@ -2113,6 +2113,10 @@ def get_stage_connector_spec(
             stage_config, codec, spec, _get_stage_edge_spec(omni_transfer_config, codec.stage_id)
         )
     ):
+        # The local control plane must retire the duplicate decoder before
+        # either stage can change its weights independently.
+        if spec.get("extra", {}).get("talker_first_audio") is not False:
+            spec["first_frame_codec_stage_id"] = codec.stage_id
         return spec
     spec["extra"] = {**spec.get("extra", {}), "talker_first_audio": False}
     return spec

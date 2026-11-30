@@ -944,7 +944,9 @@ class StageRuntime:
                 stage_id=stage_id,
                 async_chunk=self._async_chunk,
                 stage_config=stage_cfg,
-                local_stages=self._stage_configs if local_replica_counts is None else (),
+                # A distributed head can register remote replicas even if it
+                # initially launches every stage locally.
+                local_stages=() if isinstance(self, DistStageRuntime) else self._stage_configs,
             )
             omni_kv_connector = resolve_omni_kv_config_for_stage(omni_transfer_config, stage_id)
             num_replicas = replicas_per_stage[stage_idx]
@@ -1544,6 +1546,7 @@ class StageRuntime:
                     output_processor=output_processor,
                     stage_vllm_config=stage_vllm_config,
                     watermarkers=watermarkers,
+                    first_frame_codec_stage_id=plan.replicas[0].stage_connector_spec.get("first_frame_codec_stage_id"),
                     strict_watermarking=self._watermark_config is not None and self._watermark_config.strict,
                 )
             )

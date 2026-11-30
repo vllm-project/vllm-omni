@@ -1634,6 +1634,8 @@ def test_mooncake_turn_acceptance_overrides_resolve(tmp_path, mooncake):
         (None, {"stage_2_distributed_executor_backend": "ray"}, False, False),
         (None, {"stage_2_distributed_executor_backend": "mp"}, False, True),
         (None, {"load_format": "dummy"}, False, False),
+        (None, {"stage_1_download_dir": "/cache/a", "stage_2_download_dir": "/cache/b"}, False, False),
+        (None, {"download_dir": "/cache/shared"}, False, True),
         (None, {"stage_2_weight_transfer_config": {"backend": "nccl"}}, False, False),
         (None, {}, True, False),
     ],
@@ -1663,7 +1665,39 @@ def test_qwen3_omni_first_frame_requires_matching_codec(tmp_path, talker_model, 
         local_stages=() if headless else config.stage_configs,
     )
     assert spec["extra"]["talker_first_audio"] is enabled
+    assert spec.get("first_frame_codec_stage_id") == (2 if enabled else None)
     assert spec["extra"]["codec_chunk_ramp"][0] == 1
+
+
+@pytest.mark.parametrize(("distributed", "opt_in"), [(False, True), (True, True), (False, False)])
+def test_first_frame_stage_plans_require_static_membership(distributed, opt_in, monkeypatch):
+    from vllm_omni.engine import stage_runtime
+    from vllm_omni.engine.stage_init_utils import load_omni_transfer_config_for_model
+
+    deploy = str(_DEPLOY_DIR / "qwen3_omni_moe.yaml")
+    config = VllmOmniConfig.from_pipeline_config(_qwen3_omni_pipeline(), deploy_config_path=deploy)
+    params = dict(
+        stage_configs=config.stage_configs,
+        model="/checkpoint",
+        config_path=deploy,
+        stage_init_timeout=1,
+        async_chunk=True,
+    )
+    if distributed:
+        runtime = stage_runtime.DistStageRuntime(
+            **params, single_stage_id_filter=None, omni_master_address="127.0.0.1", omni_master_port=9876
+        )
+    else:
+        runtime = stage_runtime.StageRuntime(**params)
+    monkeypatch.setattr(stage_runtime, "build_vllm_config", lambda *args, **kwargs: (None, None))
+    transfer = load_omni_transfer_config_for_model("/checkpoint", deploy)
+    transfer.connectors[("0", "1")].extra["talker_first_audio"] = opt_in
+    plans = runtime._build_logical_stage_init_plans(transfer, [1, 1, 1], {})
+    replica = plans[1].replicas[0]
+    assert replica.launch_mode == "local"
+    enabled = opt_in and not distributed
+    assert replica.stage_connector_spec["extra"]["talker_first_audio"] is enabled
+    assert replica.stage_connector_spec.get("first_frame_codec_stage_id") == (2 if enabled else None)
 
 
 @pytest.mark.parametrize(

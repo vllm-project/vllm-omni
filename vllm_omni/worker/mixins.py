@@ -9,6 +9,17 @@ from typing import Any
 class OmniWorkerMixin:
     """Shared Omni plugin and native KV connector setup for workers."""
 
+    model_runner: Any
+
+    def prepare_first_frame_weight_reload(self, has_active_requests: bool) -> bool:
+        """Switch future requests to the downstream codec before either copy changes."""
+        decoder = getattr(self.model_runner.get_model(), "first_frame_decoder", None)
+        if decoder is not None and decoder.delivery_enabled:
+            if has_active_requests:
+                raise RuntimeError("Drain active requests before reloading first-frame decoder weights")
+            decoder.delivery_enabled = False
+        return True
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         from vllm_omni.plugins import load_omni_general_plugins

@@ -29,9 +29,12 @@ establish duplex latency or interruption behavior.
 First-frame delivery requires `talker_first_audio: true` in connector extra,
 a one-frame initial codec chunk, CUDA, a local single-rank Talker and Talker prefix caching disabled.
 The launcher checks that both single-rank stages share a local GPU, weight source,
-Hugging Face configuration, dtype and codec kernel settings. Externally placed
-Code2Wav workers, separately launched stages and stages configured for independent
-weight updates use Code2Wav for the entire stream. Graph memory estimation includes
+download directory, Hugging Face configuration, dtype and codec kernel settings. Externally placed
+Code2Wav workers, deployments with dynamic replica membership and stages configured
+for independent weight updates use Code2Wav for the entire stream. To reload weights in
+either stage while Talker first-frame delivery is active, drain requests first.
+The reload switches subsequent requests to Code2Wav for the entire stream until restart,
+including when a worker fails to load the new weights. Graph memory estimation includes
 the Talker's first-frame pools.
 The extensible KV cache measures available memory with the serving graphs resident.
 Other deployments retain the regular Code2Wav path.

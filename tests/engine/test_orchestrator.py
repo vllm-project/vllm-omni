@@ -4046,6 +4046,54 @@ async def test_stage_pool_abort_requests_logs_when_binding_is_missing(caplog) ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("targets", "ack", "expected"),
+    [
+        ([2], [True], [(1, "prepare"), (2, "reload")]),
+        ([1], [True], [(1, "prepare"), (1, "reload")]),
+        (None, [True], [(1, "prepare"), (0, "reload"), (1, "reload"), (2, "reload")]),
+        ([0], [True], [(0, "reload")]),
+        ([0, 2], {"supported": False, "error": "timeout"}, [(1, "prepare")]),
+    ],
+)
+async def test_reload_retires_first_frame_before_mutating_either_stage(
+    orchestrator_factory, targets, ack, expected
+) -> None:
+    calls = []
+
+    class Client(FakeCollectiveRpcStageClient):
+        async def collective_rpc_async(self, *, method, timeout=None, args=(), kwargs=None):
+            if method == "prepare_first_frame_weight_reload":
+                assert args == (False,)
+                calls.append((self.stage_id, "prepare"))
+                return ack
+            assert method == "reload_weights"
+            assert kwargs == {"weights_path": "/next"}
+            calls.append((self.stage_id, "reload"))
+            return [None]
+
+    clients = [Client() for _ in range(3)]
+    for stage_id, client in enumerate(clients):
+        client.stage_id = stage_id
+    pools = _build_stage_pools([[client] for client in clients])
+    pools[1].first_frame_codec_stage_id = 2
+    fixture = orchestrator_factory([], stage_pools=pools)
+    try:
+        fixture.request_sync_q.put_nowait(
+            CollectiveRPCRequestMessage(
+                rpc_id="reload", method="reload_weights", args=(), kwargs={"weights_path": "/next"}, stage_ids=targets
+            )
+        )
+        msg = await _get_rpc_message(fixture)
+        assert calls == expected
+        assert msg.stage_ids == (list(range(3)) if targets is None else targets)
+        if isinstance(ack, dict):
+            assert all(result["supported"] is False and "timeout" in result["error"] for result in msg.results)
+    finally:
+        await _shutdown_orchestrator(fixture)
+
+
+@pytest.mark.asyncio
 async def test_collective_rpc_ignores_invalid_stage_ids(orchestrator_factory, caplog) -> None:
     stage0 = FakeCollectiveRpcStageClient(stage_type="llm", final_output=True, rpc_result={"stage": 0})
     stage1 = FakeCollectiveRpcStageClient(stage_type="llm", final_output=True, rpc_result={"stage": 1})

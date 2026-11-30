@@ -31,3 +31,43 @@ def test_first_frame_graph_outputs_own_storage(dtype, rows):
     assert first.dtype == second.dtype == torch.float32
     torch.testing.assert_close(first, codes.float(), rtol=0, atol=0)
     torch.testing.assert_close(second, (codes + 32).float(), rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_first_frame_reload_replaces_captured_snake_buffers():
+    from vllm_omni.model_executor.models.common.snake_activation import SnakeBeta
+
+    class Decoder(torch.nn.Module):
+        config = SimpleNamespace(num_quantizers=1)
+
+        def __init__(self):
+            super().__init__()
+            self.snake = SnakeBeta(1)
+
+        def forward(self, codes):
+            return self.snake(codes.float())
+
+        def load_weights(self, weights):
+            loaded = set()
+            for name, value in weights:
+                self.get_parameter(name).copy_(value)
+                loaded.add(name)
+            return loaded
+
+        def precompute_snake_caches(self):
+            self.snake.precompute_exp_cache()
+
+    codec = Decoder().to("cuda")
+    decoder = Qwen3OmniFirstFrameDecoder(codec, sample_rate=24000)
+    codes = torch.ones((1, 1), dtype=torch.long, device="cuda")
+    decoder.load_weights([("snake.alpha", torch.zeros_like(codec.snake.alpha))])
+    decoder.capture((1,))
+    before = decoder.decode(codes)
+
+    decoder.load_weights([("snake.alpha", torch.ones_like(codec.snake.alpha))])
+    expected = codec(codes.unsqueeze(-1))[:, 0, :]
+    assert not torch.allclose(before, expected)
+    assert not decoder._graphs
+    torch.testing.assert_close(decoder.decode(codes), expected)
+    decoder.capture((1,))
+    torch.testing.assert_close(decoder.decode(codes), expected)

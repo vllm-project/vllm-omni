@@ -57,6 +57,7 @@ def first_frame_decoders_match(
         and not callable(talker_model.hf_overrides)
         and (talker_model.hf_overrides or {}) == (codec_model.hf_overrides or {})
         and talker.load_config.config_format == codec.load_config.config_format
+        and talker.load_config.download_dir == codec.load_config.download_dir
         and talker.load_config.load_format == codec.load_config.load_format != "dummy"
         and talker.load_config.model_loader_extra_config == codec.load_config.model_loader_extra_config
         and codec_kernel_options(talker_extra) == codec_kernel_options(codec_extra)

@@ -1078,6 +1078,22 @@ class OrchestratorBase:
                     continue
                 target_pools.append(self.stage_pools[lid])
 
+        if method == "reload_weights":
+            targets = {pool.stage_id for pool in target_pools}
+            for pool in self.stage_pools:
+                error = await pool.prepare_first_frame_weight_reload(targets, bool(self.request_states), timeout)
+                if error is not None:
+                    rejected_ids = [target.stage_id for target in target_pools for _ in target.live_replica_ids()]
+                    await self.rpc_async_queue.put(
+                        CollectiveRPCResultMessage(
+                            rpc_id=rpc_id,
+                            method=method,
+                            stage_ids=rejected_ids,
+                            results=[{"supported": False, "error": error} for _ in rejected_ids],
+                        )
+                    )
+                    return
+
         results: list[Any] = []
         stage_ids: list[int] = []
         for pool in target_pools:
