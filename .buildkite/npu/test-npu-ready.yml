@@ -9,43 +9,18 @@ steps:
     commands:
       - npu-smi info
       - |
-        python3 - <<'PY'
-        from importlib.metadata import PackageNotFoundError, version
-        import os
-        import subprocess
-        import sys
+        echo "--- HCCL files in the A5 image"
+        find /usr/local/Ascend -name 'libhccl.so*' -print
+        echo "--- Before sourcing CANN"
+        before=0
+        python3 -X faulthandler -c 'import torch; import torch_npu; print(torch.npu.device_count())' || before=$$?
+        echo "A5_IMPORT_BEFORE_SOURCE=$$before"
 
-        for name in ("torch", "torch-npu", "triton", "triton-ascend", "vllm", "vllm-ascend"):
-            try:
-                print(f"{name}={version(name)}", flush=True)
-            except PackageNotFoundError:
-                print(f"{name}: absent", flush=True)
+        echo "--- After sourcing CANN in the same job"
+        source /usr/local/Ascend/ascend-toolkit/set_env.sh
+        after=0
+        python3 -X faulthandler -c 'import torch; import torch_npu; count = torch.npu.device_count(); print(f"A5_NPU_COUNT={count}"); assert count == 2' || after=$$?
+        echo "A5_IMPORT_AFTER_SOURCE=$$after"
+        test "$$after" -eq 0
 
-        probes = [
-            ("torch-default", {}, "import torch; print(torch.__version__, torch.__file__)"),
-            ("torch-without-backend-autoload", {"TORCH_DEVICE_BACKEND_AUTOLOAD": "0"},
-             "import torch; print(torch.__version__, torch.__file__)"),
-            ("explicit-torch-npu", {"TORCH_DEVICE_BACKEND_AUTOLOAD": "0"},
-             "import torch; import torch_npu; print(torch_npu.__file__); print(torch.npu.device_count())"),
-            ("first-vllm-preimport", {}, "import vllm.model_executor.custom_op"),
-            ("all-vllm-preimports", {},
-             "from tests.model_executor.helpers import _VLLM_PREIMPORT_MODULES; "
-             "import importlib; "
-             "[(print(name, flush=True), importlib.import_module(name)) for name in _VLLM_PREIMPORT_MODULES]"),
-        ]
-        results = {}
-        for label, overrides, code in probes:
-            print(f"--- A5 probe: {label}", flush=True)
-            try:
-                result = subprocess.run(
-                    [sys.executable, "-X", "faulthandler", "-u", "-c", code],
-                    env={**os.environ, **overrides},
-                    timeout=90,
-                    check=False,
-                )
-                results[label] = result.returncode
-            except subprocess.TimeoutExpired:
-                results[label] = 124
-        print(f"A5_IMPORT_PROBE {results}", flush=True)
-        sys.exit(int(any(results.values())))
-        PY
+        pytest --collect-only -q tests/e2e/online_serving/minimax_h3/test_minimax_h3.py
