@@ -87,22 +87,15 @@ MINIMAX_H3_DECODE_PIPELINE = PipelineConfig(
 
 MINIMAX_H3_S0_ONLY_PIPELINE = PipelineConfig(
     model_type="minimax_h3_s0_only",
+    default_deploy_config_name="minimax_h3_s0_only.yaml",
     stage_cli_aliases={"text_encoder_tp_size": (0, "tensor_parallel_size")},
-    model_arch="MiniMaxH3Encoder",
+    model_arch="MiniMaxH3StandaloneEncoder",
     stages=(
-        StagePipelineConfig(
-            stage_id=0,
-            model_stage="text_encoder",
-            execution_type=StageExecutionType.LLM_AR,
-            input_sources=(),
-            owns_tokenizer=True,
-            requires_multimodal_data=True,
-            model_arch="MiniMaxH3Encoder",
-            supports_native_mrv2_data_plane=True,
-            engine_output_type="latent",
-            prompt_transform_func=f"{_PROCESSOR}.prepare_encoder_prompt_for_s0_only",
-            sampling_constraints={"max_tokens": 1, "temperature": 0.0, "detokenize": False},
-            model_path_resolver=f"{_CHECKPOINT}.resolve_minimax_h3_model_root",
+        replace(
+            MINIMAX_H3_PIPELINE.stages[0],
+            model_arch="MiniMaxH3StandaloneEncoder",
+            prompt_transform_func=f"{_PROCESSOR}.prepare_standalone_encoder_prompt",
+            custom_process_next_stage_input_func=None,
             final_output=True,
             final_output_type="latent",
         ),

@@ -22,52 +22,21 @@ from vllm_omni.model_executor.models.minimax_h3.encoder_processing import prepar
 from vllm_omni.model_executor.models.minimax_h3.timeline_guides import MINIMAX_H3_TIMELINE_GUIDES_KEY
 
 
-def _diffusion_sampling_params(
-    sampling_params_list: Sequence[Any],
-    *,
-    allow_llm_sampling_params: bool = False,
-) -> Any:
-    """Return the single stage parameter that describes the H3 encode.
-
-    The full pipeline always operates on ``OmniDiffusionSamplingParams``.
-    The encoder-only stage served through ``/v1/run`` instead receives a vLLM
-    ``SamplingParams`` carrying ``extra_args``. ``prepare_encoder_inputs``
-    reads the same attributes from either type, so that shape is accepted only
-    when explicitly enabled for the encoder-only path.
-    """
+def _diffusion_sampling_params(sampling_params_list: Sequence[Any]) -> Any:
     diffusion_params = [
         sampling_params
         for sampling_params in sampling_params_list
         if isinstance(sampling_params, OmniDiffusionSamplingParams)
     ]
-    if len(diffusion_params) == 1:
-        return diffusion_params[0]
-    if allow_llm_sampling_params and not diffusion_params:
-        llm_params = [
-            params
-            for params in sampling_params_list
-            if not isinstance(params, OmniDiffusionSamplingParams) and getattr(params, "extra_args", None)
-        ]
-        if len(llm_params) == 1:
-            return llm_params[0]
+    if len(diffusion_params) != 1:
         raise RuntimeError(
-            "MiniMax H3 encoder-only stage requires exactly one LLM sampling parameter "
-            "with extra_args, "
-            f"got {len(diffusion_params)} OmniDiffusionSamplingParams and {len(llm_params)} "
-            "LLM sampling params with extra_args"
+            "MiniMax H3 encoding requires exactly one OmniDiffusionSamplingParams stage parameter, "
+            f"got {len(diffusion_params)}"
         )
-    raise RuntimeError(
-        "MiniMax H3 encoding requires exactly one OmniDiffusionSamplingParams stage parameter, "
-        f"got {len(diffusion_params)}"
-    )
+    return diffusion_params[0]
 
 
-def prepare_encoder_prompt(
-    prompt: Any,
-    sampling_params_list: Sequence[Any],
-    *,
-    allow_llm_sampling_params: bool = False,
-) -> Any:
+def _prepare_encoder_prompt(prompt: Any, sampling: Any) -> Any:
     """Prepare the H3 encoder request.
 
     TODO(encoder-stage, keep_steps): CodeVideoModel early-only video
@@ -98,10 +67,6 @@ def prepare_encoder_prompt(
     local-text-encoder path (tests/offline) already works end to end via
     ``_prepare_local_conditioning``.
     """
-    sampling = _diffusion_sampling_params(
-        sampling_params_list,
-        allow_llm_sampling_params=allow_llm_sampling_params,
-    )
     keep_steps = (getattr(sampling, "extra_args", None) or {}).get("keep_steps")
     if keep_steps is not None:
         num_steps = int(getattr(sampling, "num_inference_steps", None) or MINIMAX_H3_DEFAULT_NUM_INFERENCE_STEPS)
@@ -150,18 +115,24 @@ def prepare_encoder_prompt(
     return transformed
 
 
-def prepare_encoder_prompt_for_s0_only(prompt: Any, sampling_params_list: Sequence[Any]) -> Any:
-    """Stage-0 prompt transform for the encoder-only pipeline on ``/v1/run``.
+def prepare_encoder_prompt(
+    prompt: Any,
+    sampling_params_list: Sequence[Any],
+) -> Any:
+    return _prepare_encoder_prompt(prompt, _diffusion_sampling_params(sampling_params_list))
 
-    This is the only MiniMax H3 path that may receive a plain LLM sampling
-    parameter; the shared two-stage pipeline keeps the strict diffusion-param
-    contract.
-    """
-    return prepare_encoder_prompt(
-        prompt,
-        sampling_params_list,
-        allow_llm_sampling_params=True,
-    )
+
+def prepare_standalone_encoder_prompt(
+    prompt: Any,
+    sampling_params_list: Sequence[Any],
+) -> Any:
+    # The stage-0-only topology has no diffusion stage: /v1/run builds this
+    # stage's params as SamplingParams, whose extra_args fix the canvas.
+    if len(sampling_params_list) != 1:
+        raise RuntimeError(
+            f"MiniMax H3 standalone encoding expects one stage parameter, got {len(sampling_params_list)}"
+        )
+    return _prepare_encoder_prompt(prompt, sampling_params_list[0])
 
 
 def _original_prompt(prompt: Any) -> dict[str, Any]:

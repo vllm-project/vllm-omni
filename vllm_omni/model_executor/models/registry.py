@@ -564,6 +564,11 @@ _OMNI_MODELS = {
         "encoder",
         "MiniMaxH3Encoder",
     ),
+    "MiniMaxH3StandaloneEncoder": (
+        "minimax_h3",
+        "encoder",
+        "MiniMaxH3StandaloneEncoder",
+    ),
     ## MiniMax-Music3 (text-to-music; AR talker -> flow-matching acoustic decoder)
     "MiniMaxMusic3TalkerForConditionalGeneration": (
         "minimax_music3",

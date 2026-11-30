@@ -142,7 +142,8 @@ if __name__ == "__main__":
     main()
 ```
 
-Run MiniMax H3 text encoder by using Independent Stage Execution: [minimax_h3_text_encoder.md](minimax_h3_text_encoder.md)
+To return MiniMax-H3 Encoder Stage 0 conditioning without running the video
+generation stage, see [MiniMax-H3 standalone encoder](minimax_h3_text_encoder.md).
 
 ## Limitations
 

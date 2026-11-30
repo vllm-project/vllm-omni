@@ -196,6 +196,14 @@ class OmniARModelRunner(OmniGPUModelRunner):
                 "MRv2 AR speculative decoding requires a rejection sampler; check the model's custom sampler"
             )
 
+    def _client_multimodal_output_keys(self) -> tuple[str, ...]:
+        raw = getattr(self.get_model(), "omni_client_multimodal_output_keys", ())
+        if not isinstance(raw, tuple) or any(not isinstance(key, str) or not key for key in raw):
+            raise TypeError("omni_client_multimodal_output_keys must be a tuple of non-empty strings")
+        if len(raw) != len(set(raw)):
+            raise ValueError("omni_client_multimodal_output_keys must not contain duplicates")
+        return raw
+
     def _ensure_kv_transfer_manager(self) -> OmniKVTransferManager:
         if self.kv_transfer_manager is None:
             self.kv_transfer_manager = OmniKVTransferManager.from_vllm_config(self.vllm_config, self.model_config)
@@ -511,6 +519,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             num_rejected_tokens=num_rejected if draft_inputs is not None else None,
             extra_multimodal_outputs=extra_outputs,
             hidden_state_slices=hidden_state_slices,
+            client_output_keys=self._client_multimodal_output_keys(),
         )
         self._release_multimodal_snapshot(snapshot_slot, async_output.copy_event)
         _guard_graph_replay_for_pooler_copy(
@@ -1197,6 +1206,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         request_errors: tuple[torch.Tensor, str] | None = None,
         num_rejected_tokens: torch.Tensor | None = None,
         hidden_state_slices: dict[str, torch.Tensor] | None = None,
+        client_output_keys: tuple[str, ...] = (),
     ):
         self.model_runner_output = model_runner_output
         self.sampler_output = sampler_output
@@ -1205,6 +1215,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         self.copy_event = copy_event if copy_event is not None else torch.cuda.Event(blocking=True)
         self._async_chunk = bool(async_chunk)
         self._engine_output_type = engine_output_type
+        self._client_output_keys = frozenset(client_output_keys)
         # None preserves the historical split whenever async_chunk is on.
         # Callers that keep an orchestrator bridge pass False.
         self._partition_async_payload = (
@@ -1506,10 +1517,16 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
             pooler_payload = cast(list[dict[str, Any] | None], pooler_output) if pooler_output else None
             self.model_runner_output.pooler_output = pooler_payload
             self.model_runner_output.inter_stage_outputs = pooler_payload
+            pooler_client = pooler_payload
+            if self._client_output_keys and pooler_payload is not None:
+                pooler_client = [
+                    {key: value for key, value in (payload or {}).items() if key in self._client_output_keys}
+                    for payload in pooler_payload
+                ]
             self.model_runner_output.multimodal_outputs = (
                 None
                 if self._defer_full_payload_d2h
-                else ([_ensure_tensor_values(p) if p else {} for p in pooler_payload] if pooler_payload else None)
+                else ([_ensure_tensor_values(p) if p else {} for p in pooler_client] if pooler_client else None)
             )
             token_ranges = self._full_payload_token_ranges(num_output_rows)
             if token_ranges is not None:
