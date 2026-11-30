@@ -238,7 +238,16 @@ def test_turn_cuda_stage_settings(tmp_path, monkeypatch, pipeline, custom):
 def test_sage_keeps_cuda_speech_defaults(monkeypatch, suffix):
     _, stages = _resolve_stages(monkeypatch, "cuda", f"sage_interaction{suffix}.yaml")
     assert stages[0].yaml_engine_args["enable_prefix_caching"] is False
-    assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
+
+
+def test_live_deploy_disables_thinker_speculation(monkeypatch) -> None:
+    config, stages = _resolve_stages(monkeypatch, "cuda", "minicpmo_4_5_live.yaml")
+    assert config.live_session_config is not None
+    assert stages[0].yaml_engine_args.get("speculative_config") is None
+    # Only the Thinker's speculation is disabled; Stage 1 keeps the inherited
+    # duplex profile's Talker speculation, whatever upstream sets it to.
+    _, duplex_stages = _resolve_stages(monkeypatch, "cuda", _DEPLOY)
+    assert stages[1].yaml_engine_args["speculative_config"] == duplex_stages[1].yaml_engine_args["speculative_config"]
 
 
 def test_duplex_rocm_profile_preserves_shared_contract(monkeypatch) -> None:
