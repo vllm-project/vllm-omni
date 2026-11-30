@@ -14,7 +14,8 @@ The shared levels are a contract every fast path that serves them keeps:
 
 A fast path may instead own levels of its own (``VaeFastPath.levels``), such as ``wino``; only it serves them.
 A fast path that cannot honour a level for a VAE reports it as not installed rather than approximating it.
-Failures never abort model loading: the component keeps its reference forwards.
+An exception from a fast path's ``install`` is logged and does not abort model loading: that component keeps its
+reference forwards.
 """
 
 from __future__ import annotations

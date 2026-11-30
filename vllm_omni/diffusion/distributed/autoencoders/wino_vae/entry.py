@@ -7,22 +7,25 @@ same ``nn.Parameter`` objects, no copy), so weight updates, device moves and off
 reach it. The installed component's convolution weights are converted to channels-last in place, once (WinoVae's
 layout; keeping the reference layout would cost either a second copy of the weights or a re-layout per call).
 
-The diffusers VAE keeps its modules and its public API. Its ``_decode`` / ``_encode`` run through WinoVae for
-every inference call except these, which keep the VAE's own path (on the channels-last weights, so within
-tolerance of the reference rather than bit-identical):
+The diffusers VAE keeps its modules and its public API. Its ``_decode`` / ``_encode`` take the VAE's own path by
+default (on the channels-last weights, so within tolerance of the reference rather than bit-identical). WinoVae
+serves a call only when all of these hold:
 
-* spatial tiling that the call would use (``use_tiling`` and a frame above the tile size): tiling is a memory
-  setting WinoVae does not implement, and decoding the whole frame would ignore it;
-* tile-parallel distributed execution (``vae_parallel_mode: tile``) and streamed chunk decode
-  (``decode_with_chunks``), which WinoVae does not implement;
-* autograd and ``torch.compile`` tracing.
+* inference: no autograd, no ``torch.compile`` tracing;
+* a 5-D bf16 CUDA input; for encode, ``1 + k * scale_factor_temporal`` frames;
+* without a distributed VAE: no spatial tiling the call would use (``use_tiling`` and a frame above the tile
+  size, a memory setting WinoVae does not implement) and no tile-parallel execution (``vae_parallel_mode:
+  tile``);
+* under ``vae_parallel_mode: spatial_shard_height`` / ``spatial_shard_width``: a VAE group the size the mode
+  was configured for, and a split axis that gives every rank at least one latent line (decode) or one unit of
+  the spatial compression (encode, whose split axis must also be a multiple of it). WinoVae is then sharded over
+  the group (:mod:`.sharding`), one sample at a time. Decode keeps the repo's spatial-shard contract (rank 0 of
+  the group receives the video, the other ranks an empty placeholder); encode returns the latents on every rank.
 
-Under ``vae_parallel_mode: spatial_shard_height`` / ``spatial_shard_width`` WinoVae itself is sharded over the
-VAE group (:mod:`.sharding`), for decode and for encode, one sample at a time. Decode keeps the repo's
-spatial-shard contract: rank 0 of the group receives the video, the other ranks an empty placeholder. Encode
-returns the latents on every rank. A call the sharded WinoVae declines (a latent narrower than the group, a
-streamed chunk decode) takes the reference spatial-shard decode, which replaces the decoder's convolutions with
-copies; WinoVae then drops its decoder and the decoder stays on the reference path.
+Streamed chunk decode (``decode_with_chunks``) calls the decoder modules directly, not ``_decode``, and keeps the
+reference path. A spatial-shard encode WinoVae declines runs the VAE's own encode. A spatial-shard decode it
+declines takes the reference spatial-shard decode, which replaces the decoder's convolutions with copies; WinoVae
+then drops its decoder and the decoder stays on the reference path.
 
 A stage that holds one half of the VAE (``retain_stage_components``) gets WinoVae for that half.
 
@@ -70,7 +73,8 @@ class WinoVaeReport:
 @dataclass
 class _WinoState:
     model: Any
-    # Per component, the convs whose weights were contiguous before the install (restored by uninstall_wino_vae).
+    # Per component, the convs the install converted to channels-last (uninstall_wino_vae converts them to
+    # contiguous_format, the layout they had when loaded; any other prior striding is not recorded).
     relaid: dict[str, list[nn.Module]] = field(default_factory=dict)
     # The sharded model under spatial_shard_*, built on first use (a collective over the VAE group).
     sharding: Any = None
@@ -366,8 +370,10 @@ def install_wino_vae(vae: nn.Module, component: str, *, encode_chunk_frames: int
     ``ValueError``). A value given to a successful install (an idempotent one included) applies to the shared model
     from then on; a refused install leaves it as it was, and None keeps the current one (the default on the first
     install). Not installed (with the reason) for a VAE that is not a bf16 CUDA
-    ``AutoencoderKLWan``, lacks the component, or whose structure WinoVae does not mirror. Installing sets the
-    instance's ``_decode`` / ``_encode``; :func:`uninstall_wino_vae` puts back exactly what the instance had.
+    ``AutoencoderKLWan``, lacks the component, has a parameter of the component in another dtype or on another
+    device, or whose structure WinoVae does not mirror. Installing sets the instance's ``_decode`` / ``_encode``
+    (WinoVae's wrapper) and converts the component's conv weights to channels-last in place; see
+    :func:`uninstall_wino_vae` for what is put back.
     """
     if component not in COMPONENTS:
         raise ValueError(f"component must be one of {COMPONENTS}, got {component!r}")
@@ -443,7 +449,12 @@ def release_wino_vae_caches(vae: nn.Module) -> None:
 
 
 def uninstall_wino_vae(vae: nn.Module) -> None:
-    """Return both components to the VAE's own paths and their conv weights to the layout they had."""
+    """Return the installed components to the VAE's own paths.
+
+    For each, the instance ``_decode`` / ``_encode`` WinoVae set goes back to what the instance had before the
+    install (the attribute is removed when it had none), provided WinoVae's wrapper is still there; a wrapper set
+    over it later is left in place. Conv weights the install converted to channels-last become
+    ``contiguous_format``, the layout of a loaded diffusers VAE; a different prior striding is not restored."""
     state: _WinoState | None = vae.__dict__.pop(_ATTR, None)
     if state is None:
         return

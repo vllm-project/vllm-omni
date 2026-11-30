@@ -440,11 +440,14 @@ gives Qwen-Image-2.1 no decode gain and a slower encode.
 ## Fast paths for other VAEs
 
 `--vae-fast-path` and `--vae-encode-fast-path` are not Wan-specific. At model
-load, `vllm_omni.diffusion.vae_fast_path.apply_vae_fast_paths` gives each
-pipeline VAE the most recently registered `VaeFastPath` that matches it, and
-installs its decoder and its encoder at the configured levels. The Wan-family
-fast path above is the built-in entry (`wan_family`, CUDA and XPU). A VAE with
-a different architecture gets its own entry instead of its own switches:
+load, `vllm_omni.diffusion.vae_fast_path.apply_vae_fast_paths` picks a fast
+path for the decoder and for the encoder of each pipeline VAE separately: the
+most recently registered `VaeFastPath` that serves the level configured for
+that component and matches the VAE. One VAE can so take `wino` for its decoder
+and `wan_family` for its encoder. There are two built-in entries: `wan_family`
+(the `lossless` and `channels_last` levels above, CUDA and XPU) and `wino`
+(the `wino` level, CUDA). A VAE with a different architecture gets its own
+entry instead of its own switches:
 
 ```python
 from vllm_omni.diffusion.vae_fast_path import VaeFastPathContext, register_vae_fast_path
@@ -477,8 +480,12 @@ way can instead declare levels of its own (a `levels` attribute, as WinoVae's
 An entry that cannot honour a level reports it as not installed. A level that
 no fast path can serve on the platform is logged as a warning. `ctx.compile_allowed()` applies the DiT's compile
 precedence (`--enforce-eager` vetoes it, then the platform must support torch
-inductor), so an entry that compiles must check it. An install failure is
-logged and leaves that component on its reference forwards.
+inductor), so an entry that compiles must check it. An exception from
+`install` is logged and leaves that component on its reference forwards. An
+entry that keeps device memory outside the VAE's parameters and buffers
+(tensors derived from the weights, workspaces) can define
+`release_caches(vae)`: the worker calls it before it sleeps and after a weight
+update, and the entry rebuilds what it needs on the next call.
 
 ## Measured decoder performance
 
