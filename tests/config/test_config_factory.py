@@ -3984,6 +3984,19 @@ class TestPlatformOverrides:
             )
             assert config.stage_by_id(0).model_config.default_sampling_params["repetition_penalty"] == cli_penalty
 
+    def test_higgs_audio_v2_default_uses_mrv2(self):
+        """The shipped Higgs-Audio v2 profile uses the v2 runner by default."""
+        deploy_path = Path(get_deploy_config_path("higgs_audio_v2.yaml"))
+        pipeline = resolve_pipeline_config("higgs_audio_v2")
+
+        deploy = _apply_platform_overrides(load_deploy_config(deploy_path), platform="cuda")
+        stages = merge_pipeline_deploy(pipeline, deploy)
+        assert [stage.yaml_engine_args["use_v2_model_runner"] for stage in stages] == [True, True]
+        assert pipeline.stages[0].mrv2_unsupported_sampling_params == ()
+
+        # Neutral sampling defaults pass the v2 startup validation unchanged.
+        assert deploy.stages[0].default_sampling_params["repetition_penalty"] == 1.0
+
     def test_qwen3_omni_cuda_uses_thinker_rotary_custom_op(self):
         deploy_path = Path(get_deploy_config_path("qwen3_omni_moe.yaml"))
         pipeline = resolve_pipeline_config(
