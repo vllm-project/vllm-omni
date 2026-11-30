@@ -9,18 +9,22 @@ steps:
     commands:
       - npu-smi info
       - |
+        bash -se <<'BASH'
         echo "--- HCCL files in the A5 image"
         find /usr/local/Ascend -name 'libhccl.so*' -print
         echo "--- Before sourcing CANN"
+        printf 'A5_LD_LIBRARY_PATH_BEFORE=%s\n' "$${LD_LIBRARY_PATH:-}"
         before=0
         python3 -X faulthandler -c 'import torch; import torch_npu; print(torch.npu.device_count())' || before=$$?
         echo "A5_IMPORT_BEFORE_SOURCE=$$before"
 
         echo "--- After sourcing CANN in the same job"
         source /usr/local/Ascend/ascend-toolkit/set_env.sh
+        printf 'A5_LD_LIBRARY_PATH_AFTER=%s\n' "$${LD_LIBRARY_PATH:-}"
         after=0
         python3 -X faulthandler -c 'import torch; import torch_npu; count = torch.npu.device_count(); print(f"A5_NPU_COUNT={count}"); assert count == 2' || after=$$?
         echo "A5_IMPORT_AFTER_SOURCE=$$after"
         test "$$after" -eq 0
 
         pytest --collect-only -q tests/e2e/online_serving/minimax_h3/test_minimax_h3.py
+        BASH
