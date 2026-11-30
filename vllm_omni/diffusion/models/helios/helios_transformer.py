@@ -573,15 +573,11 @@ class HeliosTransformerBlock(nn.Module):
         if temb.ndim == 4:
             if original_context_length is not None:
                 modulation_history_length = temb.shape[1] - original_context_length
-            if modulation_history_length is None or not (
-                0 < modulation_history_length < temb.shape[1]
-            ):
+            if modulation_history_length is None or not (0 < modulation_history_length < temb.shape[1]):
                 modulation_segments = temb[:, :1]
                 modulation_history_length = None
             else:
-                modulation_segments = torch.stack(
-                    (temb[:, 0], temb[:, modulation_history_length]), dim=1
-                )
+                modulation_segments = torch.stack((temb[:, 0], temb[:, modulation_history_length]), dim=1)
             shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
                 self.scale_shift_table.unsqueeze(0) + modulation_segments.float()
             ).chunk(6, dim=2)
@@ -622,13 +618,11 @@ class HeliosTransformerBlock(nn.Module):
             )
 
         # 1. Self-attention
-        norm_hidden_states = apply_modulation(
-            self.norm1(hidden_states.float()), scale_msa, shift_msa
-        ).type_as(hidden_states)
+        norm_hidden_states = apply_modulation(self.norm1(hidden_states.float()), scale_msa, shift_msa).type_as(
+            hidden_states
+        )
         attn_output = self.attn1(norm_hidden_states, rotary_emb, original_context_length)
-        hidden_states = (
-            hidden_states.float() + apply_gate(attn_output, gate_msa)
-        ).type_as(hidden_states)
+        hidden_states = (hidden_states.float() + apply_gate(attn_output, gate_msa)).type_as(hidden_states)
 
         # 2. Cross-attention (with optional guidance: only current chunk attends to text)
         if self.guidance_cross_attn and original_context_length is not None:
@@ -656,13 +650,11 @@ class HeliosTransformerBlock(nn.Module):
             hidden_states = hidden_states + attn_output
 
         # 3. Feed-forward
-        norm_hidden_states = apply_modulation(
-            self.norm3(hidden_states.float()), c_scale_msa, c_shift_msa
-        ).type_as(hidden_states)
+        norm_hidden_states = apply_modulation(self.norm3(hidden_states.float()), c_scale_msa, c_shift_msa).type_as(
+            hidden_states
+        )
         ff_output = self.ffn(norm_hidden_states)
-        hidden_states = (
-            hidden_states.float() + apply_gate(ff_output.float(), c_gate_msa)
-        ).type_as(hidden_states)
+        hidden_states = (hidden_states.float() + apply_gate(ff_output.float(), c_gate_msa)).type_as(hidden_states)
 
         return hidden_states
 
