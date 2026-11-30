@@ -4102,10 +4102,11 @@ async def test_weight_change_retires_first_frame_before_mutating_either_stage(
 async def test_shared_talker_rejects_weight_change_from_idle_frontend(targets, mocker, weight_method):
     from vllm_omni.worker.mixins import OmniWorkerMixin
 
-    decoder = SimpleNamespace(delivery_enabled=True, release=Mock())
+    decoder = SimpleNamespace(release=Mock())
+    model = SimpleNamespace(first_frame_decoder=decoder)
     worker = SimpleNamespace(
         parallel_config=SimpleNamespace(_api_process_count=2),
-        model_runner=SimpleNamespace(get_model=lambda: SimpleNamespace(first_frame_decoder=decoder)),
+        model_runner=SimpleNamespace(get_model=lambda: model),
     )
     clients = [FakeCollectiveRpcStageClient(rpc_result=[None]) for _ in range(3)]
 
@@ -4134,7 +4135,7 @@ async def test_shared_talker_rejects_weight_change_from_idle_frontend(targets, m
         method="prepare_first_frame_weight_change", timeout=None, args=(False,), kwargs={}
     )
     assert not clients[0].collective_rpc_calls and not clients[2].collective_rpc_calls
-    assert decoder.delivery_enabled
+    assert model.first_frame_decoder is decoder
     decoder.release.assert_not_called()
 
 

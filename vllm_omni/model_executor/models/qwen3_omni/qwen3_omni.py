@@ -1958,7 +1958,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             return []
         return ramp_decode_windows(ramp, int(extra.get("codec_left_context_frames", 25) or 0))
 
-    # load_weights defers the first Code2Wav capture to capture_auxiliary_graphs.
+    # The post-load hook defers the first Code2Wav capture to capture_auxiliary_graphs.
     # A weight reload after that recaptures at once: it rebinds the SnakeBeta
     # caches the graphs read.
     _code2wav_capture_pending: bool = False
@@ -2020,11 +2020,12 @@ class Qwen3OmniMoeForConditionalGeneration(
         # Opt-in multi-row graphs for streaming windows (connector extra
         # ``codec_graph_batch_sizes``, e.g. [2, 3, 4, 6, 8, 12, 16]).
         batch_sizes = self._get_codec_connector_extra().get("codec_graph_batch_sizes") or ()
+        max_batch_size = self.vllm_config.scheduler_config.max_num_seqs
         self.code2wav.enable_cudagraph(
             codec_chunk_frames=chunk_frames,
             codec_left_context_frames=left_frames,
             extra_capture_sizes=self._get_codec_ramp_windows() if streaming else (),
-            streaming_batch_sizes=[int(b) for b in batch_sizes] if streaming else (),
+            streaming_batch_sizes=[min(int(b), max_batch_size) for b in batch_sizes] if streaming else (),
             npu_graph_shapes=self._plan_npu_code2wav_graph_shapes(streaming) if current_omni_platform.is_npu() else (),
         )
 
@@ -2060,6 +2061,30 @@ class Qwen3OmniMoeForConditionalGeneration(
             max_batch_size=max_batch_size,
         )
 
+    def process_weights_after_loading(self) -> None:
+        """Refresh codec caches after vLLM finalizes checkpoint or kernel-format parameters."""
+        if self.code2wav is None:
+            return
+        # Release graphs that read the old Snake buffers before allocating replacements.
+        self.code2wav.release_cudagraph()
+        self._code2wav_capture_pending = False
+        try:
+            self.code2wav.precompute_snake_caches()
+        except Exception:
+            if self._code2wav_warmup_done or current_omni_platform.is_npu():
+                raise
+            logger.warning(
+                "Failed to precompute Code2Wav SnakeBeta caches; not capturing Code2Wav CUDA graphs.",
+                exc_info=True,
+            )
+        else:
+            # NPU keeps capturing while the stage loads; vLLM's allocator
+            # split limit does not apply there.
+            if current_omni_platform.is_npu() or self._code2wav_warmup_done:
+                self._capture_code2wav_graphs()
+            else:
+                self._code2wav_capture_pending = True
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Stream weights into the active component of the omni model."""
         loaded_weights = set()
@@ -2091,23 +2116,6 @@ class Qwen3OmniMoeForConditionalGeneration(
             code2wav_loaded = self.code2wav.load_weights(stage_weights("code2wav."))
             code2wav_loaded = add_prefix_to_loaded_weights(code2wav_loaded, "code2wav")
             loaded_weights.update(code2wav_loaded)
-
-            try:
-                self.code2wav.precompute_snake_caches()
-            except Exception:
-                if current_omni_platform.is_npu():
-                    raise
-                logger.warning(
-                    "Failed to precompute Code2Wav SnakeBeta caches; not capturing Code2Wav CUDA graphs.",
-                    exc_info=True,
-                )
-            else:
-                # NPU keeps capturing while the stage loads; vLLM's allocator
-                # split limit does not apply there.
-                if current_omni_platform.is_npu() or self._code2wav_warmup_done:
-                    self._capture_code2wav_graphs()
-                else:
-                    self._code2wav_capture_pending = True
 
         if first_frame_decoder is not None and code2wav_weights:
             decoder_loaded = first_frame_decoder.load_weights(code2wav_weights)

@@ -715,8 +715,6 @@ class MTPState:
         if decoder is None:
             logger.info_once("Talker first-frame audio: no decoder on %s", type(self.owner.model).__name__)
             return
-        if not getattr(decoder, "delivery_enabled", True):
-            return
         first = [
             (row, i)
             for row, (i, req_idx, _req_id, prefill) in enumerate(entries)

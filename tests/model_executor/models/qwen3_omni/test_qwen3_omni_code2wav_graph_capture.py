@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 
 import vllm_omni.model_executor.models.qwen3_omni.qwen3_omni as qwen3_omni
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
@@ -24,6 +25,11 @@ def _model(*, code2wav: bool = True) -> Qwen3OmniMoeForConditionalGeneration:
     model.code2wav = MagicMock(load_weights=MagicMock(return_value=set())) if code2wav else None
     model.model_stage = "code2wav" if code2wav else "thinker"
     return model
+
+
+def _load_checkpoint(model):
+    model.load_weights(iter(()))
+    finalize_model_weights(model)
 
 
 @pytest.fixture
@@ -43,7 +49,7 @@ def enable(monkeypatch, platform):
 def test_load_defers_capture_to_the_warmup_hook_which_captures_once(enable):
     model = _model()
 
-    model.load_weights(iter(()))
+    _load_checkpoint(model)
     model.code2wav.precompute_snake_caches.assert_called_once()
     enable.assert_not_called()
 
@@ -133,20 +139,51 @@ def test_talker_first_frame_graphs_are_budgeted_released_and_recaptured(monkeypa
 
 def test_weight_reload_after_warmup_recaptures_at_once(enable):
     model = _model()
-    model.load_weights(iter(()))
+    _load_checkpoint(model)
     model.capture_auxiliary_graphs()
 
-    model.load_weights(iter(()))
+    _load_checkpoint(model)
 
     assert enable.call_count == 2
     assert model.code2wav.precompute_snake_caches.call_count == 2
+
+
+@torch.inference_mode()
+def test_kernel_weight_reload_refreshes_snake_and_releases_old_graphs():
+    from vllm.model_executor.model_loader.reload.inplace import reload_weights
+
+    from vllm_omni.model_executor.models.common.snake_activation import SnakeBeta
+    from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_code2wav import Qwen3OmniMoeCode2Wav
+
+    codec = object.__new__(Qwen3OmniMoeCode2Wav)
+    torch.nn.Module.__init__(codec)
+    codec.snake = SnakeBeta(1)
+    codec.precompute_snake_caches()
+    codec._cudagraph_enabled = True
+    codec._cudagraph_wrapper = object()
+    codec._streaming_batch_sizes = {50: [1, 2]}
+    model = _model()
+    model.code2wav = codec
+    model._code2wav_warmup_done = True
+    model.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(quantization=None, enforce_eager=True), lora_config=None, load_config=None
+    )
+    x = torch.ones(1, 1, 1)
+    before = codec.snake(x)
+    reload_weights(model.vllm_config, model, [("code2wav.snake.alpha", torch.ones(1))], None, False)
+
+    assert not codec._cudagraph_enabled and codec._cudagraph_wrapper is None
+    assert not codec._streaming_batch_sizes
+    after = codec.snake(x)
+    assert not torch.equal(before, after)
+    torch.testing.assert_close(after, x + torch.sin(x * codec.snake.alpha.exp()).square())
 
 
 def test_npu_captures_while_loading(enable, platform):
     platform.return_value = True
     model = _model()
 
-    model.load_weights(iter(()))
+    _load_checkpoint(model)
     enable.assert_called_once()
 
     model.capture_auxiliary_graphs()
@@ -156,10 +193,10 @@ def test_npu_captures_while_loading(enable, platform):
 def test_npu_weight_reload_recaptures_while_loading(enable, platform):
     platform.return_value = True
     model = _model()
-    model.load_weights(iter(()))
+    _load_checkpoint(model)
     model.capture_auxiliary_graphs()
 
-    model.load_weights(iter(()))
+    _load_checkpoint(model)
 
     assert enable.call_count == 2
 
@@ -169,7 +206,7 @@ def test_failed_capture_falls_back_to_eager_with_a_warning(enable, monkeypatch):
     warning = MagicMock()
     monkeypatch.setattr(qwen3_omni.logger, "warning", warning)
     model = _model()
-    model.load_weights(iter(()))
+    _load_checkpoint(model)
 
     model.capture_auxiliary_graphs()
 
@@ -181,7 +218,7 @@ def test_failed_capture_raises_on_npu(enable, platform):
     platform.return_value = True
 
     with pytest.raises(RuntimeError, match="capture failed"):
-        _model().load_weights(iter(()))
+        _load_checkpoint(_model())
 
 
 def test_failed_snake_precompute_skips_graph_capture(enable, monkeypatch):
@@ -190,7 +227,7 @@ def test_failed_snake_precompute_skips_graph_capture(enable, monkeypatch):
     model = _model()
     model.code2wav.precompute_snake_caches.side_effect = RuntimeError("precompute failed")
 
-    model.load_weights(iter(()))
+    _load_checkpoint(model)
     model.capture_auxiliary_graphs()
 
     enable.assert_not_called()

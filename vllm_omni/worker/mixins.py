@@ -17,8 +17,9 @@ class OmniWorkerMixin:
 
     def prepare_first_frame_weight_change(self, has_active_requests: bool) -> bool:
         """Switch future requests to the downstream codec before either copy changes."""
-        decoder = getattr(self.model_runner.get_model(), "first_frame_decoder", None)
-        if decoder is not None and decoder.delivery_enabled:
+        model = self.model_runner.get_model()
+        decoder = getattr(model, "first_frame_decoder", None)
+        if decoder is not None:
             # Each API frontend can only attest to its own outstanding requests.
             if self.parallel_config._api_process_count > 1:
                 raise RuntimeError(
@@ -27,8 +28,12 @@ class OmniWorkerMixin:
                 )
             if has_active_requests:
                 raise RuntimeError("Drain active requests before changing first-frame decoder weights")
+            self.model_runner.model_state.close_first_audio_sender()
             decoder.release()
-            decoder.delivery_enabled = False
+            # An in-flight weight update can carry a kernel-format snapshot
+            # taken before preflight retired this copy of the codec.
+            model.retired_weight_names = {f"first_frame_decoder.{name}" for name, _ in decoder.named_parameters()}
+            model.first_frame_decoder = None
         return True
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:

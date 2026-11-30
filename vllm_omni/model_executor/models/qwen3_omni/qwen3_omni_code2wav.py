@@ -281,6 +281,11 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         if count > 0:
             logger.info("Precomputed exp caches for %d SnakeBeta activations", count)
 
+    def release_cudagraph(self) -> None:
+        self._cudagraph_enabled = False
+        self._cudagraph_wrapper = None
+        self._streaming_batch_sizes.clear()
+
     def enable_cudagraph(
         self,
         device: torch.device | None = None,
@@ -364,8 +369,7 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
                 codec_left_context_frames=codec_left_context_frames,
             )
         except Exception:
-            self._cudagraph_wrapper = None
-            self._cudagraph_enabled = False
+            self.release_cudagraph()
             raise
         self._cudagraph_wrapper = wrapper
         self._cudagraph_enabled = True

@@ -1356,27 +1356,33 @@ def test_first_audio_marker_requires_accepted_delivery(monkeypatch, accepted, re
 
     state = _make_mtp_state()
     _fill_buffers(state, "r0", "r1")
-    state.model.first_frame_decoder = SimpleNamespace(
+    decoder = state.model.first_frame_decoder = SimpleNamespace(
         sample_rate=24000,
-        delivery_enabled=True,
+        named_parameters=lambda: (),
         decode=lambda codes: torch.ones(codes.shape[0], 2),
         release=MagicMock(),
     )
+    stream = state._mtp_state.first_audio_stream = MagicMock()
+    sender = state._mtp_state.first_audio_sender = MagicMock()
+    sender.submit.return_value = accepted
     if reloaded:
         worker = SimpleNamespace(
-            model_runner=SimpleNamespace(get_model=lambda: state.model),
+            model_runner=SimpleNamespace(get_model=lambda: state.model, model_state=state),
             parallel_config=SimpleNamespace(_api_process_count=1),
         )
         with pytest.raises(RuntimeError, match="Drain active requests"):
             OmniWorkerMixin.prepare_first_frame_weight_change(worker, True)
-        assert state.model.first_frame_decoder.delivery_enabled
-        state.model.first_frame_decoder.release.assert_not_called()
+        assert state.model.first_frame_decoder is decoder
+        stream.synchronize.assert_not_called()
+        sender.close.assert_not_called()
+        decoder.release.assert_not_called()
         assert OmniWorkerMixin.prepare_first_frame_weight_change(worker, False)
         assert OmniWorkerMixin.prepare_first_frame_weight_change(worker, True)
-        state.model.first_frame_decoder.release.assert_called_once_with()
-        state.model.first_frame_decoder.decode = lambda _: pytest.fail("Retired decoder received the first frame")
-    state._mtp_state.first_audio_stream = SimpleNamespace(wait_stream=lambda stream: None)
-    state._mtp_state.first_audio_sender = SimpleNamespace(submit=lambda ids, pcm, sr, valid: accepted)
+        state.close_first_audio_sender()
+        stream.synchronize.assert_called_once_with()
+        sender.close.assert_called_once_with()
+        decoder.release.assert_called_once_with()
+        assert state.model.first_frame_decoder is None
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: None)
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, stream: None)

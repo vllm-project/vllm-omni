@@ -55,7 +55,6 @@ class Qwen3OmniFirstFrameDecoder(nn.Module):
         self.code2wav = code2wav
         self.num_quantizers = int(code2wav.config.num_quantizers)
         self.sample_rate = int(sample_rate)
-        self.delivery_enabled = True
         self._graphs: dict[int, tuple[CUDAGraph, torch.Tensor, torch.Tensor]] = {}
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
