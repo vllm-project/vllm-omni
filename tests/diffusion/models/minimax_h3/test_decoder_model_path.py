@@ -52,7 +52,7 @@ def test_decoder_resolver_rejects_an_unknown_task(tmp_path):
     [(True, "legacy", "cpu"), (True, "resident", "meta"), (True, "compact", "meta"), (False, "legacy", "meta")],
 )
 def test_decoder_constructor_routes_vae_quantization_and_legacy_residency(
-    monkeypatch, quantized, offload_mode, expected_device
+    monkeypatch, tmp_path, quantized, offload_mode, expected_device
 ):
     from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_decoder as pipeline_module
@@ -61,7 +61,7 @@ def test_decoder_constructor_routes_vae_quantization_and_legacy_residency(
 
     quant_config = DiffusionInt8Config() if quantized else None
     od_config = OmniDiffusionConfig(
-        model="unused",
+        model=str(tmp_path),
         revision=None,
         task_type=None,
         parallel_config=DiffusionParallelConfig(),
