@@ -1100,6 +1100,10 @@ class OmniDiffusionConfig:
     enable_cpu_offload: bool = False
     # Layer-wise offloading (block-level offloading) parameters
     enable_layerwise_offload: bool = False
+    # Optional static AdaLN weight residency within ordinary layerwise offload.
+    enable_adaln_cache: bool = False
+    adaln_cache_max_gib: float = 25.0
+    adaln_cache_reserve_gib: float = 8.0
     # Distributed layer-wise offloading with H2D + AllGather overlap (RFC-1)
     enable_distributed_layerwise_offload: bool = False
     # Sub-module level offloading: stream attn/mlp/adaln weights independently
@@ -1427,6 +1431,33 @@ class OmniDiffusionConfig:
             f"Failed to find available port after {max_attempts} attempts (started from port {original_port})"
         )
 
+    @property
+    def default_npu_cpu_binding(self) -> bool:
+        """Recognize configured MindIE-SD U8 x CP2, keeping native and SD8 defaults."""
+        if not (self.enable_layerwise_offload and self.enable_adaln_cache):
+            return False
+        parallel = self.parallel_config
+        if (
+            parallel is None
+            or parallel.ulysses_degree != 8
+            or parallel.allgather_degree != 2
+            or parallel.ring_degree != 1
+            or parallel.tensor_parallel_size != 1
+            or parallel.world_size != 16
+        ):
+            return False
+        attention = self.diffusion_attention_config
+        if attention is None:
+            return False
+        specs = [attention.default, *attention.per_role.values()]
+        return any(
+            spec is not None
+            and spec.backend.upper() == "RAINFUSION_ATTN"
+            and spec.block_sparse is not None
+            and getattr(spec.block_sparse, "parallel", None) is not None
+            for spec in specs
+        )
+
     def __post_init__(self):
         from vllm_omni.diffusion.kv_offload_config import parse_reference_kv_config, validate_kv_isolate
 
@@ -1685,6 +1716,17 @@ class OmniDiffusionConfig:
         # Match vLLM's config flow: parse entrypoint shorthands before the
         # config object is built, and keep a single runtime truth source.
         self.diffusion_attention_config = build_attention_config(self.diffusion_attention_config)
+        if self.parallel_config.allgather_degree > 1:
+            for config in (
+                self.diffusion_attention_config,
+                *(self.diffusion_attention_schedule.profiles.values() if self.diffusion_attention_schedule else ()),
+            ):
+                for spec in (config.default, *config.per_role.values()):
+                    parallel = spec.block_sparse.parallel if spec and spec.block_sparse else None
+                    if parallel is not None and not parallel.get("rainfusion_reorder_hoist", True):
+                        raise ValueError(
+                            "CP x Ulysses requires rainfusion_reorder_hoist=true; otherwise use pure Ulysses"
+                        )
         validate_kv_cache_dtype_vs_attention_specs(
             self.diffusion_kv_cache_dtype, self.diffusion_attention_config, self.diffusion_attention_schedule
         )
@@ -2505,8 +2547,38 @@ class RainFusionPrecision(str, Enum):
     """
 
     BF16 = "bf16"
+    FP16 = "fp16"
     FP8 = "fp8"
     MIX = "mix"
+    MXFP8 = "mxfp8"
+
+
+def resolve_mindie_sparse_backend(sparse_type: str, precision: str, backend: str | None = None) -> str:
+    """Validate the four distributed sparse paths before allocating SDK resources."""
+    if sparse_type == "rf_v2" and precision in ("bf16", "fp16"):
+        required = "cann"
+    elif sparse_type == "rf_v3" and precision in ("bf16", "fp16", "mix", "mxfp8"):
+        required = "cann" if precision == "mxfp8" else "eagle"
+    else:
+        raise ValueError(f"Unsupported MindIE parallel sparse_type={sparse_type!r}, precision={precision!r}")
+    if backend is not None and backend != required:
+        raise ValueError(f"MindIE parallel {sparse_type}/{precision} requires bsa_backend={required!r}")
+    return required
+
+
+@dataclass(frozen=True)
+class MindIEParallelConfig:
+    """Controls for the complete MindIE-SD executor and request-level RF reorder."""
+
+    overlap_comm: bool = True
+    rainfusion_reorder_hoist: bool = True
+    optimize_attention_pipeline: bool = True
+    quantized_comm: bool = False
+
+    def __post_init__(self) -> None:
+        for name in ("overlap_comm", "rainfusion_reorder_hoist", "optimize_attention_pipeline", "quantized_comm"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"MindIE parallel {name} must be a boolean and agree across ranks")
 
 
 @dataclass
@@ -2530,8 +2602,16 @@ class BlockSparseSpec:
     skip_layer_indices: set[int] | None = field(default=None, repr=False)
     image_sparsity: float = 0.0
     sparsity_by_step: tuple[float, ...] = ()
+    sparse_type: str = "rf_v2"
+    bsa_backend: str | None = None
+    parallel: dict | None = None
+    step_sparsities: list[float] | None = None
 
     def __post_init__(self) -> None:
+        if self.sparse_type not in ("rf_v2", "rf_v3"):
+            raise ValueError("block_sparse.sparse_type must be rf_v2 or rf_v3")
+        if self.parallel is not None:
+            MindIEParallelConfig(**self.parallel)
         self.sparsity = _in_range(self.sparsity, "block_sparse.sparsity", 0.0, 1.0) or 0.0
         self.image_sparsity = _in_range(self.image_sparsity, "block_sparse.image_sparsity", 0.0, 1.0) or 0.0
         self.sparsity_by_step = tuple(
@@ -2546,7 +2626,26 @@ class BlockSparseSpec:
         if precision not in valid:
             raise ValueError(f"block_sparse.precision must be one of {sorted(valid)}; got {self.precision!r}.")
         self.precision = precision
+        if self.bsa_backend not in (None, "cann", "eagle"):
+            raise ValueError("block_sparse.bsa_backend must be cann or eagle")
+        if self.parallel is not None:
+            self.bsa_backend = resolve_mindie_sparse_backend(self.sparse_type, precision, self.bsa_backend)
         self.skip_layer_indices = parse_kv_cache_skip_selector(self.skip_layers)
+
+
+@dataclass
+class RainFusionSpec:
+    """RainFusion-only controls; shared sparsity options stay in BlockSparseSpec."""
+
+    image_sparsity: float = 0.0
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.image_sparsity, bool)
+            or not isinstance(self.image_sparsity, (int, float))
+            or not 0.0 <= self.image_sparsity <= 1.0
+        ):
+            raise ValueError("rainfusion.image_sparsity must be a number in [0, 1]")
 
 
 @dataclass
@@ -2562,6 +2661,7 @@ class AttentionSpec:
     sparge: SpargeAttnSpec | None = None
     block_sparse: BlockSparseSpec | None = None
     skip_calibration: dict | None = field(default=None, repr=False)
+    rainfusion: RainFusionSpec | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.backend, str):
@@ -2570,6 +2670,9 @@ class AttentionSpec:
         self.quant = self._coerce(self.quant, AttnQuantSpec, "quant")
         self.sparge = self._coerce(self.sparge, SpargeAttnSpec, "sparge")
         self.block_sparse = self._coerce(self.block_sparse, BlockSparseSpec, "block_sparse")
+        self.rainfusion = self._coerce(self.rainfusion, RainFusionSpec, "rainfusion")
+        if self.rainfusion is not None and self.backend.upper() != "RAINFUSION_ATTN":
+            raise ValueError("rainfusion is only supported by the RAINFUSION_ATTN backend")
         if self.skip_softmax is not None and self.backend.upper() != "TRTLLM_ATTN":
             raise ValueError(
                 f"skip_softmax is only supported by the TRTLLM_ATTN backend, but backend={self.backend!r}. "
@@ -2664,11 +2767,22 @@ class AttentionSpec:
                 kw["image_sparsity"] = bs.image_sparsity
             if bs.sparsity_by_step:
                 kw["sparsity_by_step"] = bs.sparsity_by_step
+            if bs.step_sparsities is not None:
+                kw["step_sparsities"] = bs.step_sparsities
             kw["start_step"] = bs.start_step
             kw["end_step"] = bs.end_step
             kw["precision"] = bs.precision
+            if bs.sparse_type != "rf_v2":
+                kw["sparse_type"] = bs.sparse_type
+            if bs.bsa_backend is not None:
+                kw["bsa_backend"] = bs.bsa_backend
+            if bs.parallel is not None:
+                kw["parallel"] = dict(bs.parallel)
             if bs.skip_layer_indices:
                 kw["skip_layers"] = sorted(bs.skip_layer_indices)
+
+        if self.rainfusion is not None and self.rainfusion.image_sparsity > 0.0:
+            kw["image_sparsity"] = self.rainfusion.image_sparsity
 
         return kw or None
 
@@ -2748,6 +2862,7 @@ class AttentionConfig:
             "fastvideo_vsa_precision",
             "sparge",
             "block_sparse",
+            "rainfusion",
         }
         node_dict = dict(node)
         node_keys = set(node_dict)

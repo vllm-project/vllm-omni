@@ -29,6 +29,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
 from vllm_omni.diffusion.attention.backends.abstract import (
     ImageTokenSpan,
+    ReferenceImageLayout,
     VideoTokenLayout,
     VideoTokenSpan,
 )
@@ -110,11 +111,10 @@ def _supports_reference_kv_compaction(blocks: nn.ModuleList) -> bool:
 
 def _compact_reference_video_layout(
     layout: VideoTokenLayout,
-    reference_positions: torch.Tensor,
+    positions: tuple[int, ...],
     used_length: int,
 ) -> VideoTokenLayout | None:
     """Map the surviving video frames to the target-only query layout."""
-    positions = reference_positions.detach().cpu().tolist()
     spans = layout.video_spans
     if not spans:
         if layout.prefix_len is None or layout.latent_grid is None:
@@ -161,7 +161,7 @@ def _compact_reference_video_layout(
 
 def _reference_kv_video_layout(
     original: VideoTokenLayout,
-    reference_positions: torch.Tensor,
+    positions: tuple[int, ...],
     compact: VideoTokenLayout | None,
 ) -> VideoTokenLayout | None:
     """Keep complete reference-video spans in the cached K/V prefix.
@@ -171,7 +171,6 @@ def _reference_kv_video_layout(
     """
     if compact is None:
         return None
-    positions = reference_positions.detach().cpu().tolist()
     reference_rows = len(positions)
     spans = []
     for span in original.video_spans:
@@ -218,11 +217,11 @@ def _local_compact_positions(
     if local_start % local_len or not 0 <= local_start < seq_len:
         raise ValueError(f"invalid original SP span start={local_start}, length={local_len}")
     compact_total = int(active_positions.numel())
-    if compact_total % world_size:
-        return None
-    compact_local_len = compact_total // world_size
+    from vllm_omni.diffusion.attention.ops.reference_kv_alignment import shard_bounds
+
     rank = local_start // local_len
-    return active_positions.narrow(0, rank * compact_local_len, compact_local_len)
+    start, valid, _ = shard_bounds(compact_total, world_size, rank)
+    return active_positions.narrow(0, start, valid)
 
 
 _ARCH_DEFAULTS = MiniMaxH3DiTArchConfig()
@@ -1490,6 +1489,23 @@ class MiniMaxH3DiTModel(nn.Module):
         refined_text: MiniMaxH3RefinedText | None = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        runner = getattr(self, "rainfusion_graph_runner", None)
+        if runner is None:
+            return self._forward_packed(pdd_step=pdd_step, refined_text=refined_text, **kwargs)
+        from mindiesd.layers.rainfusion_graph import rainfusion_graph_scope
+
+        # Capture at the tensor-only RainFusion kernel boundary. Ref packet
+        # bookkeeping and communication events execute on each actual step.
+        with rainfusion_graph_scope(runner):
+            return self._forward_packed(pdd_step=pdd_step, refined_text=refined_text, **kwargs)
+
+    def _forward_packed(
+        self,
+        *,
+        pdd_step: int | None = None,
+        refined_text: MiniMaxH3RefinedText | None = None,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Packed inference forward.
 
         Keyword names follow the checkpoint's serving contract.
@@ -1588,6 +1604,8 @@ class MiniMaxH3DiTModel(nn.Module):
         compact_reference = False
         active_positions: torch.Tensor | None = None
         compact_local_positions: torch.Tensor | None = None
+        compact_local_padding = 0
+        compact_transport_padding = 0
         if reference_kv_state is not None:
             if reference_kv_state.should_skip_reference_projection:
                 if num_requests != 1 or not _supports_reference_kv_compaction(self.blocks):
@@ -1610,8 +1628,14 @@ class MiniMaxH3DiTModel(nn.Module):
                     local_start=local_start,
                     local_len=local_len,
                 )
-                if compact_local_positions is None:
-                    raise ValueError("MiniMax H3 reference-KV target rows cannot form an equal SP shard")
+                from vllm_omni.diffusion.attention.ops.reference_kv_alignment import alignment, shard_bounds
+
+                compact_total = int(active_positions.numel())
+                world = seq_len // local_len
+                _, compact_transport_padding = alignment(compact_total, world)
+                _, valid, width = shard_bounds(compact_total, world, local_start // local_len)
+                compact_local_padding = width - valid
+                reference_kv_state.set_transport_alignment(compact_total, compact_transport_padding)
 
         rope_table = kwargs.get("rope_table")
         if compact_reference and local_len != seq_len:
@@ -1620,10 +1644,14 @@ class MiniMaxH3DiTModel(nn.Module):
             if rope_table is None:
                 compact_rope_ids = img_position_ids.to(device).index_select(1, compact_local_positions)
                 rope_table = _build_rope_table(self.rope(compact_rope_ids).to(device))
+                if compact_local_padding:
+                    from vllm_omni.diffusion.attention.ops.reference_kv_alignment import append_rows
+
+                    rope_table = append_rows(rope_table, compact_local_padding, 0)
                 rope_table = reference_kv_state.cache_compact_rope_table(rope_table)
             self._validate_prepared_rope_table(
                 rope_table,
-                local_len=compact_local_positions.numel(),
+                local_len=compact_local_positions.numel() + compact_local_padding,
                 device=device,
             )
         elif rope_table is None:
@@ -1662,6 +1690,11 @@ class MiniMaxH3DiTModel(nn.Module):
             refined_text=refined_text,
         )
 
+        if compact_local_padding:
+            from vllm_omni.diffusion.attention.ops.reference_kv_alignment import append_rows
+
+            decoder_input = append_rows(decoder_input, compact_local_padding, 0)
+
         combined_indices = (inverse_indices * MINIMAX_H3_ADALN_MODALITY_NUM + token_tags.clamp(min=0)).to(device)
         inverse_indices = inverse_indices.to(device)
 
@@ -1674,9 +1707,14 @@ class MiniMaxH3DiTModel(nn.Module):
 
         reference_mask: torch.Tensor | None = None
         if reference_kv_state is not None and not compact_reference:
-            reference_mask = torch.zeros(seq_len, dtype=torch.bool, device=device)
-            condition_rows = ~update_mask.view(-1).to(device=device, dtype=torch.bool)
-            reference_mask.index_fill_(0, infer_out_pos.to(device)[condition_rows], True)
+            reference_mask = reference_kv_state._reference_mask
+            if reference_mask is None:
+                reference_mask = torch.zeros(seq_len, dtype=torch.bool, device=device)
+                condition_rows = ~update_mask.view(-1).to(device=device, dtype=torch.bool)
+                reference_mask.index_fill_(0, infer_out_pos.to(device)[condition_rows], True)
+                reference_kv_state._reference_mask = reference_mask
+            elif reference_mask.numel() != seq_len or reference_mask.device != device:
+                raise RuntimeError("request-static reference mask layout changed")
             reference_kv_state.set_global_reference_mask(reference_mask)
 
         if compact_reference:
@@ -1696,6 +1734,10 @@ class MiniMaxH3DiTModel(nn.Module):
                 # compact shard. Metadata starts global so its SP hook selects
                 # exactly the same compact rows.
                 block_combined = block_combined.index_select(0, active_positions)
+                if compact_transport_padding:
+                    from vllm_omni.diffusion.attention.ops.reference_kv_alignment import append_rows
+
+                    block_combined = append_rows(block_combined, compact_transport_padding, 0)
                 hidden, block_rope, block_combined = self.local_sp_prepare(hidden, block_rope, block_combined)
         else:
             if local_len == seq_len:
@@ -1710,16 +1752,25 @@ class MiniMaxH3DiTModel(nn.Module):
             block_video_layout = None
             if video_layout is not None:
                 if not hasattr(reference_kv_state, "_compact_video_layout"):
+                    positions = tuple(reference_kv_state.global_reference_positions.cpu().tolist())
+                    canonical_layout = video_layout
+                    if video_layout.rf_permutation:
+                        positions = tuple(sorted(video_layout.rf_permutation[pos] for pos in positions))
+                        canonical_layout = replace(video_layout, pre_rearranged=False, rf_permutation=())
                     reference_kv_state._compact_video_layout = _compact_reference_video_layout(
-                        video_layout,
-                        reference_kv_state.global_reference_positions,
-                        block_max_seqlen,
+                        canonical_layout, positions, block_max_seqlen
                     )
+                    if video_layout.rf_permutation:
+                        reference_kv_state._compact_video_layout = replace(
+                            reference_kv_state._compact_video_layout,
+                            pre_rearranged=True,
+                            rf_permutation=video_layout.rf_permutation,
+                        )
                     reference_kv_state._reference_kv_video_layout = _reference_kv_video_layout(
-                        video_layout,
-                        reference_kv_state.global_reference_positions,
-                        reference_kv_state._compact_video_layout,
+                        canonical_layout, positions, reference_kv_state._compact_video_layout
                     )
+                    if video_layout.image_spans:
+                        reference_kv_state._reference_image_layout = ReferenceImageLayout(canonical_layout, positions)
                 block_video_layout = reference_kv_state._compact_video_layout
 
         control_rows = kwargs.get("control_rows")
@@ -1811,6 +1862,10 @@ class MiniMaxH3DiTModel(nn.Module):
             assert active_positions is not None
             assert compact_local_positions is not None
             local_inverse_indices = inverse_indices.index_select(0, compact_local_positions)
+            if compact_local_padding:
+                from vllm_omni.diffusion.attention.ops.reference_kv_alignment import append_rows
+
+                local_inverse_indices = append_rows(local_inverse_indices, compact_local_padding, 0)
             video_logits, audio_logits = self.final_layer(
                 hidden,
                 t_emb=t_emb,
@@ -1819,6 +1874,9 @@ class MiniMaxH3DiTModel(nn.Module):
             )
             compact_logits = torch.cat((video_logits, audio_logits), dim=-1)
             compact_logits = self.sp_gather(compact_logits)
+            if compact_logits.shape[0] != active_positions.numel() + compact_transport_padding:
+                raise RuntimeError("gathered compact logits do not match transport layout")
+            compact_logits = compact_logits[: active_positions.numel()]
             video_width = self.arch.latents_dim * math.prod(self.arch.patch_size)
             compact_video = compact_logits[..., :video_width]
             compact_audio = compact_logits[..., video_width:]

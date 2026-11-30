@@ -451,6 +451,12 @@ class MiniMaxH3Attention(nn.Module):
             extra["vdn_window"] = vdn_window
         if reference_kv_compact:
             extra["minimax_h3_compact_reference_rows"] = reference_rows
+            extra["minimax_h3_resident_reference_kv"] = reference_kv_state.is_device_resident
+            layout = reference_kv_state.transport_alignment
+            if layout is not None and layout["transport_padding"]:
+                if packed_total != layout["compact_rows"]:
+                    raise RuntimeError("attention compact logical length mismatch")
+                extra["minimax_h3_transport_alignment"] = layout
         if reference_kv_state is not None:
             extra["minimax_h3_reference_kv_post_parallel"] = (
                 reference_kv_state,
@@ -461,6 +467,9 @@ class MiniMaxH3Attention(nn.Module):
                 kv_video_layout = getattr(reference_kv_state, "_reference_kv_video_layout", None)
                 if kv_video_layout is not None:
                     extra["minimax_h3_reference_kv_video_layout"] = kv_video_layout
+                image_layout = getattr(reference_kv_state, "_reference_image_layout", None)
+                if image_layout is not None:
+                    extra["minimax_h3_reference_image_layout"] = image_layout
 
         metadata = AttentionMetadata(
             attn_mask=attn_mask,
@@ -477,6 +486,22 @@ class MiniMaxH3Attention(nn.Module):
             extra=extra,
             video_layout=video_layout,
         )
+        if num_requests == 1:
+            from .attention.rainfusion_sdk_dispatch import try_distributed_sparse_attention
+
+            parallel_out = try_distributed_sparse_attention(
+                self.attention, q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), metadata
+            )
+            if parallel_out is not None:
+                return parallel_out.squeeze(0)
+            if video_layout is not None and video_layout.pre_rearranged:
+                impl, effective_backend, _ = self.attention.effective_attention()
+                if (
+                    effective_backend is None
+                    or effective_backend.get_name() != "RAINFUSION_ATTN"
+                    or impl._resolve_plan(metadata) is not None
+                ):
+                    raise ValueError("RF-reordered sparse rows require the admitted MindIE parallel executor")
         return self.attention(
             q.unsqueeze(0),
             k.unsqueeze(0),

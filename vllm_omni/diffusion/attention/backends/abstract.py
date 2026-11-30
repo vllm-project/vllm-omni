@@ -237,7 +237,22 @@ class VideoTokenLayout:
     latent_grid: tuple[int, int, int] | None = None
     used_len: int | None = None
     video_spans: tuple[VideoTokenSpan, ...] = ()
+    # RF producer relabels rows before SP. Logical video geometry remains in
+    # original coordinates; a distributed consumer must honor the permutation.
+    pre_rearranged: bool = False
+    rf_permutation: tuple[int, ...] = field(default=(), repr=False, compare=False)
     image_spans: tuple[ImageTokenSpan, ...] = ()
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ReferenceImageLayout:
+    """Request-wide original geometry for compact RainFusion attention.
+
+    Identity hashing keeps plan cache lookups independent of the reference length.
+    """
+
+    original: VideoTokenLayout
+    reference_positions: tuple[int, ...]
 
 
 @dataclass(frozen=True, slots=True)
