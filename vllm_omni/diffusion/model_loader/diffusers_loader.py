@@ -904,47 +904,53 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 hwr_active = hwr_state is not None
                 if hwr_active and hwr_state is not None:
                     self.host_weight_plan = cast(HostWeightPlan | None, hwr_state.get("plan"))
-                if dit_distributed_offload and dit_mmap_modules and not hwr_active and not self._force_canonical_load:
+                if distributed_offload and not hwr_active and not self._force_canonical_load:
                     lora_backend = self.od_config.lora_backend
                     has_distilled_lora = lora_backend in (LoRABackend.DISTILL, "distill") and bool(
                         self.od_config.lora_path
                     )
-                    plan_result = build_checkpoint_mmap_plan(
-                        model,
-                        dit_modules=dit_mmap_modules,
-                        sources=weight_sources,
-                        model_path=str(self.od_config.model) or None,
-                        tensor_parallel_size=tensor_parallel_size,
+                    # Plan only the components the user selected: an encoder
+                    # must not require the DiT to be selected to join the plan.
+                    encoder_mmap_modules = self._mmap_encoder_modules(
+                        modules,
+                        plan,
+                        selected=resolved_offload.offloads(TEXT_ENCODER_COMPONENT),
                         use_hsdp=use_hsdp,
-                        online_quantization=any(self._has_online_quant(dit) for _, dit in dit_mmap_modules),
-                        has_distilled_lora=has_distilled_lora,
-                        encoder_modules=self._mmap_encoder_modules(
-                            modules,
-                            plan,
-                            selected=resolved_offload.offloads(TEXT_ENCODER_COMPONENT),
-                            use_hsdp=use_hsdp,
-                            # The backend transports an AllGather component over
-                            # the data-parallel group, so this gate must use the
-                            # same group size the resolver and the backend see.
-                            # ``dlo_group_size`` falls back to sequence parallel
-                            # when DP is single, which would withhold a
-                            # rank-local encoder the backend can stream.
-                            dp_size=data_parallel_size,
-                            uses_allgather=(
-                                resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
-                                and resolved_offload.uses_allgather(TEXT_ENCODER_COMPONENT)
-                            ),
-                            dit_mmap_ready=not dit_uses_allgather or data_parallel_size <= 1,
+                        # The backend transports an AllGather component over
+                        # the data-parallel group, so this gate must use the
+                        # same group size the resolver and the backend see.
+                        # ``dlo_group_size`` falls back to sequence parallel
+                        # when DP is single, which would withhold a
+                        # rank-local encoder the backend can stream.
+                        dp_size=data_parallel_size,
+                        uses_allgather=(
+                            resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+                            and resolved_offload.uses_allgather(TEXT_ENCODER_COMPONENT)
                         ),
                     )
-                    self.host_weight_plan = plan_result.plan
+                    if dit_mmap_modules or encoder_mmap_modules:
+                        # Scope the online-quantization preflight to the DiTs
+                        # actually being planned: an unselected DiT cannot
+                        # disqualify an otherwise eligible encoder.
+                        plan_result = build_checkpoint_mmap_plan(
+                            model,
+                            dit_modules=dit_mmap_modules,
+                            sources=weight_sources,
+                            model_path=str(self.od_config.model) or None,
+                            tensor_parallel_size=tensor_parallel_size,
+                            use_hsdp=use_hsdp,
+                            online_quantization=any(self._has_online_quant(module) for _, module in dit_mmap_modules),
+                            has_distilled_lora=has_distilled_lora,
+                            encoder_modules=encoder_mmap_modules,
+                        )
+                        self.host_weight_plan = plan_result.plan
 
                 host_weight_plan = self.host_weight_plan
 
                 if host_weight_plan is not None:
                     logger.info(
                         "DLO host-weight plan active (%s, %s): skipping ordinary materialization for %s",
-                        "AllGather" if dit_uses_allgather and dlo_group_size > 1 else "rank-local",
+                        "AllGather" if dit_uses_allgather and data_parallel_size > 1 else "rank-local",
                         host_weight_plan.backing_kind,
                         sorted(host_weight_plan.planned_source_prefixes) or "legacy DiT sources",
                     )
@@ -964,7 +970,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             planned_weights=host_weight_plan.bindings,
                         )
                 else:
-                    if dit_distributed_offload and plan_result is not None:
+                    if distributed_offload and plan_result is not None:
                         logger.info(
                             "DLO direct checkpoint mmap unavailable; using ordinary loader: %s",
                             plan_result.fallback_reason,
@@ -1081,7 +1087,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         use_hsdp: bool,
         dp_size: int,
         uses_allgather: bool,
-        dit_mmap_ready: bool = True,
     ) -> tuple[tuple[str, nn.Module], ...]:
         """Encoders whose declaration the loader can serve from checkpoint mmap.
 
@@ -1089,17 +1094,16 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         so an encoder never joins the plan with a backing the backend will
         refuse to stream; every other encoder keeps the ordinary loader.
 
-        The backend enables rank-local mmap from the DiT transport, and a
-        multi-rank AllGather DiT group releases the mmap handles after loading.
-        An encoder added to the plan in that topology would therefore skip its
-        ordinary weight source without anyone realizing it from the plan, so
-        ``dit_mmap_ready`` keeps the encoder on the ordinary loader instead.
+        Eligibility is per-component: the encoder's own transport decides, so a
+        rank-local encoder still streams even when the DiT uses a multi-rank
+        AllGather transfer. The backend resolves each component's transport
+        independently of the DiT.
 
         A rank that owns no encoder shard holds a weight-less stub. It has no
         weight source to plan from, and planning it would fail the whole plan,
         the DiT included, so the stub stays on the ordinary loader.
         """
-        if plan is None or not selected or not dit_mmap_ready:
+        if plan is None or not selected:
             return ()
         selected_encoders: list[tuple[str, nn.Module]] = []
         for name, encoder in zip(modules.encoder_names, modules.encoders):
