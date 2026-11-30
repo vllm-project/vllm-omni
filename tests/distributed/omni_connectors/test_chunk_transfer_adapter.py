@@ -1846,16 +1846,111 @@ def test_send_single_request_cleans_up_after_finished_payload(build_adapter, mon
         meta=MetaStruct(finished=torch.tensor(True, dtype=torch.bool))
     )
     cleanup_calls = []
-    monkeypatch.setattr(adapter, "cleanup", lambda *a, **kw: cleanup_calls.append((a, kw)))
+    monkeypatch.setattr(adapter, "cleanup_sender", lambda *a, **kw: cleanup_calls.append((a, kw)))
 
     adapter._send_single_request(
         {"multimodal_output": None, "request": request, "is_finished": True, "is_segment_finished": True}
     )
 
-    assert len(cleanup_calls) == 1
-    args, _ = cleanup_calls[0]
-    assert args[0] == "req-finished"
-    assert args[1] == "ext-finished"
+    assert cleanup_calls == [(("ext-finished",), {})]
+
+
+def _terminal_send_on_another_thread(adapter, request):
+    """Run the save thread's terminal send for *request* to completion."""
+    adapter.custom_process_next_stage_input_func = lambda **kwargs: OmniPayloadStruct(
+        meta=MetaStruct(finished=torch.tensor(True, dtype=torch.bool))
+    )
+    errors = []
+
+    def send():
+        try:
+            adapter._send_single_request(
+                {"multimodal_output": None, "request": request, "is_finished": True, "is_segment_finished": True}
+            )
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=send, daemon=True)
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert errors == []
+
+
+@pytest.mark.parametrize("parked_attr", ["waiting_for_chunk_waiting_requests", "waiting_for_chunk_running_requests"])
+def test_terminal_send_during_restore_queues_does_not_mutate_parked_queue(build_adapter, parked_attr):
+    """The save thread must not touch a deque the scheduler thread is iterating."""
+    adapter, _ = build_adapter(stage_id=1)
+    parked = [SimpleNamespace(request_id=f"parked-{i}") for i in range(3)]
+    getattr(adapter, parked_attr).extend(parked)
+    finished = _req("finished", RequestStatus.FINISHED_STOPPED, external_req_id="ext-finished")
+
+    class _SendMidIteration(dict):
+        lookups = 0
+
+        def __contains__(self, key):
+            # The purge looks every parked request up once; the next lookup is
+            # the first one inside the loop that restores the queue.
+            self.lookups += 1
+            if self.lookups == len(parked) + 1:
+                _terminal_send_on_another_thread(adapter, finished)
+            return super().__contains__(key)
+
+    waiting = Mock()
+    running: list[object] = []
+    adapter.restore_queues(waiting, running, _SendMidIteration({r.request_id: r for r in parked}))
+
+    restored = [c.args[0] for c in waiting.add_request.call_args_list] + running
+    assert restored == parked
+
+
+def test_terminal_send_cannot_lose_a_parked_request(build_adapter):
+    """A queue rebuilt while the save thread holds an entry popped from it loses that entry."""
+    adapter, _ = build_adapter(stage_id=1)
+    scheduler_thread = threading.current_thread()
+    sender_holds_entry = threading.Event()
+    queue_restored = threading.Event()
+
+    class _Parked:
+        @property
+        def request_id(self):
+            if threading.current_thread() is not scheduler_thread:
+                sender_holds_entry.set()
+                assert queue_restored.wait(timeout=4)
+            return "parked"
+
+    parked = _Parked()
+    adapter.waiting_for_chunk_running_requests.append(parked)
+    finished = _req("finished", RequestStatus.FINISHED_STOPPED, external_req_id="ext-finished")
+    sender = threading.Thread(target=_terminal_send_on_another_thread, args=(adapter, finished), daemon=True)
+    sender.start()
+    sender_holds_entry.wait(timeout=1)
+    running: list[object] = []
+    adapter.restore_queues(Mock(), running, {"parked": parked})
+    queue_restored.set()
+    sender.join(timeout=10)
+
+    assert not sender.is_alive()
+    assert running == [parked]
+
+
+def test_terminal_send_leaves_receiver_state_to_the_scheduler(build_adapter):
+    """Receiver state is iterated by the scheduler (e.g. the wait deadline), so only it may reclaim it."""
+    adapter, _ = build_adapter(stage_id=1)
+    request = _req("finished", RequestStatus.FINISHED_STOPPED, external_req_id="ext-finished")
+    adapter._waiting_since["finished"] = 1.0
+    adapter.get_req_chunk["finished"] = 3
+    adapter.put_req_chunk["ext-finished"] = 2
+
+    _terminal_send_on_another_thread(adapter, request)
+
+    assert adapter._waiting_since == {"finished": 1.0}
+    assert adapter.get_req_chunk["finished"] == 3
+    assert "ext-finished" not in adapter.put_req_chunk
+
+    adapter.cleanup_receiver("finished")
+    assert "finished" not in adapter._waiting_since
+    assert "finished" not in adapter.get_req_chunk
 
 
 def test_old_turn_terminal_send_preserves_new_turn_state_and_sender(build_adapter):
