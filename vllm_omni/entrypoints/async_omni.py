@@ -2101,6 +2101,13 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             self._require_update_id_on_finish = False
         logger.info("[%s] Weight update session finished", self._name)
 
+    async def abort_weight_update(self, update_id: str) -> bool:
+        """Return whether any worker aborted the session tagged with this ID."""
+        if not isinstance(update_id, str) or not update_id.strip():
+            raise ValueError("update_id must be a non-empty string")
+        results = await self._weight_transfer_rpc("abort_weight_update", (update_id,))
+        return any(any(result) if isinstance(result, list) else result for result in results)
+
     async def do_log_stats(self) -> None:
         """Log statistics.
 
