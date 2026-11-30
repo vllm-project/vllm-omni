@@ -105,6 +105,16 @@ vllm serve Tongyi-MAI/Z-Image-Turbo --omni --port 8091 \
     --vae-use-tiling
 ```
 
+!!! warning "`--additional-config` is not a diffusion-config overlay"
+    `--additional-config` is forwarded to the platform plugin through
+    `VllmConfig.additional_config`; it is not merged into Omni's
+    `OmniDiffusionConfig` or `DiffusionParallelConfig`. Keys that name those
+    fields (for example `vae_patch_parallel_size`, `vae_parallel_mode`, or
+    `vae_use_tiling`, either at the top level or under `parallel_config`) have
+    no effect on the VAE and now emit a startup warning. Use the dedicated
+    flags `--vae-patch-parallel-size`, `--vae-parallel-mode`, and
+    `--vae-use-tiling`, or the stage configuration, instead.
+
 ---
 
 ## Configuration Parameters

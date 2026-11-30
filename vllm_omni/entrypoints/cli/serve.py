@@ -34,6 +34,7 @@ from vllm_omni.entrypoints.api_server_shared_dir import (
     create_api_server_shared_dir,
     remove_api_server_shared_dir,
 )
+from vllm_omni.entrypoints.cli.additional_config_guard import dedicated_flags, misplaced_omni_fields
 from vllm_omni.entrypoints.cli.logo import log_logo
 from vllm_omni.entrypoints.openai.api_server import (
     omni_run_server,
@@ -129,6 +130,71 @@ def _parse_watermark_config(value: str) -> WatermarkConfig:
         return WatermarkConfig.from_dict(config)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+# Omni diffusion fields that have a dedicated serve flag. Kept explicit because
+# ``validate`` has no reliable dest-to-flag table; fields without an entry are
+# still reported, with stage/deploy config as the suggested route.
+_MISPLACED_OMNI_FLAGS: dict[str, str] = {
+    "vae_patch_parallel_size": "--vae-patch-parallel-size",
+    "vae_parallel_mode": "--vae-parallel-mode",
+    "vae_use_tiling": "--vae-use-tiling",
+    "text_encoder_tp_size": "--text-encoder-tp-size",
+    "ulysses_degree": "--ulysses-degree",
+    "ring_degree": "--ring-degree",
+    "allgather_degree": "--allgather-degree",
+    "cfg_parallel_size": "--cfg-parallel-size",
+    "use_hsdp": "--use-hsdp",
+    "hsdp_shard_size": "--hsdp-shard-size",
+}
+
+
+def _omni_diffusion_field_names() -> tuple[frozenset[str], frozenset[str]]:
+    """Return Omni diffusion field names for the top level and ``parallel_config``."""
+    from dataclasses import fields
+
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+
+    parallel_fields = frozenset(config_field.name for config_field in fields(DiffusionParallelConfig))
+    top_level_fields = frozenset(config_field.name for config_field in fields(OmniDiffusionConfig)) | parallel_fields
+    return top_level_fields, parallel_fields
+
+
+def _warn_on_misplaced_omni_config(args: argparse.Namespace) -> None:
+    """Warn when ``--additional-config`` names Omni diffusion fields.
+
+    ``--additional-config`` is forwarded unchanged to the platform plugin via
+    ``VllmConfig.additional_config``. It is not an overlay for Omni's diffusion
+    configuration, so a key such as ``vae_patch_parallel_size`` is accepted by
+    the parser but never reaches ``DiffusionParallelConfig``.
+    """
+    additional_config = getattr(args, "additional_config", None)
+    if not isinstance(additional_config, Mapping) or not additional_config:
+        return
+
+    top_level_fields, parallel_fields = _omni_diffusion_field_names()
+
+    paths = misplaced_omni_fields(
+        additional_config,
+        top_level_fields=top_level_fields,
+        parallel_fields=parallel_fields,
+    )
+    if not paths:
+        return
+
+    flags = dedicated_flags(paths, flags_by_field=_MISPLACED_OMNI_FLAGS)
+    if flags:
+        suffix = f"Use the dedicated CLI flags instead: {', '.join(flags)}."
+    else:
+        suffix = "Configure them through the stage/deploy config instead."
+
+    logger.warning(
+        "--additional-config is forwarded to the platform plugin and does not "
+        "configure Omni diffusion options. These fields have no effect there: "
+        "%s. %s",
+        ", ".join(paths),
+        suffix,
+    )
 
 
 def _ensure_vllm_platform():
@@ -323,6 +389,8 @@ class OmniServeCommand(CLISubcommand):
         # vLLM equivalents on the command line would silently disagree with
         # those sources of truth, so reject them at parse time.
         if getattr(args, "omni", False):
+            _warn_on_misplaced_omni_config(args)
+
             explicit_cli_keys: set[str] = getattr(args, "_cli_explicit_keys", set()) or set()
             prohibited_with_omni: dict[str, str] = {
                 "data_parallel_size": "--data-parallel-size",

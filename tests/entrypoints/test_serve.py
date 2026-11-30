@@ -768,6 +768,60 @@ def test_serve_parser_accepts_four_way_cfg_parallelism() -> None:
     assert args.cfg_parallel_size == 4
 
 
+def test_validate_warns_for_omni_diffusion_fields_in_additional_config(mocker: MockerFixture) -> None:
+    parser = TrackingArgumentParser()
+    subparsers = parser.add_subparsers(dest="subcommand")
+    command = OmniServeCommand()
+    command.subparser_init(subparsers)
+    args = parser.parse_args(
+        [
+            "serve",
+            "fake-model",
+            "--omni",
+            "--additional-config",
+            '{"vae_use_tiling":true,"parallel_config":'
+            '{"vae_patch_parallel_size":2,"ulysses_degree":2}}',
+        ]
+    )
+    original_config = args.additional_config.copy()
+    warning = mocker.patch("vllm_omni.entrypoints.cli.serve.logger.warning")
+    mocker.patch("vllm_omni.diffusion.utils.hf_utils.is_diffusion_model", return_value=True)
+
+    command.validate(args)
+
+    warning.assert_called_once()
+    fmt, *fmt_args = warning.call_args.args
+    message = fmt % tuple(fmt_args)
+    assert "vae_use_tiling" in message
+    assert "parallel_config.vae_patch_parallel_size" in message
+    assert "parallel_config.ulysses_degree" in message
+    assert "--vae-patch-parallel-size" in message
+    assert "--ulysses-degree" in message
+    assert args.additional_config == original_config
+
+
+def test_validate_ignores_platform_config_in_additional_config(mocker: MockerFixture) -> None:
+    parser = TrackingArgumentParser()
+    subparsers = parser.add_subparsers(dest="subcommand")
+    command = OmniServeCommand()
+    command.subparser_init(subparsers)
+    args = parser.parse_args(
+        [
+            "serve",
+            "fake-model",
+            "--omni",
+            "--additional-config",
+            '{"torchair_graph_config":{"enabled":true},"parallel_config":{"ep_size":8}}',
+        ]
+    )
+    warning = mocker.patch("vllm_omni.entrypoints.cli.serve.logger.warning")
+    mocker.patch("vllm_omni.diffusion.utils.hf_utils.is_diffusion_model", return_value=True)
+
+    command.validate(args)
+
+    warning.assert_not_called()
+
+
 def test_serve_parser_accepts_robot_openpi_idle_timeout() -> None:
     parser = TrackingArgumentParser()
     subparsers = parser.add_subparsers(dest="subcommand")
