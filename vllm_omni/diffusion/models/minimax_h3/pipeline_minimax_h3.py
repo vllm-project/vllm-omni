@@ -1829,12 +1829,13 @@ class MiniMaxH3Pipeline(
                     decode_only=False,
                     decoder_source=None,
                     pin_memory=False,
+                    meta_load=True,
                 )
                 if encode_audio:
                     self.audio_vae = audio_factory(encode_only=True, decode_only=False, pin_memory=False)
             else:
                 # Reuse full native loading, including the unused video encoder.
-                self.video_vae = video_factory(decode_only=False, pin_memory=False)
+                self.video_vae = video_factory(decode_only=False, pin_memory=False, meta_load=True)
                 self.audio_vae = audio_factory(decode_only=False, pin_memory=False)
             self.vae = self.video_vae
             yield
