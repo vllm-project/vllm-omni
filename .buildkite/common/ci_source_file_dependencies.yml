@@ -1774,6 +1774,17 @@ source_file_dependencies:
     - tests/helpers/
     - tests/conftest.py
 
+  diffusion_sana_video_sp_numeric:
+    - *sana_video
+    - tests/diffusion/distributed/test_sana_video_sp_numeric.py
+    - tests/helpers/mark.py
+    - tests/conftest.py
+    - vllm_omni/diffusion/config.py
+    - vllm_omni/diffusion/data.py
+    - vllm_omni/diffusion/distributed/
+    - vllm_omni/diffusion/attention/
+    - vllm_omni/platforms/
+
   diffusion_sana_video_weekly:
     - *sana_video
     - vllm_omni/config/
