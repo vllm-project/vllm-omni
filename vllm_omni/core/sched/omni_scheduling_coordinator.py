@@ -340,6 +340,7 @@ class OmniSchedulingCoordinator:
             self._apply_scheduling_update(request, update)
 
     def _apply_scheduling_update(self, request: Request, update: SchedulingMetadataUpdate) -> None:
+        request._omni_finish_only_input = update.finish_only
         if update.resize_prompt_to is not None:
             output_token_ids = getattr(request, "_output_token_ids", None)
             if output_token_ids is None or not output_token_ids:

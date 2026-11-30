@@ -239,13 +239,37 @@ def test_assistant_prefix_placeholder_stays_an_embedding():
     assert torch.equal(update_a["hidden_states"]["trailing_text"], update_b["hidden_states"]["trailing_text"])
 
 
-def test_talker_prefill_without_marker_needs_hidden_states():
+def test_talker_prefill_without_marker_returns_request_error_for_missing_hidden_states():
     embed, hidden, sampled, tts = _thinker_rows()
     merged = to_dict(_chunk0(embed, hidden, sampled, tts, (len(PROMPT),)))
     merged["meta"].pop("prefill_holds_accept_hidden")
     span = torch.zeros(len(PROMPT) + 1, TALKER_HIDDEN, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="hidden_states.output"), torch.no_grad():
-        _model().talker_preprocess_prefill(None, span, merged)
+    ids = torch.zeros(len(PROMPT) + 1, dtype=torch.long)
+    _ids, _embeds, updates = _model().talker_preprocess_prefill(ids, span, merged)
+    assert "hidden_states.output" in updates["request_error"]
+
+
+def test_talker_prefill_finish_only_payload_returns_request_error():
+    ids = torch.zeros(129, dtype=torch.long)
+    span = torch.zeros(129, TALKER_HIDDEN, dtype=torch.bfloat16)
+    returned_ids, returned_embeds, updates = _model().talker_preprocess_prefill(
+        ids,
+        span,
+        {"meta": {"finished": True, "num_processed_tokens": 0}},
+    )
+    assert returned_ids is ids
+    assert returned_embeds is span
+    assert "embed.prefill" in updates["request_error"]
+
+
+def test_talker_prefill_malformed_embed_returns_request_error():
+    embed, hidden, sampled, tts = _thinker_rows()
+    merged = to_dict(_chunk0(embed, hidden, sampled, tts, (len(PROMPT),)))
+    merged["embed"].pop("tts_bos")
+    ids = torch.zeros(len(PROMPT) + 1, dtype=torch.long)
+    span = torch.zeros(len(PROMPT) + 1, TALKER_HIDDEN, dtype=torch.bfloat16)
+    _ids, _embeds, updates = _model().talker_preprocess_prefill(ids, span, merged)
+    assert "embed.tts_bos" in updates["request_error"]
 
 
 def test_resumable_dflash_rebuilds_prefill_and_keeps_only_committed_rows():

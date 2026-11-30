@@ -37,6 +37,15 @@ def test_default_adapter_flattens_tensor_codes() -> None:
     assert update == SchedulingMetadataUpdate(prompt_token_ids=(1, 2, 3))
 
 
+def test_default_adapter_marks_only_metadata_free_finish_marker() -> None:
+    adapter = DefaultSchedulingMetadataAdapter()
+    assert adapter.extract(
+        {"meta": {"finished": True, "num_processed_tokens": 0}, "req_id": "empty"},
+        model_mode="ar",
+    ) == SchedulingMetadataUpdate(finish_only=True)
+    assert adapter.extract({"meta": {"finished": True}, "embed": {}}, model_mode="ar") is None
+
+
 def test_default_adapter_does_not_leak_codec_metadata_to_scheduler() -> None:
     update = DefaultSchedulingMetadataAdapter().extract(
         {"meta": {"left_context_size": 7}},

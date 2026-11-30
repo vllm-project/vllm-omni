@@ -150,6 +150,14 @@ receive also uses this coordinator and typed updates, with the built-in
 metadata adapter. Other async-chunk paths retain `OmniChunkTransferAdapter`
 ownership of chunk transfer and request updates.
 
+For native MRV2 async receive, the built-in adapter marks a terminal payload
+containing only scheduling metadata as `finish_only`. Before AR admission, the
+scheduler finishes such a request with `FINISHED_STOPPED` when it has no
+computed or in-flight tokens. The empty turn emits no model output and does not
+run a prefill. A terminal payload with any stage-data key is not finish-only;
+it still runs so malformed conditioning becomes a request-scoped preprocess
+error rather than a stage-fatal exception.
+
 ## Candidate invariants
 
 ### AR-INV-001: vLLM owns base scheduling semantics

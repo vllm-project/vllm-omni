@@ -46,19 +46,29 @@ class DefaultSchedulingMetadataAdapter:
         *,
         model_mode: str,
     ) -> SchedulingMetadataUpdate | None:
-        meta = payload.get("meta") if isinstance(payload, dict) else None
-        meta = meta if isinstance(meta, dict) else {}
+        meta: dict[str, Any] = {}
+        if isinstance(payload, dict) and isinstance(payload.get("meta"), dict):
+            meta = cast(dict[str, Any], payload["meta"])
 
         resize_prompt_to = self._extract_prompt_length(payload, meta)
         prompt_token_ids = self._extract_prompt_token_ids(payload) if model_mode != "ar" else None
         duplex_perf_chunk = parse_perf_chunk(meta.get("duplex_perf_chunk"))
-        if resize_prompt_to is None and prompt_token_ids is None and duplex_perf_chunk is None:
+        finish_only = self._is_finish_only_payload(payload, meta)
+        if resize_prompt_to is None and prompt_token_ids is None and duplex_perf_chunk is None and not finish_only:
             return None
         return SchedulingMetadataUpdate(
             prompt_token_ids=prompt_token_ids,
             resize_prompt_to=resize_prompt_to,
             duplex_perf_chunk=duplex_perf_chunk,
+            finish_only=finish_only,
         )
+
+    @staticmethod
+    def _is_finish_only_payload(payload: OmniPayload, meta: dict[str, Any]) -> bool:
+        if not bool(meta.get("finished", False)):
+            return False
+        metadata_keys = {"meta", "req_id", "request_id", "sampling_params"}
+        return all(key in metadata_keys or key.startswith("_omni_") for key in payload)
 
     @staticmethod
     def _extract_prompt_length(payload: OmniPayload, meta: dict[str, Any]) -> int | None:
@@ -67,7 +77,7 @@ class DefaultSchedulingMetadataAdapter:
             logger.warning_once(
                 "legacy flat 'next_stage_prompt_len' key in payload; expected 'meta.next_stage_prompt_len'"
             )
-            value = payload["next_stage_prompt_len"]
+            value = cast(dict[str, Any], payload)["next_stage_prompt_len"]
         return value if isinstance(value, int) and value > 0 else None
 
     @classmethod

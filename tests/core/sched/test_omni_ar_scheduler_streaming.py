@@ -180,6 +180,94 @@ def test_ordinary_native_talker_prefills_when_first_chunk_and_terminal_coalesce(
     assert sched.input_coordinator.finished_requests == {req_id}
 
 
+def _make_native_terminal_scheduler(tmp_path):
+    sched = make_engine_duplex_scheduler(tmp_path, max_model_len=256, sliding_window=256)
+    sched.vllm_config.model_config.stage_id = 1
+    sched.vllm_config.model_config.session_mode = "turn"
+    sched._native_data_plane = True
+    sched._native_resumable = False
+    from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
+
+    sched.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
+    return sched
+
+
+def _make_terminal_request(request_id, payload):
+    request = Request(
+        request_id=request_id,
+        prompt_token_ids=[0] * 129,
+        sampling_params=SamplingParams(max_tokens=8),
+        pooling_params=None,
+        arrival_time=0.0,
+        block_hasher=None,
+    )
+    if payload is not None:
+        request.additional_information = serialize_additional_information(payload)
+    return request
+
+
+def _empty_model_runner_output():
+    return ModelRunnerOutput(
+        req_ids=[],
+        sampled_token_ids=[],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
+    )
+
+
+def test_finish_only_first_input_finishes_consecutive_empty_turns_without_prefill(tmp_path):
+    from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
+
+    sched = _make_native_terminal_scheduler(tmp_path)
+    for turn in range(2):
+        req_id = f"empty-turn-{turn}"
+        request = _make_terminal_request(req_id, None)
+        sched.add_request(request)
+        sched._latest_omni_connector_output = OmniConnectorOutput(
+            chunk_finished_req_ids={req_id},
+            request_metadata={req_id: SchedulingMetadataUpdate(input_terminal=True, finish_only=True)},
+        )
+
+        scheduled = sched.schedule()
+
+        assert scheduled.num_scheduled_tokens == {}
+        assert request.status == RequestStatus.FINISHED_STOPPED
+        engine_outputs = sched.update_from_output(scheduled, _empty_model_runner_output())
+        terminal = [
+            output for group in engine_outputs.values() for output in group.outputs if output.request_id == req_id
+        ]
+        assert len(terminal) == 1
+        assert terminal[0].new_token_ids == []
+        assert terminal[0].finish_reason == FinishReason.STOP
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"meta": {"finished": True}, "embed": {"prefill": torch.ones(129, 2)}},
+        {"meta": {"finished": True}, "embed": {}},
+    ],
+    ids=["conditioned", "malformed"],
+)
+def test_terminal_first_input_with_stage_payload_is_not_finished_as_empty(tmp_path, payload):
+    from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
+
+    sched = _make_native_terminal_scheduler(tmp_path)
+    req_id = "terminal-with-stage-payload"
+    request = _make_terminal_request(req_id, payload)
+    sched.add_request(request)
+    sched._latest_omni_connector_output = OmniConnectorOutput(
+        chunk_finished_req_ids={req_id},
+        request_metadata={req_id: SchedulingMetadataUpdate(input_terminal=True)},
+    )
+
+    scheduled = sched.schedule()
+
+    assert scheduled.num_scheduled_tokens == {req_id: 129}
+    assert request.status != RequestStatus.FINISHED_STOPPED
+
+
 @pytest.mark.parametrize(
     ("status", "computed", "expected"),
     [

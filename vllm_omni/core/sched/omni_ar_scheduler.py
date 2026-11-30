@@ -323,6 +323,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # _emit_kv_wait_output for the engine-core → orchestrator carry.
         self._kv_wait_start_ts: dict[str, float] = {}
         self._init_omni_io_scheduling_state()
+        # Native finish-only inputs complete here without a model forward.
+        self._pending_empty_turn_reqs: list[Request] = []
         # Snapshot prompt length for each streaming input update
         self._new_prompt_len_snapshot: dict[str, int] = {}
         self._finished_req_output_token_ids: dict[str, list[int]] = {}
@@ -1366,6 +1368,32 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             elif step.solo:
                 self._isolation_drain_stalled = False
 
+    def _finish_unstarted_empty_chunk_turns(self) -> None:
+        """Complete upstream-empty turns instead of executing their prompt."""
+        model_config = self.vllm_config.model_config
+        coordinator = self.input_coordinator
+        if not self._native_data_plane or coordinator is None or model_config.stage_id <= 0:
+            return
+        empty_requests: list[Request] = []
+        for request in (*self.waiting, *self.running):
+            req_id = request.request_id
+            if request.num_computed_tokens or request.num_in_flight_tokens or request.is_finished():
+                continue
+            terminal = req_id in coordinator.finished_requests or req_id in coordinator.input_terminal_req_ids
+            if terminal and getattr(request, "_omni_finish_only_input", False):
+                empty_requests.append(request)
+        if empty_requests:
+            logger.debug("Finishing unstarted empty async-chunk turns: %s", [r.request_id for r in empty_requests])
+            empty_set = set(empty_requests)
+            self.waiting.remove_requests(empty_requests)
+            self.kv_holding_waiting.remove_requests(empty_requests)
+            self.deferred_waiting.difference_update(empty_set)
+            self.running = [request for request in self.running if request not in empty_set]
+            for request in empty_requests:
+                request.status = RequestStatus.FINISHED_STOPPED
+            self._pending_empty_turn_reqs = getattr(self, "_pending_empty_turn_reqs", [])
+            self._pending_empty_turn_reqs.extend(empty_requests)
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         # Remove FINISHED_ABORTED requests before the upstream scheduler sees
         # them. Upstream vllm raises RuntimeError on this status; omni allows
@@ -1373,6 +1401,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # requests in the waiting/running queues temporarily.
         self._drop_aborted_queued_requests()
         self._process_pending_omni_inputs(model_mode="ar")
+        self._finish_unstarted_empty_chunk_turns()
         self._drop_aborted_queued_requests()
         self._resync_streaming_input_counter()
         blocked_text_requests = self._find_text_input_waits()
@@ -2174,6 +2203,31 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         if batch_saves and self.chunk_transfer_adapter is not None:
             self.chunk_transfer_adapter.save_async_batch(batch_saves)
+
+        pending_empty_turn_reqs = getattr(self, "_pending_empty_turn_reqs", [])
+        for request in pending_empty_turn_reqs:
+            finish_reason = request.get_finished_reason()
+            finished = self._handle_stopped_request(request)
+            is_segment_finished = not finished
+            kv_transfer_params = None
+            ec_transfer_params = None
+            if finished:
+                if self._native_data_plane:
+                    self._pending_data_plane_terminal_req_ids.add(request.request_id)
+                kv_transfer_params, ec_transfer_params = self._free_request(request)
+            OmniSchedulerMixin._append_request_output(
+                self,
+                outputs,
+                request,
+                new_token_ids=[],
+                finish_reason=finish_reason,
+                stop_reason=request.stop_reason,
+                kv_transfer_params=kv_transfer_params,
+                ec_transfer_params=ec_transfer_params,
+                is_segment_finished=is_segment_finished,
+            )
+            stopped_running_reqs.add(request)
+        pending_empty_turn_reqs.clear()
 
         self._remove_stopped_requests_from_queues(
             stopped_running_reqs,

@@ -1315,6 +1315,28 @@ class Qwen3OmniMoeForConditionalGeneration(
 
         # Containers to return per-request updates (e.g., code_predictor_hidden_per_request)
         update_dict: OmniPayload = {}
+        missing_conditioning: list[str] = []
+        if not isinstance(embed, dict):
+            missing_conditioning.append("embed")
+        else:
+            missing_conditioning.extend(
+                f"embed.{key}" for key in ("prefill", "tts_bos", "tts_eos", "tts_pad") if embed.get(key) is None
+            )
+        if not isinstance(hs, dict):
+            missing_conditioning.append("hidden_states")
+        elif (not isinstance(meta, dict) or not meta.get("prefill_holds_accept_hidden")) and hs.get("output") is None:
+            missing_conditioning.append("hidden_states.output")
+        if not isinstance(ids, dict):
+            missing_conditioning.append("ids")
+        if not isinstance(meta, dict):
+            missing_conditioning.append("meta")
+        if missing_conditioning:
+            # OmniModelState converts this update into a per-request error mask.
+            # Do not let one malformed stage payload abort the whole engine core.
+            update_dict["request_error"] = "Talker prefill is missing required conditioning: " + ", ".join(
+                missing_conditioning
+            )
+            return input_ids, input_embeds, update_dict
 
         voice_type = payload.get("speaker")
         if voice_type is not None and isinstance(voice_type, (list, tuple)) and len(voice_type) > 0:
@@ -1354,12 +1376,6 @@ class Qwen3OmniMoeForConditionalGeneration(
         tts_bos_thinker = to_device_nonblocking(embed["tts_bos"], talker_device).to(torch.bfloat16)
         tts_eos_thinker = to_device_nonblocking(embed["tts_eos"], talker_device).to(torch.bfloat16)
         tts_pad_thinker = to_device_nonblocking(embed["tts_pad"], talker_device).to(torch.bfloat16)
-
-        if thinker_sequence_embeds is None or thinker_hidden_states is None:
-            raise ValueError(
-                "additional_information_by_req_id must include "
-                "'embed.prefill' and 'hidden_states.output' for talker prefill."
-            )
 
         # Normalize to tensors
         if not isinstance(thinker_sequence_embeds, torch.Tensor):

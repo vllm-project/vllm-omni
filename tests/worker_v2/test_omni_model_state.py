@@ -141,6 +141,29 @@ def test_preprocess_forwards_request_seed_to_model() -> None:
     assert captured[0]["_omni_max_tokens"] == 128
 
 
+def test_preprocess_error_marks_only_the_malformed_request():
+    state = _make_state(has_preprocess=True)
+    _fill_buffers(state, "bad", "good")
+
+    def preprocess(input_ids, input_embeds, **info):
+        if info["req_id"] == "bad":
+            return input_ids, input_embeds, {"request_error": "missing embed.prefill"}
+        return input_ids, input_embeds, {"meta": {"processed": True}}
+
+    state.model.preprocess = preprocess
+    batch = _DummyInputBatch([0, 1], num_computed_tokens_cpu=[0, 0])
+    batch.req_ids = ["bad", "good"]
+    state.run_preprocess(
+        batch,
+        {"input_ids": torch.tensor([1, 2]), "inputs_embeds": torch.zeros(2, 4)},
+        SimpleNamespace(prompt_len=np.array([1, 1], dtype=np.int32), num_computed_tokens=None),
+    )
+
+    flags, _reason = state.get_request_errors()
+    assert flags.tolist() == [True, False]
+    assert state.intermediate_buffer.buffers[1]["meta"] == {"processed": True}
+
+
 def _init_static(state, bsz, dim=3):
     state._mtp_state._mtp_input_ids = torch.zeros(bsz, dtype=torch.long)
     state._mtp_state._mtp_input_embeds = torch.zeros((bsz, dim))

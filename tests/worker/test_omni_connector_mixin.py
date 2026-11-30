@@ -1366,7 +1366,9 @@ class TestTPAsyncChunkFanout(unittest.TestCase):
         output = sink.call_args.args[0]
         self.assertEqual(output.chunk_ready_req_ids, {"r1"})
         self.assertEqual(output.chunk_finished_req_ids, {"r1"})
-        self.assertEqual(output.request_metadata, {"r1": SchedulingMetadataUpdate(input_terminal=True)})
+        self.assertEqual(
+            output.request_metadata, {"r1": SchedulingMetadataUpdate(input_terminal=True, finish_only=True)}
+        )
         self.assertEqual(host.get_omni_connector_output().request_metadata, {})
         host.shutdown_omni_connectors()
 
