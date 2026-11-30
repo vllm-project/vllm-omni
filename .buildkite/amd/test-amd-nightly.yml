@@ -1879,20 +1879,21 @@ steps:
       # There is no three-GPU pool. Reserve four devices explicitly; each test
       # spawns exactly three RCCL ranks on local devices 0, 1, 2. The fourth
       # device is reserved and unused. Do not relabel cards_3 as cards_4.
-      - label: "Diffusion CFG Parity · 3 Ranks on 4 GPUs"
+      - label: "Diffusion CFG and Pipeline Parallel Parity · 3 Ranks on 4 GPUs"
         agent_pool: mi300_4
         depends_on: amd-build
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 60
-        source_file_dependencies: diffusion_collective_parity
+        source_file_dependencies: [diffusion_collective_parity, diffusion_pipeline_parallel_parity]
         artifact_paths:
           - artifacts/rocm-diffusion-cfg-3rank/**/*
         commands:
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-            4 2 45m rocm-diffusion-cfg-3rank
+            4 3 45m rocm-diffusion-cfg-3rank
             tests/diffusion/distributed/test_cfg_parallel.py::test_predict_noise_with_multi_branch_cfg_parity
+            'tests/diffusion/distributed/test_pipeline_parallel.py::test_predict_noise_parity[pp3-no_cfg-bfloat16]'
             -m "full_model and diffusion and parallel and rocm and MI325 and cards_3"
 
       - label: "Wan and Qwen-Image VAE Patch-Decode Equivalence"
