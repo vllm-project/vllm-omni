@@ -3765,9 +3765,12 @@ class MiniMaxH3Pipeline(
             elif later_text is not None:
                 window_text = [(hidden, tags), *([later_text] * text_only_windows)]
             media_input = prepared.media if prepared is not None else None
+            # Only file-backed offload loads VAEs per stage; the resident path
+            # keeps both VAEs and needs no audio inspection.
+            file_backed_vaes = getattr(self, "_file_backed_vae_factories", None) is not None
             with self._file_backed_vaes(
                 encode_only=True,
-                encode_audio=self._media_requires_audio_encoder(media_input),
+                encode_audio=file_backed_vaes and self._media_requires_audio_encoder(media_input),
             ):
                 media = self._encode_local_media(media_input)
             if initial_noise is not None:
