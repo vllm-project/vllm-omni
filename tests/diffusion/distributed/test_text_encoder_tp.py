@@ -17,6 +17,8 @@ from transformers import (
     Qwen2_5_VLForConditionalGeneration,
     Qwen3VLConfig,
     Qwen3VLForConditionalGeneration,
+    UMT5Config,
+    UMT5EncoderModel,
 )
 from transformers.models.qwen3_5 import Qwen3_5TextConfig, Qwen3_5TextModel
 
@@ -119,7 +121,23 @@ def _tiny_qwen3_vl() -> Qwen3VLForConditionalGeneration:
     return model
 
 
-_ENCODERS = {"qwen2_5_vl": _tiny_qwen25_vl, "qwen3_vl": _tiny_qwen3_vl}
+def _tiny_umt5() -> UMT5EncoderModel:
+    """Helios' UMT5 encoder: ``num_heads`` naming plus a per-head relative-position bias."""
+    config = UMT5Config(
+        vocab_size=128,
+        d_model=64,
+        d_kv=8,
+        d_ff=128,
+        num_layers=2,
+        num_heads=8,
+        relative_attention_num_buckets=8,
+        feed_forward_proj="gated-gelu",
+    )
+    torch.manual_seed(0)
+    return UMT5EncoderModel(config).eval()
+
+
+_ENCODERS = {"qwen2_5_vl": _tiny_qwen25_vl, "qwen3_vl": _tiny_qwen3_vl, "umt5": _tiny_umt5}
 
 
 def _last_hidden(model: nn.Module, input_ids: torch.Tensor) -> torch.Tensor:
@@ -186,6 +204,33 @@ def test_qwen3_vl_uses_fallback_plan():
     assert isinstance(layer.mlp.down_proj, RowShardedLinear)
     # Per-head q/k norms run on head_dim and stay replicated.
     assert layer.self_attn.q_norm.weight.shape == (16,)
+
+
+def test_umt5_shards_heads_and_relative_bias():
+    base = _tiny_umt5()
+    model = shard_text_encoder(copy.deepcopy(base), _ThreadGroup(2, 1, {}))
+    first = model.encoder.block[0].layer[0].SelfAttention
+    # 8 heads at TP2: 4 local heads of d_kv=8, i.e. 32 q/k/v features.
+    assert first.q.weight.shape == (32, 64)
+    assert first.k.weight.shape == (32, 64)
+    assert isinstance(first.o, RowShardedLinear)
+    assert first.o.weight.shape == (64, 32)
+    assert first.n_heads == 4
+    assert first.inner_dim == 32
+    # Rank 1 owns heads 4..7 of the relative-position bias.
+    assert isinstance(first.relative_attention_bias, nn.Embedding)
+    assert first.relative_attention_bias.weight.shape == (8, 4)
+    torch.testing.assert_close(
+        first.relative_attention_bias.weight,
+        base.encoder.block[0].layer[0].SelfAttention.relative_attention_bias.weight[:, 4:],
+    )
+    # Later blocks carry no bias embedding but reshape with the same local head count.
+    assert model.encoder.block[1].layer[0].SelfAttention.n_heads == 4
+    assert model.encoder.block[1].layer[0].SelfAttention.inner_dim == 32
+    dense = model.encoder.block[0].layer[1].DenseReluDense
+    assert dense.wi_0.weight.shape == (64, 64)
+    assert isinstance(dense.wo, RowShardedLinear)
+    assert dense.wo.weight.shape == (64, 64)
 
 
 def test_tp_size_must_divide_kv_heads():
