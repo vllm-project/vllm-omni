@@ -321,7 +321,8 @@ def test_layers_route_to_int4_int8_or_unquantized(mocker: MockerFixture, monkeyp
 
 
 @cuda_available
-@hardware_test(res={"cuda": ["H100", "H200", "B200"]}, num_cards=1)
+# vLLM's CUTLASS INT8 GEMM is not available on SM100, so Blackwell is excluded.
+@hardware_test(res={"cuda": ["H100", "H200"]}, num_cards=1)
 @pytest.mark.full_model
 class TestCudaConvRot:
     """Real kernels: rotated quantization tracks BF16 and beats unrotated quantization on outliers."""
@@ -484,8 +485,15 @@ class TestGpuConvRotMxfp8(_GpuConvRotMxfpTestBase):
             "weight_only": self._error(out.reshape(-1, weight.shape[0]), weight_only_ref),
             "activation_quantized": self._error(out.reshape(-1, weight.shape[0]), activation_quantized_ref),
         }
-        # Backends may quantize activations (W8A8) or keep them in BF16 (W8A16).
-        assert min(errors.values()) < 5e-3, errors
+        # Marlin and emulation keep BF16 activations (W8A16); FlashInfer, XPU and
+        # Torch quantize them (W8A8). Humming's mode depends on the device.
+        kernel_name = type(method.kernel).__name__
+        matched = min(errors, key=lambda name: errors[name])
+        assert errors[matched] < 5e-3, (kernel_name, errors)
+        if kernel_name in ("MarlinMxfp8LinearKernel", "EmulationMxfp8LinearKernel"):
+            assert matched == "weight_only", (kernel_name, errors)
+        elif kernel_name.startswith(("FlashInfer", "XPU", "Torch")):
+            assert matched == "activation_quantized", (kernel_name, errors)
 
     def test_rotation_keeps_mxfp8_error_bounded_on_outliers(self):
         x, weight, bias = self._inputs()

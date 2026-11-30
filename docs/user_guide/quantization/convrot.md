@@ -9,8 +9,8 @@ checkpoint while loading (`convrot_mxfp4` and `convrot_mxfp8` require BF16):
 | --- | --- | --- | --- |
 | `convrot_int8` | INT8, per output channel | INT8, dynamic per token | vLLM INT8 kernels |
 | `convrot_int4` | INT4, per output channel, packed two per byte | INT4, dynamic per token | INT8 tensor cores on the INT4 values |
-| `convrot_mxfp4` | MXFP4 (E2M1), block-32 E8M0 scales | MXFP4, block-32 E8M0 scales | vLLM-selected MXFP4 kernel |
-| `convrot_mxfp8` | MXFP8 (E4M3), block-32 E8M0 scales | MXFP8, block-32 E8M0 scales | vLLM-selected MXFP8 kernel |
+| `convrot_mxfp4` | MXFP4 (E2M1), block-32 E8M0 scales | MXFP4 on native kernels (Blackwell, Intel XPU); BF16 on weight-only kernels such as Marlin | vLLM-selected MXFP4 kernel |
+| `convrot_mxfp8` | MXFP8 (E4M3), block-32 E8M0 scales | MXFP8 on native kernels (Blackwell, Intel XPU); BF16 on weight-only kernels such as Marlin | vLLM-selected MXFP8 kernel |
 
 Before quantization, the input dimension of every linear layer is split into
 groups of `rotation_group_size` channels, and each group of both the
@@ -109,13 +109,19 @@ after unpacking; it saves memory but is not faster than `convrot_int8` there.
 
 ## Limitations
 
-- `convrot_int8` and `convrot_int4` require CUDA 8.0+. MXFP device support is
+- `convrot_int8` and `convrot_int4` require CUDA compute capability 8.0+ and do
+  not run on SM100 (Blackwell), where vLLM's CUTLASS INT8 GEMM is unavailable.
+  MXFP device support is
   determined by vLLM's selected linear kernel; native W4A4/W8A8 support is
   currently available on Blackwell and Intel XPU, while other backends may use
   weight-only or emulated kernels. Weights are quantized online; ConvRot
   checkpoints are not serialized.
 - `convrot_mxfp4` and `convrot_mxfp8` require BF16 activations and an input
   size divisible by 32; `convrot_int8` and `convrot_int4` also accept FP16.
+- `convrot_int4`, `convrot_mxfp4` and `convrot_mxfp8` are rejected at load by
+  distributed layerwise offload with the default `dlo_use_allgather: true`
+  when the data-parallel or sequence-parallel size is greater than 1. Use one
+  GPU, tensor parallelism only, or `dlo_use_allgather: false`.
 - Rotation, activation quantization and, for `convrot_int4`, weight unpacking
   run as separate operations around the GEMM; they are not fused.
 - INT4 activations have a coarse per-token resolution. Compare against BF16 on
