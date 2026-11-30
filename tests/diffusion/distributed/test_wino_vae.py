@@ -592,3 +592,128 @@ def test_frame_buffers_are_freed_after_a_call() -> None:
         fast.encode(pixels)
     convs = [m for m in model.modules() if isinstance(m, WinoVaeCausalConv3d)]
     assert convs and all(conv.frame_buffer.tensor is None for conv in convs)
+
+
+@pytest.mark.parametrize("when", ["installed before", "installed after"])
+def test_a_forward_hook_or_custom_forward_keeps_the_reference_path(when: str) -> None:
+    """WinoVae binds the parameters but runs its own modules, so a hook on one of the VAE's modules (here one that
+    changes conv_out's output) would never run: a call with one takes the reference path, and an install with one is
+    refused. The same for a replaced forward."""
+    reference, fast = _pair()
+    _, latents = _inputs(5)
+
+    def shift(module, args, output):
+        return output + 0.25
+
+    if when == "installed before":
+        assert install_wino_vae(fast, "decoder").installed
+    for vae in (reference, fast):
+        vae.decoder.conv_out.register_forward_hook(shift)
+    if when == "installed after":
+        report = install_wino_vae(fast, "decoder")
+        assert not report.installed and "decoder.conv_out has forward hooks" in (report.reason or ""), report
+    with torch.inference_mode():
+        _assert_close(fast.decode(latents).sample, reference.decode(latents).sample)
+
+    _, custom = _pair()
+    custom.decoder.conv_out.forward = lambda x, cache_x=None: x
+    report = install_wino_vae(custom, "decoder")
+    assert not report.installed and "decoder.conv_out has a custom forward" in (report.reason or ""), report
+
+
+def test_inference_tensor_weights_are_refused() -> None:
+    """The derived filters key on the weights' version counters, which inference tensors do not carry."""
+    torch.manual_seed(0)
+    with torch.inference_mode():
+        vae = AutoencoderKLWan(**CONFIG).to(DEVICE, DTYPE).eval()
+    report = install_wino_vae(vae, "decoder")
+    assert not report.installed and "inference tensor" in (report.reason or ""), report
+
+
+def test_each_half_is_judged_on_its_own_parameters() -> None:
+    """A decoder install looks at the decoder's parameters: an encoder left in fp32 (the VAE's first parameters)
+    does not refuse it, and the encoder install is refused for its own."""
+    reference, fast = _pair()
+    fast.encoder.float()
+    fast.quant_conv.float()
+    assert install_wino_vae(fast, "decoder").installed
+    report = install_wino_vae(fast, "encoder")
+    assert not report.installed and "torch.float32" in (report.reason or ""), report
+    _, latents = _inputs(5)
+    with torch.inference_mode():
+        _assert_close(fast.decode(latents).sample, reference.decode(latents).sample)
+
+
+def test_only_installed_halves_hold_the_vae_parameters() -> None:
+    """An encoder-only install holds no decoder parameter (the VAE may replace them, as the reference spatial-shard
+    decode does, and WinoVae must not keep the old ones alive); a later decoder install adds the decoder."""
+    import gc
+    import weakref
+
+    reference, fast = _pair()
+    assert install_wino_vae(fast, "encoder").installed
+    model = fast.__dict__[entry._ATTR].model
+    assert model.decoder is None and model.post_quant_conv is None
+    old = weakref.ref(fast.decoder.conv_out.weight)
+    fast.decoder.conv_out = copy.deepcopy(fast.decoder.conv_out)
+    gc.collect()
+    assert old() is None
+    assert install_wino_vae(fast, "decoder").installed
+    theirs = dict(fast.named_parameters())
+    assert dict(model.named_parameters()).keys() == theirs.keys()
+    for name, param in model.named_parameters():
+        assert param is theirs[name], name
+    pixels, latents = _inputs(5)
+    with torch.inference_mode():
+        _assert_close(fast.decode(latents).sample, reference.decode(latents).sample)
+        _assert_close(fast.encode(pixels).latent_dist.mode(), reference.encode(pixels).latent_dist.mode())
+
+
+def test_a_failed_call_leaves_no_activations_in_the_causal_caches(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, fast = _pair()
+    for component in entry.COMPONENTS:
+        assert install_wino_vae(fast, component).installed
+    model = fast.__dict__[entry._ATTR].model
+    pixels, latents = _inputs(9)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected: failed after the first chunk")
+
+    monkeypatch.setattr(model, "_video_for", fail)  # the fused output path sizes the video after the first chunk
+    with torch.inference_mode(), pytest.raises(RuntimeError, match="injected"):
+        fast.decode(latents)
+    assert all(entry is None for entry in model._feat_map)
+    monkeypatch.undo()
+
+    encoder_forward, calls = model.encoder.forward, []
+
+    def second_chunk_fails(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            fail()
+        return encoder_forward(*args, **kwargs)
+
+    monkeypatch.setattr(model.encoder, "forward", second_chunk_fails)
+    with torch.inference_mode(), pytest.raises(RuntimeError, match="injected"):
+        fast.encode(pixels)
+    assert len(calls) == 2 and all(entry is None for entry in model._enc_feat_map)
+
+
+def test_a_block_takes_one_temporal_order_for_both_of_its_widths(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fourth-order temporal Winograd needs the norm's frame ring to fit in shared memory, which depends on the
+    width: a block whose input fits and output does not (or the reverse) runs second order on both of its norms."""
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae import wino_vae as wino_vae_module
+
+    assert wino_vae_module.temporal_order_for(8, (16, 32), torch.device("cuda")) == 4
+    reference, fast = _pair()
+    assert install_wino_vae(fast, "decoder").installed
+    model = fast.__dict__[entry._ATTR].model
+    widths = sorted(
+        {m.gamma.shape[0] for m in model.decoder.modules() if isinstance(m, wino_vae_module.WinoVaeRMSNorm)}
+    )
+    _, latents = _inputs(9)
+    for limit in widths[:-1]:
+        monkeypatch.setattr(wino_vae_module, "winograd_order_fits", lambda order, c, device, limit=limit: c <= limit)
+        assert wino_vae_module.temporal_order_for(8, (widths[0], widths[-1]), torch.device("cuda")) == 2
+        with torch.inference_mode():
+            _assert_close(fast.decode(latents).sample, reference.decode(latents).sample)

@@ -278,6 +278,14 @@ def conv_frontend(
     destination of the output shape (any strides, e.g. one slice of a stacked buffer)."""
     dims = x.dim() - 2
     device = check_device(x.device, x=x, w=w, bias=bias, out=out)
+    # The graph is built from x's and w's shapes and reads the bias by address: a mismatch is not an error there.
+    if w.dim() != x.dim() or w.shape[1] != x.shape[1]:
+        raise ValueError(f"w {list(w.shape)} does not fit x {list(x.shape)} (groups 1)")
+    if bias is not None and (bias.numel() != w.shape[0] or bias.dim() != 1):
+        raise ValueError(f"bias must be a [{w.shape[0]}] tensor, got {list(bias.shape)}")
+    for name, t in (("w", w), ("bias", bias)):
+        if t is not None and t.dtype != x.dtype:
+            raise ValueError(f"{name} is {t.dtype}, x is {x.dtype}; the graph runs in one dtype")
     out_shape = [x.shape[0], w.shape[0]] + [
         (x.shape[2 + i] + 2 * padding[i] - dilation[i] * (w.shape[2 + i] - 1) - 1) // stride[i] + 1 for i in range(dims)
     ]

@@ -76,20 +76,30 @@ class WinoVaeSharding:
         a padded copy of itself and only the valid part of each slot is concatenated.
         """
         phys = x_local.permute(0, 2, 3, 4, 1)
-        if not phys.is_contiguous():
-            phys = phys.contiguous()
         dim = 2 if self.split_dim == "height" else 3
         extents = self.shard.output_extents(phys.shape[dim])
         widest = max(extents)
-        send = phys
-        if extents[self.rank] != widest:
-            shape = list(phys.shape)
-            shape[dim] = widest
-            send = torch.empty(shape, dtype=phys.dtype, device=phys.device)
-            send.narrow(dim, 0, extents[self.rank]).copy_(phys)
         receives = dst is None or self.rank == dst
-        parts = torch.empty((self.world_size, *send.shape), dtype=phys.dtype, device=phys.device) if receives else None
+        # The storage differs per rank (only a receiving rank holds every band): the ranks agree it exists before
+        # any of them enters the collective.
+        failure: BaseException | None = None
+        parts = None
+        try:
+            if not phys.is_contiguous():
+                phys = phys.contiguous()
+            send = phys
+            if extents[self.rank] != widest:
+                shape = list(phys.shape)
+                shape[dim] = widest
+                send = torch.empty(shape, dtype=phys.dtype, device=phys.device)
+                send.narrow(dim, 0, extents[self.rank]).copy_(phys)
+            if receives:
+                parts = torch.empty((self.world_size, *send.shape), dtype=phys.dtype, device=phys.device)
+        except RuntimeError as exc:  # out of memory, typically
+            failure = exc
+        self.shard.allocated(failure, "the gather storage")
         if dst is None:
+            assert parts is not None
             dist.all_gather(list(parts.unbind(0)), send, group=self.group)
         else:
             gather_list = list(parts.unbind(0)) if parts is not None else None
@@ -139,6 +149,7 @@ class WinoVaeSharding:
         return _batched(
             lambda i: self._gather(self.model.decode(self._split(z[i : i + 1], 1), return_dict=False)[0], dst),
             z.shape[0],
+            self.shard.allocated,
         )
 
     def encode(self, x: torch.Tensor) -> torch.Tensor:
@@ -146,21 +157,36 @@ class WinoVaeSharding:
         self._activate(x)
         unit = self.model.config.scale_factor_spatial
         assert unit is not None
-        return _batched(lambda i: self._gather(self.model._encode(self._split(x[i : i + 1], unit))), x.shape[0])
+        return _batched(
+            lambda i: self._gather(self.model._encode(self._split(x[i : i + 1], unit))),
+            x.shape[0],
+            self.shard.allocated,
+        )
 
 
-def _batched(sample: Callable[[int], torch.Tensor], batch: int) -> torch.Tensor:
+def _batched(
+    sample: Callable[[int], torch.Tensor],
+    batch: int,
+    allocated: Callable[[BaseException | None, str], None],
+) -> torch.Tensor:
     """``sample(0) .. sample(batch - 1)`` (each a ``[1, ...]`` result, or the empty placeholder on a rank that does
     not receive) as one ``[batch, ...]`` channels-last tensor, each written into it as it arrives: one sample is
     alive besides the result, not the whole batch twice. Every rank calls ``sample`` for every index, in order (each
-    call runs collectives); a rank that receives nothing returns the first placeholder."""
+    call runs collectives); a rank that receives nothing returns the first placeholder. ``allocated`` (the shard's)
+    has the ranks agree the result exists before the next sample's collectives: only receiving ranks allocate it."""
     first = sample(0)
     if batch == 1:
         return first
     out = placeholder = None
+    failure: BaseException | None = None
     if first.numel():
         layout = torch.channels_last_3d if first.dim() == 5 else torch.contiguous_format
-        out = torch.empty((batch, *first.shape[1:]), dtype=first.dtype, device=first.device, memory_format=layout)
+        try:
+            out = torch.empty((batch, *first.shape[1:]), dtype=first.dtype, device=first.device, memory_format=layout)
+        except RuntimeError as exc:  # out of memory, typically
+            failure = exc
+    allocated(failure, "the batched result")
+    if out is not None:
         out[:1].copy_(first)
     else:
         placeholder = first

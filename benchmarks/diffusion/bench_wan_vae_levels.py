@@ -8,11 +8,13 @@ every level alike. A call's time is its GPU span: first kernel start to last ker
 ``torch.profiler`` records for that call. ``--graph`` replays a captured CUDA graph per level instead of eager calls
 (levels whose call does not capture report it and run eagerly).
 
-A level's peak memory is the most a single call of it allocates above what was allocated before the call (its
-activations and workspaces; the weights are resident before it).
+A level's peak memory is the most a single call of it allocates above what was allocated before the call: its
+activations and per-call workspaces. Allocated before the call, so not counted: the weights and what the level keeps
+from one call to the next (WinoVae's transformed filters, cuDNN workspaces), warmed by the earlier calls. Under
+``--graph`` it is the capture's, the allocations every replay reuses.
 
 Accuracy is against the same VAE in fp32 with the reference forwards (``off``), decoding the same latents and
-encoding the same pixels: relative L2 and PSNR.
+encoding the same pixels: relative L2 and PSNR. Under ``--graph`` the output compared is a replay's.
 
     python benchmarks/diffusion/bench_wan_vae_levels.py --model /path/to/Cosmos3-Nano \\
         --fast-path channels_last,wino --op decode --size 1280x720 --frames 189
@@ -44,7 +46,7 @@ from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import (
     install_wan_vae_fastpath,
 )
 from vllm_omni.diffusion.distributed.autoencoders.wino_vae.entry import install_wino_vae
-from vllm_omni.diffusion.vae_fast_path import release_vae_fast_path_caches
+from vllm_omni.diffusion.vae_fast_path import release_vae_fast_path_caches, vae_fast_paths
 
 LEVELS = ("off", "lossless", "channels_last", "wino")
 _L2_FLUSH_BYTES = 128 * 1024 * 1024
@@ -176,17 +178,25 @@ def flush_l2(buffer: torch.Tensor) -> None:
     torch.accelerator.synchronize()
 
 
-def try_graph(fn: Callable[[], torch.Tensor]) -> tuple[Callable[[], object], torch.Tensor | None, str | None]:
-    """A replay of ``fn`` captured as a CUDA graph and its output, or ``fn`` itself with the reason it did not."""
+def try_graph(
+    fn: Callable[[], torch.Tensor], device: torch.device
+) -> tuple[Callable[[], object], torch.Tensor | None, float, str | None]:
+    """A replay of ``fn`` captured as a CUDA graph, its output tensor (what every replay writes) and the capture's peak
+    allocation (:func:`call_peak_gib`); or ``fn`` itself with the reason it did not capture."""
     graph = torch.cuda.CUDAGraph()
-    try:
+    out: torch.Tensor | None = None
+
+    def capture() -> None:
+        nonlocal out
         with torch.inference_mode(), torch.cuda.graph(graph):
             out = fn()
+
+    try:
+        peak = call_peak_gib(capture, device)
     except RuntimeError as exc:
         torch.accelerator.synchronize()
-        return fn, None, str(exc).splitlines()[0]
-    torch.accelerator.synchronize()
-    return graph.replay, out, None
+        return fn, None, math.nan, str(exc).splitlines()[0]
+    return graph.replay, out, peak, None
 
 
 def metrics(actual: torch.Tensor, expected: torch.Tensor) -> dict[str, float]:
@@ -262,13 +272,20 @@ def build_levels(
 
 
 def first_calls(
-    vaes: dict[str, AutoencoderKLWan], op: str, x: torch.Tensor, graph: bool, notes: dict[str, str]
-) -> tuple[dict[str, Callable[[], object]], dict[str, torch.Tensor], dict[str, float]]:
-    """Each level's first call (wall time, output kept on the CPU), and the call the timed rounds replay: the
-    captured CUDA graph with ``graph`` (a failed capture is noted and times the eager call)."""
+    vaes: dict[str, AutoencoderKLWan],
+    op: str,
+    x: torch.Tensor,
+    graph: bool,
+    notes: dict[str, str],
+    device: torch.device,
+) -> tuple[dict[str, Callable[[], object]], dict[str, torch.Tensor], dict[str, float], dict[str, float]]:
+    """Each level's first call (wall time), the call the timed rounds replay, its output (kept on the CPU) and its
+    peak allocation: eager calls, or with ``graph`` the captured CUDA graph, its replayed output and the capture's
+    peak (a failed capture is noted and the level measured eagerly)."""
     calls: dict[str, Callable[[], object]] = {}
     outputs: dict[str, torch.Tensor] = {}
     first_ms: dict[str, float] = {}
+    peaks: dict[str, float] = {}
     with torch.inference_mode():
         for level, vae in vaes.items():
             fn = run_fn(vae, op, x)
@@ -277,15 +294,22 @@ def first_calls(
             out = fn()
             torch.accelerator.synchronize()
             first_ms[level] = (time.perf_counter() - start) * 1e3
-            outputs[level] = out.detach().float().cpu()
+            del out
             calls[level] = fn
             if graph:
-                replay, _, why = try_graph(fn)
-                calls[level] = replay
-                if why is not None:
-                    notes[level] = f"{notes.get(level, '')} graph capture failed ({why}); eager".strip()
+                replay, graph_out, peak, why = try_graph(fn, device)
+                if why is None:
+                    assert graph_out is not None
+                    replay()
+                    torch.accelerator.synchronize()
+                    calls[level], outputs[level], peaks[level] = replay, graph_out.detach().float().cpu(), peak
+                    continue
+                notes[level] = f"{notes.get(level, '')} graph capture failed ({why}); eager".strip()
+            # Measured on a warmed call, like the timed ones: what the level keeps between calls already exists.
+            peaks[level] = call_peak_gib(fn, device)
+            outputs[level] = fn().detach().float().cpu()
         torch.accelerator.synchronize()
-    return calls, outputs, first_ms
+    return calls, outputs, first_ms, peaks
 
 
 def timed_rounds(
@@ -308,10 +332,13 @@ def timed_rounds(
 
 def retire(vaes: dict, device: torch.device) -> float:
     """Free the measured VAEs' device memory before the fp32 reference loads: each fast path's memory outside the
-    parameters (weight-derived tensors, frame buffers, cuDNN workspaces) through the registry, then the parameters,
+    parameters (weight-derived tensors, frame buffers, cuDNN workspaces) through the registry's release hooks (the
+    levels were installed directly, so the registry is loaded here first: an unloaded one releases nothing), then the
+    parameters,
     moved to the CPU (an installed wrapper and its VAE reference each other, so dropping the dict alone would leave
     them to the cycle collector). The caller drops its own references (inputs, graph replays) first. Returns what is
     still allocated on ``device``, in GiB."""
+    vae_fast_paths()
     for vae in vaes.values():
         holder = torch.nn.Module()
         holder.vae = vae
@@ -405,10 +432,8 @@ def main() -> None:
     vaes, notes = build_levels(base, args.levels, args.op)
     del base
 
-    calls, outputs, first_ms = first_calls(vaes, args.op, x, args.graph, notes)
+    calls, outputs, first_ms, peaks = first_calls(vaes, args.op, x, args.graph, notes, device)
     spans = timed_rounds(calls, args.levels, args.warmup, args.iters, device)
-    with torch.inference_mode():
-        peaks = {level: call_peak_gib(run_fn(vae, args.op, x), device) for level, vae in vaes.items()}
     env = environment(args.model, args.subfolder)
     accuracy = {}
     if not args.no_accuracy:

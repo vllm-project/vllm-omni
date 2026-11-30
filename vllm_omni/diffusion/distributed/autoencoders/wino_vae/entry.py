@@ -111,26 +111,83 @@ def _unwrap(vae: nn.Module, state: _WinoState, component: str) -> None:
         del vae.__dict__[attr]
 
 
+def _component_modules(vae: nn.Module, component: str) -> list[tuple[str, nn.Module]]:
+    """Every module of ``component``'s half of ``vae`` with its qualified name."""
+    out: list[tuple[str, nn.Module]] = []
+    for root in _COMPONENT_MODULES[component]:
+        module = getattr(vae, root, None)
+        if module is not None:
+            out.extend(module.named_modules(prefix=root))
+    return out
+
+
+def _component_parameters(vae: nn.Module, component: str) -> list[tuple[str, nn.Parameter]]:
+    return [
+        (f"{name}.{attr}", p)
+        for name, module in _component_modules(vae, component)
+        for attr, p in module._parameters.items()
+        if p is not None
+    ]
+
+
+def _own_forward(module: nn.Module) -> bool:
+    """Whether calling ``module`` runs its diffusers / torch class's forward, which WinoVae's mirror reproduces: no
+    instance ``forward`` other than an alias of that method or the attention alignment (same values, other strides), and
+    no subclass that overrides it."""
+    forward = type(module).forward
+    if not getattr(forward, "__module__", "").startswith(("diffusers.", "torch.")):
+        return False
+    bound = module.__dict__.get("forward")
+    if bound is None:
+        return True
+    func = getattr(bound, "__func__", None)
+    if getattr(bound, "__self__", None) is not module:
+        return False
+    from vllm_omni.diffusion.distributed.autoencoders.wan_sdpa_alignment import aligned_wan_attention_forward
+
+    return func is forward or func is aligned_wan_attention_forward
+
+
+def _bypassed_reason(vae: nn.Module, component: str) -> str | None:
+    """Why WinoVae cannot serve ``component`` as the VAE stands now, judged on what the mirror would skip: WinoVae binds
+    the parameters and runs its own modules, so hooks and replaced forwards on the VAE's modules would never run, and
+    the cached filters key on version counters inference tensors lack. Checked at install and before every call."""
+    if nn.modules.module._global_forward_pre_hooks or nn.modules.module._global_forward_hooks:
+        return "global module forward hooks are registered"
+    for name, module in _component_modules(vae, component):
+        if module._forward_pre_hooks or module._forward_hooks:
+            return f"{name} has forward hooks"
+        if not _own_forward(module):
+            return f"{name} has a custom forward"
+        for attr, p in module._parameters.items():
+            if p is not None and p.is_inference():
+                return f"{name}.{attr} is an inference tensor (its version counter keys WinoVae's derived filters)"
+    return None
+
+
 def _unsupported_reason(vae: nn.Module, component: str) -> str | None:
     if not isinstance(vae, AutoencoderKLWan):
         return f"{type(vae).__name__} is not an AutoencoderKLWan"
-    param = next(vae.parameters(), None)
-    if param is None:
-        return "the VAE has no parameters"
+    # Judged on the half being installed: a pruned or differently placed other half does not decide it.
+    params = _component_parameters(vae, component)
+    if not params:
+        return f"the {component} has no parameters"
+    param = params[0][1]
     if param.dtype is not torch.bfloat16:
-        return f"WinoVae runs in bf16; the VAE is {param.dtype}"
+        return f"WinoVae runs in bf16; the {component} is {param.dtype}"
     if param.device.type != "cuda":
-        return f"WinoVae runs on CUDA; the VAE is on {param.device.type}"
+        return f"WinoVae runs on CUDA; the {component} is on {param.device.type}"
     # The kernels read every parameter of the component by address: one left in another dtype or on another device
     # would pass a first-parameter check and fail the first request.
-    for root in _COMPONENT_MODULES[component]:
-        module = getattr(vae, root, None)
-        for name, p in module.named_parameters() if module is not None else ():
-            if p.dtype is not torch.bfloat16 or p.device != param.device:
-                return (
-                    f"{root}.{name} is {p.dtype} on {p.device}; WinoVae needs every {component} parameter in "
-                    f"torch.bfloat16 on {param.device}"
-                )
+    for name, p in params:
+        if p.dtype is not torch.bfloat16 or p.device != param.device:
+            return (
+                f"{name} is {p.dtype} on {p.device}; WinoVae needs every {component} parameter in "
+                f"torch.bfloat16 on {param.device}"
+            )
+    reason = _bypassed_reason(vae, component)
+    if reason is not None:
+        return reason
     from .wino_vae_kernels import kernels_available
 
     if not kernels_available():
@@ -169,32 +226,60 @@ def _drop(model: nn.Module, component: str) -> None:
         setattr(model, root, None)
 
 
-def _build(vae: AutoencoderKLWan, encode_chunk_frames: int | None = None):
-    """A WinoVae with ``vae``'s config whose parameters are ``vae``'s parameter objects; a half the VAE does not
-    hold (a stage that pruned it) is left out."""
+def _meta_model(vae: AutoencoderKLWan, encode_chunk_frames: int | None):
     from .wino_vae import WinoVae
 
     kwargs = {} if encode_chunk_frames is None else {"encode_chunk_frames": encode_chunk_frames}
     with torch.device("meta"):
-        model = WinoVae(dict(vae.config), **kwargs)
-    for component in COMPONENTS:
-        if not _present(vae, component):
-            _drop(model, component)
-    ours = dict(model.named_parameters())
-    theirs = dict(vae.named_parameters())
+        return WinoVae(dict(vae.config), **kwargs).eval()
+
+
+def _bind(model: nn.Module, vae: AutoencoderKLWan, component: str) -> None:
+    """Make ``component``'s half of ``model`` hold ``vae``'s parameter objects (it holds meta ones before)."""
+    ours = dict(_component_parameters(model, component))
+    theirs = dict(_component_parameters(vae, component))
     if ours.keys() != theirs.keys():
         missing = sorted(ours.keys() - theirs.keys())[:3]
         extra = sorted(theirs.keys() - ours.keys())[:3]
         raise ValueError(f"WinoVae and {type(vae).__name__} parameters differ: missing {missing}, extra {extra}")
     for name, param in theirs.items():
+        own = ours[name]
+        if own.shape != param.shape:
+            raise ValueError(f"{name}: WinoVae has shape {tuple(own.shape)}, not {tuple(param.shape)}")
+    for name, param in theirs.items():
         module_name, _, attr = name.rpartition(".")
-        module = model.get_submodule(module_name)
-        own = module._parameters[attr]
-        if own is None or own.shape != param.shape:
-            shape = None if own is None else tuple(own.shape)
-            raise ValueError(f"{name}: WinoVae has shape {shape}, not {tuple(param.shape)}")
-        module._parameters[attr] = param
-    return model.eval()
+        model.get_submodule(module_name)._parameters[attr] = param
+
+
+def _build(vae: AutoencoderKLWan, component: str, encode_chunk_frames: int | None = None):
+    """A WinoVae with ``vae``'s config holding only ``component``'s half, on ``vae``'s parameter objects. The other
+    half is added by its own install (:func:`_add_half`): an uninstalled half must not keep the VAE's parameters
+    alive after the VAE replaces them."""
+    model = _meta_model(vae, encode_chunk_frames)
+    for other in COMPONENTS:
+        if other != component:
+            _drop(model, other)
+    stray = [name for name, p in model.named_parameters() if p.is_meta and not name.startswith(_prefixes(component))]
+    if stray:
+        raise ValueError(f"WinoVae has parameters outside the {component} it mirrors: {stray[:3]}")
+    _bind(model, vae, component)
+    return model
+
+
+def _prefixes(component: str) -> tuple[str, ...]:
+    return tuple(f"{root}." for root in _COMPONENT_MODULES[component])
+
+
+def _add_half(vae: AutoencoderKLWan, component: str, state: _WinoState, rollback: ExitStack) -> None:
+    """Give the shared model ``component``'s half (fresh mirror modules on ``vae``'s parameters); ``rollback`` drops
+    it again."""
+    fresh = _meta_model(vae, None)
+    _unshard(state)  # the next sharded call sets the shard on every module, the new ones included
+    for root in _COMPONENT_MODULES[component]:
+        setattr(state.model, root, getattr(fresh, root))
+    rollback.callback(_drop, state.model, component)
+    _bind(state.model, vae, component)
+    state.model.drop_derived()
 
 
 def _to_channels_last(vae: AutoencoderKLWan, component: str, state: _WinoState, rollback: ExitStack) -> None:
@@ -256,15 +341,23 @@ def _route(vae: AutoencoderKLWan, state: _WinoState, x: torch.Tensor, component:
         return "reference"
     if component == "encoder" and (x.shape[2] - 1) % vae.config.scale_factor_temporal:
         return "reference"
+    reason = _bypassed_reason(vae, component)
+    if reason is not None:
+        logger.warning_once("WinoVae %s serves no call while %s; the reference path runs", component, reason)
     if _spatial_shard_mode(vae) and _distributed(vae):
         executor = vae.distributed_executor
         if int(executor.parallel_size) != dist.get_world_size(group=executor.group):
             # A group that cannot shard: the VAE's own path warns and falls back to tile-parallel execution.
             return "reference"
+        # Hooks are this process's own state, and both routes run collectives: the group takes one route.
+        from .wino_vae_shard import all_ranks_agree
+
+        if not all_ranks_agree(reason is None, executor.group):
+            return "reference"
         sharding = _sharding(vae, state, vae._spatial_shard_decode_split_dim())
         supported = sharding.decode_supported(x) if component == "decoder" else sharding.encode_supported(x)
         return "sharded" if supported else "reference"
-    if _tile_parallel(vae) or _tiled(vae, x, component):
+    if reason is not None or _tile_parallel(vae) or _tiled(vae, x, component):
         return "reference"
     return "wino"
 
@@ -402,7 +495,10 @@ def install_wino_vae(vae: nn.Module, component: str, *, encode_chunk_frames: int
             else:
                 reason = _unsupported_reason(vae, component)
             if reason is None and state is None:
-                state = _WinoState(model=_build(vae, encode_chunk_frames))
+                state = _WinoState(model=_build(vae, component, encode_chunk_frames))
+            elif reason is None:
+                assert state is not None
+                _add_half(vae, component, state, rollback)
             if reason is None:
                 assert state is not None
                 _to_channels_last(vae, component, state, rollback)

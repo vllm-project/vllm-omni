@@ -157,6 +157,56 @@ def test_rows_and_add_refuse_before_launch(norm_never_launches) -> None:
 
 
 @cuda_test
+def test_shapes_the_kernels_would_misread_are_refused(norm_never_launches) -> None:
+    """Operands that pass a size or area check but that the kernel would index past: an expanded row input (read as
+    packed rows), a negative pad (fewer positions allocated than written), and two frame layouts of equal area but
+    different shape (positions mapped by row and column through both)."""
+    jit_norm = norm_never_launches
+    rows = _bf16(1, C).expand(32, C)
+    with pytest.raises(ValueError, match=r"x must be a contiguous \[N, C\] tensor"):
+        jit_norm.rms_norm_silu_rows(rows, _bf16(C), None, 1.0, return_sum=False)
+    with pytest.raises(ValueError, match="pad_h and pad_w must be non-negative"):
+        jit_norm.add_bias_and_residual(_bf16(T, P, C), None, None, None, T, 2, 2, pad_h=-1)
+    products = jit_norm.FrameGeometry(2, 8, 4, 8, 1, 0)  # 2 x 8 logical, one halo row on each side
+    inputs = jit_norm.FrameGeometry(8, 2, 8, 4, 0, 1)  # 8 x 2 logical: the same area
+    m = [torch.zeros(1, products.frame, C, device="cuda", dtype=torch.float16) for _ in range(4)]
+    with pytest.raises(ValueError, match="must describe the same height x width frame"):
+        jit_norm.wino_norm_silu(
+            None,
+            m,
+            None,
+            None,
+            None,
+            _bf16(C),
+            None,
+            1.0,
+            T,
+            return_sum=False,
+            fp16_inputs=True,
+            products_geometry=products,
+            inputs_geometry=inputs,
+        )
+
+
+@cuda_test
+def test_cudnn_conv_refuses_a_bias_or_dtype_the_graph_would_misread(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae import cudnn_conv
+
+    monkeypatch.setattr(cudnn_conv, "_Conv", _never)
+    x = _bf16(1, C, 4, 4).contiguous(memory_format=torch.channels_last)
+    w = _bf16(C, C, 3, 3).contiguous(memory_format=torch.channels_last)
+    args = ((1, 1), (1, 1), (1, 1))
+    with pytest.raises(ValueError, match=r"bias must be a \[16\] tensor"):
+        cudnn_conv.conv_frontend(x, w, _bf16(C // 2), *args)
+    with pytest.raises(ValueError, match="bias is torch.float32"):
+        cudnn_conv.conv_frontend(x, w, torch.zeros(C, device="cuda"), *args)
+    with pytest.raises(ValueError, match="w is torch.float16"):
+        cudnn_conv.conv_frontend(x, w.half(), None, *args)
+    with pytest.raises(ValueError, match="does not fit x"):
+        cudnn_conv.conv_frontend(x, _bf16(C, C // 2, 3, 3).contiguous(memory_format=torch.channels_last), None, *args)
+
+
+@cuda_test
 def test_unpatchify_refuses_before_launch(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_omni.diffusion.distributed.autoencoders.wino_vae.kernels import frame_ops
 

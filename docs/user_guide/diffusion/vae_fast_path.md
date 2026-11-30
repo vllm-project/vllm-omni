@@ -168,8 +168,10 @@ call went through the sharded WinoVae. Software: torch 2.14.0+cu130, diffusers
 0.42.0, vllm 0.34.0, nvidia-cutlass-dsl 4.8.0, nvidia-cudnn-frontend 1.33.0,
 cuDNN 9.24. Each time is the median of 5 calls (range in parentheses), measured
 as the GPU kernel span, with L2 flushed before each call and the levels
-interleaved in one process. Peak is the most one call allocates above the
-resident weights. Decode inputs are random latents at the checkpoint's latent
+interleaved in one process. Peak is the most one warmed call allocates above
+what was allocated before it: the resident weights and what the level keeps
+between calls (WinoVae's transformed filters, cuDNN workspaces) are not
+counted. Decode inputs are random latents at the checkpoint's latent
 statistics; encode inputs are random pixels. Encode runs the default 12 frames
 per pass.
 

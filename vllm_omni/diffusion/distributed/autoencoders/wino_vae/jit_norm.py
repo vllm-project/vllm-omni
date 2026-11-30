@@ -592,6 +592,13 @@ def _wino_layout(
     )
     if height and width and height * width != positions:
         raise ValueError("the geometries must agree on the logical frame")
+    if (
+        products_geometry is not None
+        and inputs_geometry is not None
+        and (products_geometry.height, products_geometry.width) != (inputs_geometry.height, inputs_geometry.width)
+    ):
+        # Equal areas are not enough: the kernel maps positions through both layouts by row and column.
+        raise ValueError("products_geometry and inputs_geometry must describe the same height x width frame")
     if src.shape[-1] % _VEC:
         raise ValueError("channels must be a multiple of 8")
     return products_geometry, inputs_geometry, positions, height, width
@@ -702,6 +709,8 @@ def add_bias_and_residual(
     products carry halo rows / columns around their ``height`` x ``width`` logical positions.
     ``out``: a contiguous bf16 destination of the result's shape on the input's device,
     written and returned."""
+    if pad_h < 0 or pad_w < 0:
+        raise ValueError(f"pad_h and pad_w must be non-negative, got {pad_h} and {pad_w}")
     products_geometry = _add_input_geometry(x, m, products_geometry, height, width)
     for name, t in (("x", x), ("residual", residual), ("bias", bias)):
         if t is not None and t.dtype is not torch.bfloat16:
@@ -763,6 +772,9 @@ def _check_rows(**tensors: torch.Tensor | None) -> None:
             raise TypeError(f"{name} must be bf16 (the kernel reads bf16 rows), got {t.dtype}")
     x = tensors["x"]
     assert x is not None
+    # The kernel reads x as packed rows by address: an expanded or strided view would be read past its elements.
+    if x.dim() != 2 or not x.is_contiguous():
+        raise ValueError(f"x must be a contiguous [N, C] tensor, got shape {list(x.shape)} strides {list(x.stride())}")
     if x.shape[1] % _VEC:
         raise ValueError("channels must be a multiple of 8")
 

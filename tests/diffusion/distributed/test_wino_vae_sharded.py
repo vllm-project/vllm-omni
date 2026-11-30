@@ -310,11 +310,68 @@ def test_shard_extents() -> None:
         shard_extents(48, 4, align=16)  # fewer units than ranks
 
 
+class _FailingTorch:
+    """``torch`` for one module, except that ``empty`` runs out of memory on the calls ``fails`` picks."""
+
+    def __init__(self, fails) -> None:
+        self._fails = fails
+
+    def __getattr__(self, name: str):
+        return getattr(torch, name)
+
+    def empty(self, *args, **kwargs):
+        if self._fails(args, kwargs):
+            raise torch.OutOfMemoryError("injected: out of memory on this rank")
+        return torch.empty(*args, **kwargs)
+
+
+def _allocation_failure_after_probe(rank: int, world_size: int, failure: str) -> None:
+    """One rank runs out of memory after the symmetric-memory probe succeeded, on storage only it allocates before a
+    collective: every rank raises at that point (none waits inside the collective), and the next call runs."""
+    from diffusers.models.autoencoders import AutoencoderKLWan
+
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae import entry, wino_vae_shard
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae import sharding as sharding_module
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae.sharding import WinoVaeSharding
+
+    torch.manual_seed(0)
+    fast = AutoencoderKLWan(**CONFIG).to("cuda", torch.bfloat16).eval()
+    assert entry.install_wino_vae(fast, "decoder").installed
+    model = fast.__dict__[entry._ATTR].model
+    sharding = WinoVaeSharding(model, dist.group.WORLD, "height", _halo="direct")
+    assert sharding.shard.direct
+    gen = torch.Generator().manual_seed(1)
+    batch = 2 if failure == "batched result" else 1
+    latents = torch.randn(batch, CONFIG["z_dim"], 5, 8, 12, generator=gen).to("cuda", torch.bfloat16)
+    # Which rank fails, and how: a peer's frame buffer, or the destination's own storage (rank 0 receives).
+    failing = 1 if failure == "frame buffer" else 0
+    symm_empty, module_torch = wino_vae_shard.symm.empty, sharding_module.torch
+    if rank == failing:
+        if failure == "frame buffer":
+
+            def no_memory(*args, **kwargs):
+                raise torch.OutOfMemoryError("injected: out of memory on this rank")
+
+            wino_vae_shard.symm.empty = no_memory
+        elif failure == "gather storage":  # the [ranks, N, T, H, W, C] slots only the destination allocates
+            sharding_module.torch = _FailingTorch(lambda args, kwargs: len(args) == 1 and len(args[0]) == 6)
+        else:  # the [batch, ...] result only the destination allocates
+            sharding_module.torch = _FailingTorch(lambda args, kwargs: "memory_format" in kwargs)
+    with torch.inference_mode():
+        with pytest.raises(RuntimeError, match="this rank" if rank == failing else "another rank"):
+            sharding.decode(latents, dst=0)
+        wino_vae_shard.symm.empty, sharding_module.torch = symm_empty, module_torch
+        video = sharding.decode(latents, dst=0)
+    assert video.shape[0] == batch if rank == 0 else video.numel() == 0, video.shape
+    sharding.release()
+
+
 def _rank_local_failure_worker(rank: int, world_size: int, port: int, failure: str, results) -> None:
     """Rank 1 alone cannot run part of WinoVae. ``compile``: its kernels fail the load-time compile check, so it
     would keep the reference spatial-shard decode while rank 0 entered WinoVae's halo exchange; every rank must
     decline instead and the decode still run. ``symmetric memory``: its symmetric allocation fails before the
-    rendezvous; every rank must fall back to NCCL (``auto``) or refuse together (``direct``)."""
+    rendezvous; every rank must fall back to NCCL (``auto``) or refuse together (``direct``). The others: an
+    allocation fails after the probe (:func:`_allocation_failure_after_probe`)."""
     from vllm_omni.diffusion import vae_fast_path as vfp
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
@@ -355,6 +412,8 @@ def _rank_local_failure_worker(rank: int, world_size: int, port: int, failure: s
                 ref_video = reference.decode(latents.float()).sample
             if rank == 0:
                 assert _rel_l2(video, ref_video) < 2e-2, _rel_l2(video, ref_video)
+        elif failure in ("frame buffer", "gather storage", "batched result"):
+            _allocation_failure_after_probe(rank, world_size, failure)
         else:
             if rank == 1:
 
@@ -383,7 +442,7 @@ def _rank_local_failure_worker(rank: int, world_size: int, port: int, failure: s
 @pytest.mark.parametrize(
     "world_size", [pytest.param(2, marks=hardware_marks(res={"cuda": ["L4", "H100", "B200"]}, num_cards=2))]
 )
-@pytest.mark.parametrize("failure", ["compile", "symmetric memory"])
+@pytest.mark.parametrize("failure", ["compile", "symmetric memory", "frame buffer", "gather storage", "batched result"])
 def test_a_rank_local_failure_keeps_the_ranks_together(world_size: int, failure: str) -> None:
     """Bounded: ranks that took different collectives would wait on each other forever."""
     import time

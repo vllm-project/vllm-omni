@@ -131,11 +131,12 @@ def _stamp(*tensors: torch.Tensor | None) -> tuple:
     return tuple(None if t is None else (id(t), t.data_ptr(), t._version, t.dtype) for t in tensors)
 
 
-def temporal_order_for(frames: int, channels: int, device: torch.device) -> int:
-    """The temporal Winograd order of a call with ``frames`` output frames of ``channels`` channels on ``device``:
-    F(4,3) on the points (0, 1, -1, 2, -1/2, inf) for a multiple of four frames when the norm kernel's frame ring for it
-    fits the GPU's shared memory per block, else F(2,3)."""
-    if frames % 4 or not winograd_order_fits(4, channels, device):
+def temporal_order_for(frames: int, widths: tuple[int, ...], device: torch.device) -> int:
+    """The temporal Winograd order of a call with ``frames`` output frames on ``device`` whose norm kernels run on
+    ``widths`` channels: F(4,3) on the points (0, 1, -1, 2, -1/2, inf) for a multiple of four frames when the norm
+    kernel's frame ring for it fits the GPU's shared memory per block at every width, else F(2,3). One order for every
+    norm of a block: each writes the inputs (or reads the products) of a conv laid out for it."""
+    if frames % 4 or not all(winograd_order_fits(4, c, device) for c in widths):
         return 2
     return 4
 
@@ -423,6 +424,7 @@ class WinoVaeRMSNorm(WanRMSNorm):
         inputs_geometry: FrameGeometry | None = None,
         inputs: torch.Tensor | None = None,
         *,
+        order: int,
         return_sum: bool,
     ) -> tuple[torch.Tensor | None, torch.Tensor, WinogradInputs]:
         """Norm + SiLU that writes the Winograd inputs for the conv that follows.
@@ -431,10 +433,10 @@ class WinoVaeRMSNorm(WanRMSNorm):
         ``[1, C, n, H, W]``. Returns ``(sum or None, new cache [1, C, 2, H, W], inputs)``; the
         sum (the pre-norm input, when it was formed by the kernel) only with ``return_sum``.
         ``inputs_geometry``: write the Winograd inputs into frames with halo lines (sharded decode);
-        ``inputs``: a preallocated destination for them."""
+        ``inputs``: a preallocated destination for them. ``order``: the temporal Winograd order the block chose
+        (:func:`temporal_order_for`)."""
         x = x if isinstance(x, DeferredSum) else DeferredSum(x)
         h, w = x.shape[-2:]
-        channels = x.shape[1]
         bias = self.bias if isinstance(self.bias, torch.Tensor) else None
         src = x.source
         products = src if isinstance(src, WinogradProducts) else None
@@ -449,7 +451,7 @@ class WinoVaeRMSNorm(WanRMSNorm):
             scale=self.scale,
             frames=frames,
             return_sum=return_sum,
-            order=temporal_order_for(frames, channels, x.device),
+            order=order,
             fp16_inputs=_WINOGRAD_DTYPE == torch.float16,
             products_geometry=products.geometry if products is not None else None,
             inputs_geometry=inputs_geometry,
@@ -1457,7 +1459,13 @@ class WinoVaeResidualBlock(WanResidualBlock):
         chunk hands over its history frames); conv biases ride on the DeferredSum and are added
         by the consumer kernel (free there)."""
         h, w = x.shape[-2:]
-        order = temporal_order_for(frames, x.shape[1], x.device)
+        # norm1 runs on the block's input width, norm2 on its output width: one order both can run.
+        order = temporal_order_for(frames, (x.shape[1], self.conv1.out_channels), x.device)
+        source = x.source if isinstance(x, DeferredSum) else None
+        if isinstance(source, WinogradProducts) and len(source.products) - 2 != order:
+            # The previous block's products, of another order: the norm kernel reads its input products and writes
+            # its Winograd inputs in one order, so they become frames first.
+            x = materialize(x)
         # norm1 -> inputs for conv1; the sum it writes is the block input (residual source).
         s, inputs = self._norm_winograd(self.norm1, self.conv1, x, feat_cache, feat_idx, order, return_sum=True)
         if isinstance(x, DeferredSum):
@@ -1490,7 +1498,7 @@ class WinoVaeResidualBlock(WanResidualBlock):
         idx = feat_idx[0]
         geo, into, direct = conv.winograd_inputs(h, w, order, frames)
         s, cache, inputs = norm.norm_silu_winograd(
-            x, _history_frames(feat_cache[idx]), frames, geo, inputs=into, return_sum=return_sum
+            x, _history_frames(feat_cache[idx]), frames, geo, inputs=into, order=order, return_sum=return_sum
         )
         feat_cache[idx] = cache
         feat_idx[0] += 1
@@ -2012,6 +2020,8 @@ class WinoVae(WanVAE):
             return self._encode_impl(x)
         finally:
             torch.backends.cudnn.benchmark = prev_benchmark
+            # Also after an exception: the causal caches hold a failed call's activations otherwise.
+            self.clear_cache()
             self.release_frame_buffers("encoder")
 
     def _folded_tail_conv(self) -> WinoVaeCausalConv3d:
@@ -2130,6 +2140,8 @@ class WinoVae(WanVAE):
             return self._decode_impl(z, return_dict)
         finally:
             torch.backends.cudnn.benchmark = prev_benchmark
+            # Also after an exception: the causal caches hold a failed call's activations otherwise.
+            self.clear_cache()
             self.release_frame_buffers("decoder")
 
     def _assemble_video(self, chunks: list[torch.Tensor]) -> torch.Tensor:

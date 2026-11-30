@@ -112,15 +112,23 @@ def push_border(push: HaloPush, phys: torch.Tensor, geo: FrameGeometry) -> None:
         push.right.copy_(last)
 
 
-def all_ranks_agree(ok: bool, group: dist.ProcessGroup) -> bool:
-    """Whether ``ok`` holds on every rank of ``group`` (a collective: every rank calls it). For choices that pick
-    between paths with different collectives, so no rank takes one its peers do not."""
+def agreement_flag(group: dist.ProcessGroup) -> torch.Tensor:
+    """A one-element tensor :func:`all_ranks_agree` can reduce over ``group`` (on the device its backend reduces on)."""
     device = (
         torch.device("cuda", torch.accelerator.current_device_index())
         if dist.get_backend(group) == "nccl"
         else torch.device("cpu")
     )
-    flag = torch.tensor([int(ok)], dtype=torch.int32, device=device)
+    return torch.zeros(1, dtype=torch.int32, device=device)
+
+
+def all_ranks_agree(ok: bool, group: dist.ProcessGroup, flag: torch.Tensor | None = None) -> bool:
+    """Whether ``ok`` holds on every rank of ``group`` (a collective: every rank calls it). For choices that pick
+    between paths with different collectives, so no rank takes one its peers do not. ``flag``: an
+    :func:`agreement_flag` to reduce in, so a rank that has just run out of memory can still vote."""
+    if flag is None:
+        flag = agreement_flag(group)
+    flag.fill_(int(ok))
     dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group)
     return bool(flag.item())
 
@@ -158,6 +166,9 @@ class Shard:
         ranks = dist.get_process_group_ranks(pg)
         if len(ranks) != world_size:
             raise ValueError(f"the process group has {len(ranks)} ranks, not {world_size}")
+        # Allocated first and kept: the ranks vote on every allocation that precedes a collective with it, and a
+        # rank whose allocation just failed must not need new memory to say so.
+        self._flag = agreement_flag(pg)
         # Global rank ids of the neighbours (point-to-point peers are global ranks).
         self.left = ranks[rank - 1] if rank > 0 else None
         self.right = ranks[rank + 1] if rank + 1 < world_size else None
@@ -191,12 +202,12 @@ class Shard:
             probe = symm.empty(1024, dtype=torch.uint8, device=torch.accelerator.current_device_index())
         except (RuntimeError, AttributeError) as exc:
             failure = exc
-        if all_ranks_agree(failure is None, self.pg):
+        if self.agree(failure is None):
             try:
                 symm.rendezvous(probe, name)
             except (RuntimeError, AttributeError) as exc:
                 failure = exc
-            if all_ranks_agree(failure is None, self.pg):
+            if self.agree(failure is None):
                 self._group_name = name
                 return True
         if required:
@@ -207,6 +218,18 @@ class Shard:
                 + ")"
             ) from failure
         return False
+
+    def agree(self, ok: bool) -> bool:
+        """Whether ``ok`` holds on every rank (a collective, in the preallocated flag)."""
+        return all_ranks_agree(ok, self.pg, self._flag)
+
+    def allocated(self, failure: BaseException | None, what: str) -> None:
+        """After a rank-local allocation that a collective follows: raise on every rank when it failed on any (a
+        collective; ``failure`` is this rank's exception, None when it succeeded). The rank that failed would
+        otherwise leave its peers waiting inside the collective."""
+        if not self.agree(failure is None):
+            where = "this rank" if failure is not None else "another rank of the VAE group"
+            raise RuntimeError(f"allocating {what} failed on {where}") from failure
 
     def begin_call(self) -> None:
         """Start of a model call: every input-buffer ring hands out its buffers from the first again,
@@ -269,7 +292,12 @@ class Shard:
             raise RuntimeError("direct halo exchange is not enabled on this shard")
         geos = [self.peer_geometry(r, geo, align) for r in range(self.world_size)]
         numel = max(comps * groups * g.frame * channels for g in geos)
-        buf = symm.empty(numel, dtype=dtype, device=torch.accelerator.current_device_index())
+        failure: BaseException | None = None
+        try:
+            buf = symm.empty(numel, dtype=dtype, device=torch.accelerator.current_device_index())
+        except RuntimeError as exc:  # out of memory, typically
+            failure = exc
+        self.allocated(failure, "a symmetric-memory frame buffer")
         buf.zero_()
         handle = symm.rendezvous(buf, self._group_name)
         # The rendezvous is a host exchange; this stream-ordered barrier keeps a neighbour's
