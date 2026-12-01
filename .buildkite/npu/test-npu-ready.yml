@@ -3,7 +3,9 @@ steps:
     key: ready-a5-h3-lightx2v-4
     depends_on: [upload-ready-pipeline, image-build-a5]
     mirror_hardwares: a5_npu_4
-    timeout_in_minutes: 150
+    timeout_in_minutes: 180
+    artifact_paths:
+      - "a5-hccl-logs/**/*"
     env:
       VLLM_TARGET_DEVICE: npu
       PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
@@ -12,34 +14,86 @@ steps:
       - npu-smi info
       - |
         bash -se <<'BASH'
-        source /usr/local/Ascend/ascend-toolkit/set_env.sh
-        grep -E '^(MemAvailable|Mlocked|Unevictable):' /proc/meminfo
-        for name in memory.max memory.current memory.events; do
-          if [ -r "/sys/fs/cgroup/$$name" ]; then
-            printf '%s\n' "$$name"
-            cat "/sys/fs/cgroup/$$name"
-          fi
-        done
-        printf 'HCCL_NPU_SOCKET_PORT_RANGE=%s\n' "$${HCCL_NPU_SOCKET_PORT_RANGE-<unset>}"
+        mkdir -p a5-hccl-logs
+        export ASCEND_PROCESS_LOG_PATH="$$PWD/a5-hccl-logs/cann"
+        mkdir -p "$$ASCEND_PROCESS_LOG_PATH"
         npu-smi info -m
-        torchrun --standalone --nproc-per-node "$$H3_A5_CARDS" --no-python python3 -u -c '
+        npu-smi info -t topo || true
+        printf 'Inherited HCCL_NPU_SOCKET_PORT_RANGE=%s\n' "$${HCCL_NPU_SOCKET_PORT_RANGE-<unset>}"
+        printf 'Inherited ASCEND_RT_VISIBLE_DEVICES=%s\n' "$${ASCEND_RT_VISIBLE_DEVICES-<unset>}"
+        cat >a5-hccl-logs/probe.py <<'PY'
         import os
         from datetime import timedelta
+
         import torch
         import torch.distributed as dist
         import torch_npu
 
         rank = int(os.environ["LOCAL_RANK"])
         torch.npu.set_device(rank)
-        dist.init_process_group("hccl", timeout=timedelta(seconds=90))
-        ranks = list(range(dist.get_world_size()))
-        group = dist.new_group(ranks, backend="hccl", timeout=timedelta(seconds=90))
+        timeout = timedelta(seconds=150)
+        dist.init_process_group("hccl", timeout=timeout)
+        group = None
+        if os.environ["H3_A5_GROUP"] == "tp":
+            group = dist.new_group(list(range(dist.get_world_size())), backend="hccl", timeout=timeout)
         mask = torch.tensor([rank == 0], device=f"npu:{rank}", dtype=torch.bool)
+        if rank == 0:
+            with open("/proc/self/maps") as maps:
+                for path in sorted({line.split()[-1] for line in maps if "libhccl.so" in line or "libascend_hal.so" in line}):
+                    print(f"A5_LOADED_LIBRARY={path}", flush=True)
         dist.broadcast(mask, src=0, group=group)
         assert mask.item()
         print(f"A5_HCCL_BROADCAST_PASS rank={rank}", flush=True)
         dist.destroy_process_group()
-        '
+        PY
+        apply_probe_env() {
+          source /usr/local/Ascend/ascend-toolkit/set_env.sh || return
+          if [ "$$1" = full ]; then
+            source "/usr/local/Ascend/cann-$${CANN_VERSION}/share/info/ascendnpu-ir/bin/set_env.sh" || return
+            source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi="$${ATB_CXX_ABI:-1}" || return
+          fi
+          if [ "$$2" != inherited ]; then
+            export HCCL_NPU_SOCKET_PORT_RANGE="$$2"
+          fi
+        }
+        winner_env=
+        winner_ports=
+        run_probe() {
+          local mode=$$1 ports=$$2 count=$$3 group=$$4 rc=0
+          local label="$${mode}-$${ports}-$${count}card-$${group}"
+          echo "--- A5 HCCL: $$label"
+          (
+            apply_probe_env "$$mode" "$$ports" || exit
+            export H3_A5_GROUP="$$group"
+            export HCCL_CONNECT_TIMEOUT=120
+            export HCCL_EXEC_TIMEOUT=120
+            printf 'LD_LIBRARY_PATH=%s\n' "$$LD_LIBRARY_PATH"
+            timeout --kill-after=10s 185s torchrun --standalone --max-restarts=0 --nproc-per-node "$$count" a5-hccl-logs/probe.py
+          ) >"a5-hccl-logs/$$label.log" 2>&1 || rc=$$?
+          cat "a5-hccl-logs/$$label.log"
+          printf 'A5_HCCL_RESULT %s rc=%s\n' "$$label" "$$rc"
+          if [ "$$rc" -eq 0 ] && [ "$$count" = "$$H3_A5_CARDS" ] && [ "$$group" = tp ] && [ -z "$$winner_env" ]; then
+            winner_env=$$mode
+            winner_ports=$$ports
+          fi
+        }
+        run_probe toolkit inherited "$$H3_A5_CARDS" world
+        run_probe toolkit inherited "$$H3_A5_CARDS" tp
+        run_probe full inherited 2 world
+        run_probe full inherited 2 tp
+        if [ "$$H3_A5_CARDS" = 8 ]; then
+          run_probe full inherited 4 tp
+        fi
+        run_probe full inherited "$$H3_A5_CARDS" world
+        run_probe full inherited "$$H3_A5_CARDS" tp
+        run_probe full "$${H3_A5_EXPLICIT_PORTS:-23200-23399}" "$$H3_A5_CARDS" tp
+        run_probe full auto "$$H3_A5_CARDS" tp
+        if [ -z "$$winner_env" ]; then
+          echo "A5_HCCL_NO_FULL_WIDTH_TP_PASS"
+          exit 1
+        fi
+        printf 'A5_HCCL_SMOKE_CONFIG env=%s ports=%s\n' "$$winner_env" "$$winner_ports"
+        apply_probe_env "$$winner_env" "$$winner_ports"
         export VLLM_OMNI_VIDEO_SYNC_TIMEOUT=900
         python3 -u - <<'PY'
         import json
@@ -104,7 +158,9 @@ steps:
     key: ready-a5-h3-lightx2v-8
     depends_on: [upload-ready-pipeline, image-build-a5]
     mirror_hardwares: a5_npu_8
-    timeout_in_minutes: 150
+    timeout_in_minutes: 180
+    artifact_paths:
+      - "a5-hccl-logs/**/*"
     env:
       VLLM_TARGET_DEVICE: npu
       PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
