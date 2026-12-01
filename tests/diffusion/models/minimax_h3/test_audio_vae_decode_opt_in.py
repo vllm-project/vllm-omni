@@ -94,6 +94,7 @@ def test_decoder_pipeline_forwards_the_audio_decoder_switch(mocker, tmp_path):
         task_type=None,
         trust_remote_code=False,
         additional_config={"audio_vae_optimized_decode": True},
+        quantization_config=None,
         vae_stack_tiles=True,
         enable_diffusion_pipeline_profiler=False,
         parallel_config=SimpleNamespace(),

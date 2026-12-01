@@ -28,9 +28,8 @@ from .pipeline_minimax_h3 import (
     _prepare_minimax_h3_video_output,
     get_minimax_h3_post_process_func,
 )
-from .vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE
-from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
 from .vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE, resolve_audio_vae_optimized_decode
+from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
 
 
 def resolve_minimax_h3_decoder_model_path(

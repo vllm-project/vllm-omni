@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Polyphase convolution for the BigVGAN stage upsamplers (PR #8813)."""
+"""Opt-in BigVGAN stage polyphase convolution on validated NPU inputs."""
 
 import types
 from functools import partial
