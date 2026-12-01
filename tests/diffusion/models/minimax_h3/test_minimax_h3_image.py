@@ -602,7 +602,6 @@ def test_h3_image_forward_honors_generator_state(monkeypatch):
     monkeypatch.setattr(pipe, "_denoise", lambda *, target_noise, **kwargs: target_noise)
 
     generator = torch.Generator(device="cpu").manual_seed(42)
-    # A caller may already have consumed some of the generator's random stream.
     torch.rand(1, generator=generator)
     expected_target = torch.randn((1, 24, 1, 2, 2), generator=generator.clone_state(), dtype=torch.float32)
     sampling = OmniDiffusionSamplingParams(

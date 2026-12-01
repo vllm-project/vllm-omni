@@ -15,9 +15,9 @@ Per request:
 1. A request smaller than ``min_generation_area`` pixels (2048x2048 by
    default) is generated on a larger 32px-aligned canvas with the same aspect
    ratio and resized back to the requested size with LANCZOS after decoding.
-2. One ``torch.Generator`` seeded with the request seed draws, in order, the
-   target noise, each reference's anchor noise, and each reference's VAE
-   posterior sample.
+2. The request's ``torch.Generator`` draws the target noise, each reference's
+   anchor noise, and each reference's VAE posterior sample, in that order.
+   If no generator is supplied, one is created from the request seed.
 3. Qwen3-VL encodes ``Picture i: <image>`` per edit reference, then the prompt.
 4. The packed ref2va layout carries text, the reference rows (pinned at the
    conditioning timestep) and the target rows; each step forwards the positive
