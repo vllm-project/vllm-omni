@@ -2,13 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import json
-from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors.torch import save_file
 
-from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec, DiffusionParallelConfig, OmniDiffusionConfig
+from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec, OmniDiffusionConfig
 from vllm_omni.diffusion.models.minimax_h3 import vdnh3
 from vllm_omni.diffusion.models.minimax_h3.vdnh3 import (
     VDN_CHECKPOINT,
@@ -19,7 +18,6 @@ from vllm_omni.diffusion.models.minimax_h3.vdnh3 import (
     _outside_window_state,
     _scan,
 )
-from vllm_omni.diffusion.offloader.config import OffloadStrategy
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -220,17 +218,11 @@ def test_vdn_checkpoint_rejects_dlo_allgather(tmp_path):
 
 
 def test_vdn_checkpoint_rejects_submodule_offload(tmp_path):
-    if not hasattr(OffloadStrategy, "SUBMODULE"):
-        pytest.skip("submodule offload is not available on this older base")
     _write_artifact(tmp_path)
     ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
-    od_config = SimpleNamespace(
+    od_config = OmniDiffusionConfig(
         diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="VDNH3_ATTN")),
-        diffusion_offload_config=None,
         enable_submodule_offload=True,
-        dlo_resident_layers=0,
-        dlo_use_allgather=True,
-        parallel_config=DiffusionParallelConfig(),
     )
 
     with pytest.raises(ValueError, match="non-distributed offload mode"):
