@@ -434,6 +434,11 @@ class StreamingSegmentState:
     # processed RequestOutput used by the routing layer.
     token_ids: list[int] = field(default_factory=list)
     output_metadata: dict[str, Any] = field(default_factory=dict)
+    # Serialized per-step capture payload; also populated on the terminal
+    # poll so the response's final unit is never lost.
+    capture_payload: bytes | None = None
+    # The producing step sampled a unit. False is a park or a prompt step.
+    unit_bearing: bool = False
 
 
 @dataclass
@@ -1261,10 +1266,17 @@ class OrchestratorBase:
             # Only streaming requests maintain the per-stage segment snapshot.
             if req_state.streaming.enabled:
                 raw_mm = self._completion_multimodal_output(eco, None)
+                # Recover the terminal poll's own payload: the snapshot below
+                # stores empty fields there, which would lose the final unit.
+                capture_payload = getattr(eco, "action_capture_payload", None)
                 req_state.streaming.segments[stage_id] = StreamingSegmentState(
                     finished=segment_finished,
                     token_ids=(self._coerce_int_list(getattr(eco, "new_token_ids", None)) if segment_finished else []),
                     output_metadata=(dict(raw_mm) if segment_finished and isinstance(raw_mm, dict) else {}),
+                    # The payload is part of the delivery contract: per-step
+                    # deliveries are non-finished by design and must keep theirs.
+                    capture_payload=bytes(capture_payload) if capture_payload is not None else None,
+                    unit_bearing=bool(getattr(eco, "action_capture_expected", False)),
                 )
                 req_state.streaming.new_prompt_len_snapshot = getattr(
                     eco,
@@ -1466,7 +1478,8 @@ class OrchestratorBase:
     async def _collect_pair_dit_load(self, stage_id: int, pool: StagePool) -> bool:
         """Poll one pair's live DiT replicas; return True when any entry changed."""
         state = self._dit_load_state
-        if state is None:
+        fail_counts = self._dit_load_fail_count
+        if state is None or fail_counts is None:
             return False
         changed = False
         for replica_id in pool.available_replica_ids():
@@ -1482,8 +1495,8 @@ class OrchestratorBase:
             load = await pool.poll_dit_load(replica_id)
             key = (stage_id, replica_id)
             if load is None:
-                self._dit_load_fail_count[key] = self._dit_load_fail_count.get(key, 0) + 1
-                if self._dit_load_fail_count[key] >= self._DIT_LOAD_EVICT_THRESHOLD:
+                fail_counts[key] = fail_counts.get(key, 0) + 1
+                if fail_counts[key] >= self._DIT_LOAD_EVICT_THRESHOLD:
                     logger.warning(
                         "[OmniDTPS] DiT load poll returned None %d times for stage-%s rep-%s; evicting its load entry",
                         self._DIT_LOAD_EVICT_THRESHOLD,
@@ -1491,10 +1504,10 @@ class OrchestratorBase:
                         replica_id,
                     )
                     self._remove_dit_load_entry(stage_id, replica_id)
-                    self._dit_load_fail_count[key] = 0
+                    fail_counts[key] = 0
                     changed = True
                 continue
-            self._dit_load_fail_count[key] = 0
+            fail_counts[key] = 0
             waiting, running, waiting_ids, running_ids = load
             try:
                 replica_changed = state.update(
