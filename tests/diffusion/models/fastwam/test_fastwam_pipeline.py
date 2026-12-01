@@ -212,6 +212,45 @@ def test_rejects_unsupported_dtype_and_postprocess(tiny_assets):
         _pipeline(tiny_assets, action_postprocess="bogus")
 
 
+@pytest.mark.parametrize(
+    ("extra", "match"),
+    [
+        ({"quantization_config": "fp8"}, "quantization"),
+        ({"parallel_config": {"tensor_parallel_size": 2}}, "world_size=2"),
+        ({"parallel_config": {"ulysses_degree": 2}}, "world_size=2"),
+        ({"parallel_config": {"cfg_parallel_size": 2}}, "world_size=2"),
+    ],
+)
+def test_rejects_quantization_and_parallelism(tiny_assets, extra, match):
+    # FastWAM loads its own unquantized checkpoints onto one device, so these
+    # settings must fail at startup instead of being ignored.
+    _, _, model_dir, base_dir = tiny_assets
+    od_config = OmniDiffusionConfig(
+        model=model_dir,
+        dtype=torch.float32,
+        model_config={"fastwam_variant": "tiny_cae", "base_model": base_dir},
+        **extra,
+    )
+    with pytest.raises(ValueError, match=match):
+        FastWAMPipeline(od_config=od_config)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_configured_dtype_is_used(tiny_assets, dtype):
+    _, _, model_dir, base_dir = tiny_assets
+    od_config = OmniDiffusionConfig(
+        model=model_dir,
+        model_class_name="FastWAMPipeline",
+        dtype=dtype,
+        model_config={"fastwam_variant": "tiny_cae", "base_model": base_dir, "task_suite": "suite_a"},
+    )
+    pipeline = FastWAMPipeline(od_config=od_config)
+    for module in (pipeline.mot, pipeline.text_encoder, pipeline.vae_encoder, pipeline.proprio_encoder):
+        assert {p.dtype for p in module.parameters()} == {dtype}
+    # The action codec always runs in float32.
+    assert {p.dtype for p in pipeline.action_codec.parameters()} == {torch.float32}
+
+
 def test_suite_conditioned_checkpoint_requires_a_suite(tiny_assets):
     # No deploy default: a request without task_suite is rejected, never served
     # with another suite's statistics.

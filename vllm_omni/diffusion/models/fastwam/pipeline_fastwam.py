@@ -115,6 +115,19 @@ class FastWAMPipeline(nn.Module):
 
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
         super().__init__()
+        # FastWAMPolicy loads the raw checkpoints itself onto one device
+        # (weights_sources is empty), so Omni quantization and parallel degrees
+        # would otherwise be ignored silently: refuse them up front.
+        if od_config.quantization_config is not None:
+            raise ValueError(
+                "FastWAM does not support Omni quantization; it loads its checkpoints unquantized "
+                "(bfloat16 or float32)."
+            )
+        world_size = od_config.parallel_config.world_size
+        if world_size != 1:
+            raise ValueError(
+                f"FastWAM currently requires one GPU (all parallel degrees must be 1), got world_size={world_size}."
+            )
         model_config = dict(od_config.model_config or {})
         cfg = resolve_config(model_config)
         dtype = _resolve_dtype(od_config.dtype)
