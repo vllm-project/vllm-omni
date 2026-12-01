@@ -77,7 +77,7 @@ class PAN2RotaryPosEmbed(nn.Module):
 class PAN2RefinerAttention(nn.Module):
     """Self-attention of the text token refiner. The text is replicated across sequence-parallel ranks."""
 
-    def __init__(self, dim: int, heads: int, dim_head: int, eps: float) -> None:
+    def __init__(self, dim: int, heads: int, dim_head: int, eps: float, prefix: str = "") -> None:
         super().__init__()
         self.heads = heads
         self.to_q = nn.Linear(dim, heads * dim_head, bias=False)
@@ -95,6 +95,7 @@ class PAN2RefinerAttention(nn.Module):
             role="pan2.text_refiner",
             role_category="self",
             skip_sequence_parallel=True,
+            prefix=prefix,
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -127,10 +128,20 @@ class PAN2RefinerMLP(nn.Module):
 
 
 class PAN2TokenRefinerBlock(nn.Module):
-    def __init__(self, dim: int, num_attention_heads: int, attention_head_dim: int, mlp_ratio: float, eps: float):
+    def __init__(
+        self,
+        dim: int,
+        num_attention_heads: int,
+        attention_head_dim: int,
+        mlp_ratio: float,
+        eps: float,
+        prefix: str = "",
+    ):
         super().__init__()
         self.norm1 = RMSNorm(dim, eps=eps)
-        self.attn = PAN2RefinerAttention(dim, num_attention_heads, attention_head_dim, eps)
+        self.attn = PAN2RefinerAttention(
+            dim, num_attention_heads, attention_head_dim, eps, prefix=f"{prefix}.attn" if prefix else "attn"
+        )
         self.norm2 = RMSNorm(dim, eps=eps)
         self.ff = PAN2RefinerMLP(dim, int(dim * mlp_ratio))
 
@@ -205,6 +216,7 @@ class PAN2Attention(nn.Module):
             softmax_scale=1.0 / (dim_head**0.5),
             causal=False,
             num_kv_heads=self.to_qkv.num_kv_heads,
+            prefix=prefix,
         )
 
     def _project(
@@ -432,8 +444,15 @@ class PAN2Transformer3DModel(nn.Module):
         self.context_embedder = nn.Sequential(RMSNorm(text_embed_dim, eps=1e-5), nn.Linear(text_embed_dim, inner_dim))
         self.context_refiner = nn.ModuleList(
             [
-                PAN2TokenRefinerBlock(inner_dim, num_attention_heads, attention_head_dim, refiner_mlp_ratio, eps=1e-5)
-                for _ in range(num_refiner_layers)
+                PAN2TokenRefinerBlock(
+                    inner_dim,
+                    num_attention_heads,
+                    attention_head_dim,
+                    refiner_mlp_ratio,
+                    eps=1e-5,
+                    prefix=f"context_refiner.{i}",
+                )
+                for i in range(num_refiner_layers)
             ]
         )
         self.context_type_embedding = nn.Parameter(torch.zeros(inner_dim))

@@ -576,6 +576,7 @@ class QwenImage21Attention(nn.Module):
             causal=False,
             num_kv_heads=self.num_kv_heads,
             impl_overrides={"SDPA": QwenImage21SDPAImpl} if quant_config is None else None,
+            prefix=prefix,
         )
         # Ring SP prefill (_ring_prefill) attends the replicated prefix rows locally: the same backend
         # selection, never sharded. No weights; built only when ring is active.
@@ -588,6 +589,7 @@ class QwenImage21Attention(nn.Module):
                 num_kv_heads=self.num_kv_heads,
                 impl_overrides={"SDPA": QwenImage21SDPAImpl} if quant_config is None else None,
                 skip_sequence_parallel=True,
+                prefix=f"{prefix}.prefix_attn",
             )
             if getattr(self.attn, "use_ring", False)
             else None

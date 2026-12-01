@@ -226,6 +226,7 @@ class Flux2Attention(nn.Module):
             softmax_scale=1.0 / (self.head_dim**0.5),
             causal=False,
             num_kv_heads=self.kv_num_heads,
+            prefix=prefix,
         )
 
     def forward(
@@ -450,6 +451,7 @@ class Flux2ParallelSelfAttention(nn.Module):
             head_size=self.head_dim,
             softmax_scale=1.0 / (self.head_dim**0.5),
             causal=False,
+            prefix=prefix,
         )
 
     def forward(

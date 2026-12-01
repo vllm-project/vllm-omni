@@ -539,6 +539,7 @@ class TransformerBlock(nn.Module):
             softmax_scale=self.attn.scale,
             num_kv_heads=num_kv_heads,
             allow_fp32_fallback=True,
+            prefix=f"{prefix}.attn.omni_attn" if prefix else "attn.omni_attn",
         )
 
         # Initialize feed-forward network

@@ -57,6 +57,7 @@ class Magi2Attention(nn.Module):
         config: Magi2PreviewConfig,
         *,
         num_modality: int,
+        prefix: str = "",
     ) -> None:
         super().__init__()
         self.config = config
@@ -126,6 +127,7 @@ class Magi2Attention(nn.Module):
             skip_sequence_parallel=True,
             disable_kv_quant=True,
             custom_attention=Magi2PackedAttentionKernel(config.attention_softcap),
+            prefix=f"{prefix}.packed_attention" if prefix else "packed_attention",
         )
 
     def _shard_sinks(self, checkpoint_tensor: torch.Tensor) -> torch.Tensor:
@@ -438,11 +440,13 @@ class Magi2PostAdapter(nn.Module):
 
 
 class Magi2TransformerLayer(nn.Module):
-    def __init__(self, config: Magi2PreviewConfig, layer_index: int) -> None:
+    def __init__(self, config: Magi2PreviewConfig, layer_index: int, prefix: str = "") -> None:
         super().__init__()
         num_modality = 3 if layer_index in config.multimodal_layers else 1
         self.config = config
-        self.attention = Magi2Attention(config, num_modality=num_modality)
+        self.attention = Magi2Attention(
+            config, num_modality=num_modality, prefix=f"{prefix}.attention" if prefix else "attention"
+        )
         self.mlp: nn.Module
         if layer_index in config.moe.layers:
             self.mlp = Magi2MultiHeadMoELayer(config)
@@ -636,10 +640,13 @@ class Magi2TransformerLayer(nn.Module):
 
 
 class Magi2TransformerBlock(nn.Module):
-    def __init__(self, config: Magi2PreviewConfig) -> None:
+    def __init__(self, config: Magi2PreviewConfig, prefix: str = "") -> None:
         super().__init__()
         self.config = config
-        self.layers = nn.ModuleList(Magi2TransformerLayer(config, index) for index in range(config.num_layers))
+        self.layers = nn.ModuleList(
+            Magi2TransformerLayer(config, index, prefix=f"{prefix}.layers.{index}" if prefix else f"layers.{index}")
+            for index in range(config.num_layers)
+        )
 
     def __iter__(self):
         """Expose checkpoint-nested layers to the layerwise offload backends."""
@@ -695,7 +702,7 @@ class Magi2PreviewTransformer(nn.Module):
         self.config.validate()
         self.pre_adapter = Magi2PreAdapter(self.config)
         self.post_adapter = Magi2PostAdapter(self.config)
-        self.block = Magi2TransformerBlock(self.config)
+        self.block = Magi2TransformerBlock(self.config, prefix="block")
         # SP doubles as MAGI's MoE-head parallel axis. These modules therefore
         # contain different checkpoint slices on each SP rank and must remain
         # rank-local while HSDP shards the replicated parameters around them.

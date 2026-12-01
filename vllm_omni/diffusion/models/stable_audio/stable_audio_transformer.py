@@ -181,6 +181,7 @@ class StableAudioSelfAttention(nn.Module):
         num_key_value_attention_heads: int,
         attention_head_dim: int,
         dropout: float = 0.0,
+        prefix: str = "",
     ):
         super().__init__()
 
@@ -209,6 +210,7 @@ class StableAudioSelfAttention(nn.Module):
             softmax_scale=1.0 / (attention_head_dim**0.5),
             causal=False,
             num_kv_heads=num_attention_heads,  # Same as query heads
+            prefix=prefix,
         )
 
     def forward(
@@ -265,6 +267,7 @@ class StableAudioCrossAttention(nn.Module):
         attention_head_dim: int,
         cross_attention_dim: int,
         dropout: float = 0.0,
+        prefix: str = "",
     ):
         super().__init__()
 
@@ -300,6 +303,7 @@ class StableAudioCrossAttention(nn.Module):
             num_kv_heads=num_key_value_attention_heads,
             computation="cross",
             qkv_layout="BSND",
+            prefix=prefix,
             cross_parallel_layout="local_q_replicated_kv",
             skip_sequence_parallel=True,
         )
@@ -384,6 +388,7 @@ class StableAudioDiTBlock(nn.Module):
         attention_head_dim: int,
         cross_attention_dim: int,
         ff_mult: int = 4,
+        prefix: str = "",
     ):
         super().__init__()
 
@@ -394,6 +399,7 @@ class StableAudioDiTBlock(nn.Module):
             num_attention_heads=num_attention_heads,
             num_key_value_attention_heads=num_key_value_attention_heads,
             attention_head_dim=attention_head_dim,
+            prefix=f"{prefix}.attn1" if prefix else "attn1",
         )
 
         # Cross-attention with layer norm
@@ -404,6 +410,7 @@ class StableAudioDiTBlock(nn.Module):
             num_key_value_attention_heads=num_key_value_attention_heads,
             attention_head_dim=attention_head_dim,
             cross_attention_dim=cross_attention_dim,
+            prefix=f"{prefix}.attn2" if prefix else "attn2",
         )
 
         # Feed-forward with SwiGLU activation
@@ -562,8 +569,9 @@ class StableAudioDiTModel(nn.Module):
                     num_key_value_attention_heads=num_key_value_attention_heads,
                     attention_head_dim=attention_head_dim,
                     cross_attention_dim=cross_attention_dim,
+                    prefix=f"transformer_blocks.{i}",
                 )
-                for _ in range(num_layers)
+                for i in range(num_layers)
             ]
         )
 

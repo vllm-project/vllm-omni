@@ -402,6 +402,7 @@ class Attention(nn.Module):
         enable_bsa: bool = False,
         bsa_params: dict | None = None,
         cp_split_hw: tuple[int, int] | list[int] | None = None,
+        prefix: str = "",
     ) -> None:
         super().__init__()
         if dim % num_heads != 0:
@@ -430,6 +431,7 @@ class Attention(nn.Module):
             role="longcat_video_avatar.self",
             role_category="self",
             qkv_layout="BSND",
+            prefix=prefix,
         )
 
     def _process_attn(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
@@ -624,6 +626,7 @@ class MultiHeadCrossAttention(nn.Module):
         enable_flashattn3: bool = False,
         enable_flashattn2: bool = False,
         enable_xformers: bool = False,
+        prefix: str = "",
     ):
         super().__init__()
         if dim % num_heads != 0:
@@ -648,6 +651,7 @@ class MultiHeadCrossAttention(nn.Module):
             role="longcat_video_avatar.cross",
             role_category="cross",
             qkv_layout="BSND",
+            prefix=prefix,
             skip_sequence_parallel=True,
             disable_kv_quant=True,
         )
@@ -775,6 +779,7 @@ class SingleStreamAudioAttention(nn.Module):
         enable_flashattn3: bool = False,
         enable_flashattn2: bool = False,
         enable_xformers: bool = False,
+        prefix: str = "",
     ) -> None:
         super().__init__()
         if dim % num_heads != 0:
@@ -812,6 +817,7 @@ class SingleStreamAudioAttention(nn.Module):
             role="longcat_video.avatar_audio",
             role_category="cross",
             qkv_layout="BSND",
+            prefix=prefix,
             skip_sequence_parallel=True,
             disable_kv_quant=True,
         )
@@ -1156,6 +1162,7 @@ class LongCatAvatarSingleStreamBlock(nn.Module):
         audio_prenorm: bool = True,
         class_range: int = 24,
         class_interval: int = 4,
+        prefix: str = "",
     ):
         super().__init__()
         self.hidden_size = hidden_size
@@ -1182,6 +1189,7 @@ class LongCatAvatarSingleStreamBlock(nn.Module):
             enable_bsa=enable_bsa,
             bsa_params=bsa_params,
             cp_split_hw=cp_split_hw,
+            prefix=f"{prefix}.attn" if prefix else "attn",
         )
         self.cross_attn = MultiHeadCrossAttention(
             dim=hidden_size,
@@ -1189,6 +1197,7 @@ class LongCatAvatarSingleStreamBlock(nn.Module):
             enable_flashattn3=enable_flashattn3,
             enable_flashattn2=enable_flashattn2,
             enable_xformers=enable_xformers,
+            prefix=f"{prefix}.cross_attn" if prefix else "cross_attn",
         )
         self.audio_cross_attn = SingleStreamAudioAttention(
             dim=hidden_size,
@@ -1202,6 +1211,7 @@ class LongCatAvatarSingleStreamBlock(nn.Module):
             enable_flashattn3=enable_flashattn3,
             enable_flashattn2=enable_flashattn2,
             enable_xformers=enable_xformers,
+            prefix=f"{prefix}.audio_cross_attn" if prefix else "audio_cross_attn",
         )
         self.ffn = FeedForwardSwiGLU(dim=hidden_size, hidden_dim=int(hidden_size * mlp_ratio))
 
@@ -1408,8 +1418,9 @@ class LongCatVideoAvatarTransformer3DModel(nn.Module):
                     audio_prenorm=audio_prenorm,
                     class_range=class_range,
                     class_interval=class_interval,
+                    prefix=f"blocks.{i}",
                 )
-                for _ in range(depth)
+                for i in range(depth)
             ]
         )
         self.audio_proj = AudioProjModel(
