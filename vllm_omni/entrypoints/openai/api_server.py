@@ -1681,6 +1681,8 @@ async def create_batch_chat_completion(request: BatchChatCompletionRequest, raw_
         result = await handler.create_batch_chat_completion(request, raw_request)
     except (EngineGenerateError, EngineDeadError) as exc:
         return _create_engine_error_json_response(raw_request, exc)
+    except VLLMValidationError as exc:
+        return _error_response_to_json_response(create_error_response(exc))
     except Exception as e:
         logger.exception("Batched chat completion failed: %s", e)
         raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=str(e)) from e
