@@ -200,7 +200,7 @@ inference on four gfx950 GPUs. H3 verifies the two segment boundaries before
 passing them to attention. After strict Ulysses redistribution, the model
 adapter supplies the Q/K/V strides expected by the specialized kernel.
 Unsupported layouts use the selected FlashAttention implementation. See the
-[four-GPU ROCm recipe](../../../recipes/MiniMaxAI/MiniMax-H3.md#experimental-bf16-dense-attention-on-gfx950)
+[four-GPU ROCm recipe](gh-file:recipes/MiniMaxAI/MiniMax-H3.md#experimental-bf16-dense-attention-on-gfx950)
 for the opt-in setting and supported geometry.
 
 ## CosyVoice3 Ascend graph region
