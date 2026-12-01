@@ -38,6 +38,7 @@ from vllm_omni.diffusion.cache.teacache.extractors import (
     extract_mammoth_moda2_context,
     extract_ming_image_context,
     extract_minimax_h3_context,
+    extract_qwen_context,
     extract_zimage_context,
 )
 from vllm_omni.diffusion.cache.teacache.hook import apply_teacache_hook
@@ -66,6 +67,37 @@ def setup_tp_group():
             mock_tp_group.rank_in_group = 0
             mock_get_tp_group.return_value = mock_tp_group
             yield
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("batch", [1, 2])
+def test_qwen_edit_teacache_uses_per_token_modulation(batch):
+    from vllm_omni.diffusion.layers.adalayernorm import AdaLayerNorm
+    from vllm_omni.diffusion.models.qwen_image.qwen_image_transformer import (
+        ModulateIndexPrepare,
+        QwenImageTransformerBlock,
+    )
+
+    block = QwenImageTransformerBlock.__new__(QwenImageTransformerBlock)
+    nn.Module.__init__(block)
+    block.img_mod = nn.Linear(1, 6, bias=False)
+    with torch.no_grad():
+        block.img_mod.weight.zero_()
+        block.img_mod.weight[0] = 1
+    block.img_norm1 = AdaLayerNorm(1)
+    model = SimpleNamespace(
+        transformer_blocks=[block],
+        image_rope_prepare=lambda x, *_: (x, None, None),
+        modulate_index_prepare=ModulateIndexPrepare(zero_cond_t=True),
+        txt_norm=nn.Identity(),
+        txt_in=nn.Identity(),
+        time_text_embed=lambda time, *_: time[:, None],
+    )
+    time = torch.arange(1, batch + 1, dtype=torch.float)
+    x = torch.zeros(batch, 3, 1)
+    ctx = extract_qwen_context(model, x, x, None, time, [[(1, 1, 2), (1, 1, 1)]], [3] * batch)
+    expected = torch.stack((time, time, torch.zeros_like(time)), dim=1).unsqueeze(-1)
+    torch.testing.assert_close(ctx.modulated_input, expected)
 
 
 @pytest.mark.cpu
