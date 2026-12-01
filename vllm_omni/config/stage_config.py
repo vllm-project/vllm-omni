@@ -70,11 +70,19 @@ def on_streaming_updates(
     return mark
 
 
+def _warn_retired_model_runner(location: str) -> None:
+    logger.warning_once(
+        "Ignoring the retired `model_runner` setting in %s; LLM stages always use Model Runner V2.",
+        location,
+    )
+
+
 def _normalize_stage_engine_fields(stage: StageDeployConfig) -> None:
     """Normalize stage engine arguments after parsing YAML or platform overrides."""
     # Older deploy files may put the retired selector among flat or nested
     # stage arguments. Never forward it to the engine.
-    stage.engine_extras.pop("model_runner", None)
+    if stage.engine_extras.pop("model_runner", None) is not None:
+        _warn_retired_model_runner(f"stage {stage.stage_id}")
     kernels = {
         name: getattr(stage, name) for name in ("moe_backend", "linear_backend") if getattr(stage, name) is not None
     }
@@ -1227,6 +1235,8 @@ def load_deploy_config(path: str | Path) -> DeployConfig:
     if not isinstance(speech_cache, dict):
         raise ValueError("speech_cache must be a mapping")
     stages = [_parse_stage_deploy(s) for s in raw_dict.get("stages", [])]
+    if "model_runner" in raw_dict:
+        _warn_retired_model_runner(f"deploy config {path}")
 
     if not isinstance(raw_dict.get("cuda_mps", False), bool):
         raise ValueError("cuda_mps must be a boolean")
@@ -1348,6 +1358,8 @@ def _apply_platform_overrides(
         if not isinstance(cuda_mps, bool):
             raise ValueError("platform cuda_mps must be a boolean")
         deploy.cuda_mps = cuda_mps
+    if platform_section is not None and "model_runner" in platform_section:
+        _warn_retired_model_runner(f"platforms.{platform}")
     platform_stages = platform_section.get("stages", []) if platform_section else []
     base_by_id = {s.stage_id: s for s in deploy.stages}
 

@@ -17,7 +17,7 @@ from typing import Any
 import transformers
 from transformers import AutoConfig, PretrainedConfig
 
-__all__ = ["HiggsAudioV3Config", "HiggsMrv2Options"]
+__all__ = ["HiggsAudioV3Config", "HiggsAudioOptions"]
 
 
 _QWEN3_ROPE_THETA = 1_000_000
@@ -26,23 +26,23 @@ _REQUIRED_SPECIALS = ("<|tts|>", "<|text|>", "<|audio|>")
 
 
 @dataclass(frozen=True)
-class HiggsMrv2Options:
-    """Resolved MRV2 feature switches (see ``HiggsAudioV3Config.resolve_mrv2_defaults``)."""
+class HiggsAudioOptions:
+    """Resolved Higgs audio feature switches (see ``HiggsAudioV3Config.resolve_audio_options``)."""
 
     audio_async_prompt_mode: bool
     audio_async_payload: bool
-    audio_mrv2_static_inputs: bool
-    audio_mrv2_slot_parameters: bool
-    audio_mrv2_direct_payload: bool
-    audio_mrv2_sample_graph_buckets: bool
-    audio_mrv2_async_state_indices: bool
-    audio_mrv2_fused_state: bool
+    audio_static_inputs: bool
+    audio_slot_parameters: bool
+    audio_direct_payload: bool
+    audio_sample_graph_buckets: bool
+    audio_async_state_indices: bool
+    audio_fused_state: bool
 
 
-# Tri-state config fields resolved by ``resolve_mrv2_defaults``.
-_MRV2_FLAG_FIELDS = tuple(HiggsMrv2Options.__dataclass_fields__)
-# explicit False under v2 raises instead of silently degrading the sampler.
-_MRV2_STRUCTURAL_FLAGS = frozenset({"audio_async_payload", "audio_async_prompt_mode"})
+# Tri-state config fields resolved by ``resolve_audio_options``.
+_AUDIO_OPTION_FIELDS = tuple(HiggsAudioOptions.__dataclass_fields__)
+# An explicit False raises instead of silently degrading the sampler.
+_REQUIRED_AUDIO_OPTIONS = frozenset({"audio_async_payload", "audio_async_prompt_mode"})
 
 
 def _build_text_config(raw: Any) -> PretrainedConfig:
@@ -170,7 +170,7 @@ class HiggsAudioV3Config(PretrainedConfig):
         self.enable_mlp_cudagraph = bool(enable_mlp_cudagraph)
         self.audio_full_sample_graph = audio_full_sample_graph
         self.codec_cuda_graph = codec_cuda_graph
-        # Unset MRV2 options default to enabled at model initialization.
+        # Unset audio options default to enabled at model initialization.
         self.audio_async_prompt_mode = audio_async_prompt_mode
         self.audio_async_payload = audio_async_payload
         self.audio_static_inputs = audio_static_inputs
@@ -193,15 +193,15 @@ class HiggsAudioV3Config(PretrainedConfig):
             True if self.codec_cuda_graph is None else self.codec_cuda_graph,
         )
 
-    def resolve_mrv2_defaults(self) -> HiggsMrv2Options:
+    def resolve_audio_options(self) -> HiggsAudioOptions:
         """Enable unspecified options and validate the sampler's required features."""
         resolved: dict[str, bool] = {}
-        for name in _MRV2_FLAG_FIELDS:
+        for name in _AUDIO_OPTION_FIELDS:
             explicit = getattr(self, name)
-            if explicit is False and name in _MRV2_STRUCTURAL_FLAGS:
+            if explicit is False and name in _REQUIRED_AUDIO_OPTIONS:
                 raise ValueError(f"{name} cannot be disabled: the Higgs v3 sampler requires it")
             resolved[name] = True if explicit is None else bool(explicit)
-        return HiggsMrv2Options(**resolved)
+        return HiggsAudioOptions(**resolved)
 
     @classmethod
     def from_pretrained(cls, pretrained_model_name_or_path: str, **kwargs: Any) -> HiggsAudioV3Config:

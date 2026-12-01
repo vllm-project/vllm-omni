@@ -70,18 +70,18 @@ class TestHiggsAudioV3Config:
         )
 
         config = HiggsAudioV3Config()
-        v2 = config.resolve_mrv2_defaults()
+        v2 = config.resolve_audio_options()
         assert all(
             getattr(v2, name) is True
             for name in (
                 "audio_async_prompt_mode",
                 "audio_async_payload",
-                "audio_mrv2_static_inputs",
-                "audio_mrv2_slot_parameters",
-                "audio_mrv2_direct_payload",
-                "audio_mrv2_sample_graph_buckets",
-                "audio_mrv2_async_state_indices",
-                "audio_mrv2_fused_state",
+                "audio_static_inputs",
+                "audio_slot_parameters",
+                "audio_direct_payload",
+                "audio_sample_graph_buckets",
+                "audio_async_state_indices",
+                "audio_fused_state",
             )
         )
 
@@ -93,7 +93,7 @@ class TestHiggsAudioV3Config:
         for name in ("audio_async_payload", "audio_async_prompt_mode"):
             config = HiggsAudioV3Config(**{name: False})
             with pytest.raises(ValueError, match=name):
-                config.resolve_mrv2_defaults()
+                config.resolve_audio_options()
 
     def test_mrv2_non_structural_flags_overridable(self):
         from vllm_omni.transformers_utils.configs.higgs_audio_v3 import (
@@ -101,9 +101,11 @@ class TestHiggsAudioV3Config:
         )
 
         config = HiggsAudioV3Config(audio_mrv2_static_inputs=False)
-        v2 = config.resolve_mrv2_defaults()
-        assert v2.audio_mrv2_static_inputs is False
+        v2 = config.resolve_audio_options()
+        assert v2.audio_static_inputs is False
         assert v2.audio_async_payload is True
+        canonical = HiggsAudioV3Config(audio_static_inputs=False).resolve_audio_options()
+        assert canonical.audio_static_inputs is False
 
     def test_custom_audio_encoder_config(self):
         from vllm_omni.transformers_utils.configs.higgs_audio_v3 import (

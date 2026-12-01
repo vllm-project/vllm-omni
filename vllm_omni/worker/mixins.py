@@ -5,8 +5,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from vllm.logger import init_logger
+
 if TYPE_CHECKING:
     from vllm.config import ParallelConfig
+
+logger = init_logger(__name__)
 
 
 class OmniWorkerMixin:
@@ -34,6 +38,10 @@ class OmniWorkerMixin:
             # taken before preflight retired this copy of the codec.
             model.retired_weight_names = {f"first_frame_decoder.{name}" for name, _ in decoder.named_parameters()}
             model.first_frame_decoder = None
+            logger.warning(
+                "Disabled Talker first-frame delivery for a weight change; the Code2Wav stage renders "
+                "all audio until the stage restarts."
+            )
         return True
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:

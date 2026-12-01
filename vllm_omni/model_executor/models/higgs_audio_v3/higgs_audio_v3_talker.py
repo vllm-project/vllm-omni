@@ -241,9 +241,9 @@ class HiggsAudioV3TalkerForConditionalGeneration(nn.Module):
             self.config = hf_config
         else:
             self.config = HiggsAudioV3Config(**hf_config.to_dict())
-        self.mrv2_options = self.config.resolve_mrv2_defaults()
+        self.audio_options = self.config.resolve_audio_options()
         self._sample_graph_enabled, _ = self.config.resolve_graph_defaults()
-        self.use_async_omni_output = self.mrv2_options.audio_async_payload
+        self.use_async_omni_output = self.audio_options.audio_async_payload
         self.supports_async_whole_payload = self.use_async_omni_output
         if self.use_async_omni_output and not vllm_config.scheduler_config.async_scheduling:
             raise ValueError(
@@ -483,7 +483,7 @@ class HiggsAudioV3TalkerForConditionalGeneration(nn.Module):
     ) -> None:
         """Update per-step metadata before runner forward or CUDA graph replay."""
         _ = positions, inputs_embeds
-        self._step_audio_mode_rows = audio_prompt_mode_rows if self.mrv2_options.audio_async_prompt_mode else 0
+        self._step_audio_mode_rows = audio_prompt_mode_rows if self.audio_options.audio_async_prompt_mode else 0
         self._step_audio_tail_rows = 0
         if cpu_input_tail_ids:
             self._resolve_token_ids()
@@ -540,7 +540,7 @@ class HiggsAudioV3TalkerForConditionalGeneration(nn.Module):
         # A fresh pinned allocation is owned by PyTorch's host allocator until
         # its asynchronous copy completes; never overwrite a shared CPU staging
         # buffer while the previous decode step may still be reading it.
-        if device.type == "cuda" and self.mrv2_options.audio_mrv2_async_state_indices:
+        if device.type == "cuda" and self.audio_options.audio_async_state_indices:
             return torch.tensor(rows, dtype=torch.long, pin_memory=True).to(device, non_blocking=True)
         return torch.tensor(rows, dtype=torch.long, device=device)
 
@@ -551,7 +551,7 @@ class HiggsAudioV3TalkerForConditionalGeneration(nn.Module):
 
         if (
             device.type == "cuda"
-            and self.mrv2_options.audio_mrv2_fused_state
+            and self.audio_options.audio_fused_state
             and (previous_req_ids != req_ids or any(r not in self._state_pool_indices for r in req_ids))
         ):
             from .audio_state_kernels import sync_state

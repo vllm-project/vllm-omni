@@ -157,7 +157,7 @@ def test_higgs_default_profile_enables_mrv2_async_audio_payload() -> None:
     stage = deploy.stages[0]
 
     assert stage.async_scheduling is True
-    options = HiggsAudioV3Config(**stage.engine_extras.get("hf_overrides", {})).resolve_mrv2_defaults()
+    options = HiggsAudioV3Config(**stage.engine_extras.get("hf_overrides", {})).resolve_audio_options()
     assert options.audio_async_prompt_mode is True
     assert options.audio_async_payload is True
 
@@ -1558,8 +1558,15 @@ def test_legacy_runner_pins_resolve_to_v2(tmp_path, runner, section, monkeypatch
     path.write_text(base + section.replace("RUNNER", runner))
 
     monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    from vllm_omni.config import stage_config as stage_config_module
+
+    warnings_seen: list[str] = []
+    monkeypatch.setattr(
+        stage_config_module.logger, "warning_once", lambda msg, *args, **_: warnings_seen.append(msg % args)
+    )
     pipeline = _resolve_pipeline_or_skip("qwen3_tts")
     stages = merge_pipeline_deploy(pipeline, load_deploy_config(path))
+    assert any("retired `model_runner`" in message for message in warnings_seen)
     assert all(stage.yaml_engine_args["use_v2_model_runner"] for stage in stages)
     assert all("model_runner" not in stage.yaml_engine_args for stage in stages)
     config = VllmOmniConfig.from_pipeline_config(pipeline, deploy_config_path=str(path))
