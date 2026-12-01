@@ -25,6 +25,10 @@ class SchedulingMetadataUpdate:
     duplex_perf_chunk: tuple[int, int] | None = None
     segment_finished: bool = False
     replace_prompt: bool = False
+    # Async-chunk AR receive: the upstream request finished before it produced
+    # any input for this stage (its first chunk is a finish-only marker), so
+    # this request has nothing to run.
+    terminal_without_input: bool = False
 
 
 @dataclass
