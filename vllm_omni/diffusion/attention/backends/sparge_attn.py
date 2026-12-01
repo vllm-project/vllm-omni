@@ -93,6 +93,14 @@ def _validate_cuda_arch_support() -> None:
         raise ImportError(_MISSING_SPAS_CUDA) from exc
     if not hasattr(_qattn, _SM90_SPARSE_ENTRY_POINT):
         raise ImportError(_MISSING_SM90_KERNEL)
+    # The #127 fix only adds a barrier inside the kernel, so patched and
+    # unpatched builds export the same entry point and cannot be told apart at
+    # runtime. Warn instead of pretending the check covers it.
+    logger.warning_once(
+        "SPARGE_ATTN on SM90 requires a SpargeAttn build with the deadlock fix from "
+        "thu-ml/SpargeAttn#127 (__syncthreads() before the V load); vLLM-Omni cannot "
+        "detect whether the installed build includes it."
+    )
 
 
 if not hasattr(torch.ops.vllm_omni, "sparge_attention"):
@@ -161,6 +169,16 @@ if not hasattr(torch.ops.vllm_omni, "sparge_attention_cuda"):
         kernel = _load_spas_cuda_kernel()
         if kernel is None:
             raise ImportError(_MISSING_SPAS_CUDA)
+        # SpargeAttn launches its CUDA kernels on the legacy default stream, not
+        # on PyTorch's current stream (upstream qk_int_sv_f8_cuda_sm90.cuh: kernel<<<...>>>
+        # without a stream argument). Order side-stream callers around it so input
+        # preparation and output reads cannot race the launch.
+        current = default = None
+        if query.is_cuda:
+            current = torch.cuda.current_stream(query.device)
+            default = torch.cuda.default_stream(query.device)
+            if current != default:
+                default.wait_stream(current)
         output = kernel(
             query,
             key,
@@ -171,6 +189,8 @@ if not hasattr(torch.ops.vllm_omni, "sparge_attention_cuda"):
             topk=topk,
             tensor_layout="NHD",
         )
+        if current is not None and current != default:
+            current.wait_stream(default)
         return output.contiguous()
 
     @_sparge_attention_cuda_op.register_fake
@@ -526,6 +546,15 @@ class SpargeAttentionImpl(AttentionImpl):
                 "SPARGE_ATTN: the CUDA SpargeAttn kernel selects KV blocks with is_causal but does "
                 "not mask future tokens inside a block; select a causal-capable backend."
             )
+        for name, tensor in (("query", query), ("key", key), ("value", value)):
+            if tensor.dtype not in _SUPPORTED_DTYPES:
+                supported = [str(dtype).removeprefix("torch.") for dtype in _SUPPORTED_DTYPES]
+                raise ValueError(
+                    f"SPARGE_ATTN: {name} dtype must be one of {supported}, got {tensor.dtype}; "
+                    "SpargeAttn would silently downcast it."
+                )
+        if query.dtype != key.dtype or query.dtype != value.dtype:
+            raise ValueError("SPARGE_ATTN: query, key, and value dtypes must match.")
         if query.shape[2] != key.shape[2]:
             raise NotImplementedError(
                 "SPARGE_ATTN: the CUDA SpargeAttn kernel requires equal query and KV head counts; "

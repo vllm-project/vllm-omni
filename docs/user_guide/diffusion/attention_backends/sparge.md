@@ -158,7 +158,13 @@ print(_qattn.qk_int8_sv_f8_accum_f32_block_sparse_attn_inst_buf_fuse_v_scale_wit
 
 vLLM-Omni checks this entry point during backend selection on SM90, so an
 importable but SM80/89-only build fails with a rebuild hint instead of failing
-at the first sparse call.
+at the first sparse call. The entry point exists in patched and unpatched
+builds alike, so the check cannot tell whether the #127 fix is present; the
+backend logs a warning on SM90 and the patch above stays a hard requirement.
+
+The SM90 kernels launch on CUDA's legacy default stream. vLLM-Omni orders
+side-stream callers around that launch, but CUDA graph capture of these calls
+is not supported until the upstream launch takes PyTorch's current stream.
 
 Select it globally:
 

@@ -514,3 +514,20 @@ def test_cuda_short_query_compiles_fullgraph(cuda_platform):
 @pytest.mark.parametrize("q_heads,kv_heads,expected", [(8, 8, True), (8, 2, False), (8, 40, False), (8, 3, False)])
 def test_cross_head_geometry_on_cuda(q_heads, kv_heads, expected, cuda_platform):
     assert SpargeAttentionBackend.supports_cross_head_geometry(q_heads, kv_heads) is expected
+
+
+def test_cuda_float32_input_is_rejected(fake_spas_cuda):
+    impl = SpargeAttentionImpl(4, 128, 0.125)
+    query = torch.randn(1, 256, 4, 128, dtype=torch.float32)
+    with pytest.raises(ValueError, match="dtype must be one of"):
+        impl.forward_cuda(query, query, query)
+    assert fake_spas_cuda == []
+
+
+def test_cuda_mismatched_dtypes_are_rejected(fake_spas_cuda):
+    impl = SpargeAttentionImpl(4, 128, 0.125)
+    query = torch.randn(1, 256, 4, 128, dtype=torch.bfloat16)
+    value = torch.randn(1, 256, 4, 128, dtype=torch.float16)
+    with pytest.raises(ValueError, match="dtypes must match"):
+        impl.forward_cuda(query, query, value)
+    assert fake_spas_cuda == []
