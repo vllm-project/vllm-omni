@@ -8,14 +8,15 @@
 
 ## HunyuanImage-3.0
 
-Use `vllm_omni/deploy/hunyuan_image_3_moe_pd.yaml` for AR prefill (P, stage 0),
-AR decode (D, stage 1), and DiT (stage 2). The NPU layout uses four devices per
-stage: 0–3, 4–7, and 8–11. P and D use MooncakeConnector for prompt KV transfer;
-D and DiT use SharedMemoryConnector on the same host. A shared-memory-only
-variant (no Mooncake master/service required), which is the primary template
-shipped with this change, is `vllm_omni/deploy/hunyuan_image_3_moe_pd_mc.yaml`.
-The non-PD counterpart is
-`vllm_omni/deploy/hunyuan_image_3_moe.yaml`.
+Use `vllm_omni/deploy/pd_greedy_mc.yaml` for the PD deployment (AR prefill P,
+stage 0; AR decode D, stage 1; DiT, stage 2), and
+`vllm_omni/deploy/pd_random_mc.yaml` for the fixed-seed random-mode variant
+(temperature=1.0, seed=43). The NPU layout uses four devices per stage:
+4-7, 8-11, and 12-15. P and D transfer the prompt KV over MooncakeStoreConnector
+(single-host master at 127.0.0.1:50051); D and DiT use SharedMemoryConnector on
+the same host. The non-PD counterpart is `vllm_omni/deploy/nonpd_greedy.yaml`
+(plus `nonpd_random.yaml`, and the performance variants
+`pd_perf_c32.yaml` / `nonpd_perf_c32.yaml`).
 
 The decode configuration enables `extra_args.pd_resume_from_prefill`. P samples
 the first output token with the logical generation parameters, then stops at a
