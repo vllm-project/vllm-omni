@@ -1,94 +1,55 @@
 steps:
-  - group: "MiniMax-H3 NPU recipe performance"
+  - group: "MiniMax-H3 four-card long-video Ref2VA reruns"
     depends_on: upload-ready-pipeline
     steps:
-      - label: "MiniMax-H3 performance · A2 4 cards"
-        key: ready-h3-perf-a2-4
+      - label: "MiniMax-H3 · A2 four-card lossless Ref2VA long video 768p"
+        key: ready-h3-rerun-a2-4-768p
         depends_on: [upload-ready-pipeline, image-build-a2]
         mirror_hardwares: a2b3_npu_4
-        timeout_in_minutes: 480
+        timeout_in_minutes: 240
         artifact_paths:
           - "h3-npu-perf/*.json"
         env:
           VLLM_TARGET_DEVICE: npu
+          H3_PERF_REFERENCE: long-video
+          H3_PERF_HEIGHT: "768"
         commands:
           - npu-smi info
           - >-
             pytest -s -v tests/e2e/online_serving/minimax_h3/test_minimax_h3_npu_recipe_perf.py
-            -m 'core_model and npu and A2 and cards_4' --run-level core_model
-      - label: "MiniMax-H3 performance · A2 8 cards"
-        key: ready-h3-perf-a2-8
-        depends_on: [upload-ready-pipeline, image-build-a2]
-        mirror_hardwares: a2b3_npu_8
-        timeout_in_minutes: 480
-        artifact_paths:
-          - "h3-npu-perf/*.json"
-        env:
-          VLLM_TARGET_DEVICE: npu
-        commands:
-          - npu-smi info
-          - >-
-            pytest -s -v tests/e2e/online_serving/minimax_h3/test_minimax_h3_npu_recipe_perf.py
-            -m 'core_model and npu and A2 and cards_8' --run-level core_model
-      - label: "MiniMax-H3 performance · A3 4 cards"
-        key: ready-h3-perf-a3-4
+            -m 'core_model and npu and A2 and cards_4'
+            -k 'lossless and ref2va' --run-level core_model
+      - label: "MiniMax-H3 · A3 four-card lossless Ref2VA long video 480p"
+        key: ready-h3-rerun-a3-4-480p
         depends_on: [upload-ready-pipeline, image-build-a3]
         mirror_hardwares: a3_npu_4
-        timeout_in_minutes: 480
+        timeout_in_minutes: 240
         artifact_paths:
           - "h3-npu-perf/*.json"
         env:
           VLLM_TARGET_DEVICE: npu
+          H3_PERF_REFERENCE: long-video
+          H3_PERF_HEIGHT: "480"
         commands:
           - npu-smi info
           - >-
             pytest -s -v tests/e2e/online_serving/minimax_h3/test_minimax_h3_npu_recipe_perf.py
-            -m 'core_model and npu and A3 and cards_4' --run-level core_model
-      - label: "MiniMax-H3 performance · A3 8 cards"
-        key: ready-h3-perf-a3-8
+            -m 'core_model and npu and A3 and cards_4'
+            -k 'lossless and ref2va' --run-level core_model
+      - label: "MiniMax-H3 · A3 four-card lossless Ref2VA long video 768p"
+        key: ready-h3-rerun-a3-4-768p
         depends_on: [upload-ready-pipeline, image-build-a3]
-        mirror_hardwares: a3_npu_8
-        timeout_in_minutes: 480
+        mirror_hardwares: a3_npu_4
+        timeout_in_minutes: 240
         artifact_paths:
           - "h3-npu-perf/*.json"
         env:
           VLLM_TARGET_DEVICE: npu
+          H3_PERF_REFERENCE: long-video
+          H3_PERF_HEIGHT: "768"
         commands:
           - npu-smi info
           - >-
             pytest -s -v tests/e2e/online_serving/minimax_h3/test_minimax_h3_npu_recipe_perf.py
-            -m 'core_model and npu and A3 and cards_8' --run-level core_model
-      - label: "MiniMax-H3 performance · A5 4 cards"
-        key: ready-h3-perf-a5-4
-        depends_on: [upload-ready-pipeline, image-build-a5]
-        mirror_hardwares: a5_npu_4
-        timeout_in_minutes: 480
-        artifact_paths:
-          - "h3-npu-perf/*.json"
-        env:
-          VLLM_TARGET_DEVICE: npu
-        commands:
-          - npu-smi info
-          - |
-            bash -se <<'BASH'
-            source /usr/local/Ascend/ascend-toolkit/set_env.sh
-            exec pytest -s -v tests/e2e/online_serving/minimax_h3/test_minimax_h3_npu_recipe_perf.py \
-              -m 'core_model and npu and A5 and cards_4' --run-level core_model
-            BASH
-      - label: "MiniMax-H3 performance · A5 8 cards"
-        key: ready-h3-perf-a5-8
-        depends_on: [upload-ready-pipeline, image-build-a5]
-        mirror_hardwares: a5_npu_8
-        timeout_in_minutes: 480
-        artifact_paths:
-          - "h3-npu-perf/*.json"
-        env:
-          VLLM_TARGET_DEVICE: npu
-        commands:
-          - npu-smi info
-          - |
-            bash -se <<'BASH'
-            source /usr/local/Ascend/ascend-toolkit/set_env.sh
-            exec pytest -s -v tests/e2e/online_serving/minimax_h3/test_minimax_h3_npu_recipe_perf.py \
-              -m 'core_model and npu and A5 and cards_8' --run-level core_model
-            BASH
+            -m 'core_model and npu and A3 and cards_4'
+            -k 'lossless and ref2va' --run-level core_model

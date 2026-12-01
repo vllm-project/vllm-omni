@@ -166,6 +166,15 @@ def test_minimax_h3_npu_recipe_perf(chip, cards, task, mode, request):
         family = "fl2v" if task == "t2va" else "ref2v"
         adapter = f"minimax_h3_{family}_turbo_8step_v1.0_768p_bf16.safetensors"
     references = (None,) if task == "t2va" else ("single-image", "five-images", "long-video")
+    selected_reference = os.environ.get("H3_PERF_REFERENCE")
+    selected_height = os.environ.get("H3_PERF_HEIGHT")
+    cases = [
+        (reference, (width, height))
+        for reference, (width, height) in itertools.product(references, SIZES)
+        if (not selected_reference or reference == selected_reference)
+        and (not selected_height or str(height) == selected_height)
+    ]
+    assert cases, "No H3 benchmark cases matched the requested reference and output height"
     failures = []
     with ExitStack() as stack:
         client, lora_path, startup_error = None, None, None
@@ -178,7 +187,7 @@ def test_minimax_h3_npu_recipe_perf(chip, cards, task, mode, request):
             client = SimpleNamespace(base_url=f"http://{server.host}:{server.port}")
         except Exception as exc:
             startup_error = exc
-        for reference, (width, height) in itertools.product(references, SIZES):
+        for reference, (width, height) in cases:
             try:
                 run_case(
                     request,
