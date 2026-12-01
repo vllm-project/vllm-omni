@@ -150,14 +150,18 @@ def test_hunyuan_ar_platform_runner_defaults(platform, deploy_name, pipeline_key
 
 
 def test_higgs_default_profile_enables_mrv2_async_audio_payload() -> None:
+    from vllm_omni.config.stage_config import resolve_stage_model_runner
+    from vllm_omni.transformers_utils.configs import HiggsAudioV3Config
+
     deploy = load_deploy_config(_DEPLOY_DIR / "higgs_multimodal_qwen3.yaml")
     stage = deploy.stages[0]
 
     assert stage.async_scheduling is True
-    assert stage.engine_extras["hf_overrides"] == {
-        "audio_async_prompt_mode": True,
-        "audio_async_payload": True,
-    }
+    options = HiggsAudioV3Config(**stage.engine_extras.get("hf_overrides", {})).resolve_mrv2_defaults(
+        use_v2_model_runner=resolve_stage_model_runner(deploy, stage) == "v2"
+    )
+    assert options.audio_async_prompt_mode is True
+    assert options.audio_async_payload is True
 
 
 @pytest.mark.parametrize("pending", [False, True])
@@ -1279,6 +1283,34 @@ def test_diffusion_ingress_defers_defaults(monkeypatch):
     ) == {"dtype": None, "cache_backend": None}
 
 
+def test_diffusion_ingress_validator_reads_both_public_getters(monkeypatch):
+    normalize = omni_config_module.normalize_and_validate_diffusion_engine_ingress_kwargs
+    real_allowed = omni_config_module.diffusion_ingress_allowed_fields()
+    real_stage_consumed = omni_config_module.diffusion_ingress_stage_consumed_fields()
+    assert real_stage_consumed <= real_allowed
+
+    kwargs = {"enable_sleep_mode": True, "omni_master_port": 30000}
+    assert normalize(kwargs, stage_id=0) == {"enable_sleep_mode": True}
+
+    # Validation follows the public allowlist: drop a field from it and the
+    # same input is rejected.
+    monkeypatch.setattr(
+        omni_config_module, "diffusion_ingress_allowed_fields", lambda: real_allowed - {"enable_sleep_mode"}
+    )
+    with pytest.raises(ValueError, match="enable_sleep_mode"):
+        normalize(kwargs, stage_id=0)
+
+    # The return filter follows the public stage-consumed set: a field that is
+    # still allowed but no longer stage-consumed is accepted and not returned.
+    monkeypatch.setattr(omni_config_module, "diffusion_ingress_allowed_fields", lambda: real_allowed)
+    monkeypatch.setattr(
+        omni_config_module,
+        "diffusion_ingress_stage_consumed_fields",
+        lambda: real_stage_consumed - {"enable_sleep_mode"},
+    )
+    assert normalize(kwargs, stage_id=0) == {}
+
+
 @pytest.mark.parametrize(
     ("model_type", "diffusion_stage_ids"),
     [
@@ -1857,6 +1889,7 @@ def test_sub_config_fields_match_structured_scopes():
         "generation_config",
         "override_generation_config",
         "enable_prompt_embeds",
+        "dit_load_aware_config",
         "scheduling_metadata_adapter",
         "scheduler_window_policy",
     }
@@ -1899,8 +1932,8 @@ def test_sub_config_fields_match_structured_scopes():
         "ring_degree",
         "allgather_degree",
         "ulysses_mode",
-        "ulysses_a2a_permute",
         "ulysses_overlap_chunks",
+        "ulysses_a2a_backend",
         "cfg_parallel_size",
         "vae_patch_parallel_size",
         "vae_parallel_mode",
@@ -2165,14 +2198,14 @@ def test_from_pipeline_config_derives_sequence_parallel_size_from_allgather_degr
     assert stage.parallel_config.world_size == 2
 
 
-def test_from_pipeline_config_preserves_deployed_ulysses_a2a_permute() -> None:
+def test_from_pipeline_config_preserves_deployed_ulysses_a2a_backend() -> None:
     pipeline = _resolve_pipeline_or_skip("dreamzero")
     deploy = DeployConfig(
         stages=[
             StageDeployConfig(
                 stage_id=0,
                 ulysses_degree=2,
-                ulysses_a2a_permute=True,
+                ulysses_a2a_backend="copy_engine",
             )
         ]
     )
@@ -2180,7 +2213,18 @@ def test_from_pipeline_config_preserves_deployed_ulysses_a2a_permute() -> None:
     stage = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy).stage_by_id(0)
 
     assert isinstance(stage, VllmOmniDiffusionStageConfig)
-    assert stage.parallel_config.ulysses_a2a_permute is True
+    assert stage.parallel_config.ulysses_a2a_backend == "copy_engine"
+
+
+@pytest.mark.parametrize(
+    "values, message",
+    [
+        ({"ulysses_a2a_backend": "nvshmem"}, "ulysses_a2a_backend must be one of"),
+    ],
+)
+def test_diffusion_parallel_config_rejects_invalid_ulysses_a2a_backend(values, message):
+    with pytest.raises(ValueError, match=message):
+        OmniStageDiffusionParallelConfig(ulysses_degree=2, **values)
 
 
 def test_diffusion_parallel_config_accepts_four_way_guidance_parallelism():
@@ -3113,18 +3157,6 @@ def test_diffusion_quantization_origin_survives_projection_and_transport(monkeyp
 def test_diffusion_config_entrypoints_reject_unknown_none(factory):
     with pytest.raises((ValueError, ValidationError), match="enable_sleep_mod"):
         factory(enable_sleep_mod=None)
-
-
-def test_diffusion_config_projection_rejects_unknown_none():
-    with pytest.raises(ValueError, match="enable_sleep_mod"):
-        omni_config_module._DiffusionConfigProjection.from_kwargs(enable_sleep_mod=None)
-
-
-def test_runtime_diffusion_config_rejects_unknown_none():
-    from vllm_omni.diffusion.data import OmniDiffusionConfig
-
-    with pytest.raises(ValueError, match="enable_sleep_mod"):
-        OmniDiffusionConfig.from_kwargs(enable_sleep_mod=None)
 
 
 def test_direct_diffusion_aliases_promote_none_and_reject_real_conflicts(monkeypatch):
