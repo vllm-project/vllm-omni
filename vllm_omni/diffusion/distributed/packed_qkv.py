@@ -66,9 +66,48 @@ def packed_qkv_all_to_all(
         # reshape may copy for exotic strides; the following copy remains
         # correct for those layouts as well as normal fused-QKV views.
         send[..., slot, :].copy_(tensor.reshape(batch, tokens, world_size, local_heads, width).permute(2, 0, 1, 3, 4))
+    return prepared_qkv_all_to_all(group, send, use_sync)
+
+
+def validate_prepared_qkv_wire(wire: torch.Tensor) -> None:
+    """Validate the inference-only [world,B,S_local,H_local,QKV,D] contract."""
+    if (
+        wire.ndim != 6
+        or wire.shape[0] <= 1
+        or wire.shape[-2] != 3
+        or any(size <= 0 for size in wire.shape)
+        or not wire.is_contiguous()
+        or wire.requires_grad
+    ):
+        raise ValueError("Prepared QKV requires a contiguous positive [world,B,S_local,H_local,3,D] inference tensor")
+
+
+def materialize_local_qkv(wire: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Recover logical local Q/K/V when a prepared wire cannot be consumed.
+
+    This fallback runs before scheduling, alternate communication or paged KV
+    can read the projection views that accompany the wire.
+    """
+    validate_prepared_qkv_wire(wire)
+    world, batch, tokens, local_heads, _, width = wire.shape
+    outputs = tuple(
+        wire[..., slot, :].permute(1, 2, 0, 3, 4).reshape(batch, tokens, world * local_heads, width).contiguous()
+        for slot in range(3)
+    )
+    return outputs[0], outputs[1], outputs[2]
+
+
+def prepared_qkv_all_to_all(
+    group: dist.ProcessGroup, send: torch.Tensor, use_sync: bool = False
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exchange a producer's final wire without repacking normalized Q/K/V."""
+    validate_prepared_qkv_wire(send)
+    world_size, batch, tokens, local_heads, _, width = send.shape
+    if dist.get_world_size(group) != world_size:
+        raise ValueError("Prepared QKV wire world size differs from its Ulysses process group")
     receive = torch.empty_like(send)
     dist.all_to_all_single(receive, send, group=group)
-    _synchronize(query, use_sync)
+    _synchronize(send, use_sync)
     outputs = [
         receive[..., slot, :]
         .permute(1, 0, 2, 3, 4)

@@ -219,6 +219,7 @@ include = ["vllm_omni*"]
 "vllm_omni.diffusion.models.sam3d_body.sam_licensed" = ["LICENSE", "NOTICE"]
 "vllm_omni.model_executor.models.kimi_audio" = ["NOTICE"]
 "vllm_omni.model_executor.models.ming_flash_omni" = ["data/*.json", "LICENSE.Ming", "NOTICE"]
+"vllm_omni.diffusion.models.minimax_h3" = ["rocm_kernels/*.s", "rocm_kernels/NOTICE", "rocm_kernels/README.md"]
 
 [tool.setuptools_scm]
 # no extra settings needed, presence enables setuptools-scm
@@ -345,6 +346,7 @@ markers = [
     "B200: [hardware-resource] [cuda] Tests that require B200 GPU",
     "RTX5090: [hardware-resource] [cuda] Tests that require an RTX 5090 GPU (SM120, compute capability 12.0)",
     "MI325: [hardware-resource] [rocm] Tests that require MI325 GPU (AMD/ROCm)",
+    "MI350: [hardware-resource] [rocm] Tests that require MI350 GPU (AMD/ROCm gfx950)",
     "MI300: [hardware-resource] [rocm] Tests that require MI300 GPU (AMD/ROCm)",
     "B60: [hardware-resource] [xpu] Tests that require Intel Arc Pro B60 XPU",
     "B70: [hardware-resource] [xpu] Tests that require Intel Arc Pro B70 XPU",
@@ -423,6 +425,7 @@ extend-ignore-re = [
     "\\+g[0-9a-f]{7,}",
 ]
 [tool.typos.default.extend-words]
+offen = "offen"
 ue = "ue"
 # Einstein-summation index tuple for head/expert/dimension axes.
 hed = "hed"

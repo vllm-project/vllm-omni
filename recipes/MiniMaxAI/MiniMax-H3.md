@@ -694,6 +694,52 @@ As on CUDA, H3 is CFG-distilled, so keep `--cfg-parallel-size` at 1, and the H3 
 supports only its native `tile` mode. `--text-encoder-tp-size` is validated on
 gfx942; on gfx950 it was not exercised.
 
+### Experimental MI350X SP8 QKV fusion and attention
+
+Two independent options target C1 video latency on eight MI350X GPUs. Both
+default to off. Build the attention kernel first, then set the same flags on
+every rank before starting workers:
+
+```bash
+python vllm_omni/diffusion/models/minimax_h3/rocm_kernels/build.py
+
+export VLLM_OMNI_PACKED_QKV=1
+export VLLM_OMNI_H3_SP8_QKV_FUSION=1
+export VLLM_OMNI_H3_SP8_FAST_ATTENTION=1
+
+vllm serve "${MODEL_ROOT}/FL2VA" \
+  --omni --trust-remote-code --num-gpus 8 --usp 8 --ring 1 \
+  --diffusion-attention-backend FLASH_ATTN
+```
+
+The QKV producer keeps the original projection, including its weight and
+adapter handling. One Triton kernel applies Q/K RMSNorm and half-split RoPE
+and copies V directly into the existing destination-major Ulysses wire. The
+consumer still uses ordinary RCCL all-to-all and contiguous attention inputs.
+The model enables this producer only for a single request with 56 equal Q/K/V
+heads, head width 128, rotary width 96 and strict SP8/Ring1 packed transport,
+inside a compiled DiT block. It preserves that compiled reference's intermediate
+precision. Eager DiT blocks retain the original producer.
+VDN, compression gates and reference-KV features retain their existing producer.
+Other shapes, dtypes and unsupported inputs also retain the original path.
+
+The attention specialization uses a tile-first workgroup order for contiguous
+BF16 `[1, 37760, 7, 128]` Q/K/V and the qualified two-document cuts. It requires
+gfx950 and an offline source build in each worker's accessible cache. Runtime
+validates the kernel's executable sections before loading; it does not rewrite
+AITER binaries or invoke a compiler during inference. Unsupported layouts,
+direct attention compilation and missing artifacts fall back to public AITER.
+Regional DiT compilation keeps H3's attention call in its existing eager island,
+so the compiled producer and this attention path can run together. Build
+instructions, supported cuts and source attribution are in
+[the kernel README](../../vllm_omni/diffusion/models/minimax_h3/rocm_kernels/README.md).
+
+Use the checked-in operator benchmark to compare the original producer plus
+AITER, fast attention alone, and the combination on the same eight ranks.
+These options require workload-specific numerical, latency and generated-media
+validation before production use. Historical image measurements do not establish
+an end-to-end gain or quality parity for this upstream implementation.
+
 ### Validated ROCm evidence
 
 vLLM-Omni with MiniMax H3 support, BF16. gfx942 rows measured with the

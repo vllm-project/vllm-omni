@@ -158,6 +158,35 @@ missing-kernel errors remain startup failures, not runtime fallbacks.
 Use a new backend for a new provider/capability contract. `custom_attention`
 instead owns communication and requires `skip_sequence_parallel=True`.
 
+MiniMax-H3 also supplies `MiniMaxH3SP8FlashAttentionImpl` as a model-owned
+`FLASH_ATTN` specialization. Its experimental gfx950 path is opt-in, eager,
+noncausal BF16 self-attention for the qualified SP8 geometry and packed
+two-document layouts. It loads a separately built, source-verified assembly
+kernel and uses producer-validated Python padding metadata for dispatch without
+reading device scalars. Missing artifacts and unsupported calls retain public
+AITER behavior. This narrow path does not change the platform default or mark
+the entire ROCm backend as capability-verified. See the
+[MiniMax-H3 recipe](../../../recipes/MiniMaxAI/MiniMax-H3.md#experimental-mi350x-sp8-qkv-fusion-and-attention)
+for build, enablement and validation limits.
+
+### Prepared Ulysses QKV
+
+A model may instead supply `AttentionMetadata.prepared_qkv_wire`, a contiguous
+`[world_size, B, S_local, H_local, 3, D]` tensor containing the final normalized
+and rotated values. This wire is authoritative; the accompanying Q/K/V
+projection views supply shape, dtype and device only. Pure strict Ulysses can
+exchange it directly without packing those views. Attention consumes the wire
+before local attention and clears the field on its request-local metadata copy.
+Each invocation owns its send, receive and output allocations.
+
+When a scheduled backend, a request-local SP override, another transport,
+joint attention or paged KV prevents direct consumption, `Attention` first
+materializes normalized local Q/K/V from the wire. It must never pass the raw
+projection values to such a path. The model can query
+`Attention.prepared_qkv_world_size()` before choosing its producer. The initial
+producer is the opt-in MiniMax-H3 SP8 BF16 norm/RoPE fusion described in the
+[MiniMax-H3 recipe](../../../recipes/MiniMaxAI/MiniMax-H3.md#experimental-mi350x-sp8-qkv-fusion-and-attention).
+
 ## Adding or changing a backend
 
 An implementation change is complete only when it:
