@@ -500,6 +500,9 @@ class LoraLoaderMixin:
 
 
 class QwenImageLoraLoaderMixin(LoraLoaderMixin):
+    def _prepare_lora_state_dict(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        return _remap_state_dict_keys(state_dict, [(".to_out.0.", ".to_out.")])
+
     def load_lora_weights(
         self,
         pretrained_model_name_or_path_or_dict: str | dict[str, torch.Tensor],
@@ -570,7 +573,7 @@ class QwenImageLoraLoaderMixin(LoraLoaderMixin):
                 }
 
         state_dict.update(converted)
-        state_dict = _remap_state_dict_keys(state_dict, [(".to_out.0.", ".to_out.")])
+        state_dict = self._prepare_lora_state_dict(state_dict)
 
         loaded_keys = self.load_lora_into_module(
             state_dict,
