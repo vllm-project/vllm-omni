@@ -253,9 +253,12 @@ intersects the declaration with the user configuration and the parallel
 constraints. HSDP and a multi-rank AllGather transfer for that component resolve
 back to `PINNED` at plan-resolution time with a logged `fallback_reason`. TP
 greater than one and online quantization are loader-side preflights: the loader
-declines the mmap plan and keeps the ordinary loader, logging the reason. In
-every case the component keeps the ordinary loader. The declaration never
-changes how a component computes; it only selects where its weights are stored.
+declines the mmap plan and keeps the ordinary loader, logging the reason. A
+decline leaves the component on the ordinary loader. A declaration the resolver
+can serve — a single-rank, rank-local `CHECKPOINT_MMAP` component such as the
+text encoder below — instead skips ordinary materialization of its weight source
+and streams from the checkpoint. The declaration never changes how a component
+computes; it only selects where its weights are stored.
 
 MiniMax-H3's text encoder is the first declarer: it streams `vision.blocks` and
 `text_model.layers` from the checkpoint files with the same two bounded staging
