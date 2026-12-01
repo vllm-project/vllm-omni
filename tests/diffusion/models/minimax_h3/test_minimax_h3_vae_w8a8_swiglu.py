@@ -191,3 +191,31 @@ def test_install_rejects_mixed_decoder_before_mutation(native):
     with pytest.raises(ValueError, match="gated SiLU"):
         adapter.install_video_vae_w8a8_swiglu(decoder)
     assert decoder.transformer_blocks[0].ff.w1 is original
+
+
+def test_install_rejects_mismatched_expansion_shape(native):
+    adapter = _adapter()
+    decoder = _decoder()
+    decoder.transformer_blocks[0].ff.w2 = nn.Linear(31, 32)
+    with pytest.raises(ValueError, match="gated SiLU"):
+        adapter.install_video_vae_w8a8_swiglu(decoder)
+
+
+def test_install_is_atomic_on_construction_failure(native, monkeypatch):
+    adapter = _adapter()
+    decoder = _decoder()
+    _append_block(decoder)
+    original = [block.ff.w1 for block in decoder.transformer_blocks]
+    real_init = adapter._W8A8SwiGLU.__init__
+    calls = {"count": 0}
+
+    def failing_init(self, linear):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise RuntimeError("construction failed")
+        real_init(self, linear)
+
+    monkeypatch.setattr(adapter._W8A8SwiGLU, "__init__", failing_init)
+    with pytest.raises(RuntimeError, match="construction failed"):
+        adapter.install_video_vae_w8a8_swiglu(decoder)
+    assert [block.ff.w1 for block in decoder.transformer_blocks] == original
