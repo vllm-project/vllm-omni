@@ -525,4 +525,4 @@ count, parallel topology, steps, cold/warm latency and peak memory.
 | Regional compilation | ✅ static GEN layers; `--enforce-eager` disables it | [Regional compilation](../../docs/user_guide/diffusion/regional_compilation.md) |
 | Cache-DiT / TeaCache | ❌ disabled at startup with a warning | [Cache-DiT](../../docs/user_guide/diffusion/cache_acceleration/cache_dit.md) |
 | Session state | ❌ rejected at load time | — |
-| LiDAR decoder parallelism | ❌ — currently the decoder runs eager FP32 on the output owner rank only | — |
+| LiDAR decoder parallelism | ❌ — currently the decoder runs eager FP32 as one task on one rank; the camera views decode in parallel across the SP×CFG ranks | — |
