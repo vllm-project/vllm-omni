@@ -66,6 +66,10 @@ class DuplexContextChangedError(DuplexRuntimeConfigError):
     """Reject a stale prepared prompt before admission, permitting a client retry."""
 
 
+class DuplexToolFollowupExpiredError(DuplexRuntimeConfigError):
+    """The accepted results that a tool-only response would answer were retired."""
+
+
 def validate_session_tools(capabilities: DuplexCapabilities, extra_body: Mapping[str, object]) -> None:
     """Refuse tool settings this model would otherwise silently ignore.
 
@@ -1218,6 +1222,12 @@ class DuplexModelPlugin(ABC):
         nothing.
         """
         del runtime_config, call_id, history_len
+        return None
+
+    def retire_stale_tool_results(
+        self, runtime_config: Mapping[str, object], snapshot: DuplexHistorySnapshot
+    ) -> dict[str, object] | None:
+        """Return runtime with obsolete tool results removed before a request is captured."""
         return None
 
     def has_pending_tool_followup(self, runtime_config: Mapping[str, object]) -> bool:

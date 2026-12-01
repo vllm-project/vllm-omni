@@ -5,7 +5,8 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Literal
 
 import numpy as np
 import pytest
@@ -27,7 +28,7 @@ from vllm_omni.engine.duplex.commands import (
 from vllm_omni.engine.duplex.contracts import DuplexStageSubmission, duplex_is_auxiliary_request
 from vllm_omni.engine.duplex.events import DuplexEvent
 from vllm_omni.engine.duplex.session.context_ledger import DuplexContextLevel
-from vllm_omni.model_executor.models.qwen3_omni.duplex.context_budget import CONTEXT_OMITTED
+from vllm_omni.model_executor.models.qwen3_omni.duplex.context_budget import CONTEXT_OMITTED, CONTEXT_TOOL_SOURCES
 from vllm_omni.model_executor.models.qwen3_omni.duplex.context_memory import ContextSummary
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
 
@@ -145,8 +146,8 @@ def _plugin(runtime: DuplexSessionRuntimeConfig) -> Qwen3OmniDuplexPlugin:
     return plugin
 
 
-async def _open() -> Harness:
-    runtime = _runtime()
+async def _open(policy: Literal["budget", "budget_summary"] = "budget_summary") -> Harness:
+    runtime = replace(_runtime(), qwen_context_policy=policy)
     return await open_harness(
         plugin=_plugin(runtime),
         auto_response=False,
@@ -210,6 +211,69 @@ async def _finish_summary(h: Harness, request_id: str, text: str) -> list[Duplex
         segment_finished=True,
     )
     return await h.settle(idle_s=0.01, timeout_s=0.2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ["delete", "revise"])
+@pytest.mark.parametrize("bare_followup", [True, False])
+@pytest.mark.parametrize("policy", ["budget", "budget_summary"])
+async def test_stale_tool_result_does_not_block_next_turn(policy, mutation, bare_followup) -> None:
+    h = await _open(policy)
+    try:
+        await _commit_audio(h, None)
+        item_id = h.session.history_snapshot().item_ids[-1]
+        await h.run(CreateResponse())
+        request_id = _submissions(h, auxiliary=False)[-1].context.request_id
+        await h.deliver_and_settle(
+            tts_output(
+                request_id, samples=0, text='<tool_call>{"name":"lookup","arguments":{}}</tool_call>', finished=True
+            ),
+            stage_id=0,
+        )
+        await h.deliver_and_settle(tts_output(request_id, samples=0, finished=True), stage_id=2)
+        (call_id,) = [event.call_id for event in h.events if event.type == "response.function_call_arguments.done"]
+        await h.run(
+            CreateItem(
+                item={"id": "result", "type": "function_call_output", "call_id": call_id, "output": "STALE_RESULT"}
+            )
+        )
+        assert h.session.runtime_config[CONTEXT_TOOL_SOURCES][call_id]
+        assert h.runner.plugin.has_pending_tool_followup(h.session.runtime_config)
+        if mutation == "delete":
+            await h.run(DeleteItem(item_id=item_id))
+        else:
+            assert h.session.update_input_transcript(
+                item_id, "Revised input", audio_part=h.session.input_audio_part(item_id)
+            )
+
+        if bare_followup:
+            h.submit(CreateResponse())
+            # The next control must get past the rejected follow-up in wire order.
+            h.submit(UpdateSession(patch={"max_response_output_tokens": 64}))
+            events = await h.settle()
+            assert [event.code for event in events if event.type == "error"] == ["context_source_unavailable"]
+            assert any(event.type == "session.updated" for event in events)
+            assert len(_submissions(h, auxiliary=False)) == 1
+            assert call_id not in h.session.runtime_config.get(CONTEXT_TOOL_SOURCES, {})
+
+        await h.run(
+            CreateItem(
+                item={
+                    "id": "next",
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Unrelated question"}],
+                }
+            )
+        )
+        await _respond(h)
+        assert len(_submissions(h, auxiliary=False)) == 2
+        prompt = _submissions(h, auxiliary=False)[-1].prompt["prompt"]
+        assert "Unrelated question" in prompt and "STALE_RESULT" not in prompt
+        assert call_id not in h.session.runtime_config.get(CONTEXT_TOOL_SOURCES, {})
+        assert not h.runner.plugin.has_pending_tool_followup(h.session.runtime_config)
+    finally:
+        await close_harness(h)
 
 
 @pytest.mark.asyncio

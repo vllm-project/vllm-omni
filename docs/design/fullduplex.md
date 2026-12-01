@@ -2219,7 +2219,11 @@ expansion and actual output-token reserve share one deployment context budget.
 Candidate prompts must also fit the Thinker's configured per-prompt audio and
 image counts. A mandatory-input overflow is an explicit error. Pending tool continuations pin
 their source turn; published anchors expire according to selected context
-rather than the legacy fixed message count.
+rather than the legacy fixed message count. Before the next submission, a
+deleted or revised source retires its tool result and origin. A new user turn
+can proceed with the remaining valid results. If a bare `response.create`
+has lost its only follow-up, the client receives `context_source_unavailable`
+and subsequent session commands can proceed.
 
 For plugins declaring `uses_context_ledger`, ModelChannel calls
 `observe_history_context` synchronously with the captured versioned snapshot

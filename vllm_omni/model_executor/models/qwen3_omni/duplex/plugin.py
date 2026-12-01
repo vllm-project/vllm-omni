@@ -727,6 +727,33 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
         _remember_expired(updated, expired)
         return updated
 
+    def retire_stale_tool_results(
+        self, runtime_config: Mapping[str, object], snapshot: DuplexHistorySnapshot
+    ) -> dict[str, object] | None:
+        origins = runtime_config.get(CONTEXT_TOOL_SOURCES)
+        if not isinstance(origins, Mapping) or not origins:
+            return None
+        pairs = _current_turns_by_call_id(runtime_config)
+        if not pairs:
+            return None
+        current = dict(zip(snapshot.source_ids, snapshot.source_revisions, strict=True))
+        stale = {
+            call_id
+            for call_id in pairs
+            if call_id in origins
+            and (not origins[call_id] or any(current.get(ref.source_id) != ref.revision for ref in origins[call_id]))
+        }
+        if not stale:
+            return None
+        updated = dict(runtime_config)
+        for key in ("qwen_tool_turns", "qwen_tool_turns_inflight"):
+            if key in updated:
+                updated[key] = [turn for turn in _tool_turns(updated, key) if _tool_call_id(turn) not in stale]
+        if updated.get("qwen_tool_response_id") not in _live_tool_response_ids(updated):
+            updated.pop("qwen_tool_response_id", None)
+        _prune_tool_sources(updated)
+        return updated
+
     def has_pending_tool_followup(self, runtime_config: Mapping[str, object]) -> bool:
         # A notice waits for the next user turn; it is not an answer to speak.
         return any(not turn.get("notice") for turn in _tool_turns(runtime_config, "qwen_tool_turns"))
