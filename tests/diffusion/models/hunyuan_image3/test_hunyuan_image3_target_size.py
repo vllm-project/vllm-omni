@@ -45,8 +45,8 @@ def preprocess(monkeypatch, request):
     )
     monkeypatch.setattr(pipeline_module, "get_config", lambda *_args, **_kwargs: hf_config)
     monkeypatch.setattr(pipeline_module, "HunyuanImage3ImageProcessor", lambda _config: image_processor)
-    monkeypatch.setattr(pipeline_module, "TokenizerWrapper", lambda _model: object())
-    monkeypatch.setattr(pipeline_module.GenerationConfig, "from_pretrained", lambda _model: object())
+    monkeypatch.setattr(pipeline_module, "TokenizerWrapper", lambda _model, **_kwargs: object())
+    monkeypatch.setattr(pipeline_module.GenerationConfig, "from_pretrained", lambda _model, **_kwargs: object())
     layout_sizes = []
 
     def prepare_layout(diffusion_request, **kwargs):
