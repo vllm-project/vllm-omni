@@ -673,7 +673,6 @@ def test_module_offload_rejects_unsupported_components(components, mocker):
         ({"parallel_config": DiffusionParallelConfig(allgather_degree=2)}, "only supports Ulysses"),
         ({"parallel_config": DiffusionParallelConfig(ulysses_degree=3)}, "16 attention heads"),
         ({"parallel_config": DiffusionParallelConfig(ulysses_mode="advanced_uaa")}, "strict Ulysses"),
-        ({"parallel_config": DiffusionParallelConfig(ulysses_a2a_backend="copy_engine")}, "ulysses_a2a_backend='nccl'"),
         (
             {"parallel_config": DiffusionParallelConfig(ulysses_degree=2, ulysses_overlap_chunks=2)},
             "ulysses_overlap_chunks",
@@ -718,15 +717,16 @@ def test_unsupported_engine_features(overrides, match):
 
 
 @pytest.mark.parametrize("sp_size", [1, 2, 4, 8, 16])
-def test_supported_ulysses_config(sp_size):
+@pytest.mark.parametrize("backend, resolved", [("auto", "nccl"), ("nccl", "nccl"), ("copy_engine", "copy_engine")])
+def test_supported_ulysses_config(sp_size, backend, resolved):
     config = OmniDiffusionConfig(
         distributed_executor_backend="mp",
-        parallel_config=DiffusionParallelConfig(ulysses_degree=sp_size),
+        parallel_config=DiffusionParallelConfig(ulysses_degree=sp_size, ulysses_a2a_backend=backend),
         dtype=torch.bfloat16,
     )
     validate_config(config)
-    # The default "auto" transport is pinned to NCCL before any Attention layer is built.
-    assert config.parallel_config.ulysses_a2a_backend == "nccl"
+    # The copy engine is opt-in: "auto" keeps NCCL, and an explicit "copy_engine" is kept for the strategy to resolve.
+    assert config.parallel_config.ulysses_a2a_backend == resolved
 
 
 @pytest.mark.parametrize("sp_size", [2, 4, 8, 16])
@@ -1080,15 +1080,28 @@ def test_sp_local_patch_embed_matches_full_projection(monkeypatch):
     torch.testing.assert_close(reconstructed, expected_embed, rtol=1e-5, atol=1e-6)
 
 
-def test_parallel_attention_strategy_is_built_once_per_sp_group(monkeypatch):
+@pytest.mark.parametrize("transport", ["nccl", "copy_engine"])
+def test_parallel_attention_strategy_is_built_once_per_sp_group(monkeypatch, transport):
     model = _small_transformer(sp_size=2)
+    model.ulysses_a2a_backend = transport
     created: list[dict] = []
+    selections: list[tuple] = []
 
     class FakeUlysses:
-        def __init__(self, sp_group, *, scatter_idx, gather_idx, use_sync):
+        def __init__(self, sp_group, *, scatter_idx, gather_idx, use_sync, ulysses_a2a_permute):
             created.append(
-                {"sp_group": sp_group, "scatter_idx": scatter_idx, "gather_idx": gather_idx, "use_sync": use_sync}
+                {
+                    "sp_group": sp_group,
+                    "scatter_idx": scatter_idx,
+                    "gather_idx": gather_idx,
+                    "use_sync": use_sync,
+                    "ulysses_a2a_permute": ulysses_a2a_permute,
+                }
             )
+
+    def fake_select_transport(requested, group, world_size, *, cuda_graphs, strict_pure):
+        selections.append((requested, group, world_size, cuda_graphs, strict_pure))
+        return requested
 
     class FakeSPGroup:
         ulysses_world_size = 2
@@ -1099,11 +1112,14 @@ def test_parallel_attention_strategy_is_built_once_per_sp_group(monkeypatch):
     group = FakeSPGroup()
     monkeypatch.setattr(hy_nomas_transformer, "get_sp_group", lambda: group)
     monkeypatch.setattr(hy_nomas_transformer, "UlyssesParallelAttention", FakeUlysses)
+    monkeypatch.setattr(hy_nomas_transformer, "select_transport", fake_select_transport)
 
     first = model._get_parallel_attention_strategy()
     second = model._get_parallel_attention_strategy()
     assert first is second
-    assert created == [{"sp_group": group, "scatter_idx": 2, "gather_idx": 1, "use_sync": False}]
+    assert selections == [(transport, group.ulysses_group, 2, False, True)]
+    expected = {"sp_group": group, "scatter_idx": 2, "gather_idx": 1, "use_sync": False}
+    assert created == [expected | {"ulysses_a2a_permute": transport == "copy_engine"}]
 
     other = FakeSPGroup()
     monkeypatch.setattr(hy_nomas_transformer, "get_sp_group", lambda: other)
