@@ -352,7 +352,6 @@ x-qwen3-omni-evaluation: &qwen3_omni_evaluation
 # Shared CUDA and ROCm workers.
 x-gpu-workers: &gpu_workers
   - vllm_omni/worker/base.py
-  - vllm_omni/worker/encoder_cudagraph.py
   - vllm_omni/worker/gpu_ar_worker.py
   - vllm_omni/worker/gpu_generation_worker.py
   - vllm_omni/worker/gpu_memory_utils.py
@@ -1073,10 +1072,10 @@ source_file_dependencies:
     - tests/entrypoints/openai_api/test_duplex_api_server.py
     - tests/model_executor/models/minicpmo_4_5/duplex/
     - tests/protocol/
-    - vllm_omni/worker_v2/
-    - vllm_omni/outputs/
 
   omni_minicpmo_4_5_duplex_concurrency:
+    - vllm_omni/worker_v2/
+    - vllm_omni/outputs/
     - tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py
     - tests/worker_v2/
 

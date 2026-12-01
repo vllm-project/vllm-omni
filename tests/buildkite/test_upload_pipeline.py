@@ -781,8 +781,8 @@ def test_source_file_dependencies_list_of_keys_concatenates() -> None:
 @pytest.mark.parametrize(
     "changed_file,expected_keys",
     [
-        ("vllm_omni/worker_v2/output_snapshot.py", {"ready", "merge"}),
-        ("vllm_omni/outputs/output_processor.py", {"ready", "merge"}),
+        ("vllm_omni/worker_v2/output_snapshot.py", {"ready"}),
+        ("vllm_omni/outputs/output_processor.py", {"ready"}),
         ("tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py", {"ready"}),
         ("tests/worker_v2/test_omni_model_runner.py", {"ready"}),
         ("vllm_omni/outputs/duplex.py", {"ready", "merge"}),
