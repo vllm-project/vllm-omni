@@ -63,6 +63,7 @@ class _FakeAdapter:
         self.model = _FakeModel()
         self.model.eval()
         self.config_dict = {"latent_channels": 1, "latents_mean": [0.0], "latents_std": [1.0]}
+        self._device_target = types.SimpleNamespace(type="npu")
 
     def _native_parallel_state(self):
         return {"sp_size": 1, "sp_rank": 0, "sp_process_group": None}
@@ -259,3 +260,46 @@ def _gather_worker(rank, rendezvous):
 
 def test_gather_restores_round_robin_order_with_empty_tail_ranks(tmp_path):
     mp.spawn(_gather_worker, args=(f"file://{tmp_path / 'gather-store'}",), nprocs=2, join=True)
+
+
+@pytest.mark.parametrize("device", ["xpu", "cuda", "cpu", None])
+def test_install_is_a_noop_on_untested_devices(monkeypatch, device):
+    monkeypatch.setenv("H3_VIDEO_DECODER_CROSS_CHUNK", "1")
+    adapter = _FakeAdapter()
+    if device is None:
+        del adapter._device_target
+    else:
+        adapter._device_target = types.SimpleNamespace(type=device)
+    original = adapter.decode_latent
+    reshape_module.install_cross_chunk_tiling(adapter)
+    assert getattr(adapter.decode_latent, "__func__") is getattr(original, "__func__")
+    assert getattr(adapter, "_h3_vae_reshape_installed", False) is False
+
+
+def test_unstacked_path_consults_the_projection_check():
+    adapter = _FakeAdapter()
+    adapter.model.decoder = types.SimpleNamespace(
+        spatial_parallel=False,
+        transformer_blocks=[types.SimpleNamespace(ff=types.SimpleNamespace(w2=nn.Identity()))],
+    )
+    latent = torch.zeros(1, 1, 4, 4, 4)
+    with reshape_module._cross_chunk_tiling(adapter, latent, all_outputs=False):
+        assert "tiled_decode" not in adapter.model.__dict__
+    assert adapter.model._h3_vae_reshape_last_stats["reason"] == "replaced reference projection"
+
+
+def test_active_packing_denormalizes_once(monkeypatch):
+    monkeypatch.setenv("H3_VIDEO_DECODER_CROSS_CHUNK", "1")
+    monkeypatch.setenv("H3_VIDEO_DECODER_TILE_BATCHING", "1")
+    monkeypatch.setenv("H3_VIDEO_DECODER_TILE_BATCH_SIZE", "4")
+    adapter = _FakeAdapter()
+    calls = []
+    adapter._denormalize_latent = lambda latent: calls.append(1) or latent
+    latent = torch.arange(1, 65, dtype=torch.float32).reshape(1, 1, 4, 4, 4)
+    adapter.decode_latent(latent)
+    native_calls = len(calls)
+    calls.clear()
+    reshape_module.install_cross_chunk_tiling(adapter)
+    adapter.decode_latent(latent)
+    assert adapter.model._h3_vae_reshape_last_stats["status"] == "complete"
+    assert len(calls) == native_calls + 1

@@ -85,6 +85,7 @@ class _NativeAdapter:
     def __init__(self, rank=0, size=1):
         self.model = _NativeModel(rank, size)
         self.rank, self.size = rank, size
+        self._device_target = types.SimpleNamespace(type="npu")
 
     def _native_parallel_state(self):
         return {
@@ -349,3 +350,63 @@ def test_packer_preserves_every_group_and_its_member_order():
     assert packed is not None
     assert sorted(group for rank in packed for group in rank) == sorted(groups)
     assert all(sum(map(len, rank)) == 4 for rank in packed)
+
+
+@pytest.mark.parametrize(
+    ("owner", "name"),
+    [("ff", "w1"), ("ff", "w2"), ("attn", "to_qkv"), ("attn", "to_out"), (None, "proj_out")],
+)
+def test_replaced_reference_projection_keeps_native_path(monkeypatch, owner, name):
+    monkeypatch.setenv("H3_VIDEO_DECODER_TILE_BATCH_SIZE", "6")
+    adapter = _NativeAdapter()
+    block = adapter.model.decoder.transformer_blocks[0]
+    target = adapter.model.decoder if owner is None else getattr(block, owner, None)
+    if target is None:
+        target = nn.Module()
+        setattr(block, owner, target)
+    setattr(target, name, nn.Identity())
+    value = torch.arange(30, dtype=torch.float32).reshape(1, 1, 10, 3, 1)
+    reference = adapter.decode_latent(value)
+    with module._cross_chunk_tiling(adapter, value, all_outputs=True):
+        actual = adapter.decode_latent(value)
+    assert torch.equal(actual.view(torch.uint8), reference.view(torch.uint8))
+    assert adapter.model._h3_vae_reshape_last_stats == {"active": False, "reason": "replaced reference projection"}
+    assert "tiled_decode" not in adapter.model.__dict__
+    assert "_h3_projection_out_activity" not in adapter.model.__dict__
+
+
+@pytest.mark.parametrize("fallback", ["native-group-fallback", "native-group-no-gain", "unsupported"])
+def test_native_fallback_does_not_denormalize(monkeypatch, fallback):
+    monkeypatch.setenv("H3_VIDEO_DECODER_CROSS_CHUNK", "1")
+    if fallback == "native-group-fallback":
+        monkeypatch.setenv("H3_VIDEO_DECODER_TILE_BATCH_SIZE", "1")
+    adapter = _NativeAdapter()
+    if fallback == "unsupported":
+        adapter.model.isolated_first_frame = True
+    calls = []
+    adapter._denormalize_latent = lambda latent: calls.append(1) or latent
+    value = torch.arange(30, dtype=torch.float32).reshape(1, 1, 10, 3, 1)
+    reference = adapter.decode_latent(value)
+    calls.clear()
+    module.install_cross_chunk_tiling(adapter)
+    actual = adapter.decode_latent(value)
+    assert torch.equal(actual.view(torch.uint8), reference.view(torch.uint8))
+    assert calls == []
+    assert adapter.model._h3_vae_reshape_last_stats["active"] is False
+
+
+def test_padding_precedes_denormalization_bitwise():
+    adapter = _NativeAdapter()
+    adapter.model.tokens_chunk_size = 5
+    adapter.model.token_drop = 3
+    adapter.model.token_overlap = 2
+    scale = torch.tensor([3.0, 7.0]).view(1, 2, 1, 1, 1)
+    shift = torch.tensor([0.1, -0.3]).view(1, 2, 1, 1, 1)
+    adapter._denormalize_latent = lambda latent: latent * scale + shift
+    value = torch.randn(1, 2, 18, 3, 1)
+    with module._cross_chunk_tiling(adapter, value, all_outputs=True):
+        pool = getattr(adapter.model.tiled_decode, "__self__")
+        assert pool.latent.shape[2] == 22
+        assert torch.equal(pool.latent[:, :, :18].view(torch.uint8), (value * scale + shift).view(torch.uint8))
+        tail = value[:, :, -1:].repeat(1, 1, 4, 1, 1)
+        assert torch.equal(pool.latent[:, :, 18:].view(torch.uint8), (tail * scale + shift).view(torch.uint8))

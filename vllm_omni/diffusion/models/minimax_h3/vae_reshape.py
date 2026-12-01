@@ -85,6 +85,15 @@ def _reference_projection_modules(model, *, stack_tiling: bool):
         yield projection
 
 
+def _replaced_reference_projection(model) -> bool:
+    """Detect a decoder projection that is no longer a plain Linear, such as MXFP8."""
+    projections = [getattr(model.decoder, "proj_out", None)]
+    for block in getattr(model.decoder, "transformer_blocks", ()):
+        for owner, name in (("ff", "w1"), ("ff", "w2"), ("attn", "to_qkv"), ("attn", "to_out")):
+            projections.append(getattr(getattr(block, owner, None), name, None))
+    return any(p is not None and not isinstance(p, torch.nn.Linear) for p in projections)
+
+
 @contextmanager
 def _reference_ffn_projection_batches(model, reference_batch_size):
     """Keep the sensitive decoder projections' original NPU GEMM batch shapes.
@@ -222,7 +231,8 @@ def _reference_ffn_projection_outputs(model, reference_groups):
 class _TilePool:
     def __init__(self, adapter, latent, *, all_outputs):
         self.adapter, self.model = adapter, adapter.model
-        self.latent, self.all_outputs = latent, all_outputs
+        self.raw, self.all_outputs = latent, all_outputs
+        self._latent = None
         model = self.model
         self.step = int(model.tokens_chunk_size)
         self.length = self.step + int(model.token_overlap)
@@ -259,6 +269,13 @@ class _TilePool:
             "wave_items": [],
             "local_batch_sizes": [],
         }
+
+    @property
+    def latent(self):
+        """Denormalize once, only when a packed tile needs values."""
+        if self._latent is None:
+            self._latent = self.adapter._denormalize_latent(self.raw)
+        return self._latent
 
     def _tile(self, item):
         chunk, tile = divmod(item, self.tiles)
@@ -540,8 +557,14 @@ def _cross_chunk_tiling(adapter, latent, *, all_outputs):
             latent = torch.cat([latent, latent[:, :, -1:].repeat(1, 1, pad_tokens, 1, 1)], dim=2)
     stack_tiling = _native_stacking_enabled(adapter)
     if not _supported(model, latent, stack_tiling=stack_tiling):
-        model._h3_vae_reshape_last_stats = {"active": False, "reason": "unsupported native boundary/parallel mode"}
-        logger.info("H3_VAE_RESHAPE inactive: %s", model._h3_vae_reshape_last_stats["reason"])
+        reason = "unsupported native boundary/parallel mode"
+    elif _replaced_reference_projection(model):
+        reason = "replaced reference projection"
+    else:
+        reason = None
+    if reason:
+        model._h3_vae_reshape_last_stats = {"active": False, "reason": reason}
+        logger.info("H3_VAE_RESHAPE inactive: %s", reason)
         yield
         return
     pool_class = _BalancedNativeStackTilePool if stack_tiling else _TilePool
@@ -610,8 +633,15 @@ def install_cross_chunk_tiling(adapter, *, tile_batch_size: int | None = None) -
     """Enable cross-chunk decode with an optional instance-local packing limit.
 
     An explicit limit takes precedence over legacy batch environment variables.
+    Packing is installed on npu only; other devices keep the checkpoint gather.
     """
     if os.environ.get("H3_VIDEO_DECODER_CROSS_CHUNK", "0") != "1":
+        return
+    target = getattr(adapter, "_device_target", None)
+    if target is None or target.type != "npu":
+        logger.info(
+            "H3_VAE_RESHAPE not installed: device %s is outside the validated npu envelope", target and target.type
+        )
         return
     if getattr(adapter, "_h3_vae_reshape_installed", False):
         return
@@ -630,8 +660,7 @@ def install_cross_chunk_tiling(adapter, *, tile_batch_size: int | None = None) -
                     adapter.model._h3_vae_reshape_last_stats = {"active": False, "reason": "nonuniform tile grid"}
                     logger.info("H3_VAE_RESHAPE inactive: nonuniform tile grid")
                     return function(latent, *args, **kwargs)
-                denormalized = adapter._denormalize_latent(latent)
-                with _cross_chunk_tiling(adapter, denormalized, all_outputs=all_outputs):
+                with _cross_chunk_tiling(adapter, latent, all_outputs=all_outputs):
                     return function(latent, *args, **kwargs)
 
             return decode

@@ -74,7 +74,9 @@ def test_json_batch_size_overrides_legacy_and_respects_native_cap(monkeypatch):
         split_tiles=lambda length, is_decoder: ([0], [length], []),
         tiled_decode=lambda latent: latent,
     )
-    adapter = SimpleNamespace(model=model, stack_decode_tiles=True, max_stacked_decode_tiles=7)
+    adapter = SimpleNamespace(
+        model=model, stack_decode_tiles=True, max_stacked_decode_tiles=7, _device_target=SimpleNamespace(type="npu")
+    )
     monkeypatch.setenv("H3_VIDEO_DECODER_CROSS_CHUNK", "1")
     monkeypatch.setenv("H3_VIDEO_DECODER_TILE_BATCHING", "0")
     monkeypatch.setenv("H3_VIDEO_DECODER_TILE_BATCH_SIZE", "2")
@@ -94,8 +96,20 @@ def test_nonuniform_grid_uses_native_decoder(monkeypatch):
         model=model,
         decode_latent=lambda value: value + 1,
         _decoder_tile_grid_uniform=lambda value: False,
+        _device_target=SimpleNamespace(type="npu"),
     )
     monkeypatch.setenv("H3_VIDEO_DECODER_CROSS_CHUNK", "1")
     vae_reshape.install_cross_chunk_tiling(adapter, tile_batch_size=3)
     torch.testing.assert_close(adapter.decode_latent(latent), latent + 1)
     assert model._h3_vae_reshape_last_stats["active"] is False
+
+
+def test_geometry_survives_the_device_gate(monkeypatch):
+    """Apply decoder geometry on every device while packing stays NPU-only."""
+    model = SimpleNamespace(vae_ratio=16, decoder_tile_size=256, decoder_tile_overlap_min=64)
+    adapter = SimpleNamespace(model=model, _device_target=SimpleNamespace(type="xpu"))
+    monkeypatch.setenv("H3_VIDEO_DECODER_CROSS_CHUNK", "1")
+    assert vae_reshape.configure_video_decode_tiles(model, {"tile_size": 288}) is None
+    vae_reshape.install_cross_chunk_tiling(adapter)
+    assert model.decoder_tile_size == 288
+    assert getattr(adapter, "_h3_vae_reshape_installed", False) is False
