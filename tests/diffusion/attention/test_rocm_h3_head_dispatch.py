@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNAttentionImpl
+from vllm_omni.diffusion.attention.parallel.ulysses import UlyssesParallelAttention
 from vllm_omni.diffusion.data import DiffusionParallelConfig
 from vllm_omni.diffusion.models.minimax_h3 import head_overlap
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import _allow_rocm_head_overlap
@@ -35,11 +36,20 @@ def test_auto_selection_depends_on_backend_and_topology(monkeypatch, hip, degree
     assert _allow_rocm_head_overlap(config) is expected
 
 
+@pytest.mark.parametrize(
+    ("backend", "chunks", "expected"), [("nccl", 0, True), ("copy_engine", 0, False), ("auto", 2, False)]
+)
+def test_overlap_respects_explicit_transport_and_chunking(monkeypatch, backend, chunks, expected):
+    monkeypatch.setattr(torch.version, "hip", "rocm")
+    parallel = DiffusionParallelConfig(ulysses_degree=4, ulysses_a2a_backend=backend, ulysses_overlap_chunks=chunks)
+    assert _allow_rocm_head_overlap(SimpleNamespace(parallel_config=parallel)) is expected
+
+
 @pytest.fixture
 def collective(monkeypatch):
     group = object()
-    strategy = SimpleNamespace(
-        name="ulysses", _ulysses_pg=group, _scatter_idx=2, _gather_idx=1, _use_sync=False, _ulysses_a2a_permute=False
+    strategy = UlyssesParallelAttention(
+        SimpleNamespace(ulysses_group=group), scatter_idx=2, gather_idx=1, use_sync=False
     )
     impl = object.__new__(head_overlap.FlashAttentionImpl)
     impl._kernel_variant = "aiter"
@@ -118,6 +128,11 @@ def test_only_strict_ulysses_can_use_split_head_packets(collective, monkeypatch)
 
 def test_sync_ulysses_vetoes_the_exchange(collective):
     collective.strategy._use_sync = True
+    assert not collective.prepare(expected_vote=0)
+
+
+def test_resolved_copy_engine_vetoes_the_exchange(collective):
+    collective.strategy._ulysses_a2a_permute = True
     assert not collective.prepare(expected_vote=0)
 
 

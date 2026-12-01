@@ -37,6 +37,7 @@ from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelInput,
     SequenceParallelOutput,
 )
+from vllm_omni.diffusion.distributed.ulysses_transport import AUTO, NCCL
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_STATE
 from vllm_omni.diffusion.layers.indexed_modulation import indexed_scale_shift_
 from vllm_omni.diffusion.models.host_weight_contract import FinalLayoutModelContract
@@ -750,7 +751,8 @@ def _allow_rocm_head_overlap(config: OmniDiffusionConfig) -> bool:
         and parallel.ring_degree == 1
         and parallel.allgather_degree == 1
         and parallel.ulysses_mode == "strict"
-        and not parallel.ulysses_a2a_permute
+        and parallel.ulysses_a2a_backend in (AUTO, NCCL)
+        and parallel.ulysses_overlap_chunks == 0
         and not getattr(config, "diffusion_use_graph", False)
         and not getattr(config, "fa_deterministic", False)
     )
