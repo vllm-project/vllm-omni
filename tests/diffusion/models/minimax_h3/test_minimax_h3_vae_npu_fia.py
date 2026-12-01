@@ -118,7 +118,13 @@ def test_pipeline_passes_fia_config_to_video_vae(module_name):
     module = importlib.import_module(f"vllm_omni.diffusion.models.minimax_h3.{module_name}")
     tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
     calls = [
-        node for node in ast.walk(tree) if isinstance(node, ast.Call) and ast.unparse(node.func) == "MiniMaxH3VideoVAE"
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and (
+            ast.unparse(node.func) == "MiniMaxH3VideoVAE"
+            or (ast.unparse(node.func) == "partial" and node.args and ast.unparse(node.args[0]) == "MiniMaxH3VideoVAE")
+        )
     ]
     assert len(calls) == 1
     keywords = {kw.arg: ast.unparse(kw.value) for kw in calls[0].keywords}
