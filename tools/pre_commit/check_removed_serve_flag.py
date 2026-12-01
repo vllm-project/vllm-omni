@@ -10,7 +10,22 @@ from pathlib import Path
 SHELL_FENCES = {"bash", "sh", "shell", "console", "shell-session", "zsh"}
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})\s*(\S*)")
 SERVE = re.compile(r"^\s*(?:\$\s+)?(?:[\w./-]+=\S+\s+)*(?:uv run\s+)?(?:\S*/)?vllm\s+serve(?=\s|$)")
+REMOVED_FLAG = "--stage-configs-path"
 CONTINUATION = re.compile(r"\\\r?\n")
+
+
+def has_removed_flag(command: str) -> bool:
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+    lexer.whitespace_split = True
+    try:
+        for arg in lexer:
+            if arg and all(char in ";&|" for char in arg):
+                return False
+            if arg.partition("=")[0] == REMOVED_FLAG:
+                return True
+    except ValueError:
+        return lexer.token.partition("=")[0] == REMOVED_FLAG
+    return False
 
 
 def check_file(path: Path) -> bool:
@@ -43,22 +58,9 @@ def check_file(path: Path) -> bool:
         command = ""
         if not SERVE.match(logical_line):
             continue
-        try:
-            lexer = shlex.shlex(logical_line, posix=True, punctuation_chars=";&|")
-            lexer.whitespace_split = True
-            argv = list(lexer)
-        except ValueError:
-            continue
-        for arg in argv:
-            if arg and all(char in ";&|" for char in arg):
-                break
-            if arg.partition("=")[0] != "--stage-configs-path":
-                continue
-            print(
-                f"{path}:{start}: Replace --stage-configs-path with --deploy-config and check the deploy YAML format."
-            )
+        if has_removed_flag(logical_line):
+            print(f"{path}:{start}: Replace {REMOVED_FLAG} with --deploy-config and check the deploy YAML format.")
             failed = True
-            break
     return failed
 
 
