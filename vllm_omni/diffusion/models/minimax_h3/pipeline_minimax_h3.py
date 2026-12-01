@@ -1380,15 +1380,17 @@ class MiniMaxH3Pipeline(
         offline_transformer = self._offline_checkpoints.get("transformer")
         native_mx = any(checkpoint.execution_mode == "native_mx" for checkpoint in self._offline_checkpoints.values())
         if self._offline_checkpoints:
-            if native_mx:
-                if od_config.quantization_config is not None:
-                    raise ValueError("offline native MX selects quantization from delivery metadata; remove overrides")
-                if offline_transformer is not None:
+            if offline_transformer is not None:
+                if native_mx:
+                    if od_config.quantization_config is not None:
+                        raise ValueError(
+                            "offline native MX selects quantization from delivery metadata; remove overrides"
+                        )
                     from .native_mx import H3NativeMXConfig
 
                     transformer_quant_config = H3NativeMXConfig.from_checkpoint(offline_transformer)
-            elif transformer_quant_config is not None:
-                raise ValueError("offline dequantize mode requires transformer quantization_config=None")
+                elif transformer_quant_config is not None:
+                    raise ValueError("offline dequantize mode requires transformer quantization_config=None")
             if modular or ref2va_model_path is not None or control_path:
                 raise ValueError("offline component overrides currently require a standalone native H3 partition")
         if offline_transformer is not None:

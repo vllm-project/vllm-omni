@@ -310,7 +310,7 @@ class H3NativeMXConfig(QuantizationConfig):
         return "h3_native_mx"
 
     def get_supported_act_dtypes(self) -> list[torch.dtype]:
-        return [torch.bfloat16, torch.float16]
+        return [torch.bfloat16, torch.float16, torch.float32]
 
     @classmethod
     def get_min_capability(cls) -> int:

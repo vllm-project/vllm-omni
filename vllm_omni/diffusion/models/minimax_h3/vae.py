@@ -445,6 +445,8 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         decoder_quant = resolve_h3_vae_mxfp8(quantization_config, device)
         if decoder_quant is not None and (self.encode_only or decoder_path is not None or lightvae_decoder_path):
             raise ValueError("video_vae MXFP8 requires the native MiniMax H3 video decoder")
+        if decoder_quant is not None and offline_checkpoint is not None:
+            raise ValueError("offline video_vae weights cannot be combined with online video_vae MXFP8")
         self.config_dict = _load_component_config(component_path)
         _check_trust_remote_code(component_path, self.config_dict, trust_remote_code)
         if self.encode_only:
@@ -575,7 +577,10 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         # Eagerly pinning every VAE storage on every NPU rank can exhaust
         # the runtime host allocator despite ample pageable host RAM. Keep
         # identical CPU masters and let the stager copy them synchronously.
-        pin_memory = getattr(self, "_pin_memory", True) and device.type != "npu"
+        requested_pin_memory = getattr(self, "_pin_memory", True)
+        pin_memory = requested_pin_memory and device.type != "npu"
+        if requested_pin_memory and not pin_memory:
+            logger.info("Disabling pinned host staging for MiniMax H3 video VAE on NPU to avoid host allocator OOM")
         part_names = ("encoder", "quant_conv", "post_quant_conv", "decoder")
         if all(isinstance(getattr(self.model, name, None), nn.Module) for name in part_names):
             self._encoder_stager = PinnedModuleStager(
@@ -1518,10 +1523,13 @@ class MiniMaxH3AudioVAE(nn.Module):
             install_native_mx_vae(self.remote.model, offline_checkpoint, device)
         self._stager = None
         if initial_device.type == "cpu" and device.type not in ("cpu", "meta"):
+            effective_pin_memory = pin_memory and device.type != "npu"
+            if pin_memory and not effective_pin_memory:
+                logger.info("Disabling pinned host staging for MiniMax H3 audio VAE on NPU to avoid host allocator OOM")
             self._stager = PinnedModuleStager(
                 self.remote,
                 device,
-                pin_memory=pin_memory and device.type != "npu",
+                pin_memory=effective_pin_memory,
             )
         self.model = self.remote.model
         self.sample_rate = int(self.config_dict["sample_rate"])

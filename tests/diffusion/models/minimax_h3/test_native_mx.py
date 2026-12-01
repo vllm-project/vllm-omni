@@ -282,3 +282,27 @@ def test_audio_vae_rejects_unknown_external_bias_contract(fake_native_gemm):
     model.qkv.bias = nn.Parameter(torch.ones(24))
     with pytest.raises(ValueError, match="bias-free QKV"):
         native_mx.install_native_mx_vae(model, _checkpoint({"qkv.weight": "W8A8_MXFP8"}), torch.device("cpu"))
+
+
+def test_validate_model_targets_accepts_matching_and_rejects_missing_or_wrong_bits():
+    assert torch.float32 in native_mx.H3NativeMXConfig({}).get_supported_act_dtypes()
+    model = nn.Module()
+    model.blocks = nn.ModuleList([nn.Module()])
+    model.blocks[0].attn = nn.Module()
+    model.blocks[0].attn.qkv_proj = nn.Module()
+    model.blocks[0].attn.qkv_proj.quant_method = native_mx.NativeMXLinearMethod(4)
+    model.blocks[0].mlp = nn.Module()
+    model.blocks[0].mlp.fc2 = nn.Module()
+    model.blocks[0].mlp.fc2.quant_method = native_mx.NativeMXLinearMethod(8)
+    model.unquantized = nn.Module()
+
+    config = native_mx.H3NativeMXConfig({"blocks.0.attn.qkv_proj": 4, "blocks.0.mlp.fc2": 8})
+    config.validate_model_targets(model)
+
+    mismatched_bits = native_mx.H3NativeMXConfig({"blocks.0.attn.qkv_proj": 8, "blocks.0.mlp.fc2": 8})
+    with pytest.raises(ValueError, match="native MX targets must all use native methods"):
+        mismatched_bits.validate_model_targets(model)
+
+    delattr(model.blocks[0].attn.qkv_proj, "quant_method")
+    with pytest.raises(ValueError, match=r"missing=\['blocks\.0\.attn\.qkv_proj'\]"):
+        config.validate_model_targets(model)

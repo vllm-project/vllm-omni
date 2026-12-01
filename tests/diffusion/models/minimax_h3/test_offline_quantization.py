@@ -3,6 +3,8 @@
 """CPU contracts for ModelSlim offline MiniMax-H3 MX checkpoints."""
 
 import json
+import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -291,3 +293,246 @@ def test_strict_transformer_rejects_incomplete_or_incompatible_weights(invalid):
         error = "duplicate"
     with pytest.raises(ValueError, match=error):
         model.load_weights(weights)
+
+
+def test_strict_transformer_accepts_complete_offline_weights():
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
+
+    model = object.__new__(MiniMaxH3DiTModel)
+    torch.nn.Module.__init__(model)
+    model._strict_offline_loading = True
+    model.proj = torch.nn.Module()
+    model.proj.weight = torch.nn.Parameter(torch.zeros(2, 2), requires_grad=False)
+    model.proj.bias = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+    expected_weight = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    expected_bias = torch.tensor([1.0, 2.0])
+
+    loaded = model.load_weights([("proj.weight", expected_weight), ("proj.bias", expected_bias)])
+
+    assert loaded == {"proj.weight", "proj.bias"}
+    torch.testing.assert_close(model.proj.weight, expected_weight)
+    torch.testing.assert_close(model.proj.bias, expected_bias)
+
+
+def test_resolve_npu_quant_family_without_torch_npu_raises_config_error(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch_npu", None)
+    path = _mx8(tmp_path / "mx")
+    with pytest.raises(ValueError, match=r"torch_npu.*dequantize"):
+        resolve_offline_components({"path": str(path)})
+
+
+def test_multiple_safetensors_index_files_are_rejected(tmp_path):
+    path = _mx8(tmp_path / "mx-multi-index", shard_scales=True)
+    (path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"proj.weight": "weights.safetensors"}})
+    )
+    with pytest.raises(ValueError, match="multiple safetensors index files"):
+        OfflineComponentCheckpoint(path)
+
+
+def test_offline_video_and_audio_vae_skeleton_loaders_and_native_mx_install(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3 import native_mx
+    from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
+
+    checkpoint = OfflineComponentCheckpoint(_mx8(tmp_path / "vae"))
+    checkpoint.execution_mode = "native_mx"
+
+    class FakeWrapper(torch.nn.Module):
+        def __init__(self, model: torch.nn.Module) -> None:
+            super().__init__()
+            self.model = model
+
+    def _build_skeleton() -> tuple[type[torch.nn.Module], torch.nn.Module]:
+        model = torch.nn.Module()
+        model.proj = torch.nn.Linear(32, 2)
+        return FakeWrapper, model
+
+    def _forbid_remote(*_args, **_kwargs):
+        raise AssertionError("must not load original VAE weights")
+
+    native_calls: list[tuple[torch.nn.Module, OfflineComponentCheckpoint, torch.device]] = []
+
+    monkeypatch.setattr(
+        vae_module,
+        "_load_component_config",
+        lambda _path: {
+            "latent_channels": 1,
+            "latents_mean": [0.0],
+            "latents_std": [1.0],
+            "sample_rate": 44100,
+        },
+    )
+    monkeypatch.setattr(vae_module, "_check_trust_remote_code", lambda *_args: None)
+    monkeypatch.setattr(vae_module, "_load_remote_component", _forbid_remote)
+    monkeypatch.setattr(vae_module, "_build_video_vae_model", lambda *_args: _build_skeleton())
+    monkeypatch.setattr(vae_module, "_build_audio_vae_model", lambda *_args: _build_skeleton())
+    monkeypatch.setattr(vae_module, "install_temporal_stream_patches", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(vae_module, "install_h3_vae_optimizations", lambda *_args, **_kwargs: False)
+
+    def _record_native_install(
+        model: torch.nn.Module,
+        cp: OfflineComponentCheckpoint,
+        device: torch.device,
+    ) -> int:
+        native_calls.append((model, cp, device))
+        return 1
+
+    monkeypatch.setattr(native_mx, "install_native_mx_vae", _record_native_install)
+
+    video_vae = vae_module.MiniMaxH3VideoVAE(
+        "unused_video_vae",
+        device=torch.device("cpu"),
+        offline_checkpoint=checkpoint,
+    )
+    audio_vae = vae_module.MiniMaxH3AudioVAE(
+        "unused_audio_vae",
+        device=torch.device("cpu"),
+        offline_checkpoint=checkpoint,
+    )
+
+    expected_weight = torch.tensor([[0.5], [2.0]]).expand(2, 32)
+    torch.testing.assert_close(video_vae.model.proj.weight, expected_weight)
+    torch.testing.assert_close(audio_vae.model.proj.weight, expected_weight)
+    assert native_calls == [
+        (video_vae.model, checkpoint, torch.device("cpu")),
+        (audio_vae.model, checkpoint, torch.device("cpu")),
+    ]
+
+    monkeypatch.setattr(vae_module, "resolve_h3_vae_mxfp8", lambda *_args: object())
+    with pytest.raises(ValueError, match="cannot be combined with online video_vae MXFP8"):
+        vae_module.MiniMaxH3VideoVAE(
+            "unused_video_vae",
+            device=torch.device("cpu"),
+            quantization_config=object(),
+            offline_checkpoint=checkpoint,
+        )
+
+
+def test_pipeline_wires_offline_quantization_and_allows_vae_only_with_transformer_quant(tmp_path, monkeypatch):
+    from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import native_mx, pipeline_minimax_h3
+
+    model_root = tmp_path / "model"
+    fl2va_dir = model_root / "FL2VA"
+    (fl2va_dir / "video_vae").mkdir(parents=True)
+    (fl2va_dir / "model_index.json").write_text(
+        json.dumps({"_minimax_h3": {"partition": "fl2va", "tasks": ["t2va", "fl2va"]}})
+    )
+    (fl2va_dir / "video_vae" / "config.json").write_text(json.dumps({"latents_mean": [0.0], "latents_std": [1.0]}))
+
+    def _transformer_mx8(path):
+        tensors = {
+            "blocks.0.attn.qkv_proj.weight": torch.ones(2, 32, dtype=torch.float8_e4m3fn),
+            "blocks.0.attn.qkv_proj.weight_scale": torch.tensor([[126], [128]], dtype=torch.uint8),
+            "blocks.0.attn.qkv_proj.bias": torch.tensor([1.0, 2.0]),
+        }
+        desc = {name: "FLOAT" if name.endswith(".bias") else "W8A8_MXFP8" for name in tensors}
+        return _checkpoint(path, tensors, desc)
+
+    transformer_dir = _transformer_mx8(tmp_path / "mx" / "transformer")
+    video_vae_dir = _mx8(tmp_path / "mx" / "video_vae")
+    audio_vae_dir = _mx8(tmp_path / "mx" / "audio_vae")
+
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.minimax_h3.offline_quantization.resolve_npu_quant_family",
+        lambda *_: "mx",
+    )
+    monkeypatch.setattr(pipeline_minimax_h3, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(pipeline_minimax_h3, "_resolve_minimax_h3_model_root", lambda *_args, **_kwargs: model_root)
+
+    class FakeDiT(torch.nn.Module):
+        def __init__(self, od_config, quant_config=None, diffusers_weights=False):
+            super().__init__()
+            self.od_config = od_config
+            self.quant_config = quant_config
+            self.diffusers_weights = diffusers_weights
+            self.blocks = torch.nn.ModuleList([torch.nn.Module()])
+            self.blocks[0].attn = torch.nn.Module()
+            self.blocks[0].attn.qkv_proj = torch.nn.Module()
+            if isinstance(quant_config, native_mx.H3NativeMXConfig):
+                self.blocks[0].attn.qkv_proj.quant_method = native_mx.NativeMXLinearMethod(8)
+
+    vae_calls: dict[str, OfflineComponentCheckpoint | None] = {}
+
+    def _fake_video_vae(_path, **kwargs):
+        vae_calls["video_vae"] = kwargs.get("offline_checkpoint")
+        return SimpleNamespace(latents_mean=[0.0], latents_std=[1.0])
+
+    def _fake_audio_vae(_path, **kwargs):
+        vae_calls["audio_vae"] = kwargs.get("offline_checkpoint")
+        return SimpleNamespace(sample_rate=44100)
+
+    monkeypatch.setattr(pipeline_minimax_h3, "MiniMaxH3DiTModel", FakeDiT)
+    monkeypatch.setattr(pipeline_minimax_h3, "MiniMaxH3VideoVAE", _fake_video_vae)
+    monkeypatch.setattr(pipeline_minimax_h3, "MiniMaxH3AudioVAE", _fake_audio_vae)
+
+    # Case 1: Full component override installs H3NativeMXConfig, iterator factory, and strict loading.
+    od_config_full = OmniDiffusionConfig(
+        model=str(model_root),
+        task_type="t2va",
+        model_loaded={"text_encoder": False, "vae_encoder": True, "vae_decoder": True},
+        additional_config={
+            "offline_quantization": {
+                "components": {
+                    "transformer": str(transformer_dir),
+                    "video_vae": str(video_vae_dir),
+                    "audio_vae": str(audio_vae_dir),
+                },
+                "execution_mode": "native_mx",
+            }
+        },
+    )
+    pipeline_full = pipeline_minimax_h3.MiniMaxH3Pipeline(od_config=od_config_full)
+    assert isinstance(pipeline_full.transformer.quant_config, native_mx.H3NativeMXConfig)
+    assert pipeline_full.transformer.quant_config.targets == {"blocks.0.attn.qkv_proj": 8}
+    assert pipeline_full.transformer._strict_offline_loading is True
+    assert callable(pipeline_full.weights_sources[0].weight_iterator_factory)
+    streamed = dict(pipeline_full.weights_sources[0].weight_iterator_factory())
+    assert set(streamed) == {"blocks.0.attn.qkv_proj.weight", "blocks.0.attn.qkv_proj.bias"}
+    assert vae_calls["video_vae"] is pipeline_full._offline_checkpoints["video_vae"]
+    assert vae_calls["audio_vae"] is pipeline_full._offline_checkpoints["audio_vae"]
+
+    # Case 2: VAE-only override retains the user-supplied transformer quantization_config.
+    class DummyTransformerQuant(QuantizationConfig):
+        def get_name(self) -> str:
+            return "dummy"
+
+        def get_supported_act_dtypes(self) -> list[torch.dtype]:
+            return [torch.bfloat16]
+
+        @classmethod
+        def get_min_capability(cls) -> int:
+            return 0
+
+        @staticmethod
+        def get_config_filenames() -> list[str]:
+            return []
+
+        @classmethod
+        def from_config(cls, config: dict):
+            return cls()
+
+        def get_quant_method(self, layer, prefix: str):
+            return None
+
+    vae_calls.clear()
+    user_quant = DummyTransformerQuant()
+    od_config_vae_only = OmniDiffusionConfig(
+        model=str(model_root),
+        task_type="t2va",
+        model_loaded={"text_encoder": False, "vae_encoder": True, "vae_decoder": True},
+        additional_config={
+            "offline_quantization": {
+                "components": {"video_vae": str(video_vae_dir)},
+                "execution_mode": "native_mx",
+            }
+        },
+    )
+    od_config_vae_only.quantization_config = user_quant
+    pipeline_vae_only = pipeline_minimax_h3.MiniMaxH3Pipeline(od_config=od_config_vae_only)
+    assert pipeline_vae_only.transformer.quant_config is user_quant
+    assert pipeline_vae_only.weights_sources[0].weight_iterator_factory is None
+    assert vae_calls["video_vae"] is pipeline_vae_only._offline_checkpoints["video_vae"]
+    assert vae_calls["audio_vae"] is None

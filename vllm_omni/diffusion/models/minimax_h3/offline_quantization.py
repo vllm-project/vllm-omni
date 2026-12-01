@@ -46,7 +46,13 @@ def _device_quant_family(index: int) -> str:
 
 
 def resolve_npu_quant_family(device: str | None = None) -> str:
-    import torch_npu
+    try:
+        import torch_npu
+    except ImportError as exc:
+        raise ValueError(
+            "H3 native MX execution requires torch_npu; "
+            "pass offline_quantization execution_mode='dequantize' for CPU reconstruction"
+        ) from exc
 
     target = torch.device(device) if device is not None else None
     index = target.index if target is not None else None
@@ -125,6 +131,8 @@ class OfflineComponentCheckpoint:
             )
             if (self.path / name).is_file()
         ]
+        if len(indices) > 1:
+            raise ValueError(f"multiple safetensors index files in {self.path}: {[p.name for p in indices]}")
         index = json.loads(indices[0].read_text(encoding="utf-8"))["weight_map"] if indices else None
         filenames = (
             sorted(set(index.values()))
@@ -300,6 +308,7 @@ def resolve_offline_components(
         checkpoint.execution_mode = str(mode)
     if mode == "native_mx" and any(not checkpoint.schemes <= _MX_SCHEMES for checkpoint in checkpoints.values()):
         raise ValueError("native_mx requires MXFP8/MXFP4 component checkpoints; format conversion is never implicit")
+    # Keep the load-time reconstruction flag for follow-up native integer loaders.
     return checkpoints, True
 
 

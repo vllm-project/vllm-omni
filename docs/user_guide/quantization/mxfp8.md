@@ -304,9 +304,10 @@ omni = Omni(
 
 - Pass `path` for a single transformer directory or `components` to override
   any subset of `transformer`, `video_vae`, and `audio_vae`.
-- Keep `quantization_config=None`. `execution_mode` defaults to `native_auto`
-  (resolving to `native_mx` on Ascend A5); use `execution_mode="dequantize"`
-  for CPU floating-point weight reconstruction without native MX kernels.
+- Keep `quantization_config=None` when overriding `transformer`. `execution_mode`
+  defaults to `native_auto` (resolving to `native_mx` on Ascend A5); use
+  `execution_mode="dequantize"` for CPU floating-point weight reconstruction
+  without native MX kernels.
 - Delivery metadata selects per-layer precision (`W8A8_MXFP8` -> W8A8,
   `W4A4_MXFP4` / `W4A4_MXFP4_DUALSCALE` -> W4A4, `FLOAT` unchanged). All
   constituents of a fused QKV projection must share a scheme.
@@ -320,3 +321,6 @@ omni = Omni(
 - Currently requires a standalone native H3 partition without HSDP, host
   weight runtime, LoRA/fused adapters, replacement VAE decoders, or a combined
   FL2VA/Ref2VA model.
+- Real Ascend A5 kernel regression tests (`tests/platforms/npu/quant/test_h3_native_mx.py`)
+  are currently validated manually on A5 hardware because NPU CI pipelines do
+  not yet define an A5 test lane.
