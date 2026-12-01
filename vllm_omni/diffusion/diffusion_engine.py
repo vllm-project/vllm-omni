@@ -639,10 +639,9 @@ class DiffusionEngine:
     ) -> tuple[dict[str, Any] | None, int]:
         """Execution summary facts of the final output; never fails the request."""
         try:
-            num_streamed_frames += num_tensor_frames(output)
             if not output.finished:
-                return None, num_streamed_frames
-            clip_frames = num_streamed_frames if output.chunk_index else None
+                return None, num_streamed_frames + num_tensor_frames(output)
+            clip_frames = num_streamed_frames + num_tensor_frames(output) if num_streamed_frames else None
             runtime = getattr(self, "_execution_runtime", None)
             facts = execution_facts(request, output, formatted_outputs, self.od_config, runtime, clip_frames)
             return facts, num_streamed_frames

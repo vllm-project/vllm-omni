@@ -29,7 +29,16 @@ from vllm_omni.diffusion.diffusion_engine import (
     _move_tensor_tree_to_cpu,
 )
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
+from vllm_omni.diffusion.media import (
+    DiffusionMediaOutput,
+    VideoMediaOutput,
+    VideoTensorEncoding,
+    VideoTensorLayout,
+    VideoTensorSpec,
+    VideoValueRange,
+)
 from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.request_streaming import RequestStreamState
 from vllm_omni.diffusion.sched.interface import (
     CachedRequestData,
     NewRequestData,
@@ -1116,8 +1125,10 @@ async def test_step_streaming_copies_scheduler_queue_wait(mocker: MockerFixture)
 
 @pytest.mark.cpu
 @pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["single-output", "single-chunk-stream"])
 async def test_step_streaming_execution_summary_reports_counted_steps_for_omitted_count(
     mocker: MockerFixture,
+    streaming: bool,
 ) -> None:
     request = OmniDiffusionRequest(
         prompt="a cat",
@@ -1126,13 +1137,29 @@ async def test_step_streaming_execution_summary_reports_counted_steps_for_omitte
     )
     output = DiffusionOutput(
         num_completed_steps=8,
+        num_cached_steps=3,
         execution_facts={"width": 832, "height": 480, "flow_shift": 5.0},
         execution_runtime={"device": "cpu"},
     )
     formatted_output = SimpleNamespace(metrics={})
+    formatted_chunk = SimpleNamespace(metrics={})
 
     async def output_stream(request_id):
-        yield output
+        if streaming:
+            video = VideoMediaOutput(
+                tensor=torch.zeros(1, 3, 4, 2, 2),
+                spec=VideoTensorSpec(
+                    layout=VideoTensorLayout.BCTHW,
+                    encoding=VideoTensorEncoding.NORMALIZED_FLOAT,
+                    value_range=VideoValueRange.NEGATIVE_ONE_TO_ONE,
+                ),
+            )
+            chunk = DiffusionOutput(finished=False, media=DiffusionMediaOutput(video=video))
+            yield chunk
+            output.media = chunk.media
+            yield RequestStreamState(next_chunk_index=1).finish(output)
+        else:
+            yield output
 
     engine = mocker.Mock(
         od_config=SimpleNamespace(enable_execution_summary=True, flow_shift=None),
@@ -1142,18 +1169,24 @@ async def test_step_streaming_execution_summary_reports_counted_steps_for_omitte
         _prepare_request_for_admission=mocker.Mock(return_value=request),
         _add_prepared_request=mocker.Mock(return_value=request.request_id),
         get_output_stream=output_stream,
-        postprocess_output=mocker.Mock(return_value=[formatted_output]),
+        postprocess_output=mocker.Mock(
+            side_effect=lambda _request, result: [formatted_output if result.finished else formatted_chunk]
+        ),
     )
     engine._execution_runtime = {"dtype": "bfloat16"}
     engine._execution_facts = lambda *args: DiffusionEngine._execution_facts(engine, *args)
 
     results = [batch async for batch in DiffusionEngine.step_streaming(engine, request)]
 
-    assert results == [[formatted_output]]
+    assert results == ([[formatted_chunk]] if streaming else []) + [[formatted_output]]
+    assert "execution" not in formatted_chunk.metrics
     execution = formatted_output.metrics["execution"]
     facts = execution["diffusion"]
     assert facts["num_inference_steps"] is None
     assert facts["completed_steps"] == 8
+    assert facts["cached_steps"] == 3
+    if streaming:
+        assert facts["num_frames"] == 4
     assert (facts["width"], facts["height"], facts["flow_shift"]) == (832, 480, 5.0)
     assert execution["runtime"] == {"dtype": "bfloat16", "device": "cpu"}
 

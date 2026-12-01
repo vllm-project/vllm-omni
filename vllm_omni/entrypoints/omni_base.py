@@ -20,6 +20,7 @@ from vllm.transformers_utils.repo_utils import file_or_path_exists
 from vllm.transformers_utils.runai_utils import is_runai_obj_uri
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
+from vllm_omni.config.omni_config import VllmOmniDiffusionStageConfig
 from vllm_omni.config.stage_config import merge_sampling_constraints
 from vllm_omni.config.watermarking import WatermarkConfig
 from vllm_omni.engine.messages import (
@@ -245,7 +246,12 @@ class OmniBase(PDDisaggregationMixin):
         # (explicit ``False``) is not fallen-back-through by ``or``.
         self.async_chunk = bool(getattr(self.engine, "async_chunk", False))
         self.enable_execution_summary = any(
-            getattr(getattr(stage, "engine_args", None), "enable_execution_summary", False) is True
+            (
+                stage.diffusion_config.enable_execution_summary
+                if isinstance(stage, VllmOmniDiffusionStageConfig)
+                else getattr(getattr(stage, "engine_args", None), "enable_execution_summary", False)
+            )
+            is True
             for stage in self.engine.stage_configs
         )
 
