@@ -61,6 +61,7 @@ from vllm_omni.engine.stage_init_utils import (
     ReplicaInitPlan,
     StageMetadata,
     _inject_inferred_kv_tp_topology,
+    _resolve_omni_metadata_hook,
     acquire_device_locks,
     build_engine_args_dict,
     build_engine_args_dict_from_omni_stage_config,
@@ -77,6 +78,7 @@ from vllm_omni.engine.stage_init_utils import (
     parse_physical_device_ids,
     prepare_engine_environment,
     release_device_locks,
+    stage_pipeline_hook,
     stage_runtime_env,
 )
 from vllm_omni.engine.stage_pool import StagePool
@@ -1062,9 +1064,12 @@ class StageRuntime:
             for replica in plan.replicas:
                 codec_id = replica.stage_connector_spec.get("first_frame_codec_stage_id")
                 if codec_id is not None:
-                    from vllm_omni.model_executor.models.qwen3_omni.codec_config import finalize_first_frame_decoder
-
-                    finalize_first_frame_decoder(replica, stage_plans[codec_id].replicas[0])
+                    finalize = _resolve_omni_metadata_hook(
+                        stage_pipeline_hook(replica.stage_cfg, "first_frame_finalize_func")
+                    )
+                    assert finalize is not None, "first_frame_codec_stage_id requires first_frame_finalize_func"
+                    codec_replicas = stage_plans[codec_id].replicas
+                    finalize(replica, codec_replicas[0] if codec_replicas else None)
         return stage_plans
 
     def _get_launch_mode(self, stage_id: int) -> str:
@@ -1568,7 +1573,11 @@ class StageRuntime:
                     first_frame_codec_stage_id=(
                         self._launched_first_frame_codecs.get(str(plan.stage_id))
                         if self._launched_first_frame_codecs is not None
-                        else plan.replicas[0].stage_connector_spec.get("first_frame_codec_stage_id")
+                        else (
+                            plan.replicas[0].stage_connector_spec.get("first_frame_codec_stage_id")
+                            if plan.replicas
+                            else None
+                        )
                     ),
                     strict_watermarking=self._watermark_config is not None and self._watermark_config.strict,
                 )

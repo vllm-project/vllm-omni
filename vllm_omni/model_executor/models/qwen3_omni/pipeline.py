@@ -20,6 +20,7 @@ from vllm_omni.config.stage_config import (
 )
 
 _PROC = "vllm_omni.model_executor.stage_input_processors.qwen3_omni"
+_CODEC = "vllm_omni.model_executor.models.qwen3_omni.codec_config"
 
 QWEN3_OMNI_PIPELINE = PipelineConfig(
     model_type="qwen3_omni_moe",
@@ -64,6 +65,8 @@ QWEN3_OMNI_PIPELINE = PipelineConfig(
             sync_process_input_func=f"{_PROC}.thinker2talker_token_only",
             custom_process_next_stage_input_func=(f"{_PROC}.talker2code2wav_full_payload"),
             async_chunk_process_next_stage_input_func=(f"{_PROC}.talker2code2wav_async_chunk"),
+            first_frame_connector_spec_func=f"{_CODEC}.resolve_first_frame_connector_spec",
+            first_frame_finalize_func=f"{_CODEC}.finalize_first_frame_decoder",
             supports_native_mrv2_data_plane=True,
             supports_duplex_mrv2=True,
             sampling_constraints={

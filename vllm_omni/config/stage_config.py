@@ -478,6 +478,14 @@ class StagePipelineConfig:
     # returns a flat ``{name: Tensor | scalar}`` dict (or ``None``) sent under
     # ``ASYNC_CHUNK_PREWARM_NS`` so the stage can warm up before chunk 0.
     async_chunk_prewarm_payload_func: str | None = None
+    # Set on a stage whose model can decode the first audio frame itself from
+    # a duplicate of a downstream codec. The launcher calls the connector-spec
+    # hook with ``(stage_config, spec, local_stages, edge_spec)``; it returns
+    # the stage's connector spec and sets ``first_frame_codec_stage_id`` when
+    # the duplicate is eligible. The finalize hook is then called with the
+    # stage's and codec's replica plans before workers start.
+    first_frame_connector_spec_func: str | None = None
+    first_frame_finalize_func: str | None = None
     omni_kv_config: dict[str, Any] | None = None
     scheduler_cls: str | None = None
     # Model subdirectory indirections: for multi-component HF repos where the
@@ -1605,6 +1613,10 @@ def _build_extras(
         extras["cfg_kv_collect_func"] = ps.cfg_kv_collect_func
     if ps.async_chunk_prewarm_payload_func:
         extras["async_chunk_prewarm_payload_func"] = ps.async_chunk_prewarm_payload_func
+    if ps.first_frame_connector_spec_func:
+        extras["first_frame_connector_spec_func"] = ps.first_frame_connector_spec_func
+    if ps.first_frame_finalize_func:
+        extras["first_frame_finalize_func"] = ps.first_frame_finalize_func
     if ps.mrv2_unsupported_sampling_params:
         extras["mrv2_unsupported_sampling_params"] = tuple(ps.mrv2_unsupported_sampling_params)
     if ps.extras:

@@ -2084,45 +2084,17 @@ def get_stage_connector_spec(
 ) -> dict[str, Any]:
     """Return the first connector spec for a stage data-plane edge."""
     spec = _get_stage_edge_spec(omni_transfer_config, stage_id)
+    hook = _resolve_omni_metadata_hook(stage_pipeline_hook(stage_config, "first_frame_connector_spec_func"))
+    if hook is None:
+        return spec
+    return hook(stage_config, spec, local_stages, lambda sid: _get_stage_edge_spec(omni_transfer_config, sid))
+
+
+def stage_pipeline_hook(stage_config: Any, name: str) -> str | None:
+    """Return a pipeline-declared hook path for a structured or legacy stage config."""
     if isinstance(stage_config, BaseVllmOmniStageConfig):
-        model_arch = stage_config.model_config.model_arch
-        role = stage_config.model_stage
-    else:
-        args = getattr(stage_config, "engine_args", None)
-        model_arch = _get_attr_or_item(args, "model_arch")
-        role = _get_attr_or_item(args, "model_stage")
-    if model_arch != "Qwen3OmniMoeForConditionalGeneration" or role != "talker":
-        return spec
-
-    from vllm_omni.model_executor.models.common.qwen3_config import parse_bool_config, stage_options
-    from vllm_omni.model_executor.models.qwen3_omni.codec_config import first_frame_decoders_match
-
-    # The Talker loads code2wav.* from its own checkpoint. A separately
-    # launched or independently updated codec must render the entire stream.
-    codec = next(
-        (
-            s
-            for s in local_stages
-            if isinstance(s, BaseVllmOmniStageConfig) and s.model_stage == "code2wav" and stage_id in s.input_sources
-        ),
-        None,
-    )
-    if (
-        isinstance(stage_config, BaseVllmOmniStageConfig)
-        and stage_config.connector_config.async_chunk
-        and codec is not None
-        and first_frame_decoders_match(
-            stage_config, codec, spec, _get_stage_edge_spec(omni_transfer_config, codec.stage_id)
-        )
-    ):
-        # The local control plane must retire the duplicate decoder before
-        # either stage can change its weights independently.
-        options = stage_options(spec, stage_config.runtime_config.additional_config)
-        if parse_bool_config(options.get("talker_first_audio")):
-            spec["first_frame_codec_stage_id"] = codec.stage_id
-        return spec
-    spec["extra"] = {**spec.get("extra", {}), "talker_first_audio": False}
-    return spec
+        return getattr(stage_config.stage_pipeline_config, name, None)
+    return _get_attr_or_item(stage_config, name) if stage_config is not None else None
 
 
 def _get_stage_edge_spec(omni_transfer_config: Any, stage_id: int) -> dict[str, Any]:

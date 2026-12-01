@@ -4702,3 +4702,14 @@ def test_invalid_cli_sampling_json_fails_startup(registered: bool) -> None:
             )
         else:
             StageConfigFactory._normalize_default_diffusion({"default_sampling_params": "{"})
+
+
+def test_qwen3_omni_talker_declares_first_frame_hooks():
+    pipeline = resolve_pipeline_config("qwen3_omni_moe", Q3_OMNI_ALL_STAGES_HF_CONFIG)
+    talker = pipeline.stages[1]
+    assert talker.model_stage == "talker"
+    for path in (talker.first_frame_connector_spec_func, talker.first_frame_finalize_func):
+        module, name = path.rsplit(".", 1)
+        assert callable(getattr(importlib.import_module(module), name))
+    others = [stage for stage in pipeline.stages if stage is not talker]
+    assert all(s.first_frame_connector_spec_func is None and s.first_frame_finalize_func is None for s in others)

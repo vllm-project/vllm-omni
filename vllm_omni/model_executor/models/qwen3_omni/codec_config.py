@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import os
 from collections import ChainMap
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -138,12 +138,55 @@ def first_frame_decoders_match(
     )
 
 
-def finalize_first_frame_decoder(talker: ReplicaInitPlan, codec: ReplicaInitPlan) -> None:
+def resolve_first_frame_connector_spec(
+    talker: Any,
+    spec: dict[str, Any],
+    local_stages: Sequence[Any],
+    edge_spec: Callable[[int], dict[str, Any]],
+) -> dict[str, Any]:
+    """Link the Talker to a local Code2Wav whose decoder it can duplicate."""
+    from vllm_omni.config.omni_config import BaseVllmOmniStageConfig
+
+    # The Talker loads code2wav.* from its own checkpoint. A separately
+    # launched or independently updated codec must render the entire stream.
+    codec = (
+        next(
+            (
+                stage
+                for stage in local_stages
+                if isinstance(stage, BaseVllmOmniStageConfig)
+                and stage.model_stage == "code2wav"
+                and talker.stage_id in stage.input_sources
+            ),
+            None,
+        )
+        if isinstance(talker, BaseVllmOmniStageConfig)
+        else None
+    )
+    if (
+        codec is not None
+        and talker.connector_config.async_chunk
+        and first_frame_decoders_match(talker, codec, spec, edge_spec(codec.stage_id))
+    ):
+        # The local control plane must retire the duplicate decoder before
+        # either stage can change its weights independently.
+        options = stage_options(spec, talker.runtime_config.additional_config)
+        if parse_bool_config(options.get("talker_first_audio")):
+            spec["first_frame_codec_stage_id"] = codec.stage_id
+        return spec
+    spec["extra"] = {**spec.get("extra", {}), "talker_first_audio": False}
+    return spec
+
+
+def finalize_first_frame_decoder(talker: ReplicaInitPlan, codec: ReplicaInitPlan | None) -> None:
     """Confirm the actual worker settings and checkpoint after both stages resolve."""
     config = talker.stage_vllm_config
-    assert config is not None and codec.stage_vllm_config is not None and talker.engine_args_dict is not None
-    if talker_first_audio_enabled(config) and _pin_matching_checkpoints(
-        config.model_config, codec.stage_vllm_config.model_config, talker.stage_cfg
+    assert config is not None and talker.engine_args_dict is not None
+    if (
+        codec is not None
+        and codec.stage_vllm_config is not None
+        and talker_first_audio_enabled(config)
+        and _pin_matching_checkpoints(config.model_config, codec.stage_vllm_config.model_config, talker.stage_cfg)
     ):
         return
 
