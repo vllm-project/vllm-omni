@@ -33,6 +33,12 @@ from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_drafter_hidden_states
 from vllm.v1.worker.workspace import use_workspace_lane
 
+# Runtime adapter for vLLM native Mooncake connector on Ascend NPU views
+# (monkeypatch only; no vllm/vllm-ascend source edits). Safe to call many
+# times: the adapter is applied once per process.
+from vllm_omni import _ascend_kv_adapt as _ascend_kv_adapt_mod
+_ascend_kv_adapt_mod.install()
+
 from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_qwen3_omni_resumable
 from vllm_omni.data_entry_keys import OmniPayload, flatten_payload
 from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (

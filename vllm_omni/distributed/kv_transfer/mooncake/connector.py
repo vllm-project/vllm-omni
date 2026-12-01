@@ -341,6 +341,8 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         parallel = config.parallel_config
         if not current_platform.is_cuda():
             raise ValueError("Mooncake KV/HS requires CUDA")
+        if not config.use_v2_model_runner:
+            raise ValueError("Mooncake KV/HS requires Model Runner V2")
         if any(
             size != 1
             for size in (

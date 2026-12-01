@@ -87,3 +87,16 @@ __all__ = [
     # All other components are available through their respective modules
     # processors.*, schedulers.*, executors.*, etc.
 ]
+
+# Runtime adapter for vLLM native Mooncake connector on Ascend NPU views
+# (monkeypatch only; no vllm/vllm-ascend source edits). Installed whenever
+# workers load the package; idempotent. Import failures are ignored here and
+# covered by the worker-side install point.
+try:
+    from vllm_omni import _ascend_kv_adapt as _ascend_kv_adapt_mod
+    _ascend_kv_adapt_mod.install()
+
+    def _ascend_kv_adapt_installed() -> bool:
+        return _ascend_kv_adapt_mod.install()
+except Exception:  # pragma: no cover - vllm may not be importable yet
+    pass

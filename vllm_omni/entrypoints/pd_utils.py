@@ -224,7 +224,11 @@ class PDDisaggregationMixin:
         if d_role not in ("kv_consumer", "kv_both"):
             raise ValueError(f"Decode stage-{d_id} kv_role must be 'kv_consumer' or 'kv_both', got '{d_role}'")
 
-        d_sources = list(getattr(d_stage, "engine_input_source", []) or [])
+        d_sources = list(
+            getattr(d_stage, "engine_input_source", None)
+            or getattr(d_stage, "input_sources", [])
+            or []
+        )
         if p_id not in d_sources and p_stage.stage_id not in d_sources:
             raise ValueError(f"Decode stage-{d_id} must list prefill stage-{p_id} in engine_input_source")
 

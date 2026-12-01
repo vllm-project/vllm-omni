@@ -371,17 +371,32 @@ def get_hunyuan_image3_post_process_func(od_config: OmniDiffusionConfig):
                 do_denormalize=do_denormalize,
             )
             return images
+            do_denormalize = [True] * tensor.shape[0]
+            _out_img = image_processor.postprocess(
+                tensor,
+                output_type=_HUNYUAN_DEFAULT_OUTPUT_TYPE,
+                do_denormalize=do_denormalize,
+            )
+            images["payload"]["image"] = _out_img
+            return images
 
         # Legacy raw tensor format
         if images.dim() == 3:
             images = images.unsqueeze(0)
         do_denormalize = [True] * images.shape[0]
-        return image_processor.postprocess(
+        _out_img = image_processor.postprocess(
             images,
             output_type=_HUNYUAN_DEFAULT_OUTPUT_TYPE,
             do_denormalize=do_denormalize,
         )
-
+        if images.dim() == 3:
+            images = images.unsqueeze(0)
+        do_denormalize = [True] * images.shape[0]
+        _out_img = image_processor.postprocess(
+            images,
+            output_type=_HUNYUAN_DEFAULT_OUTPUT_TYPE,
+            do_denormalize=do_denormalize,
+        )
     return post_process_func
 
 
@@ -2080,6 +2095,32 @@ class HunyuanImage3Pipeline(
             kv = ar_kv_data[layer_idx]
             cache_mgr = layer.self_attn.image_attn
             k, v = kv["key"], kv["value"]
+            _nkh = cache_mgr.num_kv_heads
+            _hd = cache_mgr.head_dim
+            if _nkh and _hd and k.numel() == k.shape[0] * _hd and _nkh > 1:
+                k = (
+                    k.view(k.shape[0], 1, _hd)
+                    .expand(k.shape[0], _nkh, _hd)
+                    .contiguous()
+                    .reshape(k.shape[0], _nkh * _hd)
+                )
+                v = (
+                    v.view(v.shape[0], 1, _hd)
+                    .expand(v.shape[0], _nkh, _hd)
+                    .contiguous()
+                    .reshape(v.shape[0], _nkh * _hd)
+                )
+            logging.getLogger("vllm_omni.hy3_ar_kv").info(
+                "[AR_KV] layer=%d k=%s v=%s reuse=%d (num_kv_heads=%s head_dim=%s)",
+                layer_idx,
+                tuple(k.shape),
+                tuple(v.shape),
+                positive_reuse_len,
+                getattr(getattr(layer, "self_attn", None), "num_kv_heads", "?"),
+                getattr(getattr(layer, "self_attn", None), "head_dim", "?"),
+            )
+            # MRV2-A: keep the transfer + diag hashing; restore the official inject
+            # so the DiT CFG/KV state machine runs the full path (record + apply).
             cache_mgr._injected_ar_kv = [(k[:positive_reuse_len], v[:positive_reuse_len])]
 
     def _extract_ar_kv_from_request(self, req) -> dict[str, Any]:
@@ -2098,10 +2139,11 @@ class HunyuanImage3Pipeline(
         if not ar_kv_data:
             return {}
         logger.info(
-            f"[AR KV Reuse] Extracted {len(ar_kv_data)} layers of AR KV, "
-            f"each with length: {next(iter(ar_kv_data.values()))['key'].shape}"
+            f"[AR KV Reuse] Extracted {len(ar_kv_data)} layers of AR KV, ",
+            f"each with length: {next(iter(ar_kv_data.values()))["key"].shape}"
         )
         return {"ar_kv_data": ar_kv_data}
+
 
     def _extract_ar_kv_from_sampling(self, sampling: Any) -> dict[str, Any]:
         kv = getattr(sampling, "past_key_values", None)
