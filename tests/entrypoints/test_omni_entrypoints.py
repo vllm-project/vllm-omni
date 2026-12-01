@@ -753,6 +753,22 @@ async def test_async_omni_stops_on_final_stage_finished(monkeypatch: pytest.Monk
     assert "req-1" not in app.request_states
 
 
+@pytest.mark.parametrize(
+    ("cli_enabled", "stage_enabled"),
+    [(False, True), (True, False)],
+)
+def test_execution_summary_follows_resolved_stage_config(monkeypatch, cli_enabled, stage_enabled):
+    engine = FakeAsyncOmniEngine(stage_metadata=DIFFUSION_ONLY_META)
+    engine.stage_configs[0].engine_args.enable_execution_summary = stage_enabled
+    _patch_engine(monkeypatch, engine)
+
+    app = AsyncOmni("dummy-model", enable_execution_summary=cli_enabled)
+    try:
+        assert app.enable_execution_summary is stage_enabled
+    finally:
+        app.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_async_omni_diffusion_only_yields_single_image_output(monkeypatch: pytest.MonkeyPatch):
     engine = FakeAsyncOmniEngine(

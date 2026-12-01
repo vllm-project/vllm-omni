@@ -131,7 +131,7 @@ def cached_step_count(pipeline: SupportsComponentDiscovery) -> int | None:
             continue
         try:
             stats = cache_dit.summary(target, details=False, logging=False)
-        except Exception:  # Cache-DiT versions without per-step stats
+        except Exception:
             return None
         total = (total or 0) + max((len(getattr(s, "cached_steps", None) or ()) for s in stats), default=0)
     return total

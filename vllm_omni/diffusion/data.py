@@ -2241,8 +2241,6 @@ class DiffusionOutput:
     # Host-side playback diagnostics; carried through the existing output metadata.
     streaming_metrics: dict[str, float | int] = field(default_factory=dict)
 
-    # --enable-execution-summary: denoising steps the runner counted (cached: served by a step
-    # cache), values the pipeline resolved (e.g. size, flow_shift) and the worker's runtime facts.
     num_completed_steps: int | None = None
     num_cached_steps: int | None = None
     execution_facts: dict[str, Any] | None = None

@@ -356,7 +356,6 @@ class OrchestratorAggregator:
         # by the orchestrator's cleanup path (e.g. final-stage cleanup races
         # the omni_base finalize emit).
         self._replica_cache: dict[tuple[int, str], int] = {}
-        # Per request and stage: the execution summary facts a diffusion stage attached.
         self.diffusion_execution: dict[str, dict[int | None, dict[str, Any]]] = defaultdict(dict)
 
     def init_run_state(self, wall_start_ts: float) -> None:

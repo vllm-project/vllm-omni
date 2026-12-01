@@ -1119,8 +1119,6 @@ async def test_step_streaming_copies_scheduler_queue_wait(mocker: MockerFixture)
 async def test_step_streaming_execution_summary_reports_counted_steps_for_omitted_count(
     mocker: MockerFixture,
 ) -> None:
-    # The request leaves num_inference_steps unset; the pipeline resolved and ran
-    # its own 8-step schedule, which the model runner counted on the output.
     request = OmniDiffusionRequest(
         prompt="a cat",
         sampling_params=OmniDiffusionSamplingParams(seed=7),

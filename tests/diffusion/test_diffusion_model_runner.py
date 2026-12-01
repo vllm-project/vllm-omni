@@ -389,8 +389,6 @@ class _ProgressBarPipeline(ProgressBarMixin):
 @pytest.mark.parametrize("requested_steps", [4, None])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_request_forward_attaches_counted_denoise_steps(enabled, requested_steps, monkeypatch):
-    # The counts come from the loop the pipeline ran, also when the request
-    # omitted num_inference_steps and the pipeline resolved its own schedule.
     runner = _make_runner(cache_backend=None, cache_backend_name="none")
     runner.od_config.enable_execution_summary = enabled
     runner.pipeline = _ProgressBarPipeline()

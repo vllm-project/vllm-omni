@@ -50,9 +50,9 @@ def _encoded(frame_counts=None):
 @pytest.mark.parametrize(
     ("output", "formatted", "frames"),
     [
-        (DiffusionOutput(media=_video(9, 16, 24)), None, 9),  # generated tensor
-        (DiffusionOutput(), _encoded([124]), 124),  # encoder's frame counts
-        (DiffusionOutput(), _encoded(), 209),  # the encoded MP4 itself
+        (DiffusionOutput(media=_video(9, 16, 24)), None, 9),
+        (DiffusionOutput(), _encoded([124]), 124),
+        (DiffusionOutput(), _encoded(), 209),
     ],
 )
 def test_diffusion_facts_report_generated_frames(monkeypatch, output, formatted, frames):
@@ -78,7 +78,6 @@ def test_diffusion_facts_prefer_values_the_pipeline_resolved():
 
     assert (facts["width"], facts["height"], facts["flow_shift"], facts["audio_flow_shift"]) == (1344, 768, 12.0, 3.0)
     assert (facts["num_inference_steps"], facts["completed_steps"], facts["cached_steps"]) == (None, 50, 20)
-    # The pipeline runs without CFG, so the request's guidance did not apply.
     assert (facts["guidance_scale"], facts["cfg"]) == (None, False)
     assert execution.diffusion_facts(_request(guidance_scale=5.0), DiffusionOutput())["guidance_scale"] == 5.0
 
@@ -152,7 +151,7 @@ def test_weight_dtypes_count_parameters_and_packed_buffers_per_component():
     pipeline = torch.nn.Module()
     pipeline.transformer = torch.nn.Linear(4, 4, dtype=torch.bfloat16)
     pipeline.video_vae = torch.nn.Sequential(torch.nn.Linear(2, 2), Packed())
-    pipeline.vae = pipeline.video_vae  # alias, counted once
+    pipeline.vae = pipeline.video_vae
 
     assert execution._weight_dtypes(pipeline) == {
         "transformer": {"bfloat16": 20},
@@ -198,7 +197,6 @@ def test_request_event(monkeypatch, completed, status, reason):
 @pytest.mark.parametrize("disable", [True, False])
 @pytest.mark.parametrize(("mode", "expected"), [("iterate", 5), ("break", 2), ("update", 3)])
 def test_progress_bar_counts_each_completed_step_once(disable, mode, expected):
-    # mininterval=0/miniters=1 makes an enabled tqdm refresh (and call update()) on every item.
     pipeline = ProgressBarMixin()
     pipeline.set_progress_bar_config(disable=disable, mininterval=0, miniters=1, file=io.StringIO())
 
@@ -210,6 +208,6 @@ def test_progress_bar_counts_each_completed_step_once(disable, mode, expected):
         else:
             for index, _ in enumerate(pipeline.progress_bar(range(5))):
                 if mode == "break" and index == 2:
-                    break  # the third step's body did not finish
+                    break
 
     assert steps[0] == expected

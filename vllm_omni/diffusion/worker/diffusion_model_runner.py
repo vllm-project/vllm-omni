@@ -1072,7 +1072,6 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                         )
                         outputs = [DiffusionOutput(aborted=True, abort_message=str(exc)) for _ in reqs]
                 if denoise_steps is not None:
-                    # One forward runs one denoising schedule for every request in the batch.
                     completed = denoise_steps[0]
                     cached = cached_step_count(self.pipeline) if od_config.cache_backend == "cache_dit" else None
                     for output in outputs:

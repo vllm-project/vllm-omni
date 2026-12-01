@@ -136,7 +136,6 @@ def diffusion_facts(
         "num_inference_steps": sp.num_inference_steps,
         "completed_steps": output.num_completed_steps,
         "cached_steps": output.num_cached_steps,
-        # None when left to the model default or the pipeline runs without CFG.
         "guidance_scale": sp.guidance_scale if cfg_ran else None,
         "flow_shift": flow_shift,
         "num_outputs_per_prompt": sp.num_outputs_per_prompt,
@@ -245,7 +244,6 @@ def worker_runtime(pipeline: torch.nn.Module | None) -> dict[str, Any] | None:
             "attention": attention,
             "weight_dtypes": _weight_dtypes(pipeline),
         }
-        # Facts only the pipeline knows (e.g. compute precision, checkpoint-shipped quantization).
         if callable(report := getattr(pipeline, "execution_runtime_facts", None)):
             facts.update(report())
         return facts
