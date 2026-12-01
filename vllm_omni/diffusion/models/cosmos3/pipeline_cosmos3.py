@@ -1153,7 +1153,7 @@ class Cosmos3OmniDiffusersPipeline(
     _dit_modules: ClassVar[list[str]] = ["transformer.language_model", "transformer"]
     _encoder_modules: ClassVar[list[str]] = []
     _vae_modules: ClassVar[list[str]] = ["vae"]
-    _resident_modules: ClassVar[list[str]] = []
+    _resident_modules: ClassVar[list[str]] = ["_action_input_norm"]
     _transformer_cls_override: ClassVar[type[Cosmos3VFMTransformer] | None] = None
     sampling_dtype: ClassVar[torch.dtype] = torch.float32
 
@@ -1375,8 +1375,8 @@ class Cosmos3OmniDiffusersPipeline(
 
         Cosmos3 has a nested reasoner/generator transformer instead of separate
         text-encoder and DiT pipeline components, so the transformer owns the
-        mutual-exclusion swaps.  The VAE stays resident on GPU like the generic
-        model-level offloader.
+        mutual-exclusion swaps. The VAE and pixel normalizer stay resident on
+        GPU like the generic model-level offloader's VAE.
         """
         if offload_components is not None:
             raise ValueError(
@@ -1384,6 +1384,7 @@ class Cosmos3OmniDiffusersPipeline(
                 "the dit/text_encoder offload_components selector"
             )
         self.vae.to(device, non_blocking=True)
+        self._action_input_norm.to(device)
         if isinstance(self._sound_tokenizer, nn.Module):
             self._sound_tokenizer.to(device)
         self.transformer.enable_model_cpu_offload(

@@ -49,7 +49,7 @@ def test_pipeline_declares_layerwise_offload_components() -> None:
     assert Cosmos3OmniDiffusersPipeline._dit_modules == ["transformer.language_model", "transformer"]
     assert Cosmos3OmniDiffusersPipeline._encoder_modules == []
     assert Cosmos3OmniDiffusersPipeline._vae_modules == ["vae"]
-    assert Cosmos3OmniDiffusersPipeline._resident_modules == []
+    assert Cosmos3OmniDiffusersPipeline._resident_modules == ["_action_input_norm"]
     assert hasattr(Cosmos3OmniDiffusersPipeline, "enable_omni_model_cpu_offload")
 
     from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import (
@@ -59,6 +59,48 @@ def test_pipeline_declares_layerwise_offload_components() -> None:
 
     assert Cosmos3LanguageModel._layerwise_offload_blocks_attrs == ["layers"]
     assert Cosmos3VFMTransformer._layerwise_offload_blocks_attrs == ["gen_layers"]
+
+
+def test_model_cpu_offload_restores_input_norm_after_quantization(make_cosmos3_pipeline) -> None:
+    pipeline = make_cosmos3_pipeline()
+    pipeline.vae = nn.Linear(1, 1, bias=False)
+    pipeline.transformer.enable_model_cpu_offload = Mock()
+    # Reproduce the loader's whole-model CPU move after online quantization.
+    pipeline.to("cpu")
+    assert all(buffer.device.type == "cpu" for buffer in pipeline._action_input_norm.buffers())
+    # Meta stands in for the execution device so this residency test needs no GPU.
+    device = torch.device("meta")
+
+    for _ in range(2):
+        pipeline.enable_omni_model_cpu_offload(device=device, pin_memory=False, use_hsdp=True)
+        assert pipeline.vae.weight.device == device
+        buffers = dict(pipeline._action_input_norm.named_buffers())
+        assert set(buffers) == {"weight", "bias"}
+        assert all(buffer.device == device and buffer.dtype == torch.float32 for buffer in buffers.values())
+
+    assert pipeline.transformer.enable_model_cpu_offload.call_count == 2
+    pipeline.transformer.enable_model_cpu_offload.assert_called_with(device=device, pin_memory=False, use_hsdp=True)
+
+
+@pytest.mark.parametrize("strategy", ["layerwise", "distributed_layerwise"])
+def test_layerwise_offload_restores_resident_input_norm(make_cosmos3_pipeline, strategy) -> None:
+    from vllm_omni.diffusion.offloader.base import OffloadConfig
+    from vllm_omni.diffusion.offloader.component_utils import prepare_pipeline_components
+    from vllm_omni.diffusion.offloader.config import OffloadStrategy
+    from vllm_omni.diffusion.offloader.plan_resolver import resolve_offload_plan
+
+    pipeline = make_cosmos3_pipeline()
+    pipeline.vae = nn.Linear(1, 1, bias=False)
+    pipeline.to("cpu")
+    strategy = OffloadStrategy.LAYER_WISE if strategy == "layerwise" else OffloadStrategy.DISTRIBUTED_LAYER_WISE
+    resolved = resolve_offload_plan(pipeline, OffloadConfig(strategy=strategy))
+    assert [component.path for component in resolved.residents] == ["_action_input_norm"]
+    assert resolved.residents[0].module is pipeline._action_input_norm
+    device = torch.device("meta")
+
+    prepare_pipeline_components(resolved, device=device, staged_components=[], enable_encoder_blocks=lambda _: False)
+
+    assert all(buffer.device == device for buffer in pipeline._action_input_norm.buffers())
 
 
 @torch.no_grad()
