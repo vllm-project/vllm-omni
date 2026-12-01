@@ -363,8 +363,10 @@ def _resolve_minimax_h3_model_root(
         allow_patterns = ["modular_model_index.json", "fastvideo_inference.json", "provenance.json"]
         if load_transformer or file_backed:
             allow_patterns.append(f"{component}/**")
-            if component == "transformer_ref":
-                allow_patterns += ["vae_decoder_nvfp4/**", "vae_decoder_nvfp4_fast/**"]
+        if (load_vae or file_backed) and component == "transformer_ref":
+            # The VAE factory reads the bundled decoder from the release root
+            # whenever the decoder is loaded, independently of the DiT.
+            allow_patterns += ["vae_decoder_nvfp4/**", "vae_decoder_nvfp4_fast/**"]
         if load_text_encoder or file_backed:
             allow_patterns += ["text_encoder/**", "tokenizer/**", "processor/**"]
     elif file_backed:

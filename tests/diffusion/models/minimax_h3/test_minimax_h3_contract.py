@@ -4802,6 +4802,40 @@ def test_standalone_encoder_cold_start_skips_the_dit_and_vae_files(monkeypatch):
     assert not any("vae" in pattern for pattern in patterns)
 
 
+def test_modular_decoder_cold_start_keeps_the_bundled_decoder_globs(monkeypatch):
+    """A modular Ref2VA stage that loads the decoder but not the DiT still
+    fetches the NVFP4 decoder the VAE factory reads from the release root."""
+    calls = _record_model_root_downloads(monkeypatch)
+    monkeypatch.setattr(pipeline_minimax_h3, "is_minimax_h3_modular", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        "vllm_omni.model_executor.models.minimax_h3.checkpoint.get_hf_file_to_dict",
+        lambda *args, **kwargs: {"model_type": "ref2va"},
+    )
+
+    pipeline_minimax_h3._resolve_minimax_h3_model_root(
+        "FastVideo/FastH3-Omni",
+        None,
+        "ref2va",
+        load_text_encoder=False,
+        load_transformer=False,
+        load_vae=True,
+    )
+    patterns = calls[0]
+    assert "vae_decoder_nvfp4/**" in patterns
+    assert "vae_decoder_nvfp4_fast/**" in patterns
+    assert "transformer_ref/**" not in patterns
+
+    pipeline_minimax_h3._resolve_minimax_h3_model_root(
+        "FastVideo/FastH3-Omni",
+        None,
+        "ref2va",
+        load_text_encoder=False,
+        load_transformer=False,
+        load_vae=False,
+    )
+    assert not any("vae_decoder_nvfp4" in pattern for pattern in calls[1])
+
+
 def test_default_lifecycle_still_downloads_every_component(monkeypatch):
     calls = _record_model_root_downloads(monkeypatch)
     pipeline_minimax_h3._resolve_minimax_h3_model_root(
