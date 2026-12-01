@@ -325,7 +325,6 @@ class AsyncOmniEngine(OmniEngineBase):
             params = PDDisaggregationMixin._prepare_prefill_sampling_params(request_id, params)
             effective_sampling_params_list[0] = params
 
-
         # Keep the original prompt for downstream stages (they need the raw
         # dict, e.g. for multi_modal_data).
         if isinstance(prompt, dict):

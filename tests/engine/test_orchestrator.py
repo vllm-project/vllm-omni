@@ -479,7 +479,6 @@ def _build_harness(
     weight_sharing: SharingRuntime | None = None,
     dit_load_aware_config: list[dict[str, Any]] | None = None,
     pd_config: dict[str, Any] | None = None,
-
 ) -> OrchestratorFixture:
     """Build an Orchestrator test harness.
 
