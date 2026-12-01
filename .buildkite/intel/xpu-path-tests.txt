@@ -22,7 +22,6 @@ tests/config/test_joyai_deploy.py
 tests/config/test_minicpmo_4_5_duplex_deploy.py
 tests/config/test_omni_config.py
 tests/core/sched/test_generation_scheduler_init.py
-tests/core/sched/test_omni_ar_scheduler_unified_decode_deferral.py
 tests/core/sched/test_talker_kstep_capacity_guard.py
 tests/dfx/perf/tests/test_runner_metadata.py
 tests/dfx/reliability/test_hunyuan_image.py
