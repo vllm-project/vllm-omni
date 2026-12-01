@@ -42,12 +42,24 @@ def install_video_vae_w8a8_swiglu(decoder: nn.Module) -> None:
     if not hasattr(torch.ops.mindiesd, "eagle_quant_batch_matmul_swiglu_vae"):
         raise RuntimeError("Video VAE W8A8 SwiGLU requires the MindIE-SD VAE fused operator")
 
-    installed = 0
-    for block in getattr(decoder, "transformer_blocks", ()):
-        ff = block.ff
-        if ff.use_gated and isinstance(ff.act_fn, nn.SiLU) and isinstance(ff.w1, nn.Linear) and ff.w1.bias is not None:
-            ff.w1 = _W8A8SwiGLU(ff.w1)
-            ff._forward_impl = MethodType(_forward_w8a8_swiglu, ff)
-            installed += 1
-    if not installed:
-        raise ValueError("Video VAE W8A8 SwiGLU requires a native gated SiLU FFN with a bias")
+    blocks = list(getattr(decoder, "transformer_blocks", ()))
+    already = [isinstance(getattr(getattr(block, "ff", None), "w1", None), _W8A8SwiGLU) for block in blocks]
+    if blocks and all(already):
+        return
+    if any(already):
+        raise ValueError("Video VAE W8A8 SwiGLU is partially installed; recreate the decoder")
+    ffn = [getattr(block, "ff", None) for block in blocks]
+    if not blocks or not all(
+        ff is not None
+        and ff.use_gated
+        and isinstance(ff.act_fn, nn.SiLU)
+        and isinstance(ff.w1, nn.Linear)
+        and ff.w1.bias is not None
+        for ff in ffn
+    ):
+        raise ValueError(
+            "Video VAE W8A8 SwiGLU requires a native gated SiLU FFN with a bias on every transformer block"
+        )
+    for ff in ffn:
+        ff.w1 = _W8A8SwiGLU(ff.w1)
+        ff._forward_impl = MethodType(_forward_w8a8_swiglu, ff)
