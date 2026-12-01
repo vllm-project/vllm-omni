@@ -66,8 +66,12 @@ def model_parallel(monkeypatch):
 
 
 def _block() -> HeliosTransformerBlock:
-    torch.manual_seed(11)
-    return HeliosTransformerBlock(dim=DIM, ffn_dim=64, num_heads=HEADS).eval()
+    block = HeliosTransformerBlock(dim=DIM, ffn_dim=64, num_heads=HEADS).eval()
+    generator = torch.Generator().manual_seed(11)
+    with torch.no_grad():
+        for param in block.parameters():
+            param.normal_(0, 0.05, generator=generator)
+    return block
 
 
 def _no_history_inputs():
@@ -83,7 +87,9 @@ def test_no_history_4d_temb_forward_keeps_token_shape(model_parallel):
     """A no-history forward must return [B, S, D], not [B, 1, S, D]."""
     block = _block()
     hidden_states, encoder_hidden_states, temb_vec = _no_history_inputs()
-    temb = temb_vec.unsqueeze(2).expand(BATCH, SEQ, 6, DIM)
+    assert temb_vec.shape == (BATCH, 6, DIM)
+    temb = temb_vec.unsqueeze(1).expand(-1, SEQ, -1, -1)
+    assert temb.shape == (BATCH, SEQ, 6, DIM)
 
     out = block(
         hidden_states,
@@ -110,7 +116,8 @@ def test_no_history_4d_temb_matches_3d_temb_path(model_parallel):
         rotary_emb=None,
         original_context_length=None,
     )
-    temb_4d = temb_vec.unsqueeze(2).expand(BATCH, SEQ, 6, DIM)
+    temb_4d = temb_vec.unsqueeze(1).expand(-1, SEQ, -1, -1)
+    assert temb_4d.shape == (BATCH, SEQ, 6, DIM)
     out_4d = block(
         hidden_states,
         encoder_hidden_states,
@@ -123,15 +130,25 @@ def test_no_history_4d_temb_matches_3d_temb_path(model_parallel):
 
 
 @pytest.mark.cpu
-def test_history_segmented_forward_keeps_token_shape(model_parallel):
-    """The two-segment history path must keep [B, T, D] activations."""
+def test_history_segmented_forward_matches_per_token_modulation(model_parallel):
+    """Per-segment modulation must equal the original per-token calculation."""
     block = _block()
     torch.manual_seed(31)
     history_len, current_len = 2, 4
     total = history_len + current_len
     hidden_states = torch.randn(BATCH, total, DIM)
     encoder_hidden_states = torch.randn(BATCH, 5, DIM)
-    temb = torch.randn(BATCH, total, 6, DIM)
+    history_vec = torch.randn(BATCH, 6, DIM)
+    current_vec = torch.randn(BATCH, 6, DIM)
+    assert not torch.allclose(history_vec, current_vec)
+    temb = torch.cat(
+        (
+            history_vec.unsqueeze(1).expand(-1, history_len, -1, -1),
+            current_vec.unsqueeze(1).expand(-1, current_len, -1, -1),
+        ),
+        dim=1,
+    )
+    assert temb.shape == (BATCH, total, 6, DIM)
 
     out = block(
         hidden_states,
@@ -141,5 +158,24 @@ def test_history_segmented_forward_keeps_token_shape(model_parallel):
         original_context_length=current_len,
     )
 
+    shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
+        block.scale_shift_table.unsqueeze(0) + temb.float()
+    ).chunk(6, dim=2)
+    shift_msa = shift_msa.squeeze(2)
+    scale_msa = scale_msa.squeeze(2)
+    gate_msa = gate_msa.squeeze(2)
+    c_shift_msa = c_shift_msa.squeeze(2)
+    c_scale_msa = c_scale_msa.squeeze(2)
+    c_gate_msa = c_gate_msa.squeeze(2)
+
+    ref = (block.norm1(hidden_states.float()) * (1 + scale_msa) + shift_msa).type_as(hidden_states)
+    attn_output = block.attn1(ref, None, current_len)
+    ref = (hidden_states.float() + attn_output * gate_msa).type_as(hidden_states)
+    attn_output = block.attn2(block.norm2(ref.float()).type_as(ref), encoder_hidden_states, encoder_key_value=None)
+    ref = ref + attn_output
+    ff_norm = (block.norm3(ref.float()) * (1 + c_scale_msa) + c_shift_msa).type_as(ref)
+    ff_output = block.ffn(ff_norm)
+    ref = (ref.float() + ff_output.float() * c_gate_msa).type_as(ref)
+
     assert out.shape == (BATCH, total, DIM)
-    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
