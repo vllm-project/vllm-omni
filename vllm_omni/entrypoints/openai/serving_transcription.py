@@ -9,6 +9,7 @@ from collections.abc import AsyncGenerator, Mapping
 from copy import copy
 from typing import Annotated
 
+import numpy as np
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from transformers.models.whisper.tokenization_whisper import LANGUAGES
@@ -18,8 +19,10 @@ from vllm.entrypoints.serve.utils.api_utils import get_max_tokens, load_aware_ca
 from vllm.entrypoints.speech_to_text.base.serving import asr_inter_chunk_separator
 from vllm.entrypoints.speech_to_text.base.utils import read_upload_with_limit
 from vllm.entrypoints.speech_to_text.transcription.protocol import (
+    TranscriptionDiarizedSegment,
     TranscriptionRequest,
     TranscriptionResponse,
+    TranscriptionResponseDiarized,
     TranscriptionResponseVariant,
     TranscriptionResponseVerbose,
     TranscriptionWord,
@@ -32,7 +35,12 @@ from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.utils.async_utils import merge_async_iterators
 
 from vllm_omni.model_executor.models.interfaces import get_transcription_language
+from vllm_omni.model_executor.models.pyannote_diarization.configuration_pyannote_diarization import (
+    PyannoteDiarizationConfig,
+)
+from vllm_omni.model_executor.stage_input_processors.diarizer import DIARIZATION_CONTEXT_KEY, DIARIZATION_MODALITY
 from vllm_omni.model_executor.stage_input_processors.forced_aligner import parse_asr_output
+from vllm_omni.utils.diarizer import chunk_speaker_data, speaker_segments, speaker_turns
 from vllm_omni.utils.forced_aligner import extract_word_timestamps
 from vllm_omni.utils.qwen3_force_align_processor import segment_words
 
@@ -84,9 +92,19 @@ class OmniOpenAIServingTranscription(OpenAIServingTranscription):
     word alignment instead consumes the transcript in a separate pooling stage.
     """
 
-    def __init__(self, engine_client, models, *, has_asr_aligner: bool = False, **kwargs):
+    def __init__(
+        self,
+        engine_client,
+        models,
+        *,
+        has_asr_aligner: bool = False,
+        asr_diarizer_config: PyannoteDiarizationConfig | None = None,
+        **kwargs,
+    ):
         super().__init__(TextOnlyEngineClient(engine_client), models, **kwargs)
         self.has_asr_aligner = has_asr_aligner
+        # Model config of the diarizer stage after the aligner; None without one.
+        self.asr_diarizer_config = asr_diarizer_config
 
     async def transcription_stream_generator(
         self,
@@ -192,6 +210,17 @@ class OmniOpenAIServingTranscription(OpenAIServingTranscription):
             await asyncio.gather(stream.aclose(), return_exceptions=True)
             await asyncio.gather(*(source.aclose() for source in [*sources, *result_generator]), return_exceptions=True)
 
+    def _diarization_context(self, following_chunks: list[np.ndarray], window_seconds: float) -> np.ndarray:
+        """One diarization window of the audio after a chunk, zero-padded at the end of the recording.
+
+        The length is constant so every non-final chunk's diarizer input has the same layout.
+        """
+        size = int(round(window_seconds * self.asr_config.sample_rate))
+        context = np.zeros(size, dtype=np.float32)
+        audio = np.concatenate(following_chunks)[:size]
+        context[: len(audio)] = audio
+        return context
+
     async def create_transcription(
         self,
         audio_data: bytes,
@@ -199,9 +228,15 @@ class OmniOpenAIServingTranscription(OpenAIServingTranscription):
         raw_request: Request | None = None,
     ):
         is_qwen3_asr = getattr(getattr(self.model_config, "hf_config", None), "model_type", None) == "qwen3_asr"
+        diarized = request.response_format == "diarized_json"
         # Qwen retains its verbose_json word-alignment default. Other ASR
-        # models opt into forced alignment by explicitly requesting words.
-        if not is_qwen3_asr and not (self.has_asr_aligner and "word" in request.timestamp_granularities):
+        # models opt into forced alignment by explicitly requesting words,
+        # or into the diarizer stage with diarized_json.
+        if (
+            not is_qwen3_asr
+            and not (self.has_asr_aligner and "word" in request.timestamp_granularities)
+            and not (diarized and self.asr_diarizer_config is not None)
+        ):
             # Preserve native prompt handling, beam search, segment timestamps
             # and diarization whenever forced word alignment is not requested.
             return await super().create_transcription(audio_data, request, raw_request)
@@ -214,8 +249,10 @@ class OmniOpenAIServingTranscription(OpenAIServingTranscription):
         self._preflight()
 
         verbose = request.response_format == "verbose_json"
-        if request.response_format not in {"json", "text", "verbose_json"}:
-            return self.create_error_response("ASR forced alignment supports json, text and verbose_json responses.")
+        if request.response_format not in {"json", "text", "verbose_json", "diarized_json"}:
+            return self.create_error_response(
+                "ASR forced alignment supports json, text, verbose_json and diarized_json responses."
+            )
         if request.use_beam_search:
             return self.create_error_response("Beam search is not supported with ASR forced word alignment.")
         if request.timestamp_granularities and not verbose:
@@ -226,6 +263,13 @@ class OmniOpenAIServingTranscription(OpenAIServingTranscription):
             return self.create_error_response("verbose_json word timestamps do not support streaming.")
         if verbose and not self.has_asr_aligner:
             return self.create_error_response("ASR word timestamps require an ASR stage connected to a forced aligner.")
+        if diarized and request.stream:
+            return self.create_error_response("diarized_json does not support streaming.")
+        diarizer_config = self.asr_diarizer_config
+        if diarized and diarizer_config is None:
+            return self.create_error_response(
+                "diarized_json requires an ASR stage connected to a forced aligner and a diarizer (--diarizer)."
+            )
 
         request_id = f"transcribe-{self._base_request_id(raw_request)}"
         metadata = RequestResponseMetadata(request_id=request_id)
@@ -247,6 +291,12 @@ class OmniOpenAIServingTranscription(OpenAIServingTranscription):
             generators = []
             offsets = []
             offset = 0.0
+            if verbose:
+                output_modalities = ["text", "timestamps"]
+            elif diarized:
+                output_modalities = ["text", "timestamps", DIARIZATION_MODALITY]
+            else:
+                output_modalities = ["text"]
             for index, chunk in enumerate(chunks):
                 stt_params = request.build_stt_params(
                     audio=chunk,
@@ -262,6 +312,10 @@ class OmniOpenAIServingTranscription(OpenAIServingTranscription):
                 # InputProcessor accepts the typed EngineInput without rendering
                 # it again; AsyncOmni retains this dict as the original prompt.
                 prompt["multi_modal_data"] = {"audio": (chunk, int(self.asr_config.sample_rate))}
+                if diarizer_config is not None and diarized and index + 1 < len(chunks):
+                    prompt[DIARIZATION_CONTEXT_KEY] = self._diarization_context(
+                        chunks[index + 1 :], diarizer_config.window_seconds
+                    )
                 if request.language:
                     prompt["additional_information"] = {
                         **(prompt.get("additional_information") or {}),
@@ -285,7 +339,7 @@ class OmniOpenAIServingTranscription(OpenAIServingTranscription):
                         prompt,
                         params,
                         chunk_id,
-                        output_modalities=["text", "timestamps"] if verbose else ["text"],
+                        output_modalities=output_modalities,
                         lora_request=lora_request,
                         trace_headers=trace_headers,
                     )
@@ -302,6 +356,7 @@ class OmniOpenAIServingTranscription(OpenAIServingTranscription):
             texts = [""] * len(chunks)
             languages: list[str | None] = [None] * len(chunks)
             alignments = [None] * len(chunks)
+            speaker_data = [None] * len(chunks)
             seen_text = [False] * len(chunks)
             prompt_tokens = [0] * len(chunks)
             completion_tokens = [0] * len(chunks)
@@ -310,6 +365,9 @@ class OmniOpenAIServingTranscription(OpenAIServingTranscription):
                     raise RuntimeError(result.error)
                 if result.final_output_type == "timestamps":
                     alignments[index] = result
+                    continue
+                if result.final_output_type == DIARIZATION_MODALITY:
+                    speaker_data[index] = result
                     continue
                 if result.final_output_type != "text":
                     continue
@@ -334,7 +392,7 @@ class OmniOpenAIServingTranscription(OpenAIServingTranscription):
                 completion_tokens=sum(completion_tokens),
                 total_tokens=sum(prompt_tokens) + sum(completion_tokens),
             )
-            if not verbose:
+            if not (verbose or diarized):
                 return TranscriptionResponse(text=text, usage={"type": "duration", "seconds": math.ceil(duration)})
 
             words: list[TranscriptionWord] = []
@@ -355,7 +413,24 @@ class OmniOpenAIServingTranscription(OpenAIServingTranscription):
                     )
                     for item in timestamps
                 )
-            return TranscriptionResponseVerbose(duration=duration, language=language, text=text, words=words)
+            if not diarized or diarizer_config is None:
+                return TranscriptionResponseVerbose(duration=duration, language=language, text=text, words=words)
+
+            if any(result is None for result in speaker_data):
+                raise RuntimeError("The diarizer stage did not return speaker data for every audio chunk.")
+            turns = await asyncio.to_thread(
+                speaker_turns,
+                [chunk_speaker_data(result) for result in speaker_data],
+                offsets,
+                diarizer_config,
+            )
+            segments = speaker_segments(text, words, turns, separator)
+            return TranscriptionResponseDiarized(
+                duration=duration,
+                text=text,
+                segments=[TranscriptionDiarizedSegment(**segment) for segment in segments],
+                usage={"type": "duration", "seconds": math.ceil(duration)},
+            )
         except asyncio.CancelledError:
             await asyncio.gather(self.engine_client.abort(engine_request_ids), return_exceptions=True)
             raise

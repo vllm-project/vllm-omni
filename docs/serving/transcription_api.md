@@ -45,7 +45,7 @@ Send `multipart/form-data`, with one audio file per request:
 | `model` | Served model name; when omitted, the server uses its configured name. |
 | `language` | Optional language code, such as `en` or `zh`; omitted for automatic detection. |
 | `prompt` | Optional transcription context, interpreted by the ASR model. |
-| `response_format` | Qwen3-ASR supports `json` (default), `text`, and `verbose_json`. |
+| `response_format` | Qwen3-ASR supports `json` (default), `text`, `verbose_json`, and, with `--diarizer`, `diarized_json`. |
 | `timestamp_granularities[]` | Use `word` with `verbose_json` to request forced word alignment. |
 | `stream` | Set to `true` for text SSE with `json` or `text`. |
 | `stream_include_usage` | Include a final token-usage event in a text stream. |
@@ -108,6 +108,59 @@ These values illustrate the format, not measured model output. Word times
 are in **seconds**, relative to the start of the uploaded file. Chunk offsets
 are included. Empty transcripts contribute no words or extra text separators,
 while their audio duration still contributes to later timestamps.
+
+## Speaker diarization
+
+`response_format=diarized_json` adds a diarizer stage after the aligner. It
+runs pyannote/speaker-diarization-3.1 (segmentation-3.0 and WeSpeaker
+ResNet34) in PyTorch, without pyannote.audio. Its models are gated: accept
+the user conditions of
+[speaker-diarization-3.1](https://huggingface.co/pyannote/speaker-diarization-3.1),
+[segmentation-3.0](https://huggingface.co/pyannote/segmentation-3.0) and
+[wespeaker-voxceleb-resnet34-LM](https://huggingface.co/pyannote/wespeaker-voxceleb-resnet34-LM),
+log in, and convert them once:
+
+```bash
+python -m vllm_omni.model_executor.models.pyannote_diarization.convert_checkpoint \
+    --output /models/pyannote-diarization-3.1
+vllm serve Qwen/Qwen3-ASR-1.7B --omni \
+    --forced-aligner Qwen/Qwen3-ForcedAligner-0.6B \
+    --diarizer /models/pyannote-diarization-3.1
+```
+
+```bash
+curl http://localhost:8000/v1/audio/transcriptions \
+    -F file=@meeting.wav \
+    -F response_format=diarized_json
+```
+
+```json
+{
+  "task": "transcribe",
+  "duration": 4.1,
+  "text": "Hello, how are you? Fine, thanks.",
+  "segments": [
+    {"type": "transcript.text.segment", "id": "seg_0", "start": 0.2, "end": 1.6,
+     "text": "Hello, how are you?", "speaker": "SPEAKER_00"},
+    {"type": "transcript.text.segment", "id": "seg_1", "start": 2.0, "end": 3.1,
+     "text": "Fine, thanks.", "speaker": "SPEAKER_01"}
+  ],
+  "usage": {"type": "duration", "seconds": 5}
+}
+```
+
+These values illustrate the format. Each audio chunk is diarized as its own
+stage request: the diarizer slides pyannote's 10 s windows over the chunk and
+the next 10 s of audio, so windows near a chunk end see the following speech.
+Serving then clusters the windows of all chunks of the request once, with the
+clustering threshold from the converted checkpoint's `config.json`, so a
+speaker keeps one label across chunks. Each aligned word goes to the speaker
+active during it, and a segment is a run of words by one speaker; its text is
+the matching slice of the transcript, with punctuation. Speakers are named in
+order of first appearance. Words that overlap no speaker turn go to the
+nearest one, so segments never overlap and speech without words is not
+reported. `diarized_json` does not support streaming or
+`timestamp_granularities[]`.
 
 ## Native ASR responses and alignment limits
 

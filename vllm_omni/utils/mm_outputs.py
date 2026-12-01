@@ -28,6 +28,8 @@ _CLIENT_MM_ROOT_KEYS: frozenset[str] = frozenset(
         "videos",
         "trajectory_latents",
         "latents",
+        # Per-window speaker data of a diarizer stage, clustered by serving.
+        "diarization",
     }
 )
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Stage input processors for a forced-aligner stage.
 
 Bridges a Code2Wav (audio) stage to a pooling forced-aligner stage:
@@ -144,6 +144,27 @@ def parse_asr_output(raw_text: str, *, model_config: Any, model_cls: Any | None 
     return text, get_transcription_language(model_cls, raw_text)
 
 
+def prompt_audio(source_prompt: Any) -> tuple[np.ndarray, int]:
+    """The original ASR request's decoded audio: a mono float32 waveform and its sample rate."""
+    if not isinstance(source_prompt, dict):
+        raise ValueError("ASR forced alignment requires the original audio prompt")
+    audio = (source_prompt.get("multi_modal_data") or {}).get("audio")
+    if audio is None and isinstance(source_prompt.get("encoder_prompt"), dict):
+        audio = (source_prompt["encoder_prompt"].get("multi_modal_data") or {}).get("audio")
+    if isinstance(audio, list) and len(audio) == 1:
+        audio = audio[0]
+    if not isinstance(audio, tuple) or len(audio) != 2:
+        raise ValueError("ASR forced alignment requires decoded audio as (waveform, sample_rate)")
+    waveform, sample_rate = audio
+    if isinstance(waveform, torch.Tensor):
+        waveform = waveform.detach().cpu().to(torch.float32).numpy()
+    waveform = np.asarray(waveform, dtype=np.float32)
+    sample_rate = int(sample_rate)
+    if sample_rate <= 0:
+        raise ValueError("ASR forced alignment requires a positive audio sample rate")
+    return cast(np.ndarray, normalize_audio(waveform, MONO_AUDIO_SPEC)), sample_rate
+
+
 def asr2aligner(
     source_outputs: list[Any],
     prompt: Any = None,
@@ -162,23 +183,7 @@ def asr2aligner(
         if not getattr(src, "finished", False):
             continue
         source_prompt = prompt[i] if isinstance(prompt, list) else prompt
-        if not isinstance(source_prompt, dict):
-            raise ValueError("ASR forced alignment requires the original audio prompt")
-        audio = (source_prompt.get("multi_modal_data") or {}).get("audio")
-        if audio is None and isinstance(source_prompt.get("encoder_prompt"), dict):
-            audio = (source_prompt["encoder_prompt"].get("multi_modal_data") or {}).get("audio")
-        if isinstance(audio, list) and len(audio) == 1:
-            audio = audio[0]
-        if not isinstance(audio, tuple) or len(audio) != 2:
-            raise ValueError("ASR forced alignment requires decoded audio as (waveform, sample_rate)")
-        waveform, sample_rate = audio
-        if isinstance(waveform, torch.Tensor):
-            waveform = waveform.detach().cpu().to(torch.float32).numpy()
-        waveform = np.asarray(waveform, dtype=np.float32)
-        sample_rate = int(sample_rate)
-        if sample_rate <= 0:
-            raise ValueError("ASR forced alignment requires a positive audio sample rate")
-        waveform = cast(np.ndarray, normalize_audio(waveform, MONO_AUDIO_SPEC))
+        waveform, sample_rate = prompt_audio(source_prompt)
 
         output = src.outputs[0]
         raw_text = getattr(output, "cumulative_text", None) or getattr(output, "text", "")

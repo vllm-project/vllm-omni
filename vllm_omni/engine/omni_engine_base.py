@@ -35,6 +35,7 @@ from vllm_omni.config.stage_config import (
 from vllm_omni.config.transcription import (
     has_transcription_aligner,
     supports_transcription_pipeline,
+    transcription_diarizer_config,
     validate_asr_aligner_stages,
 )
 from vllm_omni.config.weight_sharing import WeightSharingConfig
@@ -485,11 +486,16 @@ class OmniEngineBase:
             supported_tasks.add("speech")
         validate_asr_aligner_stages(self.stage_configs, self.stage_vllm_configs)
         self.has_asr_aligner = False
+        self.asr_diarizer_config = None
         if supports_transcription_pipeline(self.stage_configs, self.stage_metadata, self.stage_vllm_configs):
             supported_tasks.add("transcription")
             self.has_asr_aligner = has_transcription_aligner(
                 self.stage_configs, self.stage_metadata, self.stage_vllm_configs
             )
+            if self.has_asr_aligner:
+                self.asr_diarizer_config = transcription_diarizer_config(
+                    self.stage_configs, self.stage_metadata, self.stage_vllm_configs
+                )
         self.supported_tasks = tuple(supported_tasks) if supported_tasks else ("generate",)
 
     def _bootstrap_orchestrator(

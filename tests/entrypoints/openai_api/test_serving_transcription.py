@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 from fastapi import FastAPI, Request, UploadFile
 from fastapi.testclient import TestClient
 from vllm.config import SpeechToTextConfig
@@ -67,6 +68,7 @@ def service(mocker):
 
     serving = object.__new__(OmniOpenAIServingTranscription)
     serving.has_asr_aligner = True
+    serving.asr_diarizer_config = None
     serving.asr_config = SpeechToTextConfig(sample_rate=1000, overlap_chunk_second=0)
     serving.model_config = SimpleNamespace(
         max_model_len=4096, is_encoder_decoder=False, hf_config=SimpleNamespace(model_type="qwen3_asr")
@@ -475,7 +477,7 @@ async def test_transcript_without_words_returns_empty_word_list(service, transcr
 @pytest.mark.parametrize(
     ("request_kwargs", "aligner_enabled", "message"),
     [
-        ({"response_format": "srt"}, True, "supports json, text and verbose_json"),
+        ({"response_format": "srt"}, True, "supports json, text, verbose_json and diarized_json"),
         ({"use_beam_search": True}, True, "Beam search"),
         ({"timestamp_granularities[]": ["word"]}, True, "requires response_format=verbose_json"),
         (
@@ -989,3 +991,101 @@ def test_multipart_route_enforces_upload_size_before_decoding(client, service, m
 
     service._decode_and_chunk_speech_async.assert_not_awaited()
     service.engine_client.generate.assert_not_called()
+
+
+def _speaker_result(windows=2):
+    return SimpleNamespace(
+        error=None,
+        final_output_type="diarization",
+        multimodal_output={
+            "diarization.segmentation": torch.zeros(windows, 589, 3, dtype=torch.uint8),
+            "diarization.embeddings": torch.zeros(windows, 3, 256),
+            "diarization.starts": torch.arange(windows, dtype=torch.float32),
+        },
+    )
+
+
+@pytest.fixture
+def diarizing_service(service):
+    service.asr_diarizer_config = SimpleNamespace(window_seconds=0.5, clustering_threshold=0.7, min_cluster_size=12)
+    first, second = np.full(1000, 1.0, np.float32), np.full(1000, 2.0, np.float32)
+    service._decode_and_chunk_speech_async.return_value = ([first, second], 2.0)
+    service.engine_client.generate.side_effect = [
+        _results(
+            _text_result("language English<asr_text>Hello, world."),
+            _alignment_result([[0, 400], [500, 900]]),
+            _speaker_result(),
+        ),
+        _results(
+            _text_result("language English<asr_text>How are you?"),
+            _alignment_result([[0, 300], [300, 600], [600, 900]]),
+            _speaker_result(),
+        ),
+    ]
+    return service
+
+
+@pytest.mark.asyncio
+async def test_diarized_json_merges_chunk_speakers_and_keeps_punctuation(diarizing_service, mocker):
+    turns = mocker.patch.object(transcription_api, "speaker_turns", return_value=[(0.0, 1.0, 0), (1.0, 2.0, 1)])
+
+    result = await diarizing_service.create_transcription(b"audio", _request(response_format="diarized_json"))
+
+    assert result.text == "Hello, world. How are you?"
+    assert [(s.speaker, s.start, s.end, s.text) for s in result.segments] == [
+        ("SPEAKER_00", 0.0, 0.9, "Hello, world."),
+        ("SPEAKER_01", 1.0, 1.9, "How are you?"),
+    ]
+    assert result.usage.seconds == 2
+    chunks, offsets, config = turns.call_args.args
+    assert offsets == [0.0, 1.0] and config is diarizing_service.asr_diarizer_config
+    assert [len(chunk["starts"]) for chunk in chunks] == [2, 2]
+    calls = diarizing_service.engine_client.generate.call_args_list
+    assert all(c.kwargs["output_modalities"] == ["text", "timestamps", "diarization"] for c in calls)
+    # The first chunk carries one diarization window (0.5 s) of the next chunk; the last carries none.
+    first_prompt, last_prompt = calls[0].args[0], calls[1].args[0]
+    assert np.array_equal(first_prompt[transcription_api.DIARIZATION_CONTEXT_KEY], np.full(500, 2.0, np.float32))
+    assert transcription_api.DIARIZATION_CONTEXT_KEY not in last_prompt
+
+
+@pytest.mark.asyncio
+async def test_diarized_json_needs_speaker_data_for_every_chunk(diarizing_service):
+    diarizing_service.engine_client.generate.side_effect = [
+        _results(_text_result("language English<asr_text>Hello"), _alignment_result([[0, 400]]), _speaker_result()),
+        _results(_text_result("language English<asr_text>you"), _alignment_result([[0, 300]])),
+    ]
+
+    with pytest.raises(RuntimeError, match="speaker data for every audio chunk"):
+        await diarizing_service.create_transcription(b"audio", _request(response_format="diarized_json"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_kwargs", "has_diarizer", "message"),
+    [
+        ({"response_format": "diarized_json"}, False, "a diarizer (--diarizer)"),
+        ({"response_format": "diarized_json", "stream": True}, True, "does not support streaming"),
+        ({"response_format": "diarized_json", "timestamp_granularities[]": ["word"]}, True, "requires response_format"),
+    ],
+)
+async def test_unsupported_diarized_requests_are_rejected(diarizing_service, request_kwargs, has_diarizer, message):
+    if not has_diarizer:
+        diarizing_service.asr_diarizer_config = None
+
+    result = await diarizing_service.create_transcription(b"audio", _request(**request_kwargs))
+
+    assert isinstance(result, ErrorResponse)
+    assert message in result.error.message
+    diarizing_service.engine_client.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_other_asr_models_use_the_diarizer_stage_for_diarized_json(diarizing_service, mocker):
+    diarizing_service.model_config.hf_config.model_type = "another_asr"
+    parent = mocker.patch.object(OpenAIServingTranscription, "create_transcription", autospec=True)
+    mocker.patch.object(transcription_api, "speaker_turns", return_value=[])
+
+    result = await diarizing_service.create_transcription(b"audio", _request(response_format="diarized_json"))
+
+    parent.assert_not_called()
+    assert {segment.speaker for segment in result.segments} == {"SPEAKER_00"}

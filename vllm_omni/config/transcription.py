@@ -95,3 +95,20 @@ def has_transcription_aligner(
         and tuple(aligner.input_sources) == (0,)
         and getattr(model_config, "runner_type", None) == "pooling"
     )
+
+
+def transcription_diarizer_config(
+    stage_configs: Sequence[Any], stage_metadata: Sequence[Any], stage_vllm_configs: Sequence[Any]
+) -> Any | None:
+    """The diarizer model config when a transcription request can select speaker data, else ``None``."""
+    from vllm_omni.utils.diarizer import DIARIZER_INPUT_PROCESSOR
+
+    diarizer_stages = [
+        i for i, meta in enumerate(stage_metadata) if meta.final_output and meta.final_output_type == "diarization"
+    ]
+    if diarizer_stages != [2]:
+        return None
+    diarizer = stage_configs[2]
+    if diarizer.custom_process_input_func != DIARIZER_INPUT_PROCESSOR or tuple(diarizer.input_sources) != (1,):
+        return None
+    return getattr(getattr(stage_vllm_configs[2], "model_config", None), "hf_config", None)

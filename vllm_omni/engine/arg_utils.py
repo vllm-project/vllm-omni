@@ -91,6 +91,9 @@ def _register_omni_hf_configs() -> None:
         from vllm_omni.model_executor.models.personaplex.configuration_personaplex import (
             PersonaPlexConfig,
         )
+        from vllm_omni.model_executor.models.pyannote_diarization.configuration_pyannote_diarization import (
+            PyannoteDiarizationConfig,
+        )
         from vllm_omni.model_executor.models.qwen3_tts.configuration_qwen3_tts import (
             Qwen3TTSConfig,
         )
@@ -126,6 +129,7 @@ def _register_omni_hf_configs() -> None:
         ("moss_tts_realtime", MossTTSRealtimeConfig),
         ("qwen3_tts", Qwen3TTSConfig),
         ("personaplex", PersonaPlexConfig),
+        ("pyannote_diarization", PyannoteDiarizationConfig),
         ("bailing_moe_v3_audio", BailingMoeV3AudioConfig),
         ("nemotron_voicechat", NemotronVoiceChatConfig),
         ("cosyvoice3", CosyVoice3Config),
@@ -783,6 +787,10 @@ class OrchestratorArgs:
     forced_aligner: str | None = None
     forced_aligner_config: str | None = None
     forced_aligner_device: str | None = None
+
+    # === Diarizer (orchestrator injects a stage after the ASR forced aligner) ===
+    diarizer: str | None = None
+    diarizer_device: str | None = None
 
     # === Observability ===
     otlp_traces_endpoint: str | None = None

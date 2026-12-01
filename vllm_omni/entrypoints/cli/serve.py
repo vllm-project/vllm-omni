@@ -468,6 +468,23 @@ class OmniServeCommand(CLISubcommand):
             "sharing an existing stage's GPU when unset.",
         )
         omni_config_group.add_argument(
+            "--diarizer",
+            type=str,
+            default=None,
+            help=(
+                "Enable response_format=diarized_json for ASR transcriptions. Pass a "
+                "pyannote/speaker-diarization-3.1 checkpoint converted with "
+                "vllm_omni.model_executor.models.pyannote_diarization.convert_checkpoint. "
+                "Requires --forced-aligner. Disabled when omitted."
+            ),
+        )
+        omni_config_group.add_argument(
+            "--diarizer-device",
+            type=str,
+            default=None,
+            help="Device(s) for the diarizer stage (e.g. '2'). Defaults to sharing an existing stage's GPU when unset.",
+        )
+        omni_config_group.add_argument(
             "--deploy-config",
             type=str,
             default=None,

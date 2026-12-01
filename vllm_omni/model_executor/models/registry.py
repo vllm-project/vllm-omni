@@ -46,6 +46,11 @@ _OMNI_MODELS = {
         "qwen3_asr",
         "Qwen3ASRForConditionalGeneration",
     ),
+    "PyannoteDiarizationModel": (
+        "pyannote_diarization",
+        "pyannote_diarization",
+        "PyannoteDiarizationModel",
+    ),
     # Qwen3 Omni MoE models
     "Qwen3OmniMoeForConditionalGeneration": (
         "qwen3_omni",

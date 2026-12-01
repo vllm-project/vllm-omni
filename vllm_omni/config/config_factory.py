@@ -425,9 +425,11 @@ class StageConfigFactory:
                 deploy_config_path = str(default_deploy_path)
             else:
                 user_deploy_config = DeployConfig()
+        from vllm_omni.utils.diarizer import inject_diarizer_stage
         from vllm_omni.utils.forced_aligner import inject_forced_aligner_stage
 
         pipeline_cfg, user_deploy_config = inject_forced_aligner_stage(pipeline_cfg, user_deploy_config, cli_overrides)
+        pipeline_cfg, user_deploy_config = inject_diarizer_stage(pipeline_cfg, user_deploy_config, cli_overrides)
         registry_cli_overrides = with_trust_remote_code_override(
             {**cli_overrides, "model": model},
             trust_remote_code,
@@ -531,9 +533,11 @@ class StageConfigFactory:
         if cli_async_chunk is not None:
             deploy_cfg.async_chunk = bool(cli_async_chunk)
 
+        from vllm_omni.utils.diarizer import inject_diarizer_stage
         from vllm_omni.utils.forced_aligner import inject_forced_aligner_stage
 
         pipeline_cfg, deploy_cfg = inject_forced_aligner_stage(pipeline_cfg, deploy_cfg, cli_overrides)
+        pipeline_cfg, deploy_cfg = inject_diarizer_stage(pipeline_cfg, deploy_cfg, cli_overrides)
 
         stages = merge_pipeline_deploy(pipeline_cfg, deploy_cfg)
 

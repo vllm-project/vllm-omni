@@ -1300,6 +1300,7 @@ async def omni_init_app_state(
             request_logger=request_logger,
             enable_force_include_usage=args.enable_force_include_usage,
             has_asr_aligner=getattr(getattr(engine_client, "engine", None), "has_asr_aligner", False),
+            asr_diarizer_config=getattr(getattr(engine_client, "engine", None), "asr_diarizer_config", None),
         )
         if "transcription" in supported_tasks
         else None
