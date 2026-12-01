@@ -1018,10 +1018,11 @@ class QwenImagePipeline(
     ) -> DiffusionOutput:
         """Decode final latents from *state*."""
         self._current_timestep = None
-        self._sync_pp_send()
         if not is_pipeline_last_stage():
+            # The runner drains this stage's sends when it releases the request.
             return DiffusionOutput()
 
+        self._sync_pp_send()
         height = state.sampling.height or self.default_sample_size * self.vae_scale_factor
         width = state.sampling.width or self.default_sample_size * self.vae_scale_factor
         output_type = kwargs.get("output_type") or state.sampling.output_type or "pil"
