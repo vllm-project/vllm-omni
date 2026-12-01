@@ -44,17 +44,11 @@ vLLM-Omni's `pre-commit` hooks will now run automatically every time you commit.
     pre-commit run --show-diff-on-failure --color=always --all-files  # runs on all files (short for --all-files)
     ```
 
-!!! warning
-    GitHub Actions `pre-commit` **skips** several local gates so a whole-tree
-    `--all-files` run stays green while historical debt is cleaned up. The
-    current `SKIP` list in
-    [`.github/workflows/pre-commit.yml`](https://github.com/vllm-project/vllm-omni/blob/main/.github/workflows/pre-commit.yml)
-    is `check-mark`, `markdownlint-cli2`, `shellcheck`,
-    `check-spdx-header`, and `mypy-3.10`. Those hooks still run on **your
-    commit** for changed files. A passing GitHub pre-commit check does not mean
-    they passed locally. Hooks **not** on that list (forbidden imports,
-    `torch.cuda`, TTS adapter ratchet, Buildkite schema, Ruff, typos, …) run in
-    both places.
+GitHub Actions runs pre-commit against the files changed by a PR, using the
+checked-out merge result. Each hook applies its own file filters and checks
+the full contents of matching files. Changes to shared Buildkite inputs also
+revalidate all consuming pipelines. Push and manual workflow runs still scan
+the whole tree, with the skips listed below.
 
 The hooks below are new relative to the previous Omni config (Ruff, typos,
 actionlint, YAML/whitespace, DCO sign-off, and the pickle-only checker were
@@ -63,15 +57,21 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 
 | Hook id | Enforces | GitHub Actions |
 | ------- | -------- | -------------- |
-| `markdownlint-cli2` | Markdown in `docs/`, `recipes/`, `README.md`, `CONTRIBUTING.md` (not `.claude/` / `.cursor/` / `CLAUDE.md`) | skipped |
-| `mypy-3.10` | Type-check changed `vllm_omni/` files (model trees excluded). `tests/` uses `--follow-imports skip` | skipped |
-| `mypy-3.11` / `3.12` / `3.13` | Same checker, extra Python versions | not installed; `pre-commit run --hook-stage manual mypy-3.12` |
-| `check-mark` | Every `tests/**/test_*.py` has a CI level mark and a hardware platform mark or helper; no direct `pytest.mark.H100` / SKU | skipped |
+| `markdownlint-cli2` | Markdown in `docs/`, `recipes/`, `README.md`, `CONTRIBUTING.md` (not `.claude/` / `.cursor/` / `CLAUDE.md`) | PR only |
+| `mypy-3.10` | Type-check changed `vllm_omni/` files (model trees excluded). `tests/` uses `--follow-imports skip` | PR only |
+| `mypy-3.11` / `3.12` / `3.13` | Same checker, extra Python versions | manual locally; `pre-commit run --hook-stage manual mypy-3.12` |
+| `check-mark` | Every `tests/**/test_*.py` has a CI level mark and a hardware platform mark or helper; no direct `pytest.mark.H100` / SKU | PR only |
 | `check-tts-adapter-migration` | `self._tts_model_type` branches in `serving_speech.py` must not increase | runs |
-| `shellcheck` | `*.sh` quoting / undefined vars | skipped |
-| `check-spdx-header` | Omni SPDX header on `.py` / `.pyi` / `.sh` / `.rs` / `.proto` | skipped |
+| `shellcheck` | `*.sh` quoting / undefined vars | PR only |
+| `check-spdx-header` | Omni SPDX header on `.py` / `.pyi` / `.sh` / `.rs` / `.proto` | PR only |
 | `check-forbidden-imports` | pickle, stdlib `re`/`base64`, Triton, TileLang, Hugging Face Hub download/API | runs |
 | `check-torch-cuda-call` | Direct `torch.cuda.*` helpers outside platform adapters | runs |
+| `check-merge-conflict`, `check-toml`, `check-json` | Conflict markers, TOML syntax, and strict JSON under `.buildkite/` | runs |
+| `check-added-large-files`, `detect-private-key` | Files over 4096 KiB and private key material | runs |
+| `ruff-bugbear` | B006 and B023 in pre-commit tools, Buildkite scripts, and platform modules | runs |
+| `check-boolean-context` | Boolean expressions used as context managers in Python | runs |
+| `check-yaml-duplicate-keys` | Duplicate explicit keys in Buildkite and deploy YAML | runs |
+| `check-removed-serve-flag` | Removed `--stage-configs-path` in `vllm serve` commands in docs, recipes, and examples | runs |
 | `check-buildkite` | `.buildkite/*.yml` against the Buildkite schema | runs |
 
 Related config (not a new hook id): Ruff `TID251` also bans `librosa` and several

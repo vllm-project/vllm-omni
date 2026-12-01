@@ -9,6 +9,14 @@ repos:
       - id: check-yaml
         args: ["--unsafe"]
         exclude: "examples/online_serving/chart-helm/templates/"
+      - id: check-merge-conflict
+        args: [--assume-in-merge]
+      - id: check-toml
+      - id: check-json
+        files: ^\.buildkite/
+      - id: check-added-large-files
+        args: [--maxkb=4096, --enforce-all]
+      - id: detect-private-key
       - id: debug-statements
       - id: end-of-file-fixer
         # Preserve the checksum of the unmodified third-party ABCJS bundle.
@@ -23,6 +31,11 @@ repos:
     hooks:
     - id: ruff-check
       args: [--output-format, github, --fix]
+    - id: ruff-check
+      alias: ruff-bugbear
+      name: Ruff (mutable defaults and loop captures)
+      args: [--output-format, github, --select, "B006,B023"]
+      files: ^(tools/pre_commit/|\.buildkite/common/scripts/|vllm_omni/platforms/)
     - id: ruff-format
 
   - repo: https://github.com/crate-ci/typos
@@ -72,8 +85,7 @@ repos:
     # TODO: Use https://github.com/pre-commit/mirrors-mypy when mypy setup
     # is less awkward. Local wrapper groups files so follow_imports=skip on
     # tests does not leak into library code.
-    # mypy-3.10 runs on git commit (changed files). CI SKIPs it because
-    # --all-files is not clean yet. Extra versions are manual-stage only
+    # Extra versions are manual-stage only
     # (not in default `pre-commit run --all-files`):
     #   pre-commit run --hook-stage manual mypy-3.12
     - id: mypy-3.10
@@ -155,6 +167,25 @@ repos:
       language: python
       types: [python]
       additional_dependencies: [regex]
+
+    - id: check-boolean-context
+      name: Check Boolean expressions in context managers
+      entry: python tools/pre_commit/check_boolean_context.py
+      language: python
+      types: [python]
+
+    - id: check-yaml-duplicate-keys
+      name: Check Buildkite and deploy YAML for duplicate keys
+      entry: python tools/pre_commit/check_yaml_duplicate_keys.py
+      language: python
+      files: ^(\.buildkite/|vllm_omni/deploy/).*\.ya?ml$
+      additional_dependencies: [pyyaml]
+
+    - id: check-removed-serve-flag
+      name: Check examples for removed vLLM serve flags
+      entry: python tools/pre_commit/check_removed_serve_flag.py
+      language: python
+      files: ^(docs|examples|recipes)/.*\.(md|sh|bash)$
 
     - id: check-buildkite
       name: Validate Buildkite Pipelines
