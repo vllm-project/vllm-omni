@@ -604,15 +604,41 @@ def test_hunyuan_image3_pd_structured_config_projects_vllm_kv_transfer() -> None
         (decode, "kv_consumer", 25202),
     ]:
         kv_config = stage.connector_config.kv_transfer_config
-        assert kv_config is not None
-        assert kv_config.kv_connector == "MooncakeConnector"
-        assert kv_config.kv_role == role
-        assert kv_config.kv_connector_extra_config == {"mooncake_bootstrap_port": port}
+        omni_kv_config = stage.connector_config.omni_kv_config
+        if kv_config is not None:
+            # vLLM-native Mooncake KV flavor. A GPU deployment may ship this
+            # flavor or the omni flavor below; both stay accepted.
+            assert kv_config.kv_connector == "MooncakeConnector"
+            assert kv_config.kv_role == role
+            assert kv_config.kv_connector_extra_config == {"mooncake_bootstrap_port": port}
+            continue
+        # vLLM-Omni connector flavor: the shipped NPU deploys (pd_greedy_mc.yaml)
+        # wire P→D through MooncakeStoreConnector and D→DiT through SharedMemory.
+        assert omni_kv_config is not None, (
+            f"stage {stage.stage_id} must ship a KV transfer plan (kv_transfer_config or omni_kv_config)"
+        )
+        assert omni_kv_config["need_send_cache"] is True
+        assert omni_kv_config["connector_config"]["type"] == "MooncakeStoreConnector"
+        if stage is prefill:
+            assert omni_kv_config["omni_to_stage"] == 1
+        else:
+            assert omni_kv_config["need_recv_cache"] is True
+            assert omni_kv_config["send_connector_config"]["type"] == "SharedMemoryConnector"
+
+    # D→DiT hop: the omni flavor uses a SharedMemory connector; the native
+    # flavor carries no omni plan and is covered by the kv_transfer_config
+    # assertions above.
+    if decode.connector_config.omni_kv_config is not None:
+        assert decode.connector_config.output_connectors == {"to_stage_2": "shared_memory_connector"}
+        dit = omni_config.stage_by_id(2)
+        assert dit.connector_config.input_connectors == {"from_stage_1": "shared_memory_connector"}
+        assert dit.connector_config.omni_kv_config["connector_config"]["type"] == "SharedMemoryConnector"
 
     prefill_args = build_engine_args_dict_from_omni_stage_config(prefill, "dummy-model")
     decode_args = build_engine_args_dict_from_omni_stage_config(decode, "dummy-model")
-    assert prefill_args["kv_transfer_config"].kv_role == "kv_producer"
-    assert decode_args["kv_transfer_config"].kv_role == "kv_consumer"
+    if "kv_transfer_config" in prefill_args:
+        assert prefill_args["kv_transfer_config"].kv_role == "kv_producer"
+        assert decode_args["kv_transfer_config"].kv_role == "kv_consumer"
 
 
 @pytest.mark.parametrize("model_type", sorted(OMNI_PIPELINES))
