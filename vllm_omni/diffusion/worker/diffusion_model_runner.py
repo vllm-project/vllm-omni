@@ -1468,12 +1468,17 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
         if reached_boundary(output):
             return output
-        # Use initialized schedules: a pipeline may use fewer actual updates
-        # than sampling_params.num_inference_steps (e.g. a terminal grid point).
-        remaining = min(
-            self.state_cache[request_id].total_steps - self.state_cache[request_id].step_index
-            for request_id in request_ids
-        )
+
+        # Use initialized schedules, not the requested step count. Multi-stage
+        # pipelines such as Helios replace timesteps and reset step_index at
+        # stage boundaries; their chunk counter spans all of those stages.
+        def remaining_steps(request_id: str) -> int:
+            state = self.state_cache[request_id]
+            if state.chunk_num_steps is not None:
+                return state.chunk_num_steps - state.step_in_chunk
+            return state.total_steps - state.step_index
+
+        remaining = min(remaining_steps(request_id) for request_id in request_ids)
         if remaining <= 0:
             raise RuntimeError("Grouped step execution reached a schedule end without a terminal output")
         cached_wave = replace(
@@ -1483,12 +1488,23 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             finished_req_ids=set(),
         )
         for _ in range(remaining):
-            previous = {request_id: self.state_cache[request_id].step_index for request_id in request_ids}
+            previous = {
+                request_id: (self.state_cache[request_id].step_index, self.state_cache[request_id].step_in_chunk)
+                for request_id in request_ids
+            }
             output = execute(cached_wave)
             if reached_boundary(output):
                 return output
-            if any(self.state_cache[request_id].step_index != previous[request_id] + 1 for request_id in request_ids):
-                raise RuntimeError("Grouped step execution must advance each request by exactly one step")
+            for request_id in request_ids:
+                state = self.state_cache[request_id]
+                step_index, step_in_chunk = previous[request_id]
+                advanced = (
+                    state.step_in_chunk == step_in_chunk + 1
+                    if state.chunk_num_steps is not None
+                    else state.step_index == step_index + 1
+                )
+                if not advanced:
+                    raise RuntimeError("Grouped step execution must advance each request by exactly one step")
         raise RuntimeError("Grouped step execution did not stop at the expected completion boundary")
 
     def _execute_stepwise_core(

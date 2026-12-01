@@ -2603,3 +2603,18 @@ def test_completion_boundary_cli_is_scoped_to_diffusion(model_type):
             assert stage.diffusion_config.completion_boundary_batching is True
         else:
             assert not getattr(stage, "completion_boundary_batching", False)
+
+
+def test_stage_scoped_completion_boundary_ignores_bagel_ar_stage():
+    config = _from_pipeline_key(
+        "bagel",
+        cli_overrides={
+            "stage_0_step_execution": True,
+            "stage_0_completion_boundary_batching": True,
+            "stage_1_step_execution": True,
+            "stage_1_completion_boundary_batching": True,
+        },
+    )
+    assert not hasattr(config.stage_by_id(0), "diffusion_config")
+    assert config.stage_by_id(1).diffusion_config.step_execution is True
+    assert config.stage_by_id(1).diffusion_config.completion_boundary_batching is True

@@ -1373,6 +1373,8 @@ class OmniDiffusionConfig:
         self.parallel_config.resolve_data_parallel_size(self.num_gpus)
         if self.completion_boundary_batching and self.num_gpus != 1:
             raise ValueError("completion_boundary_batching currently requires a single device")
+        if self.completion_boundary_batching and self.distributed_executor_backend not in (None, "uni"):
+            raise ValueError("completion_boundary_batching currently requires the default or explicit 'uni' executor")
         if self.completion_boundary_batching and self.diffusion_kv_mode is not DiffusionKVCacheMode.DENSE_LEGACY:
             raise ValueError("completion_boundary_batching currently requires diffusion_kv_mode='dense_legacy'")
         # Resolve offload only after DP/SP normalization so cached policy

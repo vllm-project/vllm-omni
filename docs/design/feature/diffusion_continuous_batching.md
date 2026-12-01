@@ -198,14 +198,17 @@ pipelines emit when the request finishes even if `streaming_output=True`.
 `completion_boundary_batching=True` keeps an admitted step cohort on the worker
 until its first completion, rather than returning through the engine after every
 step. It is disabled by default and limited to single-device, non-streaming step
-execution with dense legacy KV state. Paged scheduler KV is excluded because
+execution on the default or explicit `uni` executor with dense legacy KV state.
+Other executors are rejected because their per-wave RPC timeout/failure contract
+has not been adapted to a grouped call. Paged scheduler KV is excluded because
 its page admission is owned by each scheduler wave. `StepScheduler` remains the
 admission and lifecycle owner and consumes the actual `RunnerOutput.step_index` after the grouped call.
 
 The runner initializes newly admitted requests once, then reuses the ordinary
 single-step core with cached-request envelopes. It bounds the local loop using
-the initialized `StepRequestState.total_steps` rather than assuming that the
-requested step count equals the pipeline's actual schedule length. It returns
+the initialized `StepRequestState.total_steps`, or `chunk_num_steps` together
+with `step_in_chunk` for multi-stage grids whose stage-local cursor resets,
+rather than assuming the requested count equals the actual schedule length. It returns
 on the first terminal or emitted result, error, interrupt, or interaction wait.
 A nonadvancing step fails instead of spinning indefinitely. Existing runner
 exception cleanup releases the cohort if grouped execution raises.

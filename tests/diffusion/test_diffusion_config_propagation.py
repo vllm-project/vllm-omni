@@ -327,6 +327,8 @@ def test_completion_boundary_config_roundtrip():
         {"step_execution": False},
         {"step_execution": True, "streaming_output": True},
         {"step_execution": True, "num_gpus": 2},
+        {"step_execution": True, "num_gpus": 1, "distributed_executor_backend": "mp"},
+        {"step_execution": True, "num_gpus": 1, "distributed_executor_backend": "ray"},
     ],
 )
 def test_completion_boundary_config_rejects_unsupported_modes(kwargs):
@@ -336,3 +338,15 @@ def test_completion_boundary_config_rejects_unsupported_modes(kwargs):
 
 def test_completion_boundary_config_is_disabled_by_default():
     assert OmniDiffusionConfig(model="test-model").completion_boundary_batching is False
+
+
+@pytest.mark.parametrize("backend", [None, "uni"])
+def test_completion_boundary_config_accepts_uniproc_backend(backend):
+    config = OmniDiffusionConfig(
+        model="test-model",
+        step_execution=True,
+        completion_boundary_batching=True,
+        num_gpus=1,
+        distributed_executor_backend=backend,
+    )
+    assert config.completion_boundary_batching is True

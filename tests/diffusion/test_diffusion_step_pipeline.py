@@ -925,6 +925,70 @@ class TestRunner:
         assert output["good"].step_index == 1 and not output["good"].finished
         assert "bad" not in runner.state_cache and "good" in runner.state_cache
 
+    @pytest.mark.parametrize("stage_lengths", [(2, 3, 1), (1, 1, 2)])
+    def test_completion_boundary_preserves_stage_rollovers(self, monkeypatch, stage_lengths):
+        """Helios-style stages reset their cursor before the request is complete."""
+        monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+
+        class StagedPipeline(_CompletionBoundaryPipeline):
+            def prepare_encode(self, state, **kwargs):
+                super().prepare_encode(state, **kwargs)
+                state.timesteps = torch.arange(stage_lengths[0], 0, -1)
+                state.chunk_num_steps = sum(stage_lengths)
+                state.extra["stage"] = 0
+                return state
+
+            def step_scheduler(self, state, noise_pred, **kwargs):
+                del noise_pred, kwargs
+                self.scheduler_calls += 1
+                state.latents.add_(state.current_timestep)
+                state.step_index += 1
+                state.step_in_chunk += 1
+                stage = state.extra["stage"]
+                if state.denoise_completed and stage + 1 < len(stage_lengths):
+                    state.extra["stage"] = stage + 1
+                    state.timesteps = torch.arange(stage_lengths[stage + 1], 0, -1)
+                    state.step_index = 0
+
+            def post_decode(self, state, **kwargs):
+                state.chunk_index += 1
+                return super().post_decode(state, **kwargs)
+
+        results = []
+        for grouped in (False, True):
+            runner = _make_runner()
+            runner.od_config.completion_boundary_batching = grouped
+            runner.pipeline = StagedPipeline()
+            output = runner.execute_stepwise(_make_scheduler_output(_make_step_request(sum(stage_lengths))))
+            calls = 1
+            while not output["req-1"].finished:
+                assert calls < sum(stage_lengths)
+                output = runner.execute_stepwise(_make_cached_scheduler_output(step_id=calls))
+                calls += 1
+            assert runner.pipeline.scheduler_calls == sum(stage_lengths)
+            assert runner.pipeline.prepare_calls == 1
+            assert runner.pipeline.decode_calls == 1
+            assert not runner.state_cache
+            assert calls == (1 if grouped else sum(stage_lengths))
+            results.append(output["req-1"].result.output)
+        torch.testing.assert_close(results[0], results[1], rtol=0, atol=0)
+
+    def test_completion_boundary_rejects_false_progress_after_a_rollover(self, monkeypatch):
+        """A cursor reset is legal only when the bounded chunk counter advances."""
+        monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+        runner = _make_runner()
+        runner.od_config.completion_boundary_batching = True
+        runner.pipeline = _PerRequestErrorStepPipeline()
+
+        def reset_without_progress(state, *args, **kwargs):
+            state.chunk_num_steps = 4
+            state.step_index = 0
+
+        monkeypatch.setattr(runner.pipeline, "step_scheduler", reset_without_progress)
+        with pytest.raises(RuntimeError, match="advance each request"):
+            runner.execute_stepwise(_make_scheduler_output(_make_step_request(2)))
+        assert not runner.state_cache
+
     def test_completion_boundary_rejects_a_nonadvancing_pipeline(self, monkeypatch):
         monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
         runner = _make_runner()

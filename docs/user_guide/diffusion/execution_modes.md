@@ -139,7 +139,7 @@ vllm serve Qwen/Qwen-Image --omni \
 
 The default is off. The Python and stage configuration field is
 `completion_boundary_batching=True`; it requires `step_execution=True`,
-`streaming_output=False`, `num_gpus=1`, and the default
+`streaming_output=False`, `num_gpus=1`, the default or explicit `uni` executor, and
 `diffusion_kv_mode="dense_legacy"`.
 
 For example, requests with 4 and 10 remaining denoising updates share four
@@ -153,8 +153,18 @@ Grouping reduces serving-scheduler and executor round trips. The ordinary
 pipeline's per-step operations, tensor preparation, and scheduler updates still
 run on every denoising step. New arrivals wait until the next completion
 boundary; larger groups can therefore increase admission and cancellation
-latency. Existing request cancellation checks inside a pipeline remain in place,
-but this option does not add checks between locally grouped steps.
+latency. Engine aborts and new admissions are processed only after this worker
+call returns. The stepwise path does not install request-mode cancellation
+checks between locally grouped steps, so an abort can wait for the next cohort
+boundary, including all remaining updates when only one request survives.
+
+Grouping uses the initialized schedule length. For multi-stage pipelines that
+replace their timestep grid, such as Helios stage 2, the initialized
+`chunk_num_steps` and monotonic `step_in_chunk` counter bound the grouped call
+across stage-local cursor resets. Nonadvancing pipelines still fail rather than
+loop indefinitely. Explicit `mp`, `ray`, and custom executors are excluded:
+their RPC timeout and failure semantics have not been adapted for a call that
+contains multiple denoising updates.
 
 A per-request error, interrupt, intermediate output, or interaction wait returns
 control early. Streaming and multi-device execution are excluded from this
