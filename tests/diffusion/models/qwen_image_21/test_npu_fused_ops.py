@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from tests.helpers.mark import hardware_test
-from vllm_omni.diffusion.models.qwen_image_21 import npu_fused_ops as ops
+from vllm_omni.diffusion.models.qwen_image_21.npu import swiglu as ops
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
