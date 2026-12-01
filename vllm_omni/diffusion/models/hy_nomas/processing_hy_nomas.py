@@ -246,6 +246,7 @@ def prepare_camera(
     latent_w: int,
     boundaries: list[int] | None,
     device: torch.device,
+    allow_local_paths: bool = True,
 ) -> torch.Tensor | None:
     if trajectory is None:
         return None
@@ -266,6 +267,7 @@ def prepare_camera(
         segment_boundaries_pixel=boundaries,
         translation_scale=float(inference.trajectory_translation_scale),
         rotation_scale=float(inference.trajectory_rotation_scale),
+        allow_local_paths=allow_local_paths,
     )
     offsets = camera.get("turn_camera_offsets", [0, camera["num_frames"]])
     with torch.autocast(device_type=device.type, dtype=torch.bfloat16):

@@ -220,15 +220,16 @@ and reconnect within the same running service. Offer the WebSocket subprotocol
 `vllm.video.resume.v1` on the initial connection and every reconnect. The
 subprotocol uses client-driven ticks and video-only fMP4 output at 24 fps.
 Each tick accepts one text prompt without input media. Use `session.next`
-to pace generation.
+to pace generation. The subprotocol uses fixed codec settings to keep
+presentation time consistent across segments.
 
 1. Send `session.start` with the model and video parameters. Set `num_frames`
    to a per-tick frame count that fits the deployment's chunk size. The server
    replies with `video.start` and `resumed: false` before any generation.
 2. Send `{"type":"session.next"}` for each tick. It can include a new `prompt`
-   or `camera_trajectory`. Set `camera_trajectory` to null to clear that
-   control. Read `video.chunk_metadata` and any following binary frame before
-   sending the next command.
+   or `camera_trajectory`. Use a built-in camera preset, inline trajectory
+   JSON, or null to clear the control. Read `video.chunk_metadata` and any
+   following binary frame before sending the next command.
 3. Send `{"type":"session.pause"}` after a completed tick. On success the
    server replies with `session.paused` containing `resume_token`, `expires_in`
    (seconds), `frame_start`, and the next `generation_chunk_index`, then closes

@@ -67,6 +67,7 @@ from vllm_omni.entrypoints.openai.video.generation.resumable import (
     receive_resume_message,
     resumable_stage,
     run_resumable_video,
+    validate_resumable_camera,
 )
 from vllm_omni.entrypoints.openai.video_api_utils import (
     FragmentedMP4VideoEncoder,
@@ -450,7 +451,7 @@ class OmniStreamingVideoOutputHandler:
         self, message: dict[str, Any], stages: list[Any], stage_id: int, ar: HyNomasARConfig
     ) -> ResumableVideoSession:
         from vllm_omni.diffusion.models.hy_nomas.configuration_hy_nomas import MODEL_ID
-        from vllm_omni.diffusion.models.hy_nomas.processing_hy_nomas import normalize_request, plan_chunks
+        from vllm_omni.diffusion.models.hy_nomas.processing_hy_nomas import normalize_request
         from vllm_omni.experimental.ar_diffusion.consumer import ARDiffusionOmniTickConsumer
         from vllm_omni.experimental.ar_diffusion.session import ARDiffusionSession, ARDiffusionWorkerLifecycle
         from vllm_omni.experimental.ar_diffusion.tick_protocol import RESUMABLE_VIDEO_SESSION_PREFIX
@@ -474,14 +475,18 @@ class OmniStreamingVideoOutputHandler:
         extra = request.extra_params or {}
         if extra.keys() & lifecycle_fields:
             raise ValueError("Resumable video lifecycle fields are managed by the server.")
+        if "video_codec_options" in extra:
+            raise ValueError("Resumable video uses fixed codec settings for consistent segment timestamps.")
         prompt, params, vp = await self._build_prompt_and_sampling_params(request)
-        codec_options = params.extra_args.pop("video_codec_options", {"preset": "ultrafast", "tune": "zerolatency"})
+        params.extra_args.pop("video_codec_options", None)
         if vp.num_frames is None and params.num_frames in (None, 1) and "duration" not in params.extra_args:
             params.num_frames = 4 * (ar.chunk_latent_frames - 1) + 1
         normalized = normalize_request(prompt, params)
+        validate_resumable_camera(normalized.camera_trajectory)
         if normalized.width > ar.width or normalized.height > ar.height:
             raise ValueError("Resumable video resolution exceeds the deployed ar_width/ar_height.")
-        if len(plan_chunks(normalized, ar.chunk_latent_frames)) != 1:
+        latent_frames = (normalized.num_frames - 1) // 4 + 1
+        if latent_frames > min(ar.max_chunk_latent_frames, ar.max_total_latent_frames):
             raise ValueError("Each session.next must fit one Hy-Nomas generation tick.")
         params.seed = normalized.seed
         config = request.model_dump(exclude_none=True)
@@ -519,7 +524,9 @@ class OmniStreamingVideoOutputHandler:
             if count == 0:
                 return start, 0, b""
             encoder = create_streaming_video_encoder(
-                output_format=output_format, fps=24, video_codec_options=codec_options
+                output_format=output_format,
+                fps=24,
+                video_codec_options={"preset": "ultrafast", "tune": "zerolatency"},
             )
             try:
                 encoded = encoder.encode(videos[0])

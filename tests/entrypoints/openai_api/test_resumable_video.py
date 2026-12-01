@@ -370,3 +370,39 @@ def test_resume_rejects_client_session_identity(fields):
     with client, connect(client) as socket:
         assert start(socket, **fields)["code"] == "invalid_start"
     assert not engine.ticks and not engine.rpc
+
+
+@pytest.mark.parametrize("frames, expected", [(89, "video.start"), (93, "error"), (401, "error")])
+def test_resume_admits_at_most_one_tick(frames, expected):
+    client, engine = build_client()
+    with client, connect(client) as socket:
+        response = start(socket, num_frames=frames)
+        assert response["type"] == expected
+        if expected == "error":
+            assert response["code"] == "invalid_start"
+    assert not engine.ticks
+    if expected == "error":
+        assert not engine.rpc
+
+
+def test_resume_uses_fixed_codec_settings():
+    client, engine = build_client()
+    with client, connect(client) as socket:
+        response = start(socket, extra_params={"video_codec_options": {"preset": "medium"}})
+        assert response["code"] == "invalid_start"
+    assert not engine.ticks and not engine.rpc
+
+
+def test_resume_rejects_server_camera_paths_at_start_and_next():
+    client, engine = build_client()
+    with client:
+        with connect(client) as socket:
+            response = start(socket, extra_params={"camera_trajectory": "trajectory.json"})
+            assert response["code"] == "invalid_start"
+        assert not engine.rpc
+        with connect(client) as socket:
+            assert start(socket)["type"] == "video.start"
+            socket.send_json({"type": "session.next", "camera_trajectory": "trajectory.json"})
+            assert socket.receive_json()["code"] == "invalid_command"
+            read_segment(socket, frame_start=0, camera_trajectory="pan_left")
+    assert len(engine.ticks) == 1

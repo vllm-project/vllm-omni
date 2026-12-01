@@ -1,4 +1,3 @@
-# Hy-Nomas typed AR-Diffusion ticks with same-process WebSocket pause/resume.
 async_chunk: false
 distributed_executor_backend: mp
 dtype: bfloat16

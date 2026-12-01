@@ -3,11 +3,17 @@
 # Adapted from Tencent-Hunyuan/Hy-Nomas (Copyright 2026 Tencent).
 
 import json
+from functools import cache
 from pathlib import Path
 
 import numpy as np
 import torch
 from scipy.spatial.transform import Rotation, Slerp
+
+
+@cache
+def camera_presets() -> dict[str, list[list[float]]]:
+    return json.loads(Path(__file__).with_name("camera_trajectories.json").read_text())
 
 
 def camera_boundaries(bounds, frames):
@@ -179,6 +185,7 @@ def prepare_camera_inputs(
     segment_boundaries_pixel=None,
     translation_scale=1.0,
     rotation_scale=1.0,
+    allow_local_paths=True,
 ):
     flags = dict(
         normalize_relative_to_first_frame=normalize_relative_to_first_frame,
@@ -198,7 +205,7 @@ def prepare_camera_inputs(
     offsets = None
     precomputed = False
     demo_bounds = None
-    if path.suffix == ".npz" and path.is_file():
+    if allow_local_paths and path.suffix == ".npz" and path.is_file():
         with np.load(path, allow_pickle=False) as data:
             if "camera_format" in data:
                 poses, offsets = _precomputed(data, num_frames, segment_boundaries_pixel, flags)
@@ -214,11 +221,11 @@ def prepare_camera_inputs(
         is_preset = False
         if inline:
             payload = json.loads(trajectory_source)
-        elif path.is_file():
+        elif allow_local_paths and path.is_file():
             payload = json.loads(path.read_text())
         else:
             is_preset = True
-            presets = json.loads(Path(__file__).with_name("camera_trajectories.json").read_text())
+            presets = camera_presets()
             if trajectory_source not in presets:
                 raise FileNotFoundError(f"Unknown Hy-Nomas camera trajectory: {trajectory_source}")
             payload = {

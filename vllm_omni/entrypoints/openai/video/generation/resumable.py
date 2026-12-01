@@ -29,6 +29,16 @@ RESUME_SUBPROTOCOL = "vllm.video.resume.v1"
 logger = init_logger(__name__)
 
 
+def validate_resumable_camera(trajectory: object) -> None:
+    from vllm_omni.diffusion.models.hy_nomas.camera import camera_presets
+
+    if trajectory is None or (
+        isinstance(trajectory, str) and (trajectory.lstrip().startswith(("{", "[")) or trajectory in camera_presets())
+    ):
+        return
+    raise ValueError("Use a built-in camera preset, inline trajectory JSON, or null.")
+
+
 def resumable_stage(stages: list[Any]) -> tuple[int, HyNomasARConfig]:
     for stage_id, stage in enumerate(stages):
         if _stage_diffusion_model_class_name(stage) not in {"HyNomasPipeline", "HyNomasModularPipeline"}:
@@ -86,13 +96,10 @@ class ResumableVideoSession:
         controls: tuple[ARDiffusionControlInput, ...] = ()
         if "camera_trajectory" in message:
             trajectory = message["camera_trajectory"]
-            if trajectory is not None and (not isinstance(trajectory, str) or not trajectory.strip()):
-                await self.send(
-                    websocket,
-                    "error",
-                    code="invalid_command",
-                    message="camera_trajectory must be a nonempty string or null.",
-                )
+            try:
+                validate_resumable_camera(trajectory)
+            except ValueError as exc:
+                await self.send(websocket, "error", code="invalid_command", message=str(exc))
                 return
             controls = (
                 ARDiffusionControlInput(
@@ -189,7 +196,6 @@ class VideoResumeRegistry:
                     return None, "resume_unavailable"
             except BaseException:
                 self._remove_paused(token)
-                # A failed RPC may have restored worker state before the reply was lost.
                 self._start_close(state, self._closing_active, self._closing_paused)
                 raise
             self._remove_paused(token)
@@ -259,7 +265,6 @@ class VideoResumeRegistry:
                 if not first_attempt.done():
                     first_attempt.cancel()
 
-        # Keep capacity reserved until its worker acknowledges cleanup.
         task = asyncio.create_task(retry_close())
         for closing in closing_groups:
             closing.add(task)

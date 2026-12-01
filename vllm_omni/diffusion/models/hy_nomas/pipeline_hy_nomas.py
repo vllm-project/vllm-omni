@@ -851,6 +851,9 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
                     latent_w=request.width // self.s_ratio,
                     boundaries=None if overridden else request.boundaries,
                     device=self.device,
+                    allow_local_paths=not (
+                        self._ar_state is not None and self.is_ar_diffusion_session_resumable(self._ar_state.session_id)
+                    ),
                 )
             state.extra["hy_nomas_camera_key"] = camera_key
             state.extra["hy_nomas_camera_origin"] = origin
