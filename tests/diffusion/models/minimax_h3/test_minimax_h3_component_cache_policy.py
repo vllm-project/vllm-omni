@@ -39,6 +39,7 @@ def _component(kind, reuse=False):
     if kind == "text":
         component.vision = nn.Linear(1, 1)
         component.text_model = nn.Linear(1, 1)
+        component.text_model.block_offloader = None
     else:
         component.remote = nn.Linear(1, 1)
         component._stager = None

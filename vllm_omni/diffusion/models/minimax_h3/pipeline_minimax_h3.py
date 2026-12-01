@@ -2200,24 +2200,20 @@ class MiniMaxH3Pipeline(
                     component.offload_to_cpu()
                 except BaseException:
                     logger.exception("Failed to release %s after component failure", component.__class__.__name__)
-                cache = getattr(self, "_dlo_component_cache", None)
-                if cache is not None:
-                    try:
-                        cache.release_if_needed(force=True)
-                    except BaseException:
-                        logger.exception("Failed to release retained allocator cache after component failure")
+                try:
+                    self._release_stage_cache()
+                except BaseException:
+                    logger.exception("Failed to release allocator cache after component failure")
             raise
         else:
             if staged:
                 try:
                     component.offload_to_cpu()
                 except BaseException:
-                    cache = getattr(self, "_dlo_component_cache", None)
-                    if cache is not None:
-                        try:
-                            cache.release_if_needed(force=True)
-                        except BaseException:
-                            logger.exception("Failed to release retained allocator cache after offload failure")
+                    try:
+                        self._release_stage_cache()
+                    except BaseException:
+                        logger.exception("Failed to release allocator cache after offload failure")
                     raise
 
     @staticmethod

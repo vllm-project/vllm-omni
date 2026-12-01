@@ -1333,7 +1333,10 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
                 hook.offload_layer()
             stager = getattr(self, "_omni_non_block_stager", None)
             if stager is not None:
-                stager.offload(release_cache=not self._component_cache_reuse)
+                if self._component_cache_reuse:
+                    stager.offload(release_cache=False)
+                else:
+                    stager.offload()
             else:
                 # The initial DLO setup reaches this branch before the first
                 # load. These modules were constructed on CPU, so this is not
