@@ -64,6 +64,8 @@ STEP_EXECUTION_PARAMS = [
 # Lower this in ``request_config`` via ``min_audio_bytes`` if a run produces legitimately short WAVs.
 _DEFAULT_MIN_AUDIO_BYTES = 5000
 _OMNIVOICE_REF_AUDIO_SEED = 102
+# These cases synthesize English text, including the case with Chinese voice instructions.
+_ENGLISH_TRANSCRIPT_CHECK = {"transcript_language": "en", "transcript_escalation_model": "large-v3"}
 
 
 REF_AUDIO_URL = get_asset_path("qwen3_tts/clone_2.wav", as_data_url=True)
@@ -223,12 +225,7 @@ class TestOmniVoiceVoiceCloning:
             "seed": _OMNIVOICE_REF_AUDIO_SEED,
             "timeout": 180.0,
             "min_audio_bytes": _DEFAULT_MIN_AUDIO_BYTES,
-            "transcript_language": "en",
-            # whisper-small mishears cloned-voice audio often enough to flake this
-            # gate; re-verify with a stronger ASR before failing. Same opt-in
-            # pattern used for flake mitigation elsewhere in the tts test suite
-            # (e.g. test_gepard_tts.py, test_voxtral_tts_expansion.py).
-            "transcript_escalation_model": "large-v3",
+            **_ENGLISH_TRANSCRIPT_CHECK,
         }
         response = online_client.send_audio_speech_request(request_config)[0]
         assert response.audio_bytes is not None
@@ -257,7 +254,7 @@ class TestOmniVoiceVoiceCloning:
             "seed": _OMNIVOICE_REF_AUDIO_SEED,
             "timeout": 180.0,
             "min_audio_bytes": _DEFAULT_MIN_AUDIO_BYTES,
-            "transcript_escalation_model": "large-v3",
+            **_ENGLISH_TRANSCRIPT_CHECK,
         }
         online_client.send_audio_speech_request(request_config)
 
@@ -293,6 +290,7 @@ class TestOmniVoiceInstructions:
             "response_format": "wav",
             "timeout": 180.0,
             "min_audio_bytes": _DEFAULT_MIN_AUDIO_BYTES,
+            **_ENGLISH_TRANSCRIPT_CHECK,
             "instructions": "男，儿童",
         }
         openai_client.send_audio_speech_request(request_config)
