@@ -4,6 +4,7 @@
 # sets eos_token to <|endoftext|>, while upstream StepAudio2 overrides EOS to
 # <|EOT|>), and matches upstream examples-think.py's 2048-token budget.
 base_config: step_audio_2.yaml
+pipeline: step_audio_2_think
 
 stages:
   - stage_id: 0
@@ -11,4 +12,3 @@ stages:
       step_audio2_variant: think
     default_sampling_params:
       max_tokens: 2048
-      stop_token_ids: [151665]  # <|EOT|>

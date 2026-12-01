@@ -28,6 +28,7 @@ a generic Qwen `<|im_start|>` template rather than Step-Audio2's `<|BOT|>` /
 
 ```yaml
 base_config: step_audio_2.yaml
+pipeline: step_audio_2_think
 
 stages:
   - stage_id: 0
@@ -35,13 +36,12 @@ stages:
       step_audio2_variant: think
     default_sampling_params:
       max_tokens: 2048
-      stop_token_ids: [151665]  # <|EOT|>
 ```
 
 - **Why `stop_token_ids: [151665]` is required**: The Think checkpoint's
   `tokenizer_config.json` sets `eos_token` to `<|endoftext|>` (`151643`), while
-  upstream `StepAudio2.__init__` overrides EOS to `<|EOT|>` (`151665`). Setting
-  `stop_token_ids: [151665]` in stage 0's `default_sampling_params` restores
+  upstream `StepAudio2.__init__` overrides EOS to `<|EOT|>` (`151665`). The Think pipeline adds
+  `151665` to the caller's stage 0 stop IDs, preserving
   `<|EOT|>` termination for both `/v1/chat/completions` and offline
   `Omni.generate`.
 - **`max_tokens: 2048`**: Matches
@@ -96,7 +96,14 @@ r1 = client.chat.completions.create(
     max_tokens=2048,
     extra_body={"continue_final_message": True, "add_generation_prompt": False},
 )
-think_text = r1.choices[0].message.content
+choice = r1.choices[0]
+stop_reason = getattr(choice, "stop_reason", None)
+if choice.finish_reason != "stop" or stop_reason != "</think>":
+    raise RuntimeError(
+        f"Reasoning did not reach </think>: "
+        f"finish_reason={choice.finish_reason!r}, stop_reason={stop_reason!r}"
+    )
+think_text = choice.message.content
 
 # Pass 2: spoken response (uses stage-0 default repetition_penalty=1.05 and stops at <|EOT|>)
 history[-1]["content"] += think_text + "</think>\n\n<tts_start>"
