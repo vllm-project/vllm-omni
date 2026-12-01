@@ -69,15 +69,14 @@ def _conditioning_layout(
     if not isinstance(pooled, torch.Tensor) or pooled.ndim != 1 or not pooled.numel():
         raise OmniClientError(f"SD3 step execution requires nonempty 1D {pooled_name} with {embeds_name}.")
     # The collator adds the leading request dimension. The trailing shapes,
-    # dtypes and devices must agree for the runner to assemble a step wave.
+    # dtypes must agree. The step worker moves the conditions to its device,
+    # including when the engine reconstructed admission inputs on the CPU.
     return (
         "embeds",
         tuple(embeds.shape),
         tuple(pooled.shape),
         str(embeds.dtype),
-        str(embeds.device),
         str(pooled.dtype),
-        str(pooled.device),
     )
 
 
@@ -859,16 +858,17 @@ class StableDiffusion3Pipeline(nn.Module, CFGParallelMixin, DiffusionPipelinePro
             prompt=state.prompt, sampling_params=copy.copy(state.sampling), request_id=state.request_id
         )
         context = self._prepare_generation_context(DiffusionRequestBatch(requests=[req]))
-        state.prompt_embeds = context["prompt_embeds"]
-        state.negative_prompt_embeds = context["negative_prompt_embeds"]
+        state.prompt_embeds = context["prompt_embeds"].to(self.device)
         state.latents = context["latents"]
         state.timesteps = context["timesteps"]
         state.scheduler = copy.deepcopy(self.scheduler)
         state.scheduler.set_begin_index(0)
         state.step_index = 0
         state.do_true_cfg = context["do_true_cfg"]
-        state.extra["pooled_prompt_embeds"] = context["pooled_prompt_embeds"]
-        state.extra["negative_pooled_prompt_embeds"] = context["negative_pooled_prompt_embeds"]
+        state.extra["pooled_prompt_embeds"] = context["pooled_prompt_embeds"].to(self.device)
+        if state.do_true_cfg:
+            state.negative_prompt_embeds = context["negative_prompt_embeds"].to(self.device)
+            state.extra["negative_pooled_prompt_embeds"] = context["negative_pooled_prompt_embeds"].to(self.device)
         return state
 
     def denoise_step(self, input_batch: InputBatch, **kwargs: Any) -> torch.Tensor | None:
