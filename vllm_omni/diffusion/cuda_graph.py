@@ -279,18 +279,18 @@ class GraphedForward:
         try:
             static = clone_static(kwargs)
             with self.capture_context():
-                if self._probe_pending:
-                    # A synchronizing operator raises here on every rank at
-                    # the same point, before any capture starts.
-                    with _sync_debug_mode("error"):
-                        self.module(**static)
-                    self._probe_pending = False
                 # The first capture warms lazy kernel/library state for the
                 # whole process; later shapes need a single warm forward.
                 warmups = self.warmup_iters if self.captures == 0 else min(self.warmup_iters, 1)
                 with self._warmup_stream():
                     for _ in range(warmups):
                         self.module(**static)
+                if self._probe_pending:
+                    # A synchronizing operator raises here on every rank at
+                    # the same point, before any capture starts.
+                    with _sync_debug_mode("error"):
+                        self.module(**static)
+                    self._probe_pending = False
                 graph, outputs = self._capture_graph(lambda: self.module(**static))
         except Exception as exc:  # noqa: BLE001 - any capture failure means eager from now on
             failure = f"{type(exc).__name__}: {exc}"
