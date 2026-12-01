@@ -779,7 +779,8 @@ def test_validate_warns_for_omni_diffusion_fields_in_additional_config(mocker: M
             "fake-model",
             "--omni",
             "--additional-config",
-            '{"vae_use_slicing":true,"parallel_config":{"vae_patch_parallel_size":2,"vae_use_tiling":true}}',
+            '{"vae_use_slicing":true,"parallel_config":'
+            '{"vae_patch_parallel_size":2,"vae_use_tiling":true,"mask_sp_padding":true}}',
         ]
     )
     original_config = args.additional_config.copy()
@@ -797,6 +798,8 @@ def test_validate_warns_for_omni_diffusion_fields_in_additional_config(mocker: M
     assert "--vae-use-slicing" in message
     assert "--vae-use-tiling" in message
     assert "--vae-patch-parallel-size" in message
+    assert "parallel_config.mask_sp_padding" in message
+    assert "stage/deploy config" in message
     assert args.additional_config == original_config
 
 

@@ -34,7 +34,7 @@ from vllm_omni.entrypoints.api_server_shared_dir import (
     create_api_server_shared_dir,
     remove_api_server_shared_dir,
 )
-from vllm_omni.entrypoints.cli.additional_config_guard import dedicated_flags, misplaced_omni_fields
+from vllm_omni.entrypoints.cli.additional_config_guard import misplaced_omni_fields
 from vllm_omni.entrypoints.cli.logo import log_logo
 from vllm_omni.entrypoints.openai.api_server import (
     omni_run_server,
@@ -189,18 +189,16 @@ def _warn_on_misplaced_omni_config(args: argparse.Namespace) -> None:
     if not paths:
         return
 
-    flags = dedicated_flags(paths, flags_by_field=_MISPLACED_OMNI_FLAGS)
-    if flags:
-        suffix = f"Use the dedicated CLI flags instead: {', '.join(flags)}."
-    else:
-        suffix = "Configure them through the stage/deploy config instead."
+    suggestions = []
+    for path in paths:
+        flag = _MISPLACED_OMNI_FLAGS.get(path.rsplit(".", maxsplit=1)[-1])
+        suggestions.append(f"{path} -> {flag}" if flag is not None else f"{path} -> stage/deploy config")
 
     logger.warning(
         "--additional-config is forwarded to the platform plugin and does not "
         "configure Omni diffusion options. These fields have no effect there: "
-        "%s. %s",
-        ", ".join(paths),
-        suffix,
+        "%s.",
+        "; ".join(suggestions),
     )
 
 
