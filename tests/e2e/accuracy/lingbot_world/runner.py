@@ -151,19 +151,20 @@ def _capture(model: Path, destination: Path, settings: dict[str, Any]) -> None:
 def hardware_contract(settings):
     from vllm_omni.platforms import current_omni_platform as platform
 
-    if platform.device_type != settings["platform"] or platform.get_device_count() != settings["dies"]:
+    generation_platform = "rocm" if platform.is_rocm() else platform.device_type
+    if generation_platform != settings["platform"] or platform.get_device_count() != settings["dies"]:
         raise RegressionError("Wrong platform or visible device count")
-    from tests.e2e.accuracy.lingbot_world.prepare import verify_inference_runtime
+    from tests.e2e.accuracy.lingbot_world.prepare import inference_runtime_metadata
 
     return {
-        "platform": platform.device_type,
+        "platform": generation_platform,
         "cards": settings["cards"],
         "dies": settings["dies"],
         "devices": [
             {"name": platform.get_device_name(i), "total_bytes": platform.get_device_total_memory(i)}
             for i in range(settings["dies"])
         ],
-        **verify_inference_runtime(settings["platform"]),
+        **inference_runtime_metadata(settings["platform"]),
     }
 
 

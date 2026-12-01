@@ -481,6 +481,19 @@ def test_delta_drains_audio_chunk_metadata_per_step():
     assert meta2["duplex_turn_id"].tolist() == [2]
 
 
+@pytest.mark.parametrize("as_tensor", [False, True])
+@pytest.mark.parametrize("key", ["duplex_text_input", "duplex_interruption"])
+def test_cumulative_duplex_marker_is_replaced_by_the_next_append(as_tensor, key):
+    s = _make_state(RequestOutputKind.CUMULATIVE)
+    # Sync transport tensorizes the marker. Async handoff keeps the original bool.
+    for enabled in (False, True, False):
+        value = torch.tensor(enabled) if as_tensor else enabled
+        s.add_multimodal_tensor({key: value}, mm_type="latent")
+        result = s.make_request_output([1], None, None, None)
+        assert result is not None and not isinstance(result, PoolingRequestOutput)
+        assert result.outputs[0].multimodal_output[key] == value
+
+
 def test_cumulative_audio_replaces_chunk_metadata_per_step():
     s = _make_state(RequestOutputKind.CUMULATIVE)
     segment_text = "你好"

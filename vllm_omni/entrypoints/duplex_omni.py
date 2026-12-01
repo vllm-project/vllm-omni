@@ -73,6 +73,9 @@ class _ProcessWorkerRuntime:
         self.engine = self.runtime.engine
         assert isinstance(self.engine, DuplexOmniEngine)
         self.process_warmup_audio = warmup_silence_unit(self.engine.plugin)
+        factory = getattr(self.engine.plugin, "startup_warmup_turn", None)
+        turn = factory() if callable(factory) else None
+        self.process_warmup_turn = turn if isinstance(turn, dict) else {}
 
     async def check_health(self) -> None:
         await self.runtime.check_health()
@@ -369,6 +372,7 @@ class DuplexOmni(AsyncOmni):
             self.endpoint_restrictions += tuple(
                 EndpointRestriction(capability, "The process duplex backend serves sessions only")
                 for capability in OmniServingCapability
+                if capability.runs_inference
             )
             self._weak_finalizer = weakref.finalize(self, self.engine.shutdown)
         else:
@@ -456,8 +460,8 @@ class DuplexOmni(AsyncOmni):
         session_id = f"duplex-{uuid4().hex}"
         session_config = self._resolve_session_config(config, model=self.model)
         handle = DuplexSessionHandle(self, session_id)
-        self._handles[session_id] = handle
         self._final_output_handler()
+        self._handles[session_id] = handle
         try:
             result = await self.engine.open_session_async(
                 session_id, session_config, output_buffer=handle._outbox, timeout=timeout
@@ -711,16 +715,18 @@ class DuplexOmni(AsyncOmni):
             handle._mark_closed(f"engine_dead: {error}")
         self._handles.clear()
 
-    def shutdown(self, timeout: float | None = None) -> None:
+    def _on_frontend_shutdown(self) -> None:
+        if not self.session_only:
+            super()._on_frontend_shutdown()
         for handle in list(self._handles.values()):
             handle._mark_closed("shutdown")
         self._handles.clear()
         for compensation in list(self._resume_compensations):
             compensation.cancel()
+
+    def shutdown(self, timeout: float | None = None) -> None:
         if isinstance(self.engine, ProcessDuplexEngineClient):
-            if self.final_output_task is not None:
-                self.final_output_task.cancel()
-                self.final_output_task = None
+            self._close_async_frontend()
             self.engine.shutdown(timeout)
             self._weak_finalizer.detach()
         else:
