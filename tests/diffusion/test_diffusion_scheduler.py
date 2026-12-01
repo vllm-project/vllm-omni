@@ -2093,26 +2093,23 @@ class TestStepScheduler:
 
         first = self.scheduler.schedule()
         assert first.scheduled_request_ids == ["large"]
-        self.scheduler.mark_pipeline_inflight(first.scheduled_request_ids)
 
         assert self.scheduler.get_execution_wait_timeout(now=0.0) == 0.0
         second = self.scheduler.schedule()
         assert second.scheduled_request_ids == ["small-1", "small-2"]
-        self.scheduler.mark_pipeline_inflight(second.scheduled_request_ids)
+        assert self.scheduler.get_execution_wait_timeout(now=0.0) is None
+        assert self.scheduler.preempt_request("large") is False
 
         self.scheduler.update_from_output(first, _make_step_output("large", step_index=1))
-        self.scheduler.pipeline_step_completed(first.scheduled_request_ids)
         self.scheduler.update_from_output(
             second,
             BatchRunnerOutput.from_list(
                 [_make_step_output(request_id, step_index=1) for request_id in second.scheduled_request_ids]
             ),
         )
-        self.scheduler.pipeline_step_completed(second.scheduled_request_ids)
 
         continuation = self.scheduler.schedule()
         assert continuation.scheduled_request_ids == ["large"]
-        self.scheduler.mark_pipeline_inflight(continuation.scheduled_request_ids)
         assert self.scheduler.schedule().scheduled_request_ids == ["small-1", "small-2"]
 
     def test_pipeline_schedules_concurrent_mixfusion_batches_with_per_batch_budget(self) -> None:
@@ -2147,12 +2144,10 @@ class TestStepScheduler:
         first = self.scheduler.schedule()
         assert first.scheduled_request_ids == ["mf-a", "mf-b"]
         assert first.use_mixfusion is True
-        self.scheduler.mark_pipeline_inflight(first.scheduled_request_ids)
 
         second = self.scheduler.schedule()
         assert second.scheduled_request_ids == ["mf-c"]
         assert second.use_mixfusion is True
-        self.scheduler.mark_pipeline_inflight(second.scheduled_request_ids)
 
         third = self.scheduler.schedule()
         assert third.scheduled_request_ids == ["mf-d"]
@@ -2170,7 +2165,6 @@ class TestStepScheduler:
         )
         first = self.scheduler.schedule()
         assert first.scheduled_request_ids == ["req-a"]
-        self.scheduler.mark_pipeline_inflight(first.scheduled_request_ids)
 
         self.scheduler.add_request(
             _make_step_request(
@@ -2178,11 +2172,12 @@ class TestStepScheduler:
                 sampling_params=OmniDiffusionSamplingParams(height=512, width=512, num_inference_steps=4),
             )
         )
-        assert self.scheduler.schedule().scheduled_request_ids == []
+        assert self.scheduler.schedule().scheduled_request_ids == ["req-a"]
 
         # Explicitly enabling step_pp_enabled switches compatibility to per-batch,
         # even when max_num_resident_reqs equals max_num_running_reqs (max_concurrent_batches=1).
         self.scheduler.step_pp_enabled = True
+        assert self.scheduler.schedule().scheduled_request_ids == ["req-a"]
         assert self.scheduler.schedule().scheduled_request_ids == ["req-b"]
 
     def test_admission_wait_is_not_supported(self) -> None:
