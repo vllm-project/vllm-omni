@@ -119,14 +119,12 @@ def _assert_quality(reference: torch.Tensor, candidate: torch.Tensor, *, batch_s
     if batch_size == 1:
         assert torch.equal(candidate, reference)
         return
-    # Tiny random-weight decoders are not calibrated image outputs. Keep the RFC
-    # MAE bound on a normalized view and a relative L-inf check; full MAE/SSIM/
-    # PSNR gates on real checkpoints remain a serving-qualification item.
+    # Batched kernels can change rounding; apply RFC image thresholds on a
+    # normalized view of the tiny random-weight decoder outputs.
     mae, ssim, psnr = _image_metrics(reference, candidate)
-    scale = reference.detach().float().abs().amax().clamp_min(1e-6)
-    rel = (candidate.detach().float() - reference.detach().float()).abs().amax() / scale
-    assert mae <= 0.03, (mae, ssim, psnr, float(rel))
-    assert float(rel) <= 0.05, (mae, ssim, psnr, float(rel))
+    assert mae <= 0.03, (mae, ssim, psnr)
+    assert ssim >= 0.97, (mae, ssim, psnr)
+    assert psnr >= 30.0, (mae, ssim, psnr)
 
 
 @pytest.fixture

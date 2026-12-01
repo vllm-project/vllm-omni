@@ -169,7 +169,7 @@ class VaeTileRunner:
             batches.append(self._pack(group[full * k :]))
         return batches
 
-    def _execute_batch(self, packed: _PackedBatch) -> list[torch.Tensor]:
+    def _decode_batch(self, packed: _PackedBatch) -> torch.Tensor:
         if self.contract.autocast_dtype is None or self.device.type == "cpu":
             output = self.decode_fn(packed.tensor)
         else:
@@ -178,7 +178,7 @@ class VaeTileRunner:
                 output = self.decode_fn(packed.tensor)
         if not isinstance(output, torch.Tensor):
             raise TypeError("decode_fn must return a torch.Tensor")
-        return self._unpack(output, packed)
+        return output
 
     def _synchronize(self) -> None:
         if self.device.type == "cuda":
@@ -197,7 +197,8 @@ class VaeTileRunner:
             if len({task.tile_id for task in tasks}) != len(tasks):
                 raise ValueError("Duplicate tile IDs")
 
-            outputs: dict[int, torch.Tensor] = {}
+            pending: list[_PackedBatch] = []
+            raw_outputs: list[torch.Tensor] = []
             full_batches = 0
             tail_batches = 0
             eager_batches = 0
@@ -205,19 +206,25 @@ class VaeTileRunner:
                 for group in self._group_tasks(tasks).values():
                     batches = self._batches_for_group(group)
                     for packed in batches:
-                        values = self._execute_batch(packed)
-                        if len(values) != len(packed.tasks):
-                            raise RuntimeError("Unpack produced the wrong number of tiles")
-                        for task, value in zip(packed.tasks, values):
-                            outputs[task.tile_id] = value
+                        raw_outputs.append(self._decode_batch(packed))
+                        pending.append(packed)
                         eager_batches += 1
                         if len(packed.tasks) == self.limits.batch_size:
                             full_batches += 1
                         elif self.limits.batch_size > 1:
                             tail_batches += 1
             finally:
-                # Drain runner-owned work before the executor's error agreement.
+                # Drain runner-owned work before materializing owned outputs and
+                # before the executor's error-agreement / gather path.
                 self._synchronize()
+
+            outputs: dict[int, torch.Tensor] = {}
+            for packed, raw in zip(pending, raw_outputs):
+                values = self._unpack(raw, packed)
+                if len(values) != len(packed.tasks):
+                    raise RuntimeError("Unpack produced the wrong number of tiles")
+                for task, value in zip(packed.tasks, values):
+                    outputs[task.tile_id] = value
 
             ordered = [(task.tile_id, outputs[task.tile_id]) for task in tasks]
             self.last_run = {
