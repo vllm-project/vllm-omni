@@ -241,6 +241,21 @@ async def test_events_are_routed_to_their_handle_and_end_on_session_closed(monke
 
 
 @pytest.mark.asyncio
+async def test_outbox_session_closed_marks_the_handle_closed(monkeypatch) -> None:
+    # The engine writes the terminal event onto the session outbox. The
+    # message pump never sees it, so events() is what close()'s waiter needs.
+    omni, _engine = _make_omni(monkeypatch)
+    try:
+        handle = await omni.open_session()
+        handle._outbox.put(SessionClosed(reason="client_close"))
+        events = await _collect(handle, 1)
+        assert [event.type for event in events] == ["session.closed"]
+        assert await asyncio.wait_for(handle.wait_closed(), timeout=0.2) == "client_close"
+    finally:
+        omni.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_events_is_single_consumer_but_may_be_reentered(monkeypatch) -> None:
     omni, engine = _make_omni(monkeypatch)
     try:

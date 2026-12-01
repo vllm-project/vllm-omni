@@ -233,6 +233,10 @@ class DuplexSessionHandle:
                     return
                 if not self._outbox.is_valid(event):
                     continue
+                if event.is_terminal:
+                    # The engine writes this event straight onto the outbox.
+                    # Marking closed here is what close()'s waiter observes.
+                    self._mark_closed(getattr(event, "reason", None) or event.type)
                 yield event
                 if event.is_terminal:
                     return

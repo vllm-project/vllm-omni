@@ -11,9 +11,10 @@ state.
 Control operations (open / close / resume / touch) arrive as correlated RPC
 messages and answer through ``result_sink``; session commands arrive one-way
 as ``DuplexSessionCommandMessage`` and are pushed onto the runner's ordered
-mailbox after backpressure admission. Public output uses a bounded buffer
-shared with that session's consumer. The engine-wide ``output_sink`` only
-carries closure notifications and errors without a live session.
+mailbox after backpressure admission. Public output, including the session
+terminal, uses a bounded buffer shared with that session's consumer. The
+engine-wide ``output_sink`` also carries that closure, and errors that no
+longer have a live session.
 """
 
 from __future__ import annotations
@@ -447,7 +448,15 @@ class DuplexSessionManager:
     def _deliver(self, session_id: str, event: DuplexEvent, *, epoch: int | None) -> None:
         event = replace(event, session_id=session_id, epoch=epoch)
         output = self._outputs.get(session_id)
-        if output is not None and not isinstance(event, SessionClosed):
+        if isinstance(event, SessionClosed):
+            # The session consumer reads this buffer. The engine queue still
+            # carries the closure so the frontend can drop the handle.
+            if output is not None:
+                output.put(event)
+            self._outputs.pop(session_id, None)
+            self._output_failed.discard(session_id)
+            self._output_sink.put_nowait(DuplexSessionEventMessage(session_id=session_id, event=event))
+        elif output is not None:
             if isinstance(event, OutputAudioCleared) and epoch is not None:
                 self.invalidate_output(session_id, event.response_id, through_epoch=epoch)
             if session_id in self._output_failed:
@@ -458,15 +467,12 @@ class DuplexSessionManager:
                     return
             output.put(event)
         else:
-            if isinstance(event, SessionClosed):
-                self._outputs.pop(session_id, None)
-                self._output_failed.discard(session_id)
-            elif not isinstance(event, ErrorEvent):
+            if not isinstance(event, ErrorEvent):
                 # A closed/rolled-back session must not move late audio back into
                 # the unbounded shared queue after its output buffer is removed.
                 return
-            # Only closure notifications and errors without a live session use the
-            # engine-wide queue. Audio never accumulates there before the bounded buffer.
+            # Errors without a live session use the engine-wide queue.
+            # Audio never accumulates there before the bounded buffer.
             self._output_sink.put_nowait(DuplexSessionEventMessage(session_id=session_id, event=event))
         session_trace = self.session_traces.get(session_id)
         if session_trace is not None:

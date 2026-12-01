@@ -5170,7 +5170,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             clean = [(k.replace("vpm.", ""), v) for k, v in vision_weights]
             missing, unexpected = self.vpm.load_state_dict(dict(clean), strict=False)
             if missing:
-                logger.warning("Vision missing: %s", missing)
+                _warn_partial_tower_load("Vision", missing)
             if unexpected:
                 logger.warning("Vision unexpected: %s", unexpected)
             for k, _ in vision_weights:
@@ -5182,7 +5182,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             clean = [(k.replace("resampler.", ""), v) for k, v in resampler_weights]
             missing, unexpected = self.resampler.load_state_dict(dict(clean), strict=False)
             if missing:
-                logger.warning("Resampler missing: %s", missing)
+                _warn_partial_tower_load("Resampler", missing)
             if unexpected:
                 logger.warning("Resampler unexpected: %s", unexpected)
             loaded_weights.update("resampler." + k for k, _ in clean)
@@ -5198,7 +5198,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             clean = [(k.replace("apm.", ""), v) for k, v in apm_weights]
             missing, unexpected = self.apm.load_state_dict(dict(clean), strict=False)
             if missing:
-                logger.warning("APM missing: %s", missing)
+                _warn_partial_tower_load("APM", missing)
             if unexpected:
                 logger.warning("APM unexpected: %s", unexpected)
             loaded_weights.update("apm." + k for k, _ in clean)
@@ -5208,9 +5208,25 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             clean = [(k.replace("audio_projection_layer.", ""), v) for k, v in audio_projection_weights]
             missing, unexpected = self.audio_projection_layer.load_state_dict(dict(clean), strict=False)
             if missing:
-                logger.warning("AudioProj missing: %s", missing)
+                _warn_partial_tower_load("AudioProj", missing)
             if unexpected:
                 logger.warning("AudioProj unexpected: %s", unexpected)
             loaded_weights.update("audio_projection_layer." + k for k, _ in clean)
 
         return loaded_weights
+
+
+_PARTIAL_TOWER_WARNED: set[str] = set()
+
+
+def _warn_partial_tower_load(kind: str, detail: object) -> None:
+    """Warn once per process when a tower load is short the frozen weights.
+
+    A thinker-only LoRA sync does not carry ``vpm`` / ``apm`` / ``resampler``.
+    Repeating the full missing-key list on every sync hides real warnings.
+    """
+    if kind in _PARTIAL_TOWER_WARNED:
+        logger.debug("%s missing: %s", kind, detail)
+        return
+    _PARTIAL_TOWER_WARNED.add(kind)
+    logger.warning("%s missing: %s", kind, detail)

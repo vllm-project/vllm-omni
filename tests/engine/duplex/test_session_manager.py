@@ -448,8 +448,14 @@ class Harness:
             message = self.output_sink.get_nowait()
             assert isinstance(message, DuplexSessionEventMessage)
             assert message.event.session_id == message.session_id
-            if session_id is None or message.session_id == session_id:
-                events.append(message.event)
+            if session_id is not None and message.session_id != session_id:
+                continue
+            # The terminal is on the session buffer and copied to the sink.
+            if isinstance(message.event, SessionClosed) and any(
+                isinstance(event, SessionClosed) and event.session_id == message.session_id for event in events
+            ):
+                continue
+            events.append(message.event)
         return events
 
     def session(self, session_id: str) -> DuplexEngineSession:
@@ -926,6 +932,8 @@ async def test_close_releases_stage_resources_and_is_idempotent() -> None:
         assert harness.manager.runner_for_request_id(request_id) is None
         assert harness.stage_port.cleanup_calls == [([request_id], True), ([reserved_context.request_id], False)]
         assert harness.plugin.data_plane.closed_sessions == ["sid-close"]
+        closed_on_buffer = await harness.outputs["sid-close"].get()
+        assert isinstance(closed_on_buffer, SessionClosed) and closed_on_buffer.reason == "client_close"
         closed = [event for event in await harness.events("sid-close") if isinstance(event, SessionClosed)]
         assert len(closed) == 1
         assert closed[0].reason == "client_close"
