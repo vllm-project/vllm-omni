@@ -301,6 +301,12 @@ class VDNCheckpoint:
         if any(int(getattr(parallel, key, 1) or 1) != 1 for key in ("ulysses_degree", "ring_degree")):
             raise ValueError("VDN-H3 does not support sequence parallelism; use --tensor-parallel-size")
         resolved_offload = resolve_offload(od_config)
+        # Keep this guard compatible with bases that predate submodule offload.
+        submodule_strategy = getattr(OffloadStrategy, "SUBMODULE", None)
+        if submodule_strategy is not None and resolved_offload.strategy is submodule_strategy:
+            raise ValueError(
+                "VDN-H3 is fused while the weights stream in; use rank-local DLO or a non-distributed offload mode"
+            )
         if resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE and resolved_offload.offloads(
             DIT_COMPONENT
         ):
