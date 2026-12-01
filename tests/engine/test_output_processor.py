@@ -418,6 +418,24 @@ def test_delta_drains_nemotron_per_frame_function_fields():
     assert "nvc_function_response_consumed_generation" not in second
 
 
+def test_delta_drains_nemotron_fast_path_flag_after_call_ends():
+    """A fast-path flag from a frame inside a call is not repeated after the call ends."""
+    s = _make_state(RequestOutputKind.DELTA)
+    for token_id in (20, 7):  # Frames inside the call publish the flag.
+        s.add_multimodal_tensor(
+            {"nvc_function_token": torch.tensor([token_id]), "nvc_function_fast_path": torch.tensor([1])},
+            mm_type=LATENT,
+        )
+        inside = s._new_completion_output([1], None, None).multimodal_output
+        assert inside["nvc_function_fast_path"].tolist() == [1]
+
+    # The thinker omits the flag on the frame that leaves the call.
+    s.add_multimodal_tensor({"nvc_function_token": torch.tensor([21])}, mm_type=LATENT)
+    after = s._new_completion_output([2], None, None).multimodal_output
+    assert after["nvc_function_token"].tolist() == [21]
+    assert "nvc_function_fast_path" not in after
+
+
 def test_finish_consolidation_for_hs_delta():
     """Ensure finish doesn't drop the accumulated hidden states."""
     s = _make_state(RequestOutputKind.DELTA)
