@@ -117,6 +117,28 @@ steps:
             pytest -s -v tests/e2e/online_serving/minimax_h3/test_minimax_h3_npu_recipe_perf.py \
               -m 'core_model and npu and A2 and cards_1' \
               -k 'lossless and ref2va' --run-level core_model
+      - label: "MiniMax-H3 · A2 single-card DLO lightx2v T2VA 768p"
+        key: ready-h3-dlo-a2-1-lightx2v-t2va-768p
+        depends_on: [upload-ready-pipeline, image-build-a2]
+        mirror_hardwares: a2b3_npu_1
+        timeout_in_minutes: 300
+        artifact_paths:
+          - "h3-npu-perf/*.json"
+        env:
+          VLLM_TARGET_DEVICE: npu
+          VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "5400"
+          VLLM_OMNI_VIDEO_SYNC_TIMEOUT: "6000"
+          H3_PERF_HEIGHT: "768"
+        commands:
+          - npu-smi info
+          - |-
+            set -e
+            visible_devices="$${ASCEND_RT_VISIBLE_DEVICES:-0}"
+            export ASCEND_RT_VISIBLE_DEVICES="$${visible_devices%%,*}"
+            python -c 'import torch, torch_npu; count = torch.npu.device_count(); print(f"Visible NPUs: {count}"); assert count == 1'
+            pytest -s -v tests/e2e/online_serving/minimax_h3/test_minimax_h3_npu_recipe_perf.py \
+              -m 'core_model and npu and A2 and cards_1' \
+              -k 'lightx2v and t2va' --run-level core_model
       - label: "MiniMax-H3 · A3 single-card DLO lossless REF2VA long-video-480p"
         key: ready-h3-dlo-a3-1-lossless-ref2va-long-video-480p
         depends_on: [upload-ready-pipeline, image-build-a3]
