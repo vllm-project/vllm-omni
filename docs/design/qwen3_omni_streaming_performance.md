@@ -64,6 +64,31 @@ first-frame delivery. To restore the previous codec defaults, also set
 `codec_fused_snake: false` in connector extra. Thinker prefix caching is set
 separately on stage 0; it does not control Talker first-frame eligibility.
 
+## Measured effect of the codec defaults
+
+One run per configuration on two NVIDIA L20X GPUs with the default stage
+placement with `Qwen/Qwen3-Omni-30B-A3B-Instruct`, the default
+deploy YAML and `vllm-omni bench serve` on seed-tts English with
+`--seed-tts-wer-eval` (20 prompts at concurrency 1, 256 at concurrency 16).
+The control is main at `67688ee17a`, which ran the regular Code2Wav path; the
+tuned server logged in-stage first-frame decoding and captured decoder graphs
+for batch sizes `[1, 2, 4, 8]`.
+
+| Concurrency | Metric | Control | Tuned defaults |
+| --- | --- | ---: | ---: |
+| 1 | Mean / P99 audio TTFP (ms) | 82.8 / 108.7 | 54.1 / 82.2 |
+| 1 | Mean TTFT (ms) | 32.1 | 31.5 |
+| 1 | Mean audio RTF | 0.104 | 0.107 |
+| 1 | WER | 4.09% | 4.09% |
+| 16 | Mean / P99 audio TTFP (ms) | 221.4 / 416.0 | 117.7 / 311.0 |
+| 16 | Mean TTFT (ms) | 75.8 | 78.5 |
+| 16 | Mean audio RTF | 0.246 | 0.255 |
+| 16 | Audio throughput (audio s / s) | 66.1 | 63.5 |
+| 16 | WER | 2.66% | 2.42% |
+
+Each configuration ran once, so the roughly 3% RTF and throughput differences
+are not separated from run-to-run noise.
+
 ## ROCm generation stages
 
 The default `qwen3_omni_moe.yaml` selects MRv2 for Thinker, Talker and
