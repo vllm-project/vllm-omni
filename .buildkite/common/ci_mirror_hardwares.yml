@@ -75,16 +75,26 @@ mirror_hardwares:
               cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
               karpenter.sh/do-not-disrupt: "true"
           podSpec:
+            hostNetwork: false
+            automountServiceAccountToken: false
+            securityContext:
+              seccompProfile:
+                type: RuntimeDefault
             priorityClassName: ci
-            serviceAccountName: buildkite-gpu-jobs
+            serviceAccountName: l4-job
             tolerations:
               - key: nvidia.com/gpu
                 operator: Exists
                 effect: NoSchedule
             nodeSelector:
-              vllm.ci/gpu-pool: l4x4
+              vllm.ai/ci-pool: l4-isolated
             containers:
               - image: public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:$BUILDKITE_COMMIT
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: [ALL]
+                    add: [IPC_LOCK, SYS_RESOURCE]
                 resources:
                   limits:
                     nvidia.com/gpu: 1
@@ -100,20 +110,13 @@ mirror_hardwares:
                 env:
                   - name: HF_HOME
                     value: /fsx/hf_cache
-                  - name: VLLM_CI_HF_TOKEN
-                    valueFrom:
-                      secretKeyRef:
-                        name: hf-token-secret
-                        key: token
             volumes:
               - name: devshm
                 emptyDir:
                   medium: Memory
                   sizeLimit: 24Gi
               - name: hf-cache
-                hostPath:
-                  path: /fsx/hf_cache
-                  type: DirectoryOrCreate
+                emptyDir: {}
 
   l4_2:
     agents:
@@ -126,16 +129,26 @@ mirror_hardwares:
               cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
               karpenter.sh/do-not-disrupt: "true"
           podSpec:
+            hostNetwork: false
+            automountServiceAccountToken: false
+            securityContext:
+              seccompProfile:
+                type: RuntimeDefault
             priorityClassName: ci
-            serviceAccountName: buildkite-gpu-jobs
+            serviceAccountName: l4-job
             tolerations:
               - key: nvidia.com/gpu
                 operator: Exists
                 effect: NoSchedule
             nodeSelector:
-              vllm.ci/gpu-pool: l4x4
+              vllm.ai/ci-pool: l4-isolated
             containers:
               - image: public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:$BUILDKITE_COMMIT
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: [ALL]
+                    add: [IPC_LOCK, SYS_RESOURCE]
                 resources:
                   limits:
                     nvidia.com/gpu: 2
@@ -151,20 +164,13 @@ mirror_hardwares:
                 env:
                   - name: HF_HOME
                     value: /fsx/hf_cache
-                  - name: VLLM_CI_HF_TOKEN
-                    valueFrom:
-                      secretKeyRef:
-                        name: hf-token-secret
-                        key: token
             volumes:
               - name: devshm
                 emptyDir:
                   medium: Memory
                   sizeLimit: 48Gi
               - name: hf-cache
-                hostPath:
-                  path: /fsx/hf_cache
-                  type: DirectoryOrCreate
+                emptyDir: {}
 
   l4_3:
     agents:
@@ -177,16 +183,26 @@ mirror_hardwares:
               cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
               karpenter.sh/do-not-disrupt: "true"
           podSpec:
+            hostNetwork: false
+            automountServiceAccountToken: false
+            securityContext:
+              seccompProfile:
+                type: RuntimeDefault
             priorityClassName: ci
-            serviceAccountName: buildkite-gpu-jobs
+            serviceAccountName: l4-job
             tolerations:
               - key: nvidia.com/gpu
                 operator: Exists
                 effect: NoSchedule
             nodeSelector:
-              vllm.ci/gpu-pool: l4x4
+              vllm.ai/ci-pool: l4-isolated
             containers:
               - image: public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:$BUILDKITE_COMMIT
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: [ALL]
+                    add: [IPC_LOCK, SYS_RESOURCE]
                 resources:
                   limits:
                     nvidia.com/gpu: 3
@@ -202,20 +218,13 @@ mirror_hardwares:
                 env:
                   - name: HF_HOME
                     value: /fsx/hf_cache
-                  - name: VLLM_CI_HF_TOKEN
-                    valueFrom:
-                      secretKeyRef:
-                        name: hf-token-secret
-                        key: token
             volumes:
               - name: devshm
                 emptyDir:
                   medium: Memory
                   sizeLimit: 72Gi
               - name: hf-cache
-                hostPath:
-                  path: /fsx/hf_cache
-                  type: DirectoryOrCreate
+                emptyDir: {}
 
   l4_4:
     agents:
@@ -228,16 +237,26 @@ mirror_hardwares:
               cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
               karpenter.sh/do-not-disrupt: "true"
           podSpec:
+            hostNetwork: false
+            automountServiceAccountToken: false
+            securityContext:
+              seccompProfile:
+                type: RuntimeDefault
             priorityClassName: ci
-            serviceAccountName: buildkite-gpu-jobs
+            serviceAccountName: l4-job
             tolerations:
               - key: nvidia.com/gpu
                 operator: Exists
                 effect: NoSchedule
             nodeSelector:
-              vllm.ci/gpu-pool: l4x4
+              vllm.ai/ci-pool: l4-isolated
             containers:
               - image: public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:$BUILDKITE_COMMIT
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: [ALL]
+                    add: [IPC_LOCK, SYS_RESOURCE]
                 resources:
                   limits:
                     nvidia.com/gpu: 4
@@ -253,20 +272,13 @@ mirror_hardwares:
                 env:
                   - name: HF_HOME
                     value: /fsx/hf_cache
-                  - name: VLLM_CI_HF_TOKEN
-                    valueFrom:
-                      secretKeyRef:
-                        name: hf-token-secret
-                        key: token
             volumes:
               - name: devshm
                 emptyDir:
                   medium: Memory
                   sizeLimit: 96Gi
               - name: hf-cache
-                hostPath:
-                  path: /fsx/hf_cache
-                  type: DirectoryOrCreate
+                emptyDir: {}
 
   h100_1:
     agents:

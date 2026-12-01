@@ -1,5 +1,12 @@
 # Multi-Level Automated Testing System Overview
 
+## L4 job isolation
+
+L4 Buildkite jobs use a fresh per-job Hugging Face cache at `/fsx/hf_cache`,
+with no Hugging Face credential or Kubernetes service-account token. They run
+on the isolated L4 pool with restricted container privileges. Cold jobs download
+public models again; gated models require a separately reviewed credential path.
+
 ## Document Overview
 
 This testing system aims to build a complete, efficient, and well-structured quality assurance framework for the development, integration, and release of model services. It draws on the concept of the test pyramid from modern software engineering, progressively expanding testing activities from basic code logic verification to complex end-to-end (E2E) functionality, performance, accuracy, and even long-term stability validation.

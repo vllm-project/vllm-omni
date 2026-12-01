@@ -218,7 +218,7 @@ def test_mirror_hardwares_l4_1_expands_to_agents_and_plugins(monkeypatch: pytest
     assert container["image"].endswith("$BUILDKITE_COMMIT")
     assert container["resources"]["limits"]["nvidia.com/gpu"] == 1
     env_names = {item["name"] for item in container["env"]}
-    assert "VLLM_CI_HF_TOKEN" in env_names
+    assert "VLLM_CI_HF_TOKEN" not in env_names
     assert "HF_TOKEN" not in env_names
     assert step["commands"] == [
         CUDA_HF_TOKEN_EXPORT,
@@ -297,7 +297,7 @@ def test_mirror_hardwares_a2b3_npu_4_expands_agents_image_and_plugins() -> None:
     assert step["commands"] == ["pytest -sv tests/example"]
 
 
-def test_all_cuda_mirror_hardwares_restore_hf_token_at_runtime() -> None:
+def test_cuda_mirror_hardwares_scope_hf_tokens() -> None:
     for name in (
         "l4_1",
         "l4_2",
@@ -318,7 +318,7 @@ def test_all_cuda_mirror_hardwares_restore_hf_token_at_runtime() -> None:
         assert step is not None
         container = step["plugins"][0]["kubernetes"]["podSpec"]["containers"][0]
         env_names = {item["name"] for item in container["env"]}
-        assert "VLLM_CI_HF_TOKEN" in env_names
+        assert ("VLLM_CI_HF_TOKEN" in env_names) is (not name.startswith("l4_"))
         assert "HF_TOKEN" not in env_names
         assert step["commands"][0] == CUDA_HF_TOKEN_EXPORT
         assert step["commands"][1:] == [
