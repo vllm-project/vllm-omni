@@ -25,6 +25,12 @@ def _make_pd_orchestrator(kv_params: dict | None) -> Orchestrator:
     orchestrator._pd_kv_params = {"req": kv_params} if kv_params is not None else {}
     orchestrator._pd_bootstrap_addr = "http://127.0.0.1:25201"
     orchestrator._pd_prefill_engine_id = "prefill-engine"
+    # The inter-stage forward path now consults stage metadata (stage_type,
+    # requires_multimodal_data) for the receiving stage.
+    orchestrator.stage_metadata = [
+        None,
+        SimpleNamespace(stage_type="llm", requires_multimodal_data=False),
+    ]
     return orchestrator
 
 
@@ -186,6 +192,7 @@ async def test_pd_forward_carries_processed_stop_metadata(resume):
         sampling_params_list=[logical, logical],
         pd_prefill_prompt=SimpleNamespace(prompt_token_ids=[10, 11], sampling_params=producer),
         stage_submit_ts={},
+        yield_stage_id=None,
     )
     output = SimpleNamespace(outputs=[SimpleNamespace(finish_reason="length", token_ids=[5])])
 
