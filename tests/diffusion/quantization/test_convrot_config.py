@@ -321,11 +321,16 @@ def test_layers_route_to_int4_int8_or_unquantized(mocker: MockerFixture, monkeyp
 
 
 @cuda_available
-# vLLM's CUTLASS INT8 GEMM is not available on SM100, so Blackwell is excluded.
-@hardware_test(res={"cuda": ["H100", "H200"]}, num_cards=1)
+@hardware_test(res={"cuda": ["H100", "H200", "B200"]}, num_cards=1)
 @pytest.mark.full_model
 class TestCudaConvRot:
     """Real kernels: rotated quantization tracks BF16 and beats unrotated quantization on outliers."""
+
+    @pytest.fixture(autouse=True)
+    def _skip_without_int8_gemm(self):
+        # vLLM's CUTLASS INT8 GEMM is not available on SM100+ (Blackwell).
+        if torch.cuda.get_device_capability() >= (10, 0):
+            pytest.skip("vLLM has no CUTLASS INT8 GEMM on SM100+")
 
     @staticmethod
     def _layer(weight):

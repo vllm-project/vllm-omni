@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Regression coverage for biased ConvRot layers on the Marlin fallback."""
+"""Regression coverage for biased ConvRot layers on bias-rewriting kernels (Marlin, Humming)."""
 
 import pytest
 import torch
@@ -13,7 +13,9 @@ from vllm.distributed import (
     initialize_model_parallel,
 )
 from vllm.model_executor.kernels.linear.mxfp4.base import MxFp4LinearLayerConfig
+from vllm.model_executor.kernels.linear.mxfp4.humming import HummingMxFp4LinearKernel
 from vllm.model_executor.kernels.linear.mxfp4.marlin import MarlinMxFp4LinearKernel
+from vllm.model_executor.kernels.linear.mxfp8.humming import HummingMxfp8LinearKernel
 from vllm.model_executor.kernels.linear.mxfp8.marlin import MarlinMxfp8LinearKernel
 from vllm.model_executor.kernels.linear.mxfp8.Mxfp8LinearKernel import Mxfp8LinearLayerConfig
 from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -32,35 +34,42 @@ from vllm_omni.quantization import build_quant_config
 pytestmark = [pytest.mark.full_model, pytest.mark.diffusion]
 
 
-def _make_marlin_kernel(quant_method):
-    if quant_method == "convrot_mxfp4":
-        return MarlinMxFp4LinearKernel(MxFp4LinearLayerConfig(activation_quant_key=kMxfp4Dynamic))
-    return MarlinMxfp8LinearKernel(Mxfp8LinearLayerConfig(weight_shape=(768, 1024)))
+def _make_kernel(kernel_cls):
+    if issubclass(kernel_cls, (MarlinMxFp4LinearKernel, HummingMxFp4LinearKernel)):
+        return kernel_cls(MxFp4LinearLayerConfig(activation_quant_key=kMxfp4Dynamic))
+    return kernel_cls(Mxfp8LinearLayerConfig(weight_shape=(768, 1024)))
+
+
+def _humming_supported(kernel_cls):
+    return lambda: kernel_cls.is_supported()[0]
 
 
 @pytest.mark.parametrize(
     ("quant_method", "factory_name", "kernel_cls", "is_supported", "max_error"),
     [
+        ("convrot_mxfp4", "init_mxfp4_linear_kernel", MarlinMxFp4LinearKernel, is_fp4_marlin_supported, 0.3),
+        ("convrot_mxfp8", "init_mxfp8_linear_kernel", MarlinMxfp8LinearKernel, is_fp8_marlin_supported, 0.1),
         (
             "convrot_mxfp4",
             "init_mxfp4_linear_kernel",
-            MarlinMxFp4LinearKernel,
-            is_fp4_marlin_supported,
+            HummingMxFp4LinearKernel,
+            _humming_supported(HummingMxFp4LinearKernel),
             0.3,
         ),
         (
             "convrot_mxfp8",
             "init_mxfp8_linear_kernel",
-            MarlinMxfp8LinearKernel,
-            is_fp8_marlin_supported,
+            HummingMxfp8LinearKernel,
+            _humming_supported(HummingMxfp8LinearKernel),
             0.1,
         ),
     ],
+    ids=["mxfp4-marlin", "mxfp8-marlin", "mxfp4-humming", "mxfp8-humming"],
 )
 @pytest.mark.parametrize("bias_first", [False, True])
 @pytest.mark.parametrize("offload_after_quant", [False, True])
 @hardware_test(res={"cuda": ["H100", "H200", "B200"]}, num_cards=1)
-def test_marlin_does_not_finalize_before_bias(
+def test_bias_rewriting_kernel_does_not_finalize_before_bias(
     mocker,
     quant_method,
     factory_name,
@@ -72,7 +81,7 @@ def test_marlin_does_not_finalize_before_bias(
 ):
     """A cached bias reference must remain valid through checkpoint load."""
     if not is_supported():
-        pytest.skip("Marlin fallback is unavailable")
+        pytest.skip(f"{kernel_cls.__name__} is unavailable")
 
     config = build_quant_config(quant_method)
     # This regression only needs the native config container, not a checkpoint.
@@ -95,7 +104,7 @@ def test_marlin_does_not_finalize_before_bias(
         )
         with set_current_vllm_config(vllm_config), set_default_torch_dtype(torch.bfloat16), torch.device("cuda:0"):
             initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=1)
-            kernel = _make_marlin_kernel(quant_method)
+            kernel = _make_kernel(kernel_cls)
             mocker.patch.object(convrot_config, factory_name, return_value=kernel)
             layer = ReplicatedLinear(
                 1024,

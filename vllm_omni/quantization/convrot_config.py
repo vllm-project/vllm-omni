@@ -84,15 +84,23 @@ except ImportError as mxfp_import_error:
 else:
     _MXFP_AVAILABLE = True
 
+# Marlin pads and permutes ``layer.bias`` into a new parameter, and Humming
+# repacks it, while preparing their weights.
+_BIAS_REWRITING_KERNELS: tuple[type, ...] = ()
 try:
     from vllm.model_executor.kernels.linear.mxfp4.marlin import MarlinMxFp4LinearKernel
     from vllm.model_executor.kernels.linear.mxfp8.marlin import MarlinMxfp8LinearKernel
 
-    # Marlin pads and permutes ``layer.bias`` into a new parameter while
-    # preparing its weights.
-    _BIAS_REWRITING_KERNELS: tuple[type, ...] = (MarlinMxFp4LinearKernel, MarlinMxfp8LinearKernel)
+    _BIAS_REWRITING_KERNELS += (MarlinMxFp4LinearKernel, MarlinMxfp8LinearKernel)
 except ImportError:
-    _BIAS_REWRITING_KERNELS = ()
+    pass
+try:
+    from vllm.model_executor.kernels.linear.mxfp4.humming import HummingMxFp4LinearKernel
+    from vllm.model_executor.kernels.linear.mxfp8.humming import HummingMxfp8LinearKernel
+
+    _BIAS_REWRITING_KERNELS += (HummingMxFp4LinearKernel, HummingMxfp8LinearKernel)
+except ImportError:
+    pass
 
 
 def _require_mxfp_support(method: str) -> None:

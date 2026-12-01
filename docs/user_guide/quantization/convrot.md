@@ -107,6 +107,27 @@ vllm serve MiniMaxAI/MiniMax-H3 --omni --diffusion-quantization-config '{
 Hopper has no INT4 matrix instructions, so W4A4 runs on INT8 tensor cores
 after unpacking; it saves memory but is not faster than `convrot_int8` there.
 
+### MXFP smoke run
+
+The mixed `convrot_mxfp4` + `mxfp8_layers` configuration below was smoke-tested
+on MiniMax-H3 FL2VA with the model-card text-to-video+audio request (1344x768,
+243 frames at 24 fps, 50 steps, `flow_shift` 12, seed 0) on four B200 GPUs
+(TP 4, `--enforce-eager`, Cache-DiT, vLLM 0.34.0). Both runs produced a clean
+10.1 s video with stereo audio. This checks function, not accuracy against BF16.
+
+| Kernels | Inference | Peak memory per GPU |
+| --- | --- | --- |
+| vLLM default: FlashInfer MXFP4 + FlashInfer CuTe-DSL MXFP8 (W4A4/W8A8) | 54 s | 43.3 GiB |
+| Marlin MXFP4 + MXFP8 (weight-only, forced with `VLLM_DISABLED_KERNELS`) | 111 s | 49.0 GiB |
+
+```bash
+vllm serve MiniMaxAI/MiniMax-H3 --omni --diffusion-quantization-config '{
+  "method": "convrot_mxfp4",
+  "mxfp8_layers": ["adaln_proj", "attn.out_proj", "mlp.fc2"],
+  "ignored_layers": ["video_patch_proj", "audio_patch_proj", "condition_proj",
+                     "time_embedder", "token_refiner", "final_layer"]}'
+```
+
 ## Limitations
 
 - `convrot_int8` and `convrot_int4` require CUDA compute capability 8.0+ and do
