@@ -148,6 +148,7 @@ def _restore_module_layouts(
 
 
 def _is_xpu(device: torch.device) -> bool:
+    """Whether the component lives on XPU: the one platform check of the XPU-only decoder tuning."""
     return device.type == "xpu"
 
 

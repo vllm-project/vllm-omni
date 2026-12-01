@@ -542,6 +542,15 @@ def test_xpu_channels_last_uninstall_restores_forwards_and_layouts(monkeypatch) 
 def test_xpu_channels_last_decode_is_close(monkeypatch, kernel_paths: bool) -> None:
     reference, candidate = _build_pair("qwen_image_21", torch.float32)
     _install_as_xpu(monkeypatch, candidate)
+    fused = []
+    conv_add_residual = fp._conv_add_residual
+
+    def spy(*args):
+        out = conv_add_residual(*args)
+        fused.append(out is not None)
+        return out
+
+    monkeypatch.setattr(fp, "_conv_add_residual", spy)
     torch.manual_seed(1)
     latents = torch.randn(1, 4, 1, 6, 8)
     with torch.no_grad():
@@ -551,6 +560,11 @@ def test_xpu_channels_last_decode_is_close(monkeypatch, kernel_paths: bool) -> N
             atol=1e-4,
             rtol=1e-4,
         )
+    assert fused, "residual blocks did not reach the conv + residual fusion"
+    if kernel_paths and fp._onednn_conv_add_available(torch.device("cpu"), torch.float32):
+        assert all(fused), fused
+    elif not kernel_paths:
+        assert not any(fused), "fused without kernel paths"
 
 
 def _batch_stride(t: torch.Tensor, stride: int) -> torch.Tensor:

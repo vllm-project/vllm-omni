@@ -1510,7 +1510,7 @@ def test_xpu_conv_add_residual_matches_conv_plus_residual(dtype, channels_last, 
 @_XPU_CI
 @torch.no_grad()
 @pytest.mark.skipif(DEVICE != "xpu", reason="The channels-first tail is XPU-only")
-def test_xpu_channels_last_decode_is_close_to_lossless() -> None:
+def test_xpu_channels_last_decode_is_close_to_lossless(monkeypatch) -> None:
     lossless = _tiny_qwen_image_21_vae(torch.bfloat16)
     channels_last = _tiny_qwen_image_21_vae(torch.bfloat16)
     install_wan_vae_fastpath(lossless, level="lossless")
@@ -1518,6 +1518,16 @@ def test_xpu_channels_last_decode_is_close_to_lossless() -> None:
     assert getattr(channels_last.decoder, fp.CFG_ATTR).channels_first_tail
     latents = torch.randn(1, 4, 1, 24, 40, device=DEVICE, dtype=torch.bfloat16)
     expected = lossless.decode(latents, return_dict=False)[0].float()
+    fused = []
+    conv_add_residual = fp._conv_add_residual
+
+    def spy(*args):
+        out = conv_add_residual(*args)
+        fused.append(out is not None)
+        return out
+
+    monkeypatch.setattr(fp, "_conv_add_residual", spy)
     actual = channels_last.decode(latents, return_dict=False)[0].float()
+    assert fused and all(fused), fused
     psnr = 10 * torch.log10(expected.abs().max() ** 2 / (actual - expected).pow(2).mean())
     assert psnr > 40, f"PSNR {psnr.item():.1f} dB"

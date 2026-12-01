@@ -1130,9 +1130,10 @@ def _conv_add_residual(
     before its single rounding, instead of rounding the convolution and the sum separately.
 
     oneDNN infers each operand's layout from all of its strides, including those of size-1 dimensions, and the
-    ``add`` post-op is only correct when ``residual`` has the output's layout. The output is channels-last when the
-    input or the weight is, so both operands are viewed in that layout with canonical strides, and a residual in
-    another layout is declined. The caller then runs the reference expression; it does the same for hooks,
+    ``add`` post-op is only correct when ``residual`` has the output's layout. The output follows the configured
+    layout (the weights are converted with it), so both operands are viewed in that layout with canonical strides,
+    and a residual in another layout is declined. An op error on a production shape also declines and disables the
+    fusion for that device and dtype. The caller then runs the reference expression; it does the same for hooks,
     multi-frame inputs, strided or asymmetrically padded convolutions, and a pending residual bias.
     """
     cfg = getattr(conv, CFG_ATTR, None)
@@ -1148,9 +1149,7 @@ def _conv_add_residual(
     if residual.dtype != x.dtype or residual.device != x.device:
         return None
     weight = conv.weight
-    memory_format = (
-        torch.channels_last if cfg.channels_last or _suggests_channels_last(weight) else torch.contiguous_format
-    )
+    memory_format = torch.channels_last if cfg.channels_last else torch.contiguous_format
     other = residual.squeeze(2)
     if tuple(other.shape) != (x.shape[0], weight.shape[0], x.shape[3], x.shape[4]):
         return None
@@ -1159,26 +1158,27 @@ def _conv_add_residual(
     if not _onednn_conv_add_available(x.device, x.dtype):
         return None
     frame = _dense_view(x.squeeze(2).contiguous(memory_format=memory_format), memory_format)
-    out = torch.ops.mkldnn._convolution_pointwise.binary(
-        frame,
-        _dense_view(other, memory_format),
-        weight,
-        conv.bias,
-        [top, left],
-        [1, 1],
-        list(conv.dilation),
-        conv.groups,
-        "add",
-        None,
-        None,
-        [],
-        None,
-    )
+    try:
+        out = torch.ops.mkldnn._convolution_pointwise.binary(
+            frame,
+            _dense_view(other, memory_format),
+            weight,
+            conv.bias,
+            [top, left],
+            [1, 1],
+            list(conv.dilation),
+            conv.groups,
+            "add",
+            None,
+            None,
+            [],
+            None,
+        )
+    except RuntimeError:
+        _CONV_ADD_OK[(x.device, x.dtype)] = False
+        logger.info("oneDNN convolution + add post-op failed for %s; keeping the add", tuple(x.shape), exc_info=True)
+        return None
     return out.unsqueeze(2)
-
-
-def _suggests_channels_last(weight: torch.Tensor) -> bool:
-    return weight.is_contiguous(memory_format=torch.channels_last) and not weight.is_contiguous()
 
 
 def _dense_view(t: torch.Tensor, memory_format: torch.memory_format) -> torch.Tensor:

@@ -92,7 +92,8 @@ stages:
 - On XPU, the `channels_last` decoder also:
     - adds the residual inside the second convolution of each single-frame
       residual block (oneDNN `add` post-op, one rounding instead of two). The
-      post-op is probed once per device and falls back to the separate add.
+      post-op is probed once per device and dtype and falls back to the separate
+      add.
     - keeps the last up block and the output head channels-first for families
       that opt in (`qwen_image_21`), converting the activation once before that
       block. oneDNN convolutions with few channels at full resolution are slower
