@@ -1,0 +1,13 @@
+# Opt-in single-GPU MiniCPM full-duplex profile for eight live sessions.
+base_config: minicpmo_4_5.yaml
+duplex_session:
+  max_sessions: 8
+platforms:
+  cuda:
+    stages:
+    - stage_id: 0
+      speculative_config:
+        method: ngram
+        num_speculative_tokens: 7
+        prompt_lookup_min: 2
+        prompt_lookup_max: 4
