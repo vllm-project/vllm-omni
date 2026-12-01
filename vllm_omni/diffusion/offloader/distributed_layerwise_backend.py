@@ -71,7 +71,6 @@ from .tensor_utils import (
     is_materialized_tensor,
     make_offload_placeholder,
     materialization_probe,
-    module_materialization_probe,
     physical_storage_numel,
     restore_tensor_storage,
     set_tensor_storage,
