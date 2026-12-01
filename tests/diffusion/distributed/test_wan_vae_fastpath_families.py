@@ -501,7 +501,8 @@ def test_xpu_channels_last_keeps_the_last_up_block_and_head_channels_first(monke
             assert channels_last == (module not in tail), module
         cfg = getattr(module, fp.CFG_ATTR, None)
         if cfg is not None and module is not decoder:
-            assert cfg.channels_last == (module not in tail), module
+            assert cfg.channels_last, module
+            assert cfg.channels_last_activations == (module not in tail), module
             assert cfg.fuse_conv_residual
     assert getattr(decoder, fp.CFG_ATTR).channels_first_tail
 
@@ -585,7 +586,7 @@ def test_conv_add_residual_matches_conv_plus_residual(monkeypatch, memory_format
         module
         for module in candidate.decoder.modules()
         if type(module).__name__ == "QwenImage21ResidualBlock"
-        and getattr(module.conv2, fp.CFG_ATTR).channels_last == channels_last
+        and getattr(module.conv2, fp.CFG_ATTR).channels_last_activations == channels_last
     )
     conv = block.conv2
     torch.manual_seed(2)

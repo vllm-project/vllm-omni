@@ -1493,7 +1493,7 @@ def test_xpu_conv_add_residual_matches_conv_plus_residual(dtype, channels_last, 
         module.conv2
         for module in vae.decoder.modules()
         if type(module).__name__ == "QwenImage21ResidualBlock"
-        and getattr(module.conv2, fp.CFG_ATTR).channels_last == channels_last
+        and getattr(module.conv2, fp.CFG_ATTR).channels_last_activations == channels_last
     )
     memory_format = torch.channels_last_3d if channels_last else torch.contiguous_format
     x = torch.randn(1, conv.in_channels, 1, 24, 40, device=DEVICE, dtype=dtype).contiguous(memory_format=memory_format)

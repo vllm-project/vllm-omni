@@ -74,8 +74,10 @@ class FastPathConfig:
 
     ``channels_first_tail`` (decoder only, see ``families.WanVaeFamily.xpu_channels_first_tail``) converts the
     activation to channels-first before the last up block, whose modules are bound with a channels-first
-    configuration. ``fuse_conv_residual`` (XPU channels_last decoder) runs ``conv2 + residual`` as one oneDNN
-    convolution, see :func:`_conv_add_residual`.
+    configuration. That configuration keeps the channels_last level (its tolerance and fusions) and sets
+    ``channels_first_activations``, which only changes the activation layout (``channels_last_activations``).
+    ``fuse_conv_residual`` (XPU channels_last decoder) runs ``conv2 + residual`` as one oneDNN convolution, see
+    :func:`_conv_add_residual`.
     """
 
     fused_silu_dtypes: frozenset[torch.dtype] = frozenset()
@@ -96,6 +98,12 @@ class FastPathConfig:
     keep_channels_last: bool = True
     channels_first_tail: bool = False
     fuse_conv_residual: bool = False
+    channels_first_activations: bool = False
+
+    @property
+    def channels_last_activations(self) -> bool:
+        """Whether the bound forwards produce channels-last activations (``channels_last`` sets the tolerance level)."""
+        return self.channels_last and not self.channels_first_activations
 
 
 def is_diffusers_rms_norm(module: Any) -> bool:
@@ -977,7 +985,7 @@ def resample_forward(
     if feat_idx is None:
         feat_idx = [0]
     cfg = getattr(self, CFG_ATTR, None)
-    channels_last = cfg is not None and cfg.channels_last
+    channels_last = cfg is not None and cfg.channels_last_activations
     batch, channels, frames, height, width = x.size()
     if self.mode == "upsample3d" and feat_cache is not None:
         index = feat_idx[0]
@@ -1132,9 +1140,10 @@ def _conv_add_residual(
     oneDNN infers each operand's layout from all of its strides, including those of size-1 dimensions, and the
     ``add`` post-op is only correct when ``residual`` has the output's layout. The output follows the configured
     layout (the weights are converted with it), so both operands are viewed in that layout with canonical strides,
-    and a residual in another layout is declined. An op error on a production shape also declines and disables the
-    fusion for that device and dtype. The caller then runs the reference expression; it does the same for hooks,
-    multi-frame inputs, strided or asymmetrically padded convolutions, and a pending residual bias.
+    and a residual in another layout is declined. An op error on a production shape (other than out-of-memory,
+    which propagates) also declines and disables the fusion for that device and dtype. The caller then runs the
+    reference expression; it does the same for hooks, multi-frame inputs, strided or asymmetrically padded
+    convolutions, mixed dtypes, and a pending residual bias.
     """
     cfg = getattr(conv, CFG_ATTR, None)
     if cfg is None or not cfg.fuse_conv_residual or residual_bias is not None or not _kernels_allowed(x):
@@ -1146,10 +1155,12 @@ def _conv_add_residual(
     left, right, top, bottom = conv._padding
     if left != right or top != bottom or tuple(conv.stride) != (1, 1):
         return None
-    if residual.dtype != x.dtype or residual.device != x.device:
-        return None
     weight = conv.weight
-    memory_format = torch.channels_last if cfg.channels_last else torch.contiguous_format
+    if residual.dtype != x.dtype or residual.device != x.device or weight.dtype != x.dtype:
+        return None
+    if conv.bias is not None and conv.bias.dtype != x.dtype:
+        return None
+    memory_format = torch.channels_last if cfg.channels_last_activations else torch.contiguous_format
     other = residual.squeeze(2)
     if tuple(other.shape) != (x.shape[0], weight.shape[0], x.shape[3], x.shape[4]):
         return None
@@ -1174,6 +1185,8 @@ def _conv_add_residual(
             [],
             None,
         )
+    except torch.OutOfMemoryError:
+        raise
     except RuntimeError:
         _CONV_ADD_OK[(x.device, x.dtype)] = False
         logger.info("oneDNN convolution + add post-op failed for %s; keeping the add", tuple(x.shape), exc_info=True)
@@ -1429,7 +1442,7 @@ def single_frame_conv_forward(self: nn.Conv2d, x: torch.Tensor, cache_x: torch.T
     if cache_x is not None or not _kernels_allowed(x) or self.padding_mode != "zeros" or x.dim() != 5:
         return type(self).forward(self, x, cache_x)
     cfg = getattr(self, CFG_ATTR, None)
-    channels_last = cfg is not None and cfg.channels_last
+    channels_last = cfg is not None and cfg.channels_last_activations
     frame = x.squeeze(2)
     if channels_last:
         frame = frame.contiguous(memory_format=torch.channels_last)

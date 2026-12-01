@@ -302,8 +302,9 @@ def _install_bindings(
     tail = _channels_first_tail(component, family) if xpu_decoder else frozenset()
     if xpu_decoder:
         cfg = replace(cfg, fuse_conv_residual=True)
-    tail_cfg = replace(cfg, channels_last=False, keep_channels_last=False)
+    tail_cfg = cfg
     if tail:
+        tail_cfg = replace(cfg, channels_first_activations=True)
         cfg = replace(cfg, channels_first_tail=True)
         convs = [module for module in convs if module not in tail]
     # Preserve the output projection's validated formulation. Internal decoder

@@ -15,10 +15,9 @@ class that plays each role in one implementation, plus the few places where impl
   (diffusers' ``F.normalize(x.float(), dim=1)``). ``False`` for a norm whose own forward already reads the
   low-precision tensor through ``vae_rms_norm``, so the bound forward must read it the same way to stay bitwise
   ``off`` on backends where the two reductions differ.
-* ``xpu_channels_first_tail``: at the channels_last level on XPU, run the last up block and the output head
-  channels-first. oneDNN convolutions with few channels at full resolution are much slower on channels-last
-  activations there (Arc Pro B70, Qwen-Image-2.1, 144 channels at 1024x1024: 8.2 vs 5.1 ms per convolution), while
-  the deeper stages are faster channels-last.
+* ``xpu_channels_first_tail``: at the channels_last level on XPU, keep the activations of the last up block and the
+  output head channels-first, where oneDNN's few-channel full-resolution convolutions are slower on channels-last
+  input (see the VAE fast path user guide).
 
 A new Wan-style VAE gets the fast path by registering a family (:func:`register_family`) rather than by copying the
 forwards. Module types are matched exactly (``type(m) is cls``), so subclasses with their own forwards (for example
