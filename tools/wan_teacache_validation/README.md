@@ -30,11 +30,12 @@ calibration split has 24 prompts with seeds 17 and 29. The held-out split has 12
 separate prompts with seeds 101, 202 and 303. Do not tune on the held-out split.
 Full runs use BF16, 512x512, 17 frames, 50 steps and guidance scale 5.0.
 
-Install the repository's dependencies with vLLM 0.31.0, then pytest, numpy,
-scikit-image, imageio and imageio-ffmpeg. Preserve an exact `pip freeze`, Python,
-Torch/CUDA versions, GPU topology, source SHA and commands for each run. The
-October campaign used vLLM 0.31.0 and Torch 2.13.0+cu130; the current evidence
-used vLLM 0.33.0 and Torch 2.14.0+cu130, both with Python 3.12.
+Install the repository's dependencies with the vLLM version the checkout
+requires (0.34.0 at the current head), then pytest, numpy, scikit-image, imageio
+and imageio-ffmpeg. Preserve an exact `pip freeze`, Python, Torch/CUDA versions,
+GPU topology, source SHA and commands for each run. The October campaign used
+vLLM 0.31.0 and Torch 2.13.0+cu130; the current evidence used vLLM 0.33.0/0.34.0
+and Torch 2.14.0+cu130, all with Python 3.12.
 
 ```bash
 export WAN_VALIDATION_ROOT=/shared/path/to/validation
