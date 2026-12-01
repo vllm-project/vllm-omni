@@ -216,6 +216,18 @@ def test_mrv2_decode_hook_batches_perception_once(thinker, monkeypatch, num_sess
         return original(**kwargs)
 
     monkeypatch.setattr(thinker.perception.encoder, "cache_aware_stream_step", record)
+    batch_calls = []
+    original_batch = thinker.preprocess_batch
+
+    def record_batch(*, req_ids, model_intermediate_buffer, device):
+        batch_calls.append(list(req_ids))
+        return original_batch(
+            req_ids=req_ids,
+            model_intermediate_buffer=model_intermediate_buffer,
+            device=device,
+        )
+
+    monkeypatch.setattr(thinker, "preprocess_batch", record_batch)
     req_infos = [{"req_id": f"r{index}", "duplex": append(index, 1)} for index in range(num_sessions)]
     input_ids = torch.zeros(num_sessions, dtype=torch.long)
     input_embeds = torch.zeros(num_sessions, thinker._hidden)
@@ -226,6 +238,7 @@ def test_mrv2_decode_hook_batches_perception_once(thinker, monkeypatch, num_sess
         req_infos=req_infos,
     )
 
+    assert batch_calls == [[f"r{index}" for index in range(num_sessions)]]
     assert calls == [num_sessions]
     assert out_ids is input_ids
     assert out_embeds.shape == (num_sessions, thinker._hidden)
