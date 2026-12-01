@@ -176,6 +176,40 @@ def test_indexed_gate_returns_mindiesd_output(mocker):
     torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
 
 
+@hardware_test(res={"npu": "A2"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires Ascend NPU")
+def test_indexed_gate_rms_norm_scale_shift_dispatches_eagle(mocker):
+    fused_ops = pytest.importorskip("mindiesd.fused_ops", exc_type=ImportError)
+    sdk_eagle = mocker.spy(fused_ops, "eagle_indexed_gate_norm_modulate")
+    device = current_omni_platform.get_torch_device()
+    hidden_size = 5376
+    eps = 1e-5
+    torch.manual_seed(0)
+    residual = torch.randn(3, hidden_size, device=device, dtype=torch.bfloat16)
+    branch = torch.randn_like(residual)
+    weight = torch.randn(hidden_size, device=device, dtype=torch.bfloat16)
+    table = torch.randn(2, 6 * hidden_size, device=device, dtype=torch.bfloat16)
+    _, _, gate, shift, scale, _ = table.chunk(6, dim=-1)
+    indices = torch.tensor([1, 0, 1], device=device, dtype=torch.int64)
+
+    residual_out, modulated_out = indexed_gate_rms_norm_scale_shift(
+        residual, gate, branch, weight, shift, scale, indices, eps
+    )
+
+    sdk_eagle.assert_called_once()
+    assert sdk_eagle.call_args.kwargs == {"weight": weight, "norm_type": 0, "epsilon": eps}
+
+    idx_cpu = indices.cpu()
+    updated = residual.cpu().float() + gate.cpu().index_select(0, idx_cpu).float() * branch.cpu().float()
+    expected_residual = updated.to(torch.bfloat16)
+    normalized = updated * torch.rsqrt(updated.pow(2).mean(-1, keepdim=True) + eps) * weight.cpu().float()
+    expected_modulated = (
+        normalized * (1.0 + scale.cpu().index_select(0, idx_cpu).float()) + shift.cpu().index_select(0, idx_cpu).float()
+    ).to(torch.bfloat16)
+    torch.testing.assert_close(residual_out.cpu(), expected_residual, atol=0, rtol=0)
+    torch.testing.assert_close(modulated_out.cpu(), expected_modulated, atol=2e-2, rtol=2e-2)
+
+
 @hardware_test(res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards=1)
 @pytest.mark.skipif(not DEVICE_MODULE.is_available(), reason="GPU required")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
