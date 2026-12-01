@@ -4247,6 +4247,10 @@ class Orchestrator(OrchestratorBase):
                     max_bytes=msg.max_bytes,
                     timeout=msg.timeout,
                 )
+        except asyncio.CancelledError:
+            if registered:
+                await self._cleanup_request_ids([request_id], trace_error="restore_cancelled")
+            raise
         except Exception as exc:
             if registered:
                 await self._cleanup_request_ids([request_id], trace_error=type(exc).__name__)
@@ -4265,7 +4269,8 @@ class Orchestrator(OrchestratorBase):
             )
         except TimeoutError:
             logger.warning("Cancelled diffusion restore %s is still draining after the abort deadline", request_id)
-        await self._cleanup_request_ids([request_id], trace_error="restore_ack_cancelled")
+        finally:
+            await self._cleanup_request_ids([request_id], trace_error="restore_ack_cancelled")
 
     async def _fail_if_cannot_submit(self, req_id: str, stage_id: int, *, is_run_request: bool) -> bool:
         """Fail the request if it can't be submitted to `stage_id`; return whether it failed."""

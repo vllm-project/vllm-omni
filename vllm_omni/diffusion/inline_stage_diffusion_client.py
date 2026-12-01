@@ -288,7 +288,8 @@ class InlineStageDiffusionClient(StageClientBase):
                 if pending:
                     raise TimeoutError("Inline diffusion requests did not drain")
                 for task in done:
-                    task.result()
+                    if not task.cancelled():
+                        task.result()
             return True
         # Playback only updates condition-protected host state. A worker RPC
         # may occupy the single executor thread for a whole GPU chunk.

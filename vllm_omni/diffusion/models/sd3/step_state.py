@@ -71,6 +71,10 @@ class _StateDecoder(OmniMsgpackDecoder):
 
 def step_execution_profile(config: "OmniDiffusionConfig", device: torch.device) -> bytes:
     """Record the worker's numeric execution settings at a snapshot boundary."""
+    # The portable snapshot contract does not identify quantization schemes,
+    # their component-specific settings, or the materialized quantized weights.
+    if config.quantization_config is not None:
+        raise ValueError("SD3 step snapshots do not support quantized engines")
     accelerator = None
     if device.type == "cuda":
         matmul = torch.backends.cuda.matmul
@@ -99,6 +103,7 @@ def step_execution_profile(config: "OmniDiffusionConfig", device: torch.device) 
             "backend": device.type,
             "accelerator": accelerator,
             "dtype": str(config.dtype),
+            "vae_fast_path": config.vae_fast_path,
             "attention": config.diffusion_attention_config,
             "parallel": config.parallel_config,
             "cfg_batching": config.enable_cfg_batching,
@@ -237,6 +242,7 @@ def restore_step_state(
     state = StepRequestState(**request, sampling=sampling, scheduler=scheduler)
     if state.latents is None or not 0 <= state.step_index < state.total_steps:
         raise ValueError("SD3 snapshot has invalid latent state or progress")
-    if state.scheduler.step_index is not None and state.scheduler.step_index != state.step_index:
+    expected_index = state.step_index or None
+    if state.scheduler.step_index != expected_index:
         raise ValueError("SD3 scheduler and request progress do not match")
     return state

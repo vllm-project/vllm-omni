@@ -621,6 +621,35 @@ def test_diffusion_pause_routes_to_backend(mode):
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("ack", ["finish", "timeout"])
+def test_step_boundary_pause_closes_and_drains_frontend_admission(ack):
+    async def run() -> None:
+        omni = _make_omni(stage_types=["diffusion"])
+        omni._admitting = 1
+        pause = asyncio.create_task(omni.pause_generation(mode="step_boundary", timeout=0.2))
+        try:
+            await asyncio.sleep(0)
+            assert await omni.is_paused()
+            assert not pause.done()
+            omni.collective_rpc.assert_not_awaited()
+            if ack == "timeout":
+                with pytest.raises(TimeoutError):
+                    await pause
+                assert await omni.is_paused()
+                omni.collective_rpc.assert_not_awaited()
+            else:
+                await omni._release_generate_admission()
+                await pause
+                assert omni.collective_rpc.await_args.kwargs["kwargs"] == {"mode": "step_boundary"}
+        finally:
+            if not pause.done():
+                pause.cancel()
+            await asyncio.gather(pause, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
 def test_step_boundary_pause_rejects_ar_targets_before_closing_admission():
     async def run() -> None:
         omni = _make_omni(stage_types=["llm", "diffusion"])

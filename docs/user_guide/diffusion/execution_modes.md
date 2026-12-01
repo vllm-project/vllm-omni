@@ -109,8 +109,8 @@ restore the state or the request is aborted. A fresh engine reconstructs the
 request and its resolved sampling settings from the snapshot after the caller
 installs the original runtime adapter and verifies the frozen base model.
 The worker checks the execution profile before reconstructing tensors.
-Snapshots from earlier formats or with incompatible numeric settings require
-a whole-request retry. These controls are internal to the engine.
+Quantized engines are outside the current snapshot contract. Snapshots with
+incompatible numeric settings require a whole-request retry. These controls are internal to the engine.
 Derived pipelines that replace the denoising algorithm must set
 `supports_step_execution = False` until their step methods preserve that
 algorithm's state and outputs.

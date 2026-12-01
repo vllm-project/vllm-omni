@@ -1084,7 +1084,7 @@ async def test_fresh_scheduler_rejoins_snapshot_without_reencoding():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["finish", "reject", "cancel", "unconsumed", "reuse"])
+@pytest.mark.parametrize("outcome", ["finish", "reject", "cancel", "timeout", "unconsumed", "reuse"])
 async def test_restored_step_output_stream_owns_request(outcome):
     from vllm_omni.diffusion.models.sd3.pipeline_sd3 import get_sd3_pre_process_func
     from vllm_omni.diffusion.request import OmniDiffusionRequest
@@ -1127,18 +1127,30 @@ async def test_restored_step_output_stream_owns_request(outcome):
         if method == "restore_step_requests":
             if outcome == "reject":
                 raise ValueError("Snapshot rejected by a worker")
-            if outcome == "cancel":
+            if outcome in ("cancel", "timeout"):
                 entered.set()
                 assert release.wait(timeout=3)
         return rpc(method, **kwargs)
 
     engine.executor.collective_rpc = restore_rpc
+    if outcome == "reject":
+        drain_aborts = engine._process_aborts_queue
 
-    def open_restore():
-        return engine.restore_step_streaming([{"continued": payload}], policy_ref="policy-1", max_bytes=100, timeout=3)
+        def block_abort_ack():
+            if not engine.abort_queue.empty():
+                entered.set()
+                assert release.wait(timeout=3)
+            drain_aborts()
 
-    async def consume(*, finish=False):
-        async with open_restore() as outputs:
+        engine._process_aborts_queue = block_abort_ack
+
+    def open_restore(timeout=3):
+        return engine.restore_step_streaming(
+            [{"continued": payload}], policy_ref="policy-1", max_bytes=100, timeout=timeout
+        )
+
+    async def consume(*, finish=False, timeout=3):
+        async with open_restore(timeout) as outputs:
             assert not scheduled
             state = engine.scheduler.get_request_state("continued")
             assert state.sampling_params_key.condition_key == (("text", 64), None)
@@ -1160,9 +1172,13 @@ async def test_restored_step_output_stream_owns_request(outcome):
                     pytest.fail("Snapshot with the wrong request key was admitted")
             assert not engine._out_streams and "restore_step_requests" not in _methods(engine)
         if outcome == "reject":
+            task = asyncio.create_task(consume())
+            await _wait_until(entered.is_set)
+            assert not task.done(), "Restore failed before the scheduler acknowledged abort"
+            release.set()
             with pytest.raises(ValueError, match="Snapshot rejected"):
-                await consume()
-            await _wait_until(lambda: engine.scheduler.get_request_state("continued") is None)
+                await task
+            assert engine.scheduler.get_request_state("continued") is None
             assert not engine._out_streams and "release_step_requests" in _methods(engine)
             engine.executor.collective_rpc = rpc
             await consume(finish=True)
@@ -1170,12 +1186,23 @@ async def test_restored_step_output_stream_owns_request(outcome):
             task = asyncio.create_task(consume())
             await _wait_until(entered.is_set)
             task.cancel()
+            release.set()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            release.set()
-            await _wait_until(lambda: engine.scheduler.get_request_state("continued") is None)
+            assert engine.scheduler.get_request_state("continued") is None
             assert not scheduled
             assert _methods(engine).count("release_step_requests") == 1
+            await consume(finish=True)
+        elif outcome == "timeout":
+            task = asyncio.create_task(consume(timeout=0.2))
+            await _wait_until(entered.is_set)
+            await asyncio.sleep(0.25)
+            assert not task.done(), "Restore timed out before its in-flight worker RPC drained"
+            release.set()
+            with pytest.raises(TimeoutError, match="restore_step_requests timed out"):
+                await task
+            assert engine.scheduler.get_request_state("continued") is None
+            assert not scheduled
             await consume(finish=True)
         elif outcome == "reuse":
             from contextlib import AsyncExitStack
@@ -1193,7 +1220,7 @@ async def test_restored_step_output_stream_owns_request(outcome):
             await consume(finish=outcome == "finish")
         await _wait_until(lambda: engine.scheduler.get_request_state("continued") is None)
         assert not engine._out_streams
-        if outcome in ("finish", "reject", "reuse", "cancel"):
+        if outcome in ("finish", "reject", "reuse", "cancel", "timeout"):
             assert len(scheduled) == (2 if outcome == "reuse" else 1)
             assert all(not output.scheduled_new_reqs for output in scheduled)
             assert all(output.scheduled_cached_reqs.request_ids == ["continued"] for output in scheduled)

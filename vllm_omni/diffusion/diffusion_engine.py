@@ -1215,6 +1215,8 @@ class DiffusionEngine:
                 self._run_pause_barrier(remaining)
             elif task.method == "resume_scheduler":
                 self._open_scheduling_gate()
+            elif task.method == "_flush_step_restore_abort":
+                self._flush_step_restore_abort(task.args[0])
             else:
                 kwargs = task.kwargs
                 if task.method in ("export_step_requests", "release_step_requests", "restore_step_requests"):
@@ -1315,6 +1317,14 @@ class DiffusionEngine:
         kwargs["expected_steps"] = expected_steps
         kwargs["expected_requests"] = expected_requests
         return kwargs
+
+    def _flush_step_restore_abort(self, state: SchedulerRequestState) -> None:
+        # An RPC can be picked up before the next abort-queue drain. Acknowledge
+        # only after the workers released the state and the ID can be reused.
+        self._process_aborts_queue()
+        if self.scheduler.get_request_state(state.request_id) is state:
+            assert state.is_finished()
+            self._emit_finished_request(state.request_id, None, "Restored request aborted")
 
     def _open_scheduling_gate(self) -> None:
         with self._cv:
@@ -1793,6 +1803,7 @@ class DiffusionEngine:
         scheduling and can resume it once all required requests are restored.
         On rejection, cancellation or early exit, unfinished work is aborted.
         """
+        from vllm_omni.engine.async_engine_utils import ABORT_TIMEOUT_S
         from vllm_omni.lora.manager import RUNTIME_LORA_FINGERPRINT_SIZE
 
         if not snapshots or len(snapshots[0]) != 1 or any(rank.keys() != snapshots[0].keys() for rank in snapshots[1:]):
@@ -1816,7 +1827,8 @@ class DiffusionEngine:
         exec_start_time = time.perf_counter()
         request_id = self.register_step_restore(request)
         with self._cv:
-            queue = self._out_streams[request_id]
+            state = self.scheduler.get_request_state(request_id)
+            assert state is not None
         stream = self.get_output_stream(request_id)
         async with aclosing(stream):
             try:
@@ -1832,10 +1844,12 @@ class DiffusionEngine:
                 async with aclosing(formatted):
                     yield formatted
             finally:
-                # An unopened stream still owns its queue and needs an abort.
                 with self._cv:
-                    if self._out_streams.get(request_id) is queue:
+                    still_registered = self.scheduler.get_request_state(request_id) is state
+                    if still_registered and not state.is_finished():
                         self.abort(request_id)
+                if still_registered:
+                    await self.async_collective_rpc("_flush_step_restore_abort", timeout=ABORT_TIMEOUT_S, args=(state,))
 
     def get_output_stream(self, request_id: str) -> AsyncGenerator[DiffusionOutput, None]:
         """Bind a closable stream to the currently registered request queue."""

@@ -113,6 +113,29 @@ async def test_inline_drain_preserves_owned_generation_and_terminal_output(clien
 
 
 @pytest.mark.asyncio
+async def test_inline_drain_treats_cancelled_output_task_as_drained(client, mock_engine):
+    entered = asyncio.Event()
+
+    async def step_streaming(request):
+        entered.set()
+        await asyncio.Future()
+        yield []
+
+    mock_engine.step_streaming = step_streaming
+    await client.add_request_async("closing", "prompt", OmniDiffusionSamplingParams())
+    task = client._tasks["closing"]
+    await asyncio.wait_for(entered.wait(), 1)
+    mock_engine.abort.side_effect = lambda _: task.cancel()
+    try:
+        assert await client.collective_rpc_async("weight_sharing_drain", timeout=1) is True
+        assert task.cancelled()
+        assert "closing" not in client._tasks
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_inline_drain_waits_only_for_the_requested_sessions(client, mock_engine):
     finished = {rid: asyncio.Event() for rid in ("old", "current")}
 

@@ -1240,8 +1240,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
            issued after this call runs, so the documented pause -> sleep order
            is safe. Queued requests stay queued until
            :meth:`resume_generation`. For step-wise diffusion,
-           ``mode="step_boundary"`` pauses after the current denoise step.
-           This mode must target only diffusion stages. Other modes pause
+           ``mode="step_boundary"`` first drains in-progress frontend submissions,
+           then pauses after the current denoise step. This mode must target only diffusion stages. Other modes pause
            frontend admission only for diffusion stages.
 
         Note: ``sleep()`` already pauses the AR scheduler internally (same as
@@ -1269,6 +1269,15 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             # snapshot would miss.
             if mode == "abort":
                 self._cancel_pending_submits()
+            if mode == "step_boundary" and self._admitting:
+                # A generate that already passed the gate must finish its
+                # submission before the scheduler acknowledges the pause.
+                wait_budget = timeout if timeout is not None else ABORT_TIMEOUT_S
+                started = time.monotonic()
+                async with asyncio.timeout(wait_budget):
+                    await self._pause_cond.wait_for(lambda: self._admitting == 0)
+                if timeout is not None:
+                    timeout = max(0.0, timeout - (time.monotonic() - started))
 
         # Recorded before the RPCs so a failed or cancelled pause can still
         # be undone with an explicit resume_generation.

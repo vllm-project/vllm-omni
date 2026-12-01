@@ -1353,15 +1353,13 @@ class LoRAManager:
         matches_scale = self._adapter_scales.get(adapter_id) == rounded_scale
         return is_active and matches_scale
 
-    def _validate_merged_factor_shapes(
-        self,
+    @staticmethod
+    def _validate_factor_shapes(
         layer: BaseLayerWithLoRA,
         weights: LoRALayerWeights | PackedLoRALayerWeights,
         slice_index: int | None = None,
     ) -> None:
         """Reject malformed global factors before slot copying can pad them."""
-        if self.lora_application != "merged":
-            return
         base = layer.base_layer
         if isinstance(base, QKVParallelLinear):
             output_sizes = [
@@ -1414,7 +1412,7 @@ class LoRAManager:
         for full_module_name, lora_layer in self._lora_modules.items():
             lora_weights = self._get_lora_weights(lora_model, full_module_name)
             if self.lora_application == "merged" and lora_weights is not None:
-                self._validate_merged_factor_shapes(lora_layer, lora_weights)
+                self._validate_factor_shapes(lora_layer, lora_weights)
                 scaling = (
                     lora_weights.scaling
                     if isinstance(lora_weights, PackedLoRALayerWeights)
@@ -1463,7 +1461,8 @@ class LoRAManager:
                             lora_a_list.append(None)
                             lora_b_list.append(None)
                             continue
-                        self._validate_merged_factor_shapes(lora_layer, sub_lora, slice_index)
+                        if self.lora_application == "merged":
+                            self._validate_factor_shapes(lora_layer, sub_lora, slice_index)
                         lora_a_list.append(sub_lora.lora_a)
                         lora_b_list.append(sub_lora.lora_b * binding_scale)
 
@@ -1967,27 +1966,36 @@ class LoRAManager:
         unbound = set(lora_model.loras)
         for name, layer in layers.items():
             if isinstance(layer, FusedMoEWithLoRA):
-                targets = _moe_lora_target_names(name, layer.base_layer)
-            elif (weights := self._get_lora_weights(lora_model, name)) is not None:
+                for target in _moe_lora_target_names(name, layer.base_layer):
+                    weights = self._get_lora_weights(lora_model, target)
+                    if weights is not None:
+                        unbound.discard(weights.module_name)
+                continue
+
+            slices = getattr(layer, "n_slices", 1)
+            weights = self._get_lora_weights(lora_model, name)
+            if weights is not None:
+                if self._scale_in_epilogue and slices != 1:
+                    raise ValueError("Epilogue-scaled LoRA requires one fused A/B pair per layer")
+                self._validate_factor_shapes(layer, weights)
                 unbound.discard(weights.module_name)
                 continue
-            else:
+
+            if slices > 1:
                 prefix, _, suffix = name.rpartition(".")
-                slices = getattr(layer, "n_slices", 1)
-                targets = (
-                    [
-                        f"{prefix}.{sub}" if prefix else sub
-                        for sub in self._get_packed_sublayer_suffixes(suffix, slices) or ()
-                    ]
-                    if slices > 1
-                    else ()
-                )
-            for target in targets:
-                weights = self._get_lora_weights(lora_model, target)
-                if weights is not None:
-                    unbound.discard(weights.module_name)
+                for index, sub in enumerate(self._get_packed_sublayer_suffixes(suffix, slices) or ()):
+                    weights = self._get_lora_weights(lora_model, f"{prefix}.{sub}" if prefix else sub)
+                    if weights is not None:
+                        if weights.scaling != 1:
+                            raise ValueError("Packed runtime LoRA snapshots require baked-in scaling")
+                        self._validate_factor_shapes(layer, weights, index)
+                        unbound.discard(weights.module_name)
+
         if not lora_model.loras or unbound:
             raise ValueError(f"Runtime adapter snapshot has unbound modules: {sorted(unbound)}")
+        binding_validator = getattr(self.pipeline, "_validate_diffusion_lora_binding", None)
+        if callable(binding_validator):
+            binding_validator(lora_model=lora_model, bound_lora_names=frozenset(lora_model.loras))
 
     def remove_adapter(self, adapter_id: int) -> bool:
         """
@@ -2100,7 +2108,7 @@ class LoRAManager:
                         digest.update(msgspec.msgpack.encode(None))
                         continue
                     digest.update(msgspec.msgpack.encode((str(tensor.dtype), tuple(tensor.shape))))
-                    digest.update(tensor.detach().cpu().contiguous().view(torch.uint8).numpy())
+                    digest.update(tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy())
         return digest.digest()
 
     def export_runtime_adapter(self, adapter_id: int, *, max_bytes: int) -> bytes:
@@ -2142,6 +2150,7 @@ class LoRAManager:
         self._get_smallest_valid_max_rank(snapshot.rank)
         if snapshot.adapter_id in self._registered_adapters:
             if self.runtime_adapter_fingerprint(snapshot.adapter_id) == snapshot.fingerprint:
+                self._touch_adapter_info(snapshot.adapter_id)
                 return True
             raise ValueError(f"A different runtime adapter is already installed under ID {snapshot.adapter_id}")
 
@@ -2149,8 +2158,10 @@ class LoRAManager:
         for name, (rank, alpha, scale, a, b) in OmniMsgpackDecoder().decode(snapshot.factors).items():
             if a.dtype != self.dtype or b.dtype != self.dtype or a.ndim != 2 or b.ndim != 2:
                 raise ValueError(f"Runtime adapter factors for {name!r} do not match the engine dtype or layout")
-            if rank <= 0 or a.shape[0] != rank or b.shape[1] != rank or not math.isfinite(scale):
-                raise ValueError(f"Invalid runtime adapter rank or scaling for {name!r}")
+            if not 0 < rank <= snapshot.rank or a.shape[0] != rank or b.shape[1] != rank:
+                raise ValueError(f"Invalid runtime adapter rank for {name!r}")
+            if not math.isfinite(scale) or (not self._scale_in_epilogue and scale != 1):
+                raise ValueError(f"Invalid runtime adapter scaling for {name!r}")
             loras[name] = LoRALayerWeights(name, rank, alpha, a, b, scaling=scale)
         model = LoRAModel(snapshot.adapter_id, snapshot.rank, loras)
         if self._fingerprint_runtime_adapter(model) != snapshot.fingerprint:
