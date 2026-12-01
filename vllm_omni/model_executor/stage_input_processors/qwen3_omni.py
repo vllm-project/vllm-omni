@@ -1142,6 +1142,14 @@ def talker2code2wav_async_chunk(
     chunk_id = transfer_manager.put_req_chunk[request_id]
     length = len(transfer_manager.code_prompt_token_ids[request_id])
     if length <= 0:
+        if is_finished and chunk_id == 0:
+            # No frame was ever sent (e.g. an empty Thinker turn). Explicit
+            # empty codes clear Code2Wav's prewarmed placeholder prompt, so the
+            # request finishes instead of decoding that placeholder.
+            return OmniPayloadStruct(
+                codes=CodesStruct(audio=torch.empty(0, dtype=torch.long)),
+                meta=MetaStruct(left_context_size=0, finished=torch.tensor(True, dtype=torch.bool)),
+            )
         return None
 
     if ramp is not None:

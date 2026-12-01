@@ -1544,6 +1544,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 # receiver. Do not recreate delivery state for that request.
                 return False
             self._get_req_chunk[req_id] += 1
+            is_first_chunk = self._get_req_chunk[req_id] == 1
 
         if self._async_chunk:
             is_finished = self._payload_finished(payload_data)
@@ -1609,6 +1610,19 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 ):
                     # A boundary-only message must retire without decoding a dummy codec frame.
                     update = replace(update or SchedulingMetadataUpdate(), prompt_token_ids=())
+                if (
+                    self._model_mode == "ar"
+                    and is_finished
+                    and is_first_chunk
+                    and not incoming_payload_consumable
+                    and not getattr(self, "_native_resumable", False)
+                ):
+                    # The upstream request finished before producing any input
+                    # for this stage (e.g. a Thinker turn ended by its first
+                    # sample). Unlike a resumable segment, an ordinary chunk
+                    # carries no replace_prompt, so tell the scheduler that this
+                    # prewarmed request has nothing to run.
+                    update = replace(update or SchedulingMetadataUpdate(), terminal_without_input=True)
                 if update is not None:
                     previous = self._local_request_metadata.get(req_id)
                     if previous is not None and previous.replace_prompt:
