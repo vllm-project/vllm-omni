@@ -70,7 +70,7 @@ steps:
           - "python -c \"from flashinfer.sparse import VariableBlockSparseAttentionWrapper; assert callable(VariableBlockSparseAttentionWrapper)\""
           - "python -c \"import torch; assert torch.cuda.get_device_capability() == (9, 0)\""
           - "python .buildkite/cuda/scripts/check_vllm_runtime.py"
-          - "timeout 30m pytest -sv tests/diffusion/attention/test_cudnn_sparse_adapter.py tests/diffusion/attention/test_block_sparse.py tests/diffusion/attention/test_block_sparse_adapters.py tests/diffusion/attention/test_flash_attn_compile.py tests/diffusion/attention/test_flashinfer_sparse_adapter.py tests/diffusion/attention/test_flashinfer_attn_compile.py::test_flashinfer_strategy_switches_compiled_kernels -m 'core_model and cuda and H100 and cards_1' --run-level=core_model"
+          - "timeout 30m pytest -sv tests/diffusion/attention/test_cudnn_sparse_adapter.py tests/diffusion/attention/test_block_sparse.py tests/diffusion/attention/test_block_sparse_adapters.py tests/diffusion/attention/test_flash_attn_compile.py tests/diffusion/attention/test_flashinfer_sparse_adapter.py tests/diffusion/attention/test_flashinfer_attn_compile.py::test_flashinfer_strategy_switches_compiled_kernels tests/diffusion/models/cosmos3_nano_sim_bimanual/test_paged_attention.py -m 'core_model and cuda and H100 and cards_1' --run-level=core_model"
         mirror_hardwares: h100_1
 
       - label: "Diffusion · Sparse Models · 1-GPU"

@@ -659,6 +659,8 @@ source_file_dependencies:
 
   diffusion_sparse_fa4:
     - *sparse_fa4
+    - tests/diffusion/models/cosmos3_nano_sim_bimanual/
+    - vllm_omni/experimental/ar_diffusion/
 
   diffusion_attention_recipes:
     - recipes/attention/

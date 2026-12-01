@@ -102,3 +102,24 @@ checkpoint, `first_steps=1` and `last_steps=1` select A16/native/native/A16.
 This does not enable quantization for BF16 checkpoints. See the
 [ModelOpt configuration](../../docs/user_guide/quantization/modelopt.md#cosmos3-mixed-precision-schedule)
 for artifact requirements and how to enable the policy.
+
+## Paged KV attention
+
+To use the shared AR-Diffusion frame-page cache, set this on the diffusion stage:
+
+```yaml
+engine_backend: vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine
+model_config:
+  ar_diffusion_kv_config:
+    attention_backend: flash_attn_4
+    window_chunks: 96
+```
+
+Install Omni's `fa4` extra; SM120 additionally needs a revision containing
+[flash-attention #3060](https://github.com/Dao-AILab/flash-attention/pull/3060).
+`flash_attn_4` uses that dependency directly; the default `vllm` provider uses
+vLLM's bundled dispatcher. Errors do not substitute gathered or CPU attention.
+Paged execution uses `model_config.default_resolution` and framewise clean
+commits. Full-history requests must fit the configured `window_chunks` capacity;
+windowed checkpoints require capacity for sinks, recent history, and a chunk.
+The default engine retains the existing dense path and batched clean commits.
