@@ -32,7 +32,7 @@ class _SDPAAttention(nn.Module):
         self.causal = causal
         self.scale = softmax_scale
 
-    def forward(self, query, key, value):
+    def forward(self, query, key, value, attn_metadata=None):
         return F.scaled_dot_product_attention(
             query.transpose(1, 2),
             key.transpose(1, 2),
