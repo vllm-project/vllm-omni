@@ -14,8 +14,7 @@ than the GEMM itself. These kernels fuse the pieces:
 # ruff: noqa: N803
 
 import torch
-import triton
-import triton.language as tl
+from vllm.triton_utils import tl, triton
 
 
 @triton.jit
