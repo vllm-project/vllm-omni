@@ -210,7 +210,8 @@ Chunk-capable pipelines may emit intermediate results. Final-only step
 pipelines emit when the request finishes even if `streaming_output=True`.
 Streaming enables step execution automatically on pipelines that permit it.
 SD3 requires explicit `step_execution=True` in both streaming and non-streaming
-configurations.
+configurations. It defaults to 28 denoising steps, as in request mode. Use
+`sigmas` for custom step schedules. SD3 step mode rejects `timesteps`.
 
 ### MixFusion (Mixed-Resolution Step Batching)
 

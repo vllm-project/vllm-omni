@@ -351,21 +351,31 @@ def _sd3_step_runtime(monkeypatch, *, step=True, cache_backend=None):
 
 
 @pytest.mark.parametrize(
-    ("conditioning", "lengths", "guidance", "shares_wave"),
+    ("conditioning", "lengths", "guidance", "shares_wave", "num_outputs"),
     [
-        ("text", (64, 128), 4.0, False),
-        ("text", (64, 128), 1.0, False),
-        ("text", (64, 64), 4.0, True),
-        ("text", (None, 256), 1.0, True),
-        ("embeddings", (2, 3), 4.0, False),
-        ("embeddings", (2, 2), 1.0, True),
-        ("negative", (2, 3), 4.0, False),
-        ("negative", (2, 3), 1.0, True),
+        ("text", (64, 128), 4.0, False, 2),
+        ("text", (64, 128), 1.0, False, 1),
+        ("text", (64, 64), 4.0, True, 2),
+        ("text", (None, 256), 1.0, True, 1),
+        ("embeddings", (2, 3), 4.0, False, 1),
+        ("embeddings", (2, 2), 1.0, True, 1),
+        ("negative", (2, 3), 4.0, False, 1),
+        ("negative", (2, 3), 1.0, True, 1),
     ],
 )
-def test_sd3_admission_batches_compatible_conditions(monkeypatch, conditioning, lengths, guidance, shares_wave):
+def test_sd3_admission_batches_compatible_conditions(
+    monkeypatch, conditioning, lengths, guidance, shares_wave, num_outputs
+):
     engine, runner = _sd3_step_runtime(monkeypatch)
-    requests = _make_step_sd3_requests(guidance)
+    requests = _make_step_sd3_requests(guidance, num_outputs)
+    if num_outputs > 1:
+        runner.pipeline.vae = SimpleNamespace(
+            dtype=torch.float32,
+            config=SimpleNamespace(scaling_factor=2.0, shift_factor=0.5),
+            decode=lambda latents, **_: (latents.expand(-1, 3, -1, -1),),
+        )
+        for request in requests:
+            request.sampling_params.output_type = "pil"
     for index, (request, length) in enumerate(zip(requests, lengths, strict=True)):
         if conditioning == "text":
             # Keep text identical for the differing-length case. Different text
@@ -401,6 +411,7 @@ def test_sd3_admission_batches_compatible_conditions(monkeypatch, conditioning, 
             if output.finished:
                 assert engine.scheduler.get_request_state(rid).status == DiffusionRequestStatus.FINISHED_COMPLETED
                 result = engine._finalize_finished_request(rid, output)
+                assert result.output.shape[0] == num_outputs
                 torch.testing.assert_close(result.output, expected[rid], atol=0, rtol=0)
         return set(wave.scheduled_request_ids)
 
@@ -411,6 +422,32 @@ def test_sd3_admission_batches_compatible_conditions(monkeypatch, conditioning, 
     for _ in range(4 if not shares_wave else 2):
         advance()
     assert traces == {a: [1, 2, 3], b: [1, 2, 3]}
+
+
+@pytest.mark.parametrize("schedule", [None, "sigmas", "timesteps"])
+def test_sd3_step_admission_resolves_schedule_before_enqueuing(monkeypatch, schedule):
+    engine, runner = _sd3_step_runtime(monkeypatch)
+    request = _make_step_sd3_requests(1.0)[0]
+    request.sampling_params.num_inference_steps = None
+    if schedule == "timesteps":
+        request.sampling_params.timesteps = [1000, 500]
+        with pytest.raises(OmniClientError, match="custom timesteps"):
+            engine.add_request(request)
+        assert engine.scheduler.get_request_state(request.request_id) is None
+        return
+    if schedule == "sigmas":
+        request.sampling_params.sigmas = [1.0, 0.5]
+
+    rid = engine.add_request(request)
+    expected_steps = 2 if schedule == "sigmas" else 28
+    for step in range(1, expected_steps + 1):
+        wave = engine.scheduler.schedule()
+        output = runner.execute_stepwise(wave)
+        result = output.get_request_output(rid)
+        assert result.step_index == step
+        assert result.finished == (step == expected_steps)
+        engine.scheduler.update_from_output(wave, output)
+    assert engine.scheduler.get_request_state(rid).status == DiffusionRequestStatus.FINISHED_COMPLETED
 
 
 def test_sd3_invalid_pooled_condition_is_rejected_without_affecting_active_request(monkeypatch):

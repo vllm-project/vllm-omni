@@ -45,6 +45,7 @@ logger = logging.getLogger(__name__)
 
 
 _DEFAULT_MAX_SEQUENCE_LENGTH = 256
+_DEFAULT_NUM_INFERENCE_STEPS = 28
 
 
 def _max_sequence_length(sampling: OmniDiffusionSamplingParams) -> int:
@@ -88,6 +89,10 @@ def get_sd3_pre_process_func(
             return request
 
         sampling = request.sampling_params
+        if sampling.timesteps is not None:
+            raise OmniClientError("SD3 step execution does not support custom timesteps. Use sigmas instead.")
+        if sampling.sigmas is None and not sampling.num_inference_steps:
+            sampling.num_inference_steps = _DEFAULT_NUM_INFERENCE_STEPS
         max_length = _max_sequence_length(sampling)
         positive = _conditioning_layout(request.prompt, max_length)
         negative = (
@@ -732,7 +737,7 @@ class StableDiffusion3Pipeline(nn.Module, CFGParallelMixin, DiffusionPipelinePro
         width = common_sampling_params.width or self.default_sample_size * self.vae_scale_factor
         sigmas = common_sampling_params.sigmas
         max_sequence_length = _max_sequence_length(common_sampling_params)
-        num_inference_steps = common_sampling_params.num_inference_steps or 28
+        num_inference_steps = common_sampling_params.num_inference_steps or _DEFAULT_NUM_INFERENCE_STEPS
         num_images_per_prompt = (
             common_sampling_params.num_outputs_per_prompt if common_sampling_params.num_outputs_per_prompt > 0 else 1
         )
