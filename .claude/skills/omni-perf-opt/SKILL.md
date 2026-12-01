@@ -132,8 +132,9 @@ only on P0 measurement or instrumentation fixes.
   When the talker saturates, add talker replicas before raising thinker batch
   limits.
 - Prefix caching is stage- and profile-specific. Default `qwen3_omni_moe.yaml`
-  uses MRv2 and keeps prefix caching off on Thinker, Talker and Code2Wav.
-  The duplex and H200 profiles inherit these defaults. Talker first-frame and fused MTP fast paths
+  uses MRv2 with the Thinker prefix cache on for CUDA only and prefix caching
+  off on Talker and Code2Wav. The duplex and H200 profiles keep the Thinker
+  cache off. Talker first-frame and fused MTP fast paths
   require caching off on the Talker, independently of Thinker caching.
   MiniCPM-o's default duplex and turn profiles both keep stage-0 prefix caching
   off. The CUDA turn profile inherits ngram speculation from the duplex profile.

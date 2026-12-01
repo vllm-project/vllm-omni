@@ -2170,7 +2170,7 @@
     "tests/config/test_config_factory.py::TestDeployConfigLoading::test_thinker_prefix_cache_defaults[qwen3_omni_moe.yaml-npu-False]": 0.013894989038817585,
     "tests/config/test_config_factory.py::TestDeployConfigLoading::test_thinker_prefix_cache_defaults[qwen3_omni_moe.yaml-rocm-False]": 0.01371965795988217,
     "tests/config/test_config_factory.py::TestDeployConfigLoading::test_thinker_prefix_cache_defaults[qwen3_omni_moe.yaml-xpu-False]": 0.01461567304795608,
-    "tests/config/test_config_factory.py::TestDeployConfigLoading::test_thinker_prefix_cache_defaults[qwen3_omni_moe.yaml-cuda-False]": 0.018501091049984097,
+    "tests/config/test_config_factory.py::TestDeployConfigLoading::test_thinker_prefix_cache_defaults[qwen3_omni_moe.yaml-cuda-True]": 0.018501091049984097,
     "tests/config/test_config_factory.py::TestMingFlashOmniPipeline::test_full_yaml_loads_and_merges": 0.004843656090088189,
     "tests/config/test_config_factory.py::TestMingFlashOmniPipeline::test_image_dit_stage": 0.0016224969876930118,
     "tests/config/test_config_factory.py::TestMingFlashOmniPipeline::test_image_pipeline_registered": 0.0016413150588050485,

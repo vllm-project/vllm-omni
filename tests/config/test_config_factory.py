@@ -1770,7 +1770,8 @@ stages:
         assert [stage.yaml_engine_args["use_v2_model_runner"] for stage in stages] == [True] * 3
         assert [stage.model_config.use_v2_model_runner for stage in structured.stage_configs] == [True] * 3
         assert all(stage.yaml_engine_args["async_chunk"] for stage in stages)
-        assert stages[0].yaml_engine_args["enable_prefix_caching"] is False
+        thinker_prefix_cache = platform == "cuda" and session_mode == "turn"
+        assert stages[0].yaml_engine_args["enable_prefix_caching"] is thinker_prefix_cache
         assert "limit_mm_per_prompt" not in stages[0].yaml_engine_args
         assert deploy.connectors["connector_of_shared_memory"]["extra"]["talker_first_audio"] is True
 
@@ -2224,7 +2225,7 @@ stages:
     @pytest.mark.parametrize(
         ("yaml_name", "platform", "enabled"),
         [
-            ("qwen3_omni_moe.yaml", "cuda", False),
+            ("qwen3_omni_moe.yaml", "cuda", True),
             *(("qwen3_omni_moe.yaml", platform, False) for platform in ("npu", "rocm", "xpu", "musa")),
             ("qwen3_omni_moe_h200.yaml", "cuda", False),
             ("qwen3_omni_duplex.yaml", "cuda", False),
@@ -2235,7 +2236,7 @@ stages:
         ],
     )
     def test_thinker_prefix_cache_defaults(self, monkeypatch, yaml_name: str, platform: str, enabled: bool):
-        """These turn and duplex profiles keep stage-0 prefix caching disabled.
+        """Only the default profile on CUDA enables stage-0 prefix caching.
 
         Checked on the final engine args: the stage value rides in
         ``engine_extras`` and must keep winning over the pipeline-wide flag.

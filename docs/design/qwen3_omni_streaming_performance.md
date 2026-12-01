@@ -2,9 +2,11 @@
 
 The default `qwen3_omni_moe.yaml` includes the streaming codec tuning: one-frame
 first audio on eligible CUDA Talkers, a `[1, 2, 4, 8, 16, 25]` chunk ramp,
-length-grouped codec graph buckets and CUDA fused Snake blocks. All three stages
-keep prefix caching disabled. The duplex and H200 profiles inherit these
-settings directly from the default; a separate codec overlay is no longer needed.
+length-grouped codec graph buckets and CUDA fused Snake blocks. The Thinker
+prefix cache stays on for CUDA, as before; the Talker and Code2Wav keep prefix
+caching disabled. The duplex and H200 profiles inherit the codec settings
+directly from the default but keep the Thinker prefix cache off; a separate
+codec overlay is no longer needed.
 The ramp takes precedence over the four-frame initial chunk setting, which
 remains the fallback when `codec_chunk_ramp: null` is configured.
 
@@ -55,11 +57,12 @@ Graph memory estimation and warmup both cap the Talker's first-frame graph
 batch sizes at its scheduler's `max_num_seqs`.
 The extensible KV cache measures available memory with the serving graphs resident.
 Other deployments retain the regular Code2Wav path.
-Set `talker_first_audio: false` in connector extra to disable
+Set `talker_first_audio: false` in connector extra, or
+`VLLM_OMNI_TALKER_FIRST_AUDIO=0` in the server environment, to disable
 first-frame delivery. To restore the previous codec defaults, also set
 `codec_chunk_ramp: null`, `codec_graph_batch_sizes: []` and
-`codec_fused_snake: false` in connector extra. Thinker prefix caching can be
-enabled separately on stage 0; it does not control Talker first-frame eligibility.
+`codec_fused_snake: false` in connector extra. Thinker prefix caching is set
+separately on stage 0; it does not control Talker first-frame eligibility.
 
 ## ROCm generation stages
 
@@ -118,7 +121,7 @@ these longer non-streaming windows (#10090).
 
 ## Ascend prefix cache
 
-The default Thinker prefix cache is disabled on every platform. On NPU, cold/hit
+The default Thinker prefix cache is enabled on CUDA only. On NPU, cold/hit
 Thinker token parity still needs to be established; set
 `enable_prefix_caching: true` on stage 0 to opt in. Talker and Code2Wav
 retain disabled prefix caching. When enabled, the NPU V2 AR runner

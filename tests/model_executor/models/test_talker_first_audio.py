@@ -11,20 +11,27 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 @pytest.mark.parametrize(
-    ("extra", "async_chunk", "v2", "expected"),
+    ("env", "extra", "async_chunk", "v2", "expected"),
     [
-        ({}, True, True, False),
-        ({"talker_first_audio": True, "codec_chunk_ramp": [1, 2]}, True, True, True),
-        ({"talker_first_audio": False, "codec_chunk_ramp": [1, 2]}, True, True, False),
-        ({"talker_first_audio": True, "codec_chunk_ramp": [4, 8]}, True, True, False),
-        ({"talker_first_audio": True, "initial_codec_chunk_frames": 1}, True, True, True),
-        ({"talker_first_audio": True, "initial_codec_chunk_frames": 4}, True, True, False),
-        ({"talker_first_audio": True, "codec_chunk_ramp": [1]}, True, True, False),
-        ({"talker_first_audio": True, "codec_chunk_ramp": [1, 2]}, False, True, False),
-        ({"talker_first_audio": True, "codec_chunk_ramp": [1, 2]}, True, False, False),
+        (None, {}, True, True, False),
+        ("1", {}, True, True, False),
+        (None, {"talker_first_audio": True, "codec_chunk_ramp": [1, 2]}, True, True, True),
+        ("1", {"talker_first_audio": True, "codec_chunk_ramp": [1, 2]}, True, True, True),
+        ("0", {"talker_first_audio": True, "codec_chunk_ramp": [1, 2]}, True, True, False),
+        (None, {"talker_first_audio": False, "codec_chunk_ramp": [1, 2]}, True, True, False),
+        (None, {"talker_first_audio": True, "codec_chunk_ramp": [4, 8]}, True, True, False),
+        (None, {"talker_first_audio": True, "initial_codec_chunk_frames": 1}, True, True, True),
+        (None, {"talker_first_audio": True, "initial_codec_chunk_frames": 4}, True, True, False),
+        (None, {"talker_first_audio": True, "codec_chunk_ramp": [1]}, True, True, False),
+        (None, {"talker_first_audio": True, "codec_chunk_ramp": [1, 2]}, False, True, False),
+        (None, {"talker_first_audio": True, "codec_chunk_ramp": [1, 2]}, True, False, False),
     ],
 )
-def test_talker_first_audio_default_and_conditions(monkeypatch, extra, async_chunk, v2, expected):
+def test_talker_first_audio_default_and_conditions(monkeypatch, env, extra, async_chunk, v2, expected):
+    if env is None:
+        monkeypatch.delenv("VLLM_OMNI_TALKER_FIRST_AUDIO", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_OMNI_TALKER_FIRST_AUDIO", env)
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)

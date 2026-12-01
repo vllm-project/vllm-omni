@@ -44,7 +44,11 @@ def talker_first_audio_enabled(vllm_config: VllmConfig) -> bool:
         return False
     ramp = parse_chunk_ramp(options)
     initial_frames = ramp[0] if ramp else int(options.get("initial_codec_chunk_frames") or 0)
-    return initial_frames == 1 and supports_talker_first_audio(vllm_config)
+    return (
+        initial_frames == 1
+        and os.environ.get("VLLM_OMNI_TALKER_FIRST_AUDIO", "1") == "1"
+        and supports_talker_first_audio(vllm_config)
+    )
 
 
 def _remote_weight_source(stage: BaseVllmOmniStageConfig) -> tuple[tuple[str, ...], Path | None] | None:

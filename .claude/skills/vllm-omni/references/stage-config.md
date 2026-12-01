@@ -100,8 +100,9 @@ utilization values sum to at most 1.0.
   usually share.
 - When the talker saturates under concurrency, add talker replicas before raising
   thinker batch limits.
-- Default `qwen3_omni_moe.yaml` uses MRv2 with prefix caching off on Thinker,
-  Talker and Code2Wav; duplex and H200 inherit that setting.
+- Default `qwen3_omni_moe.yaml` uses MRv2 with the Thinker prefix cache on for
+  CUDA only and prefix caching off on Talker and Code2Wav; duplex and H200 keep
+  the Thinker cache off.
   Talker first-frame and fused MTP fast paths require caching
   off on the Talker only. MiniCPM-o's default duplex and turn profiles both
   keep prefix caching off for `llm` (stage 0). On CUDA, both use ngram speculation,

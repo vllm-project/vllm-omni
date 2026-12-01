@@ -4,7 +4,11 @@
 # Unconfigured history_policy preserves full history. Per-request media counts
 # use vLLM defaults; configure smaller counts explicitly when needed. Context
 # capacity and Session input-admission budgets still apply.
-# Codec tuning and disabled Thinker prefix caching come from the default.
+# Codec tuning comes from the default; the Thinker prefix cache stays off.
 base_config: qwen3_omni_moe.yaml
 
 session_mode: duplex
+
+stages:
+  - stage_id: 0
+    enable_prefix_caching: false
