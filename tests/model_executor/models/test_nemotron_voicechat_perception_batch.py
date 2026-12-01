@@ -206,7 +206,8 @@ def test_runner_hook_computes_once_and_scalar_fusion_reuses_it(thinker, monkeypa
     assert calls == [(2, 0), (2, steady_drop)]
 
 
-def test_mrv2_decode_hook_batches_perception_once(thinker, monkeypatch):
+@pytest.mark.parametrize("num_sessions", [2, 4])
+def test_mrv2_decode_hook_batches_perception_once(thinker, monkeypatch, num_sessions):
     calls = []
     original = thinker.perception.encoder.cache_aware_stream_step
 
@@ -215,12 +216,9 @@ def test_mrv2_decode_hook_batches_perception_once(thinker, monkeypatch):
         return original(**kwargs)
 
     monkeypatch.setattr(thinker.perception.encoder, "cache_aware_stream_step", record)
-    req_infos = [
-        {"req_id": "a", "duplex": append(0, 1)},
-        {"req_id": "b", "duplex": append(1, 1)},
-    ]
-    input_ids = torch.zeros(len(req_infos), dtype=torch.long)
-    input_embeds = torch.zeros(len(req_infos), thinker._hidden)
+    req_infos = [{"req_id": f"r{index}", "duplex": append(index, 1)} for index in range(num_sessions)]
+    input_ids = torch.zeros(num_sessions, dtype=torch.long)
+    input_embeds = torch.zeros(num_sessions, thinker._hidden)
 
     out_ids, out_embeds, updates = thinker.preprocess_decode_batch_mrv2(
         input_ids=input_ids,
@@ -228,11 +226,11 @@ def test_mrv2_decode_hook_batches_perception_once(thinker, monkeypatch):
         req_infos=req_infos,
     )
 
-    assert calls == [2]
+    assert calls == [num_sessions]
     assert out_ids is input_ids
-    assert out_embeds.shape == (2, thinker._hidden)
-    assert len(updates) == 2
-    assert set(thinker._sessions) == {"a", "b"}
+    assert out_embeds.shape == (num_sessions, thinker._hidden)
+    assert len(updates) == num_sessions
+    assert set(thinker._sessions) == {f"r{index}" for index in range(num_sessions)}
 
 
 def test_mixed_start_replay_and_finished_request_are_isolated(thinker):
