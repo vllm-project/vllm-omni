@@ -131,14 +131,16 @@ def _stamp(*tensors: torch.Tensor | None) -> tuple:
     return tuple(None if t is None else (id(t), t.data_ptr(), t._version, t.dtype) for t in tensors)
 
 
-def temporal_order_for(frames: int, widths: tuple[int, ...], device: torch.device) -> int:
+def temporal_order_for(frames: int, widths: tuple[int, ...], device: torch.device) -> int | None:
     """The temporal Winograd order of a call with ``frames`` output frames on ``device`` whose norm kernels run on
     ``widths`` channels: F(4,3) on the points (0, 1, -1, 2, -1/2, inf) for a multiple of four frames when the norm
-    kernel's frame ring for it fits the GPU's shared memory per block at every width, else F(2,3). One order for every
-    norm of a block: each writes the inputs (or reads the products) of a conv laid out for it."""
-    if frames % 4 or not all(winograd_order_fits(4, c, device) for c in widths):
-        return 2
-    return 4
+    kernel's frame ring for it fits the GPU's shared memory per block at every width, else F(2,3) when that fits at
+    every width, else None (no temporal Winograd: the block takes another path). One order for every norm of a block:
+    each writes the inputs (or reads the products) of a conv laid out for it."""
+    for order in (4, 2):
+        if frames % order == 0 and all(winograd_order_fits(order, c, device) for c in widths):
+            return order
+    return None
 
 
 def _benchmark_convs(*, encoder: bool, frames: int) -> bool:
@@ -1360,15 +1362,14 @@ class WinoVaeResidualBlock(WanResidualBlock):
             raise ValueError("feat_idx is required when feat_cache is provided")
         batch, _, frames = x.shape[:3]
         cached = feat_cache is not None and kernels_available()
+        winograd = (
+            cached and self.conv1.winograd_eligible(frames, batch) and self.conv2.winograd_eligible(frames, batch)
+        )
+        # norm1 runs on the block's input width, norm2 on its output width: one order both can run, if any.
+        order = temporal_order_for(frames, (x.shape[1], self.conv1.out_channels), x.device) if winograd else None
         # cached implies a cache and its index (checked above); restated so the type checker sees it.
-        if (
-            cached
-            and feat_cache is not None
-            and feat_idx is not None
-            and self.conv1.winograd_eligible(frames, batch)
-            and self.conv2.winograd_eligible(frames, batch)
-        ):
-            out, x = self._forward_winograd(x, feat_cache, feat_idx, frames)
+        if order is not None and feat_cache is not None and feat_idx is not None:
+            out, x = self._forward_winograd(x, feat_cache, feat_idx, frames, order)
         elif (
             cached
             and feat_cache is not None
@@ -1453,14 +1454,13 @@ class WinoVaeResidualBlock(WanResidualBlock):
         feat_cache: list[CacheEntry],
         feat_idx: list[int],
         frames: int,
+        order: int,
     ) -> tuple[DeferredSum, torch.Tensor]:
-        """Both convs as temporal Winograd. The caches hold the last two normalized frames
-        exactly as the eager path stores them (a frame-buffer conv left by an odd-length
+        """Both convs as temporal Winograd of ``order`` (:func:`temporal_order_for`). The caches hold
+        the last two normalized frames exactly as the eager path stores them (a frame-buffer conv left by an odd-length
         chunk hands over its history frames); conv biases ride on the DeferredSum and are added
         by the consumer kernel (free there)."""
         h, w = x.shape[-2:]
-        # norm1 runs on the block's input width, norm2 on its output width: one order both can run.
-        order = temporal_order_for(frames, (x.shape[1], self.conv1.out_channels), x.device)
         source = x.source if isinstance(x, DeferredSum) else None
         if isinstance(source, WinogradProducts) and len(source.products) - 2 != order:
             # The previous block's products, of another order: the norm kernel reads its input products and writes
@@ -1525,13 +1525,19 @@ class WinoVaeAttentionBlock(WanAttentionBlock):
         dim = 3 if shard.axis == "h" else 4
         extents = shard.output_extents(x.shape[dim])
         widest = max(extents)
-        send = x.contiguous()
-        if x.shape[dim] != widest:
-            shape = list(x.shape)
-            shape[dim] = widest
-            send = x.new_zeros(shape)
-            send.narrow(dim, 0, x.shape[dim]).copy_(x)
-        parts = [torch.empty_like(send) for _ in range(shard.world_size)]
+        # Allocated per call on each rank: the ranks agree they exist before the collective.
+        failure: BaseException | None = None
+        try:
+            send = x.contiguous()
+            if x.shape[dim] != widest:
+                shape = list(x.shape)
+                shape[dim] = widest
+                send = x.new_zeros(shape)
+                send.narrow(dim, 0, x.shape[dim]).copy_(x)
+            parts = [torch.empty_like(send) for _ in range(shard.world_size)]
+        except RuntimeError as exc:  # out of memory, typically
+            failure = exc
+        shard.allocated(failure, "the attention gather storage")
         torch.distributed.all_gather(parts, send, group=shard.pg)
         full = super().forward(torch.cat([p.narrow(dim, 0, e) for p, e in zip(parts, extents)], dim=dim))
         return torch.narrow(full, dim, sum(extents[: shard.rank]), x.shape[dim])

@@ -104,10 +104,20 @@ class WinoVaeSharding:
         else:
             gather_list = list(parts.unbind(0)) if parts is not None else None
             dist.gather(send, gather_list, dst=dist.get_global_rank(self.group, dst), group=self.group)
-            if parts is None:
-                return x_local.new_zeros(0)
-        slots = parts.unbind(0)
-        full = torch.cat([slot.narrow(dim, 0, extent) for slot, extent in zip(slots, extents)], dim=dim)
+        # The joined output is a receiving rank's alone, and the next sample's collectives follow: every rank votes
+        # on it, the ranks that receive nothing included.
+        full = None
+        failure = None
+        if parts is not None:
+            try:
+                slots = parts.unbind(0)
+                full = torch.cat([slot.narrow(dim, 0, extent) for slot, extent in zip(slots, extents)], dim=dim)
+            except RuntimeError as exc:  # out of memory, typically
+                failure = exc
+        del parts
+        self.shard.allocated(failure, "the gathered output")
+        if full is None:
+            return x_local.new_zeros(0)
         return full.permute(0, 4, 1, 2, 3)
 
     def decode_supported(self, z: torch.Tensor) -> bool:

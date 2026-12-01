@@ -700,20 +700,46 @@ def test_a_failed_call_leaves_no_activations_in_the_causal_caches(monkeypatch: p
 
 
 def test_a_block_takes_one_temporal_order_for_both_of_its_widths(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The fourth-order temporal Winograd needs the norm's frame ring to fit in shared memory, which depends on the
-    width: a block whose input fits and output does not (or the reverse) runs second order on both of its norms."""
+    """The temporal Winograd norm's frame ring must fit in shared memory, which depends on the order and the width: a
+    block takes the highest order that fits at both of its widths, and when no order fits (a 168-channel width needs
+    more than a B200 has even at order 2) it takes the frame-buffer or eager path. Each case decodes like the
+    reference."""
     from vllm_omni.diffusion.distributed.autoencoders.wino_vae import wino_vae as wino_vae_module
 
-    assert wino_vae_module.temporal_order_for(8, (16, 32), torch.device("cuda")) == 4
+    cuda = torch.device("cuda")
+    assert wino_vae_module.temporal_order_for(8, (16, 32), cuda) == 4
     reference, fast = _pair()
     assert install_wino_vae(fast, "decoder").installed
     model = fast.__dict__[entry._ATTR].model
     widths = sorted(
         {m.gamma.shape[0] for m in model.decoder.modules() if isinstance(m, wino_vae_module.WinoVaeRMSNorm)}
     )
+    served: list[int] = []
+    winograd = wino_vae_module.WinoVaeResidualBlock._forward_winograd
+
+    def counted(self, x, feat_cache, feat_idx, frames, order):
+        served.append(order)
+        return winograd(self, x, feat_cache, feat_idx, frames, order)
+
+    monkeypatch.setattr(wino_vae_module.WinoVaeResidualBlock, "_forward_winograd", counted)
     _, latents = _inputs(9)
-    for limit in widths[:-1]:
-        monkeypatch.setattr(wino_vae_module, "winograd_order_fits", lambda order, c, device, limit=limit: c <= limit)
-        assert wino_vae_module.temporal_order_for(8, (widths[0], widths[-1]), torch.device("cuda")) == 2
+    # (order-4 limit, order-2 limit) on the width; each case runs the decode.
+    cases = [(limit, widths[-1]) for limit in widths[:-1]] + [(0, widths[0]), (0, 0)]
+    for limit4, limit2 in cases:
+
+        def fits(order, c, device, limit4=limit4, limit2=limit2):
+            return c <= (limit4 if order == 4 else limit2)
+
+        monkeypatch.setattr(wino_vae_module, "winograd_order_fits", fits)
+        expected = 4 if widths[-1] <= limit4 else 2 if widths[-1] <= limit2 else None
+        assert wino_vae_module.temporal_order_for(8, (widths[0], widths[-1]), cuda) == expected
+        assert wino_vae_module.temporal_order_for(8, (widths[0], widths[0]), cuda) == (
+            4 if widths[0] <= limit4 else 2 if widths[0] <= limit2 else None
+        )
+        served.clear()
         with torch.inference_mode():
             _assert_close(fast.decode(latents).sample, reference.decode(latents).sample)
+        if limit2 == 0:
+            assert not served, served  # no order fits anywhere: no block took temporal Winograd
+        else:
+            assert served and set(served) <= {2, 4}, served

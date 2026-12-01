@@ -176,6 +176,8 @@ class Shard:
         # dropped right after is a race inside a captured CUDA graph (the allocator may hand
         # its block to a later allocation with no graph edge to the pending transfer).
         self._buffers: dict[tuple, torch.Tensor] = {}
+        # The communication ops whose buffers exist (see ``_reserve``).
+        self._reserved: set[tuple] = set()
         # Every rank's extent along the split axis in latent units (set by the wrapper at each
         # split); None means equal shards.
         self.extents: list[int] | None = None
@@ -247,6 +249,7 @@ class Shard:
         self._rings.clear()
         self._turn.clear()
         self._buffers.clear()
+        self._reserved.clear()
 
     def free_direct(self) -> None:
         """Free every communication buffer now, once the work queued so far has run (worker sleep)."""
@@ -406,6 +409,32 @@ class Shard:
             self._buffers[key] = buf
         return buf
 
+    def _reserve(self, signature: tuple, specs: list[tuple[str, torch.Tensor, tuple[int, ...] | None]]) -> None:
+        """Allocate the persistent buffers ``specs`` (``_buffer``'s arguments) of a communication op the first time
+        its ``signature`` comes up, then have the ranks agree they exist before the op's collective. The signature is
+        built from what every rank shares (the shapes along the unsplit axis, the largest band), and every rank runs
+        the same ops in the same order, so the ranks reach a new signature at the same call and vote together; an
+        edge rank, with one neighbour, reserves fewer buffers but votes once all the same."""
+        if signature in self._reserved:
+            return
+        failure: BaseException | None = None
+        try:
+            for role, like, shape in specs:
+                self._buffer(role, like, shape)
+        except RuntimeError as exc:  # out of memory, typically
+            failure = exc
+        self.allocated(failure, "communication buffers")
+        self._reserved.add(signature)
+
+    def _reserve_lines(self, line: torch.Tensor) -> None:
+        """The send and receive buffers of a border-line swap of lines like ``line`` (``_swap``)."""
+        specs: list[tuple[str, torch.Tensor, tuple[int, ...] | None]] = []
+        if self.left is not None:
+            specs += [("send_left", line, None), ("recv_left", line, None)]
+        if self.right is not None:
+            specs += [("send_right", line, None), ("recv_right", line, None)]
+        self._reserve(("lines", tuple(line.shape), line.dtype), specs)
+
     def _staged(self, role: str, line: torch.Tensor | None) -> torch.Tensor | None:
         """``line`` copied into the persistent send buffer of ``role``."""
         if line is None:
@@ -443,6 +472,7 @@ class Shard:
         neighbours' border lines. Edge ranks keep their outer halo as it is (zeros)."""
         lo = geo.row0 if self.axis == "h" else geo.col0
         n = geo.height if self.axis == "h" else geo.width
+        self._reserve_lines(self._line(phys, lo))
         send_left = self._staged("send_left", self._line(phys, lo) if self.left is not None else None)
         send_right = self._staged("send_right", self._line(phys, lo + n - 1) if self.right is not None else None)
         recv_left, recv_right = self._swap(send_left, send_right)
@@ -494,6 +524,7 @@ class Shard:
         rows, cols = phys.shape[1], phys.shape[2]
         n = (rows if self.axis == "h" else cols) - 1
         first = self._line(phys, 0)
+        self._reserve_lines(first)
         # The right neighbour needs nothing from us; it sends its first line.
         recv_left, recv_right = self._swap(
             self._staged("send_left", first if self.left is not None else None),
@@ -513,6 +544,10 @@ class Shard:
         count and keep each rank's valid rows."""
         counts = self.row_counts(rows.shape[0])
         most = max(counts)
+        self._reserve(
+            ("gather", most, rows.shape[1], rows.dtype),
+            [("gather_in", rows, (most, rows.shape[1])), ("gather_out", rows, (self.world_size, most, rows.shape[1]))],
+        )
         if most == rows.shape[0]:
             staged = self._staged("gather_in", rows)
         else:

@@ -311,18 +311,23 @@ def test_shard_extents() -> None:
 
 
 class _FailingTorch:
-    """``torch`` for one module, except that ``empty`` runs out of memory on the calls ``fails`` picks."""
+    """``torch`` for one module, except that ``function`` (``empty`` / ``cat``) runs out of memory on the calls
+    ``fails`` picks."""
 
-    def __init__(self, fails) -> None:
-        self._fails = fails
+    def __init__(self, function: str, fails) -> None:
+        self._function, self._fails = function, fails
 
     def __getattr__(self, name: str):
-        return getattr(torch, name)
+        real = getattr(torch, name)
+        if name != self._function:
+            return real
 
-    def empty(self, *args, **kwargs):
-        if self._fails(args, kwargs):
-            raise torch.OutOfMemoryError("injected: out of memory on this rank")
-        return torch.empty(*args, **kwargs)
+        def call(*args, **kwargs):
+            if self._fails(args, kwargs):
+                raise torch.OutOfMemoryError("injected: out of memory on this rank")
+            return real(*args, **kwargs)
+
+        return call
 
 
 def _allocation_failure_after_probe(rank: int, world_size: int, failure: str) -> None:
@@ -338,13 +343,15 @@ def _allocation_failure_after_probe(rank: int, world_size: int, failure: str) ->
     fast = AutoencoderKLWan(**CONFIG).to("cuda", torch.bfloat16).eval()
     assert entry.install_wino_vae(fast, "decoder").installed
     model = fast.__dict__[entry._ATTR].model
-    sharding = WinoVaeSharding(model, dist.group.WORLD, "height", _halo="direct")
-    assert sharding.shard.direct
+    halo = "nccl" if failure == "halo lines" else "direct"
+    sharding = WinoVaeSharding(model, dist.group.WORLD, "height", _halo=halo)
+    assert sharding.shard.direct == (halo == "direct")
+    shard = sharding.shard
     gen = torch.Generator().manual_seed(1)
-    batch = 2 if failure == "batched result" else 1
+    batch = 2 if failure in ("batched result", "final cat") else 1
     latents = torch.randn(batch, CONFIG["z_dim"], 5, 8, 12, generator=gen).to("cuda", torch.bfloat16)
-    # Which rank fails, and how: a peer's frame buffer, or the destination's own storage (rank 0 receives).
-    failing = 1 if failure == "frame buffer" else 0
+    # Which rank fails: rank 0 for what only the destination allocates, rank 1 for what every rank allocates.
+    failing = 0 if failure in ("gather storage", "batched result", "final cat") else 1
     symm_empty, module_torch = wino_vae_shard.symm.empty, sharding_module.torch
     if rank == failing:
         if failure == "frame buffer":
@@ -354,13 +361,26 @@ def _allocation_failure_after_probe(rank: int, world_size: int, failure: str) ->
 
             wino_vae_shard.symm.empty = no_memory
         elif failure == "gather storage":  # the [ranks, N, T, H, W, C] slots only the destination allocates
-            sharding_module.torch = _FailingTorch(lambda args, kwargs: len(args) == 1 and len(args[0]) == 6)
-        else:  # the [batch, ...] result only the destination allocates
-            sharding_module.torch = _FailingTorch(lambda args, kwargs: "memory_format" in kwargs)
+            sharding_module.torch = _FailingTorch("empty", lambda args, kwargs: len(args) == 1 and len(args[0]) == 6)
+        elif failure == "batched result":  # the [batch, ...] result only the destination allocates
+            sharding_module.torch = _FailingTorch("empty", lambda args, kwargs: "memory_format" in kwargs)
+        elif failure == "final cat":  # the joined video of the first sample, before the second one's collectives
+            sharding_module.torch = _FailingTorch("cat", lambda args, kwargs: True)
+        else:  # the attention's row-gather staging, or the NCCL border-line buffers
+            roles = ("gather_in", "gather_out") if failure == "attention staging" else ("recv_left", "recv_right")
+            buffer = shard._buffer
+
+            def failing_buffer(role, like, shape=None):
+                if role in roles:
+                    raise torch.OutOfMemoryError("injected: out of memory on this rank")
+                return buffer(role, like, shape)
+
+            shard._buffer = failing_buffer
     with torch.inference_mode():
         with pytest.raises(RuntimeError, match="this rank" if rank == failing else "another rank"):
             sharding.decode(latents, dst=0)
         wino_vae_shard.symm.empty, sharding_module.torch = symm_empty, module_torch
+        shard.__dict__.pop("_buffer", None)
         video = sharding.decode(latents, dst=0)
     assert video.shape[0] == batch if rank == 0 else video.numel() == 0, video.shape
     sharding.release()
@@ -412,7 +432,7 @@ def _rank_local_failure_worker(rank: int, world_size: int, port: int, failure: s
                 ref_video = reference.decode(latents.float()).sample
             if rank == 0:
                 assert _rel_l2(video, ref_video) < 2e-2, _rel_l2(video, ref_video)
-        elif failure in ("frame buffer", "gather storage", "batched result"):
+        elif failure != "symmetric memory":
             _allocation_failure_after_probe(rank, world_size, failure)
         else:
             if rank == 1:
@@ -442,7 +462,19 @@ def _rank_local_failure_worker(rank: int, world_size: int, port: int, failure: s
 @pytest.mark.parametrize(
     "world_size", [pytest.param(2, marks=hardware_marks(res={"cuda": ["L4", "H100", "B200"]}, num_cards=2))]
 )
-@pytest.mark.parametrize("failure", ["compile", "symmetric memory", "frame buffer", "gather storage", "batched result"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "compile",
+        "symmetric memory",
+        "frame buffer",
+        "gather storage",
+        "batched result",
+        "final cat",
+        "attention staging",
+        "halo lines",
+    ],
+)
 def test_a_rank_local_failure_keeps_the_ranks_together(world_size: int, failure: str) -> None:
     """Bounded: ranks that took different collectives would wait on each other forever."""
     import time
