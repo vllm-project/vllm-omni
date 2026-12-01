@@ -221,14 +221,16 @@ def _shift_full_attn_spans(
 
 
 def get_hunyuan_image_3_pre_process_func(od_config: OmniDiffusionConfig):
-    hf_config = get_config(od_config.model, trust_remote_code=True, revision=od_config.revision)
+    hf_config = get_config(od_config.model, trust_remote_code=True, revision=getattr(od_config, "revision", None))
     image_processor = HunyuanImage3ImageProcessor(hf_config)
     prepare_diffusion_kv_layout = od_config.diffusion_kv_mode is DiffusionKVCacheMode.PAGED_SCHEDULER
     tokenizer_wrapper = (
-        TokenizerWrapper(od_config.model, revision=od_config.revision) if prepare_diffusion_kv_layout else None
+        TokenizerWrapper(od_config.model, revision=getattr(od_config, "revision", None))
+        if prepare_diffusion_kv_layout
+        else None
     )
     generation_config = (
-        GenerationConfig.from_pretrained(od_config.model, revision=od_config.revision)
+        GenerationConfig.from_pretrained(od_config.model, revision=getattr(od_config, "revision", None))
         if prepare_diffusion_kv_layout
         else None
     )
@@ -371,32 +373,17 @@ def get_hunyuan_image3_post_process_func(od_config: OmniDiffusionConfig):
                 do_denormalize=do_denormalize,
             )
             return images
-            do_denormalize = [True] * tensor.shape[0]
-            _out_img = image_processor.postprocess(
-                tensor,
-                output_type=_HUNYUAN_DEFAULT_OUTPUT_TYPE,
-                do_denormalize=do_denormalize,
-            )
-            images["payload"]["image"] = _out_img
-            return images
 
         # Legacy raw tensor format
         if images.dim() == 3:
             images = images.unsqueeze(0)
         do_denormalize = [True] * images.shape[0]
-        _out_img = image_processor.postprocess(
+        return image_processor.postprocess(
             images,
             output_type=_HUNYUAN_DEFAULT_OUTPUT_TYPE,
             do_denormalize=do_denormalize,
         )
-        if images.dim() == 3:
-            images = images.unsqueeze(0)
-        do_denormalize = [True] * images.shape[0]
-        _out_img = image_processor.postprocess(
-            images,
-            output_type=_HUNYUAN_DEFAULT_OUTPUT_TYPE,
-            do_denormalize=do_denormalize,
-        )
+
     return post_process_func
 
 
@@ -443,19 +430,23 @@ class HunyuanImage3Pipeline(
         vae_cudnn_benchmark = od_config.additional_config.get("vae_cudnn_benchmark", False)
         if not isinstance(vae_cudnn_benchmark, bool):
             raise ValueError("vae_cudnn_benchmark must be a boolean")
-        self.hf_config = get_config(od_config.model, trust_remote_code=True, revision=od_config.revision)
+        self.hf_config = get_config(
+            od_config.model, trust_remote_code=True, revision=getattr(od_config, "revision", None)
+        )
         self.hf_config.cfg_distilled = _config_flag(self.hf_config, "cfg_distilled")
         self.hf_config.use_meanflow = _config_flag(self.hf_config, "use_meanflow")
         super().__init__(self.hf_config)
         # update diffusion config
-        self.generation_config = GenerationConfig.from_pretrained(od_config.model, revision=od_config.revision)
+        self.generation_config = GenerationConfig.from_pretrained(
+            od_config.model, revision=getattr(od_config, "revision", None)
+        )
         self.od_config = od_config
         _log_step0_profile_reuse(od_config)
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
                 model_or_path=od_config.model,
                 subfolder=None,
-                revision=od_config.revision,
+                revision=getattr(od_config, "revision", None),
                 prefix="",
                 fall_back_to_pt=True,
             )
@@ -502,7 +493,7 @@ class HunyuanImage3Pipeline(
                 if isinstance(block, ResnetBlock):
                     block.cudnn_benchmark = vae_cudnn_benchmark
         self._pipeline = None
-        self._tkwrapper = TokenizerWrapper(od_config.model, revision=od_config.revision)
+        self._tkwrapper = TokenizerWrapper(od_config.model, revision=getattr(od_config, "revision", None))
         self.image_processor = HunyuanImage3ImageProcessor(self.hf_config)
         self.vision_model = Siglip2VisionTransformer(self.hf_config.vit)
         # self.vision_model = vision_model.vision_model
@@ -2140,10 +2131,9 @@ class HunyuanImage3Pipeline(
             return {}
         logger.info(
             f"[AR KV Reuse] Extracted {len(ar_kv_data)} layers of AR KV, ",
-            f"each with length: {next(iter(ar_kv_data.values()))["key"].shape}"
+            f"each with length: {next(iter(ar_kv_data.values()))['key'].shape}",
         )
         return {"ar_kv_data": ar_kv_data}
-
 
     def _extract_ar_kv_from_sampling(self, sampling: Any) -> dict[str, Any]:
         kv = getattr(sampling, "past_key_values", None)
