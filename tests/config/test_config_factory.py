@@ -14,7 +14,6 @@ from unittest.mock import patch
 
 import pytest
 from transformers import PretrainedConfig, Qwen3OmniMoeConfig
-from vllm.config import KVTransferConfig
 
 from tests.helpers.stage_config import get_deploy_config_path, get_deploy_config_stage
 from vllm_omni.config import config_factory as config_factory_module

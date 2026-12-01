@@ -94,6 +94,7 @@ __all__ = [
 # covered by the worker-side install point.
 try:
     from vllm_omni import _ascend_kv_adapt as _ascend_kv_adapt_mod
+
     _ascend_kv_adapt_mod.install()
 
     def _ascend_kv_adapt_installed() -> bool:

@@ -9,7 +9,6 @@ from unittest.mock import Mock
 import msgspec
 import numpy as np
 import pytest
-import torch
 from vllm import SamplingParams
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.sched.utils import check_stop
