@@ -840,7 +840,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         if sampling_params.generator is None and sampling_params.seed is not None:
             if sampling_params.generator_device is not None:
                 gen_device = sampling_params.generator_device
-            elif self.device.type == "cpu":
+            elif self.device.type in ("cpu", "xpu"):
+                # XPU randn is not a usable diffusion prior. randn_tensor copies a CPU sample onto the device.
                 gen_device = "cpu"
             else:
                 gen_device = self.device
