@@ -181,6 +181,7 @@ class ViduS3DenseBackbone(nn.Module):
                     cp_group=cp_group,
                     tp_group=tp_group,
                     reference_embeddings=reference_embeddings,
+                    prefix=f"vidu_blocks.{i}",
                 )
                 for i in range(depth)
             )
@@ -899,13 +900,14 @@ class DenseAttention(nn.Module):
         dtype: torch.dtype,
         cp_group=None,
         reference_embeddings: int = 0,
+        prefix: str = "",
     ):
         super().__init__()
         self.heads, self.head_dim = heads, hidden // heads
         self.cp_group = cp_group
         self.local_heads = heads // (dist.get_world_size(cp_group) if cp_group is not None else 1)
         self.head_start = self.local_heads * (dist.get_rank(cp_group) if cp_group is not None else 0)
-        self._attention = build_vidu_attention(self.local_heads, self.head_dim, role="vidu_s3.backbone")
+        self._attention = build_vidu_attention(self.local_heads, self.head_dim, role="vidu_s3.backbone", prefix=prefix)
         linear = Int8Linear if quantized else nn.Linear
         self.x_qkv = linear(hidden, 3 * hidden, bias=False, dtype=dtype)
         if avatar:
@@ -1215,6 +1217,7 @@ class DenseBlock(ViduS3BackboneBlock):
         cp_group=None,
         tp_group=None,
         reference_embeddings: int = 0,
+        prefix: str = "",
     ):
         super().__init__()
         self.avatar = avatar
@@ -1227,6 +1230,7 @@ class DenseBlock(ViduS3BackboneBlock):
             dtype=dtype,
             cp_group=cp_group,
             reference_embeddings=reference_embeddings,
+            prefix=f"{prefix}.self_attention" if prefix else "self_attention",
         )
         self.x_adamod = AdaLN(hidden, fp32_silu=avatar, dtype=dtype)
         self.a_adamod = AdaLN(hidden, fp32_silu=avatar, dtype=dtype) if avatar else None

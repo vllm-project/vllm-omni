@@ -162,6 +162,7 @@ class ViduS3MoEBackbone(nn.Module):
                     first=i == 0,
                     last=i == depth - 1,
                     tp_group=tp_group,
+                    prefix=f"vidu_blocks.{i}",
                 )
                 for i in range(depth)
             )
@@ -957,13 +958,14 @@ class MoEAttention(nn.Module):
         last: bool,
         tp_group=None,
         quantized: bool = True,
+        prefix: str = "",
     ):
         super().__init__()
         self.tp_group = tp_group
         size = dist.get_world_size(tp_group) if tp_group is not None else 1
         self.heads, self.head_dim = heads // size, hidden // heads
         self.head_start = self.heads * (dist.get_rank(tp_group) if tp_group is not None else 0)
-        self._attention = build_vidu_attention(self.heads, self.head_dim, role="vidu_s3.backbone")
+        self._attention = build_vidu_attention(self.heads, self.head_dim, role="vidu_s3.backbone", prefix=prefix)
         linear = W4A8Linear if quantized else nn.Linear
         self.x_qkv = linear(hidden, 3 * hidden // size, bias=False, dtype=torch.bfloat16)
         self.x_proj = linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
@@ -1235,6 +1237,7 @@ class MoEBlock(ViduS3BackboneBlock):
         last: bool,
         tp_group=None,
         quantized: bool = True,
+        prefix: str = "",
     ):
         super().__init__()
         self.last = last
@@ -1252,6 +1255,7 @@ class MoEBlock(ViduS3BackboneBlock):
             last=last,
             tp_group=tp_group,
             quantized=quantized,
+            prefix=f"{prefix}.self_attention" if prefix else "self_attention",
         )
         if first:
             self.x_mlp = MLP(hidden, ffn, tp_group if avatar else None, quantized=quantized)

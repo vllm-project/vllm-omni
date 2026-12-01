@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """CausalWanModel — 40-layer DiT with causal attention and KV cache.
 
@@ -363,6 +363,7 @@ class WanT2VCrossAttention(nn.Module):
             causal=False,
             softmax_scale=self.head_dim**-0.5,
             skip_sequence_parallel=True,
+            prefix=prefix,
         )
 
     def forward(
@@ -448,6 +449,7 @@ class WanI2VCrossAttention(nn.Module):
             causal=False,
             softmax_scale=self.head_dim**-0.5,
             skip_sequence_parallel=True,
+            prefix=prefix,
         )
 
     def forward(
@@ -577,6 +579,7 @@ class CausalWanSelfAttention(nn.Module):
             causal=False,
             softmax_scale=self.head_dim**-0.5,
             skip_sequence_parallel=True,
+            prefix=prefix,
         )
 
     def forward(
