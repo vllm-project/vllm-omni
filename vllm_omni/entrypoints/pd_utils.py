@@ -153,7 +153,26 @@ class PDDisaggregationMixin:
         kv_cfg_dict = PDDisaggregationMixin._to_dict(kv_cfg, default={}) or {}
         connector = str(kv_cfg_dict.get("kv_connector", "") or "")
         if "mooncake" not in connector.lower():
-            return None
+            # Omni-connector flavor: the KV plane lives under omni_kv_config
+            # (connector_config.type = MooncakeStoreConnector) instead of the
+            # native kv_transfer_config; keep that shape discoverable here.
+            # After pipeline merging omni_kv_config sits in engine_args; on raw
+            # stage configs it is a top-level (or OmegaConf) attribute.
+            omni_kv_raw = None
+            ea = getattr(stage, "engine_args", None)
+            if ea is not None:
+                omni_kv_raw = getattr(ea, "omni_kv_config", None)
+                if omni_kv_raw is None and hasattr(ea, "get"):
+                    omni_kv_raw = ea.get("omni_kv_config")
+            if omni_kv_raw is None:
+                omni_kv_raw = getattr(stage, "omni_kv_config", None)
+            omni_kv = PDDisaggregationMixin._to_dict(omni_kv_raw, default={}) or {}
+            connector_cfg = PDDisaggregationMixin._to_dict(omni_kv.get("connector_config"), default={}) or {}
+            omni_type = str(connector_cfg.get("type", "") or connector_cfg.get("name", "") or "")
+            if "mooncake" in omni_type.lower():
+                connector = omni_type
+            else:
+                return None
 
         extra_cfg = (
             PDDisaggregationMixin._to_dict(

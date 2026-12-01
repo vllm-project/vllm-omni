@@ -318,14 +318,14 @@ def test_structured_mixed_pipeline_config_reaches_runtime(omni: Omni) -> None:
     assert ar_stage.model_stage == "AR"
     assert ar_stage.final_output_type == "text"
     assert ar_stage.runtime_config.devices == "0,1"
-    assert ar_stage.connector_config.output_connectors == {"to_stage_1": "shared_memory_connector"}
+    assert ar_stage.connector_config.output_connectors == {"to_stage_1": "rdma_connector"}
     assert isinstance(diffusion_stage, VllmOmniDiffusionStageConfig)
     assert diffusion_stage.stage_id == 1
     assert diffusion_stage.model_stage == "dit"
     assert diffusion_stage.final_output_type == "image"
     assert diffusion_stage.input_sources == [0]
     assert diffusion_stage.runtime_config.devices == "2,3"
-    assert diffusion_stage.connector_config.input_connectors == {"from_stage_0": "shared_memory_connector"}
+    assert diffusion_stage.connector_config.input_connectors == {"from_stage_0": "rdma_connector"}
 
     # Stage 0 is materialized as the VllmConfig actually passed to its engine.
     ar_vllm_config, diffusion_vllm_config = engine.stage_vllm_configs

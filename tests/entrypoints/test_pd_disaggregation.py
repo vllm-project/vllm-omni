@@ -1076,27 +1076,23 @@ class TestPDYAMLConfig:
 
         base = Path(__file__).resolve().parents[2] / "vllm_omni" / "deploy"
 
-        # Native kv_transfer_config flavor (P->D via Mooncake KV connector).
-        cfg = yaml.safe_load((base / "hunyuan_image_3_moe_pd.yaml").read_text())
-        assert cfg["pipeline"] == "hunyuan_image3_pd"
-        p_stage, d_stage, dit_stage = cfg["stages"]
-        assert (p_stage["stage_id"], d_stage["stage_id"], dit_stage["stage_id"]) == (0, 1, 2)
-        assert p_stage["kv_transfer_config"]["kv_role"] == "kv_producer"
-        assert d_stage["kv_transfer_config"]["kv_role"] == "kv_consumer"
-        assert d_stage["kv_transfer_config"]["kv_connector"] == "MooncakeConnector"
-        assert d_stage["output_connectors"]["to_stage_2"] == "shared_memory_connector"
-        assert d_stage["default_sampling_params"]["extra_args"]["pd_resume_from_prefill"] is True
-
-        # Omni-connector flavor (connector_config + omni_to_stage), which keeps
-        # explicit edges for the P->D (Mooncake) and D->DiT (shared memory) hops.
-        cfg_mc = yaml.safe_load((base / "hunyuan_image_3_moe_pd_mc.yaml").read_text())
-        assert cfg_mc["pipeline"] == "hunyuan_image3_pd"
-        p_stage_mc, d_stage_mc, dit_stage_mc = cfg_mc["stages"]
-        assert (p_stage_mc["stage_id"], d_stage_mc["stage_id"], dit_stage_mc["stage_id"]) == (0, 1, 2)
-        assert p_stage_mc["omni_kv_config"]["omni_to_stage"] == 1
-        assert d_stage_mc["output_connectors"]["to_stage_2"] == "shared_memory_connector"
-        assert dit_stage_mc["input_connectors"]["from_stage_1"] == "shared_memory_connector"
-        assert d_stage_mc["default_sampling_params"]["extra_args"]["pd_resume_from_prefill"] is True
+        # Shipped PD configs (greedy + random) carry the two-hop topology:
+        # P -> D over the Mooncake store connector, D -> DiT over shared memory.
+        for name, exp_temp, exp_seed in (
+            ("pd_greedy_mc.yaml", 0.0, 42),
+            ("pd_random_mc.yaml", 1.0, 43),
+        ):
+            cfg = yaml.safe_load((base / name).read_text())
+            assert cfg["pipeline"] == "hunyuan_image3_pd"
+            p_stage, d_stage, dit_stage = cfg["stages"]
+            assert (p_stage["stage_id"], d_stage["stage_id"], dit_stage["stage_id"]) == (0, 1, 2)
+            assert p_stage["omni_kv_config"]["omni_to_stage"] == 1
+            assert p_stage["omni_kv_config"]["connector_config"]["type"] == "MooncakeStoreConnector"
+            assert p_stage["default_sampling_params"]["seed"] == exp_seed
+            assert p_stage["default_sampling_params"]["temperature"] == exp_temp
+            assert p_stage["default_sampling_params"]["extra_args"]["pd_resume_from_prefill"] is True
+            assert d_stage["output_connectors"]["to_stage_2"] == "shared_memory_connector"
+            assert dit_stage["input_connectors"]["from_stage_1"] == "shared_memory_connector"
 
 
 class TestPrefillStopNeutralization:

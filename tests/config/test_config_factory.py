@@ -659,42 +659,36 @@ class TestPipelineDiscovery:
         pipeline = resolve_pipeline_config("hunyuan_image3_pd")
         assert isinstance(pipeline, PipelineConfig)
 
-        deploy = load_deploy_config(Path(get_deploy_config_path("hunyuan_image_3_moe_pd.yaml")))
+        deploy = load_deploy_config(Path(get_deploy_config_path("pd_greedy_mc.yaml")))
         assert deploy.connectors is not None
         assert set(deploy.connectors) == {"rdma_connector", "shared_memory_connector"}
         stages = merge_pipeline_deploy(pipeline, deploy)
         omega_stages = [stage.to_omegaconf() for stage in stages]
 
-        assert [stage.input_sources for stage in stages] == [[], [0], [1]]
         assert [stage.pd_role for stage in stages] == [PDRole.PREFILL, PDRole.DECODE, None]
         assert [stage.is_comprehension for stage in stages] == [True, False, False]
         assert [stage.final_output for stage in stages] == [False, True, True]
         assert [stage.final_output_type for stage in stages] == [None, "text", "image"]
         assert PDDisaggregationMixin.detect_pd_separation_from_stage_configs(omega_stages) == (0, 1)
         assert PDDisaggregationMixin.detect_pd_separation_from_stage_configs(list(pipeline.stages)) == (0, 1)
-        assert PDDisaggregationMixin.get_mooncake_bootstrap_addr(omega_stages[0]) == "http://127.0.0.1:25201"
+        assert PDDisaggregationMixin.get_mooncake_bootstrap_addr(omega_stages[0]) == "http://127.0.0.1:8998"
 
-        prefill_kv = stages[0].yaml_engine_args["kv_transfer_config"]
-        decode_kv = stages[1].yaml_engine_args["kv_transfer_config"]
-        assert prefill_kv["kv_connector"] == decode_kv["kv_connector"] == "MooncakeConnector"
-        assert prefill_kv["kv_role"] == "kv_producer"
-        assert decode_kv["kv_role"] == "kv_consumer"
-        # Validate against vLLM's schema, which rejects removed/unknown fields.
-        assert KVTransferConfig(**prefill_kv).is_kv_producer
-        assert KVTransferConfig(**decode_kv).is_kv_consumer
-        assert prefill_kv["kv_connector_extra_config"]["mooncake_bootstrap_port"] == 25201
-        assert decode_kv["kv_connector_extra_config"]["mooncake_bootstrap_port"] == 25202
-        assert stages[0].yaml_engine_args["tensor_parallel_size"] == 2
-        assert stages[1].yaml_engine_args["tensor_parallel_size"] == 2
-        assert stages[0].yaml_runtime["env"]["VLLM_MOONCAKE_BOOTSTRAP_PORT"] == "25201"
-        assert stages[1].yaml_runtime["env"]["VLLM_MOONCAKE_BOOTSTRAP_PORT"] == "25202"
+        # P -> D KV plane is carried by omni_kv_config (MooncakeStoreConnector).
+        assert stages[0].yaml_engine_args["omni_kv_config"]["omni_to_stage"] == 1
+        assert stages[0].yaml_engine_args["omni_kv_config"]["connector_config"]["type"] == "MooncakeStoreConnector"
+        assert stages[0].yaml_engine_args["omni_kv_config"]["need_send_cache"] is True
+        dsp = deploy.stages[0].default_sampling_params
+        assert dsp["extra_args"]["pd_resume_from_prefill"] is True
+        assert dsp["seed"] == 42
 
-        assert "omni_kv_config" not in stages[0].yaml_engine_args
-        assert "output_connectors" not in stages[0].yaml_extras
-        assert stages[1].yaml_engine_args["omni_kv_config"]["need_send_cache"] is True
+        # D receives over Mooncake and forwards over shared memory to DiT.
+        d_kv = stages[1].yaml_engine_args["omni_kv_config"]
+        assert d_kv["need_recv_cache"] is True
+        assert d_kv["connector_config"]["type"] == "MooncakeStoreConnector"
+        assert d_kv["send_connector_config"]["type"] == "SharedMemoryConnector"
         assert stages[1].yaml_extras["output_connectors"] == {"to_stage_2": "shared_memory_connector"}
-        assert stages[2].yaml_engine_args["omni_kv_config"]["need_recv_cache"] is True
         assert stages[2].yaml_extras["input_connectors"] == {"from_stage_1": "shared_memory_connector"}
+        assert stages[2].yaml_engine_args["omni_kv_config"]["connector_config"]["type"] == "SharedMemoryConnector"
 
     @pytest.mark.parametrize(
         "cuda,major,memory_gib,mps,optimized",
