@@ -213,7 +213,7 @@ def load_diffusion_benchmark_configs(
         return loaded
     if config_dir is None:
         raise ValueError("load_diffusion_benchmark_configs requires config_path or config_dir")
-    configs = []
+    configs: list[dict[str, Any]] = []
     for path in sorted(config_dir.glob("*.json")):
         source = str(path.resolve())
         for cfg in load_configs(str(path)):
