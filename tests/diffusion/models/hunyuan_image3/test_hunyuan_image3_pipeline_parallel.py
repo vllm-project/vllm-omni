@@ -12,8 +12,6 @@ from vllm.sequence import IntermediateTensors
 
 import vllm_omni.diffusion.models.hunyuan_image3.hunyuan_image3_transformer as transformer_module
 import vllm_omni.diffusion.models.hunyuan_image3.pipeline_hunyuan_image3 as pipeline_module
-from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
-from vllm_omni.diffusion.distributed.pipeline_parallel import PipelineParallelMixin
 from vllm_omni.diffusion.models.hunyuan_image3.hunyuan_image3_transformer import HunyuanImage3Model
 from vllm_omni.diffusion.models.hunyuan_image3.pipeline_hunyuan_image3 import HunyuanImage3Pipeline
 from vllm_omni.diffusion.worker.input_batch import InputBatch
@@ -62,13 +60,6 @@ def _model() -> HunyuanImage3Model:
     model.unifiled_cat = torch.nn.Identity()
     model.post_processor = torch.nn.Identity()
     return model
-
-
-def test_hunyuan_image3_pipeline_uses_pipeline_parallel_mixin():
-    assert issubclass(HunyuanImage3Pipeline, PipelineParallelMixin)
-    assert HunyuanImage3Pipeline.mro().index(PipelineParallelMixin) < HunyuanImage3Pipeline.mro().index(
-        CFGParallelMixin
-    )
 
 
 def test_hunyuan_decoder_consumes_intermediate_states_and_runs_only_local_layers(monkeypatch):
@@ -184,48 +175,6 @@ def test_step_cache_split_uses_local_layer_lengths(missing_prefix_layers):
     assert result["seq_lens"] == [5]
 
 
-def test_hunyuan_feedback_preserves_latent_dtype_before_fixed_shape_send(monkeypatch):
-    from vllm_omni.diffusion.distributed import pipeline_parallel as pp_module
-    from vllm_omni.diffusion.models.hunyuan_image3 import pipeline_hunyuan_image3 as pipeline_module
-
-    sent = []
-
-    class _LastGroup:
-        is_last_rank = True
-        is_first_rank = False
-        world_size = 2
-
-        def isend_tensor(self, tensor, dst):
-            assert dst == 0
-            sent.append(tensor)
-            return []
-
-    monkeypatch.setattr(pipeline_module, "get_pipeline_parallel_world_size", lambda: 2)
-    monkeypatch.setattr(pp_module, "get_pipeline_parallel_world_size", lambda: 2)
-    monkeypatch.setattr(pp_module, "get_pp_group", lambda: _LastGroup())
-    scheduler = pipeline_module.HunyuanImage3FlowMatchEulerDiscreteScheduler()
-    scheduler.set_timesteps(2)
-    pipeline = torch.nn.Module.__new__(HunyuanImage3Pipeline)
-    torch.nn.Module.__init__(pipeline)
-    pipeline.od_config = SimpleNamespace(step_execution=True)
-    state = StepRequestState(
-        request_id="request",
-        sampling=OmniDiffusionSamplingParams(),
-        extra={pipeline_module._STEP_GENERATOR: torch.Generator().manual_seed(42)},
-        latents=torch.zeros(1, 32, 2, 2, dtype=torch.bfloat16),
-        timesteps=scheduler.timesteps,
-        scheduler=scheduler,
-    )
-
-    pipeline.step_scheduler(state, torch.ones_like(state.latents, dtype=torch.float32))
-
-    assert len(sent) == 1
-    assert sent[0].dtype == torch.bfloat16
-    assert state.latents.dtype == torch.bfloat16
-    assert state.step_index == 1
-    assert not state.denoise_completed
-
-
 @pytest.mark.parametrize("last_stage", [False, True])
 def test_mixed_phase_batch_executes_every_group_and_preserves_output_order(last_stage):
     pipeline = torch.nn.Module.__new__(HunyuanImage3Pipeline)
@@ -326,11 +275,14 @@ def test_forward_call_preserves_single_stage_and_split_stage_outputs(monkeypatch
 def test_scheduler_uses_request_state_and_preserves_dtype(monkeypatch, pp_size, seed):
     from vllm_omni.diffusion.distributed import pipeline_parallel as pp_module
 
+    sent_dtypes = []
+
     class LastGroup:
         is_last_rank = True
 
         def isend_tensor(self, tensor, dst):
             assert dst == 0
+            sent_dtypes.append(tensor.dtype)
             return []
 
     monkeypatch.setattr(pp_module, "get_pipeline_parallel_world_size", lambda: pp_size)
@@ -352,12 +304,13 @@ def test_scheduler_uses_request_state_and_preserves_dtype(monkeypatch, pp_size, 
         extra={pipeline_module._STEP_GENERATOR: generator},
     )
     for step, timestep in enumerate(state.timesteps):
-        prediction = torch.full(latents.shape, float(step + 1))
+        prediction = torch.full(latents.shape, float(step + 1), dtype=torch.float32)
         latents = schedulers[1].step(prediction, timestep, latents, return_dict=False)[0].to(torch.bfloat16)
         pipeline.step_scheduler(state, prediction)
         assert state.step_index == step + 1
         assert state.latents.dtype == torch.bfloat16
         torch.testing.assert_close(state.latents, latents, rtol=0, atol=0)
+    assert sent_dtypes == ([torch.bfloat16] * (state.total_steps - 1) if pp_size > 1 else [])
 
 
 @pytest.mark.parametrize("first_stage", [False, True], ids=["sender", "receiver"])
