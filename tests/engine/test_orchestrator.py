@@ -4120,7 +4120,16 @@ async def test_shared_talker_rejects_weight_change_from_idle_frontend(targets, m
     def frontend():
         pools = _build_stage_pools([[client] for client in clients])
         pools[1].first_frame_codec_stage_id = 2
-        return Orchestrator(asyncio.Queue(), asyncio.Queue(), asyncio.Queue(), pools, async_chunk=True)
+        return Orchestrator(
+            asyncio.Queue(),
+            asyncio.Queue(),
+            asyncio.Queue(),
+            pools,
+            async_chunk=True,
+            stage_metadata=[
+                stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)
+            ],
+        )
 
     busy, idle = frontend(), frontend()
     busy.request_states["stream"] = OrchestratorRequestState("stream", final_stage_id=2, upstream_first_audio=True)
