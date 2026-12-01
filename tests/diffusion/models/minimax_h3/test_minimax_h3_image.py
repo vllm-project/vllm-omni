@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from typing import Any
 
 import numpy as np
@@ -19,6 +20,7 @@ from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_image as h
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3DiTArchConfig
 from vllm_omni.diffusion.models.minimax_h3.packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -587,3 +589,33 @@ def test_request_reference_limit_and_order(count):
         assert [image.getpixel((0, 0))[0] for image in parsed["references"]] == list(range(count))
         assert parsed["steps"] == 6
         assert parsed["canvas"] == (2048, 2048)
+
+
+def test_h3_image_forward_honors_generator_state(monkeypatch):
+    pipe = h3i.MiniMaxH3ImagePipeline.__new__(h3i.MiniMaxH3ImagePipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.num_steps = 6
+    pipe.supported_tasks = {"t2i"}
+    pipe.min_generation_area = None
+    monkeypatch.setattr(pipe, "_encode_text", lambda prompt, references: (None, None))
+    monkeypatch.setattr(pipe, "_resident_dit_layers_on_device", nullcontext)
+    monkeypatch.setattr(pipe, "_denoise", lambda *, target_noise, **kwargs: target_noise)
+
+    generator = torch.Generator(device="cpu").manual_seed(42)
+    # A caller may already have consumed some of the generator's random stream.
+    torch.rand(1, generator=generator)
+    expected_target = torch.randn((1, 24, 1, 2, 2), generator=generator.clone_state(), dtype=torch.float32)
+    sampling = OmniDiffusionSamplingParams(
+        width=32,
+        height=32,
+        generator=generator,
+        generator_device="cpu",
+        output_type="latent",
+    )
+    request = OmniDiffusionRequest(
+        prompt="A red bicycle.", sampling_params=sampling, request_id="image-generator-state"
+    )
+
+    result = pipe(DiffusionRequestBatch([request]))
+
+    torch.testing.assert_close(result.output, expected_target, atol=0, rtol=0)

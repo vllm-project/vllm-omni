@@ -799,7 +799,13 @@ class MiniMaxH3ImagePipeline(
         latent_h, latent_w = canvas_h // 16, canvas_w // 16
         references = parsed["references"]
 
-        generator = torch.Generator(device=parsed["generator_device"]).manual_seed(parsed["seed"])
+        generator = request.sampling_params.generator
+        if isinstance(generator, list):
+            if len(generator) != 1:
+                raise OmniClientError("MiniMax-H3-Image expects exactly one generator per request")
+            generator = generator[0]
+        if generator is None:
+            generator = torch.Generator(device=parsed["generator_device"]).manual_seed(parsed["seed"])
         # Draw 1: target noise; draw 2: per-reference anchor noise; draw 3 (in
         # the VAE encode): per-reference posterior samples.
         target_noise = self._noise_rows(generator, latent_h, latent_w)
