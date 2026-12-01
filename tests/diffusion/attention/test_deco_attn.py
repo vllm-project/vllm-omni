@@ -8,6 +8,7 @@ from vllm_omni.diffusion.attention.backends.deco_attn import (
     DeCoAttentionBackend,
     DeCoAttentionImpl,
     deco_attention,
+    deco_kernel_attention,
     fake_quant_e2m1,
     hadamard_128,
 )
@@ -100,3 +101,37 @@ def test_impl_falls_back_to_sdpa_for_short_keys():
     v = torch.randn(1, 64, 2, 128, generator=g)
     impl = DeCoAttentionImpl(num_heads=4, head_size=128, softmax_scale=128**-0.5, num_kv_heads=2)
     torch.testing.assert_close(impl.forward_native(q, k, v), _reference(q, k, v))
+
+
+_needs_sm100 = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="DeCo kernels need a CUDA device with compute capability 10.x",
+)
+
+
+@_needs_sm100
+def test_kernel_shape_and_dtype():
+    g = torch.Generator(device="cuda").manual_seed(3)
+    q = torch.randn(1, 3000, 8, 128, generator=g, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(1, 3200, 2, 128, generator=g, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(1, 3200, 2, 128, generator=g, device="cuda", dtype=torch.bfloat16)
+    out = deco_kernel_attention(q, k, v)
+    assert out.shape == q.shape
+    assert out.dtype == torch.bfloat16
+
+
+@_needs_sm100
+def test_kernel_error_against_emulations():
+    q, k, v = (x.to("cuda", torch.bfloat16) for x in _synthetic())
+    ref = _reference(q.float(), k.float(), v.float())
+    err_kernel = _rel_err(deco_kernel_attention(q, k, v).float(), ref)
+    err_nvfp4 = _rel_err(deco_attention(q, k, v, mode="nvfp4").float(), ref)
+    err_deco = _rel_err(deco_attention(q, k, v, mode="deco").float(), ref)
+    assert err_kernel < 0.6 * err_nvfp4, (err_kernel, err_nvfp4)
+    assert err_kernel < 2 * err_deco, (err_kernel, err_deco)
+
+
+@_needs_sm100
+def test_kernel_is_deterministic():
+    q, k, v = (x.to("cuda", torch.bfloat16) for x in _synthetic())
+    assert torch.equal(deco_kernel_attention(q, k, v), deco_kernel_attention(q, k, v))

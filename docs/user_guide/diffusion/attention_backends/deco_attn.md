@@ -1,9 +1,10 @@
 # DeCo-Attention emulation
 
 `DECO_ATTN` emulates the numerics of DeCo-Attention in plain PyTorch and then
-calls SDPA. It uses fake quantization only. **It does not make attention
-faster; it is slower than BF16 attention.** Use it to measure output quality,
-not speed.
+calls SDPA. It uses fake quantization only. **In the emulation modes it does
+not make attention faster; it is slower than BF16 attention.** Use these modes
+to measure output quality, not speed. The `kernel` mode runs the real DeCo
+kernels (see below).
 
 ## What it computes
 
@@ -28,12 +29,33 @@ logged once.
 
 | Variable | Default | Values |
 | --- | --- | --- |
-| `VLLM_OMNI_DECO_MODE` | `deco` | `bf16` (reference), `fp8` (Q, K, V in FP8), `nvfp4` (no compensation), `deco` |
-| `VLLM_OMNI_DECO_RANK` | `32` | Rank of the compensation basis |
-| `VLLM_OMNI_DECO_V` | `fp8` | `fp8` or `bf16` (format of V in `nvfp4` and `deco`) |
+| `VLLM_OMNI_DECO_MODE` | `deco` | `bf16` (reference), `fp8` (Q, K, V in FP8), `nvfp4` (no compensation), `deco`, `kernel` (real kernels) |
+| `VLLM_OMNI_DECO_RANK` | `32` | Rank of the compensation basis (ignored by `kernel`: rank 32) |
+| `VLLM_OMNI_DECO_V` | `fp8` | `fp8` or `bf16` (format of V in `nvfp4` and `deco`; ignored by `kernel`: FP8 V) |
 | `VLLM_OMNI_DECO_MIN_LEN` | `1024` | Smallest K/V length that uses the emulation |
 
 The variables are read once when the attention layer is created.
+
+## Kernel mode
+
+`VLLM_OMNI_DECO_MODE=kernel` runs the DeCo-Attention CuTe DSL kernels of
+TensorRT-LLM PR #22614, vendored in
+`vllm_omni/diffusion/attention/backends/deco_kernels/` (see its `README.md`).
+The kernels use rank 32 and FP8 V (E4M3, V smoothed over 128 keys).
+
+- **GPU support:** the `tcgen05` kernels run on SM100, SM103 and SM107
+  (B200, GB300, Rubin) with FP8 PV. The `sm120` kernels are vendored too, but
+  the backend only uses the FP8 PV format (`pv="fp8"`). The package needs
+  `nvidia-cutlass-dsl` 4.8.x.
+- **GQA by expansion:** the kernels take equal head counts, so K and V are
+  expanded to the number of Q heads (`repeat_interleave`) before each call.
+- **Q padding:** the kernels take Q and K of one length. When `Sq < Skv`, Q is
+  zero-padded at the front to `Skv` rows (text keys come first in Cosmos3, so
+  the video queries are the last rows) and the last `Sq` rows of the output
+  are returned.
+- **Fallback:** a call with `Sq > Skv` or a dtype other than BF16 runs the SDPA
+  path. The other fallback reasons above apply too.
+- The first call compiles the kernels (several seconds).
 
 ## Example: Cosmos3
 

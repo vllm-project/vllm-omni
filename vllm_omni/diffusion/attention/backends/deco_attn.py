@@ -24,7 +24,7 @@ _HEAD_DIM = 128
 _E4M3_MAX = 448.0
 _E2M1_MAX = 6.0
 _E2M1_GRID = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-_MODES = ("bf16", "fp8", "nvfp4", "deco")
+_MODES = ("bf16", "fp8", "nvfp4", "deco", "kernel")
 _V_FORMATS = ("fp8", "bf16")
 
 
@@ -187,6 +187,36 @@ def deco_attention(
     return o[..., :_HEAD_DIM].permute(0, 2, 1, 3)
 
 
+@torch.compiler.disable
+def deco_kernel_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Real DeCo-Attention kernels (rank 32, FP8 PV). q ``[B,Sq,Hq,128]``, k and v ``[B,Skv,Hkv,128]``, BF16, CUDA.
+
+    GQA by K/V expansion. ``Sq < Skv``: Q is zero-padded at the front to ``Skv`` rows and the last ``Sq`` rows
+    of the output are returned.
+    """
+    try:
+        from vllm_omni.diffusion.attention.backends import deco_kernels as dk
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"DeCo kernels are not available: {e!r}") from e
+    b, sq, hq, d = q.shape
+    skv, hkv = k.shape[1], k.shape[2]
+    if sq > skv:
+        raise ValueError(f"Sq ({sq}) must not exceed Skv ({skv})")
+    if hkv < hq:
+        k = k.repeat_interleave(hq // hkv, dim=2)
+        v = v.repeat_interleave(hq // hkv, dim=2)
+    if sq < skv:
+        qp = torch.zeros(b, skv, hq, d, dtype=q.dtype, device=q.device)
+        qp[:, skv - sq :] = q
+        q = qp
+    q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+    workspace = torch.empty(dk.workspace_size(b, skv, hq, q.device, pv="fp8"), dtype=torch.uint8, device=q.device)
+    out = torch.empty_like(q)
+    with torch.cuda.device(q.device):
+        dk.attention(dk.prepare(q, k, v, workspace, pv="fp8"), out)
+    return out[:, skv - sq :]
+
+
 class DeCoAttentionBackend(SDPABackend):
     """Emulation of DeCo-Attention numerics on top of SDPA (no speedup)."""
 
@@ -261,7 +291,12 @@ class DeCoAttentionImpl(SDPAImpl):
     def _forward(self, query, key, value, attn_metadata, **fallback_kwargs) -> torch.Tensor:
         reason = self._fallback_reason(query, key, attn_metadata)
         if reason is None:
-            return deco_attention(query, key, value, mode=self.mode, rank=self.rank, v_format=self.v_format)
+            if self.mode == "kernel":
+                if query.shape[1] <= key.shape[1] and query.dtype == torch.bfloat16:
+                    return deco_kernel_attention(query, key, value)
+                reason = "kernel mode needs Sq <= Skv and BF16"
+            else:
+                return deco_attention(query, key, value, mode=self.mode, rank=self.rank, v_format=self.v_format)
         if reason not in self._warned:
             self._warned.add(reason)
             logger.warning("DECO_ATTN falls back to SDPA: %s", reason)
