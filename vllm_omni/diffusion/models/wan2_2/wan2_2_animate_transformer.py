@@ -724,10 +724,10 @@ class WanAnimate2Transformer3DModel(nn.Module):
         return self._freqs_cache[key]
 
     def _resolve_ref_offsets(self, grid_sizes: torch.Tensor) -> tuple[int, int, int]:
-        ot = self.refer_offset_t if self.refer_offset_t >= 0 else int(grid_sizes[0][0].item())
-        oh = self.refer_offset_h if self.refer_offset_h >= 0 else int(grid_sizes[0][1].item())
-        ow = self.refer_offset_w if self.refer_offset_w >= 0 else int(grid_sizes[0][2].item())
-        return ot, oh, ow
+        offset_t = self.refer_offset_t if self.refer_offset_t >= 0 else int(grid_sizes[0][0].item())
+        offset_h = self.refer_offset_h if self.refer_offset_h >= 0 else int(grid_sizes[0][1].item())
+        offset_w = self.refer_offset_w if self.refer_offset_w >= 0 else int(grid_sizes[0][2].item())
+        return offset_t, offset_h, offset_w
 
     def _get_block_mask(self, origin_len: int, origin_area: tuple[int, int], device: torch.device) -> Any:
         if not (_HAS_FLEX_ATTENTION and device.type == "cuda"):
@@ -792,8 +792,8 @@ class WanAnimate2Transformer3DModel(nn.Module):
         kv_cache.grid_sizes_ref = grid_sizes_ref
         tokens = x_emb.flatten(2).transpose(1, 2)
 
-        ot, oh, ow = self._resolve_ref_offsets(grid_sizes)
-        freqs_ref = self._get_freqs(device, ot, oh, ow)
+        offset_t, offset_h, offset_w = self._resolve_ref_offsets(grid_sizes)
+        freqs_ref = self._get_freqs(device, offset_t, offset_h, offset_w)
 
         t_ref = sinusoidal_embedding_1d(self.freq_dim, t * 0 + 1).to(dtype=self.time_embedding[0].weight.dtype)
         e_ref = self.time_embedding(t_ref)
@@ -840,8 +840,8 @@ class WanAnimate2Transformer3DModel(nn.Module):
         tokens = x_emb.flatten(2).transpose(1, 2)
 
         freqs = self._get_freqs(device, 0, 0, 0)
-        ot, oh, ow = self._resolve_ref_offsets(grid_sizes)
-        freqs_ref = self._get_freqs(device, ot, oh, ow)
+        offset_t, offset_h, offset_w = self._resolve_ref_offsets(grid_sizes)
+        freqs_ref = self._get_freqs(device, offset_t, offset_h, offset_w)
         block_mask = self._get_block_mask(origin_len, origin_area, device)
 
         t_emb = sinusoidal_embedding_1d(self.freq_dim, t).to(dtype=self.time_embedding[0].weight.dtype)
