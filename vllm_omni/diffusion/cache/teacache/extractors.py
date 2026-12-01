@@ -1855,6 +1855,54 @@ def extract_cosmos3_multiview_context(
     )
 
 
+def extract_sana_wm_context(
+    module: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    timestep: torch.Tensor | float | int,
+    *,
+    encoder_hidden_states: torch.Tensor | None = None,
+    encoder_attention_mask: torch.Tensor | None = None,
+    camera_hidden_states: torch.Tensor | None = None,
+    plucker: torch.Tensor | None = None,
+    raymap: torch.Tensor | None = None,
+    spatial_raymap: torch.Tensor | None = None,
+    **kwargs: Any,
+) -> CacheContext:
+    """Extract cache context for SanaWmTransformer3DModel (TeaCache & SeaCache)."""
+    if kwargs:
+        raise TypeError(f"Unexpected SANA-WM transformer kwargs: {sorted(kwargs)}")
+    prep = module._prepare_inputs(
+        hidden_states,
+        timestep,
+        encoder_hidden_states=encoder_hidden_states,
+        encoder_attention_mask=encoder_attention_mask,
+        camera_hidden_states=camera_hidden_states,
+        plucker=plucker,
+        raymap=raymap,
+        spatial_raymap=spatial_raymap,
+    )
+    modulated_input = module.compute_first_block_modulated_input(prep)
+
+    def run_transformer_blocks() -> tuple[torch.Tensor, ...]:
+        return (module._run_blocks(prep.hidden_states, prep),)
+
+    def postprocess(hidden: torch.Tensor) -> torch.Tensor:
+        return module._postprocess(hidden, prep)
+
+    return CacheContext(
+        modulated_input=modulated_input,
+        hidden_states=prep.hidden_states,
+        encoder_hidden_states=None,
+        temb=prep.time_embed,
+        run_transformer_blocks=run_transformer_blocks,
+        postprocess=postprocess,
+        extra_states={
+            "sea_cache_latents": [prep.raw_latents],
+            "sea_cache_noisy_frame_mask": prep.noisy_frame_mask,
+        },
+    )
+
+
 # Registry for model-specific extractors
 # Key: Transformer class name
 # Value: extractor function with signature (module, *args, **kwargs) -> CacheContext
@@ -1867,6 +1915,7 @@ EXTRACTOR_REGISTRY: dict[str, Callable] = {
     "Cosmos3EdgeVFMTransformer": extract_cosmos3_context,
     "Cosmos3VFMTransformer": extract_cosmos3_context,
     "Cosmos3MultiviewVFMTransformer": extract_cosmos3_multiview_context,
+    "SanaWmTransformer3DModel": extract_sana_wm_context,
     "ZImageTransformer2DModel": extract_zimage_context,
     "MingImageTransformer2DModel": extract_ming_image_context,
     "Flux2Klein": extract_flux2_klein_context,
