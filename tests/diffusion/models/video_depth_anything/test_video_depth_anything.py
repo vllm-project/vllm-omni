@@ -168,11 +168,12 @@ def test_oversized_stream_is_rejected_while_decoding(monkeypatch):
     frames = [np.zeros((4, 6, 3), np.uint8)] * 60
     monkeypatch.setattr(P, "_video_frames", lambda video: (iter(frames), None, None))
     calls = []
-    monkeypatch.setattr(
-        pipeline,
-        "_window_depth",
-        lambda inputs, height, width: calls.append(1) or np.ones((32, height, width), np.float32),
-    )
+
+    def window_depth(inputs, height, width):
+        calls.append(1)
+        return np.ones((32, height, width), np.float32)
+
+    monkeypatch.setattr(pipeline, "_window_depth", window_depth)
     with pytest.raises(ValueError, match="54 frames at 6x4 exceed it"):
         pipeline.estimate("stream.mkv", input_size=14, max_res=-1)
     assert len(calls) == 1

@@ -51,6 +51,8 @@ class DiffusionModelMetadata:
 
     def default_attention_backend(self, capability_major: int | None) -> str | None:
         """This model's default attention backend on a CUDA device of ``capability_major``, if it has one."""
+        if capability_major is None:
+            return None
         return dict(self.default_attention_backends).get(capability_major)
 
 
