@@ -84,8 +84,11 @@ def test_sync_payload_without_natural_eos_keeps_all_raw_frames(eos):
     assert torch.equal(payload.codes.audio, raw.T)
 
 
-def test_sync_payload_rejects_missing_codes():
+@pytest.mark.parametrize("pooling_output", [{}, None])
+def test_sync_payload_rejects_missing_codes(pooling_output):
+    from types import SimpleNamespace
+
     from vllm_omni.model_executor.stage_input_processors.zonos2 import talker2dac_full_payload
 
     with pytest.raises(ValueError, match="requires accumulated audio codes"):
-        talker2dac_full_payload(None, {}, None)
+        talker2dac_full_payload(None, pooling_output, SimpleNamespace(aborted=False))

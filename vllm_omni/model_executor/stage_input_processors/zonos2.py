@@ -47,10 +47,14 @@ def talker2dac_token_only(
     return [OmniTokensPrompt(prompt_token_ids=[0]) for source in source_outputs if source.finished]
 
 
-def talker2dac_full_payload(transfer_manager: Any, pooling_output: dict[str, Any], request: Any) -> OmniPayloadStruct:
+def talker2dac_full_payload(
+    transfer_manager: Any, pooling_output: dict[str, Any] | None, request: Any
+) -> OmniPayloadStruct | None:
     """Send accumulated raw frames once, without de-shearing or edge trims."""
-    del transfer_manager, request
-    mm = unflatten_payload(pooling_output)
+    del transfer_manager
+    if getattr(request, "aborted", False):
+        return None
+    mm = unflatten_payload(pooling_output or {})
     audio = mm.get("codes", {}).get("audio")
     if not isinstance(audio, torch.Tensor):
         raise ValueError("ZONOS2 sync transport requires accumulated audio codes")
