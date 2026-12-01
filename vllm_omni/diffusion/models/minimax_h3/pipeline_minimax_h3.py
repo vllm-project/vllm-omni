@@ -3525,8 +3525,9 @@ class MiniMaxH3Pipeline(
                 assert media is not None
                 if not self.load_vae_encoder and media.requires_vae_encoder:
                     raise OmniClientError(
-                        "MiniMax H3 media conditioning requires a local VAE encoder "
-                        "(enable model_loaded.vae_encoder or pre-encode the media)"
+                        "MiniMax H3 media conditioning requires a local VAE encoder in this stage "
+                        "(enable model_loaded.vae_encoder); send pre-encoded media requests to a "
+                        "worker configured for external conditioning"
                     )
                 conditioning = encode_media(
                     media,
