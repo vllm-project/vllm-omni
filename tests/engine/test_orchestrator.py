@@ -5577,16 +5577,60 @@ async def test_stage_pool_counts_cumulative_audio_across_parallel_samples() -> N
     # For n > 1 CUMULATIVE requests, ParentRequest.get_outputs emits each child
     # completion under the shared parent request_id with its own completion index.
     # Each child's cumulative audio must be tracked separately and summed.
-    pool = _audio_pool()
-    await _submit_audio_request(pool, "req-parallel", RequestOutputKind.CUMULATIVE)
-    child0_mid = _audio_output("req-parallel", 60, index=0)
-    child1_mid = _audio_output("req-parallel", 80, index=1)
-    child0_done = _audio_output("req-parallel", 100, finished=True, index=0)
-    child1_done = _audio_output("req-parallel", 150, finished=True, index=1)
-    for output in (child0_mid, child1_mid, child0_done, child1_done):
-        pool.record_output_timestamps([output], output_ts=time.time())
+    stage = FakeStageClient(stage_type="llm", final_output=True, final_output_type="audio")
+    processor = MultimodalOutputProcessor(tokenizer=None, log_stats=False, engine_core_output_type="audio")
+    pool = StagePool(
+        0,
+        [stage],
+        output_processor=processor,
+        stage_vllm_config=SimpleNamespace(model_config=SimpleNamespace(max_model_len=64)),
+    )
+    request = _parallel_sample_request(2)
+    request.sampling_params.output_kind = RequestOutputKind.CUMULATIVE
+    request.sampling_params.detokenize = False
+    req_state = OrchestratorRequestState(
+        request_id="req",
+        sampling_params_list=[request.sampling_params],
+        final_stage_id=0,
+    )
+    await pool.submit_initial("req", req_state, request)
 
-    metrics = _audio_metrics(pool, child1_done)
+    steps = [
+        OmniEngineCoreOutput(
+            request_id="0_req",
+            new_token_ids=[],
+            multimodal_output={"audio": torch.zeros(60), "sr": 24000},
+        ),
+        OmniEngineCoreOutput(
+            request_id="1_req",
+            new_token_ids=[],
+            multimodal_output={"audio": torch.zeros(80), "sr": 24000},
+        ),
+        OmniEngineCoreOutput(
+            request_id="0_req",
+            new_token_ids=[],
+            finish_reason=FinishReason.STOP,
+            multimodal_output={"audio": torch.zeros(40), "sr": 24000},
+        ),
+        OmniEngineCoreOutput(
+            request_id="1_req",
+            new_token_ids=[],
+            finish_reason=FinishReason.STOP,
+            multimodal_output={"audio": torch.zeros(70), "sr": 24000},
+        ),
+    ]
+    emitted = []
+    for raw_output in steps:
+        processed = processor.process_outputs([raw_output])
+        emitted.extend(processed.request_outputs)
+        pool.record_output_timestamps(processed.request_outputs, output_ts=time.time())
+
+    assert len(emitted) == 4
+    assert all(output.request_id == "req" for output in emitted)
+    assert [output.outputs[0].index for output in emitted] == [0, 1, 0, 1]
+    assert not emitted[2].finished and emitted[3].finished
+
+    metrics = _audio_metrics(pool, emitted[-1])
     assert metrics.audio_generated_frames == metrics.output_unit_count == 250
     assert metrics.audio_sample_rate == 24000
     assert metrics.audio_duration_s == pytest.approx(250 / 24000)

@@ -666,6 +666,46 @@ def test_reaping_keeps_consumed_records_bounded_behind_unread_keys(connector):
         receiver.close()
 
 
+def test_poll_miss_does_not_open_lock_file_or_attach_shared_memory(connector, monkeypatch):
+    """A poll miss is answered by os.access without opening the lock file or attaching shm."""
+    from vllm_omni.distributed.omni_connectors.connectors import shm_connector as module
+
+    open_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    attach_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def record_open(*args, **kwargs):
+        open_calls.append((args, kwargs))
+        raise FileNotFoundError("missing key must not open lock file")
+
+    def record_attach(*args, **kwargs):
+        attach_calls.append((args, kwargs))
+        raise FileNotFoundError("missing segment must not be attached")
+
+    monkeypatch.setattr(module, "open", record_open, raising=False)
+    monkeypatch.setattr(module.shm_pkg, "SharedMemory", record_attach)
+    missing_key = f"missing_{uuid.uuid4().hex}"
+    assert connector.get("0", "1", missing_key) is None
+    assert connector.get("0", "1", missing_key, metadata={"shm": {"name": missing_key, "size": 16}}) is None
+    assert open_calls == []
+    assert attach_calls == []
+
+
+def test_key_read_roundtrip_after_poll_miss(connector):
+    key = f"probe_{uuid.uuid4().hex}"
+    assert connector.get("0", "1", key) is None
+    payload = {"codes": torch.arange(28, dtype=torch.long), "meta": {"chunk_seq": 3}}
+    assert connector.put("0", "1", key, payload)[0]
+
+    result = connector.get("0", "1", key)
+    assert result is not None
+    obj, _ = result
+
+    assert torch.equal(obj["codes"], payload["codes"]) and obj["meta"] == {"chunk_seq": 3}
+    assert connector.get("0", "1", key) is None
+    assert not os.path.exists(f"/dev/shm/{key}")
+    assert not os.path.exists(connector._lock_file(key))
+
+
 def test_put_refuses_when_peer_shared_memory_is_not_visible():
     """A sender that cannot see the receiver's IPC namespace must not report success."""
     base = 50000 + (os.getpid() % 10000)
@@ -837,36 +877,3 @@ def test_registration_rejects_stale_prefetched_deployment_id():
     ensure_matching_deployment_id(expected="same-id", actual="same-id")
     with pytest.raises(RuntimeError, match="deployment id changed"):
         ensure_matching_deployment_id(expected="prefetch-old", actual="register-new")
-
-
-def test_poll_miss_does_not_open_lock_file_or_attach_shared_memory(connector, monkeypatch):
-    """A poll miss is answered by os.access without raising FileNotFoundError."""
-    from vllm_omni.distributed.omni_connectors.connectors import shm_connector as module
-
-    def unexpected_open(*args, **kwargs):
-        raise AssertionError("missing key must not open lock file")
-
-    def unexpected_attach(*args, **kwargs):
-        raise AssertionError("missing segment must not be attached")
-
-    monkeypatch.setattr(module, "open", unexpected_open, raising=False)
-    monkeypatch.setattr(module.shm_pkg, "SharedMemory", unexpected_attach)
-    missing_key = f"missing_{uuid.uuid4().hex}"
-    assert connector.get("0", "1", missing_key) is None
-    assert connector.get("0", "1", missing_key, metadata={"shm": {"name": missing_key, "size": 16}}) is None
-
-
-def test_key_read_roundtrip_after_poll_miss(connector):
-    key = f"probe_{uuid.uuid4().hex}"
-    assert connector.get("0", "1", key) is None
-    payload = {"codes": torch.arange(28, dtype=torch.long), "meta": {"chunk_seq": 3}}
-    assert connector.put("0", "1", key, payload)[0]
-
-    result = connector.get("0", "1", key)
-    assert result is not None
-    obj, _ = result
-
-    assert torch.equal(obj["codes"], payload["codes"]) and obj["meta"] == {"chunk_seq": 3}
-    assert connector.get("0", "1", key) is None
-    assert not os.path.exists(f"/dev/shm/{key}")
-    assert not os.path.exists(connector._lock_file(key))
