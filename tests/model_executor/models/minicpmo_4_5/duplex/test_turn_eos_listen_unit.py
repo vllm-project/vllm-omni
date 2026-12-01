@@ -15,7 +15,7 @@ import pytest
 
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane import MiniCPMO45DataPlaneSession
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import MiniCPMO45DuplexPolicy
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import INTERRUPTION_KEY, MiniCPMO45DuplexPolicy
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -73,6 +73,27 @@ def test_plugin_forwards_speech_closed_by_listen_to_the_talker() -> None:
     assert _decide([TEXT, TEXT, TURN_EOS, LISTEN]) is None
 
 
+@pytest.mark.parametrize("final_stage", [0, 2])
+@pytest.mark.parametrize("token_ids", [[TEXT, TURN_EOS, LISTEN], [LISTEN, CHUNK_EOS]])
+def test_only_a_confirmed_interruption_listen_advances_the_bridge(final_stage: int, token_ids: list[int]) -> None:
+    tail = token_ids[-1]
+    output = _stage0_output([tail], text_input=True)
+    output.multimodal_output[INTERRUPTION_KEY] = True
+    output.outputs[0].cumulative_token_ids = token_ids
+    state = SimpleNamespace(bridge_states={"duplex": {"model_turn_id": 3}})
+    decision = MiniCPMO45DuplexPlugin(lambda *args: None).decide_output(
+        stage_id=0,
+        final_stage_id=final_stage,
+        segment_finished=True,
+        segment_token_ids=(tail,),
+        segment_output_metadata={},
+        output=output,
+        streaming_context=state,
+    )
+    assert (decision is not None) is (tail == LISTEN)
+    assert state.bridge_states["duplex"]["model_turn_id"] == (4 if tail == LISTEN else 3)
+
+
 def test_plugin_keeps_a_plain_listen_unit_a_listen_decision() -> None:
     decision = _decide([LISTEN])
 
@@ -128,5 +149,15 @@ def test_data_plane_does_not_project_speech_closed_by_listen_as_model_listen() -
     assert _projected_model_listens([TEXT, TEXT, TURN_EOS, LISTEN]) == []
 
 
-def test_data_plane_projects_a_plain_listen_unit_as_model_listen() -> None:
-    assert len(_projected_model_listens([LISTEN])) == 1
+@pytest.mark.parametrize(
+    ("text_input", "explicit_reply", "continues"),
+    [(False, False, False), (True, False, True), (False, True, False), (True, True, False)],
+)
+def test_data_plane_projects_listen_with_the_append_boundary(text_input, explicit_reply, continues) -> None:
+    session = MiniCPMO45DataPlaneSession(lambda *args, **kwargs: "")
+    output = _stage0_output([LISTEN], text_input=text_input)
+    output.multimodal_output["duplex_explicit_reply"] = explicit_reply
+    (result,) = session.project_output(output)
+    assert result["model_listen"] is True
+    assert result["end_of_turn"] is explicit_reply
+    assert bool(result.get("continue_with_partial_input")) is continues
