@@ -1810,7 +1810,7 @@ def extract_sana_wm_context(
     spatial_raymap: torch.Tensor | None = None,
     **kwargs: Any,
 ) -> CacheContext:
-    """Extract cache context for SanaWmTransformer3DModel (TeaCache & SeaCache)."""
+    """Extract cache context for SanaWmTransformer3DModel."""
     if kwargs:
         raise TypeError(f"Unexpected SANA-WM transformer kwargs: {sorted(kwargs)}")
     prep = module._prepare_inputs(
@@ -1823,7 +1823,6 @@ def extract_sana_wm_context(
         raymap=raymap,
         spatial_raymap=spatial_raymap,
     )
-    modulated_input = module.compute_first_block_modulated_input(prep)
 
     def run_transformer_blocks() -> tuple[torch.Tensor, ...]:
         return (module._run_blocks(prep.hidden_states, prep),)
@@ -1832,7 +1831,8 @@ def extract_sana_wm_context(
         return module._postprocess(hidden, prep)
 
     return CacheContext(
-        modulated_input=modulated_input,
+        # SeaCache uses the separate inputs in extra_states for its decision.
+        modulated_input=prep.hidden_states,
         hidden_states=prep.hidden_states,
         encoder_hidden_states=None,
         temb=prep.time_embed,
