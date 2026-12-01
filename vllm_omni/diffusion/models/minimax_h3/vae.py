@@ -390,6 +390,12 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if lightvae_decoder_path is not None and decoder_source is not None:
             raise ValueError("lightvae_decoder_path cannot be combined with video_vae_decoder")
         if quant_config is not None:
+            from vllm_omni.quantization.component_config import ComponentQuantizationConfig
+
+            if isinstance(quantization_config, ComponentQuantizationConfig):
+                component_quant = quantization_config.component_configs.get("video_vae")
+                if component_quant is not None and component_quant is not quant_config:
+                    raise ValueError("conflicting Video VAE quantization configurations")
             if lightvae_decoder_path is not None:
                 raise ValueError("MiniMax H3 Video VAE online INT8 cannot be combined with a LiteVAE decoder")
             from .vae_int8 import (
