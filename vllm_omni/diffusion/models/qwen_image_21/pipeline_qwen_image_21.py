@@ -302,6 +302,17 @@ def get_qwen_image_21_post_process_func(
     return post_process_func
 
 
+def _decoder_compile_enabled(additional_config: dict[str, Any], enforce_eager: bool, platform: Any) -> bool:
+    """Whether ``qwen_image_21_compile_vae_decoder`` takes effect.
+
+    Whether a decoder fast path covers the same work is decided per VAE in
+    :meth:`QwenImage21Pipeline._maybe_compile_decoder`, once one has been installed.
+    """
+    if additional_config.get("qwen_image_21_compile_vae_decoder") is not True:
+        return False
+    return vae_compile_allowed(enforce_eager, platform)
+
+
 class QwenImage21Pipeline(
     nn.Module,
     QwenImage21CFGParallelMixin,
@@ -474,9 +485,9 @@ class QwenImage21Pipeline(
         # on the request path. Eager mode and platforms without Inductor veto it.
         from vllm_omni.platforms import current_omni_platform
 
-        self._decoder_compile_allowed = self.od_config.additional_config.get(
-            "qwen_image_21_compile_vae_decoder"
-        ) is True and vae_compile_allowed(bool(self.od_config.enforce_eager), current_omni_platform)
+        self._decoder_compile_allowed = _decoder_compile_enabled(
+            self.od_config.additional_config, bool(self.od_config.enforce_eager), current_omni_platform
+        )
         self._decoder_compile_attempted = False
         self._decoder_eager_forward: Callable[..., torch.Tensor] | None = None
 
@@ -1141,6 +1152,14 @@ class QwenImage21Pipeline(
         if self.parallel_config.vae_patch_parallel_size > 1:
             return
         self._decoder_compile_attempted = True
+        # A decoder fast path and compilation are alternatives rather than additions: the
+        # fast path's kernels stand down while tracing, so compiling over one discards it
+        # and can cost more than it saves.
+        from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import is_installed
+
+        if is_installed(self.vae):
+            logger.info("Qwen-Image-2.1: VAE decoder compilation skipped, a decoder fast path is installed")
+            return
         decoder = self.vae.decoder
         eager_forward = decoder.forward
         try:

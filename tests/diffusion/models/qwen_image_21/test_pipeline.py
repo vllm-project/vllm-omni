@@ -15,6 +15,7 @@ from torch._dynamo.exc import BackendCompilerFailed
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import (
     QwenImage21Pipeline,
+    _decoder_compile_enabled,
     get_qwen_image_21_post_process_func,
 )
 
@@ -496,6 +497,27 @@ def test_decode_latents_rebuilds_the_statistics_for_a_new_dtype() -> None:
     assert pipeline._latent_stats[1].dtype == torch.float64
 
 
+def _fake_platform(*, xpu: bool = False, inductor: bool = True) -> SimpleNamespace:
+    return SimpleNamespace(is_xpu=lambda: xpu, supports_torch_inductor=lambda: inductor)
+
+
+@pytest.mark.parametrize(
+    ("additional_config", "enforce_eager", "platform", "expected"),
+    [
+        ({"qwen_image_21_compile_vae_decoder": True}, False, _fake_platform(), True),
+        ({}, False, _fake_platform(), False),
+        ({"qwen_image_21_compile_vae_decoder": "true"}, False, _fake_platform(), False),
+        ({"qwen_image_21_compile_vae_decoder": True}, True, _fake_platform(), False),
+        ({"qwen_image_21_compile_vae_decoder": True}, False, _fake_platform(inductor=False), False),
+        # The platform does not decide this: a fast path displaces the compile where one is
+        # installed, which is per VAE rather than per platform.
+        ({"qwen_image_21_compile_vae_decoder": True}, False, _fake_platform(xpu=True), True),
+    ],
+)
+def test_decoder_compile_enabled(additional_config, enforce_eager, platform, expected) -> None:
+    assert _decoder_compile_enabled(additional_config, enforce_eager, platform) is expected
+
+
 @pytest.mark.parametrize(("compile_allowed", "patch_parallel_size"), [(False, 1), (True, 2)])
 def test_decoder_compile_is_skipped_when_not_allowed(compile_allowed, patch_parallel_size) -> None:
     """Keep the reference forward for eager or distributed VAE decoding."""
@@ -526,6 +548,29 @@ def test_decoder_compile_happens_once(monkeypatch) -> None:
     pipeline._maybe_compile_decoder()
 
     assert len(calls) == 1, "torch.compile ran more than once"
+
+
+def test_decoder_compile_is_skipped_when_a_fast_path_is_installed(monkeypatch) -> None:
+    """A decoder fast path replaces compilation rather than stacking with it: its kernels stand
+    down while tracing, so compiling over one discards it for no gain."""
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import install as wan_install
+
+    pipeline, _ = _decode_latents_pipeline(torch.zeros(1, 4, 1, 8, 8))
+    pipeline._decoder_compile_allowed = True
+    setattr(pipeline.vae, wan_install.REPORT_ATTR, SimpleNamespace(installed=True))
+    original = pipeline.vae.decoder.forward
+    calls: list[object] = []
+
+    def fake_compile(fn, **kwargs):
+        calls.append(fn)
+        return fn
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+
+    pipeline._maybe_compile_decoder()
+
+    assert not calls, "compiled on top of an installed decoder fast path"
+    assert pipeline.vae.decoder.forward is original
 
 
 @pytest.mark.parametrize("fail_during_decode", [False, True])
