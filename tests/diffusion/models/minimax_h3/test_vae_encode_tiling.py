@@ -53,7 +53,7 @@ def test_reference_encode_batches_across_clips_without_changing_tile_order():
             return torch.cat(self._run_tile_tasks(tiles, [0, 1], self.encode, False), dim=-1)
 
     model = Model()
-    calls = []
+    calls: list[list[int]] = []
     video = torch.arange(10).reshape(1, 1, 5, 1, 2)
     baseline = _encode_temporal_tail_pad(model, video)
     geometry = configure_video_encode_tiling(model, batch_size=4, tile_size=288, tile_overlap=16)

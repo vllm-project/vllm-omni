@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+"""Reference-video tile batching with separate host metadata and device tensors."""
+
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -12,19 +14,53 @@ from torch import nn
 
 encode_tile_batch_size: ContextVar[int] = ContextVar("minimax_h3_encode_tile_batch_size", default=1)
 _encode_tile_group: ContextVar[dist.ProcessGroup | None] = ContextVar("minimax_h3_encode_tile_group", default=None)
+_encode_tile_cpu_group: ContextVar[dist.ProcessGroup | None] = ContextVar(
+    "minimax_h3_encode_tile_cpu_group", default=None
+)
+reference_video_options: ContextVar[bool] = ContextVar("minimax_h3_reference_video_options", default=True)
 _clip_count: ContextVar[int] = ContextVar("minimax_h3_encode_clip_count", default=1)
 _TileLayout = tuple[torch.Size, torch.dtype]
 
 
 @contextmanager
-def reference_video_tile_batching(batch_size: int, group: dist.ProcessGroup | None = None) -> Iterator[None]:
+def reference_video_tile_batching(
+    batch_size: int, group: dist.ProcessGroup | None = None, *, cpu_group: dist.ProcessGroup | None = None
+) -> Iterator[None]:
+    """Scope batching and matching collective groups to one reference encode."""
+    if group is not None:
+        cpu_group = _matching_host_group(group, cpu_group)
     batch_token = encode_tile_batch_size.set(batch_size)
     group_token = _encode_tile_group.set(group)
+    cpu_token = _encode_tile_cpu_group.set(cpu_group)
     try:
         yield
     finally:
+        _encode_tile_cpu_group.reset(cpu_token)
         _encode_tile_group.reset(group_token)
         encode_tile_batch_size.reset(batch_token)
+
+
+def _matching_host_group(group: dist.ProcessGroup, cpu_group: dist.ProcessGroup | None) -> dist.ProcessGroup:
+    """Require Gloo metadata with the same membership/order as the tensor group."""
+    if cpu_group is None:
+        if dist.get_backend(group) != "gloo":
+            raise ValueError("MiniMax H3 reference encode needs a matching CPU process group")
+        return group
+    if dist.get_backend(cpu_group) != "gloo" or dist.get_process_group_ranks(cpu_group) != dist.get_process_group_ranks(
+        group
+    ):
+        raise ValueError("MiniMax H3 encoder CPU and tensor groups must have identical ordered ranks")
+    return cpu_group
+
+
+@contextmanager
+def native_video_encode() -> Iterator[None]:
+    """Keep checkpoint options for video-edit and timeline-guide conditioning."""
+    token = reference_video_options.set(False)
+    try:
+        yield
+    finally:
+        reference_video_options.reset(token)
 
 
 @contextmanager
@@ -76,14 +112,27 @@ def _gather_clip_results(
     clip_count: int,
     group: dist.ProcessGroup,
     device: torch.device,
+    *,
+    cpu_group: dist.ProcessGroup | None = None,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     """Gather moments and CLS tokens with a layout every rank takes from rank 0."""
     layouts = [(values[0].shape, values[0].dtype) if values else None for values in (moments, cls_tokens)]
     header = [tuple(layouts)]
-    dist.broadcast_object_list(header, group=group, group_src=0, device=device)
-    for values, layout in zip((moments, cls_tokens), header[0]):
-        if values and (values[0].shape, values[0].dtype) != layout:
-            raise ValueError("MiniMax H3 encoder tile ranks returned different per-task tensor layouts")
+    host_group = _matching_host_group(group, cpu_group or _encode_tile_cpu_group.get())
+    dist.broadcast_object_list(header, group=host_group, src=dist.get_global_rank(host_group, 0))
+    valid = torch.tensor(
+        [
+            all(
+                not values or (values[0].shape, values[0].dtype) == layout
+                for values, layout in zip((moments, cls_tokens), header[0])
+            )
+        ],
+        dtype=torch.int32,
+        device="cpu",
+    )
+    dist.all_reduce(valid, op=dist.ReduceOp.MIN, group=host_group)
+    if not bool(valid.item()):
+        raise ValueError("MiniMax H3 encoder tile ranks returned different per-task tensor layouts")
     moment_layout, cls_layout = header[0]
     return (
         _gather_clip_tiles(moments, moment_layout, tile_count, clip_count, group, device),

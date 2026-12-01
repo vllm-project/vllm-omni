@@ -36,12 +36,13 @@ from vllm_omni.platforms import current_omni_platform
 from .chunked_decode import decode_h3_chunks
 from .ops import install_h3_vae_optimizations
 from .packed_tokens import minimax_h3_patchify_video_latent
-from .vae_mxfp8 import install_h3_vae_mxfp8, resolve_h3_vae_mxfp8
 from .vae_encode_tiling import (
     configure_video_encode_tiling,
+    reference_video_options,
     reference_video_tile_batching,
     reference_video_tile_geometry,
 )
+from .vae_mxfp8 import install_h3_vae_mxfp8, resolve_h3_vae_mxfp8
 from .vae_temporal import install_temporal_stream_patches
 
 if TYPE_CHECKING:
@@ -1155,8 +1156,10 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
 
     @contextmanager
     def _reference_video_tiling(self, frames: Any, device: torch.device) -> Iterator[None]:
-        with reference_video_tile_geometry(self.model, self.encode_tile_geometry):
-            tile_group = None
+        geometry = self.encode_tile_geometry if reference_video_options.get() else None
+        batch_size = self.encode_tile_batch_size if reference_video_options.get() else 1
+        with reference_video_tile_geometry(self.model, geometry):
+            tile_group = cpu_group = None
             local_tiling = nullcontext()
             if int(getattr(self, "parallel_size", 1)) > 1:
                 shape = getattr(frames, "shape", None)
@@ -1164,9 +1167,15 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                     raise ValueError("parallel MiniMax H3 video encode requires a rank-4 frame array")
                 height, width = shape[-3:-1] if shape[-1] in {1, 3, 4} else shape[-2:]
                 local_tiling = self._encoder_tiling_context(int(height), int(width))
-                if device.type == "npu" and self.encode_tile_batch_size > 1 and self.model.parallel_tiling:
+                if device.type == "npu" and batch_size > 1 and self.model.parallel_tiling:
                     tile_group = self._native_parallel_state()["sp_process_group"]
-            with local_tiling, reference_video_tile_batching(self.encode_tile_batch_size, tile_group):
+                    cpu_group = getattr(self, "_encode_tile_cpu_group", None)
+                    if cpu_group is None:
+                        coordinator = get_world_group()
+                        if coordinator.device_group is not tile_group:
+                            raise ValueError("MiniMax H3 encoder needs its tensor group's CPU coordinator")
+                        cpu_group = coordinator.cpu_group
+            with local_tiling, reference_video_tile_batching(batch_size, tile_group, cpu_group=cpu_group):
                 yield
 
     @torch.inference_mode()
