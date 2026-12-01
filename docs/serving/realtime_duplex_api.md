@@ -596,6 +596,14 @@ failure or abnormal frontend exit; this mode does not isolate failures or
 migrate sessions. See the [architecture](../design/fullduplex.md#multiple-frontends)
 for the shared-engine attachment model and its limits.
 
+### Try the Browser Demo
+
+Use the [shared Realtime Web example](https://github.com/vllm-project/vllm-omni/blob/main/examples/online_serving/realtime_web/README.md)
+with a supported model profile for an interactive call. The toolbar follows the
+profile's turn and media capabilities. On supported browsers, select the camera
+preview to expand it with the call controls in view, or use the camera switch
+button to select the front or rear camera.
+
 ### Run the Example Client
 
 `examples/online_serving/barge_in_client.py` asks a question, interrupts the
