@@ -89,6 +89,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         supports_video_segmentation=True,
     ),
     "VideoDepthAnythingPipeline": DiffusionModelMetadata(supports_video_depth=True),
+    "DepthAnything3Pipeline": DiffusionModelMetadata(supports_video_depth=True),
     "Flux2KleinPipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=FLUX2_KLEIN_MAX_INPUT_IMAGES,
