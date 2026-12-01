@@ -106,19 +106,8 @@ class TestImageVAENumerics:
         assert torch.equal(vae.encode(img), raw.encode(img))
 
 
-# ---------------------------------------------------------------------------
-# Activation memory
-# ---------------------------------------------------------------------------
-
-
 class TestImageVAEEncoderMemory:
     def test_encoder_frees_down_path_activations(self, vae):
-        # The encoder has no skip connections, so each down-path output must be
-        # released once the next module has consumed it: at every module entry
-        # the only earlier output still alive is that module's own input.
-        # Retaining them inflates peak memory on large conditioning images.
-        # Storage weakrefs also catch views or detached aliases; release relies
-        # on CPython reference counting.
         enc = vae._model.encoder
         down_path = [("conv_in", enc.conv_in)]
         for i, level in enumerate(enc.down):
