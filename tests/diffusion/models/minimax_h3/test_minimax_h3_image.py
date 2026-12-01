@@ -591,7 +591,8 @@ def test_request_reference_limit_and_order(count):
         assert parsed["canvas"] == (2048, 2048)
 
 
-def test_h3_image_forward_honors_generator_state(monkeypatch):
+@pytest.mark.parametrize("generator_case", ["scalar", "singleton", "empty", "multiple", "seed-only"])
+def test_h3_image_forward_honors_generator_state(monkeypatch, generator_case):
     pipe = h3i.MiniMaxH3ImagePipeline.__new__(h3i.MiniMaxH3ImagePipeline)
     torch.nn.Module.__init__(pipe)
     pipe.num_steps = 6
@@ -602,12 +603,21 @@ def test_h3_image_forward_honors_generator_state(monkeypatch):
     monkeypatch.setattr(pipe, "_denoise", lambda *, target_noise, **kwargs: target_noise)
 
     generator = torch.Generator(device="cpu").manual_seed(42)
-    torch.rand(1, generator=generator)
+    if generator_case != "seed-only":
+        torch.rand(1, generator=generator)
     expected_target = torch.randn((1, 24, 1, 2, 2), generator=generator.clone_state(), dtype=torch.float32)
+    generators = {
+        "scalar": generator,
+        "singleton": [generator],
+        "empty": [],
+        "multiple": [generator, generator],
+        "seed-only": None,
+    }
     sampling = OmniDiffusionSamplingParams(
         width=32,
         height=32,
-        generator=generator,
+        generator=generators[generator_case],
+        seed={"singleton": 123, "seed-only": 42}.get(generator_case),
         generator_device="cpu",
         output_type="latent",
     )
@@ -615,6 +625,11 @@ def test_h3_image_forward_honors_generator_state(monkeypatch):
         prompt="A red bicycle.", sampling_params=sampling, request_id="image-generator-state"
     )
 
-    result = pipe(DiffusionRequestBatch([request]))
-
-    torch.testing.assert_close(result.output, expected_target, atol=0, rtol=0)
+    expectation = (
+        pytest.raises(OmniClientError, match="exactly one generator")
+        if generator_case in ("empty", "multiple")
+        else nullcontext()
+    )
+    with expectation:
+        result = pipe(DiffusionRequestBatch([request]))
+        torch.testing.assert_close(result.output, expected_target, atol=0, rtol=0)
