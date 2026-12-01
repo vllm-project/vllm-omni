@@ -956,10 +956,7 @@ class DiffusionEngine:
             self._emit_outputs(finished_ids, [], runner_output, worker_execution_completed=True)
             return
 
-        request_ids = sched_output.scheduled_request_ids
         with self._cv:
-            if isinstance(self.scheduler, StepScheduler):
-                self.scheduler.mark_pipeline_inflight(request_ids)
             self._pp0_ready = False
             futures = self.executor.submit_step(sched_output)
             self._pending_batches.append((sched_output, futures))
@@ -1022,8 +1019,6 @@ class DiffusionEngine:
                         self.scheduler.finish_requests(list(deferred_aborts), DiffusionRequestStatus.FINISHED_ABORTED)
                         self._deferred_pipeline_aborts.difference_update(deferred_aborts)
                     finished_ids = self.scheduler.update_from_output(sched_output, runner_output)
-                    if isinstance(self.scheduler, StepScheduler):
-                        self.scheduler.pipeline_step_completed(request_ids)
                 self._poll_native_kv()
                 self._emit_outputs(finished_ids, request_ids, runner_output, worker_execution_completed=True)
         except BaseException as exc:  # noqa: BLE001 - Worker futures can carry non-Exception failures.
