@@ -28,7 +28,7 @@ from vllm_omni.entrypoints.pd_utils import PDDisaggregationMixin
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-pytestmark = pytest.mark.skip(reason="Temporarily skip PD entrypoint tests while PD config is being removed.")
+# UN-SKIPPED for v0.34 verification (see PR 7217 follow-up)
 
 # Suppress noisy DeprecationWarnings from optional Swig bindings imported by vLLM dependencies.
 warnings.filterwarnings(
@@ -329,12 +329,9 @@ def mock_get_config(monkeypatch):
     monkeypatch.setattr(
         "vllm.utils.length_from_prompt_token_ids_or_embeds", _mock_length_from_prompt_token_ids_or_embeds, raising=False
     )
-    monkeypatch.setattr(
-        "vllm_omni.engine.input_processor.length_from_prompt_token_ids_or_embeds",
-        _mock_length_from_prompt_token_ids_or_embeds,
-        raising=False,
-    )
-
+    # vLLM 0.34 dropped vllm_omni.engine.input_processor; the tokenizer mock
+    # is only meaningful when that module exists (footgun: raising=False does
+    # not cover import errors, only attribute errors).
     processor_module_path = "vllm_omni.engine.input_processor"
     if processor_module_path in sys.modules:
         setattr(
@@ -1072,40 +1069,34 @@ class TestKVParamsCleanup:
 
 class TestPDYAMLConfig:
     def test_pd_yaml_loads(self):
-        """The PD separation YAML config should load without errors."""
-        import os
+        """The shipped HunyuanImage-3.0 PD deployment YAMLs should load cleanly
+        and encode the two-hop PD topology (P --Mooncake--> D --SharedMemory--> DiT)."""
+        import yaml
+        from pathlib import Path
 
-        yaml_path = os.path.join(
-            os.path.dirname(__file__),
-            "../../vllm_omni/model_executor/stage_configs/qwen3_omni_moe_pd_separation.yaml",
-        )
-        yaml_path = os.path.abspath(yaml_path)
-        if not os.path.exists(yaml_path):
-            pytest.skip("PD separation YAML not found")
+        base = Path(__file__).resolve().parents[2] / "vllm_omni" / "deploy"
 
-        from omegaconf import OmegaConf
+        # Native kv_transfer_config flavor (P->D via Mooncake KV connector).
+        cfg = yaml.safe_load((base / "hunyuan_image_3_moe_pd.yaml").read_text())
+        assert cfg["pipeline"] == "hunyuan_image3_pd"
+        p_stage, d_stage, dit_stage = cfg["stages"]
+        assert (p_stage["stage_id"], d_stage["stage_id"], dit_stage["stage_id"]) == (0, 1, 2)
+        assert p_stage["kv_transfer_config"]["kv_role"] == "kv_producer"
+        assert d_stage["kv_transfer_config"]["kv_role"] == "kv_consumer"
+        assert d_stage["kv_transfer_config"]["kv_connector"] == "MooncakeConnector"
+        assert d_stage["output_connectors"]["to_stage_2"] == "shared_memory_connector"
+        assert d_stage["default_sampling_params"]["extra_args"]["pd_resume_from_prefill"] is True
 
-        cfg = OmegaConf.load(yaml_path)
-        stages = cfg.stage_args
-        assert len(stages) == 4
-
-        # Prefill stage
-        assert stages[0].is_prefill_only is True
-        assert stages[0].final_output is False
-        assert stages[0].is_comprehension is True
-
-        # Decode stage
-        assert stages[1].is_decode_only is True
-        assert stages[1].final_output is True
-        assert stages[1].final_output_type == "text"
-        assert stages[1].is_comprehension is True
-        assert 0 in stages[1].engine_input_source
-
-        # KV transfer configs
-        assert stages[0].engine_args.kv_transfer_config.kv_role == "kv_producer"
-        assert stages[1].engine_args.kv_transfer_config.kv_role == "kv_consumer"
-        assert stages[0].engine_args.kv_transfer_config.kv_connector == "MooncakeConnector"
-        assert stages[1].engine_args.kv_transfer_config.kv_connector == "MooncakeConnector"
+        # Omni-connector flavor (connector_config + omni_to_stage), which keeps
+        # explicit edges for the P->D (Mooncake) and D->DiT (shared memory) hops.
+        cfg_mc = yaml.safe_load((base / "hunyuan_image_3_moe_pd_mc.yaml").read_text())
+        assert cfg_mc["pipeline"] == "hunyuan_image3_pd"
+        p_stage_mc, d_stage_mc, dit_stage_mc = cfg_mc["stages"]
+        assert (p_stage_mc["stage_id"], d_stage_mc["stage_id"], dit_stage_mc["stage_id"]) == (0, 1, 2)
+        assert p_stage_mc["omni_kv_config"]["omni_to_stage"] == 1
+        assert d_stage_mc["output_connectors"]["to_stage_2"] == "shared_memory_connector"
+        assert dit_stage_mc["input_connectors"]["from_stage_1"] == "shared_memory_connector"
+        assert d_stage_mc["default_sampling_params"]["extra_args"]["pd_resume_from_prefill"] is True
 
 
 class TestPrefillStopNeutralization:
