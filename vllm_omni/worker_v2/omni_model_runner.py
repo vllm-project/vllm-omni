@@ -333,10 +333,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         self._hidden_state_req_ids = set()
         self._omni_data_plane = (
             OmniRunnerDataPlane(self.vllm_config, self.model_config)
-            if uses_native_mrv2_data_plane(
-                self.model_config,
-                use_v2_model_runner=True,
-            )
+            if uses_native_mrv2_data_plane(self.model_config)
             else None
         )
 

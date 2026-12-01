@@ -820,7 +820,6 @@ def _make_finish_hook_scheduler(
     sched.finished_req_ids = set()
     sched.finished_req_ids_dict = None
     sched._new_prompt_len_snapshot = {}
-    sched._finished_req_output_token_ids = {}
     sched.num_spec_tokens = 0
     sched.chunk_transfer_adapter = None
     sched._should_transfer_kv_for_request = lambda request_id: kv_transfer

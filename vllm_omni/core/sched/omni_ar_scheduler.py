@@ -117,8 +117,7 @@ def _should_emit_engine_output(
     if stopped or has_control:
         return True
     return not (
-        bool(getattr(model_config, "use_v2_model_runner", False))
-        and bool(getattr(model_config, "async_chunk", False))
+        bool(getattr(model_config, "async_chunk", False))
         and not bool(getattr(model_config, "final_output", False))
         # Only suppress per-step IPC on stages that stream async outputs over a
         # connector (e.g. Talker). Orchestrator-fed stages (e.g. Stage-0 ASR)
@@ -331,7 +330,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         self._init_omni_io_scheduling_state()
         # Snapshot prompt length for each streaming input update
         self._new_prompt_len_snapshot: dict[str, int] = {}
-        self._finished_req_output_token_ids: dict[str, list[int]] = {}
         # Streaming sessions finished because their next prompt extension
         # would exceed max_model_len: request_id -> (client_index, reason).
         # Drained into an explicit FinishReason.ERROR output on the next
@@ -803,8 +801,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         speculative = getattr(config, "speculative_config", None)
         model = getattr(config, "model_config", None)
         if (
-            getattr(self, "use_v2_model_runner", False)
-            and getattr(model, "model_stage", None) == "llm"
+            getattr(model, "model_stage", None) == "llm"
             and any("MiniCPMO45" in arch for arch in (getattr(model, "architectures", None) or ()))
             and getattr(model, "session_mode", None) == "duplex"
             and speculative is not None
@@ -1361,9 +1358,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             else original_max_num_active_reqs
         )
         async_chunk_transport = self._async_chunk_transport_enabled()
-        reserved_running_slots = (
-            self._get_async_chunk_reserved_running_slots() if async_chunk_transport and self.use_v2_model_runner else 0
-        )
+        reserved_running_slots = self._get_async_chunk_reserved_running_slots() if async_chunk_transport else 0
         if reserved_running_slots:
             limit = min(limit, max(0, original_max_num_active_reqs - reserved_running_slots))
         return _SeededIsolationStep(
@@ -2566,7 +2561,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 getattr(model, "model_arch", None) == "MiniCPMO45OmniForConditionalGeneration"
                 and getattr(model, "model_stage", None) == "llm"
                 and getattr(model, "session_mode", "turn") == "turn"
-                and getattr(self, "use_v2_model_runner", False)
                 and not getattr(model, "async_chunk", False)
             )
         return cache
@@ -2873,14 +2867,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             ):
                 self._dtps.register_finished_downstream(request_id)
 
-        if (
-            getattr(self, "num_spec_tokens", 0) > 0
-            and not self.use_v2_model_runner
-            and not self.vllm_config.model_config.async_chunk
-        ):
-            # Worker histories can contain post-stop verifier samples or async
-            # placeholders. Preserve the scheduler's final history before free.
-            self._finished_req_output_token_ids[request_id] = list(request.output_token_ids)
         self._new_prompt_len_snapshot.pop(request_id, None)
         if self.finished_req_ids_dict is not None:
             self.finished_req_ids_dict[request.client_index].add(request_id)

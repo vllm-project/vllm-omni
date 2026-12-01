@@ -198,16 +198,13 @@ def test_decode_rows_are_consumed_one_per_step_in_arrival_order(v2):
     assert payload["embed"]["cached_decode"] is None
 
 
-@pytest.mark.parametrize(("v2", "resumable", "expected"), [(True, True, 3), (False, False, 2), (False, True, 3)])
-def test_v1_and_resumable_requests_keep_the_indexed_cache_path(v2, resumable, expected):
+def test_resumable_requests_keep_the_indexed_cache_path():
     model = _talker()
-    model.vllm_config.model_config.use_v2_model_runner = v2
-    payload: dict = {"embed": {"cached_decode": _rows(1, 2, 3), "decode": None}, "meta": {"resumable": resumable}}
+    payload: dict = {"embed": {"cached_decode": _rows(1, 2, 3), "decode": None}, "meta": {"resumable": True}}
     payload["meta"]["num_processed_tokens"] = 2
-    # Deliberately disagree: resumable requests must retain the model counter,
-    # while ordinary V1 requests use the runner's generation offset.
+    # Deliberately disagree: resumable requests must retain the model counter.
     payload.update(_omni_prompt_len=10, _omni_num_computed_tokens=11)
-    assert _step(model, payload)[0].item() == expected
+    assert _step(model, payload)[0].item() == 3
 
 
 _PROMPT_LEN = 28
@@ -290,17 +287,6 @@ def test_v1_first_speculative_chunk_does_not_replay_consumed_prefill_rows(ordina
         payload.update(_omni_prompt_len=_PROMPT_LEN, _omni_num_computed_tokens=_PROMPT_LEN + frame)
         spoken.append(_step(model, payload)[0].item())
     assert spoken == list(range(11, 14 + ordinary_steps + rows_during_prefill)) + [-1, -2]
-
-
-def test_v1_decode_rejects_negative_generation_offset():
-    model = _talker()
-    model.vllm_config.model_config.use_v2_model_runner = False
-    model.talker_config = Qwen3OmniMoeTalkerConfig(text_config={"hidden_size": _H})
-    payload = _prefilled_v1_payload(model, [_rows(1), _rows(2)])
-    payload.update(_omni_is_prefill=False, _omni_prompt_len=_PROMPT_LEN, _omni_num_computed_tokens=_PROMPT_LEN - 1)
-
-    with pytest.raises(ValueError, match="non-negative generation offset"):
-        model.talker_preprocess(torch.zeros(1, dtype=torch.long), torch.zeros((1, _H)), **payload)
 
 
 def test_make_omni_output_aligns_codes_to_request_spans():

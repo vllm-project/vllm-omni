@@ -38,9 +38,8 @@ def fake_kernels(monkeypatch):
     return kernels
 
 
-def _worker(*, use_v2=True, is_last_pp_rank=True, is_pooling_model=False):
+def _worker(*, is_last_pp_rank=True, is_pooling_model=False):
     return SimpleNamespace(
-        use_v2_model_runner=use_v2,
         model_runner=SimpleNamespace(
             jit_warmup_registry=JitWarmupRegistry(vllm_config=None),
             is_last_pp_rank=is_last_pp_rank,
@@ -58,8 +57,8 @@ def test_registers_kernels_with_v2_runner_registry(fake_kernels):
 
 @pytest.mark.parametrize(
     "kwargs",
-    [{"use_v2": False}, {"is_last_pp_rank": False}, {"is_pooling_model": True}],
-    ids=["v1-runner", "non-last-pp-rank", "pooling-model"],
+    [{"is_last_pp_rank": False}, {"is_pooling_model": True}],
+    ids=["non-last-pp-rank", "pooling-model"],
 )
 def test_skips_runners_that_never_sample_with_mrv2(fake_kernels, kwargs):
     worker = _worker(**kwargs)

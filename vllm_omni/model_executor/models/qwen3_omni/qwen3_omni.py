@@ -1574,35 +1574,11 @@ class Qwen3OmniMoeForConditionalGeneration(
 
         cached_thinker_decode_embeds = embed.get("cached_decode", None)
         thinker_decode_embed = embed.get("decode", None)
-        use_v2_model_runner = getattr(self.vllm_config.model_config, "use_v2_model_runner", False)
-        queue_started = meta.get("decode_span_queue_started", False)
-        queued_decode = use_v2_model_runner or meta.get("decode_span", False) or queue_started
-        resumable = meta.get("resumable", False)
-        if queued_decode and (not resumable or meta.get("decode_span", False)):
-            if not resumable and not use_v2_model_runner and not queue_started:
-                # MRv1's indexed cache retains consumed rows. Convert it to a
-                # pending-only queue once, when the first speculative span
-                # arrives; later chunks must not trim the pending rows again.
-                consumed = payload["_omni_num_computed_tokens"] - payload["_omni_prompt_len"]
-                if consumed < 0:
-                    raise ValueError(f"Talker decode requires a non-negative generation offset, got {consumed}")
-                if cached_thinker_decode_embeds is not None:
-                    cached_thinker_decode_embeds = cached_thinker_decode_embeds[consumed:]
-                update_dict.setdefault("meta", {})["decode_span_queue_started"] = True
+        if not meta.get("resumable", False) or meta.get("decode_span", False):
             return self._next_thinker_decode_text_step(
                 cached_thinker_decode_embeds, thinker_decode_embed, meta, device, update_dict
             )
-        if meta.get("resumable", False):
-            start_index = meta.get("num_processed_tokens", 0)
-        else:
-            # Decode rows start at the first text token the prefill did not
-            # consume, one per generated frame, and rows that arrived during a
-            # chunked prefill are cached first. The row for this position is
-            # therefore the number of frames before it, not the text index.
-            start_index = payload["_omni_num_computed_tokens"] - payload["_omni_prompt_len"]
-            if start_index < 0:
-                raise ValueError(f"Talker decode requires a non-negative generation offset, got {start_index}")
-
+        start_index = meta.get("num_processed_tokens", 0)
         if cached_thinker_decode_embeds is not None and start_index < cached_thinker_decode_embeds.shape[0]:
             cached_thinker_decode_embeds = to_device_nonblocking(cached_thinker_decode_embeds, device)
             thinker_embed = cached_thinker_decode_embeds[start_index]

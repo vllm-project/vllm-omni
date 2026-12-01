@@ -144,7 +144,6 @@ def test_ramp_chunks_are_captured_at_exact_frame_counts(ramp, frames):
 @pytest.mark.parametrize(
     "v2,streaming,model_type",
     [
-        (False, True, "moss_tts_local"),
         (True, False, "moss_tts_local"),
         (True, True, "moss_tts_realtime"),
         (True, True, "moss_tts_local"),
