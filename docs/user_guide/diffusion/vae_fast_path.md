@@ -100,13 +100,18 @@ stages:
       on channels-last activations (144 channels at 1024x1024 on an Intel Arc
       Pro B70: 8.2 instead of 5.1 ms per convolution).
 
+    The tail keeps the level's tolerance and fusions; only its activation layout
+    differs.
+
     On one Arc Pro B70 (bf16, real weights), a Qwen-Image-2.1 VAE decode at the
-    `channels_last` level takes 211.4-211.7 instead of 238.2-238.9 ms at
-    1024x1024 and 498.0 instead of 556.7 ms at 1536x1536 (`lossless`: 237.2-237.7
-    and 544.0 ms). The channels-first tail accounts for 11 and 20 ms of that,
-    and for a higher peak memory: about that of `lossless` (2.9-3.0 instead of
-    2.4 GiB at 1024x1024, 5.8 instead of 4.6 GiB at 1536x1536). The residual
-    fusion accounts for 6 and 14 ms, at no memory cost.
+    `channels_last` level takes 211.4-211.5 instead of 238.1-238.8 ms at
+    1024x1024 and 497.9 instead of 556.5 ms at 1536x1536 (`lossless`:
+    237.2-237.7 and 543.6 ms). Of that, the 2048-channel norm accounts for about
+    10 / 24 ms, the channels-first tail for 11 / 20 ms and the residual fusion for
+    6 / 14 ms. The tail's conversion briefly holds the incoming activation in
+    both layouts. That raises peak memory by one full-resolution 288-channel
+    activation (576 MiB at 1024x1024, 1296 MiB at 1536x1536), to about the
+    `lossless` peak.
 
 ## Cosmos3 encoder
 
