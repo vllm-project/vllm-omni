@@ -268,7 +268,7 @@ class AuKPipeline(nn.Module, SupportAudioInput, SupportAudioOutput, SupportsComp
                 logger.info("AuK DiT: %d block linears run as FP8 GEMMs", count)
             else:
                 logger.warning(
-                    "AuK FP8 quantization needs an Ada or Hopper CUDA device; the DiT stays %s on %s",
+                    "AuK FP8 quantization needs an Ada, Hopper, or SM120 Blackwell CUDA device; the DiT stays %s on %s",
                     self.dtype,
                     self.device,
                 )

@@ -2,10 +2,8 @@
 
 Five fragility patterns to sweep on **every** PR, in both quick and full mode. These are pervasive in the existing codebase (hundreds of pre-existing sites) — so the checks are **diff-scoped**: only lines the PR *adds* count. Whole-repo greps light up every PR with the backlog and are useless.
 
-All commands assume:
-```bash
-BASE="$(git merge-base HEAD origin/main)"
-```
+Use the comparison merge base `BASE_SHA` and candidate head `HEAD_SHA` pinned
+in [Step 1](../SKILL.md#step-1-pin-the-target-and-candidate).
 
 **Severity:** ⚠ for any *new* instance introduced by the diff; ✗ for the acute sub-cases defined per pattern. Acute ✗ findings belong in the report's blocking count.
 
@@ -32,7 +30,7 @@ Raw `dict` + `**kwargs` + lists of param-name strings is **fragile by constructi
 
 ### Detect (diff-scoped)
 ```bash
-git diff ${BASE}...HEAD -- "*.py" | grep "^+[^+]" \
+git diff "${BASE_SHA}...${HEAD_SHA}" -- "*.py" | grep "^+[^+]" \
   | grep -E '\*\*kwargs|kwargs(\.get|\[)|"[a-z_]+"\s+in\s+kwargs'
 ```
 
@@ -68,7 +66,7 @@ The repo backs this with ruff `BLE001` (broad-exception catch); it is currently 
 ### Detect (diff-scoped)
 ```bash
 # Any new broad catch (⚠ baseline):
-git diff ${BASE}...HEAD -- "*.py" | grep "^+[^+]" \
+git diff "${BASE_SHA}...${HEAD_SHA}" -- "*.py" | grep "^+[^+]" \
   | grep -E 'except\s*(Exception|BaseException)?\s*:'
 # Note: this matches only the immediate-colon swallow forms (`except :`,
 # `except Exception:`) — it deliberately excludes specific catches like
@@ -100,10 +98,10 @@ def _extract_mm_output(engine_outputs: Any) -> dict[str, Any]:
 ### Detect (diff-scoped)
 ```bash
 # Any leaking into new signatures:
-git diff ${BASE}...HEAD -- "*.py" | grep "^+[^+]" \
+git diff "${BASE_SHA}...${HEAD_SHA}" -- "*.py" | grep "^+[^+]" \
   | grep -E ':\s*Any\b|->\s*Any\b'
 # SimpleNamespace newly added in tests (the Any-leak source):
-git diff ${BASE}...HEAD -- "tests/" | grep "^+[^+]" | grep "SimpleNamespace"
+git diff "${BASE_SHA}...${HEAD_SHA}" -- "tests/" | grep "^+[^+]" | grep "SimpleNamespace"
 ```
 
 ### Fix
@@ -130,7 +128,7 @@ A `.clone()` of a GPU tensor or a `copy.deepcopy` of a config object inside a pe
 
 ### Detect (diff-scoped)
 ```bash
-git diff ${BASE}...HEAD -- "*.py" | grep "^+[^+]" \
+git diff "${BASE_SHA}...${HEAD_SHA}" -- "*.py" | grep "^+[^+]" \
   | grep -E '\.clone\(\)|\.copy_\(|copy\.deepcopy|deepcopy\('
 ```
 
@@ -162,10 +160,10 @@ vLLM-Omni serves over a single asyncio event loop. Any synchronous blocking work
 ```bash
 # New blocking primitives introduced by the diff — then eyeball whether each
 # sits in an async function on the loop vs a dedicated worker thread:
-git diff ${BASE}...HEAD -- "*.py" | grep "^+[^+]" \
+git diff "${BASE_SHA}...${HEAD_SHA}" -- "*.py" | grep "^+[^+]" \
   | grep -E 'time\.sleep|requests\.(get|post|put|delete)|urllib\.request|urlopen'
 # Lock acquired with an await potentially inside the critical section (manual eyeball):
-git diff ${BASE}...HEAD -- "*.py" | grep "^+[^+]" | grep -E 'async with|\.acquire\(\)'
+git diff "${BASE_SHA}...${HEAD_SHA}" -- "*.py" | grep "^+[^+]" | grep -E 'async with|\.acquire\(\)'
 ```
 Note: blocking inside a **dedicated worker thread is correct** — the repo already does this (`diffusion/model_loader/hub_prefetch.py`, `distributed/omni_connectors/kv_transfer_manager.py`, the `mooncake`/`mori` connectors poll with `time.sleep` on their own threads). The check targets the *event-loop* path only.
 

@@ -387,6 +387,7 @@ class OmniEngineArgs(EngineArgs):
     # model-owned streaming state (codec, decoder, and similar resources).
     duplex_max_sessions: int = 1
     omni_kv_config: dict | None = None
+    dit_load_aware_config: dict[str, Any] | None = None
     quantization_config: Any | None = None
     force_cutlass_fp8: bool | None = None
     diffusion_flashinfer_autotune: bool | None = None
@@ -727,6 +728,7 @@ class OmniEngineArgs(EngineArgs):
             subtalker_sampling_params=self.subtalker_sampling_params,
             silence_ban_frames=self.silence_ban_frames,
             omni_kv_config=self.omni_kv_config,
+            dit_load_aware_config=self.dit_load_aware_config,
             task_type=self.task_type,
             has_sampling_extra_args=self.has_sampling_extra_args,
             sampling_extra_args_keys=tuple(self.sampling_extra_args_keys or ()),
@@ -893,6 +895,7 @@ class OrchestratorArgs:
     vae_stack_tiles: bool = True
     vae_fast_path: str = "lossless"
     vae_encode_fast_path: str = "lossless"
+    vae_spatial_temporal_chunk_size: int | None = None
     enable_multithread_weight_load: bool = True
     enable_broadcast_weight_load: bool = False
     num_weight_load_threads: int = 4
