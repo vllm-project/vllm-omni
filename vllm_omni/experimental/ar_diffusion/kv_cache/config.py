@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from typing import Literal
 
 KV_GATHER_ENV = "VLLM_OMNI_AR_DIFFUSION_KV_GATHER"
 
@@ -29,6 +30,7 @@ class ARDiffusionKVConfig:
     """
 
     enable: bool = False
+    attention_backend: Literal["vllm", "flash_attn_4"] = "vllm"
     # Persistent KV tokens materialized per paged cache block.
     chunk_size: int = 0
     # Resident window in chunks. ``None`` means full attention (no eviction).

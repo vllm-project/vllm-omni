@@ -47,7 +47,7 @@ def methods():
         "logger": Mock(),
     }
     exec(compile(ast.fix_missing_locations(module), str(SOURCE), "exec"), namespace)
-    return type("PipelineMethods", (), {name: namespace[name] for name in selected})
+    return type("PipelineMethods", (), {"_ar_diffusion_kv_state": None, **{name: namespace[name] for name in selected}})
 
 
 @pytest.mark.parametrize("frame", [0, 1, 3, 225])
