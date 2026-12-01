@@ -11,6 +11,7 @@ steps:
           - "h3-npu-perf/*.json"
         env:
           VLLM_TARGET_DEVICE: npu
+          VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "1800"
           H3_PERF_REFERENCE: long-video
           H3_PERF_HEIGHT: "768"
         commands:
@@ -28,6 +29,7 @@ steps:
           - "h3-npu-perf/*.json"
         env:
           VLLM_TARGET_DEVICE: npu
+          VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "1800"
           H3_PERF_REFERENCE: long-video
           H3_PERF_HEIGHT: "480"
         commands:
@@ -45,6 +47,7 @@ steps:
           - "h3-npu-perf/*.json"
         env:
           VLLM_TARGET_DEVICE: npu
+          VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "1800"
           H3_PERF_REFERENCE: long-video
           H3_PERF_HEIGHT: "768"
         commands:
