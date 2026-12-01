@@ -351,7 +351,7 @@ class FlashAttentionBackend(AttentionBackend):
         # npu_attn_varlen opt-in and rebuilds the padding mask itself if the
         # packed contract fails. XPU: forward_xpu only takes the packed path
         # when attn_mask is None, so models must keep constructing it there.
-        return current_omni_platform.is_cuda() or current_omni_platform.is_npu()
+        return current_omni_platform.is_cuda_alike() or current_omni_platform.is_npu()
 
     @classmethod
     def supports_multi_doc_packed_varlen(cls, kv_cache_dtype: str | None = None) -> bool:
@@ -953,14 +953,24 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
 
         if metadata_plan.packing_mode is not PackingMode.NONE:
             self._warn_fa_deterministic_non_dense("packed-varlen")
+            cu_seqlens_q = extra["cu_seqlens_q"]
+            cu_seqlens_k = extra["cu_seqlens_k"]
+            max_seqlen_q = extra["max_seqlen_q"]
+            max_seqlen_k = extra["max_seqlen_k"]
+            packed_padding = attn_metadata.packed_padding if attn_metadata is not None else None
+            if packed_padding is not None and not self.causal and cu_seqlens_q.shape[0] in (2, 3):
+                cu_seqlens_q = cu_seqlens_q[::2].contiguous() if cu_seqlens_q.shape[0] == 3 else cu_seqlens_q
+                cu_seqlens_k = packed_padding.cu_seqlens_k
+                max_seqlen_q = query.shape[1]
+                max_seqlen_k = packed_padding.kv_length
             return self._forward_varlen_packed(
                 query,
                 key,
                 value,
-                cu_seqlens_q=extra["cu_seqlens_q"],
-                cu_seqlens_k=extra["cu_seqlens_k"],
-                max_seqlen_q=extra["max_seqlen_q"],
-                max_seqlen_k=extra["max_seqlen_k"],
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
             )
 
         use_masked_path = False
