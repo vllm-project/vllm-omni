@@ -39,6 +39,9 @@ class DistributedOperator:
     split: Callable[[torch.Tensor], tuple[list[TileTask], GridSpec]]
     exec: Callable[[TileTask], torch.Tensor]
     merge: Callable[[dict[tuple[int, ...], torch.Tensor], GridSpec], torch.Tensor]
+    # Optional local-batch hook (RFC #10537). When set, the executor delegates
+    # the rank-local task list once instead of looping operator.exec per tile.
+    exec_many: Callable[[list[TileTask]], list[tuple[int, torch.Tensor]]] | None = None
 
 
 class DistributedVaeExecutor:
@@ -161,7 +164,12 @@ class DistributedVaeExecutor:
             tid_coord_map = {task.tile_id: task.grid_coord for task in tiletask_list}
             assigned = self._balance_tasks(tiletask_list, pp_size)
             local_tasks = assigned[self.rank] if self.rank < pp_size else []
-            local_results = [(t.tile_id, operator.exec(t)) for t in local_tasks]
+            exec_many = operator.exec_many
+            local_results = (
+                exec_many(local_tasks)
+                if exec_many is not None
+                else [(t.tile_id, operator.exec(t)) for t in local_tasks]
+            )
 
         # 3. compute shape per rank
         global_padding_shape = self._compute_global_padding_shape(local_results, z.ndim, z.device)
