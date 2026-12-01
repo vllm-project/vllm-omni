@@ -720,24 +720,39 @@ and satisfy `0 < tile_min_overlap < tile_size`. Geometry can change decoded
 pixels and does not affect encoder tiling. A grid unsupported by cross-chunk
 scheduling stays on the native decode path.
 
-On eight 910B4-1 NPUs with main b7bbfbd and nightly/CANN 9.2.1, a 30-configuration
-matrix covers sample B=1/2/3/4, multiple chunk/tile grids and tile limits. Two
-independent launches use five warmups and five formal requests per arm: all
-complete Float32 video, stream RGB, plain RGB and independent repeats are
-bit-exact, including signed zero. Native-stack B=1/17 chunks/15 tiles measures
-3.646732 to 3.452430 s (5.328% reduction); unstacked B=1 measures 4.075196 to
-3.640769 s (10.660%). Gains depend on shape: tested unstacked B=2/3/4 cases
-regress by 8.272-11.907%, and six configurations retain native execution.
+Current produced-media evidence uses the complete latent from T2VA with 20 DiT
+steps, seed 1101 and the prompt `Two red balloons float up past a brick building
+at dawn.` On source `b5cc9852776b8019988f0bf9ef672698ff18c1b7`, all decoder
+comparisons use the full `[1,24,87,30,54]` FP32 input and produce 294 frames at
+864×480. The matching historical generation is reused with its original source
+identity; current decoder outputs are new executions.
 
-Under separately frozen INT8 OPT/CANN 9.0.1 with native stack and tile limit
-four, the same repair is approximately unchanged at 480P (2.657499 to
-2.653006 s), but increases 768P latency from 5.000924 to 5.653384 s (+13.0468%)
-because 4/3-tile native groups cannot be combined within the limit. Those
-fixed OPT inputs are already bit-exact before repair. No universal speedup
-or E2E claim follows from these resident Video VAE measurements.
+At matching 256/16 geometry on eight 910B4-1 NPUs with FP16 decoder autocast,
+active tile limits K=2 and K=4 match the native reference in complete FP32 raw
+bytes, RGB, all 18 chunk identities and all 136 tile input/output identities.
+Two independent precision captures per configuration match, including signed
+zero. This lossless claim is limited to the tested model, shape, dtype, P8
+topology and K values; it does not establish arbitrary K or other backends.
 
-See the [complete precision and performance report](../../benchmarks/diffusion/minimax_h3_vae_native_groups.md)
-for software, configuration, mathematical equivalence, the full positive and
-negative matrix, and reproduction. Compare complete saved pre-codec outputs
-with `benchmarks/diffusion/minimax_h3_vae_precision.py`; any differing raw byte
-fails the gate. MP4 codec equivalence is outside this validation.
+Changing `tile_size` or `tile_min_overlap` is lossy. With scheduling off,
+overlap 64→16 at tile 256 reduces resident Video VAE decode from 3.656545 to
+2.072179 seconds (43.329597%), with PSNR 48.053801 dB / SSIM 0.995137.
+Tile 256→192 at overlap 64 reduces it to 3.315529 seconds (9.326176%), with
+PSNR 39.897588 dB / SSIM 0.976664. Metrics use all 294 raw RGB frames; previews
+are separate lossy viewing copies below 10 MB. These are measured-window
+results, not universal quality acceptance, long-term or cross-shape stability.
+K=2/4 take 1.857106/1.869997 seconds in this window; a larger packing limit
+is not guaranteed faster. No cross-chunk stable speedup or E2E gain is claimed.
+
+The old modified-input 30-case and OPT fixture campaigns retain their original
+revisions and runtimes as engineering audits in Git history. They are not
+relabeled as complete T2VA20 produced-media evidence. Current one/two-card
+checks use the same complete input, with native fallback distinguished from
+active packing; they do not prove bit equality across topologies.
+
+See the [current precision and performance report](../../benchmarks/diffusion/minimax_h3_vae_native_groups.md)
+for the measured envelope, runtime, independent geometry results, full-input
+historical replacements, mathematical relation and downloadable reproduction.
+Compare complete saved pre-codec outputs with
+`benchmarks/diffusion/minimax_h3_vae_precision.py`; any differing raw byte fails
+the gate. Lossless media verification and lossy previews are recorded separately.
