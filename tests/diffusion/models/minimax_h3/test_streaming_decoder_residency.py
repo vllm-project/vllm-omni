@@ -93,11 +93,6 @@ def test_streaming_decode_stages_only_decoder(monkeypatch, fail_decode):
 
 @pytest.mark.parametrize("fail_decode", [False, True])
 def test_streaming_decode_releases_stage_cache_after_the_chunks(monkeypatch, fail_decode):
-    # The per-request peak counter resets but keeps the reserved pool, so the
-    # pages this stage frees must go back to the allocator before the method
-    # returns or raises; otherwise the next request starts its peak on top of
-    # them. The stub has no DLO component cache, so on failure nothing else on
-    # the path releases them.
     events = []
     pipeline, _vae, Session = _stub_pipeline(monkeypatch, events)
 
