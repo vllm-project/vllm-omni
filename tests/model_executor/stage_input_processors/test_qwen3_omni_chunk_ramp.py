@@ -116,6 +116,7 @@ def test_finish_without_any_frame_sends_explicit_empty_codes(ramp):
     assert payload.codes.audio.numel() == 0
     assert bool(payload.meta.finished)
 
+
 def test_without_ramp_the_initial_chunk_setting_is_unchanged():
     chunks = _stream(_manager(), 29 + 3)
 
