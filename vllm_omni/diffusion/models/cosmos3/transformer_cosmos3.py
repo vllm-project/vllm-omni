@@ -803,12 +803,15 @@ class Cosmos3CrossAttention(nn.Module):
             self.norm_q = QKRMSNorm(self.head_dim, eps=rms_norm_eps)
             self.norm_k = QKRMSNorm(self.head_dim, eps=rms_norm_eps)
 
+        # GEN already supplies BSND tensors; keep that layout in Ascend flash attention.
+        qkv_layout = "BSND" if current_omni_platform.is_npu() else None
         self.attn = FrameworkAttention(
             num_heads=self.num_heads,
             head_size=self.head_dim,
             causal=False,
             softmax_scale=1.0 / (self.head_dim**0.5),
             num_kv_heads=self.num_kv_heads,
+            qkv_layout=qkv_layout,
         )
         # Multi-control attention operates on one full [control_i, target]
         # sequence at a time. Keep those sequences replicated when Ulysses is
@@ -822,6 +825,7 @@ class Cosmos3CrossAttention(nn.Module):
             num_kv_heads=self.num_kv_heads,
             prefix=f"{prefix}.multi_control_attn",
             skip_sequence_parallel=True,
+            qkv_layout=qkv_layout,
         )
 
     # TODO(follow-up): collapse _forward_local and _forward_sp into a single
@@ -2068,6 +2072,7 @@ class Cosmos3VFMTransformer(nn.Module):
         control_token_sizes: tuple[int, ...] | None = None,
         control_weights: tuple[float, ...] | None = None,
         multiview_layout: Any | None = None,
+        final_multiview_layout: Any | None = None,
     ) -> torch.Tensor:
         """Run the shared GEN stack, including sequence parallelism and cache-dit wrappers.
 
@@ -2099,10 +2104,14 @@ class Cosmos3VFMTransformer(nn.Module):
             if _pp_parallel_active():
                 own_layers = self.gen_layers[self.start_layer : self.end_layer]
                 own_kv = und_kv[self.start_layer : self.end_layer]
+                first_index = self.start_layer
             else:
                 own_layers = self.gen_layers
                 own_kv = und_kv
-            for layer, (k_und, v_und) in zip(own_layers, own_kv, strict=True):
+                first_index = 0
+            for index, (layer, (k_und, v_und)) in enumerate(zip(own_layers, own_kv, strict=True), start=first_index):
+                if final_multiview_layout is not None and index == len(self.gen_layers) - 1:
+                    layer_kwargs["multiview_layout"] = final_multiview_layout
                 hidden_gen = layer(
                     hidden_gen,
                     k_und=k_und,

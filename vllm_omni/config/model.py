@@ -158,6 +158,7 @@ class OmniModelConfig(ModelConfig):
     subtalker_sampling_params: dict[str, Any] | None = None
     silence_ban_frames: int = 0
     omni_kv_config: dict | None = None
+    dit_load_aware_config: dict[str, Any] | None = None
     codec_frame_rate_hz: float | None = None
     task_type: str | None = None
     enable_sleep_mode: bool = False
@@ -169,6 +170,8 @@ class OmniModelConfig(ModelConfig):
     sampling_extra_args_keys: tuple[str, ...] = ()
     requires_full_payload_input: bool = False
     scheduling_metadata_adapter: str | None = None
+    #: Dotted class path for this stage's optional scheduler window policy.
+    scheduler_window_policy: str | None = None
 
     def compile_factors(self) -> CompileFactors:
         """Compile factors for the Omni Model config, used for the compile cache.
@@ -192,7 +195,10 @@ class OmniModelConfig(ModelConfig):
             hashed.omni_kv_config = dict(self.omni_kv_config)
             hashed.omni_kv_config["connector_config"] = connector_hash_factors(self.omni_kv_config["connector_config"])
 
-        return super(OmniModelConfig, hashed).compile_factors()
+        factors = super(OmniModelConfig, hashed).compile_factors()
+        # Window policies run in the scheduler and do not change the model graph.
+        factors.pop("scheduler_window_policy", None)
+        return factors
 
     @property
     def registry(self):
