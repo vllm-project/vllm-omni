@@ -53,7 +53,10 @@ def model(mocker):
 
 def start_probe(model) -> Yue2LifecycleWorkerExtension:
     probe = Yue2LifecycleWorkerExtension()
-    probe.model_runner = SimpleNamespace(get_model=lambda: model)
+    # MRv2 replays FULL graphs through the runner's cudagraph manager and the
+    # probe wraps its run_fullgraph, so the stand-in runner needs one too.
+    manager = SimpleNamespace(run_fullgraph=lambda *args, **kwargs: None)
+    probe.model_runner = SimpleNamespace(get_model=lambda: model, cudagraph_manager=manager)
     assert probe.start_yue2_probe()
     return probe
 
@@ -70,6 +73,7 @@ def probe_for():
     yield start
     for probe in started:
         probe.yue2_graph_patch.stop()
+        probe.yue2_full_graph_patch.stop()
 
 
 def step(model, computed: int, scheduled: int, discard: bool = False, rid: str = "r") -> None:
