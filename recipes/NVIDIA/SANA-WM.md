@@ -198,17 +198,19 @@ SANA-WM supports opt-in `sea_cache` on the Stage-1 DiT. Caching is disabled by
 default; when disabled, output is bit-identical to the uncached path.
 
 On a single RTX 4090 (24 GB, `768x512`, `81` frames, `60` steps,
-`guidance_scale=5.0`, `seed=42`, `TORCH_SDPA`, eager mode). Latency for no cache
-and the default threshold is the mean of 3 alternating runs after warm-up; for
-`0.15` and `0.35` it is the fastest of 6 runs, because the GPU was shared with
-other jobs during that sweep.
+`guidance_scale=5.0`, `seed=42`, `TORCH_SDPA`, eager mode), end-to-end latency
+for no cache and the default `sea_threshold=0.25` is the mean of 3 alternating
+runs after warm-up (stdev 0.008 s and 0.051 s). Quality metrics (PSNR / SSIM /
+LPIPS-Alex) are measured over generated frames `1..80` against the no-cache
+baseline; `0.15` and `0.35` were swept only for deterministic skip-count and
+quality tradeoffs (not timed on an idle GPU).
 
 | Backend | Setting | End-to-end latency | Speedup | Skipped forwards | PSNR (dB) | SSIM | LPIPS (Alex) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | None | — | 44.62 s | 1.00x | 0 / 120 | inf | 1.0000 | 0.0000 |
-| `sea_cache` | `sea_threshold=0.15` | 23.89 s | 1.87x | 58 / 120 | 40.94 | 0.9917 | 0.0059 |
+| `sea_cache` | `sea_threshold=0.15` | — | — | 58 / 120 | 40.94 | 0.9917 | 0.0058 |
 | `sea_cache` | `sea_threshold=0.25` (default) | 19.59 s | 2.28x | 70 / 120 | 36.17 | 0.9831 | 0.0140 |
-| `sea_cache` | `sea_threshold=0.35` | 18.32 s | 2.44x | 74 / 120 | 33.18 | 0.9694 | 0.0203 |
+| `sea_cache` | `sea_threshold=0.35` | — | — | 74 / 120 | 33.18 | 0.9694 | 0.0202 |
 
 Enable SeaCache:
 

@@ -2097,40 +2097,6 @@ class SanaWmTransformer3DModel(nn.Module):
             noisy_frame_mask=noisy_frame_mask,
         )
 
-    def compute_first_block_modulated_input(self, prep: _SanaWmPreparedInputs) -> torch.Tensor:
-        """Compute block-0 norm1 modulated input for step-caching indicators.
-
-        When per-frame modulation is active (frame 0 pinned at t=0 for I2V
-        conditioning) and more than one frame is present, exclude frame 0 so
-        the static conditioning frame does not dilute the relative L1 distance.
-        """
-        block0 = self.blocks[0]
-        hidden_states = prep.hidden_states
-        timestep_modulation = prep.timestep_modulation
-        batch_size, token_count, hidden_size = hidden_states.shape
-
-        if timestep_modulation.ndim > 2:
-            frames, height, width = prep.spatial_shape
-            spatial_tokens = height * width
-            t_per_frame = timestep_modulation.reshape(batch_size, frames, 6, -1)
-            shift_msa, scale_msa, _, _, _, _ = (block0.scale_shift_table[None, None, :, :] + t_per_frame).chunk(
-                6, dim=-2
-            )
-            x_4d = hidden_states.reshape(batch_size, frames, spatial_tokens, hidden_size)
-            modulated = block0.norm1(x_4d, scale_msa, shift_msa)
-            if frames > 1 and prep.noisy_frame_mask is not None:
-                # In standard I2V frame 0 has t=0 and frames 1..F-1 are noisy.
-                # Slice frames 1..F-1 when frame 0 is clean and others are noisy.
-                mask = prep.noisy_frame_mask.reshape(batch_size, frames)
-                if bool(((~mask[:, 0]).all() & mask[:, 1:].any()).item()):
-                    modulated = modulated[:, 1:]
-            return modulated.reshape(batch_size, -1, hidden_size)
-
-        shift_msa, scale_msa, _, _, _, _ = (
-            block0.scale_shift_table[None] + timestep_modulation.reshape(batch_size, 6, -1)
-        ).chunk(6, dim=1)
-        return block0.norm1(hidden_states, scale_msa, shift_msa)
-
     def _run_blocks(self, hidden_states: torch.Tensor, prep: _SanaWmPreparedInputs) -> torch.Tensor:
         for block in self.blocks:
             hidden_states = block(
