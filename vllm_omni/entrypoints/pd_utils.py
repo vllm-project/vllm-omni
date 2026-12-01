@@ -215,7 +215,12 @@ class PDDisaggregationMixin:
             # PD pair exists but the KV plane is carried by omni_kv_config with
             # per-edge connectors (e.g. MooncakeConnector for P->D, SharedMemory
             # for D->DiT): no native kv_transfer_config to validate against.
-            return
+            # Only allow that when omni_kv_config is actually present, so a
+            # misconfigured stage (nothing to fall back to) still surfaces the
+            # validation error instead of being silently skipped.
+            if any(getattr(stg, "omni_kv_config", None) for stg in getattr(self, "stage_configs", []) or []):
+                return
+            raise
 
         p_role = p_cfg.get("kv_role")
         d_role = d_cfg.get("kv_role")
