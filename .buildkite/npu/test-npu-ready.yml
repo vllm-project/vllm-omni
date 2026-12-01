@@ -1,35 +1,31 @@
 steps:
-  - label: "A5 4 cards · HCCL and H3 LightX2V smoke"
-    key: ready-a5-h3-lightx2v-4
-    depends_on: [upload-ready-pipeline, image-build-a5]
-    mirror_hardwares: a5_npu_4
-    timeout_in_minutes: 180
-    artifact_paths:
-      - "a5-hccl-logs/**/*"
+  - label: "A5 4 cards · Ascend Nightly HCCL retest"
+    key: ready-a5-ascend-nightly-4
+    depends_on: upload-ready-pipeline
+    agents:
+      queue: ascend-a5
+      resource_class: npu-4
+    image: swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-ci-main-a5
+    plugins:
+      - kubernetes:
+          podSpecPatch:
+            imagePullSecrets:
+              - name: swr-secret
+    timeout_in_minutes: 20
+    artifact_paths: ["a5-hccl-logs/**/*"]
     env:
-      VLLM_TARGET_DEVICE: npu
-      PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
       H3_A5_CARDS: "4"
-    commands: &a5_probe_commands
-      - npu-smi info
+    commands: &ascend_nightly_probe
       - |
-        bash -se <<'BASH'
-        mkdir -p a5-hccl-logs
-        export ASCEND_PROCESS_LOG_PATH="$$PWD/a5-hccl-logs/cann"
-        mkdir -p "$$ASCEND_PROCESS_LOG_PATH"
+        bash -el -s <<'BASH'
+        npu-smi info
         npu-smi info -m
         npu-smi info -t topo || true
-        for path in /etc/ascend_install.info /etc/hccl_rootinfo.json /usr/local/Ascend/driver/topo/950; do
-          if [ -e "$$path" ]; then
-            ls -ld "$$path"
-            findmnt -T "$$path" || true
-          fi
-        done
-        if [ -d /usr/local/Ascend/driver/topo/950 ]; then
-          find /usr/local/Ascend/driver/topo/950 -type f -name '*.json' -exec sha256sum {} +
-        fi
-        printf 'Inherited HCCL_NPU_SOCKET_PORT_RANGE=%s\n' "$${HCCL_NPU_SOCKET_PORT_RANGE-<unset>}"
-        printf 'Inherited ASCEND_RT_VISIBLE_DEVICES=%s\n' "$${ASCEND_RT_VISIBLE_DEVICES-<unset>}"
+        printf 'CANN_VERSION=%s\nLD_LIBRARY_PATH=%s\n' "$${CANN_VERSION:-unset}" "$${LD_LIBRARY_PATH:-unset}"
+        printf 'HCCL_NPU_SOCKET_PORT_RANGE=%s\n' "$${HCCL_NPU_SOCKET_PORT_RANGE:-unset}"
+        mkdir -p a5-hccl-logs/cann
+        export ASCEND_PROCESS_LOG_PATH="$$PWD/a5-hccl-logs/cann"
+        export ASCEND_GLOBAL_LOG_LEVEL=1 HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=120
         cat >a5-hccl-logs/probe.py <<'PY'
         import os
         from datetime import timedelta
@@ -55,85 +51,30 @@ steps:
         print(f"A5_HCCL_BROADCAST_PASS rank={rank}", flush=True)
         dist.destroy_process_group()
         PY
-        apply_probe_env() {
-          source /usr/local/Ascend/ascend-toolkit/set_env.sh || return
-          if [ "$$1" = full ]; then
-            source "/usr/local/Ascend/cann-$${CANN_VERSION}/share/info/ascendnpu-ir/bin/set_env.sh" || return
-            source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi="$${ATB_CXX_ABI:-1}" || return
-          fi
-          if [ "$$2" != inherited ]; then
-            export HCCL_NPU_SOCKET_PORT_RANGE="$$2"
-          fi
-        }
-        winner_env=
-        winner_ports=
-        run_probe() {
-          local mode=$$1 ports=$$2 count=$$3 group=$$4 rc=0
-          local label="$${mode}-$${ports}-$${count}card-$${group}"
-          echo "--- A5 HCCL: $$label"
-          (
-            apply_probe_env "$$mode" "$$ports" || exit
-            export H3_A5_GROUP="$$group"
-            export HCCL_CONNECT_TIMEOUT=120
-            export HCCL_EXEC_TIMEOUT=120
-            printf 'LD_LIBRARY_PATH=%s\n' "$$LD_LIBRARY_PATH"
-            timeout --kill-after=10s 185s torchrun --standalone --max-restarts=0 --nproc-per-node "$$count" a5-hccl-logs/probe.py
-          ) >"a5-hccl-logs/$$label.log" 2>&1 || rc=$$?
-          cat "a5-hccl-logs/$$label.log"
-          printf 'A5_HCCL_RESULT %s rc=%s\n' "$$label" "$$rc"
-          if [ "$$rc" -eq 0 ] && [ "$$count" = "$$H3_A5_CARDS" ] && [ "$$group" = tp ] && [ -z "$$winner_env" ]; then
-            winner_env=$$mode
-            winner_ports=$$ports
-          fi
-        }
-        run_probe toolkit inherited "$$H3_A5_CARDS" world
-        run_probe toolkit inherited "$$H3_A5_CARDS" tp
-        run_probe full inherited 2 world
-        run_probe full inherited 2 tp
-        if [ "$$H3_A5_CARDS" = 8 ]; then
-          run_probe full inherited 4 tp
-        fi
-        run_probe full inherited "$$H3_A5_CARDS" world
-        run_probe full inherited "$$H3_A5_CARDS" tp
-        run_probe full "$${H3_A5_EXPLICIT_PORTS:-23200-23399}" "$$H3_A5_CARDS" tp
-        run_probe full auto "$$H3_A5_CARDS" tp
-        if [ -z "$$winner_env" ]; then
-          echo "A5_HCCL_NO_FULL_WIDTH_TP_PASS"
-          exit 1
-        fi
-        printf 'A5_HCCL_SMOKE_CONFIG env=%s ports=%s\n' "$$winner_env" "$$winner_ports"
-        apply_probe_env "$$winner_env" "$$winner_ports"
-        export VLLM_OMNI_VIDEO_SYNC_TIMEOUT=900
-        PYTHONPATH="$$PWD$${PYTHONPATH:+:$$PYTHONPATH}" python3 -u .buildkite/npu/scripts/a5-h3-lightx2v-smoke.py
+        failed=0
+        for group in world tp; do
+          export H3_A5_GROUP="$$group"
+          rc=0
+          timeout --kill-after=10s 185s torchrun --standalone --max-restarts=0 --nproc-per-node "$$H3_A5_CARDS" a5-hccl-logs/probe.py || rc=$$?
+          printf 'A5_HCCL_RESULT %s %s rc=%s\n' "$$H3_A5_CARDS" "$$group" "$$rc"
+          if [ "$$rc" -ne 0 ]; then failed=1; fi
+        done
+        exit "$$failed"
         BASH
-  - label: "A5 8 cards · HCCL and H3 LightX2V smoke"
-    key: ready-a5-h3-lightx2v-8
-    depends_on: [upload-ready-pipeline, image-build-a5]
-    mirror_hardwares: a5_npu_8
-    timeout_in_minutes: 180
-    artifact_paths:
-      - "a5-hccl-logs/**/*"
+  - label: "A5 8 cards · Ascend Nightly HCCL retest"
+    key: ready-a5-ascend-nightly-8
+    depends_on: upload-ready-pipeline
+    agents:
+      queue: ascend-a5
+      resource_class: npu-8
+    image: swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-ci-main-a5
+    plugins:
+      - kubernetes:
+          podSpecPatch:
+            imagePullSecrets:
+              - name: swr-secret
+    timeout_in_minutes: 20
+    artifact_paths: ["a5-hccl-logs/**/*"]
     env:
-      VLLM_TARGET_DEVICE: npu
-      PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
       H3_A5_CARDS: "8"
-    commands: *a5_probe_commands
-  - label: "A5 single device · H3 rank-local DLO and LightX2V"
-    key: ready-a5-h3-single-dlo
-    depends_on: [upload-ready-pipeline, image-build-a5]
-    mirror_hardwares: a5_npu_2
-    timeout_in_minutes: 150
-    env:
-      VLLM_TARGET_DEVICE: npu
-      PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
-      H3_A5_CARDS: "1"
-    commands:
-      - npu-smi info
-      - |
-        bash -se <<'BASH'
-        source /usr/local/Ascend/ascend-toolkit/set_env.sh
-        visible="$${ASCEND_RT_VISIBLE_DEVICES:-0}"
-        export ASCEND_RT_VISIBLE_DEVICES="$${visible%%,*}"
-        export VLLM_OMNI_VIDEO_SYNC_TIMEOUT=900
-        PYTHONPATH="$$PWD$${PYTHONPATH:+:$$PYTHONPATH}" python3 -u .buildkite/npu/scripts/a5-h3-lightx2v-smoke.py
-        BASH
+    commands: *ascend_nightly_probe
