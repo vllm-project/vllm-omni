@@ -601,7 +601,7 @@ class DiffusionWorker:
             "Final IR op priority after setting vLLM-Omni overrides: %s", vllm_config.kernel_config.ir_op_priority
         )
         self.vllm_config = vllm_config
-        current_omni_platform.init_diffusion_worker_vllm_config(vllm_config)
+        current_omni_platform.init_diffusion_worker_vllm_config(vllm_config, self.od_config)
 
         # Initialize distributed environment
         with (
@@ -646,7 +646,7 @@ class DiffusionWorker:
             sharing_budget = sharing[1] if sharing else None
             if sharing is not None:
                 # The diffusion loader consumes this rank-local configuration.
-                self.od_config.weight_sharing = sharing[0]
+                setattr(self.od_config, "weight_sharing", sharing[0])
             if (
                 getattr(self.od_config, "diffusion_kv_mode", DiffusionKVCacheMode.DENSE_LEGACY)
                 is DiffusionKVCacheMode.PAGED_SCHEDULER
@@ -729,7 +729,7 @@ class DiffusionWorker:
         if not enabled:
             return nullcontext()
         cache_path = self.__dict__.get("_flashinfer_autotune_cache_file") or _flashinfer_autotune_cache_path(
-            od_config, self.rank
+            cast(OmniDiffusionConfig, od_config), self.rank
         )
         cache_path = self._load_flashinfer_autotune_cache(cache_path)
         seen: set[tuple[str, ...]] = self.__dict__.setdefault("_flashinfer_tuned_signatures", set())
