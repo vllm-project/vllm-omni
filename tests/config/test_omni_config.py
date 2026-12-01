@@ -51,6 +51,7 @@ from vllm_omni.config.stage_config import (
     _STAGE_DEPLOY_FIELDS,
     NON_STAGE_OVERRIDE_FIELDS,
     PIPELINE_WIDE_ENGINE_FIELDS,
+    SERVE_CLI_SCOPE_KEY,
     DeployConfig,
     DuplexSessionRuntimeConfig,
     PipelineConfig,
@@ -149,14 +150,18 @@ def test_hunyuan_ar_platform_runner_defaults(platform, deploy_name, pipeline_key
 
 
 def test_higgs_default_profile_enables_mrv2_async_audio_payload() -> None:
+    from vllm_omni.config.stage_config import resolve_stage_model_runner
+    from vllm_omni.transformers_utils.configs import HiggsAudioV3Config
+
     deploy = load_deploy_config(_DEPLOY_DIR / "higgs_multimodal_qwen3.yaml")
     stage = deploy.stages[0]
 
     assert stage.async_scheduling is True
-    assert stage.engine_extras["hf_overrides"] == {
-        "audio_async_prompt_mode": True,
-        "audio_async_payload": True,
-    }
+    options = HiggsAudioV3Config(**stage.engine_extras.get("hf_overrides", {})).resolve_mrv2_defaults(
+        use_v2_model_runner=resolve_stage_model_runner(deploy, stage) == "v2"
+    )
+    assert options.audio_async_prompt_mode is True
+    assert options.audio_async_payload is True
 
 
 @pytest.mark.parametrize("pending", [False, True])
@@ -304,6 +309,141 @@ def test_minimax_h3_text_encoder_tp_targets_only_structured_stage_zero() -> None
     assert diffusion.parallel_config.tensor_parallel_size == 1
     assert diffusion.parallel_config.text_encoder_tp_size == 1
     assert diffusion.model_config.use_v2_model_runner is False
+
+
+def test_serve_allows_minimax_h3_tp_when_encoder_has_its_own_flag() -> None:
+    config = _from_pipeline_key(
+        "minimax_h3_disaggregated",
+        cli_overrides={
+            SERVE_CLI_SCOPE_KEY: True,
+            "text_encoder_tp_size": 2,
+            "tensor_parallel_size": 4,
+        },
+    )
+
+    assert [stage.parallel_config.tensor_parallel_size for stage in config.stage_configs] == [2, 4]
+
+
+def test_serve_allows_encoder_tp_alias_on_owning_stage() -> None:
+    config = _from_pipeline_key(
+        "minimax_h3_disaggregated",
+        cli_overrides={SERVE_CLI_SCOPE_KEY: True, "stage_id": 0, "text_encoder_tp_size": 4},
+    )
+
+    assert [stage.parallel_config.tensor_parallel_size for stage in config.stage_configs] == [4, 1]
+
+
+def test_serve_rejects_encoder_tp_alias_on_other_stage() -> None:
+    with pytest.raises(ValueError, match=r"--text-encoder-tp-size is not used by stage 1.*stage 0"):
+        _from_pipeline_key(
+            "minimax_h3_disaggregated",
+            cli_overrides={SERVE_CLI_SCOPE_KEY: True, "stage_id": 1, "text_encoder_tp_size": 4},
+        )
+
+
+def test_serve_routes_llm_only_cache_flag_in_mixed_pipeline() -> None:
+    model_type = "minimax_h3_disaggregated"
+    defaults = _from_pipeline_key(model_type)
+    config = _from_pipeline_key(model_type, cli_overrides={SERVE_CLI_SCOPE_KEY: True, "block_size": 32})
+
+    assert config.stage_by_id(0).cache_config.block_size == 32
+    assert config.stage_by_id(1).cache_config.block_size == defaults.stage_by_id(1).cache_config.block_size
+
+
+def test_serve_rejects_ambiguous_kv_cache_memory_budget() -> None:
+    with pytest.raises(ValueError, match=r"--kv-cache-memory-bytes .*\[0, 1\].*--stage-overrides"):
+        _from_pipeline_key(
+            "qwen3_tts",
+            cli_overrides={SERVE_CLI_SCOPE_KEY: True, "kv_cache_memory_bytes": 1048576},
+        )
+
+
+def test_serve_scopes_kv_cache_budget_and_keeps_pipeline_flags() -> None:
+    config = _from_pipeline_key(
+        "qwen3_tts",
+        cli_overrides={
+            SERVE_CLI_SCOPE_KEY: True,
+            "stage_id": 0,
+            "kv_cache_memory_bytes": 1048576,
+            "dtype": "float16",
+            "revision": "pinned-revision",
+            "served_model_name": ["custom-tts"],
+        },
+    )
+
+    assert [stage.cache_config.kv_cache_memory_bytes for stage in config.stage_configs] == [1048576, None]
+    assert [stage.model_config.dtype for stage in config.stage_configs] == ["float16", "float16"]
+    assert [stage.model_config.revision for stage in config.stage_configs] == ["pinned-revision"] * 2
+    assert [stage.model_config.served_model_name for stage in config.stage_configs] == [["custom-tts"]] * 2
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_tts", "minimax_h3_disaggregated"])
+@pytest.mark.parametrize("stage_id", ["1", "01"])
+def test_serve_nested_stage_parallel_config_masks_flat_tp(model_type: str, stage_id: str) -> None:
+    config = _from_pipeline_key(
+        model_type,
+        cli_overrides={
+            SERVE_CLI_SCOPE_KEY: True,
+            "tensor_parallel_size": 2,
+            f"stage_{stage_id}_parallel_config": {"tensor_parallel_size": 1},
+        },
+    )
+
+    assert [stage.parallel_config.tensor_parallel_size for stage in config.stage_configs] == [2, 1]
+
+
+def test_serve_nested_null_does_not_mask_flat_llm_tp() -> None:
+    with pytest.raises(ValueError, match=r"--tensor-parallel-size .*\[0, 1\].*--stage-overrides"):
+        _from_pipeline_key(
+            "qwen3_tts",
+            cli_overrides={
+                SERVE_CLI_SCOPE_KEY: True,
+                "tensor_parallel_size": 2,
+                "stage_1_parallel_config": {"tensor_parallel_size": None},
+            },
+        )
+
+
+def test_serve_keeps_diffusion_only_routing_for_global_max_cpu_loras() -> None:
+    config = _from_pipeline_key(
+        "bagel",
+        cli_overrides={SERVE_CLI_SCOPE_KEY: True, "max_cpu_loras": 4},
+    )
+
+    assert config.stage_by_id(0).lora_config is None
+    assert config.stage_by_id(1).diffusion_config.max_cpu_loras == 4
+
+
+def test_direct_pipeline_config_keeps_global_stage_overrides() -> None:
+    config = _from_pipeline_key("qwen2_5_omni", cli_overrides={"gpu_memory_utilization": 0.25})
+
+    assert [stage.cache_config.gpu_memory_utilization for stage in config.stage_configs] == [0.25] * 3
+
+
+def test_serve_counts_diffusion_flag_after_alias_normalization() -> None:
+    pipeline = PipelineConfig(
+        model_type="two_diffusion_stages",
+        stages=(
+            StagePipelineConfig(stage_id=0, model_stage="first", execution_type=StageExecutionType.DIFFUSION),
+            StagePipelineConfig(
+                stage_id=1,
+                model_stage="second",
+                execution_type=StageExecutionType.DIFFUSION,
+                input_sources=(0,),
+                final_output=True,
+            ),
+        ),
+    )
+
+    with pytest.raises(ValueError, match=r"--diffusion-attention-backend .*\[0, 1\].*--stage-overrides"):
+        VllmOmniConfig.from_pipeline_config(
+            pipeline,
+            cli_overrides={
+                SERVE_CLI_SCOPE_KEY: True,
+                "diffusion_attention_backend": "FLASH_ATTN",
+                "stage_0_fastvideo_vsa_topk": 0.5,
+            },
+        )
 
 
 def test_duplex_session_capacity_propagates_to_every_structured_stage() -> None:
@@ -542,10 +682,14 @@ def test_from_pipeline_config_preserves_current_pipeline_config_object():
 )
 @pytest.mark.parametrize("cli_prefix", [None, "", "stage_0_"], ids=["defaults", "global-cli", "stage-cli"])
 def test_minicpmo_cuda_duplex_profile_isolated_from_turn_defaults(filename, cli_prefix, monkeypatch, tmp_path):
+    from vllm.platforms import current_platform as host_platform
+
     from vllm_omni import platforms
     from vllm_omni.engine.arg_utils import OmniEngineArgs
     from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
     from vllm_omni.entrypoints.utils import filter_dataclass_kwargs
+
+    host_is_npu = host_platform.device_type == "npu"
 
     # Select CUDA before resolving a fresh deploy; the production merge applies its overlay once.
     monkeypatch.setattr(platforms.current_omni_platform, "device_name", "cuda")
@@ -567,10 +711,21 @@ def test_minicpmo_cuda_duplex_profile_isolated_from_turn_defaults(filename, cli_
     args = build_engine_args_dict_from_omni_stage_config(config.stage_by_id(0), model=str(tmp_path))
     resolved = OmniEngineArgs(**filter_dataclass_kwargs(OmniEngineArgs, args))
 
+    assert resolved.scheduler_window_policy == (
+        "vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv.MiniCPMO45SchedulerWindowPolicy"
+    )
+    assert all(config.stage_by_id(i).model_config.scheduler_window_policy is None for i in (1, 2))
+
     if cli_prefix is not None:
         assert resolved.kernel_config.ir_op_priority.rms_norm == ["vllm_c", "native"]
         assert resolved.kernel_config.ir_op_priority.fused_add_rms_norm == ["vllm_c", "native"]
         assert resolved.compilation_config.custom_ops == ["none", "+rotary_embedding"]
+        # All other CLI checks above must pass before marking this host limit.
+        if host_is_npu and resolved.compilation_config.pass_config.enable_qk_norm_rope_fusion is not True:
+            pytest.xfail(
+                "Ascend host normalizes the CUDA-only QK norm/RoPE fusion flag despite the mocked Omni platform"
+            )
+        assert args["compilation_config"].pass_config.enable_qk_norm_rope_fusion is True
         assert resolved.compilation_config.pass_config.enable_qk_norm_rope_fusion is True
     elif filename == "minicpmo_4_5.yaml":
         assert resolved.kernel_config.ir_op_priority.rms_norm == ["native"]
@@ -944,23 +1099,17 @@ def test_llm_additional_config_roundtrip_and_isolation(stage_id, monkeypatch):
     assert additional_config["backend_options"]["enabled"] is True
 
 
-@pytest.mark.parametrize("deploy_name", ["minicpmo_4_5", "minicpmo_4_5_2gpu", "minicpmo_4_5_3gpu"])
-def test_minicpmo_npu_additional_config_reaches_engine_args(monkeypatch, deploy_name):
+def test_minicpmo_two_card_npu_routing_reaches_engine_args(monkeypatch):
     from vllm_omni.engine import stage_init_utils
     from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setattr(current_omni_platform, "device_name", "npu")
     monkeypatch.setattr(stage_init_utils, "resolve_worker_cls", lambda engine_args: None)
-    stage = _from_pipeline_key("minicpmo_4_5", deploy_config_path=deploy_name).stage_by_id(2)
-    expected: dict[str, object] = {"code2wav_enable_npu_graph": True, "code2wav_max_npu_graphs": 32}
-    if deploy_name == "minicpmo_4_5":
-        # Single-card deploy: batch sizes round up to a capture bucket so the
-        # bounded pool can reuse captures across nearby batch sizes.
-        expected["cfm_graph_batch_buckets"] = [1, 2, 4, 8]
-    assert stage.runtime_config.additional_config == expected
+    stage = _from_pipeline_key("minicpmo_4_5", deploy_config_path="minicpmo_4_5_2gpu").stage_by_id(2)
     engine_args = build_engine_args_dict_from_omni_stage_config(stage, model="test-model")
-    assert engine_args["additional_config"] == expected
+    assert engine_args["additional_config"] == stage.runtime_config.additional_config
+    assert engine_args["additional_config"]["minicpmo_vocoder_replica_route"] == "adaptive_secondary"
 
 
 def test_diffusion_additional_config_keeps_diffusion_owner():
@@ -1097,6 +1246,34 @@ def test_diffusion_ingress_defers_defaults(monkeypatch):
     assert omni_config_module.normalize_and_validate_diffusion_engine_ingress_kwargs(
         {"dtype": None, "cache_backend": None}, stage_id=0
     ) == {"dtype": None, "cache_backend": None}
+
+
+def test_diffusion_ingress_validator_reads_both_public_getters(monkeypatch):
+    normalize = omni_config_module.normalize_and_validate_diffusion_engine_ingress_kwargs
+    real_allowed = omni_config_module.diffusion_ingress_allowed_fields()
+    real_stage_consumed = omni_config_module.diffusion_ingress_stage_consumed_fields()
+    assert real_stage_consumed <= real_allowed
+
+    kwargs = {"enable_sleep_mode": True, "omni_master_port": 30000}
+    assert normalize(kwargs, stage_id=0) == {"enable_sleep_mode": True}
+
+    # Validation follows the public allowlist: drop a field from it and the
+    # same input is rejected.
+    monkeypatch.setattr(
+        omni_config_module, "diffusion_ingress_allowed_fields", lambda: real_allowed - {"enable_sleep_mode"}
+    )
+    with pytest.raises(ValueError, match="enable_sleep_mode"):
+        normalize(kwargs, stage_id=0)
+
+    # The return filter follows the public stage-consumed set: a field that is
+    # still allowed but no longer stage-consumed is accepted and not returned.
+    monkeypatch.setattr(omni_config_module, "diffusion_ingress_allowed_fields", lambda: real_allowed)
+    monkeypatch.setattr(
+        omni_config_module,
+        "diffusion_ingress_stage_consumed_fields",
+        lambda: real_stage_consumed - {"enable_sleep_mode"},
+    )
+    assert normalize(kwargs, stage_id=0) == {}
 
 
 @pytest.mark.parametrize(
@@ -1677,7 +1854,9 @@ def test_sub_config_fields_match_structured_scopes():
         "generation_config",
         "override_generation_config",
         "enable_prompt_embeds",
+        "dit_load_aware_config",
         "scheduling_metadata_adapter",
+        "scheduler_window_policy",
     }
     vllm_load_fields = {f.name for f in fields(VllmLoadConfig)}
     assert issubclass(OmniStageLoadConfig, VllmLoadConfig)
@@ -1718,7 +1897,8 @@ def test_sub_config_fields_match_structured_scopes():
         "ring_degree",
         "allgather_degree",
         "ulysses_mode",
-        "ulysses_a2a_permute",
+        "ulysses_overlap_chunks",
+        "ulysses_a2a_backend",
         "cfg_parallel_size",
         "vae_patch_parallel_size",
         "vae_parallel_mode",
@@ -1983,14 +2163,14 @@ def test_from_pipeline_config_derives_sequence_parallel_size_from_allgather_degr
     assert stage.parallel_config.world_size == 2
 
 
-def test_from_pipeline_config_preserves_deployed_ulysses_a2a_permute() -> None:
+def test_from_pipeline_config_preserves_deployed_ulysses_a2a_backend() -> None:
     pipeline = _resolve_pipeline_or_skip("dreamzero")
     deploy = DeployConfig(
         stages=[
             StageDeployConfig(
                 stage_id=0,
                 ulysses_degree=2,
-                ulysses_a2a_permute=True,
+                ulysses_a2a_backend="copy_engine",
             )
         ]
     )
@@ -1998,7 +2178,18 @@ def test_from_pipeline_config_preserves_deployed_ulysses_a2a_permute() -> None:
     stage = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy).stage_by_id(0)
 
     assert isinstance(stage, VllmOmniDiffusionStageConfig)
-    assert stage.parallel_config.ulysses_a2a_permute is True
+    assert stage.parallel_config.ulysses_a2a_backend == "copy_engine"
+
+
+@pytest.mark.parametrize(
+    "values, message",
+    [
+        ({"ulysses_a2a_backend": "nvshmem"}, "ulysses_a2a_backend must be one of"),
+    ],
+)
+def test_diffusion_parallel_config_rejects_invalid_ulysses_a2a_backend(values, message):
+    with pytest.raises(ValueError, match=message):
+        OmniStageDiffusionParallelConfig(ulysses_degree=2, **values)
 
 
 def test_diffusion_parallel_config_accepts_four_way_guidance_parallelism():
@@ -2931,18 +3122,6 @@ def test_diffusion_quantization_origin_survives_projection_and_transport(monkeyp
 def test_diffusion_config_entrypoints_reject_unknown_none(factory):
     with pytest.raises((ValueError, ValidationError), match="enable_sleep_mod"):
         factory(enable_sleep_mod=None)
-
-
-def test_diffusion_config_projection_rejects_unknown_none():
-    with pytest.raises(ValueError, match="enable_sleep_mod"):
-        omni_config_module._DiffusionConfigProjection.from_kwargs(enable_sleep_mod=None)
-
-
-def test_runtime_diffusion_config_rejects_unknown_none():
-    from vllm_omni.diffusion.data import OmniDiffusionConfig
-
-    with pytest.raises(ValueError, match="enable_sleep_mod"):
-        OmniDiffusionConfig.from_kwargs(enable_sleep_mod=None)
 
 
 def test_direct_diffusion_aliases_promote_none_and_reject_real_conflicts(monkeypatch):

@@ -48,6 +48,7 @@ file together with the task reference.
 | Task | Skill |
 |------|-------|
 | New thinker/talker/code2wav omni model | `add-omni-model` |
+| New full-duplex speech or multimodal model | `add-fullduplex-model` |
 | Omni latency, throughput, streaming smoothness, or GPU-count optimization | `omni-perf-opt` |
 | New diffusion model / productionizing one | `add-diffusion-model`, `production-add-diffusion-model` |
 | Diffusion performance | `diffusion-perf-opt` |
@@ -55,7 +56,7 @@ file together with the task reference.
 | Quantization | `quantization` |
 | Writing or running tests, CI wiring | `vllm-omni-test` |
 | Recipes under `recipes/` | `add-recipe` |
-| Self-check before opening a PR | `precheck-pr` |
+| Author checks and independent pre-submission scoring for AI-authored PRs | `precheck-pr` |
 | Reviewing a PR | `review-pr` |
 | NPU model runner upgrade | `vllm-omni-npu-model-runner-upgrade` |
 
