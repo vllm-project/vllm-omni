@@ -392,3 +392,30 @@ def test_transformerless_adoption_keeps_the_encoder_streaming():
     assert resolved.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
     assert resolved.components == frozenset({TEXT_ENCODER_COMPONENT})
     assert resolved.uses_allgather(TEXT_ENCODER_COMPONENT)
+
+
+def test_file_backed_cold_start_keeps_the_full_partition(monkeypatch):
+    """The file-backed switch mmaps the checkpoint, so it fetches the whole partition.
+
+    Scoping the download to the lifecycle would remove the backing store the
+    mmap plan reads even when a component is excluded from loading.
+    """
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+
+    calls = []
+
+    def fake_download(**kwargs):
+        calls.append(list(kwargs["allow_patterns"]))
+        return "/downloaded/root"
+
+    monkeypatch.setattr(pipeline_module, "download_weights_from_hf_specific", fake_download)
+    pipeline_module._resolve_minimax_h3_model_root(
+        "MiniMaxAI/MiniMax-H3",
+        None,
+        "fl2va",
+        load_text_encoder=False,
+        load_transformer=False,
+        load_vae=False,
+        file_backed=True,
+    )
+    assert calls == [list(pipeline_module.MINIMAX_H3_TASK_DOWNLOAD_PATTERNS["fl2va"])]

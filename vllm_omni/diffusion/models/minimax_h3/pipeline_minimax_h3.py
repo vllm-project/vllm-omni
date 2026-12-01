@@ -303,13 +303,54 @@ def _minimax_h3_partition_for_task(
     return resolve_minimax_h3_partition(model or "", task_type, auto_partition="combined")
 
 
+def _minimax_h3_lifecycle_download_patterns(
+    partition: str,
+    *,
+    load_transformer: bool,
+    load_vae: bool,
+    load_text_encoder: bool,
+) -> list[str]:
+    """The checkpoint files a non-file-backed lifecycle configuration reads.
+
+    ``model_index.json`` is always fetched because the pipeline validates the
+    partition contract from it before any weight is read.
+    """
+    main = "Ref2VA" if partition == "ref2va" else "FL2VA"
+    allow_patterns = [f"{main}/model_index.json"]
+    if partition == "combined":
+        allow_patterns.append("Ref2VA/model_index.json")
+    if load_transformer:
+        allow_patterns.append(f"{main}/transformer/**")
+        if partition == "combined":
+            allow_patterns.append("Ref2VA/transformer/**")
+    if load_vae:
+        allow_patterns += [
+            f"{main}/video_vae/**",
+            f"{main}/audio_vae/**",
+            f"{main}/vae_decoder_nvfp4/**",
+            f"{main}/vae_decoder_nvfp4_fast/**",
+        ]
+    if load_text_encoder:
+        allow_patterns += [f"{main}/text_encoder/**", f"{main}/tokenizer/**", f"{main}/processor/**"]
+    return allow_patterns
+
+
 def _resolve_minimax_h3_model_root(
     model: str,
     revision: str | None,
     partition: str,
     *,
     load_text_encoder: bool,
+    load_transformer: bool = True,
+    load_vae: bool = True,
+    file_backed: bool = False,
 ) -> Path:
+    """Resolve the checkpoint root, fetching only what the lifecycle loads.
+
+    The file-backed route mmaps the checkpoint as its weight source, so it
+    keeps fetching the full partition regardless of the lifecycle switches;
+    every other configuration scopes the download to the selected components.
+    """
     path = Path(model)
     if path.is_dir():
         if path.name in {"FL2VA", "Ref2VA"}:
@@ -319,17 +360,24 @@ def _resolve_minimax_h3_model_root(
         from vllm_omni.model_executor.models.minimax_h3.checkpoint import minimax_h3_transformer_subfolder
 
         component = minimax_h3_transformer_subfolder(model=model, revision=revision)
-        allow_patterns = ["modular_model_index.json", "fastvideo_inference.json", "provenance.json", f"{component}/**"]
-        if component == "transformer_ref":
-            allow_patterns += ["vae_decoder_nvfp4/**", "vae_decoder_nvfp4_fast/**"]
-        if load_text_encoder:
+        allow_patterns = ["modular_model_index.json", "fastvideo_inference.json", "provenance.json"]
+        if load_transformer or file_backed:
+            allow_patterns.append(f"{component}/**")
+            if component == "transformer_ref":
+                allow_patterns += ["vae_decoder_nvfp4/**", "vae_decoder_nvfp4_fast/**"]
+        if load_text_encoder or file_backed:
             allow_patterns += ["text_encoder/**", "tokenizer/**", "processor/**"]
-    elif load_text_encoder:
+    elif file_backed:
         allow_patterns = (
             MINIMAX_H3_DOWNLOAD_PATTERNS if partition == "combined" else MINIMAX_H3_TASK_DOWNLOAD_PATTERNS[partition]
         )
     else:
-        allow_patterns = MINIMAX_H3_DIFFUSION_DOWNLOAD_PATTERNS[partition]
+        allow_patterns = _minimax_h3_lifecycle_download_patterns(
+            partition,
+            load_transformer=load_transformer,
+            load_vae=load_vae,
+            load_text_encoder=load_text_encoder,
+        )
     return Path(
         download_weights_from_hf_specific(
             model_name_or_path=model,
@@ -1324,6 +1372,9 @@ class MiniMaxH3Pipeline(
             od_config.revision,
             self.partition,
             load_text_encoder=self.load_text_encoder,
+            load_transformer=self.load_transformer,
+            load_vae=self.load_vae_decoder,
+            file_backed=file_backed,
         )
         if modular:
             model_path = model_root

@@ -951,13 +951,12 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     if expect_encoder:
         expected_prefixes.append("text_encoder.")
     assert [source.prefix for source in pipeline.weights_sources] == expected_prefixes
-    expected_patterns = pipeline_module.MINIMAX_H3_DIFFUSION_DOWNLOAD_PATTERNS[expected_partition]
-    if expect_encoder:
-        expected_patterns = (
-            pipeline_module.MINIMAX_H3_DOWNLOAD_PATTERNS
-            if expected_partition == "combined"
-            else pipeline_module.MINIMAX_H3_TASK_DOWNLOAD_PATTERNS[expected_partition]
-        )
+    expected_patterns = pipeline_module._minimax_h3_lifecycle_download_patterns(
+        expected_partition,
+        load_transformer=True,
+        load_vae=True,
+        load_text_encoder=expect_encoder,
+    )
     assert download_calls == [
         {
             "model_name_or_path": "MiniMaxAI/MiniMax-H3",
@@ -4756,3 +4755,68 @@ def test_resolve_model_loaded_rejects_unknown_components():
 def test_resolve_model_loaded_rejects_non_boolean_values():
     with pytest.raises(TypeError, match="model_loaded.vae_decoder must be a bool"):
         pipeline_minimax_h3._resolve_model_loaded({"vae_decoder": 0})
+
+
+def _record_model_root_downloads(monkeypatch) -> list[list[str]]:
+    calls: list[list[str]] = []
+
+    def fake_download(**kwargs):
+        calls.append(list(kwargs["allow_patterns"]))
+        return "/downloaded/root"
+
+    monkeypatch.setattr(pipeline_minimax_h3, "download_weights_from_hf_specific", fake_download)
+    return calls
+
+
+def test_cold_start_scopes_the_download_to_the_lifecycle_components(monkeypatch):
+    """A stage that loads one component must not fetch the others from the Hub."""
+    calls = _record_model_root_downloads(monkeypatch)
+    root = pipeline_minimax_h3._resolve_minimax_h3_model_root(
+        "MiniMaxAI/MiniMax-H3",
+        None,
+        "fl2va",
+        load_text_encoder=False,
+        load_transformer=False,
+        load_vae=False,
+    )
+    assert str(root) == "/downloaded/root"
+    assert calls == [["FL2VA/model_index.json"]]
+
+
+def test_standalone_encoder_cold_start_skips_the_dit_and_vae_files(monkeypatch):
+    calls = _record_model_root_downloads(monkeypatch)
+    pipeline_minimax_h3._resolve_minimax_h3_model_root(
+        "MiniMaxAI/MiniMax-H3",
+        None,
+        "fl2va",
+        load_text_encoder=True,
+        load_transformer=False,
+        load_vae=False,
+    )
+    patterns = calls[0]
+    assert "FL2VA/model_index.json" in patterns
+    assert "FL2VA/text_encoder/**" in patterns
+    assert "FL2VA/tokenizer/**" in patterns
+    assert "FL2VA/processor/**" in patterns
+    assert not any("transformer/" in pattern for pattern in patterns)
+    assert not any("vae" in pattern for pattern in patterns)
+
+
+def test_default_lifecycle_still_downloads_every_component(monkeypatch):
+    calls = _record_model_root_downloads(monkeypatch)
+    pipeline_minimax_h3._resolve_minimax_h3_model_root(
+        "MiniMaxAI/MiniMax-H3",
+        None,
+        "fl2va",
+        load_text_encoder=True,
+    )
+    patterns = calls[0]
+    assert {
+        "FL2VA/model_index.json",
+        "FL2VA/transformer/**",
+        "FL2VA/video_vae/**",
+        "FL2VA/audio_vae/**",
+        "FL2VA/text_encoder/**",
+        "FL2VA/tokenizer/**",
+        "FL2VA/processor/**",
+    } <= set(patterns)
