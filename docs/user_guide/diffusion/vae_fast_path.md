@@ -104,11 +104,11 @@ stages:
     differs.
 
     On one Arc Pro B70 (bf16, real weights), a Qwen-Image-2.1 VAE decode at the
-    `channels_last` level takes 211.4-211.5 instead of 238.1-238.8 ms at
-    1024x1024 and 497.9 instead of 556.5 ms at 1536x1536 (`lossless`:
-    237.2-237.7 and 543.6 ms). Measured by disabling each XPU change in turn,
-    the wider norm (the 1152-channel stages) accounts for about 10 / 23 ms, the
-    channels-first tail for 11 / 20 ms and the residual fusion for 6 / 14 ms.
+    `channels_last` level takes 211.5-211.7 instead of 238.1-238.8 ms at
+    1024x1024 and 497.6 instead of 556.5 ms at 1536x1536 (`lossless`:
+    237.3-237.8 and 543.3 ms). Measured by disabling each XPU change in turn,
+    the wider norm (the 1152-channel stages) accounts for about 10 / 24 ms, the
+    channels-first tail for 11 / 21 ms and the residual fusion for 6 / 15 ms.
     The tail's conversion briefly holds the incoming activation in both
     layouts. That raises peak memory by one full-resolution 288-channel
     activation (576 MiB at 1024x1024, 1296 MiB at 1536x1536), to about the
