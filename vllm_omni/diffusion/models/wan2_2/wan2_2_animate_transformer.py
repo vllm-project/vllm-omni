@@ -13,9 +13,10 @@ of ``Wan-AI/Wan2.2-Animate-2-14B-Diffusers`` (``IncontextAttentionBlock`` with
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
@@ -331,7 +332,7 @@ class WanAnimate2Block(nn.Module):
         cross_attn_norm: bool = True,
         use_img_emb: bool = True,
         refer_stride: int = 1,
-        log_scale: float = -1.3,
+        log_scale: float = 0.0,
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
@@ -617,6 +618,8 @@ class WanAnimate2MLPProj(nn.Module):
 
 
 class WanAnimate2Transformer3DModel(nn.Module):
+    _layerwise_offload_blocks_attrs: ClassVar[list[str]] = ["blocks"]
+
     """Wan-Animate-2 DiT compatible with Wan-AI/Wan2.2-Animate-2-14B-Diffusers."""
 
     def __init__(
@@ -641,7 +644,7 @@ class WanAnimate2Transformer3DModel(nn.Module):
         refer_offset_h: int = 0,
         refer_offset_w: int = -1,
         refer_stride: int = 1,
-        log_scale: float = -1.3,
+        log_scale: float = 0.0,
         slg_layer_idx: int = 9,
     ) -> None:
         super().__init__()
@@ -878,3 +881,12 @@ class WanAnimate2Transformer3DModel(nn.Module):
         x = x[:, : f * h * w].view(b, f, h, w, pt, ph, pw, self.out_dim)
         x = x.permute(0, 7, 1, 4, 2, 5, 3, 6).contiguous()
         return x.view(b, self.out_dim, f * pt, h * ph, w * pw)
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        params = dict(self.named_parameters())
+        loaded: set[str] = set()
+        for name, tensor in weights:
+            if name in params:
+                params[name].data.copy_(tensor.to(dtype=params[name].dtype))
+                loaded.add(name)
+        return loaded
