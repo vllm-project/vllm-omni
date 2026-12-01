@@ -22,6 +22,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
 )
 from vllm_omni.diffusion.attention.block_selection.abstract import BlockSelection
 from vllm_omni.diffusion.attention.capabilities import CompilationMode
+from vllm_omni.diffusion.attention.contracts import MethodCapabilities
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
@@ -301,6 +302,7 @@ class FlashInferSparseAdapter(BlockSparseAdapter):
 
 
 class FlashInferAttentionBackend(AttentionBackend):
+    strategy_capabilities = MethodCapabilities(local_execution=True, plain_dense_only=True)
     accept_output_buffer: bool = True
     supports_prefix_kv_slicing: bool = True
 

@@ -27,6 +27,7 @@ from vllm_omni.diffusion.attention.capabilities import (
     PackingMode,
     ParallelStrategy,
 )
+from vllm_omni.diffusion.attention.contracts import MethodCapabilities
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
@@ -429,11 +430,12 @@ class TrtllmSparseAdapter(BlockSparseAdapter):
 
 
 class TrtllmAttentionBackend(AttentionBackend):
+    strategy_capabilities = MethodCapabilities(local_execution=True, plain_dense_only=True)
+    accept_output_buffer: bool = True
+
     @classmethod
     def get_block_sparse_adapter(cls) -> type[TrtllmSparseAdapter]:
         return TrtllmSparseAdapter
-
-    accept_output_buffer: bool = True
 
     @classmethod
     def resolve_capabilities(cls, context: ExecutionContext) -> ExecutionPathResult:
