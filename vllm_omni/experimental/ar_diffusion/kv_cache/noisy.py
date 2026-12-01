@@ -688,15 +688,33 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
     def distribute_external_sink(
         self, req: str, *, rank: int, source: int, readers: Sequence[int], tokens: int, pp_group: Any
     ) -> None:
-        """Send this layer group's dense clean pages once, before the tail is admitted."""
+        """Distribute the clean pages once, with all PP ranks participating."""
         peers = tuple(reader for reader in readers if reader != source)
         if not peers:
             return
+        if pp_group is None:
+            raise RuntimeError("Noisy KV external sink distribution requires a pipeline group")
         cache = self.cache
         pool = cache.pool
-        sinks = cache._external_sinks
+        captured = cache._external_sinks.get(req, {})
+        valid = 0 < tokens <= cache.spec.max_external_sink_tokens
         if rank == source:
-            pages = [sinks[req][layer] for layer in range(pool.num_layers)]
+            valid = (
+                valid
+                and len(captured) == pool.num_layers
+                and all(tensor.shape[0] == tokens for page in captured.values() for tensor in page)
+            )
+        else:
+            valid = valid and rank in peers
+
+        # Agree on geometry before any rank posts a potentially unmatched receive.
+        bounds = torch.tensor([tokens, -tokens, int(valid)], dtype=torch.int64, device="cpu")
+        dist.all_reduce(bounds, op=dist.ReduceOp.MIN, group=pp_group.cpu_group)
+        min_tokens, neg_max_tokens, all_valid = bounds.tolist()
+        if not all_valid or min_tokens != -neg_max_tokens:
+            raise ValueError("Noisy KV external sink pages and token counts must agree across pipeline ranks")
+        if rank == source:
+            pages = [captured[layer] for layer in range(pool.num_layers)]
             ops = [
                 dist.P2POp(dist.isend, tensor, _global_rank(pp_group, peer), _pg_for_tensor(pp_group, tensor))
                 for peer in peers
@@ -704,10 +722,6 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
                 for tensor in page
             ]
         else:
-            if rank not in peers:
-                raise ValueError(f"Rank {rank} is not a reader of this clean sink")
-            if not 0 < tokens <= cache.spec.max_external_sink_tokens:
-                raise ValueError("Noisy KV sink token count exceeds the configured geometry")
             reference = pool.k_pools[0]
             shape = (tokens, cache.spec.num_kv_heads, cache.spec.head_size)
             pages = [(reference.new_empty(shape), reference.new_empty(shape)) for _ in range(pool.num_layers)]
@@ -824,6 +838,9 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
             self.cache.pool.release(key)
         self._plans.pop(req, None)
         self._chunk_tokens.pop(req, None)
+        if retain is not None and not retain:
+            # Bootstrap phase boundaries use finish_request and keep the transform.
+            self._sink_key_transforms.pop(req, None)
         self._last_use_global.pop(req, None)
         self._local_tasks.pop(req, None)
         self._completion_global.pop(req, None)
@@ -957,7 +974,7 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
             plan = self._plans[req]
             srcs = plan.sources(task, self._rank)
             write_key = _version_key(req, task)
-            transform = self._sink_key_transforms.get(req)
+            transform = self._sink_key_transforms.get(req) if plan.schedule.same_step_has_sink else None
             sink_cell = (0, plan.schedule.num_denoise_steps, task[2]) if transform is not None else None
             blocks: list[int] = []
             for src in srcs:

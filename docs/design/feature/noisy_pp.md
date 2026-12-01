@@ -98,7 +98,8 @@ speedup SLA. DreamZero / LingBot paged-session defaults must not regress.
 
 `cell_schedule` (request `extra_args`) must match the deployment topology:
 `S=1` → Self-Forcing, `S=D+1` → Latest-KV, `S=D` → Same-Step. CausVidWan
-derives the default from the topology and rejects a mismatched explicit choice.
+defaults to `self_forcing` for `S=1` and `latest_kv` for `S>1`. Pass
+`cell_schedule: same_step` explicitly to select Same-Step.
 An optional session keeps the required history across generations
 ([Realtime AR-Diffusion sessions](realtime_ar_diffusion.md)).
 

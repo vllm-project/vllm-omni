@@ -31,6 +31,7 @@ from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import (
     get_wan22_post_process_func as get_wan22_post_process_func,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import ARDiffusionNoisyKVSpec, NoisyKVState
+from vllm_omni.experimental.ar_diffusion.request_binding import kv_request_binding
 
 from .sampler import WAN21_1_3B, WAN21_14B, WAN22_5B, WanFourStepSampler
 
@@ -299,17 +300,17 @@ class PhysisWanPipeline(CausVidWanPipeline):
 
     def forward(self, req):
         ctx = self._execution_context()
-        kv = self._noisy_kv
-        if kv is None:
-            raise RuntimeError("Physis Wan requires runner-owned Noisy KV for the clean sink")
-        _, pp = resolve_pp_rank_and_group()
+        kv = ctx.kv
+        if not isinstance(kv, NoisyKVState):
+            raise RuntimeError("Physis Wan requires NoisyKVState for the clean sink")
+        pp = ctx.spec.pp_group
         param = next(self.transformer.parameters())
         device, dtype = param.device, torch.bfloat16
         outputs = []
         for item in _as_request_list(req):
             plan, extra, _ = self._plan_for(item)
             seed = int(extra.get("seed", item.sampling_params.seed or 0))
-            request_id = str(item.request_id)
+            request_id = kv_request_binding(item).owner
             prompt = self._encode_prompt(self._prompt_text(item.prompt), device, dtype)
             tf = self.transformer
             tf.prepare_cell(prompt)
@@ -323,19 +324,23 @@ class PhysisWanPipeline(CausVidWanPipeline):
                 latent = sampler.advance(latent, prediction, step=step, seed=seed, chunk=0)
             sink_latent = latent
             timing.mark(0)
-            self._prepare_clean_sink(request_id, latent, pp=pp, kv=kv)
-            ctx.enqueue(request_id, plan, chunk_tokens=self.block_size)
-            adapter = PhysisWanCell(
-                tf,
-                sampler=sampler,
-                prompt_embeds=prompt,
-                latent_shape=self.latent_shape,
-                seed=seed,
-                device=device,
-                dtype=dtype,
-                on_finished=timing.mark,
-            )
-            run_cell_pipeline(ctx=ctx, members={request_id: adapter})
+            try:
+                self._prepare_clean_sink(request_id, latent, pp=pp, kv=kv)
+                ctx.enqueue(request_id, plan, chunk_tokens=self.block_size)
+                adapter = PhysisWanCell(
+                    tf,
+                    sampler=sampler,
+                    prompt_embeds=prompt,
+                    latent_shape=self.latent_shape,
+                    seed=seed,
+                    device=device,
+                    dtype=dtype,
+                    on_finished=timing.mark,
+                )
+                run_cell_pipeline(ctx=ctx, members={request_id: adapter})
+            except Exception:
+                ctx.drop(request_id)
+                raise
             finished = self._gather_finished(adapter.finished, pp)
             durations = timing.durations(pp)
             if self.pp_rank == 0:

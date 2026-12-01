@@ -486,6 +486,13 @@ def _check_physis_sink_distribution(rank, pp):
     pipeline._prepare_clean_sink("A", latent, pp=pp, kv=state)
     assert pipeline.transformer.seen == (list(range(2 * group, 2 * group + 2)) if rank >= groups else [])
     assert pipeline.transformer.capture_sink is None
+    readers = (group, group + groups)
+    source = readers[-1]
+    # All ranks reject mismatched receiver geometry before posting a KV receive.
+    with pytest.raises(ValueError, match="agree across pipeline ranks"):
+        state.distribute_external_sink(
+            "A", rank=rank, source=source, readers=readers, tokens=2 if rank == 0 else 3, pp_group=pp
+        )
     plan = build_cell_plan(
         CellSchedule(
             chunks=1,

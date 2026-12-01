@@ -193,3 +193,61 @@ def test_physis_plan_has_only_noisy_steps_and_matching_step_history(groups):
             assert [source.version for source in plan.sources(task, rank)] == [
                 (previous, step, block) for previous in range(max(0, chunk - 18), chunk)
             ]
+
+
+@pytest.mark.parametrize("fail_at", ["capture", "adapter"])
+def test_physis_wan_releases_external_sink_before_tail_on_failure(monkeypatch, fail_at):
+    from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_executor import (
+        ARDiffusionCellContext,
+        CellRunSpec,
+        CellTopology,
+    )
+    from vllm_omni.diffusion.models.physis.wan import pipeline_physis_wan as wan
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import ARDiffusionNoisyKVSpec, NoisyKVCache, NoisyKVState
+
+    class Transformer(torch.nn.Linear):
+        num_layers = local_num_layers = 1
+
+        def prepare_cell(self, _prompt):
+            pass
+
+    pipeline = wan.PhysisWanPipeline.__new__(wan.PhysisWanPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.transformer = Transformer(1, 1)
+    pipeline.profile = wan.WAN21_1_3B
+    pipeline.latent_shape = (1, 1, 1, 1, 1)
+    pipeline.block_size, pipeline.default_chunks = 1, 2
+    pipeline.step_replicas, pipeline.layer_groups = 4, 1
+    spec = ARDiffusionNoisyKVSpec(1, 1, 1, 1, 1, 18, max_external_sink_tokens=3)
+    cache = NoisyKVCache(
+        spec, dtype=torch.float32, device=torch.device("cpu"), layer_groups=1, max_batch_size=1, step_replicas=4
+    )
+    state = NoisyKVState(cache)
+    ctx = ARDiffusionCellContext(CellRunSpec(CellTopology(4, 1)), state)
+    pipeline._chunk_ctx = ctx
+    monkeypatch.setattr(pipeline, "_encode_prompt", lambda *_: torch.zeros(1, 1, 1))
+    monkeypatch.setattr(pipeline, "_sink_forward", lambda latent, *_, **__: torch.zeros_like(latent))
+    page = torch.zeros(3, 1, 1)
+
+    def capture(owner, _latent, *, pp, kv):
+        assert (owner, pp, kv) == ("session", None, state)
+        kv.store_external_sink(owner, 0, page, page)
+        if fail_at == "capture":
+            raise RuntimeError("injected sink capture failure")
+
+    def create_adapter(*args, **kwargs):
+        raise RuntimeError("injected sink adapter failure")
+
+    monkeypatch.setattr(pipeline, "_prepare_clean_sink", capture)
+    monkeypatch.setattr(wan, "PhysisWanCell", create_adapter)
+    request = OmniDiffusionRequest(
+        prompt="x",
+        request_id="request",
+        sampling_params=OmniDiffusionSamplingParams(num_frames=13, seed=0, extra_args={"session_id": "session"}),
+    )
+    with pytest.raises(RuntimeError, match=f"injected sink {fail_at} failure"):
+        pipeline.forward(request)
+
+    assert not ctx.pending
+    state.store_external_sink("next", 0, page, page)

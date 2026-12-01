@@ -36,6 +36,7 @@ def _cache(**kwargs) -> NoisyKVCache:
         max_chunk_tokens=kwargs.get("max_chunk_tokens", 4),
         max_history_chunks=6,
         max_external_sink_tokens=kwargs.get("max_external_sink_tokens", 0),
+        materialize_sink_key=kwargs.get("materialize_sink_key", False),
     )
     return NoisyKVCache(
         spec,
@@ -141,6 +142,27 @@ def test_external_sink_validates_local_layer_and_geometry():
     with pytest.raises(ValueError, match="pool dtype and device"):
         state.store_external_sink("A", 2, key.double(), key.double())
     state.store_external_sink("A", 2, key, key)
+
+
+def test_distributed_external_sink_requires_pipeline_group():
+    state = NoisyKVState(_cache(max_external_sink_tokens=12))
+    with pytest.raises(RuntimeError, match="requires a pipeline group"):
+        state.distribute_external_sink("A", rank=0, source=0, readers=(0, 1), tokens=12, pp_group=None)
+
+
+def test_sink_transform_ignores_latest_kv_and_releases_with_history():
+    state = NoisyKVState(_cache(materialize_sink_key=True))
+    state.bind_rank(4, None)
+    state.set_sink_key_transform("A", torch.neg)
+    state.begin_request("A", _history_plan(), chunk_tokens=4)
+
+    view = state.prepare((("A", (0, 2, 0)),))[0][0]
+    assert not view.write_raw_sink_key
+    state.finish_request("A")
+    assert state._sink_key_transforms["A"] is torch.neg
+
+    state.release_history("A")
+    assert "A" not in state._sink_key_transforms
 
 
 def test_reset_all_releases_versions():
