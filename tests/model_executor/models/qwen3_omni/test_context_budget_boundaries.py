@@ -143,3 +143,36 @@ def test_tool_continuation_rejects_deleted_or_revised_source(current):
             sampling_params=SamplingParams(max_tokens=128),
         )
     assert error.value.code == "context_source_unavailable"
+
+
+def test_retire_stale_result_keeps_other_waiting_and_inflight_calls():
+    from vllm_omni.engine.duplex.session.history_snapshot import DuplexHistorySnapshot
+    from vllm_omni.model_executor.models.qwen3_omni.duplex.context_budget import CONTEXT_TOOL_SOURCES
+
+    def pair(call_id):
+        return {"messages": [{"role": "tool", "tool_call_id": call_id, "content": "result"}]}
+
+    kept = DuplexSourceRef(10, 0)
+    revised = DuplexSourceRef(11, 0)
+    inflight = {**pair("inflight"), "response_id": "answer"}
+    runtime = {
+        CONTEXT_TOOL_SOURCES: {"stale": (kept, revised), "waiting": (kept,), "inflight": (kept,)},
+        "qwen_tool_turns": [pair("stale"), pair("waiting")],
+        "qwen_tool_turns_inflight": [inflight],
+        "qwen_tool_response_id": "answer",
+    }
+    snapshot = DuplexHistorySnapshot(
+        messages=({"role": "user", "content": "A"}, {"role": "user", "content": "B"}),
+        item_ids=("a", "b"),
+        source_ids=(10, 11),
+        source_revisions=(0, 1),
+        history_revision=3,
+    )
+    plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
+    updated = plugin.retire_stale_tool_results(runtime, snapshot)
+    assert updated == {
+        **runtime,
+        CONTEXT_TOOL_SOURCES: {"waiting": (kept,), "inflight": (kept,)},
+        "qwen_tool_turns": [pair("waiting")],
+    }
+    assert plugin.retire_stale_tool_results(updated, snapshot) is None
