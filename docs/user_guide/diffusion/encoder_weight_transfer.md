@@ -30,9 +30,10 @@ non-block modules; decoder blocks retain their existing transfer path.
 Packed staging releases live device weight tensors after encoding and
 retains freed allocator blocks under the existing `BoundedAllocatorCache`
 policy. Unused cached memory must stay within 25% of device capacity, and
-at least 5% must remain physically free. A supplied component cache is
-preserved; otherwise packed staging creates a component-local policy.
-Memory pressure, missing telemetry, and forced cleanup release the cache.
+at least 5% must remain physically free. The pipeline registers its
+component cache on the encoder, so a failed encode force-releases it like
+the distributed layerwise cache. A cache supplied by the caller is
+preserved. Memory pressure and missing telemetry also release the cache.
 Executor shutdown cleanup remains unconditional.
 
 Weights are loaded from the CPU again on subsequent requests. Selecting
@@ -44,8 +45,10 @@ The original CPU storage and new pinned packs coexist during the first
 packing call. Budget both, plus memory for other components and runtime.
 Each source storage is aligned to 512 bytes inside a pack. The Ascend
 pinned allocator rounds each pack allocation to the next power of two,
-so reserved memory can exceed logical pack size. Partially built packs
-can remain in the allocator cache after fallback to separate CPU masters.
+so reserved memory can exceed logical pack size. If a pack allocation
+fails, the packs built so far are released and staging falls back to
+separate pageable CPU masters; released pinned blocks can remain in the
+host allocator cache.
 
 ## Hidden states
 

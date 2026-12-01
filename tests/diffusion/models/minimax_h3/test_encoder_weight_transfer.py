@@ -9,6 +9,8 @@ from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3
 from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLEncoder
 from vllm_omni.diffusion.models.minimax_h3.encoder_config import EncoderWeightTransfer, encoder_weight_transfer
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+from vllm_omni.diffusion.offloader.config import OffloadStrategy
+from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -96,6 +98,66 @@ def test_packed_staging_reuses_supplied_cache_or_creates_bounded_policy(mocker, 
         factory.assert_not_called()
     else:
         factory.assert_called_once_with(encoder.device_target)
+    assert encoder._omni_component_cache is (existing if supplied_cache else factory.return_value)
+
+
+@pytest.mark.parametrize(
+    ("mode", "strategy", "legacy_manual", "offloads_encoder", "expect_cache"),
+    [
+        (EncoderWeightTransfer.PACKED, OffloadStrategy.LAYER_WISE, False, True, True),
+        (EncoderWeightTransfer.PACKED, OffloadStrategy.LAYER_WISE, True, False, True),
+        (EncoderWeightTransfer.OFF, OffloadStrategy.LAYER_WISE, False, True, False),
+        (EncoderWeightTransfer.OFF, OffloadStrategy.DISTRIBUTED_LAYER_WISE, False, True, True),
+        (EncoderWeightTransfer.OFF, OffloadStrategy.SUBMODULE, False, False, False),
+    ],
+)
+def test_pipeline_component_cache_covers_packed_encoder(
+    mocker, mode, strategy, legacy_manual, offloads_encoder, expect_cache
+):
+    pipeline = object.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
+    pipeline._encoder_weight_transfer = mode
+    pipeline.text_encoder = mocker.Mock()
+    pipeline.video_vae = mocker.Mock()
+    pipeline.audio_vae = mocker.Mock()
+    config = mocker.Mock()
+    mocker.patch.object(pipeline_minimax_h3, "should_offload_component", return_value=offloads_encoder)
+    mocker.patch.object(pipeline_minimax_h3, "resolve_offload_strategy", return_value=strategy)
+
+    pipeline._init_component_cache(config, legacy_manual_components=legacy_manual)
+
+    if not expect_cache:
+        assert pipeline._dlo_component_cache is None
+        pipeline.text_encoder.set_omni_component_cache.assert_not_called()
+        return
+    cache = pipeline._dlo_component_cache
+    assert isinstance(cache, BoundedAllocatorCache) and cache.device == pipeline.device
+    pipeline.text_encoder.set_omni_component_cache.assert_called_once_with(cache)
+    for component in (pipeline.video_vae, pipeline.audio_vae):
+        if legacy_manual:
+            component.set_omni_component_cache.assert_called_once_with(cache)
+        else:
+            component.set_omni_component_cache.assert_not_called()
+
+
+def test_packed_encoder_failure_force_releases_registered_component_cache(mocker):
+    cache = mocker.Mock(spec=BoundedAllocatorCache)
+    encoder = _bare_layerwise_encoder(mocker)
+    encoder.set_omni_component_cache(cache)
+    stager = mocker.patch.object(encoder_module, "PinnedModuleStager")
+    encoder.prepare_packed_offload()
+    assert stager.call_args.kwargs["cache_retention"] is cache
+
+    pipeline = object.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline._model_cpu_offload_modules = []
+    pipeline._dlo_component_cache = cache
+    pipeline._uses_manual_component_offload = lambda component: True
+    with pytest.raises(RuntimeError, match="encode failed"):
+        with pipeline._component_on_device(encoder):
+            raise RuntimeError("encode failed")
+    cache.release_if_needed.assert_called_once_with(force=True)
 
 
 def test_default_unpacked_layerwise_staging_does_not_enable_new_cache_policy(mocker):

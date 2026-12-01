@@ -1313,6 +1313,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         cache_retention = getattr(self, "_omni_component_cache", None)
         if cache_retention is None:
             cache_retention = BoundedAllocatorCache(self.device_target)
+            self._omni_component_cache = cache_retention
         self._omni_non_block_stager = PinnedModuleStager(
             modules,
             self.device_target,

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import weakref
 from contextlib import contextmanager
 
 import pytest
@@ -66,23 +67,25 @@ def _aliased_modules() -> tuple[nn.Module, nn.Module]:
 @pytest.mark.parametrize(
     "allocation_error", [RuntimeError("pinned slab exhausted"), MemoryError("pinned slab exhausted")]
 )
-def test_packed_allocation_failure_uses_separate_pinned_masters(monkeypatch, patched_runtime, mocker, allocation_error):
+def test_packed_allocation_failure_uses_separate_pageable_masters(
+    monkeypatch, patched_runtime, mocker, allocation_error
+):
     left, right = _aliased_modules()
     expected = [tensor.detach().clone() for tensor in (left.weight, right.weight, left.state, right.state)]
     original_empty = torch.empty
-    pinned_sizes = []
+    pinned_calls = []
 
     def fail_packed_allocation(*args, **kwargs):
         if kwargs.get("pin_memory"):
             raise allocation_error
         return original_empty(*args, **kwargs)
 
-    def pin_separate_master(tensor):
-        pinned_sizes.append(tensor.numel())
+    def record_pin(tensor):
+        pinned_calls.append(tensor.numel())
         return tensor.clone()
 
     monkeypatch.setattr(torch, "empty", fail_packed_allocation)
-    monkeypatch.setattr(torch.Tensor, "pin_memory", pin_separate_master)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", record_pin)
     stager = PinnedModuleStager(
         [left, right],
         torch.device("cpu"),
@@ -90,7 +93,63 @@ def test_packed_allocation_failure_uses_separate_pinned_masters(monkeypatch, pat
         pack_by_dtype=True,
         cache_retention=mocker.Mock(spec=BoundedAllocatorCache),
     )
-    assert pinned_sizes == [48, 64]
+    assert pinned_calls == []
+    assert not any(group.master.is_pinned() for group in stager._groups)
+    for transition in (stager.load, stager.offload):
+        transition()
+        assert left.weight.untyped_storage().data_ptr() == right.weight.untyped_storage().data_ptr()
+        assert left.state.untyped_storage().data_ptr() == right.state.untyped_storage().data_ptr()
+        for actual, reference in zip((left.weight, right.weight, left.state, right.state), expected, strict=True):
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+
+def test_later_pack_failure_releases_earlier_packs_before_pageable_fallback(monkeypatch, patched_runtime, mocker):
+    left, right = _aliased_modules()
+    expected = [tensor.detach().clone() for tensor in (left.weight, right.weight, left.state, right.state)]
+    original_empty = torch.empty
+    original_pack = PinnedModuleStager._pack_groups
+    original_copy = residency_module._copy_groups_to_cpu
+    pinned_allocations = []
+    copy_pin_flags = []
+    first_pack_master = None
+
+    def fail_second_pinned_allocation(*args, **kwargs):
+        if kwargs.get("pin_memory"):
+            pinned_allocations.append(args[0])
+            if len(pinned_allocations) == 2:
+                raise RuntimeError("pinned cache exhausted")
+            kwargs = {**kwargs, "pin_memory": False}
+        return original_empty(*args, **kwargs)
+
+    def track_first_pack(groups, pin_memory):
+        nonlocal first_pack_master
+        result = original_pack(groups, pin_memory)
+        if first_pack_master is None:
+            first_pack_master = weakref.ref(result.master)
+        return result
+
+    def checked_copy(*args, **kwargs):
+        copy_pin_flags.append(kwargs["pin_memory"])
+        if len(copy_pin_flags) == 2:
+            assert first_pack_master is not None and first_pack_master() is None
+        return original_copy(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", fail_second_pinned_allocation)
+    monkeypatch.setattr(
+        torch.Tensor, "pin_memory", mocker.Mock(side_effect=AssertionError("fallback must stay pageable"))
+    )
+    monkeypatch.setattr(PinnedModuleStager, "_pack_groups", staticmethod(track_first_pack))
+    monkeypatch.setattr(residency_module, "_copy_groups_to_cpu", checked_copy)
+    stager = PinnedModuleStager(
+        [left, right],
+        torch.device("cpu"),
+        pin_memory=True,
+        pack_by_dtype=True,
+        cache_retention=mocker.Mock(spec=BoundedAllocatorCache),
+    )
+    assert len(pinned_allocations) == 2
+    assert copy_pin_flags == [False, False]
+    assert not any(group.master.is_pinned() for group in stager._groups)
     for transition in (stager.load, stager.offload):
         transition()
         assert left.weight.untyped_storage().data_ptr() == right.weight.untyped_storage().data_ptr()

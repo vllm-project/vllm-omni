@@ -449,9 +449,9 @@ class PinnedModuleStager:
 
     With ``pack_by_dtype`` the host masters are merged into one pinned pack
     per module and dtype, so ``load`` issues fewer, larger H2D copies. A
-    pinned-allocation failure falls back to separate pinned masters.
-    ``pack_by_dtype`` records the selected mode for callers that must verify
-    it before reusing a stager.
+    pinned-allocation failure releases the packs built so far and falls back
+    to separate pageable masters. ``pack_by_dtype`` records the selected mode
+    for callers that must verify it before reusing a stager.
     """
 
     def __init__(
@@ -510,16 +510,20 @@ class PinnedModuleStager:
                 binding = group.bindings[0]
                 key = (module_indices[id(binding.target)], binding.dtype)
                 packs.setdefault(key, []).append(group)
+            packed_groups: list[_StorageGroup] = []
             try:
-                return [PinnedModuleStager._pack_groups(pack, pin_memory) for pack in packs.values()]
+                for pack in packs.values():
+                    packed_groups.append(PinnedModuleStager._pack_groups(pack, pin_memory))
             except _PinnedSlabAllocationError:
-                logger.debug("Module pinned-host allocation failed; using separate pinned masters", exc_info=True)
+                del packed_groups
+                logger.debug("Module pinned-host allocation failed; using separate pageable masters", exc_info=True)
                 return _copy_groups_to_cpu(
                     source_groups,
-                    pin_memory=pin_memory,
+                    pin_memory=False,
                     pack_pinned=False,
                     non_blocking=False,
                 )
+            return packed_groups
         try:
             return _copy_groups_to_cpu(
                 source_groups,
