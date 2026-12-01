@@ -213,6 +213,20 @@ SD3 requires explicit `step_execution=True` in both streaming and non-streaming
 configurations. It defaults to 28 denoising steps, as in request mode. Use
 `sigmas` for custom step schedules. SD3 step mode rejects `timesteps`.
 
+### Internal SD3 snapshot handoff
+
+Pause at a completed step boundary, export the CPU snapshot, then release the
+worker state. The scheduler keeps the request parked until all ranks accept
+the restore or the caller aborts it. A fresh engine can reconstruct the
+request envelope after the caller verifies the frozen base and reinstalls the
+original runtime LoRA. The worker verifies the adapter fingerprint and
+execution profile before continuing. Quantized engines and stochastic SDE
+state are outside this snapshot contract.
+
+Derived pipelines that change the denoising algorithm must opt out of step
+execution until their step methods preserve the new algorithm's state and
+outputs.
+
 ### MixFusion (Mixed-Resolution Step Batching)
 
 `StepBatchSamplingParamsKey` includes height/width/resolution, so plain step

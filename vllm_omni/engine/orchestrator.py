@@ -4416,11 +4416,7 @@ class Orchestrator(OrchestratorBase):
             msg.staged.set_result(None)
             return
         try:
-            await client.collective_rpc_async(
-                "weight_sharing_drain",
-                timeout=min(msg.timeout, ABORT_TIMEOUT_S),
-                kwargs={"request_ids": [request_id]},
-            )
+            await client.abort_and_drain_request(request_id, timeout=min(msg.timeout, ABORT_TIMEOUT_S))
         except TimeoutError:
             logger.warning("Cancelled diffusion restore %s is still draining after the abort deadline", request_id)
         finally:

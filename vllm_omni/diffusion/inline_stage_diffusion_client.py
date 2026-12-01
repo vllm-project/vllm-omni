@@ -299,6 +299,18 @@ class InlineStageDiffusionClient(StageClientBase):
             args=(request_id, interaction),
         )
 
+    async def abort_and_drain_request(self, request_id: str, *, timeout: float) -> None:
+        """Keep the request's output consumer alive until abort is delivered."""
+        task = self._tasks.get(request_id)
+        if task is None:
+            return
+        self._engine.abort(request_id)
+        _, pending = await asyncio.wait((task,), timeout=timeout)
+        if pending:
+            raise TimeoutError(f"Inline diffusion request {request_id!r} did not drain")
+        if not task.cancelled():
+            task.result()
+
     async def collective_rpc_async(
         self,
         method: str,
@@ -306,23 +318,6 @@ class InlineStageDiffusionClient(StageClientBase):
         args: tuple[Any, ...] = (),
         kwargs: dict[str, Any] | None = None,
     ) -> Any:
-        if method == "weight_sharing_drain":
-            request_ids = (kwargs or {}).get("request_ids")
-            active = (
-                tuple(self._tasks.items())
-                if request_ids is None
-                else tuple((rid, self._tasks[rid]) for rid in request_ids if rid in self._tasks)
-            )
-            for request_id, _ in active:
-                self._engine.abort(request_id)
-            if active:
-                done, pending = await asyncio.wait([task for _, task in active], timeout=timeout)
-                if pending:
-                    raise TimeoutError("Inline diffusion requests did not drain")
-                for task in done:
-                    if not task.cancelled():
-                        task.result()
-            return True
         # Playback only updates condition-protected host state. A worker RPC
         # may occupy the single executor thread for a whole GPU chunk.
         if method in ("update_streaming_playback", "track_streaming_interaction", "release_streaming_output"):

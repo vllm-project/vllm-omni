@@ -1231,6 +1231,10 @@ class DiffusionEngine:
                 if task.method == "restore_step_requests":
                     assert isinstance(self.scheduler, StepScheduler)
                     with self._cv:
+                        if not fut.set_running_or_notify_cancel():
+                            return
+                        if task.deadline is not None and time.monotonic() >= task.deadline:
+                            raise TimeoutError("Step restore deadline expired before scheduler commit")
                         self.scheduler.mark_restored(kwargs["expected_requests"])
         except BaseException as exc:  # noqa: BLE001 - propagate to caller
             # The future may have been cancelled (e.g. by a sync timeout

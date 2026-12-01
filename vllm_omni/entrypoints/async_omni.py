@@ -639,7 +639,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 raise ValueError(f"Diffusion request {request_id} already exists")
             self._admitting += 1
 
-        complete = False
+        submitted = complete = False
         try:
             try:
                 start = time.time()
@@ -660,17 +660,24 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 state.metrics = metrics
                 self.request_states[request_id] = state
                 self._final_output_handler()
-                revoked = await self._submit_tracked(
-                    request_id,
-                    lambda: self.engine.restore_diffusion_step_async(
+                try:
+                    revoked = await self._submit_tracked(
                         request_id,
-                        snapshots,
-                        policy_ref=policy_ref,
-                        max_bytes=max_bytes,
-                        timeout=timeout,
-                    ),
-                    hold_admission=False,
-                )
+                        lambda: self.engine.restore_diffusion_step_async(
+                            request_id,
+                            snapshots,
+                            policy_ref=policy_ref,
+                            max_bytes=max_bytes,
+                            timeout=timeout,
+                        ),
+                        hold_admission=False,
+                    )
+                except (asyncio.CancelledError, TimeoutError):
+                    # The stage may have accepted the restore just as the
+                    # caller started cancelling the acknowledgement.
+                    submitted = True
+                    raise
+                submitted = True
                 if revoked:
                     raise RuntimeError("Diffusion step restore was revoked")
             finally:
@@ -688,7 +695,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             async with aclosing(outputs()) as stream:
                 yield stream
         finally:
-            if not complete:
+            if submitted and not complete:
                 with anyio.CancelScope(shield=True):
                     await self._abort_internal_requests(request_id)
             self._log_summary_and_cleanup(request_id)
@@ -1102,7 +1109,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         """
         raise NotImplementedError("AsyncOmni.encode is not implemented.")
 
-    # ==================== Control Methods =============
+    # ==================== Control Methods ====================
 
     async def collective_rpc(
         self,
@@ -2000,7 +2007,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         concrete_results = [r for r in results if not (isinstance(r, dict) and r.get("todo"))]
         return all(self._coerce_stage_bool(r) for r in concrete_results) if concrete_results else False
 
-    # ==================== Properties =============
+    # ==================== Properties ====================
 
     async def get_input_preprocessor(self) -> InputProcessor:
         """Get input preprocessor."""

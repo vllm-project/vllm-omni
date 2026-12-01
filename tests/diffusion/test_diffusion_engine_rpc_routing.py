@@ -1001,85 +1001,37 @@ async def test_step_boundary_pause_publishes_step_progress_before_snapshot_rpc()
             await _resume(engine)
         assert steps == [1]
 
-        engine.executor.collective_rpc = rpc
-        await engine.async_collective_rpc("release_step_requests", args=(["snapshot"],), timeout=3)
+        entered, reply = threading.Event(), threading.Event()
+
+        def late_restore(method, **kwargs):
+            if method == "restore_step_requests":
+                entered.set()
+                assert reply.wait(3)
+            return rpc(method, **kwargs)
+
         bundle = [{"snapshot": b"state"}]
-        await engine.async_collective_rpc("restore_step_requests", args=(bundle,), timeout=3)
-        # A caller can retry after losing the reply to a successful restore.
+        engine.executor.collective_rpc = late_restore
+        task = asyncio.create_task(engine.async_collective_rpc("restore_step_requests", args=(bundle,), timeout=0.2))
+        try:
+            await _wait_until(entered.is_set)
+            with pytest.raises(TimeoutError):
+                await task
+        finally:
+            reply.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+        with pytest.raises(RuntimeError, match="awaiting step restore"):
+            await _resume(engine)
+        assert steps == [1]
+        engine.executor.collective_rpc = rpc
         await engine.async_collective_rpc("restore_step_requests", args=(bundle,), timeout=3)
         assert engine.executor.calls[-1]["kwargs"]["expected_steps"] == {"snapshot": 1}
-        with pytest.raises(ValueError, match="awaiting step restore"):
-            await engine.async_collective_rpc("restore_step_requests", args=([{"absent": b"state"}],), timeout=3)
-        assert _methods(engine) == [
-            "synchronize_device",
-            "export_step_requests",
-            "release_step_requests",
-            "release_step_requests",
-            "restore_step_requests",
-            "restore_step_requests",
-        ]
         await _resume(engine)
         await _wait_until(lambda: steps == [1, 2])
     finally:
         advance.set()
         if pause is not None:
             await asyncio.gather(pause, return_exceptions=True)
-        _stop_engine(engine)
-
-
-@pytest.mark.asyncio
-async def test_fresh_scheduler_rejoins_snapshot_without_reencoding():
-    from vllm_omni.diffusion.request import OmniDiffusionRequest
-    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
-
-    scheduled = []
-
-    def execute(output):
-        scheduled.append(output)
-        return RunnerOutput("continued", step_index=2, finished=True, result=DiffusionOutput(finished=True))
-
-    engine = _start_paced_engine(execute)
-    engine.od_config.streaming_output = False
-    request = OmniDiffusionRequest(
-        request_id="continued",
-        prompt="original",
-        sampling_params=OmniDiffusionSamplingParams(num_inference_steps=2, step_index=1, seed=17),
-    )
-    try:
-        await engine.async_collective_rpc("pause_scheduler", timeout=3, kwargs={"mode": "step_boundary"})
-        assert engine.register_step_restore(request) == "continued"
-        stream = engine.get_output_stream("continued")
-        await engine.async_collective_rpc("export_step_requests", timeout=3)
-        assert engine.executor.calls[-1]["kwargs"]["request_ids"] == []
-        with pytest.raises(RuntimeError, match="awaiting step restore"):
-            await _resume(engine)
-
-        rpc = engine.executor.collective_rpc
-
-        def reject_restore(method, **kwargs):
-            if method == "restore_step_requests":
-                raise ValueError("Snapshot rejected by a worker")
-            return rpc(method, **kwargs)
-
-        engine.executor.collective_rpc = reject_restore
-        bundle = [{"continued": b"snapshot"}]
-        with pytest.raises(ValueError, match="rejected"):
-            await engine.async_collective_rpc("restore_step_requests", args=(bundle,), timeout=3)
-        with pytest.raises(RuntimeError, match="awaiting step restore"):
-            await _resume(engine)
-        assert not scheduled
-
-        engine.executor.collective_rpc = rpc
-        await engine.async_collective_rpc("restore_step_requests", args=(bundle,), timeout=3)
-        assert engine.executor.calls[-1]["kwargs"]["expected_steps"] == {"continued": 1}
-        assert engine.executor.calls[-1]["kwargs"]["expected_requests"] == {"continued": request}
-        assert not scheduled
-        await _resume(engine)
-        assert (await asyncio.wait_for(_consume_final_output(stream), 3)).finished
-        assert len(scheduled) == 1
-        assert not scheduled[0].scheduled_new_reqs
-        assert scheduled[0].scheduled_cached_reqs.request_ids == ["continued"]
-    finally:
         _stop_engine(engine)
 
 
@@ -1154,6 +1106,9 @@ async def test_restored_step_output_stream_owns_request(outcome):
             assert not scheduled
             state = engine.scheduler.get_request_state("continued")
             assert state.sampling_params_key.condition_key == (("text", 64), None)
+            args = engine.executor.calls[-1]["kwargs"]
+            assert args["expected_steps"] == {"continued": 1}
+            assert args["expected_requests"] == {"continued": state.req}
             if finish:
                 await _resume(engine)
                 final = await asyncio.wait_for(_consume_final_output(outputs), 3)

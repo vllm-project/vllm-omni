@@ -67,97 +67,29 @@ def test_inline_client_implements_shared_prompt_hook_protocol(client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["success", "timeout", "cancel", "error"])
-async def test_inline_drain_preserves_owned_generation_and_terminal_output(client, mock_engine, outcome):
-    entered, aborted, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+async def test_inline_drain_aborts_only_the_owned_task(client, mock_engine):
+    waiting = asyncio.Event()
 
     async def step_streaming(request):
-        entered.set()
-        await finish.wait()
-        if outcome == "error":
-            raise RuntimeError("Generation failed")
-        yield [OmniRequestOutput.from_diffusion(request_id=request.request_id, images=[])]
-
-    mock_engine.step_streaming = step_streaming
-    mock_engine.abort.side_effect = lambda request_id: aborted.set()
-    await client.add_request_async("owned", "prompt", OmniDiffusionSamplingParams())
-    generation = client._tasks["owned"]
-    await asyncio.wait_for(entered.wait(), 1)
-    drain = asyncio.create_task(
-        client.collective_rpc_async("weight_sharing_drain", timeout=0 if outcome == "timeout" else 2)
-    )
-    try:
-        await asyncio.wait_for(aborted.wait(), 1)
-        mock_engine.abort.assert_called_once_with("owned")
-        if outcome in ("timeout", "cancel"):
-            if outcome == "cancel":
-                drain.cancel()
-            with pytest.raises(TimeoutError if outcome == "timeout" else asyncio.CancelledError):
-                await drain
-            assert not generation.done()
-        else:
-            assert not drain.done()
-        finish.set()
-        await asyncio.wait_for(generation, 1)
-        if outcome in ("success", "error"):
-            assert await drain is True
-        assert client._tasks == {}
-        output = client.get_diffusion_output_nowait()
-        assert output.request_id == "owned"
-        assert output.error == ("Generation failed" if outcome == "error" else None)
-        mock_engine.collective_rpc.assert_not_called()
-        assert await client.collective_rpc_async("weight_sharing_drain", timeout=0) is True
-    finally:
-        finish.set()
-        await asyncio.gather(generation, drain, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-async def test_inline_drain_treats_cancelled_output_task_as_drained(client, mock_engine):
-    entered = asyncio.Event()
-
-    async def step_streaming(request):
-        entered.set()
+        waiting.set()
         await asyncio.Future()
         yield []
 
     mock_engine.step_streaming = step_streaming
-    await client.add_request_async("closing", "prompt", OmniDiffusionSamplingParams())
-    task = client._tasks["closing"]
-    await asyncio.wait_for(entered.wait(), 1)
-    mock_engine.abort.side_effect = lambda _: task.cancel()
+    for rid in ("restore", "unrelated"):
+        await client.add_request_async(rid, "prompt", OmniDiffusionSamplingParams())
+    await asyncio.wait_for(waiting.wait(), 1)
+    restore, other = (client._tasks[rid] for rid in ("restore", "unrelated"))
+    mock_engine.abort.side_effect = lambda _: restore.cancel()
     try:
-        assert await client.collective_rpc_async("weight_sharing_drain", timeout=1) is True
-        assert task.cancelled()
-        assert "closing" not in client._tasks
+        await client.abort_and_drain_request("restore", timeout=1)
+        mock_engine.abort.assert_called_once_with("restore")
+        assert restore.cancelled() and not other.done()
+        assert set(client._tasks) == {"unrelated"}
     finally:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-async def test_inline_drain_waits_only_for_the_requested_sessions(client, mock_engine):
-    finished = {rid: asyncio.Event() for rid in ("old", "current")}
-
-    async def step_streaming(request):
-        await finished[request.request_id].wait()
-        yield [OmniRequestOutput.from_diffusion(request_id=request.request_id, images=[])]
-
-    mock_engine.step_streaming = step_streaming
-    mock_engine.abort.side_effect = lambda rid: finished[rid].set()
-    for request_id in finished:
-        await client.add_request_async(request_id, "prompt", OmniDiffusionSamplingParams())
-    tasks = tuple(client._tasks.values())
-    try:
-        result = await client.collective_rpc_async("weight_sharing_drain", timeout=2, kwargs={"request_ids": ["old"]})
-        assert result is True
-        mock_engine.abort.assert_called_once_with("old")
-        assert set(client._tasks) == {"current"}
-        assert not client._tasks["current"].done()
-    finally:
-        for event in finished.values():
-            event.set()
-        await asyncio.gather(*tasks)
+        for task in (restore, other):
+            task.cancel()
+        await asyncio.gather(restore, other, return_exceptions=True)
 
 
 @pytest.mark.asyncio

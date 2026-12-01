@@ -134,16 +134,14 @@ async def test_restore_diffusion_step_preserves_output_and_binding(outcome):
 
     client.restore_step_request_async = AsyncMock(side_effect=stage)
 
-    async def drain(*args, **kwargs):
-        assert args == ("weight_sharing_drain",)
-        assert kwargs == {"timeout": min(3, ABORT_TIMEOUT_S), "kwargs": {"request_ids": [request_id]}}
+    async def drain(rid, *, timeout):
+        assert rid == request_id and timeout == min(3, ABORT_TIMEOUT_S)
         draining.set()
         await drained.wait()
         if outcome == "drain_timeout":
             raise TimeoutError("restore still draining")
-        return True
 
-    client.collective_rpc_async = AsyncMock(side_effect=drain)
+    client.abort_and_drain_request = AsyncMock(side_effect=drain)
     submit = asyncio.create_task(
         engine.restore_diffusion_step_async(request_id, payload, policy_ref="v2", max_bytes=128, timeout=3)
     )

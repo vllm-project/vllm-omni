@@ -16,6 +16,7 @@ from vllm.v1.engine.input_processor import InputProcessor
 from vllm_omni.diffusion.data import CuMemTag, OmniACK
 from vllm_omni.engine.messages import AddCompanionRequestMessage, ErrorMessage
 from vllm_omni.entrypoints.async_omni import CACHE_RESET_TIMEOUT_S, AsyncOmni
+from vllm_omni.outputs import OmniRequestOutput
 
 pytestmark = [pytest.mark.core_model]
 
@@ -669,6 +670,62 @@ def test_diffusion_pause_routes_to_backend(mode):
         assert omni._hold_admission_until_resume is True
 
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+@pytest.mark.cpu
+@pytest.mark.parametrize("outcome", ["not_paused", "success", "rejected", "timeout", "cancel", "unconsumed"])
+async def test_restore_diffusion_streaming_owns_only_accepted_requests(outcome):
+    omni = _make_omni(stage_types=["diffusion"])
+    omni.engine.num_stages = 1
+    omni.log_stats, omni.request_states = False, {}
+    omni._paused = outcome != "not_paused"
+    omni._paused_stage_ids = {0} if omni._paused else set()
+    omni._abort = AsyncMock()
+    submitted = asyncio.Event()
+
+    async def stage(*args, **kwargs):
+        assert args == ("inner", [{"inner": b"snapshot"}])
+        submitted.set()
+        if outcome == "rejected":
+            raise ValueError("policy mismatch")
+        if outcome == "timeout":
+            raise TimeoutError("staging acknowledgement lost")
+        if outcome == "cancel":
+            await asyncio.Future()
+
+    async def outputs(*args):
+        yield OmniRequestOutput.from_diffusion(request_id="inner", images=[])
+
+    async def restore():
+        async with omni.restore_diffusion_step_streaming(
+            "inner", "outer", [{"inner": b"snapshot"}], policy_ref="v7", max_bytes=128, timeout=1
+        ) as stream:
+            if outcome != "unconsumed":
+                (output,) = [out async for out in stream]
+                assert output.request_id == "inner" and output.finished
+
+    omni.engine.restore_diffusion_step_async = AsyncMock(side_effect=stage)
+    omni._process_orchestrator_results = outputs
+    if outcome == "cancel":
+        task = asyncio.create_task(restore())
+        await asyncio.wait_for(submitted.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    elif outcome in ("not_paused", "rejected", "timeout"):
+        errors = {"not_paused": RuntimeError, "rejected": ValueError, "timeout": TimeoutError}
+        with pytest.raises(errors[outcome]):
+            await restore()
+    else:
+        await restore()
+    assert submitted.is_set() == (outcome != "not_paused")
+    assert not omni.request_states and not omni._admitting
+    if outcome in ("timeout", "cancel", "unconsumed"):
+        assert omni._abort.await_args.args == (["inner"],)
+        assert omni._abort.await_count == 1
+    else:
+        omni._abort.assert_not_awaited()
 
 
 @pytest.mark.cpu
