@@ -18,6 +18,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionImpl,
     AttentionMetadata,
 )
+from vllm_omni.diffusion.attention.contracts import MethodCapabilities
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
@@ -170,6 +171,7 @@ _flashinfer_attention_op = torch.ops.vllm_omni.flashinfer_attention
 
 
 class FlashInferAttentionBackend(AttentionBackend):
+    strategy_capabilities = MethodCapabilities(local_execution=True, plain_dense_only=True)
     accept_output_buffer: bool = True
     supports_prefix_kv_slicing: bool = True
 
