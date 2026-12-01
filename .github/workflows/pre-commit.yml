@@ -44,7 +44,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           shared_changes=$(git diff --name-only "$BASE_SHA" HEAD -- \
-            .buildkite/common/ tests/helpers/mark.py tools/pre_commit/check_buildkite.py)
+            .buildkite/common/ pyproject.toml tests/helpers/mark.py tools/pre_commit/check_buildkite.py)
           if [ -n "$shared_changes" ]; then
             pre-commit run check-buildkite --all-files --show-diff-on-failure
           fi
