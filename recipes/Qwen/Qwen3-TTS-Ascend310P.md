@@ -16,10 +16,12 @@ using vLLM-Omni with the vLLM-Ascend 310P image. This is a bounded
 functional qualification: one cold-start reference-audio request plus
 steady-state repeats, sequential requests, concurrency 1.
 
-The mel front-end runs on the NPU through the pure-PyTorch FFT/STFT
-re-implementation introduced in PR #11134 — 310P ships no FFT-family aclnn
-kernels, so without that change the reference-audio mel spectrogram falls
-back to CPU with a per-request CPU<->NPU round-trip.
+The mel front-end is designed to run on the NPU through the pure-PyTorch
+FFT/STFT re-implementation introduced in PR #11134 — 310P ships no
+FFT-family aclnn kernels. This requires the PR's `_310p` patch wiring to
+be active (see the patch-wiring note below); if the wiring is missing, the
+builder silently falls back to CPU mel with a per-request CPU<->NPU
+round-trip.
 
 ## Supported model contract
 
@@ -39,7 +41,7 @@ qualified here.
 - [Qwen3-TTS model card](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base)
 - [NPU installation guide](../../docs/getting_started/installation/npu.md)
 - [Shared online TTS examples](../../examples/online_serving/text_to_speech/README.md#qwen3-tts)
-- [Tested deployment configuration](../../vllm_omni/deploy/qwen3_tts.yaml)
+- [Tested deployment configuration](https://github.com/vllm-project/vllm-omni/blob/v0.30.0/vllm_omni/deploy/qwen3_tts.yaml)
 - [310P optimization roadmap](https://github.com/vllm-project/vllm-omni/issues/10538)
 - [FFT/STFT implementation PR](https://github.com/vllm-project/vllm-omni/pull/11134)
 
@@ -73,12 +75,18 @@ Version notes that matter on 310P:
 - `--dtype float16` is required: BF16 weight loading hits a 310P TransData
   kernel gap at embedding load (`Optype [TransData] ... unsupported`).
   FP16 loads clean in 148 s.
-- 310P has no Triton (vLLM-Ascend RFC #15577); the MRV2
-  `compute_slot_mapping` Triton kernel needs a native fallback
-  (vLLM-Ascend #21381). The qualification used a local test-only fallback.
+- 310P has no Triton (vLLM-Ascend RFC #15577). The shared v1
+  `compute_slot_mapping` Triton kernel crashes worker startup on 310P
+  (`TypeError: 'function' object is not subscriptable`). The qualification
+  used the Triton-free fallback from vLLM-Ascend PR
+  [vllm-project/vllm-ascend#23982](https://github.com/vllm-project/vllm-ascend/pull/23982)
+  (discussed in vLLM-Ascend #21381); apply that patch to the image's
+  vllm-ascend tree before launching, or cherry-pick it once merged.
 - The `_310p` patch wiring fixes from PR #11134 are required: without them
   `is_310p()` silently returns `False` on the worker path and the model
-  loads the base builder (CPU mel) instead of the NPU-native one.
+  loads the base builder (CPU mel) instead of the NPU-native one. PR #11134
+  does not touch `compute_slot_mapping`; the Triton crash above is avoided
+  by the vLLM-Ascend #23982 fallback only.
 
 ## Command
 
@@ -88,6 +96,9 @@ Version notes that matter on 310P:
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 export PYTHONPATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages:/opt/vllm-omni:$PYTHONPATH
 export ASCEND_RT_VISIBLE_DEVICES=0
+# 310P: the vllm-ascend build in this image registers a device_print custom
+# op whose _C_ascend kernel is absent; VLLM_BATCH_INVARIANT=1 disables the
+# custom-op path and avoids the startup failure (see Notes).
 export VLLM_BATCH_INVARIANT=1
 ```
 
@@ -96,7 +107,9 @@ export VLLM_BATCH_INVARIANT=1
 ```bash
 # weights: model.safetensors (3.86 GB) + speech_tokenizer/model.safetensors (0.68 GB)
 # matching Hugging Face revision: fd4b254389122332181a7c3db7f27e918eec64e3
-huggingface-cli download Qwen/Qwen3-TTS-12Hz-1.7B-Base --local-dir /workspace/qwen3-tts-model
+huggingface-cli download Qwen/Qwen3-TTS-12Hz-1.7B-Base \
+    --revision fd4b254389122332181a7c3db7f27e918eec64e3 \
+    --local-dir /workspace/qwen3-tts-model
 ```
 
 ### Launch
@@ -110,9 +123,14 @@ vllm serve /workspace/qwen3-tts-model \
     --enforce-eager --dtype float16
 ```
 
-`--enforce-eager` was used for the qualification; graph capture was not
-tested on 310P. Startup to `health: 200` takes about 6 minutes including
-weight loading (148 s) and stage-1 initialization.
+`--enforce-eager` and `--dtype float16` were used for the qualification;
+graph capture was not tested on 310P. Startup to `health: 200` takes about
+6 minutes including weight loading (148 s) and stage-1 initialization.
+Notes: the flat `--enforce-eager`/`--dtype` flags are scoped to both served
+stages (stage 0 LLM_AR and stage 1 LLM_GENERATION) by the Omni serve
+command's arg handling, overriding the `deploy/qwen3_tts.yaml` defaults
+(`enforce_eager: false`, cudagraph FULL_AND_PIECEWISE) that the linked
+config file carries; the YAML was not edited for this run.
 
 ## Verification
 
@@ -147,8 +165,7 @@ The NPU mel front-end was confirmed active via the worker log:
 ```
 
 This is a single-request functional qualification, not a latency or
-throughput benchmark. 310P3 is roughly 1/4 the compute of an Atlas 800I A2
-module; RTF is correspondingly higher than the 910B3 profile.
+throughput benchmark; no cross-hardware comparison was performed.
 
 ## Notes
 
