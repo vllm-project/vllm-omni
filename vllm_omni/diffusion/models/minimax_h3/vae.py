@@ -458,7 +458,6 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             self.decode_dtype = torch.bfloat16
             self.remote.to(device=initial_device)
         decoder = getattr(self.remote.model, "decoder", None)
-        # LiteVAE retains native transformer blocks and has a separate validation scope.
         if quant_config is not None:
             self._int8_report = install_h3_video_vae_int8(
                 decoder,
@@ -470,6 +469,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             self.remote.to(device=initial_device)
             if not self.decode_only and next(self.remote.parameters()).dtype != torch.float32:
                 raise ValueError("MiniMax H3 INT8 video VAE requires an FP32 encoder/boundary first parameter")
+        # LiteVAE retains native transformer blocks and has a separate validation scope.
         if (
             decoder is not None
             and decoder_path is None
