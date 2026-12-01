@@ -102,9 +102,13 @@ the attention strategies, normally by restarting the workers.
 
 In strict Ulysses, eligible `[B, S_local, H, D]` Q/K/V tensors copy directly
 into a destination-major `[world_size, B, S_local, H_local, 3, D]` wire
-buffer. One ordinary `torch.distributed.all_to_all_single` exchanges Q/K/V;
-the receive buffer is unpacked into three contiguous attention inputs.
-The reverse output exchange restores `[B, S_local, H, D]` in one collective.
+buffer. One ordinary `torch.distributed.all_to_all_single` exchanges Q/K/V.
+With batch size 1 the attention inputs are strided views of the receive
+buffer (unit stride in the last dimension); with a larger batch they are
+contiguous copies. The reverse output exchange restores `[B, S_local, H, D]`
+in one collective. In eager execution on a GPU, one Triton launch packs Q/K/V
+into the wire buffer and one launch unpacks the output exchange; compiled
+regions and inputs whose last dimension is not contiguous use tensor copies.
 This changes three forward plus one reverse exchanges into one forward plus
 one reverse exchange. The logical payload is unchanged.
 

@@ -645,7 +645,11 @@ def _run_packed_qkv(local_rank: int, world_size: int, device_kind: DeviceKind, m
                     reverse = packed_output_all_to_all(group, actual[0])
                     assert len(calls) == 2
                 for tensor, reference, producer in zip(actual, expected, qkv):
-                    assert tensor.is_contiguous()
+                    if shape[0] == 1:
+                        local_heads = shape[2] // world_size
+                        assert tensor.stride()[1:] == (local_heads * 3 * shape[3], 3 * shape[3], 1)
+                    else:
+                        assert tensor.is_contiguous()
                     assert tensor.dtype == producer.dtype
                     assert torch.equal(tensor, reference)
                     # Independent oracle: rank-ordered sequence concatenation
