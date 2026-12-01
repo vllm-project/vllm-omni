@@ -837,31 +837,30 @@ class TestRequestParsing:
             torch.testing.assert_close(batched, serial, atol=0, rtol=0)
         assert torch.equal(batched_gen.get_state(), serial_gen.get_state())
 
-    def test_auk_batch_profile_preserves_base_model_config(self):
+    def test_auk_deploy_config_enables_batching_with_zero_default_wait(self):
         from tests.helpers.stage_config import get_deploy_config_path
         from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_deploy
         from vllm_omni.model_executor.models.auk.pipeline import AUK_PIPELINE
 
-        base = load_deploy_config(get_deploy_config_path("auk.yaml"))
-        batch = load_deploy_config(get_deploy_config_path("auk_batch.yaml"))
-        base_model_cfg = dict(base.stages[1].engine_extras["model_config"])
-        batch_model_cfg = dict(batch.stages[1].engine_extras["model_config"])
-        for key, value in base_model_cfg.items():
-            assert batch_model_cfg.get(key) == value
-        assert "auk_dit_loop_graph" not in base_model_cfg
-        assert batch_model_cfg["auk_dit_loop_graph"] is True
-        assert batch_model_cfg["auk_vae_max_batch_frames"] == 2560
-        assert batch_model_cfg["auk_vae_warmup_batches"] == [1, 16]
-        assert batch_model_cfg["auk_dit_warmup_batches"] == [1, 64, 128]
+        cfg = load_deploy_config(get_deploy_config_path("auk.yaml"))
+        assert cfg.stages[0].max_num_seqs == 128
+        assert cfg.stages[0].max_num_batched_tokens == 65536
+        assert cfg.stages[1].max_num_seqs == 128
+        assert "request_batch_max_wait_ms" not in cfg.stages[1].engine_extras
 
-        merged = merge_pipeline_deploy(AUK_PIPELINE, batch)
+        model_cfg = dict(cfg.stages[1].engine_extras["model_config"])
+        assert model_cfg["auk_vae_compile_shapes"] == [160, 320, 640]
+        assert model_cfg["auk_vae_max_batch_frames"] == 2560
+        assert model_cfg["max_dit_graphs"] == 32
+        assert model_cfg["auk_dit_loop_graph"] is True
+        assert model_cfg["auk_vae_warmup_batches"] == [1, 16]
+        assert model_cfg["auk_dit_warmup_batches"] == [1, 64, 128]
+
+        merged = merge_pipeline_deploy(AUK_PIPELINE, cfg)
+        assert "request_batch_max_wait_ms" not in merged[1].yaml_engine_args
         merged_model_cfg = dict(merged[1].yaml_engine_args["model_config"])
-        for key, value in base_model_cfg.items():
+        for key, value in model_cfg.items():
             assert merged_model_cfg.get(key) == value
-        assert merged_model_cfg["auk_dit_loop_graph"] is True
-        assert merged_model_cfg["auk_vae_max_batch_frames"] == 2560
-        assert merged_model_cfg["auk_vae_warmup_batches"] == [1, 16]
-        assert merged_model_cfg["auk_dit_warmup_batches"] == [1, 64, 128]
 
     def test_batched_unequal_target_lengths_vae_tail_isolation(self, build_pipeline):
         pipeline, _ = build_pipeline()
