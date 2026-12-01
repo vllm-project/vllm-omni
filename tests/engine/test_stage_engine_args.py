@@ -96,6 +96,7 @@ _OMNI_ONLY_LLM_STAGE_ENGINE_FIELDS = frozenset(
         "custom_voice_dir",
         "devices",
         "disable_autocast",
+        "dit_load_aware_config",
         "enable_broadcast_weight_load",
         "enable_multithread_weight_load",
         "env",
@@ -959,7 +960,12 @@ def test_typed_engine_args_match_current_registry_backend_semantics(model_type, 
         if pipeline.default_deploy_config_name is not None
         else DeployConfig()
     )
+    monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.device_name", "cuda")
     model = _fake_model_root(pipeline, tmp_path)
+    if model_type in {"fish_omni", "lfm3_audio", "lfm3_audio_text", "lfm3_omni", "lfm3_omni_text"}:
+        with pytest.raises(ValueError, match="Model Runner V1 is not supported"):
+            _legacy_and_typed_stages(pipeline, deploy, model=model)
+        return
     legacy_stages, omni_config = _legacy_and_typed_stages(
         pipeline,
         deploy,
@@ -996,6 +1002,7 @@ def test_typed_engine_args_match_current_registry_backend_semantics(model_type, 
     [
         ("indextts2", "indextts2.yaml"),
         ("indextts2", "indextts2_low_latency.yaml"),
+        ("indextts2_5", "indextts2_5.yaml"),
         ("yue2", "yue2.yaml"),
     ],
 )
