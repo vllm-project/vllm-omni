@@ -26,6 +26,7 @@ from tests.engine.test_orchestrator import (
     FakeStageClient,
     _build_stage_pools,
 )
+from tests.helpers.stage_metadata import stage_metadata_for_client
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.distributed.omni_coordinator import ReplicaStatus, RoundRobinBalancer
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs
@@ -121,6 +122,7 @@ def _build(
         output_async_queue=output_q,
         rpc_async_queue=rpc_q,
         stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
         running_counter=running_counter,
         plugin=plugin or MiniCPMO45DuplexPlugin(_encode_audio),
         duplex_session_config=runtime_config or DuplexSessionRuntimeConfig(reaper_interval_s=0.01),
@@ -307,6 +309,7 @@ def test_turn_based_orchestrator_has_no_session_manager() -> None:
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[],
+        stage_metadata=[],
     )
     assert not hasattr(orchestrator, "session_manager")
 
@@ -687,7 +690,7 @@ async def test_session_update_refreshes_the_next_append_sampling_params() -> Non
 
 
 @pytest.mark.asyncio
-async def test_forwarded_stage_requests_are_bound_and_barge_in_aborts_them() -> None:
+async def test_forwarded_stage_requests_are_bound_and_input_cancel_aborts_them() -> None:
     orchestrator, clients, rpc_q, _ = _build(stages=2)
     await _open(orchestrator, rpc_q)
     request_id = _stage0_request_id()
@@ -703,7 +706,7 @@ async def test_forwarded_stage_requests_are_bound_and_barge_in_aborts_them() -> 
     assert request_state.stage_fences[1] == DuplexFence(SESSION_ID)
     assert session.stage_request_submitted(1, request_id)
 
-    await _submit(orchestrator, commands.BargeIn())
+    await _submit(orchestrator, commands.CancelInput())
     assert session.epoch == 1
     assert clients[0].abort_calls == [[request_id]]
     assert clients[1].abort_calls == [[request_id]]
@@ -1431,6 +1434,7 @@ async def test_least_sessions_skips_replica_that_exited_before_ready(groups) -> 
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[pool],
+        stage_metadata=[stage_metadata_for_client(0, pool.stage_client)],
         plugin=MiniCPMO45DuplexPlugin(_encode_audio),
         duplex_session_config=_placement_config(replica_groups=groups),
     )
@@ -1455,6 +1459,7 @@ async def test_crossed_startup_failures_respect_session_groups(groups) -> None:
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=rpc,
         stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
         plugin=MiniCPMO45DuplexPlugin(_encode_audio),
         duplex_session_config=_placement_config(replica_groups=groups),
     )
@@ -1528,7 +1533,7 @@ async def test_session_group_pins_initial_update_forward_prewarm_and_new_epoch(m
         for stage, replica in {0: 1, 1: 0, 2: 1}.items():
             assert pools[stage].get_bound_replica_id(request_id) == replica
             assert not pools[stage].clients[1 - replica].add_request_calls
-        await _submit(orchestrator, commands.BargeIn())
+        await _submit(orchestrator, commands.CancelInput())
         assert request_id not in orchestrator.request_states
         assert placement.snapshot()["reserved"] == before
         await _submit(orchestrator, _append_audio())
@@ -1743,7 +1748,7 @@ async def test_managed_window_follows_cancelled_epoch_and_releases_both_copies(m
         await _settle(orchestrator)
         session = orchestrator.session_manager.get(SESSION_ID)
         assert session.active_response_id
-        await _submit(orchestrator, commands.CancelResponse(response_id=session.active_response_id))
+        await _submit(orchestrator, commands.CancelInput())
         await _submit(orchestrator, _append_audio())
         second = _stage0_request_id(1)
         assert [args[0].request_id for args in owner.add_request_calls] == [first, second]
@@ -2029,6 +2034,7 @@ def _make_distributed_orchestrator(pools, kwargs, runtime_config):
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
         plugin=MiniCPMO45DuplexPlugin(_encode_audio),
         duplex_session_config=runtime_config,
         **kwargs,
