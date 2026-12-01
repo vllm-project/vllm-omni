@@ -53,20 +53,6 @@ class StepScheduler(BaseScheduler):
         progress = self._request_progress[state.request_id]
         return not progress.pipeline_step_inflight and progress.wait_deadline is None
 
-    def mark_pipeline_inflight(self, req_ids: list[str]) -> None:
-        """Exclude requests with submitted pipeline steps from later schedules."""
-        for req_id in req_ids:
-            progress = self._request_progress.get(req_id)
-            if progress is not None:
-                progress.pipeline_step_inflight = True
-
-    def pipeline_step_completed(self, req_ids: list[str]) -> None:
-        """Make requests eligible for another step after result retirement."""
-        for req_id in req_ids:
-            progress = self._request_progress.get(req_id)
-            if progress is not None:
-                progress.pipeline_step_inflight = False
-
     def get_execution_wait_timeout(self, now: float) -> float | None:
         runnable = [
             self._request_progress[rid]
@@ -125,6 +111,8 @@ class StepScheduler(BaseScheduler):
             if progress.resume is not None:
                 output.step_resumes[request_id] = progress.resume
                 progress.resume = None
+            if self.step_pp_enabled:
+                progress.pipeline_step_inflight = True
         return output
 
     def add_request(self, request: OmniDiffusionRequest) -> str:
@@ -201,6 +189,7 @@ class StepScheduler(BaseScheduler):
             progress = self._request_progress.get(request_id)
             if state is None or progress is None or state.is_finished():
                 continue
+            progress.pipeline_step_inflight = False
             req_output = output.get_request_output(request_id)
             if req_output is None:
                 logger.warning(
@@ -252,6 +241,12 @@ class StepScheduler(BaseScheduler):
 
         return self._finalize_update_from_output(sched_output, terminal_statuses, terminal_errors)
 
+    def preempt_request(self, request_id: str) -> bool:
+        progress = self._request_progress.get(request_id)
+        if progress is not None and progress.pipeline_step_inflight:
+            return False
+        return super().preempt_request(request_id)
+
     def _pop_extra_request_state(self, request_id: str) -> None:
         self._request_progress.pop(request_id, None)
 
@@ -264,6 +259,7 @@ class StepScheduler(BaseScheduler):
         for request_id in finished:
             progress = self._request_progress.get(request_id)
             if progress is not None:
+                progress.pipeline_step_inflight = False
                 progress.wait_deadline = None
                 progress.resume = None
         return finished
