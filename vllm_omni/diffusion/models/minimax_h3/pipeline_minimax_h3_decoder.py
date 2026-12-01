@@ -88,19 +88,20 @@ class MiniMaxH3DecoderPipeline(
         legacy_manual_components = getattr(od_config, "diffusion_offload_config", None) is None and (
             offload_streams_blocks(od_config)
         )
-        video_load_device = (
-            torch.device("cpu") if video_vae_quant_config is not None and legacy_manual_components else self.device
-        )
-        model_path = Path(
-            resolve_minimax_h3_decoder_model_path(str(od_config.model), od_config.revision, od_config.task_type)
-        )
+        video_load_device = self.device
         if (
-            quantization_config is not None
-            and legacy_manual_components
-            and self.supports_cpu_load_with_online_quantization(quantization_config, self.device)
+            legacy_manual_components
+            and quantization_config is not None
+            and (
+                video_vae_quant_config is not None
+                or self.supports_cpu_load_with_online_quantization(quantization_config, self.device)
+            )
         ):
             video_load_device = torch.device("cpu")
             self._offload_plan = OffloadPlan(on_demand_component_paths=frozenset({"video_vae"}))
+        model_path = Path(
+            resolve_minimax_h3_decoder_model_path(str(od_config.model), od_config.revision, od_config.task_type)
+        )
         self.video_vae = MiniMaxH3VideoVAE(
             str(model_path / "video_vae"),
             device=self.device,

@@ -101,3 +101,47 @@ def test_decoder_constructor_routes_vae_quantization_and_legacy_residency(
     assert video_calls[0]["load_device"] == torch.device(expected_device)
     assert video_calls[0]["decode_only"] is True
     assert "load_device" not in audio_calls[0]
+
+
+@pytest.mark.parametrize(
+    ("quantized", "offload_mode", "on_demand"),
+    [(True, "legacy", True), (True, "resident", False), (False, "legacy", False)],
+)
+def test_decoder_constructor_declares_on_demand_plan_only_for_cpu_staged_vae(
+    monkeypatch, tmp_path, quantized, offload_mode, on_demand
+):
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_decoder as pipeline_module
+    from vllm_omni.diffusion.offloader.offload_plan import get_offload_plan
+    from vllm_omni.quantization.component_config import ComponentQuantizationConfig
+    from vllm_omni.quantization.int8_config import DiffusionInt8Config
+
+    quant_config = DiffusionInt8Config() if quantized else None
+    od_config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        revision=None,
+        task_type=None,
+        parallel_config=DiffusionParallelConfig(),
+        quantization_config=ComponentQuantizationConfig({"video_vae": quant_config}),
+        diffusion_offload_config={"mode": "layer", "components": ["dit"]} if offload_mode == "compact" else None,
+        enable_cpu_offload=False,
+        enable_layerwise_offload=offload_mode == "legacy",
+        enable_distributed_layerwise_offload=False,
+        trust_remote_code=True,
+        enable_diffusion_pipeline_profiler=False,
+    )
+    monkeypatch.setattr(pipeline_module, "get_local_device", lambda: torch.device("meta"))
+    monkeypatch.setattr(pipeline_module, "resolve_minimax_h3_decoder_model_path", lambda *_args: "unused/FL2VA")
+    monkeypatch.setattr(pipeline_module, "MiniMaxH3VideoVAE", lambda *_args, **_kwargs: torch.nn.Module())
+    monkeypatch.setattr(pipeline_module, "MiniMaxH3AudioVAE", lambda *_args, **_kwargs: torch.nn.Module())
+    monkeypatch.setattr(
+        pipeline_module.MiniMaxH3DecoderPipeline, "setup_diffusion_pipeline_profiler", lambda self, **_kwargs: None
+    )
+
+    pipeline = pipeline_module.MiniMaxH3DecoderPipeline(od_config=od_config)
+
+    plan = get_offload_plan(pipeline)
+    if on_demand:
+        assert plan.on_demand_component_paths == frozenset({"video_vae"})
+    else:
+        assert plan is None
