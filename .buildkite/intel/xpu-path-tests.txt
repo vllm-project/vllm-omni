@@ -299,7 +299,6 @@ tests/model_executor/models/moss_tts/test_audio_tokenizer_v2_npu.py
 tests/model_executor/models/moss_tts/test_local_model_state.py
 tests/model_executor/models/moss_tts/test_reference_encoder.py
 tests/model_executor/models/moss_tts/test_triton_launch.py
-tests/model_executor/models/qwen3_omni/test_audio_encoder_cudagraph.py
 tests/model_executor/models/qwen3_omni/test_qwen3_omni_code2wav_cudnn.py
 tests/model_executor/models/qwen3_omni/test_qwen3_omni_code2wav_dtype.py
 tests/model_executor/models/qwen3_omni/test_qwen3_omni_code2wav_snake.py

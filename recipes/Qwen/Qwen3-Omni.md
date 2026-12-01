@@ -86,8 +86,7 @@ Model Runner V2 can replay eligible image inputs from CUDA graphs. To tune
 capture sizes, set `encoder_cudagraph_token_budgets` and
 `encoder_cudagraph_max_vision_items_per_batch` in the same
 `compilation_config`. Each captured budget uses memory on the Thinker's GPU.
-Audio and video run eagerly. The V2 graph manager does not check whether
-padding short audio clips would change the encoder output.
+Audio and video run eagerly.
 
 ### Stage-based launch (one stage per process)
 
