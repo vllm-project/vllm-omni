@@ -114,14 +114,18 @@ test('Qwen semantic VAD is explicit and reports its extra dependency and latency
 function shell(profileName, turnMode = 'manual', options = {}) {
   const elements = new Map();
   class Element {
-    constructor() { this.style = {}; this.listeners = {}; this.children = []; this.value = ''; this.textContent = ''; this.classList = { add() {}, remove() {}, toggle() {} }; }
+    constructor() { this.style = {}; this.listeners = {}; this.children = []; this.value = ''; this.textContent = ''; this.readyState = 0; this.classList = { add() {}, remove() {}, toggle() {} }; }
     addEventListener(name, callback) { this.listeners[name] = callback; }
-    closest() { return null; }
+    closest(selector) { return selector === '.call-stage' ? callStage : null; }
+    toggleAttribute() {}
+    setAttribute() {}
+    async play() {}
     append(...children) { this.children.push(...children); }
     appendChild(child) { this.children.push(child); }
     replaceChildren() { this.children = []; }
     remove() {}
   }
+  const callStage = new Element();
   const document = {
     getElementById(id) { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); },
     createElement() { return new Element(); },
@@ -173,10 +177,15 @@ function shell(profileName, turnMode = 'manual', options = {}) {
   }
   const ctx = vm.createContext({
     URL, document, AudioContext, AudioWorkletNode, WebSocket: Socket,
-    navigator: { mediaDevices: { getUserMedia: async (constraints) => {
-      mediaRequests.push(constraints);
-      return { getTracks: () => [{ stop() {} }] };
-    } } },
+    HTMLMediaElement: { HAVE_CURRENT_DATA: 2 },
+    ResizeObserver: class { observe() {} },
+    navigator: { mediaDevices: {
+      ...options.mediaDevices,
+      async getUserMedia(constraints) {
+        mediaRequests.push(constraints);
+        return options.mediaDevices?.getUserMedia(constraints) ?? { getTracks: () => [{ stop() {} }] };
+      },
+    } },
     location: { href: 'https://localhost/' },
     OMNI_REALTIME_CONFIG: { ...config, profile: profileName, turnMode, speechInput: options.speechInput },
     addEventListener() {},
@@ -192,7 +201,7 @@ function shell(profileName, turnMode = 'manual', options = {}) {
   }
   // Expose closure controls only in the test VM; production has no test API.
   const source = fs.readFileSync(path.join(root, 'app.js'), 'utf8').replace(/\}\)\(\);\s*$/, `
-    globalThis.testUI = { startSession, stopSession, handleEvent, playbackDrained,
+    globalThis.testUI = { startSession, stopSession, startCamera, switchCamera, handleEvent, playbackDrained,
       microphoneUploadEnabled, flushCapture, setPttHeld, toggleMute, awaitQueue: () => audioChain,
       capture(samples = [100, 200]) { pendingCapture.push(new Int16Array(samples)); },
       setPendingFrame(frame) { cameraPendingFrame = frame; if (profile.stickyCamera) cameraLastFrame = frame; },
@@ -210,6 +219,62 @@ function shell(profileName, turnMode = 'manual', options = {}) {
     },
   };
 }
+
+test('switching cameras drops queued video and restores the previous lens on failure', async () => {
+  const microphone = { stopped: false, stop() { this.stopped = true; } };
+  let videoTrack;
+  let rejectFront = false;
+  const run = shell('aura-ptt', 'manual', {
+    mediaDevices: {
+      getSupportedConstraints: () => ({ facingMode: true }),
+      enumerateDevices: async () => [{ kind: 'videoinput' }, { kind: 'videoinput' }],
+      async getUserMedia({ audio, video }) {
+        if (audio) return { getTracks: () => [microphone] };
+        assert.ok(!videoTrack || videoTrack.stopped, 'release the previous camera before opening another');
+        const facing = video.deviceId?.exact || video.facingMode?.exact || video.facingMode?.ideal;
+        if (rejectFront && facing === 'user') throw Error('front camera unavailable');
+        const track = {
+          stopped: false,
+          stop() { this.stopped = true; },
+          getSettings: () => ({ facingMode: facing, deviceId: facing }),
+        };
+        videoTrack = track;
+        return { getTracks: () => [track], getVideoTracks: () => [track] };
+      },
+    },
+  });
+
+  await run.ui.startSession();
+  await run.ui.startCamera();
+  const clips = () => run.sockets[0].sent.filter(event => event.video_frames?.length === 2);
+  run.ui.setPendingFrame('front');
+  run.ui.flushCapture();
+  assert.equal(clips().length, 0);
+  const front = videoTrack;
+  await run.ui.switchCamera();
+  const rear = videoTrack;
+  assert.equal(front.stopped, true);
+  assert.equal(rear.getSettings().facingMode, 'environment');
+  run.ui.setPendingFrame('rear-first');
+  run.ui.flushCapture();
+  assert.equal(clips().length, 0, 'a front and rear frame must not form one clip');
+  run.ui.setPendingFrame('rear-second');
+  run.ui.flushCapture();
+  assert.deepEqual(clips().map(event => event.video_frames), [['rear-first', 'rear-second']]);
+
+  rejectFront = true;
+  await run.ui.switchCamera();
+  assert.equal(rear.stopped, true);
+  assert.equal(videoTrack.getSettings().facingMode, 'environment');
+  assert.match(run.elements.get('cameraNotice').textContent, /Restored the previous camera/);
+  assert.equal(run.elements.get('cameraSwitchButton').disabled, false);
+  assert.equal(microphone.stopped, false);
+  assert.equal(run.sockets.length, 1);
+  assert.equal(run.ui.state().connectionReady, true);
+  await run.ui.stopSession({ terminal: false });
+  assert.equal(videoTrack.stopped, true);
+  assert.equal(microphone.stopped, true);
+});
 
 test('AURA grounding box is coordinates for the preview, not transcript text', () => {
   const aura = profiles['aura-ptt']();

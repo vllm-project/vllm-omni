@@ -15,15 +15,12 @@
 
   profiles['aura-ptt'] = () => ({
     title: 'AURA Realtime',
-    eyebrow: 'Push-to-talk duplex',
     policy: 'Hold to talk • release to commit',
     description:
       'Hold to talk, release to send. Camera stays on whether you speak or not. '
     + 'Holding the button stops local playback.',
     waiting: 'Ready',
     camera: true,
-    // Display only. Shared CSS puts .camera-preview-large on its own row.
-    // Other profiles keep the 96×72 preview in index.html.
     cameraPreviewLarge: true,
     playbackAck: true,
     clientCommit: false,

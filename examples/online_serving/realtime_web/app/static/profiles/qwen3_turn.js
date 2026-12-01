@@ -13,7 +13,7 @@
     const hint = 'This Qwen deployment needs session_mode: duplex with Server VAD enabled.' +
       (semantic ? ' Semantic VAD also requires the pre-downloaded Smart Turn artifact.' : '');
     return {
-      title: 'Qwen3-Omni Voice', eyebrow: vad ? 'Engine-owned duplex call' : 'Turn-based Realtime call',
+      title: 'Qwen3-Omni Voice',
       policy: vad ? `${semantic ? 'Semantic' : 'Server'} VAD • interruptible responses` : 'Send turn • one response at a time',
       description: semantic
         ? 'Pause to send your turn; speak again to interrupt. Complete turns wait about 1.2 s before the semantic check; incomplete turns may wait up to 4 s. Requires the Qwen duplex plugin, Silero and the pre-downloaded Smart Turn model. Microphone upload continues during playback; optional camera frames accompany each turn.'

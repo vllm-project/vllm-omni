@@ -9,6 +9,8 @@
   const muteButton = document.getElementById('muteButton');
   const cameraButton = document.getElementById('cameraButton');
   const cameraPreview = document.getElementById('cameraPreview');
+  const cameraSwitchButton = document.getElementById('cameraSwitchButton');
+  const cameraNotice = document.getElementById('cameraNotice');
   const promptPreset = document.getElementById('promptPreset');
   const systemPromptInput = document.getElementById('systemPrompt');
   const connectionState = document.getElementById('connectionState');
@@ -34,42 +36,13 @@
   const PROMPT_PRESETS = profile.presets;
   document.title = profile.title;
   document.getElementById('pageTitle').textContent = profile.title;
-  document.getElementById('pageEyebrow').textContent = profile.eyebrow;
   document.getElementById('profileDescription').textContent = profile.description;
   document.getElementById('policyLabel').textContent = profile.policy;
   cameraButton.hidden = !profile.camera;
   muteButton.hidden = Boolean(profile.videoOnly);
   document.getElementById('microphoneMeter').hidden = Boolean(profile.videoOnly);
-  if (profile.cameraPreviewLarge) {
-    cameraPreview.classList.add('camera-preview-large');
-    // Inline, so a cached stylesheet cannot leave the 96×72 HTML default.
-    cameraPreview.style.width = '100%';
-    cameraPreview.style.height = 'auto';
-    cameraPreview.style.maxHeight = '480px';
-    cameraPreview.style.flex = '0 0 100%';
-    const cameraStage = document.getElementById('cameraStage');
-    if (cameraStage) {
-      cameraStage.style.display = 'block';
-      cameraStage.style.position = 'relative';
-      cameraStage.style.order = '-1';
-      cameraStage.style.flex = '0 0 100%';
-      cameraStage.style.width = '100%';
-    }
-    const highlightLayer = document.getElementById('highlightLayer');
-    if (highlightLayer) {
-      highlightLayer.style.display = 'block';
-      highlightLayer.style.position = 'absolute';
-      highlightLayer.style.inset = '0';
-      highlightLayer.style.pointerEvents = 'none';
-      highlightLayer.style.overflow = 'hidden';
-      highlightLayer.style.zIndex = '2';
-    }
-    const cameraActions = cameraPreview.closest('.call-actions');
-    if (cameraActions) {
-      cameraActions.style.flexWrap = 'wrap';
-      cameraActions.style.gridColumn = '1 / -1';
-    }
-  }
+  if (profile.videoOnly) document.getElementById('welcomeTitle').textContent = 'Start a camera session';
+  cameraPreview.closest('.call-stage').toggleAttribute('data-camera-first', Boolean(profile.cameraPreviewLarge));
   sendTurnButton.hidden = !profile.clientCommit;
   if (profile.cameraObservations) sendTurnButton.textContent = 'Send observation';
   pttButton.hidden = !profile.pushToTalk;
@@ -100,6 +73,8 @@
   let assistantActive = false;
   let captureRate = INPUT_RATE;
   let cameraStream = null;
+  let cameraRequest = 0;
+  let cameraFacing = 'user';
   let cameraTimer = null;
   let cameraPendingFrame = null;
   let cameraLastFrame = null;
@@ -317,8 +292,8 @@
     if (display.width < 1 || display.height < 1) return;
     const frameW = cameraPreview.videoWidth || display.width;
     const frameH = cameraPreview.videoHeight || display.height;
-    // The preview is the whole frame (object-fit: contain), same pixels the model sees.
-    const scale = Math.min(display.width / frameW, display.height / frameH);
+    const scaleToFit = window.getComputedStyle(cameraPreview).objectFit === 'cover' ? Math.max : Math.min;
+    const scale = scaleToFit(display.width / frameW, display.height / frameH);
     const drawnW = frameW * scale;
     const drawnH = frameH * scale;
     const drawnLeft = (display.width - drawnW) / 2;
@@ -363,7 +338,9 @@
   }
 
   if (typeof profile.presentAssistantText === 'function') {
-    window.addEventListener('resize', () => drawVideoHighlights(videoHighlightBoxes));
+    const redrawHighlights = () => drawVideoHighlights(videoHighlightBoxes);
+    new ResizeObserver(redrawHighlights).observe(cameraPreview);
+    cameraPreview.addEventListener('resize', redrawHighlights);
   }
 
   function ensureTurn(role) {
@@ -642,7 +619,6 @@
       pttUploadedInput = false;
       if (!profile.cameraObservations) suppressLocalPlayback();
       pttButton.classList.toggle('is-active', true);
-      pttButton.textContent = 'Release to send';
       setModel('Talking');
       appendLog('PTT down');
       return;
@@ -663,7 +639,6 @@
     }
     pttHeld = false;
     pttButton.classList.toggle('is-active', false);
-    pttButton.textContent = 'Hold to talk';
     setModel(profile.waiting);
     appendLog(committed ? 'PTT up · commit' : 'PTT up · no input');
   }
@@ -1121,18 +1096,29 @@
     }
   }
 
-  async function startCamera() {
-    if (!profile.camera || cameraStream) return;
-    cameraStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-    cameraPreview.srcObject = cameraStream;
+  function cameraRequestIsCurrent(request) {
+    return running && request === cameraRequest;
+  }
+
+  async function openCameraStream(video, request, preferredFacing) {
+    const stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+    if (!cameraRequestIsCurrent(request)) {
+      for (const track of stream.getTracks()) track.stop();
+      return false;
+    }
+    cameraStream = stream;
+    const facing = stream.getVideoTracks()[0]?.getSettings?.().facingMode;
+    cameraFacing = facing === 'user' || facing === 'environment' ? facing : preferredFacing;
+    cameraPreview.srcObject = stream;
     cameraPreview.style.display = '';
     await cameraPreview.play().catch(() => {});
+    if (!cameraRequestIsCurrent(request)) return false;
     // JPEG quality defaults to 0.7; no client-side resize (server scale_resolution=448).
     // Interval is per-profile: AURA 2 fps, MiniCPM/Qwen stay at 1 s.
     const cameraIntervalMs = profile.cameraIntervalMs || 1000;
     const cameraJpegQuality = profile.cameraJpegQuality || 0.7;
     const captureCameraFrame = () => {
-      if (!cameraStream || cameraPreview.videoWidth === 0) return;
+      if (!cameraStream || cameraPreview.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
       const scale = profile.cameraMaxDimension
         ? Math.min(1, profile.cameraMaxDimension / Math.max(cameraPreview.videoWidth, cameraPreview.videoHeight)) : 1;
       cameraCanvas.width = Math.max(1, Math.round(cameraPreview.videoWidth * scale));
@@ -1151,12 +1137,10 @@
     // Do not make the first spoken turn race a one-second timer.
     captureCameraFrame();
     cameraTimer = window.setInterval(captureCameraFrame, cameraIntervalMs);
-    cameraButton.textContent = 'Camera off';
-    cameraButton.classList.add('is-active');
-    appendLog(`camera on (${(1000 / cameraIntervalMs).toFixed(0)} fps omni frames)`);
+    return true;
   }
 
-  function stopCamera() {
+  function releaseCameraStream() {
     if (cameraTimer !== null) clearInterval(cameraTimer);
     cameraTimer = null;
     if (cameraStream) {
@@ -1165,20 +1149,111 @@
     cameraStream = null;
     cameraPendingFrame = null;
     cameraLastFrame = null;
+    visionFollowQueue = [];
     cameraPreview.srcObject = null;
+    drawVideoHighlights([]);
+  }
+
+  function setCameraNotice(text) {
+    cameraNotice.textContent = text;
+    cameraNotice.hidden = !text;
+  }
+
+  function updateCameraSwitchLabel() {
+    const label = cameraFacing === 'environment' ? 'Switch to front camera' : 'Switch to rear camera';
+    cameraSwitchButton.setAttribute('aria-label', label);
+    cameraSwitchButton.title = label;
+  }
+
+  async function startCamera() {
+    if (!running || !profile.camera || cameraButton.disabled) return;
+    const request = ++cameraRequest;
+    const supportsFacing = navigator.mediaDevices?.getSupportedConstraints?.().facingMode;
+    cameraButton.disabled = true;
+    setCameraNotice('');
+    try {
+      const video = supportsFacing ? { facingMode: { ideal: cameraFacing } } : true;
+      if (!await openCameraStream(video, request, cameraFacing)) return;
+      cameraButton.textContent = 'Camera off';
+      cameraButton.classList.add('is-active');
+      appendLog(`camera on (${(1000 / (profile.cameraIntervalMs || 1000)).toFixed(0)} fps omni frames)`);
+      if (supportsFacing) {
+        const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+        if (!cameraRequestIsCurrent(request)) return;
+        const canSwitch = devices.filter(device => device.kind === 'videoinput').length > 1;
+        cameraSwitchButton.hidden = !canSwitch;
+        cameraSwitchButton.disabled = !canSwitch;
+        updateCameraSwitchLabel();
+      }
+    } catch (error) {
+      if (!cameraRequestIsCurrent(request)) return;
+      stopCamera();
+      cameraButton.disabled = false;
+      setCameraNotice('Could not start the camera.');
+      appendLog(`camera failed: ${error.message || error}`, true);
+    } finally {
+      if (cameraRequestIsCurrent(request)) cameraButton.disabled = false;
+    }
+  }
+
+  async function switchCamera() {
+    if (!running || !cameraStream || cameraSwitchButton.disabled) return;
+    const request = ++cameraRequest;
+    const previousFacing = cameraFacing;
+    const previousDevice = cameraStream.getVideoTracks()[0]?.getSettings?.().deviceId;
+    const nextFacing = previousFacing === 'environment' ? 'user' : 'environment';
+    const nextLabel = nextFacing === 'environment' ? 'rear' : 'front';
+    cameraSwitchButton.disabled = true;
+    setCameraNotice('Switching camera…');
+    releaseCameraStream();
+    try {
+      if (!await openCameraStream({ facingMode: { exact: nextFacing } }, request, nextFacing)) return;
+      setCameraNotice('');
+      appendLog(`switched to ${nextLabel} camera`);
+    } catch (error) {
+      if (!cameraRequestIsCurrent(request)) return;
+      appendLog(`camera switch failed: ${error.message || error}`, true);
+      releaseCameraStream();
+      const previousVideo = previousDevice
+        ? { deviceId: { exact: previousDevice } }
+        : { facingMode: { ideal: previousFacing } };
+      try {
+        if (!await openCameraStream(previousVideo, request, previousFacing)) return;
+        setCameraNotice(`Could not switch to the ${nextLabel} camera. Restored the previous camera.`);
+      } catch (restoreError) {
+        if (!cameraRequestIsCurrent(request)) return;
+        stopCamera();
+        setCameraNotice('Camera stopped. Tap the camera button to try again.');
+        appendLog(`camera restore failed: ${restoreError.message || restoreError}`, true);
+      }
+    } finally {
+      if (cameraRequestIsCurrent(request)) {
+        updateCameraSwitchLabel();
+        cameraSwitchButton.disabled = false;
+      }
+    }
+  }
+
+  function stopCamera() {
+    cameraRequest += 1;
+    releaseCameraStream();
     cameraPreview.style.display = 'none';
     cameraButton.textContent = 'Camera';
     cameraButton.classList.remove('is-active');
+    cameraSwitchButton.hidden = true;
+    cameraSwitchButton.disabled = true;
+    setCameraNotice('');
   }
 
   cameraButton.addEventListener('click', () => {
-    if (cameraStream) {
+    if (cameraButton.classList.contains('is-active')) {
       stopCamera();
       appendLog('camera off');
       return;
     }
-    startCamera().catch((error) => appendLog(`camera failed: ${error.message || error}`, true));
+    void startCamera();
   });
+  cameraSwitchButton.addEventListener('click', switchCamera);
 
   function waitForSessionClosed(targetSocket, timeoutMs) {
     if (!targetSocket || targetSocket.readyState !== WebSocket.OPEN) return Promise.resolve();
@@ -1228,7 +1303,6 @@
     pttUploadedInput = false;
     pttButton.disabled = true;
     pttButton.classList.remove('is-active');
-    pttButton.textContent = 'Hold to talk';
     running = false;
     assistantActive = false;
     visionFollowQueue = [];
@@ -1257,6 +1331,7 @@
     }
     mediaStream = null;
     stopCamera();
+    cameraFacing = 'user';
     cameraButton.disabled = true;
     if (captureContext) await captureContext.close().catch(() => {});
     if (playbackContext) await playbackContext.close().catch(() => {});

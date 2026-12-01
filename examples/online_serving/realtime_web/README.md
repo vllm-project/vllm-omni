@@ -4,6 +4,16 @@ One browser shell provides microphone capture, speaker playback, a level meter,
 conversation text, and an event log. Model profiles own the wire protocol.
 This implements [RFC #7222](https://github.com/vllm-project/vllm-omni/issues/7222).
 
+Select **Start call** to connect. The toolbar shows the controls available for
+the selected profile. Open **Transcript** for conversation text or **Settings**
+for the turn policy, supported prompt controls, and event log. The header
+also provides a light/dark theme toggle.
+
+Select the camera preview to expand it and select it again to return to the
+call view. Call controls remain available over the expanded video. Front and
+rear camera selection is available when the browser exposes multiple cameras
+and supports camera facing selection. Browser capture requires HTTPS or localhost.
+
 | Profile | Turn control | Camera | Playback acknowledgement |
 | --- | --- | --- | --- |
 | `minicpm-native` | Model-controlled listen/speak, continuous audio input | Frames accompany audio | Yes |
@@ -72,7 +82,7 @@ but only after the prior spoken turn unlocks (text-final or `response.listen`).
 Release itself locks vision immediately so a follow-up frame cannot abort the
 just-committed speech turn on Stage0/1 (`max_num_seqs=1`). Audio still playing
 does not hold the next vision turn once text is done.
-MiniCPM / Qwen profiles do not set `pushToTalk`, so the PTT control stays hidden.
+MiniCPM uses model-controlled turn taking. Qwen uses its selected turn mode.
 
 ## JoyAI: camera observations and spoken replies
 
