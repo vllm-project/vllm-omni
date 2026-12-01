@@ -34,6 +34,7 @@ from vllm_omni.engine.duplex.config import DuplexSessionState, DuplexTurnEventTy
 from vllm_omni.engine.duplex.plugin import (
     DuplexContextChangedError,
     DuplexInputCapacityError,
+    DuplexToolFollowupExpiredError,
     PcmAppendReservation,
     settle_response_runtime,
 )
@@ -83,6 +84,7 @@ class AppendAttempt:
     before_append: Callable[[], bool] | None = None
     #: Input eligibility consumed before this append; restored on retryable admission rejection.
     unanswered_source_ids: tuple[int, ...] = ()
+    tool_followup_only: bool = False
 
     # ------------------------------------------------------------------ #
     # Compensation                                                       #
@@ -221,6 +223,7 @@ class AppendAttempt:
                 input_audio_parts=self.input_audio_parts,
                 on_append_accepted=self.on_append_accepted,
                 on_append_prepared=self.on_append_prepared,
+                tool_followup_only=self.tool_followup_only,
             )
             if append_ok:
                 model_state.context_locked = True
@@ -248,6 +251,11 @@ class AppendAttempt:
             return append_ok
         except asyncio.CancelledError:
             raise
+        except DuplexToolFollowupExpiredError as exc:
+            self.abandon(reason=exc.code)
+            self.out.emit_error(exc.code, str(exc), retryable=False)
+            # Only this continuation was called off. Queued successors may submit.
+            return True
         except (DuplexInputCapacityError, DuplexContextChangedError) as exc:
             self.abandon(reason=exc.code)
             if not self.ctx.run.closing and session.state == DuplexSessionState.OPEN and session.epoch == self.epoch:
