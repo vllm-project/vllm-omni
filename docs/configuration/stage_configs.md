@@ -164,11 +164,17 @@ Placement selects an eligible group by its highest reserved-to-capacity ratio,
 then its total reserved count, with round-robin tie-breaking. Sessions keep
 their group across turns, cancellation, epochs and reconnects. Idle sessions
 hold their slots, and closing sessions release them after cleanup completes.
-If a complete group is still live but session capacity is exhausted, opening
-a session returns the retryable `resource_exhausted` error. If replica failures leave this frontend with no
-complete group, opening a session returns `replica_unavailable`. A frontend
-that starts in this state logs a warning and skips duplex warmup. With multiple
-frontends, the client can reconnect to try another frontend.
+When a complete group is live and the frontend reaches its session limit, up
+to one open per closing session can wait up to 15 seconds for a slot. The
+server returns retryable `resource_exhausted` if no waiting position is
+available or the frontend is still full when the wait ends. It also returns
+this error if complete groups are live but none has enough replica capacity
+to admit the session.
+
+If replica failures leave this frontend with no complete group, opening a
+session returns `replica_unavailable`. A frontend that starts in this state
+logs a warning and skips duplex warmup. With multiple frontends, the client
+can reconnect to try another frontend.
 
 `least_sessions` supports replicas attached through distributed runtimes,
 including multiple runtimes serving the same stage across hosts. Declare the
@@ -529,7 +535,7 @@ The stage-based CLI paradigm facilitates the execution of discrete pipeline stag
 - **Worker Stages** operate without a distinct API server (i.e., using `--headless`), are assigned sequential `--stage-id` identifiers, and must reference the corresponding
   `--omni-master-address` and `--omni-master-port` parameters to successfully register with Stage 0.
 
-You may also explicitly pass `--stage-id none` to run only the API server and orchestrator if you want to run every stage as headless.
+You may also explicitly pass `--stage-id none` to run only the API server and orchestrator if you want to run every stage as headless, or pass `--stage-id N` with no `--omni-master-address` to start an API server that runs only stage N (for use in `/v1/run` calls only). See [Independent Stage Execution](../features/independent_stage_execution.md#one-server-per-stage).
 
 For migrated architectures, the system automatically resolves and loads the bundled deployment YAML. Consequently, the primary execution path
 does **not** necessitate the explicit definition of `--deploy-config`:

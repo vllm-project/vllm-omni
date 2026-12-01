@@ -607,7 +607,7 @@ class DiffusionEngine:
                 step_total_ms,
             )
             for request_output in formatted_outputs:
-                metrics_update = {
+                metrics_update: dict[str, float | dict[str, Any]] = {
                     "preprocess_time_ms": preprocess_time * 1000,
                     "diffusion_engine_exec_time_ms": exec_total_time * 1000,
                     "output_ready_wait_time_ms": output_ready_wait_time * 1000,
