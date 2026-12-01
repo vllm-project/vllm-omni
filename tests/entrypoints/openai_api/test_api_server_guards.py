@@ -64,7 +64,7 @@ from vllm.entrypoints.anthropic import api_router as anthropic_api_router
 from vllm.entrypoints.serve.instrumentator import metrics as metrics_api_router
 from vllm.entrypoints.serve.tokenize import api_router as tokenization_api_router
 from vllm.entrypoints.serve.tokenize.protocol import DetokenizeResponse, TokenizeResponse, TokenizerInfoResponse
-from vllm.exceptions import RetryableRequestError
+from vllm.exceptions import RetryableRequestError, VLLMValidationError
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 from vllm_omni.config.config_factory import StageConfigFactory
@@ -1621,6 +1621,38 @@ def test_chat_completion_raw_body_guards_reject_lax_types(field, value, detail) 
 def test_chat_completion_raw_body_guards_allow_null_defaults(raw_body) -> None:
     """Explicit JSON null keeps the upstream request model's default behavior."""
     api_server._validate_chat_completion_raw_body(raw_body)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["http", "sse"])
+def test_chat_completion_preprocessing_validation_returns_bad_request(mocker, stream: bool) -> None:
+    handler = mocker.create_autospec(api_server.OmniOpenAIServingChat, instance=True)
+    handler.create_chat_completion.side_effect = VLLMValidationError(
+        "max_tokens exceeds the model context length",
+        parameter="max_tokens",
+        value=100_000,
+    )
+
+    app = FastAPI()
+    app.state.openai_serving_chat = handler
+    app.include_router(api_server.router)
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "demo-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 100_000,
+                "stream": stream,
+            },
+        )
+
+    assert response.status_code == 400
+    assert response.json()["error"] == {
+        "message": "max_tokens exceeds the model context length (parameter=max_tokens, value=100000)",
+        "type": "BadRequestError",
+        "param": "max_tokens",
+        "code": 400,
+    }
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["http", "sse"])
