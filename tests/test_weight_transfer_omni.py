@@ -177,6 +177,7 @@ def _bare_diffusion_worker(engine=None, model=MagicMock()):
     from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 
     worker = object.__new__(DiffusionWorker)
+    worker.vllm_config = MagicMock()
     worker.weight_transfer_engine = engine
     worker._weight_update_active = False
     worker.model_runner = MagicMock()

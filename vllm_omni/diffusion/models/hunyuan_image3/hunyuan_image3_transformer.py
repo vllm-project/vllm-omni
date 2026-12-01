@@ -98,6 +98,7 @@ from vllm_omni.diffusion.models.hunyuan_image3.layers.common import conv_nd, nor
 from vllm_omni.diffusion.utils.kv_utils import repeat_kv
 from vllm_omni.model_executor.layers.timestep_embedding import timestep_embedding
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.quantization.hunyuan_image3_moe import hunyuan_expert_quant_config
 
 logger = logging.getLogger(__name__)
 
@@ -1754,7 +1755,7 @@ class HunYuanSparseMoeBlock(nn.Module):
             hidden_size=config.hidden_size,
             intermediate_size=intermediate_size,
             renormalize=top_k > 1,
-            quant_config=quant_config,
+            quant_config=hunyuan_expert_quant_config(quant_config, f"{prefix}.experts"),
             prefix=f"{prefix}.experts",
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,

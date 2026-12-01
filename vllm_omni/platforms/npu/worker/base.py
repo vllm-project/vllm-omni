@@ -5,6 +5,8 @@
 
 import time
 
+from vllm.config import set_current_vllm_config
+
 from vllm_omni.platforms.npu._310p import is_310p
 
 if is_310p():
@@ -37,6 +39,14 @@ class OmniNPUWorkerBase(NPUWorker):
                 worker_name=worker_name,
                 local_rank=self.local_rank,
             )
+
+    def update_weights(self, update_info: dict) -> None:
+        with set_current_vllm_config(self.vllm_config):
+            super().update_weights(update_info)
+
+    def finish_weight_update(self) -> None:
+        with set_current_vllm_config(self.vllm_config):
+            super().finish_weight_update()
 
     def get_stage_post_warmup_memory_stats(self) -> None:
         """NPU workers do not provide the optional CUDA warmup snapshot."""
