@@ -5597,6 +5597,28 @@ def test_pipeline_parallel_rejects_cache_backends(pp_size, cache_backend, should
 
 
 @pytest.mark.parametrize(
+    ("cache_backend", "should_raise"),
+    [
+        ("cache_dit", True),
+        ("Cache_DiT", True),
+        ("sea_cache", False),
+        ("tea_cache", False),
+        ("none", False),
+        (None, False),
+    ],
+)
+def test_multiview_rejects_cache_dit(cache_backend, should_raise) -> None:
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import _validate_multiview_cache_backend
+
+    od_config = SimpleNamespace(cache_backend=cache_backend)
+    if should_raise:
+        with pytest.raises(ValueError, match="cache_backend='cache_dit'"):
+            _validate_multiview_cache_backend(od_config)
+    else:
+        _validate_multiview_cache_backend(od_config)
+
+
+@pytest.mark.parametrize(
     ("cache_backend", "active"),
     [(None, False), ("none", False), ("None", False), ("", False), ("cache_dit", True), ("sea_cache", True)],
 )
