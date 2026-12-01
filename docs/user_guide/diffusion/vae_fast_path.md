@@ -112,8 +112,12 @@ stages:
     The tail's conversion briefly holds the incoming activation in both
     layouts. That raises peak memory by one full-resolution 288-channel
     activation (576 MiB at 1024x1024, 1296 MiB at 1536x1536), to about the
-    `lossless` peak. Both XPU changes are off under multi-GPU spatial-shard
-    decode.
+    `lossless` peak. XPU users who chose `channels_last` for its lower peak
+    memory (about 20% below `lossless` before this change) no longer get that
+    advantage for Qwen-Image-2.1. Both XPU changes are off under multi-GPU
+    spatial-shard decode.
+- The single-pass channels-last RMSNorm handles up to 2048 channels on every
+  device, so the 1152-channel stages of Qwen-Image-2.1 also use it on CUDA.
 
 ## Cosmos3 encoder
 

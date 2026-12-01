@@ -603,3 +603,47 @@ def test_conv_add_residual_matches_conv_plus_residual(monkeypatch, memory_format
         assert fp._conv_add_residual(conv, x, residual.contiguous(memory_format=other_format), None) is None
         assert fp._conv_add_residual(conv, x, residual, torch.zeros(conv.out_channels)) is None
     assert fp._conv_add_residual(conv, x, residual, None) is None, "declines under autograd"
+
+
+def _residual_block_conv(candidate: nn.Module) -> nn.Module:
+    return next(m.conv2 for m in candidate.decoder.modules() if type(m).__name__ == "QwenImage21ResidualBlock")
+
+
+def test_conv_add_probe_rejects_a_wrong_post_op(monkeypatch) -> None:
+    monkeypatch.setattr(fp, "_CONV_ADD_OK", {})
+    monkeypatch.setattr(
+        fp, "_conv_add_op", lambda: lambda x, other, w, b, *args: nn.functional.conv2d(x, w, b, padding=1)
+    )
+    assert not fp._onednn_conv_add_available(torch.device("cpu"), torch.float32)
+    assert fp._CONV_ADD_OK == {(torch.device("cpu"), torch.float32): False}
+
+
+@pytest.mark.parametrize("error", [RuntimeError, torch.OutOfMemoryError])
+def test_conv_add_op_error_declines_or_propagates(monkeypatch, error) -> None:
+    monkeypatch.setattr(fp, "_kernels_allowed", lambda x: not torch.is_grad_enabled())
+    _, candidate = _build_pair("qwen_image_21", torch.float32)
+    _install_as_xpu(monkeypatch, candidate)
+    conv = _residual_block_conv(candidate)
+    memory_format = torch.channels_last_3d if getattr(conv, fp.CFG_ATTR).channels_last_activations else None
+    x = torch.randn(1, conv.in_channels, 1, 6, 8)
+    residual = torch.randn(1, conv.out_channels, 1, 6, 8)
+    if memory_format is not None:
+        x, residual = x.contiguous(memory_format=memory_format), residual.contiguous(memory_format=memory_format)
+    key = (x.device, x.dtype)
+    monkeypatch.setattr(fp, "_CONV_ADD_OK", {key: True})
+
+    def failing_op():
+        def op(*args):
+            raise error("simulated oneDNN failure")
+
+        return op
+
+    monkeypatch.setattr(fp, "_conv_add_op", failing_op)
+    with torch.no_grad():
+        if error is torch.OutOfMemoryError:
+            with pytest.raises(torch.OutOfMemoryError):
+                fp._conv_add_residual(conv, x, residual, None)
+            assert fp._CONV_ADD_OK[key], "an out-of-memory error must not disable the fusion"
+        else:
+            assert fp._conv_add_residual(conv, x, residual, None) is None
+            assert not fp._CONV_ADD_OK[key]

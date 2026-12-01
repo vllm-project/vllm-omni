@@ -1089,14 +1089,20 @@ _CONV_ADD_OK: dict[tuple[torch.device, torch.dtype], bool] = {}
 _CONV_ADD_PROBE_ATOL = {torch.float32: 1e-3, torch.float16: 5e-2, torch.bfloat16: 1e-1}
 
 
+def _conv_add_op() -> Any:
+    """oneDNN's convolution with a binary post-op (``mkldnn._convolution_pointwise.binary``), resolved per call."""
+    return torch.ops.mkldnn._convolution_pointwise.binary
+
+
 def _onednn_conv_add_available(device: torch.device, dtype: torch.dtype) -> bool:
     """Whether ``mkldnn._convolution_pointwise.binary`` with ``"add"`` runs and matches ``conv2d + other``.
 
-    The op is PyTorch-internal (Inductor's XPU/CPU convolution fusion), so it is probed once per device and dtype,
-    in both memory formats, on tiny operands instead of assumed (``_CONV_ADD_PROBE_ATOL``: a broken post-op is off
-    by O(1), a correct one by a few output ulps). ``"sum"`` is deliberately not used: on XPU
-    (torch 2.15) the out-of-place ``"sum"`` variant returns values unrelated to ``conv2d + other``. A failed probe
-    is logged once at info level and leaves the separate residual add in place.
+    The op is PyTorch-internal (Inductor's XPU/CPU convolution fusion), so it is probed once per device and dtype
+    instead of assumed: in both memory formats, on 64-channel 32x32 operands so that oneDNN picks the same kind of
+    implementation as for the decoder's shapes. ``_CONV_ADD_PROBE_ATOL``: a broken post-op is off by O(1), a correct
+    one by a few output ulps. ``"sum"`` is deliberately not used: on XPU (torch 2.15) the out-of-place ``"sum"``
+    variant returns values unrelated to ``conv2d + other``. A failed probe is logged once at info level and leaves
+    the separate residual add in place.
     """
     key = (device, dtype)
     ok = _CONV_ADD_OK.get(key)
@@ -1106,11 +1112,11 @@ def _onednn_conv_add_available(device: torch.device, dtype: torch.dtype) -> bool
     atol = _CONV_ADD_PROBE_ATOL.get(dtype)
     try:
         if atol is not None:
-            op = torch.ops.mkldnn._convolution_pointwise.binary
+            op = _conv_add_op()
             gen = torch.Generator(device="cpu").manual_seed(0)
-            x, other = (torch.randn(1, 8, 6, 6, generator=gen).to(device, dtype) for _ in range(2))
-            w = (torch.randn(8, 8, 3, 3, generator=gen) / 8).to(device, dtype)
-            b = torch.randn(8, generator=gen).to(device, dtype)
+            x, other = (torch.randn(1, 64, 32, 32, generator=gen).to(device, dtype) for _ in range(2))
+            w = (torch.randn(64, 64, 3, 3, generator=gen) / 24).to(device, dtype)
+            b = torch.randn(64, generator=gen).to(device, dtype)
             ref = F.conv2d(x.float(), w.float(), b.float(), padding=1) + other.float()
             ok = True
             for memory_format in (torch.contiguous_format, torch.channels_last):
@@ -1164,13 +1170,13 @@ def _conv_add_residual(
     other = residual.squeeze(2)
     if tuple(other.shape) != (x.shape[0], weight.shape[0], x.shape[3], x.shape[4]):
         return None
-    if not other.is_contiguous(memory_format=memory_format):
+    if not other.is_contiguous(memory_format=memory_format) or not weight.is_contiguous(memory_format=memory_format):
         return None
     if not _onednn_conv_add_available(x.device, x.dtype):
         return None
     frame = _dense_view(x.squeeze(2).contiguous(memory_format=memory_format), memory_format)
     try:
-        out = torch.ops.mkldnn._convolution_pointwise.binary(
+        out = _conv_add_op()(
             frame,
             _dense_view(other, memory_format),
             weight,

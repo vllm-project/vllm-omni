@@ -300,7 +300,7 @@ def _install_bindings(
     )
     xpu_decoder = cfg.channels_last and not encoder and not spatial_shard and _is_xpu(device)
     tail = _channels_first_tail(component, family) if xpu_decoder else frozenset()
-    if xpu_decoder:
+    if xpu_decoder and family.causal_conv_kind == "conv2d_single_frame":
         cfg = replace(cfg, fuse_conv_residual=True)
     tail_cfg = cfg
     if tail:
