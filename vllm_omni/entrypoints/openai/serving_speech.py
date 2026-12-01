@@ -2936,13 +2936,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         self,
         request: OpenAICreateSpeechRequest,
     ) -> Response:
-        """Handle speech generation for pure diffusion TTS models (e.g. OmniVoice).
-
-        OmniVoice is request-mode (one ``forward()``), so this path never emits
-        ``speech.audio.*`` SSE or ``speech.metrics``. Streaming / stage-metric
-        flags are ignored and a single audio body is returned so ``--print-stage``
-        benches still collect e2e audio metrics instead of failing with HTTP 400.
-        """
+        """Handle speech generation for pure diffusion TTS models (e.g. OmniVoice)."""
         from vllm_omni.outputs import OmniRequestOutput
 
         try:
@@ -3182,7 +3176,11 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         if self._diffusion_mode:
             if request.model is not None and request.model not in self._diffusion_model_names:
                 return self._diffusion_error_response(f"The model `{request.model}` does not exist.", status_code=404)
-            # Soft-reject SSE / return_stage_metrics: still 200 + audio.
+            if request.is_streaming() and not request.return_stage_metrics:
+                return self._diffusion_error_response(
+                    "Streaming is not supported by diffusion speech models. Use a non-streaming request.",
+                    status_code=400,
+                )
             return await self._create_diffusion_speech(request)
 
         error_check_ret = await self._check_model(request)

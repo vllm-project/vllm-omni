@@ -1570,13 +1570,18 @@ class TestSpeechAPI:
     @pytest.mark.parametrize(
         "stream_options", [{}, {"stream": True}, {"stream_format": "sse"}, {"stream_format": "audio"}]
     )
-    async def test_diffusion_speech_ignores_unsupported_streaming(self, mocker, monkeypatch, tmp_path, stream_options):
+    async def test_diffusion_speech_rejects_unsupported_streaming(self, mocker, monkeypatch, tmp_path, stream_options):
         monkeypatch.setenv("SPEAKER_SAMPLES_DIR", str(tmp_path))
         server = OmniOpenAIServingSpeech.for_diffusion(diffusion_engine=mocker.MagicMock(), model_name="test-model")
         generation = mocker.patch.object(server, "_create_diffusion_speech", new_callable=mocker.AsyncMock)
         response = await server.create_speech(OpenAICreateSpeechRequest(input="Hello", **stream_options))
-        assert response is generation.return_value
-        generation.assert_awaited_once()
+        if stream_options:
+            assert response.status_code == 400
+            assert b"Streaming" in response.body
+            generation.assert_not_awaited()
+        else:
+            assert response is generation.return_value
+            generation.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_diffusion_speech_reports_audio_format_and_duration_na(self, mocker: MockerFixture):
@@ -1831,7 +1836,7 @@ class TestSpeechAPI:
     async def test_create_diffusion_speech_ignores_sse_and_stage_metrics(
         self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
     ):
-        """Diffusion TTS soft-rejects SSE/metrics and still returns audio."""
+        """--print-stage still gets a single audio body from diffusion TTS."""
         mock_engine = mocker.MagicMock()
         mock_engine.default_sampling_params_list = [OmniDiffusionSamplingParams()]
 
