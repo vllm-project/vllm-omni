@@ -36,7 +36,12 @@ def select_h3_video_vae_quant_config(config: QuantizationConfig | None) -> Quant
     """Select an active decoder override without changing disabled routes."""
     from vllm_omni.quantization.component_config import ComponentQuantizationConfig
 
-    if not isinstance(config, ComponentQuantizationConfig) or config.component_configs.get("video_vae") is None:
+    if not isinstance(config, ComponentQuantizationConfig):
+        return None
+    components = config.component_configs
+    if components.get("video_vae") is None and not any(
+        key.startswith("video_vae.") and child is not None for key, child in components.items()
+    ):
         return None
     return resolve_h3_video_vae_quant_config(config)
 

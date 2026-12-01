@@ -7,7 +7,9 @@ from torch import nn
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_decoder as decoder
+from vllm_omni.diffusion.models.minimax_h3.vae_int8 import select_h3_video_vae_quant_config
 from vllm_omni.quantization.component_config import ComponentQuantizationConfig
+from vllm_omni.quantization.int8_config import DiffusionInt8Config
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -26,3 +28,10 @@ def test_disabled_video_vae_child_route_preserves_native_decoder(tmp_path, mocke
     assert pipeline.vae is pipeline.video_vae
     assert create_video.call_args.kwargs["quant_config"] is None
     assert create_video.call_args.kwargs["quantization_config"] is config
+
+
+def test_active_video_vae_child_route_is_rejected_before_decoder_construction():
+    config = ComponentQuantizationConfig({"video_vae.decoder": DiffusionInt8Config()})
+
+    with pytest.raises(ValueError, match="exact video_vae"):
+        select_h3_video_vae_quant_config(config)
