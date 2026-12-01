@@ -1535,11 +1535,21 @@ class WinoVaeAttentionBlock(WanAttentionBlock):
                 send = x.new_zeros(shape)
                 send.narrow(dim, 0, x.shape[dim]).copy_(x)
             parts = [torch.empty_like(send) for _ in range(shard.world_size)]
+            # The joined frame too, so no rank allocates after the collective.
+            shape = list(x.shape)
+            shape[dim] = sum(extents)
+            layout = torch.channels_last_3d if x.dim() == 5 else torch.contiguous_format
+            joined = torch.empty(shape, dtype=x.dtype, device=x.device, memory_format=layout)
         except RuntimeError as exc:  # out of memory, typically
             failure = exc
         shard.allocated(failure, "the attention gather storage")
         torch.distributed.all_gather(parts, send, group=shard.pg)
-        full = super().forward(torch.cat([p.narrow(dim, 0, e) for p, e in zip(parts, extents)], dim=dim))
+        start = 0
+        for part, extent in zip(parts, extents):
+            joined.narrow(dim, start, extent).copy_(part.narrow(dim, 0, extent))
+            start += extent
+        del parts
+        full = super().forward(joined)
         return torch.narrow(full, dim, sum(extents[: shard.rank]), x.shape[dim])
 
     def forward(self, x: torch.Tensor | DeferredSum) -> torch.Tensor | DeferredSum:  # type: ignore[override]

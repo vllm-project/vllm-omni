@@ -337,6 +337,7 @@ def _allocation_failure_after_probe(rank: int, world_size: int, failure: str) ->
 
     from vllm_omni.diffusion.distributed.autoencoders.wino_vae import entry, wino_vae_shard
     from vllm_omni.diffusion.distributed.autoencoders.wino_vae import sharding as sharding_module
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae import wino_vae as wino_vae_module
     from vllm_omni.diffusion.distributed.autoencoders.wino_vae.sharding import WinoVaeSharding
 
     torch.manual_seed(0)
@@ -349,10 +350,18 @@ def _allocation_failure_after_probe(rank: int, world_size: int, failure: str) ->
     shard = sharding.shard
     gen = torch.Generator().manual_seed(1)
     batch = 2 if failure in ("batched result", "final cat") else 1
-    latents = torch.randn(batch, CONFIG["z_dim"], 5, 8, 12, generator=gen).to("cuda", torch.bfloat16)
+    # The attention joins assemble unequal bands: 9 latent rows over two ranks are 5 and 4.
+    height = 9 if failure in ("attention join", "eager attention join") else 8
+    latents = torch.randn(batch, CONFIG["z_dim"], 5, height, 12, generator=gen).to("cuda", torch.bfloat16)
     # Which rank fails: rank 0 for what only the destination allocates, rank 1 for what every rank allocates.
     failing = 0 if failure in ("gather storage", "batched result", "final cat") else 1
+    # A rank-1 failure at a join after the collective: rank 0 raises at the vote, rank 1 at the failed allocation.
     symm_empty, module_torch = wino_vae_shard.symm.empty, sharding_module.torch
+    attention = wino_vae_module.WinoVaeAttentionBlock
+    model_torch, attention_forward = wino_vae_module.torch, attention.forward
+    if failure == "eager attention join":
+        # Every rank: the attention takes its eager gathered path (as for a batch or an unsupported width).
+        attention.forward = lambda self, x: self._forward_gathered(wino_vae_module.materialize(x))
     if rank == failing:
         if failure == "frame buffer":
 
@@ -366,8 +375,27 @@ def _allocation_failure_after_probe(rank: int, world_size: int, failure: str) ->
             sharding_module.torch = _FailingTorch("empty", lambda args, kwargs: "memory_format" in kwargs)
         elif failure == "final cat":  # the joined video of the first sample, before the second one's collectives
             sharding_module.torch = _FailingTorch("cat", lambda args, kwargs: True)
-        else:  # the attention's row-gather staging, or the NCCL border-line buffers
-            roles = ("gather_in", "gather_out") if failure == "attention staging" else ("recv_left", "recv_right")
+        elif failure == "eager attention join":  # the joined frame, inside the eager attention gather only
+            inside = []
+            gathered = wino_vae_module.WinoVaeAttentionBlock._forward_gathered
+
+            def marked(self, x):
+                inside.append(1)
+                try:
+                    return gathered(self, x)
+                finally:
+                    inside.pop()
+
+            wino_vae_module.WinoVaeAttentionBlock._forward_gathered = marked
+            wino_vae_module.torch = _FailingTorch(
+                "empty", lambda args, kwargs: bool(inside) and "memory_format" in kwargs
+            )
+        else:  # the attention's row-gather staging or joined rows, or the NCCL border-line buffers
+            roles = {
+                "attention staging": ("gather_in", "gather_out"),
+                "attention join": ("gather_rows",),
+                "halo lines": ("recv_left", "recv_right"),
+            }[failure]
             buffer = shard._buffer
 
             def failing_buffer(role, like, shape=None):
@@ -380,8 +408,12 @@ def _allocation_failure_after_probe(rank: int, world_size: int, failure: str) ->
         with pytest.raises(RuntimeError, match="this rank" if rank == failing else "another rank"):
             sharding.decode(latents, dst=0)
         wino_vae_shard.symm.empty, sharding_module.torch = symm_empty, module_torch
+        wino_vae_module.torch = model_torch
+        if failure == "eager attention join" and rank == failing:
+            wino_vae_module.WinoVaeAttentionBlock._forward_gathered = gathered
         shard.__dict__.pop("_buffer", None)
         video = sharding.decode(latents, dst=0)
+    attention.forward = attention_forward
     assert video.shape[0] == batch if rank == 0 else video.numel() == 0, video.shape
     sharding.release()
 
@@ -472,6 +504,8 @@ def _rank_local_failure_worker(rank: int, world_size: int, port: int, failure: s
         "batched result",
         "final cat",
         "attention staging",
+        "attention join",
+        "eager attention join",
         "halo lines",
     ],
 )

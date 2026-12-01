@@ -544,10 +544,15 @@ class Shard:
         count and keep each rank's valid rows."""
         counts = self.row_counts(rows.shape[0])
         most = max(counts)
-        self._reserve(
-            ("gather", most, rows.shape[1], rows.dtype),
-            [("gather_in", rows, (most, rows.shape[1])), ("gather_out", rows, (self.world_size, most, rows.shape[1]))],
-        )
+        channels = rows.shape[1]
+        specs: list[tuple[str, torch.Tensor, tuple[int, ...] | None]] = [
+            ("gather_in", rows, (most, channels)),
+            ("gather_out", rows, (self.world_size, most, channels)),
+        ]
+        if self.extents is not None:
+            # Unequal bands: the valid rows of every slot joined, in storage reserved (and voted on) with the rest.
+            specs.append(("gather_rows", rows, (sum(counts), channels)))
+        self._reserve(("gather", tuple(counts), channels, rows.dtype), specs)
         if most == rows.shape[0]:
             staged = self._staged("gather_in", rows)
         else:
@@ -556,5 +561,10 @@ class Shard:
         out = self._buffer("gather_out", rows, (self.world_size, most, rows.shape[1]))
         dist.all_gather(list(out.unbind(0)), staged, group=self.pg)
         if self.extents is None:
-            return out.view(-1, rows.shape[-1])
-        return torch.cat([slot[:n] for slot, n in zip(out.unbind(0), counts)])
+            return out.view(-1, channels)
+        joined = self._buffer("gather_rows", rows, (sum(counts), channels))
+        start = 0
+        for slot, n in zip(out.unbind(0), counts):
+            joined[start : start + n].copy_(slot[:n])
+            start += n
+        return joined
