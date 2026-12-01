@@ -84,7 +84,7 @@ def test_embed_multimodal_batches_short_clips_and_preserves_order(decline_batch,
         singles.append(length)
         return feature[:length]
 
-    model._audio_graphs = SimpleNamespace(max_batch_size=2, max_batch_frames=4, encode_batch=encode_batch)
+    model._audio_graphs = SimpleNamespace(max_clips_per_group=2, max_batch_frames=4, encode_batch=encode_batch)
     monkeypatch.setattr(model, "_encode_audio_item", encode_one)
     actual = model.embed_multimodal(audio_feats=features, audio_feats_lengths=lengths)
 

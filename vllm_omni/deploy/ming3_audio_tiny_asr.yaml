@@ -31,6 +31,11 @@ stages:
     enable_chunked_prefill: true
     engine_extras:
       mamba_cache_mode: align
+    additional_config:
+      ming3_audio_encoder_graph:
+        num_streams: 4
+        max_clips_per_group: 8
+        max_aux_graph_mel_frames: 1000
     compilation_config:
       cudagraph_mode: FULL_AND_PIECEWISE
       cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 96, 128, 192, 256, 384,

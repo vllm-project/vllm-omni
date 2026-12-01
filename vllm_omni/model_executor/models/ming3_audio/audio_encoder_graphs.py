@@ -21,6 +21,8 @@ from vllm_omni.model_executor.models.common.ming.audio_lengths import conv_outpu
 
 # Mel frames (10 ms each) of the captured encoder passes.
 _MEL_BUCKETS = (100, 200, 300, 400, 500, 600, 800, 1000, 1200, 1500, 1800, 2100, 2400, 2700, 3000)
+# Default per-clip limit for auxiliary CUDA graphs (about 10 seconds).
+_DEFAULT_MAX_AUX_GRAPH_MEL_FRAMES = 1000
 
 
 class _AudioEncoderGraphLane:
@@ -133,12 +135,37 @@ class _AudioEncoderGraphLane:
 class Ming3AudioEncoderGraphs(_AudioEncoderGraphLane):
     """Overlap independent short clips without changing their encoder graph shapes."""
 
-    max_batch_size = 8
-    _num_aux_streams = 3
-
-    def __init__(self, encoder, projector, *, max_frames: int, normalize: bool):
+    def __init__(
+        self,
+        encoder,
+        projector,
+        *,
+        max_frames: int,
+        normalize: bool,
+        num_streams: int = 1,
+        max_clips_per_group: int = 8,
+        max_aux_graph_mel_frames: int = _DEFAULT_MAX_AUX_GRAPH_MEL_FRAMES,
+    ):
+        if type(max_clips_per_group) is not int or max_clips_per_group < 1:
+            raise ValueError(
+                f"ming3_audio_encoder_graph.max_clips_per_group must be a positive integer, got {max_clips_per_group!r}"
+            )
+        if type(num_streams) is not int or not 1 <= num_streams <= max_clips_per_group:
+            raise ValueError(
+                "ming3_audio_encoder_graph.num_streams must be an integer from 1 to max_clips_per_group "
+                f"({max_clips_per_group}), got {num_streams!r}"
+            )
+        if type(max_aux_graph_mel_frames) is not int or max_aux_graph_mel_frames not in _MEL_BUCKETS:
+            raise ValueError(
+                f"ming3_audio_encoder_graph.max_aux_graph_mel_frames must be one of {_MEL_BUCKETS}, "
+                f"got {max_aux_graph_mel_frames!r}"
+            )
         super().__init__(encoder, projector, max_frames=max_frames, normalize=normalize)
-        self.max_batch_frames = max((b for b in self.buckets if b <= 500), default=0)
+        self.num_streams = num_streams
+        self.max_clips_per_group = max_clips_per_group
+        self.max_batch_frames = 0
+        if num_streams > 1:
+            self.max_batch_frames = max((b for b in self.buckets if b <= max_aux_graph_mel_frames), default=0)
         self._projector = projector
         self._aux_lanes: list[tuple[_AudioEncoderGraphLane, torch.cuda.Stream]] = []
 
@@ -149,7 +176,8 @@ class Ming3AudioEncoderGraphs(_AudioEncoderGraphLane):
         # weights are read-only and shared; each stream owns all mutable state.
         if not self.max_batch_frames:
             return
-        for _ in range(self._num_aux_streams):
+        # The caller's current stream replays the primary graph.
+        for _ in range(self.num_streams - 1):
             lane = _AudioEncoderGraphLane(
                 self.encoder, self._projector, max_frames=self.max_batch_frames, normalize=self.normalize
             )
@@ -159,7 +187,7 @@ class Ming3AudioEncoderGraphs(_AudioEncoderGraphLane):
 
     def encode_batch(self, features: list[torch.Tensor]) -> tuple[torch.Tensor, ...] | None:
         """Replay independent clips concurrently and return compact outputs in input order."""
-        if not 2 <= len(features) <= self.max_batch_size or not self._aux_lanes:
+        if not 2 <= len(features) <= self.max_clips_per_group or not self._aux_lanes:
             return None
         if any(not 0 < clip.shape[0] <= self.max_batch_frames for clip in features):
             return None
