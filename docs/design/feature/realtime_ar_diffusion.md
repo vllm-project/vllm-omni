@@ -95,7 +95,7 @@ prompt and controls and decrements the next chunk index only after the
 workers agree on the stable frame boundary. Event IDs remain monotonic.
 Sessions with queued events or a custom control reducer cannot use this
 operation. The transport owns invalidation and replacement of delivered media.
-The [Hy-Nomas recipe](../../../recipes/Tencent/Hy-Nomas.md#undo-the-last-segment)
+The [Hy-Nomas recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Tencent/Hy-Nomas.md#undo-the-last-segment)
 describes the opt-in video WebSocket subprotocol.
 
 ## Transaction and failure semantics
