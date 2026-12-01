@@ -182,7 +182,7 @@ layer manifest and constructs vLLM block-FP8 linear layers for its Q, O and MLP
 projections. The weight source filters out the encoder before tensor
 materialization and loads the original BF16 K/V shards into a separate projection.
 The Diffusers configuration continues to provide the decoder architecture.
-See the [Hy-Nomas recipe](../../../recipes/Tencent/Hy-Nomas.md).
+See the [Hy-Nomas recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Tencent/Hy-Nomas.md).
 
 For checkpoints using `modelopt_fp4`, a transformer module may intentionally
 keep a full-precision parameter even when the checkpoint stores a packed
