@@ -170,8 +170,8 @@ def test_indexed_gate_returns_mindiesd_output(mocker):
 
     actual = indexed_gate(x, gate, other, indices)
 
-    sdk_gate.assert_called_once()
-    assert actual is sdk_gate.call_args.args[0]
+    sdk_gate.assert_called_once_with(x, gate, other, indices)
+    assert actual is not x
     expected = torch.tensor([[-1], [2], [-1]], dtype=x.dtype).expand(3, hidden_size)
     torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
 

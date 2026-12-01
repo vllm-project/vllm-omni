@@ -257,8 +257,7 @@ def _indexed_gate_impl(
         except ImportError:
             pass
         else:
-            output = torch.empty_like(x, memory_format=torch.contiguous_format)
-            return mindiesd_indexed_gate(output, x, gate, other, indices)
+            return mindiesd_indexed_gate(x, gate, other, indices)
     output = torch.empty_like(x)
     rows, hidden_size = x.shape
     if rows == 0:
