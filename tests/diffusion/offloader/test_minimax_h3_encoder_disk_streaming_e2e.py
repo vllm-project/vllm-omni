@@ -7,22 +7,17 @@ This is an opt-in, real-checkpoint test. It is skipped unless
 ``VLLM_TEST_MINIMAX_H3_FL2VA_MODEL`` points at an authorized FL2VA partition,
 because it reads the 63 GiB text encoder from disk and needs a CUDA device.
 
-It asserts the PR3 acceptance contract: the loader produces a checkpoint-mmap
+It asserts the PR3 acceptance contract through the standalone entry the
+pipeline exposes (``encode_prompt``): the loader produces a checkpoint-mmap
 plan that includes the text encoder (with fused ``qkv_proj``/``gate_up_proj``
-bindings), the backend streams it in bounded staging slots, and one encoder
-forward returns ``[seq, 5120]`` BF16 finite states.
+bindings), the backend streams it in bounded staging slots, and one
+standalone encode returns ``[seq, 5120]`` BF16 finite states plus token tags.
 
-Those assertions cannot detect a permuted fused source mapping (for example
-swapped K/V slices), so an optional golden comparison pins the model-specific
-checkpoint mapping: set ``VLLM_TEST_MINIMAX_H3_ENCODER_REFERENCE`` to a file
-holding the hidden states for this test's fixed token IDs. The reference must
-come from the ordinary (non-streaming) loader on the same device kind, since
-streamed and ordinary forwards are bit-identical only on the same device. Set
-``VLLM_TEST_MINIMAX_H3_ENCODER_REFERENCE_RECORD`` instead to record the
-reference: that run loads the ordinary pipeline, releases the DiT/VAE, moves
-the encoder to the device, and saves one forward. Recording needs a device
-with room for the whole 63 GiB encoder, which is exactly the memory the
-streaming path avoids.
+Set ``VLLM_TEST_MINIMAX_H3_BENCHMARK_CONDITIONING`` to a saved
+``text_conditioning.pt`` (``hidden_states`` + ``token_tags`` for the fixed
+benchmark prompt) to pin the model-specific fused source mapping: equal
+shapes and finite states still pass if K/V slices are swapped, but the saved
+reference does not.
 """
 
 import gc
@@ -40,10 +35,11 @@ pytestmark = [
 ]
 
 MODEL_ENV = "VLLM_TEST_MINIMAX_H3_FL2VA_MODEL"
-REFERENCE_ENV = "VLLM_TEST_MINIMAX_H3_ENCODER_REFERENCE"
-RECORD_ENV = "VLLM_TEST_MINIMAX_H3_ENCODER_REFERENCE_RECORD"
+BENCHMARK_ENV = "VLLM_TEST_MINIMAX_H3_BENCHMARK_CONDITIONING"
 PORT = "29514"
-IDS = (100, 132)
+
+# Matches docs/dev-flow/minimax-h3-conditioning-cache/benchmark-case.md §1.
+BENCHMARK_PROMPT = "A tiny orange robot walks across a sunlit wooden table, stops, and waves at the camera."
 
 
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
@@ -66,6 +62,8 @@ def test_text_encoder_streams_from_disk() -> None:
     from vllm_omni.diffusion.model_loader.host_weight_plan import FusedTensorBinding
     from vllm_omni.diffusion.offloader import enable_offload_backend
     from vllm_omni.diffusion.vllm_config import create_diffusion_vllm_config
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+    from vllm_omni.model_executor.models.minimax_h3.encoder_processing import prepare_encoder_inputs
 
     if not torch.cuda.is_available():
         pytest.skip("MiniMax H3 encoder streaming requires a CUDA device")
@@ -78,9 +76,7 @@ def test_text_encoder_streams_from_disk() -> None:
         model_class_name="MiniMaxH3Pipeline",
         dtype=torch.bfloat16,
         parallel_config=DiffusionParallelConfig(ulysses_degree=1),
-        diffusion_offload_config=None
-        if os.environ.get(RECORD_ENV)
-        else {
+        diffusion_offload_config={
             "mode": "layer",
             "components": ["dit", "text_encoder"],
             "layer_options": {"dit": {"resident_layers": 1}},
@@ -109,10 +105,6 @@ def test_text_encoder_streams_from_disk() -> None:
         )
         loader = DiffusersPipelineLoader(LoadConfig(), od_config=od_config)
         pipeline = loader.load_model(load_device="cpu", device=device)
-        record_path = os.environ.get(RECORD_ENV)
-        if record_path:
-            _record_reference(pipeline, device, record_path)
-            return
         pipeline, backend = enable_offload_backend(od_config, pipeline, device=device)
         plan = loader.host_weight_plan
         assert plan is not None, "loader did not produce a checkpoint-mmap plan"
@@ -135,9 +127,11 @@ def test_text_encoder_streams_from_disk() -> None:
         gc.collect()
         torch.accelerator.empty_cache()
 
-        encoder = pipeline.text_encoder
-        encoder.load_to_device()
-        ids = torch.arange(*IDS, dtype=torch.long, device=device)
+        prepared = prepare_encoder_inputs(
+            {"prompt": BENCHMARK_PROMPT},
+            OmniDiffusionSamplingParams(height=768, width=1344, extra_args={"task": "t2va", "aspect_ratio": "16:9"}),
+            task="t2va",
+        )
 
         import threading
         import time
@@ -154,13 +148,13 @@ def test_text_encoder_streams_from_disk() -> None:
         sampler.start()
         try:
             with torch.no_grad():
-                hidden = encoder(ids)
+                hidden, tags = pipeline.encode_prompt(prepared)
             torch.accelerator.synchronize()
         finally:
             stop.set()
             sampler.join()
 
-        assert tuple(hidden.shape) == (ids.numel(), 5120)
+        assert tuple(hidden.shape) == (int(tags.numel()), 5120)
         assert hidden.dtype is torch.bfloat16
         assert torch.isfinite(hidden).all()
         # Bounded staging: the forward must not materialize the 48 GiB encoder.
@@ -169,37 +163,24 @@ def test_text_encoder_streams_from_disk() -> None:
 
         # The golden comparison pins the fused source mapping: equal shapes and
         # finite states still pass if K/V slices are swapped, but the ordinary
-        # loader's hidden states for these token IDs do not.
-        reference_path = os.environ.get(REFERENCE_ENV)
-        if reference_path:
-            expected = torch.load(reference_path, map_location=device, weights_only=True)
-            assert torch.equal(hidden, expected), "streamed encoder states diverge from the ordinary-loader reference"
+        # loader's conditioning for the benchmark prompt does not.
+        benchmark_path = os.environ.get(BENCHMARK_ENV)
+        if benchmark_path:
+            reference = torch.load(benchmark_path, map_location="cpu", weights_only=False)
+            ref_hidden = reference["hidden_states"].to(hidden.device)
+            ref_tags = reference["token_tags"].to(tags.device)
+            assert ref_hidden.shape == hidden.shape, (
+                f"benchmark shape {tuple(ref_hidden.shape)} != encoder output {tuple(hidden.shape)}"
+            )
+            assert torch.equal(hidden, ref_hidden), "encoder output diverged from the benchmark hidden_states"
+            assert torch.equal(tags, ref_tags), "encoder token_tags diverged from the benchmark token_tags"
 
-
-def _record_reference(pipeline, device: torch.device, path: str) -> None:
-    """Record the ordinary-loader hidden states for the fixed token IDs.
-
-    The ordinary path has no component isolation, so every non-encoder
-    reference is dropped before the move. Recording needs a device with room
-    for the whole 63 GiB encoder, which is exactly the memory the streaming
-    path avoids; the host must still hold the full pipeline during the load.
-    """
-    pipeline.transformer = None
-    pipeline.video_vae = None
-    pipeline.audio_vae = None
-    pipeline.vae = None
-    pipeline._vae_modules = []
-    pipeline._model_cpu_offload_modules = []
-    gc.collect()
-    torch.accelerator.empty_cache()
-
-    encoder = pipeline.text_encoder
-    encoder.to(device)
-    ids = torch.arange(*IDS, dtype=torch.long, device=device)
-    with torch.no_grad():
-        hidden = encoder(ids)
-    torch.accelerator.synchronize()
-    torch.save(hidden.cpu(), path)
+        # Release the offloader's mappings and host registration while the
+        # objects that own them are still reachable.
+        backend.shutdown()
+        del pipeline, backend, loader
+        gc.collect()
+        torch.accelerator.empty_cache()
 
 
 def _current_rss_gib() -> float:
