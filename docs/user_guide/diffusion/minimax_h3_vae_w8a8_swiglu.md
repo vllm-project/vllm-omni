@@ -9,7 +9,7 @@ vllm serve /path/to/MiniMax-H3/Ref2VA --omni --trust-remote-code \
 
 Set the option to `false`, or omit it, to retain the original floating-point decoder. Both the full H3 pipeline and the standalone decoder consume this option. It requires a matching MindIE-SD plugin and OPP exporting `torch.ops.mindiesd.eagle_quant_batch_matmul_swiglu_vae`; vLLM-Omni does not install the operator binary.
 
-Only biased SiLU-gated FFN expansion linears are quantized. Weights use symmetric INT8 per-channel quantization and activations use the native dynamic quantizer. FP32 bias is added inside the quantized matmul; each projected channel is rounded to FP16 before FP32 SwiGLU, and the final output is FP16. The output projection and encoder retain their original computation.
+Only biased SiLU-gated FFN expansion linears are quantized. Every transformer block must expose that native expansion; installation is all-or-nothing, is idempotent, and rejects a partially installed decoder. Weights use symmetric INT8 per-channel quantization and activations use the native dynamic quantizer. FP32 bias is added inside the quantized matmul; each projected channel is rounded to FP16 before FP32 SwiGLU, and the final output is FP16. The output projection and encoder retain their original computation.
 
 The INT8 weight buffer has `[N,K]` logical dimensions, is packed to FRACTAL_NZ on NPU, and uses `transpose_x2=True`. CPU residency restores ND storage; the adapter repacks it before the next call while preserving the buffer object held by the stager. Installation occurs before temporal patches and residency snapshots.
 

@@ -150,3 +150,44 @@ def test_reject_mxfp8_combination_before_loading_checkpoint(mocker):
     with pytest.raises(ValueError, match="cannot be combined"):
         vae.MiniMaxH3VideoVAE("unused", device=mocker.Mock(spec=torch.device, type="npu"), use_w8a8_swiglu=True)
     config.assert_not_called()
+
+
+def _append_block(decoder, act_fn=None):
+    block = nn.Module()
+    block.ff = nn.Module()
+    block.ff.use_gated = True
+    block.ff.act_fn = act_fn or nn.SiLU()
+    block.ff.w1 = nn.Linear(32, 64)
+    block.ff.w2 = nn.Linear(32, 32)
+    decoder.transformer_blocks.append(block)
+    return block
+
+
+def test_install_is_idempotent(native):
+    adapter = _adapter()
+    decoder = _decoder()
+    adapter.install_video_vae_w8a8_swiglu(decoder)
+    projection = decoder.transformer_blocks[0].ff.w1
+    weight = projection.weight
+    adapter.install_video_vae_w8a8_swiglu(decoder)
+    assert decoder.transformer_blocks[0].ff.w1 is projection
+    assert decoder.transformer_blocks[0].ff.w1.weight is weight
+
+
+def test_install_rejects_partial_previous_install(native):
+    adapter = _adapter()
+    decoder = _decoder()
+    adapter.install_video_vae_w8a8_swiglu(decoder)
+    _append_block(decoder)
+    with pytest.raises(ValueError, match="partially installed"):
+        adapter.install_video_vae_w8a8_swiglu(decoder)
+
+
+def test_install_rejects_mixed_decoder_before_mutation(native):
+    adapter = _adapter()
+    decoder = _decoder()
+    original = decoder.transformer_blocks[0].ff.w1
+    _append_block(decoder, act_fn=nn.GELU())
+    with pytest.raises(ValueError, match="gated SiLU"):
+        adapter.install_video_vae_w8a8_swiglu(decoder)
+    assert decoder.transformer_blocks[0].ff.w1 is original
