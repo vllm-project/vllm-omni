@@ -491,6 +491,7 @@ class PackedAttentionMoT(nn.Module):
             causal=True,
             num_kv_heads=self.total_num_kv_heads,
             skip_sequence_parallel=True,
+            prefix=f"{prefix}.attn_causal" if prefix else "attn_causal",
         )
         self.attn_noncausal = DiffusionAttention(
             num_heads=self.total_num_heads,
@@ -498,6 +499,7 @@ class PackedAttentionMoT(nn.Module):
             softmax_scale=1.0 / (self.head_dim**0.5),
             causal=False,
             num_kv_heads=self.total_num_kv_heads,
+            prefix=f"{prefix}.attn_noncausal" if prefix else "attn_noncausal",
         )
         self.attn_noncausal_local = DiffusionAttention(
             num_heads=self.total_num_heads,
@@ -506,6 +508,7 @@ class PackedAttentionMoT(nn.Module):
             causal=False,
             num_kv_heads=self.total_num_kv_heads,
             skip_sequence_parallel=True,
+            prefix=f"{prefix}.attn_noncausal_local" if prefix else "attn_noncausal_local",
         )
 
     def _is_sp_active(self) -> bool:

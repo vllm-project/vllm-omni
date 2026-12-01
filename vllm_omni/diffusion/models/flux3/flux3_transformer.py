@@ -519,6 +519,7 @@ class _ModeBlock(nn.Module):
             causal=False,
             num_kv_heads=self.num_kv_heads_local,
             role="self",
+            prefix=prefix,
         )
         self.kernel_plan = self.kernel_adapter.configure_block(self, prefix)
 
@@ -612,6 +613,7 @@ class _SingleStreamBlock(nn.Module):
             causal=False,
             num_kv_heads=self.num_kv_heads_local,
             role="self",
+            prefix=prefix,
         )
         self.kernel_plan = self.kernel_adapter.configure_block(self, prefix)
 

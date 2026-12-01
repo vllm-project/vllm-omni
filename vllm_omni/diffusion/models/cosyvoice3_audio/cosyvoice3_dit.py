@@ -99,6 +99,7 @@ class DiTAttention(nn.Module):
         heads: int = 8,
         dim_head: int = 64,
         dropout: float = 0.0,
+        prefix: str = "",
     ):
         super().__init__()
         self.dim = dim
@@ -124,6 +125,7 @@ class DiTAttention(nn.Module):
             head_size=dim_head,
             softmax_scale=self.scale,
             causal=False,
+            prefix=prefix,
         )
 
     @torch.no_grad()
@@ -216,7 +218,7 @@ class DiTAttention(nn.Module):
 class DiTBlock(nn.Module):
     """DiT block with AdaLayerNorm modulation."""
 
-    def __init__(self, dim, heads, dim_head, ff_mult=4, dropout=0.1):
+    def __init__(self, dim, heads, dim_head, ff_mult=4, dropout=0.1, prefix: str = ""):
         super().__init__()
 
         self.attn_norm = AdaLayerNormZero(dim)
@@ -225,6 +227,7 @@ class DiTBlock(nn.Module):
             heads=heads,
             dim_head=dim_head,
             dropout=dropout,
+            prefix=f"{prefix}.attn" if prefix else "attn",
         )
 
         self.ff_norm = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
@@ -443,7 +446,17 @@ class DiT(nn.Module):
         self.depth = depth
 
         self.transformer_blocks = nn.ModuleList(
-            [DiTBlock(dim=dim, heads=heads, dim_head=dim_head, ff_mult=ff_mult, dropout=dropout) for _ in range(depth)]
+            [
+                DiTBlock(
+                    dim=dim,
+                    heads=heads,
+                    dim_head=dim_head,
+                    ff_mult=ff_mult,
+                    dropout=dropout,
+                    prefix=f"transformer_blocks.{i}",
+                )
+                for i in range(depth)
+            ]
         )
         self.long_skip_connection = nn.Linear(dim * 2, dim, bias=False) if long_skip_connection else None
 
