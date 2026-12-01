@@ -192,7 +192,7 @@ class VaeTileRunner:
         Returns only after submitted device work completes. Failures propagate
         without an unconditional native retry.
         """
-        with self._exclusive(), torch.inference_mode():
+        with self._exclusive():
             self._check_live()
             if len({task.tile_id for task in tasks}) != len(tasks):
                 raise ValueError("Duplicate tile IDs")
@@ -203,21 +203,24 @@ class VaeTileRunner:
             tail_batches = 0
             eager_batches = 0
             try:
-                for group in self._group_tasks(tasks).values():
-                    batches = self._batches_for_group(group)
-                    for packed in batches:
-                        raw_outputs.append(self._decode_batch(packed))
-                        pending.append(packed)
-                        eager_batches += 1
-                        if len(packed.tasks) == self.limits.batch_size:
-                            full_batches += 1
-                        elif self.limits.batch_size > 1:
-                            tail_batches += 1
+                with torch.inference_mode():
+                    for group in self._group_tasks(tasks).values():
+                        batches = self._batches_for_group(group)
+                        for packed in batches:
+                            raw_outputs.append(self._decode_batch(packed))
+                            pending.append(packed)
+                            eager_batches += 1
+                            if len(packed.tasks) == self.limits.batch_size:
+                                full_batches += 1
+                            elif self.limits.batch_size > 1:
+                                tail_batches += 1
             finally:
                 # Drain runner-owned work before materializing owned outputs and
                 # before the executor's error-agreement / gather path.
                 self._synchronize()
 
+            # Clone outside InferenceMode so callers (e.g. Hunyuan blend_h/v)
+            # may safely perform in-place updates on returned storage.
             outputs: dict[int, torch.Tensor] = {}
             for packed, raw in zip(pending, raw_outputs):
                 values = self._unpack(raw, packed)
