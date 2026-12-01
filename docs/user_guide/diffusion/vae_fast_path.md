@@ -99,9 +99,12 @@ stages:
       on channels-last activations (144 channels at 1024x1024 on an Intel Arc
       Pro B70: 8.2 instead of 5.1 ms per convolution).
 
-    On one Arc Pro B70, a Qwen-Image-2.1 VAE decode at the `channels_last` level
-    takes 210.6 instead of 235.9 ms at 1024x1024 and 495.4 instead of 553.6 ms
-    at 1536x1536 (`lossless`: 236.4 and 541.9 ms).
+    On one Arc Pro B70 (bf16, real weights), a Qwen-Image-2.1 VAE decode at the
+    `channels_last` level takes 211.5 instead of 238.2 ms at 1024x1024 and
+    498.4 instead of 557.0 ms at 1536x1536 (`lossless`: 237.7 and 543.4 ms).
+    Because the full-resolution stage now runs channels-first, peak memory at
+    this level rises to about that of `lossless` (3.0 instead of 2.4 GiB at
+    1024x1024, 5.8 instead of 4.6 GiB at 1536x1536).
 
 ## Cosmos3 encoder
 
