@@ -3,6 +3,7 @@
 """Regressions for Qwen's two evolving streams crossing a PP boundary."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -150,6 +151,24 @@ def test_terminal_steps_drain_existing_sends_before_decode(monkeypatch):
         result = pipeline.post_decode(state)
         torch.testing.assert_close(result.output, torch.ones_like(state.latents))
         assert pipeline._pp_send_work == []
+
+
+def test_non_last_stage_defers_send_wait_until_request_release(monkeypatch):
+    monkeypatch.setattr(pipeline_module, "is_pipeline_last_stage", lambda: False)
+    pipeline = pipeline_module.QwenImagePipeline.__new__(pipeline_module.QwenImagePipeline)
+    nn.Module.__init__(pipeline)
+    work = Mock(spec=["wait"])
+    pipeline._pp_send_work = [work]
+    state = StepRequestState(request_id="request", sampling=OmniDiffusionSamplingParams())
+
+    assert pipeline.post_decode(state).output is None
+    work.wait.assert_not_called()
+    assert pipeline._pp_send_work == [work]
+
+    pipeline.release_step_request(state)
+
+    work.wait.assert_called_once_with()
+    assert pipeline._pp_send_work == []
 
 
 @pytest.mark.parametrize("last_stage", [False, True])
