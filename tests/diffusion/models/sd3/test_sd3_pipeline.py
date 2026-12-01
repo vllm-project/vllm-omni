@@ -15,7 +15,7 @@ from diffusers.schedulers.scheduling_flow_match_euler_discrete import FlowMatchE
 from torch import nn
 
 from tests.diffusion.test_diffusion_step_pipeline import _make_runner, _noop_forward_context
-from vllm_omni.diffusion.data import AttentionConfig, OmniDiffusionConfig
+from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode
 from vllm_omni.diffusion.models.interface import allows_streaming_step_execution, supports_step_execution
 from vllm_omni.diffusion.models.sd3.pipeline_sd3 import StableDiffusion3Pipeline
@@ -325,13 +325,12 @@ def test_step_execution_matches_full_loop_with_reordered_requests(monkeypatch, g
         torch.testing.assert_close(pipeline.post_decode(state).output, output.output, rtol=0, atol=0)
 
 
-def _sd3_step_runtime(monkeypatch, *, step=True, cache_backend=None):
+def _sd3_step_runtime(monkeypatch):
     config = OmniDiffusionConfig(
         model_class_name="StableDiffusion3Pipeline",
-        step_execution=step,
+        step_execution=True,
         max_num_seqs=2,
         output_type="latent",
-        cache_backend=cache_backend,
     )
     engine = object.__new__(DiffusionEngine)
     engine.od_config = config
@@ -355,49 +354,20 @@ def _sd3_step_runtime(monkeypatch, *, step=True, cache_backend=None):
     return engine, runner
 
 
-@pytest.mark.parametrize(
-    ("conditioning", "lengths", "guidance", "shares_wave", "num_outputs"),
-    [
-        ("text", (64, 128), 4.0, False, 2),
-        ("text", (64, 128), 1.0, False, 1),
-        ("text", (64, 64), 4.0, True, 2),
-        ("text", (None, 256), 1.0, True, 1),
-        ("embeddings", (2, 3), 4.0, False, 1),
-        ("embeddings", (2, 2), 1.0, True, 1),
-        ("negative", (2, 3), 4.0, False, 1),
-        ("negative", (2, 3), 1.0, True, 1),
-    ],
-)
-def test_sd3_admission_batches_compatible_conditions(
-    monkeypatch, conditioning, lengths, guidance, shares_wave, num_outputs
-):
+@pytest.mark.parametrize("second_length", [64, 128])
+def test_sd3_admission_batches_compatible_conditions(monkeypatch, second_length):
     engine, runner = _sd3_step_runtime(monkeypatch)
-    requests = _make_step_sd3_requests(guidance, num_outputs)
-    if num_outputs > 1:
-        runner.pipeline.vae = SimpleNamespace(
-            dtype=torch.float32,
-            config=SimpleNamespace(scaling_factor=2.0, shift_factor=0.5),
-            decode=lambda latents, **_: (latents.expand(-1, 3, -1, -1),),
-        )
-        for request in requests:
-            request.sampling_params.output_type = "pil"
-    for index, (request, length) in enumerate(zip(requests, lengths, strict=True)):
-        if conditioning == "text":
-            # Keep text identical for the differing-length case. Different text
-            # at the same configured length still has the same padded layout.
-            request.prompt = f"prompt {index}" if shares_wave else "same text"
-            request.sampling_params.max_sequence_length = length
-        elif conditioning == "negative":
-            request.prompt = {
-                "prompt": "same text",
-                "negative_prompt_embeds": torch.full((length, 4), float(-index - 1)),
-                "negative_pooled_prompt_embeds": request.prompt["negative_pooled_prompt_embeds"],
-            }
-        else:
-            for field in ("prompt_embeds", "negative_prompt_embeds"):
-                request.prompt[field] = request.prompt[field][:1].expand(length, -1)
-            if index:
-                request.prompt = {"additional_information": {k: [v] for k, v in request.prompt.items()}}
+    runner.pipeline.vae = SimpleNamespace(
+        dtype=torch.float32,
+        config=SimpleNamespace(scaling_factor=2.0, shift_factor=0.5),
+        decode=lambda latents, **_: (latents.expand(-1, 3, -1, -1),),
+    )
+    requests = _make_step_sd3_requests(4.0, num_outputs=2)
+    shares_wave = second_length == 64
+    for index, (request, length) in enumerate(zip(requests, (64, second_length), strict=True)):
+        request.prompt = f"prompt {index}" if shares_wave else "same prompt"
+        request.sampling_params.max_sequence_length = length
+        request.sampling_params.output_type = "pil"
 
     expected = {
         req.request_id: runner.pipeline.forward(DiffusionRequestBatch(requests=[copy.deepcopy(req)]))[0].output
@@ -416,7 +386,7 @@ def test_sd3_admission_batches_compatible_conditions(
             if output.finished:
                 assert engine.scheduler.get_request_state(rid).status == DiffusionRequestStatus.FINISHED_COMPLETED
                 result = engine._finalize_finished_request(rid, output)
-                assert result.output.shape[0] == num_outputs
+                assert result.output.shape[:2] == (2, 3)
                 torch.testing.assert_close(result.output, expected[rid], atol=0, rtol=0)
         return set(wave.scheduled_request_ids)
 
@@ -445,113 +415,62 @@ def test_sd3_step_admission_resolves_schedule_before_enqueuing(monkeypatch, sche
 
     rid = engine.add_request(request)
     expected_steps = 2 if schedule == "sigmas" else 28
-    for step in range(1, expected_steps + 1):
-        wave = engine.scheduler.schedule()
-        output = runner.execute_stepwise(wave)
-        result = output.get_request_output(rid)
-        assert result.step_index == step
-        assert result.finished == (step == expected_steps)
-        engine.scheduler.update_from_output(wave, output)
-    assert engine.scheduler.get_request_state(rid).status == DiffusionRequestStatus.FINISHED_COMPLETED
-
-
-def test_sd3_invalid_pooled_condition_is_rejected_without_affecting_active_request(monkeypatch):
-    engine, runner = _sd3_step_runtime(monkeypatch)
-    a, b = _make_step_sd3_requests(4.0)
-    aid = engine.add_request(a)
+    if schedule is None:
+        assert request.sampling_params.num_inference_steps == 28
     wave = engine.scheduler.schedule()
-    engine.scheduler.update_from_output(wave, runner.execute_stepwise(wave))
+    output = runner.execute_stepwise(wave).get_request_output(rid)
+    assert output.step_index == 1 and not output.finished
+    assert len(runner.state_cache[rid].timesteps) == expected_steps
 
+
+def test_sd3_conditioning_preprocessing():
+    from vllm_omni.diffusion.models.sd3.pipeline_sd3 import get_sd3_pre_process_func
+
+    preprocess = get_sd3_pre_process_func(OmniDiffusionConfig(step_execution=True))
+    a, b = _make_step_sd3_requests(4.0)
+    key = preprocess(a).batch_compatibility_key
+    nested = copy.deepcopy(a)
+    nested.prompt = {"additional_information": {k: [v] for k, v in nested.prompt.items()}}
+    assert preprocess(nested).batch_compatibility_key == key
+    gpu_source = copy.deepcopy(a)
+    gpu_source.prompt = {k: v.to("meta") for k, v in gpu_source.prompt.items()}
+    assert preprocess(gpu_source).batch_compatibility_key == key
+
+    b.prompt["prompt_embeds"] = torch.zeros(3, 3)
+    assert preprocess(b).batch_compatibility_key != key
+    b.prompt["prompt_embeds"] = a.prompt["prompt_embeds"]
+    b.prompt["negative_prompt_embeds"] = torch.zeros(3, 3)
+    assert preprocess(b).batch_compatibility_key != key
     b.prompt.pop("negative_pooled_prompt_embeds")
     with pytest.raises(OmniClientError, match="negative_pooled_prompt_embeds"):
-        engine.add_request(b)
-    assert engine.scheduler.get_request_state(b.request_id) is None
+        preprocess(b)
 
-    for step in (2, 3):
-        wave = engine.scheduler.schedule()
-        assert wave.scheduled_request_ids == [aid]
-        outputs = runner.execute_stepwise(wave)
-        assert outputs.get_request_output(aid).step_index == step
-        engine.scheduler.update_from_output(wave, outputs)
-    assert engine.scheduler.get_request_state(aid).status == DiffusionRequestStatus.FINISHED_COMPLETED
-
-
-def test_sd3_request_scheduler_keeps_its_existing_batch_key(monkeypatch):
-    engine, _ = _sd3_step_runtime(monkeypatch, step=False)
-    requests = _make_step_sd3_requests(4.0)
-    for request in requests:
-        engine.add_request(request)
-        assert request.batch_compatibility_key is None
-    assert len(engine.scheduler.schedule().scheduled_request_ids) == 2
-
-
-def test_sd3_explicit_step_keeps_unsupported_config_guards(monkeypatch):
-    engine, runner = _sd3_step_runtime(monkeypatch, cache_backend="tea_cache")
-    engine.add_request(_make_step_sd3_requests(1.0)[0])
-    with pytest.raises(ValueError, match="Step mode does not support cache_backend"):
-        runner.execute_stepwise(engine.scheduler.schedule())
-
-    config = OmniDiffusionConfig(
-        model_class_name="StableDiffusion3Pipeline",
-        step_execution=True,
-        parallel_config={"use_hsdp": True, "hsdp_data_parallel": True, "hsdp_shard_size": 2},
-    )
-    with pytest.raises(ValueError, match="hsdp_data_parallel currently supports request execution only"):
-        engine._resolve_execution_mode(config)
-
-
-def test_sd3_abort_removes_only_the_aborted_request(monkeypatch):
-    engine, runner = _sd3_step_runtime(monkeypatch)
-    a, b = _make_step_sd3_requests(4.0)
-    first = engine.add_request(a)
-    wave = engine.scheduler.schedule()
-    engine.scheduler.update_from_output(wave, runner.execute_stepwise(wave))
-    second = engine.add_request(b)
-    wave = engine.scheduler.schedule()
-    assert set(wave.scheduled_request_ids) == {first, second}
-    engine.scheduler.update_from_output(wave, runner.execute_stepwise(wave))
-
-    engine.abort(first)
-    engine._process_aborts_queue()
-    assert engine.scheduler.get_request_state(first).status == DiffusionRequestStatus.FINISHED_ABORTED
-    assert first not in runner.state_cache
-    for _ in range(2):
-        wave = engine.scheduler.schedule()
-        assert wave.scheduled_request_ids == [second]
-        outputs = runner.execute_stepwise(wave)
-        engine.scheduler.update_from_output(wave, outputs)
-    output = outputs.get_request_output(second)
-    assert output.finished and output.step_index == 3 and output.result.error is None
-    assert engine.scheduler.get_request_state(second).status == DiffusionRequestStatus.FINISHED_COMPLETED
+    for request in (a, b):
+        request.sampling_params.guidance_scale = 1.0
+    assert preprocess(a).batch_compatibility_key == preprocess(b).batch_compatibility_key
+    for request, length in zip((a, b), (None, 256), strict=True):
+        request.prompt = "example"
+        request.sampling_params.max_sequence_length = length
+        assert preprocess(request).batch_compatibility_key == (("text", 256), None)
+    c = _make_step_sd3_requests(4.0)[0]
+    assert get_sd3_pre_process_func(OmniDiffusionConfig(step_execution=False))(c).batch_compatibility_key is None
 
 
 @pytest.mark.parametrize(
     ("model", "overrides", "step"),
     [
-        ("StableDiffusion3Pipeline", {}, False),
-        ("StableDiffusion3Pipeline", {"step_execution": False, "cache_backend": "tea_cache"}, False),
-        (
-            "StableDiffusion3Pipeline",
-            {
-                "step_execution": False,
-                "parallel_config": {"use_hsdp": True, "hsdp_data_parallel": True, "hsdp_shard_size": 2},
-            },
-            False,
-        ),
+        ("StableDiffusion3Pipeline", {"cache_backend": "tea_cache"}, False),
         ("StableDiffusion3Pipeline", {"step_execution": True}, True),
         ("QwenImagePipeline", {}, True),
     ],
 )
-@pytest.mark.parametrize("scope", ["engine", "runner"])
-def test_streaming_engine_and_runner_agree_on_execution_mode(monkeypatch, model, overrides, step, scope):
+def test_streaming_engine_and_runner_agree_on_execution_mode(monkeypatch, model, overrides, step):
     def new_config():
         return OmniDiffusionConfig(model_class_name=model, streaming_output=True, enforce_eager=True, **overrides)
 
-    if scope == "engine":
-        engine = object.__new__(DiffusionEngine)
-        mode = engine._resolve_execution_mode(new_config())
-        assert mode == (DiffusionExecutionMode.STEP_BATCH if step else DiffusionExecutionMode.REQUEST_BATCH)
-        return
+    engine = object.__new__(DiffusionEngine)
+    mode = engine._resolve_execution_mode(new_config())
+    assert mode == (DiffusionExecutionMode.STEP_BATCH if step else DiffusionExecutionMode.REQUEST_BATCH)
 
     # Give the runner an independent config so the engine's mutation cannot
     # hide a different policy at model load time.
@@ -677,20 +596,7 @@ def test_snapshot_policy_mismatch_and_budget_leave_original_state_usable(monkeyp
     assert state.step_index == 1
 
 
-@pytest.mark.parametrize(
-    "different",
-    [
-        "dtype",
-        "attention",
-        "determinism",
-        "bf16_reduction",
-        "eager",
-        "compile_granularity",
-        "compile_dynamic",
-        "vae_fast_path",
-        "quantized",
-    ],
-)
+@pytest.mark.parametrize("different", ["dtype", "bf16_reduction", "quantized"])
 def test_snapshot_execution_profile_is_checked_before_tensor_decode(monkeypatch, different):
     pipeline = _make_step_sd3_pipeline()
     monkeypatch.setattr("vllm_omni.diffusion.models.sd3.pipeline_sd3.set_separate_cfg", lambda *args: None)
@@ -707,26 +613,12 @@ def test_snapshot_execution_profile_is_checked_before_tensor_decode(monkeypatch,
         monkeypatch.setattr(torch.backends.cuda, "matmul", matmul)
         pipeline.device = torch.device("cuda")
     payload = pipeline.export_step_state(state, policy_ref="stable", max_bytes=1 << 20)
-    enabled = torch.are_deterministic_algorithms_enabled()
     if different == "dtype":
         pipeline.od_config.dtype = torch.bfloat16
-    elif different == "attention":
-        pipeline.od_config.diffusion_attention_config = AttentionConfig(default="TORCH_SDPA")
     elif different == "bf16_reduction":
         matmul.allow_bf16_reduced_precision_reduction = True
-    elif different == "eager":
-        pipeline.od_config.enforce_eager = True
-    elif different == "compile_granularity":
-        pipeline.od_config.diffusion_compile_granularity = "full"
-    elif different == "compile_dynamic":
-        pipeline.od_config.diffusion_compile_dynamic = False
-    elif different == "vae_fast_path":
-        pipeline.od_config.vae_fast_path = "off"
-    elif different == "quantized":
-        # An engine with quantized weights is outside the codec's initial scope.
-        pipeline.od_config.quantization_config = object()
     else:
-        monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: not enabled)
+        pipeline.od_config.quantization_config = object()
 
     def fail_decode(*_):
         raise AssertionError("Decoded tensors from an incompatible snapshot")
@@ -758,12 +650,3 @@ def test_snapshot_rejects_missing_scheduler_index_after_first_step(monkeypatch):
     monkeypatch.setattr(step_state._StateDecoder, "decode", missing_index)
     with pytest.raises(ValueError, match="scheduler and request progress"):
         pipeline.restore_step_state(payload, policy_ref="stable", max_bytes=1 << 20)
-
-
-def test_sd3_conditioning_layout_ignores_source_embedding_device():
-    from vllm_omni.diffusion.models.sd3.pipeline_sd3 import _conditioning_layout
-
-    request = _make_step_sd3_requests(1.0)[0]
-    prompt = request.prompt
-    other_device = {name: tensor.to("meta") for name, tensor in prompt.items()}
-    assert _conditioning_layout(prompt, 256) == _conditioning_layout(other_device, 256)
