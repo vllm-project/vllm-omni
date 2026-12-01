@@ -56,6 +56,8 @@ _ARCH_TO_MODEL_TYPE: dict[str, str] = {
     "NemotronVoiceChatTalkerForConditionalGeneration": "nemotron_voicechat",
     "NemotronVoiceChatCode2Wav": "nemotron_voicechat",
     "VoxCPM2TalkerForConditionalGeneration": "voxcpm2",
+    "AuraQwen3VLForConditionalGeneration": "qwen3_vl",
+    "AuraQwen3_5ForConditionalGeneration": "qwen3_5",
 }
 
 # Model types whose official Hub repo ships no config.json, so
@@ -182,6 +184,15 @@ def register_omni_models_to_vllm():
     # (and matches OmniModelRegistry's omni-wins ordering).
     for arch, (mod_folder, mod_relname, cls_name) in _OMNI_MODELS.items():
         ModelRegistry.register_model(arch, f"vllm_omni.model_executor.models.{mod_folder}.{mod_relname}:{cls_name}")
+
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import register_speculative_method
+
+    from vllm_omni.model_executor.models.higgs_audio_v3.spec_config import (
+        HIGGS_AUDIO_SPEC_METHOD,
+        HiggsAudioSpeculatorConfig,
+    )
+
+    register_speculative_method(HIGGS_AUDIO_SPEC_METHOD, HiggsAudioSpeculatorConfig)
 
     # Register omni-specific reasoning parsers (e.g., step_audio).
     import vllm_omni.reasoning  # noqa: F401
@@ -381,6 +392,7 @@ class OmniEngineArgs(EngineArgs):
     diffusion_flashinfer_autotune: bool | None = None
     worker_type: str | None = None
     scheduling_metadata_adapter: str | None = None
+    scheduler_window_policy: str | None = None
     # Dotted path of a per-stage pooling-output decoder applied worker-side.
     pooling_output_decoder: str | None = None
     task_type: str | None = None
@@ -424,6 +436,7 @@ class OmniEngineArgs(EngineArgs):
     diffusion_compile_granularity: str | None = None
     diffusion_compile_dynamic: bool | None = None
     enable_cuda_graph_decode: bool | None = None
+    cuda_graph_persistent_decode: bool | None = None
     enable_cfg_batching: bool | None = None
     cache_backend: str | None = None
     cache_config: str | None = None
@@ -442,6 +455,7 @@ class OmniEngineArgs(EngineArgs):
     enable_cpu_offload: bool | None = None
     enable_layerwise_offload: bool | None = None
     enable_distributed_layerwise_offload: bool | None = None
+    enable_submodule_offload: bool | None = None
     dlo_use_allgather: bool | None = None
     dlo_resident_layers: int | None = None
     host_weight_runtime_mode: str | None = None
@@ -468,8 +482,8 @@ class OmniEngineArgs(EngineArgs):
     # invariant 1 below requires the overlap to stay a subset of that set.
     ulysses_degree: int | None = None
     ulysses_mode: str | None = None
-    ulysses_a2a_permute: bool | None = None
     ulysses_overlap_chunks: int | None = None
+    ulysses_a2a_backend: str | None = None
     ring_degree: int | None = None
     allgather_degree: int | None = None
     use_hsdp: bool | None = None
@@ -702,6 +716,7 @@ class OmniEngineArgs(EngineArgs):
             model_arch=self.model_arch,
             worker_type=self.worker_type,
             scheduling_metadata_adapter=self.scheduling_metadata_adapter,
+            scheduler_window_policy=self.scheduler_window_policy,
             pooling_output_decoder=self.pooling_output_decoder,
             engine_output_type=self.engine_output_type,
             final_output=self.final_output,
@@ -840,8 +855,8 @@ class OrchestratorArgs:
     diffusers_call_kwargs: str = "{}"
     ulysses_degree: int | None = None
     ulysses_mode: str = "strict"
-    ulysses_a2a_permute: bool | None = None
     ulysses_overlap_chunks: int | None = None
+    ulysses_a2a_backend: str | None = None
     ring_degree: int | None = None
     allgather_degree: int | None = None
     diffusion_quantization_config: str | None = None
@@ -859,6 +874,10 @@ class OrchestratorArgs:
     # today). None defers to the OmniDiffusionConfig default (enabled);
     # --enforce-eager also disables it.
     enable_cuda_graph_decode: bool | None = None
+    # Opt-in retention of captured decode-graph entries across requests
+    # (Qwen-Image-2.1). None defers to the transformer default (disabled);
+    # enabling trades VRAM for recapture latency.
+    cuda_graph_persistent_decode: bool | None = None
     diffusion_use_graph: bool = False
     diffusion_graph_release_after_denoise: bool = False
     # Run both CFG branches as one batched denoiser call on pipelines that
@@ -874,6 +893,7 @@ class OrchestratorArgs:
     vae_stack_tiles: bool = True
     vae_fast_path: str = "lossless"
     vae_encode_fast_path: str = "lossless"
+    vae_spatial_temporal_chunk_size: int | None = None
     enable_multithread_weight_load: bool = True
     enable_broadcast_weight_load: bool = False
     num_weight_load_threads: int = 4
@@ -883,6 +903,7 @@ class OrchestratorArgs:
     enable_cpu_offload: bool = False
     enable_layerwise_offload: bool = False
     enable_distributed_layerwise_offload: bool = False
+    enable_submodule_offload: bool = False
     dlo_use_allgather: bool = True
     dlo_chunk_size_mb: int = 64
     dlo_resident_layers: int = 0
@@ -947,6 +968,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "diffusion_compile_granularity",
         "diffusion_compile_dynamic",
         "enable_cuda_graph_decode",
+        "cuda_graph_persistent_decode",
         "enable_cfg_batching",
         "cache_backend",
         "cache_config",
@@ -965,6 +987,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "enable_cpu_offload",
         "enable_layerwise_offload",
         "enable_distributed_layerwise_offload",
+        "enable_submodule_offload",
         "dlo_use_allgather",
         "dlo_resident_layers",
         "host_weight_runtime_mode",
@@ -983,8 +1006,8 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         # them, the engine forwards them to DiffusionParallelConfig.
         "ulysses_degree",
         "ulysses_mode",
-        "ulysses_a2a_permute",
         "ulysses_overlap_chunks",
+        "ulysses_a2a_backend",
         "ring_degree",
         "allgather_degree",
         "use_hsdp",
