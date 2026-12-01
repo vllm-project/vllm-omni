@@ -51,6 +51,7 @@ logger = logging.getLogger(__name__)
 
 
 _DEFAULT_MAX_SEQUENCE_LENGTH = 256
+_DEFAULT_NUM_INFERENCE_STEPS = 28
 
 
 def _max_sequence_length(sampling: OmniDiffusionSamplingParams) -> int:
@@ -74,15 +75,14 @@ def _conditioning_layout(
     if not isinstance(pooled, torch.Tensor) or pooled.ndim != 1 or not pooled.numel():
         raise OmniClientError(f"SD3 step execution requires nonempty 1D {pooled_name} with {embeds_name}.")
     # The collator adds the leading request dimension. The trailing shapes,
-    # dtypes and devices must agree for the runner to assemble a step wave.
+    # dtypes must agree. The step worker moves the conditions to its device,
+    # including when the engine reconstructed admission inputs on the CPU.
     return (
         "embeds",
         tuple(embeds.shape),
         tuple(pooled.shape),
         str(embeds.dtype),
-        str(embeds.device),
         str(pooled.dtype),
-        str(pooled.device),
     )
 
 
@@ -94,6 +94,10 @@ def get_sd3_pre_process_func(
             return request
 
         sampling = request.sampling_params
+        if sampling.timesteps is not None:
+            raise OmniClientError("SD3 step execution does not support custom timesteps. Use sigmas instead.")
+        if sampling.sigmas is None and not sampling.num_inference_steps:
+            sampling.num_inference_steps = _DEFAULT_NUM_INFERENCE_STEPS
         max_length = _max_sequence_length(sampling)
         positive = _conditioning_layout(request.prompt, max_length)
         negative = (
@@ -738,7 +742,7 @@ class StableDiffusion3Pipeline(nn.Module, CFGParallelMixin, DiffusionPipelinePro
         width = common_sampling_params.width or self.default_sample_size * self.vae_scale_factor
         sigmas = common_sampling_params.sigmas
         max_sequence_length = _max_sequence_length(common_sampling_params)
-        num_inference_steps = common_sampling_params.num_inference_steps or 28
+        num_inference_steps = common_sampling_params.num_inference_steps or _DEFAULT_NUM_INFERENCE_STEPS
         num_images_per_prompt = (
             common_sampling_params.num_outputs_per_prompt if common_sampling_params.num_outputs_per_prompt > 0 else 1
         )
@@ -815,6 +819,17 @@ class StableDiffusion3Pipeline(nn.Module, CFGParallelMixin, DiffusionPipelinePro
                 max_sequence_length=max_sequence_length,
             )
 
+        if num_images_per_prompt > 1:
+            prompt_embeds = prompt_embeds.repeat_interleave(num_images_per_prompt, dim=0)
+            if pooled_prompt_embeds is not None:
+                pooled_prompt_embeds = pooled_prompt_embeds.repeat_interleave(num_images_per_prompt, dim=0)
+            if do_cfg:
+                negative_prompt_embeds = negative_prompt_embeds.repeat_interleave(num_images_per_prompt, dim=0)
+                if negative_pooled_prompt_embeds is not None:
+                    negative_pooled_prompt_embeds = negative_pooled_prompt_embeds.repeat_interleave(
+                        num_images_per_prompt, dim=0
+                    )
+
         num_channels_latents = self.transformer.in_channels
         latents = self.prepare_latents(
             batch_size * num_images_per_prompt,
@@ -849,16 +864,17 @@ class StableDiffusion3Pipeline(nn.Module, CFGParallelMixin, DiffusionPipelinePro
             prompt=state.prompt, sampling_params=copy.copy(state.sampling), request_id=state.request_id
         )
         context = self._prepare_generation_context(DiffusionRequestBatch(requests=[req]))
-        state.prompt_embeds = context["prompt_embeds"]
-        state.negative_prompt_embeds = context["negative_prompt_embeds"]
+        state.prompt_embeds = context["prompt_embeds"].to(self.device)
         state.latents = context["latents"]
         state.timesteps = context["timesteps"]
         state.scheduler = copy.deepcopy(self.scheduler)
         state.scheduler.set_begin_index(0)
         state.step_index = 0
         state.do_true_cfg = context["do_true_cfg"]
-        state.extra["pooled_prompt_embeds"] = context["pooled_prompt_embeds"]
-        state.extra["negative_pooled_prompt_embeds"] = context["negative_pooled_prompt_embeds"]
+        state.extra["pooled_prompt_embeds"] = context["pooled_prompt_embeds"].to(self.device)
+        if state.do_true_cfg:
+            state.negative_prompt_embeds = context["negative_prompt_embeds"].to(self.device)
+            state.extra["negative_pooled_prompt_embeds"] = context["negative_pooled_prompt_embeds"].to(self.device)
         return state
 
     def denoise_step(self, input_batch: InputBatch, **kwargs: Any) -> torch.Tensor | None:
