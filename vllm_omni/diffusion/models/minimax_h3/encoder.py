@@ -1197,9 +1197,6 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         dtype = torch.bfloat16
         self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
         self.vision.to(dtype=dtype)
-        # A loader may quantize the DiT on the accelerator while keeping this
-        # unquantized text tower on CPU. Vision initialization stays outside
-        # this scope so its fixed FP32 rotary table keeps the original math.
         text_init_context = text_model_init_device if text_model_init_device is not None else nullcontext()
         with text_init_context:
             self.text_model = MiniMaxH3Qwen3VLTextModel(

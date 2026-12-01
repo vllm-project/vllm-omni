@@ -494,8 +494,6 @@ def test_offload_plan_streams_encoder_and_keeps_graph_replayed_vae_resident():
     ],
 )
 def test_encoder_initialization_respects_component_offload(monkeypatch, tmp_path, offload_config, expected_device):
-    # Online DiT quantization constructs the pipeline on the accelerator.
-    # Use a meta default device to exercise that placement without real weights.
     index = {
         "_class_name": "MiniMaxH3ImagePipeline",
         "_minimax_h3": {"partition": "image", "tasks": ["t2i", "edit"], "pdd_fused_heads": "heads.safetensors"},
@@ -525,8 +523,6 @@ def test_encoder_initialization_respects_component_offload(monkeypatch, tmp_path
         assert load_model
         text_init_devices.append(text_model_init_device)
         target_devices.append(device)
-        # Stop before later initialization; this checks the real pipeline's
-        # device context at the component constructor boundary.
         raise EncoderConstructionReachedError
 
     monkeypatch.setattr(h3i, "MiniMaxH3Qwen3VLEncoder", record_encoder_placement)
@@ -580,7 +576,6 @@ def test_encoder_text_placement_preserves_vision_rotary_initialization(monkeypat
     expected_text_device = "cpu" if text_init_device is not None else "meta"
     assert encoder.text_model.embed_tokens.weight.device.type == expected_text_device
     assert next(encoder.vision.parameters()).device.type == "meta"
-    # Meta initialization materializes the vision frequencies on CPU for later use.
     assert encoder.vision.rotary_pos_emb._inv_freq.device.type == "cpu"
     assert encoder.vision.rotary_pos_emb._inv_freq.dtype == torch.float32
 

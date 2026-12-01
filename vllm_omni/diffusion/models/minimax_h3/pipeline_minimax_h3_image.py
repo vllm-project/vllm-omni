@@ -478,10 +478,6 @@ class MiniMaxH3ImagePipeline(
         self.text_encoder_tp_size = tp_size
         self.text_encoder_group = self._build_text_encoder_group(tp_size)
         encoder_root = self._resolve_text_encoder_root(model_index, root)
-        # Online DiT quantization initializes the pipeline on the accelerator.
-        # Keep the large offloaded text tower on CPU during loading. Preserve
-        # the vision tower's initialization device: its FP32 RoPE frequencies
-        # depend on that device's arithmetic. The offloader owns runtime moves.
         text_model_init_device = (
             torch.device("cpu") if resolve_offload(od_config).offloads(TEXT_ENCODER_COMPONENT) else None
         )
