@@ -89,6 +89,19 @@ stages:
   dominates the difference to the reference (about 1e-3). Set
   `torch.backends.cudnn.allow_tf32 = False` if full fp32 convolutions are
   required.
+- On XPU, the `channels_last` decoder also:
+    - adds the residual inside the second convolution of each single-frame
+      residual block (oneDNN `add` post-op, one rounding instead of two). The
+      post-op is probed once per device and falls back to the separate add.
+    - keeps the last up block and the output head channels-first for families
+      that opt in (`qwen_image_21`), converting the activation once before that
+      block. oneDNN convolutions with few channels at full resolution are slower
+      on channels-last activations (144 channels at 1024x1024 on an Intel Arc
+      Pro B70: 8.2 instead of 5.1 ms per convolution).
+
+    On one Arc Pro B70, a Qwen-Image-2.1 VAE decode at the `channels_last` level
+    takes 210.6 instead of 235.9 ms at 1024x1024 and 495.4 instead of 553.6 ms
+    at 1536x1536 (`lossless`: 236.4 and 541.9 ms).
 
 ## Cosmos3 encoder
 

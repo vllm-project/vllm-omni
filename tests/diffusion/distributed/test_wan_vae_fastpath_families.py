@@ -29,6 +29,7 @@ from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import (
 )
 from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import families as fam
 from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import forwards as fp
+from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import install as install_module
 from vllm_omni.diffusion.models.qwen_image.autoencoder_kl_qwenimage import (
     AutoencoderKLQwenImage as OmniAutoencoderKLQwenImage,
 )
@@ -477,3 +478,113 @@ def test_decode_reads_the_norm_reduction_its_reference_reads(name: str, monkeypa
             f"{name}: decode asked for probe={sorted(set(asked))}, its reference needs {family.rms_norm_upcasts}"
         )
     assert torch.equal(actual, expected)
+
+
+def _install_as_xpu(monkeypatch, vae: nn.Module, level: str = "channels_last"):
+    """Install as on XPU: the installer's platform check passes, the oneDNN conv+add post-op stays a CPU op."""
+    monkeypatch.setattr(install_module, "_is_xpu", lambda device: True)
+    return install_wan_vae_fastpath(vae, level=level)
+
+
+def _decoder_tail(decoder: nn.Module) -> set[nn.Module]:
+    return {*decoder.up_blocks[-1].modules(), *decoder.norm_out.modules(), *decoder.conv_out.modules()}
+
+
+def test_xpu_channels_last_keeps_the_last_up_block_and_head_channels_first(monkeypatch) -> None:
+    _, candidate = _build_pair("qwen_image_21", torch.float32)
+    decoder = candidate.decoder
+    _install_as_xpu(monkeypatch, candidate)
+    tail = _decoder_tail(decoder)
+    for module in decoder.modules():
+        if isinstance(module, (nn.Conv2d, nn.Conv3d)) and module.weight.shape[-1] > 1:
+            channels_last = not module.weight.is_contiguous()
+            assert channels_last == (module not in tail), module
+        cfg = getattr(module, fp.CFG_ATTR, None)
+        if cfg is not None and module is not decoder:
+            assert cfg.channels_last == (module not in tail), module
+            assert cfg.fuse_conv_residual
+    assert getattr(decoder, fp.CFG_ATTR).channels_first_tail
+
+
+@pytest.mark.parametrize("name", ["qwen_image", "qwen_image_21"])
+def test_channels_first_tail_is_xpu_and_family_specific(monkeypatch, name: str) -> None:
+    _, candidate = _build_pair(name, torch.float32)
+    install_wan_vae_fastpath(candidate, level="channels_last")
+    cpu_cfg = getattr(candidate.decoder, fp.CFG_ATTR)
+    assert not cpu_cfg.channels_first_tail and not cpu_cfg.fuse_conv_residual, "XPU-only decoder tuning on CPU"
+    uninstall_wan_vae_fastpath(candidate)
+    _install_as_xpu(monkeypatch, candidate)
+    cfg = getattr(candidate.decoder, fp.CFG_ATTR)
+    assert cfg.channels_first_tail == find_family(candidate).xpu_channels_first_tail == (name == "qwen_image_21")
+
+
+def test_xpu_channels_last_is_lossless_and_encoder_neutral(monkeypatch) -> None:
+    _, candidate = _build_pair("qwen_image_21", torch.float32)
+    _install_as_xpu(monkeypatch, candidate, level="lossless")
+    install_wan_vae_encoder_fastpath(candidate, level="channels_last")
+    for module in candidate.modules():
+        cfg = getattr(module, fp.CFG_ATTR, None)
+        if cfg is not None:
+            assert not cfg.channels_first_tail and not cfg.fuse_conv_residual, module
+
+
+def test_xpu_channels_last_uninstall_restores_forwards_and_layouts(monkeypatch) -> None:
+    _, candidate = _build_pair("qwen_image_21", torch.float32)
+    strides = {name: p.stride() for name, p in candidate.decoder.named_parameters()}
+    _install_as_xpu(monkeypatch, candidate)
+    uninstall_wan_vae_fastpath(candidate)
+    assert REPORT_ATTR not in candidate.__dict__
+    for module in candidate.decoder.modules():
+        assert "forward" not in module.__dict__ and fp.CFG_ATTR not in module.__dict__, module
+    assert {name: p.stride() for name, p in candidate.decoder.named_parameters()} == strides
+
+
+def test_xpu_channels_last_decode_is_close(monkeypatch, kernel_paths: bool) -> None:
+    reference, candidate = _build_pair("qwen_image_21", torch.float32)
+    _install_as_xpu(monkeypatch, candidate)
+    torch.manual_seed(1)
+    latents = torch.randn(1, 4, 1, 6, 8)
+    with torch.no_grad():
+        torch.testing.assert_close(
+            candidate.decode(latents, return_dict=False)[0],
+            reference.decode(latents, return_dict=False)[0],
+            atol=1e-4,
+            rtol=1e-4,
+        )
+
+
+def _batch_stride(t: torch.Tensor, stride: int) -> torch.Tensor:
+    """``t`` (batch 1) with a different, irrelevant batch stride, as attention outputs can have."""
+    return t.as_strided(t.shape, (stride, *t.stride()[1:]), t.storage_offset())
+
+
+@pytest.mark.parametrize("memory_format", [torch.contiguous_format, torch.channels_last_3d])
+@pytest.mark.parametrize("odd_batch_stride", [False, True])
+def test_conv_add_residual_matches_conv_plus_residual(monkeypatch, memory_format, odd_batch_stride) -> None:
+    if not fp._onednn_conv_add_available(torch.device("cpu"), torch.float32):
+        pytest.skip("oneDNN convolution + add post-op unavailable in this torch build")
+    monkeypatch.setattr(fp, "_kernels_allowed", lambda x: not torch.is_grad_enabled())
+    _, candidate = _build_pair("qwen_image_21", torch.float32)
+    _install_as_xpu(monkeypatch, candidate)
+    channels_last = memory_format == torch.channels_last_3d
+    block = next(
+        module
+        for module in candidate.decoder.modules()
+        if type(module).__name__ == "QwenImage21ResidualBlock"
+        and getattr(module.conv2, fp.CFG_ATTR).channels_last == channels_last
+    )
+    conv = block.conv2
+    torch.manual_seed(2)
+    x = torch.randn(1, conv.in_channels, 1, 6, 8).contiguous(memory_format=memory_format)
+    residual = torch.randn(1, conv.out_channels, 1, 6, 8).contiguous(memory_format=memory_format)
+    if odd_batch_stride:
+        residual = _batch_stride(residual, conv.out_channels)
+    other_format = torch.contiguous_format if channels_last else torch.channels_last_3d
+    with torch.no_grad():
+        expected = conv(x) + residual
+        fused = fp._conv_add_residual(conv, x, residual, None)
+        assert fused is not None
+        torch.testing.assert_close(fused, expected, atol=1e-5, rtol=1e-5)
+        assert fp._conv_add_residual(conv, x, residual.contiguous(memory_format=other_format), None) is None
+        assert fp._conv_add_residual(conv, x, residual, torch.zeros(conv.out_channels)) is None
+    assert fp._conv_add_residual(conv, x, residual, None) is None, "declines under autograd"
