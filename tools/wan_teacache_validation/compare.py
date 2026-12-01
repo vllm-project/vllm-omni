@@ -35,6 +35,10 @@ for base, cache in zip(b["records"], c["records"]):
             "name": base["name"],
             "ssim": float(np.mean(ssim)),
             "temporal_error_ratio": float(np.abs(dy - dx).mean() / (np.abs(dx).mean() + 1e-8)),
+            # Diagnostics only (not gates): the cached video's own motion and
+            # frame-to-frame jitter relative to native; 1.0 means unchanged.
+            "motion_ratio": float(np.abs(dy).mean() / (np.abs(dx).mean() + 1e-8)),
+            "jitter_ratio": float(np.abs(np.diff(y, 2, axis=0)).mean() / (np.abs(np.diff(x, 2, axis=0)).mean() + 1e-8)),
         }
     )
 ratio = sum(r["seconds"] for r in c["records"]) / sum(r["seconds"] for r in b["records"])
@@ -43,6 +47,8 @@ summary = {
     "min_video_ssim": min(r["ssim"] for r in rows),
     "mean_temporal_error_ratio": float(np.mean([r["temporal_error_ratio"] for r in rows])),
     "latency_ratio": ratio,
+    "motion_ratio_range": [min(r["motion_ratio"] for r in rows), max(r["motion_ratio"] for r in rows)],
+    "jitter_ratio_range": [min(r["jitter_ratio"] for r in rows), max(r["jitter_ratio"] for r in rows)],
     "videos": rows,
 }
 summary["passed"] = (

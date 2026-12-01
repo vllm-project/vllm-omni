@@ -32,8 +32,9 @@ Full runs use BF16, 512x512, 17 frames, 50 steps and guidance scale 5.0.
 
 Install the repository's dependencies with vLLM 0.31.0, then pytest, numpy,
 scikit-image, imageio and imageio-ffmpeg. Preserve an exact `pip freeze`, Python,
-Torch/CUDA versions, GPU topology, source SHA, commands and scheduler job ID for
-each run. The validation environment used Torch 2.13.0+cu130 and Python 3.12.13.
+Torch/CUDA versions, GPU topology, source SHA and commands for each run. The
+October campaign used vLLM 0.31.0 and Torch 2.13.0+cu130; the current evidence
+used vLLM 0.33.0 and Torch 2.14.0+cu130, both with Python 3.12.
 
 ```bash
 export WAN_VALIDATION_ROOT=/shared/path/to/validation
@@ -99,11 +100,9 @@ selects the candidate with the smallest worst normalized gate violation and mark
 it `diagnostic_only: true`. Such a run remains a failed production candidate;
 independent evaluation must not be used to tune it further.
 
-For Slurm, use one node, four B200 GPUs, 32 CPUs and 256 GB per job. The validation
-campaign used partition `overflow`, account `wrd` and job name `test`. Short
-20–45 minute allocations were used for individual evaluations/refinements; no
-allocation exceeded eight hours. Preserve Slurm's GPU visibility. Capture the
-job ID, `nvidia-smi topo -m`, `pip freeze`, source SHA and command with each job.
+PP2/CFG2 needs four GPUs on one node; the other topologies need one or two.
+Preserve the scheduler's GPU visibility and capture `nvidia-smi topo -m`,
+`pip freeze`, the source SHA and the command with each run.
 
 ## Metric definitions and limitations
 
@@ -122,7 +121,16 @@ mean(abs(diff(C, time) - diff(B, time))) / (mean(abs(diff(B, time))) + 1e-8)
 
 The dataset metric averages these per-video ratios. A value of 0.10 is the
 acceptance limit. This metric can detect differences even when both videos look
-smooth. No claim of visible flicker should be inferred solely from it.
+smooth. No claim of visible flicker should be inferred solely from it. In BF16
+it also responds to any numerical change: shifting half the elements of one
+late transformer output by one BF16 ulp already exceeds 0.10 (see
+[results](results/README.md)).
+
+`comparison.json` also reports two diagnostics that are not gates: per-video
+`motion_ratio`, `mean(abs(diff(C, time))) / mean(abs(diff(B, time)))`, and
+`jitter_ratio`, the same ratio for second time differences. A value of 1.0 means
+the cached video moves and jitters exactly as much as native; flicker raises
+`jitter_ratio` and over-smoothing lowers both.
 
 Latency is the ratio of total cached to total native request time over equal
 request sets. Historical and detailed diagnostic measurements include trace
@@ -133,6 +141,6 @@ step zero with full computation, validates CFG branch mapping, and reports paire
 latent max absolute error, RMSE and relative L2 error.
 
 Use `quality_junit.py comparison.json quality.xml` to export all four measured
-gates, including failures. A completed Slurm process means artifacts were
+gates, including failures. A completed process means artifacts were
 produced; production acceptance additionally requires every numerical, quality,
 real-cache-use and performance check to pass.
