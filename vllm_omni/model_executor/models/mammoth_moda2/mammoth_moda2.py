@@ -980,9 +980,8 @@ class MammothModa2ARForConditionalGeneration(_MammothModa2T2ITokenConstraints, Q
         )
         self.make_empty_intermediate_tensors = self.language_model.make_empty_intermediate_tensors
 
-        # -------- t2i (AR grid) token constraints --------
-        # Refreshed by update_decode_step_metadata on every runner step so CUDA
-        # graph FULL replay (which skips Python forward) still sees generated_len.
+        # The MRv2 sampling context refreshes this cache with a count per logit row,
+        # including when graph replay skips Python forward.
         self._last_runtime_additional_information: list[dict[str, Any]] | None = None
 
     def forward(
@@ -993,9 +992,8 @@ class MammothModa2ARForConditionalGeneration(_MammothModa2T2ITokenConstraints, Q
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: Any,
     ):
-        # Eager path: cache from forward kwargs when present. CUDA-graph FULL
-        # replay skips this method; do not clear a cache the runner just
-        # refreshed via update_decode_step_metadata.
+        # Forward kwargs carry request metadata. Sampling adds the current grid
+        # position outside forward, including on graph replay.
         if "runtime_additional_information" in kwargs:
             self._cache_runtime_additional_information(kwargs["runtime_additional_information"])
         hidden_states = super().forward(

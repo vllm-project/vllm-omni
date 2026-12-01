@@ -359,12 +359,9 @@ class OmniARModelRunner(OmniGPUModelRunner):
                     # Use the positions and request slots selected by the sampler.
                     sequence_lengths = input_batch.positions[input_batch.logits_indices] + 1
                     request_slots = input_batch.expanded_idx_mapping
-                    if input_batch.num_admitted_draft_tokens is None:
-                        num_logits_per_req = np.diff(input_batch.cu_num_logits_np).tolist()
-                    else:
-                        # Adaptive verification can reassign rows on the device.
-                        num_logits_per_req = input_batch.cu_num_logits.diff().tolist()
-                    runtime_kwargs["num_logits_per_req"] = num_logits_per_req
+                    # Adaptive verification can reassign rows on the device
+                    # even when admitted draft counts are not copied to the host.
+                    runtime_kwargs["num_logits_per_req"] = input_batch.cu_num_logits.diff().tolist()
             num_output_tokens = sequence_lengths - self.req_states.prompt_len.gpu[request_slots]
             sampling_context = model_sampling_context(
                 req_ids=input_batch.req_ids,
