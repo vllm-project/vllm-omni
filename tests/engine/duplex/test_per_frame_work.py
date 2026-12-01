@@ -103,18 +103,37 @@ async def _drive_frames(h, work: LoopWork, frames: int) -> tuple[LoopWork, int]:
 
 
 async def _drive_chunks(h, work: LoopWork, first_chunk: int, chunks: int) -> tuple[LoopWork, int]:
-    """Deliver DELTA Code2Wav chunks ``first_chunk..`` and yield until each was handled."""
+    """Deliver DELTA Code2Wav chunks ``first_chunk..`` and yield until each emits an audio delta."""
     request_id = h.stage0_request_id(epoch=0)
     work.start()
     polls = 0
+    audio_deltas = 0
     for index in range(first_chunk, first_chunk + chunks):
         output = code2wav_output(request_id, samples=5 * FRAME_SIZE, text="x" * (index + 1))
-        h.deliver(output, stage_id=1)
-        while not h.runner._mailbox.empty() and polls < _POLL_LIMIT:
+        assert h.deliver(output, stage_id=1)
+        got_delta = False
+        while (not got_delta or not h.runner._mailbox.empty()) and polls < _POLL_LIMIT:
+            while h.output_buffer.pending_events:
+                event = await h.output_buffer.get()
+                if (
+                    event is not None
+                    and h.output_buffer.is_valid(event)
+                    and event.type == "response.output_audio.delta"
+                ):
+                    audio_deltas += 1
+                    got_delta = True
+            while not h.output.empty():
+                message = h.output.get_nowait()
+                event = getattr(message, "event", None)
+                if getattr(event, "type", None) == "response.output_audio.delta":
+                    audio_deltas += 1
+                    got_delta = True
+            if got_delta and h.runner._mailbox.empty():
+                break
             await asyncio.sleep(0)
             polls += 1
-        await asyncio.sleep(0)
-        polls += 1
+        assert got_delta, f"timed out waiting for audio delta on chunk {index}"
+    assert audio_deltas == chunks
     return work.stop(), polls
 
 
