@@ -599,16 +599,16 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             if self._component_cache_reuse:
                 self._encoder_stager.offload(release_cache=False)
             else:
-                self._encoder_stager.offload()
+                self._encoder_stager.offload(release_cache=True)
             if self._component_cache_reuse:
                 self._decoder_stager.offload(release_cache=False)
             else:
-                self._decoder_stager.offload()
+                self._decoder_stager.offload(release_cache=True)
         elif self._stager is not None:
             if self._component_cache_reuse:
                 self._stager.offload(release_cache=False)
             else:
-                self._stager.offload()
+                self._stager.offload(release_cache=True)
         else:
             self.remote.to("cpu")
             self._release_component_cache()
@@ -1494,7 +1494,7 @@ class MiniMaxH3AudioVAE(nn.Module):
             if self._component_cache_reuse:
                 self._stager.offload(release_cache=False)
             else:
-                self._stager.offload()
+                self._stager.offload(release_cache=True)
         else:
             self.remote.to("cpu")
             cache = getattr(self, "_omni_component_cache", None)

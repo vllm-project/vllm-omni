@@ -2884,7 +2884,7 @@ def test_video_vae_uses_snapshot_stager_for_accelerator_target(monkeypatch):
         pin_memory=True,
     )
     stager.load.assert_called_once_with()
-    stager.offload.assert_called_once_with()
+    stager.offload.assert_called_once_with(release_cache=True)
 
 
 def test_remote_component_refuses_untrusted_checkpoint_code(monkeypatch):
