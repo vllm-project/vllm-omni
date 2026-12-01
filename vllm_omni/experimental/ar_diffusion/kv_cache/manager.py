@@ -69,7 +69,7 @@ def _required_managed_blocks(
     capacity: int,
     *,
     num_local_kv_branches: int,
-    segmented: SegmentedStaging | None,
+    segmented: ARDiffusionSegmentedKVSpec | None,
     block_size: int,
     resident_frames: int,
     blocks_per_frame: int,
@@ -668,7 +668,9 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         self.history_staging_reserved_bytes += delta_bytes
         self.memory_budget_bytes += delta_bytes
 
-    def begin_segment(self, request_id: str, num_tokens: int) -> ARDiffusionRequestAdapter:
+    def begin_segment(
+        self, request_id: str, num_tokens: int, *, restoring_history: bool = False
+    ) -> ARDiffusionRequestAdapter:
         """Allocate one immutable segment using the existing vLLM manager.
 
         Its adapter's whole sequence is the segment. It never advances a frame
@@ -677,7 +679,8 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         """
         if self.segmented_spec is None:
             raise RuntimeError("Segment allocations require a segmented KV capability")
-        if num_tokens <= 0 or num_tokens > self.segmented_spec.max_pending_tokens:
+        limit = self.segmented_spec.max_retained_tokens if restoring_history else self.segmented_spec.max_pending_tokens
+        if not 0 < num_tokens <= limit:
             raise ValueError("Invalid segmented KV token count")
         if request_id in self._adapters:
             raise RuntimeError(f"Duplicate segmented KV allocation {request_id!r}")

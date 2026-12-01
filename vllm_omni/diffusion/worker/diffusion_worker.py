@@ -1129,8 +1129,8 @@ class DiffusionWorker:
         lifecycle_method = getattr(self.model_runner, method, None)
         if not callable(lifecycle_method):
             return False
-        lifecycle_method(session_id)
-        return True
+        result = lifecycle_method(session_id)
+        return result if isinstance(result, bool) else True
 
     def reset_ar_diffusion_session(self, session_id: str) -> bool:
         """Reset runner-owned AR state through the collective RPC boundary."""
@@ -1139,6 +1139,15 @@ class DiffusionWorker:
     def close_ar_diffusion_session(self, session_id: str) -> bool:
         """Close runner-owned AR state through the collective RPC boundary."""
         return self._run_ar_diffusion_session_lifecycle("close_session", session_id)
+
+    def reserve_ar_diffusion_session(self, session_id: str) -> bool:
+        return self._run_ar_diffusion_session_lifecycle("reserve_session", session_id)
+
+    def pause_ar_diffusion_session(self, session_id: str) -> bool:
+        return self._run_ar_diffusion_session_lifecycle("pause_session", session_id)
+
+    def resume_ar_diffusion_session(self, session_id: str) -> bool:
+        return self._run_ar_diffusion_session_lifecycle("resume_session", session_id)
 
     def _get_weight_transfer_engine(self) -> WeightTransferEngine:
         """Return the initialized weight transfer engine, or raise if unset."""

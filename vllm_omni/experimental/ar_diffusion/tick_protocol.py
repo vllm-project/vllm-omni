@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Typed request boundary shared by AR-Diffusion models and serving APIs.
 
 The transport layer owns event ordering and snapshots. Model adapters consume
@@ -13,6 +14,7 @@ from types import MappingProxyType
 from typing import Any
 
 AR_DIFFUSION_TICK_KEY = "ar_diffusion_tick"
+RESUMABLE_VIDEO_SESSION_PREFIX = "video_resume-"
 
 
 def _non_empty_string(value: object, *, field: str) -> str:

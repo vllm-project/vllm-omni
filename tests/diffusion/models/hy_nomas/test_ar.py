@@ -5,6 +5,7 @@ import gc
 import json
 import weakref
 from contextlib import nullcontext
+from copy import copy
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -35,7 +36,11 @@ from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.diffusion.worker.utils import StepRequestState
 from vllm_omni.errors import OmniClientError
 from vllm_omni.experimental.ar_diffusion.capability import SupportsARDiffusionPipeline
-from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionControlInput, ARDiffusionTickRequest
+from vllm_omni.experimental.ar_diffusion.tick_protocol import (
+    RESUMABLE_VIDEO_SESSION_PREFIX,
+    ARDiffusionControlInput,
+    ARDiffusionTickRequest,
+)
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
@@ -63,6 +68,15 @@ class DecoderStub:
         self.finished = True
         tail, self.pending = self.pending, self.pending[:, :, :0]
         return tail
+
+    @property
+    def pause_payload_bytes(self):
+        return self.pending.numel() * self.pending.element_size()
+
+    def copy_for_pause(self, device):
+        snapshot = copy(self)
+        snapshot.pending = self.pending.to(device=device, copy=True)
+        return snapshot
 
 
 class SchedulerStub:
@@ -804,6 +818,121 @@ def test_recent_archive_preserves_evicted_rows_and_generation(recent_runner):
     assert output.output["metadata"]["hy_nomas"]["archive_payload_bytes"] == archive.payload_bytes
     runner.close_session("s")
     assert archive.records == () and archive.payload_bytes == 0
+
+
+def test_paused_session_releases_gpu_pages_and_resumes_exactly(recent_runner):
+    runner = recent_runner
+    runner.pipeline.ar_config = replace(
+        runner.pipeline.ar_config, pause_max_sessions=1, pause_max_bytes=2 << 20, history_archive_max_bytes=1 << 20
+    )
+    pool = runner.kv_cache.manager.block_pool
+    initially_free = pool.get_num_free_blocks()
+    control = ARDiffusionControlInput(track="camera", schema="hy_nomas.camera.v1", data={"camera_trajectory": None})
+    reference = [execute(runner, batch(index=index, close=index == 8, controls=(control,))) for index in range(9)]
+    runner.close_session("s")
+    session_id = RESUMABLE_VIDEO_SESSION_PREFIX + "continuity"
+    assert runner.reserve_session(session_id)
+    for index in range(7):
+        request = batch(index=index, session=session_id, controls=(control,))
+        execute(runner, request, session_id)
+    session = runner.pipeline._ar_sessions[session_id]
+    assert session.history_frames[0].position > 0
+    archive = session.history_archive
+    assert archive.frames == session.latent_frames
+    handles = tuple(frame.handle for frame in session.history_frames)
+    assert pool.get_num_free_blocks() < initially_free
+    assert runner.pause_session(session_id)
+    assert session_id not in runner._sessions and session_id not in runner.pipeline._ar_sessions
+    assert pool.get_num_free_blocks() == initially_free
+    paused = runner.pipeline._paused_ar_sessions[session_id]
+    assert all(tensor.device.type == "cpu" for pair in paused.layers for tensor in pair)
+    assert paused.session.history_frames == [] and paused.session.history_mask.device.type == "cpu"
+    execute(runner, batch(session="intervening"), "intervening")
+    assert runner.resume_session(session_id)
+    assert session_id not in runner.pipeline._paused_ar_sessions
+    assert all(frame.handle not in handles for frame in runner.pipeline._ar_sessions[session_id].history_frames)
+    assert runner.pipeline._ar_sessions[session_id].history_archive is archive
+    for index in (7, 8):
+        output = execute(
+            runner, batch(index=index, session=session_id, close=index == 8, controls=(control,)), session_id
+        )
+        np.testing.assert_array_equal(output.output["payload"]["video"], reference[index].output["payload"]["video"])
+        assert output.output["metadata"]["stream"] == reference[index].output["metadata"]["stream"]
+    runner.close_session(session_id)
+    runner.close_session("intervening")
+    assert pool.get_num_free_blocks() == initially_free
+
+
+def test_pause_can_resume_a_committed_tick_when_recent_history_is_empty(recent_runner):
+    runner = recent_runner
+    pipeline = runner.pipeline
+    pipeline.ar_config = replace(
+        pipeline.ar_config, history_latent_frames=4, pause_max_sessions=1, pause_max_bytes=1 << 20
+    )
+    execute(runner, batch(), "s")
+    reference = execute(runner, batch(index=1, close=True), "s")
+    session_id = RESUMABLE_VIDEO_SESSION_PREFIX + "empty-history"
+    request = batch(session=session_id).requests[0]
+    refusal = runner.execute_model(request)
+    assert "active service lease" in refusal.error
+    assert session_id not in runner._sessions
+    assert runner.reserve_session(session_id)
+    execute(runner, batch(session=session_id), session_id)
+    assert not pipeline._ar_sessions[session_id].history_frames
+    assert runner.pause_session(session_id)
+    snapshot = pipeline._paused_ar_sessions[session_id]
+    assert snapshot.lengths == snapshot.layers == ()
+    refusal = runner.execute_model(batch(session=session_id, index=1).requests[0])
+    assert "active service lease" in refusal.error
+    assert pipeline._paused_ar_sessions[session_id] is snapshot
+    assert runner.resume_session(session_id)
+    resumed = execute(runner, batch(session=session_id, index=1, close=True), session_id)
+    np.testing.assert_array_equal(resumed.output["payload"]["video"], reference.output["payload"]["video"])
+
+
+def test_pause_quota_and_failed_restore_leave_live_or_paused_state(recent_runner, monkeypatch):
+    runner = recent_runner
+    pipeline = runner.pipeline
+    pipeline.ar_config = replace(pipeline.ar_config, pause_max_sessions=1, pause_max_bytes=1)
+    session_id = RESUMABLE_VIDEO_SESSION_PREFIX + "quota"
+    assert runner.reserve_session(session_id)
+    execute(runner, batch(session=session_id), session_id)
+    live = runner._sessions[session_id]
+    assert not runner.pause_session(session_id)
+    assert runner._sessions[session_id] is live
+    pipeline.ar_config = replace(pipeline.ar_config, pause_max_bytes=1 << 20)
+    assert runner.pause_session(session_id)
+    paused = pipeline._paused_ar_sessions[session_id]
+    pool = runner.kv_cache.manager.block_pool
+    free = pool.get_num_free_blocks()
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "_agree_segmented_allocation", lambda value: value and pool.get_num_free_blocks() == free)
+        assert not runner.resume_session(session_id)
+    assert not runner._sessions and pool.get_num_free_blocks() == free
+    assert pipeline._paused_ar_sessions[session_id] is paused
+    monkeypatch.setattr("vllm_omni.experimental.ar_diffusion.runner.time.monotonic", lambda: paused.deadline + 1)
+    assert not runner.resume_session(session_id)
+    assert not pipeline._paused_ar_sessions and pool.get_num_free_blocks() == free
+
+
+def test_resume_reclaims_an_evictable_slot_but_keeps_an_active_lease(recent_runner):
+    runner = recent_runner
+    runner._session_capacity = 1
+    runner.pipeline.ar_config = replace(runner.pipeline.ar_config, pause_max_sessions=1, pause_max_bytes=1 << 20)
+    paused_id = RESUMABLE_VIDEO_SESSION_PREFIX + "paused"
+    active_id = RESUMABLE_VIDEO_SESSION_PREFIX + "active"
+    assert runner.reserve_session(paused_id)
+    execute(runner, batch(session=paused_id), paused_id)
+    assert runner.pause_session(paused_id)
+    assert runner.reserve_session(active_id)
+    execute(runner, batch(session=active_id), active_id)
+    assert not runner.resume_session(paused_id)
+    assert tuple(runner._sessions) == (active_id,)
+    runner.close_session(active_id)
+    execute(runner, batch(session="ordinary"), "ordinary")
+    assert runner.resume_session(paused_id)
+    assert tuple(runner._sessions) == (paused_id,)
+    runner.close_session(paused_id)
 
 
 def test_archive_excludes_transient_conditioning_and_isolates_sessions(recent_runner):

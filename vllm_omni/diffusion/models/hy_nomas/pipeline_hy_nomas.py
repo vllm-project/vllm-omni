@@ -4,9 +4,10 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import groupby
 from pathlib import Path
 from typing import Any, ClassVar
@@ -80,7 +81,11 @@ from vllm_omni.experimental.ar_diffusion.capability import (
     ARDiffusionSegmentedKVSpec,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
-from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionChunkMetadata, ARDiffusionTickRequest
+from vllm_omni.experimental.ar_diffusion.tick_protocol import (
+    RESUMABLE_VIDEO_SESSION_PREFIX,
+    ARDiffusionChunkMetadata,
+    ARDiffusionTickRequest,
+)
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 
 logger = init_logger(__name__)
@@ -174,13 +179,15 @@ def validate_config(config: OmniDiffusionConfig) -> None:
         raise ValueError("Hy-Nomas decoder_parallel_mode must be none or window.")
     if decoder_mode == "window" and parallel.ulysses_degree <= 1:
         raise ValueError("Hy-Nomas window decoder parallelism requires more than one Ulysses rank.")
-    HyNomasARConfig.from_args(custom)
+    ar_config = HyNomasARConfig.from_args(custom)
+    ar_backends = ("ar_diffusion", "vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine")
+    if ar_config.pause_max_sessions and (
+        config.step_execution or config.streaming_output or config.engine_backend not in ar_backends
+    ):
+        raise ValueError("Hy-Nomas pause requires request-mode AR-Diffusion with step execution and streaming off.")
     if config.step_execution and not config.streaming_output:
         raise ValueError("Hy-Nomas step execution requires streaming_output=true.")
-    if config.step_execution and config.engine_backend not in (
-        "ar_diffusion",
-        "vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine",
-    ):
+    if config.step_execution and config.engine_backend not in ar_backends:
         raise ValueError("Hy-Nomas step execution requires the ARDiffusionEngine backend.")
     text_encoder = custom.get("text_encoder")
     if "text_encoder" in custom and (not isinstance(text_encoder, str) or not text_encoder.strip()):
@@ -213,6 +220,16 @@ class HyNomasSession:
     noise_generator: torch.Generator | None = None
     history_frames: list[HyNomasHistoryFrame] = field(default_factory=list)
     history_archive: HyNomasHistoryArchive | None = None
+
+
+@dataclass(frozen=True)
+class _PausedHyNomasSession:
+    session: HyNomasSession
+    lengths: tuple[int, ...]
+    frames: tuple[tuple[int, int, int, int], ...]
+    layers: tuple[tuple[torch.Tensor, torch.Tensor], ...]
+    nbytes: int
+    deadline: float
 
 
 class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
@@ -455,6 +472,7 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
         self.ar_config = HyNomasARConfig.from_args(args)
         self._ar_state: ARDiffusionKVState | None = None
         self._ar_sessions: dict[str, HyNomasSession] = {}
+        self._paused_ar_sessions: dict[str, _PausedHyNomasSession] = {}
         self._offline_session: HyNomasSession | None = None
         self._resident_component_id: int | None = None
 
@@ -522,12 +540,105 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
             self._ar_state = None
 
     def reset_ar_diffusion_session(self, session_id: str) -> None:
+        paused = self._paused_ar_sessions.pop(session_id, None)
+        if paused is not None and paused.session.history_archive is not None:
+            paused.session.history_archive.clear()
         session = self._ar_sessions.pop(session_id, None)
         if session is not None and session.history_archive is not None:
             session.history_archive.clear()
 
     def close_ar_diffusion_session(self, session_id: str) -> None:
         self.reset_ar_diffusion_session(session_id)
+
+    def is_ar_diffusion_session_resumable(self, session_id: str) -> bool:
+        return self.ar_config.pause_max_sessions > 0 and session_id.startswith(RESUMABLE_VIDEO_SESSION_PREFIX)
+
+    def _expire_paused_sessions(self, now: float) -> None:
+        for session_id, snapshot in tuple(self._paused_ar_sessions.items()):
+            if snapshot.deadline <= now:
+                self.reset_ar_diffusion_session(session_id)
+
+    @torch.no_grad()
+    def prepare_ar_diffusion_pause(self, owner: ARDiffusionKVState, now: float) -> _PausedHyNomasSession | None:
+        self._expire_paused_sessions(now)
+        session = self._ar_sessions.get(owner.session_id)
+        if (
+            not self.is_ar_diffusion_session_resumable(owner.session_id)
+            or session is None
+            or session.tick_index == 0
+            or len(self._paused_ar_sessions) >= self.ar_config.pause_max_sessions
+        ):
+            return None
+        cache = owner.segmented("cond")
+        handles = tuple(frame.handle for frame in session.history_frames)
+        if handles != cache.handles or cache.history_tokens != session.history_mask.numel() or cache.commit_active:
+            raise RuntimeError("Hy-Nomas pause requires a committed KV boundary.")
+        if session.offline_cache is not None or session.noise.numel() or session.noise_generator is None:
+            raise RuntimeError("Hy-Nomas pause requires incremental noise and segmented history.")
+        nbytes = (
+            2
+            * cache.history_tokens
+            * cache.cache.num_layers
+            * cache.cache.num_kv_heads
+            * cache.cache.head_size
+            * torch.empty((), dtype=cache.cache.dtype, device="cpu").element_size()
+            + session.history_mask.numel() * session.history_mask.element_size()
+            + session.decoder.pause_payload_bytes
+            + session.generator.get_state().numel()
+            + session.noise_generator.get_state().numel()
+            + (session.history_archive.payload_bytes if session.history_archive is not None else 0)
+        )
+        if sum(item.nbytes for item in self._paused_ar_sessions.values()) + nbytes > self.ar_config.pause_max_bytes:
+            return None
+        snapshot = replace(
+            session,
+            noise=session.noise.to("cpu", copy=True),
+            decoder=session.decoder.copy_for_pause(torch.device("cpu")),
+            history_mask=session.history_mask.to("cpu", copy=True),
+            history_frames=[],
+            action_tails=[],
+        )
+        return _PausedHyNomasSession(
+            snapshot,
+            tuple(handle.num_tokens for handle in handles),
+            tuple(
+                (frame.position, frame.segment, frame.text_tokens, frame.action_start)
+                for frame in session.history_frames
+            ),
+            tuple(cache.iter_cpu_history()) if handles else (),
+            nbytes,
+            0.0,
+        )
+
+    def commit_ar_diffusion_pause(self, session_id: str, snapshot: _PausedHyNomasSession) -> None:
+        self._paused_ar_sessions[session_id] = replace(
+            snapshot, deadline=time.monotonic() + self.ar_config.pause_ttl_seconds + 5
+        )
+        self._ar_sessions.pop(session_id)
+        self.transformer.clear_attention_cache()
+
+    @torch.no_grad()
+    def prepare_ar_diffusion_resume(self, owner: ARDiffusionKVState, now: float) -> HyNomasSession | None:
+        self._expire_paused_sessions(now)
+        paused = self._paused_ar_sessions.get(owner.session_id)
+        if paused is None:
+            return None
+        cache = owner.segmented("cond")
+        handles = cache.restore_history(paused.lengths, paused.layers) if paused.lengths else ()
+        frames = [HyNomasHistoryFrame(handle, *frame) for handle, frame in zip(handles, paused.frames, strict=True)]
+        session = paused.session
+        return replace(
+            session,
+            noise=session.noise.to(self.device, copy=True),
+            decoder=session.decoder.copy_for_pause(self.device),
+            history_mask=_as_versioned_tensor(session.history_mask.to(self.device, copy=True)),
+            history_frames=frames,
+            action_tails=action_tails(frames),
+        )
+
+    def commit_ar_diffusion_resume(self, session_id: str, session: HyNomasSession) -> None:
+        self._ar_sessions[session_id] = session
+        del self._paused_ar_sessions[session_id]
 
     def _bound(self) -> ARDiffusionKVState:
         if self._ar_state is None:

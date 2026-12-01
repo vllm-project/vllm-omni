@@ -18,6 +18,7 @@ import math
 import struct
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
+from copy import copy
 from dataclasses import dataclass
 
 import torch
@@ -1096,6 +1097,29 @@ class PixelUMMStreamingDecodeSession:
         self.finished = False
         self.seed = seed
         self.final_segment = True
+
+    @property
+    def pause_payload_bytes(self) -> int:
+        return sum(
+            tensor.numel() * tensor.element_size() for tensor in (self.buffer, self.pending) if tensor is not None
+        )
+
+    def copy_for_pause(self, device: torch.device) -> "PixelUMMStreamingDecodeSession":
+        """Copy owned rolling state without moving the shared decoder model."""
+        if not self.rolling or self.retain_history or self.committed or self.finished:
+            raise ValueError("Pausing requires an unfinished rolling PixelUMM decoder.")
+        snapshot = copy(self)
+        for name in ("buffer", "pending"):
+            tensor = getattr(self, name)
+            if tensor is not None:
+                target = "cpu" if name == "pending" and self.to_cpu else device
+                setattr(
+                    snapshot, name, tensor.detach().to(device=target, copy=True, memory_format=torch.contiguous_format)
+                )
+        snapshot.push_latent_frames = self.push_latent_frames.copy()
+        snapshot.push_pixel_frames = self.push_pixel_frames.copy()
+        snapshot.committed = []
+        return snapshot
 
     def _validate_parallel_state(self, operation: int, pixel_frames: int) -> None:
         if self.model._decode_group is None:

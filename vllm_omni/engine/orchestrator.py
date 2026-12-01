@@ -1085,7 +1085,15 @@ class OrchestratorBase:
                     )
                 except Exception as exc:
                     if (
-                        method not in ("pause_scheduler", "resume_scheduler")
+                        method
+                        not in (
+                            "pause_scheduler",
+                            "resume_scheduler",
+                            "reserve_ar_diffusion_session",
+                            "pause_ar_diffusion_session",
+                            "resume_ar_diffusion_session",
+                            "close_ar_diffusion_session",
+                        )
                         and method not in StagePool._CACHE_RESET_METHODS
                     ):
                         raise

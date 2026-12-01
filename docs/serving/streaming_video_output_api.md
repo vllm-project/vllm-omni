@@ -118,10 +118,11 @@ for commands, buffering, and cancellation details.
 
 ## Protocol
 
-Control events are JSON text frames. Each `video.chunk_metadata` event is
-immediately followed by one binary WebSocket frame containing fragmented MP4
-bytes. If an encoding call emits no bytes yet, the server still sends its
-metadata followed by an empty binary frame (`byte_length: 0`). This preserves
+Control events are JSON text frames. In the default streaming protocol, each
+`video.chunk_metadata` event is immediately followed by one binary WebSocket
+frame containing fragmented MP4 bytes. If an encoding call emits no bytes
+yet, the server still sends its metadata followed by an empty binary frame
+(`byte_length: 0`). This preserves
 source counts and interaction events. Empty binary frames add no media to the
 stream and do not indicate completion; wait for `session.done`.
 
@@ -210,6 +211,63 @@ Clients must honor the edit list (`elst`) in the fMP4 initialization segment,
 including when using Media Source Extensions (MSE). Ignoring it can delay audio
 by one AAC frame (1024 samples, or 32 ms at 32 kHz). Playback checks here use
 PyAV/FFmpeg; browser MSE playback has not been validated.
+
+## Hy-Nomas pause and resume
+
+The [resumable Hy-Nomas deployment](../../recipes/Tencent/Hy-Nomas.md#pause-and-resume)
+enables `/v1/realtime/video` clients to pause after a committed generation tick
+and reconnect within the same running service. Offer the WebSocket subprotocol
+`vllm.video.resume.v1` on the initial connection and every reconnect. The
+subprotocol uses client-driven ticks and video-only fMP4 output at 24 fps.
+Each tick accepts one text prompt without input media. Use `session.next`
+to pace generation.
+
+1. Send `session.start` with the model and video parameters. Set `num_frames`
+   to a per-tick frame count that fits the deployment's chunk size. The server
+   replies with `video.start` and `resumed: false` before any generation.
+2. Send `{"type":"session.next"}` for each tick. It can include a new `prompt`
+   or `camera_trajectory`. Set `camera_trajectory` to null to clear that
+   control. Read `video.chunk_metadata` and any following binary frame before
+   sending the next command.
+3. Send `{"type":"session.pause"}` after a completed tick. On success the
+   server replies with `session.paused` containing `resume_token`, `expires_in`
+   (seconds), `frame_start`, and the next `generation_chunk_index`, then closes
+   the socket. Keep the opaque token private. The paused snapshot uses CPU
+   memory and the session's GPU state is released.
+4. Reconnect to the same service with the same subprotocol. First send
+   `{"type":"session.resume","resume_token":"<token>"}`. The response is
+   `video.start` with `resumed: true`, the same `request_id`, and the positions
+   at which generation and visible playback continue. A successful resume
+   consumes the token.
+5. Send `{"type":"session.finish"}` to generate the last tick with the current
+   prompt and controls, flush withheld frames, and receive `session.done`.
+   To discard remaining frames, send `{"type":"session.stop"}` on an active
+   socket. To discard a paused snapshot, reconnect and send
+   `{"type":"session.cancel","resume_token":"<token>"}` as the first message.
+
+If the pause count, snapshot byte limit, or pause boundary prevents
+archival, the server returns `pause_unavailable` and the current session
+remains active. If the server lacks capacity to restore a valid paused
+snapshot, `resume_unavailable` permits another attempt before expiry.
+`invalid_resume_token` covers unknown, expired, canceled, or consumed
+tokens. Disconnecting from an active session releases it. An acknowledged
+pause survives the disconnect until resume, cancellation, or TTL expiry. A
+service restart discards the snapshots and tokens.
+
+### Media segments and presentation time
+
+In the resume subprotocol, `video.chunk_metadata` reports `kind`, `frame_start`,
+`num_frames`, `byte_length`, and `generation_chunk_index`. A `pending` chunk
+has zero frames and zero bytes and sends no binary frame. Each `media` message
+is followed by one binary fMP4 segment with its own initialization and
+segment-local presentation timestamps starting at zero.
+
+Decode or append each fMP4 segment with a time offset of `frame_start / 24`
+seconds. For a decoded frame, add this offset to its segment-local PTS in
+seconds to obtain its position on the original session timeline. Apply the
+same rule after reconnecting, including when the first resumed tick releases
+frames that were withheld before the pause. For a single playback file,
+remux the segments with those offsets.
 
 ## Playback Backpressure
 

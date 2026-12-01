@@ -111,6 +111,32 @@ creation of the same `session_id`, and rejects reset. Only an idempotent close
 retry that succeeds removes the session. Transport disconnect uses the same
 path.
 
+### Resumable Hy-Nomas sessions
+
+Request-mode Hy-Nomas can archive a session at a committed tick boundary.
+The transport retains the logical session's chunk index, prompt, and controls.
+The model copies retained segmented KV, history positions and masks, both CPU
+RNG states, and the rolling PixelUMM decoder state into a bounded CPU snapshot.
+An active KV publication or a session without a committed tick prevents a
+pause. A committed tick can have an empty retained KV set after eviction.
+
+Each worker checks its snapshot count and byte limits. The runner publishes
+the pause when every sequence-parallel rank has prepared a snapshot. It returns
+the session's KV pages to the shared pool, removes the live worker state, and
+keeps the model weights resident. On resume, ranks restore history into new
+allocations and rebuild model state. The runner publishes the restored session
+after all ranks succeed. If preparation fails, it releases provisional KV
+allocations and leaves the paused snapshot available for a retry.
+
+The WebSocket adapter tracks paused leases in memory in the current service
+process. It admits active and paused sessions against separate quotas, issues
+single-use resume tokens, and closes archived state on token expiry or explicit
+cancellation. Worker reservations authorize typed ticks while a lease is active.
+Successful resume preserves the committed chunk index and visible frame
+position. A service restart ends its paused leases. See the
+[WebSocket contract](../../serving/streaming_video_output_api.md#hy-nomas-pause-and-resume)
+for reconnect commands and media timing.
+
 ## KV ownership and capacity
 
 The storage boundary `KVCacheLifecycle[OwnerT]` separates finishing a compute
@@ -240,7 +266,7 @@ This contract does not currently provide:
 - session migration or replication across workers;
 - retry of an ambiguous partially executed chunk;
 - cross-stage KV transfer; or
-- stateful streaming VAE decode.
+- a generic streaming VAE implementation.
 
 Those features can be layered on top without adding LingBot-specific identity
 or lifecycle fields to the generic runtime.
