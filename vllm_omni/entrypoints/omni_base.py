@@ -209,7 +209,6 @@ class OmniBase(PDDisaggregationMixin):
         self._initialize_output_state()
         self.model = model
         self.log_stats = log_stats
-        self.enable_execution_summary = bool(kwargs.get("enable_execution_summary", False))
         self.collect_stage_metrics = collect_stage_metrics
         # Provisional value (mirrors the CLI/caller kwarg); the engine resolves
         # pipeline + deploy YAML + CLI precedence below and the final value is
@@ -245,6 +244,10 @@ class OmniBase(PDDisaggregationMixin):
         # value on ``engine.async_chunk``; mirror it here so ``--no-async-chunk``
         # (explicit ``False``) is not fallen-back-through by ``or``.
         self.async_chunk = bool(getattr(self.engine, "async_chunk", False))
+        self.enable_execution_summary = any(
+            getattr(getattr(stage, "engine_args", None), "enable_execution_summary", False) is True
+            for stage in self.engine.stage_configs
+        )
 
         self.mod_metrics = OmniModalityMetrics(model_name=model, log_stats=log_stats)
 
