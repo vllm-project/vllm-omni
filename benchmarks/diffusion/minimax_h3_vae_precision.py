@@ -10,6 +10,7 @@ import torch
 
 
 def compare(reference: torch.Tensor, candidate: torch.Tensor) -> dict[str, object]:
+    """Compare values and raw bytes, distinguishing signed floating zero."""
     if reference.shape != candidate.shape or reference.dtype != candidate.dtype:
         raise ValueError("Decoder output shape or dtype changed")
     a, b = reference.reshape(-1), candidate.reshape(-1)
@@ -20,7 +21,6 @@ def compare(reference: torch.Tensor, candidate: torch.Tensor) -> dict[str, objec
         if not torch.isfinite(x).all() or not torch.isfinite(y).all():
             raise ValueError("Decoder output contains a non-finite value")
         different_values += int(torch.count_nonzero(x != y))
-        # Floating comparison treats -0 and +0 as equal; compare raw bytes too.
         xb, yb = x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8)
         different_bytes += int(torch.count_nonzero(xb != yb))
         delta = y.double() - x.double()

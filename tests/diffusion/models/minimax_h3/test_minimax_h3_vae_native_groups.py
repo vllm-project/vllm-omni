@@ -23,8 +23,6 @@ class _PositionSensitiveProjection(nn.Linear):
 
     def forward(self, value):
         self.calls.append(value.shape[0])
-        # Both shape and each member's position affect output; preserving only
-        # a nominal batch size without original group order fails this check.
         position = torch.arange(value.shape[0], dtype=value.dtype).reshape(-1, 1, 1)
         return value + value.shape[0] * 0.25 + position
 

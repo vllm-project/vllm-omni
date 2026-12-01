@@ -195,7 +195,6 @@ class _BatchSensitiveProjection(nn.Linear):
 
     def forward(self, value):
         self.calls.append(value.shape[0])
-        # Reproduce a backend whose batched GEMM rounds differently.
         return value + (0.25 if value.shape[0] > 1 else 0.0)
 
 

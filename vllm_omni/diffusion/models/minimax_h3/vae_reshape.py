@@ -4,6 +4,8 @@
 
 The native temporal loop and spatial merge execute unchanged. Only tile
 network work is scheduled ahead, then replayed into the native spatial merge.
+Each adapter permits one decode at a time: temporary model/projection methods
+are shared by the instance and restored when its decode scope exits.
 """
 
 from __future__ import annotations
@@ -69,8 +71,6 @@ def _reference_projection_modules(model, *, stack_tiling: bool):
             getattr(getattr(block, "attn", None), "to_out", None),
         ]
         if not stack_tiling:
-            # With no native tile stacking the reference calls are smaller;
-            # QKV and FFN contraction also vary for narrower tile sequences.
             projections.extend(
                 [
                     getattr(getattr(block, "attn", None), "to_qkv", None),
@@ -154,9 +154,6 @@ def _reference_ffn_projection_outputs(model, reference_groups):
             if sum(groups) != value.shape[0]:
                 raise RuntimeError("Packed FFN input disagrees with native stack groups")
             if native_only:
-                # Keep the final projection's exact original operator. This
-                # narrow result is copied once per decoder forward, unlike
-                # the repeated wide FFN expansion outputs.
                 activity["native_output_calls"] += 1
                 activity["gemm_calls"] += len(groups)
                 if len(groups) == 1:
@@ -227,8 +224,6 @@ class _TilePool:
         self.adapter, self.model = adapter, adapter.model
         self.latent, self.all_outputs = latent, all_outputs
         model = self.model
-        # Use the released decode_temporal scalar plan; unsupported boundary
-        # branches keep their original path instead of changing their splits.
         self.step = int(model.tokens_chunk_size)
         self.length = self.step + int(model.token_overlap)
         self.chunks = (int(latent.shape[2]) + int(model.token_drop)) // self.step - int(model.token_drop > 0)
@@ -277,7 +272,6 @@ class _TilePool:
     def _wave(self):
         model = self.model
         if self.state is None:
-            # The adapter's rank-local/component context has already entered.
             self.state = dict(self.adapter._native_parallel_state())
             self.size = int(self.state["sp_size"]) if model.parallel_tiling else 1
             self.rank = int(self.state["sp_rank"]) if model.parallel_tiling else 0
@@ -286,8 +280,6 @@ class _TilePool:
         end = min(begin + self.size * self.batch, self.total)
         views = [self._tile(item) for item in range(begin, end)]
         indices = list(range(self.rank, len(views), self.size))
-        # Reuse the existing tile batching, decode wrappers, projections,
-        # quantized/fused modules and forward hooks without changing their math.
         outputs = model._run_tile_tasks(views, indices, model.decode, self.batching)
         if self.size > 1:
             dist.barrier(group=self.state["sp_process_group"])
@@ -342,8 +334,6 @@ class _TilePool:
         skip = getattr(self.model, "_skip_decode_output", None)
         if not self.all_outputs and skip is not None and skip():
             return None
-        # Replay ONLY the already-decoded tiles into the original row-major
-        # spatial blend/crop. No network work or second gather occurs here.
         model = self.model
         previous_parallel = model.parallel_tiling
         previous_tasks = model.__dict__.get("_run_tile_tasks", _MISSING)
@@ -390,41 +380,6 @@ class _NativeStackTilePool(_TilePool):
                 status="native-group-fallback",
                 reason="Native stack group exceeds the requested packing limit",
             )
-
-    def _wave(self):
-        self._initialize_native_plan()
-        begin_chunk = self.next_item // self.tiles
-        end_chunk = min(begin_chunk + self.chunk_batch, self.chunks)
-        plan = [
-            [chunk * self.tiles + tile for chunk in range(begin_chunk, end_chunk) for tile in indices]
-            for indices in self.native_indices
-        ]
-        local = plan[self.rank]
-        views = [self._tile(item) for item in local]
-        self.reference_groups = (len(self.native_indices[self.rank]) * int(self.latent.shape[0]),) * (
-            end_chunk - begin_chunk
-        )
-        try:
-            outputs = self.model._run_tile_tasks(views, list(range(len(views))), self.model.decode, True)
-        finally:
-            self.reference_groups = None
-        if self.size > 1:
-            dist.barrier(group=self.state["sp_process_group"])
-            max_local = max(map(len, plan))
-            # Reuse the equal-shape gather with a padded rectangular layout,
-            # then restore the original chunk/tile coordinates from the plan.
-            gathered = super()._gather(outputs, self.size * max_local)
-            for rank, items in enumerate(plan):
-                for offset, item in enumerate(items):
-                    self.pending[item] = gathered[rank + offset * self.size]
-        else:
-            self.pending.update(zip(local, outputs))
-        self.next_item = end_chunk * self.tiles
-        self.stats["wave_items"].append((end_chunk - begin_chunk) * self.tiles)
-        self.stats["local_batch_sizes"].append(len(local))
-        self.stats["reference_group_batches"].append(
-            [len(self.native_indices[self.rank]) * int(self.latent.shape[0])] * (end_chunk - begin_chunk)
-        )
 
     def decode_chunk(self, clip):
         self._initialize_native_plan()
@@ -572,8 +527,6 @@ def _cross_chunk_tiling(adapter, latent, *, all_outputs):
     model = adapter.model
     original_tokens = int(latent.shape[2]) if latent.ndim == 5 else None
     pad_tokens = 0
-    # Mirror decode_temporal's token copies while retaining its own final
-    # frame trimming and blending. No arithmetic or latent value changes.
     if (
         latent.ndim == 5
         and latent.shape[2] > 0
@@ -677,8 +630,6 @@ def install_cross_chunk_tiling(adapter, *, tile_batch_size: int | None = None) -
                     adapter.model._h3_vae_reshape_last_stats = {"active": False, "reason": "nonuniform tile grid"}
                     logger.info("H3_VAE_RESHAPE inactive: nonuniform tile grid")
                     return function(latent, *args, **kwargs)
-                # Keep the adapter's existing latent denormalization contract;
-                # the scheduler slices the same tensor the native path decodes.
                 denormalized = adapter._denormalize_latent(latent)
                 with _cross_chunk_tiling(adapter, denormalized, all_outputs=all_outputs):
                     return function(latent, *args, **kwargs)
