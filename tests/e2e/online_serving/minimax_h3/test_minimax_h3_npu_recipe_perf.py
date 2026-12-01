@@ -28,7 +28,7 @@ from ._common import assert_h3_video, post_sync
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 HARDWARE = [
     pytest.param(chip, cards, id=f"{chip}-{cards}card", marks=hardware_marks(res={"npu": chip}, num_cards=cards))
-    for chip, cards in itertools.product(("A2", "A3", "A5"), (4, 8))
+    for chip, cards in (*itertools.product(("A2", "A3"), (1, 4, 8)), ("A5", 4), ("A5", 8))
 ]
 SIZES = [(832, 480), (1344, 768)]
 PROMPT = "A small boat rocks gently as waves lap against a wooden dock. Include the sound of the waves."
@@ -153,7 +153,9 @@ def test_minimax_h3_npu_recipe_perf(chip, cards, task, mode, request):
         "--init-timeout",
         str(MODEL_INIT_TIMEOUT_S),
     ]
-    os.environ["VLLM_OMNI_VIDEO_SYNC_TIMEOUT"] = "3600"
+    if cards == 1:
+        serve_args.append("--dlo-no-use-allgather")
+    os.environ.setdefault("VLLM_OMNI_VIDEO_SYNC_TIMEOUT", "3600")
     os.environ["PYTORCH_NPU_ALLOC_CONF"] = "expandable_segments:True"
     if chip in ("A2", "A3"):
         os.environ["MINDIE_SD_FA_TYPE"] = "ascend_laser_attention"
@@ -288,7 +290,7 @@ def run_case(
             if lora_path:
                 form["lora"] = json.dumps({"name": "h3-turbo-8step", "path": lora_path, "scale": 1.0})
             start = time.perf_counter()
-            video = post_sync(client, form, files, timeout=3600)
+            video = post_sync(client, form, files, timeout=float(os.environ["VLLM_OMNI_VIDEO_SYNC_TIMEOUT"]))
             elapsed = round(time.perf_counter() - start, 3)
             validate_output(video, width, height)
             if index == 0:
