@@ -216,3 +216,13 @@ pytest -s -v tests/e2e/online_serving/test_qwen3_omni.py -k test_mix_to_text_aud
 ## Summary
 
 This multi-level testing system achieves continuous, progressive validation of model service quality by tightly integrating testing activities with the development workflow (commit, review, merge, release). From rapid unit testing to comprehensive end-to-end testing, and further to in-depth performance, stability, and reliability verification, each level has clear objectives, collectively building a robust quality protection net. By following this system, teams can deliver high-quality, highly reliable model services more efficiently.
+
+### H100 CI storage and credentials
+
+The H100 hardware presets use fresh per-job Hugging Face cache storage and do
+not request a Hugging Face Secret. They use the `h100-job` service account
+without a Kubernetes API token and select `vllm.ai/ci-pool=h100-isolated`.
+These settings must match the pool's admission policy. The existing container
+cache path and GPU counts are preserved; cold caches require new downloads.
+Credentials separately supplied through Buildkite environment variables are
+outside this preset guarantee.
