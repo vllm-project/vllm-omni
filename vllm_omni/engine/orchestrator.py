@@ -3376,6 +3376,11 @@ class OrchestratorBase:
             req_id,
             decode_kv_params,
         )
+        logger.debug(
+            "[Orchestrator][PD] decode kv_transfer_params for req=%s: %s",
+            req_id,
+            decode_kv_params,
+        )
         return sp
 
     def _emit_tx_edge(
