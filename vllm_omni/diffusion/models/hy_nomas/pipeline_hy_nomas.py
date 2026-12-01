@@ -24,7 +24,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm_omni.diffusion.compile import regionally_compile
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
-from vllm_omni.diffusion.distributed.ulysses_transport import require_default_ulysses_transport
+from vllm_omni.diffusion.distributed.ulysses_transport import AUTO, NCCL
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
 from vllm_omni.diffusion.interaction.types import ChunkMediaSpec
@@ -95,11 +95,11 @@ from vllm_omni.model_executor.model_loader.weight_utils import download_weights_
 logger = init_logger(__name__)
 
 
-def build_model_config(sp_size: int = 1) -> DictConfig:
+def build_model_config(sp_size: int = 1, ulysses_a2a_backend: str = NCCL, cuda_graphs: bool = False) -> DictConfig:
     return DictConfig(
         {
             "text_len": 1280,
-            "parallelism": {"sp_size": sp_size},
+            "parallelism": {"sp_size": sp_size, "ulysses_a2a_backend": ulysses_a2a_backend, "cuda_graphs": cuda_graphs},
             "normalize_displacement_per_video": True,
             "inference": {
                 "cache_noise_sigma": 0.206897,
@@ -158,7 +158,9 @@ def validate_config(config: OmniDiffusionConfig) -> None:
         raise ValueError("Hy-Nomas requires strict Ulysses SP.")
     if parallel.ulysses_overlap_chunks > 0:
         raise ValueError("Hy-Nomas does not support ulysses_overlap_chunks.")
-    require_default_ulysses_transport(parallel, "Hy-Nomas")
+    # The copy engine is opt-in: auto keeps NCCL, and an explicit copy_engine is validated per group at first use.
+    if parallel.ulysses_a2a_backend == AUTO:
+        parallel.ulysses_a2a_backend = NCCL
     if parallel.vae_patch_parallel_size != 1 or parallel.text_encoder_tp_size != 1 or parallel.enable_expert_parallel:
         raise ValueError("Hy-Nomas does not support VAE, text encoder or expert parallelism.")
     if config.dtype != torch.bfloat16:
@@ -300,7 +302,9 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
             raise ValueError("Hy-Nomas requires the checkpoint's standard deterministic Euler schedule.")
         text_encoder = text_encoder_override or str(root / "text_encoder")
         validate_sequence_parallelism(self.sp_size)
-        self.args = build_model_config(self.sp_size)
+        self.args = build_model_config(
+            self.sp_size, od_config.parallel_config.ulysses_a2a_backend, od_config.diffusion_use_graph
+        )
         fp8_file = (od_config.custom_pipeline_args or {}).get("pixelumm_fp8_checkpoint")
         fp8_path = Path(fp8_file).expanduser().absolute() if fp8_file else None
         self.weights_sources = [

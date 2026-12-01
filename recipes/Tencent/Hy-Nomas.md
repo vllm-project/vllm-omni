@@ -387,10 +387,16 @@ subsequent chunk preparation, may still leave peers waiting for a collective.
 
 ### Ulysses transport
 
-Hy-Nomas uses NCCL for DiT Ulysses exchanges. The shared default
-`ulysses_a2a_backend="auto"` resolves to `nccl` for this model; an explicit
-`copy_engine` selection is rejected during configuration validation. Keep
-`ulysses_overlap_chunks` disabled as well. See the
+Hy-Nomas uses NCCL for DiT Ulysses exchanges by default: the shared default
+`ulysses_a2a_backend="auto"` resolves to `nccl` for this model. Add
+`--ulysses-a2a-backend copy_engine` to opt in to the copy-engine exchange. It
+moves the same bytes, so output is unchanged. The shared transport checks
+apply: the group must be on one node with P2P access and symmetric memory, and
+groups of more than two GPUs need full NVLink; otherwise startup fails. On two
+RTX PRO 6000 GPUs (PCIe, no NVLink) the SP2 streaming recipe produced
+byte-identical MP4 files and 5–6% lower end-to-end latency; measure it on other
+topologies. Keep
+`ulysses_overlap_chunks` disabled. See the
 [sequence-parallel guide](../../docs/user_guide/diffusion/parallelism/sequence_parallel.md#configuration-parameters)
 for the shared transport semantics.
 
@@ -521,7 +527,7 @@ MP4 incrementally instead of retaining all decoded frames in host memory.
 
 | Feature | Hy-Nomas support |
 | --- | --- |
-| [Sequence parallelism](../../docs/user_guide/diffusion/parallelism/sequence_parallel.md) | Strict Ulysses over NCCL with the existing worker group; `auto` resolves to `nccl`. Ring, AllGather-KV, UAA, copy-engine transport, and Ulysses overlap chunks are unsupported. |
+| [Sequence parallelism](../../docs/user_guide/diffusion/parallelism/sequence_parallel.md) | Strict Ulysses with the existing worker group; `auto` resolves to `nccl` and `copy_engine` is opt-in. Ring, AllGather-KV, UAA, and Ulysses overlap chunks are unsupported. |
 | [CPU offload](../../docs/user_guide/diffusion/cpu_offload.md) | Module offload, including with SP; layerwise and distributed layerwise offload are unsupported. |
 | [Other parallelism](../../docs/user_guide/diffusion/parallelism/overview.md) | Experimental PixelUMM `window`, `halo`, and `hybrid` decoding uses the Ulysses group; real-model qualification is pending. TP, PP, DP, CFG, HSDP, text encoder sharding, and VAE patch parallelism are unsupported. |
 | [Other acceleration](../../docs/user_guide/diffusion_features.md) | PixelUMM supports the official block-FP8 checkpoint. DiT quantization, LoRA, and Cache-DiT are unsupported. Use eager execution; full-transformer compilation is rejected and generic regional compilation leaves the cached reference forward unchanged. FlexAttention retains its own kernel compilation. |

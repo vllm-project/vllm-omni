@@ -21,6 +21,7 @@ from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.parallel.base import NoParallelAttention
 from vllm_omni.diffusion.attention.parallel.ulysses import UlyssesParallelAttention
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+from vllm_omni.diffusion.distributed.ulysses_transport import COPY_ENGINE, NCCL, select_transport
 from vllm_omni.diffusion.models.hy_nomas.attention import RangeAttention, action_ranges, assemble_kv
 from vllm_omni.diffusion.models.hy_nomas.layers import (
     MLP,
@@ -48,8 +49,14 @@ _DIT_NAMES = WeightsMapper(
 
 
 def build_transformer(config: DictConfig, device: torch.device, model_config: dict) -> nn.Module:
+    parallelism = config.parallelism
     transformer = HyNomasTransformer(
-        model_config, sp_size=config.parallelism.sp_size, device=device, dtype=torch.bfloat16
+        model_config,
+        sp_size=parallelism.sp_size,
+        ulysses_a2a_backend=parallelism.ulysses_a2a_backend,
+        cuda_graphs=parallelism.cuda_graphs,
+        device=device,
+        dtype=torch.bfloat16,
     )
     return transformer.to(device=device, dtype=torch.bfloat16).eval().requires_grad_(False)
 
@@ -291,7 +298,16 @@ class ActionModule(nn.Module):
 class HyNomasTransformer(nn.Module):
     _repeated_blocks: ClassVar[list[str]] = ["MMDoubleStreamBlock", "ActionModule"]
 
-    def __init__(self, model_config, *, sp_size=1, device=None, dtype=torch.bfloat16):
+    def __init__(
+        self,
+        model_config,
+        *,
+        sp_size=1,
+        ulysses_a2a_backend=NCCL,
+        cuda_graphs=False,
+        device=None,
+        dtype=torch.bfloat16,
+    ):
         super().__init__()
         self.config = SimpleNamespace(**model_config)
         self.in_channels, self.out_channels = self.config.in_channels, self.config.out_channels
@@ -330,6 +346,8 @@ class HyNomasTransformer(nn.Module):
         self.patch_size = (1, 1, 1)
         self.camera_injection_mode = "extrinsics_attn"
         self.sp_size = sp_size
+        self.ulysses_a2a_backend = ulysses_a2a_backend
+        self.cuda_graphs = cuda_graphs
         self._parallel_strategy_cache: tuple[int, UlyssesParallelAttention] | None = None
         self._no_parallel_strategy = NoParallelAttention()
         kwargs = {"device": device, "dtype": dtype}
@@ -543,10 +561,19 @@ class HyNomasTransformer(nn.Module):
     def _get_parallel_attention_strategy(self) -> UlyssesParallelAttention | NoParallelAttention:
         if self.sp_size <= 1:
             return self._no_parallel_strategy
-        # Hy-Nomas is pinned to the NCCL transport (see validate_config), so the strategy only depends on the group.
         group = get_sp_group()
         if self._parallel_strategy_cache is None or self._parallel_strategy_cache[0] != id(group):
-            strategy = UlyssesParallelAttention(group, scatter_idx=2, gather_idx=1, use_sync=False)
+            # Collective on the first call: every rank resolves the transport together, and agrees on it.
+            transport = select_transport(
+                self.ulysses_a2a_backend,
+                group.ulysses_group,
+                group.ulysses_world_size,
+                cuda_graphs=self.cuda_graphs,
+                strict_pure=True,
+            )
+            strategy = UlyssesParallelAttention(
+                group, scatter_idx=2, gather_idx=1, use_sync=False, ulysses_a2a_permute=transport == COPY_ENGINE
+            )
             self._parallel_strategy_cache = (id(group), strategy)
         return self._parallel_strategy_cache[1]
 
