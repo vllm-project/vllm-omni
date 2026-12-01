@@ -83,6 +83,8 @@ class FinalLayer(nn.Module):
 
 
 class DiT(torch.nn.Module):
+    _supports_precomputed_cond = True
+
     def __init__(self, args):
         super().__init__()
         self.time_as_token = getattr(args.DiT, "time_as_token", False)
@@ -163,7 +165,19 @@ class DiT(torch.nn.Module):
     def setup_caches(self, max_batch_size, max_seq_length):
         self.transformer.setup_caches(max_batch_size, max_seq_length, use_kv_cache=False)
 
-    def forward(self, x, prompt_x, x_lens, t, style, cond, mask_content=False, pre_mask=None):
+    def forward(
+        self,
+        x,
+        prompt_x,
+        x_lens,
+        t,
+        style,
+        cond,
+        mask_content=False,
+        pre_mask=None,
+        unpad_data: tuple[torch.Tensor, torch.Tensor] | None = None,
+        precomputed_cond: torch.Tensor | None = None,
+    ):
         """
         x (torch.Tensor): random noise
         prompt_x (torch.Tensor): reference mel + zero mel
@@ -189,7 +203,8 @@ class DiT(torch.nn.Module):
         B, _, T = x.size()
 
         t1 = self.t_embedder(t)  # (N, D) # t1 [2, 512]
-        cond = cond_in_module(cond)  # cond [2,1863,512]->[2,1863,512]
+        # cond: [B, T, D]
+        cond = precomputed_cond if precomputed_cond is not None else cond_in_module(cond)
 
         x = x.transpose(1, 2)  # [2,1863,80]
         prompt_x = prompt_x.transpose(1, 2)  # [2,1863,80]
@@ -226,10 +241,16 @@ class DiT(torch.nn.Module):
         input_pos = self.input_pos[: x_in.size(1)]  # (T,) range（0，1863）
         # Route through per-shape CUDA graph runner if enabled.
         graph_runner = getattr(self, "_cuda_graph_runner", None)
-        if graph_runner is not None:
+        if graph_runner is not None and unpad_data is None:
             x_res = graph_runner(x_in, t1.unsqueeze(1), input_pos, x_mask_expanded)
         else:
-            x_res = self.transformer(x_in, t1.unsqueeze(1), input_pos, x_mask_expanded)  # [2, 1863, 512]
+            x_res = self.transformer(
+                x_in,
+                t1.unsqueeze(1),
+                input_pos,
+                x_mask_expanded,
+                unpad_data=unpad_data,
+            )  # [2, 1863, 512]
         x_res = x_res[:, 1:] if self.time_as_token else x_res
         x_res = x_res[:, 1:] if self.style_as_token else x_res
 

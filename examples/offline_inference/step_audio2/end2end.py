@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """
 This example shows how to use vLLM-Omni for running offline inference
 with Step-Audio2 model for audio understanding and generation.
@@ -61,9 +61,7 @@ def get_audio_to_text_query(
     if question is None:
         question = "请记录下你所听到的语音内容。"
 
-    prompt = (
-        f"<|im_start|>system\n{question}<|im_end|>\n<|im_start|>user\n<audio_patch><|im_end|>\n<|im_start|>assistant\n"
-    )
+    prompt = f"<|BOT|>system\n{question}<|EOT|><|BOT|>human\n<audio_patch><|EOT|><|BOT|>assistant\n"
 
     # Load audio
     if audio_path:
@@ -112,12 +110,7 @@ def get_text_to_audio_query(
         text = "Hello, this is a test of Step Audio 2 text to speech synthesis."
 
     prompt = (
-        "<|im_start|>system\n"
-        "请逐字朗读用户提供的文本，不要改写或补充。<|im_end|>\n"
-        "<|im_start|>user\n"
-        f"{text}<|im_end|>\n"
-        "<|im_start|>assistant\n"
-        "<tts_start>"
+        f"<|BOT|>system\n以自然的语速读出下面的文字。<|EOT|><|BOT|>human\n{text}<|EOT|><|BOT|>assistant\n<tts_start>"
     )
 
     inputs = {
@@ -153,14 +146,7 @@ def get_audio_to_audio_query(
     if question is None:
         question = "请仔细聆听这段语音，然后复述其内容。"
 
-    prompt = (
-        "<|im_start|>system\n"
-        f"{question}<|im_end|>\n"
-        "<|im_start|>user\n"
-        "<audio_patch><|im_end|>\n"
-        "<|im_start|>assistant\n"
-        "<tts_start>"
-    )
+    prompt = f"<|BOT|>system\n{question}<|EOT|><|BOT|>human\n<audio_patch><|EOT|><|BOT|>assistant\n<tts_start>"
 
     # Load source audio
     if audio_path:
@@ -232,15 +218,8 @@ def main(args):
         raise ValueError(f"Unknown query type: {args.query_type}")
 
     # Initialize vLLM-Omni with Step-Audio2
-    # Resolve deploy config path. Keep explicit stage_configs_path for legacy
-    # custom configs, but use bundled deploy configs by default.
-    deploy_config_path = None
-    stage_config_path = None
-    if args.stage_configs_path and args.deploy_config:
-        raise ValueError("--stage-configs-path and --deploy-config are mutually exclusive")
-    if args.stage_configs_path:
-        stage_config_path = args.stage_configs_path
-    elif args.deploy_config:
+    # Resolve an explicit deploy config or use the bundled task default.
+    if args.deploy_config:
         deploy_config_path = args.deploy_config
     else:
         configs_dir = Path(__file__).parent.parent.parent.parent / "vllm_omni/deploy"
@@ -262,24 +241,11 @@ def main(args):
         "ray_address": args.ray_address,
         "trust_remote_code": True,
     }
-    if stage_config_path is not None:
-        omni_kwargs["stage_configs_path"] = stage_config_path
-    else:
-        omni_kwargs["deploy_config"] = deploy_config_path
+    omni_kwargs["deploy_config"] = deploy_config_path
 
     omni_llm = Omni(**omni_kwargs)
 
-    # Configure sampling parameters for each stage
-    # Stage 0 (Thinker): Generate text and audio tokens
-    # Note: For audio generation tasks, we need to allow the model to generate audio tokens
-    # Audio tokens are in range [151696, 158257], so we should not stop too early
-    # Qwen EOS token is typically 151645 (<|im_end|>), but we want to allow audio generation
-    # So we don't set stop_token_ids for audio tasks, but we do set it for text-only tasks
-    stop_token_ids = None
-    if args.query_type == "audio_to_text":
-        # For ASR, stop at EOS token
-        stop_token_ids = [151645]  # Qwen EOS token <|im_end|>
-
+    # The model tokenizer provides the native EOT EOS for every task.
     # Adjust sampling parameters based on query type
     # For audio generation tasks, we need higher repetition_penalty to avoid text loops
     # and allow the model to transition to audio token generation
@@ -293,7 +259,6 @@ def main(args):
         seed=SEED,
         detokenize=True,
         repetition_penalty=repetition_penalty,
-        stop_token_ids=stop_token_ids,
     )
 
     # Stage 1 (Token2Wav): Convert audio tokens to waveform
@@ -345,7 +310,7 @@ def main(args):
     # Process outputs from each stage
     for stage_idx, stage_outputs in enumerate(omni_outputs):
         # request_output may be a single object or a list
-        raw_output = stage_outputs.request_output
+        raw_output = stage_outputs
         outputs_list = raw_output if isinstance(raw_output, list) else [raw_output]
 
         if stage_outputs.final_output_type == "text":
@@ -417,12 +382,6 @@ def parse_args():
             "  - Local path: /path/to/step-audio-2\n"
             "  - HuggingFace ID: stepfun-ai/Step-Audio-2-mini"
         ),
-    )
-    parser.add_argument(
-        "--stage-configs-path",
-        type=str,
-        default=None,
-        help="Path to a legacy stage config YAML file (default: use bundled deploy config)",
     )
     parser.add_argument(
         "--deploy-config",
@@ -504,12 +463,6 @@ def parse_args():
         type=int,
         default=300,
         help="Initialization timeout in seconds (default: 300)",
-    )
-    parser.add_argument(
-        "--shm-threshold-bytes",
-        type=int,
-        default=65536,
-        help="Shared memory threshold in bytes (default: 65536)",
     )
     parser.add_argument(
         "--worker-backend",

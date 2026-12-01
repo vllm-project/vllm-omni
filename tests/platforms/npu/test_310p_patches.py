@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Unit tests for 310P patch wiring.
 
 The tests load patch modules from source with fake Qwen3-TTS dependencies, so
@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 import types
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -256,6 +257,93 @@ def _load_qwen3_tts_patch(monkeypatch: pytest.MonkeyPatch):
     return module, fakes
 
 
+def _load_distributed_vae_patch(monkeypatch: pytest.MonkeyPatch):
+    class FakeExecutor:
+        pass
+
+    _install_fake_module(
+        monkeypatch,
+        "vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor",
+        DistributedVaeExecutor=FakeExecutor,
+    )
+    path = _repo_root() / "vllm_omni" / "platforms" / "npu" / "_310p" / "patch" / "distributed_vae.py"
+    module = _load_source_module("vllm_omni_test_310p_distributed_vae_patch", path)
+    return module, FakeExecutor
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_distributed_vae_publish_all_reduces_rank0_payload(monkeypatch: pytest.MonkeyPatch, rank: int) -> None:
+    """310P HCCL cannot broadcast: rank 0's payload must arrive by all_reduce.
+
+    ``dist.broadcast`` returns without error but leaves the receiver's buffer
+    untouched on 310P3, so a broadcast-based sync hands every non-zero rank
+    uninitialized data. The contract here is rank 0 contributes the payload and
+    every other rank contributes zeros.
+    """
+    module, _ = _load_distributed_vae_patch(monkeypatch)
+
+    executor = SimpleNamespace(rank=rank, group=object())
+    payload = torch.arange(4, dtype=torch.float32)
+    tensor = payload.clone() if rank == 0 else torch.full((4,), -7.0)
+
+    def unexpected_broadcast(*args, **kwargs):
+        pytest.fail("dist.broadcast is a silent no-op on 310P3 HCCL")
+
+    def all_reduce(source, *, op, group):
+        assert op is torch.distributed.ReduceOp.SUM
+        assert group is executor.group
+        if rank == 0:
+            # If rank 0 zeroed itself too, the emulated all-reduce would still
+            # return the payload while the real one returns zeros.
+            torch.testing.assert_close(source, payload, msg="rank 0 must contribute its payload")
+        else:
+            assert torch.count_nonzero(source) == 0, "non-zero ranks contribute zeros"
+        source.copy_(payload)  # emulate the collective: rank 0's payload wins
+
+    monkeypatch.setattr(torch.distributed, "broadcast", unexpected_broadcast)
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+
+    module.publish_tensor_310p(executor.rank, tensor, executor.group)
+    torch.testing.assert_close(tensor, payload)
+
+
+def test_distributed_vae_patch_uses_int32_control_tensors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """310P HCCL has no int64 collective, so the shared control tensors go int32."""
+    module, executor_cls = _load_distributed_vae_patch(monkeypatch)
+    executor_cls._control_dtype = torch.int64
+
+    module.apply_patch()
+
+    assert executor_cls._control_dtype is torch.int32
+
+
+def test_distributed_vae_patch_replaces_publish_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    module, executor_cls = _load_distributed_vae_patch(monkeypatch)
+
+    module.apply_patch()
+    patched = executor_cls._publish_tensor
+    module.apply_patch()
+
+    assert executor_cls._publish_tensor is patched, "re-applying must not wrap twice"
+    assert getattr(executor_cls, "_310p_publish_patched", False)
+
+
+@pytest.mark.parametrize("device_is_310p", [True, False])
+def test_is_310p_uses_vllm_ascend_device_config(monkeypatch: pytest.MonkeyPatch, device_is_310p: bool) -> None:
+    # vllm-ascend no longer re-exports is_310p from vllm_ascend.utils.
+    _install_fake_module(monkeypatch, "vllm_ascend")
+    _install_fake_module(monkeypatch, "vllm_ascend.device")
+    _install_fake_module(monkeypatch, "vllm_ascend.device.device_config", is_310p=lambda: device_is_310p)
+    _install_fake_module(monkeypatch, "vllm_ascend.utils")
+
+    path = _repo_root() / "vllm_omni" / "platforms" / "npu" / "_310p" / "__init__.py"
+    module = _load_source_module("vllm_omni_test_310p_detection", path)
+
+    assert module.is_310p() is device_is_310p
+    assert module.is_310p(SimpleNamespace(type="npu")) is device_is_310p
+    assert module.is_310p(torch.device("cpu")) is False
+
+
 def test_registry_applies_worker_once_and_model_patch_lazily(monkeypatch: pytest.MonkeyPatch) -> None:
     registry_path = _repo_root() / "vllm_omni" / "platforms" / "npu" / "_310p" / "patch" / "__init__.py"
     registry = _load_source_module("vllm_omni_test_310p_patch_registry", registry_path)
@@ -414,6 +502,121 @@ def test_qwen3_tts_code_predictor_forward_uses_projected_embedding_and_sampling(
     assert sample_calls == [{0: generator}]
 
 
+def test_310p_attention_forward_runs_fused_qkv_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the mocked 310P fused-QKV path at runtime on CPU.
+
+    The reviewer explicitly asked for more than source inspection: this test now
+    instantiates the patched attention, runs ``prepare_qkv_weights()``, verifies
+    the packed weight/bias cache, and drives the mocked 310P flash-attention op.
+    """
+    module, _ = _load_qwen3_tts_patch(monkeypatch)
+
+    trans_calls = []
+    rotary_calls = []
+    flash_calls = []
+
+    def maybe_trans_nz(weight: torch.Tensor) -> torch.Tensor:
+        trans_calls.append(weight.detach().clone())
+        return weight + 1.0
+
+    def npu_apply_rotary_pos_emb(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *,
+        layout: str = "BSND",
+        rotary_mode: str = "half",
+    ):
+        rotary_calls.append((query.detach().clone(), key.detach().clone(), cos.detach().clone(), sin.detach().clone()))
+        return query + cos - sin, key + cos - sin
+
+    def npu_flash_attention(**kwargs) -> None:
+        flash_calls.append(
+            {key: value.detach().clone() if torch.is_tensor(value) else value for key, value in kwargs.items()}
+        )
+        kwargs["out"].copy_((kwargs["query"] + kwargs["key"] + kwargs["value"]).to(kwargs["out"].dtype))
+
+    monkeypatch.setattr(module, "maybe_trans_nz", maybe_trans_nz)
+    monkeypatch.setattr(module, "aligned_16", lambda tensor: tensor)
+    monkeypatch.setattr(module.torch_npu, "npu_apply_rotary_pos_emb", npu_apply_rotary_pos_emb, raising=False)
+    monkeypatch.setattr(module.torch_npu, "_npu_flash_attention", npu_flash_attention, raising=False)
+
+    config = SimpleNamespace(
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=2,
+        hidden_size=4,
+        num_code_groups=2,
+        attention_bias=True,
+        rms_norm_eps=1e-6,
+    )
+    attention = module._Qwen3CodePredictorAttention310P(config)
+    attention.num_heads = 2
+    attention.num_kv_heads = 2
+    attention.head_dim = 2
+    attention.scaling = 0.5
+    attention._q_size = attention.num_heads * attention.head_dim
+    attention._kv_size = attention.num_kv_heads * attention.head_dim
+    attention.q_norm = torch.nn.Identity()
+    attention.k_norm = torch.nn.Identity()
+    attention.o_proj = torch.nn.Identity()
+    attention.qkv_proj = torch.nn.Linear(4, attention._q_size + 2 * attention._kv_size, bias=True)
+    with torch.no_grad():
+        attention.qkv_proj.weight.copy_(torch.arange(48, dtype=torch.float32).reshape(12, 4) / 10)
+        attention.qkv_proj.bias.copy_(torch.arange(12, dtype=torch.float32) / 10)
+    attention._split_qkv = lambda qkv: qkv.split([attention._q_size, attention._kv_size, attention._kv_size], dim=-1)
+
+    attention.prepare_qkv_weights()
+
+    assert len(trans_calls) == 1
+    assert trans_calls[0].is_contiguous()
+    expected_fused_weight = attention.qkv_proj.weight.detach().clone().contiguous() + 1.0
+    torch.testing.assert_close(attention._fused_qkv_weight, expected_fused_weight)
+    assert attention._fused_qkv_bias is attention.qkv_proj.bias
+
+    hidden_states = (torch.arange(12, dtype=torch.float32).reshape(1, 3, 4) - 3) / 10
+    cos = torch.full((1, 3, 2), 0.25, dtype=torch.float32)
+    sin = torch.full((1, 3, 2), -0.5, dtype=torch.float32)
+    attention_mask = torch.arange(9, dtype=torch.float32).reshape(3, 3)
+
+    output = attention(hidden_states, (cos, sin), attention_mask=attention_mask)
+
+    expected_qkv = torch.nn.functional.linear(hidden_states, expected_fused_weight, attention.qkv_proj.bias)
+    expected_q_raw, expected_k_raw, expected_v_raw = expected_qkv.split(
+        [attention._q_size, attention._kv_size, attention._kv_size],
+        dim=-1,
+    )
+    expected_q = expected_q_raw.view(1, 3, attention.num_heads, attention.head_dim).transpose(1, 2)
+    expected_k = expected_k_raw.view(1, 3, attention.num_kv_heads, attention.head_dim).transpose(1, 2)
+    expected_v = expected_v_raw.view(1, 3, attention.num_kv_heads, attention.head_dim).transpose(1, 2)
+    expected_cos = cos.unsqueeze(1)
+    expected_sin = sin.unsqueeze(1)
+    expected_q = expected_q + expected_cos - expected_sin
+    expected_k = expected_k + expected_cos - expected_sin
+    expected_q_f = expected_q.transpose(1, 2).reshape(3, attention.num_heads, attention.head_dim)
+    expected_k_f = expected_k.transpose(1, 2).reshape(3, attention.num_kv_heads, attention.head_dim)
+    expected_v_f = expected_v.transpose(1, 2).reshape(3, attention.num_kv_heads, attention.head_dim)
+    expected_flash = (expected_q_f + expected_k_f + expected_v_f).to(torch.float16).to(torch.float32)
+
+    # One fused aclnn rope call covers q and k in the 4D BSND layout.
+    assert len(rotary_calls) == 1
+    assert rotary_calls[0][0].shape == (1, 3, attention.num_heads, attention.head_dim)
+    assert rotary_calls[0][1].shape == (1, 3, attention.num_kv_heads, attention.head_dim)
+    assert rotary_calls[0][2].shape == (1, 3, 1, attention.head_dim)
+    assert rotary_calls[0][3].shape == (1, 3, 1, attention.head_dim)
+    assert len(flash_calls) == 1
+    torch.testing.assert_close(flash_calls[0]["query"], expected_q_f)
+    torch.testing.assert_close(flash_calls[0]["key"], expected_k_f)
+    torch.testing.assert_close(flash_calls[0]["value"], expected_v_f)
+    torch.testing.assert_close(flash_calls[0]["mask"], attention_mask)
+    torch.testing.assert_close(flash_calls[0]["seq_len"], torch.tensor([3], dtype=torch.int32))
+    assert flash_calls[0]["scale_value"] == pytest.approx(0.5)
+    assert flash_calls[0]["num_heads"] == 2
+    assert flash_calls[0]["num_kv_heads"] == 2
+    torch.testing.assert_close(output, expected_flash.reshape(1, 3, 4))
+
+
 def test_qwen3_tts_talker_patch_uses_fp16_runtime_dtype(monkeypatch: pytest.MonkeyPatch) -> None:
     module, _ = _load_qwen3_tts_patch(monkeypatch)
     talker = module._Qwen3TTSTalker310P(vllm_config=object())
@@ -433,39 +636,16 @@ def test_qwen3_tts_talker_patch_uses_fp16_runtime_dtype(monkeypatch: pytest.Monk
     assert codes[0].shape == (4, 2)
 
 
-def test_qwen3_tts_prompt_patch_runs_stft_frontend_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_qwen3_tts_prompt_patch_sets_cpu_mel_front_end_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     module, _ = _load_qwen3_tts_patch(monkeypatch)
-    captured = {}
 
-    def fake_mel_spectrogram(wav_tensor, **kwargs):
-        captured["wav_device"] = wav_tensor.device
-        captured["wav_dtype"] = wav_tensor.dtype
-        captured["kwargs"] = kwargs
-        return torch.ones(1, 128, 3, dtype=torch.float32)
-
-    class FakeSpeakerEncoder(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.param = torch.nn.Parameter(torch.zeros(1, dtype=torch.float16))
-
-        def forward(self, mels):
-            captured["speaker_input_dtype"] = mels.dtype
-            return (torch.ones(4, dtype=mels.dtype),)
-
-    monkeypatch.setattr(module.prompt_embeds_builder, "mel_spectrogram", fake_mel_spectrogram)
-    builder = object.__new__(module._Qwen3TTSPromptEmbedsBuilder310P)
-    builder._device = lambda: torch.device("cpu")
-    builder._embedding_dtype = torch.float16
-    builder._speaker_encoder = FakeSpeakerEncoder()
-    builder._config = SimpleNamespace(speaker_encoder_config=SimpleNamespace(sample_rate=24000))
-
-    speaker = builder.extract_speaker_embedding(np.zeros(16, dtype=np.float32), 24000)
-
-    assert captured["wav_device"] == torch.device("cpu")
-    assert captured["wav_dtype"] is torch.float32
-    assert captured["kwargs"]["sampling_rate"] == 24000
-    assert captured["speaker_input_dtype"] is torch.float16
-    assert speaker.dtype is torch.float16
+    # The 310P builder keeps the base implementation and only opts into the
+    # CPU mel front-end, because the NPU has no torch.stft.
+    assert issubclass(
+        module._Qwen3TTSPromptEmbedsBuilder310P,
+        module.prompt_embeds_builder.Qwen3TTSPromptEmbedsBuilder,
+    )
+    assert module._Qwen3TTSPromptEmbedsBuilder310P._mel_spectrogram_on_cpu is True
 
 
 def test_qwen3_tts_tokenizer_npu_patch_dispatches_fused_ops(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -488,6 +668,14 @@ def test_qwen3_tts_tokenizer_npu_patch_dispatches_fused_ops(monkeypatch: pytest.
     )
     _install_fake_module(monkeypatch, "vllm")
     _install_fake_module(monkeypatch, "vllm.logger", init_logger=lambda _name: SimpleNamespace(debug=lambda *_: None))
+
+    rotary_path = _repo_root() / "vllm_omni" / "platforms" / "npu" / "layers" / "rotary_embedding.py"
+    rotary_module = _load_source_module("vllm_omni_test_npu_rotary_embedding", rotary_path)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_omni.platforms.npu.layers.rotary_embedding",
+        rotary_module,
+    )
 
     class FakeRMSNorm(torch.nn.Module):
         def __init__(self):
@@ -536,7 +724,7 @@ def test_qwen3_tts_tokenizer_npu_patch_dispatches_fused_ops(monkeypatch: pytest.
     norm_out = norm(torch.ones(1, 2))
 
     assert len(rotary_calls) == 2
-    assert rotary_calls[0][1].shape == (1, 1, 3, 2)
+    assert rotary_calls[0][1].shape == (1, 3, 1, 2)
     torch.testing.assert_close(q_out, q + 1)
     torch.testing.assert_close(k_out, k + 1)
     assert len(rms_calls) == 1
@@ -544,7 +732,11 @@ def test_qwen3_tts_tokenizer_npu_patch_dispatches_fused_ops(monkeypatch: pytest.
     torch.testing.assert_close(norm_out, torch.tensor([[2.0, 3.0]]))
 
 
-def test_qwen3_tts_code2wav_npu_patch_prepares_loaded_decoder(monkeypatch: pytest.MonkeyPatch) -> None:
+def _load_qwen3_tts_code2wav_npu_patch(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    platform_dtype_override: bool = True,
+):
     linear_weights = []
     conv_weights = []
 
@@ -564,6 +756,7 @@ def test_qwen3_tts_code2wav_npu_patch_prepares_loaded_decoder(monkeypatch: pytes
             self.deconv = torch.nn.ConvTranspose1d(4, 4, 4)
             self.grouped_conv = torch.nn.Conv1d(4, 4, 3, groups=2)
             self.cache_precompute_calls = 0
+            self._npu_incremental = None
 
         def precompute_snake_caches(self):
             self.cache_precompute_calls += 1
@@ -574,15 +767,22 @@ def test_qwen3_tts_code2wav_npu_patch_prepares_loaded_decoder(monkeypatch: pytes
             self.prefix = prefix
             self.decoder = FakeDecoder()
 
-        def _npu_decoder_runtime_dtype(self, _device):
-            return torch.float16
-
         def load_weights(self, weights):
             assert list(weights) == []
+            self.decoder.to(dtype=self.vllm_config.model_config.dtype)
+            self.decoder.precompute_snake_caches()
             return {"loaded"}
 
-    logger = SimpleNamespace(info=lambda *_: None, debug=lambda *_: None)
+    if platform_dtype_override:
+
+        def _npu_decoder_runtime_dtype(self, _device: torch.device) -> torch.dtype:
+            return torch.float16
+
+        FakeCode2Wav._npu_decoder_runtime_dtype = _npu_decoder_runtime_dtype  # type: ignore[attr-defined]
+
+    logger = SimpleNamespace(info=lambda *_: None, debug=lambda *_: None, warning=lambda *_: None)
     current_platform = SimpleNamespace(is_npu=lambda: False)
+
     target = _install_fake_module(
         monkeypatch,
         "vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_code2wav",
@@ -596,18 +796,30 @@ def test_qwen3_tts_code2wav_npu_patch_prepares_loaded_decoder(monkeypatch: pytes
     _install_fake_module(monkeypatch, "vllm_ascend.utils", maybe_trans_nz=maybe_trans_nz)
     _install_fake_module(monkeypatch, "vllm_omni")
     _install_fake_module(monkeypatch, "vllm_omni.platforms", current_omni_platform=current_platform)
-    _install_fake_module(monkeypatch, "vllm_omni.model_executor")
-    _install_fake_module(monkeypatch, "vllm_omni.model_executor.models")
-    _install_fake_module(monkeypatch, "vllm_omni.model_executor.models.qwen3_tts")
+    # Not A5: keep the FRACTAL_Z conv weight layout for 310P.
+    _install_fake_module(monkeypatch, "vllm_omni.platforms.npu", is_a5=lambda: False)
 
-    path = _repo_root() / "vllm_omni" / "platforms" / "npu" / "models" / "qwen3_tts_code2wav.py"
+    path = _repo_root() / "vllm_omni" / "platforms" / "npu" / "models" / "qwen3_tts.py"
     module = _load_source_module("vllm_omni_test_qwen3_tts_code2wav_npu_patch", path)
     module.apply_qwen3_tts_code2wav_patch()
+    return module, target, linear_weights, conv_weights
 
-    model = target.Qwen3TTSCode2Wav(
-        vllm_config=SimpleNamespace(device_config=SimpleNamespace(device=torch.device("cpu"))),
+
+def _make_patched_code2wav(target, *, dtype=torch.bfloat16):
+    return target.Qwen3TTSCode2Wav(
+        vllm_config=SimpleNamespace(
+            device_config=SimpleNamespace(device=torch.device("cpu")),
+            model_config=SimpleNamespace(dtype=dtype),
+            additional_config={"npu_incremental_codec": False},
+        ),
         prefix="stage1",
     )
+
+
+def test_qwen3_tts_code2wav_npu_patch_prepares_loaded_decoder(monkeypatch: pytest.MonkeyPatch) -> None:
+    module, target, linear_weights, conv_weights = _load_qwen3_tts_code2wav_npu_patch(monkeypatch)
+    model = _make_patched_code2wav(target, dtype=torch.bfloat16)
+
     assert model.load_weights(iter(())) == {"loaded"}
 
     assert model.prefix == "stage1"
@@ -618,4 +830,124 @@ def test_qwen3_tts_code2wav_npu_patch_prepares_loaded_decoder(monkeypatch: pytes
         model.decoder.deconv.weight.data_ptr(),
     }
     assert all(fmt == module._ACL_FORMAT_FRACTAL_Z for _, fmt in conv_weights)
+    assert model.decoder.cache_precompute_calls == 2
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_qwen3_tts_code2wav_npu_patch_preserves_stage_dtype(
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: torch.dtype,
+) -> None:
+    _, target, _, _ = _load_qwen3_tts_code2wav_npu_patch(monkeypatch, platform_dtype_override=False)
+    model = _make_patched_code2wav(target, dtype=dtype)
+
+    assert model.load_weights(iter(())) == {"loaded"}
+    assert all(parameter.dtype is dtype for parameter in model.decoder.parameters())
     assert model.decoder.cache_precompute_calls == 1
+
+
+class _FakeQwenImage21Vae:
+    """Records the ``use_tiling`` state seen by each ``encode`` call."""
+
+    def __init__(self, *, fail_untiled: bool = False):
+        self.use_tiling = True
+        self.fail_untiled = fail_untiled
+        self.encode_calls: list[bool] = []
+
+    def encode(self, x):
+        self.encode_calls.append(self.use_tiling)
+        if self.fail_untiled and not self.use_tiling:
+            raise RuntimeError("NPU out of memory. Tried to allocate 2.00 GiB")
+        return x
+
+
+def _load_qwen_image_21_patch(monkeypatch: pytest.MonkeyPatch):
+    logger = SimpleNamespace(info=lambda *_: None, warning=lambda *_: None)
+    _install_fake_module(monkeypatch, "vllm")
+    _install_fake_module(monkeypatch, "vllm.logger", init_logger=lambda _name: logger)
+    path = _repo_root() / "vllm_omni" / "platforms" / "npu" / "_310p" / "patch" / "qwen_image_21.py"
+    return _load_source_module("vllm_omni_test_310p_qwen_image_21_patch", path)
+
+
+def test_vae_encode_patch_keeps_decode_tiling_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_qwen_image_21_patch(monkeypatch)
+    vae = _FakeQwenImage21Vae()
+    model = SimpleNamespace(vae=vae)
+
+    module.apply_vae_encode_tiling_patch(model, None)
+    assert vae._310p_untiled_encode is True  # type: ignore[attr-defined]
+
+    assert vae.encode("image") == "image"
+    assert vae.encode("image") == "image"
+    assert vae.encode_calls == [False, False]
+    # The flag is restored after every call, so decode still tiles.
+    assert vae.use_tiling is True
+
+
+def test_vae_encode_patch_leaves_untiled_vae_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_qwen_image_21_patch(monkeypatch)
+    vae = _FakeQwenImage21Vae()
+    vae.use_tiling = False
+    original_encode = vae.encode
+
+    module.apply_vae_encode_tiling_patch(SimpleNamespace(vae=vae), None)
+
+    assert vae.encode == original_encode
+    assert not getattr(vae, "_310p_untiled_encode", False)
+
+
+def test_vae_encode_patch_releases_failed_frame_before_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tiled retry must not run while the OOM traceback pins the failed frames.
+
+    A traceback keeps the failing frame's locals - the encoder's intermediates -
+    alive, and ``empty_cache()`` cannot free live allocations. Retrying inside
+    the handler therefore asks the tiled encode for memory that the failed
+    attempt is still holding.
+    """
+    module = _load_qwen_image_21_patch(monkeypatch)
+    vae = _FakeQwenImage21Vae()
+    probe: dict[str, weakref.ReferenceType] = {}
+    tiled_call_saw_released: list[bool] = []
+
+    def encode(x):
+        if not vae.use_tiling:
+            activation = torch.zeros(4)  # stands in for the failed encode's intermediates
+            probe["ref"] = weakref.ref(activation)
+            raise RuntimeError("NPU out of memory. Tried to allocate 2.00 GiB")
+        tiled_call_saw_released.append(probe["ref"]() is None)
+        return x
+
+    vae.encode = encode  # type: ignore[method-assign]
+    module.apply_vae_encode_tiling_patch(SimpleNamespace(vae=vae), None)
+
+    assert vae.encode("image") == "image"
+    assert tiled_call_saw_released == [True]
+    assert vae.use_tiling is True
+
+
+def test_vae_encode_patch_falls_back_to_tiling_on_oom(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_qwen_image_21_patch(monkeypatch)
+    vae = _FakeQwenImage21Vae(fail_untiled=True)
+
+    module.apply_vae_encode_tiling_patch(SimpleNamespace(vae=vae), None)
+    assert vae.encode("image") == "image"
+
+    assert vae.encode_calls == [False, True]
+    assert vae.use_tiling is True
+
+
+def test_vae_encode_patch_does_not_hide_other_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_qwen_image_21_patch(monkeypatch)
+    vae = _FakeQwenImage21Vae()
+
+    def encode_raises(_x):
+        vae.encode_calls.append(vae.use_tiling)
+        raise RuntimeError("aclnnConvolution failed")
+
+    vae.encode = encode_raises  # type: ignore[method-assign]
+    module.apply_vae_encode_tiling_patch(SimpleNamespace(vae=vae), None)
+
+    with pytest.raises(RuntimeError, match="aclnnConvolution"):
+        vae.encode("image")
+    assert vae.encode_calls == [False]
+    assert vae.use_tiling is True

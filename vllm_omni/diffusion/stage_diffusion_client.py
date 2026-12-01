@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Stage Diffusion Client for vLLM-Omni multi-stage runtime.
 
 Owns the frontend-side ZMQ sockets for StageDiffusionProc and exposes the
@@ -30,7 +33,9 @@ from vllm_omni.distributed.omni_connectors.utils.serialization import (
 )
 from vllm_omni.engine.stage_client import StageClientBase
 from vllm_omni.engine.stage_init_utils import StageMetadata
+from vllm_omni.metrics.utils import DIFFUSION_METRICS_ONLY_REQUEST_ID
 from vllm_omni.outputs import OmniRequestOutput
+from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
@@ -45,14 +50,13 @@ def create_diffusion_client(
     od_config: OmniDiffusionConfig,
     metadata: StageMetadata,
     stage_init_timeout: int,
-    batch_size: int = 1,
     use_inline: bool = False,
 ) -> Any:
     """Factory to create either an inline or out-of-process diffusion client."""
     if use_inline:
         from vllm_omni.diffusion.inline_stage_diffusion_client import InlineStageDiffusionClient
 
-        return InlineStageDiffusionClient(model, od_config, metadata, batch_size=batch_size)
+        return InlineStageDiffusionClient(model, od_config, metadata)
     proc_manager = StageDiffusionProcManager(
         model=model,
         od_config=od_config,
@@ -63,7 +67,6 @@ def create_diffusion_client(
         request_address=proc_manager.addresses.inputs[0],
         response_address=proc_manager.addresses.outputs[0],
         proc_manager=proc_manager,
-        batch_size=batch_size,
     )
 
 
@@ -87,14 +90,12 @@ class StageDiffusionClient(StageClientBase):
         response_address: str,
         *,
         proc_manager: StageDiffusionProcManager | None = None,
-        batch_size: int = 1,
     ) -> None:
         self._initialize_client(
             metadata,
             request_address,
             response_address,
             proc_manager=proc_manager,
-            batch_size=batch_size,
         )
 
     @classmethod
@@ -105,7 +106,6 @@ class StageDiffusionClient(StageClientBase):
         response_address: str,
         *,
         proc_manager: StageDiffusionProcManager | None = None,
-        batch_size: int = 1,
     ) -> StageDiffusionClient:
         """Create a client for an already-running diffusion subprocess."""
         return cls(
@@ -113,7 +113,6 @@ class StageDiffusionClient(StageClientBase):
             request_address,
             response_address,
             proc_manager=proc_manager,
-            batch_size=batch_size,
         )
 
     def _initialize_client(
@@ -123,7 +122,6 @@ class StageDiffusionClient(StageClientBase):
         response_address: str,
         *,
         proc_manager: StageDiffusionProcManager | None = None,
-        batch_size: int,
     ) -> None:
         self._set_stage_metadata(metadata)
         self._proc_manager = proc_manager
@@ -135,16 +133,16 @@ class StageDiffusionClient(StageClientBase):
         self._tasks: dict[str, asyncio.Task] = {}
         self._shutting_down = False
         self._engine_dead: bool = False
+        self._load_future: asyncio.Future[tuple[int, int, list[str], list[str]]] | None = None
 
         if self._proc_manager is not None:
             self._start_proc_monitor()
 
         logger.info(
-            "[StageDiffusionClient] stage-%s [rep-%s] initialized (owns_process=%s, batch_size=%d)",
+            "[StageDiffusionClient] stage-%s [rep-%s] initialized (owns_process=%s)",
             self.stage_id,
             self.replica_id,
             self._proc_manager is not None,
-            batch_size,
         )
 
     def _set_stage_metadata(self, metadata: StageMetadata) -> None:
@@ -154,6 +152,7 @@ class StageDiffusionClient(StageClientBase):
         self.final_output_type = metadata.final_output_type
         self.model_stage = metadata.model_stage
         self.default_sampling_params = metadata.default_sampling_params
+        self.prompt_transform_func = metadata.prompt_transform_func
         self.prompt_expand_func = metadata.prompt_expand_func
         self.requires_multimodal_data = getattr(metadata, "requires_multimodal_data", False)
         self.custom_process_input_func = getattr(metadata, "custom_process_input_func", None)
@@ -240,8 +239,27 @@ class StageDiffusionClient(StageClientBase):
 
             if msg_type == "result":
                 self._output_queue.put_nowait(msg["output"])
+            elif msg_type == "metrics":
+                self._output_queue.put_nowait(
+                    OmniRequestOutput(
+                        request_id=DIFFUSION_METRICS_ONLY_REQUEST_ID,
+                        finished=True,
+                        metrics=msg.get("metrics") or {},
+                    )
+                )
             elif msg_type == "rpc_result":
                 self._rpc_results[msg["rpc_id"]] = msg["result"]
+            elif msg_type == "load_result":
+                fut = self._load_future
+                if fut is not None and not fut.done():
+                    try:
+                        waiting = int(msg.get("waiting", 0))
+                        running = int(msg.get("running", 0))
+                        waiting_ids = list(msg.get("waiting_ids") or [])
+                        running_ids = list(msg.get("running_ids") or [])
+                        fut.set_result((waiting, running, waiting_ids, running_ids))
+                    except (TypeError, ValueError):
+                        fut.set_result((0, 0, [], []))
             elif msg_type == "error":
                 req_id = msg.get("request_id")
                 rpc_id = msg.get("rpc_id")
@@ -264,14 +282,14 @@ class StageDiffusionClient(StageClientBase):
                 # Route request errors as error outputs so the Orchestrator
                 # sees the request complete (instead of hanging forever).
                 if req_id is not None:
-                    self._output_queue.put_nowait(
-                        OmniRequestOutput.from_error(
-                            req_id,
-                            error_msg,
-                            status_code=status_code,
-                            error_type=error_type,
-                        )
+                    error_output = OmniRequestOutput.from_error(
+                        req_id,
+                        error_msg,
+                        status_code=status_code,
+                        error_type=error_type,
                     )
+                    error_output.metrics.update(msg.get("metrics") or {})
+                    self._output_queue.put_nowait(error_output)
 
     # Fields that are subprocess-local and cannot be serialized across
     # process boundaries.  They are recreated in the subprocess with
@@ -334,6 +352,8 @@ class StageDiffusionClient(StageClientBase):
         prompt: OmniPromptType,
         sampling_params: OmniDiffusionSamplingParams,
         kv_sender_info: dict[int, dict[str, Any]] | None = None,
+        kv_transfer_params: dict[str, Any] | None = None,
+        payload_sender_info: dict[str, Any] | None = None,
     ) -> None:
         if self._engine_dead:
             raise EngineDeadError()
@@ -343,7 +363,7 @@ class StageDiffusionClient(StageClientBase):
             self.replica_id,
             request_id,
         )
-        self._request_socket.send(
+        self._send_request(
             self._encoder.encode(
                 {
                     "type": "add_request",
@@ -351,9 +371,23 @@ class StageDiffusionClient(StageClientBase):
                     "prompt": prompt,
                     "sampling_params": self._sampling_params_to_dict(sampling_params),
                     "kv_sender_info": kv_sender_info,
+                    "kv_transfer_params": kv_transfer_params,
+                    "payload_sender_info": payload_sender_info,
                 }
             )
         )
+
+    def _send_request(self, data: bytes) -> None:
+        # The subprocess can die before _engine_dead is set, and a blocking send to it never returns.
+        while True:
+            try:
+                self._request_socket.send(data, flags=zmq.NOBLOCK)
+                return
+            except zmq.Again:
+                if self._proc_manager is not None and not self._proc_manager.proc.is_alive():
+                    self._engine_dead = True
+                    raise EngineDeadError() from None
+                self._request_socket.poll(100, zmq.POLLOUT)
 
     def get_diffusion_output_nowait(self) -> OmniRequestOutput | None:
         self._drain_responses()
@@ -385,15 +419,84 @@ class StageDiffusionClient(StageClientBase):
                 raise EngineDeadError(f"StageDiffusionProc died unexpectedly (exit code {exitcode})")
             return None
 
-    async def abort_requests_async(self, request_ids: list[str]) -> None:
-        self._request_socket.send(
-            self._encoder.encode(
-                {
-                    "type": "abort",
-                    "request_ids": list(request_ids),
-                }
+    async def get_dit_load_async(self, *, timeout_s: float = 0.05) -> tuple[int, int, list[str], list[str]] | None:
+        # Return ``(num_waiting, num_running, waiting_ids, running_ids)``.
+        if self._engine_dead:
+            return None
+        self._drain_responses()
+        if self._load_future is not None and not self._load_future.done():
+            self._load_future.cancel()
+        self._load_future = asyncio.get_running_loop().create_future()
+        try:
+            self._request_socket.send(
+                self._encoder.encode({"type": "get_load"}),
+                flags=zmq.NOBLOCK,
             )
-        )
+        except zmq.Again:
+            logger.debug(
+                "[StageDiffusionClient] get_load send would block on stage-%s rep-%s",
+                self.stage_id,
+                self.replica_id,
+            )
+            self._load_future.cancel()
+            self._load_future = None
+            return None
+        except Exception:
+            logger.debug(
+                "[StageDiffusionClient] get_load send failed on stage-%s rep-%s",
+                self.stage_id,
+                self.replica_id,
+                exc_info=True,
+            )
+            self._load_future.cancel()
+            self._load_future = None
+            return None
+
+        deadline = time.monotonic() + timeout_s
+        try:
+            while not self._load_future.done():
+                # Poll the response socket for at most the remaining time, then
+                # drain (which resolves the future if a load_result arrived).
+                remaining = max(deadline - time.monotonic(), 0.0)
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(
+                        self._response_poller.poll(timeout=min(remaining * 1000.0, 100.0)),
+                        timeout=remaining,
+                    )
+                except asyncio.TimeoutError:
+                    break
+                self._drain_responses()
+                if self._engine_dead:
+                    break
+            if self._load_future.done() and not self._load_future.cancelled():
+                exc = self._load_future.exception()
+                if exc is not None:
+                    return None
+                return self._load_future.result()
+            return None
+        finally:
+            if not self._load_future.done():
+                self._load_future.cancel()
+            self._load_future = None
+
+    async def abort_requests_async(self, request_ids: list[str]) -> None:
+        if self._engine_dead:
+            return
+        try:
+            # The subprocess can die before _engine_dead is set, and a blocking send to it never returns.
+            self._request_socket.send(
+                self._encoder.encode(
+                    {
+                        "type": "abort",
+                        "request_ids": list(request_ids),
+                    }
+                ),
+                flags=zmq.NOBLOCK,
+            )
+        except zmq.Again:
+            pass
 
     async def submit_interaction_async(
         self,
@@ -434,9 +537,7 @@ class StageDiffusionClient(StageClientBase):
 
         kwargs = kwargs or {}
         rpc_id = uuid.uuid4().hex
-        self._pending_rpcs.add(rpc_id)
-
-        self._request_socket.send(
+        self._send_request(
             self._encoder.encode(
                 {
                     "type": "collective_rpc",
@@ -448,6 +549,7 @@ class StageDiffusionClient(StageClientBase):
                 }
             )
         )
+        self._pending_rpcs.add(rpc_id)
 
         deadline = time.monotonic() + timeout if timeout else None
         # Wait for the matching RPC response, buffering result messages.
@@ -497,13 +599,34 @@ class StageDiffusionClient(StageClientBase):
 
     def shutdown(self) -> None:
         self._shutting_down = True
+        shutdown_requested = False
         try:
-            self._request_socket.send(self._encoder.encode({"type": "shutdown"}))
+            # A blocking send never returns once the subprocess is gone.
+            self._request_socket.send(self._encoder.encode({"type": "shutdown"}), flags=zmq.NOBLOCK)
+            shutdown_requested = True
         except Exception:
             pass
 
         if self._proc_manager is not None and self._proc_manager.proc.is_alive():
-            self._proc_manager.shutdown(timeout=10)
+            if self._proc_manager.distributed_executor_backend == "ray":
+                # Let the subprocess kill its remote actors before terminating it.
+                stopped = shutdown_requested and self._proc_manager.wait_for_shutdown(timeout=10.0)
+                if not stopped:
+                    logger.warning(
+                        "Stage-%d Ray diffusion subprocess did not stop within %.1fs; "
+                        "falling back to signal-based shutdown",
+                        self.stage_id,
+                        10.0,
+                    )
+                    self._proc_manager.shutdown(timeout=10.0)
+            elif current_omni_platform.is_npu() and self._proc_manager.uses_multiproc:
+                # Allow the executor's 60s worker grace, its two 5s escalation
+                # windows, and stage finalization before signalling the tree.
+                stopped = shutdown_requested and self._proc_manager.wait_for_shutdown(timeout=80.0)
+                if not stopped:
+                    self._proc_manager.shutdown(timeout=10.0)
+            else:
+                self._proc_manager.shutdown(timeout=10.0)
 
         self._request_socket.close(linger=0)
         self._response_socket.close(linger=0)

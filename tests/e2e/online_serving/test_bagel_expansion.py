@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """
 Comprehensive tests of diffusion features that are available in online serving mode
 and are supported by the following models:
@@ -19,17 +22,19 @@ assert_diffusion_response validates successful generation and the expected
 import pytest
 
 from tests.helpers.mark import hardware_marks
-from tests.helpers.runtime import OmniServer, OmniServerParams, OpenAIClientHandler, dummy_messages_from_mix_data
+from tests.helpers.runtime import OmniServer, OmniServerParams, OnlineOmniClient, dummy_messages_from_mix_data
 from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
 
-pytestmark = [pytest.mark.diffusion, pytest.mark.full_model]
+pytestmark = [pytest.mark.diffusion, pytest.mark.slow]
 
 PROMPT = "A futuristic city skyline at twilight, cyberpunk style, ultra-detailed, high resolution."
 NEGATIVE_PROMPT = "low quality, blurry, distorted, deformed, watermark"
+BAGEL_COLD_STAGE_INIT_TIMEOUT_S = 1200
+BAGEL_COLD_INIT_TIMEOUT_S = 1800
 
-SINGLE_CARD_FEATURE_MARKS = hardware_marks(res={"cuda": "H100"})
-PARALLEL_2_FEATURE_MARKS = hardware_marks(res={"cuda": "H100"}, num_cards=2)
-HSDP_2_FEATURE_MARKS = hardware_marks(res={"cuda": "H100"}, num_cards=2)
+SINGLE_CARD_FEATURE_MARKS = hardware_marks(res={"cuda": "H100", "rocm": "MI300"})
+PARALLEL_2_FEATURE_MARKS = hardware_marks(res={"cuda": "H100", "rocm": "MI300"}, num_cards=2)
+HSDP_2_FEATURE_MARKS = hardware_marks(res={"cuda": "H100", "rocm": "MI300"}, num_cards=2)
 
 BAGEL_CI_DEPLOY = get_deploy_config_path("ci/bagel.yaml")
 BAGEL_PARALLEL_2_DEPLOY = modify_stage_config(
@@ -69,6 +74,8 @@ def _get_diffusion_feature_cases(model: str):
         pytest.param(
             OmniServerParams(
                 model=model,
+                stage_init_timeout=BAGEL_COLD_STAGE_INIT_TIMEOUT_S,
+                init_timeout=BAGEL_COLD_INIT_TIMEOUT_S,
                 server_args=[
                     "--enable-cpu-offload",
                 ],
@@ -80,6 +87,8 @@ def _get_diffusion_feature_cases(model: str):
         pytest.param(
             OmniServerParams(
                 model=model,
+                stage_init_timeout=BAGEL_COLD_STAGE_INIT_TIMEOUT_S,
+                init_timeout=BAGEL_COLD_INIT_TIMEOUT_S,
                 server_args=[
                     "--cache-backend",
                     "tea_cache",
@@ -92,6 +101,8 @@ def _get_diffusion_feature_cases(model: str):
         pytest.param(
             OmniServerParams(
                 model=model,
+                stage_init_timeout=BAGEL_COLD_STAGE_INIT_TIMEOUT_S,
+                init_timeout=BAGEL_COLD_INIT_TIMEOUT_S,
                 server_args=[
                     "--cache-backend",
                     "cache_dit",
@@ -104,6 +115,8 @@ def _get_diffusion_feature_cases(model: str):
         pytest.param(
             OmniServerParams(
                 model=model,
+                stage_init_timeout=BAGEL_COLD_STAGE_INIT_TIMEOUT_S,
+                init_timeout=BAGEL_COLD_INIT_TIMEOUT_S,
                 stage_config_path=BAGEL_PARALLEL_2_DEPLOY,
                 server_args=[
                     "--cache-backend",
@@ -119,6 +132,8 @@ def _get_diffusion_feature_cases(model: str):
         pytest.param(
             OmniServerParams(
                 model=model,
+                stage_init_timeout=BAGEL_COLD_STAGE_INIT_TIMEOUT_S,
+                init_timeout=BAGEL_COLD_INIT_TIMEOUT_S,
                 stage_config_path=BAGEL_PARALLEL_2_DEPLOY,
                 server_args=[
                     "--usp",
@@ -132,6 +147,8 @@ def _get_diffusion_feature_cases(model: str):
         pytest.param(
             OmniServerParams(
                 model=model,
+                stage_init_timeout=BAGEL_COLD_STAGE_INIT_TIMEOUT_S,
+                init_timeout=BAGEL_COLD_INIT_TIMEOUT_S,
                 stage_config_path=BAGEL_PARALLEL_2_DEPLOY,
                 server_args=[
                     "--ring",
@@ -145,6 +162,8 @@ def _get_diffusion_feature_cases(model: str):
         pytest.param(
             OmniServerParams(
                 model=model,
+                stage_init_timeout=BAGEL_COLD_STAGE_INIT_TIMEOUT_S,
+                init_timeout=BAGEL_COLD_INIT_TIMEOUT_S,
                 server_args=["--enable-layerwise-offload"],
             ),
             id="single_card_layerwise_offload",
@@ -154,6 +173,8 @@ def _get_diffusion_feature_cases(model: str):
         pytest.param(
             OmniServerParams(
                 model=model,
+                stage_init_timeout=BAGEL_COLD_STAGE_INIT_TIMEOUT_S,
+                init_timeout=BAGEL_COLD_INIT_TIMEOUT_S,
                 stage_config_path=BAGEL_HSDP_2_DEPLOY,
                 server_args=[
                     "--use-hsdp",
@@ -168,6 +189,8 @@ def _get_diffusion_feature_cases(model: str):
         pytest.param(
             OmniServerParams(
                 model=model,
+                stage_init_timeout=BAGEL_COLD_STAGE_INIT_TIMEOUT_S,
+                init_timeout=BAGEL_COLD_INIT_TIMEOUT_S,
                 stage_config_path=BAGEL_TP_VAE_PP_2_DEPLOY,
             ),
             id="tp_vae_patch_parallel_2",
@@ -183,7 +206,7 @@ def _get_diffusion_feature_cases(model: str):
 )
 def test_bagel(
     omni_server: OmniServer,
-    openai_client: OpenAIClientHandler,
+    online_client: OnlineOmniClient,
 ):
     """L4 diffusion feature coverage for Bagel on H100.
 
@@ -218,4 +241,4 @@ def test_bagel(
         },
     }
 
-    openai_client.send_diffusion_request(request_config)
+    online_client.send_diffusion_request(request_config)

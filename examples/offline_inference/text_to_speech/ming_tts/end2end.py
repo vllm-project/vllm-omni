@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Offline inference demo for Ming-omni-tts via vLLM Omni."""
 
 import json
@@ -10,9 +10,10 @@ import soundfile as sf
 import torch
 import torchaudio
 import yaml
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, PretrainedConfig
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
+from vllm_omni.model_executor.models.common.ming.speaker_extractor import SpeakerEmbeddingExtractor
 from vllm_omni.model_executor.models.ming_tts.config_ming_tts import (
     KEY_CFG,
     KEY_MAX_DECODE_STEPS,
@@ -20,8 +21,8 @@ from vllm_omni.model_executor.models.ming_tts.config_ming_tts import (
     KEY_TEMPERATURE,
     SAMPLE_RATE,
 )
+from vllm_omni.model_executor.models.ming_tts.constants import PATCH_SIZE
 from vllm_omni.model_executor.models.ming_tts.prompt_assembly import build_ming_dense_prompt
-from vllm_omni.model_executor.models.ming_tts.speaker_extractor import MingSpeakerEmbeddingExtractor
 
 try:
     from .runner import (
@@ -85,7 +86,6 @@ def _build_parser() -> FlexibleArgumentParser:
     p.add_argument("--stage-init-timeout", type=int, default=300, help="Per-stage init timeout (s)")
     p.add_argument("--init-timeout", type=int, default=600, help="Total init timeout (s)")
     p.add_argument("--batch-timeout", type=int, default=5, help="Batch timeout (s)")
-    p.add_argument("--shm-threshold-bytes", type=int, default=65536)
     p.add_argument("--worker-backend", default="multi_process", choices=["multi_process", "ray"])
     p.add_argument("--ray-address", default=None, help="Ray cluster address (--worker-backend ray)")
     return p
@@ -142,7 +142,8 @@ def _resolve_speaker_embedding(args, case: dict, paths: list[str]):
         return _load_speaker_embedding(args.speaker_embedding)
     if not (case.get("auto_extract_speaker_embeddings") or args.extract_speaker_embeddings) or not paths:
         return None
-    embs = MingSpeakerEmbeddingExtractor(args.model).extract_many(paths)
+    # Runs before the engine is built, so nothing has pre-fetched campplus.onnx.
+    embs = SpeakerEmbeddingExtractor(args.model, allow_download=True).extract_many(paths)
     if not embs:
         raise RuntimeError("Speaker extraction produced no embeddings")
     return embs[0] if len(embs) == 1 else torch.stack(embs, dim=0)
@@ -164,6 +165,8 @@ def _build_prompt_payload(tokenizer, args):
     instruction = (
         json.loads(args.instruction_json) if args.instruction_json else (args.instructions or case.get("instruction"))
     )
+    hf_config, _ = PretrainedConfig.get_config_dict(args.model)
+    patch_size = hf_config.get("ditar_config", {}).get("patch_size", PATCH_SIZE)
     return build_ming_dense_prompt(
         tokenizer,
         prompt=args.prompt or case["prompt"],
@@ -173,7 +176,8 @@ def _build_prompt_payload(tokenizer, args):
         prompt_text=prompt_text,
         prompt_waveform=prompt_waveform,
         speaker_embedding=speaker_embedding,
-        use_zero_spk_emb=use_zero_spk_emb,
+        use_zero_spk_emb=use_zero_spk_emb and patch_size != 1,
+        patch_size=patch_size,
     )
 
 

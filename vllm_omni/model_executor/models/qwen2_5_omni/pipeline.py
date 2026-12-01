@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Qwen2.5-Omni pipeline topology (frozen).
 
 Stage 0: Thinker  — multimodal understanding + text generation
@@ -29,6 +29,8 @@ QWEN2_5_OMNI_PIPELINE = PipelineConfig(
             final_output_type="text",
             owns_tokenizer=True,
             requires_multimodal_data=True,
+            supports_native_mrv2_data_plane=True,
+            hf_config_name="thinker_config",
             engine_output_type="latent",
             sampling_constraints={"detokenize": True},
             custom_process_next_stage_input_func=f"{_PROC}.thinker2talker_full_payload",
@@ -38,6 +40,7 @@ QWEN2_5_OMNI_PIPELINE = PipelineConfig(
             model_stage="talker",
             execution_type=StageExecutionType.LLM_AR,
             input_sources=(0,),
+            hf_config_name="talker_config",
             engine_output_type="latent",
             sync_process_input_func=f"{_PROC}.thinker2talker_token_only",
             custom_process_next_stage_input_func=f"{_PROC}.talker2code2wav_full_payload",
@@ -45,6 +48,8 @@ QWEN2_5_OMNI_PIPELINE = PipelineConfig(
                 "detokenize": True,
                 "stop_token_ids": [8294],
             },
+            requires_full_payload_input=True,
+            supports_native_mrv2_data_plane=True,
         ),
         StagePipelineConfig(
             stage_id=2,
@@ -53,9 +58,12 @@ QWEN2_5_OMNI_PIPELINE = PipelineConfig(
             input_sources=(1,),
             final_output=True,
             final_output_type="audio",
+            hf_config_name="thinker_config",
             engine_output_type="audio",
             sync_process_input_func=f"{_PROC}.talker2code2wav_token_only",
             sampling_constraints={"detokenize": True},
+            requires_full_payload_input=True,
+            supports_native_mrv2_data_plane=True,
         ),
     ),
 )
@@ -75,6 +83,7 @@ QWEN2_5_OMNI_THINKER_ONLY_PIPELINE = PipelineConfig(
             final_output_type="text",
             owns_tokenizer=True,
             requires_multimodal_data=True,
+            hf_config_name="thinker_config",
             engine_output_type="latent",
             sampling_constraints={"detokenize": True},
             custom_process_next_stage_input_func=f"{_PROC}.thinker2talker_full_payload",

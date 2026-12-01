@@ -86,13 +86,12 @@ python examples/offline_inference/x_to_text/x_to_text.py \
 Use `bytedance-research/MammothModa2-Dev` in the same command to run I2T with
 the Dev checkpoint.
 
-Lance requires its deploy config and benefits from sampling (its greedy decoder
+Lance uses its bundled deploy config and benefits from sampling (its greedy decoder
 often emits an immediate EOS):
 
 ```bash
 python examples/offline_inference/x_to_text/x_to_text.py \
   --model bytedance-research/Lance \
-  --deploy-config vllm_omni/deploy/lance.yaml \
   --trust-remote-code \
   --image image.png \
   --prompt "Describe this image in detail." \

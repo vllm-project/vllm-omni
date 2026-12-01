@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from __future__ import annotations
 
@@ -8,50 +8,9 @@ from typing import Any
 
 from PIL import Image
 
-VISION_START = "<|vision_start|>"
-VISION_END = "<|vision_end|>"
-VIDEO_PAD = "<|video_pad|>"
+from vllm_omni.diffusion.models.lance.prompts import VIDEO_PAD, VISION_END, VISION_START, render_lance_prompt
 
 _VISION_BLOCK = f"{VISION_START}{VIDEO_PAD}{VISION_END}"
-
-_SYSTEM_PROMPTS: dict[tuple[str, str], str] = {
-    ("t2i", "image"): (
-        "Describe the image by detailing the color, quantity, text, shape, "
-        "size, texture, spatial relationships of the objects and background:"
-    ),
-    ("i2v", "video"): (
-        "Describe the video by detailing the color, quantity, visible text, "
-        "shape, size, texture, spatial relationships and motion/camera "
-        "movements of the objects and background:"
-    ),
-    ("image_edit", "image"): (
-        "Describe the key features of the input image (color, shape, size, "
-        "texture, objects, background), then explain how the user's text "
-        "instruction should alter or modify the image. Generate a new image "
-        "that meets the user's requirements while maintaining consistency "
-        "with the original input where appropriate."
-    ),
-    ("x2t_image", "image"): (
-        "Generate a detailed and accurate description of the image, including all the key moments and visual details."
-    ),
-}
-
-_VIDEO_TASKS = frozenset({"t2v", "i2v", "x2t_video", "video_edit"})
-
-
-def _render_lance_prompt(
-    task: str,
-    user_text: str,
-    *,
-    vision_token: str | None = None,
-    system_prompt: str | None = None,
-) -> str:
-    vision_type = "video" if task in _VIDEO_TASKS else "image"
-    sys_prompt = system_prompt or _SYSTEM_PROMPTS.get((task, vision_type), "You are a helpful assistant.")
-    user_msg = user_text if vision_token is None else f"{vision_token}{user_text}"
-    return (
-        f"<|im_start|>system\n{sys_prompt}<|im_end|>\n<|im_start|>user\n{user_msg}<|im_end|>\n<|im_start|>assistant\n"
-    )
 
 
 def build_text_to_image_prompt(
@@ -62,7 +21,7 @@ def build_text_to_image_prompt(
 ) -> dict[str, Any]:
     del height, width
     text_prompt: dict[str, Any] = {
-        "prompt": _render_lance_prompt("t2i", prompt),
+        "prompt": render_lance_prompt("t2i", prompt),
         "modalities": ["image"],
     }
     if negative_prompt is not None:
@@ -79,7 +38,7 @@ def build_image_to_image_prompt(
 ) -> dict[str, Any]:
     del height, width
     img_prompt: dict[str, Any] = {
-        "prompt": _render_lance_prompt("image_edit", prompt, vision_token=_VISION_BLOCK),
+        "prompt": render_lance_prompt("image_edit", prompt, vision_token=_VISION_BLOCK),
         "modalities": ["image"],
         "multi_modal_data": {"img2img": input_image},
     }
@@ -99,7 +58,7 @@ def build_image_to_video_prompt(
     if set(media_inputs) != {"image"} or not isinstance(media_inputs.get("image"), Image.Image):
         raise ValueError("Lance image-to-video expects a single --image input (multi_modal_data == {'image': ...}).")
     video_prompt: dict[str, Any] = {
-        "prompt": _render_lance_prompt("i2v", prompt, vision_token=_VISION_BLOCK),
+        "prompt": render_lance_prompt("i2v", prompt, vision_token=_VISION_BLOCK),
         "modalities": ["video"],
         "multi_modal_data": {"first_frame": media_inputs["image"]},
     }
@@ -128,7 +87,7 @@ def build_x_to_text_prompt(
     vision_token = _VISION_BLOCK if has_image else None
     return (
         {
-            "prompt": _render_lance_prompt("x2t_image", prompt, vision_token=vision_token),
+            "prompt": render_lance_prompt("x2t_image", prompt, vision_token=vision_token),
             "modalities": ["text"],
         },
         None,

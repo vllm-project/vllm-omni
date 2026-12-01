@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import base64
 import os
@@ -76,7 +76,7 @@ def _build_img2img_messages(prompt: str, image_b64: str, input_image: Image.Imag
 @pytest.mark.diffusion
 @hardware_test(res={"cuda": "H100"})
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
-def test_lance_text2img_online(omni_server, openai_client) -> None:
+def test_lance_text2img_online(omni_server, online_client) -> None:
     request_config = {
         "model": omni_server.model,
         "messages": _build_text2img_messages(TEXT2IMG_PROMPT),
@@ -90,7 +90,7 @@ def test_lance_text2img_online(omni_server, openai_client) -> None:
         },
     }
 
-    openai_client.send_diffusion_request(request_config)
+    online_client.send_diffusion_request(request_config)
 
 
 @pytest.mark.core_model
@@ -98,7 +98,7 @@ def test_lance_text2img_online(omni_server, openai_client) -> None:
 @pytest.mark.diffusion
 @hardware_test(res={"cuda": "H100"})
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
-def test_lance_img2img_online(omni_server, openai_client) -> None:
+def test_lance_img2img_online(omni_server, online_client) -> None:
     input_image = ImageAsset("2560px-Gfp-wisconsin-madison-the-nature-boardwalk").pil_image.convert("RGB")
     buffer = BytesIO()
     input_image.save(buffer, format="JPEG")
@@ -115,4 +115,4 @@ def test_lance_img2img_online(omni_server, openai_client) -> None:
         },
     }
 
-    openai_client.send_diffusion_request(request_config)
+    online_client.send_diffusion_request(request_config)
