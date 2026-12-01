@@ -10,7 +10,7 @@ import json
 import warnings
 import wave
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import numpy as np
 import pybase64 as base64
@@ -33,7 +33,7 @@ from openai.types.realtime.realtime_response_create_mcp_tool import RealtimeResp
 from openai.types.realtime.realtime_tools_config_union import Mcp
 from openai.types.responses.tool_choice_mcp import ToolChoiceMcp
 from opentelemetry import context, trace
-from pydantic import TypeAdapter
+from pydantic import StrictBool, TypeAdapter, ValidatorFunctionWrapHandler, WrapValidator
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
@@ -76,7 +76,35 @@ from vllm_omni.utils.speakers import (
 
 logger = init_logger(__name__)
 
-_CLIENT_EVENT_ADAPTER: TypeAdapter[types.RealtimeClientEvent] = TypeAdapter(types.RealtimeClientEvent)
+
+class _RealtimeSessionCreateRequest(types.RealtimeSessionCreateRequest):
+    """Realtime session request with the vLLM-Omni-only watermarking option."""
+
+    watermarking: StrictBool = True
+
+
+class _SessionUpdateEvent(types.SessionUpdateEvent):
+    session: _RealtimeSessionCreateRequest | types.RealtimeTranscriptionSessionCreateRequest
+
+
+_SESSION_UPDATE_ADAPTER: TypeAdapter[_SessionUpdateEvent] = TypeAdapter(_SessionUpdateEvent)
+
+
+def _route_client_event(value: Any, handler: ValidatorFunctionWrapHandler) -> Any:
+    """Use the local SDK-derived event model for session.update frames."""
+    if isinstance(value, dict) and value.get("type") == "session.update":
+        return _SESSION_UPDATE_ADAPTER.validate_python(value, extra="ignore")
+    return handler(value)
+
+
+_CLIENT_EVENT_ADAPTER: TypeAdapter[types.RealtimeClientEvent] = TypeAdapter(
+    Annotated[types.RealtimeClientEvent, WrapValidator(_route_client_event)]
+)
+
+
+def _parse_client_event(text: str) -> types.RealtimeClientEvent:
+    return _CLIENT_EVENT_ADAPTER.validate_json(text, extra="ignore")
+
 
 _MCP_UNSUPPORTED_MESSAGE = "Remote MCP tools are not supported"
 
@@ -157,6 +185,8 @@ class _ResolvedResponse:
     metadata: Any
     reasoning_effort: str | None = None
     voice: str | None = None
+    watermarking: bool | None = None
+    output_speed: float = 1.0
 
 
 class OpenAIFullDuplexConnection:
@@ -236,7 +266,7 @@ class OpenAIFullDuplexConnection:
                     # Absorb it — and the ``input_audio_transcription`` knobs —
                     # from the raw JSON before validating the rest.
                     text = self._absorb_transcription_session(text)
-                    event = _CLIENT_EVENT_ADAPTER.validate_json(text, extra="ignore")
+                    event = _parse_client_event(text)
                 except Exception:
                     await self._send_error(
                         "Invalid or unrecognized client event",
@@ -332,13 +362,6 @@ class OpenAIFullDuplexConnection:
                 audio_input = audio.input if audio is not None else None
                 if audio_input is not None:
                     audio_input.transcription = None
-        # For watermarking, the OpenAI session model keeps it as an extra field for now
-        session_extra = event.session.model_extra or {}
-        if "watermarking" in session_extra and not isinstance(session_extra["watermarking"], bool):
-            await self._send_error(
-                "session.watermarking must be a boolean", "invalid_request_error", event_id=event.event_id
-            )
-            return
         try:
             candidate_config = self._sanitize_session_config(candidate_config)
         except _RealtimeRequestError as exc:
@@ -1069,6 +1092,8 @@ class OpenAIFullDuplexConnection:
             metadata=metadata,
             reasoning_effort=reasoning_effort,
             voice=response_voice,
+            watermarking=s.watermarking,
+            output_speed=s.output_speed,
         )
 
     async def _truncate_prompt_items(self, response: _ResolvedResponse) -> list[types.ConversationItem] | None:
@@ -1374,12 +1399,11 @@ class OpenAIFullDuplexConnection:
             logger.debug("Failed to send failure response.done for %s", response_id, exc_info=True)
 
     @staticmethod
-    def _build_opt_kwargs_from_model_extras(model_extra: dict[str, Any] | None) -> dict[str, Any]:
-        """build any optional kwargs to generate from the passed model_extra."""
-        opt_kwargs = {}
-        if model_extra and "watermarking" in model_extra:
-            opt_kwargs["watermarking"] = model_extra["watermarking"]
-        return opt_kwargs
+    def _build_generate_opt_kwargs(response: _ResolvedResponse) -> dict[str, Any]:
+        """Build optional engine.generate kwargs from a resolved response."""
+        if response.watermarking is None:
+            return {}
+        return {"watermarking": response.watermarking}
 
     def _build_response_parser(self, request: ChatCompletionRequest):
         """Build one combined reasoning/tool parser for this response.
@@ -1608,8 +1632,7 @@ class OpenAIFullDuplexConnection:
                     thinker_params_configured = True
 
         sampling_params_list = self.chat_handler._fix_audio_stream_output_kinds(sampling_params_list, modalities)
-        opt_kwargs = self._build_opt_kwargs_from_model_extras(s.config.model_extra)
-        output_speed = self.session.output_speed
+        opt_kwargs = self._build_generate_opt_kwargs(response)
         gen = self.engine.generate(
             prompt=engine_input,
             request_id=active.request_id,
@@ -1635,7 +1658,7 @@ class OpenAIFullDuplexConnection:
                                 SAMPLE_RATE_HZ,
                             )
                         for chunk in audio_chunks:
-                            stretched = self._stretch_audio_delta(chunk, output_speed)
+                            stretched = self._stretch_audio_delta(chunk, response.output_speed)
                             await emit_audio_delta(audio_resampler.process(stretched))
                     continue
 
