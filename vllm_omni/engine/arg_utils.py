@@ -391,6 +391,7 @@ class OmniEngineArgs(EngineArgs):
     # model-owned streaming state (codec, decoder, and similar resources).
     duplex_max_sessions: int = 1
     omni_kv_config: dict | None = None
+    dit_load_aware_config: dict[str, Any] | None = None
     quantization_config: Any | None = None
     force_cutlass_fp8: bool | None = None
     diffusion_flashinfer_autotune: bool | None = None
@@ -440,6 +441,7 @@ class OmniEngineArgs(EngineArgs):
     diffusion_compile_granularity: str | None = None
     diffusion_compile_dynamic: bool | None = None
     enable_cuda_graph_decode: bool | None = None
+    cuda_graph_persistent_decode: bool | None = None
     enable_cfg_batching: bool | None = None
     cache_backend: str | None = None
     cache_config: str | None = None
@@ -730,6 +732,7 @@ class OmniEngineArgs(EngineArgs):
             subtalker_sampling_params=self.subtalker_sampling_params,
             silence_ban_frames=self.silence_ban_frames,
             omni_kv_config=self.omni_kv_config,
+            dit_load_aware_config=self.dit_load_aware_config,
             task_type=self.task_type,
             has_sampling_extra_args=self.has_sampling_extra_args,
             sampling_extra_args_keys=tuple(self.sampling_extra_args_keys or ()),
@@ -877,6 +880,10 @@ class OrchestratorArgs:
     # today). None defers to the OmniDiffusionConfig default (enabled);
     # --enforce-eager also disables it.
     enable_cuda_graph_decode: bool | None = None
+    # Opt-in retention of captured decode-graph entries across requests
+    # (Qwen-Image-2.1). None defers to the transformer default (disabled);
+    # enabling trades VRAM for recapture latency.
+    cuda_graph_persistent_decode: bool | None = None
     diffusion_use_graph: bool = False
     diffusion_graph_release_after_denoise: bool = False
     # Run both CFG branches as one batched denoiser call on pipelines that
@@ -892,6 +899,7 @@ class OrchestratorArgs:
     vae_stack_tiles: bool = True
     vae_fast_path: str = "lossless"
     vae_encode_fast_path: str = "lossless"
+    vae_spatial_temporal_chunk_size: int | None = None
     enable_multithread_weight_load: bool = True
     enable_broadcast_weight_load: bool = False
     num_weight_load_threads: int = 4
@@ -966,6 +974,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "diffusion_compile_granularity",
         "diffusion_compile_dynamic",
         "enable_cuda_graph_decode",
+        "cuda_graph_persistent_decode",
         "enable_cfg_batching",
         "cache_backend",
         "cache_config",
