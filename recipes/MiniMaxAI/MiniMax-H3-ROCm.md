@@ -8,20 +8,22 @@ attention on both architectures.
 
 ## Installation
 
-Complete the model guide's [checkpoint prerequisites](MiniMax-H3.md#prerequisites).
+Select the device with `HIP_VISIBLE_DEVICES` (not `CUDA_VISIBLE_DEVICES`), drop the
+CUDA-only `FLASHINFER_DISABLE_VERSION_CHECK`, and install without the `[fa4]` extra
+(FA4 is CUDA-only). The VAE uses AITER GroupNorm on ROCm.
 
-Install without the CUDA-only `[fa4]` extra. The VAE uses AITER GroupNorm on ROCm.
-
-Install (ROCm wheel + source vLLM-Omni):
+For this source checkout, build the image with the matching vLLM 0.34.0
+ROCm runtime from the Omni repository root:
 
 ```bash
-pip install "vllm==0.26.0+rocm723" \
-  --extra-index-url https://wheels.vllm.ai/rocm/0.26.0/rocm723
-VLLM_OMNI_TARGET_DEVICE=rocm pip install -e . --no-build-isolation
+docker build -f docker/Dockerfile.rocm -t vllm-omni-rocm:v034-source .
 ```
 
-Prebuilt image: `vllm/vllm-omni-rocm:minimax-h3`. All tasks work out of the box:
-the image bundles TorchCodec (for image+audio Ref2VA) and `ffmpeg` (for
+See the [ROCm installation guide](../../docs/getting_started/installation/gpu/rocm.inc.md)
+for source/runtime details. Container and native H3 validation on ROCm remain
+pending for this checkout; an older ROCm wheel cannot provide its 0.34 APIs.
+
+Historical prebuilt image: `vllm/vllm-omni-rocm:minimax-h3`. That image bundles TorchCodec (for image+audio Ref2VA) and `ffmpeg` (for
 video-reference Ref2VA).
 
 ## ROCm single GPU
@@ -30,25 +32,43 @@ Single GPU with model-level CPU offload keeps the Qwen3-VL encoder and DiT from
 being co-resident:
 
 ```bash
-vllm serve /path/to/MiniMax-H3/FL2VA \
-  --omni --trust-remote-code \
+export MODEL="${MODEL_ROOT}/FL2VA"
+export PORT=8091
+
+HIP_VISIBLE_DEVICES=0 \
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
+VLLM_OMNI_VIDEO_SYNC_TIMEOUT=1800 \
+vllm serve "${MODEL}" \
+  --omni --host 0.0.0.0 --port "${PORT}" --trust-remote-code \
   --num-gpus 1 --enable-cpu-offload \
   --diffusion-attention-backend FLASH_ATTN
 ```
 
-This configuration stages the VAEs as well as the encoder and DiT.
-Its compact-API equivalent selects `dit`, `text_encoder`, and `vae` with
-`mode: module`.
+This validated ROCm capacity recipe intentionally retains the compatibility
+full-topology alias because MiniMax-H3 also stages its VAEs on that path. The
+compact API in this release selects only `dit` and `text_encoder`, so replacing
+the flag would change residency rather than perform a mechanical migration.
+No removal deadline is assigned until the compact API offers equivalent
+component coverage.
 
 ## ROCm four GPUs
 
-Use Ulysses sequence parallelism, text-encoder TP4, and tiled VAE patch
-parallelism without CPU offload. The text encoder is sharded across four
-ranks; each rank retains a full DiT replica.
+The best-practice CUDA four-GPU configuration works on ROCm with the changes above.
+It mirrors the CUDA command including Ulysses sequence parallelism, VAE patch
+parallelism, and text-encoder tensor parallelism, with no CPU offload when the model
+shards across the GPUs:
 
 ```bash
-vllm serve /path/to/MiniMax-H3/FL2VA \
+export MODEL="${MODEL_ROOT}/FL2VA"
+export PORT=8091
+
+HIP_VISIBLE_DEVICES=0,1,2,3 \
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
+VLLM_OMNI_VIDEO_SYNC_TIMEOUT=1800 \
+vllm serve "${MODEL}" \
   --omni \
+  --host 0.0.0.0 \
+  --port "${PORT}" \
   --trust-remote-code \
   --num-gpus 4 \
   --usp 4 \

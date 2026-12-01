@@ -10,16 +10,18 @@ Directly inherits from vLLM's AsyncMPClient to reuse EngineCore architecture.
 from __future__ import annotations
 
 import inspect
+import ipaddress
 import os
 import socket
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
 import vllm.v1.engine as _vllm_engine_module
 import vllm.v1.engine.core_client as _vllm_core_client_module
+from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.v1.engine import EngineCoreRequest
-from vllm.v1.engine.core_client import AsyncMPClient, DPLBAsyncMPClient
+from vllm.v1.engine.core_client import AsyncMPClient, DPLBAsyncMPClient, MPClient
 from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_omni.distributed.omni_connectors.utils.config import (
@@ -30,15 +32,27 @@ from vllm_omni.distributed.omni_connectors.utils.initialization import (
 )
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import kv_zmq_port
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs
+from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.engine.stage_client import StageClientBase
 from vllm_omni.engine.stage_init_utils import StageMetadata
+from vllm_omni.errors import OmniClientError
 
 if TYPE_CHECKING:
+    from vllm.renderers import BaseRenderer
     from vllm.v1.engine import EngineCoreOutput
 
     from vllm_omni.inputs.data import OmniTokensPrompt
 
 logger = init_logger(__name__)
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _default_process_engine_inputs(
@@ -90,6 +104,7 @@ class StageEngineCoreClientBase(StageClientBase):
         coordinator: Any = None,
         client_count: int = 1,
         client_index: int = 0,
+        renderer: BaseRenderer | None = None,
     ) -> StageEngineCoreClient | DPLBStageEngineCoreClient:
         """Create the appropriate stage async client for the DP mode."""
         parallel_config = vllm_config.parallel_config
@@ -103,12 +118,29 @@ class StageEngineCoreClientBase(StageClientBase):
             coordinator=coordinator,
             client_count=client_count,
             client_index=client_index,
+            renderer=renderer,
         )
 
         if parallel_config.data_parallel_size > 1 and not parallel_config.data_parallel_external_lb:
             return DPLBStageEngineCoreClient(**client_args)
 
         return StageEngineCoreClient(**client_args)
+
+    def shutdown(self, timeout: float | None = None) -> None:
+        # The orchestrator calls shutdown() without arguments. Forward an
+        # explicitly configured grace period instead of falling back to the
+        # upstream process manager's five-second best-effort timeout.
+        if timeout is None:
+            configured = getattr(self, "_stage_shutdown_timeout", None)
+            if configured is not None:
+                timeout = configured
+            else:
+                configured = getattr(getattr(self, "vllm_config", None), "shutdown_timeout", None)
+                if configured is not None and configured > 0:
+                    timeout = configured
+        # Both concrete clients place an upstream MPClient after this mixin
+        # in their MRO; StageClientBase itself has no process manager.
+        super().shutdown(timeout=timeout)  # type: ignore[misc]
 
     def __init__(
         self,
@@ -118,6 +150,7 @@ class StageEngineCoreClientBase(StageClientBase):
         client_addresses: dict[str, str] | None = None,
         client_count: int = 1,
         client_index: int = 0,
+        renderer: BaseRenderer | None = None,
         *,
         metadata: StageMetadata | None = None,
         engine_manager: Any = None,
@@ -135,6 +168,7 @@ class StageEngineCoreClientBase(StageClientBase):
         """
         # -------- Stage metadata (public fields used at runtime) --------
         self.replica_id = 0
+        self._stage_shutdown_timeout = getattr(getattr(metadata, "runtime_cfg", None), "shutdown_timeout", None)
         if metadata is not None:
             self.stage_id = metadata.stage_id
             self.replica_id = getattr(metadata, "replica_id", 0)
@@ -146,17 +180,20 @@ class StageEngineCoreClientBase(StageClientBase):
             self.final_output = metadata.final_output
             self.final_output_type = metadata.final_output_type
             self.default_sampling_params = metadata.default_sampling_params
+            self.mrv2_unsupported_sampling_params = tuple(getattr(metadata, "mrv2_unsupported_sampling_params", ()))
             self.prompt_transform_func = metadata.prompt_transform_func
             self.prompt_expand_func = metadata.prompt_expand_func
             self.custom_process_input_func = metadata.custom_process_input_func
+            self.async_chunk_prewarm_payload_func = getattr(metadata, "async_chunk_prewarm_payload_func", None)
 
         self.engine_outputs: Any = None
         self.client_addresses = dict(client_addresses or {})
+        self.vllm_config = vllm_config
         self._omni_kv_config = getattr(getattr(vllm_config, "model_config", None), "omni_kv_config", None)
-        self._stage_hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
         self._kv_sender_host = self._resolve_contact_host()
         self._kv_sender_info: dict[str, Any] | None = None
         self._kv_sender_initialized = False
+        self._payload_sender_info: dict[str, Any] | None = None
 
         client_name = self.__class__.__name__
         logger.info(
@@ -181,13 +218,16 @@ class StageEngineCoreClientBase(StageClientBase):
         )
 
         try:
-            super().__init__(
+            # Concrete clients place AsyncMPClient next in the cooperative MRO;
+            # the mixin's declared base exposes only object.__init__ to mypy.
+            super().__init__(  # type: ignore[call-arg]
                 vllm_config,
                 executor_class,
                 log_stats=log_stats,
                 client_addresses=client_addresses,
                 client_count=client_count,
                 client_index=client_index,
+                renderer=renderer,
             )
             if engine_manager is not None:
                 self.resources.engine_manager = engine_manager
@@ -213,8 +253,8 @@ class StageEngineCoreClientBase(StageClientBase):
                 )
             raise
 
-        self._payload_sender_info = self._build_payload_sender_info()
         self._initialize_kv_sender_endpoint()
+        self._payload_sender_info = self._build_payload_sender_info()
 
         logger.info(
             "[%s] stage-%s [rep-%s] EngineCore running",
@@ -231,6 +271,9 @@ class StageEngineCoreClientBase(StageClientBase):
         """
         if self.resources.engine_dead:
             raise EngineDeadError(f"Stage-{self.stage_id} engine core is dead")
+
+    def _apply_ready_response(self, payload: bytes) -> None:
+        MPClient._apply_ready_response(self, payload)
 
     # ==================== Overrides ====================
 
@@ -269,7 +312,7 @@ class StageEngineCoreClientBase(StageClientBase):
         the KV connector binds — prefer it when available.
         """
         replica_host = self.client_addresses.get("replica_host")
-        if replica_host:
+        if replica_host and not _is_loopback_host(replica_host):
             return replica_host
         for key in ("input_address", "output_address", "stats_update_address"):
             address = self.client_addresses.get(key)
@@ -278,13 +321,13 @@ class StageEngineCoreClientBase(StageClientBase):
             host = urlparse(address).hostname
             if host in {None, "", "*", "0.0.0.0", "::"}:
                 continue
-            if host in {"localhost", "127.0.0.1"}:
+            if _is_loopback_host(host):
                 detected = self._detect_local_ip()
                 if detected:
                     return detected
                 continue
             return host
-        return self._detect_local_ip()
+        return self._detect_local_ip() or replica_host or None
 
     def _get_kv_connector_config(self) -> dict[str, Any] | None:
         omni_kv_config = getattr(self, "_omni_kv_config", None)
@@ -298,16 +341,34 @@ class StageEngineCoreClientBase(StageClientBase):
     def _build_payload_sender_info(self) -> dict[str, Any] | None:
         model_config = getattr(self.vllm_config, "model_config", None)
         connector_config = getattr(model_config, "stage_connector_config", None)
-        if not isinstance(connector_config, dict):
-            return None
-        extra = connector_config.get("extra")
-        if not isinstance(extra, dict):
-            return None
-        if isinstance(extra.get("outgoing"), dict):
-            extra = extra["outgoing"]
-        elif extra.get("role") != "sender":
-            return None
-        base_port = extra.get("zmq_port", 50051)
+        extra = connector_config.get("extra") if isinstance(connector_config, dict) else None
+        outgoing = extra.get("outgoing") if isinstance(extra, dict) else None
+
+        # An intermediate stage's outgoing listener is independent of its
+        # incoming KV endpoint. Never advertise the upstream sender here.
+        sender_info = getattr(self, "_kv_sender_info", None)
+        if not isinstance(outgoing, dict) and isinstance(sender_info, dict):
+            sender_host = sender_info.get("host")
+            sender_port = sender_info.get("zmq_port")
+            if sender_host is not None and sender_port is not None:
+                return {
+                    "host": str(sender_host),
+                    "zmq_port": int(sender_port) - KV_TRANSFER_PORT_OFFSET,
+                }
+
+        kv_connector_config = self._get_kv_connector_config()
+        if isinstance(outgoing, dict):
+            extra = outgoing
+            base_port = extra.get("zmq_port", 50051)
+        else:
+            if not isinstance(extra, dict) or extra.get("role") != "sender":
+                extra = kv_connector_config
+            if not isinstance(extra, dict) or extra.get("role") != "sender":
+                return None
+            base_port = extra.get("zmq_port", 50051)
+            kv_port = kv_connector_config.get("zmq_port") if isinstance(kv_connector_config, dict) else None
+            if kv_port is not None:
+                base_port = int(os.path.expandvars(str(kv_port))) - KV_TRANSFER_PORT_OFFSET
         if base_port is None:
             return None
         sender_host = self._resolve_sender_host_from_config(extra)
@@ -421,8 +482,10 @@ class StageEngineCoreClientBase(StageClientBase):
         """Set engine outputs (called by orchestrator)."""
         self.engine_outputs = engine_outputs
 
+    @staticmethod
     def process_engine_inputs(
-        self,
+        metadata: StageMetadata,
+        vllm_config: VllmConfig,
         source_outputs: list[Any],
         prompt: Any = None,
         streaming_context: Any | None = None,
@@ -432,21 +495,25 @@ class StageEngineCoreClientBase(StageClientBase):
         Transition planning is expressed in terms of the upstream outputs
         and the original prompt.
         """
-        if self.custom_process_input_func is not None:
-            return self._call_custom_process_input(source_outputs, prompt, streaming_context)
+        if metadata.custom_process_input_func is not None:
+            return StageEngineCoreClientBase._call_custom_process_input(
+                metadata, vllm_config, source_outputs, prompt, streaming_context
+            )
 
-        if not self.engine_input_source:
-            raise ValueError(f"engine_input_source empty for stage {self.stage_id}")
-        return _default_process_engine_inputs(source_outputs, prompt, self.requires_multimodal_data)
+        if not metadata.engine_input_source:
+            raise ValueError(f"engine_input_source empty for stage {metadata.stage_id}")
+        return _default_process_engine_inputs(source_outputs, prompt, metadata.requires_multimodal_data)
 
+    @staticmethod
     def _call_custom_process_input(
-        self,
+        metadata: StageMetadata,
+        vllm_config: VllmConfig,
         source_outputs: list[Any],
         prompt: Any,
         streaming_context: Any | None,
     ) -> list[OmniTokensPrompt]:
         """Call a stage input processor with its explicitly requested context."""
-        processor = self.custom_process_input_func
+        processor = metadata.custom_process_input_func
         assert processor is not None
         signature = inspect.signature(processor)
         extra_kwargs: dict[str, Any] = {}
@@ -454,14 +521,14 @@ class StageEngineCoreClientBase(StageClientBase):
             # Let a processor size the next stage's prompt from that
             # stage's model config (e.g. a talker whose engine positions
             # must cover a speaker-prompt prefill).
-            extra_kwargs["next_stage_hf_config"] = self._stage_hf_config
+            extra_kwargs["next_stage_hf_config"] = vllm_config.model_config.hf_config
         target_model_config = signature.parameters.get("target_model_config")
         if target_model_config is not None:
             # The JoyAI bridge needs the Talker tokenizer and model config
             # to calculate the exact prompt length.
             if target_model_config.kind is not inspect.Parameter.KEYWORD_ONLY:
                 raise TypeError("target_model_config must be a keyword-only parameter")
-            extra_kwargs["target_model_config"] = self.vllm_config.model_config
+            extra_kwargs["target_model_config"] = vllm_config.model_config
         # Match the context parameter by name, including the
         # underscore-prefixed spelling some processors use (e.g.
         # MiniCPM-o's ``llm2tts(..., _streaming_context)``), so bridge
@@ -470,16 +537,22 @@ class StageEngineCoreClientBase(StageClientBase):
             return processor(
                 source_outputs,
                 prompt,
-                self.requires_multimodal_data,
+                metadata.requires_multimodal_data,
                 streaming_context,
                 **extra_kwargs,
             )
         return processor(
             source_outputs,
             prompt,
-            self.requires_multimodal_data,
+            metadata.requires_multimodal_data,
             **extra_kwargs,
         )
+
+    async def append_text_async(self, update: TextInputUpdate) -> None:
+        """Append through the existing FIFO EngineCore utility channel."""
+        result = await cast(AsyncMPClient, self).call_utility_async("omni_append_text", update)
+        if result.get("error"):
+            raise OmniClientError(str(result["error"]))
 
     async def collective_rpc_async(
         self,

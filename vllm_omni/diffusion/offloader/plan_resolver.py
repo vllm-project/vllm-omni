@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import cache
+from operator import attrgetter
 from typing import TYPE_CHECKING
 
 from torch import nn
@@ -27,8 +28,9 @@ from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
 from .block_discovery import get_blocks_from_dit
 from .component_utils import get_encoder_block_groups, validate_on_demand_component
 from .config import DIT_COMPONENT, TEXT_ENCODER_COMPONENT, OffloadStrategy
-from .module_collector import ModuleDiscovery, PipelineModules
+from .module_collector import ModuleDiscovery
 from .offload_plan import OffloadPlan, get_offload_plan
+from .tensor_utils import OffloadTensorInventory
 
 if TYPE_CHECKING:
     from .base import OffloadConfig
@@ -76,6 +78,9 @@ class ResolvedComponent:
     selected: bool
     stacks: tuple[BlockStack, ...] = ()
     on_demand: bool = False
+    # Submodules of a DiT that are large enough to own their residency instead
+    # of staying resident with the rest of its non-block state.
+    children: tuple[ResolvedComponent, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -86,11 +91,8 @@ class ResolvedOffloadPlan:
     encoders: tuple[ResolvedComponent, ...]
     vaes: tuple[ResolvedComponent, ...]
     residents: tuple[ResolvedComponent, ...]
-    # Raw discovery output and the model declaration remain reachable for the
-    # loader-owned mmap path and for DLO's nested-submodule staging, which
-    # still interpret topology themselves.
-    modules: PipelineModules
-    declaration: OffloadPlan | None = None
+    tensor_inventory: OffloadTensorInventory = OffloadTensorInventory()
+    retain_resident_storage: bool = False
     # Ordinary layerwise offload turns a legacy selection it cannot serve into
     # a complete no-op, placement included. Distributed layerwise offload warns
     # and keeps preparing its other components instead, so this stays scoped to
@@ -100,6 +102,22 @@ class ResolvedOffloadPlan:
     @property
     def components(self) -> tuple[ResolvedComponent, ...]:
         return self.dits + self.encoders + self.vaes + self.residents
+
+
+# A DiT submodule this large owns its residency even when no plan declares it.
+_NESTED_OFFLOAD_THRESHOLD_MB = 1024
+_NESTED_BLOCK_ATTRS = ("layers", "blocks", "h", "model.layers")
+
+
+@cache
+def _warn_nested_block_scan(module_class: str, attr: str) -> None:
+    """Warn once per class that a nested block list was found by guessing."""
+    logger.warning(
+        "%s block list was discovered as %r by scanning well-known attribute names. "
+        "Declare it in OffloadPlan.offload_submodules; the attribute scan is deprecated.",
+        module_class,
+        attr,
+    )
 
 
 @cache
@@ -117,6 +135,83 @@ def _warn_legacy_discovery(pipeline_class: str) -> None:
     )
 
 
+def _nested_block_stack(module: nn.Module, declared_attr: str | None) -> BlockStack | None:
+    """Resolve one DiT submodule's own block ring, if it has one."""
+    candidates = (declared_attr,) if declared_attr is not None else _NESTED_BLOCK_ATTRS
+    for attr in candidates:
+        try:
+            blocks = attrgetter(attr)(module)
+        except AttributeError:
+            continue
+        if isinstance(blocks, nn.ModuleList) and len(blocks) > 1:
+            if declared_attr is None:
+                _warn_nested_block_scan(type(module).__name__, attr)
+            return BlockStack(attrs=(attr,), blocks=tuple(blocks))
+    if declared_attr is not None:
+        logger.warning(
+            "OffloadPlan declared block attr %r for submodule %s but it is not a streamable block list",
+            declared_attr,
+            type(module).__name__,
+        )
+    return None
+
+
+def _resolve_dit_children(
+    dit_module: nn.Module,
+    dit_path: str,
+    stack: BlockStack,
+    declaration: OffloadPlan | None,
+    dit_module_ids: set[int],
+) -> tuple[ResolvedComponent, ...]:
+    """Resolve the DiT submodules that own their residency.
+
+    A submodule qualifies when the model declares it or when it is large enough
+    that keeping it resident would defeat streaming. Submodules that are
+    themselves discovered DiTs are left to their own component.
+    """
+    children: list[ResolvedComponent] = []
+    block_ids = {id(block) for block in stack.blocks}
+    for name, module in dit_module.named_children():
+        if name in stack.attrs:
+            continue
+        declared_attr = None if declaration is None else declaration.offload_submodules.get(name)
+        # A boundary wrapper may alias the parent's streamed blocks (for
+        # example MOSSImage.denoise_body). Those blocks already have an owner;
+        # another hook ring would replace their host masters with placeholders.
+        if declared_attr is None and any(id(child) in block_ids for child in module.modules()):
+            continue
+        if declared_attr is None and _module_size_mb(module) <= _NESTED_OFFLOAD_THRESHOLD_MB:
+            continue
+        path = f"{dit_path}.{name}"
+        if id(module) in dit_module_ids:
+            # Its own component owns this submodule; the parent must not place it.
+            children.append(ResolvedComponent(path=path, module=module, selected=False))
+            continue
+        nested_stack = _nested_block_stack(module, declared_attr)
+        if nested_stack is None:
+            # Without its own ring the submodule needs the pipeline lifecycle.
+            validate_on_demand_component(module, path)
+        children.append(
+            ResolvedComponent(
+                path=path,
+                module=module,
+                selected=True,
+                stacks=() if nested_stack is None else (nested_stack,),
+                on_demand=nested_stack is None,
+            )
+        )
+    return tuple(children)
+
+
+def _module_size_mb(module: nn.Module) -> float:
+    """Expected parameter bytes in MiB, including not-yet-loaded meta tensors.
+
+    Resolution precedes mmap materialization, so residency must depend on the
+    tensor metadata rather than whether the loader has allocated storage yet.
+    """
+    return sum(parameter.nelement() * parameter.element_size() for parameter in module.parameters()) / 1048576
+
+
 def _resolve_dit_stacks(
     module: nn.Module,
     path: str,
@@ -127,7 +222,11 @@ def _resolve_dit_stacks(
 ) -> tuple[BlockStack, ...]:
     """Resolve one DiT's streamed blocks and its device-resident head."""
     planned_attrs = None if declaration is None else declaration.block_attrs.get(path)
-    attrs, blocks = get_blocks_from_dit(module, planned_attrs)
+    attrs, blocks = get_blocks_from_dit(
+        module,
+        planned_attrs,
+        unwrap_cached_blocks=config.strategy is OffloadStrategy.SUBMODULE,
+    )
     if not blocks:
         if explicit:
             raise ValueError(f"Selected DiT {path!r} has no streamable layerwise-offload blocks")
@@ -138,7 +237,7 @@ def _resolve_dit_stacks(
         )
         return ()
 
-    distributed = config.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+    distributed = config.strategy in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE)
     resident_head = 0
     if (
         distributed
@@ -190,7 +289,9 @@ def _resolve_encoder_stacks(
         return ()
 
     group_size = 1
-    if config.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE and config.uses_allgather(TEXT_ENCODER_COMPONENT):
+    if config.strategy in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE) and config.uses_allgather(
+        TEXT_ENCODER_COMPONENT
+    ):
         group_size = config.dp_size
     if group_size > 1 and path not in declaration.encoder_dlo_weight_replication:
         # Every rank must reject an unsafe group, including ranks whose local
@@ -219,7 +320,11 @@ def resolve_offload_plan(pipeline: nn.Module, config: OffloadConfig) -> Resolved
         _warn_legacy_discovery(f"{pipeline_class.__module__}.{pipeline_class.__qualname__}")
 
     explicit = config.components is not None
-    layerwise = config.strategy in (OffloadStrategy.LAYER_WISE, OffloadStrategy.DISTRIBUTED_LAYER_WISE)
+    layerwise = config.strategy in (
+        OffloadStrategy.LAYER_WISE,
+        OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+        OffloadStrategy.SUBMODULE,
+    )
     dit_selected = config.offloads(DIT_COMPONENT)
 
     if explicit:
@@ -237,7 +342,10 @@ def resolve_offload_plan(pipeline: nn.Module, config: OffloadConfig) -> Resolved
         ):
             raise ValueError("No text encoder modules found for selected text_encoder offload")
 
-    if config.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE and config.dlo_resident_layers:
+    if (
+        config.strategy in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE)
+        and config.dlo_resident_layers
+    ):
         resident_paths = frozenset() if declaration is None else declaration.resident_dit_paths
         if not resident_paths.intersection(modules.dit_names):
             message = (
@@ -253,11 +361,25 @@ def resolve_offload_plan(pipeline: nn.Module, config: OffloadConfig) -> Resolved
     vaes: list[ResolvedComponent] = []
     residents: list[ResolvedComponent] = []
 
+    dit_module_ids = {id(module) for module in modules.dits}
     for path, module in zip(modules.dit_names, modules.dits):
         stacks: tuple[BlockStack, ...] = ()
+        children: tuple[ResolvedComponent, ...] = ()
         if dit_selected and layerwise:
             stacks = _resolve_dit_stacks(module, path, declaration, config, explicit=explicit)
-        dits.append(ResolvedComponent(path=path, module=module, selected=dit_selected, stacks=stacks))
+            # Only distributed layerwise offload streams or stages submodules;
+            # the ordinary backend keeps all non-block state resident.
+            if stacks and config.strategy in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE):
+                children = _resolve_dit_children(module, path, stacks[0], declaration, dit_module_ids)
+        dits.append(
+            ResolvedComponent(
+                path=path,
+                module=module,
+                selected=dit_selected,
+                stacks=stacks,
+                children=children,
+            )
+        )
 
     for path, module in zip(modules.encoder_names, modules.encoders):
         selected = config.should_offload_encoder(path, declaration)
@@ -302,13 +424,44 @@ def resolve_offload_plan(pipeline: nn.Module, config: OffloadConfig) -> Resolved
     for path, module in zip(modules.resident_names, modules.resident_modules):
         residents.append(ResolvedComponent(path=path, module=module, selected=False))
 
+    independent: frozenset[str] = frozenset()
+    if declaration is not None:
+        independent = declaration.independently_managed_submodules
+    if independent:
+        if (
+            config.strategy is not OffloadStrategy.DISTRIBUTED_LAYER_WISE
+            or config.uses_allgather(DIT_COMPONENT)
+            or config.use_hsdp
+        ):
+            raise ValueError("Independent roots require rank-local DLO, no HSDP")
+        selected_dits = [component.path for component in dits if component.selected]
+        block_ids: set[int] = set()
+        pending = list(dits)
+        while pending:
+            component = pending.pop()
+            pending.extend(component.children)
+            for stack in component.stacks:
+                block_ids.update(map(id, stack.blocks))
+        for path in independent:
+            if not any(path.startswith(parent + ".") for parent in selected_dits):
+                raise ValueError(f"Independent root outside selected DiT: {path!r}")
+            try:
+                root = pipeline.get_submodule(path)
+            except AttributeError as exc:
+                raise ValueError(f"Independent root not found: {path!r}") from exc
+            if any(id(child) in block_ids for child in root.modules()):
+                raise ValueError("A whole block cannot be independently managed")
+    inventory = OffloadTensorInventory.resolve(pipeline, independent)
+    retain = declaration is not None and declaration.retain_resident_storage
+    if retain and (not independent or config.dlo_resident_layers <= 0):
+        raise ValueError("Retained cores need CPU staging and positive residency")
     resolved = ResolvedOffloadPlan(
         dits=tuple(dits),
         encoders=tuple(encoders),
         vaes=tuple(vaes),
         residents=tuple(residents),
-        modules=modules,
-        declaration=declaration,
+        tensor_inventory=inventory,
+        retain_resident_storage=retain,
         skip_reason=(
             "No DiT/transformer modules found for selected DiT layerwise offload"
             if config.strategy is OffloadStrategy.LAYER_WISE and dit_selected and not dits
@@ -320,9 +473,18 @@ def resolve_offload_plan(pipeline: nn.Module, config: OffloadConfig) -> Resolved
 
 
 def _validate_unique_ownership(resolved: ResolvedOffloadPlan) -> None:
-    """Reject topologies where two components would hook the same blocks."""
+    """Reject overlapping whole-module placement and block ownership."""
+    component_placement_paths = {component.path for component in resolved.encoders + resolved.vaes + resolved.residents}
+    component_placement_paths.update(component.path for component in resolved.dits if not component.selected)
     owner_by_block: dict[int, str] = {}
-    for component in resolved.components:
+    pending = list(reversed(resolved.components))
+    while pending:
+        component = pending.pop()
+        pending.extend(reversed(component.children))
+        if (
+            component.path in component_placement_paths or (component.selected and not component.stacks)
+        ) and resolved.tensor_inventory.contains_independent(component.module):
+            raise ValueError(f"Independent roots conflict with whole-module placement of {component.path!r}")
         for block in (block for stack in component.stacks for block in stack.blocks):
             owner = owner_by_block.setdefault(id(block), component.path)
             if owner != component.path:

@@ -18,6 +18,12 @@ Validated on:
   50 steps, text-encoder TP2, and DiT USP2
 - Common sampling settings: `flow_shift=12`, `seed=1101`
 
+The commands and measurements below describe this pinned revision. Newer
+versions have changed the scope of `--quantization fp8`; see
+[Online FP8 quantization](MiniMax-H3.md#online-fp8-quantization) for the current
+component selection and offload support. Re-qualify memory, output, and latency
+on GB10 before comparing results across revisions.
+
 ## Capacity requirements
 
 | Resource | DGX Spark (GB10) |
@@ -42,8 +48,10 @@ math relative to the RTX and datacenter recipes:
 - **Do not use `--enable-cpu-offload`.** Moving weights from "VRAM" to "host RAM"
   frees nothing here.
 - **`--quantization fp8` is mandatory.** A BF16 partition is 135 GiB and does not
-  fit in 121 GiB. Online FP8 quantizes the DiT only (62 GiB to ~31 GiB); the
-  Qwen3-VL text encoder and both VAEs stay BF16.
+  fit in 121 GiB. At the validated revision, online FP8 quantizes the DiT only
+  (62 GiB to ~31 GiB); the Qwen3-VL text encoder and both VAEs stay BF16.
+  Current versions also quantize eligible text-decoder linears by default, so
+  the same flag does not imply the same quantization scope across revisions.
 
 With ~97.7 GiB of the pool held by the allocator at peak, T2VA leaves roughly
 23 GiB of headroom for the OS, page cache, and any other process on the box.
@@ -61,13 +69,15 @@ Treat this platform as strictly single-tenant for Ref2VA. There is no room for a
 second process, and adding reference images, reference videos, or a larger output
 shape will run into the OOM killer.
 
-## Single-host deployment
-
-### One GB10: 960x576, 8 seconds
+## One GB10: 960x576, 8 seconds
 
 ```bash
+CUDA_VISIBLE_DEVICES=0 \
+FLASHINFER_DISABLE_VERSION_CHECK=1 \
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
+VLLM_OMNI_VIDEO_SYNC_TIMEOUT=7200 \
 vllm serve /path/to/MiniMax-H3/FL2VA \
-  --omni --trust-remote-code \
+  --omni --trust-remote-code --host 0.0.0.0 --port 8000 \
   --init-timeout 3600 \
   --num-gpus 1 --tensor-parallel-size 1 --text-encoder-tp-size 1 \
   --usp 1 --ring 1 --vae-patch-parallel-size 1 \
@@ -120,14 +130,18 @@ ffprobe -v error -show_entries \
 Both requests return `200 OK` with an MP4 body: H.264 video at the requested
 geometry plus a 32 kHz stereo AAC track.
 
-### One GB10: Ref2VA, 960x576, 8 seconds
+## One GB10: Ref2VA, 960x576, 8 seconds
 
 `FL2VA` and `Ref2VA` are separate 135 GiB partitions and only one fits at a time.
 Stop the FL2VA server before starting this one.
 
 ```bash
+CUDA_VISIBLE_DEVICES=0 \
+FLASHINFER_DISABLE_VERSION_CHECK=1 \
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
+VLLM_OMNI_VIDEO_SYNC_TIMEOUT=14400 \
 vllm serve /path/to/MiniMax-H3/Ref2VA \
-  --omni --trust-remote-code \
+  --omni --trust-remote-code --host 0.0.0.0 --port 8000 \
   --init-timeout 3600 \
   --num-gpus 1 --tensor-parallel-size 1 --text-encoder-tp-size 1 \
   --usp 1 --ring 1 --vae-patch-parallel-size 1 \
@@ -135,6 +149,9 @@ vllm serve /path/to/MiniMax-H3/Ref2VA \
   --quantization fp8 --enforce-eager \
   --diffusion-attention-backend CUDNN_ATTN
 ```
+
+The 7200 s timeout used for T2VA is too short here: a 50-step Ref2VA request
+takes over an hour on this platform. Use 14400 s.
 
 Unlike `t2va`, `ref2va` defaults to a 16:9 output ratio, so `aspect_ratio` can be
 omitted when `width` and `height` are supplied.
@@ -262,6 +279,10 @@ Ref2VA text encode converged downward across the four runs (10.94 s, 9.66 s,
 8.52 s, 8.43 s) as first-touch costs fell away; treat ~8.5 s as steady state.
 VAE decode was stable at 67.9-69.8 s throughout.
 
+Set `VLLM_OMNI_VIDEO_SYNC_TIMEOUT` well above the expected request time — the
+default 1800 s is shorter than a 50-step run on this platform, and 7200 s is
+shorter than a 50-step Ref2VA run.
+
 ## Known limitations
 
 - With one GPU there is no Ulysses, ring, TP, or VAE patch parallelism. Pass
@@ -284,5 +305,8 @@ VAE decode was stable at 67.9-69.8 s throughout.
 - Ref2VA requires a vLLM-Omni build newer than `v0.26.0`. See the version note
   under **Validated on**: FP8 weight loading and image-only Ref2VA are both
   broken on `release/v0.26.0`. The suggested version is `v0.26.1`.
-- Keep offload disabled on this unified-memory deployment. General FP8
-  compatibility is documented in the [model guide](MiniMax-H3.md#online-fp8-quantization).
+- At the validated revision, online FP8 with layerwise offload produced a weight
+  stride the Cutlass FP8 kernel rejected. Current H3 supports online FP8 with
+  layerwise offload and both DLO transfer paths; see the linked FP8 section
+  above. This does not change the GB10 capacity guidance: offload uses the same
+  unified-memory pool and is not enabled in this recipe.
