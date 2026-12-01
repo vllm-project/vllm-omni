@@ -619,17 +619,24 @@ def test_grouped_block_table_worker_rotation():
 
 def test_rejection_before_state_mutation():
     """Verify rejection before any state mutation when compaction plan is unsupported or fails."""
+    prompt_ids = list(range(80))
+    prompt_len = len(prompt_ids)
     session = SimpleNamespace(
         request_id="req-unsupported",
-        prompt_token_ids=[1, 2, 3, 4],
-        _all_token_ids=[1, 2, 3, 4],
-        num_prompt_tokens=4,
-        num_computed_tokens=4,
+        prompt_token_ids=list(prompt_ids),
+        _all_token_ids=list(prompt_ids),
+        num_prompt_tokens=prompt_len,
+        num_computed_tokens=prompt_len,
     )
+    calls: list[tuple[str, int, int]] = []
 
-    class _MockFailingDuplexManager:
+    class _MockFailingDuplexManager(MiniCPMO45DuplexWindowManager):
+        def __init__(self) -> None:
+            pass
+
         def compact_request_blocks(self, request_id: str, *, sink_blocks: int, num_blocks: int) -> int:
-            return 0  # Rejection: cannot compact
+            calls.append((request_id, sink_blocks, num_blocks))
+            return 0
 
     scheduler = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=BLOCK_SIZE),
@@ -639,16 +646,17 @@ def test_rejection_before_state_mutation():
         ),
     )
     update = SimpleNamespace(
-        prompt_token_ids=[5],
+        prompt_token_ids=list(range(prompt_len, prompt_len + 8)),
         model_intermediate_buffer={
             "duplex": {
                 "data_plane": True,
                 "runtime_config": {
-                    "duplex_first_append_context_tokens": 16,
+                    "duplex_first_append_context_tokens": 18,
+                    "duplex_window_prefix_tokens": 16,
                     "duplex_window_config": {
                         "sliding_window_mode": "basic",
-                        "basic_window_high_tokens": 20,
-                        "basic_window_low_tokens": 16,
+                        "basic_window_high_tokens": 64,
+                        "basic_window_low_tokens": 48,
                     },
                 },
             }
@@ -657,11 +665,12 @@ def test_rejection_before_state_mutation():
 
     result = MiniCPMO45SchedulerWindowPolicy.apply_session_window(scheduler, session, update)
     assert result is None
+    assert calls == [("req-unsupported", 2, 3)]
     # Verify zero state mutation: token sequences and counters are untouched!
-    assert session.prompt_token_ids == [1, 2, 3, 4]
-    assert session._all_token_ids == [1, 2, 3, 4]
-    assert session.num_prompt_tokens == 4
-    assert session.num_computed_tokens == 4
+    assert session.prompt_token_ids == prompt_ids
+    assert session._all_token_ids == prompt_ids
+    assert session.num_prompt_tokens == prompt_len
+    assert session.num_computed_tokens == prompt_len
     assert "stage0_reanchor" not in update.model_intermediate_buffer["duplex"]
 
 
