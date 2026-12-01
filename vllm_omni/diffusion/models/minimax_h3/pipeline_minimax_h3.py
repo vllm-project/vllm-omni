@@ -4658,7 +4658,6 @@ class MiniMaxH3Pipeline(
             "sampler": context.get("sampler", "euler"),
         }
 
-    @torch.no_grad()
     def _record_component_quantization(
         self, component: str, quant_config: QuantizationConfig | None
     ) -> QuantizationConfig | None:
@@ -4682,6 +4681,7 @@ class MiniMaxH3Pipeline(
                 facts["video_vae_decoder"] = "nvfp4"
         return facts
 
+    @torch.no_grad()
     def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
         if len(request.prompts) != 1:
             raise OmniClientError("MiniMax H3 supports one request at a time")
