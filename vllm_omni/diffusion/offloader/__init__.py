@@ -18,6 +18,7 @@ from .distributed_layerwise_backend import (
     remove_distributed_block_hook,
 )
 from .layerwise_backend import LayerWiseOffloadBackend
+from .layerwise_kv_offloader import LayerwiseKVOffloader, LayerwiseKVOffloadStats
 from .module_residency import BoundedAllocatorCache, PinnedModuleStager
 from .offload_plan import OffloadPlan, get_offload_plan
 from .plan_resolver import (
@@ -55,6 +56,8 @@ __all__ = [
     "resolve_offload_plan",
     "SupportsModelCpuOffload",
     "LayerWiseOffloadBackend",
+    "LayerwiseKVOffloader",
+    "LayerwiseKVOffloadStats",
     "DistributedLayerwiseOffloadBackend",
     "DistributedLayerwiseOffloadHook",
     "SubmoduleOffloadBackend",
