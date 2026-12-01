@@ -109,9 +109,8 @@ stages:
     237.3-237.8 and 543.3 ms). Measured by disabling each XPU change in turn,
     the wider norm (the 1152-channel stages) accounts for about 10 / 24 ms, the
     channels-first tail for 11 / 21 ms and the residual fusion for 6 / 15 ms.
-    The tail's conversion briefly holds the incoming activation in both
-    layouts. That raises peak memory by one full-resolution 288-channel
-    activation (576 MiB at 1024x1024, 1296 MiB at 1536x1536), to about the
+    Running the tail channels-first raises peak memory by one full-resolution
+    288-channel activation (576 MiB at 1024x1024, 1296 MiB at 1536x1536), to the
     `lossless` peak. XPU users who chose `channels_last` for its lower peak
     memory (about 20% below `lossless` before this change) no longer get that
     advantage for Qwen-Image-2.1. Both XPU changes are off under multi-GPU
