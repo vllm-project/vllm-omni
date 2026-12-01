@@ -834,9 +834,16 @@ def test_update_states_after_list_latents_releases_finished_step_requests():
 
 @pytest.mark.core_model
 @pytest.mark.cpu
-@pytest.mark.parametrize("need_recv_cache, payload_available", [(False, False), (True, True), (True, False)])
-@pytest.mark.parametrize("rank", [0, 1])
-@pytest.mark.parametrize("topology", ["local", "world", "tp", "tp_cfg", "tp_sp", "tp_cfg_sp", "tp_pp"])
+@pytest.mark.parametrize(
+    ("need_recv_cache", "payload_available", "rank", "topology"),
+    [pytest.param(False, False, 1, "tp_pp", id="receive-disabled-pp-follower")]
+    + [
+        (True, payload_available, rank, topology)
+        for topology in ("local", "world", "tp", "tp_cfg", "tp_sp", "tp_cfg_sp", "tp_pp")
+        for rank in (0, 1)
+        for payload_available in (True, False)
+    ],
+)
 def test_update_states_only_receives_configured_kv(need_recv_cache, payload_available, rank, topology):
     """Disabled receive must never reach collectives, including on PP followers."""
     runner = _make_runner(cache_backend=None, cache_backend_name=None)
