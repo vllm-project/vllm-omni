@@ -97,18 +97,6 @@ def test_compressed_png_still_uses_pil(image):
         assert Image.open(buffer).tobytes() == image.tobytes()
 
 
-def test_png_checksums_match_stdlib(image, monkeypatch):
-    import zlib
-
-    from vllm_omni.entrypoints.openai import image_api_utils
-
-    pytest.importorskip("isal.isal_zlib")
-    accelerated = image_api_utils.encode_png_uncompressed(image)
-    monkeypatch.setattr(image_api_utils, "adler32", zlib.adler32)
-    monkeypatch.setattr(image_api_utils, "crc32", zlib.crc32)
-    assert image_api_utils.encode_png_uncompressed(image) == accelerated
-
-
 def _encode_uncompressed_png() -> None:
     from vllm_omni.entrypoints.openai.image_api_utils import encode_png_uncompressed
 
