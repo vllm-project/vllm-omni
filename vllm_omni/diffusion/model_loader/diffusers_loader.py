@@ -1219,10 +1219,11 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 module_device = next(module.parameters(), None)
                 if module_device is not None:
                     module_device = module_device.device
-                needs_device_move = module_device != target_device
+                postprocess_device = getattr(module, "_quant_weight_postprocess_device", target_device)
+                needs_device_move = module_device != postprocess_device
 
                 if needs_device_move:
-                    module.to(target_device)
+                    module.to(postprocess_device)
 
                 quant_method.process_weights_after_loading(module)
 

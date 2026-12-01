@@ -648,10 +648,11 @@ class PixelUMMDecoder(nn.Module):
         if self.serialized_fp8:
             for module in self.decoder.modules():
                 method = getattr(module, "quant_method", None)
-                if isinstance(method, Fp8LinearMethod) and not isinstance(
-                    method.fp8_linear, Fp8BlockScaledMMLinearKernel
-                ):
+                if not isinstance(method, Fp8LinearMethod):
+                    continue
+                if not isinstance(method.fp8_linear, Fp8BlockScaledMMLinearKernel):
                     raise ValueError(f"PixelUMM requires block-FP8 compute, got {type(method.fp8_linear).__name__}")
+                module._quant_weight_postprocess_device = self.device
         self.temporal_window_latents = temporal_window_latents
         self.temporal_overlap_latents = temporal_overlap_latents
         self.tail_hold_latents = tail_hold_latents

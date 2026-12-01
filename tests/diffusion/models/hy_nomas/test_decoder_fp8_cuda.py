@@ -34,8 +34,11 @@ def runtime_config(tmp_path):
 
 @hardware_test(res={"cuda": ["H100", "H200", "B200"]}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="requires CUDA block-scaled FP8")
+@pytest.mark.parametrize("load_device", ["cuda", "cpu"], ids=["resident", "cpu-offload"])
 @torch.inference_mode()
-def test_mixed_decoder_stacking_and_fp8_execution(tmp_path, runtime_config, single_rank_parallel):
+def test_mixed_decoder_stacking_and_fp8_execution(
+    tmp_path, runtime_config, single_rank_parallel, monkeypatch, load_device
+):
     device = torch.device("cuda", 0)
     config = dict(hidden_size=512, intermediate_size=1024, num_layers=1, num_heads=4, num_kv_heads=1, head_dim=128)
     reference = build_decoder(config, device)
@@ -87,8 +90,17 @@ def test_mixed_decoder_stacking_and_fp8_execution(tmp_path, runtime_config, sing
         layer.mlp.gate_up_proj.weight_scale_inv.cpu(),
         torch.cat([source[f"decoder.layers.0.mlp.{part}_proj.fp8_scale"] for part in ("gate", "up")]),
     )
+    quant_method = layer.attn.q_proj.quant_method
+    original_postprocess = quant_method.process_weights_after_loading
+
+    def check_postprocess_device(module):
+        assert module.weight.device == device
+        original_postprocess(module)
+
+    monkeypatch.setattr(quant_method, "process_weights_after_loading", check_postprocess_device)
     loader = DiffusersPipelineLoader(LoadConfig(), runtime_config)
-    loader._process_weights_after_loading(decoder, device)
+    loader._process_weights_after_loading(decoder, device if load_device == "cuda" else torch.device("cpu"))
+    assert layer.attn.q_proj.weight.device == device
     x = torch.randn((1, 128, 512), generator=rng).to(device, dtype=torch.bfloat16)
     actual_q, _ = layer.attn.q_proj(x)
     expected_q = torch.nn.functional.linear(x, q)
