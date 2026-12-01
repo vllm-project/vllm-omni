@@ -886,7 +886,6 @@ class HunYuanRotary2DEmbedder:
         q = self.rope(q.to(torch.float32), cos, sin)
         k = self.rope(k.to(torch.float32), cos, sin)
 
-        # The attention layer chooses the rounding point for image Q/K.
         q = q.reshape(hidden_states.shape[0], self.num_heads * self.head_dim)
         k = k.reshape(hidden_states.shape[0], self.num_kv_heads * self.head_dim)
         hidden_states = hidden_states.reshape(hidden_states_shape)
@@ -957,8 +956,6 @@ class ImageKVCacheManager(nn.Module):
             num_kv_heads=self.num_kv_heads,
             prefix=f"{prefix}.attn" if prefix else "",
             paged_kv_cache_role="primary",
-            # Denoising runs under bfloat16 autocast and image attention
-            # receives bfloat16 K, independent of the weight-loading dtype.
             paged_kv_cache_dtype=torch.bfloat16,
         )
         # The dense image attention path always sends a 4D mask together with full_attn_spans.
@@ -1924,7 +1921,6 @@ class HunYuanAttention(nn.Module):
             cache_kwargs = {"cache_position": position_ids}
             key_states, value_states = past_key_value.update(key_states, value_states, self.layer_id, cache_kwargs)
         is_image = kwargs.get("mode", "gen_text") == "gen_image"
-        # The reference keeps rotated Q/K in FP32 through RMSNorm.
         fp32_image_qk_norm = (
             is_image
             and self.use_qk_norm
