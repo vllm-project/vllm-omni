@@ -99,7 +99,7 @@ uv pip install -e '.[fa4]'
 
 On AMD ROCm, install without the `[fa4]` extra (FA4 is CUDA-only) and use
 `--diffusion-attention-backend FLASH_ATTN`; see
-[AMD ROCm (gfx942 / gfx950)](#amd-rocm-gfx942--gfx950).
+[AMD ROCm (gfx942 / gfx950)](MiniMax-H3-ROCm.md).
 
 `ffmpeg` and `ffprobe` must be available on `PATH`. They are used for
 reference-video preparation and MP4 output.
