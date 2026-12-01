@@ -262,7 +262,7 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    from tests.helpers.runtime import assign_ephemeral_master_port
+    from tests.helpers.runtime import get_open_port
     from vllm_omni.diffusion.distributed.parallel_state import (
         destroy_distributed_environment,
         destroy_model_parallel,
@@ -272,7 +272,8 @@ if __name__ == "__main__":
 
     world = int(os.environ.get("WORLD_SIZE", 1))
     if world == 1:
-        assign_ephemeral_master_port()
+        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+        os.environ.setdefault("MASTER_PORT", str(get_open_port()))
     try:
         init_distributed_environment(
             world_size=world, rank=int(os.environ.get("RANK", 0)), local_rank=int(os.environ.get("LOCAL_RANK", 0))
