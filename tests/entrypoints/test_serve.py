@@ -164,6 +164,7 @@ def test_omni_rejects_untyped_watermark_config() -> None:
     with pytest.raises(TypeError, match="watermark_config must be a WatermarkConfig"):
         OmniBase("fake-model", watermark_config={"audio": {"algorithm": "audioseal"}})  # type: ignore[arg-type]
 
+
 def test_headless_replica_group_applies_and_restores_stage_runtime_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

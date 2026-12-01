@@ -24,7 +24,6 @@ connector imports this module.
 from __future__ import annotations
 
 import logging
-import types
 
 _log = logging.getLogger(__name__)
 

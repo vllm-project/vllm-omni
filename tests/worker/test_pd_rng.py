@@ -11,7 +11,6 @@ import pytest
 import torch
 from vllm import SamplingParams
 from vllm.distributed import parallel_state
-from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler, OmniARScheduler
@@ -274,9 +273,7 @@ def test_schedule_wrapper_transfers_rng_to_worker(monkeypatch, scheduler_cls):
     # Upstream schedule would produce BASE NewRequestData; exercise the actual
     # Omni schedule wrapper conversion via the NewRequestData.from_request
     # data path (v0.34 requires the explicit prefill_token_ids argument).
-    upstream = SimpleNamespace(
-        scheduled_new_reqs=[OmniNewRequestData.from_request(request, ([0],), [1, 2, 3])]
-    )
+    upstream = SimpleNamespace(scheduled_new_reqs=[OmniNewRequestData.from_request(request, ([0],), [1, 2, 3])])
     monkeypatch.setattr(scheduler_cls, "schedule", lambda self, throttle_prefills=False: upstream, raising=False)
     scheduler = scheduler_cls.__new__(scheduler_cls)
     scheduler.requests = {"req": request}

@@ -1071,8 +1071,9 @@ class TestPDYAMLConfig:
     def test_pd_yaml_loads(self):
         """The shipped HunyuanImage-3.0 PD deployment YAMLs should load cleanly
         and encode the two-hop PD topology (P --Mooncake--> D --SharedMemory--> DiT)."""
-        import yaml
         from pathlib import Path
+
+        import yaml
 
         base = Path(__file__).resolve().parents[2] / "vllm_omni" / "deploy"
 
