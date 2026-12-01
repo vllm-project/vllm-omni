@@ -48,7 +48,7 @@ from vllm_omni.diffusion.distributed.sp_sharding import sp_shard, sp_gather
 
 ### NPU symmetric-memory Ulysses
 
-On NPU, `--ulysses-a2a-permute` uses Python and Triton-Ascend to read peer
+On NPU, `--ulysses-a2a-backend copy_engine` uses Python and Triton-Ascend to read peer
 symmetric memory directly into the final attention layout. It requires
 TorchNPU's NPUSHMEM allocator and the native SHMEM runtime. The backend
 loads the runtime from the installed `cann-shmem` wheel, or from the loader
@@ -66,6 +66,32 @@ the process group.
 The NPU attention factory rejects Ulysses × AllGather-KV when this option is
 enabled: its Ulysses subgroup cannot use the runtime's WORLD-wide barriers.
 The same topology remains available through the standard communication path.
+
+### NPU chunked HCCL overlap
+
+`--ulysses-overlap-chunks N` splits the rank-local heads into `N` groups and
+overlaps each group's exchange with attention on the compute stream. On CUDA
+this rides the copy-engine transport described above. Ascend has no copy
+engines, so on NPU the same pipeline uses asynchronous HCCL
+`all_to_all_single` collectives on a side stream instead; it does **not** need
+the symmetric-memory transport or `cann-shmem`, and works with the default
+(`auto`/`nccl`) exchange.
+
+Ordering is asymmetric because the two directions have different primitives.
+Attention completion is propagated to the side stream with an `NPU Event`
+(events recorded on the compute stream are observed faithfully). An HCCL
+work submitted with `async_op=True` is not observed by a later stream event,
+so communication completion is taken from the returned `Work` objects with
+`wait()`, which blocks the host while the device stays busy on the next
+chunk's collective.
+
+The same exactness guard as the CUDA path applies: the first call for each
+attention kernel and shape runs both the overlapped and the standard exchange
+on every rank and keeps the overlap only if all ranks are bit-identical.
+Because HCCL charges a fixed cost (about 0.2 ms on one HCCS domain) per
+collective, chunking only pays when each chunk's per-peer slice is large
+enough; on NPU the path is skipped below 3 MiB per peer, which keeps small
+shapes on the standard exchange. CUDA-graph capture also disables it.
 
 ## Packed QKV exchanges
 
@@ -101,7 +127,7 @@ persistent workspace.
 
 Advanced UAA, unequal Q/K/V shapes (including GQA), gradients, and compressed
 gates retain their existing exchanges. An explicitly selected
-`--ulysses-a2a-permute` backend keeps precedence.
+`--ulysses-a2a-backend` keeps precedence.
 
 Benchmark with the flag off and on using the same model, precision, topology,
 sequence shape, concurrency, and warmup. Larger messages and staging copies can
