@@ -166,7 +166,7 @@ kernel and uses producer-validated Python padding metadata for dispatch without
 reading device scalars. Missing artifacts and unsupported calls retain public
 AITER behavior. This narrow path does not change the platform default or mark
 the entire ROCm backend as capability-verified. See the
-[MiniMax-H3 recipe](../../../recipes/MiniMaxAI/MiniMax-H3.md#experimental-mi350x-sp8-qkv-fusion-and-attention)
+[MiniMax-H3 recipe](gh-file:recipes/MiniMaxAI/MiniMax-H3.md#experimental-mi350x-sp8-qkv-fusion-and-attention)
 for build, enablement and validation limits.
 
 ### Prepared Ulysses QKV
@@ -185,7 +185,7 @@ materializes normalized local Q/K/V from the wire. It must never pass the raw
 projection values to such a path. The model can query
 `Attention.prepared_qkv_world_size()` before choosing its producer. The initial
 producer is the opt-in MiniMax-H3 SP8 BF16 norm/RoPE fusion described in the
-[MiniMax-H3 recipe](../../../recipes/MiniMaxAI/MiniMax-H3.md#experimental-mi350x-sp8-qkv-fusion-and-attention).
+[MiniMax-H3 recipe](gh-file:recipes/MiniMaxAI/MiniMax-H3.md#experimental-mi350x-sp8-qkv-fusion-and-attention).
 
 ## Adding or changing a backend
 
