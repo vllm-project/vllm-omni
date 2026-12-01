@@ -424,7 +424,7 @@ def test_tiles_replay_the_compiled_bucket_for_long_clips() -> None:
     torch.testing.assert_close(tiled, vae.decode(latents), atol=1e-4, rtol=0.0)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
 @torch.inference_mode()
 def test_batched_graph_reuses_a_larger_batch_without_mixing_outputs() -> None:
@@ -448,7 +448,7 @@ def test_batched_graph_reuses_a_larger_batch_without_mixing_outputs() -> None:
     assert list(wrapper._cache) == [(4, 8)]
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph capture requires CUDA")
 @torch.inference_mode()
 def test_compiled_decode_failure_falls_back_to_vae_decode(mocker) -> None:
@@ -471,7 +471,7 @@ def test_compiled_decode_failure_falls_back_to_vae_decode(mocker) -> None:
     assert (2, 8) in wrapper._cache
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph capture requires CUDA")
 @torch.inference_mode()
 def test_vae_capture_oom_releases_allocations_before_retry_and_eager_fallback(mocker) -> None:
@@ -557,7 +557,7 @@ def test_vae_decode_micro_batches_large_batches_by_frame_budget() -> None:
     torch.testing.assert_close(actual_long, expected_long, atol=1e-5, rtol=1e-5)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="torch.compile + CUDA graph capture requires CUDA")
 @torch.inference_mode()
 def test_compiled_warmup_clamps_batches_and_shares_pool_without_aliasing() -> None:

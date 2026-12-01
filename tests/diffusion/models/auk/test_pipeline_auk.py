@@ -853,6 +853,7 @@ class TestRequestParsing:
         assert model_cfg["auk_vae_max_batch_frames"] == 2560
         assert model_cfg["max_dit_graphs"] == 32
         assert model_cfg["auk_dit_loop_graph"] is True
+        assert model_cfg["auk_dit_max_batch_ref_frames"] == 32768
         assert model_cfg["auk_vae_warmup_batches"] == [1, 16]
         assert model_cfg["auk_dit_warmup_batches"] == [1, 64, 128]
 
@@ -898,6 +899,72 @@ class TestRequestParsing:
         assert len(outputs) == 2
         assert outputs[0].output.shape == (145 * HOP,)
         assert outputs[1].output.shape == (155 * HOP,)
+
+        # Compare batched padded decode against exact-length serial decode: interior samples
+        # agree closely while the trailing 480 samples (one upsampler lookahead frame) reflect
+        # right-edge replicate padding in the alias-free upsamplers (< 1e-3 on synthetic VAE).
+        pipeline.vae_decode = original_decode
+        serial1 = pipeline.forward(DiffusionRequestBatch([req1]))[0].output
+        serial2 = pipeline.forward(DiffusionRequestBatch([req2]))[0].output
+        torch.testing.assert_close(outputs[0].output[:-HOP], serial1[:-HOP], atol=1e-5, rtol=0)
+        torch.testing.assert_close(outputs[1].output[:-HOP], serial2[:-HOP], atol=1e-5, rtol=0)
+        torch.testing.assert_close(outputs[0].output[-HOP:], serial1[-HOP:], atol=1e-3, rtol=0)
+        torch.testing.assert_close(outputs[1].output[-HOP:], serial2[-HOP:], atol=1e-3, rtol=0)
+
+    def test_long_reference_outlier_splits_wave_without_padding_peers(self, build_pipeline, monkeypatch):
+        from vllm_omni.diffusion.models.auk import pipeline_auk
+
+        pipeline, _ = build_pipeline(model_config={"auk_dit_max_batch_ref_frames": 32768})
+        for bad in (0, -1, True, "32"):
+            with pytest.raises(ValueError, match="auk_dit_max_batch_ref_frames must be a positive integer"):
+                build_pipeline(model_config={"auk_dit_max_batch_ref_frames": bad})
+
+        # Mock reference encoding and sampler so the 10,000-frame outlier can be tested
+        # on CPU without allocating the large ConvPosEmbedding workspace.
+        def fake_encode(audio, *, sample=False, generator=None):
+            del sample, generator
+            frames = int(audio) if isinstance(audio, int) else 0
+            return torch.zeros(1, frames, pipeline.latent_dim)
+
+        monkeypatch.setattr(pipeline, "_encode_source", fake_encode)
+
+        recorded_shapes: list[tuple[int, int]] = []
+
+        def fake_sample_latents(dit, *, ref, gen_frames, **kwargs):
+            del dit, kwargs
+            recorded_shapes.append((ref.shape[0], ref.shape[1]))
+            return torch.zeros(ref.shape[0], gen_frames, pipeline.latent_dim)
+
+        monkeypatch.setattr(pipeline_auk, "sample_latents", fake_sample_latents)
+
+        # Put the 10,000-frame outlier first alongside 127 text-only / short-ref peers.
+        requests = [_batch(_prompt(audio=10000, knobs={"gen_seconds": 2.0}), seed=0, output_type="latent").requests[0]]
+        for idx in range(127):
+            ref_len = 0 if idx % 2 == 0 else 150
+            requests.append(
+                _batch(_prompt(audio=ref_len, knobs={"gen_seconds": 2.0}), seed=idx + 1, output_type="latent").requests[
+                    0
+                ]
+            )
+
+        outputs = pipeline.forward(DiffusionRequestBatch(requests))
+        assert len(outputs) == 128
+        # Short/text-only peers stay together in one wave padded only to 150;
+        # the 10,000-frame outlier runs isolated in its own singleton wave.
+        assert recorded_shapes == [(127, 150), (1, 10000)]
+
+        # When items share one Generator, wave splitting preserves request order.
+        recorded_shapes.clear()
+        shared_reqs = [
+            _batch(_prompt(audio=ref_len, knobs={"gen_seconds": 2.0}), seed=None, output_type="latent").requests[0]
+            for ref_len in (150, 20000, 150)
+        ]
+        for r in shared_reqs:
+            r.sampling_params.seed = None
+        shared_gen = torch.Generator().manual_seed(99)
+        monkeypatch.setattr(pipeline, "_resolve_generator", lambda _sp: shared_gen)
+        pipeline.forward(DiffusionRequestBatch(shared_reqs))
+        assert recorded_shapes == [(1, 150), (1, 20000), (1, 150)]
 
     def test_unseeded_multi_schedule_preserves_request_order_rng(self, build_pipeline):
         pipeline, _ = build_pipeline()

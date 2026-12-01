@@ -75,6 +75,9 @@ _WARMUP_TEXT_TOKENS = 96
 # small set of reference voices, so repeat requests skip the VAE encode.
 # ``model_config.auk_ref_cache_size`` overrides it; 0 disables the cache.
 _REF_CACHE_SIZE = 16
+# Cap B * max_ref_frames per DiT wave so a long-reference outlier cannot force
+# all peers to allocate an oversized ConvPosEmbedding unfold workspace.
+_DEFAULT_MAX_DIT_BATCH_REF_FRAMES = 32768
 # Decorrelates the VAE posterior draw from the initial latent for the same request seed.
 _VAE_SEED_OFFSET = 0x5EED_0A0C
 
@@ -188,6 +191,44 @@ def _pad_conditions(tensors: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Te
     return batch, mask
 
 
+def _split_wave_by_ref_budget(
+    items: list[_RequestCondition],
+    max_batch_ref_frames: int,
+) -> list[list[_RequestCondition]]:
+    """Split a schedule-compatible wave so ``B * max(ref_len) <= max_batch_ref_frames``.
+
+    Prevents a single long-reference outlier from forcing short or text-only peers
+    to allocate a multi-gigabyte ``ConvPosEmbedding`` unfold workspace during
+    reference padding. Reorders by ascending reference length unless items share
+    a ``torch.Generator``, preserving exact RNG consumption order when shared.
+    """
+    if len(items) <= 1:
+        return [items]
+    if len(items) * max(item.ref.shape[1] for item in items) <= max_batch_ref_frames:
+        return [items]
+
+    gen_ids = [id(item.generator) for item in items if item.generator is not None]
+    has_shared_gen = len(set(gen_ids)) < len(gen_ids)
+    ordered = items if has_shared_gen else sorted(items, key=lambda item: item.ref.shape[1])
+
+    sub_waves: list[list[_RequestCondition]] = []
+    current: list[_RequestCondition] = []
+    cur_max_ref = 0
+    for item in ordered:
+        ref_len = int(item.ref.shape[1])
+        next_max = max(cur_max_ref, ref_len)
+        if current and (len(current) + 1) * next_max > max_batch_ref_frames:
+            sub_waves.append(current)
+            current = [item]
+            cur_max_ref = ref_len
+        else:
+            current.append(item)
+            cur_max_ref = next_max
+    if current:
+        sub_waves.append(current)
+    return sub_waves
+
+
 class AuKPipeline(nn.Module, SupportAudioInput, SupportAudioOutput, SupportsComponentDiscovery):
     """Instruction-driven audio generation and editing with AuK.
 
@@ -238,6 +279,17 @@ class AuKPipeline(nn.Module, SupportAudioInput, SupportAudioOutput, SupportsComp
         if not isinstance(dit_loop_graph, bool):
             raise ValueError("AuK auk_dit_loop_graph must be a boolean")
         self._dit_loop_graph = dit_loop_graph
+        max_dit_batch_ref_frames = od_config.model_config.get(
+            "auk_dit_max_batch_ref_frames",
+            _DEFAULT_MAX_DIT_BATCH_REF_FRAMES,
+        )
+        if (
+            isinstance(max_dit_batch_ref_frames, bool)
+            or not isinstance(max_dit_batch_ref_frames, int)
+            or max_dit_batch_ref_frames < 1
+        ):
+            raise ValueError("AuK auk_dit_max_batch_ref_frames must be a positive integer")
+        self.max_dit_batch_ref_frames = max_dit_batch_ref_frames
         self.device = get_local_device()
         self.dtype = getattr(od_config, "dtype", None) or torch.bfloat16
 
@@ -754,67 +806,70 @@ class AuKPipeline(nn.Module, SupportAudioInput, SupportAudioOutput, SupportsComp
             _flush_group(group_key)
 
         outputs: dict[int, DiffusionOutput] = {}
-        for (nfe, cfg, sway, t_grid, target_bucket), items in waves:
-            text, c_mask = _pad_conditions([item.text for item in items])
-            if len(items) == 1:
-                ref = items[0].ref
-                ref_mask = torch.ones(ref.shape[:2], dtype=torch.bool, device=ref.device)
-                group_gen_frames = items[0].target_frames
-                noise_frames = None
-                x_mask = None
-            else:
-                ref, ref_mask = _pad_conditions([item.ref[0] for item in items])
-                group_gen_frames = target_bucket
-                noise_frames = [item.target_frames for item in items]
-                target_lens = torch.tensor(noise_frames, device=self.device)
-                x_mask = torch.arange(target_bucket, device=self.device)[None, :] < target_lens[:, None]
-            with self._dit_autocast():
-                latents = sample_latents(
-                    self.dit,
-                    text=text,
-                    c_mask=c_mask,
-                    ref=ref,
-                    ref_mask=ref_mask,
-                    gen_frames=group_gen_frames,
-                    x_mask=x_mask,
-                    noise_frames=noise_frames,
-                    nfe=nfe,
-                    cfg_strength=cfg,
-                    sway_sampling_coef=sway,
-                    t_grid=list(t_grid) if t_grid is not None else None,
-                    seed=None,
-                    latent_dim=self.latent_dim,
-                    device=self.device,
-                    dtype=torch.float32,
-                    generator=[item.generator for item in items] if len(items) > 1 else items[0].generator,
-                    sampler=self.cudagraph_wrapper,
-                ).float()
-            if not torch.isfinite(latents).all():
-                raise RuntimeError("AuK generated latents contain NaN or Inf.")
+        for (nfe, cfg, sway, t_grid, target_bucket), wave_items in waves:
+            for items in _split_wave_by_ref_budget(wave_items, self.max_dit_batch_ref_frames):
+                text, c_mask = _pad_conditions([item.text for item in items])
+                if len(items) == 1:
+                    ref = items[0].ref
+                    ref_mask = torch.ones(ref.shape[:2], dtype=torch.bool, device=ref.device)
+                    group_gen_frames = items[0].target_frames
+                    noise_frames = None
+                    x_mask = None
+                else:
+                    ref, ref_mask = _pad_conditions([item.ref[0] for item in items])
+                    group_gen_frames = target_bucket
+                    noise_frames = [item.target_frames for item in items]
+                    target_lens = torch.tensor(noise_frames, device=self.device)
+                    x_mask = torch.arange(target_bucket, device=self.device)[None, :] < target_lens[:, None]
+                with self._dit_autocast():
+                    latents = sample_latents(
+                        self.dit,
+                        text=text,
+                        c_mask=c_mask,
+                        ref=ref,
+                        ref_mask=ref_mask,
+                        gen_frames=group_gen_frames,
+                        x_mask=x_mask,
+                        noise_frames=noise_frames,
+                        nfe=nfe,
+                        cfg_strength=cfg,
+                        sway_sampling_coef=sway,
+                        t_grid=list(t_grid) if t_grid is not None else None,
+                        seed=None,
+                        latent_dim=self.latent_dim,
+                        device=self.device,
+                        dtype=torch.float32,
+                        generator=[item.generator for item in items] if len(items) > 1 else items[0].generator,
+                        sampler=self.cudagraph_wrapper,
+                    ).float()
+                if not torch.isfinite(latents).all():
+                    raise RuntimeError("AuK generated latents contain NaN or Inf.")
 
-            wav = None
-            if any(item.output_type != "latent" for item in items):
-                if x_mask is not None:
-                    # Fill padded positions with the normalized silence latent so the non-causal
-                    # decoder input convolution (conv_pre) does not bleed unmasked noise into the
-                    # trailing valid audio samples, matching exact-length decode and graph padding.
-                    pad = self.vae_decode.pad_for(latents.device)
-                    decode_latents = torch.where(x_mask.unsqueeze(-1), latents, pad)
-                else:
-                    decode_latents = latents
-                # Transfer the group once rather than copying each waveform separately.
-                wav = self.vae_decode(decode_latents).detach().to(device="cpu", dtype=torch.float32)
-                if not torch.isfinite(wav).all():
-                    raise RuntimeError("AuK generated audio contains NaN or Inf.")
-            cpu_latents = latents.detach().cpu() if any(item.output_type == "latent" for item in items) else None
-            for row, item in enumerate(items):
-                if item.output_type == "latent":
-                    assert cpu_latents is not None
-                    output = cpu_latents[row : row + 1, : item.target_frames]
-                else:
-                    assert wav is not None
-                    output = wav[row, : item.target_frames * self.hop_size].reshape(-1)
-                outputs[item.index] = DiffusionOutput(output=output)
+                wav = None
+                if any(item.output_type != "latent" for item in items):
+                    if x_mask is not None:
+                        # Fill padded positions with the normalized silence latent so the non-causal
+                        # decoder input convolution (conv_pre) sees silent frames matching graph padding.
+                        # Right-edge replicate padding inside the alias-free upsamplers still shifts the
+                        # trailing ~480 samples slightly vs exact-length serial decode (< 1e-3 amplitude,
+                        # well below the 0.39 log-mel resampling floor).
+                        pad = self.vae_decode.pad_for(latents.device)
+                        decode_latents = torch.where(x_mask.unsqueeze(-1), latents, pad)
+                    else:
+                        decode_latents = latents
+                    # Transfer the group once rather than copying each waveform separately.
+                    wav = self.vae_decode(decode_latents).detach().to(device="cpu", dtype=torch.float32)
+                    if not torch.isfinite(wav).all():
+                        raise RuntimeError("AuK generated audio contains NaN or Inf.")
+                cpu_latents = latents.detach().cpu() if any(item.output_type == "latent" for item in items) else None
+                for row, item in enumerate(items):
+                    if item.output_type == "latent":
+                        assert cpu_latents is not None
+                        output = cpu_latents[row : row + 1, : item.target_frames]
+                    else:
+                        assert wav is not None
+                        output = wav[row, : item.target_frames * self.hop_size].reshape(-1)
+                    outputs[item.index] = DiffusionOutput(output=output)
         return [outputs[index] for index in range(req.num_reqs)]
 
 

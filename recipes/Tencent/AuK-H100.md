@@ -111,7 +111,9 @@ For concurrent requests on an 80GB GPU, `vllm_omni/deploy/auk.yaml` configures
 both stages with `max_num_seqs: 128`, enables whole-loop DiT CUDA graphs via
 `auk_dit_loop_graph: true`, warms key DiT/VAE batch tiers
 (`auk_dit_warmup_batches: [1, 64, 128]`, `auk_vae_warmup_batches: [1, 16]`),
-and caps VAE decode micro-batches (`auk_vae_max_batch_frames: 2560`). Stage 1
+bounds padded reference frames per DiT wave (`auk_dit_max_batch_ref_frames: 32768`,
+isolating long-reference outliers before padding), and caps VAE decode micro-batches
+(`auk_vae_max_batch_frames: 2560`). Stage 1
 leaves `request_batch_max_wait_ms` at the default (`0.0`), so lone `c=1`
 requests start immediately without an idle-queue admission wait while
 concurrent requests queued during active Stage-1 passes still batch

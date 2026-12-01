@@ -326,7 +326,7 @@ def test_retire_graph_generation_preserves_uncapturable_and_advances_generation(
     assert wrapper._oom_loop_failed_gen[oom_key] < wrapper._cache_generation
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
 @torch.inference_mode()
 def test_oom_loop_capture_retries_after_retirement_then_pins(mocker) -> None:
@@ -445,7 +445,7 @@ def test_larger_loop_entry_reuses_near_batch_and_rejects_tiny_batch() -> None:
     assert entry is fake8
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
 @torch.inference_mode()
 def test_loop_capture_oom_releases_allocations_before_eager_and_recovers_from_prepare_oom(mocker) -> None:

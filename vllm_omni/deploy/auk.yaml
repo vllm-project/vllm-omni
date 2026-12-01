@@ -78,6 +78,9 @@ stages:
       max_dit_graphs: 32
       # Capture whole-loop DiT CUDA graphs and warm key batch ladder tiers.
       auk_dit_loop_graph: true
+      # Bound padded reference frames per wave (B * max_ref_frames) so a long-ref
+      # outlier splits before DiT padding (~3 GiB BF16 conv workspace cap at 32768).
+      auk_dit_max_batch_ref_frames: 32768
       auk_vae_warmup_batches: [1, 16]
       auk_dit_warmup_batches: [1, 64, 128]
     default_sampling_params:
