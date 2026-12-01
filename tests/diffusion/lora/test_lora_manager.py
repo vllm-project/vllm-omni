@@ -134,7 +134,8 @@ def test_lora_manager_supported_modules_are_stable_with_wrapped_layers(monkeypat
     assert "base_layer" not in manager._supported_lora_modules
 
 
-def test_runtime_adapter_round_trip_preserves_installed_factors(monkeypatch):
+@pytest.mark.parametrize("rank", [1, 2])
+def test_runtime_adapter_round_trip_preserves_installed_factors(monkeypatch, rank):
     import vllm_omni.lora.manager as manager_mod
 
     monkeypatch.setattr(manager_mod, "BaseLayerWithLoRA", _DummyBaseLayerWithLoRA)
@@ -149,14 +150,16 @@ def test_runtime_adapter_round_trip_preserves_installed_factors(monkeypatch):
         )
         for _ in range(2)
     )
+    for manager in (source, target):
+        manager.pipeline.transformer.foo.input_size = manager.pipeline.transformer.foo.output_size = 4
     weights = LoRALayerWeights(
         "transformer.foo",
-        rank=2,
-        lora_alpha=6,
-        lora_a=torch.arange(8, dtype=torch.bfloat16).reshape(2, 4),
-        lora_b=torch.arange(8, dtype=torch.bfloat16).reshape(4, 2),
+        rank=rank,
+        lora_alpha=rank * 3,
+        lora_a=torch.arange(4 * rank, dtype=torch.bfloat16).reshape(rank, 4),
+        lora_b=torch.arange(4 * rank, dtype=torch.bfloat16).reshape(rank, 4).T,
     ).optimize()
-    source._registered_adapters[7] = LoRAModel(7, 2, {weights.module_name: weights})
+    source._registered_adapters[7] = LoRAModel(7, rank, {weights.module_name: weights})
     expected = source.runtime_adapter_fingerprint(7)
     payload = source.export_runtime_adapter(7, max_bytes=4096)
     with pytest.raises(ValueError, match="byte budget"):
@@ -187,6 +190,7 @@ def test_runtime_adapter_round_trip_preserves_installed_factors(monkeypatch):
     # A valid target plus an absent path must not grow the live rank, wrap
     # the new target, or replace the active adapter in a full cache.
     new_layer = target.pipeline.transformer.bar = _FakeLinearBase()
+    new_layer.input_size = new_layer.output_size = 4
     max_rank = target._max_lora_rank
     rank = max_rank + 1
     names = ("transformer.bar", "transformer.blocks.1.foo")
@@ -205,6 +209,40 @@ def test_runtime_adapter_round_trip_preserves_installed_factors(monkeypatch):
     assert target.runtime_adapter_fingerprint(7) == changed
     assert target._max_lora_rank == max_rank
     assert target.pipeline.transformer.bar is new_layer
+
+    for model_rank, inputs, outputs, scale, error in [
+        (rank - 1, 4, 4, 1, "rank"),
+        (rank, 3, 4, 1, "factor shapes"),
+        (rank, 4, 3, 1, "factor shapes"),
+        (rank, 4, 4, 2, "scaling"),
+    ]:
+        name = "transformer.bar"
+        invalid_weight = LoRALayerWeights(
+            name,
+            rank,
+            rank,
+            torch.ones(rank, inputs, dtype=torch.bfloat16),
+            torch.ones(outputs, rank, dtype=torch.bfloat16),
+            scaling=scale,
+        )
+        source._registered_adapters[8] = LoRAModel(8, model_rank, {name: invalid_weight})
+        with pytest.raises(ValueError, match=error):
+            target.restore_runtime_adapter(source.export_runtime_adapter(8, max_bytes=4096), max_bytes=4096)
+        assert target.list_adapters() == [7]
+        assert target._active_adapter_id == 7
+        assert target._max_lora_rank == max_rank
+        assert target.pipeline.transformer.bar is new_layer
+
+    target.max_cached_adapters = 2
+    assert target.restore_runtime_adapter(
+        manager_mod.msgspec.msgpack.encode(
+            manager_mod._RuntimeAdapterSnapshot(9, snapshot.rank, snapshot.fingerprint, snapshot.factors)
+        ),
+        max_bytes=4096,
+    )
+    assert target.restore_runtime_adapter(target.export_runtime_adapter(7, max_bytes=4096), max_bytes=4096)
+    target._evict_for_new_adapter()
+    assert target.list_adapters() == [7]
 
 
 def test_lora_manager_replace_layers_does_not_rewrap_base_layer(monkeypatch):
