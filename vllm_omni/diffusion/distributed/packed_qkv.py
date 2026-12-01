@@ -78,6 +78,8 @@ def validate_prepared_qkv_wire(wire: torch.Tensor) -> None:
         or any(size <= 0 for size in wire.shape)
         or not wire.is_contiguous()
         or wire.requires_grad
+        or wire.is_neg()
+        or wire.is_conj()
     ):
         raise ValueError("Prepared QKV requires a contiguous positive [world,B,S_local,H_local,3,D] inference tensor")
 

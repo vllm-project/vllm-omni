@@ -54,7 +54,7 @@ def test_prepared_collective_uses_send_storage_and_source_rank_sequence(monkeypa
     assert sent == [send.data_ptr()]
 
 
-@pytest.mark.parametrize("kind", ["rank", "slot", "strided", "empty", "grad", "world"])
+@pytest.mark.parametrize("kind", ["rank", "slot", "strided", "empty", "grad", "negative", "conjugate", "world"])
 def test_invalid_wire_fails_before_collective(monkeypatch, kind):
     wire = _wire()
     if kind == "rank":
@@ -67,7 +67,11 @@ def test_invalid_wire_fails_before_collective(monkeypatch, kind):
         wire = wire[:, :, :0]
     elif kind == "grad":
         wire.requires_grad_()
-    monkeypatch.setattr(packed_qkv.dist, "get_world_size", lambda group: 8)
+    elif kind == "negative":
+        wire = torch._neg_view(wire)
+    elif kind == "conjugate":
+        wire = wire.to(torch.complex64).conj()
+    monkeypatch.setattr(packed_qkv.dist, "get_world_size", lambda group: 8 if kind == "world" else 2)
     monkeypatch.setattr(packed_qkv.dist, "all_to_all_single", lambda *args, **kwargs: pytest.fail("collective"))
     with pytest.raises(ValueError):
         packed_qkv.prepared_qkv_all_to_all(None, wire)

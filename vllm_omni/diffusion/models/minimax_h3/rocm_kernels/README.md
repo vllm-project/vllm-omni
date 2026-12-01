@@ -108,7 +108,6 @@ by any BF16 word is excluded from timing; its rejection is retained while the
 independent stock-versus-fast attention pair can still complete. These synthetic
 operator results cannot establish end-to-end latency, throughput or video quality.
 
-
 ### Source-branch operator result
 
 On eight MI350X GPUs with torch `2.13.0+rocm10.0.0`, the compiled-producer
