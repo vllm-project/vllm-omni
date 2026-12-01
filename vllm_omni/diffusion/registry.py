@@ -303,6 +303,11 @@ _DIFFUSION_MODELS = {
         "pipeline_video_depth_anything",
         "VideoDepthAnythingPipeline",
     ),
+    "Sam3DBodyPipeline": (
+        "sam3d_body",
+        "pipeline_sam3d_body",
+        "Sam3DBodyPipeline",
+    ),
     "LongCatImageEditPipeline": (
         "longcat_image",
         "pipeline_longcat_image_edit",

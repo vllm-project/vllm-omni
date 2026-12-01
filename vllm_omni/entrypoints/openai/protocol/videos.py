@@ -625,3 +625,50 @@ class VideoDepthResponse(BaseModel):
     depth: str | None = Field(
         None, description="Base64 NPZ with a float16 'depth' array [num_frames, height, width], if requested"
     )
+
+
+class VideoBody(BaseModel):
+    """One reconstructed person on one frame; lengths are in meters, angles in radians."""
+
+    id: int = Field(..., description="Instance id from the request")
+    box: list[float] = Field(..., description="[x0, y0, x1, y1] in input-video pixels the person crop was taken around")
+    focal_length: float = Field(..., description="Focal length in pixels the body was reconstructed with")
+    camera_translation: list[float] = Field(
+        ..., description="[x, y, z] of the body root in the camera frame (x right, y down, z forward)"
+    )
+    keypoints_3d: list[list[float]] = Field(..., description="70 [x, y, z] keypoints relative to the body root")
+    keypoints_2d: list[list[float]] = Field(..., description="70 [u, v] keypoints in input-video pixels")
+    global_rotation: list[float] = Field(..., description="Root orientation as 3 MHR Euler angles (ZYX order)")
+    body_pose: list[float] = Field(..., description="133 MHR body pose parameters; the hand entries are zero")
+    hand_pose: list[float] = Field(..., description="108 MHR hand pose coefficients, left hand then right hand")
+    shape: list[float] = Field(..., description="45 MHR identity shape coefficients")
+    scale: list[float] = Field(..., description="28 MHR skeleton scale coefficients")
+
+
+class VideoBodiesFrame(BaseModel):
+    """The bodies reconstructed on one requested frame, in request order."""
+
+    frame_index: int
+    bodies: list[VideoBody]
+
+
+class VideoBodiesResponse(BaseModel):
+    """3D human bodies for the person boxes of a video."""
+
+    created: int = Field(..., description="Unix timestamp of when body estimation completed")
+    model: str | None = Field(None, description="Served model name")
+    width: int = Field(..., description="Input video width in pixels")
+    height: int = Field(..., description="Input video height in pixels")
+    num_frames: int
+    fps: float | None = Field(None, description="Input frame rate, when the container reports one")
+    keypoint_names: list[str] = Field(..., description="Names of the 70 keypoints, in output order")
+    skeleton: list[list[int]] = Field(..., description="Pairs of keypoint indices joined by a bone")
+    convention: str = Field(..., description="Units and coordinate frames of the 3D outputs")
+    frames: list[VideoBodiesFrame]
+    vertices: str | None = Field(
+        None,
+        description=(
+            "Base64 NPZ, if requested: float16 'vertices' [num_bodies, 18439, 3] relative to each body root, "
+            "int32 'faces' [36874, 3], and int32 'frame_index' and 'id' [num_bodies] naming each body"
+        ),
+    )

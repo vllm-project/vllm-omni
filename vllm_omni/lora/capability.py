@@ -517,6 +517,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "Pi05Pipeline": _not_capable("VLA flow-matching pipeline; no merged-LoRA contract"),
     "Pi0Pipeline": _not_capable("VLA flow-matching pipeline; no merged-LoRA contract"),
     "Praxis1Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "Sam3DBodyPipeline": _not_capable("body reconstruction pipeline; no merged-LoRA contract"),
     "Sam3Model": _not_capable("segmentation detector pipeline; no merged-LoRA contract"),
     "Sam3VideoModel": _not_capable("segmentation detector pipeline; no merged-LoRA contract"),
     "SanaImageToVideoPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
