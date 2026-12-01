@@ -70,7 +70,10 @@ def test_packed_table_respects_min_tokens(monkeypatch, mocker, min_tokens):
         pack.assert_called_once()
 
 
-@pytest.mark.skipif(not current_omni_platform.is_cuda() or not torch.cuda.is_available(), reason="NVIDIA CUDA required")
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@pytest.mark.skipif(
+    not current_omni_platform.is_cuda_alike() or not torch.cuda.is_available(), reason="CUDA or ROCm required"
+)
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
 def test_packed_table_uses_row_zero_like_rotary_embedding():
     from vllm_omni.diffusion.models.z_image.z_image_transformer import _packed_qk_norm_rope_table
@@ -83,7 +86,10 @@ def test_packed_table_uses_row_zero_like_rotary_embedding():
     assert _packed_qk_norm_rope_table(cos, sin, torch.float16) is None
 
 
-@pytest.mark.skipif(not current_omni_platform.is_cuda() or not torch.cuda.is_available(), reason="NVIDIA CUDA required")
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@pytest.mark.skipif(
+    not current_omni_platform.is_cuda_alike() or not torch.cuda.is_available(), reason="CUDA or ROCm required"
+)
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
 def test_packed_table_is_built_under_sequence_parallelism():
     from vllm_omni.diffusion.data import OmniDiffusionConfig
@@ -108,7 +114,10 @@ def test_packed_table_is_built_under_sequence_parallelism():
         assert torch.equal(_packed_qk_norm_rope_table(cos, sin, torch.bfloat16), expected.repeat(3, 1))
 
 
-@pytest.mark.skipif(not current_omni_platform.is_cuda() or not torch.cuda.is_available(), reason="NVIDIA CUDA required")
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@pytest.mark.skipif(
+    not current_omni_platform.is_cuda_alike() or not torch.cuda.is_available(), reason="CUDA or ROCm required"
+)
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
 @pytest.mark.parametrize(
     ("fp32_norms", "min_tokens"),
