@@ -8,6 +8,7 @@ non-causal inference. Other calls keep the original attention.
 """
 
 from collections.abc import Mapping
+from logging import Logger
 from types import MethodType
 
 import torch
@@ -26,7 +27,8 @@ def resolve_video_vae_fused_infer_attention(additional_config: Mapping[str, obje
     return enabled
 
 
-def _shape_fallback_reason(query, key, value) -> str | None:
+def _shape_fallback_reason(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> str | None:
+    """Return a shape rejection for nonempty, equal BSND self-attention."""
     if query.ndim != 4 or query.shape != key.shape or query.shape != value.shape:
         return "expected matching BSND Q/K/V shapes"
     if 0 in query.shape:
@@ -34,7 +36,13 @@ def _shape_fallback_reason(query, key, value) -> str | None:
     return None
 
 
-def _fallback_reason(attn, query, key, value, pack_info):
+def _fallback_reason(
+    attn: torch.nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    pack_info: Mapping[str, object],
+) -> str | None:
     """Return why the fused path cannot run, or None when it can."""
     if attn.training:
         return "training mode"
@@ -58,7 +66,8 @@ def _fallback_reason(attn, query, key, value, pack_info):
     return None
 
 
-def _fused_infer_attention(query, key, value):
+def _fused_infer_attention(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+    """Restore BSND and the checkpoint's nonfinite normalization; operator errors propagate."""
     import torch_npu
 
     q = query.transpose(1, 2).contiguous()
@@ -81,8 +90,10 @@ def _fused_infer_attention(query, key, value):
     return hidden_states.transpose(1, 2).nan_to_num(0.0)
 
 
-def install_vae_npu_fia(decoder, device: torch.device, logger, *, enabled: bool) -> None:
-    """Install the opted-in NPU attention path before the VAE stagers are built."""
+def install_vae_npu_fia(
+    decoder: torch.nn.Module | None, device: torch.device, logger: Logger, *, enabled: bool
+) -> None:
+    """Bind each original attention once before stagers; disabled calls install nothing."""
     if not enabled or not supports_h3_vae_npu_fia(device) or decoder is None:
         return
     if getattr(decoder, "_h3_npu_fia_stats", None) is not None:

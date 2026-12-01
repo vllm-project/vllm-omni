@@ -400,6 +400,8 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if self.encode_only and decoder_path is not None:
             raise ValueError("An encode-only VAE cannot load a replacement video decoder")
         decoder_quant = resolve_h3_vae_mxfp8(quantization_config, device)
+        if decoder_quant is not None and use_fused_infer_attention:
+            raise ValueError("Video VAE FIA and MXFP8 attention cannot be enabled together")
         if decoder_quant is not None and (self.encode_only or decoder_path is not None or lightvae_decoder_path):
             raise ValueError("video_vae MXFP8 requires the native MiniMax H3 video decoder")
         self.config_dict = _load_component_config(component_path)
