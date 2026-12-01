@@ -705,6 +705,23 @@ class TestErrorHandling:
         terminate_mock.assert_called_once()
 
 
+    def test_api_server_already_dead_engine_includes_request_id(self):
+        engine = _make_engine_client()
+        engine.errored = True
+        engine.dead_error = OmniEngineDeadError("engine dead", error_stage_id=2)
+        app = _make_api_server_test_app(_make_server(engine_client=engine))
+
+        with patch.object(serve_errors, "terminate_if_errored") as terminate_mock:
+            with TestClient(app) as client:
+                response = client.post("/v1/audio/generate", json={"input": "Hello"})
+
+        assert response.status_code == 500
+        payload = response.json()
+        assert payload["error"]["request_id"].startswith("audiogen-")
+        assert payload["error"]["error_stage_id"] == 2
+        terminate_mock.assert_called_once()
+
+
 # End-to-End via TestClient
 class TestAudioGenerateAPI:
     def test_basic_success(self, client):
