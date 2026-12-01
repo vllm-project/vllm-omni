@@ -273,7 +273,38 @@ class StageEngineCoreProc(EngineCoreProc):
         scheduler_request.additional_information = request.additional_information
         scheduler_request.external_req_id = getattr(request, "external_req_id", request.request_id)
         scheduler_request.payload_sender_info = getattr(request, "payload_sender_info", None)
+        # Lift the client-side extra_args opt-in onto the typed field here:
+        # frontends that build a plain EngineCoreRequest (input processors,
+        # run-request ingestion) never see the omni wire field.
+        return_hidden_states = bool(getattr(request, "return_hidden_states", False))
+        if not return_hidden_states:
+            extra_args = getattr(getattr(request, "sampling_params", None), "extra_args", None)
+            return_hidden_states = bool(isinstance(extra_args, dict) and extra_args.get("return_hidden_states"))
+        scheduler_request.return_hidden_states = return_hidden_states
         return scheduler_request, current_wave
+
+    def omni_update_dit_load(self, dit_load: dict) -> None:
+        """Receive DiT load snapshot via UTILITY ZMQ channel.
+
+        Called by ``EngineCore._handle_client_request`` when the Orchestrator
+        sends a UTILITY request with ``method_name="omni_update_dit_load"``.
+        vLLM's ``getattr(self, method_name)`` discovers this method via the
+        MRO (``StageEngineCoreProc`` -> ``EngineCoreProc`` -> ``EngineCore``),
+        so no vLLM patch is needed.
+        """
+        if isinstance(dit_load, dict):
+            for key in ("waiting_ids", "running_ids"):
+                ids = dit_load.get(key)
+                if ids is not None and not isinstance(ids, frozenset):
+                    dit_load[key] = frozenset(ids)
+
+        scheduler = getattr(self, "scheduler", None)
+        if scheduler is None:
+            logger.warning("[OmniDTPS] omni_update_dit_load dropped: engine has no scheduler yet")
+            return
+        update_fn = getattr(scheduler, "update_dit_load", None)
+        if update_fn is not None:
+            update_fn(dit_load)
 
     @staticmethod
     def run_stage_core(

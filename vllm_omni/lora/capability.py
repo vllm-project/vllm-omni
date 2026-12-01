@@ -505,6 +505,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "MingImagePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "MiniMaxH3DecoderPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "MiniMaxH3ImagePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "Motubrain2Pipeline": _not_capable("native robot policy pipeline without a merged-LoRA contract"),
     "OmniGen2Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "OmniVoice": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "OmniVoicePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
