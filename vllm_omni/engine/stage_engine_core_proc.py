@@ -111,6 +111,14 @@ def _bind_first_audio_sink(model_executor: Any, output_queue: Any, scheduler: An
     return False
 
 
+def _release_runner_session_state(worker: Any, session_id: str) -> None:
+    worker = getattr(worker, "worker", worker)
+    model = worker.model_runner.get_model()
+    release = getattr(model, "release_session_state", None)
+    if release is not None:
+        release(session_id)
+
+
 def _release_runner_session_window(worker: Any, session_id: str) -> None:
     worker = getattr(worker, "worker", worker)
     model = worker.model_runner.get_model()
@@ -228,6 +236,10 @@ class StageEngineCoreProc(EngineCoreProc):
             release_overflowed = getattr(self.scheduler, "release_overflowed_requests", None)
             if release_overflowed is not None:
                 release_overflowed(request)
+
+    def omni_release_session_state(self, session_id: str) -> None:
+        """Release model-owned session state without requiring a window policy."""
+        self.model_executor.collective_rpc(_release_runner_session_state, args=(session_id,))
 
     def omni_release_session_window(self, session_id: str) -> None:
         policy = getattr(self.scheduler, "_window_policy", None)

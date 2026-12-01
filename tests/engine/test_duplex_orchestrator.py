@@ -1912,6 +1912,52 @@ async def test_sage_uses_its_stage0_route_without_a_window_replay_lease(mocker):
 
 
 @pytest.mark.asyncio
+async def test_nemotron_session_state_release_runs_without_scheduler_window_policy():
+    """Exercise manager -> orchestrator -> stage RPC -> model cleanup.
+
+    Nemotron does not use a scheduler-window policy, so its model-owned session
+    state must not depend on the window-release gate.
+    """
+    from vllm_omni.model_executor.models.nemotron_voicechat.nemotron_voicechat_thinker import (
+        NemotronVoiceChatThinkerForConditionalGeneration,
+    )
+    from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import (
+        _NVC_TIMELINE_CARRY,
+        _save_timeline_state,
+    )
+
+    orchestrator, _, rpc_q, _ = _build(replicas=2)
+    pool = orchestrator.stage_pools[0]
+    assert getattr(pool.stage_vllm_config.model_config, "scheduler_window_policy", None) is None
+
+    model = NemotronVoiceChatThinkerForConditionalGeneration.__new__(NemotronVoiceChatThinkerForConditionalGeneration)
+    worker = SimpleNamespace(model_runner=SimpleNamespace(get_model=lambda: model))
+    core = StageEngineCoreProc.__new__(StageEngineCoreProc)
+    core.scheduler = SimpleNamespace(_window_policy=None)
+    core.model_executor = SimpleNamespace(collective_rpc=lambda fn, args: [fn(worker, *args)])
+    rpc_calls: list[tuple[str, tuple[str]]] = []
+
+    async def collective_rpc_async(*, method: str, args: tuple[Any, ...] = (), **kwargs: Any) -> Any:
+        rpc_calls.append((method, args))
+        return getattr(core, method)(*args)
+
+    for client in pool.clients:
+        client.collective_rpc_async = collective_rpc_async
+
+    _NVC_TIMELINE_CARRY.clear()
+    _save_timeline_state(_stage0_request_id(), {"nvc_timeline_len": 7, "nvc_duplex_text_tokens": [7, 8, 9]})
+    try:
+        assert (await _open(orchestrator, rpc_q)).ok
+        assert (await _close(orchestrator, rpc_q)).ok
+        assert rpc_calls.count(("omni_release_session_state", (SESSION_ID,))) == len(pool.live_replica_ids())
+        assert (SESSION_ID, 0) not in _NVC_TIMELINE_CARRY
+        assert SESSION_ID not in orchestrator._window_replicas
+    finally:
+        _NVC_TIMELINE_CARRY.clear()
+        await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_managed_window_follows_cancelled_epoch_and_releases_both_copies(mocker):
     orchestrator, _, rpc_q, _ = _build(stages=2, replicas=2)
     pool = _enable_managed_windows(orchestrator, mocker)
