@@ -3056,7 +3056,7 @@ def tiny_real_cosmos3_transformer(monkeypatch: pytest.MonkeyPatch) -> nn.Module:
     monkeypatch.setattr(transformer_cosmos3, "_get_ulysses_state", lambda: (1, 0, None))
     monkeypatch.setattr(
         current_omni_platform,
-        "get_diffusion_attn_backend_cls",
+        "resolve_diffusion_attn_backend",
         lambda **kwargs: DiffusionAttentionBackendEnum.TORCH_SDPA.get_path(),
     )
     selector._cached_get_backend_cls.cache_clear()

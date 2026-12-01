@@ -15,26 +15,12 @@ from torch import nn
 from tests.diffusion.models.cosmos3.multiview_fixtures import multiview_lidar_contract
 from vllm_omni.platforms import current_omni_platform
 
-pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
-
-
-@pytest.fixture(autouse=True)
-def _single_rank_tensor_parallel(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Provide the TP metadata required by vLLM parallel linear layers."""
-    from vllm.model_executor import parameter
-    from vllm.model_executor.layers import linear
-
-    from vllm_omni.diffusion.models.cosmos3 import (
-        transformer_cosmos3,
-        transformer_cosmos3_edge,
-    )
-
-    monkeypatch.setattr(linear, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(linear, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(transformer_cosmos3, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(transformer_cosmos3_edge, "get_tensor_model_parallel_world_size", lambda: 1)
+pytestmark = [
+    pytest.mark.core_model,
+    pytest.mark.cpu,
+    pytest.mark.diffusion,
+    pytest.mark.usefixtures("_single_rank_tensor_parallel"),
+]
 
 
 @pytest.fixture
@@ -1209,8 +1195,8 @@ def test_sp_releases_full_gen_embedding_during_stack(
     from vllm_omni.diffusion.hooks import sequence_parallel
     from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3
 
-    full_refs: list = []
-    full_pointers: list = []
+    full_refs: list[weakref.ReferenceType[torch.Tensor]] = []
+    full_pointers: list[int] = []
     layer_calls = 0
     total_length = sequence_length * (control_count + 1)
     uses_sp = control_count <= 1
@@ -1545,7 +1531,8 @@ def test_multi_control_attention_weights_target_outputs() -> None:
     from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3CrossAttention
 
     class ControlValueAttention:
-        def __call__(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        def __call__(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, metadata) -> torch.Tensor:
+            assert metadata.extra["protected_kv_prefix"] == 1
             del k
             # Each per-control K/V layout is [text, control_i, target].
             return v[:, 1:2].expand(q.shape[0], q.shape[1], -1, -1)
@@ -1891,6 +1878,61 @@ def test_compute_rope_freqs_places_text_video_action_and_sound_positions() -> No
     assert offset_gen_pos[0, 0].tolist() == [102, 103, 104, 105, 106, 107]
 
 
+@pytest.mark.parametrize(
+    "overrides,expected",
+    [
+        ({"self": {"backend": "TORCH_SDPA"}}, ("SDPA", "SDPA", "SDPA")),
+        ({"cross": {"backend": "TORCH_SDPA"}}, ("FLASH_ATTN", "FLASH_ATTN", "FLASH_ATTN")),
+        (
+            {
+                "self": {"backend": "TORCH_SDPA"},
+                "cross": {"backend": "TORCH_SDPA"},
+                "cosmos3.gen": {"backend": "FLASH_ATTN"},
+                "cosmos3.gen_multi_control": {"backend": "FLASH_ATTN"},
+            },
+            ("SDPA", "FLASH_ATTN", "FLASH_ATTN"),
+        ),
+    ],
+)
+def test_cosmos3_exact_roles_preserve_legacy_self_category(monkeypatch, overrides, expected):
+    from vllm_omni.diffusion.attention import layer as layer_mod
+    from vllm_omni.diffusion.attention import selector
+    from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
+    from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend
+    from vllm_omni.diffusion.attention.parallel.base import NoParallelAttention
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import AttentionConfig
+    from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3VFMTransformer
+
+    backends = {"FLASH_ATTN": FlashAttentionBackend, "TORCH_SDPA": SDPABackend}
+    monkeypatch.setattr(selector, "_cached_get_backend_cls", lambda name, head_size: backends[name])
+    monkeypatch.setattr(layer_mod, "build_parallel_attention_strategy", lambda **kwargs: NoParallelAttention())
+    cfg = SimpleNamespace(
+        tf_model_config=_tiny_cosmos3_config(
+            hidden_size=256,
+            intermediate_size=512,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=128,
+            rope_scaling={"mrope_section": [24, 20, 20]},
+        ),
+        diffusion_attention_config=AttentionConfig(default={"backend": "FLASH_ATTN"}, per_role=overrides),
+        parallel_config=SimpleNamespace(ring_degree=1),
+        dtype=torch.bfloat16,
+        diffusion_kv_cache_dtype=None,
+        diffusion_kv_cache_skip_step_indices=None,
+        diffusion_kv_cache_skip_layer_indices=None,
+    )
+    with set_current_diffusion_config(cfg):
+        model = Cosmos3VFMTransformer(cfg)
+    generation = model.gen_layers[0].cross_attention
+    layers = (model.language_model.layers[0].self_attn.attn, generation.attn, generation.multi_control_attn)
+    assert tuple(layer.role for layer in layers) == ("cosmos3.und", "cosmos3.gen", "cosmos3.gen_multi_control")
+    assert all(layer.role_category == "self" for layer in layers)
+    assert tuple(layer.attn_backend.get_name() for layer in layers) == expected
+
+
 def test_shard_gen_prep_rejects_inputs_already_in_execution_layout(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3
 
@@ -2140,7 +2182,7 @@ def test_attention_constructs_and_calls_qk_norm(monkeypatch: pytest.MonkeyPatch,
         attn = model.Cosmos3CrossAttention(**options, qk_norm=path == "gen")
 
     class QueryAttention(nn.Module):
-        def forward(self, q, k, v):
+        def forward(self, q, k, v, attn_metadata=None):
             return q
 
     attn.attn = QueryAttention()
@@ -2297,7 +2339,7 @@ def _cpu_sdpa_attention(monkeypatch: pytest.MonkeyPatch):
     selector._cached_get_backend_cls.cache_clear()
     monkeypatch.setattr(
         current_omni_platform,
-        "get_diffusion_attn_backend_cls",
+        "resolve_diffusion_attn_backend",
         lambda **kwargs: DiffusionAttentionBackendEnum.TORCH_SDPA.get_path(),
     )
     monkeypatch.setattr(transformer_cosmos3, "_get_ulysses_state", lambda: (1, 0, None))
