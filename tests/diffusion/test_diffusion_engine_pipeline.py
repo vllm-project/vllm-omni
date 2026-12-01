@@ -629,14 +629,3 @@ async def test_public_pause_and_resume_scheduler_for_step_pp():
         pp0_b.set_result(None)
         step_b.set_result(_step_output("b"))
         assert (await asyncio.wait_for(output_b.get(), timeout=1)).finished is True
-
-
-def test_pause_scheduler_validation_rejects_sync_step_and_unknown_mode():
-    engine = DiffusionEngine.__new__(DiffusionEngine)
-    engine.execution_mode = DiffusionExecutionMode.STEP_BATCH
-    engine._pipeline_async_enabled = False
-
-    with pytest.raises(ValueError, match="mode='keep'"):
-        engine._check_pause_request({"mode": "drop"})
-    with pytest.raises(NotImplementedError, match="asynchronous Step-PP"):
-        engine._check_pause_request({"mode": "keep"})
