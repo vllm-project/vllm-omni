@@ -21,6 +21,7 @@ from vllm_omni.diffusion.models.minimax_h3.adaln_cache import (
     build_cache,
     canonical_json,
     input_names,
+    math_identity,
     schedule_contract,
     tensor_digest,
     timestep_plans,
@@ -552,6 +553,20 @@ def test_adaln_offload_can_be_disabled_without_disabling_cache(offload_model_con
     assert all(p.device.type == "meta" for p in model.parameters())
     assert not model.adaln_cache.offload_weights
     assert model.adaln_cache.max_bytes > 0
+
+
+@pytest.mark.parametrize("operation", ["matmul", "conv"])
+def test_npu_hf32_changes_runtime_and_sidecar_identity(mocker, operation):
+    npu = mocker.patch.object(torch, "npu", create=True)
+    npu.matmul.allow_hf32 = npu.conv.allow_hf32 = False
+    mocker.patch.object(torch, "is_autocast_enabled", return_value=False)
+    mocker.patch.object(torch, "get_autocast_dtype", return_value=torch.bfloat16)
+    device = mocker.Mock(type="npu")
+    runtime_key = MiniMaxH3RuntimeAdalnCache._numerical_settings(device.type)
+    sidecar_key = math_identity(device)
+    getattr(npu, operation).allow_hf32 = True
+    assert MiniMaxH3RuntimeAdalnCache._numerical_settings(device.type) != runtime_key
+    assert math_identity(device) != sidecar_key
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit"])
