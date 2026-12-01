@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Install the W8A8 QBMM + SwiGLU adapter on the native MiniMax H3 video VAE."""
 
 from types import MethodType
 
@@ -37,6 +38,7 @@ def _forward_w8a8_swiglu(self, hidden_states: torch.Tensor) -> torch.Tensor:
 
 
 def install_video_vae_w8a8_swiglu(decoder: nn.Module) -> None:
+    """Replace every native biased SiLU-gated expansion with the fused adapter."""
     from mindiesd.layers import _custom_ops  # noqa: F401
 
     if not hasattr(torch.ops.mindiesd, "eagle_quant_batch_matmul_swiglu_vae"):
@@ -55,11 +57,14 @@ def install_video_vae_w8a8_swiglu(decoder: nn.Module) -> None:
         and isinstance(ff.act_fn, nn.SiLU)
         and isinstance(ff.w1, nn.Linear)
         and ff.w1.bias is not None
+        and isinstance(ff.w2, nn.Linear)
+        and ff.w1.out_features == 2 * ff.w2.in_features
         for ff in ffn
     ):
         raise ValueError(
             "Video VAE W8A8 SwiGLU requires a native gated SiLU FFN with a bias on every transformer block"
         )
-    for ff in ffn:
-        ff.w1 = _W8A8SwiGLU(ff.w1)
+    adapters = [_W8A8SwiGLU(ff.w1) for ff in ffn]
+    for ff, adapter in zip(ffn, adapters, strict=True):
+        ff.w1 = adapter
         ff._forward_impl = MethodType(_forward_w8a8_swiglu, ff)
