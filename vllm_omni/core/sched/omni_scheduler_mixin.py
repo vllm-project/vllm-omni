@@ -745,6 +745,23 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         chunk_ready_req_ids.intersection_update(live_request_ids)
         chunk_finished_req_ids.intersection_update(live_request_ids)
         stage_recv_req_ids.intersection_update(live_request_ids)
+        if model_mode == "ar" and getattr(self, "_native_data_plane", False) and input_coordinator.receives_chunks:
+            for req_id, update in list(request_metadata.items()):
+                request = self.requests.get(req_id)
+                if request is None or not update.terminal_without_input or request.num_computed_tokens > 0:
+                    continue
+                # The upstream request ended before it produced any input for
+                # this stage (e.g. an empty Thinker answer). A prefill would run
+                # on the placeholder prompt with no conditioning, so finish here
+                # and let the data plane publish this request's own terminal.
+                # This runs before the prompt-length check below, which measures
+                # the placeholder and could fail a turn that needs no model work.
+                request_metadata.pop(req_id)
+                chunk_ready_req_ids.discard(req_id)
+                chunk_finished_req_ids.discard(req_id)
+                stage_recv_req_ids.discard(req_id)
+                self._pending_data_plane_terminal_req_ids.add(req_id)
+                self.finish_requests(req_id, RequestStatus.FINISHED_STOPPED)
         max_model_len = getattr(self, "max_model_len", 0)
         if model_mode == "ar" and max_model_len:
             for req_id in chunk_ready_req_ids | stage_recv_req_ids:
@@ -762,20 +779,6 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                     chunk_ready_req_ids.discard(req_id)
                     chunk_finished_req_ids.discard(req_id)
                     stage_recv_req_ids.discard(req_id)
-        if model_mode == "ar" and getattr(self, "_native_data_plane", False) and input_coordinator.receives_chunks:
-            for req_id, update in list(request_metadata.items()):
-                request = self.requests.get(req_id)
-                if request is None or not update.terminal_without_input or request.num_computed_tokens > 0:
-                    continue
-                # The upstream request ended before it produced any input for
-                # this stage (e.g. an empty Thinker answer). A prefill would run
-                # on the placeholder prompt with no conditioning, so finish here
-                # and let the data plane publish this request's own terminal.
-                request_metadata.pop(req_id)
-                chunk_ready_req_ids.discard(req_id)
-                chunk_finished_req_ids.discard(req_id)
-                self._pending_data_plane_terminal_req_ids.add(req_id)
-                self.finish_requests(req_id, RequestStatus.FINISHED_STOPPED)
         if getattr(self, "_native_resumable", False) and input_coordinator.receives_chunks:
             for req_id, update in list(request_metadata.items()):
                 request = self.requests.get(req_id)

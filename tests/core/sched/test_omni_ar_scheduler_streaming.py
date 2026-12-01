@@ -260,17 +260,23 @@ def _make_prewarmed_talker_scheduler(output: OmniConnectorOutput):
     return sched, req
 
 
-def test_talker_finishes_turn_whose_first_chunk_is_only_the_finish_marker():
+@pytest.mark.parametrize("max_model_len", [0, 129])
+def test_talker_finishes_turn_whose_first_chunk_is_only_the_finish_marker(max_model_len):
     """A Thinker turn that ends before producing Talker conditioning (an empty
     answer) publishes only the finish marker as chunk 0 (#11346). The prewarmed
     Talker request must finish without a prefill, and its own terminal must still
     be published downstream; admitting it ran talker_preprocess_prefill on a
-    payload without ``embed`` and killed the stage with ``KeyError: 'prefill'``."""
+    payload without ``embed`` and killed the stage with ``KeyError: 'prefill'``.
+    With ``max_model_len=129`` the 129-token placeholder plus the sample room would
+    fail the prompt-length check; the empty turn must still finish as stopped."""
     output = _receive_first_talker_chunk({"meta": {"finished": torch.tensor(True)}})
     sched, req = _make_prewarmed_talker_scheduler(output)
+    sched.max_model_len = max_model_len
+    sched._finish_oversized_prompt = MagicMock()
 
     sched._consume_pending_connector_output("ar")
 
+    sched._finish_oversized_prompt.assert_not_called()
     sched.finish_requests.assert_called_once_with(req.request_id, RequestStatus.FINISHED_STOPPED)
     assert sched._pending_data_plane_terminal_req_ids == {req.request_id}
     assert req.request_id not in sched.input_coordinator.requests_with_ready_chunks
