@@ -15,8 +15,18 @@ from vllm_omni.config.stage_config import (
     StageExecutionType,
     StagePipelineConfig,
 )
+from vllm_omni.outputs.output_modality import (
+    TensorAccumulationStrategy,
+    register_key_accumulation_strategy,
+)
 
 _PROC = "vllm_omni.model_executor.stage_input_processors.fish_speech"
+
+# The talker's MTP bridge publishes per-step codec frames under this top-level
+# key: one [codebooks] row per decode step, so it grows along dim 0 like
+# ``codes.audio`` and must not hit the AUDIO modality's waveform-tuned
+# CONCAT_LAST default if a stage ever consolidates it under that modality.
+register_key_accumulation_strategy("audio_codes", TensorAccumulationStrategy.CONCAT_DIM0)
 
 FISH_SPEECH_PIPELINE = PipelineConfig(
     model_type="fish_qwen3_omni",
