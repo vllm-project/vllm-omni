@@ -1119,6 +1119,8 @@ def test_diffuse_dmd_publishes_the_grid_sigma_each_real_scheduler_step_uses(monk
             generator=torch.Generator(device="cpu").manual_seed(1),
         )
     assert published == [used[t] for t in FASTWAN_DMD_TIMESTEPS]
+    unshifted = build_wan_scheduler("euler", 1.0)
+    assert any(abs(float(unshifted.sigma_for_timestep(t)) - used[t]) > 1e-6 for t in FASTWAN_DMD_TIMESTEPS)
     # The grid sigma stays within 3e-4 of t / 1000, the value the earlier version published.
     for t, sigma in zip(FASTWAN_DMD_TIMESTEPS, published):
         assert abs(sigma - t / 1000) < 3e-4

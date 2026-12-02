@@ -26,7 +26,7 @@ logger = init_logger(__name__)
 
 SCHEMA_VERSION = 1
 EXECUTION_METRICS_KEY = "execution"
-_HF_SNAPSHOT = re.compile(r"models--([^/]+?)--([^/]+)/snapshots/([0-9a-f]{40})")
+_HF_SNAPSHOT = re.compile(r"models--([^/]+?)--([^/]+)/snapshots/([0-9a-f]{40})(?=/|$)")
 _PARALLEL_FIELDS = (
     "tensor_parallel_size",
     "pipeline_parallel_size",

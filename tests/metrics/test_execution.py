@@ -145,6 +145,10 @@ def test_engine_runtime_reports_cache_config_only_with_a_cache_backend(tmp_path)
     od_config.model = str(snapshot)
     od_config.revision = "main"
     assert execution.engine_runtime(od_config)["model_revision"] == snapshot_revision
+    local_copy = snapshot.with_name(f"{snapshot_revision}-local")
+    local_copy.mkdir()
+    od_config.model = str(local_copy)
+    assert execution.engine_runtime(od_config)["model_revision"] == "main"
 
 
 def test_weight_dtypes_count_parameters_and_packed_buffers_per_component():
