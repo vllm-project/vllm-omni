@@ -35,6 +35,10 @@ QUERY_TIMEOUT_S = 10.0
 # utilization.gpu >= this counts as "the GPU was doing work" for the busy stats.
 BUSY_UTIL_PCT = 50
 
+# Bound at import: the benchmark runners' unit tests replace ``subprocess.Popen``
+# with a fake benchmark process, and telemetry queries must not go through it.
+_Popen = subprocess.Popen
+
 # Newer drivers (>= 555) renamed the field; older ones only know the old name.
 _THROTTLE_FIELDS = ("clocks_event_reasons.active", "clocks_throttle_reasons.active")
 
@@ -214,12 +218,18 @@ class GpuTelemetrySampler:
     def _run_query(self, fields: str) -> str | None:
         cmd = ["nvidia-smi", *_visible_device_arg(), f"--query-gpu={fields}", "--format=csv,noheader,nounits"]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=QUERY_TIMEOUT_S)
+            with _Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+                try:
+                    out, _ = proc.communicate(timeout=QUERY_TIMEOUT_S)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+                    return None
         except (OSError, subprocess.SubprocessError):
             return None
         if proc.returncode != 0:
             return None
-        return proc.stdout
+        return out
 
     def _probe(self) -> None:
         if self.interval_s <= 0:

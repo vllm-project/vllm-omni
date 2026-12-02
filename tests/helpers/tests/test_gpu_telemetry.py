@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import os
 import threading
 
 import pytest
@@ -177,6 +178,24 @@ def test_sampler_collects_samples_from_fake_nvidia_smi(monkeypatch):
     assert g["sm_mhz_busy"]["min"] == 1620.0 and g["sm_max_mhz"] == 1980.0
     assert g["throttle_reasons"].get("sw_power_cap", 0) >= 1
     assert "gpu0:" in format_summary_line(s)
+
+
+def test_run_query_bypasses_patched_popen(monkeypatch, tmp_path):
+    """Runner unit tests fake ``subprocess.Popen``; telemetry queries must not hit that fake."""
+    fake_smi = tmp_path / "nvidia-smi"
+    fake_smi.write_text("#!/bin/sh\necho '0, 1980, 1980, 2619, 300.0, 60, 95'\n")
+    fake_smi.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    def fake_benchmark_process(*args, **kwargs):
+        raise AssertionError("telemetry query went through the patched subprocess.Popen")
+
+    monkeypatch.setattr(gt.subprocess, "Popen", fake_benchmark_process)
+
+    out = GpuTelemetrySampler()._run_query("index,clocks.sm")
+
+    assert out is not None and out.startswith("0, 1980")
 
 
 def test_visible_device_arg(monkeypatch):
