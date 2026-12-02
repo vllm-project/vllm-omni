@@ -655,6 +655,7 @@ class PipelineConfig:
     stage_deploy_config_key_aliases: dict[int, dict[str, str]] = field(default_factory=dict)
     startup_lora_stage_id: int | None = None
     capabilities: PipelineCapabilities = PipelineCapabilities()
+    supports_transcription: bool = False
 
     def __post_init__(self) -> None:
         errors = self.get_validation_errors()
