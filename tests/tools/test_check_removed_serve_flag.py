@@ -9,7 +9,7 @@ import pytest
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
-CHECKER = Path(__file__).resolve().parents[2] / "tools" / "pre_commit" / "check_removed_serve_flag.py"
+CHECKER = Path(__file__).resolve().parents[2] / "tools" / "pre_commit" / "check_removed_config.py"
 
 
 @pytest.mark.parametrize("separator", [" ", "="], ids=["separate-value", "equals-value"])

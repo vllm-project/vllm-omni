@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Check shell examples for removed vLLM serve flags."""
+"""Check for removed serve flags and deprecated deploy settings."""
 
 import re
 import shlex
 import sys
+from collections.abc import Iterator
 from pathlib import Path
+
+import yaml
+from git_baseline import check_new_findings
+from yaml.nodes import MappingNode, ScalarNode, SequenceNode
 
 SHELL_FENCES = {"bash", "sh", "shell", "console", "shell-session", "zsh"}
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})\s*(\S*)")
@@ -28,7 +33,7 @@ def has_removed_flag(command: str) -> bool:
     return False
 
 
-def check_file(path: Path) -> bool:
+def _check_serve_commands(path: Path) -> bool:
     markdown = path.suffix == ".md"
     fence = ""
     shell = not markdown
@@ -64,11 +69,49 @@ def check_file(path: Path) -> bool:
     return failed
 
 
+def _mapping(node: yaml.Node | None) -> dict[str, yaml.Node]:
+    if not isinstance(node, MappingNode):
+        return {}
+    return {key.value: value for key, value in node.value if isinstance(key, ScalarNode)}
+
+
+def _deprecated_deploy_fields(path: str, source: bytes) -> Iterator[tuple[int, str, str]]:
+    if not path.startswith("vllm_omni/deploy/"):
+        return
+    try:
+        config = _mapping(yaml.compose(source, Loader=yaml.SafeLoader))
+    except yaml.YAMLError as exc:
+        raise ValueError(str(exc)) from exc
+
+    for section, replacement in (("stage_args", "engine_args.max_num_seqs"), ("stages", "max_num_seqs")):
+        stages = config.get(section)
+        if not isinstance(stages, SequenceNode):
+            continue
+        for index, stage in enumerate(stages.value):
+            fields = _mapping(stage)
+            limit = _mapping(fields.get("runtime")).get("max_batch_size")
+            if limit is None:
+                continue
+            stage_id = fields.get("stage_id")
+            stage_key = stage_id.value if isinstance(stage_id, ScalarNode) else index
+            yield (
+                limit.start_mark.line + 1,
+                f"{section}:{stage_key}",
+                f"Move deprecated runtime.max_batch_size to {replacement} in the stage configuration.",
+            )
+
+
 def main(paths: list[str]) -> int:
     failed = False
+    deploy_paths = []
     for filename in paths:
-        failed |= check_file(Path(filename))
-    return int(failed)
+        path = Path(filename)
+        if path.suffix in {".yaml", ".yml"}:
+            if path.as_posix().startswith("vllm_omni/deploy/"):
+                deploy_paths.append(path.as_posix())
+        elif path.suffix in {".md", ".sh", ".bash"}:
+            failed |= _check_serve_commands(path)
+    return int(failed) | check_new_findings(deploy_paths, _deprecated_deploy_fields)
 
 
 if __name__ == "__main__":

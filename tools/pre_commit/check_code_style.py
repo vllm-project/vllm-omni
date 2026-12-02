@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Reject boolean expressions used to combine context managers."""
+"""Check Python code for misleading idioms."""
 
 import ast
 import sys

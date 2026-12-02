@@ -60,25 +60,29 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `markdownlint-cli2` | Markdown in `docs/`, `recipes/`, `README.md`, `CONTRIBUTING.md` (not `.claude/` / `.cursor/` / `CLAUDE.md`) | PR only |
 | `mypy-3.10` | Type-check changed `vllm_omni/` files (model trees excluded). `tests/` uses `--follow-imports skip` | PR only |
 | `mypy-3.11` / `3.12` / `3.13` | Same checker, extra Python versions | manual locally; `pre-commit run --hook-stage manual mypy-3.12` |
-| `check-mark` | Every `tests/**/test_*.py` has a CI level mark and a hardware platform mark or helper; no direct `pytest.mark.H100` / SKU, plus new test policy violations | PR only |
+| `check-mark` | Every `tests/**/test_*.py` has a CI level mark and a hardware platform mark or helper; no direct `pytest.mark.H100` / SKU, and no new literal card requests above four | PR only |
+| `check-test` | New direct test-case imports and selected module-level process launches | PR only |
 | `check-tts-adapter-migration` | `self._tts_model_type` branches in `serving_speech.py` must not increase | runs |
 | `shellcheck` | `*.sh` quoting / undefined vars | PR only |
 | `check-spdx-header` | Omni SPDX header on `.py` / `.pyi` / `.sh` / `.rs` / `.proto` | PR only |
 | `check-forbidden-imports` | pickle, stdlib `re`/`base64`, Triton, TileLang, Hugging Face Hub download/API, and new shared-model portability violations | runs |
 | `check-torch-cuda-call` | Direct `torch.cuda.*` helpers outside platform adapters | runs |
 | `check-merge-conflict`, `check-toml`, `check-json` | Conflict markers, TOML syntax, and JSON syntax | runs |
-| `check-added-large-files`, `detect-private-key` | Files over 4096 KiB and private key material | runs |
+| `check-added-large-files` | Files over 4096 KiB | runs |
+| `check-security` | Private key material via the upstream `detect-private-key` hook | runs |
 | `ruff-bugbear` | B006 and B023 in pre-commit tools, Buildkite scripts, and platform modules | runs |
-| `check-boolean-context` | Boolean expressions used as context managers in Python | runs |
-| `check-yaml-duplicate-keys` | Duplicate explicit keys and new deprecated deploy batch limits | runs |
-| `check-removed-serve-flag` | Removed `--stage-configs-path` in `vllm serve` commands in docs, recipes, and examples | runs |
+| `check-code-style` | Boolean expressions used as context managers in Python | runs |
+| `check-yaml` | YAML syntax, plus duplicate explicit keys in Buildkite and deploy YAML | runs |
+| `check-removed-config` | Removed serve flags in runnable examples and new uses of deprecated deploy fields | runs |
 | `check-buildkite` | `.buildkite/*.yml` against the Buildkite schema, with rendered CUDA step IDs and explicit dependencies validated | runs |
 
 The `check-forbidden-imports` hook also checks new literal CUDA device
 selection and unconditional top-level vendor imports in shared models.
 Platform implementations can continue to use their native APIs.
 
-The YAML hook also rejects new `runtime.max_batch_size` entries under
+`check-removed-config` rejects the removed `--stage-configs-path` flag in
+runnable `vllm serve` examples. Use `--deploy-config` instead. The hook also
+rejects new `runtime.max_batch_size` entries under
 `vllm_omni/deploy/`. Use the stage's `max_num_seqs` field in deploy
 configuration, or `engine_args.max_num_seqs` in a legacy stage config.
 
@@ -161,9 +165,9 @@ direct `pytest.mark.H100` is rejected. The hook runs on changed files in
 PR CI and on staged files locally. See the
 [test writing guide](./ci/test_writing_guide.md).
 
-On changed test files, `check-mark` also rejects new direct imports of test
-cases from other test modules, selected top-level process launches, and literal
-hardware helper requests above four cards. Infrastructure tests under
+On changed test files, `check-test` rejects new direct imports of test cases
+from other test modules and selected module-level process launches.
+`check-mark` rejects new literal hardware helper requests above four cards. Infrastructure tests under
 `tests/buildkite/` and `tests/helpers/` may exercise higher card counts as
 fixtures. Validate dynamic card counts in the target job.
 

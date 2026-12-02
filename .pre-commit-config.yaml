@@ -7,8 +7,10 @@ repos:
     hooks:
       # list of supported hooks: https://pre-commit.com/hooks.html
       - id: check-yaml
-        args: ["--unsafe"]
+        name: Check YAML syntax and duplicate keys
+        entry: python tools/pre_commit/check_yaml.py
         exclude: "examples/online_serving/chart-helm/templates/"
+        additional_dependencies: [pyyaml]
       - id: check-merge-conflict
         args: [--assume-in-merge]
       - id: check-toml
@@ -16,6 +18,8 @@ repos:
       - id: check-added-large-files
         args: [--maxkb=4096, --enforce-all]
       - id: detect-private-key
+        alias: check-security
+        name: Check security (private keys)
       - id: debug-statements
       - id: end-of-file-fixer
         # Preserve the checksum of the unmodified third-party ABCJS bundle.
@@ -118,11 +122,19 @@ repos:
       stages: [manual]
 
     - id: check-mark
-      name: Check CI test marks and new test policy violations
+      name: Check CI test marks and card limits
       entry: python tools/pre_commit/check_test_marks.py
       language: python
       types: [python]
       files: ^tests/
+
+    - id: check-test
+      name: Check test case imports and module-level process launches
+      entry: python tools/pre_commit/check_test.py
+      language: python
+      types: [python]
+      files: ^tests/
+      require_serial: true
 
     - id: check-tts-adapter-migration
       name: Ratchet TTS per-model branches out of serving_speech.py
@@ -164,24 +176,18 @@ repos:
       types: [python]
       additional_dependencies: [regex]
 
-    - id: check-boolean-context
-      name: Check Boolean expressions in context managers
-      entry: python tools/pre_commit/check_boolean_context.py
+    - id: check-code-style
+      name: Check Python code style
+      entry: python tools/pre_commit/check_code_style.py
       language: python
       types: [python]
 
-    - id: check-yaml-duplicate-keys
-      name: Check duplicate YAML keys and deprecated deploy fields
-      entry: python tools/pre_commit/check_yaml_duplicate_keys.py
+    - id: check-removed-config
+      name: Check for removed serve flags and deprecated deploy settings
+      entry: python tools/pre_commit/check_removed_config.py
       language: python
-      files: ^(\.buildkite/|vllm_omni/deploy/).*\.ya?ml$
+      files: ^((docs|examples|recipes)/.*\.(md|sh|bash)|vllm_omni/deploy/.*\.ya?ml)$
       additional_dependencies: [pyyaml]
-
-    - id: check-removed-serve-flag
-      name: Check examples for removed vLLM serve flags
-      entry: python tools/pre_commit/check_removed_serve_flag.py
-      language: python
-      files: ^(docs|examples|recipes)/.*\.(md|sh|bash)$
 
     - id: check-buildkite
       name: Validate Buildkite Pipelines

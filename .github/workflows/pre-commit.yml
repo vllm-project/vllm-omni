@@ -53,4 +53,4 @@ jobs:
         if: github.event_name != 'pull_request'
         uses: pre-commit/action@v3.0.1
         env:
-          SKIP: check-mark,markdownlint-cli2,shellcheck,check-spdx-header,mypy-3.10
+          SKIP: check-mark,check-test,markdownlint-cli2,shellcheck,check-spdx-header,mypy-3.10

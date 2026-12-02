@@ -1,15 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Check explicit YAML keys and deprecated deployment settings."""
+"""Check YAML syntax and explicit keys."""
 
 import sys
-from collections.abc import Iterator
 from pathlib import Path
 
 import yaml
-from git_baseline import check_new_findings
+from pre_commit_hooks.check_yaml import main as check_yaml_syntax
 from yaml.constructor import ConstructorError
-from yaml.nodes import MappingNode, ScalarNode, SequenceNode
+from yaml.nodes import MappingNode
 
 
 class UniqueKeyLoader(yaml.SafeLoader):
@@ -48,42 +47,15 @@ class UniqueKeyLoader(yaml.SafeLoader):
             seen[key] = key_node.start_mark.line + 1
 
 
-def _mapping(node: yaml.Node | None) -> dict[str, yaml.Node]:
-    if not isinstance(node, MappingNode):
-        return {}
-    return {key.value: value for key, value in node.value if isinstance(key, ScalarNode)}
-
-
-def _deprecated_deploy_fields(path: str, source: bytes) -> Iterator[tuple[int, str, str]]:
-    if not path.startswith("vllm_omni/deploy/"):
-        return
-    try:
-        config = _mapping(yaml.compose(source, Loader=yaml.SafeLoader))
-    except yaml.YAMLError as exc:
-        raise ValueError(str(exc)) from exc
-
-    for section, replacement in (("stage_args", "engine_args.max_num_seqs"), ("stages", "max_num_seqs")):
-        stages = config.get(section)
-        if not isinstance(stages, SequenceNode):
-            continue
-        for index, stage in enumerate(stages.value):
-            fields = _mapping(stage)
-            limit = _mapping(fields.get("runtime")).get("max_batch_size")
-            if limit is None:
-                continue
-            stage_id = fields.get("stage_id")
-            stage_key = stage_id.value if isinstance(stage_id, ScalarNode) else index
-            yield (
-                limit.start_mark.line + 1,
-                f"{section}:{stage_key}",
-                f"Move deprecated runtime.max_batch_size to {replacement} in the stage configuration.",
-            )
-
-
 def main(paths: list[str]) -> int:
     failed = False
-    deploy_paths = []
     for filename in paths:
+        if check_yaml_syntax(["--unsafe", "--", filename]):
+            failed = True
+            continue
+        path = Path(filename).as_posix()
+        if not path.startswith((".buildkite/", "vllm_omni/deploy/")):
+            continue
         try:
             with Path(filename).open(encoding="utf-8") as stream:
                 for _ in yaml.load_all(stream, Loader=UniqueKeyLoader):
@@ -91,11 +63,7 @@ def main(paths: list[str]) -> int:
         except yaml.YAMLError as exc:
             print(exc)
             failed = True
-        else:
-            path = Path(filename).as_posix()
-            if path.startswith("vllm_omni/deploy/"):
-                deploy_paths.append(path)
-    return int(failed) | check_new_findings(deploy_paths, _deprecated_deploy_fields)
+    return int(failed)
 
 
 if __name__ == "__main__":
