@@ -969,7 +969,7 @@ class OmniModelState(DefaultModelState):
                 if self._preprocess_error is None:
                     self._preprocess_error = (
                         torch.zeros(input_batch.num_reqs, dtype=torch.bool, device=input_ids.device),
-                        "Model prefill could not restore accepted session context",
+                        str(error),
                     )
                 self._preprocess_error[0][i] = True
                 logger.error("Request %s failed during prefill: %s", input_batch.req_ids[i], error)
