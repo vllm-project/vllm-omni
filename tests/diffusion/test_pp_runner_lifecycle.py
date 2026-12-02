@@ -76,6 +76,45 @@ def test_release_drains_feedback_before_model_hook(pending_feedback):
     assert runner.input_batch is None
 
 
+@pytest.mark.parametrize("failure_boundary", ["receive", "release"])
+def test_release_continues_after_request_cleanup_failure(pending_feedback, monkeypatch, failure_boundary):
+    runner, failed, _, work = pending_feedback
+    peer_work = _Work()
+    peer = StepRequestState(
+        request_id="peer",
+        sampling=OmniDiffusionSamplingParams(),
+        latents=AsyncLatents({"latents": torch.zeros(1)}, [peer_work], []),
+    )
+    runner.state_cache[peer.request_id] = peer
+    error = RuntimeError("request cleanup failed")
+    released = []
+
+    def fail():
+        raise error
+
+    def release(state):
+        if state is failed and failure_boundary == "release":
+            fail()
+        released.append(state.request_id)
+
+    if failure_boundary == "receive":
+        monkeypatch.setattr(work, "wait", fail)
+    runner.pipeline.release_step_request = release
+
+    with pytest.raises(RuntimeError, match="request cleanup failed") as exc:
+        runner.release_step_requests([failed.request_id, failed.request_id, peer.request_id])
+
+    expected_released = [failed.request_id, peer.request_id] if failure_boundary == "receive" else [peer.request_id]
+    assert exc.value is error
+    assert peer_work.waits == 1
+    assert released == expected_released
+    assert not runner.state_cache
+    assert runner.input_batch is None
+
+    runner.release_step_requests([failed.request_id, peer.request_id])
+    assert released == expected_released
+
+
 @pytest.mark.parametrize("terminal", ["completed", "interrupted", "failed"])
 def test_terminal_step_drains_feedback_before_model_hook(pending_feedback, terminal):
     """Unused feedback still owns receive storage until retirement drains it."""
@@ -141,6 +180,31 @@ def test_release_drains_pp_sends_after_feedback(pending_feedback):
     assert send_work.waits == 1
     assert runner.pipeline._pp_send_work == []
     assert runner.input_batch is None
+
+
+def test_release_clears_and_drains_remaining_pp_sends_on_error(pending_feedback, monkeypatch):
+    class Pipeline(PipelineParallelMixin, CFGParallelMixin):
+        pass
+
+    runner, state, _, receive_work = pending_feedback
+    runner.pipeline = Pipeline()
+    failed_send = _Work()
+    trailing_send = _Work()
+    send_error = RuntimeError("send failed")
+    monkeypatch.setattr(failed_send, "wait", lambda: (_ for _ in ()).throw(send_error))
+    runner.pipeline._pp_send_work = [failed_send, trailing_send]
+
+    with pytest.raises(RuntimeError, match="send failed") as exc:
+        runner.release_step_requests([state.request_id])
+
+    assert exc.value is send_error
+    assert receive_work.waits == 1
+    assert trailing_send.waits == 1
+    assert runner.pipeline._pp_send_work == []
+    assert runner.input_batch is None
+
+    runner.release_step_requests([state.request_id])
+    assert trailing_send.waits == 1
 
 
 def test_last_stage_prunes_completed_feedback_without_waiting(monkeypatch):
