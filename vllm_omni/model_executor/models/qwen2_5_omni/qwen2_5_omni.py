@@ -780,6 +780,9 @@ class Qwen2_5OmniForConditionalGeneration(
         # Ensure we have base embeddings when only ids are provided
         if input_embeds is None and input_ids is not None:
             input_embeds = self.talker.embed_input_ids(input_ids)
+        thinker_output_token_ids = payload.get("ids", {}).get("output")
+        if thinker_output_token_ids is None or len(thinker_output_token_ids) == 0:
+            return input_ids, input_embeds, {"request_error": "Talker prefill has no Thinker output token"}
         req_input_ids, req_embeds, update_dict = self.thinker_to_talker_process(input_ids, input_embeds, payload)
         if req_embeds.shape[0] != prompt_len:
             raise ValueError(
