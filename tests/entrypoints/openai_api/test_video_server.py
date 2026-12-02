@@ -241,6 +241,7 @@ def test_preencode_opt_out_skips_batch_frame_validation(mocker: MockerFixture):
     request = VideoGenerationRequest(prompt="test", extra_params={"preencode_mp4": False, "preencode_batch_frames": 0})
     try:
         asyncio.run(handler.generate_video_bytes(request, "opt-out"))
+        assert engine.captured_sampling_params_list is not None
         assert engine.captured_sampling_params_list[0].extra_args["preencode_mp4"] is False
     finally:
         handler.shutdown()
@@ -312,6 +313,7 @@ def test_h3_default_preencode_skips_frame_interpolation_requests(mocker: MockerF
     request = VideoGenerationRequest(prompt="test", enable_frame_interpolation=interpolate)
     try:
         asyncio.run(handler.generate_video_bytes(request, "interp"))
+        assert engine.captured_sampling_params_list is not None
         assert engine.captured_sampling_params_list[0].extra_args.get("preencode_mp4") is (
             None if interpolate else True
         )

@@ -651,6 +651,10 @@ def _build_mock_outputs(
             assert h3_control_paths is not None
             assert len(received_sampling_params_list) == 1
             received = received_sampling_params_list[0]
+            _assert_sampling_param_values(
+                received,
+                {"num_frames": VIDEO_NUM_FRAMES, "fps": 24 if h3_control_case.mode is not None else VIDEO_FPS},
+            )
             expected_path_keys = {
                 key
                 for key, present in (
@@ -1871,6 +1875,7 @@ async def test_video_generation_node_minimax_h3_control_route(
             kwargs["mask_video"] = _EncodedVideoInput(payload)
         (control,) = VLLMOmniMiniMaxH3Control().get_control(**kwargs)
 
+    fps = 24 if control is not None else VIDEO_FPS
     result = await VLLMOmniGenerateVideo().generate(
         url=api_server,
         model="MiniMaxAI/MiniMax-H3",
@@ -1878,8 +1883,8 @@ async def test_video_generation_node_minimax_h3_control_route(
         negative_prompt="",
         width=VIDEO_WIDTH,
         height=VIDEO_HEIGHT,
-        fps=VIDEO_FPS,
-        duration=VIDEO_DURATION,
+        fps=fps,
+        duration=VIDEO_NUM_FRAMES / fps,
         model_params=H3_MODEL_PARAMS,
         control=control,
     )

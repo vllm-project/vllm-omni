@@ -107,7 +107,8 @@ batch; it does not resample it.
 
 The input video's audio is left unconnected. **Save Video** receives the video
 and generated audio returned by H3. Input hints are encoded by CTRL-02 as
-H.264 at CRF 0; static masks use thresholded PNG.
+H.264 at CRF 0 with YUV420 chroma subsampling; fine colored details may
+change during the RGB round trip. Static masks use thresholded PNG.
 
 Generate Video uses **duration** in seconds. Set it to **5.167** at 24 FPS
 for a 124-frame request. H3 Params supplies the video/audio flow shifts and
@@ -140,8 +141,9 @@ requires a mask. Inpaint requires a mask and can optionally also accept a
 prepared control video. Use one mask input at a time. Keep `frame` and
 `references` disconnected when Control is connected.
 Keep timeline guides disconnected in this workflow. With nonzero control strength,
-the server rejects image/video timeline guides; audio-only guides are accepted by
-the backend but are outside this workflow's validated combinations. Keep the H3
+the client rejects image/video timeline guides before media encoding or upload.
+Audio-only guides and visual guides at zero control strength are accepted by
+the backend but are outside this workflow's real-UI validated combinations. Keep the H3
 parameter node's `audio_mode` set to `native` to generate the soundtrack.
 
 ## Prepared Depth, HED and MLSD examples
@@ -204,6 +206,11 @@ all frames. Assess background preservation visually; source conditioning does
 not guarantee pixel-identical copying.
 
 ## Validation
+
+CTRL-01 and CTRL-02 are merged. The current branch is rebased onto main
+`304a7cc01`. The GPU results below retain their historical revisions; final
+integration still needs a dynamic-mask Inpaint run, a plain H3 run with Union
+completely unloaded, and CUDA L2 on the final head.
 
 From a checkout with matching vLLM/vLLM-Omni test dependencies, run the L1 checks:
 
