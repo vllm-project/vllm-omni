@@ -789,7 +789,17 @@ class OmniServeCommand(CLISubcommand):
             help=(
                 "Replay each fixed-shape denoiser step from a captured device graph on pipelines that "
                 "opt in. The first call of a shape captures the step; later calls replay it. "
-                "Off by default. --enforce-eager also disables it."
+                "Off by default. --enforce-eager also disables it, except on SDXL, where it only "
+                "turns off torch.compile (eager + graph is SDXL's fastest mode)."
+            ),
+        )
+        omni_config_group.add_argument(
+            "--diffusion-graph-release-after-denoise",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help=(
+                "With --diffusion-use-graph: drop the captured denoise graphs after each denoise loop "
+                "so their memory is free for VAE decode. Every request then recaptures. Off by default."
             ),
         )
         omni_config_group.add_argument(

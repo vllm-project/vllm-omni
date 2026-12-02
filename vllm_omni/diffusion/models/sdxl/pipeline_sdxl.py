@@ -132,7 +132,13 @@ class StableDiffusionXLPipeline(
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=self.od_config.enable_diffusion_pipeline_profiler
         )
-        self._denoise_graph_runner = build_denoise_graph_runner(od_config, self._denoise_graph_forward, "SDXL UNet")
+        # A batch-1 UNet call is ~2,000 small kernels, so eager SDXL is launch-bound and a graph
+        # replay pays (one CRI card, 20 steps: 512x512 2.06 -> 0.98 s). Graphs stay on under
+        # --enforce-eager, which here only turns off torch.compile: eager + graph beats
+        # compile + graph (0.98 vs 1.15 s at 512x512, 2.31 vs 2.49 s at 1024x1024).
+        self._denoise_graph_runner = build_denoise_graph_runner(
+            od_config, self._denoise_graph_forward, "SDXL UNet", allow_enforce_eager=True
+        )
 
     def _get_clip_prompt_embeds(
         self,
