@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import os
 import queue
@@ -202,7 +202,11 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
         logger.info(f"Allocating RDMA Memory Pool: {self.pool_size / 1024**2:.2f} MB on {self.pool_device}")
         try:
             if self.pool_device == "cpu":
-                self.pool = torch.empty(self.pool_size, dtype=torch.uint8).pin_memory()
+                from vllm_omni.platforms import current_omni_platform
+
+                self.pool = torch.empty(self.pool_size, dtype=torch.uint8)
+                if not current_omni_platform.is_xpu():
+                    self.pool = self.pool.pin_memory()
                 self.base_ptr = self.pool.data_ptr()
             else:
                 self.pool = torch.empty(self.pool_size, dtype=torch.uint8, device=self.pool_device)

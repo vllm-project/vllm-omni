@@ -257,6 +257,43 @@ def test_mooncake_connector_defaults_missing_host_to_detected_ip(monkeypatch: py
         connector.close()
 
 
+@pytest.mark.parametrize(("is_xpu", "expect_pinned"), [(False, True), (True, False)])
+def test_mooncake_cpu_pool_is_not_pinned_on_xpu(monkeypatch: pytest.MonkeyPatch, is_xpu: bool, expect_pinned: bool):
+    import vllm_omni.distributed.omni_connectors.connectors.mooncake_transfer_engine_connector as mooncake_module
+    from vllm_omni import platforms
+
+    class _FakePool:
+        pinned = False
+
+        def pin_memory(self):
+            pinned_pool = _FakePool()
+            pinned_pool.pinned = True
+            return pinned_pool
+
+        def data_ptr(self):
+            return 5678 if self.pinned else 1234
+
+    class _FakeTransferEngine:
+        def register_memory(self, base_ptr, pool_size):
+            del pool_size
+            self.registered_ptr = base_ptr
+            return 0
+
+    monkeypatch.setattr(mooncake_module.torch, "empty", lambda *args, **kwargs: _FakePool())
+    monkeypatch.setattr(platforms.current_omni_platform, "is_xpu", lambda: is_xpu)
+
+    connector = object.__new__(mooncake_module.MooncakeTransferEngineConnector)
+    connector._closed = True
+    connector.pool_size = 4096
+    connector.pool_device = "cpu"
+    connector.engine = _FakeTransferEngine()
+
+    connector._init_pool()
+
+    assert connector.pool.pinned is expect_pinned
+    assert connector.engine.registered_ptr == connector.pool.data_ptr()
+
+
 def test_mooncake_get_counts_zmq_timeout_separately(mocker: MockerFixture):
     import vllm_omni.distributed.omni_connectors.connectors.mooncake_transfer_engine_connector as mooncake_module
 
