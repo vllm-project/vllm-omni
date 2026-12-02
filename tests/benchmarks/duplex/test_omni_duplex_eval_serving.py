@@ -275,6 +275,12 @@ def test_evaluation_requires_a_judge_model(tmp_path):
         preprocess_serve_args(_args(tmp_path, "--duplex-eval-evaluate"))
 
 
+def test_duplex_eval_accepts_model_server_profiling(tmp_path):
+    args = _args(tmp_path, "--profile")
+    preprocess_serve_args(args)
+    assert args.profile is True
+
+
 @pytest.mark.parametrize(
     "option,value",
     [
