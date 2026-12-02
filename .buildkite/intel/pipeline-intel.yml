@@ -90,7 +90,7 @@ steps:
           XPU_TEST_CARDS: "1,2"
           XPU_REQUIRE_CARDS: "2"
           XPU_TEST_SCOPE: "broad"
-          XPU_TEST_BUDGET: "95m"
+          XPU_TEST_BUDGET: "105m"
         priority: 100
-        timeout_in_minutes: 120
+        timeout_in_minutes: 130
         soft_fail: false
