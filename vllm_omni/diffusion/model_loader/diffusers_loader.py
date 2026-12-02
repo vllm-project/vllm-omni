@@ -166,6 +166,20 @@ def _is_distributed_rank_zero() -> bool:
     )
 
 
+def _encoder_transport_group_size(*, data_parallel_size: int, sequence_parallel_size: int, uses_allgather: bool) -> int:
+    """Return the collective group size that stages one encoder's weights.
+
+    The backend derives its AllGather group from the effective data-parallel
+    size, which falls back to the sequence-parallel size when data parallel is
+    one, and only uses that group for a component whose own transfer is
+    AllGather. Mirror that rule here so the loader and the backend agree under
+    sequence parallelism.
+    """
+    if not uses_allgather:
+        return 1
+    return data_parallel_size if data_parallel_size > 1 else sequence_parallel_size
+
+
 @dataclasses.dataclass(frozen=True)
 class _HSDPLoadRoot:
     name: str
@@ -904,6 +918,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 hwr_active = hwr_state is not None
                 if hwr_active and hwr_state is not None:
                     self.host_weight_plan = cast(HostWeightPlan | None, hwr_state.get("plan"))
+                plan_result = None
                 if distributed_offload and not hwr_active and not self._force_canonical_load:
                     lora_backend = self.od_config.lora_backend
                     has_distilled_lora = lora_backend in (LoRABackend.DISTILL, "distill") and bool(
@@ -911,22 +926,25 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     )
                     # Plan only the components the user selected: an encoder
                     # must not require the DiT to be selected to join the plan.
+                    encoder_uses_allgather = (
+                        resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+                        and resolved_offload.uses_allgather(TEXT_ENCODER_COMPONENT)
+                    )
                     encoder_mmap_modules = self._mmap_encoder_modules(
                         modules,
                         plan,
                         selected=resolved_offload.offloads(TEXT_ENCODER_COMPONENT),
                         use_hsdp=use_hsdp,
                         # The backend transports an AllGather component over
-                        # the data-parallel group, so this gate must use the
-                        # same group size the resolver and the backend see.
-                        # ``dlo_group_size`` falls back to sequence parallel
-                        # when DP is single, which would withhold a
-                        # rank-local encoder the backend can stream.
-                        dp_size=data_parallel_size,
-                        uses_allgather=(
-                            resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
-                            and resolved_offload.uses_allgather(TEXT_ENCODER_COMPONENT)
+                        # the effective data-parallel group, which falls back
+                        # to sequence parallel when DP is one. A rank-local
+                        # encoder uses no collective at all, so its group is 1.
+                        dp_size=_encoder_transport_group_size(
+                            data_parallel_size=data_parallel_size,
+                            sequence_parallel_size=sequence_parallel_size,
+                            uses_allgather=encoder_uses_allgather,
                         ),
+                        uses_allgather=encoder_uses_allgather,
                     )
                     if dit_mmap_modules or encoder_mmap_modules:
                         # Scope the online-quantization preflight to the DiTs
@@ -975,6 +993,18 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             "DLO direct checkpoint mmap unavailable; using ordinary loader: %s",
                             plan_result.fallback_reason,
                         )
+                        meta_tensors = [name for name, parameter in model.named_parameters() if parameter.is_meta]
+                        if meta_tensors and not has_online_quantization(model):
+                            # The pipeline built these components on meta because
+                            # it expected the mmap plan to realize them. Ordinary
+                            # weight loaders copy into the target tensor, which a
+                            # meta tensor cannot accept, so fail with the planning
+                            # reason instead of surfacing a copy error mid-load.
+                            raise RuntimeError(
+                                "DLO checkpoint-mmap planning failed after the model was built on meta, "
+                                "so the ordinary loader cannot materialize it "
+                                f"({plan_result.fallback_reason}); first meta tensors: {meta_tensors[:5]}"
+                            )
                     logger.debug("Loading weights on %s ...", load_device)
                     if offload_after_quant:
                         marked = self._request_offload_after_quant(model)
