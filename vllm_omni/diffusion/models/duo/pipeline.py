@@ -87,7 +87,7 @@ class DuoPipeline(nn.Module):
         ]
         self.pool = None
         self.sessions = {}
-        self.retired_fences = {}
+        self.admitted_sessions = set()
 
     def load_weights(self, weights):
         loaded = self.transformer.load_weights((name.removeprefix("transformer."), value) for name, value in weights)
@@ -119,7 +119,7 @@ class DuoPipeline(nn.Module):
                 raise ValueError("Stale Realization session fence")
             self._pool().release(session.cache)
             self.sessions.pop(session_id)
-            self.retired_fences[session_id] = fence
+        self.admitted_sessions.discard(session_id)
 
     def _commit_eager(self, sequence, cache):
         pool = self._pool()
@@ -153,6 +153,8 @@ class DuoPipeline(nn.Module):
     def prepare_encode(self, state, **kwargs):
         c = state.prepared_layout
         validate_condition(c)
+        if c.session_id not in self.admitted_sessions:
+            raise ValueError("Realization epoch is not admitted")
         steps = state.sampling.num_inference_steps
         if steps is None:
             steps = 4
@@ -189,22 +191,11 @@ class DuoPipeline(nn.Module):
             raise ValueError("Invalid current Realization block domain/time ownership")
         pool = self._pool()
         session = self.sessions.get(c.session_id)
-        # The official manager fences cancellation before admitting a new epoch.
-        # Retire the interrupted epoch if its last chunk already completed.
-        if session is not None and c.block == 0 and c.fence > session.fence:
-            self.close_session(c.session_id, session.fence)
-            session = None
         if session is None:
-            if c.block != 0 or c.fence <= self.retired_fences.get(c.session_id, -1):
+            if c.block != 0:
                 raise ValueError("New Realization session needs block zero and fresh fence")
             if len(self.sessions) >= self.options.get("max_sessions", 4):
                 raise MemoryError("Realization session capacity exhausted")
-            # Retired IDs are bounded by rejecting further new IDs, never by
-            # forgetting a fence and accidentally accepting stale conditions.
-            if c.session_id not in self.retired_fences and len(
-                set(self.retired_fences) | set(self.sessions)
-            ) >= self.options.get("max_retired_sessions", 4096):
-                raise MemoryError("Realization fence registry full; restart with a new engine epoch")
             cache = pool.empty()
             try:
                 if c.prefix is not None:
@@ -365,6 +356,7 @@ class DuoPipeline(nn.Module):
 
     def close(self):
         self.sessions.clear()
+        self.admitted_sessions.clear()
         if self.pool is not None:
             self.pool.close()
 

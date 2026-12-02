@@ -23,12 +23,15 @@ def assemble_condition(
     shared_lengths,
     seed,
     final=False,
+    rope="new",
 ):
     """Build padded prefix/current views from committed, selected H50 snapshots.
 
     Shared rows partition description + speech cue. All Realization positions are the
     codec clock/spatial coordinates, NOT the Intent MRoPE positions.
     """
+    if rope not in ("old", "new"):
+        raise ValueError("Unknown Realization RoPE policy: " + str(rope))
     frames, video_offsets, audio_steps = 17, (0, 1, 5, 9, 13), 29
     from .condition import RealizationConditionTicket
 
@@ -85,7 +88,7 @@ def assemble_condition(
             audio = torch.empty(1, 0, 32)
             positions[:rows, 1:] = spatial
             roles[:rows] = 1
-            positions[ti, 0] = -1
+            positions[ti, 0] = torch.arange(-len(shared), 0, dtype=torch.float64) if rope == "new" else -1
             tags[ti] = 1
             cursor = rows
             for n in shared_lengths:
@@ -108,6 +111,8 @@ def assemble_condition(
             video = torch.zeros(1, rows * len(video_offsets), 96)
             audio = torch.zeros(1, 2 * audio_steps, 32)
             positions[ti, 0] = start_ms * 0.04
+            if rope == "new":
+                positions[ti, 0] += torch.arange(n, dtype=torch.float64)
             positions[vi, 0] = (
                 torch.tensor([(start_ms + o * 1000 / 24) * 0.04 for o in video_offsets])
                 .repeat_interleave(rows)

@@ -1367,6 +1367,49 @@ async def test_diffusion_admission_does_not_enter_model_output_routing(stage_id)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failed_open", [False, True])
+async def test_model_epoch_close_joins_cancelled_admission(monkeypatch, failed_open) -> None:
+    orchestrator, clients, rpc_q, _ = _build(stages=2)
+    monkeypatch.setattr(orchestrator.plugin, "model_state_stage_ids", lambda: frozenset({1}))
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def rpc(*, method, **kwargs):
+        if method == "reset_ar_diffusion_session":
+            started.set()
+            await release.wait()
+            calls.append("open")
+            if failed_open:
+                raise RuntimeError("partial admission failure")
+        else:
+            assert method == "close_ar_diffusion_session"
+            calls.append("close")
+
+    monkeypatch.setattr(clients[1], "collective_rpc_async", rpc)
+    try:
+        assert (await _open(orchestrator, rpc_q)).ok
+        await _submit(orchestrator, _append_audio())
+        parent = orchestrator.request_states[_stage0_request_id()]
+        child = orchestrator._fork_stage_request(parent, f"{parent.request_id}-block0", 1)
+        admission = asyncio.create_task(orchestrator._open_model_session(child, 1))
+        await started.wait()
+        admission.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await admission
+        closing = asyncio.create_task(
+            orchestrator._close_model_sessions(orchestrator._model_session_closes([parent.request_id]))
+        )
+        await asyncio.sleep(0)
+        assert not closing.done() and not calls
+        release.set()
+        await closing
+        assert calls == ["open", "close"]
+    finally:
+        release.set()
+        await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_partial_stage_children_keep_model_state_until_cancellation(monkeypatch) -> None:
     from vllm_omni.engine.duplex.plugin import PartialStageForward
 
@@ -1410,10 +1453,13 @@ async def test_partial_stage_children_keep_model_state_until_cancellation(monkey
                 session.release_resources_for_request_ids([child_id])
                 assert child_id not in orchestrator.request_states
                 assert orchestrator.request_states[request_id] is parent
-                assert not clients[1].collective_rpc_calls
+                assert clients[1].collective_rpc_calls == [("reset_ar_diffusion_session", 30, (f"{SESSION_ID}/0",), {})]
 
         await _submit(orchestrator, commands.CancelInput())
-        assert clients[1].collective_rpc_calls == [("close_ar_diffusion_session", 30, (f"{SESSION_ID}/0",), {})]
+        assert clients[1].collective_rpc_calls == [
+            ("reset_ar_diffusion_session", 30, (f"{SESSION_ID}/0",), {}),
+            ("close_ar_diffusion_session", 30, (f"{SESSION_ID}/0",), {}),
+        ]
         assert child_id not in orchestrator.request_states
         assert request_id not in orchestrator.request_states
         await _submit(orchestrator, _append_audio())

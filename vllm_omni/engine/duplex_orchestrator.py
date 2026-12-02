@@ -90,6 +90,7 @@ class DuplexOrchestratorRequestState(OrchestratorRequestState):
     stage_output_chunks: dict[int, tuple[int, int]] = field(default_factory=dict)
 
     parent_request_id: str | None = None
+    model_state_opens: dict[int, asyncio.Task] = field(default_factory=dict)
 
 
 class DuplexOrchestrator(Orchestrator, DuplexStagePort):
@@ -1018,6 +1019,22 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             req_state = self._fork_stage_request(
                 cast(DuplexOrchestratorRequestState, req_state), plan.child_request_id, source_stage_id + 1
             )
+        if source_stage_id + 1 in self.plugin.model_state_stage_ids():
+            try:
+                admitted = await self._dispatch_or_fail_request(
+                    lambda: self._open_model_session(
+                        cast(DuplexOrchestratorRequestState, req_state), source_stage_id + 1
+                    ),
+                    req_id=req_state.request_id,
+                    stage_id=source_stage_id + 1,
+                    operation="model session admission",
+                )
+            except DuplexFenceMismatchError:
+                return
+            if not admitted:
+                return
+            if req_state.request_id not in self.request_states:
+                return
         await self._forward_to_next_stage(
             req_state.request_id,
             source_stage_id,
@@ -1091,9 +1108,36 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 req_state=req_state,
             )
 
+    async def _open_model_session(self, request: DuplexOrchestratorRequestState, stage_id: int) -> None:
+        parent = cast(
+            DuplexOrchestratorRequestState,
+            self.request_states[request.parent_request_id or request.request_id],
+        )
+        runner = self.session_manager.runner_for_request_id(parent.request_id)
+        assert request.fence is not None
+        if runner is None:
+            raise RuntimeError("Model session admission lost its parent request")
+        if runner.session.epoch != request.fence.epoch:
+            raise DuplexFenceMismatchError(runner.session.fence, request.fence)
+        pool = self.stage_pools[stage_id]
+        pinned = self._session_route(stage_id, request)
+        if pinned is not None:
+            pool.bind_request_to_replica(request.request_id, pinned)
+        replica = pool.select_replica_id(request.request_id, affinity_request_id=parent.request_id)
+        pool.bind_request_to_replica(parent.request_id, replica)
+        if stage_id not in parent.model_state_opens:
+            client = pool.get_bound_client(request.request_id)
+            assert client is not None
+            key = self.plugin.model_state_session_key(request.session_id, request.fence.epoch)
+            parent.model_state_opens[stage_id] = asyncio.create_task(
+                client.collective_rpc_async(method="reset_ar_diffusion_session", args=(key,), timeout=30)
+            )
+        # Cleanup joins this RPC before closing, even if the submit is cancelled.
+        await asyncio.shield(parent.model_state_opens[stage_id])
+
     def _model_session_closes(
         self, request_ids: list[str], *, include_children: bool = True
-    ) -> list[tuple[StagePoolClient, str]]:
+    ) -> list[tuple[StagePoolClient, str, asyncio.Task | None]]:
         stage_ids = self.plugin.model_state_stage_ids()
         closes = {}
         if not stage_ids:
@@ -1108,12 +1152,21 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             for stage_id in stage_ids:
                 client = self.stage_pools[stage_id].get_bound_client(request_id)
                 if client is not None:
-                    closes[(stage_id, key, id(client))] = (client, key)
+                    parent = self.request_states.get(request.parent_request_id or request_id)
+                    opening = (
+                        parent.model_state_opens.get(stage_id)
+                        if isinstance(parent, DuplexOrchestratorRequestState)
+                        else None
+                    )
+                    closes[(stage_id, key, id(client))] = (client, key, opening)
         return list(closes.values())
 
     @staticmethod
-    async def _close_model_sessions(closes: list[tuple[StagePoolClient, str]]) -> None:
-        for client, key in closes:
+    async def _close_model_sessions(closes: list[tuple[StagePoolClient, str, asyncio.Task | None]]) -> None:
+        for client, key, opening in closes:
+            if opening is not None:
+                # A failed open may have admitted only some ranks; still close all.
+                await asyncio.gather(opening, return_exceptions=True)
             await client.collective_rpc_async(method="close_ar_diffusion_session", args=(key,), timeout=30)
 
     async def _abort_request_ids(self, request_ids: list[str]) -> list[OutputMessage]:

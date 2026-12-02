@@ -252,3 +252,60 @@ def test_av_format_rejected_at_model_boundary(overrides):
     config = DuplexSessionConfig(**{"response_format": "pcm16", **overrides})
     with pytest.raises(DuplexRuntimeConfigError, match="requires"):
         plugin.runtime_config_for_update(config, {})
+
+
+@pytest.mark.parametrize("fmt", ["g711_ulaw", "g711_alaw"])
+@pytest.mark.parametrize("nested_pcm", [False, True])
+@pytest.mark.parametrize("update", [False, True])
+def test_top_level_av_format_rejected_before_format_mapping(fmt, nested_pcm, update):
+    plugin = DuoDuplexPlugin(None)
+    payload: dict[str, object] = {"output_audio_format": fmt}
+    if nested_pcm:
+        payload["audio"] = {"output": {"format": {"type": "audio/pcm", "rate": 32000}}}
+    if update:
+        config = DuplexSessionConfig.from_realtime({"output_audio_format": "pcm16"})
+        plugin.runtime_config_for_update(config, {})
+        config.apply_realtime_update(payload)
+    else:
+        config = DuplexSessionConfig.from_realtime(payload)
+    assert config.response_format == "pcm"
+    with pytest.raises(DuplexRuntimeConfigError, match="pcm16"):
+        plugin.runtime_config_for_update(config, {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [False, True])
+async def test_failed_reference_load_can_be_retried(tmp_path, monkeypatch, missing):
+    import json
+
+    import torch
+    from transformers import AutoProcessor, AutoTokenizer
+
+    from vllm_omni.model_executor.models.duo.duplex import plugin as module
+
+    path = tmp_path / "reference.pt"
+    if not missing:
+        torch.save(torch.zeros(1), path)
+    options = dict(
+        processor="processor", tokenizer="tokenizer", intent_protocol_manifest="protocol", reference_latent=str(path)
+    )
+    config_path = tmp_path / "session.json"
+    config_path.write_text(json.dumps(options))
+    monkeypatch.setenv("VLLM_OMNI_DUO_SESSION_CONFIG", str(config_path))
+    tokenizer = SimpleNamespace(convert_tokens_to_ids=lambda token: 10)
+    processor = object()
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda path: tokenizer)
+    monkeypatch.setattr(AutoProcessor, "from_pretrained", lambda path: processor)
+    monkeypatch.setattr(module, "bind_intent_protocol", lambda *args: None)
+    plugin = DuoDuplexPlugin(None)
+    config = DuplexSessionConfig(response_format="pcm16")
+    model_config = SimpleNamespace(max_model_len=8192, hf_config=SimpleNamespace())
+    with pytest.raises(FileNotFoundError if missing else DuplexRuntimeConfigError):
+        await plugin.prepare_runtime_config(config, model_config=model_config)
+    assert plugin.processor is plugin.tokenizer is plugin.reference is None
+    assert not hasattr(plugin, "max_rows")
+
+    torch.save(torch.zeros(24, 1, 24, 20), path)
+    await plugin.prepare_runtime_config(config, model_config=model_config)
+    assert plugin.processor is processor and plugin.tokenizer is tokenizer
+    assert plugin.max_rows == 8192 and plugin.eos == 10

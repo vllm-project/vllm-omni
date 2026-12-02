@@ -79,6 +79,12 @@ The example configuration uses eight accelerators with sufficient memory for
 the colocated stages. Edit the model paths and device allocation to fit the
 deployment. This profile is for a short functional run.
 
+The server-side `session.json` selects `realization_rope`: `new` (the default)
+matches the Duo reference service, assigning consecutive temporal positions to
+the shared and current Intent states. Select `old` for checkpoints using a
+single temporal position per text group. Video and audio positions are unchanged.
+Choose the policy before starting the session; its clean KV retains those positions.
+
 ```bash
 export VLLM_OMNI_DUO_SESSION_CONFIG="$PWD/$example/session.json"
 vllm serve /models/duo-base/intent --omni --served-model-name duo \

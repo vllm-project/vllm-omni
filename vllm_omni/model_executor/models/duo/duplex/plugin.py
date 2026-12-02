@@ -92,32 +92,34 @@ class DuoDuplexPlugin(DuplexModelPlugin):
                 path = os.environ.get("VLLM_OMNI_DUO_SESSION_CONFIG")
                 if not path:
                     raise DuplexRuntimeConfigError("Server must set VLLM_OMNI_DUO_SESSION_CONFIG")
-                self.options = json.loads(Path(path).read_text())
+                options = json.loads(Path(path).read_text())
                 from transformers import AutoProcessor, AutoTokenizer
 
-                self.tokenizer = await asyncio.to_thread(AutoTokenizer.from_pretrained, self.options["tokenizer"])
+                tokenizer = await asyncio.to_thread(AutoTokenizer.from_pretrained, options["tokenizer"])
                 await asyncio.to_thread(
                     bind_intent_protocol,
-                    self.tokenizer,
-                    self.options["tokenizer"],
-                    self.options["intent_protocol_manifest"],
+                    tokenizer,
+                    options["tokenizer"],
+                    options["intent_protocol_manifest"],
                 )
-                self.processor = await asyncio.to_thread(AutoProcessor.from_pretrained, self.options["processor"])
-                self.reference = torch.load(self.options["reference_latent"], map_location="cpu", weights_only=True)
+                processor = await asyncio.to_thread(AutoProcessor.from_pretrained, options["processor"])
+                reference = torch.load(options["reference_latent"], map_location="cpu", weights_only=True)
                 if (
-                    not isinstance(self.reference, torch.Tensor)
-                    or self.reference.ndim != 4
-                    or self.reference.shape[:2] != (24, 1)
-                    or not torch.isfinite(self.reference).all()
+                    not isinstance(reference, torch.Tensor)
+                    or reference.ndim != 4
+                    or reference.shape[:2] != (24, 1)
+                    or not torch.isfinite(reference).all()
                 ):
                     raise DuplexRuntimeConfigError("Server reference latent has invalid geometry")
                 if model_config is None:
                     raise DuplexRuntimeConfigError("Realization requires its Intent model configuration")
-                self.max_rows = min(model_config.max_model_len, self.options.get("intent_window_tokens", 32768))
-                self.eos = self.tokenizer.convert_tokens_to_ids("<|im_end|>")
                 native_mask = getattr(model_config.hf_config, "duo_forbidden_token_ids", None)
-                if native_mask is not None and native_mask != forbidden_token_ids(self.tokenizer):
+                if native_mask is not None and native_mask != forbidden_token_ids(tokenizer):
                     raise DuplexRuntimeConfigError("Native Intent hard mask differs from the session tokenizer")
+                max_rows = min(model_config.max_model_len, options.get("intent_window_tokens", 32768))
+                eos = tokenizer.convert_tokens_to_ids("<|im_end|>")
+                self.options, self.tokenizer, self.reference = options, tokenizer, reference
+                self.max_rows, self.eos, self.processor = max_rows, eos, processor
         return self.runtime_config_for_update(config, {})
 
     def runtime_config_for_update(self, config, current):
@@ -126,6 +128,13 @@ class DuoDuplexPlugin(DuplexModelPlugin):
 
         if realtime_output_format(config.response_format) != "pcm16" or config.speed not in (None, 1, 1.0):
             raise DuplexRuntimeConfigError("Realization synchronized AV requires pcm16 at native speed")
+        requested = (config.extra_body or {}).get("realtime_session_payload", {})
+        requested_format = requested.get("output_audio_format") or requested.get("response_format")
+        if requested_format is not None:
+            from vllm_omni.protocol.realtime.formats import parse_realtime_audio_format
+
+            if parse_realtime_audio_format(requested_format)[0] != "pcm16":
+                raise DuplexRuntimeConfigError("Realization synchronized AV requires pcm16 at native speed")
         audio = (config.extra_body or {}).get("realtime_audio", {})
         if audio:
             from vllm_omni.protocol.realtime.formats import parse_realtime_audio_format
@@ -401,6 +410,7 @@ class DuoDuplexPlugin(DuplexModelPlugin):
                 shared_lengths=fragment.shared_lengths,
                 seed=seed,
                 final=final,
+                rope=self.options.get("realization_rope", "new"),
             )
             state.intent_done = True
             child_id = f"{state.request_id}-block{state.next_block}"

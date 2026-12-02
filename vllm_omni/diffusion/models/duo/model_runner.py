@@ -15,7 +15,7 @@ class DuoModelRunner(DiffusionModelRunner):
         for state in states:
             c = state.prepared_layout
             sid, fence = getattr(c, "session_id", None), getattr(c, "fence", None)
-            retired = type(fence) is int and self.pipeline.retired_fences.get(sid, -1) >= fence
+            retired = type(fence) is int and sid not in self.pipeline.admitted_sessions
             # Cancellation can retire the executing chunk before the engine
             # dequeues an already-prefetched successor. Agree across TP ranks
             # before skipping preparation, so no stale KV or collectives escape.
@@ -38,6 +38,8 @@ class DuoModelRunner(DiffusionModelRunner):
         session = self.pipeline.sessions.get(session_id)
         if session is not None:
             self.pipeline.close_session(session_id, session.fence)
+        self.pipeline.admitted_sessions.discard(session_id)
 
     def reset_session(self, session_id):
         self.close_session(session_id)
+        self.pipeline.admitted_sessions.add(session_id)

@@ -95,14 +95,13 @@ class DuoCodecPipeline(nn.Module):
         self.od_config = od_config
         self.options = od_config.model_config.get("duo_codec", {})
         self.max_sessions = self.options.get("max_sessions", 4)
-        self.max_retired_sessions = self.options.get("max_retired_sessions", 4096)
         # The official lifecycle RPC retires an epoch on close or cancellation.
         device = torch.empty(0).device
         self.video = load_codec("video", od_config.model, trust_remote_code=od_config.trust_remote_code).to(device)
         cache_bf16_decoder_weights(self.video)
         self.audio = load_codec("audio", od_config.model, trust_remote_code=od_config.trust_remote_code).to(device)
         self.sessions = {}
-        self.retired_fences = {}
+        self.admitted_sessions = set()
 
     def load_weights(self, weights):
         if any(True for _ in weights):
@@ -119,21 +118,18 @@ class DuoCodecPipeline(nn.Module):
             if session.fence != fence:
                 raise ValueError("Stale codec fence")
             self.sessions.pop(session_id)
-        # A reservation may be cancelled before the codec sees its first block.
-        # Unknown closes allocate no codec fence state; scheduler owns tickets.
-        if session is not None or session_id in self.retired_fences:
-            self.retired_fences[session_id] = max(fence, self.retired_fences.get(session_id, -1))
+        self.admitted_sessions.discard(session_id)
 
     def _decode_block(self, block):
         validate_codec_block(block)
+        if block.session_id not in self.admitted_sessions:
+            raise ValueError("Duo Codec epoch is not admitted")
         session = self.sessions.get(block.session_id)
         if session is None:
-            if block.block != 0 or block.fence <= self.retired_fences.get(block.session_id, -1):
+            if block.block != 0:
                 raise ValueError("Duo Codec requires a fresh block zero")
             if len(self.sessions) >= self.max_sessions:
                 raise BufferError("Duo Codec session limit")
-            if len(self.retired_fences) + len(self.sessions) >= self.max_retired_sessions:
-                raise BufferError("Duo Codec fence registry full")
             session = _CodecSession(block.fence, block.tenant, DuoExactVideoDecoder(self.video), block.video.shape)
             self.sessions[block.session_id] = session
         if (session.fence, session.tenant, session.next_block) != (
@@ -172,7 +168,7 @@ class DuoCodecPipeline(nn.Module):
 
     def close(self):
         self.sessions.clear()
-        self.retired_fences.clear()
+        self.admitted_sessions.clear()
 
 
 def get_duo_codec_pre_process_func(od_config):
