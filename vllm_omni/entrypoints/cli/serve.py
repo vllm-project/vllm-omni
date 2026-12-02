@@ -147,6 +147,8 @@ _MISPLACED_OMNI_FLAGS: dict[str, str] = {
     "cfg_parallel_size": "--cfg-parallel-size",
     "use_hsdp": "--use-hsdp",
     "hsdp_shard_size": "--hsdp-shard-size",
+    "hsdp_replicate_size": "--hsdp-replicate-size",
+    "cache_backend": "--cache-backend",
 }
 
 
