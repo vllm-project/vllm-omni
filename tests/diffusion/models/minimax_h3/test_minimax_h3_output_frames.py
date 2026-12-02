@@ -24,6 +24,8 @@ from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
     _trim_minimax_h3_output_frames,
 )
 
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
+
 
 def test_trim_crops_video_and_audio_proportionally():
     video = torch.zeros(1, 3, 107, 4, 4)
