@@ -214,6 +214,12 @@ fallback and a conflicting scale algorithm are rejected for this recipe.
 Default OCP/UOS methods remain unchanged. Encoding uses chunked PyTorch
 operations; native GEMM alone is not an end-to-end speedup claim.
 
+The shared MXFP4 dtype list is the union of its recipes, not a promise that
+C7 accepts FP16. C7 rejects FP16 weights before lazy allocation and FP16
+activations before quantization; it never silently promotes them. BF16 is the
+validated H3 execution type. The codec also accepts FP32 for numerical reference
+tests, which does not establish FP32 native-GEMM support.
+
 This path requires distributed layerwise offload to be disabled. Nonzero
 storage offsets in pooled packed-byte weights require a separate C7
 compatibility change. It is not included here.
@@ -223,3 +229,10 @@ native linears can compose with the F8 sparse attention branch; this PR does
 not include the SLA backend. Existing QDQ recipes remain floating numerical
 references. Quality validation must use the delivered QAT weights and their
 quantization exclusions, task adapters and sampling metadata.
+
+The nonconstant A5 composition test uses independent C7 QDQ GEMMs, native
+checkpoint row permutation, per-head Q/K RMS normalization and the SLA
+test-only sparse/linear oracle before the output projection. It checks both
+FP4 GEMM calls, FP8 sparse dispatch and suffix padding. RoPE is explicitly
+disabled in this small test; it does not establish position-encoding parity.
+The test skips when the SLA backend or its numerical reference is absent.

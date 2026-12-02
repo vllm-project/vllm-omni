@@ -477,6 +477,8 @@ class NPUMxfp4LinearMethod(MXFPLinearMethodBase):
         return super()._apply_inner(layer, x, bias, ori_dtype)
 
     def _quantize_activation(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.quant_config.mxfp4_recipe == "mxfp4_c7" and x.dtype == torch.float16:
+            raise ValueError("native C7 activation does not support torch.float16; use a BF16 model")
         return _npu_quantize_mxfp4(x, self.quant_config.mxfp4_scale_alg, self.quant_config.mxfp4_recipe)
 
     def _quant_matmul(
@@ -528,6 +530,29 @@ class NPUMxfp4OnlineLinearMethod(_LazyWeightMixin, NPUMxfp4LinearMethod):
       process_weights : NPUMxfp4OnlineLinearMethod (BF16 → FP4 + normalize)
       apply / ops     : NPUMxfp4LinearMethod / MXFPLinearMethodBase (shared)
     """
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        """Validate the recipe dtype before the shared lazy loader allocates weights."""
+        if self.quant_config.mxfp4_recipe == "mxfp4_c7" and params_dtype == torch.float16:
+            raise ValueError("native C7 weight does not support torch.float16; use a BF16 model")
+        super().create_weights(
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            params_dtype,
+            **extra_weight_attrs,
+        )
 
     def process_weights_after_loading(self, layer: Module) -> None:
         if getattr(layer, "_already_called_process_weights_after_loading", False):

@@ -225,3 +225,114 @@ def test_h3_fake_linears_load_and_execute_without_sla(h3_npu_parallel, recipe, e
         output, _ = linear(x)
         torch.testing.assert_close(output.cpu(), torch.full_like(output.cpu(), expected), atol=0, rtol=0)
         assert linear.weight.dtype == torch.bfloat16
+
+
+@torch.inference_mode()
+def test_native_c7_fp8_sla_nonconstant_reference(h3_npu_parallel, monkeypatch, record_property):
+    pytest.importorskip(
+        "vllm_omni.diffusion.attention.backends.sla_fp8",
+        reason="FP8 SLA composition requires PR #11089",
+    )
+    reference = pytest.importorskip(
+        "tests.diffusion.attention.sla_reference",
+        reason="Independent SLA reference requires the numerical tests from PR #11089",
+    )
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    from tests.diffusion.quantization.test_mxfp4_c7_packed import reference as c7_qdq
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import AttentionConfig, OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
+    from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config
+
+    config = DiffusionMXFP4Config(mxfp4_recipe="mxfp4_c7")
+    od_config = OmniDiffusionConfig(
+        diffusion_attention_config=AttentionConfig(
+            default={"backend": "FLASH_ATTN"},
+            per_role={"self": {"backend": "SLA_ATTN", "sla": {"precision": "fp8", "topk": 0.05}}},
+        )
+    )
+    arch = blocks.MiniMaxH3DiTArchConfig(num_attention_heads=2, attention_head_dim=128, hidden_size=256)
+    with set_current_diffusion_config(od_config), set_default_torch_dtype(torch.bfloat16), torch.device("npu"):
+        attention = blocks.MiniMaxH3Attention(arch, config, prefix="blocks.0.attn")
+    model = MiniMaxH3DiTModel.__new__(MiniMaxH3DiTModel)
+    nn.Module.__init__(model)
+    block = nn.Module()
+    block.attn = attention
+    model.blocks = nn.ModuleList([block])
+    model.arch = arch
+    model._serialized_mxfp4 = False
+    generator = torch.Generator().manual_seed(217)
+    values = {}
+    for name, param in model.named_parameters():
+        if name.endswith(("qkv_proj.weight", "out_proj.weight")):
+            value = torch.randn(param.shape, generator=generator) * 0.04
+        elif "sla_module.proj_l.weight" in name:
+            value = torch.randn(param.shape, generator=generator) * 0.08
+        elif name.endswith("bias"):
+            value = torch.linspace(-0.2, 0.3, param.numel()).reshape(param.shape)
+        else:
+            value = torch.linspace(0.9, 1.1, param.numel()).reshape(param.shape)
+        values[name] = value.to(param.dtype)
+    assert values.keys() <= model.load_weights(values.items())
+    for linear in (attention.qkv_proj, attention.out_proj):
+        linear.quant_method.process_weights_after_loading(linear)
+        assert linear.weight.dtype in (torch.int8, torch.uint8)
+
+    length, total = 1313, 1408
+    x = (torch.randn(total, 256, generator=generator) * 0.3).to(torch.bfloat16)
+    x[length:] = 256
+    # Independently permute native head-interleaved rows and execute floating
+    # QDQ GEMM. The reference does not call either quantized projection.
+    qkv_weight = values["blocks.0.attn.qkv_proj.weight"].reshape(2, 3, 128, 256)
+    qkv_weight = qkv_weight.permute(1, 0, 2, 3).reshape(768, 256)
+    projected = torch.nn.functional.linear(c7_qdq(x[:length]), c7_qdq(qkv_weight))
+    q, k, v = (part.reshape(length, 2, 128) for part in projected.chunk(3, -1))
+    for tensor, name, norm in ((q, "q_norm", attention.q_norm), (k, "k_norm", attention.k_norm)):
+        normalized = tensor.float() * torch.rsqrt(
+            tensor.float().square().mean(-1, keepdim=True) + norm.variance_epsilon
+        )
+        tensor.copy_((normalized * values[f"blocks.0.attn.{name}.weight"].float()).to(torch.bfloat16))
+    expected_qkv = tuple(tensor.transpose(0, 1).unsqueeze(0).contiguous() for tensor in (q, k, v))
+    mask = torch.zeros(1, 2, 21, 21, dtype=torch.int8)
+    for head in range(2):
+        for row in range(21):
+            mask[0, head, row, (7 * row + 3 * head + 20) % 21] = 1
+
+    def select(q_arg, k_arg, *_args):
+        for actual, expected in zip((q_arg, k_arg), expected_qkv[:2]):
+            torch.testing.assert_close(actual.cpu(), expected, atol=0.02, rtol=0.02)
+        return mask.to("npu"), None, 1
+
+    monkeypatch.setattr(attention.sla_module, "_block_map", select)
+    fp4_calls, fp8_calls = [], []
+    matmul = h3_npu_parallel.npu_quant_matmul
+    sparse = attention.sla_module._sparse_attention
+
+    def record_matmul(*args, **kwargs):
+        fp4_calls.append((kwargs["x1_dtype"], kwargs["x2_dtype"]))
+        return matmul(*args, **kwargs)
+
+    def record_sparse(**kwargs):
+        fp8_calls.append((kwargs["quant_mode"], kwargs["q_dtype"], kwargs["k_dtype"], kwargs["v_dtype"]))
+        return sparse(**kwargs)
+
+    monkeypatch.setattr(h3_npu_parallel, "npu_quant_matmul", record_matmul)
+    monkeypatch.setattr(attention.sla_module, "_sparse_attention", record_sparse)
+    cu = torch.tensor([0, length, total], dtype=torch.int32, device="npu")
+    actual = attention(x.to("npu"), rope_table=None, cu_seqlens=cu, max_seqlen=length, packed_total=total).cpu()
+    assert fp4_calls == [(h3_npu_parallel.float4_e2m1fn_x2, h3_npu_parallel.float4_e2m1fn_x2)] * 2
+    assert fp8_calls == [(1, *([h3_npu_parallel.float8_e4m3fn] * 3))]
+    rounded = [reference.fp8_roundtrip_reference(tensor.to("npu"), 64) for tensor in expected_qkv]
+    sparse_expected = reference.sparse_reference(*rounded, mask, 64, 64)
+    linear_expected = reference.linear_reference(
+        *expected_qkv, values["blocks.0.attn.sla_module.proj_l.weight"], values["blocks.0.attn.sla_module.proj_l.bias"]
+    )
+    hidden = sparse_expected.to(torch.bfloat16) + linear_expected.to(torch.bfloat16)
+    hidden = hidden.squeeze(0).transpose(0, 1).reshape(length, 256)
+    expected = torch.nn.functional.linear(c7_qdq(hidden), c7_qdq(values["blocks.0.attn.out_proj.weight"]))
+    record_property("native_composition_max_abs", (actual[:length] - expected).abs().max().item())
+    torch.testing.assert_close(actual[:length], expected, atol=0.04, rtol=0.02)
+    assert torch.count_nonzero(actual[length:]) == 0
+    assert actual[:length].float().std() > 0.01

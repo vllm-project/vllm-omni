@@ -27,6 +27,65 @@ def test_mxfp4_config_get_name():
     assert DiffusionMXFP4Config.get_name() == "mxfp4"
 
 
+def test_c7_rejects_fp16_before_weight_allocation(mocker):
+    from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config, NPUMxfp4OnlineLinearMethod
+    from vllm_omni.quantization.mxfp8_config import _LazyWeightMixin
+
+    allocate = mocker.patch.object(_LazyWeightMixin, "create_weights")
+    method = NPUMxfp4OnlineLinearMethod(DiffusionMXFP4Config(mxfp4_recipe="mxfp4_c7"))
+    layer = torch.nn.Module()
+    with pytest.raises(ValueError, match="C7.*weight.*float16"):
+        method.create_weights(layer, 64, [64], 64, 64, torch.float16)
+    allocate.assert_not_called()
+    assert not tuple(layer.parameters())
+
+
+@pytest.mark.parametrize(
+    "recipe,dtype", [("default", torch.float16), ("default", torch.bfloat16), ("mxfp4_c7", torch.bfloat16)]
+)
+def test_online_weight_dtype_preserves_shared_loader(mocker, recipe, dtype):
+    from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config, NPUMxfp4OnlineLinearMethod
+    from vllm_omni.quantization.mxfp8_config import _LazyWeightMixin
+
+    allocate = mocker.spy(_LazyWeightMixin, "create_weights")
+    method = NPUMxfp4OnlineLinearMethod(DiffusionMXFP4Config(mxfp4_recipe=recipe))
+    layer = torch.nn.Module()
+    method.create_weights(layer, 64, [32, 32], 64, 64, dtype)
+    allocate.assert_called_once()
+    assert layer.weight.device.type == "meta"
+    assert layer.weight.dtype == dtype
+    assert layer.logical_widths == [32, 32]
+
+
+def test_c7_rejects_fp16_activation_before_quantization(mocker):
+    from vllm_omni.quantization import mxfp4_config
+
+    quantize = mocker.patch.object(mxfp4_config, "_npu_quantize_mxfp4", return_value=(None, None))
+    method = mxfp4_config.NPUMxfp4OnlineLinearMethod(mxfp4_config.DiffusionMXFP4Config(mxfp4_recipe="mxfp4_c7"))
+    matmul = mocker.patch.object(method, "_quant_matmul")
+    with pytest.raises(ValueError, match="C7.*activation.*float16"):
+        method.apply(torch.nn.Module(), torch.ones(2, 64, dtype=torch.float16))
+    quantize.assert_not_called()
+    matmul.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "recipe,dtype", [("default", torch.float16), ("default", torch.bfloat16), ("mxfp4_c7", torch.bfloat16)]
+)
+def test_activation_dtype_reaches_selected_recipe(mocker, recipe, dtype):
+    from vllm_omni.quantization import mxfp4_config
+
+    x = torch.ones(2, 64, dtype=dtype)
+    quantize = mocker.patch.object(mxfp4_config, "_npu_quantize_mxfp4", return_value=(x, torch.ones(2, 2)))
+    method = mxfp4_config.NPUMxfp4OnlineLinearMethod(mxfp4_config.DiffusionMXFP4Config(mxfp4_recipe=recipe))
+    matmul = mocker.patch.object(method, "_quant_matmul", return_value=x)
+    torch.testing.assert_close(method.apply(torch.nn.Module(), x), x)
+    quantize.assert_called_once()
+    torch.testing.assert_close(quantize.call_args.args[0], x)
+    assert quantize.call_args.args[1:] == (0, recipe)
+    matmul.assert_called_once()
+
+
 @pytest.mark.parametrize("value", [True, False, None, "2", 2.0, 1, -1, 3])
 def test_mxfp4_scale_alg_rejects_invalid_values(value):
     from vllm_omni.quantization import build_quant_config

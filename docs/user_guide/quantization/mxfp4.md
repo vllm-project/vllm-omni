@@ -1,5 +1,11 @@
 # W4A4 MXFP4 Quantization
 
+Native `mxfp4_recipe=mxfp4_c7` uses BF16 H3 inputs. It rejects FP16 weight
+declarations before allocating weights and FP16 activations before quantization.
+Other MXFP4 recipes retain their FP16 support; the shared method's dtype list
+is not a per-recipe guarantee. The standalone C7 codec accepts FP32 for numerical
+reference tests, without claiming FP32 native-GEMM support.
+
 ## Overview
 
 W4A4 MXFP4 (Microscaling FP4) quantizes both weights and activations to FP4
