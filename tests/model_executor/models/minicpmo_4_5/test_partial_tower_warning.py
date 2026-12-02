@@ -25,3 +25,12 @@ def test_partial_tower_load_warns_once(caplog) -> None:
     source = inspect.getsource(llm.MiniCPMO45OmniLLMForConditionalGeneration.load_weights)
     assert source.count("_warn_partial_tower_load") == 4
     assert "unexpected" in source
+
+
+def test_partial_tower_load_warns_again_for_a_different_missing_set(caplog) -> None:
+    llm._PARTIAL_TOWER_WARNED.clear()
+    with caplog.at_level(logging.WARNING):
+        llm._warn_partial_tower_load("Vision", ["blocks.0.weight"])
+        llm._warn_partial_tower_load("Vision", ["blocks.1.weight"])
+    warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert len(warnings) == 2

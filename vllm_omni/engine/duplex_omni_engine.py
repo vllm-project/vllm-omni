@@ -13,6 +13,7 @@ correlated RPC, session commands one-way) and which orchestrator to build
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import queue
 import uuid
 from typing import TYPE_CHECKING, Any
@@ -53,6 +54,17 @@ if TYPE_CHECKING:
     from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer
 
 logger = init_logger(__name__)
+
+_COMMAND_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+
+
+def _command_executor() -> concurrent.futures.ThreadPoolExecutor:
+    """The pool session commands use, separate from the default executor."""
+    global _COMMAND_EXECUTOR
+    if _COMMAND_EXECUTOR is None:
+        _COMMAND_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="duplex-command")
+    return _COMMAND_EXECUTOR
+
 
 _DEFAULT_CONTROL_TIMEOUT_S = 10.0
 # Opening a session also initializes per-session runner state (session runner,
@@ -428,8 +440,10 @@ class DuplexOmniEngine(AsyncOmniEngine):
             ) from exc
 
     async def submit_command_async(self, session_id: str, command: DuplexCommand) -> None:
+        # Session audio must not queue behind open/close RPCs on the default
+        # executor. Those RPCs stay there; commands use this pool.
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, lambda: self._submit_command(session_id, command))
+        await loop.run_in_executor(_command_executor(), lambda: self._submit_command(session_id, command))
 
 
 __all__ = ["DuplexOmniEngine"]

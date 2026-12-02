@@ -5216,17 +5216,31 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         return loaded_weights
 
 
-_PARTIAL_TOWER_WARNED: set[str] = set()
+_PARTIAL_TOWER_WARNED: set[tuple[str, tuple[str, ...]]] = set()
+
+
+def _tower_warn_key(kind: str, detail: object) -> tuple[str, tuple[str, ...]]:
+    """One warning per tower and missing-key set.
+
+    A later load of the same tower that is short a different key is a new
+    failure and warns again.
+    """
+    if isinstance(detail, (list, tuple, set, frozenset)):
+        missing = tuple(sorted(str(item) for item in detail))
+    else:
+        missing = (str(detail),)
+    return kind, missing
 
 
 def _warn_partial_tower_load(kind: str, detail: object) -> None:
-    """Warn once per process when a tower load is short the frozen weights.
+    """Warn once per process for one tower's missing-key set.
 
     A thinker-only LoRA sync does not carry ``vpm`` / ``apm`` / ``resampler``.
-    Repeating the full missing-key list on every sync hides real warnings.
+    Repeating that same missing set on every sync hides real warnings.
     """
-    if kind in _PARTIAL_TOWER_WARNED:
+    key = _tower_warn_key(kind, detail)
+    if key in _PARTIAL_TOWER_WARNED:
         logger.debug("%s missing: %s", kind, detail)
         return
-    _PARTIAL_TOWER_WARNED.add(kind)
+    _PARTIAL_TOWER_WARNED.add(key)
     logger.warning("%s missing: %s", kind, detail)
