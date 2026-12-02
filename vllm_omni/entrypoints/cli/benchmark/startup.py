@@ -49,10 +49,9 @@ def prestage_in_subprocess(args: TrackingNamespace) -> None:
         raise RuntimeError(f"Pre-download subprocess failed (exit code {process.exitcode})")
 
 
-def run_startup_in_subprocess(args: TrackingNamespace, result_queue: multiprocessing.Queue) -> None:
-    """Run Omni startup in a subprocess and return timing metrics via a queue.
-    Analogous to the run_startup_in_subprocess in vllm.benchmarks.startup, although
-    we don't need to import Omni lazily for now since we do not support fork yet.
+def run_startup(args: TrackingNamespace, result_queue: multiprocessing.Queue) -> None:
+    """Initialize an Omni instance from the passed args and put the end to end
+    time in the result queue. This should be run in a subprocess for now.
     """
     # Measure total startup time
     start_time = time.perf_counter()
@@ -69,10 +68,10 @@ def run_startup_in_subprocess(args: TrackingNamespace, result_queue: multiproces
     result_queue.put({"total_startup_time": total_startup_time})
 
 
-def create_omni_and_measure_startup(args: TrackingNamespace) -> dict[str, float]:
+def run_startup_in_subprocess(args: TrackingNamespace) -> dict[str, float]:
     """Create an Omni instance in a subprocess and measure startup time."""
     result_queue: multiprocessing.Queue[Any] = multiprocessing.Queue()
-    process = multiprocessing.Process(target=run_startup_in_subprocess, args=(args, result_queue))
+    process = multiprocessing.Process(target=run_startup, args=(args, result_queue))
     process.start()
     process.join()
     if result_queue.empty():
@@ -112,18 +111,18 @@ class OmniBenchmarkStartupSubcommand(OmniBenchmarkSubcommandBase):
         cold_iterations = []
         for _ in tqdm(range(args.num_iters_cold), desc="Cold startup iterations"):
             with cold_startup():
-                cold_iterations.append(create_omni_and_measure_startup(args))
+                cold_iterations.append(run_startup_in_subprocess(args))
 
         # Warmup for warm startup
         print("\nWarming up for warm startup measurement...\n")
         for _ in tqdm(range(args.num_iters_warmup), desc="Warmup iterations"):
-            create_omni_and_measure_startup(args)
+            run_startup_in_subprocess(args)
 
         # Collect warm startup iterations
         print("\nMeasuring warm startup time...\n")
         warm_iterations = []
         for _ in tqdm(range(args.num_iters_warm), desc="Warm startup iterations"):
-            warm_iterations.append(create_omni_and_measure_startup(args))
+            warm_iterations.append(run_startup_in_subprocess(args))
 
         # Skip phases with no iterations (e.g. --num-iters-warm 0); vLLM's metric helpers need >= 1.
         startup = MetricDesc("total_startup_time", "startup", "Startup time")
