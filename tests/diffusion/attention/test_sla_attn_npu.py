@@ -13,6 +13,105 @@ from vllm_omni.platforms import current_omni_platform
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"npu": "A5"}, num_cards=1)]
 
 
+@pytest.mark.parametrize("dimension,block,length", [(64, 64, 1280), (128, 64, 1313), (128, 128, 2627)])
+@torch.inference_mode()
+def test_fp8_sla_matches_independent_block_reference(monkeypatch, record_property, dimension, block, length):
+    if not current_omni_platform.is_npu():
+        pytest.skip("Ascend NPU is required")
+    from tests.diffusion.attention.sla_reference import (
+        fp8_roundtrip_reference,
+        linear_reference,
+        sparse_reference,
+    )
+
+    generator = torch.Generator().manual_seed(107)
+    total = length + block
+    tensors = []
+    for index in range(3):
+        data = torch.randn(1, total, 2, dimension, generator=generator)
+        magnitudes = torch.exp2((torch.arange(total) // block % 5).float() - 2)
+        data *= magnitudes[None, :, None, None] * torch.tensor([0.5, 1.5])[None, None, :, None]
+        data *= (0.25, 0.25, 1.0)[index]
+        data[:, length:] = 512  # must never enter selection, quantization or linear correction
+        tensors.append(data.to(device="npu", dtype=torch.bfloat16))
+    q, k, v = tensors
+    impl = SLAAttentionImpl(
+        num_heads=2,
+        head_size=dimension,
+        softmax_scale=dimension**-0.5,
+        prefix="blocks.0.attn",
+        role="self",
+        qkv_layout="BSND",
+        backend_kwargs={"sla": {"precision": "fp8", "topk": 0.05, "blkq": block, "blkk": block}},
+    )
+    provider = impl.sla_module.to("npu")
+    count = (length + block - 1) // block
+    mask = torch.zeros(1, 2, count, count, dtype=torch.int8)
+    for head in range(2):
+        for row in range(count):
+            mask[0, head, row, (row * 7 + head * 3 + count - 1) % count] = 1
+
+    def select(q_arg, k_arg, *_args):
+        assert q_arg.shape == k_arg.shape == (1, 2, length, dimension)
+        return mask.to("npu"), None, 1
+
+    monkeypatch.setattr(provider, "_block_map", select)
+    kernel = provider._sparse_attention
+    kernel_outputs = []
+    kernel_arguments = []
+
+    def record_sparse(**kwargs):
+        result = kernel(**kwargs)
+        kernel_arguments.append(kwargs)
+        kernel_outputs.append(result[0].float().cpu())
+        return result
+
+    monkeypatch.setattr(provider, "_sparse_attention", record_sparse)
+    weight = torch.randn(dimension, dimension, generator=generator) * 0.1
+    bias = torch.linspace(-0.2, 0.3, dimension)
+    provider.proj_l.weight.copy_(weight.to("npu"))
+    provider.proj_l.bias.copy_(bias.to("npu"))
+    cu = torch.tensor([0, length], dtype=torch.int32, device="npu")
+    metadata = AttentionMetadata(packed_padding=PackedPaddingMetadata(length, length, cu, cu))
+    q_ref, k_ref, v_ref = (tensor[:, :length].transpose(1, 2).contiguous() for tensor in tensors)
+    rounded = [fp8_roundtrip_reference(tensor, block) for tensor in (q_ref, k_ref, v_ref)]
+    sparse = sparse_reference(rounded[0], rounded[1], rounded[2], mask, block, block)
+    linear = linear_reference(q_ref, k_ref, v_ref, weight, bias)
+    expected = (sparse.to(torch.bfloat16) + linear.to(torch.bfloat16)).float()
+    actual = impl.forward(q, k, v, metadata)
+    assert len(kernel_outputs) == 1
+    torch.testing.assert_close(kernel_outputs[0], sparse, atol=0.02, rtol=0.02)
+    # Execute the BF16 sparse kernel with exactly the same block map. Report
+    # quantization error separately from agreement with the FP8 operands.
+    bf16_arguments = {
+        key: value
+        for key, value in kernel_arguments[0].items()
+        if key
+        not in {"q_dequant_scale", "k_dequant_scale", "v_dequant_scale", "quant_mode", "q_dtype", "k_dtype", "v_dtype"}
+    }
+    bf16_arguments.update(query=q_ref, key=k_ref, value=v_ref)
+    bf16_output, _ = kernel(**bf16_arguments)
+    valid = actual[:, :length].transpose(1, 2).float().cpu()
+    error = (valid - expected).abs()
+    record_property("fp8_reference_max_abs", error.max().item())
+    record_property("fp8_reference_relative_l2", (error.norm() / expected.norm().clamp_min(1e-8)).item())
+    record_property(
+        "fp8_reference_cosine", torch.nn.functional.cosine_similarity(valid.flatten(), expected.flatten(), dim=0).item()
+    )
+    bf16_sparse = sparse_reference(q_ref, k_ref, v_ref, mask, block, block)
+    torch.testing.assert_close(bf16_output.float().cpu(), bf16_sparse, atol=0.02, rtol=0.02)
+    record_property("fp8_vs_bf16_sparse_relative_l2", ((sparse - bf16_sparse).norm() / bf16_sparse.norm()).item())
+    torch.testing.assert_close(valid, expected, atol=0.02, rtol=0.02)
+    assert torch.count_nonzero(actual[:, length:]) == 0
+    # A wrong scale on one selected head/block must be observable even with
+    # the linear correction; changing every block would hide layout mistakes.
+    wrong_v = rounded[2].clone()
+    wrong_v[0, 0, (count - 1) * block :] *= 2
+    wrong = sparse_reference(rounded[0], rounded[1], wrong_v, mask, block, block)
+    assert not torch.allclose(valid, wrong + linear, atol=0.02, rtol=0.02)
+    assert not torch.allclose(valid, sparse, atol=0.02, rtol=0.02)
+
+
 @pytest.mark.parametrize("precision", ["bf16", "fp8"])
 def test_real_mindiesd_sla_projection_and_padding(precision):
     if not current_omni_platform.is_npu():

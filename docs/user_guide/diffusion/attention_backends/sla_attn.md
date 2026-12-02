@@ -103,6 +103,23 @@ constructors to avoid requiring a TP process group:
 pytest -q tests/diffusion/attention/test_sla_attn_npu.py -m 'core_model and npu and A5' --run-level core_model
 ```
 
+The same NPU module includes a numerical comparison using nonconstant Q/K/V,
+head dimensions 64/128, block sizes 64/128 and partial final blocks. Only the
+block selector is fixed; quantization and both sparse kernels execute on the
+device. A test-only CPU oracle explicitly evaluates the selected token pairs
+after independently quantizing individual head/block rows. It checks the FP8
+sparse result and the full result with a nonzero, nonsymmetric projection.
+BF16 sparse error is reported separately. Large finite suffix padding must
+remain excluded, and a deliberately incorrect V scale must fail comparison.
+These tests use synthetic tensors and do not establish checkpoint quality.
+
+The CPU oracle itself is checked against dense masked attention and an
+analytic linear-projection case:
+
+```bash
+pytest -q tests/diffusion/attention/test_sla_reference.py -m 'core_model and cpu' --run-level core_model
+```
+
 Then validate a complete H3 request with the delivered transformer checkpoint,
 check the provider execution log, and assess video/audio quality and measured
 sparsity separately. Neither CPU tests nor zero projection smoke tests replace
