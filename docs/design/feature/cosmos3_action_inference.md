@@ -44,3 +44,11 @@ signed seed deterministically into NumPy's unsigned 32-bit seed range by modulo
 The existing CPU Simple Test lane selects `tests/` with `core_model and cpu`,
 including the model tests in this first layer. It does not require the later
 policy HTTP lane, client package or benchmark installation.
+
+A manual real-weight runner is available at
+`tests/e2e/online_serving/cosmos3/full_chunk_real_weights.py`. It submits the same
+saved image to the core video job API with video on/off and callbacks on/off,
+retains the raw action payloads, indexed callback trace and generated MP4s, and
+checks full sampling through worker traces. It requires an existing model worker,
+checkpoint files and a fixed startup callback origin. The output is a functional
+comparison of the four modes, not a closed-loop success or speedup benchmark.
