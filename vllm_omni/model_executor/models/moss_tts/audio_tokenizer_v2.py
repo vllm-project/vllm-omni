@@ -726,9 +726,13 @@ class RingKVCache:
                 assert metadata.scatter_indexes is not None and metadata.positions is not None
                 row_cache = self.cache.index_select(1, slots)
                 write_length = min(T, self.capacity)
-                indexes = metadata.scatter_indexes.view(B, 1, write_length, 1).expand(-1, H, -1, D)
-                row_cache[0].scatter_(2, indexes, k[:, :, -write_length:])
-                row_cache[1].scatter_(2, indexes, v[:, :, -write_length:])
+                if row_cache.device.type == "npu":
+                    _npu_ring_write(row_cache[0], metadata.scatter_indexes, k[:, :, -write_length:])
+                    _npu_ring_write(row_cache[1], metadata.scatter_indexes, v[:, :, -write_length:])
+                else:
+                    indexes = metadata.scatter_indexes.view(B, 1, write_length, 1).expand(-1, H, -1, D)
+                    row_cache[0].scatter_(2, indexes, k[:, :, -write_length:])
+                    row_cache[1].scatter_(2, indexes, v[:, :, -write_length:])
                 commit_cache(row_cache, self.cache, slots, valid_rows, metadata.offsets, T)
                 # Offsets advance once after the resolution group's last layer.
                 return KVCacheResult(row_cache[0], row_cache[1], metadata.positions)
@@ -3245,3 +3249,13 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
 
 
 __all__ = ["MossAudioTokenizerModel", "MossAudioTokenizerPreTrainedModel"]
+
+
+def _npu_ring_write(cache: torch.Tensor, positions: torch.Tensor, values: torch.Tensor) -> None:
+    """Write unique ring positions as contiguous D-vector rows on NPU."""
+    import torch_npu
+
+    b, h, capacity, dim = cache.shape
+    base = torch.arange(b * h, device=cache.device).reshape(b, h, 1) * capacity
+    indexes = (base + positions[:, None, :]).reshape(-1, 1)
+    torch_npu.npu_scatter_nd_update_(cache.view(-1, dim), indexes, values.contiguous().view(-1, dim))
