@@ -33,8 +33,10 @@ if args.additional_config is not None:
     if not isinstance(args.additional_config, dict):
         parser.error("--additional-config must be a JSON object")
     from vllm_omni.diffusion.models.minimax_h3.vae_npu_fia import resolve_video_vae_fused_infer_attention
+    from vllm_omni.diffusion.models.minimax_h3.vae_npu_qkv import resolve_video_vae_qkv_fusion
 
     video_options["use_fused_infer_attention"] = resolve_video_vae_fused_infer_attention(args.additional_config)
+    video_options["use_qkv_fusion"] = resolve_video_vae_qkv_fusion(args.additional_config)
 rank = int(os.environ.get("RANK", "0"))
 world = int(os.environ.get("WORLD_SIZE", "1"))
 torch_npu.npu.set_device(rank)
@@ -92,7 +94,26 @@ loaded = {
     "stack_decode_tiles": video.stack_decode_tiles,
     "reshape_installed": getattr(video, "_h3_vae_reshape_installed", False),
     "fia_installed": hasattr(video.model.decoder, "_h3_npu_fia_stats"),
+    "qkv_fusion_installed": hasattr(video.model.decoder, "_h3_npu_qkv_installed"),
 }
+if loaded["qkv_fusion_installed"]:
+    from vllm_omni.diffusion.models.minimax_h3.ops.vae import qkv_norm_rope_npu
+
+    operator = qkv_norm_rope_npu._load_operator()
+    loaded["qkv_operator"] = None if operator is None else f"{operator.__module__}.{operator.__name__}"
+    stats = {"calls": 0, "deep": 0, "qk": 0}
+    for block in video.model.decoder.transformer_blocks:
+        fused = block.attn._omni_qkv_norm_rope
+
+        def counted(*args, _fused=fused, _stats=stats, **kwargs):
+            result = _fused(*args, **kwargs)
+            if result is not None:
+                _stats["calls"] += 1
+                _stats["deep" if len(result) == 3 else "qk"] += 1
+            return result
+
+        block.attn._omni_qkv_norm_rope = counted
+    video.model.decoder._h3_npu_qkv_bench_stats = stats
 save(f"video-loaded-rank{rank}.json", loaded)
 video_input = video_input.to(device)
 times = []
@@ -133,6 +154,7 @@ for i in range(args.warmups + args.formals + int(args.precision)):
         "shape": list(decoded.shape),
         "dtype": str(decoded.dtype),
         "fia": getattr(video.model.decoder, "_h3_npu_fia_stats", None),
+        "qkv": getattr(video.model.decoder, "_h3_npu_qkv_bench_stats", None),
         "reshape": getattr(video.model, "_h3_vae_reshape_last_stats", None),
     }
     row.update(
