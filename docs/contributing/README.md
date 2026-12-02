@@ -60,7 +60,7 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `markdownlint-cli2` | Markdown in `docs/`, `recipes/`, `README.md`, `CONTRIBUTING.md` (not `.claude/` / `.cursor/` / `CLAUDE.md`) | PR only |
 | `mypy-3.10` | Type-check changed `vllm_omni/` files (model trees excluded). `tests/` uses `--follow-imports skip` | PR only |
 | `mypy-3.11` / `3.12` / `3.13` | Same checker, extra Python versions | manual locally; `pre-commit run --hook-stage manual mypy-3.12` |
-| `check-mark` | Every `tests/**/test_*.py` has a CI level mark and a hardware platform mark or helper; no direct `pytest.mark.H100` / SKU | PR only |
+| `check-mark` | Every `tests/**/test_*.py` has a CI level mark and a hardware platform mark or helper; no direct `pytest.mark.H100` / SKU, plus new test policy violations | PR only |
 | `check-tts-adapter-migration` | `self._tts_model_type` branches in `serving_speech.py` must not increase | runs |
 | `shellcheck` | `*.sh` quoting / undefined vars | PR only |
 | `check-spdx-header` | Omni SPDX header on `.py` / `.pyi` / `.sh` / `.rs` / `.proto` | PR only |
@@ -157,9 +157,15 @@ have at least one CI **level** mark (`core_model`, `advanced_model`,
 `full_model`, `local_model`, or `slow`) and a **hardware** platform mark
 (`cpu`, `cuda`, …) or helper (`hardware_test(` / `hardware_marks(`). SKU marks
 (`H100`, `L4`, …) must come from those helpers so `cards_{n}` is attached;
-direct `pytest.mark.H100` is rejected. GitHub Actions skips this hook; local
-commit does not. See the
+direct `pytest.mark.H100` is rejected. The hook runs on changed files in
+PR CI and on staged files locally. See the
 [test writing guide](./ci/test_writing_guide.md).
+
+On changed test files, `check-mark` also rejects new direct imports of test
+cases from other test modules, selected top-level process launches, and literal
+hardware helper requests above four cards. Infrastructure tests under
+`tests/buildkite/` and `tests/helpers/` may exercise higher card counts as
+fixtures. Validate dynamic card counts in the target job.
 
 #### TTS adapter ratchet
 
