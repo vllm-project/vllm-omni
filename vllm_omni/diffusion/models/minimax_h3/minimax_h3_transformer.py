@@ -1181,8 +1181,6 @@ class MiniMaxH3DiTModel(nn.Module):
         for name, loaded_weight in weights:
             layout = "plain"
             if ".attn.sla_module." in name:
-                # SLA checkpoints use native names even when the base model
-                # uses Diffusers naming. Never skip an unrecognized projection.
                 if name not in params:
                     raise ValueError(f"SLA weight has no model parameter (enable SLA_ATTN): {name}")
                 if name in loaded:

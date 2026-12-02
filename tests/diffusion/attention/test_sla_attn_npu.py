@@ -32,7 +32,7 @@ def test_fp8_sla_matches_independent_block_reference(monkeypatch, record_propert
         magnitudes = torch.exp2((torch.arange(total) // block % 5).float() - 2)
         data *= magnitudes[None, :, None, None] * torch.tensor([0.5, 1.5])[None, None, :, None]
         data *= (0.25, 0.25, 1.0)[index]
-        data[:, length:] = 512  # must never enter selection, quantization or linear correction
+        data[:, length:] = 512
         tensors.append(data.to(device="npu", dtype=torch.bfloat16))
     q, k, v = tensors
     impl = SLAAttentionImpl(
@@ -96,8 +96,6 @@ def test_fp8_sla_matches_independent_block_reference(monkeypatch, record_propert
     record_property("fp8_sparse_reference_max_abs", sparse_error.abs().max().item())
     record_property("fp8_sparse_reference_relative_l2", (sparse_error.norm() / sparse.norm()).item())
     torch.testing.assert_close(kernel_outputs[0], sparse, atol=0.02, rtol=0.02)
-    # Execute the BF16 sparse kernel with exactly the same block map. Report
-    # quantization error separately from agreement with the FP8 operands.
     bf16_arguments = {
         key: value
         for key, value in kernel_arguments[0].items()
@@ -121,8 +119,6 @@ def test_fp8_sla_matches_independent_block_reference(monkeypatch, record_propert
     record_property("fp8_vs_bf16_sparse_relative_l2", ((sparse - bf16_sparse).norm() / bf16_sparse.norm()).item())
     torch.testing.assert_close(valid, expected, atol=0.02, rtol=0.02)
     assert torch.count_nonzero(actual[:, length:]) == 0
-    # A wrong scale on one selected head/block must be observable even with
-    # the linear correction; changing every block would hide layout mistakes.
     wrong_scales = tuple(scale.clone() for scale in scales)
     wrong_scales[2][0, 0, count - 1] *= 2
     wrong = sparse_reference(
@@ -179,8 +175,6 @@ def test_h3_loader_and_shared_dispatch_reach_real_sla(monkeypatch, precision):
     from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
     from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as h3
 
-    # Only projection constructors are replaced to avoid a TP process group.
-    # H3 construction, loading, packing, shared dispatch and MindIE-SD are real.
     monkeypatch.setattr(blocks, "QKVParallelLinear", _FakeLinear)
     monkeypatch.setattr(blocks, "RowParallelLinear", _FakeLinear)
     config = OmniDiffusionConfig(

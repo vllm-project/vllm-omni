@@ -186,6 +186,25 @@ padding and explicit rejection paths. The reference tests check the ideal
 FP32 sparse formula against dense masked attention, an analytic nonzero
 linear projection, and the A5 BF16/FP8 rounding boundaries.
 
+The analytic fixtures isolate these boundaries:
+
+- With head dimension 2, the BF16 attention scale is `0.70703125` and the
+  chosen QK scores become `[1.4140625, 0]`. The smaller exponent rounds to
+  `0.2431640625` in BF16 or `112/448` in the FP8 PV input; the denominator
+  retains the unrounded exponent.
+- Uniform Q/K features reduce the linear branch to the token mean before
+  projection. In this fixture, `1 + epsilon` rounds to 1 in BF16.
+- Fixpipe discards low FP32 scale mantissa bits. Near 1, its retained scale
+  increment is `2**-10`; a scale of `1.0009` truncates to 1. Equal QK scores
+  isolate this V-scale boundary from score rounding.
+- A QK scale of `1.00395` truncates to `1.00390625`. Twice that value is a
+  BF16 midpoint that rounds to 2 with ties to even. Keeping the original
+  scale would round upward and change the softmax denominator.
+
+Projection-loader fixtures construct the module tree used by the production
+loader. A projection-only stream checks native SLA names before Diffusers
+translation, without loading base weights.
+
 ### Real Ascend A5 operator checks
 
 The following tests require one Ascend A5 with the compatible MindIE-SD
@@ -202,6 +221,14 @@ Numerical cases use nonconstant Q/K/V, head dimensions 64/128, block sizes
 64/128 and partial final blocks. Independent per-head/block quantization
 checks encoded Q/K/V and scales exactly, then compares the sparse and final
 outputs. An incorrect V scale is a negative control.
+
+Structural padding is filled with large sentinel values so it cannot enter
+selection, quantization or linear correction unnoticed. The scale negative
+control changes one selected head/block rather than every block. The BF16
+comparison uses the same block map as FP8, separating quantization error from
+kernel/reference disagreement. H3 integration fixtures replace only linear
+layer constructors to avoid a tensor-parallel process group; attention
+construction, loading, packing, shared dispatch and MindIE-SD remain real.
 
 The ideal FP32 reference is retained separately from the A5
 implementation-precision reference. The latter models BF16 QK storage and

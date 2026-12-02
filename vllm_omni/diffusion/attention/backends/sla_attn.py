@@ -17,8 +17,6 @@ logger = init_logger(__name__)
 
 
 def _mindiesd_sla_cls() -> type[nn.Module]:
-    # Importing mindiesd also registers its Ascend custom-op paths. Keep this
-    # optional dependency out of CPU/CUDA/default-attention imports.
     try:
         from mindiesd.layers import SparseLinearAttention
     except ImportError as exc:
@@ -75,8 +73,6 @@ class SLAAttentionImpl(AttentionImpl):
         role: str | None = None,
         **extra_impl_args,
     ) -> None:
-        # This backend is enabled only on H3 DiT blocks. In particular, the
-        # text token refiner must have a separate dense per-role selection.
         if role not in ("self", "minimax_h3.dit") or not prefix.startswith("blocks."):
             raise ValueError("SLA_ATTN supports MiniMax-H3 DiT blocks only; keep minimax_h3.token_refiner dense.")
         if causal or qkv_layout != "BSND" or num_kv_heads not in (None, num_heads):
@@ -86,8 +82,6 @@ class SLAAttentionImpl(AttentionImpl):
         if not math.isclose(softmax_scale, head_size**-0.5):
             raise ValueError("MindIE-SD SLA requires the standard head_size**-0.5 scale.")
         self.config = SLASpec(**(backend_kwargs or {}).get("sla", {}))
-        # AttentionImpl is not an nn.Module. The model must register this
-        # exact object as attn.sla_module before checkpoint loading/offload.
         self.sla_module = _mindiesd_sla_cls()(
             head_dim=head_size,
             topk=self.config.topk,
@@ -138,8 +132,6 @@ class SLAAttentionImpl(AttentionImpl):
                 f"MindIE-SD SLA topk={self.config.topk} selects zero KV blocks for {used} tokens; "
                 "increase the sequence length or sla.topk."
             )
-        # Exclude padding from BOTH sparse block selection and linear sums.
-        # Pure Ulysses has already gathered sequence and scattered heads here.
         q, k, v = (x[:, :used].transpose(1, 2).contiguous() for x in (query, key, value))
         result = self.sla_module(q, k, v).transpose(1, 2)
         logger.info_once(

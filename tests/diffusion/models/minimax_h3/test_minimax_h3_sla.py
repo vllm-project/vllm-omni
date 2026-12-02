@@ -63,7 +63,6 @@ def test_h3_registers_provider_projection_and_executes_sla(monkeypatch, zero_ini
 
 
 def model(*, zero_init=False, enabled=True):
-    # Construct just the real module tree consumed by the production loader.
     dit = h3.MiniMaxH3DiTModel.__new__(h3.MiniMaxH3DiTModel)
     nn.Module.__init__(dit)
     attention = nn.Module()
@@ -85,8 +84,6 @@ def model(*, zero_init=False, enabled=True):
 def test_load_projection_weights(diffusers):
     dit = model()
     dit._diffusers_weights = diffusers
-    # A projection-only stream deliberately exercises the native SLA name
-    # before Diffusers translation; no base weights are needed for this check.
     if diffusers:
         dit._serialized_weight_map = {}
         dit.arch = Mock(rope_inv_freq_len=1)
