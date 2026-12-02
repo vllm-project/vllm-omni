@@ -23,7 +23,6 @@ import torch
 import torch.nn as nn
 from vllm.logger import init_logger
 
-from vllm_omni.model_executor.models.miso_tts.miso_compat import patch_bitsandbytes_import_for_unquantized_layers
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
 # Import torchtune models like the official implementation
@@ -317,18 +316,32 @@ def load_miso_model_weights(path_or_repo: str, device: torch.device, dtype: torc
     return model
 
 
-def load_mimi_codec(device: torch.device, num_codebooks: int):
-    patch_bitsandbytes_import_for_unquantized_layers()
+MIMI_REPO_ID = "kyutai/mimi"
 
-    # Disable torch._dynamo globally to prevent any compilation
-    import torch._dynamo
 
-    torch._dynamo.disable()
+class MimiCodec:
+    """Mimi codec (``kyutai/mimi``) loaded with ``transformers.MimiModel``.
 
-    from moshi.models import loaders
+    ``encode``: ``[B, 1, samples]`` audio -> ``[B, Q, frames]`` codes.
+    ``decode``: ``[B, Q, frames]`` codes -> ``[B, 1, samples]`` audio.
+    """
 
-    w = hf_api().hf_hub_download(loaders.DEFAULT_REPO, loaders.MIMI_NAME)
-    mimi = loaders.get_mimi(w, device=device)
-    mimi.set_num_codebooks(num_codebooks)
+    def __init__(self, device: torch.device, num_codebooks: int) -> None:
+        from transformers import MimiModel
 
-    return mimi
+        self.model = MimiModel.from_pretrained(MIMI_REPO_ID).to(device).eval()
+        self.num_codebooks = num_codebooks
+        self.sample_rate = int(self.model.config.sampling_rate)
+
+    @torch.inference_mode()
+    def encode(self, audio: torch.Tensor) -> torch.Tensor:
+        audio = audio.to(dtype=self.model.dtype)
+        return self.model.encode(audio, num_quantizers=self.num_codebooks).audio_codes
+
+    @torch.inference_mode()
+    def decode(self, codes: torch.Tensor) -> torch.Tensor:
+        return self.model.decode(codes.long()).audio_values
+
+
+def load_mimi_codec(device: torch.device, num_codebooks: int) -> MimiCodec:
+    return MimiCodec(device, num_codebooks)

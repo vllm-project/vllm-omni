@@ -8,9 +8,9 @@
 
 ## Installation Steps
 
-1. **Install system dependencies** (required for moshi):
+1. **Install Python headers** (Triton compiles a small C helper at first use):
    ```bash
-   sudo apt-get install python3-dev
+   sudo apt-get update && sudo apt-get install -y python3.12-dev  # match your Python version
    ```
 
 2. **Install vLLM**:
@@ -23,9 +23,11 @@
    uv pip install -e ".[miso_tts]"
    ```
 
-4. **Login to Hugging Face** (required for Miso TTS model):
+4. **Log in to Hugging Face**: Miso uses the Llama 3.2 text tokenizer from the gated
+   [`meta-llama/Llama-3.2-1B`](https://huggingface.co/meta-llama/Llama-3.2-1B) repo.
+   Accept its license on Hugging Face, then:
    ```bash
-   huggingface-cli login
+   hf auth login
    ```
 
 ## Running the Server
@@ -53,6 +55,5 @@ curl -X POST http://localhost:8091/v1/audio/speech \
 
 ## Notes
 
-- Miso TTS requires accepting the model license on Hugging Face before use
-- The model uses the `moshi` library for codec operations
+- The Mimi codec is loaded with `transformers.MimiModel` from [`kyutai/mimi`](https://huggingface.co/kyutai/mimi)
 - `voice` is the speaker id as a string (`"0"` to `"9"`, default `"0"`); `max_new_tokens` caps generated frames (80 ms each)
