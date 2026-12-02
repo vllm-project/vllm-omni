@@ -7,8 +7,10 @@ Unit tests for patch.py
 
 import asyncio
 import base64
+import io
 import json
 import time
+import wave
 from argparse import Namespace
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -1593,6 +1595,36 @@ class TestOmniRequestTimeout:
             await session.close()
             server.close()
             await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_seed_tts_chat_audio_icl_uses_only_nonempty_audio_chunks(mocker: MockerFixture) -> None:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as pcm:
+        pcm.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+        pcm.writeframes(b"\x00\x00" * 240)
+    audio = base64.b64encode(buffer.getvalue()).decode()
+    stream = [
+        create_sse_chunk({"modality": modality, "choices": [{"delta": {"content": content}}]})
+        for modality, content in [
+            ("audio", audio),
+            ("audio", ""),
+            ("text", "hello"),
+            ("audio", audio),
+            ("audio", audio),
+        ]
+    ]
+    stream.append(b"data: [DONE]\n\n")
+    session = mocker.Mock()
+    session.post.return_value = MockResponse(200, stream)
+    timestamps = iter([10.0, 10.2, 10.23, 10.25, 10.26, 10.41])
+    mocker.patch.object(patch, "time", SimpleNamespace(perf_counter=lambda: next(timestamps, 10.5)))
+
+    output = await async_request_openai_chat_omni_completions(_seed_tts_request_func_input(), session)
+
+    assert output.success
+    assert output.audio_ttfp == pytest.approx(0.2)
+    assert output.audio_chunk_intervals_s == pytest.approx([0.06, 0.15])
 
 
 @pytest.mark.asyncio

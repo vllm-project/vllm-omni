@@ -63,7 +63,7 @@
             "use_tts_template": true
           }
         },
-        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration",
+        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "baseline": {
           "H100": {
             "mean_audio_rtf": 0.918119,
@@ -140,7 +140,7 @@
             "use_tts_template": true
           }
         },
-        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration",
+        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "baseline": {
           "H100": {
             "mean_audio_rtf": [0.084132, 0.303207, 0.518391],
@@ -171,7 +171,7 @@
             "use_tts_template": true
           }
         },
-        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration",
+        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "baseline": {
           "H100": {
             "mean_audio_rtf": 0.954979,
@@ -323,7 +323,7 @@
             "use_tts_template": true
           }
         },
-        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration",
+        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "baseline": {
           "A3": {
             "mean_audio_rtf": 0.923612,
@@ -407,7 +407,7 @@
             "use_tts_template": true
           }
         },
-        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration",
+        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "baseline": {
           "A3": {
             "mean_audio_rtf": 0.222293,
@@ -439,7 +439,7 @@
             "use_tts_template": true
           }
         },
-        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration",
+        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "baseline": {
           "A3": {
             "mean_audio_rtf": 0.898745,
