@@ -17,6 +17,7 @@ portable torch router with the shared block-sparse providers otherwise; ``fastvi
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -71,14 +72,8 @@ class PAN2VSA2Impl(FastVideoVSAImpl):
                 f"FastPAN2 VSA2 layout ({num_video} video + {text_len} text rows) does not fit query "
                 f"{tuple(query.shape)} and gate {tuple(gate.shape)}"
             )
-        fused_forward = load_fused_vsa2(query.device) if self.provider in ("auto", "fastvideo") else None
-        if fused_forward is None and self.provider == "fastvideo":
-            raise RuntimeError(
-                "FastPAN2's FASTVIDEO_VSA provider 'fastvideo' needs FastVideo's vsa2_train kernels on an sm_100a / "
-                "sm_103a GPU; set FASTVIDEO_VSA2_TRAIN_DIR, or use provider 'auto' or 'triton'."
-            )
+        fused_forward, provider = self._select_provider(query.device, query.dtype)
         if fused_forward is not None:
-            logger.info_once("FastPAN2 VSA2 provider: FastVideo vsa2_train fused kernels")
             video_out, text_out = vsa2_attention_fused(
                 fused_forward,
                 query[:, :num_video],
@@ -93,10 +88,6 @@ class PAN2VSA2Impl(FastVideoVSAImpl):
                 first_time_tile=layout.first_time_tile,
             )
             return self._assemble(query, video_out, text_out, num_video, text_len)
-        provider = resolve_block_sparse_provider(
-            self.provider, self.precision, query.device, query.dtype, self.head_size, block_size=VSA2_BLOCK_ROWS
-        )
-        logger.info_once("FastPAN2 VSA2 provider: portable router with block-sparse provider %s", provider)
         video_out, text_out = vsa2_attention(
             query[:, :num_video],
             key[:, :num_video],
@@ -113,6 +104,29 @@ class PAN2VSA2Impl(FastVideoVSAImpl):
             precision=self.precision,
         )
         return self._assemble(query, video_out, text_out, num_video, text_len)
+
+    @torch.compiler.disable
+    def _select_provider(
+        self, device: torch.device, dtype: torch.dtype
+    ) -> tuple[Callable[..., tuple[torch.Tensor, ...]] | None, str]:
+        """The fused VSA2 forward, or None and the portable path's block-sparse provider; logged once.
+
+        Runs eagerly, outside any compiled region, so the kernel probe and the log line are not traced.
+        """
+        fused_forward = load_fused_vsa2(device) if self.provider in ("auto", "fastvideo") else None
+        if fused_forward is not None:
+            logger.info_once("FastPAN2 VSA2 provider: FastVideo vsa2_train fused kernels")
+            return fused_forward, "vsa2_train"
+        if self.provider == "fastvideo":
+            raise RuntimeError(
+                "FastPAN2's FASTVIDEO_VSA provider 'fastvideo' needs FastVideo's vsa2_train kernels on an sm_100a / "
+                "sm_103a GPU; set FASTVIDEO_VSA2_TRAIN_DIR, or use provider 'auto' or 'triton'."
+            )
+        provider = resolve_block_sparse_provider(
+            self.provider, self.precision, device, dtype, self.head_size, block_size=VSA2_BLOCK_ROWS
+        )
+        logger.info_once("FastPAN2 VSA2 provider: portable router with block-sparse provider %s", provider)
+        return None, provider
 
     @staticmethod
     def _assemble(
