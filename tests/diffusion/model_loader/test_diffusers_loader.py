@@ -3056,3 +3056,62 @@ def test_fused_source_shapes_must_match_each_projection(tmp_path, keys, source_s
         expected_shapes=expected_shapes,
     )
     _validate_source_metadata({"encoder.proj.weight": target}, {"encoder.proj.weight": aligned})
+
+
+@pytest.mark.parametrize(
+    ("data_parallel_size", "sequence_parallel_size", "uses_allgather", "expected"),
+    [
+        (1, 1, True, 1),
+        (1, 4, True, 4),
+        (4, 2, True, 4),
+        (1, 4, False, 1),
+    ],
+)
+def test_encoder_transport_group_size_matches_the_backend(
+    data_parallel_size, sequence_parallel_size, uses_allgather, expected
+):
+    from vllm_omni.diffusion.model_loader.diffusers_loader import _encoder_transport_group_size
+
+    assert (
+        _encoder_transport_group_size(
+            data_parallel_size=data_parallel_size,
+            sequence_parallel_size=sequence_parallel_size,
+            uses_allgather=uses_allgather,
+        )
+        == expected
+    )
+
+
+def test_dlo_plan_failure_on_a_meta_model_fails_loudly(monkeypatch):
+    """Do not hand a meta-built component to the ordinary loader.
+
+    A pipeline that built its components for mmap streaming (for example the
+    file-backed switch) leaves them on ``meta``. If the plan preflight rejects
+    the checkpoint, ordinary weight loaders copy into those meta tensors and
+    fail deep in loading; surface the planning reason instead.
+    """
+    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
+
+    od_config = OmniDiffusionConfig(
+        model="",
+        dtype=torch.float32,
+        parallel_config=DiffusionParallelConfig(data_parallel_size=2, sequence_parallel_size=1),
+        enable_distributed_layerwise_offload=True,
+        dlo_use_allgather=True,
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+    model = nn.Module()
+    model.transformer = nn.Linear(2, 2, bias=False)
+    model.transformer.weight = nn.Parameter(torch.empty(2, 2, device="meta"), requires_grad=False)
+    loader._init_from_load_format = lambda *_args, **_kwargs: model  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        loader_mod,
+        "build_checkpoint_mmap_plan",
+        lambda *_args, **_kwargs: HostWeightPlanResult(None, "checkpoint shape mismatch"),
+    )
+    loader.load_weights = lambda *_args, **_kwargs: pytest.fail(  # type: ignore[method-assign]
+        "ordinary loading must not run for a model built on meta"
+    )
+
+    with pytest.raises(RuntimeError, match="checkpoint shape mismatch"):
+        loader.load_model(load_device="cpu", device=torch.device("cpu"))
