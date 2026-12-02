@@ -174,12 +174,18 @@ def workspace_size(
     device: torch.device | str = "cuda",
     pv: str | None = None,
     rank: int = DEFAULT_RANK,
+    kv_heads: int | None = None,
 ) -> int:
     """Return the bytes of workspace that one call of this shape needs on `device`, whose SM count sets the launch
-    plans: the operands, the scratch of the preparation and the scratch of the attention."""
+    plans: the operands, the scratch of the preparation and the scratch of the attention. kv_heads: the K/V heads of
+    a GQA call (heads must be a multiple of it; tcgen05 only), None for MHA."""
     family, pv = _kernel(pv, rank)
     _check_seq_len(family, pv, seq_len)
-    return family.workspace_size(batch, seq_len, heads, device, pv, rank)
+    if kv_heads is None or kv_heads == heads:
+        return family.workspace_size(batch, seq_len, heads, device, pv, rank)
+    if heads % kv_heads:
+        raise ValueError(f"heads {heads} must be a multiple of kv_heads {kv_heads}")
+    return family.workspace_size(batch, seq_len, heads, device, pv, rank, kv_heads)
 
 
 def prepare(
@@ -213,7 +219,14 @@ def prepare(
               caller, [m] or [B, m] per batch element, are taken as given, and a row from n on stands for token n - 1.
     """
     family, pv = _kernel(pv, rank)
-    shape, device = _check(None, None, token_views=True, q=q, k=k, v=v)
+    shape, device = _check(None, None, token_views=True, q=q)
+    # GQA: k and v [B, S, Hkv, 128] with Hq a multiple of Hkv (one K/V head per group of Hq / Hkv Q heads)
+    kv_shape = (*shape[:2], k.shape[2] if torch.is_tensor(k) and k.dim() == 4 else -1, shape[3])
+    if kv_shape[2] <= 0 or shape[2] % kv_shape[2]:
+        raise ValueError(f"k must be [B, S, Hkv, 128] with Hq = {shape[2]} a multiple of Hkv")
+    if kv_shape[2] != shape[2] and (lens_given := valid_seq_lens is not None):
+        raise ValueError("GQA calls do not take valid_seq_lens yet")
+    _check(kv_shape, device, token_views=True, k=k, v=v)
     _check_seq_len(family, pv, shape[1])
     if (
         not torch.is_tensor(workspace)

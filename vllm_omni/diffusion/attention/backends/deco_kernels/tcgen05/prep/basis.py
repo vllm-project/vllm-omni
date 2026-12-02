@@ -88,8 +88,12 @@ def _gram(
     NQK: Int32,
     NCQ: Int32,
     lens,
+    G: cutlass.Constexpr = 1,
 ):
-    """Stage in VH the sum of the trace-normalized Gram matrices of the sampled q and k rows of bh, 256 rows per chunk.
+    """GQA (G > 1): bh is (batch, K/V head) over H K/V heads; the Q Gram sums the G Q heads of the group (Q head
+    head * G + r), the K Gram (accumulated G times) is the same after its trace normalization.
+
+    Stage in VH the sum of the trace-normalized Gram matrices of the sampled q and k rows of bh, 256 rows per chunk.
 
     * QP, KP: the bytes between consecutive tokens of q and of k (256 H for a contiguous tensor).
 
@@ -115,11 +119,13 @@ def _gram(
     qb = Int64(qtens.iterator.toint())
     kb = Int64(ktens.iterator.toint())
     rowsb = Int64(rows.iterator.toint())
-    for ch in cutlass.range(NCQ, unroll=1):
+    for ch in cutlass.range(NCQ * G, unroll=1):
         if ch > 0:
             mbar_wait(st.mbar, (ch - 1) & 1)
+        gr = ch // NCQ  # the Q head of the group of this chunk
+        cq = ch - gr * NCQ  # the chunk of sampled rows
         if st.tidx < 256:
-            sample = cutlass.min(ch * 256 + st.tidx, NQK - 1)
+            sample = cutlass.min(cq * 256 + st.tidx, NQK - 1)
             if cutlass.const_expr(lens is None):
                 r = Int32(load_invariant(Uint32, rowsb + Int64(sample) * Int64(4)))
                 tok_bits = Uint32(cutlass.max(cutlass.min(r, S - 1), Int32(0)))
@@ -146,16 +152,17 @@ def _gram(
                 tt = it >> 4
                 cc = it & 15
                 tok = Int32(cute.arch.load(sptr(Uint32, st.rbb + tt * 4), Uint32))
-                nb = Int32(16) * Int32((ch * 256 + tt) < NQK) * alive
+                nb = Int32(16) * Int32((cq * 256 + tt) < NQK) * alive
                 row = Int64(batch) * Int64(S) + Int64(tok)
                 off = Int64(head * 256 + cc * 16)
+                off_q = Int64((head * G + gr) * 256 + cc * 16)
                 dst = (
                     (tt >> 3) * 2048
                     + (cc >> 3) * 1024
                     + (tt & 7) * 128
                     + (((cc & 7) ^ (tt & 7)) << 4)
                 )
-                cp_async16(st.dmb + dst, qb + row * Int64(QP) + off, nb)
+                cp_async16(st.dmb + dst, qb + row * Int64(QP) + off_q, nb)
                 cp_async16(st.zbb + dst, kb + row * Int64(KP) + off, nb)
         cute.arch.cp_async_commit_group()
         cute.arch.cp_async_wait_group(0)
@@ -173,7 +180,7 @@ def _gram(
                     tm + 128, dl, dl, idesc, acc0 if j == 0 else Int32(1), kind="f16", a_tmem=False
                 )
             tc_commit(st.mbar)
-    mbar_wait(st.mbar, (NCQ - 1) & 1)
+    mbar_wait(st.mbar, (NCQ * G - 1) & 1)
     tcgen05_fence(Tcgen05Fence.AFTER_THREAD_SYNC)
     # Only the first four warps use trace scratch.
     tl = (st.warp * 32) << 16
@@ -1301,7 +1308,7 @@ def _write_basis(st, uT: cute.Tensor, bh: Int32):
 
 
 @cute.jit
-def _eig_body(qtens, ktens, rows, hadamard, uT, S, H, QP, KP, NQK, NCQ, RANK, lens):
+def _eig_body(qtens, ktens, rows, hadamard, uT, S, H, QP, KP, NQK, NCQ, RANK, lens, G=1):
     """Solve one eigenproblem per CTA: CTA bh writes the Q/K basis U of (batch, head) bh, U^T [B, H, RANK, 128].
 
     * The launch is a programmatic dependent of the clear launch and releases its own dependent at once: the V pass
@@ -1320,7 +1327,7 @@ def _eig_body(qtens, ktens, rows, hadamard, uT, S, H, QP, KP, NQK, NCQ, RANK, le
     st = _eig_state(tidx, RANK)
     # dm and zb hold the aligned Gram operand images until the MMAs complete. The normalized matrix is then staged in
     # VH, whose first reflector is written only after all paired-row math threads have loaded their register tiles.
-    _gram(st, qtens, ktens, rows, bh, S, H, QP, KP, NQK, NCQ, lens)
+    _gram(st, qtens, ktens, rows, bh, S, H, QP, KP, NQK, NCQ, lens, G)
 
     # Householder tridiagonalization: the reflectors in VH, tau, and the tridiagonal matrix (d, e)
     pair = _load_row_pairs(st)
@@ -1388,9 +1395,11 @@ def eig_kernel(
     lens: Int64,
     RANK: cutlass.Constexpr,
     LENS: cutlass.Constexpr,
+    G: cutlass.Constexpr = 1,
 ):
-    """Run the eigensolver CTA (_eig_body). LENS: None for a call whose batch elements are all full (lens is not read);
+    """(GQA: H is the K/V head count, G the Q heads per K/V head; one CTA per (batch, K/V head).)
+    Run the eigensolver CTA (_eig_body). LENS: None for a call whose batch elements are all full (lens is not read);
     else (rows per sample, mapped rows) for valid prefix lengths, int32 [B] at the address lens: rows is [B, NQK] or
     [NQK], and with mapped rows _gram maps them from the padded sequence into each valid prefix."""
     lens_arg = (lens, LENS[0], LENS[1]) if LENS else None
-    _eig_body(qtens, ktens, rows, hadamard, uT, S, H, QP, KP, NQK, NCQ, RANK, lens_arg)
+    _eig_body(qtens, ktens, rows, hadamard, uT, S, H, QP, KP, NQK, NCQ, RANK, lens_arg, G)

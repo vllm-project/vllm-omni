@@ -100,6 +100,7 @@ def _make_args(
     o: torch.Tensor,
     s: int,
     h: int,
+    hkv: int,
     b: int,
     score_scale: torch.Tensor,
     v_scale: torch.Tensor,
@@ -116,6 +117,7 @@ def _make_args(
         gmem_ptr(cutlass.BFloat16, o),
         Int32(s),
         Int32(h),
+        Int32(hkv),
         Int32(b),
         Int64(score_scale.data_ptr()),
         Int64(v_scale.data_ptr()),
@@ -151,6 +153,7 @@ def run(
         gmem_ptr(cutlass.Float8E4M3FN, k_sf),
     )
     b, s, h, _ = q4.shape
+    hkv = k4.shape[2]  # GQA: K'/V heads; the Q head hq reads K'/V head hq // (h // hkv)
     dev = q4.device
     stream = current_stream(dev)
     sm_count = num_sms(dev)
@@ -164,6 +167,7 @@ def run(
             o,
             s,
             h,
+            hkv,
             b,
             score_scale,
             v8_scale,

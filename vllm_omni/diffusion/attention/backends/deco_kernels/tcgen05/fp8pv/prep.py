@@ -68,22 +68,24 @@ def _launch_chain(
     rank: int,
     rows_mode: tuple | None,
     pdl: bool,
+    G: int = 1,
 ) -> None:
     """Issue the launches of the chain; rows_mode: None, or (rows per sample, mapped rows) of a call with valid prefix
     lengths [B] at the address lens; pdl: the V scan and the eigensolver launch are programmatic dependents."""
     q, k, v, rows, hadamard = inputs
     q4, k4, q_sf, k_sf, score_scale, v8, v_mean, v8_scale = operands
     gmax, uT, q_sfv, k_sfv = scratch
-    S, H, QP, KP, VP, NQK, NCQ, BH, NB = sizes
+    S, H, QP, KP, VP, NQK, NCQ, BH, NB, HKV = sizes
     v_units, v_grid, qgrid, egrid = grids
     ntiles = BH * NB * 2
     min_prod = HEAD_DIM * 2.0**MIN_SCORE_LOG2
     clear_kernel(gmax).launch(grid=(1, 1, 1), block=(32, 1, 1), stream=stream)
     with_lens = rows_mode is not None
-    eig = eig_kernel(q, k, rows, hadamard, uT, S, H, QP, KP, NQK, NCQ, lens, rank, rows_mode)
-    vs = v_scan_kernel(v, v_mean, gmax, S, H, VP, NB, v_units, lens, with_lens)
-    ve = v_encode_kernel(v, v8, v_mean, gmax, S, H, VP, NB, v_units, lens, with_lens)
-    eig.launch(grid=(BH, 1, 1), block=(EIG_THREADS, 1, 1), use_pdl=pdl, stream=stream)
+    # GQA: the eigensolver and the V pass run over the HKV K/V heads, the Q/K pass and the encode over the H Q heads
+    eig = eig_kernel(q, k, rows, hadamard, uT, S, HKV, QP, KP, NQK, NCQ, lens, rank, rows_mode, G)
+    vs = v_scan_kernel(v, v_mean, gmax, S, HKV, VP, NB, v_units, lens, with_lens)
+    ve = v_encode_kernel(v, v8, v_mean, gmax, S, HKV, VP, NB, v_units, lens, with_lens)
+    eig.launch(grid=(BH // G, 1, 1), block=(EIG_THREADS, 1, 1), use_pdl=pdl, stream=stream)
     vs.launch(
         grid=(v_grid, 1, 1),
         block=(V_THREADS, 1, 1),
@@ -113,15 +115,15 @@ def _launch_chain(
         op, _gemm_view(k), a_layout, (128, 128, 128), tiled_mma
     )
     qk_args = (tiled_mma, tma_q, tma_k, hadamard, uT, q4, k4, q_sfv, k_sfv, gmax)
-    qkp = qk_kernel(*qk_args, S, H, NB, ntiles, lens, rank, with_lens)
+    qkp = qk_kernel(*qk_args, S, H, NB, ntiles, lens, rank, with_lens, G)
     qkp.launch(grid=(qgrid, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
     encode_kernel(
-        q_sfv, k_sfv, q_sf, k_sf, gmax, score_scale, BH * NB, v8_scale, min_prod, rank
+        q_sfv, k_sfv, q_sf, k_sf, gmax, score_scale, BH * NB, v8_scale, min_prod, rank, H, NB, G
     ).launch(grid=(egrid, 1, 1), block=(encode_threads(rank), 1, 1), stream=stream)
 
 
 def _make_host(
-    rank: int, rows_per_sample: bool | None = None, map_rows: bool = False, pdl: bool = True
+    rank: int, rows_per_sample: bool | None = None, map_rows: bool = False, pdl: bool = True, G: int = 1
 ) -> Callable:
     """Return the host function that launches the chain of compensation rank `rank` on its `stream` argument.
 
@@ -165,6 +167,7 @@ def _make_host(
         NCQ: Int32,
         BH: Int32,
         NB: Int32,
+        HKV: Int32,
         v_units: Int32,
         v_grid: Int32,
         qgrid: Int32,
@@ -176,13 +179,14 @@ def _make_host(
             (q, k, v, rows, hadamard),
             (q4, k4, q_sf, k_sf, score_scale, v8, v_mean, v8_scale),
             (gmax, uT, q_sfv, k_sfv),
-            (S, H, QP, KP, VP, NQK, NCQ, BH, NB),
+            (S, H, QP, KP, VP, NQK, NCQ, BH, NB, HKV),
             (v_units, v_grid, qgrid, egrid),
             lens,
             stream,
             rank,
             rows_mode,
             pdl,
+            G,
         )
 
     return deco_host
@@ -219,16 +223,16 @@ _HOST_BUFFERS = (
 )
 
 
-def scratch(B: int, S: int, H: int, rank: int) -> Layout:
+def scratch(B: int, S: int, H: int, rank: int, HKV: int | None = None) -> Layout:
     """Return the scratch of the chain at this shape and rank, name -> (dtype, shape); every call rewrites it first."""
     NB = key_tiles(S)
     atoms = qk_scale_atoms(rank)
     return {
         # the per-call words (maxima and the V pass's CTA count), U^T and the provisional Q' / K' block scales
         "gmax": (torch.float32, (GMAX_WORDS,)),
-        "uT": (torch.float32, (B, H, rank, HEAD_DIM)),
+        "uT": (torch.float32, (B, HKV or H, rank, HEAD_DIM)),
         "q_sfv": (torch.bfloat16, (B, H, NB, atoms, 512)),
-        "k_sfv": (torch.bfloat16, (B, H, NB, atoms, 512)),
+        "k_sfv": (torch.bfloat16, (B, HKV or H, NB, atoms, 512)),
     }
 
 
@@ -252,6 +256,8 @@ def run(
       eigensolver maps into each valid prefix with map_rows, tokens otherwise.
     """
     B, S, H, _ = q.shape
+    HKV = k.shape[2]
+    G = H // HKV
     NB = key_tiles(S)
     NQK = rows.shape[-1]
     rows_per_sample = None if lens is None else rows.dim() == 2
@@ -261,25 +267,26 @@ def run(
     # The V scan runs beside the eigensolver CTAs, V_CTAS_PER_SM per SM. A pass of at most V_SMALL_PASS_BYTES per
     # free SM is launched on the SMs that the eigensolver launch leaves free (at least V_SMALL_PASS_MIN_SMS, at most
     # the device's); a larger one on every SM.
-    free = min(nsm, max(nsm - BH, V_SMALL_PASS_MIN_SMS))
-    v_sms = free if BH < nsm and B * S * H * 16 * 40 <= V_SMALL_PASS_BYTES * free else nsm
+    BHKV = B * HKV
+    free = min(nsm, max(nsm - BHKV, V_SMALL_PASS_MIN_SMS))
+    v_sms = free if BHKV < nsm and B * S * HKV * 16 * 40 <= V_SMALL_PASS_BYTES * free else nsm
     v_units = B * ((S + V_BLOCK - 1) // V_BLOCK)
     v_grid = min(V_CTAS_PER_SM * v_sms, v_units)
     ntiles = BH * NB * 2
     qgrid = min(nsm, ntiles)
     egrid = min(ENCODE_CTAS_PER_SM * nsm, BH * NB)
     tensors = (q, k, v, rows, hadamard(dev), *(buffers[n] for n in _HOST_BUFFERS))
-    sizes = (S, H, *token_pitches(q, k, v), NQK, (NQK + 255) // 256, BH, NB)
+    sizes = (S, H, *token_pitches(q, k, v), NQK, (NQK + 255) // 256, BH, NB, HKV)
     sizes += (v_units, v_grid, qgrid, egrid)
     lens_addr = 0 if lens is None else lens.data_ptr()
     map_rows = lens is not None and map_rows
     pdl = pdl_enabled()
-    key = (dev.index, rank, rows_per_sample, map_rows, pdl)
+    key = (dev.index, rank, rows_per_sample, map_rows, pdl, G)
     fn = _hosts.get(key)
     if fn is None:
         cargs = [_ffi_tensor(t) for t in tensors] + [Int32(x) for x in sizes] + [Int64(lens_addr)]
         cargs.append(cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True))
         fn = _hosts[key] = cute.compile(
-            _make_host(rank, rows_per_sample, map_rows, pdl), *cargs, options="--enable-tvm-ffi"
+            _make_host(rank, rows_per_sample, map_rows, pdl, G), *cargs, options="--enable-tvm-ffi"
         )
     fn(*tensors, *sizes, lens_addr)

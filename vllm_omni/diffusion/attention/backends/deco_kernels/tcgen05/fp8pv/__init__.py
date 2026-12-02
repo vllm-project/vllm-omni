@@ -36,25 +36,26 @@ from ...runtime import Layout
 from . import launch, prep
 
 
-def layout(b: int, s: int, h: int, rank: int, nsm: int) -> Layout:
+def layout(b: int, s: int, h: int, rank: int, nsm: int, hkv: int | None = None) -> Layout:
     """Return the buffers of one call in workspace order, name -> (dtype, shape): the operands, then the scratch."""
     tiles = key_tiles(s)
     atoms = qk_scale_atoms(rank)
+    hkv = hkv or h  # GQA: K', its scales, V and its means are over the hkv K/V heads
     return {
         # operands, which the preparation writes and the attention reads. q4, k4: rows of packed E2M1, the QK channels
         # in the first bytes of a token row (the bytes after them are not written and no MMA reads them)
         "q4": (torch.uint8, (b, s, h, QK_ROW_BYTES)),
-        "k4": (torch.uint8, (b, s, h, QK_ROW_BYTES)),
+        "k4": (torch.uint8, (b, s, hkv, QK_ROW_BYTES)),
         # UE4M3 scale factors: one byte per token and 16 channels, in the QK MMA's scale atoms (one per 64 channels)
         "q_sf": (torch.uint8, (b, h, tiles, atoms, 512)),
-        "k_sf": (torch.uint8, (b, h, tiles, atoms, 512)),
+        "k_sf": (torch.uint8, (b, hkv, tiles, atoms, 512)),
         # E4M3 V minus its means of every 128 keys; one row of BF16 means per key tile
-        "v8": (torch.float8_e4m3fn, (b, s, h, HEAD_DIM)),
-        "v_mean": (torch.bfloat16, (b, h, tiles, HEAD_DIM)),
+        "v8": (torch.float8_e4m3fn, (b, s, hkv, HEAD_DIM)),
+        "v_mean": (torch.bfloat16, (b, hkv, tiles, HEAD_DIM)),
         "score_scale": (torch.float32, (1,)),
         "v8_scale": (torch.float32, (1,)),
         # scratch of the preparation and of the split launch
-        **prep.scratch(b, s, h, rank),
+        **prep.scratch(b, s, h, rank, hkv),
         **launch.scratch(b, s, h, nsm),
     }
 

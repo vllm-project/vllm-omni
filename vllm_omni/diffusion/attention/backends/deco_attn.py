@@ -191,8 +191,8 @@ def deco_attention(
 def deco_kernel_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     """Real DeCo-Attention kernels (rank 32, FP8 PV). q ``[B,Sq,Hq,128]``, k and v ``[B,Skv,Hkv,128]``, BF16, CUDA.
 
-    GQA by K/V expansion. ``Sq < Skv``: Q is zero-padded at the front to ``Skv`` rows and the last ``Sq`` rows
-    of the output are returned.
+    Native GQA: K'/V stay at ``Hkv`` heads; the basis is estimated per K/V group (K/V head and its Q heads).
+    ``Sq < Skv``: Q is zero-padded at the front to ``Skv`` rows and the last ``Sq`` rows of the output are returned.
     """
     try:
         from vllm_omni.diffusion.attention.backends import deco_kernels as dk
@@ -202,15 +202,16 @@ def deco_kernel_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> 
     skv, hkv = k.shape[1], k.shape[2]
     if sq > skv:
         raise ValueError(f"Sq ({sq}) must not exceed Skv ({skv})")
-    if hkv < hq:
-        k = k.repeat_interleave(hq // hkv, dim=2)
-        v = v.repeat_interleave(hq // hkv, dim=2)
+    if hq % hkv:
+        raise ValueError(f"Hq ({hq}) must be a multiple of Hkv ({hkv})")
     if sq < skv:
         qp = torch.zeros(b, skv, hq, d, dtype=q.dtype, device=q.device)
         qp[:, skv - sq :] = q
         q = qp
     q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
-    workspace = torch.empty(dk.workspace_size(b, skv, hq, q.device, pv="fp8"), dtype=torch.uint8, device=q.device)
+    workspace = torch.empty(
+        dk.workspace_size(b, skv, hq, q.device, pv="fp8", kv_heads=hkv), dtype=torch.uint8, device=q.device
+    )
     out = torch.empty_like(q)
     with torch.cuda.device(q.device):
         dk.attention(dk.prepare(q, k, v, workspace, pv="fp8"), out)

@@ -128,8 +128,8 @@ class QkK96:
         self.layout_tiler = (*mma_tiler, 768)
 
     # -------------------------------------------------------------------------------- host side
-    def global_tensors(self, qk_ptrs, s, h, b):
-        """Q', K' [B, S, H, 256 E2M1] -> (s, d, ((h_r, h), b)) and their scale factors in the sm103 atom layout."""
+    def global_tensors(self, qk_ptrs, s, h, hkv, b):
+        """(GQA is implemented on sm_100a only: here hkv must equal h.) Q', K' [B, S, H, 256 E2M1] -> (s, d, ((h_r, h), b)) and their scale factors in the sm103 atom layout."""
         q_ptr, k_ptr, q_sf_ptr, k_sf_ptr = qk_ptrs
         d = self.channels
         h_r = 1
@@ -566,21 +566,29 @@ class QkK64(QkK96):
         self.pad_tiler = (*mma_tiler, ROW_ELEMS)
         self.k_blocks = self.channels // 64
 
-    def global_tensors(self, qk_ptrs, s, h, b):
+    def global_tensors(self, qk_ptrs, s, h, hkv, b):
+        """GQA: h Q heads in hkv groups of h_r. Q' and its scales over the h Q heads (Q head r + h_r g); K' and its
+        scales over the hkv heads with a stride-0 h_r mode, so the Q head's flat coordinate reads K' head g."""
         q_ptr, k_ptr, q_sf_ptr, k_sf_ptr = qk_ptrs
-        h_r = 1
-        layout = cute.make_layout(
-            (s, ROW_ELEMS, ((h_r, h), b)),
-            stride=(h * ROW_ELEMS, 1, ((ROW_ELEMS, ROW_ELEMS), Int64(s) * h * ROW_ELEMS)),
+        h_r = h // hkv
+        q_layout = cute.make_layout(
+            (s, ROW_ELEMS, ((h_r, hkv), b)),
+            stride=(h * ROW_ELEMS, 1, ((ROW_ELEMS, h_r * ROW_ELEMS), Int64(s) * h * ROW_ELEMS)),
+        )
+        k_layout = cute.make_layout(
+            (s, ROW_ELEMS, ((h_r, hkv), b)),
+            stride=(hkv * ROW_ELEMS, 1, ((0, ROW_ELEMS), Int64(s) * hkv * ROW_ELEMS)),
         )
         atom = blockscaled_utils.BlockScaledBasicChunk(self.sf_vec_size, OperandMajorMode.K).layout
         q_sf = cute.make_tensor(
-            q_sf_ptr, cute.tile_to_shape(atom, (s, self.channels, ((h_r, h), b)), (2, 1, 3))
+            q_sf_ptr, cute.tile_to_shape(atom, (s, self.channels, ((h_r, hkv), b)), (2, 1, 3))
         )
+        # K scales: compact over (hkv, b); load_partitions maps the ((h_r, hkv), b) work coordinate onto it
+        # (stride ((0, 1), hkv)), so the K' head of a Q head is selected there
         k_sf = cute.make_tensor(
-            k_sf_ptr, cute.tile_to_shape(atom, (s, self.channels, (h, b)), (2, 1, 3))
+            k_sf_ptr, cute.tile_to_shape(atom, (s, self.channels, (hkv, b)), (2, 1, 3))
         )
-        return cute.make_tensor(q_ptr, layout), cute.make_tensor(k_ptr, layout), q_sf, k_sf
+        return cute.make_tensor(q_ptr, q_layout), cute.make_tensor(k_ptr, k_layout), q_sf, k_sf
 
     def make_tiled_mma(self, cta_group, a_source=tcgen05.OperandSource.SMEM):
         return cute.make_tiled_mma(

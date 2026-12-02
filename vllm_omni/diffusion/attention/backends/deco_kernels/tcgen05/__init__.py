@@ -67,9 +67,11 @@ def min_seq_len(pv: str) -> int:
     return 1
 
 
-def workspace_size(b: int, s: int, h: int, device: torch.device | str, pv: str, rank: int) -> int:
+def workspace_size(
+    b: int, s: int, h: int, device: torch.device | str, pv: str, rank: int, hkv: int | None = None
+) -> int:
     """Return the bytes of the workspace of one call of this shape, PV format and compensation rank on `device`."""
-    return workspace_bytes(_KERNELS[pv].layout(b, s, h, rank, num_sms(device)))
+    return workspace_bytes(_KERNELS[pv].layout(b, s, h, rank, num_sms(device), hkv))
 
 
 def prepare(
@@ -89,7 +91,7 @@ def prepare(
     """
     b, s, h, _ = q.shape
     kernel = _KERNELS[pv]
-    buffers = carve(workspace, kernel.layout(b, s, h, rank, num_sms(q.device)))
+    buffers = carve(workspace, kernel.layout(b, s, h, rank, num_sms(q.device), k.shape[2]))
     kernel.prepare(q, k, v, rows, buffers, rank, valid_seq_lens, map_rows)
     return buffers
 

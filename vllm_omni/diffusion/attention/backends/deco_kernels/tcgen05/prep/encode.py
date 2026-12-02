@@ -68,6 +68,18 @@ def encode_stage_bytes(rank):
     return ENC_G * 2 * staged_tile_bytes(rank)
 
 
+@cute.jit
+def _ktile(t, H, NB, G: cutlass.Constexpr):
+    """GQA: the K scale tile of tile t of (batch, Q head) (b H + h) NB + n is that of (batch, K/V head h // G)."""
+    if cutlass.const_expr(G == 1):
+        return t
+    bh = t // NB
+    n = t - bh * NB
+    b = bh // H
+    h = bh - b * H
+    return (b * (H // G) + h // G) * NB + n
+
+
 @cute.kernel
 def encode_kernel(
     q_sfv: cute.Tensor,
@@ -80,6 +92,9 @@ def encode_kernel(
     v8_scale: cute.Tensor,
     MIN_PROD: cutlass.Constexpr,
     RANK: cutlass.Constexpr,
+    H: Int32 = None,
+    NB: Int32 = None,
+    G: cutlass.Constexpr = 1,
 ):
     """Encode the Q/K scales of the ntile tiles on the encode_threads(RANK) threads of a CTA, ENC_G tiles per round.
 
@@ -128,7 +143,7 @@ def encode_kernel(
                 load_invariant(Uint32, qsb + Int64(tbc) * Int64(sfv_bytes) + Int64(et * 16), 4)
             )
             wk.append(
-                load_invariant(Uint32, ksb + Int64(tbc) * Int64(sfv_bytes) + Int64(et * 16), 4)
+                load_invariant(Uint32, ksb + Int64(_ktile(tbc, H, NB, G)) * Int64(sfv_bytes) + Int64(et * 16), 4)
             )
         for g in cutlass.range_constexpr(ENC_G):
             q_words = wq[g]
@@ -227,7 +242,7 @@ def encode_kernel(
                         gptr(Uint32, qfb + Int64(tb) * Int64(512 * atoms) + Int64(rm * 4)), bq
                     )
                     cute.arch.store(
-                        gptr(Uint32, kfb + Int64(tb) * Int64(512 * atoms) + Int64(rm * 4)), bk
+                        gptr(Uint32, kfb + Int64(_ktile(tb, H, NB, G)) * Int64(512 * atoms) + Int64(rm * 4)), bk
                     )
         cute.arch.sync_threads()
     if bidx == 0 and et == 0:

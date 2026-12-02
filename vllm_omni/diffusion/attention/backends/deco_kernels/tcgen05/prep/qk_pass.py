@@ -215,11 +215,16 @@ def _tile_outputs(st, codes, scales, rstride, kind, sblk, b, h):
     first token at head h. A code row is the 128 bytes of a (token, head); rstride: the bytes of a token, 128 H."""
     code_base = codes[0]
     scale_base = scales[0]
+    rs = rstride
+    hh = h
     if kind == 1:
+        # GQA: the K tile of Q head h is that of K/V head h // G, in rows of HKV heads
         code_base = codes[1]
         scale_base = scales[1]
-    row0 = (Int64(b) * Int64(st.S) + Int64(sblk * 128)) * rstride + Int64(h * 128)
-    return code_base, scale_base, row0
+        rs = Int64(st.HKV) * Int64(128)
+        hh = h // st.G
+    row0 = (Int64(b) * Int64(st.S) + Int64(sblk * 128)) * rs + Int64(hh * 128)
+    return code_base, scale_base, row0, rs
 
 
 def _scale_tile(st, bh, sblk):
@@ -227,6 +232,15 @@ def _scale_tile(st, bh, sblk):
     scales: 1024 of the body, (32-channel group, token, 16-channel block), then the 128 tokens of each 16-channel
     block of the compensation channels."""
     return (Int64(bh) * Int64(st.NB) + Int64(sblk)) * Int64(st.sfv_tile)
+
+
+@cute.jit
+def _scale_bh(st, kind, bh, b, h):
+    """Return the (batch, head) index of a tile's scales: bh for Q, (batch, K/V head h // G) over HKV heads for K."""
+    out = bh
+    if kind == 1:
+        out = b * st.HKV + h // st.G
+    return out
 
 
 @cute.jit
@@ -318,7 +332,7 @@ def _load_warp(st, ut_base, scales):
         if bh != bh_prev:
             ucount = ucount + 1
             bh_prev = bh
-            _stage_basis(st, ut_base, bh, ucount)
+            _stage_basis(st, ut_base, b * st.HKV + h // st.G, ucount)
         xs = i % X_STAGES
         mbar_wait_bounded(st.bars + 8 * (B_XEMPTY + xs), ((i // X_STAGES) + 1) & 1)
         if st.lane == 0:
@@ -336,7 +350,7 @@ def _load_warp(st, ut_base, scales):
         else:
             cute.copy(
                 st.tma_k.atom,
-                tKg[(None, sblk, (h, b))],
+                tKg[(None, sblk, (h // st.G, b))],
                 tKs[(None, xs)],
                 tma_bar_ptr=st.bars_p + (B_XFULL + xs),
             )
@@ -493,8 +507,9 @@ def _compensation_warps(st, codes, scales, gmax):
         tok = sblk * 128 + row
         if cutlass.const_expr(st.lens is not None):
             n_tok = valid_len(st.lens, b, st.S)
-        code_base, scale_base, row0 = _tile_outputs(st, codes, scales, rstride, kind, sblk, b, h)
-        soff = _scale_tile(st, bh, sblk) + Int64(1024 + lq * 32 + st.lane)
+        code_base, scale_base, row0, rs = _tile_outputs(st, codes, scales, rstride, kind, sblk, b, h)
+        thr_off = Int64(row) * rs
+        soff = _scale_tile(st, _scale_bh(st, kind, bh, b, h), sblk) + Int64(1024 + lq * 32 + st.lane)
         for part in cutlass.range_constexpr(st.RANK // 16):
             half = part // (st.RANK // 32)
             dv = ld_tmem_f32_x32_wait(st.tm + tl + TM_D + dp * (2 * st.RANK) + part * 32)
@@ -604,13 +619,14 @@ def _math_warps(st, codes, scales, gmax):
             live = tok < valid_len(st.lens, b, st.S)
             sc0 = Float32(cutlass.select_(live, sc0, Float32(0.0)))
             sc1 = Float32(cutlass.select_(live, sc1, Float32(0.0)))
-        code_base, scale_base, row0 = _tile_outputs(st, codes, scales, rstride, kind, sblk, b, h)
+        code_base, scale_base, row0, rs = _tile_outputs(st, codes, scales, rstride, kind, sblk, b, h)
+        thr_off = Int64(row) * rs
         if tok < st.S:
             store_vector(
                 gptr(Uint32, code_base + row0 + thr_off + Int64(cq * 16), 16), (w0, w1, w2, w3)
             )
         # provisional scales, write-coalesced tile layout (the Q/K scale encoding permutes them)
-        soff = _scale_tile(st, bh, sblk) + Int64(((cq * 4 + lq) * 32 + row_lane) * 2)
+        soff = _scale_tile(st, _scale_bh(st, kind, bh, b, h), sblk) + Int64(((cq * 4 + lq) * 32 + row_lane) * 2)
         cute.arch.store(
             gptr(Uint32, scale_base + Int64(soff * 2)),
             sc0.to(BFloat16).bitcast(Uint16).to(Uint32)
@@ -628,7 +644,7 @@ def _math_warps(st, codes, scales, gmax):
 # ------------------------------------------------------------------------------------------------ kernel
 @cute.jit
 def _qk_body(
-    tiled_mma, tma_q, tma_k, hadamard, uT, q4, k4, q_sfv, k_sfv, gmax, S, H, NB, ntiles, RANK, lens
+    tiled_mma, tma_q, tma_k, hadamard, uT, q4, k4, q_sfv, k_sfv, gmax, S, H, NB, ntiles, RANK, lens, G=1
 ):
     """Run the Q'/K' pass of the CTA's share of the ntiles tiles: the setup, the role of the thread's warp, the release.
 
@@ -704,6 +720,9 @@ def _qk_body(
         S=S,
         H=H,
         NB=NB,
+        # GQA: G Q heads per K/V head, HKV K/V heads (k, k4, k_sfv and the basis are over HKV heads)
+        G=G,
+        HKV=H // G,
         # with lengths: n counts the live tiles of the CTA from the tile `first`, (t0_all, n_all) is its range of
         # all tiles and B the batch size
         lens=lens,
@@ -797,6 +816,7 @@ def qk_kernel(
     lens: Int64,
     RANK: cutlass.Constexpr,
     LENS: cutlass.Constexpr,
+    G: cutlass.Constexpr = 1,
 ):
     """Run the Q'/K' pass (_qk_body); with LENS the call has valid prefix lengths, int32 [B] at the address lens."""
     _qk_body(
@@ -816,4 +836,5 @@ def qk_kernel(
         ntiles,
         RANK,
         lens if LENS else None,
+        G,
     )

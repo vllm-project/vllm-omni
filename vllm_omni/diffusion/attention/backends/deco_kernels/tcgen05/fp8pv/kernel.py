@@ -256,6 +256,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         o_ptr: cute.Pointer,
         s: Int32,
         h: Int32,
+        hkv: Int32,
         b: Int32,
         score_scale_addr: Int64,
         v_scale_addr: Int64,
@@ -268,24 +269,25 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         stream: cuda.CUstream,
     ):
         dv = self.head_dim_v
-        h_r = 1
+        # GQA: h Q heads in hkv groups of h_r; Q head hq = r + h_r * g reads K'/V head g (stride 0 over r)
+        h_r = h // hkv
         # Q, K (and their scale factors) as the QK component lays them out
-        qk_tensors = self.qk.global_tensors(qk_ptrs, s, h, b)
-        # V: [B, S, H, 128] -> (dv, s, ((h_r, h), b))
+        qk_tensors = self.qk.global_tensors(qk_ptrs, s, h, hkv, b)
+        # V: [B, S, Hkv, 128] -> (dv, s, ((h_r, hkv), b))
         v_layout = cute.make_layout(
-            (dv, s, ((h_r, h), b)),
-            stride=(1, dv * h, ((0, dv), Int64(s) * h * dv)),
+            (dv, s, ((h_r, hkv), b)),
+            stride=(1, dv * hkv, ((0, dv), Int64(s) * hkv * dv)),
         )
         v = cute.make_tensor(v_ptr, v_layout)
-        # O: [B, S, H, 128] -> (s, dv, ((h_r, h), b))
+        # O: [B, S, H, 128] -> (s, dv, ((h_r, hkv), b)), Q-head major
         o_layout = cute.make_layout(
-            (s, dv, ((h_r, h), b)),
-            stride=(dv * h, 1, ((dv, dv), Int64(s) * h * dv)),
+            (s, dv, ((h_r, hkv), b)),
+            stride=(dv * h, 1, ((dv, dv * h_r), Int64(s) * h * dv)),
         )
         o = cute.make_tensor(o_ptr, o_layout)
 
         # work units and grid
-        o_shape = cute.shape((s, dv, ((h_r, h), b)))
+        o_shape = cute.shape((s, dv, ((h_r, hkv), b)))
         problem_shape_mhb = (
             cute.ceil_div(cute.size(o_shape[0]), self.cta_tiler[0]),
             cute.size(o_shape[2][0]),
@@ -429,7 +431,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         mVM = cute.make_tensor(
             v_mean_ptr,
             cute.make_layout(
-                (dv, vm_rows, ((h_r, h), b)), stride=(1, dv, ((0, vm_rows * dv), h * vm_rows * dv))
+                (dv, vm_rows, ((h_r, hkv), b)), stride=(1, dv, ((0, vm_rows * dv), hkv * vm_rows * dv))
             ),
         )
         tma_atom_vm, tma_tensor_vm = cute.nvgpu.cpasync.make_tiled_tma_atom(
