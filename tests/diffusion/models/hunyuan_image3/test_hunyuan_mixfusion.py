@@ -3,6 +3,7 @@
 """Hunyuan's existing layout/mask semantics at the MixFusion boundary."""
 
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 import pytest
 import torch
@@ -11,7 +12,7 @@ from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from tests.diffusion.models.hunyuan_image3.test_diffusion_kv_request import _components, _prepare, _request
 from tests.diffusion.models.hunyuan_image3.test_hunyuan_image3_step_execution import _pipeline, _state
-from vllm_omni.diffusion.data import AttentionScheduleConfig, DiffusionKVCacheMode
+from vllm_omni.diffusion.data import AttentionScheduleConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.mixfusion.execution_plan import build_document_plan
 from vllm_omni.diffusion.mixfusion.plan import MixFusionSequenceRequest
 from vllm_omni.diffusion.mixfusion.scheduling import MixFusionCapability, MixFusionSequenceInfo, fits_chunk_budget
@@ -31,20 +32,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
 @dataclass
-class _Config:
-    model: str = "model"
-    model_class_name: str = "HunyuanImage3ForCausalMM"
-    revision: str | None = None
-    diffusion_kv_mode: DiffusionKVCacheMode = DiffusionKVCacheMode.DENSE_LEGACY
-    diffusion_attention_schedule: AttentionScheduleConfig | None = None
-    enable_mixfusion: bool = True
-    max_num_seqs: int = 2
-    mixfusion_min_chunk_tokens: int = 16
-
-
-@dataclass
 class _AdmissionEngine:
-    od_config: _Config
+    od_config: OmniDiffusionConfig
     mixfusion_capability: MixFusionCapability = MixFusionCapability(MixFusionSequenceRequest())
 
 
@@ -56,7 +45,13 @@ class _LegacyKV:
 
 def _preprocessor(monkeypatch, *, enabled=True):
     tokenizer, image_processor = _components([12, 14])
-    config = _Config(enable_mixfusion=enabled)
+    config = OmniDiffusionConfig(
+        model=str(Path(__file__).parent),
+        model_class_name="HunyuanImage3ForCausalMM",
+        enable_mixfusion=enabled,
+        max_num_seqs=2,
+        mixfusion_min_chunk_tokens=16,
+    )
     hf_config = PretrainedConfig(
         vae_downsample_factor=(8, 8), patch_size=2, image_base_size=1024, vae={"latent_channels": 4}
     )
