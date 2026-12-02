@@ -98,6 +98,18 @@ legacy outputs keep their existing transport. Device-side postprocessing is
 independent and does not need to be enabled for registered SHM.
 Pre-encoded MP4 outputs bypass raw-frame transport and API-side encoding.
 
+The existing SHM routing threshold is unchanged: the tensor or its backing
+storage must exceed 1,000,000 bytes. This is not a measured performance crossover.
+SHM is allocated and registered on every transfer, without pooling; small outputs
+can regress and registration latency can vary. Benchmark representative output
+sizes before opting in. CPU outputs, non-CUDA backends, and synchronous/step-mode
+transfers keep their existing path.
+
+Borrowed views keep the unlinked mapping alive until their last user releases
+it. CUDA registration/copy failures fail the request; if CUDA cleanup cannot be
+confirmed, the worker retains the mapping for safety and must be restarted before
+further registered-SHM transfers.
+
 ## MiniMax-H3 chunked MP4 output
 
 MiniMax-H3 can tune its worker-side MP4 consumer through `additional_config`.
@@ -131,15 +143,3 @@ Omit `video_mp4_output` to retain the existing defaults, or set both optimizatio
 booleans to `false`. Audio-first muxing, crop, continuation trimming, frame
 counts and output-rank ownership keep their existing contracts. These options
 do not select FFmpeg or segmented encoding backends.
-
-The existing SHM routing threshold is unchanged: the tensor or its backing
-storage must exceed 1,000,000 bytes. This is not a measured performance crossover.
-SHM is allocated and registered on every transfer, without pooling; small outputs
-can regress and registration latency can vary. Benchmark representative output
-sizes before opting in. CPU outputs, non-CUDA backends, and synchronous/step-mode
-transfers keep their existing path.
-
-Borrowed views keep the unlinked mapping alive until their last user releases
-it. CUDA registration/copy failures fail the request; if CUDA cleanup cannot be
-confirmed, the worker retains the mapping for safety and must be restarted before
-further registered-SHM transfers.
