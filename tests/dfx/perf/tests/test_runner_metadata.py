@@ -1577,8 +1577,11 @@ def test_minicpmo_duplex_eval_c1_shares_server_and_skips_judging(monkeypatch, py
     assert c8.id.endswith("-omni-duplex-eval")
     assert c1.values[0] == c8.values[0]
     assert (c1.values[1][1], c8.values[1][1]) == (0, 1)
-    sample_ids = set(params["duplex_eval_ids"])
-    assert len(sample_ids) == 15
+    # Duration-quantile PR_correction cohort from Omni-DuplexEval snapshot
+    # de63329f76daa5e0c604363ef6a2c383dfba45f6, in C8 replay order.
+    expected_ids = ["3", "25", "42", "55", "72", "78", "81", "82", "96", "97", "100", "104", "119", "121", "128"]
+    assert params["duplex_eval_ids"] == expected_ids
+    sample_ids = set(expected_ids)
     assert params["duplex_eval_ids"] == [sample for sample in c8_params["duplex_eval_ids"] if sample in sample_ids]
     assert params["duplex_eval_response_root"] != c8_params["duplex_eval_response_root"]
     assert params["required_duplex_metrics"] == c8_params["required_duplex_metrics"]
