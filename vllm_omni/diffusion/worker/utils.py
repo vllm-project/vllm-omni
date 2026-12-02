@@ -13,6 +13,7 @@ import torch
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.schedule import AttentionSchedule, AttentionScheduleTrace, AttentionSigmaSchedule
+    from vllm_omni.diffusion.cache.prompt_embed_cache import PromptEmbedCacheStats
     from vllm_omni.diffusion.data import DiffusionOutput
     from vllm_omni.diffusion.interaction.types import (
         InteractionBoundaryContext,
@@ -96,6 +97,7 @@ class StepRequestState:
     attention_schedule: AttentionSchedule = ()
     attention_sigma_schedule: AttentionSigmaSchedule = ()
     attention_schedule_trace: AttentionScheduleTrace | None = None
+    prompt_embed_cache_stats: PromptEmbedCacheStats | None = None
 
     # ── Encoded prompts (set once by prepare_encode) ──
     prompt_embeds: torch.Tensor | None = None

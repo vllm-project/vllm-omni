@@ -175,7 +175,14 @@ or generated (e.g. size when only `aspect_ratio` was sent) are reported over the
 | `request_id`, `engine_request_id` | Id the client sees (`POST /v1/videos` job id or `X-Request-Id`); internal id as in `[OmniTiming] req=`. |
 | `status`, `failure_reason` | `completed` or `failed`, with the reason as in `vllm_omni:requests_failed`. |
 | `stages[].diffusion` | `width`, `height`, `num_frames`, `fps`, `seed`, `num_inference_steps` (requested), `completed_steps` (denoising-loop iterations counted from the pipeline's progress bar; pipelines that denoise per tile or time block count every block), `cached_steps` (served by Cache-DiT), `guidance_scale`, `flow_shift`, `num_outputs_per_prompt`, `lora`, plus values the pipeline reports (e.g. MiniMax-H3 `audio_flow_shift`, `cfg`). |
-| `stages[].runtime` | Versions, `model` and `model_revision` (resolved from a hub snapshot), `configured_dtype`, `quantization`, `cache_backend`/`cache_config`, `prompt_embed_cache` (whether the worker has the cache enabled), `parallel_config`, `device`, `world_size`, `attention` (base backend per layer role), `attention_schedule` (profiles selected during denoising), `weight_dtypes` (loaded weight elements per dtype on rank 0), plus pipeline facts (e.g. MiniMax-H3 `component_quantization`, `adaln_cache`, `compute_dtypes`). |
+| `stages[].runtime` | Versions, `model` and `model_revision` (resolved from a hub snapshot), `configured_dtype`, `quantization`, `cache_backend`/`cache_config`, `prompt_embed_cache` (whether the worker has the cache enabled), `prompt_embed_cache_stats` (request-local cache activity), `parallel_config`, `device`, `world_size`, `attention` (base backend per layer role), `attention_schedule` (profiles selected during denoising), `weight_dtypes` (loaded weight elements per dtype on rank 0), plus pipeline facts (e.g. MiniMax-H3 `component_quantization`, `adaln_cache`, `compute_dtypes`). |
+
+`prompt_embed_cache_stats` counts `hits`, `misses`, and `bypassed` calls on the reporting
+worker for the request. A hit reuses cached embeddings. A miss encodes after a lookup
+found no entry. A bypass runs the usual encoding path without a lookup, for example
+when an argument cannot form a cache key. The counts are zero when the cache is
+disabled. If cache activity happened inside a batch and cannot be attributed to
+individual requests, the field is `null`.
 
 `attention_schedule` is `null` when no profile was selected. It reports zero-based denoising
 ranges such as `[{"start": 0, "end": 10, "profile": "flash"}]`, including when profiles are

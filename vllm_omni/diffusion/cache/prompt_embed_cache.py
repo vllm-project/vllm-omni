@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """
 Prompt-embedding cache for diffusion pipelines.
 
@@ -38,12 +38,40 @@ import inspect
 import os
 import threading
 from collections import OrderedDict
-from typing import Any
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, TypedDict
 
 import torch
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+
+class PromptEmbedCacheStats(TypedDict):
+    hits: int
+    misses: int
+    bypassed: int
+
+
+def new_prompt_embed_cache_stats() -> PromptEmbedCacheStats:
+    return {"hits": 0, "misses": 0, "bypassed": 0}
+
+
+_execution_stats: ContextVar[PromptEmbedCacheStats | None] = ContextVar(
+    "prompt_embed_cache_execution_stats", default=None
+)
+
+
+@contextmanager
+def track_prompt_embed_cache_stats(stats: PromptEmbedCacheStats | None) -> Iterator[None]:
+    token = _execution_stats.set(stats)
+    try:
+        yield
+    finally:
+        _execution_stats.reset(token)
+
 
 # Sentinel returned by :func:`_hashable` when an input cannot be hashed
 # safely (e.g. tensor / PIL image / custom object). Any such input disables
@@ -255,14 +283,21 @@ def install_prompt_embed_cache(
     def cached_encode_prompt(*args: Any, **kwargs: Any) -> Any:
         if not cache.enabled:
             return encode_fn(*args, **kwargs)
+        stats = _execution_stats.get()
         key = _build_key(signature, tag, args, kwargs)
         if key is None:
             with cache._lock:
                 cache.bypassed += 1
+            if stats is not None:
+                stats["bypassed"] += 1
             return encode_fn(*args, **kwargs)
         hit = cache.get(key)
         if hit is not _CACHE_MISS:
+            if stats is not None:
+                stats["hits"] += 1
             return hit
+        if stats is not None:
+            stats["misses"] += 1
         out = encode_fn(*args, **kwargs)
         cache.put(key, _detach_output(out))
         return out
