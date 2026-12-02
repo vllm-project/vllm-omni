@@ -17,9 +17,9 @@ _QK_ROTARY_MODE_CACHE: dict[int, tuple[bool, bool] | None] = {}
 if HAS_TRITON:
 
     @triton.jit
-    def _fold_halves(values, ROWS: tl.constexpr, WIDTH: tl.constexpr):
+    def _fold_halves(values, rows: tl.constexpr, width: tl.constexpr):
         # Match ATen Reduce.cuh descending warp shuffle order (16 -> 8 -> 4 -> 2 -> 1).
-        lo, hi = tl.split(tl.permute(tl.reshape(values, (ROWS, 2, WIDTH)), (0, 2, 1)))
+        lo, hi = tl.split(tl.permute(tl.reshape(values, (rows, 2, width)), (0, 2, 1)))
         return lo + hi
 
     @triton.jit
@@ -43,8 +43,8 @@ if HAS_TRITON:
         freq_stride0,
         freq_stride1,
         eps: tl.constexpr,
-        FUSE_REAL_COS: tl.constexpr,
-        FUSE_REAL_SIN: tl.constexpr,
+        fuse_real_cos: tl.constexpr,
+        fuse_real_sin: tl.constexpr,
         rows_per_block: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64) * rows_per_block + tl.arange(0, rows_per_block).to(tl.int64)
@@ -99,13 +99,13 @@ if HAS_TRITON:
         cb = tl.load(freq_ptr + fi + freq_stride1, mask, 0)
         sb = tl.load(freq_ptr + fi + freq_stride1 + 1, mask, 0)
         out = row[:, None] * 128 + lane[None, :] * 4
-        if FUSE_REAL_COS:
+        if fuse_real_cos:
             tl.store(output_ptr + out, tl.fma(a, ca, -b * sa).to(tl.bfloat16), mask)
             tl.store(output_ptr + out + 2, tl.fma(c, cb, -d * sb).to(tl.bfloat16), mask)
         else:
             tl.store(output_ptr + out, tl.fma(-b, sa, a * ca).to(tl.bfloat16), mask)
             tl.store(output_ptr + out + 2, tl.fma(-d, sb, c * cb).to(tl.bfloat16), mask)
-        if FUSE_REAL_SIN:
+        if fuse_real_sin:
             tl.store(output_ptr + out + 1, tl.fma(a, sa, b * ca).to(tl.bfloat16), mask)
             tl.store(output_ptr + out + 3, tl.fma(c, sb, d * cb).to(tl.bfloat16), mask)
         else:
@@ -163,8 +163,8 @@ def _probe_exact_qk_rotary_mode(device: torch.device, mode: tuple[bool, bool]) -
             *k.stride()[:3],
             *ff.stride()[:2],
             1e-6,
-            FUSE_REAL_COS=fuse_real_cos,
-            FUSE_REAL_SIN=fuse_real_sin,
+            fuse_real_cos=fuse_real_cos,
+            fuse_real_sin=fuse_real_sin,
             rows_per_block=4,
             enable_fp_fusion=False,
         )
@@ -254,8 +254,8 @@ def qk_rotary(
             *k.stride()[:3],
             *ff.stride()[:2],
             eps,
-            FUSE_REAL_COS=fuse_real_cos,
-            FUSE_REAL_SIN=fuse_real_sin,
+            fuse_real_cos=fuse_real_cos,
+            fuse_real_sin=fuse_real_sin,
             rows_per_block=4,
             enable_fp_fusion=False,
         )

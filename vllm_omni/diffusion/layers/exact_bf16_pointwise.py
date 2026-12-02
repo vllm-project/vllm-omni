@@ -80,8 +80,8 @@ def _probe_exact_rope_mode(device: torch.device) -> tuple[bool, bool] | None:
                     x.shape[1],
                     *x.stride()[:3],
                     *real_freqs.stride()[:2],
-                    FUSE_REAL_COS=fuse_real_cos,
-                    FUSE_REAL_SIN=fuse_real_sin,
+                    fuse_real_cos=fuse_real_cos,
+                    fuse_real_sin=fuse_real_sin,
                     block_size=256,
                     enable_fp_fusion=False,
                 )
@@ -108,8 +108,8 @@ def _probe_exact_rope_mode(device: torch.device) -> tuple[bool, bool] | None:
                     x2.shape[1],
                     *x2.stride()[:3],
                     *real_freqs2.stride()[:2],
-                    FUSE_REAL_COS=fuse_real_cos,
-                    FUSE_REAL_SIN=fuse_real_sin,
+                    fuse_real_cos=fuse_real_cos,
+                    fuse_real_sin=fuse_real_sin,
                     block_size=256,
                     enable_fp_fusion=False,
                 )
@@ -221,8 +221,8 @@ if HAS_TRITON:
         x_stride2,
         freq_stride0,
         freq_stride1,
-        FUSE_REAL_COS: tl.constexpr,
-        FUSE_REAL_SIN: tl.constexpr,
+        fuse_real_cos: tl.constexpr,
+        fuse_real_sin: tl.constexpr,
         block_size: tl.constexpr,
     ):
         index = tl.program_id(0).to(tl.int64) * block_size + tl.arange(0, block_size).to(tl.int64)
@@ -237,11 +237,11 @@ if HAS_TRITON:
         freq_offset = token * freq_stride0 + pair * freq_stride1
         cosine = tl.load(freq_ptr + freq_offset, mask, 0)
         sine = tl.load(freq_ptr + freq_offset + 1, mask, 0)
-        if FUSE_REAL_COS:
+        if fuse_real_cos:
             rotated_real = tl.fma(real, cosine, -imag * sine)
         else:
             rotated_real = tl.fma(-imag, sine, real * cosine)
-        if FUSE_REAL_SIN:
+        if fuse_real_sin:
             rotated_imag = tl.fma(real, sine, imag * cosine)
         else:
             rotated_imag = tl.fma(imag, cosine, real * sine)
@@ -283,8 +283,8 @@ def rotary(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor | None:
             x.shape[1],
             *x.stride()[:3],
             *real_freqs.stride()[:2],
-            FUSE_REAL_COS=fuse_real_cos,
-            FUSE_REAL_SIN=fuse_real_sin,
+            fuse_real_cos=fuse_real_cos,
+            fuse_real_sin=fuse_real_sin,
             block_size=256,
             enable_fp_fusion=False,
         )
