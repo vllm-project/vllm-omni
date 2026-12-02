@@ -1023,9 +1023,10 @@ for queue updates and the final validity check before delivery.
   the committed input item identity through Stage0; after that unit finishes,
   the session publishes `input.processed` with the same item and epoch and its
   listen decision. An old queued unit's listen cannot acknowledge the new
-  input. The orchestrator retains the prefill identity until the same segment's
-  terminal decode output, without carrying activations or crossing a segment
-  boundary. The benchmark waits for this identity before ending the clip, including
+  input. Batched output can carry an empty identity before a row finishes
+  prefill. The orchestrator retains the first nonempty identity through the
+  segment's terminal decode and clears it at the boundary. Intermediate
+  snapshots carry only the identity. The benchmark waits for it before ending the clip, including
   under cold compilation, and never forces a response to satisfy the barrier.
   Models opt in through `supports_input_processing_ack`; commits without a
   distinct submitted item do not advertise the barrier. This includes deferred
