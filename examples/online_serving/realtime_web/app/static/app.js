@@ -1277,7 +1277,7 @@
     return stopping;
   }
 
-  async function cleanupSession({ terminal = true } = {}) {
+  async function cleanupSession({ terminal = true, waitForCloseAck = true } = {}) {
     sessionGeneration += 1;
     pendingEvents.clear();
     connectionReady = false;
@@ -1318,9 +1318,11 @@
       socket = null;
       closingSocket.onclose = null;
       if (terminal && profile.closeSession && closingSocket.readyState === WebSocket.OPEN) {
-        const closed = waitForSessionClosed(closingSocket, SESSION_CLOSE_TIMEOUT_MS);
+        const closed = waitForCloseAck
+          ? waitForSessionClosed(closingSocket, SESSION_CLOSE_TIMEOUT_MS)
+          : null;
         closingSocket.send(JSON.stringify({ type: 'session.close' }));
-        await closed;
+        if (closed) await closed;
       }
       closingSocket.close(1000, 'client stop');
       closingSocket = null;
@@ -1407,5 +1409,8 @@
     logCount = 0;
     eventCount.textContent = '0 events';
   });
-  window.addEventListener('beforeunload', () => { stopSession({ terminal: false }); });
+  window.addEventListener('pagehide', () => {
+    // The page can be frozen or discarded before the acknowledgement arrives.
+    void stopSession({ waitForCloseAck: false });
+  });
 })();

@@ -16,7 +16,7 @@
       title: 'Qwen3-Omni Voice',
       policy: vad ? `${semantic ? 'Semantic' : 'Server'} VAD • interruptible responses` : 'Send turn • one response at a time',
       description: semantic
-        ? 'Pause to send your turn; speak again to interrupt. Complete turns wait about 1.2 s before the semantic check; incomplete turns may wait up to 4 s. Requires the Qwen duplex plugin, Silero and the pre-downloaded Smart Turn model. Microphone upload continues during playback; optional camera frames accompany each turn.'
+        ? 'Pause to send your turn. Speak again to interrupt. Smart Turn checks after about 300 ms of silence and waits up to 2 s if the turn seems incomplete. Requires the Qwen duplex plugin, Silero and the pre-downloaded Smart Turn model. Microphone upload continues during playback. Optional camera frames accompany each turn.'
         : vad
         ? 'Pause to send your turn; speak again to interrupt. Microphone upload continues during playback. Requires the Qwen duplex plugin and Silero. Optional camera frames accompany each spoken turn.'
         : 'Speak, then press Send turn. Microphone upload pauses while the model answers. Conversation history stays on the Realtime session. No barge-in or camera input.',
@@ -39,7 +39,7 @@
         interruptOnSpeech = vad;
         const session = { model: config.model, audio: { input: {
           format: { type: 'audio/pcm', rate: 24000 },
-          turn_detection: semantic ? { type: 'semantic_vad', eagerness: 'auto',
+          turn_detection: semantic ? { type: 'semantic_vad', eagerness: 'high',
             create_response: true, interrupt_response: true } : vad ? {
             type: 'server_vad', threshold: 0.5, prefix_padding_ms: 300,
             silence_duration_ms: 500, create_response: true, interrupt_response: true } : null,

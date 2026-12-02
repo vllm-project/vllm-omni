@@ -8,6 +8,7 @@ Select **Start call** to connect. The toolbar shows the controls available for
 the selected profile. Open **Transcript** for conversation text or **Settings**
 for the turn policy, supported prompt controls, and event log. The header
 also provides a light/dark theme toggle.
+Select **End session** or leave the page to end the call and release local media.
 
 Select the camera preview to expand it and select it again to return to the
 call view. Call controls remain available over the expanded video. Front and
@@ -278,8 +279,9 @@ python -m examples.online_serving.realtime_web --profile qwen3-turn \
     --backend ws://127.0.0.1:8091 --semantic-vad --port 7863
 ```
 
-Semantic mode uses INT8 Smart Turn on CPU with the `auto` 1200 ms candidate
-pause and 4 s silence limit. Missing Smart Turn artifacts stop the browser
+The browser's semantic mode uses INT8 Smart Turn on CPU with the `high` setting.
+It checks after 300 ms of silence and can wait up to 2 s when the turn seems
+incomplete. Missing Smart Turn artifacts stop the browser
 session with setup guidance; the UI does not silently switch detection modes.
 
 Stop the existing UI process before starting another on the same port, then

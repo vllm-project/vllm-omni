@@ -99,11 +99,12 @@ test('Qwen semantic VAD is explicit and reports its extra dependency and latency
   const semantic = profiles['qwen3-turn']({ ...config, turnMode: 'semantic_vad' });
   const [update] = plain(semantic.initialMessages(config, 'help'));
   assert.deepEqual(update.session.audio.input.turn_detection, {
-    type: 'semantic_vad', eagerness: 'auto', create_response: true, interrupt_response: true,
+    type: 'semantic_vad', eagerness: 'high', create_response: true, interrupt_response: true,
   });
   assert.equal(new URL(semantic.url(config, 'https://localhost/')).searchParams.get('duplex'), '1');
   assert.match(semantic.description, /Smart Turn/);
-  assert.match(semantic.description, /1\.2/);
+  assert.match(semantic.description, /300 ms/);
+  assert.match(semantic.description, /2 s/);
   const error = semantic.mapEvent({ type: 'error', error: { code: 'semantic_vad_unavailable', message: 'Missing model' } });
   assert.equal(error.kind, 'error');
   assert.equal(error.fatal, true);
@@ -131,6 +132,7 @@ function shell(profileName, turnMode = 'manual', options = {}) {
     createElement() { return new Element(); },
   };
   const timers = new Map();
+  const windowListeners = new Map();
   let timerId = 0;
   const sockets = [];
   const nodes = [];
@@ -188,7 +190,7 @@ function shell(profileName, turnMode = 'manual', options = {}) {
     } },
     location: { href: 'https://localhost/' },
     OMNI_REALTIME_CONFIG: { ...config, profile: profileName, turnMode, speechInput: options.speechInput },
-    addEventListener() {},
+    addEventListener(name, callback) { windowListeners.set(name, callback); },
     setTimeout(fn, ms) { const id = ++timerId; timers.set(id, { fn, ms }); return id; },
     clearTimeout(id) { timers.delete(id); },
     setInterval() { return ++timerId; }, clearInterval() {},
@@ -209,7 +211,7 @@ function shell(profileName, turnMode = 'manual', options = {}) {
     };
   })();`);
   vm.runInContext(source, ctx);
-  return { ui: ctx.testUI, elements, sockets, nodes, mediaRequests,
+  return { ui: ctx.testUI, elements, sockets, nodes, mediaRequests, windowListeners,
     timeout() { for (const timer of timers.values()) if (timer.ms === 15000) timer.fn(); },
     async echo() {
       for (const [id, timer] of timers) if (timer.ms === 300) { timers.delete(id); await timer.fn(); }
@@ -704,6 +706,27 @@ test('Qwen does not duplicate text and audio-transcript channels', async () => {
 });
 
 const flushTasks = async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); };
+
+test('leaving the page closes the Qwen session and releases media without waiting for an acknowledgement', async () => {
+  let microphoneStopped = false;
+  const app = shell('qwen3-turn', 'semantic_vad', {
+    mediaDevices: {
+      getUserMedia: async () => ({ getTracks: () => [{ stop() { microphoneStopped = true; } }] }),
+    },
+  });
+  await app.ui.startSession();
+  const socket = app.sockets[0];
+  const close = socket.close.bind(socket);
+  socket.close = () => {
+    assert.equal(socket.sent.at(-1).type, 'session.close', 'send the terminal event before closing the socket');
+    close();
+  };
+  app.windowListeners.get('pagehide')?.();
+  assert.equal(socket.readyState, 3);
+  assert.equal(microphoneStopped, true);
+  await flushTasks();
+  assert.equal(app.ui.state().running, false);
+});
 
 test('closing socket accepts only session.closed and completes without the fallback timer', async () => {
   const app = shell('minicpm-native');
