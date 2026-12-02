@@ -93,9 +93,7 @@ def _optimized_attention(
 
     query, key, value = qkv.chunk(3, dim=-1)
     qk_norm_rope = getattr(self, "_omni_qk_norm_rope", None)
-    optimized_qk = (
-        None if qk_norm_rope is None else qk_norm_rope(query, key, rotary_pos_emb, float(self.norm_q.eps))
-    )
+    optimized_qk = None if qk_norm_rope is None else qk_norm_rope(query, key, rotary_pos_emb, float(self.norm_q.eps))
     if optimized_qk is None:
         return type(self).forward(self, hidden_states, rotary_pos_emb, pack_info)
 
