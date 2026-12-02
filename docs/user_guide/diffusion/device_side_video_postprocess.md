@@ -98,6 +98,40 @@ legacy outputs keep their existing transport. Device-side postprocessing is
 independent and does not need to be enabled for registered SHM.
 Pre-encoded MP4 outputs bypass raw-frame transport and API-side encoding.
 
+## MiniMax-H3 chunked MP4 output
+
+MiniMax-H3 can tune its worker-side MP4 consumer through `additional_config`.
+These options apply when the effective request uses `preencode_mp4=true`, in
+both the full pipeline and the independent decoder stage:
+
+```bash
+--additional-config '{"video_mp4_output":{"max_pending":4,"transfer_slots":4,"max_pending_bytes":268435456,"single_chunk":true,"finish_overlap":true}}'
+```
+
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `max_pending` | Existing decode argument, normally `2` | Positive number of chunks allowed in each encoder queue |
+| `transfer_slots` | `2` | Number of pinned D2H slots; `0` selects blocking copies |
+| `max_pending_bytes` | `268435456` | Positive byte budget for in-flight transferred chunks |
+| `single_chunk` | `false` | Quantize a single pending tensor directly, avoiding its concatenation copy |
+| `finish_overlap` | `false` | Close encoder input before leaving the decoder scope, then join the mux worker after decoder offload |
+
+The single-chunk path retains the same non-mutating quantization and layout.
+Several pending chunks still concatenate in their original order. The byte
+budget bounds transferred raw frames, not the final MP4 container; one chunk
+larger than the budget is admitted into an empty transfer ring.
+
+Two-phase finishing still waits for all D2H leases to reach the encoders before
+decoder offload. Encoding may continue during offload; final output is returned
+only after muxing finishes. A permanently resident VAE has no weight offload
+to hide, so this setting does not imply a speedup for that configuration.
+Larger queues also do not guarantee lower latency and require more memory.
+
+Omit `video_mp4_output` to retain the existing defaults, or set both optimization
+booleans to `false`. Audio-first muxing, crop, continuation trimming, frame
+counts and output-rank ownership keep their existing contracts. These options
+do not select FFmpeg or segmented encoding backends.
+
 The existing SHM routing threshold is unchanged: the tensor or its backing
 storage must exceed 1,000,000 bytes. This is not a measured performance crossover.
 SHM is allocated and registered on every transfer, without pooling; small outputs

@@ -274,6 +274,26 @@ step execution, initialization fails.
     That guide explains how to select a mode; this page explains what happens
     after the choice is made.
 
+## Worker-side chunked MP4 finishing
+
+The shared `ChunkedVideoMP4Session` owns crop, quantization, bounded pinned D2H
+leases and encoder queues. `begin_finish()` submits remaining transfers and
+closes each encoder's input; it can wait for copy completion and queue space,
+but does not join mux workers. `finish()` returns complete output only after
+each encoder has joined. Aborting after input closes still releases queued
+leases and joins the active worker.
+
+MiniMax-H3 optionally places that close phase inside the video decoder's
+component-residency scope and the final join outside it. Decoder weights are
+not used once the last chunk has been published, while pending host frames
+remain owned by the consumer until encoded or discarded. Peer ranks still
+drive the native VAE collectives and produce no MP4. The default path retains
+its existing combined finish inside the decoder scope.
+
+See [MiniMax-H3 MP4 output options](../../../user_guide/diffusion/device_side_video_postprocess.md#minimax-h3-chunked-mp4-output)
+for the independent queue, copy and finishing controls. This lifecycle does not
+change request concurrency, scheduler state or the final MP4 response contract.
+
 ## Request state and identity
 
 The scheduler is the source of truth for an admitted request. Its normal state

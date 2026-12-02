@@ -370,6 +370,7 @@ class ChunkedVideoMP4Session:
         transfer_slots: int = 2,
         max_pending_bytes: int | None = _DEFAULT_MAX_PENDING_BYTES,
         skip_frames: int = 0,
+        single_chunk: bool = False,
     ) -> None:
         if batch_frames <= 0:
             raise ValueError("batch_frames must be positive")
@@ -388,6 +389,7 @@ class ChunkedVideoMP4Session:
         self._skip_frames = skip_frames
         self._transfer_slots = transfer_slots
         self._max_pending_bytes = max_pending_bytes
+        self._single_chunk = single_chunk
         self._encoders: list[ChunkedMP4Encoder] = []
         self._output_shape: tuple[int, int, int] | None = None
         self._pending: list[torch.Tensor] = []
@@ -439,6 +441,14 @@ class ChunkedVideoMP4Session:
         if self._pending_frames >= self._batch_frames:
             self._flush()
 
+    def begin_finish(self) -> None:
+        """Submit remaining transfers and close encoder inputs without joining."""
+        self._flush()
+        while self._inflight:
+            self._feed_lease(self._inflight.popleft())
+        for encoder in self._encoders:
+            encoder.begin_finish()
+
     def finish(self) -> list[bytes]:
         """Flush what is pending and return one MP4 per batch entry."""
         self._flush()
@@ -471,7 +481,8 @@ class ChunkedVideoMP4Session:
     def _flush(self) -> None:
         if not self._pending:
             return
-        frames = quantize_chunk(torch.cat(self._pending, dim=2), self._value_range)
+        chunk = self._pending[0] if self._single_chunk and len(self._pending) == 1 else torch.cat(self._pending, dim=2)
+        frames = quantize_chunk(chunk, self._value_range)
         self._pending.clear()
         self._pending_frames = 0
         self._ensure_encoders(frames)

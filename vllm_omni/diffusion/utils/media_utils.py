@@ -199,12 +199,16 @@ class ChunkedMP4Encoder:
     def _send_done(self) -> None:
         self._queue.put(_CHUNKED_MP4_DONE)
 
-    def finish(self) -> bytes:
-        """Flush the muxer and return complete progressive MP4 bytes."""
+    def begin_finish(self) -> None:
+        """Close input while allowing the muxing worker to drain."""
         with self._state_lock:
             if not self._closed:
                 self._closed = True
                 self._send_done()
+
+    def finish(self) -> bytes:
+        """Flush the muxer and return complete progressive MP4 bytes."""
+        self.begin_finish()
         self._thread.join()
         if self._error is not None:
             raise self._error
@@ -219,7 +223,7 @@ class ChunkedMP4Encoder:
         Any chunk already being encoded must finish before the worker exits.
         """
         with self._state_lock:
-            if not self._closed:
+            if not self._closed or self._thread.is_alive():
                 self._closed = True
                 self._aborted = True
                 while True:
@@ -229,7 +233,8 @@ class ChunkedMP4Encoder:
                         break
                     if entry is not _CHUNKED_MP4_DONE:
                         _release_chunk(cast(_QueuedChunk, entry).on_consumed)
-                self._send_done()
+                if not self._input_done:
+                    self._send_done()
         self._thread.join()
 
     close = finish
