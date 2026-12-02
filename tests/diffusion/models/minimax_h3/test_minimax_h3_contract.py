@@ -3080,6 +3080,80 @@ def test_encode_only_does_not_open_lightvae_checkpoint(monkeypatch):
     assert not hasattr(vae.model, "decoder")
 
 
+def test_meta_vae_rebuilds_rope_from_the_source_config(monkeypatch):
+    """The decoder reads rope_theta from its source config, not the outer one."""
+    from pathlib import Path
+
+    from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
+
+    class RotaryEmbeddingND(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dim = 8
+            self.n_dim = 2
+            self.register_buffer("inv_freq", torch.empty(2, device="meta"), persistent=False)
+
+    class Source:
+        @staticmethod
+        def from_config(config, **kwargs):
+            module = nn.Module()
+            module.rope = RotaryEmbeddingND()
+            return module, {}
+
+    class Component:
+        def __init__(self, model):
+            self.model = model
+
+    source_config = {"vit_decoder_kwargs": {"rope_theta": 500.0}}
+    monkeypatch.setattr(
+        vae_module,
+        "_video_vae_source",
+        lambda *args, **kwargs: (Component, Source, source_config, Path("unused"), {}),
+    )
+    monkeypatch.setattr(vae_module, "_load_selected_state_dict", lambda *args, **kwargs: None)
+    monkeypatch.setattr(vae_module, "_require_materialized", lambda *args, **kwargs: None)
+
+    built = vae_module._build_video_vae("unused", {"vit_decoder_kwargs": None}, prune=(), prefixes=("",))
+
+    expected = 1 / 500.0 ** torch.arange(0, 1, 2 * 2 / 8, dtype=torch.float32)
+    assert torch.allclose(built.model.rope.inv_freq, expected)
+
+
+def test_meta_load_installs_the_requested_lite_decoder(monkeypatch):
+    """The meta construction path must not silently skip LiteVAE."""
+    from vllm_omni.diffusion.models.minimax_h3 import lightvae as lightvae_pkg
+    from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
+
+    events: list[tuple[Any, ...]] = []
+    remote = nn.Module()
+    remote.model = nn.Module()
+
+    monkeypatch.setattr(vae_module, "_load_component_config", lambda _: {})
+    monkeypatch.setattr(vae_module, "_build_video_vae", lambda *args, **kwargs: remote)
+    monkeypatch.setattr(vae_module, "install_h3_vae_optimizations", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        lightvae_pkg,
+        "read_h3_lite_decoder_checkpoint",
+        lambda path: SimpleNamespace(kept_layers=[1, 3]),
+    )
+    monkeypatch.setattr(
+        lightvae_pkg,
+        "install_h3_lite_decoder",
+        lambda model, checkpoint, *, native_config: events.append(("lite", model, native_config)),
+    )
+
+    vae = vae_module.MiniMaxH3VideoVAE(
+        "unused",
+        device=torch.device("cpu"),
+        load_device=torch.device("cpu"),
+        meta_load=True,
+        lightvae_decoder_path="lite.safetensors",
+    )
+
+    assert vae.remote is remote
+    assert events == [("lite", remote.model, vae.config_dict)]
+
+
 @pytest.mark.parametrize("fail_encode", [False, True])
 def test_keyframe_encode_enters_backend_context(monkeypatch, fail_encode):
     from PIL import Image

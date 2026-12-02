@@ -228,7 +228,9 @@ def _rebuild_rope_buffers(model: nn.Module, config: dict[str, Any]) -> None:
 
     The bundled decoder derives ``inv_freq`` in its constructor, so it is not a
     checkpoint key. Building the model on meta leaves it meta; recreate it from
-    the same constructor inputs the decoder reads out of ``vit_decoder_kwargs``.
+    the same constructor inputs the decoder reads. Pass the *source* config
+    (the one handed to ``from_config``), because ``vit_decoder_kwargs`` lives
+    there and the outer component config may leave it unset.
     """
     rope_theta = float((config.get("vit_decoder_kwargs") or {}).get("rope_theta", 100.0))
     for module in model.modules():
@@ -237,6 +239,26 @@ def _rebuild_rope_buffers(model: nn.Module, config: dict[str, Any]) -> None:
         if getattr(module, "inv_freq", None) is None or not module.inv_freq.is_meta:
             continue
         module.inv_freq = 1 / rope_theta ** torch.arange(0, 1, 2 * module.n_dim / module.dim, dtype=torch.float32)
+
+
+def _install_lightvae_decoder(
+    remote: nn.Module,
+    lightvae_decoder_path: str,
+    native_config: dict[str, Any],
+    device: torch.device,
+) -> None:
+    """Install the requested LiteVAE decoder on either construction path."""
+    from .lightvae import install_h3_lite_decoder, read_h3_lite_decoder_checkpoint
+
+    checkpoint = read_h3_lite_decoder_checkpoint(lightvae_decoder_path)
+    install_h3_lite_decoder(remote.model, checkpoint, native_config=native_config)
+    logger.info(
+        "Loaded H3 Lite video decoder: path=%s layers=%d device=%s",
+        lightvae_decoder_path,
+        len(checkpoint.kept_layers),
+        device,
+    )
+    del checkpoint
 
 
 def _build_video_vae(
@@ -256,7 +278,7 @@ def _build_video_vae(
     if prune:
         _remove_modules(model, prune)
     _load_selected_state_dict(model, weights_path, prefixes, assign=True)
-    _rebuild_rope_buffers(model, config)
+    _rebuild_rope_buffers(model, source_config)
     _require_materialized(model, component_path)
     model.eval()
     return component_cls(model)
@@ -485,22 +507,24 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             prune = ("encoder", "quant_conv") if self.decode_only else ()
             prefixes = ("decoder.", "post_quant_conv.") if self.decode_only else ("",)
             self.remote = _build_video_vae(component_path, self.config_dict, prune=prune, prefixes=prefixes)
+            if lightvae_decoder_path is not None:
+                _install_lightvae_decoder(
+                    self.remote,
+                    lightvae_decoder_path,
+                    self.config_dict,
+                    device,
+                )
         else:
             self.remote = _load_remote_component(component_path, self.config_dict, trust_remote_code=trust_remote_code)
             if self.decode_only:
                 _remove_modules(self.remote.model, ("encoder", "quant_conv"))
             if lightvae_decoder_path is not None:
-                from .lightvae import install_h3_lite_decoder, read_h3_lite_decoder_checkpoint
-
-                checkpoint = read_h3_lite_decoder_checkpoint(lightvae_decoder_path)
-                install_h3_lite_decoder(self.remote.model, checkpoint, native_config=self.config_dict)
-                logger.info(
-                    "Loaded H3 Lite video decoder: path=%s layers=%d device=%s",
+                _install_lightvae_decoder(
+                    self.remote,
                     lightvae_decoder_path,
-                    len(checkpoint.kept_layers),
+                    self.config_dict,
                     device,
                 )
-                del checkpoint
         # Match the reference loader contract before installing inference-only
         # decoder fast paths. Keyframe encoding remains FP32; decoder Linear
         # weights may be materialized in FP16 because reference decode casts
