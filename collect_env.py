@@ -567,9 +567,16 @@ def get_pip_packages(run_lambda, patterns=None):
             print("uv is set")
             cmd = ["uv", "pip", "list", "--format=freeze"]
         else:
-            raise RuntimeError("Could not collect pip list output (pip or uv module not available)")
+            # Neither pip nor uv is available (e.g. a pip-free venv).
+            # Return None so the report marks the package inventory
+            # as "Could not collect" instead of aborting entirely,
+            # matching how get_conda_packages handles a failed probe.
+            return None
 
         out = run_and_read_all(run_lambda, cmd)
+        if out is None:
+            # The probe failed (e.g. the uv executable is off PATH).
+            return None
         return "\n".join(line for line in out.splitlines() if _matches_package_pattern(line, patterns))
 
     pip_version = "pip3" if sys.version[0] == "3" else "pip"
