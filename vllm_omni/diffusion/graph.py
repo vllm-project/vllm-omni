@@ -193,9 +193,8 @@ def build_denoise_graph_runner(
     ``fn`` takes keyword arguments only (tensors, dicts/lists/tuples of them,
     and primitives) and returns a tensor or a container of tensors. ``refusal``
     lets the pipeline add its own reason to stay eager. ``allow_enforce_eager``
-    keeps graphs under ``enforce_eager``, which then only turns off
-    torch.compile: for a pipeline whose eager step replayed from a graph beats
-    its compiled step. The runner is called as ``runner(**kwargs)`` and returns
+    keeps the graph when ``enforce_eager`` is set, so that flag only turns off
+    torch.compile. The runner is called as ``runner(**kwargs)`` and returns
     fresh tensors on every call.
     """
     from vllm_omni.diffusion.distributed.utils import get_local_device

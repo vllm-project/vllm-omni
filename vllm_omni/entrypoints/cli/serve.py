@@ -790,7 +790,7 @@ class OmniServeCommand(CLISubcommand):
                 "Replay each fixed-shape denoiser step from a captured device graph on pipelines that "
                 "opt in. The first call of a shape captures the step; later calls replay it. "
                 "Off by default. --enforce-eager also disables it, except on SDXL, where it only "
-                "turns off torch.compile (eager + graph is SDXL's fastest mode)."
+                "turns off torch.compile."
             ),
         )
         omni_config_group.add_argument(

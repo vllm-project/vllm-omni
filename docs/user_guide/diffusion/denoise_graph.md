@@ -85,15 +85,7 @@ value. In these cases the runner is not built, a warning starting with
   frees the buffers of the collectives it captured, so every recapture leaks
   device memory until the card runs out.
 
-SDXL keeps graphs under `--enforce-eager`, which there only turns off
-`torch.compile`: its batch-1 UNet step is about 2,000 small kernels, and the eager
-step replayed from a graph is faster than the compiled one. One Intel CRI card,
-BF16, 20 steps, seconds per image:
-
-| Resolution | Eager | Eager + graph | Compile + graph |
-|------------|-------|---------------|-----------------|
-| 512x512    | 2.06  | 0.98          | 1.15            |
-| 1024x1024  | 2.41  | 2.31          | 2.49            |
+SDXL keeps the denoise graph under `--enforce-eager`. That flag then only turns off `torch.compile`.
 
 ```bash
 vllm serve stabilityai/stable-diffusion-xl-base-1.0 --omni --enforce-eager --diffusion-use-graph
