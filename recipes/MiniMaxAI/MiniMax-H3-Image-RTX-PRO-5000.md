@@ -1,56 +1,62 @@
-# MiniMax-H3-Image on RTX PRO 5000 Blackwell 72GB
+# MiniMax-H3-Image for text-to-image and image editing — RTX PRO 5000 Blackwell 72GB
 
-Two single-GPU profiles from the
-[RTX PRO 6000 guide](./MiniMax-H3-Image-RTX-PRO-6000.md#one-gpu)
-ran on one RTX PRO 5000 Blackwell 72GB.
-Each profile generated 2048×2048 images and completed three consecutive
-single-reference edits on the same server.
+## Summary
 
-| GPUs | Profile | Peak/GPU (GiB) | 2048² generation (s) | 2048² edit (s) |
-| ---: | --- | ---: | ---: | ---: |
-| 1 | DiT resident, text-encoder offload | 47.95 | 7.66 | 11.51 |
-| 1 | DiT and text-encoder offload | 10.77 | 8.21 | 11.65 |
+- **Model** [MiniMaxAI/MiniMax-H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)
+- **Mode** Online text-to-image generation and single-reference editing through the OpenAI-compatible Images API.
+- **Recommended deployment** One RTX PRO 5000 72GB with the DiT resident and text encoder offloaded.
 
-Times are client end-to-end medians across three requests per task, after one
-warm-up per task, at concurrency one. Peak/GPU is the highest device-memory
-sample on any selected GPU during those six timed requests (`nvidia-smi`,
-0.5 s interval). Startup and warm-up memory can differ.
+## Choose a profile
 
-With a single GPU, the DiT can stay resident while the text encoder is offloaded.
-Moving both components layer by layer lowered the sampled peak to 10.77 GiB.
-Allow roughly 62 GiB of host memory for encoder weights and another 62 GiB
-when offloading the DiT, plus runtime overhead. With the default DiT
-placement on SM120, AdaLN projections are staged from CPU memory on cache misses.
+| Profile | Peak / GPU | 2048² t2i | 2048² edit |
+| --- | ---: | ---: | ---: |
+| DiT resident + text-encoder offload | 47.95 GiB | 7.66 s | 11.51 s |
+| Layerwise offload (DiT + text encoder) | 10.77 GiB | 8.21 s | 11.65 s |
 
-## Start one deployment
+Offloading both components saved 37.18 GiB and added 0.54 s to generation and 0.14 s to editing in these runs.
 
-Define the server command in Bash, then select one deployment below.
+## Supported model contract
 
-```bash
-serve_h3() {
-  vllm serve MiniMaxAI/MiniMax-H3-Image --omni \
-    --revision 8ced60068623def5b74b4d10558117cb61d6482d \
-    --host 127.0.0.1 --port 8000 "$@"
-}
-```
+These runs used six steps, one output per request and one edit reference. See the [H200 model contract](./MiniMax-H3-Image-H200.md#supported-model-contract) for the full API.
+
+## Hardware
+
+One NVIDIA RTX PRO 5000 Blackwell 72GB (SM120). Allow about 62 GiB of host memory
+for the offloaded text encoder and another 62 GiB for DiT offload, plus runtime overhead.
+The [RTX PRO 6000 guide](./MiniMax-H3-Image-RTX-PRO-6000.md#one-gpu) describes the same two offload options.
+
+## Software environment
+
+| Item | Version |
+| --- | --- |
+| Container OS / Python | Ubuntu 24.04.3 LTS / 3.12.3 |
+| NVIDIA driver / CUDA | 580.126.09 / 13.0 |
+| PyTorch / Transformers | 2.14.0 / 5.22.2 |
+| vLLM / vLLM-Omni | 0.34.0 / `304a7cc01` |
+
+## Deployment
 
 ### One GPU
 
-#### DiT resident, text-encoder offload
+**DiT resident + text-encoder offload.** On SM120 the DiT stages AdaLN projections from CPU memory on cache misses.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 serve_h3 --num-gpus 1 \
-  --diffusion-offload-config '{"mode":"layer","components":["text_encoder"]}'
+CUDA_VISIBLE_DEVICES=0 vllm serve MiniMaxAI/MiniMax-H3-Image --omni \
+  --revision 8ced60068623def5b74b4d10558117cb61d6482d --num-gpus 1 \
+  --diffusion-offload-config '{"mode":"layer","components":["text_encoder"]}' \
+  --host 127.0.0.1 --port 8000
 ```
 
-#### DiT and text-encoder offload
+**DiT + text-encoder offload.** Both components stream their weights from host memory layer by layer.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 serve_h3 --num-gpus 1 \
-  --diffusion-offload-config '{"mode":"layer","components":["dit","text_encoder"]}'
+CUDA_VISIBLE_DEVICES=0 vllm serve MiniMaxAI/MiniMax-H3-Image --omni \
+  --revision 8ced60068623def5b74b4d10558117cb61d6482d --num-gpus 1 \
+  --diffusion-offload-config '{"mode":"layer","components":["dit","text_encoder"]}' \
+  --host 127.0.0.1 --port 8000
 ```
 
-## Reproduce the two requests
+## Verification
 
 Run these commands in a second terminal. Both use the model release's prompts.
 The edit takes the original 1024×1024 reference and returns a 2048×2048 PNG.
@@ -76,22 +82,16 @@ curl -fsS "$url/edits" -F "model=$model" -F "image=@$examples/reference1.png" \
   jq -er '.data[0].b64_json' | base64 -d > edit.png
 ```
 
-## Validation
+The edit should show the two hosts touching fists above the desk sign and the left host without headphones. At seed 42 the two profiles produced identical RGB pixels for each task.
 
-The test container ran Ubuntu 24.04.3 LTS with Python 3.12.3, vLLM-Omni
-`304a7cc01`, vLLM 0.34.0, PyTorch 2.14.0,
-Transformers 5.22.2 and CUDA 13.0. The host used NVIDIA driver 580.126.09.
-Each deployment served eight requests, including one warm-up per task.
-All requests returned HTTP 200 and decoded to 2048×2048 PNG images.
-The DiT used `CUDNN_ATTN` and VAE tile decoding used CUDA graphs.
+## Qualification evidence
 
-### Single-GPU results
+Each profile completed one warm-up and three timed requests per task at concurrency one.
+All 16 responses returned HTTP 200 and decoded to 2048×2048 PNG images. The DiT used
+`CUDNN_ATTN` and VAE tile decoding used CUDA graphs. The profile table reports median
+client end-to-end latency and peak device memory over the six timed requests (`nvidia-smi` every 0.5 s, including the CUDA context).
 
 | Offloaded components | Generation range (s) | Edit range (s) |
 | --- | ---: | ---: |
 | Text encoder | 7.65–7.67 | 11.47–11.55 |
 | DiT + text encoder | 8.20–8.21 | 11.60–11.66 |
-
-At seed 42, both single-GPU profiles produced pixel-identical images for each
-task. The edit retained the desk sign and showed the two hosts touching fists,
-with the left host's headphones removed.
