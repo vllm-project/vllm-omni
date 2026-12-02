@@ -8,12 +8,26 @@ from dataclasses import dataclass
 # Source: TeaCache paper and ComfyUI-TeaCache empirical tuning
 _MODEL_COEFFICIENTS = {
     # Helios (Wan2.2-derived DiT with multi-term memory history and guidance
-    # cross-attention). UNCALIBRATED: the identity rescale assumes the per-step
-    # output change tracks the adaLN-modulated input change one to one, so the
-    # threshold acts on the raw relative L1 distance. Refit with the
-    # TeaCacheCoefficientEstimator before treating skips as quality-neutral, or
-    # pass explicit ``coefficients`` in the cache config.
-    "HeliosTransformer3DModel": [0.0, 0.0, 0.0, 1.0, 0.0],
+    # cross-attention). Calibrated on Helios-Base (unipc, stage1) on Ascend910:
+    # 5 prompts x 10 steps x 66 frames @ 640x384, guidance_scale=5.0, TP=1,
+    # CFG positive+negative branches, 190 (input_rel_l1, output_rel_l1) pairs,
+    # 4th-order polyfit (R^2 0.77). Input rel_l1 range ~0.05-0.30 (mean 0.13).
+    # The identity placeholder previously here ([0,0,0,1,0]) made the threshold
+    # act on raw input rel_l1, which underestimates the per-step output change
+    # by up to 6x at small x; every thresh>=0.22 then skipped whole forwards on
+    # large-change steps and produced ~21 dB output at any speedup. With this
+    # fit, thresh<=0.22 is bit-identical, 0.3 -> 36 dB / 1.1x, 0.4 -> 25 dB /
+    # 1.84x (Helios-Base, 10 steps). Validated only on Helios-Base; other
+    # checkpoints reaching TeaCache through this class name inherit these
+    # values uncalibrated. Refit with TeaCacheCoefficientEstimator (needs a
+    # Helios adapter added to _MODEL_ADAPTERS) for other checkpoints.
+    "HeliosTransformer3DModel": [
+        9.2155e00,
+        -2.6044e01,
+        2.2369e01,
+        -4.3431e00,
+        4.7593e-01,
+    ],
     # FLUX transformer coefficients from TeaCache paper
     # Uncalibrated stand-in so Kandinsky 6 TeaCache can be enabled.
     # Copied from Qwen-Image; refit before treating skips as quality-neutral.
