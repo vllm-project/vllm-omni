@@ -276,6 +276,16 @@ def test_mrv2_prefill_hook_batches_perception_once(thinker, monkeypatch, num_ses
     assert calls == [num_sessions]
     assert set(thinker._sessions) == {f"r{index}" for index in range(num_sessions)}
 
+    fused = []
+    for info in req_infos:
+        _, embeddings, _ = thinker.preprocess(torch.zeros(1, dtype=torch.long), None, **info)
+        fused.append(embeddings)
+    assert calls == [num_sessions]
+    for index, expected in enumerate(fused):
+        reference = {"req_id": f"ref{index}", "duplex": append(index, 1)}
+        _, scalar, _ = thinker.preprocess(torch.zeros(1, dtype=torch.long), None, **reference)
+        torch.testing.assert_close(scalar, expected)
+
 
 def test_mrv2_run_preprocess_routes_appended_rows_through_prefill_hook(monkeypatch):
     from types import SimpleNamespace
