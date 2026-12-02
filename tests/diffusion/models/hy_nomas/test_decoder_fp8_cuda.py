@@ -22,6 +22,9 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 @pytest.fixture
 def runtime_config(tmp_path):
+    if not current_omni_platform.is_cuda() or not current_omni_platform.has_device_capability(90, device_id=0):
+        pytest.skip("PixelUMM block-FP8 execution requires Hopper or newer CUDA hardware")
+
     options = OmniDiffusionConfig(model=str(tmp_path), dtype=torch.bfloat16, enforce_eager=True)
     config = create_diffusion_vllm_config(torch.device("cuda", 0), options)
     with (
@@ -33,7 +36,6 @@ def runtime_config(tmp_path):
 
 
 @hardware_test(res={"cuda": ["H100", "H200", "B200"]}, num_cards=1)
-@pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="requires CUDA block-scaled FP8")
 @pytest.mark.parametrize("load_device", ["cuda", "cpu"], ids=["resident", "cpu-offload"])
 @torch.inference_mode()
 def test_mixed_decoder_stacking_and_fp8_execution(
