@@ -33,9 +33,6 @@
 # memory / shm requests scale with card count (1 GPU = 10 CPU / 40Gi / 24Gi shm).
 # Shared hardware retry covers a lost or stopped agent, not pytest or OOM
 # (exit 1 / 137).
-# The Kubernetes HF secret deliberately uses VLLM_CI_HF_TOKEN. Scheduled
-# build-level HF_TOKEN values can override pod env entries with the same name;
-# upload_pipeline.py restores the secret-backed value inside the job shell.
 
 x-npu-k8s-plugins: &npu_k8s_plugins
   - kubernetes:
@@ -275,8 +272,22 @@ mirror_hardwares:
     plugins:
       - kubernetes:
           podSpec:
+            runtimeClassName: nvidia
+            hostNetwork: false
+            automountServiceAccountToken: false
+            serviceAccountName: h100-job
+            securityContext:
+              seccompProfile:
+                type: RuntimeDefault
+            imagePullSecrets:
+              - name: k8s-ecr-login-renew-docker-secret
             containers:
               - image: 936637512419.dkr.ecr.us-west-2.amazonaws.com/vllm-ci-pull-through-cache/q9t5s3a7/vllm-ci-test-repo:$BUILDKITE_COMMIT
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: [ALL]
+                    add: [IPC_LOCK, SYS_RESOURCE]
                 resources:
                   limits:
                     nvidia.com/gpu: 1
@@ -288,21 +299,14 @@ mirror_hardwares:
                 env:
                   - name: HF_HOME
                     value: /root/.cache/huggingface
-                  - name: VLLM_CI_HF_TOKEN
-                    valueFrom:
-                      secretKeyRef:
-                        name: hf-token-secret
-                        key: token
             nodeSelector:
-              node.kubernetes.io/instance-type: gpu-h100-sxm
+              vllm.ai/ci-pool: h100-isolated
             volumes:
               - name: devshm
                 emptyDir:
                   medium: Memory
               - name: hf-cache
-                hostPath:
-                  path: /mnt/hf-cache
-                  type: DirectoryOrCreate
+                emptyDir: {}
 
   h100_2:
     agents:
@@ -311,8 +315,22 @@ mirror_hardwares:
     plugins:
       - kubernetes:
           podSpec:
+            runtimeClassName: nvidia
+            hostNetwork: false
+            automountServiceAccountToken: false
+            serviceAccountName: h100-job
+            securityContext:
+              seccompProfile:
+                type: RuntimeDefault
+            imagePullSecrets:
+              - name: k8s-ecr-login-renew-docker-secret
             containers:
               - image: 936637512419.dkr.ecr.us-west-2.amazonaws.com/vllm-ci-pull-through-cache/q9t5s3a7/vllm-ci-test-repo:$BUILDKITE_COMMIT
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: [ALL]
+                    add: [IPC_LOCK, SYS_RESOURCE]
                 resources:
                   limits:
                     nvidia.com/gpu: 2
@@ -324,21 +342,14 @@ mirror_hardwares:
                 env:
                   - name: HF_HOME
                     value: /root/.cache/huggingface
-                  - name: VLLM_CI_HF_TOKEN
-                    valueFrom:
-                      secretKeyRef:
-                        name: hf-token-secret
-                        key: token
             nodeSelector:
-              node.kubernetes.io/instance-type: gpu-h100-sxm
+              vllm.ai/ci-pool: h100-isolated
             volumes:
               - name: devshm
                 emptyDir:
                   medium: Memory
               - name: hf-cache
-                hostPath:
-                  path: /mnt/hf-cache
-                  type: DirectoryOrCreate
+                emptyDir: {}
 
   h100_3:
     agents:
@@ -347,8 +358,22 @@ mirror_hardwares:
     plugins:
       - kubernetes:
           podSpec:
+            runtimeClassName: nvidia
+            hostNetwork: false
+            automountServiceAccountToken: false
+            serviceAccountName: h100-job
+            securityContext:
+              seccompProfile:
+                type: RuntimeDefault
+            imagePullSecrets:
+              - name: k8s-ecr-login-renew-docker-secret
             containers:
               - image: 936637512419.dkr.ecr.us-west-2.amazonaws.com/vllm-ci-pull-through-cache/q9t5s3a7/vllm-ci-test-repo:$BUILDKITE_COMMIT
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: [ALL]
+                    add: [IPC_LOCK, SYS_RESOURCE]
                 resources:
                   limits:
                     nvidia.com/gpu: 3
@@ -360,21 +385,14 @@ mirror_hardwares:
                 env:
                   - name: HF_HOME
                     value: /root/.cache/huggingface
-                  - name: VLLM_CI_HF_TOKEN
-                    valueFrom:
-                      secretKeyRef:
-                        name: hf-token-secret
-                        key: token
             nodeSelector:
-              node.kubernetes.io/instance-type: gpu-h100-sxm
+              vllm.ai/ci-pool: h100-isolated
             volumes:
               - name: devshm
                 emptyDir:
                   medium: Memory
               - name: hf-cache
-                hostPath:
-                  path: /mnt/hf-cache
-                  type: DirectoryOrCreate
+                emptyDir: {}
 
   h100_4:
     agents:
@@ -383,8 +401,22 @@ mirror_hardwares:
     plugins:
       - kubernetes:
           podSpec:
+            runtimeClassName: nvidia
+            hostNetwork: false
+            automountServiceAccountToken: false
+            serviceAccountName: h100-job
+            securityContext:
+              seccompProfile:
+                type: RuntimeDefault
+            imagePullSecrets:
+              - name: k8s-ecr-login-renew-docker-secret
             containers:
               - image: 936637512419.dkr.ecr.us-west-2.amazonaws.com/vllm-ci-pull-through-cache/q9t5s3a7/vllm-ci-test-repo:$BUILDKITE_COMMIT
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: [ALL]
+                    add: [IPC_LOCK, SYS_RESOURCE]
                 resources:
                   limits:
                     nvidia.com/gpu: 4
@@ -396,21 +428,14 @@ mirror_hardwares:
                 env:
                   - name: HF_HOME
                     value: /root/.cache/huggingface
-                  - name: VLLM_CI_HF_TOKEN
-                    valueFrom:
-                      secretKeyRef:
-                        name: hf-token-secret
-                        key: token
             nodeSelector:
-              node.kubernetes.io/instance-type: gpu-h100-sxm
+              vllm.ai/ci-pool: h100-isolated
             volumes:
               - name: devshm
                 emptyDir:
                   medium: Memory
               - name: hf-cache
-                hostPath:
-                  path: /mnt/hf-cache
-                  type: DirectoryOrCreate
+                emptyDir: {}
 
   # vLLM device: b200-k8s → agents.queue b200-k8s + Buildkite K8s agent-stack podSpec
   b200_1:
