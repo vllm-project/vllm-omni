@@ -51,7 +51,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 @pytest.fixture
 def pipeline(monkeypatch, tmp_path):
-    # Pin real single-process attention for CPU component tests, outside hardware detection.
     monkeypatch.setattr(attention_layer, "get_attn_backend_for_role", lambda **_kwargs: (SDPABackend, None))
     monkeypatch.setattr(attention_layer, "build_parallel_attention_strategy", lambda **_kwargs: NoParallelAttention())
     for module in (linear, parameter, ltx2_transformer):
@@ -98,7 +97,6 @@ def pipeline(monkeypatch, tmp_path):
             diffusion_attention_backend="TORCH_SDPA",
         )
         pipe.text_encoder = Gemma3ForConditionalGeneration(config).eval()
-        # The actual LTX DiT is kept small; it is never selected by the LoRA spec.
         with set_current_diffusion_config(pipe.od_config):
             pipe.transformer = ltx2_transformer.LTX2VideoTransformer3DModel(
                 in_channels=4,
@@ -122,7 +120,6 @@ def pipeline(monkeypatch, tmp_path):
                 rope_type="split",
                 use_prompt_embeddings=False,
             )
-        # Native vLLM projections allocate empty weights until checkpoint loading.
         with torch.no_grad():
             for index, param in enumerate(pipe.transformer.parameters()):
                 param.fill_((index + 1) / 1000)
@@ -168,7 +165,6 @@ def test_real_pipeline_prompt_conditions_change_and_restore_without_touching_dit
     changed, changed_mask = pipeline._get_gemma_prompt_embeds("hello", max_sequence_length=4)
     assert not torch.allclose(changed, base)
     torch.testing.assert_close(changed_mask, mask)
-    # Generic suffix fallback is intentionally disallowed for this encoder.
     with pytest.raises(ValueError, match="qualified language-model projection"):
         manager.merge_adapter(_request(2, "q_proj", a, b))
     preserved, _ = pipeline._get_gemma_prompt_embeds("hello", max_sequence_length=4)
@@ -361,7 +357,6 @@ def test_native_reload_keeps_encoder_storage_and_unmodified_dit(pipeline):
             assert tensor is original[name]
             assert tensor.data_ptr() == pointers[name]
             torch.testing.assert_close(tensor, update if name == target else values[name])
-        # Quant-method processing must not delete the HF-forward dense weight.
         assert isinstance(pipeline.text_encoder.model.language_model.layers[0].self_attn.q_proj, LTX23TextLinear)
         embeds, _ = pipeline._get_gemma_prompt_embeds("hello", max_sequence_length=4)
         assert torch.isfinite(embeds).all()

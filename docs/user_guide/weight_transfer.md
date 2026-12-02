@@ -119,6 +119,12 @@ weight_transfer_config:
   backend: omni_lora_ipc
 ```
 
+LTX-2.3 one-stage uses the same diffusion settings. Its merged adapters
+target only the Gemma text encoder. Use fully qualified PEFT projection names,
+such as `model.language_model.layers.0.self_attn.q_proj`. See
+[LTX-2.3 text-encoder updates](../design/feature/lora.md#ltx-23-text-encoder-updates)
+for supported projections and pipeline limits.
+
 For the Qwen3-Omni thinker, configure only the trainable AR stage:
 
 ```yaml

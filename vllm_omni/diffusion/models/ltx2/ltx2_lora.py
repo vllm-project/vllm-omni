@@ -18,16 +18,10 @@ from vllm_omni.lora.layers import OmniReplicatedLinearWithLoRA
 class LTX23TextLinear(ReplicatedLinear):
     """Keep the Hugging Face Tensor-to-Tensor projection contract."""
 
-    # vLLM's CPU post-load hook otherwise packs the projection and removes
-    # ``weight``. The HF forward and merged-weight bank require the dense
-    # Parameter to remain present through loading and later reloads.
     _cpu_skip_gemm_dispatch = True
 
     @classmethod
     def from_linear(cls, source: nn.Linear) -> LTX23TextLinear:
-        # ReplicatedLinear creates its parameters in the constructor. Meta
-        # construction avoids allocating a second dense weight before the
-        # original Parameter objects are installed below.
         with torch.device("meta"):
             result = cls(
                 source.in_features,
@@ -45,8 +39,6 @@ class LTX23TextLinear(ReplicatedLinear):
         return result
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        # HF Gemma consumes a tensor, whereas the stock vLLM linear can return
-        # (output, bias). This also retains the native dense CPU path.
         return F.linear(input, self.weight, self.bias)
 
     def _create_omni_lora_layer(
@@ -134,8 +126,6 @@ def prepare_ltx23_text_encoder_lora(pipeline: nn.Module) -> None:
             raise ValueError("LTX text LoRA was already prepared but contains new plain Linear projections")
         return
 
-    # Count every reference, including aliases outside the selected subtree.
-    # Storage identity catches distinct Parameter objects sharing dense memory.
     all_tensors = list(pipeline.named_parameters(remove_duplicate=False))
     all_tensors.extend(pipeline.named_buffers(remove_duplicate=False))
     storage_counts = Counter(_storage_key(tensor) for _, tensor in all_tensors if not tensor.is_meta)
@@ -145,8 +135,6 @@ def prepare_ltx23_text_encoder_lora(pipeline: nn.Module) -> None:
             if param is not None and (parameter_counts[id(param)] != 1 or storage_counts[_storage_key(param)] != 1):
                 raise ValueError("LTX text LoRA rejects shared Parameter or storage alias")
 
-    # Build every replacement before publishing one. A late constructor error
-    # leaves the original module graph intact.
     replacements = [(parent, leaf, LTX23TextLinear.from_linear(source)) for parent, leaf, source in candidates]
     for parent, leaf, replacement in replacements:
         setattr(parent, leaf, replacement)

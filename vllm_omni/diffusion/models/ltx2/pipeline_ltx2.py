@@ -76,9 +76,6 @@ class LTX2Pipeline(LTXI2VConditioningMixin, LTXRuntime):
         lora_model: LoRAModel,
         bound_lora_names: frozenset[str],
     ) -> None:
-        # A bare suffix can otherwise broadcast one factor pair to every
-        # matching decoder projection through the generic manager fallback.
-        # The encoder slice accepts full HF or component-qualified names only.
         for name in bound_lora_names:
             if not name.removeprefix("text_encoder.").startswith("model.language_model.layers."):
                 raise ValueError(f"LTX text LoRA requires a qualified language-model projection: {name}")

@@ -10,6 +10,7 @@ from transformers import Gemma3TextConfig, Gemma3TextModel
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor import parameter
 from vllm.model_executor.layers import linear
+from vllm.platforms import current_platform
 
 from vllm_omni.diffusion.models.ltx2.ltx2_lora import (
     LTX23TextLinear,
@@ -96,7 +97,10 @@ def test_native_gemma_projection_identity_forward_and_reentry(monkeypatch):
         assert adapted.tp_size == 1
         assert adapted(torch.ones(2, 8)).shape == (2, 8)
         assert adapted(input=torch.ones(2, 8)).shape == (2, 8)
-        adapted.quant_method.process_weights_after_loading(adapted)
+        with monkeypatch.context() as platform:
+            platform.setattr(current_platform, "is_cpu", lambda: True)
+            adapted.quant_method.process_weights_after_loading(adapted)
+        assert adapted.cpu_linear is torch.nn.functional.linear
         assert adapted.weight is weight
         assert adapted._cpu_skip_gemm_dispatch
         torch.testing.assert_close(model(input_ids=input_ids).last_hidden_state, baseline)
@@ -133,8 +137,6 @@ def test_native_gemma_merged_updates_forward_and_restores(monkeypatch):
         torch.testing.assert_close(layer.weight, expected)
         changed = model(input_ids=input_ids).last_hidden_state
         assert not torch.allclose(changed, baseline)
-        # The native decoder consumes the merged projection during its real
-        # forward; compare against an independent dense weight reference.
         with torch.no_grad():
             reference.text_encoder.model.language_model.layers[0].self_attn.q_proj.weight.copy_(expected)
         torch.testing.assert_close(
