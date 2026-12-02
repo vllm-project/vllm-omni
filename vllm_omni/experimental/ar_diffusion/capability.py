@@ -136,8 +136,6 @@ class ARDiffusionKVCacheSpec:
     max_scratch_tokens_per_branch: int = 0
     model_owned_state_bytes_per_session: int = 0
     segmented: ARDiffusionSegmentedKVSpec | None = None
-    # Exact physical page size when the model requires frame-aligned pages.
-    block_size: int | None = None
 
     def __post_init__(self) -> None:
         positive_fields = {
@@ -150,8 +148,6 @@ class ARDiffusionKVCacheSpec:
             "session_capacity": self.session_capacity,
             "max_model_len": self.max_model_len,
         }
-        if self.block_size is not None:
-            positive_fields["block_size"] = self.block_size
         for name, value in positive_fields.items():
             if value <= 0:
                 raise ValueError(f"AR-Diffusion {name} must be positive, got {value}")

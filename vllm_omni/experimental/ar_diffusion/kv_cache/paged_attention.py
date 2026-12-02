@@ -84,7 +84,6 @@ class ARDiffusionPagedLayerInputs(NamedTuple):
     # retain None so growing sequence lengths do not introduce Python guards.
     npu_lengths: tuple[int, int] | None = None
     attention_backend: str = "vllm"
-    require_paged: bool = False
 
 
 @dataclass
@@ -732,34 +731,30 @@ def _resolve_fa_version(head_size: int) -> int:
     return version
 
 
-def supported_kernel_block_sizes() -> list[int | MultipleOf]:
-    """Block sizes the kernel this module dispatches to will accept.
+def supported_kernel_block_sizes(attention_backend: str = "vllm") -> list[int | MultipleOf]:
+    """Legal page sizes for the selected AR-Diffusion attention provider.
 
     Same shape as vLLM's ``AttentionBackend.get_supported_kernel_block_sizes``
     -- a plain int is that exact size, ``MultipleOf(b)`` is any positive
-    multiple of ``b`` -- but answered here rather than read off a backend,
-    because AR-Diffusion does not go through backend selection. It calls
+    multiple of ``b`` -- but answered here rather than read off a backend.
+    AR-Diffusion goes through narrower backend selection. For `vllm` It calls
     ``flash_attn_varlen_func`` itself, choosing between vLLM's CUDA build and
     ROCm's AITER a few lines below, and only this module knows which.
 
     It lives next to that choice so there is one place to change. The
-    constraint is a property of the kernel, not of the card, and the kernels
+    constraint is a property of the kernel, not of the card, most kernels
     reachable from here agree on 16 today: vLLM's CUDA FlashAttention, ROCm
-    AITER, and upstream ``flash_attn`` all advertise ``MultipleOf(16)``. Other
-    backends in the same tree do not -- ``hpc_attn`` accepts only 64, and
-    FlashInfer advertises pages of 128 or more solely on Blackwell -- so a
-    caller must treat this as data to be queried, never as the number 16.
+    AITER, and upstream ``flash_attn_3`` all advertise ``MultipleOf(16)``.
 
-    vLLM's FlashAttention backend does advertise a single 128-token page when FA4
-    runs its dedicated head-size-256 kernel on SM100/SM110. That kernel is not
-    reachable from here: ``get_flash_attn_version`` selects it only when the
-    caller passes ``supports_fa4_hd256=True``, and :func:`_resolve_fa_version`
-    does not, so a head size of 256 falls back to FA2, which pages at any
-    multiple of 16. Passing that flag later has to change this answer as well.
+    Upstream ``flash_attn_4`` supports alignment down to arbitrary multiples of
+    4, thus treated specially. Other backends in the same tree may post
+    stricter restrictions -- ``hpc_attn`` accepts only 64, and FlashInfer
+    advertises pages of 128 or more solely on Blackwell -- so a caller must
+    treat this as data to be queried, never as the number 16 or 4.
     """
     from vllm.v1.attention.backend import MultipleOf
 
-    return [MultipleOf(16)]
+    return [MultipleOf(4 if attention_backend == "flash_attn_4" else 16)]
 
 
 def _rocm_flash_attn_varlen_func():
@@ -797,7 +792,6 @@ def ar_diffusion_paged_attention(
     stage_first_block: int = 0,
     npu_lengths: tuple[int, int] | None = None,
     attention_backend: str = "vllm",
-    require_paged: bool = False,
 ) -> torch.Tensor:
     """Run non-causal paged attention over a vLLM block table.
 
@@ -813,7 +807,7 @@ def ar_diffusion_paged_attention(
 
     if attention_backend not in ("vllm", "flash_attn_4"):
         raise ValueError(f"Unknown AR-Diffusion attention backend: {attention_backend}")
-    if require_paged or attention_backend == "flash_attn_4":
+    if attention_backend == "flash_attn_4":
         if not query_flat.is_cuda or torch.version.hip is not None:
             raise RuntimeError("Direct paged attention requires NVIDIA CUDA")
         if contiguous_kv_gather_enabled():
@@ -925,15 +919,11 @@ def ar_diffusion_paged_attention(
             softmax_scale=float(softmax_scale),
             causal=causal,
         )
-    elif (
-        not require_paged
-        and block_table.shape[0] == 1
-        and (
-            contiguous_kv_gather_enabled()
-            or not any(
-                key_cache.shape[1] == size if isinstance(size, int) else key_cache.shape[1] % size.base == 0
-                for size in supported_kernel_block_sizes()
-            )
+    elif block_table.shape[0] == 1 and (
+        contiguous_kv_gather_enabled()
+        or not any(
+            key_cache.shape[1] == size if isinstance(size, int) else key_cache.shape[1] % size.base == 0
+            for size in supported_kernel_block_sizes()
         )
     ):
         # Noisy logical blocks need not match the paged kernel's physical page
@@ -1020,8 +1010,6 @@ def ar_diffusion_paged_attention(
         from vllm.vllm_flash_attn import flash_attn_varlen_func as paged_flash_attn_varlen_func
 
         fa_version = _resolve_fa_version(query_flat.shape[-1])
-        if require_paged and fa_version != 4 and key_cache.shape[1] % 16:
-            raise ValueError("This frame page size requires FlashAttention 4; select flash_attn_4")
 
         out = torch.empty_like(query_flat)
         paged_flash_attn_varlen_func(
@@ -1086,7 +1074,6 @@ def _paged_write_attn_impl(
     private_slots: torch.Tensor | None = None,
     npu_lengths: tuple[int, int] | None = None,
     attention_backend: str = "vllm",
-    require_paged: bool = False,
 ) -> torch.Tensor:
     _write_kv_slots(key_pool, video_slots, k_curr)
     _write_kv_slots(value_pool, video_slots, v_curr)
@@ -1117,7 +1104,6 @@ def _paged_write_attn_impl(
         stage_first_block=stage_first_block,
         npu_lengths=npu_lengths,
         attention_backend=attention_backend,
-        require_paged=require_paged,
     )
 
 
@@ -1154,7 +1140,6 @@ if not hasattr(torch.ops.vllm_omni, "ar_diffusion_paged_write_attn"):
         stage_first_block: int,
         private_slots: torch.Tensor | None = None,
         attention_backend: str = "vllm",
-        require_paged: bool = False,
     ) -> torch.Tensor:
         return _paged_write_attn_impl(
             query,
@@ -1179,7 +1164,6 @@ if not hasattr(torch.ops.vllm_omni, "ar_diffusion_paged_write_attn"):
             stage_first_block,
             private_slots,
             attention_backend=attention_backend,
-            require_paged=require_paged,
         )
 
     @_paged_write_attn_op.register_fake
@@ -1206,7 +1190,6 @@ if not hasattr(torch.ops.vllm_omni, "ar_diffusion_paged_write_attn"):
         stage_first_block=0,
         private_slots=None,
         attention_backend="vllm",
-        require_paged=False,
     ):
         return torch.empty_like(query)
 
@@ -1289,12 +1272,7 @@ def paged_write_attn(
     inputs: ARDiffusionPagedLayerInputs, query, k_curr, v_curr, k_act, v_act, softmax_scale: float
 ) -> torch.Tensor:
     """Model-facing entry: routes through the custom op (traceable in fullgraph)."""
-    if (
-        inputs.attention_backend == "vllm"
-        and not inputs.require_paged
-        and inputs.npu_lengths is not None
-        and query.device.type == "npu"
-    ):
+    if inputs.attention_backend == "vllm" and inputs.npu_lengths is not None and query.device.type == "npu":
         return torch.ops.vllm_omni.ar_diffusion_npu_paged_write_attn(
             query,
             k_curr,
@@ -1338,5 +1316,4 @@ def paged_write_attn(
         inputs.stage_first_block,
         inputs.private_slots,
         inputs.attention_backend,
-        inputs.require_paged,
     )
