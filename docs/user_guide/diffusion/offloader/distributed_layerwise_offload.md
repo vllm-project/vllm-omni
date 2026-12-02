@@ -280,8 +280,12 @@ and amortized over that single pass.
 A component whose loader fuses several checkpoint tensors into one runtime
 tensor (for example `q/k/v` into `qkv_proj`) declares that shape through the
 loader adapter. The plan then records a fused binding, and the bounded staging
-path concatenates those slices while packing a block. Nothing outside a staging
-slot is ever materialized at the fused runtime shape.
+path concatenates those slices while packing a block. Outside a staging slot, a
+fused tensor exists only as a value-less reservation at its full runtime shape:
+the data is assembled from the checkpoint slices on demand, and hooks release
+the storage once the block has been served. Under the default Linux overcommit
+policy an untouched reservation carries no resident pages, so enable-time host
+RSS follows the staging ring rather than the fused runtime set.
 
 For a DiT using `allgather` with a group larger than one, each process copies
 only its persistent shard and then releases the source mapping. For a DiT using
