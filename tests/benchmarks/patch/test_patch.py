@@ -1444,54 +1444,6 @@ class TestTextLatencyAttribute:
         output = MixRequestFuncOutput()
         assert hasattr(output, "text_latency"), "MixRequestFuncOutput should have text_latency attribute"
 
-    def test_text_latency_initial_value(self):
-        """Test that text_latency initializes to a default value"""
-        output = MixRequestFuncOutput()
-        # Check if attribute exists and has a value (should be 0.0 or similar default)
-        text_latency = getattr(output, "text_latency", None)
-        assert text_latency is not None or hasattr(output, "text_latency"), "text_latency attribute should exist"
-
-    @pytest.mark.asyncio
-    async def test_text_latency_assigned_with_text_response(self, mocker: MockerFixture):
-        """Test that text_latency is assigned when text response is received"""
-        request_input = RequestFuncInput(
-            model="test-model",
-            model_name="test-model",
-            prompt="test prompt",
-            api_url="http://test.com/v1/chat/completions",
-            prompt_len=10,
-            output_len=20,
-        )
-
-        # Create response chunks with text modality
-        chunks = [
-            create_sse_chunk(
-                {
-                    "choices": [{"delta": {"content": "Hello"}}],
-                    "modality": "text",
-                }
-            ),
-            create_sse_chunk(
-                {
-                    "choices": [{"delta": {"content": " world"}}],
-                    "modality": "text",
-                }
-            ),
-            b"data: [DONE]\n\n",
-        ]
-
-        mock_response = MockResponse(200, chunks)
-        mock_session = mocker.AsyncMock()
-        mock_session.post = mocker.MagicMock(return_value=mock_response)
-
-        # Act
-        output = await async_request_openai_chat_omni_completions(request_input, mock_session)
-
-        # Assert
-        assert output.success is True
-        assert hasattr(output, "text_latency"), "Output should have text_latency attribute"
-        assert output.text_latency > 0, "text_latency should be greater than 0 for text response"
-
     @pytest.mark.asyncio
     async def test_text_latency_updated_with_multiple_text_chunks(self, mocker: MockerFixture):
         """Test that text_latency is updated as more text chunks arrive"""
@@ -1670,7 +1622,7 @@ class TestTextLatencyAttribute:
 
     @pytest.mark.asyncio
     async def test_text_latency_value_consistency(self, mocker: MockerFixture):
-        """Test that text_latency matches latency minus ttft relationship"""
+        """Text latency is positive and lies between TTFT and total latency"""
         request_input = RequestFuncInput(
             model="test-model",
             model_name="test-model",
@@ -1712,6 +1664,8 @@ class TestTextLatencyAttribute:
         assert output.ttft <= output.text_latency <= output.latency, (
             "text_latency should be between ttft and total latency"
         )
+
+        assert output.text_latency > 0, "text_latency should be greater than 0 for text response"
 
 
 # ============================================================================
@@ -2929,10 +2883,55 @@ async def test_benchmark_warmups_do_not_seed_prefix_cache(monkeypatch, endpoint_
         assert warmup_salts == [None] * 4
 
 
-@pytest.mark.parametrize("snapshot", [None, {}, "not-a-dict"])
+@pytest.mark.parametrize("snapshot", [None, {}, "not-a-dict", {"0": {"vllm_itls_ms": [1.0, 2.0]}}])
 def test_compact_request_stage_metrics_drops_empty_snapshots(snapshot):
     """Empty chat-omni snapshots must not make every result persist request_stage_metrics."""
     assert patch._compact_request_stage_metrics(snapshot) is None
+
+
+def test_compact_request_stage_metrics_keeps_bounded_latency_diagnostics():
+    snapshot = {
+        "2": {
+            "num_tokens_out": 512,
+            "stage_gen_time_ms": 9000.0,
+            "rx_transfer_bytes": 2048,
+            "rx_decode_time_ms": 3.0,
+            "rx_in_flight_time_ms": 4.0,
+            "scheduler_queue_wait_ms": 5.0,
+            "vllm_queued_ms": 6.0,
+            "vllm_prefill_ms": 7.0,
+            "vllm_decode_ms": 8000.0,
+            "vllm_num_preemptions": 1,
+            "orchestrator_dispatch_wait_ms": 8.0,
+            "orchestrator_dispatch_wait_max_ms": 3.0,
+            "orchestrator_dispatch_batches": 4,
+            "pipeline_timings": {"queue_wait_ms": 9.0},
+            "orchestrator_snapshot": {"dispatch_queue_high_water": 2},
+            "vllm_itls_ms": [1.0, 2.0],
+        }
+    }
+
+    compacted = patch._compact_request_stage_metrics(snapshot)
+
+    assert compacted == {
+        "2": {
+            "num_tokens_out": 512,
+            "stage_gen_time_ms": 9000.0,
+            "rx_transfer_bytes": 2048,
+            "rx_decode_time_ms": 3.0,
+            "rx_in_flight_time_ms": 4.0,
+            "scheduler_queue_wait_ms": 5.0,
+            "vllm_queued_ms": 6.0,
+            "vllm_prefill_ms": 7.0,
+            "vllm_decode_ms": 8000.0,
+            "vllm_num_preemptions": 1,
+            "orchestrator_dispatch_wait_ms": 8.0,
+            "orchestrator_dispatch_wait_max_ms": 3.0,
+            "orchestrator_dispatch_batches": 4,
+            "pipeline_timings": {"queue_wait_ms": 9.0},
+            "orchestrator_snapshot": {"dispatch_queue_high_water": 2},
+        }
+    }
 
 
 # --------------------------------------------------------------------------- #
