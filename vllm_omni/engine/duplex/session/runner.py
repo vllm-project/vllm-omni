@@ -3653,7 +3653,6 @@ class DuplexSessionRunner:
             committed=committed,
             realtime_item_id=realtime_item_id,
             transcript=event.get("transcript"),
-            processing_required=retained_payload.get("realtime_item_id") == realtime_item_id,
         )
         committed_payload["overlap_deferred"] = True
         committed_payload["response_create_deferred"] = should_create_response

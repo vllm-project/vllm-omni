@@ -4642,6 +4642,37 @@ async def test_cancelling_output_keeps_the_pending_semantic_turn(command) -> Non
 
 
 @pytest.mark.asyncio
+async def test_coalesced_deferred_commits_do_not_promise_individual_processing_acks() -> None:
+    h = await open_harness(auto_response=False)
+    try:
+        await h.run(append_audio())
+        await h.run(commands.Commit(create_response=True))
+        request_id = h.stage0_request_id()
+        await h.deliver_and_settle(tts_output(request_id, samples=24000, text="hello"))
+        await h.run(commands.AckPlayback(response_id=h.session.active_response_id, played_ms=1000))
+
+        item_ids = []
+        for _ in range(2):
+            await h.run(append_audio(samples=3200))
+            events = await h.run(commands.Commit(create_response=True))
+            committed = find(events, "input_audio_buffer.committed")
+            assert committed.details["overlap_deferred"] is True
+            assert "processing_required" not in committed.details
+            item_ids.append(committed.item_id)
+
+        assert len(h.port.submissions) == 1
+        await h.deliver_and_settle(
+            tts_output(request_id, samples=24000, text="hello", tts_is_last_chunk=True, finished=True),
+            segment_finished=True,
+        )
+        assert len(h.port.submissions) == 2
+        payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+        assert [segment["item_id"] for segment in payload["committed_audio_segments"]] == item_ids
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
 async def test_response_cancel_keeps_a_commit_deferred_behind_the_active_response() -> None:
     """Cancelling the answer in flight must not discard the next turn's audio.
 
