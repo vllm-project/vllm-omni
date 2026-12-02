@@ -53,6 +53,12 @@ processor, and pipeline configuration are selected.
 **Rule:** An upstream vLLM implementation SHOULD be reused when its contract is
 sufficient; an override MUST document the behavioral difference.
 
+## Upstream speech recognition
+
+GLM-ASR uses the upstream vLLM model, processor and weight loader. Its
+`glmasr` pipeline exposes a single text-output AR stage. Transcription
+prompts use the input stage's tokenizer and its processor's sample rate.
+
 ## Safe-change guide
 
 Test registration, checkpoint loading, input conversion, and representative
