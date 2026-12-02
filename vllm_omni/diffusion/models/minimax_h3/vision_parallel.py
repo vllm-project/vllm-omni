@@ -26,6 +26,14 @@ class _EncoderGroup(Protocol):
     device_group: dist.ProcessGroup
 
 
+def validate_vision_sp_size(value: int, *, num_heads: int | None = None) -> None:
+    """Validate the supported degree and, when known, its attention head split."""
+    if type(value) is not int or value not in (1, 2, 4, 8):
+        raise ValueError("text_encoder_vision_sp_size must be one of 1, 2, 4, 8")
+    if num_heads is not None and (type(num_heads) is not int or num_heads <= 0 or num_heads % value):
+        raise ValueError(f"vision SP size {value} must divide the positive vision head count, got {num_heads}")
+
+
 def build_vision_plan(
     lengths: Sequence[int],
     sp_size: int,
@@ -38,8 +46,7 @@ def build_vision_plan(
     Uneven/empty shards are explicit. This does not imply that padded attention
     or smaller projection GEMMs will be bitwise equivalent on a device.
     """
-    if sp_size not in (1, 2, 4, 8, 16) or num_heads <= 0 or num_heads % sp_size:
-        raise ValueError("SP must divide the positive head count and be one of 1/2/4/8/16")
+    validate_vision_sp_size(sp_size, num_heads=num_heads)
     if not isinstance(merge_size, int) or merge_size <= 0:
         raise ValueError("merge_size must be a positive integer")
     unit = merge_size**2
@@ -181,10 +188,11 @@ class VisionAllToAll:
         return unpack_heads(self.exchange(packed), len(self.plan.rank_token_indices[self.rank]))
 
 
-def resolve_vision_sp_group(value: int, encoder_group: _EncoderGroup | None) -> dist.ProcessGroup | None:
+def resolve_vision_sp_group(
+    value: int, encoder_group: _EncoderGroup | None, *, num_heads: int | None = None
+) -> dist.ProcessGroup | None:
     """Use the existing text encoder TP group for opt-in vision SP."""
-    if type(value) is not int or value not in (1, 2, 4, 8):
-        raise ValueError("text_encoder_vision_sp_size must be one of 1, 2, 4, 8")
+    validate_vision_sp_size(value, num_heads=num_heads)
     if value == 1:
         return None
     if encoder_group is None or encoder_group.world_size != value:

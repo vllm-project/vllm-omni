@@ -45,7 +45,7 @@ def reference_unpack_tokens(received, plan):
     return output
 
 
-@pytest.mark.parametrize("size", [2, 4, 8, 16])
+@pytest.mark.parametrize("size", [2, 4, 8])
 @pytest.mark.parametrize("lengths", [(4,), (4, 12, 0, 20), (0, 0), (8160, 8160, 880, 660, 660, 7656)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_permutation_matches_reference_and_caches_only_metadata(monkeypatch, size, lengths, dtype):

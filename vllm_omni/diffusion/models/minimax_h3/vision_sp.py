@@ -10,7 +10,7 @@ requires model-level bitwise validation on the target NPU.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import torch
 import torch.distributed as dist
@@ -22,9 +22,10 @@ if TYPE_CHECKING:
     from .encoder import MiniMaxH3Qwen3VLVisionAttention, MiniMaxH3Qwen3VLVisionModel
 
 # The short-segment path was validated with at least this many heads; below it
-# the head shard is tiled up and sliced back. Tiled heads are independent copies,
-# so the retained rows are unchanged.
+# the head shard is tiled up and sliced back. This preserves the mathematical
+# attention, not a backend-independent guarantee of bitwise equivalence to SP1.
 _MIN_SHORT_SEGMENT_HEADS = 8
+_SHORT_SEGMENT_MAX_TOKENS = 1024
 
 
 def row_aligned_call(
@@ -32,7 +33,7 @@ def row_aligned_call(
     local: torch.Tensor,
     transport: VisionAllToAll,
     *,
-    merged: bool = False,
+    rows: Literal["token", "merged"] = "token",
 ) -> torch.Tensor:
     """Keep the baseline kernel shape and row positions for row-wise computation.
 
@@ -42,6 +43,9 @@ def row_aligned_call(
     work; only attention is distributed. Inputs outside this rank are zero and
     cannot affect its output for Linear, LayerNorm or elementwise activation.
     """
+    if rows not in ("token", "merged"):
+        raise ValueError("vision row layout must be 'token' or 'merged'")
+    merged = rows == "merged"
     indices, count = transport.row_layout(local.device, merged=merged)
     if local.ndim != 2 or local.shape[0] != indices.numel():
         raise ValueError("row-aligned vision input does not match its shard layout")
@@ -52,9 +56,15 @@ def row_aligned_call(
 
 
 def segment_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    """Run SDPA per segment, padding short segments to the validated head count."""
+    """Tile shards below eight heads for segments of at most 1024 tokens.
+
+    Longer segments use the local head shard directly. Both paths can select
+    different SDPA kernels/layouts from SP1; bitwise equivalence must be checked
+    for the target backend and input. CPU model tests pin fused SDPA and assert
+    bytes against SP1; this does not qualify other backends or arbitrary inputs.
+    """
     heads = q.shape[1]
-    if q.shape[2] <= 1024 and heads < _MIN_SHORT_SEGMENT_HEADS:
+    if q.shape[2] <= _SHORT_SEGMENT_MAX_TOKENS and heads < _MIN_SHORT_SEGMENT_HEADS:
         repeat = -(-_MIN_SHORT_SEGMENT_HEADS // heads)
         inputs = [t.repeat(1, repeat, 1, 1).transpose(1, 2).contiguous().transpose(1, 2) for t in (q, k, v)]
         return F.scaled_dot_product_attention(*inputs, dropout_p=0.0, is_causal=False)[:, :heads]

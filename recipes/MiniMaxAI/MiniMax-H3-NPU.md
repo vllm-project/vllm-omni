@@ -233,6 +233,7 @@ remaining flags stay unchanged.
 #### Qwen3-VL vision sequence parallelism
 
 Vision SP is available only for the MiniMax-H3 video pipeline on Ascend NPU.
+The image pipeline rejects this option at model load time.
 It reuses the local text encoder's TP group.
 It is independent of DiT `--usp` / `--ring` and adds no devices.
 
@@ -242,6 +243,11 @@ match `--text-encoder-tp-size`; for TP4, set the vision SP degree to `4`.
 Python and deployment YAML use
 `text_encoder_vision_sp_size` in the diffusion `parallel_config`.
 The default `1` leaves vision computation replicated.
+For segments of at most 1024 tokens, head shards below eight heads are tiled
+to at least eight before SDPA and sliced back; longer segments use the local heads
+directly. CPU fused-SDPA/Gloo tests assert SP1 byte equality across this boundary,
+and NPU checks cover both bands. These are backend/shape-specific validation
+results, not a bitwise guarantee for arbitrary inputs or other SDPA backends.
 SP2 is supported, but showed no net speedup in the tested standalone shape;
 it is not a performance recommendation.
 

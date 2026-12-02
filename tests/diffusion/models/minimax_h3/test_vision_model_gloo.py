@@ -8,9 +8,10 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from transformers import Qwen3VLVisionConfig
+from transformers import Qwen3VLConfig, Qwen3VLVisionConfig
 
 from vllm_omni.diffusion.hooks import HookRegistry, ModelHook
+from vllm_omni.diffusion.models.minimax_h3 import encoder
 from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLVisionModel
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -51,8 +52,8 @@ def _vision_worker(rank, size, rendezvous):
             deepstack_visual_indexes=[0, 1],
         )
         model = MiniMaxH3Qwen3VLVisionModel(config).eval()
-        events = []
-        names = []
+        events: list[tuple[str, str]] = []
+        names: list[str] = []
         modules = [(f"block{index}", block) for index, block in enumerate(model.blocks)]
         modules += [(f"deep{index}", merger) for index, merger in enumerate(model.deepstack_merger_list)]
         modules += [("final", model.merger)]
@@ -62,11 +63,15 @@ def _vision_worker(rank, size, rendezvous):
 
         generator = torch.Generator().manual_seed(10779)
         # Multi-frame/multi-image, uneven groups, and ranks with no local tokens.
-        for geometry in ([[1, 2, 2], [2, 2, 6]], [[1, 4, 8]]):
+        # Include the tiling boundary and a longer segment; byte equivalence
+        # must be checked against SP1, separately from repeated-SP determinism.
+        for geometry in ([[1, 2, 2], [2, 2, 6]], [[1, 4, 8]], [[1, 32, 32]], [[1, 32, 34]]):
             grid = torch.tensor(geometry, dtype=torch.long)
             count = sum(t * h * w for t, h, w in geometry)
             pixels = torch.randn(count, 24, generator=generator)
-            with torch.inference_mode():
+            # Pin the CPU backend: a different SDPA implementation needs its
+            # own numerical qualification, not an assumed byte-level promise.
+            with torch.inference_mode(), torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.FLASH_ATTENTION):
                 model.sequence_parallel_group = None
                 reference = model(pixels, grid)
                 expected_events = list(events)
@@ -86,7 +91,7 @@ def _vision_worker(rank, size, rendezvous):
             ):
                 assert output.shape == expected.shape == (count // 4, 32)
                 assert torch.equal(output.contiguous().view(torch.uint8), again.contiguous().view(torch.uint8))
-                torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-6)
+                assert torch.equal(output.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
                 peers = [torch.empty_like(output) for _ in range(size)]
                 dist.all_gather(peers, output)
                 assert all(torch.equal(peer, output) for peer in peers)
@@ -98,3 +103,19 @@ def _vision_worker(rank, size, rendezvous):
 @pytest.mark.parametrize("size", [2, 4, 8])
 def test_vision_sp_real_model_outputs_and_hooks(tmp_path, size):
     mp.spawn(_vision_worker, args=(size, (tmp_path / "vision-model").as_uri()), nprocs=size, join=True)
+
+
+@pytest.mark.parametrize("size,num_heads", [(2, 3), (4, 6), (8, 12)])
+def test_encoder_rejects_invalid_vision_head_split_before_model_construction(mocker, size, num_heads):
+    config = Qwen3VLConfig(vision_config={"num_heads": num_heads})
+    mocker.patch.object(Qwen3VLConfig, "from_pretrained", return_value=config)
+    vision_model = mocker.patch.object(encoder, "MiniMaxH3Qwen3VLVisionModel")
+    with pytest.raises(ValueError, match="positive vision head count"):
+        encoder.MiniMaxH3Qwen3VLEncoder(
+            "unused-checkpoint",
+            device=torch.device("cpu"),
+            load_model=True,
+            encoder_group=mocker.Mock(world_size=size, rank_in_group=0),
+            vision_sp_size=size,
+        )
+    vision_model.assert_not_called()

@@ -213,7 +213,7 @@ def test_row_aligned_kernel_retains_original_shape_and_positions(monkeypatch, si
         raise AssertionError("row alignment must copy contiguous spans without generic scatter")
 
     monkeypatch.setattr(torch.Tensor, "index_copy_", reject_scatter)
-    actual = load_row_aligned_call()(kernel, local, transport, merged=merged)
+    actual = load_row_aligned_call()(kernel, local, transport, rows="merged" if merged else "token")
     assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
     if indices.numel():
         assert not torch.equal(kernel(local), expected)
@@ -238,7 +238,10 @@ def load_segment_attention():
         node
         for node in tree.body
         if (isinstance(node, ast.FunctionDef) and node.name == "segment_attention")
-        or (isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == "_MIN_SHORT_SEGMENT_HEADS")
+        or (
+            isinstance(node, ast.Assign)
+            and getattr(node.targets[0], "id", None) in ("_MIN_SHORT_SEGMENT_HEADS", "_SHORT_SEGMENT_MAX_TOKENS")
+        )
     ]
     namespace = {"torch": torch, "F": torch.nn.functional}
     future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
@@ -258,3 +261,41 @@ def test_short_segment_head_tiling_preserves_values(heads, seq_len):
     actual = load_segment_attention()(q, k, v)
     assert actual.shape == expected.shape
     assert torch.equal(actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
+
+
+@pytest.mark.parametrize("size", [2, 4, 8])
+@pytest.mark.parametrize("seq_len", [7, 1023, 1024, 1025])
+def test_segment_attention_matches_sp1_head_slices(size, seq_len):
+    generator = torch.Generator().manual_seed(10779)
+    # Match SP1's token-major strides, rather than comparing only with a
+    # contiguous small-head tensor. This guards both sides of the tiling band.
+    q, k, v = (torch.randn(1, seq_len, 16, 8, generator=generator).transpose(1, 2) for _ in range(3))
+    with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.FLASH_ATTENTION):
+        expected = torch.nn.functional.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False)
+        actual = torch.cat(
+            [
+                load_segment_attention()(qi, ki, vi)
+                for qi, ki, vi in zip(q.chunk(size, dim=1), k.chunk(size, dim=1), v.chunk(size, dim=1), strict=True)
+            ],
+            dim=1,
+        )
+    assert torch.equal(actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
+
+
+@pytest.mark.parametrize("value", [0, 3, 16, -1, "8", True, None])
+def test_plan_rejects_unsupported_sp_degree(value):
+    with pytest.raises(ValueError, match="one of 1, 2, 4, 8"):
+        load_module().build_vision_plan((4,), value)
+
+
+@pytest.mark.parametrize("size,num_heads", [(2, 3), (4, 6), (8, 12), (8, 0)])
+def test_sp_group_rejects_invalid_head_split_before_forward(mocker, size, num_heads):
+    with pytest.raises(ValueError, match="positive vision head count"):
+        load_module().resolve_vision_sp_group(size, mocker.Mock(world_size=size), num_heads=num_heads)
+
+
+def test_row_aligned_call_rejects_unknown_granularity(mocker):
+    transport = mocker.Mock()
+    with pytest.raises(ValueError, match="row layout"):
+        load_row_aligned_call()(torch.nn.Identity(), torch.ones(4, 3), transport, rows="unknown")
+    transport.row_layout.assert_not_called()

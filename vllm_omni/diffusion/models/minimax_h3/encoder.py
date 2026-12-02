@@ -552,12 +552,15 @@ class MiniMaxH3Qwen3VLVisionPatchMerger(nn.Module):
         if sequence_parallel is not None:
             from .vision_sp import row_aligned_call
 
-            x = x.view(-1, self.hidden_size) if self.use_postshuffle_norm else x
-            x = row_aligned_call(self.norm, x, sequence_parallel, merged=self.use_postshuffle_norm)
-            x = x.view(-1, self.hidden_size)
-            x = row_aligned_call(self.linear_fc1, x, sequence_parallel, merged=True)
-            x = row_aligned_call(self.act_fn, x, sequence_parallel, merged=True)
-            return row_aligned_call(self.linear_fc2, x, sequence_parallel, merged=True)
+            if self.use_postshuffle_norm:
+                x = x.view(-1, self.hidden_size)
+                x = row_aligned_call(self.norm, x, sequence_parallel, rows="merged")
+            else:
+                x = row_aligned_call(self.norm, x, sequence_parallel, rows="token")
+                x = x.view(-1, self.hidden_size)
+            x = row_aligned_call(self.linear_fc1, x, sequence_parallel, rows="merged")
+            x = row_aligned_call(self.act_fn, x, sequence_parallel, rows="merged")
+            return row_aligned_call(self.linear_fc2, x, sequence_parallel, rows="merged")
         x = self.norm(x.view(-1, self.hidden_size) if self.use_postshuffle_norm else x).view(-1, self.hidden_size)
         x = self.linear_fc2(self.act_fn(self.linear_fc1(x)))
         return x
@@ -701,7 +704,7 @@ class MiniMaxH3Qwen3VLVisionModel(nn.Module):
                 for _ in range(len(config.deepstack_visual_indexes))
             ]
         )
-        # Set by MiniMaxH3Qwen3VLEncoder when the SP8 opt-in is enabled; ``None``
+        # Set by MiniMaxH3Qwen3VLEncoder when vision SP is enabled; ``None``
         # keeps the replicated vision path.
         self.sequence_parallel_group: dist.ProcessGroup | None = None
 
@@ -1264,10 +1267,13 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             self.quant_config = quant_config
         _validate_encoder_quant_config(quant_config)
         dtype = torch.bfloat16
-        self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
         from .vision_parallel import resolve_vision_sp_group
 
-        self.vision.sequence_parallel_group = resolve_vision_sp_group(vision_sp_size, encoder_group)
+        vision_sp_group = resolve_vision_sp_group(
+            vision_sp_size, encoder_group, num_heads=config.vision_config.num_heads
+        )
+        self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
+        self.vision.sequence_parallel_group = vision_sp_group
         self.vision.to(dtype=dtype)
         self.text_model = MiniMaxH3Qwen3VLTextModel(
             encoder_group,

@@ -13,12 +13,16 @@ primary_code_paths:
 related_code_paths:
   - vllm_omni/distributed/**
   - vllm_omni/config/composable_parallel/**
+  - vllm_omni/diffusion/models/minimax_h3/vision_parallel.py
+  - vllm_omni/diffusion/models/minimax_h3/vision_sp.py
 depends_on:
   - diffusion_runtime.md
   - ../vllm_omni_config.md
 validation_paths:
   - tests/diffusion/distributed/**
   - tests/diffusion/attention/**
+  - tests/diffusion/models/minimax_h3/test_vision_model_gloo.py
+  - tests/diffusion/models/minimax_h3/test_vision_service.py
 upstream_refs:
   - torch.distributed
 last_reviewed: 2026-07-16
@@ -50,6 +54,18 @@ logical order.
 
 **Rule:** Distributed implementations SHOULD preserve a supported single-rank
 path without distributed initialization.
+
+### PARALLEL-INV-005: MiniMax-H3 vision token/head exchange
+
+**Rule:** `attention_vision_sp` produces `[local_tokens, heads, head_dim]` Q/K/V;
+`VisionAllToAll.to_heads` exchanges them within the encoder TP group as
+`[global_tokens, heads / SP, head_dim]` without changing dtype. Transport padding
+is removed before per-segment attention; `to_tokens` restores the local token
+rows. Whole spatial merger groups stay together, and `gather_vision_outputs`
+replicates final/DeepStack embeddings in original global merger order. Degrees
+are 1/2/4/8 and must divide the vision head count; see the
+[NPU recipe](../../../../recipes/MiniMaxAI/MiniMax-H3-NPU.md#qwen3-vl-vision-sequence-parallelism)
+for the supported pipeline and backend/shape-specific precision evidence.
 
 ## Safe-change guide
 

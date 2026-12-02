@@ -15,7 +15,7 @@ import torch.multiprocessing as mp
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def load_builder(rank):
+def load_builder(rank, backend="gloo"):
     root = Path(__file__).resolve().parents[4]
     path = root / "vllm_omni/diffusion/distributed/group_coordinator.py"
     coordinator = next(
@@ -28,7 +28,7 @@ def load_builder(rank):
         "torch": torch,
         "dist": dist,
         "envs": SimpleNamespace(LOCAL_RANK=rank),
-        "current_omni_platform": SimpleNamespace(dist_backend="gloo", get_torch_device=lambda _: torch.device("cpu")),
+        "current_omni_platform": SimpleNamespace(dist_backend=backend, get_torch_device=lambda _: torch.device("cpu")),
     }
     exec(
         compile(ast.fix_missing_locations(ast.Module(body=[future, cls], type_ignores=[])), str(path), "exec"),
@@ -74,3 +74,20 @@ def subgroup_worker(rank, rendezvous):
 @pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="Gloo is required")
 def test_text_encoder_subgroup_allows_non_encoder_ranks(tmp_path):
     mp.spawn(subgroup_worker, args=((tmp_path / "subgroup-rendezvous").as_uri(),), nprocs=4, join=True)
+
+
+@pytest.mark.parametrize("rank", [0, 1, 2, 3])
+def test_encoder_group_creation_matches_coordinator_sequence(monkeypatch, rank):
+    # Exercise the actual GroupCoordinator constructor on members and the
+    # pipeline's non-member path. Distinct backend names detect order drift;
+    # the real Gloo subgroup test above checks collective participation.
+    calls = []
+
+    def new_group(ranks, *, backend):
+        calls.append((tuple(ranks), backend))
+        return object()
+
+    monkeypatch.setattr(dist, "get_rank", lambda: rank)
+    monkeypatch.setattr(dist, "new_group", new_group)
+    load_builder(rank, backend="device-backend")(SimpleNamespace(_dit_rank=rank), 2)
+    assert calls == [((0, 1), "device-backend"), ((0, 1), "gloo")]

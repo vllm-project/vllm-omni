@@ -2003,8 +2003,11 @@ class MiniMaxH3Pipeline(
             return _SingleRankEncoderGroup(rank=self._dit_rank)
         ranks = list(range(text_encoder_tp_size))
         if self._dit_rank not in ranks:
-            # Match GroupCoordinator's device/CPU group creation order on all
-            # ranks without constructing its member-only wrapper here.
+            # Mirror GroupCoordinator.__init__ in diffusion/distributed/
+            # group_coordinator.py: device group, then CPU Gloo group. new_group
+            # is collective across the job, so a different count/order here
+            # can hang members at startup. The encoder subgroup regression
+            # checks both paths against that sequence; update them together.
             dist.new_group(ranks, backend=current_omni_platform.dist_backend)
             dist.new_group(ranks, backend="gloo")
             return _NonMemberEncoderGroup(ranks)
