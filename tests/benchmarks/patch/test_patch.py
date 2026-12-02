@@ -504,10 +504,11 @@ def create_sse_chunk(data_dict):
     return f"data: {json.dumps(data_dict)}\n\n".encode()
 
 
-def test_chat_text_timing_metrics_request_stage_metrics():
+@pytest.mark.parametrize("percentile_metrics", ["ttft,tpot,itl,e2el", "icl"])
+def test_chat_stage_timing_metrics_request_stage_metrics(percentile_metrics):
     args = Namespace(
         backend="openai-chat-omni",
-        percentile_metrics="ttft,tpot,itl,e2el",
+        percentile_metrics=percentile_metrics,
         print_stage=False,
         extra_body={},
     )

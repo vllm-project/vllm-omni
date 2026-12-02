@@ -90,6 +90,46 @@ def test_stage_modality_flags_match_print_stage():
     assert not stage_modality_flags(None, None).is_text_stage
 
 
+@pytest.mark.parametrize("selected_metrics", [["icl"], ["itl"]])
+def test_stage_icl_uses_internal_chunk_intervals(selected_metrics):
+    output = MixRequestFuncOutput(
+        success=True,
+        stage_metrics={
+            "0": {
+                "final_output_type": "text",
+                "output_unit_type": "text",
+                "inter_output_latencies_ms": [999.0],
+            },
+            "1": {
+                "output_unit_type": "stream",
+                "inter_output_latencies_ms": [10.0, 20.0, 30.0, float("inf")],
+            },
+            "2": {"output_unit_type": "audio", "inter_output_latencies_ms": [999.0]},
+            "3": {"output_unit_type": "stream", "inter_output_latencies_ms": []},
+        },
+    )
+    failed = MixRequestFuncOutput(
+        success=False, stage_metrics={"1": {"output_unit_type": "stream", "inter_output_latencies_ms": [999.0]}}
+    )
+    metrics, _ = calculate_metrics(
+        input_requests=[],
+        outputs=[output, failed],
+        dur_s=1.0,
+        tokenizer=None,
+        selected_percentiles=[50.0, 95.0],
+        goodput_config_dict={},
+        task_type=TaskType.GENERATION,
+        selected_percentile_metrics=selected_metrics,
+        max_concurrency=1,
+        request_rate=float("inf"),
+        benchmark_duration=1.0,
+    )
+    if "icl" in selected_metrics:
+        assert metrics.stage_icl_ms == {"1": {"count": 3, "mean": 20.0, "median": 20.0, "p50": 20.0, "p95": 29.0}}
+    else:
+        assert metrics.stage_icl_ms is None
+
+
 def test_tpot_matches_mean_itl_per_request():
     """TPOT and pooled ITL should agree when output_len tracks ITL samples."""
     output = MixRequestFuncOutput()
