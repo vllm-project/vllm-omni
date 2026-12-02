@@ -303,6 +303,10 @@ transparently fall back to dense attention for a paged request.
 
 ## Configuration and Compatibility
 
+Dense attention does not resolve `FullAttentionSpec`. A layer imports this
+paged-cache class only when the caller requests a native spec for a configured
+`paged_kv_cache_role`. The paged path retains the pinned vLLM cache API.
+
 `paged_scheduler` requires a native cache configuration, a positive row limit,
 and a prepared memory-profile request. The main fields are:
 
