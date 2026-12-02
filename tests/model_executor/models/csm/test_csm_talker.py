@@ -15,7 +15,7 @@ import pytest
 import torch
 import vllm.distributed.parallel_state as parallel_state
 from transformers import CsmConfig, CsmForConditionalGeneration
-from vllm.config import CacheConfig, ParallelConfig, VllmConfig, set_current_vllm_config
+from vllm.config import CacheConfig, VllmConfig, set_current_vllm_config
 
 from vllm_omni.engine.serialization import serialize_additional_information
 from vllm_omni.entrypoints.openai.tts_adapters.base import SpeechServingContext
@@ -100,10 +100,9 @@ def _build_talker(
     single_rank = SimpleNamespace(rank_in_group=0, world_size=1, is_first_rank=True, is_last_rank=True)
     monkeypatch.setattr(parallel_state, "_PP", single_rank)
     monkeypatch.setattr(parallel_state, "_TP", single_rank)
-    vllm_config = VllmConfig(
-        cache_config=CacheConfig(enable_prefix_caching=enable_prefix_caching),
-        parallel_config=ParallelConfig(tensor_parallel_size=tensor_parallel_size),
-    )
+    vllm_config = VllmConfig(cache_config=CacheConfig(enable_prefix_caching=enable_prefix_caching))
+    # Set after construction: ParallelConfig itself rejects a size above the node's CUDA GPU count.
+    vllm_config.parallel_config.tensor_parallel_size = tensor_parallel_size
     object.__setattr__(
         vllm_config,
         "model_config",
