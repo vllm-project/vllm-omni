@@ -286,6 +286,7 @@ def test_pipeline_router_dtype_is_fp32_regardless_of_sharing_or_meta(monkeypatch
         model="unused",
         revision="revision",
         quantization_config=None,
+        additional_config={},
         weight_sharing=SimpleNamespace(role="consumer") if shared else None,
         additional_config={},
     )
