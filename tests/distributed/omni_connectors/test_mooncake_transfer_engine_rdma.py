@@ -24,6 +24,7 @@ from vllm_omni.distributed.omni_connectors.connectors.mooncake_transfer_engine_c
     MooncakeTransferEngineConnector,
     TransferEngine,
 )
+from vllm_omni.platforms import current_omni_platform
 
 # All tests in this file require Mooncake TransferEngine and an RDMA environment.
 pytestmark = [
@@ -201,7 +202,7 @@ class TestBasicConnector:
         with MooncakeTransferEngineConnector(_connector_config(port, pool_size=1024 * 1024)) as c:
             assert c.rpc_port != 0
             assert c.pool_size == 1024 * 1024
-            assert c.pool.is_pinned()
+            assert c.pool.is_pinned() is not current_omni_platform.is_xpu()
             health = c.health()
             assert health["status"] == "healthy"
 
