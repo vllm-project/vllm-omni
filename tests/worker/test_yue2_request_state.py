@@ -16,7 +16,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 @pytest.fixture
 def model(mocker):
     """Run real state/sampling control flow with CPU staging and fixed draws."""
-    model = object.__new__(y.Yue2ForCausalLM)
+    model = object.__new__(y.Yue2Backbone)
     torch.nn.Module.__init__(model)
     model._states = {}
     model._pending = None
@@ -26,7 +26,6 @@ def model(mocker):
     model._last_mm = None
     model._audio_queue = []
     model._max_model_len = 4096
-    model._stage = torch.empty(1024, dtype=torch.long)
     model._pinned = torch.empty((2, 64), dtype=torch.long)
     model._synthesis = mocker.Mock(spec=y._SynthesisQueue)
     mocker.patch.object(model, "_finish_request_safely")
@@ -40,30 +39,100 @@ def model(mocker):
     return model
 
 
+def _sample_with_runner_history(model, logits):
+    rows = model._step_rows
+    tokens = [
+        model._states[rid].prefix_ids
+        + model._states[rid].history[: max(0, comp + span - model._states[rid].prompt_len)]
+        for rid, comp, span in rows
+    ]
+    lengths = torch.tensor([len(row) for row in tokens], dtype=torch.long)
+    width = max((len(row) for row in tokens), default=0)
+    history = torch.tensor([row + [0] * (width - len(row)) for row in tokens], dtype=torch.long).reshape(
+        len(rows), width
+    )
+    slots = torch.arange(len(rows))
+    return model.sample(logits, None, device_history=(history, slots, lengths, torch.zeros_like(slots)))
+
+
+def test_mixed_discard_and_live_rows_scatter_only_live_token(model, mocker):
+    """A batch mixing a discarded prefill row with a live decode row must
+    scatter only the live row's token.
+
+    Regression: the plans tuple changed,
+    but the non-contiguous scatter path still unpacked six elements.
+    """
+    model._states["s"] = y._RequestState("s", model._states["r"].constants, prompt_len=3, prefix_ids=[1, 2, 3])
+    model._step_rows = [("r", 0, 2), ("s", 3, 1)]
+    model._step_discard = [True, False]
+    mocker.patch.object(
+        y,
+        "sample_rows",
+        return_value=(torch.tensor([y.CODEC_OFFSET + 7]), torch.tensor([False])),
+    )
+    out = _sample_with_runner_history(model, torch.zeros((2, y.VOCAB_SIZE)))
+    assert out.sampled_token_ids.tolist() == [[0], [y.CODEC_OFFSET + 7]]
+
+
+@pytest.mark.parametrize("window", [-1, 0, 2])
+def test_runner_managed_sampler_returns_device_token_without_pending_copy(model, window):
+    model._states["r"].scheduler_managed = True
+    model._step_rows = [("r", 3, 1)]
+    model._states["r"].constants.penalty_window = window
+    history = torch.tensor([[1, 2, 3, y.CODEC_OFFSET + 2, 0]])
+    result = model.sample(
+        torch.zeros((1, y.VOCAB_SIZE)),
+        None,
+        device_history=(history, torch.tensor([0]), torch.tensor([4]), torch.tensor([y.CODEC_OFFSET + 2])),
+    )
+    assert result.sampled_token_ids.tolist() == [[y.CODEC_OFFSET + 7]]
+    vocab = y.PHASE_VOCAB["semantic"]
+    width = window if window > 0 else history.shape[1]
+    expected = [vocab.num_cols] * width
+    if window >= 0:
+        expected[-1] = vocab.col(y.CODEC_OFFSET + 2)
+    assert y.sample_rows.call_args.kwargs["window_cols"].tolist() == [expected]
+    assert not model._states["r"].history and model._pending is None
+    y.torch.Event.assert_not_called()
+
+
+def test_runner_managed_sampler_uses_device_eos_for_lookahead(model):
+    model._states["r"].scheduler_managed = True
+    model._step_rows = [("r", 3, 1)]
+    history = torch.tensor([[1, 2, 3, y.MUSIC_END]])
+    result = model.sample(
+        torch.zeros((1, y.VOCAB_SIZE)),
+        None,
+        device_history=(history, torch.tensor([0]), torch.tensor([4]), history[:, -1]),
+    )
+    assert result.sampled_token_ids.tolist() == [[y.MUSIC_END]]
+    assert model._pending is None
+
+
 def test_pending_draw_is_discarded_after_chunked_recompute(model) -> None:
     """A preempted in-flight draw never advances history or the frame limit."""
     logits = torch.zeros((1, y.VOCAB_SIZE))
     model._step_rows = [("r", 0, 3)]
-    model.sample(logits, None)
+    _sample_with_runner_history(model, logits)
     state = model._states["r"]
     # Other requests run while r waits for KV space. Resolving the host copy
     # may resolve a tentative token, but the resumed row must roll it back.
     model._step_rows = []
-    model.sample(logits[:0], None)
+    _sample_with_runner_history(model, logits[:0])
     assert state.job is None
     # A partial recompute must neither accept the pending draw nor draw again.
     model._step_rows = [("r", 0, 2)]
     model._step_discard = [True]
-    model.sample(logits, None)
+    _sample_with_runner_history(model, logits)
     assert state.job is None
     # Completing recompute has retained zero outputs: discard the old draw.
     model._step_rows = [("r", 2, 1)]
     model._step_discard = [False]
-    model.sample(logits, None)
+    _sample_with_runner_history(model, logits)
     assert state.history == []
     # Only this new draw is retained in the next decode input.
     model._step_rows = [("r", 3, 1)]
-    model.sample(logits, None)
+    _sample_with_runner_history(model, logits)
     assert state.history == [y.CODEC_OFFSET + 7]
     assert not state.finish_ready and not state.truncated
 
@@ -76,12 +145,12 @@ def test_discarded_terminal_draw_does_not_start_synthesis(model, mocker, token: 
     mocker.patch.object(y, "sample_rows", return_value=(torch.tensor([token]), torch.tensor([False])))
     logits = torch.zeros((1, y.VOCAB_SIZE))
     model._step_rows = [("r", 4, 1)]
-    model.sample(logits, None)
+    _sample_with_runner_history(model, logits)
     model._step_rows = []
-    model.sample(logits[:0], None)
+    _sample_with_runner_history(model, logits[:0])
     assert state.job is None
     model._step_rows = [("r", 0, 5)]
-    model.sample(logits, None)
+    _sample_with_runner_history(model, logits)
     assert state.history == [y.CODEC_OFFSET + 2] * 2
     assert not state.finish_ready and not state.truncated and not state.end_drawn
     assert state.job is None and not state.finished
@@ -127,20 +196,20 @@ def test_dropped_end_step_redelivers_song_and_end(model, mocker) -> None:
 
     # Engine holds 3 frames + 2 HOLDs; this step ships the song and its end.
     model._step_rows = [("r", 7, 1)]
-    out = model.sample(logits, None)
+    out = _sample_with_runner_history(model, logits)
     assert out.sampled_token_ids.tolist() == [[y.MUSIC_END]]
     assert state.finished and state.end_len == 6
     assert [entry[:2] for entry in model._audio_queue] == [("r", audio)]
 
     # An async lookahead row (end token in flight) delivers nothing again.
     model._step_rows = [("r", 8, 1)]
-    model.sample(logits, None)
+    _sample_with_runner_history(model, logits)
     assert len(model._audio_queue) == 1
 
     # Preempted with the end step in flight: the resumed row lacks it.
     model._step_rows = [("r", 0, 8)]
     model._step_discard = [False]
-    out = model.sample(logits, None)
+    out = _sample_with_runner_history(model, logits)
     assert out.sampled_token_ids.tolist() == [[y.MUSIC_END]]
     assert [entry[:2] for entry in model._audio_queue] == [("r", audio), ("r", audio)]
     assert model._audio_queue[1][2:] == (True, False)  # truncated, not failed
@@ -153,7 +222,7 @@ def test_accepted_draw_still_reaches_frame_limit(model) -> None:
     logits = torch.zeros((1, y.VOCAB_SIZE))
     for comp, span in ((0, 3), (3, 1), (4, 1)):
         model._step_rows = [("r", comp, span)]
-        model.sample(logits, None)
+        _sample_with_runner_history(model, logits)
     state = model._states["r"]
     assert len(state.history) == 2
     model._resolve_pending()

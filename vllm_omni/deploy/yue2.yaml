@@ -17,7 +17,7 @@ stages:
   - stage_id: 0
     # AR slots are released while the same worker finishes NAR/VAE synthesis.
     max_num_seqs: 4
-    async_scheduling: false
+    async_scheduling: true
     enable_chunked_prefill: false
     # Reserve synthesis headroom: NAR K/V, acoustic graph buffers and VAE
     # activations are allocated beyond the engine budget. The earlier 4090
@@ -27,7 +27,7 @@ stages:
     gpu_memory_utilization: 0.70
     # Keep AR capture off by default. Sampler/NAR graphs still need
     # separate synthesis headroom.
-    enforce_eager: true
+    enforce_eager: false
     # Model-owned acoustic state cannot be restored from an AR prefix cache.
     enable_prefix_caching: false
     max_num_batched_tokens: 24576
@@ -58,7 +58,7 @@ stages:
         yue2_max_audio_frames: 200
         yue2_max_hold_steps: 0
       detokenize: false
-      stop_token_ids: [151848, 151852]  # ABC_END, MUSIC_END
+      stop_token_ids: [151852]  # MUSIC_END
       # Frames plus terminal handoff; synthesis does not consume AR tokens.
       max_tokens: 202
       temperature: 1.0
