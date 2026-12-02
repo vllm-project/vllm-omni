@@ -218,7 +218,7 @@ def test_mirror_hardwares_l4_1_expands_to_agents_and_plugins(monkeypatch: pytest
     assert container["image"].endswith("$BUILDKITE_COMMIT")
     assert container["resources"]["limits"]["nvidia.com/gpu"] == 1
     env_names = {item["name"] for item in container["env"]}
-    assert "VLLM_CI_HF_TOKEN" not in env_names
+    assert "VLLM_CI_HF_TOKEN" in env_names
     assert "HF_TOKEN" not in env_names
     assert step["commands"] == [
         CUDA_HF_TOKEN_EXPORT,
@@ -318,7 +318,7 @@ def test_cuda_mirror_hardwares_scope_hf_tokens() -> None:
         assert step is not None
         container = step["plugins"][0]["kubernetes"]["podSpec"]["containers"][0]
         env_names = {item["name"] for item in container["env"]}
-        assert ("VLLM_CI_HF_TOKEN" in env_names) is (not name.startswith(("h100_", "l4_")))
+        assert "VLLM_CI_HF_TOKEN" in env_names
         assert "HF_TOKEN" not in env_names
         assert step["commands"][0] == CUDA_HF_TOKEN_EXPORT
         assert step["commands"][1:] == [
@@ -1080,17 +1080,20 @@ def test_lingbot_recording_commands_preserve_independent_checks_and_failure_stat
 
 
 @pytest.mark.parametrize("cards", [1, 2, 3, 4])
-def test_h100_jobs_use_disposable_storage_without_cluster_credentials(cards: int) -> None:
-    step = _expand_mirror_hardwares({"mirror_hardwares": f"h100_{cards}", "commands": ["pytest tests/example"]})
+@pytest.mark.parametrize("chip", ["h100", "l4"])
+def test_isolated_cuda_jobs_use_scoped_hf_token(chip: str, cards: int) -> None:
+    step = _expand_mirror_hardwares({"mirror_hardwares": f"{chip}_{cards}", "commands": ["pytest tests/example"]})
     assert step is not None
     pod = step["plugins"][0]["kubernetes"]["podSpec"]
-    assert pod["serviceAccountName"] == "h100-job"
+    assert pod["serviceAccountName"] == f"{chip}-job"
     assert pod["automountServiceAccountToken"] is False
     assert pod["hostNetwork"] is False
-    assert pod["nodeSelector"] == {"vllm.ai/ci-pool": "h100-isolated"}
+    assert pod["nodeSelector"] == {"vllm.ai/ci-pool": f"{chip}-isolated"}
     assert all("emptyDir" in volume for volume in pod["volumes"])
     command = pod["containers"][0]
     assert command["resources"]["limits"]["nvidia.com/gpu"] == cards
     assert command["securityContext"]["allowPrivilegeEscalation"] is False
     assert command["securityContext"]["capabilities"]["drop"] == ["ALL"]
-    assert not any("secretKeyRef" in item.get("valueFrom", {}) for item in command["env"])
+    assert [item for item in command["env"] if "secretKeyRef" in item.get("valueFrom", {})] == [
+        {"name": "VLLM_CI_HF_TOKEN", "valueFrom": {"secretKeyRef": {"name": "hf-readonly-token", "key": "token"}}}
+    ]

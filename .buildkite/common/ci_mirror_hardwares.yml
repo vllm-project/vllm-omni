@@ -105,6 +105,11 @@ mirror_hardwares:
                   - name: hf-cache
                     mountPath: /fsx/hf_cache
                 env:
+                  - name: VLLM_CI_HF_TOKEN
+                    valueFrom:
+                      secretKeyRef:
+                        name: hf-readonly-token
+                        key: token
                   - name: HF_HOME
                     value: /fsx/hf_cache
             volumes:
@@ -159,6 +164,11 @@ mirror_hardwares:
                   - name: hf-cache
                     mountPath: /fsx/hf_cache
                 env:
+                  - name: VLLM_CI_HF_TOKEN
+                    valueFrom:
+                      secretKeyRef:
+                        name: hf-readonly-token
+                        key: token
                   - name: HF_HOME
                     value: /fsx/hf_cache
             volumes:
@@ -213,6 +223,11 @@ mirror_hardwares:
                   - name: hf-cache
                     mountPath: /fsx/hf_cache
                 env:
+                  - name: VLLM_CI_HF_TOKEN
+                    valueFrom:
+                      secretKeyRef:
+                        name: hf-readonly-token
+                        key: token
                   - name: HF_HOME
                     value: /fsx/hf_cache
             volumes:
@@ -267,6 +282,11 @@ mirror_hardwares:
                   - name: hf-cache
                     mountPath: /fsx/hf_cache
                 env:
+                  - name: VLLM_CI_HF_TOKEN
+                    valueFrom:
+                      secretKeyRef:
+                        name: hf-readonly-token
+                        key: token
                   - name: HF_HOME
                     value: /fsx/hf_cache
             volumes:
@@ -309,6 +329,11 @@ mirror_hardwares:
                   - name: hf-cache
                     mountPath: /root/.cache/huggingface
                 env:
+                  - name: VLLM_CI_HF_TOKEN
+                    valueFrom:
+                      secretKeyRef:
+                        name: hf-readonly-token
+                        key: token
                   - name: HF_HOME
                     value: /root/.cache/huggingface
             nodeSelector:
@@ -352,6 +377,11 @@ mirror_hardwares:
                   - name: hf-cache
                     mountPath: /root/.cache/huggingface
                 env:
+                  - name: VLLM_CI_HF_TOKEN
+                    valueFrom:
+                      secretKeyRef:
+                        name: hf-readonly-token
+                        key: token
                   - name: HF_HOME
                     value: /root/.cache/huggingface
             nodeSelector:
@@ -395,6 +425,11 @@ mirror_hardwares:
                   - name: hf-cache
                     mountPath: /root/.cache/huggingface
                 env:
+                  - name: VLLM_CI_HF_TOKEN
+                    valueFrom:
+                      secretKeyRef:
+                        name: hf-readonly-token
+                        key: token
                   - name: HF_HOME
                     value: /root/.cache/huggingface
             nodeSelector:
@@ -438,6 +473,11 @@ mirror_hardwares:
                   - name: hf-cache
                     mountPath: /root/.cache/huggingface
                 env:
+                  - name: VLLM_CI_HF_TOKEN
+                    valueFrom:
+                      secretKeyRef:
+                        name: hf-readonly-token
+                        key: token
                   - name: HF_HOME
                     value: /root/.cache/huggingface
             nodeSelector:
