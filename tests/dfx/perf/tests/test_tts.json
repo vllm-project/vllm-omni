@@ -949,6 +949,7 @@
         "dataset_name": "seed-tts-text",
         "backend": "openai-audio-speech",
         "endpoint": "/v1/audio/speech",
+        "ready_check_timeout_sec": 600,
         "dataset_path": "benchmarks/build_dataset/seed_tts_smoke",
         "num_prompts": [
           80
@@ -992,6 +993,7 @@
         "dataset_name": "seed-tts-text",
         "backend": "openai-audio-speech",
         "endpoint": "/v1/audio/speech",
+        "ready_check_timeout_sec": 600,
         "dataset_path": "benchmarks/build_dataset/seed_tts_smoke",
         "num_prompts": [
           100
@@ -1040,7 +1042,8 @@
             "cuda": [
               "H100",
               "B200"
-            ]
+            ],
+            "rocm": "MI325"
           },
           "num_cards": 1
         }
@@ -1106,8 +1109,7 @@
         ],
         "seed_tts_locale": "en",
         "extra_body": {
-          "voice": "default",
-          "seed": 42
+          "voice": "default"
         },
         "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
         "baseline": {
@@ -1164,8 +1166,7 @@
         ],
         "seed_tts_locale": "en",
         "extra_body": {
-          "voice": "default",
-          "seed": 42
+          "voice": "default"
         },
         "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
         "request_rate": [
@@ -1234,9 +1235,6 @@
         ],
         "seed_tts_locale": "en",
         "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "extra_body": {
-          "seed": 42
-        },
         "hf_output_len": 1000,
         "baseline": {
           "H100": {
@@ -1291,7 +1289,8 @@
             "cuda": [
               "H100",
               "B200"
-            ]
+            ],
+            "rocm": "MI325"
           },
           "num_cards": 1
         }
@@ -1349,7 +1348,8 @@
             "cuda": [
               "H100",
               "B200"
-            ]
+            ],
+            "rocm": "MI325"
           },
           "num_cards": 1
         }
@@ -1415,8 +1415,7 @@
         ],
         "seed_tts_locale": "en",
         "extra_body": {
-          "voice": "default",
-          "seed": 42
+          "voice": "default"
         },
         "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
         "baseline": {
@@ -1473,8 +1472,7 @@
         ],
         "seed_tts_locale": "en",
         "extra_body": {
-          "voice": "default",
-          "seed": 42
+          "voice": "default"
         },
         "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
         "request_rate": [
@@ -1543,9 +1541,6 @@
         ],
         "seed_tts_locale": "en",
         "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "extra_body": {
-          "seed": 42
-        },
         "hf_output_len": 1000,
         "baseline": {
           "H100": {
@@ -1600,7 +1595,8 @@
             "cuda": [
               "H100",
               "B200"
-            ]
+            ],
+            "rocm": "MI325"
           },
           "num_cards": 1
         }
