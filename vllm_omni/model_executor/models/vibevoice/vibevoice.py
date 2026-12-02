@@ -184,7 +184,7 @@ class VibeVoiceModel(nn.Module):
                     device_module = torch.get_device_module(device)
                     with device_module.device(device):
                         device_module.manual_seed(seed)
-                (embeddings[i],) = self._encode_references([rows[i]], [counts[i]])
+                (embeddings[i],) = self._encode_references([rows[i][:, : counts[i] * hop]], [counts[i]])
         return tuple(embeddings)  # type: ignore[arg-type]
 
     def _encode_references(self, rows: list[torch.Tensor], counts: list[int]) -> tuple[torch.Tensor, ...]:

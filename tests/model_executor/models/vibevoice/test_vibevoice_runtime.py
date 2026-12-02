@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """CPU tests for VibeVoice per-step row/state handling (no weights, no GPU)."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from transformers.models.vibevoice_acoustic_tokenizer.modeling_vibevoice_acoustic_tokenizer import (
@@ -160,6 +162,35 @@ def test_seeded_reference_noise_depends_only_on_audio_and_seed(reference_encoder
     other = encoder(rows[:1], counts[:1], _seed(6))
     assert not torch.equal(together[0], other[0])
     assert torch.equal(together[0], encoder(rows[:1], counts[:1], _seed(5))[0])
+
+
+def test_seeded_reference_noise_ignores_trailing_padding():
+    class _MultiChannelTower(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1))
+
+        def encode(self, values: torch.Tensor, sample: bool = True):
+            frames = values.shape[-1] // 2
+            hidden = values[:, :, : frames * 2].reshape(values.shape[0], 1, frames, 2).mean(dim=-1)
+            latents = hidden.expand(-1, 8, -1).contiguous().permute(0, 2, 1)
+            if sample:
+                latents = latents + torch.randn_like(latents)
+            return SimpleNamespace(latents=latents)
+
+    stub = SimpleNamespace(
+        samples_per_token=2,
+        audio_tower=_MultiChannelTower(),
+        latent_bias_factor=0.0,
+        latent_scaling_factor=1.0,
+        multi_modal_projector=lambda x: x,
+    )
+    stub._encode_references = lambda rows, counts: VibeVoiceModel._encode_references(stub, rows, counts)
+    short = torch.tensor([[0.1, 0.2, 0.3, 0.4]])
+    padded = torch.nn.functional.pad(short, (0, 12))
+    (unpadded_emb,) = VibeVoiceModel.reference_embeddings(stub, [short], [torch.tensor(2)], _seed(5))
+    (padded_emb,) = VibeVoiceModel.reference_embeddings(stub, [padded], [torch.tensor(2)], _seed(5))
+    assert torch.equal(padded_emb, unpadded_emb)
 
 
 def test_unseeded_reference_keeps_batched_global_draw(reference_encoder):

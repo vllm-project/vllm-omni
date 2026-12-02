@@ -27,6 +27,8 @@ REF_SEGMENT = f"{AUDIO_BOS}{AUDIO_TOKEN}{AUDIO_EOS}"
 def test_parse_script():
     text = "First line.\nSecond line."
     assert parse_vibevoice_script(text) == ([(0, text)], [0])
+    for prose in ("Speaker of the House: Opening remarks", "Speaker notes: check volume."):
+        assert parse_vibevoice_script(prose) == ([(0, prose)], [0])
     assert parse_vibevoice_script("Speaker 1: Hi.\nspeaker 3 : Hello.\nSpeaker 1: Goodbye.") == (
         [(1, "Hi."), (3, "Hello."), (1, "Goodbye.")],
         [1, 3],
@@ -39,10 +41,13 @@ def test_parse_script():
         "",
         "  ",
         AUDIO_TOKEN,
+        "Speaker: Hello.",
         "Speaker 0:",
         "Speaker -1: Hello.",
+        "Speaker 1.5: Hello.",
         "Speaker A: Hello.",
         "Speaker 0: Hi.\nplain line",
+        "Speaker 0: Hi.\nSpeaker of the House: Opening remarks",
         "\n".join(f"Speaker {i}: Hi." for i in range(5)),
     ],
 )

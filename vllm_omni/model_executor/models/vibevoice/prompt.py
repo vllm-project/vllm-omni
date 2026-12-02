@@ -29,6 +29,7 @@ _SYSTEM_PROMPT = (
     "utilizing the distinct voice of each respective speaker.\n"
 )
 _SPEAKER_LINE = re.compile(r"^Speaker\s+(\d+)\s*:\s*(.*)$", re.IGNORECASE)
+_SPEAKER_LABEL_LIKE = re.compile(r"^Speaker(?:\s+(?:[+-]?\d+\S*|[A-Za-z]))?\s*:", re.IGNORECASE)
 
 
 def render_script_prompt(
@@ -82,7 +83,7 @@ def parse_vibevoice_script(text: str) -> tuple[list[tuple[int, str]], list[int]]
         raise ValueError("VibeVoice text must not contain special-token literals.")
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     matches = [_SPEAKER_LINE.fullmatch(line) for line in lines]
-    if not any(matches) and not any(re.match(r"^Speaker\b[^:]*:", line, re.IGNORECASE) for line in lines):
+    if not any(matches) and not any(_SPEAKER_LABEL_LIKE.match(line) for line in lines):
         return [(0, text)], [0]
     if not all(matches):
         raise ValueError(

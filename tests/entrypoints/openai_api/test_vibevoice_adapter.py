@@ -310,3 +310,24 @@ def test_upload_voice_size_cap_rejects_before_decode(tmp_path, adapter, mocker, 
         asyncio.run(OmniOpenAIServingSpeech.upload_voice(server, big, "c", "voice_big"))
     assert str(exc_info.value) == f"File size exceeds maximum limit of {limit_text}. Got {file_size} bytes."
     decode.assert_not_called()
+
+
+def test_upload_embedding_rejected_without_overwriting_audio_voice(tmp_path, adapter, mocker):
+    """Embedding uploads are rejected up front so they never overwrite a working audio voice."""
+    sr = 24000
+    mocker.patch("soundfile.read", return_value=(np.zeros(2 * sr, dtype=np.float32), sr))
+    server = _upload_server(tmp_path, adapter)
+    server.uploaded_speakers = adapter.ctx.server.uploaded_speakers
+    evict = mocker.Mock()
+    server._evict_existing_upload = evict
+    uploaded = asyncio.run(OmniOpenAIServingSpeech.upload_voice(server, _FakeUploadFile(b"wav"), "c", "bob"))
+    assert uploaded["name"] == "bob"
+    server.uploaded_speakers["bob"] = uploaded
+    evict.reset_mock()
+
+    with pytest.raises(ValueError, match="speaker embedding"):
+        asyncio.run(OmniOpenAIServingSpeech.upload_voice_embedding(server, "[0.1, 0.2, 0.3]", "c", "bob"))
+
+    evict.assert_not_called()
+    assert server.uploaded_speakers["bob"].get("embedding_source") != "direct"
+    assert adapter.validate(OpenAICreateSpeechRequest(input="Hello.", voice="bob")) is None

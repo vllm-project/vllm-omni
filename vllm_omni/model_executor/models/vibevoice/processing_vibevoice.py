@@ -107,21 +107,27 @@ class VibeVoiceMultiModalProcessor(BaseMultiModalProcessor[VibeVoiceProcessingIn
                 raise ValueError("VibeVoice reference audio must be non-empty mono audio of at most 60 seconds.")
             if not np.isfinite(waveform).all():
                 raise ValueError("VibeVoice reference audio must contain only finite samples.")
-        outputs = self.info.feature_extractor(
-            audio,
-            sampling_rate=SAMPLE_RATE,
-            padding=True,
-            pad_to_multiple_of=SAMPLES_PER_TOKEN,
-            return_attention_mask=True,
-            return_tensors="pt",
+        extracted = [
+            self.info.feature_extractor(
+                [item],
+                sampling_rate=SAMPLE_RATE,
+                padding=True,
+                pad_to_multiple_of=SAMPLES_PER_TOKEN,
+                return_attention_mask=True,
+                return_tensors="pt",
+            )
+            for item in audio
+        ]
+        valid_samples = torch.cat([item["padding_mask"].sum(dim=-1) for item in extracted])
+        return BatchFeature(
+            {
+                "input_values": [item["input_values"][0] for item in extracted],
+                "audio_num_tokens": torch.div(
+                    valid_samples + SAMPLES_PER_TOKEN - 1, SAMPLES_PER_TOKEN, rounding_mode="floor"
+                ).to(torch.int64),
+                AUDIO_SEED_FIELD: torch.tensor([[seed is not None, seed or 0]] * len(audio), dtype=torch.int64),
+            }
         )
-        valid_samples = outputs.pop("padding_mask").sum(dim=-1)
-        outputs["audio_num_tokens"] = torch.div(
-            valid_samples + SAMPLES_PER_TOKEN - 1, SAMPLES_PER_TOKEN, rounding_mode="floor"
-        ).to(torch.int64)
-        # Per item ``(has_seed, seed)``; every reference of a request shares the request seed.
-        outputs[AUDIO_SEED_FIELD] = torch.tensor([[seed is not None, seed or 0]] * len(audio), dtype=torch.int64)
-        return outputs
 
     def _get_mm_fields_config(
         self,

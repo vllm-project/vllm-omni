@@ -228,3 +228,25 @@ def test_multiple_references(processor, count):
         _apply(processor, [1, 3, 2], audios)
     with pytest.raises(VLLMValidationError, match="At most 4"):
         _apply(processor, [1, 3, 2] * 5, [audios[0]] * 5)
+
+
+@pytest.mark.parametrize("processor", [4], indirect=True)
+def test_seeded_multispeaker_processor_cache_invariance(processor):
+    """Short reference rows must stay unpadded whether or not a longer clip is already cached."""
+    short = (np.linspace(-0.2, 0.2, 5 * 3200, dtype=np.float32), 24000)
+    long = (np.linspace(-0.3, 0.3, 29 * 3200, dtype=np.float32), 24000)
+    ids_one = [1, 3, 2, 1]
+    ids_two = [1, 3, 2, 1, 3, 2, 1]
+
+    cold_cache = MultiModalProcessorOnlyCache(processor.info.ctx.model_config)
+    cold = _apply(processor, ids_two, [long, short], cold_cache, reference_seed=7)
+
+    warm_cache = MultiModalProcessorOnlyCache(processor.info.ctx.model_config)
+    _apply(processor, ids_one, long, warm_cache, reference_seed=7)
+    warm = _apply(processor, ids_two, [long, short], warm_cache, reference_seed=7)
+
+    cold_rows = list(cold["mm_kwargs"].get_data()["input_values"])
+    warm_rows = list(warm["mm_kwargs"].get_data()["input_values"])
+    assert cold_rows[0].shape == (1, 29 * 3200) and warm_rows[0].shape == (1, 29 * 3200)
+    assert cold_rows[1].shape == (1, 5 * 3200) and warm_rows[1].shape == (1, 5 * 3200)
+    torch.testing.assert_close(cold_rows[1], warm_rows[1], atol=0, rtol=0)

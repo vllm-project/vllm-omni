@@ -53,6 +53,9 @@ class VibeVoiceTTSAdapter(ARTTSAdapter):
     #: resolver from rejecting 30–60 s clips before the adapter runs.
     max_reference_duration = 60.0
 
+    def validate_tts_embedding_dim(self, emb_dim: int) -> str | None:
+        return "VibeVoice requires an uploaded audio voice, not a speaker embedding."
+
     def validate(self, request: OpenAICreateSpeechRequest) -> str | None:
         for field in _UNSUPPORTED_FIELDS:
             if getattr(request, field) is not None:

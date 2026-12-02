@@ -1586,6 +1586,7 @@ source_file_dependencies:
     - vllm_omni/model_executor/models/model_local_kv.py
     - vllm_omni/transformers_utils/configs/
     - vllm_omni/worker/sparse_audio.py
+    - vllm_omni/worker_v2/
     - vllm_omni/outputs/output_processor.py
     - vllm_omni/deploy/vibevoice.yaml
     - vllm_omni/config/pipeline_registry.py
