@@ -30,8 +30,9 @@ and tail graph settings. On the chat-capable frontend, passing the deploy
 profile explicitly also qualifies eligible Thinker and Talker prefill graphs
 at startup for full-pipeline serving. The Thinker admits the default native
 RoPE and requests that use the native table in the per-request YaRN profile.
-Stages with enforced eager execution and shapes that fail qualification use
-the reference path.
+The frontend skips the synthetic sweep for any stage with resolved
+`enforce_eager: true`, including CLI stage overrides. Eager stages and shapes
+that fail qualification use the reference path.
 
 The [two-card Ascend deployment recipe](gh-file:recipes/OpenBMB/MiniCPM-o-4_5-Ascend.md)
 inherits these settings and defines a 40,960-token Thinker, a 4,096-token

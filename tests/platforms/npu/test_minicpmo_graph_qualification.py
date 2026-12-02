@@ -5,7 +5,7 @@
 import asyncio
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -16,6 +16,10 @@ pytest.importorskip("vllm_ascend")
 from vllm.config import CUDAGraphMode
 
 from tests.helpers.mark import hardware_marks
+from tests.helpers.stage_config import get_deploy_config_path
+from vllm_omni.config.config_factory import StageConfigFactory
+from vllm_omni.config.resolver import resolve_omni_config
+from vllm_omni.model_executor.models.minicpmo_4_5.config import npu_prefill_startup_environment
 from vllm_omni.platforms.npu.worker import prefill_graph, prefill_startup, talker_batched_decode, talker_fused_decode
 from vllm_omni.platforms.npu.worker.npu_omni_v2_model_runner import NPUOmniARModelRunner
 
@@ -162,6 +166,55 @@ def test_thinker_prefill_shapes_share_the_worker_pool(monkeypatch):
 
     pool_handle.assert_called_once_with()
     assert [call.kwargs for call in capture.call_args_list] == [{"pool": pool, "stream": warmup}] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deploy_name", "eager_stages", "request_counts"),
+    [
+        ("minicpmo_4_5.yaml", (1,), (36, 0)),
+        ("minicpmo_4_5.yaml", (0,), (0, 68)),
+        ("minicpmo_4_5.yaml", (0, 1), (0, 0)),
+        ("minicpmo_4_5_2gpu.yaml", (), (36, 68)),
+    ],
+)
+async def test_startup_prefill_skips_resolved_eager_stages(monkeypatch, deploy_name, eager_stages, request_counts):
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    monkeypatch.setattr(StageConfigFactory, "try_infer_model_type", lambda **_: None)
+    monkeypatch.setattr(StageConfigFactory, "get_hf_config", lambda **_: None)
+    monkeypatch.delenv("MINICPMO_NPU_THINKER_PREFILL_STARTUP", raising=False)
+    monkeypatch.delenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP", raising=False)
+    deploy_path = get_deploy_config_path(deploy_name)
+    resolved = resolve_omni_config(
+        "openbmb/MiniCPM-o-4_5",
+        trust_remote_code=False,
+        deploy_config_path=str(deploy_path),
+        cli_overrides=None,
+        stage_overrides={str(stage_id): {"enforce_eager": True} for stage_id in eager_stages},
+        strategy_config_path=None,
+    )
+
+    async def generate(**_):
+        yield None
+
+    engine = SimpleNamespace(
+        stage_configs=resolved.stage_configs,
+        model_config=SimpleNamespace(
+            architectures=["MiniCPMO45"], hf_config=SimpleNamespace(tts_config={"llm_dim": 4})
+        ),
+        get_tokenizer=AsyncMock(return_value=Mock(encode=Mock(return_value=[1, 2, 3]))),
+        default_sampling_params_list=[None, None, None],
+        generate=Mock(side_effect=generate),
+    )
+
+    with npu_prefill_startup_environment(deploy_path):
+        await prefill_startup.precapture_prefill(engine)
+
+    modalities = [call.kwargs["output_modalities"] for call in engine.generate.call_args_list]
+    thinker_count, talker_count = request_counts
+    assert modalities == [["text"]] * thinker_count + [["audio"]] * talker_count
 
 
 @pytest.mark.asyncio

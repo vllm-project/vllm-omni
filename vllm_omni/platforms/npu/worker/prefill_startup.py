@@ -41,9 +41,10 @@ async def precapture_prefill(engine, *, shared_dir: str | None = None):
 async def _run_prefill_precapture(engine):
     if "MiniCPMO45" not in str(engine.model_config.architectures):
         raise ValueError("Prefill precapture requires MiniCPM-o 4.5")
-    if marker := os.getenv("MINICPMO_NPU_THINKER_PREFILL_STARTUP"):
+    non_eager_stage_ids = {stage.stage_id for stage in engine.stage_configs if not stage.model_config.enforce_eager}
+    if 0 in non_eager_stage_ids and (marker := os.getenv("MINICPMO_NPU_THINKER_PREFILL_STARTUP")):
         await _precapture_thinker_prefill(engine, Path(marker))
-    if marker := os.getenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP"):
+    if 1 in non_eager_stage_ids and (marker := os.getenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP")):
         await _precapture_talker_prefill(engine, Path(marker))
 
 
