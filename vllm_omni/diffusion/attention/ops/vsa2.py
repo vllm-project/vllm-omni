@@ -22,23 +22,39 @@ as FastVideo's VSA-H3 ``vsa2`` variant runs it at 128-token (4 x 4 x 8) tiles. F
 
 The router materializes at most ``ROUTER_CHUNK_ELEMENTS`` FP32 logits at a time, so memory stays bounded for long
 videos.
+
+``vsa2_attention_fused`` runs the same computation on FastVideo's fused ``vsa2_train`` kernels instead, when they are
+available: an importable ``vsa2_train`` module, or a FastVideo checkout's ``fastvideo-kernel/vsa2_train`` directory
+named by ``FASTVIDEO_VSA2_TRAIN_DIR``, on an sm_100a / sm_103a GPU (B200, GB200, B300). The kernels build from source
+on first use; they are never a dependency of vLLM-Omni.
 """
 
 from __future__ import annotations
 
 import functools
+import importlib
+import importlib.util
 import math
+import os
+import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.ops.block_sparse import block_sparse_attn_bshd, mean_pool_tiles
+from vllm_omni.platforms import current_omni_platform
+
+logger = init_logger(__name__)
 
 VSA2_TILE = (4, 4, 8)
 VSA2_WINDOW = (2, 2, 2)
 VSA2_BLOCK_ROWS = math.prod(VSA2_TILE)
 VSA2_WINDOWS_PER_TILE = math.prod(t // w for t, w in zip(VSA2_TILE, VSA2_WINDOW))
 ROUTER_CHUNK_ELEMENTS = 1 << 28
+VSA2_TRAIN_DIR_ENV = "FASTVIDEO_VSA2_TRAIN_DIR"
+VSA2_TRAIN_CAPABILITIES = ((10, 0), (10, 3))
 
 
 def vsa2_topk(sparsity: float, num_video_tiles: int) -> int:
@@ -57,7 +73,8 @@ class VSA2Geometry:
     tile's own ``(t, h, w)`` raster order, the video token there, or ``T * H * W`` where the latent's edge leaves the
     slot empty; ``window_sources`` maps each window to itself when live and to its tile's first window (always live)
     otherwise. ``window_counts``, ``dead_windows`` and ``rows`` (prefix then video rows) are kept here so the
-    per-layer call does no host synchronization.
+    per-layer call does no host synchronization. ``fused_rows`` maps the same tokens onto the fused kernels' layout,
+    where every token sits at its own slot of its tile.
     """
 
     prefix_blocks: int
@@ -72,6 +89,7 @@ class VSA2Geometry:
     window_counts: torch.Tensor
     dead_windows: torch.Tensor
     rows: torch.Tensor
+    fused_rows: torch.Tensor
 
     @property
     def blocks(self) -> int:
@@ -141,6 +159,7 @@ def vsa2_geometry(
         window_counts=window_counts.clamp(min=1),
         dead_windows=(~live_windows).nonzero().flatten(),
         rows=torch.cat([prefix_rows, video_rows]),
+        fused_rows=torch.cat([prefix_rows, (prefix_blocks + tile) * VSA2_BLOCK_ROWS + slot]),
     )
 
 
@@ -269,3 +288,81 @@ def vsa2_attention(
 
     video_out = fine[:, geometry.video_rows].float() + gate_video.float() * coarse[:, video_blocks]
     return video_out.to(query_video.dtype), fine[:, : query_prefix.shape[1]]
+
+
+@functools.cache
+def load_fused_vsa2(device: torch.device) -> Callable[..., tuple[torch.Tensor, ...]] | None:
+    """FastVideo's fused VSA2 forward (``torch.ops.vsa2_train.forward``) for ``device``, or None when unavailable.
+
+    The module is loaded once per process under the name ``vsa2_train``, as FastVideo loads it, and its extension is
+    built here rather than in the first forward, so a toolchain or architecture problem falls back to the portable
+    path instead of failing a request.
+    """
+    capability = current_omni_platform.get_device_capability(device.index) if device.type == "cuda" else None
+    if capability is None or tuple(capability) not in VSA2_TRAIN_CAPABILITIES:
+        return None
+    module = sys.modules.get("vsa2_train")
+    try:
+        if module is None:
+            root = os.environ.get(VSA2_TRAIN_DIR_ENV)
+            if root:
+                spec = importlib.util.spec_from_file_location("vsa2_train", os.path.join(root, "vsa2_train.py"))
+                if spec is None or spec.loader is None:
+                    raise ImportError(f"{VSA2_TRAIN_DIR_ENV}={root} holds no vsa2_train.py")
+                module = importlib.util.module_from_spec(spec)
+                sys.modules["vsa2_train"] = module
+                try:
+                    spec.loader.exec_module(module)
+                except BaseException:
+                    del sys.modules["vsa2_train"]
+                    raise
+            else:
+                module = importlib.import_module("vsa2_train")
+        module._module()
+    except Exception as exc:
+        logger.warning_once("FastVideo vsa2_train kernels are unavailable (%s); VSA2 runs its portable path.", exc)
+        return None
+    return torch.ops.vsa2_train.forward
+
+
+def vsa2_attention_fused(
+    fused_forward: Callable[..., tuple[torch.Tensor, ...]],
+    query_video: torch.Tensor,
+    key_video: torch.Tensor,
+    value_video: torch.Tensor,
+    gate_video: torch.Tensor,
+    query_prefix: torch.Tensor,
+    key_prefix: torch.Tensor,
+    value_prefix: torch.Tensor,
+    *,
+    video_grid: tuple[int, int, int],
+    sparsity: float,
+    first_time_tile: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``vsa2_attention`` on FastVideo's fused kernels (router, both branches and the gated merge in one call).
+
+    The kernels read heads-first BF16 tensors in their own layout, with zero padding rows and a zero gate on the
+    prefix rows; the tensors are scattered into it and the output gathered back.
+    """
+    if not 0.0 <= sparsity < 1.0:
+        raise ValueError(f"VSA2 sparsity must be in [0, 1), got {sparsity}")
+    prefix_len = int(query_prefix.shape[1])
+    geometry = vsa2_geometry(prefix_len, tuple(video_grid), first_time_tile, query_video.device)
+    total_rows = geometry.blocks * VSA2_BLOCK_ROWS
+    query, key, value, gate = (
+        _tile(torch.cat([prefix, video], dim=1).to(torch.bfloat16), geometry.fused_rows, total_rows)
+        .transpose(1, 2)
+        .contiguous()
+        for prefix, video in (
+            (query_prefix, query_video),
+            (key_prefix, key_video),
+            (value_prefix, value_video),
+            (torch.zeros_like(query_prefix), gate_video),
+        )
+    )
+    num_t, num_h, num_w = video_grid
+    output = fused_forward(
+        query, key, value, gate, num_t, num_h, num_w, prefix_len, vsa2_topk(sparsity, geometry.video_blocks)
+    )[0].transpose(1, 2)
+    output = output[:, geometry.fused_rows].to(query_video.dtype)
+    return output[:, prefix_len:], output[:, :prefix_len]

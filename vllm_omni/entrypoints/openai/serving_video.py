@@ -248,7 +248,12 @@ class OmniOpenAIServingVideo:
         od_config = self._resolve_diffusion_od_config()
         model_class_name = None if od_config is None else getattr(od_config, "model_class_name", None)
         try:
-            return get_video_generation_defaults(model_class_name, request.extra_params)
+            return get_video_generation_defaults(
+                model_class_name,
+                request.extra_params,
+                model=None if od_config is None else od_config.model,
+                revision=None if od_config is None else od_config.revision,
+            )
         except (TypeError, ValueError) as exc:
             raise HTTPException(
                 status_code=HTTPStatus.BAD_REQUEST.value,

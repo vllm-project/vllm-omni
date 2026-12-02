@@ -9,10 +9,12 @@ attention. The PAN 2 pipeline switches to the student path when that file is pre
 validates it against FastVideo's contract (``fastvideo/configs/pipelines/pan2.py``), refusing any value this
 implementation does not run, and holds the sampler's arithmetic.
 
-The sampler is FastVideo's ``PAN2PDDDenoisingStage``: the fp32 state starts at the first node's noise level; each of
-the eight forwards fuses its block of four heads into their integration-weighted mean velocity (``MiniMaxH3PDDOutput``,
-shared with FastH3 Omni, whose grid is the same) and advances the state by the block's total sigma increment, without
-guidance. The attention is VSA2 at sparsity 0.9 on 128-token tiles (``vllm_omni/diffusion/attention/ops/vsa2.py``).
+The sampler is FastVideo's ``PAN2PDDDenoisingStage``: the fp32 state starts at the first node's noise level; each
+forward fuses its block of heads into their integration-weighted mean velocity (``MiniMaxH3PDDOutput``, shared with
+FastH3 Omni, whose grid is the same) and advances the state by the block's total sigma increment, without guidance.
+The trained partition is eight blocks of four intervals; a request may ask for 1 to 32 forwards, which run on
+FastVideo's balanced partition of the same grid (``pdd_partition``), as FastVideo's validation samples other step
+counts. The attention is VSA2 at sparsity 0.9 on 128-token tiles (``vllm_omni/diffusion/attention/ops/vsa2.py``).
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ from vllm_omni.diffusion.models.minimax_h3.pdd import (
     PDD_STEPS,
     pdd_block_increment,
     pdd_node_sigmas,
+    pdd_partition,
 )
 
 FASTPAN2_INFERENCE_FILE = "fastvideo_inference.json"
@@ -94,21 +97,26 @@ class FastPAN2Contract:
         """The fp32 noise level of the first fused-block boundary, which scales the initial noise."""
         return float(pdd_node_sigmas(self.shift)[0].float())
 
-    def timestep(self, step: int) -> float:
-        """The fp32 transformer timestep of fused block ``step``.
+    def partition(self, num_steps: int | None) -> tuple[int, ...]:
+        """Fine-grid nodes of a ``num_steps``-forward run; ``None`` is the trained eight-block partition."""
+        return PDD_INDICES if num_steps is None else pdd_partition(num_steps)
+
+    def timestep(self, partition: tuple[int, ...], step: int) -> float:
+        """The fp32 transformer timestep of block ``step`` of ``partition``.
 
         FastVideo's ``pan2_pdd_transformer_timestep``, step for step: the start node's base time goes through the
         training method's ``u * 1000`` clock and back before the shift, and the shifted sigma is scaled by 1000 in
         float64 and rounded to fp32 once.
         """
-        base = torch.linspace(PDD_MAX_T, 0.0, PDD_STEPS + 1, dtype=torch.float64)[PDD_INDICES[step]]
+        base = torch.linspace(PDD_MAX_T, 0.0, PDD_STEPS + 1, dtype=torch.float64)[partition[step]]
         unit = (base * 1000 / 1000).clamp(0.0, PDD_MAX_T)
         sigma = self.shift * unit * PDD_MAX_T / (unit * (self.shift - 1.0) + PDD_MAX_T)
         return float((sigma * 1000).float())
 
-    def increment(self, step: int) -> float:
-        """The fp32 sigma increment fused block ``step`` advances the state by."""
-        return float(torch.tensor(pdd_block_increment(self.shift, step), dtype=torch.float64).float())
+    def increment(self, partition: tuple[int, ...], step: int) -> float:
+        """The fp32 sigma increment block ``step`` of ``partition`` advances the state by."""
+        start, end = partition[step : step + 2]
+        return float(torch.tensor(pdd_block_increment(self.shift, start, end), dtype=torch.float64).float())
 
 
 def _is_real(value: Any) -> bool:

@@ -9,15 +9,17 @@ import pytest
 import torch
 
 from vllm_omni.diffusion.attention.ops.vsa2 import VSA2_BLOCK_ROWS, vsa2_geometry, vsa2_topk
-from vllm_omni.diffusion.models.minimax_h3.pdd import MiniMaxH3PDDOutput
+from vllm_omni.diffusion.data import AttentionConfig
+from vllm_omni.diffusion.models.minimax_h3.pdd import PDD_INDICES, MiniMaxH3PDDOutput, pdd_partition
 from vllm_omni.diffusion.models.pan2.fastpan2 import (
     FASTPAN2_STEPS,
     load_fastpan2_contract,
     parse_fastpan2_contract,
 )
-from vllm_omni.diffusion.models.pan2.pipeline_pan2 import _check_pan2_request
+from vllm_omni.diffusion.models.pan2.pipeline_pan2 import _check_pan2_request, _select_fastpan2_attention
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.model_extras.registry import get_video_generation_defaults
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -119,10 +121,10 @@ def test_widened_head_without_contract_is_refused(tmp_path):
         load_fastpan2_contract(str(tmp_path), None)
 
 
-def _fastvideo_plan(shift):
-    """FastVideo's ``build_pdd_sampling_plan`` and ``pan2_pdd_transformer_timestep`` for one video schedule."""
+def _fastvideo_plan(shift, num_steps=8):
+    """FastVideo's ``pdd_student_step_indices``, ``build_pdd_sampling_plan`` and ``pan2_pdd_transformer_timestep``."""
     grid = torch.linspace(0.999, 0.0, 33, dtype=torch.float64).clamp(max=0.999)
-    indices = torch.tensor([0, 4, 8, 12, 16, 20, 24, 28, 32])
+    indices = torch.arange(num_steps + 1) * 32 // num_steps
 
     def sigma(base):
         """The shifted noise level of base-clock time ``base``."""
@@ -132,20 +134,49 @@ def _fastvideo_plan(shift):
     weights = shift * 0.999**2 * (end - start) / ((0.999 + (shift - 1.0) * start) * (0.999 + (shift - 1.0) * end))
     node_sigmas = sigma(grid[indices])
     timesteps, increments = [], []
-    for step in range(8):
+    for step in range(num_steps):
         unit = (grid[indices[step] : indices[step] + 1] * 1000 / 1000).clamp(0.0, 0.999)
         timesteps.append((sigma(unit) * 1000).to(torch.float32))
         increments.append(weights[indices[step] : indices[step + 1]].sum().to(torch.float32))
-    return node_sigmas[:1].to(torch.float32), torch.cat(timesteps), torch.stack(increments), weights
+    return node_sigmas[:1].to(torch.float32), torch.cat(timesteps), torch.stack(increments), weights, indices
 
 
-def test_sampler_arithmetic_matches_fastvideo_bit_for_bit():
-    """Initial sigma, timesteps and block increments equal FastVideo's fp32 values exactly."""
+@pytest.mark.parametrize("num_steps", [None, 1, 3, 4, 8, 16, 32])
+def test_sampler_arithmetic_matches_fastvideo_bit_for_bit(num_steps):
+    """Partition, initial sigma, timesteps and block increments equal FastVideo's fp32 values exactly."""
     contract = _parse(RELEASED_CONTRACT)
-    initial, timesteps, increments, _ = _fastvideo_plan(9.0)
+    steps = FASTPAN2_STEPS if num_steps is None else num_steps
+    initial, timesteps, increments, _, indices = _fastvideo_plan(9.0, steps)
+    partition = contract.partition(num_steps)
+    assert partition == tuple(indices.tolist())
     assert contract.initial_sigma == initial.item()
-    assert [contract.timestep(step) for step in range(FASTPAN2_STEPS)] == timesteps.tolist()
-    assert [contract.increment(step) for step in range(FASTPAN2_STEPS)] == increments.tolist()
+    assert [contract.timestep(partition, step) for step in range(steps)] == timesteps.tolist()
+    assert [contract.increment(partition, step) for step in range(steps)] == increments.tolist()
+
+
+def test_eight_steps_are_the_trained_partition():
+    """Eight requested steps reproduce the checkpoint's trained partition, so they keep the cached head weights."""
+    assert pdd_partition(8) == PDD_INDICES
+    with pytest.raises(ValueError, match="1 to 32"):
+        pdd_partition(33)
+
+
+@pytest.mark.parametrize("num_steps,step", [(16, 5), (5, 2), (32, 31)])
+def test_bf16_pdd_head_fuses_other_partitions_like_fastvideo(num_steps, step):
+    """A non-trained partition fuses its block of heads like FastVideo's PDDReplicatedLinear."""
+    torch.manual_seed(step)
+    head = MiniMaxH3PDDOutput(16, 6, shift=9.0, params_dtype=torch.bfloat16)
+    with torch.no_grad():
+        head.weight.normal_()
+        head.bias.normal_()
+    _, _, _, weights, indices = _fastvideo_plan(9.0, num_steps)
+    start, end = int(indices[step]), int(indices[step + 1])
+    normalized = (weights[start:end] / weights[start:end].sum()).to(torch.float32)
+    fused_weight = torch.einsum("n,n...->...", normalized, head.weight.unflatten(0, (32, 6))[start:end].float())
+    fused_bias = torch.einsum("n,n...->...", normalized, head.bias.unflatten(0, (32, 6))[start:end].float())
+    x = torch.randn(3, 16, dtype=torch.bfloat16)
+    expected = torch.nn.functional.linear(x, fused_weight.bfloat16(), fused_bias.bfloat16())
+    torch.testing.assert_close(head(x, step, tuple(indices.tolist())), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("step", range(8))
@@ -167,11 +198,14 @@ def test_bf16_pdd_head_fuses_like_fastvideo(step):
 
 
 def test_student_requests_must_keep_the_distilled_sampler():
-    """Requests may not change the guidance, negative prompt or shift of the student; the step count is ignored."""
+    """Requests may run 1 to 32 forwards but may not change the guidance, negative prompt or shift of the student."""
     contract = _parse(RELEASED_CONTRACT)
     _check_pan2_request(OmniDiffusionSamplingParams(), {"prompt": "x"}, 32, contract)
-    _check_pan2_request(OmniDiffusionSamplingParams(num_inference_steps=50), {"prompt": "x"}, 32, contract)
+    for steps in (1, 4, 16, 32):
+        _check_pan2_request(OmniDiffusionSamplingParams(num_inference_steps=steps), {"prompt": "x"}, 32, contract)
     for params, prompt, match in (
+        (OmniDiffusionSamplingParams(num_inference_steps=50), {"prompt": "x"}, "1 to 32"),
+        (OmniDiffusionSamplingParams(num_inference_steps=0), {"prompt": "x"}, "1 to 32"),
         (OmniDiffusionSamplingParams(guidance_scale=2.5, guidance_scale_provided=True), {"prompt": "x"}, "guidance"),
         (OmniDiffusionSamplingParams(), {"prompt": "x", "negative_prompt": "y"}, "negative prompt"),
         (OmniDiffusionSamplingParams(extra_args={"flow_shift": 5.0}), {"prompt": "x"}, "flow shift"),
@@ -223,3 +257,37 @@ def test_topk_matches_fastvideo_compute_topk():
     assert vsa2_topk(0.9, 240) == 24
     assert vsa2_topk(0.9, 5) == 1
     assert vsa2_topk(0.0, 7) == 7
+
+
+def test_serving_defaults_follow_the_checkpoint(tmp_path):
+    """A FastPAN2 checkpoint gets 8 unguided steps as serving and example defaults; PAN 2 keeps 50 at CFG 2.5."""
+    teacher, student = tmp_path / "teacher", tmp_path / "student"
+    teacher.mkdir()
+    student.mkdir()
+    _write_checkpoint(teacher)
+    _write_checkpoint(student, contract=RELEASED_CONTRACT, pdd_steps=32)
+    for model, steps, guidance in ((None, 50, 2.5), (str(teacher), 50, 2.5), (str(student), 8, 1.0)):
+        defaults = get_video_generation_defaults("PAN2ModularPipeline", None, model=model)
+        assert (defaults.num_inference_steps, defaults.guidance_scale) == (steps, guidance)
+
+
+@pytest.mark.parametrize(
+    "configured,expected",
+    [
+        ({}, "FASTVIDEO_VSA"),
+        ({"default": {"backend": "FLASH_ATTN"}}, None),
+        ({"per_role": {"self": {"backend": "TORCH_SDPA"}}}, None),
+    ],
+)
+def test_student_selects_vsa2_unless_the_server_chose(configured, expected):
+    """The joint attention gets FASTVIDEO_VSA only when no backend was configured for it."""
+
+    class Config:
+        """The attribute of OmniDiffusionConfig the selection reads."""
+
+        diffusion_attention_config = AttentionConfig(**configured)
+
+    config = Config()
+    _select_fastpan2_attention(config)
+    selected = config.diffusion_attention_config.per_role.get("pan2.joint")
+    assert (selected.backend if selected is not None else None) == expected

@@ -8,7 +8,14 @@ import pytest
 import torch
 
 from tests.helpers.mark import hardware_marks
-from vllm_omni.diffusion.attention.ops.vsa2 import vsa2_attention, vsa2_geometry, vsa2_router_scores, vsa2_select
+from vllm_omni.diffusion.attention.ops.vsa2 import (
+    load_fused_vsa2,
+    vsa2_attention,
+    vsa2_attention_fused,
+    vsa2_geometry,
+    vsa2_router_scores,
+    vsa2_select,
+)
 
 pytestmark = [
     pytest.mark.core_model,
@@ -140,3 +147,24 @@ def test_vsa2_router_chunks_do_not_change_scores(monkeypatch):
     whole = vsa2_router_scores(q, k, geometry, SCALE)
     monkeypatch.setattr(vsa2, "ROUTER_CHUNK_ELEMENTS", 2 * 16 * geometry.live_windows.numel())
     torch.testing.assert_close(vsa2_router_scores(q, k, geometry, SCALE), whole, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("first_time_tile", [True, False])
+def test_fused_vsa2_matches_portable_path(first_time_tile):
+    """FastVideo's fused kernels, when present (FASTVIDEO_VSA2_TRAIN_DIR on sm_100a / sm_103a), match the portable path.
+
+    Elementwise, a pair picked differently at the top-K threshold may move a few rows, so the bound is relative L2.
+    """
+    fused_forward = load_fused_vsa2(torch.device("cuda", torch.accelerator.current_device_index()))
+    if fused_forward is None:
+        pytest.skip("FastVideo vsa2_train kernels are not available")
+    torch.manual_seed(2)
+    grid, text_len = (9, 22, 39), 300
+    q, k, v = (torch.randn(1, text_len + math.prod(grid), 2, 128, device="cuda").bfloat16() for _ in range(3))
+    gate = torch.randn(1, math.prod(grid), 2, 128, device="cuda").bfloat16()
+    args = (q[:, text_len:], k[:, text_len:], v[:, text_len:], gate, q[:, :text_len], k[:, :text_len], v[:, :text_len])
+    options = dict(video_grid=grid, sparsity=0.9, first_time_tile=first_time_tile)
+    fused = vsa2_attention_fused(fused_forward, *args, **options)
+    portable = vsa2_attention(*args, **options, softmax_scale=SCALE, provider="triton")
+    for got, expected in zip(fused, portable, strict=True):
+        assert ((got.float() - expected.float()).norm() / expected.float().norm()).item() < 5e-2

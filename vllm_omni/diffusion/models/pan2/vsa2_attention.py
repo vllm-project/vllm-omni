@@ -8,6 +8,10 @@ for the rank's heads; without it, the video rows and then the text rows. Either 
 latent grid and the trained VSA settings (``PAN2VSA2Layout``) and the compression gate of the video rows in its
 metadata. VSA2 treats the text as its dense prefix (``vllm_omni/diffusion/attention/ops/vsa2.py``); padding rows come
 back as zeros.
+
+The ``auto`` provider runs FastVideo's fused ``vsa2_train`` kernels when ``load_fused_vsa2`` finds them, and the
+portable torch router with the shared block-sparse providers otherwise; ``fastvideo`` requires the fused kernels, and
+``triton``, ``cudnn`` or ``flashinfer`` force the portable path with that fine-branch provider.
 """
 
 from __future__ import annotations
@@ -16,11 +20,19 @@ import math
 from dataclasses import dataclass
 
 import torch
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.backends.fastvideo_vsa import FastVideoVSAImpl, _get_gate_compress
 from vllm_omni.diffusion.attention.ops.block_sparse import resolve_block_sparse_provider
-from vllm_omni.diffusion.attention.ops.vsa2 import VSA2_BLOCK_ROWS, vsa2_attention
+from vllm_omni.diffusion.attention.ops.vsa2 import (
+    VSA2_BLOCK_ROWS,
+    load_fused_vsa2,
+    vsa2_attention,
+    vsa2_attention_fused,
+)
+
+logger = init_logger(__name__)
 
 PAN2_VSA2_LAYOUT = "pan2_vsa2_layout"
 
@@ -59,9 +71,32 @@ class PAN2VSA2Impl(FastVideoVSAImpl):
                 f"FastPAN2 VSA2 layout ({num_video} video + {text_len} text rows) does not fit query "
                 f"{tuple(query.shape)} and gate {tuple(gate.shape)}"
             )
+        fused_forward = load_fused_vsa2(query.device) if self.provider in ("auto", "fastvideo") else None
+        if fused_forward is None and self.provider == "fastvideo":
+            raise RuntimeError(
+                "FastPAN2's FASTVIDEO_VSA provider 'fastvideo' needs FastVideo's vsa2_train kernels on an sm_100a / "
+                "sm_103a GPU; set FASTVIDEO_VSA2_TRAIN_DIR, or use provider 'auto' or 'triton'."
+            )
+        if fused_forward is not None:
+            logger.info_once("FastPAN2 VSA2 provider: FastVideo vsa2_train fused kernels")
+            video_out, text_out = vsa2_attention_fused(
+                fused_forward,
+                query[:, :num_video],
+                key[:, :num_video],
+                value[:, :num_video],
+                gate[:, :num_video],
+                query[:, -text_len:],
+                key[:, -text_len:],
+                value[:, -text_len:],
+                video_grid=layout.video_grid,
+                sparsity=layout.sparsity,
+                first_time_tile=layout.first_time_tile,
+            )
+            return self._assemble(query, video_out, text_out, num_video, text_len)
         provider = resolve_block_sparse_provider(
             self.provider, self.precision, query.device, query.dtype, self.head_size, block_size=VSA2_BLOCK_ROWS
         )
+        logger.info_once("FastPAN2 VSA2 provider: portable router with block-sparse provider %s", provider)
         video_out, text_out = vsa2_attention(
             query[:, :num_video],
             key[:, :num_video],
@@ -77,6 +112,13 @@ class PAN2VSA2Impl(FastVideoVSAImpl):
             provider=provider,
             precision=self.precision,
         )
+        return self._assemble(query, video_out, text_out, num_video, text_len)
+
+    @staticmethod
+    def _assemble(
+        query: torch.Tensor, video_out: torch.Tensor, text_out: torch.Tensor, num_video: int, text_len: int
+    ) -> torch.Tensor:
+        """The call's output rows: video, zero padding rows if any, then text."""
         if query.shape[1] == num_video + text_len:
             return torch.cat([video_out, text_out], dim=1)
         output = query.new_zeros(query.shape)

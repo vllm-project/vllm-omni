@@ -24,15 +24,16 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
 from vllm_omni.diffusion.cache.cachedit import CacheDiTBackend, CacheDiTRequestSpec, RequestScopedCacheDiTRuntime
-from vllm_omni.diffusion.data import DiffusionCacheConfig, DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import AttentionSpec, DiffusionCacheConfig, DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.model_loader.hub_prefetch import from_pretrained_with_prefetch, prefetch_subfolders
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
+from vllm_omni.diffusion.models.minimax_h3.pdd import PDD_STEPS
 from vllm_omni.diffusion.models.pan2.fastpan2 import FASTPAN2_STEPS, FastPAN2Contract, load_fastpan2_contract
-from vllm_omni.diffusion.models.pan2.pan2_transformer import PAN2Transformer3DModel
+from vllm_omni.diffusion.models.pan2.pan2_transformer import PAN2_JOINT_ATTENTION_ROLE, PAN2Transformer3DModel
 from vllm_omni.diffusion.models.pan2.vsa2_attention import PAN2VSA2Impl
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin, _is_rank_zero
 from vllm_omni.diffusion.offloader.offload_plan import OffloadPlan
@@ -458,11 +459,17 @@ def _resolve_pan2_num_outputs(sampling_params: OmniDiffusionSamplingParams) -> i
 def _check_fastpan2_request(
     sampling_params: OmniDiffusionSamplingParams, prompt: OmniPromptType, fastpan2: FastPAN2Contract
 ) -> None:
-    """Reject sampler settings a FastPAN2 student was not distilled for: it runs eight unguided forwards.
+    """Reject sampler settings a FastPAN2 student cannot run: it samples 1 to 32 unguided forwards.
 
-    ``num_inference_steps`` is not checked: the serving layer fills in PAN 2's step default before the request
-    reaches the pipeline, so the student ignores it and always runs its eight trained forwards.
+    Eight forwards (the default) run the trained partition; other counts run FastVideo's balanced partition of the
+    same 32-interval grid.
     """
+    steps = sampling_params.num_inference_steps
+    if steps is not None and (isinstance(steps, bool) or not isinstance(steps, int) or not 1 <= steps <= PDD_STEPS):
+        raise OmniClientError(
+            f"FastPAN2 runs 1 to {PDD_STEPS} transformer forwards ({FASTPAN2_STEPS} by default); "
+            f"got num_inference_steps={steps!r}."
+        )
     if sampling_params.guidance_scale_provided and sampling_params.guidance_scale != 1.0:
         raise OmniClientError(
             f"FastPAN2 samples without classifier-free guidance; got guidance_scale={sampling_params.guidance_scale}. "
@@ -516,6 +523,18 @@ def _check_pan2_request(
         _check_fastpan2_request(sampling_params, prompt, fastpan2)
 
 
+def _select_fastpan2_attention(od_config: OmniDiffusionConfig) -> None:
+    """Run the student's joint attention on ``FASTVIDEO_VSA`` (VSA2) unless the server configured that role itself.
+
+    A configured backend, for the role, its ``self`` category or the default, is kept; if it is not
+    ``FASTVIDEO_VSA``, ``_check_fastpan2_deployment`` refuses it. The text refiner keeps its own resolution.
+    """
+    attention_config = od_config.diffusion_attention_config
+    spec, _ = attention_config.resolve_with_source(PAN2_JOINT_ATTENTION_ROLE, "self")
+    if spec is None:
+        attention_config.per_role[PAN2_JOINT_ATTENTION_ROLE] = AttentionSpec(backend="FASTVIDEO_VSA")
+
+
 def _check_fastpan2_deployment(od_config: OmniDiffusionConfig, transformer: PAN2Transformer3DModel) -> None:
     """Refuse server settings the FastPAN2 student cannot run under, before any request reaches it."""
     if not current_omni_platform.is_cuda():
@@ -529,7 +548,8 @@ def _check_fastpan2_deployment(od_config: OmniDiffusionConfig, transformer: PAN2
     if not all(isinstance(block.attn.attn.attention, PAN2VSA2Impl) for block in transformer.transformer_blocks):
         raise ValueError(
             "FastPAN2 was distilled for VSA2 sparse attention at 90% sparsity; any other backend would run it as dense "
-            "attention. Serve it with --diffusion-attention-backend FASTVIDEO_VSA."
+            "attention. FastPAN2 selects FASTVIDEO_VSA by itself: drop the attention backend override, or set it to "
+            "FASTVIDEO_VSA."
         )
     if any(block.attn.attn.attention.precision != "bf16" for block in transformer.transformer_blocks):
         raise ValueError("FastPAN2's VSA2 attention runs in bf16; serve it without the FASTVIDEO_VSA sage precision.")
@@ -612,6 +632,8 @@ class PAN2Pipeline(
                 f"this server sets {self.default_flow_shift:g}."
             )
 
+        if self.fastpan2 is not None:
+            _select_fastpan2_attention(od_config)
         transformer_kwargs = get_transformer_config_kwargs(od_config.tf_model_config, PAN2Transformer3DModel)
         self.transformer = PAN2Transformer3DModel(
             od_config=od_config,
@@ -820,12 +842,6 @@ class PAN2Pipeline(
         )
         if self.fastpan2 is not None:
             num_inference_steps, guidance_scale = FASTPAN2_STEPS, 1.0
-            if sampling_params.num_inference_steps not in (None, FASTPAN2_STEPS) and not req.is_dummy_run():
-                logger.warning_once(
-                    "FastPAN2 always runs its %d trained forwards; num_inference_steps=%s is ignored.",
-                    FASTPAN2_STEPS,
-                    sampling_params.num_inference_steps,
-                )
         num_steps = sampling_params.num_inference_steps or num_inference_steps
         if sampling_params.guidance_scale_provided:
             guidance_scale = sampling_params.guidance_scale
@@ -879,7 +895,7 @@ class PAN2Pipeline(
         condition_latents = self.prepare_condition_latents(latents, image, height, width).to(dtype)
 
         if self.fastpan2 is not None:
-            latents = self._denoise_fastpan2(latents, condition_latents, prompt_embeds, dtype)
+            latents = self._denoise_fastpan2(latents, condition_latents, prompt_embeds, dtype, num_steps)
         else:
             latents = self._denoise(
                 latents,
@@ -914,20 +930,23 @@ class PAN2Pipeline(
         condition_latents: torch.Tensor,
         prompt_embeds: torch.Tensor,
         dtype: torch.dtype,
+        num_steps: int,
     ) -> torch.Tensor:
-        """FastPAN2's sampler, FastVideo's ``PAN2PDDDenoisingStage``: eight unguided forwards on the PDD grid.
+        """FastPAN2's sampler, FastVideo's ``PAN2PDDDenoisingStage``: ``num_steps`` unguided forwards on the PDD grid.
 
         The fp32 state starts as the noise scaled to the first node's sigma. Each forward fuses its block's heads into
-        their weighted mean velocity, and the state advances by the block's total sigma increment.
+        their weighted mean velocity, and the state advances by the block's total sigma increment. Eight steps run the
+        trained partition; other counts run FastVideo's balanced partition of the grid.
         """
         fastpan2 = self.fastpan2
         assert fastpan2 is not None
+        partition = fastpan2.partition(num_steps)
         state = latents * fastpan2.initial_sigma
-        self._num_timesteps = FASTPAN2_STEPS
-        with self._resident_dit_layers_on_device(), self.progress_bar(total=FASTPAN2_STEPS) as pbar:
-            for step in range(FASTPAN2_STEPS):
+        self._num_timesteps = num_steps
+        with self._resident_dit_layers_on_device(), self.progress_bar(total=num_steps) as pbar:
+            for step in range(num_steps):
                 timestep = torch.full(
-                    (state.shape[0],), fastpan2.timestep(step), device=state.device, dtype=torch.float32
+                    (state.shape[0],), fastpan2.timestep(partition, step), device=state.device, dtype=torch.float32
                 )
                 self._current_timestep = timestep[0]
                 velocity = self.transformer(
@@ -935,8 +954,9 @@ class PAN2Pipeline(
                     timestep=timestep,
                     encoder_hidden_states=prompt_embeds,
                     pdd_step=step,
+                    pdd_partition=partition,
                 )
-                state = state + velocity.float() * fastpan2.increment(step)
+                state = state + velocity.float() * fastpan2.increment(partition, step)
                 pbar.update()
         return state
 

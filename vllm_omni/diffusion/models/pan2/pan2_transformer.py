@@ -49,6 +49,8 @@ if TYPE_CHECKING:
 # overhead dominates. Override with VLLM_OMNI_FUSED_QK_NORM_ROPE_MIN_TOKENS (0 = always fuse).
 _FUSED_MIN_TOKENS = 2048
 
+PAN2_JOINT_ATTENTION_ROLE = "pan2.joint"
+
 
 class PAN2RotaryPosEmbed(nn.Module):
     """3-axis ``(t, h, w)`` rotary embedding over the video tokens, returned as half-dim cos/sin."""
@@ -227,6 +229,8 @@ class PAN2Attention(nn.Module):
             softmax_scale=1.0 / (dim_head**0.5),
             causal=False,
             num_kv_heads=self.to_qkv.num_kv_heads,
+            role=PAN2_JOINT_ATTENTION_ROLE,
+            role_category="self",
             impl_overrides={"FASTVIDEO_VSA": PAN2VSA2Impl} if vsa2 else None,
         )
 
@@ -540,8 +544,10 @@ class PAN2Transformer3DModel(nn.Module):
         timestep: torch.Tensor,
         encoder_hidden_states: torch.Tensor,
         pdd_step: int | None = None,
+        pdd_partition: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
-        """Predict the velocity of one step; a FastPAN2 student fuses the heads of fused block ``pdd_step``."""
+        """Predict the velocity of one step; a FastPAN2 student fuses the heads of block ``pdd_step`` of
+        ``pdd_partition`` (default: the trained partition)."""
         if (pdd_step is None) != (self.pdd_steps is None):
             raise ValueError("pdd_step is required by, and only by, a FastPAN2 PDD transformer")
         batch_size, _, num_frames, height, width = hidden_states.shape
@@ -598,7 +604,7 @@ class PAN2Transformer3DModel(nn.Module):
         if pdd_step is None:
             hidden_states = self.proj_out(hidden_states)
         else:
-            hidden_states = self.proj_out(hidden_states, pdd_step)
+            hidden_states = self.proj_out(hidden_states, pdd_step, pdd_partition)
 
         hidden_states = hidden_states.reshape(
             batch_size, post_patch_num_frames, post_patch_height, post_patch_width, -1, p_t, p_h, p_w

@@ -9,6 +9,8 @@ The ordinary H3 Euler update then applies the total interval increment.
 
 from __future__ import annotations
 
+import functools
+
 import torch
 from torch import nn
 
@@ -43,19 +45,34 @@ def pdd_interval_increments(shift: float) -> torch.Tensor:
     return shift * PDD_MAX_T**2 * (b - a) / ((PDD_MAX_T + (shift - 1) * a) * (PDD_MAX_T + (shift - 1) * b))
 
 
-def pdd_block_increment(shift: float, step: int) -> float:
-    """Total sigma increment of fused block ``step``: the sum of its intervals' float64 increments."""
-    _validate_pdd_step(step)
-    start, end = PDD_INDICES[step : step + 2]
+def pdd_partition(num_steps: int) -> tuple[int, ...]:
+    """Fine-grid nodes of a ``num_steps``-block runtime partition: FastVideo's ``pdd_student_step_indices``.
+
+    The balanced subset ``arange(n + 1) * 32 // n``; eight steps give the trained partition ``PDD_INDICES``.
+    """
+    if isinstance(num_steps, bool) or not isinstance(num_steps, int) or not 1 <= num_steps <= PDD_STEPS:
+        raise ValueError(f"A PDD partition needs 1 to {PDD_STEPS} steps, got {num_steps!r}")
+    return tuple(int(node) for node in torch.arange(num_steps + 1) * PDD_STEPS // num_steps)
+
+
+def pdd_block_increment(shift: float, start: int, end: int) -> float:
+    """Total sigma increment of the fine-grid block ``[start, end)``: the sum of its intervals' float64 increments."""
     return float(pdd_interval_increments(shift)[start:end].sum())
+
+
+@functools.lru_cache(maxsize=256)
+def pdd_block_weights(shift: float, start: int, end: int) -> torch.Tensor:
+    """FP32 integration weights of the heads of fine-grid block ``[start, end)``, normalized to sum to one."""
+    if not 0 <= start < end <= PDD_STEPS:
+        raise ValueError(f"A PDD block needs 0 <= start < end <= {PDD_STEPS}, got [{start}, {end})")
+    delta = pdd_interval_increments(shift)[start:end]
+    return (delta / delta.sum()).float()
 
 
 def pdd_head_weights(shift: float, step: int) -> torch.Tensor:
     """FP32 integration weights of block ``step``'s four heads, normalized to sum to one."""
     _validate_pdd_step(step)
-    start, end = PDD_INDICES[step : step + 2]
-    delta = pdd_interval_increments(shift)[start:end]
-    return (delta / delta.sum()).float()
+    return pdd_block_weights(shift, *PDD_INDICES[step : step + 2]).clone()
 
 
 class MiniMaxH3PDDOutput(nn.Module):
@@ -67,7 +84,9 @@ class MiniMaxH3PDDOutput(nn.Module):
     A head must stay intact while fusing its parameters. These small output
     projections are replicated on TP ranks, like the reference implementation.
     The step is an explicit input so interleaved requests cannot share mutable
-    fusion state. No widened per-token output tensor is materialized.
+    fusion state. No widened per-token output tensor is materialized. A
+    ``partition`` other than the trained ``PDD_INDICES`` (FastPAN2's runtime
+    step counts) fuses block ``step`` of that partition instead.
     """
 
     def __init__(
@@ -77,16 +96,22 @@ class MiniMaxH3PDDOutput(nn.Module):
         self.weight = nn.Parameter(torch.empty(PDD_STEPS * output_size, input_size, dtype=params_dtype))
         self.bias = nn.Parameter(torch.empty(PDD_STEPS * output_size, dtype=params_dtype))
         self.output_size = output_size
+        self.shift = shift
         self.register_buffer(
             "coefficients",
             torch.stack([pdd_head_weights(shift, step) for step in range(len(PDD_INDICES) - 1)]),
             persistent=False,
         )
 
-    def forward(self, x: torch.Tensor, step: int) -> torch.Tensor:
-        _validate_pdd_step(step)
-        coefficients = self.coefficients[step]
-        start, end = PDD_INDICES[step : step + 2]
+    def forward(self, x: torch.Tensor, step: int, partition: tuple[int, ...] | None = None) -> torch.Tensor:
+        """Project ``x`` with the fused heads of block ``step`` of ``partition`` (default: the trained one)."""
+        if partition is None or tuple(partition) == PDD_INDICES:
+            _validate_pdd_step(step)
+            coefficients = self.coefficients[step]
+            start, end = PDD_INDICES[step : step + 2]
+        else:
+            start, end = partition[step : step + 2]
+            coefficients = pdd_block_weights(self.shift, start, end).to(self.coefficients.device)
 
         def fuse(parameter: torch.Tensor) -> torch.Tensor:
             heads = parameter.unflatten(0, (PDD_STEPS, self.output_size))[start:end]
