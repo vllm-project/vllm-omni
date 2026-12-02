@@ -90,13 +90,15 @@ def comparison_runner(tmp_path: Path):
 @pytest.mark.parametrize(
     ("source", "models", "success"),
     [
-        ("api", "hunyuanvideo15", True),
-        ("schedule", "hunyuanvideo15", False),
-        ("webhook", "hunyuanvideo15", False),
+        ("api", "wan22-i2v", True),
+        ("schedule", "wan22-i2v", False),
+        ("webhook", "wan22-i2v", False),
         ("api", "", False),
         ("api", "npu", False),
-        ("api", "hunyuanvideo15,npu", False),
-        ("api", "hunyuanvideo15,hunyuanvideo15", False),
+        ("api", "cosmos3-t2i", False),
+        ("api", "hunyuanvideo15", False),
+        ("api", "wan22-i2v,npu", False),
+        ("api", "wan22-i2v,wan22-i2v", False),
     ],
 )
 def test_targeted_refresh_builds_image_only_for_explicit_valid_selection(
@@ -111,21 +113,21 @@ def test_targeted_refresh_builds_image_only_for_explicit_valid_selection(
         (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
         assert job["key"] == "image-build-sglang-omni"
         assert job["agents"] == {"queue": "medium_cpu_queue_premerge"}
-        assert job["commands"][-1].endswith("build_weekly_comparison.py --only-models hunyuanvideo15")
+        assert job["commands"][-1].endswith("build_weekly_comparison.py --only-models wan22-i2v")
 
 
-def test_targeted_refresh_uploads_only_hunyuan_with_built_image(comparison_runner, tmp_path):
+def test_targeted_refresh_uploads_only_wan_with_built_image(comparison_runner, tmp_path):
     digest = "sha256:" + "c" * 64
     environment = {
         "image_digest": digest,
         "sglang_omni_revision": "b" * 40,
         "installed_packages": {"sglang": {"sglang": "0.5.23"}},
     }
-    result, calls = comparison_runner({}, environment, only_models="hunyuanvideo15")
+    result, calls = comparison_runner({}, environment, only_models="wan22-i2v")
     assert result.returncode == 0, result.stderr
     assert calls == ["buildkite-agent pipeline upload"]
     (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
-    assert job["key"] == "perf-sglang-hunyuanvideo15"
+    assert job["key"] == "perf-sglang-wan22-i2v"
     assert job["depends_on"] == "image-build-sglang-omni"
     container = next(iter(job["plugins"][0].values()))["podSpec"]["containers"][0]
     assert container["resources"]["limits"]["nvidia.com/gpu"] == 1
@@ -196,8 +198,6 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
         "nightly-sglang-omni-qwen3-tts",
         "perf-sglang-qwen-image-21",
         "perf-sglang-minicpm-o",
-        "perf-sglang-cosmos3-t2i",
-        "perf-sglang-hunyuanvideo15",
         "perf-sglang-minimax-h3",
         "perf-sglang-wan22-i2v",
     }
@@ -206,8 +206,6 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
         ("nightly-sglang-omni-qwen3-tts", 2),
         ("perf-sglang-qwen-image-21", 1),
         ("perf-sglang-minicpm-o", 1),
-        ("perf-sglang-cosmos3-t2i", 2),
-        ("perf-sglang-hunyuanvideo15", 1),
         ("perf-sglang-minimax-h3", 4),
         ("perf-sglang-wan22-i2v", 1),
     ):
@@ -219,14 +217,12 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
         assert container["resources"]["limits"]["nvidia.com/gpu"] == cards
         if key in {
             "perf-sglang-qwen-image-21",
-            "perf-sglang-cosmos3-t2i",
-            "perf-sglang-hunyuanvideo15",
             "perf-sglang-minimax-h3",
             "perf-sglang-wan22-i2v",
         }:
             assert '.server_revision == "0.5.23"' in job["command"]
             assert "git -C /tmp apply" not in job["command"]
-            prompts = 3 if key in {"perf-sglang-cosmos3-t2i", "perf-sglang-minimax-h3"} else 10
+            prompts = 3 if key == "perf-sglang-minimax-h3" else 10
             assert f".completed == {prompts}" in job["command"]
         assert container["image"] == (
             "936637512419.dkr.ecr.us-west-2.amazonaws.com/"

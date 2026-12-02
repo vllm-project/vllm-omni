@@ -28,8 +28,6 @@ WEEKLY_MODEL_KEYS = {
     "qwen3-tts": "nightly-sglang-omni-qwen3-tts",
     "qwen-image-21": "perf-sglang-qwen-image-21",
     "minicpm-o": "perf-sglang-minicpm-o",
-    "cosmos3-t2i": "perf-sglang-cosmos3-t2i",
-    "hunyuanvideo15": "perf-sglang-hunyuanvideo15",
     "minimax-h3": "perf-sglang-minimax-h3",
     "wan22-i2v": "perf-sglang-wan22-i2v",
 }
@@ -335,8 +333,6 @@ def smoke_pipeline(
                 benchmark,
                 weekly_steps["nightly-sglang-omni-qwen3-tts"],
                 qwen_image_performance_job(benchmark),
-                cosmos_performance_job(benchmark),
-                video_performance_job(benchmark, "hunyuanvideo15", weekly=True),
                 video_performance_job(benchmark, "minimax-h3", weekly=True),
                 video_performance_job(benchmark, "wan22-i2v", weekly=True),
             ]

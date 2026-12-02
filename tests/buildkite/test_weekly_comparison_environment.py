@@ -85,7 +85,7 @@ def test_missing_metadata_is_distinct_from_agent_failure(producer, monkeypatch):
         producer.metadata("key")
 
 
-@pytest.mark.parametrize("only_models", [None, "hunyuanvideo15"])
+@pytest.mark.parametrize("only_models", [None, "wan22-i2v"])
 def test_retry_reuses_source_and_completed_image_before_uploading_jobs(producer, monkeypatch, tmp_path, only_models):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("BUILDKITE_BUILD_ID", "build-id")
