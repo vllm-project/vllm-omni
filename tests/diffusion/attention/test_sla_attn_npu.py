@@ -19,7 +19,7 @@ def test_fp8_sla_matches_independent_block_reference(monkeypatch, record_propert
     if not current_omni_platform.is_npu():
         pytest.skip("Ascend NPU is required")
     from tests.diffusion.attention.sla_reference import (
-        fp8_roundtrip_reference,
+        fp8_block_reference,
         linear_reference,
         sparse_reference,
     )
@@ -74,12 +74,27 @@ def test_fp8_sla_matches_independent_block_reference(monkeypatch, record_propert
     cu = torch.tensor([0, length], dtype=torch.int32, device="npu")
     metadata = AttentionMetadata(packed_padding=PackedPaddingMetadata(length, length, cu, cu))
     q_ref, k_ref, v_ref = (tensor[:, :length].transpose(1, 2).contiguous() for tensor in tensors)
-    rounded = [fp8_roundtrip_reference(tensor, block) for tensor in (q_ref, k_ref, v_ref)]
-    sparse = sparse_reference(rounded[0], rounded[1], rounded[2], mask, block, block)
+    quantized = [fp8_block_reference(tensor, block) for tensor in (q_ref, k_ref, v_ref)]
+    rounded = [item[0] for item in quantized]
+    scales = tuple(item[1] for item in quantized)
+    sparse = sparse_reference(
+        rounded[0], rounded[1], rounded[2], mask, block, block, precision="fp8", dequant_scales=scales
+    )
     linear = linear_reference(q_ref, k_ref, v_ref, weight, bias)
     expected = (sparse.to(torch.bfloat16) + linear.to(torch.bfloat16)).float()
     actual = impl.forward(q, k, v, metadata)
     assert len(kernel_outputs) == 1
+    for name, scale_name, (values, block_scales) in zip(
+        ("query", "key", "value"), ("q_dequant_scale", "k_dequant_scale", "v_dequant_scale"), quantized
+    ):
+        encoded = kernel_arguments[0][name].cpu().view(torch.float8_e4m3fn).float()
+        torch.testing.assert_close(encoded[:, :, :length], values, atol=0, rtol=0)
+        torch.testing.assert_close(
+            kernel_arguments[0][scale_name].float().cpu().reshape_as(block_scales), block_scales, atol=0, rtol=0
+        )
+    sparse_error = kernel_outputs[0] - sparse
+    record_property("fp8_sparse_reference_max_abs", sparse_error.abs().max().item())
+    record_property("fp8_sparse_reference_relative_l2", (sparse_error.norm() / sparse.norm()).item())
     torch.testing.assert_close(kernel_outputs[0], sparse, atol=0.02, rtol=0.02)
     # Execute the BF16 sparse kernel with exactly the same block map. Report
     # quantization error separately from agreement with the FP8 operands.
@@ -98,16 +113,21 @@ def test_fp8_sla_matches_independent_block_reference(monkeypatch, record_propert
     record_property(
         "fp8_reference_cosine", torch.nn.functional.cosine_similarity(valid.flatten(), expected.flatten(), dim=0).item()
     )
-    bf16_sparse = sparse_reference(q_ref, k_ref, v_ref, mask, block, block)
+    bf16_sparse = sparse_reference(q_ref, k_ref, v_ref, mask, block, block, precision="bf16")
+    bf16_error = bf16_output.float().cpu() - bf16_sparse
+    record_property("bf16_sparse_reference_max_abs", bf16_error.abs().max().item())
+    record_property("bf16_sparse_reference_relative_l2", (bf16_error.norm() / bf16_sparse.norm()).item())
     torch.testing.assert_close(bf16_output.float().cpu(), bf16_sparse, atol=0.02, rtol=0.02)
     record_property("fp8_vs_bf16_sparse_relative_l2", ((sparse - bf16_sparse).norm() / bf16_sparse.norm()).item())
     torch.testing.assert_close(valid, expected, atol=0.02, rtol=0.02)
     assert torch.count_nonzero(actual[:, length:]) == 0
     # A wrong scale on one selected head/block must be observable even with
     # the linear correction; changing every block would hide layout mistakes.
-    wrong_v = rounded[2].clone()
-    wrong_v[0, 0, (count - 1) * block :] *= 2
-    wrong = sparse_reference(rounded[0], rounded[1], wrong_v, mask, block, block)
+    wrong_scales = tuple(scale.clone() for scale in scales)
+    wrong_scales[2][0, 0, count - 1] *= 2
+    wrong = sparse_reference(
+        rounded[0], rounded[1], rounded[2], mask, block, block, precision="fp8", dequant_scales=wrong_scales
+    )
     assert not torch.allclose(valid, wrong + linear, atol=0.02, rtol=0.02)
     assert not torch.allclose(valid, sparse, atol=0.02, rtol=0.02)
 
