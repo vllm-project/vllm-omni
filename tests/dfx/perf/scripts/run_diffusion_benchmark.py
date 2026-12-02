@@ -52,7 +52,6 @@ from tests.dfx.conftest import (
     resolve_pytest_marks,
     resource_label_for_filename,
 )
-from tests.helpers.gpu_telemetry import GpuTelemetrySampler, format_summary_line
 from tests.helpers.runtime import get_open_port
 
 
@@ -778,18 +777,13 @@ def run_benchmark(
         log_fh.write(f"cmd: {' '.join(cmd)}\n\n")
         log_fh.flush()
 
-        # Sample GPU clocks / utilization / throttle reasons for the duration of
-        # the case so a perf-gate failure can be classified as node vs code.
-        with GpuTelemetrySampler() as telemetry:
-            process = subprocess.Popen(
-                cmd,
-                stdout=log_fh,
-                stderr=log_fh,
-                cwd=str(Path(__file__).parent.parent.parent.parent),
-            )
-            process.wait()
-    gpu_telemetry = telemetry.summary()
-    print(f"  {format_summary_line(gpu_telemetry)}")
+        process = subprocess.Popen(
+            cmd,
+            stdout=log_fh,
+            stderr=log_fh,
+            cwd=str(Path(__file__).parent.parent.parent.parent),
+        )
+        process.wait()
 
     with open(log_file, encoding="utf-8") as log_fh:
         print(log_fh.read(), end="")
@@ -866,7 +860,6 @@ def run_benchmark(
         "stage_durations_mean": metrics.get("stage_durations_mean"),
         "stage_durations_p50": metrics.get("stage_durations_p50"),
         "stage_durations_p99": metrics.get("stage_durations_p99"),
-        "gpu_telemetry": gpu_telemetry,
         "commit_sha": _get_branchpoint_commit_sha(),
         "branch": os.environ.get("BUILDKITE_BRANCH", ""),
         "build_id": os.environ.get("BUILDKITE_BUILD_ID", ""),
