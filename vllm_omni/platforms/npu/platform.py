@@ -69,6 +69,12 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
     dist_backend: str = "hccl"
 
     @classmethod
+    def resolve_expert_quant_config(cls, quant_config, prefix: str):
+        from vllm_omni.platforms.npu.quant.online_moe import resolve_expert_quant_config
+
+        return resolve_expert_quant_config(quant_config, prefix)
+
+    @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
         """Route short-context decoders onto the static-shape decode backend.
 

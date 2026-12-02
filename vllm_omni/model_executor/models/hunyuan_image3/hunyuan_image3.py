@@ -99,8 +99,8 @@ from vllm_omni.model_executor.models.hunyuan_image3._hunyuan_v1_vendored import 
     _is_moe,
 )
 from vllm_omni.model_executor.models.hunyuan_image3.autoencoder_kl_3d import AutoencoderKLConv3D
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.model_executor.models.hunyuan_image3.siglip2 import LightProjector, Siglip2VisionTransformer
-from vllm_omni.quantization.hunyuan_image3_moe import hunyuan_expert_quant_config
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.sample.sampler import Sampler as MRv2Sampler
@@ -1441,7 +1441,7 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
             hidden_size=config.hidden_size,
             intermediate_size=intermediate_size,
             renormalize=False,
-            quant_config=hunyuan_expert_quant_config(quant_config, f"{prefix}.experts"),
+            quant_config=current_omni_platform.resolve_expert_quant_config(quant_config, f"{prefix}.experts"),
             prefix=f"{prefix}.experts",
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,

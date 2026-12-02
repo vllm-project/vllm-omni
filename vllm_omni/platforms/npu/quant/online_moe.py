@@ -3,14 +3,9 @@
 
 from vllm.config import get_current_vllm_config
 
-from vllm_omni.platforms import current_omni_platform
 
-
-def hunyuan_expert_quant_config(quant_config, prefix):
+def resolve_expert_quant_config(quant_config, prefix):
     """Translate upstream online routed-expert specs to the Ascend method."""
-    if not current_omni_platform.is_npu():
-        return quant_config
-
     from vllm.config.quantization import QuantizationConfigArgs
     from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 

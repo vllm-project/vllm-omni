@@ -5,7 +5,6 @@ import torch
 from torch import nn
 from vllm import envs
 from vllm.logger import init_logger
-from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
@@ -21,7 +20,6 @@ class AscendOnlineMoEMethod(AscendFusedMoEMethod):
     """Load logical expert shards and hand quantized weights to the native Ascend scheme."""
 
     uses_meta_device = True
-    supports_online_expert_reload = True
 
     def __init__(self, mode, moe_config):
         if envs.VLLM_RELOAD_MODE == "direct":
@@ -57,9 +55,6 @@ class AscendOnlineMoEMethod(AscendFusedMoEMethod):
     def process_weights_after_loading(self, layer):
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
-        info = get_layerwise_info(layer)
-        if info.kernel_tensors is not None and info.load_numel < info.load_numel_total:
-            raise ValueError("Reload all local W13 and W2 shards of each updated online-quantized expert layer")
         w13, w2 = layer.w13_weight, layer.w2_weight
         experts, hidden, intermediate = w2.shape
         with torch.device(w2.device):
@@ -75,19 +70,5 @@ class AscendOnlineMoEMethod(AscendFusedMoEMethod):
                 scales[name + "_offset"].zero_()
         for name, tensor in (weights | scales).items():
             layer.register_parameter(name, nn.Parameter(tensor, requires_grad=False))
-        if self.mode == "mxfp8":
-            layer._mxfp8_transformed = False
-        previous_scales = (
-            {
-                name: getattr(layer, name)
-                for name in ("w13_weight_scale_fp32", "fused_w1_scale", "fused_w2_scale")
-                if hasattr(layer, name)
-            }
-            if self.mode == "int8"
-            else {}
-        )
         super().process_weights_after_loading(layer)
-        for name, previous in previous_scales.items():
-            previous.copy_(getattr(layer, name))
-            setattr(layer, name, previous)
         layer._already_called_process_weights_after_loading = True

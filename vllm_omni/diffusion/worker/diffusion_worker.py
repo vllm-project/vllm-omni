@@ -1203,8 +1203,7 @@ class DiffusionWorker:
         if not self._weight_update_active:
             raise RuntimeError("start_weight_update must be called before update_weights.")
         try:
-            with set_current_vllm_config(self.vllm_config):
-                engine.update_weights(update_info)
+            engine.update_weights(update_info)
         except BaseException as exc:
             from vllm_omni.lora.weight_transfer import MergedLoRAUpdateIDMismatchError
 
@@ -1229,8 +1228,7 @@ class DiffusionWorker:
         if not self._weight_update_active:
             raise RuntimeError("finish_weight_update called without a matching start_weight_update.")
         try:
-            with set_current_vllm_config(self.vllm_config):
-                engine.finish_weight_update()
+            engine.finish_weight_update()
         finally:
             self._weight_update_active = False
             self._weight_update_id = None

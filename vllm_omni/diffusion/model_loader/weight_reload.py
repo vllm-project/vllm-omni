@@ -23,22 +23,6 @@ def _uses_merged_lora_backend(od_config: OmniDiffusionConfig) -> bool:
     return backend == "omni_lora_ipc" or getattr(od_config, "lora_application", "runtime") == "merged"
 
 
-def _supports_online_expert_reload(model: nn.Module, config: object) -> bool:
-    from vllm import envs
-    from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
-
-    from vllm_omni.platforms import current_omni_platform
-
-    if not current_omni_platform.is_npu() or not isinstance(config, OnlineQuantizationConfig):
-        return False
-    if config.args.moe is None or config.args.linear is not None or config.args.targets is not None:
-        return False
-    return envs.VLLM_RELOAD_MODE == "layerwise" and any(
-        getattr(getattr(layer, "quant_method", None), "supports_online_expert_reload", False)
-        for layer in model.modules()
-    )
-
-
 def prepare_model_for_weight_reload(
     model: nn.Module,
     od_config: OmniDiffusionConfig,
@@ -53,10 +37,8 @@ def prepare_model_for_weight_reload(
         resolve_merged_lora_spec(model, stage="diffusion", require_protocol=True)
     if not getattr(model, "supports_weight_reload", False):
         raise ValueError(f"{type(model).__name__} has not enabled upstream weight reloading")
-    if od_config.quantization_config is not None and not _supports_online_expert_reload(
-        model, od_config.quantization_config
-    ):
-        raise ValueError("Diffusion weight reloading requires unquantized weights or layerwise Ascend online MoE")
+    if od_config.quantization_config is not None:
+        raise ValueError("Diffusion weight reloading currently requires unquantized weights")
     if od_config.parallel_config.use_hsdp or offload_enabled(od_config):
         raise ValueError("Diffusion weight reloading does not support HSDP or inference weight offloading")
     if od_config.cache_backend not in (None, "none"):
