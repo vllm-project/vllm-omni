@@ -17,6 +17,7 @@ import torch.nn.functional as F
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
+
 @pytest.fixture
 def ops() -> ModuleType:
     path = Path(__file__).resolve().parents[4] / "vllm_omni/diffusion/models/minimax_h3/ops/vae/npu_skip_noop_pad.py"
