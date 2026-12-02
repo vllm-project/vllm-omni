@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import threading
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
@@ -108,7 +109,7 @@ def _load_policy(config: Mapping[str, Any], model_root: str, device: torch.devic
     for path in files:
         if not path.is_file():
             raise FileNotFoundError(f"Motubrain serving bundle is missing {path}")
-    encoder_offload = config.get("encoder_offload", False)
+    encoder_offload = config.get("encoder_offload", os.environ.get("MOTUBRAIN_ENCODER_OFFLOAD") == "1")
     if type(encoder_offload) is not bool:
         raise ValueError("model_config.encoder_offload must be true or false.")
     if mxfp8 and dtype != torch.bfloat16:
@@ -139,6 +140,7 @@ def _load_policy(config: Mapping[str, Any], model_root: str, device: torch.devic
         embodiment=embodiment,
         device=device,
         encoder_device=encoder_device,
+        encoder_offload=encoder_offload,
         wan=config["wan"],
         wan_subfolder=config.get("wan_subfolder"),
         wan_config=config.get("wan_config"),
@@ -163,8 +165,6 @@ def _load_policy(config: Mapping[str, Any], model_root: str, device: torch.devic
         multistream=config.get("multistream", "off"),
         async_io=config.get("async_io", False),
     )
-    if "encoder_offload" in config:
-        args.encoder_offload = encoder_offload
     _check_native_dit_cache(args)
     # The diffusion loader sets the default device and dtype around pipeline
     # construction. Native preprocessing owns several CPU/FP32 tensors.

@@ -89,8 +89,8 @@ Astribot S1 deployment with its `astribot_s1_profile.json` and adjacent action s
 
 Set `encoder_offload: true` under `stages[0].engine_extras.model_config` to
 run Wan, DA3 and T5Gemma on CUDA and store idle encoder weights on the CPU.
-T5Gemma transfers one layer at a time. Set the option to `false` to disable
-offload, or omit it to use the native `MOTUBRAIN_ENCODER_OFFLOAD` setting.
+T5Gemma transfers one layer at a time. When the option is omitted,
+`MOTUBRAIN_ENCODER_OFFLOAD=1` enables offload. An explicit `false` disables it.
 
 When the policy bundle embeds robot profiles, select one with
 `model_config.embodiment`; otherwise supply `model_config.profile` or the
@@ -229,8 +229,8 @@ the calibrated extrinsic, synchronized camera frames and formatted instruction.
 
 The following example replays an Astribot observation saved as a NumPy archive.
 It reads the three RGB frames, the state and the extrinsic from the same capture.
-Run it in a client environment with the codec from the same vLLM-Omni checkout.
-The example checkout path on the client is `/opt/vllm-omni`.
+Run it on a client with the matching checkpoint's `sampling.json` and the codec
+from the same vLLM-Omni checkout. The client uses `/opt/vllm-omni` below.
 
 ```bash
 uv pip install numpy msgpack 'websockets>=12'
@@ -238,11 +238,17 @@ export PYTHONPATH="/opt/vllm-omni/vllm_omni/entrypoints${PYTHONPATH:+:${PYTHONPA
 ```
 
 ```python
+import json
+from pathlib import Path
 from uuid import uuid4
 
 import numpy as np
 from motubrain2_codec import pack_message, unpack_message
 from websockets.sync.client import connect
+
+sampling = json.loads(Path("/models/astribot-serving/policy/sampling.json").read_text())
+template = sampling["io_contract"]["embodiments"]["astribot_s1"]["prompt_template"]
+prompt = template.format(instruction="拿起物体。")
 
 uri = "ws://localhost:8000/v1/realtime/robot/motubrain2"
 with connect(uri, compression=None, max_size=None) as ws:
@@ -252,7 +258,7 @@ with connect(uri, compression=None, max_size=None) as ws:
         keys = (*meta["camera_sources"], "state", "camera_extrinsic")
         observation = {key: record[key] for key in keys}
     session = str(uuid4())
-    ws.send(pack_message({**observation, "prompt": "Pick up the object", "session_id": session, "seed": 42}))
+    ws.send(pack_message({**observation, "prompt": prompt, "session_id": session, "seed": 42}))
     actions = unpack_message(ws.recv())
     assert isinstance(actions, np.ndarray) and actions.dtype == np.float32
     assert actions.shape == (24, 25) and np.isfinite(actions).all()

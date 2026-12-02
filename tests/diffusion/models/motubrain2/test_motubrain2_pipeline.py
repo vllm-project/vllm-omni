@@ -125,17 +125,22 @@ def test_load_policy_selects_checkpoint(monkeypatch, tmp_path, mxfp8, files, mis
 
 
 @pytest.mark.parametrize(
-    ("options", "supported", "error"),
+    ("options", "env", "supported", "error"),
     [
-        ({}, False, None),
-        ({"encoder_offload": False}, False, None),
-        ({"encoder_offload": True}, True, None),
-        ({"encoder_offload": "false"}, True, (ValueError, "encoder_offload must be true or false")),
-        ({"encoder_offload": True, "encoder_device": "cpu"}, True, (ValueError, "requires a CUDA encoder_device")),
-        ({"encoder_offload": True}, False, (ImportError, "--encoder-offload")),
+        ({}, "0", False, None),
+        ({}, "1", True, None),
+        ({"encoder_offload": False}, "1", False, None),
+        ({"encoder_offload": True}, "0", True, None),
+        ({"encoder_offload": "false"}, "0", True, (ValueError, "encoder_offload must be true or false")),
+        ({"encoder_offload": True, "encoder_device": "cpu"}, "0", True, (ValueError, "requires a CUDA encoder_device")),
+        ({"encoder_device": "cpu"}, "1", True, (ValueError, "requires a CUDA encoder_device")),
+        ({"encoder_offload": True}, "0", False, (ImportError, "--encoder-offload")),
+        ({}, "1", False, (ImportError, "--encoder-offload")),
     ],
 )
-def test_native_encoder_offload(monkeypatch, tmp_path, options, supported, error):
+def test_native_encoder_offload(monkeypatch, tmp_path, options, env, supported, error):
+    monkeypatch.setenv("MOTUBRAIN_ENCODER_OFFLOAD", env)
+
     def add_policy_options(parser):
         if supported:
             parser.add_argument("--encoder-offload", action="store_true")
@@ -154,8 +159,7 @@ def test_native_encoder_offload(monkeypatch, tmp_path, options, supported, error
             pipeline_motubrain2._load_policy(*args)
         return
     loaded = pipeline_motubrain2._load_policy(*args)
-    missing = object()
-    assert getattr(loaded, "encoder_offload", missing) is options.get("encoder_offload", missing)
+    assert loaded.encoder_offload is options.get("encoder_offload", env == "1")
 
 
 class _RecordingPolicy:
