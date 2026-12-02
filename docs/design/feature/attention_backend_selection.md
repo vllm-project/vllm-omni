@@ -150,8 +150,9 @@ The default sparse branch is BF16. Explicit `sla.precision=fp8` uses
 block-scaled E4M3 Q/K/V and MindIE-SD quantized BlockSparseAttention, while
 retaining BF16 inputs and the existing linear correction. Missing provider
 FP8 support is an error.
-Only one square BF16 document with structural suffix padding is supported;
-padding is removed before sparse selection and linear reduction. Pure Ulysses
+Both precision modes accept one square request with BF16 Q/K/V and structural
+suffix padding; padding is removed before block selection, quantization and
+linear reduction. Pure Ulysses
 uses the shared dispatcher. Ring, AllGather-KV, reference isolation/reuse,
 and attention schedules are rejected. No dense fallback or training-specific
 token routing is introduced. See the [SLA guide](../../user_guide/diffusion/attention_backends/sla_attn.md).
