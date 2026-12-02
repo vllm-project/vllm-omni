@@ -38,8 +38,10 @@ text-to-image.
 ## Qwen-Image-2.1-Turbo (8-step distilled)
 
 `Qwen/Qwen-Image-2.1-Turbo` is the 8-step distilled variant of
-Qwen-Image-2.1 and runs through the same `QwenImage21Pipeline`. Keep these
-differences from the base checkpoint in mind:
+Qwen-Image-2.1 and runs through the same `QwenImage21Pipeline`. For offline
+generation on two RTX 3090 GPUs, see the [dual RTX 3090 recipe](./Qwen-Image-2.1-Turbo-RTX3090.md).
+
+Keep these differences from the base checkpoint in mind:
 
 - **Do not pass `num_inference_steps`.** The Turbo checkpoint's
   `model_index.json` ships a fixed `sample_sigmas` grid, which vLLM-Omni
@@ -94,7 +96,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 vllm serve Qwen/Qwen-Image-2.1-Turbo \
 
 The default communication backend remains the reference all-to-all. On a
 qualified CUDA installation, opt into symmetric-memory exchange with
-`--ulysses-a2a-permute`. This requires a working CUDA compiler/toolkit and
+`--ulysses-a2a-backend copy_engine`. This requires a working CUDA compiler/toolkit and
 NCCL 2.28 or later with symmetric-memory device support, including the wheel
 library/header layout required by the current extension builder. Missing
 requirements fail explicitly at initialization when opted in. No rank-local
@@ -272,6 +274,26 @@ Each captured graph owns its private memory pool, so dropping idle entries
 cannot leave later captures reusing a pool whose last graph was destroyed.
 Capture failures restore the caller's CUDA stream before falling back to
 eager decode, preserving output ordering across consecutive requests.
+By default, idle graph entries are dropped once their request finishes (the
+#8831 reclaim), so each request recaptures its key. Opt-in retention (#8586
+A2) keeps a finished request's graph and static buffers so the next request
+with a matching key re-adopts them and replays without paying a recapture:
+
+```bash
+vllm serve Qwen/Qwen-Image-2.1 --omni --cuda-graph-persistent-decode
+```
+
+The same control is available as `Omni(..., cuda_graph_persistent_decode=True)`
+and as `cuda_graph_persistent_decode: true` on a stage in the deployment YAML;
+the transformer's `config.json` may also set `cuda_graph_persistent_decode`,
+and an explicit CLI/stage value overrides that checkpoint default. Retention
+trades VRAM for recapture latency: every retained entry holds a full prefix
+K/V copy, bounded by the same LRU cache limit (`cuda_graph_max_decode_graphs`,
+default 8) — a cap on entries, not bytes — so workloads with many distinct
+keys (e.g. image edits with varying condition layouts) can stack gigabytes of
+retained copies. Disable with `--no-cuda-graph-persistent-decode` (the
+default) to restore the drop-idle-entries-each-request reclaim (lower peak
+prefix-copy memory, one recapture per request).
 
 ### Verification
 

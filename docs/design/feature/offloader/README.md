@@ -1,13 +1,14 @@
 # CPU Offloading
 
 This document defines the shared architecture for diffusion CPU offloading.
-The three strategies have separate user and design pages:
+The offload strategies have separate user and design pages:
 
 | Strategy | User guide | Design contract |
 | --- | --- | --- |
 | Model-level | [Guide](../../../user_guide/diffusion/offloader/module_offload.md) | [Design](module_offload.md) |
 | Layerwise | [Guide](../../../user_guide/diffusion/offloader/layerwise_offload.md) | [Design](layerwise_offload.md) |
 | Distributed layerwise | [Guide](../../../user_guide/diffusion/offloader/distributed_layerwise_offload.md) | [Design](distributed_layerwise_offload.md) |
+| Submodule (MiniMax-H3 only) | [Guide](../../../user_guide/diffusion/offloader/submodule_offload.md) | Reuses the [DLO design](distributed_layerwise_offload.md) |
 
 ## Strategy selection
 
@@ -89,6 +90,21 @@ weights are safe for AllGather, and `offload_submodules` maps a DiT submodule
 that owns its residency to its own block container. DiTs absent from the plan
 fall back to `_layerwise_offload_blocks_attrs` (including the deprecated
 singular-name compatibility path).
+
+`independently_managed_submodules` declares CPU module roots whose model-owned
+staging remains outside rank-local DLO. The resolved tensor inventory excludes
+their parameters and buffers from block transport, resident storage, and
+non-block placement. Roots must contain materialized CPU tensors, must not
+overlap, and must not share tensor objects or storage with another owner.
+They require a selected streamable DiT and cannot sit under an opaque
+on-demand component. AllGather, HSDP, and loader-owned host plans cannot own
+the same independent roots.
+
+`retain_resident_storage` lets a qualified pipeline keep resident-core device
+backing after its denoise scope ends. It defaults to false and requires
+independent CPU staging plus positive DiT residency. Parameter bindings still
+become placeholders outside the scope. Disable restores CPU bindings and
+releases the retained backing before weights can change.
 
 An undeclared DiT submodule joins the plan only when it is large enough that
 keeping it resident would defeat streaming; its block container is then found

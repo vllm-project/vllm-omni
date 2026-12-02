@@ -96,6 +96,7 @@ _OMNI_ONLY_LLM_STAGE_ENGINE_FIELDS = frozenset(
         "custom_voice_dir",
         "devices",
         "disable_autocast",
+        "dit_load_aware_config",
         "enable_broadcast_weight_load",
         "enable_multithread_weight_load",
         "env",
@@ -1001,6 +1002,7 @@ def test_typed_engine_args_match_current_registry_backend_semantics(model_type, 
     [
         ("indextts2", "indextts2.yaml"),
         ("indextts2", "indextts2_low_latency.yaml"),
+        ("indextts2_5", "indextts2_5.yaml"),
         ("yue2", "yue2.yaml"),
     ],
 )

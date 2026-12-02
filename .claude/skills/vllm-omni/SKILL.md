@@ -56,7 +56,7 @@ file together with the task reference.
 | Quantization | `quantization` |
 | Writing or running tests, CI wiring | `vllm-omni-test` |
 | Recipes under `recipes/` | `add-recipe` |
-| Self-check before opening a PR | `precheck-pr` |
+| Author checks and independent pre-submission scoring for AI-authored PRs | `precheck-pr` |
 | Reviewing a PR | `review-pr` |
 | NPU model runner upgrade | `vllm-omni-npu-model-runner-upgrade` |
 

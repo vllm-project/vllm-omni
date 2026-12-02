@@ -39,6 +39,9 @@
         },
         "1": {
           "devices": "2,3",
+          "additional_config": {
+            "vae_cudnn_benchmark": true
+          },
           "max_num_batched_tokens": 32768,
           "parallel_config": {
             "tensor_parallel_size": 1,

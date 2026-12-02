@@ -10,7 +10,7 @@ import os
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
 import torch
@@ -36,12 +36,15 @@ from vllm_omni.platforms import current_omni_platform
 from .chunked_decode import decode_h3_chunks
 from .ops import install_h3_vae_optimizations
 from .packed_tokens import minimax_h3_patchify_video_latent
+from .vae_mxfp8 import install_h3_vae_mxfp8, resolve_h3_vae_mxfp8
 from .vae_temporal import install_temporal_stream_patches
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 MINIMAX_H3_KEYFRAME_ENCODE_SEED = 42
 MINIMAX_H3_AUDIO_SAMPLE_RATE = 32000
 MINIMAX_H3_AUDIO_CHANNELS = 2
-_AUDIO_VAE_DECODER_MODULES = ("decoder", "dec_in_proj", "logs_proj")
 
 # Escape hatch back to the checkpoint's whole-video numpy preparation path.
 _VAE_ENCODE_LEGACY_PREP_ENV = "VLLM_OMNI_VAE_ENCODE_LEGACY_PREP"
@@ -236,10 +239,9 @@ def _load_audio_vae_encoder(
             vae_latent_channels=audio_config["model_config"]["vae_latent_channels"],
             sample_rate=metadata["sample_rate"],
         )
-    _remove_modules(model, _AUDIO_VAE_DECODER_MODULES)
+    _remove_modules(model, ("decoder", "dec_in_proj", "logs_proj"))
     weights_path = component_dir / str(config["source_safetensors_path"])
-    encoder_prefixes = tuple(f"{name}." for name, _ in model.named_children())
-    _load_selected_state_dict(model, weights_path, encoder_prefixes)
+    _load_selected_state_dict(model, weights_path, ("encoder.", "pre_block.", "mean_proj."))
     model.eval()
     return component_cls(model)
 
@@ -307,17 +309,20 @@ class _AudioVAEDeterminismContext(AbstractContextManager):
         return False
 
 
-class _VAEPartProxy(nn.Module):
-    """Residency proxy for one half of a split video or audio VAE.
+class _VideoVAEPartProxy(nn.Module):
+    """Residency proxy for one half of the split video VAE.
 
-    The pipeline's ``_component_on_device`` drives the selected half through
-    ``load_to_device``/``offload_to_cpu``. Routing per half keeps unused
-    decoder weights on the host during reference encoding. ``object.__setattr__``
+    The pipeline's ``_component_on_device`` drives whatever object it is
+    given through ``load_to_device``/``offload_to_cpu``. The checkpoint's
+    ViT decoder holds ~9GB of FP32 weights while the CNN encoder holds
+    ~0.7GB, and each is used by exactly one direction, so routing those
+    calls per half keeps the decoder off the device while reference videos
+    encode and the encoder off while latents decode. ``object.__setattr__``
     keeps the back-reference out of the module registry (registering the
     adapter as a submodule would recurse through ``parameters()``).
     """
 
-    def __init__(self, vae: MiniMaxH3VideoVAE | MiniMaxH3AudioVAE, part: str) -> None:
+    def __init__(self, vae: MiniMaxH3VideoVAE, part: str) -> None:
         super().__init__()
         object.__setattr__(self, "_vae", vae)
         object.__setattr__(self, "_part", part)
@@ -332,7 +337,7 @@ class _VAEPartProxy(nn.Module):
         self._vae.set_omni_component_cache(cache)
 
     @property
-    def sequential_offload_target(self) -> MiniMaxH3VideoVAE | MiniMaxH3AudioVAE:
+    def sequential_offload_target(self) -> MiniMaxH3VideoVAE:
         """The module model-level CPU offload actually hooks.
 
         ``enable_omni_model_cpu_offload`` registers the sequential hook on the
@@ -347,14 +352,15 @@ class _VAEPartProxy(nn.Module):
         return self._vae
 
 
-_VideoVAEPartProxy = _VAEPartProxy
-
-
 class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
     """Adapter around the checkpoint's native parallel-tiled video VAE."""
 
     decode_dtype: torch.dtype = torch.float16
     _pixel_transform: Callable[[torch.Tensor], torch.Tensor] | None = None
+    stack_decode_tiles: bool = True
+    # Upper bound on the tiles one stacked decoder call takes, so a one-rank
+    # decode (every tile of the grid on one rank) stays near the serial peak.
+    max_stacked_decode_tiles: int | None = 7
 
     def __init__(
         self,
@@ -364,13 +370,18 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         load_device: torch.device | None = None,
         encode_only: bool = False,
         decode_only: bool = False,
+        pin_memory: bool = True,
         trust_remote_code: bool = False,
         decoder_source: str | Mapping[str, str] | None = None,
         lightvae_decoder_path: str | None = None,
+        quantization_config: QuantizationConfig | None = None,
         allow_decoder_compile: bool = False,
+        stack_decode_tiles: bool = True,
     ) -> None:
         super().__init__()
         self._device_target = device
+        self.stack_decode_tiles = bool(stack_decode_tiles)
+        self._pin_memory = pin_memory
         self.encode_only = bool(encode_only)
         self.decode_only = bool(decode_only)
         if self.encode_only and self.decode_only:
@@ -387,6 +398,9 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         self._pixel_transform = released_decoder_pixels if decoder_path is not None else None
         if self.encode_only and decoder_path is not None:
             raise ValueError("An encode-only VAE cannot load a replacement video decoder")
+        decoder_quant = resolve_h3_vae_mxfp8(quantization_config, device)
+        if decoder_quant is not None and (self.encode_only or decoder_path is not None or lightvae_decoder_path):
+            raise ValueError("video_vae MXFP8 requires the native MiniMax H3 video decoder")
         self.config_dict = _load_component_config(component_path)
         _check_trust_remote_code(component_path, self.config_dict, trust_remote_code)
         if self.encode_only:
@@ -412,24 +426,26 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         # weights may be materialized in FP16 because reference decode casts
         # those same tensors through CUDA autocast on every tile.
         initial_device = load_device or device
-        weight_device = torch.device("cpu") if decoder_path is not None else initial_device
+        weight_device = torch.device("cpu") if decoder_path is not None or decoder_quant is not None else initial_device
         self.remote.eval().to(device=weight_device, dtype=torch.float32)
         if decoder_path is not None:
             install_nvfp4_video_decoder(self.remote.model, decoder_path)
             self.decode_dtype = torch.bfloat16
             self.remote.to(device=initial_device)
         decoder = getattr(self.remote.model, "decoder", None)
-        if decoder is not None and decoder_path is None:
+        # LiteVAE retains native transformer blocks and has a separate validation scope.
+        if decoder is not None and decoder_path is None and (device.type != "npu" or lightvae_decoder_path is None):
             install_h3_vae_optimizations(
                 decoder,
                 device=device,
             )
+        if decoder_quant is not None:
+            install_h3_vae_mxfp8(decoder, decoder_quant, device=device, load_device=initial_device)
+            self.remote.to(device=initial_device)
         install_temporal_stream_patches(self.remote.model, pixel_transform=self._pixel_transform)
         # The three decoder fast paths below are XPU-only: they were written
-        # against the XPU kernels/compile stack and validated there. CUDA keeps
-        # its own fused-operator path (install_h3_vae_optimizations above); on
-        # every other device the checkpoint's reference decoder runs unchanged
-        # and none of the switches prints or installs anything. Like
+        # against the XPU kernels/compile stack and validated there. CUDA and
+        # Ascend A5 use the installer above. Like
         # install_h3_vae_optimizations, they target the checkpoint's own
         # decoder, so a replacement (NVFP4) decoder skips them too.
         _xpu = device.type == "xpu" and decoder_path is None
@@ -444,7 +460,8 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                 logger.exception("[H3_VAE_XEFMHA] install failed; decoder attention left unchanged")
         # Env-gated (default on): the remote ViT3DDecoder defines no _repeated_blocks,
         # so regional compilation never touches it and on XPU install_h3_vae_optimizations() returns False (operator
-        # table is CUDA sm89/90/100/103 only) -> every decoder block runs unfused eager elementwise/cast/rope kernels.
+        # table is CUDA sm89/90/100/103/120 only) -> every decoder block runs unfused eager elementwise/cast/rope
+        # kernels.
         # ``allow_decoder_compile`` is the pipeline's eager/inductor decision
         # (see ``vae_compile_allowed``); the env switch cannot override a veto.
         if _xpu and allow_decoder_compile and os.environ.get("H3_VAE_COMPILE", "1") == "1" and decoder is not None:
@@ -509,18 +526,18 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             self._encoder_stager = PinnedModuleStager(
                 [self.model.encoder, self.model.quant_conv],
                 device,
-                pin_memory=True,
+                pin_memory=getattr(self, "_pin_memory", True),
             )
             self._decoder_stager = PinnedModuleStager(
                 [self.model.post_quant_conv, self.model.decoder],
                 device,
-                pin_memory=True,
+                pin_memory=getattr(self, "_pin_memory", True),
             )
             return
         self._stager = PinnedModuleStager(
             self.remote,
             device,
-            pin_memory=True,
+            pin_memory=getattr(self, "_pin_memory", True),
         )
 
     def _part_stager(self, part: str) -> PinnedModuleStager | None:
@@ -1242,8 +1259,49 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                 num_tiles,
                 self.parallel_size,
             )
-            return self._rank_local_tiling()
-        return nullcontext()
+            return self._stacked_decode_tiles(self._rank_local_tiling())
+        return self._stacked_decode_tiles(nullcontext())
+
+    @contextmanager
+    def _stacked_decode_tiles(self, tiling: AbstractContextManager) -> Iterator[None]:
+        """Decode a rank's spatial tiles in batches (the checkpoint's ``stack_tiling``).
+
+        The checkpoint stacks all of a rank's tiles into one decoder call. On
+        one VAE rank that is the whole grid (28 tiles at 720p), so the tiles
+        go through in batches of at most ``max_stacked_decode_tiles``.
+        """
+        model = self.model
+        if not self.stack_decode_tiles or not hasattr(model, "stack_tiling"):
+            with tiling:
+                yield
+            return
+        cap = self.max_stacked_decode_tiles
+        run_tile_tasks = getattr(model, "_run_tile_tasks", None)
+        bound = cap is not None and callable(run_tile_tasks)
+
+        def run_bounded(tiles, tile_indices, forward_fn, stack_tiling, cls_agg=None):
+            if not stack_tiling or cls_agg is not None or len(tile_indices) <= cap:
+                return run_tile_tasks(tiles, tile_indices, forward_fn, stack_tiling, cls_agg)
+            outputs = []
+            for start in range(0, len(tile_indices), cap):
+                outputs.extend(run_tile_tasks(tiles, tile_indices[start : start + cap], forward_fn, True))
+            return outputs
+
+        saved = model.stack_tiling
+        saved_runner = model.__dict__.get("_run_tile_tasks")
+        model.stack_tiling = True
+        if bound:
+            model._run_tile_tasks = run_bounded
+        try:
+            with tiling:
+                yield
+        finally:
+            model.stack_tiling = saved
+            if bound:
+                if saved_runner is None:
+                    del model._run_tile_tasks
+                else:
+                    model._run_tile_tasks = saved_runner
 
     @torch.inference_mode()
     def decode_latent(self, latent: torch.Tensor) -> torch.Tensor:
@@ -1373,6 +1431,7 @@ class MiniMaxH3AudioVAE(nn.Module):
         load_device: torch.device | None = None,
         encode_only: bool = False,
         decode_only: bool = False,
+        pin_memory: bool = True,
         trust_remote_code: bool = False,
     ) -> None:
         super().__init__()
@@ -1393,103 +1452,37 @@ class MiniMaxH3AudioVAE(nn.Module):
         # encoding and waveform decoding.
         initial_device = load_device or device
         self.remote.eval().to(device=initial_device, dtype=torch.float32)
-        self.model = self.remote.model
         self._stager = None
-        self._encoder_stager = None
-        self._decoder_stager = None
-        self.encoder_component = _VAEPartProxy(self, "encoder")
         if initial_device.type == "cpu" and device.type not in ("cpu", "meta"):
-            self._build_residency_stagers(device)
+            self._stager = PinnedModuleStager(
+                self.remote,
+                device,
+                pin_memory=pin_memory,
+            )
+        self.model = self.remote.model
         self.sample_rate = int(self.config_dict["sample_rate"])
 
-    def _build_residency_stagers(self, device: torch.device) -> None:
-        """Stage the same encoding children retained by the encode-only loader.
-
-        Partial adapters and checkpoints with root state retain whole staging.
-        """
-        children = dict(self.model.named_children())
-        roots = (self.remote, self.model)
-        root_state = any(list(root.parameters(recurse=False)) or list(root.buffers(recurse=False)) for root in roots)
-        if not {"encoder", "mean_proj", "decoder"}.issubset(children):
-            reason = "missing encoder, mean_proj, or decoder child"
-        elif {name for name, _ in self.remote.named_children()} != {"model"}:
-            reason = "unexpected remote child layout"
-        elif root_state:
-            reason = "parameters or buffers at the root"
-        else:
-            encoder = [module for name, module in children.items() if name not in _AUDIO_VAE_DECODER_MODULES]
-            decoder = [module for name, module in children.items() if name in _AUDIO_VAE_DECODER_MODULES]
-            # Distinct empty storages all report address zero. Still guard
-            # tensors registered in both groups, even when they have no storage.
-            storage_keys = [
-                {
-                    tensor.untyped_storage().data_ptr() or ("empty", id(tensor))
-                    for module in modules
-                    for tensor in (*module.parameters(), *module.buffers())
-                }
-                for modules in (encoder, decoder)
-            ]
-            if storage_keys[0].isdisjoint(storage_keys[1]):
-                self._encoder_stager = PinnedModuleStager(encoder, device, pin_memory=True)
-                self._decoder_stager = PinnedModuleStager(decoder, device, pin_memory=True)
-                return
-            reason = "shared storage across encoder and decoder groups"
-        logger.debug("MiniMax H3 audio VAE falling back to whole staging: %s", reason)
-        self._stager = PinnedModuleStager(self.remote, device, pin_memory=True)
-
-    def _part_stager(self, part: str) -> PinnedModuleStager | None:
-        if part == "encoder":
-            return self._encoder_stager
-        if part == "decoder":
-            return self._decoder_stager
-        raise ValueError(f"unknown audio VAE part {part!r}")
-
-    def _load_part_to_device(self, part: str) -> None:
-        stager = self._part_stager(part) or self._stager
-        if stager is not None:
-            stager.load()
-        else:
-            self.remote.to(self._device_target)
-
-    def _offload_part_to_cpu(self, part: str) -> None:
-        stager = self._part_stager(part) or self._stager
-        if stager is not None:
-            stager.offload()
-        else:
-            self.remote.to("cpu")
-            self._release_component_cache()
-
-    def _release_component_cache(self) -> None:
-        cache = getattr(self, "_omni_component_cache", None)
-        if cache is None:
-            torch.accelerator.empty_cache()
-        else:
-            cache.release_if_needed()
-
     def load_to_device(self) -> None:
-        if self._encoder_stager is not None:
-            self._encoder_stager.load()
-            self._decoder_stager.load()
-        elif self._stager is not None:
+        if self._stager is not None:
             self._stager.load()
         else:
             self.remote.to(self._device_target)
 
     def set_omni_component_cache(self, cache: BoundedAllocatorCache | None) -> None:
         self._omni_component_cache = cache
-        for stager in (self._encoder_stager, self._decoder_stager, self._stager):
-            if stager is not None:
-                stager.set_cache_retention(cache)
+        if self._stager is not None:
+            self._stager.set_cache_retention(cache)
 
     def offload_to_cpu(self) -> None:
-        if self._encoder_stager is not None:
-            self._encoder_stager.offload()
-            self._decoder_stager.offload()
-        elif self._stager is not None:
+        if self._stager is not None:
             self._stager.offload()
         else:
             self.remote.to("cpu")
-            self._release_component_cache()
+            cache = getattr(self, "_omni_component_cache", None)
+            if cache is None:
+                torch.accelerator.empty_cache()
+            else:
+                cache.release_if_needed()
 
     @torch.inference_mode()
     def encode_waveform(
@@ -1515,14 +1508,7 @@ class MiniMaxH3AudioVAE(nn.Module):
                 1,
             )
         waveform = waveform[:MINIMAX_H3_AUDIO_CHANNELS]
-        encoder = getattr(self.model, "encoder", None)
-        parameter = next(encoder.parameters(), None) if isinstance(encoder, nn.Module) else None
-        if parameter is not None:
-            device = parameter.device
-        elif self._encoder_stager is not None and self._encoder_stager.loaded:
-            device = self._encoder_stager.device
-        else:
-            device = next(self.model.parameters()).device
+        device = next(self.model.parameters()).device
         waveform = waveform.to(device)
 
         with _AudioVAEDeterminismContext():

@@ -14,10 +14,7 @@ Covers:
 
 from __future__ import annotations
 
-import ast
-import pathlib
 from types import SimpleNamespace
-from typing import Any
 
 import numpy as np
 import pytest
@@ -30,9 +27,9 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import (
     DUPLEX_WINDOW_BLOCK_SIZE,
-    MiniCPMO45DuplexSchedulerHelper,
     MiniCPMO45DuplexWindowManager,
     MiniCPMO45DuplexWorkerHelper,
+    MiniCPMO45SchedulerWindowPolicy,
     assert_uniform_position_shift,
     duplex_window_geometry,
     rotate_cached_keys,
@@ -42,27 +39,8 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import (
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import (
     PositionReanchor,
     plan_position_reanchor,
+    prepare_stage0_window,
 )
-
-repo_root = pathlib.Path(__file__).resolve().parent
-while repo_root.name and not (repo_root / "vllm_omni").is_dir():
-    repo_root = repo_root.parent
-
-
-def _extract_prepare_stage0_window():
-    p = repo_root / "vllm_omni" / "core" / "sched" / "omni_ar_scheduler.py"
-    tree = ast.parse(p.read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "_prepare_minicpmo45_stage0_window":
-            node.decorator_list = []
-            mod = ast.Module(body=[node], type_ignores=[])
-            ns: dict[str, Any] = {}
-            exec(compile(mod, str(p), "exec"), ns)
-            return ns["_prepare_minicpmo45_stage0_window"]
-    raise RuntimeError("Could not find _prepare_minicpmo45_stage0_window in omni_ar_scheduler.py")
-
-
-prepare_minicpmo45_stage0_window = _extract_prepare_stage0_window()
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -338,7 +316,7 @@ def test_scheduler_worker_end_to_end_state_agreement():
         },
     )
 
-    plan = MiniCPMO45DuplexSchedulerHelper.apply_session_window(scheduler, session, update)
+    plan = MiniCPMO45SchedulerWindowPolicy.apply_session_window(scheduler, session, update)
     assert plan is not None
     assert plan.delta == 16
     assert plan.moved_from == 32
@@ -675,7 +653,7 @@ def test_rejection_before_state_mutation():
         },
     )
 
-    result = MiniCPMO45DuplexSchedulerHelper.apply_session_window(scheduler, session, update)
+    result = MiniCPMO45SchedulerWindowPolicy.apply_session_window(scheduler, session, update)
     assert result is None
     # Verify zero state mutation: token sequences and counters are untouched!
     assert session.prompt_token_ids == [1, 2, 3, 4]
@@ -697,7 +675,7 @@ def test_non_duplex_regression():
     # Case 1: No duplex in buffer
     update1 = SimpleNamespace(prompt_token_ids=[4], model_intermediate_buffer={})
     scheduler = SimpleNamespace()
-    assert MiniCPMO45DuplexSchedulerHelper.apply_session_window(scheduler, session, update1) is None
+    assert MiniCPMO45SchedulerWindowPolicy.apply_session_window(scheduler, session, update1) is None
     assert session.num_computed_tokens == 3
 
     # Case 2: sliding_window_mode = 'off'
@@ -712,7 +690,7 @@ def test_non_duplex_regression():
             }
         },
     )
-    assert MiniCPMO45DuplexSchedulerHelper.apply_session_window(scheduler, session, update2) is None
+    assert MiniCPMO45SchedulerWindowPolicy.apply_session_window(scheduler, session, update2) is None
     assert session.num_computed_tokens == 3
 
 
@@ -743,7 +721,8 @@ def test_assert_uniform_position_shift():
         assert_uniform_position_shift(pos_1d.unsqueeze(0).unsqueeze(0), moved_from=32)
 
 
-def test_reanchor_ordinary_append_fallback_rebuild_sequence():
+@pytest.mark.parametrize("interruption", [False, True])
+def test_reanchor_ordinary_append_fallback_rebuild_sequence(interruption):
     """Reviewer @amy-why-3459 Issue 1: Sequence test: reanchor -> ordinary append -> fallback rebuild.
 
     Verifies that:
@@ -809,6 +788,7 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence():
             "duplex": {
                 "data_plane": True,
                 "seq": 2,
+                "payload": {"duplex_interruption": interruption},
                 "runtime_config": {
                     "duplex_first_append_context_tokens": prefix_tokens,
                     "duplex_window_prefix_tokens": prefix_tokens,
@@ -822,7 +802,7 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence():
         },
     )
 
-    plan = MiniCPMO45DuplexSchedulerHelper.apply_session_window(
+    plan = MiniCPMO45SchedulerWindowPolicy.apply_session_window(
         scheduler,
         session,
         update_reanchor,
@@ -837,7 +817,8 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence():
     # Verify atomic update of scheduler history and rebasing of coordinates
     assert session.num_computed_tokens == initial_computed - delta
     assert session.num_prompt_tokens == initial_computed - delta
-    assert session._minicpmo45_window_open_start == (initial_computed + len([42]) + 2) - delta
+    closure = ([997] if interruption else []) + [999, 998]
+    assert session._minicpmo45_window_open_start == (initial_computed + len([42]) + len(closure)) - delta
 
     # Worker evicts corresponding window units
     stage0_reanchor = update_reanchor.model_intermediate_buffer["duplex"]["stage0_reanchor"]
@@ -853,7 +834,7 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence():
         token_ids=list(range(unclosed_prompt_len)),
     )
     worker_state.pending_window_generated_tokens = stage0_window["completed_token_ids"]
-    worker_helper._finalize_window_unit(worker_state, closure_token_ids=[999, 998])
+    worker_helper._finalize_window_unit(worker_state, closure_token_ids=closure)
 
     # Simulate scheduler extending prompt with the update's tokens
     session.prompt_token_ids.extend(update_reanchor.prompt_token_ids)
@@ -882,7 +863,7 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence():
     )
 
     # Zero-copy policy returns None (inside window)
-    plan_ordinary = MiniCPMO45DuplexSchedulerHelper.apply_session_window(
+    plan_ordinary = MiniCPMO45SchedulerWindowPolicy.apply_session_window(
         scheduler,
         session,
         update_ordinary,
@@ -891,7 +872,7 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence():
     assert plan_ordinary is None
 
     # Fallback / ordinary prepare helper runs
-    replaced = prepare_minicpmo45_stage0_window(
+    replaced = prepare_stage0_window(
         session,
         update_ordinary,
         segment_output_ids=[43],
@@ -902,8 +883,8 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence():
 
     # Worker finalizes turn from Step 1 on ordinary append
     worker_state.pending_window_unit = _MiniCPMO45WindowUnit(
-        embeds=[torch.zeros(1, 10)] * (64 - 3),
-        token_ids=[1000] * (64 - 3),
+        embeds=[torch.zeros(1, 10)] * (64 - 3 - int(interruption)),
+        token_ids=[1000] * (64 - 3 - int(interruption)),
     )
     worker_state.pending_window_generated_tokens = [43]
     worker_helper._finalize_window_unit(worker_state, closure_token_ids=[999, 998])
@@ -931,7 +912,7 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence():
             }
         },
     )
-    replaced_fb = prepare_minicpmo45_stage0_window(
+    replaced_fb = prepare_stage0_window(
         session,
         update_fallback,
         segment_output_ids=[44],

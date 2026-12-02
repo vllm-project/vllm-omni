@@ -381,6 +381,10 @@ def test_native_topology_accepts_qualified_tensor_parallelism():
     _validate_native_topology(_topology_config(tensor_parallel_size=4))
 
 
+def test_native_topology_accepts_text_encoder_tensor_parallelism():
+    _validate_native_topology(_topology_config(text_encoder_tp_size=8))
+
+
 def test_native_topology_rejects_nondivisible_tensor_parallelism():
     config = _topology_config(tensor_parallel_size=3)
     with pytest.raises(ValueError, match="does not divide"):

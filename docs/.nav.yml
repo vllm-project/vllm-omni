@@ -50,6 +50,7 @@ nav:
     - configuration/*
   - Models:
     - models/supported_models.md
+    - Motubrain 2.0: models/motubrain2/deployment.md
     - SeedVR2: models/seedvr2.md
     - Praxis-1: models/praxis1.md
   - Features:
@@ -60,6 +61,7 @@ nav:
       - Independent Stage Execution (experimental): features/independent_stage_execution.md
       - Sleep Mode: features/sleep_mode.md
       - HF Numerics for RL Rollouts: features/hf_numerics.md
+      - Response Judge Stage: features/response_judge.md
     - Watermarking: features/watermarking.md
     - Quantization:
       - Overview: user_guide/quantization/overview.md
