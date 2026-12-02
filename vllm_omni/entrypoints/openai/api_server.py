@@ -488,7 +488,15 @@ async def omni_run_server_worker(
 
         await omni_init_app_state(engine_client, app.state, args)
 
-        if os.getenv("MINICPMO_NPU_THINKER_PREFILL_STARTUP") or os.getenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP"):
+        stage_id = getattr(args, "stage_id", None)
+        has_master = (
+            getattr(args, "omni_master_address", None) is not None
+            and getattr(args, "omni_master_port", None) is not None
+        )
+        standalone_stage = stage_id is not None and not has_master
+        if not standalone_stage and (
+            os.getenv("MINICPMO_NPU_THINKER_PREFILL_STARTUP") or os.getenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP")
+        ):
             if getattr(engine_client, "session_only", False):
                 logger.info("Skipping prefill precapture on the session-only frontend")
             else:
@@ -553,12 +561,7 @@ async def omni_run_server_worker(
 
         # If we are running a stage by itself with no master, we shutdown all endpoints that may
         # require the full pipeline, and also all inference should be done through /v1/run calls
-        stage_id = getattr(args, "stage_id", None)
-        has_master = (
-            getattr(args, "omni_master_address", None) is not None
-            and getattr(args, "omni_master_port", None) is not None
-        )
-        if stage_id is not None and not has_master:
+        if standalone_stage:
             shutdown_full_pipeline_routes(
                 app,
                 f"This server runs only stage {stage_id}; send each stage's request to "

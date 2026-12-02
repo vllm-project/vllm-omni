@@ -22,6 +22,8 @@ from vllm_omni.platforms.npu.worker.prefill_graph import (
 
 logger = init_logger(__name__)
 
+_PREFILL_REQUEST_TIMEOUT_S = 180
+
 
 async def precapture_prefill(engine, *, shared_dir: str | None = None):
     if shared_dir is None:
@@ -71,14 +73,14 @@ async def _precapture_thinker_prefill(engine, marker):
                 request_id=request_id,
                 output_modalities=["text"],
             )
-            await asyncio.wait_for(_drain_prefill(stream), timeout=30)
+            await asyncio.wait_for(_drain_prefill(stream), timeout=_PREFILL_REQUEST_TIMEOUT_S)
     finally:
         marker.unlink()
     logger.info("[thinker-prefill-startup] finished synthetic prefill requests")
 
 
 async def _precapture_talker_prefill(engine, marker):
-    """Qualify both Talker replicas on synthetic handoffs before HTTP serving."""
+    """Qualify the local Talker replicas on synthetic handoffs before HTTP serving."""
     tts_config = engine.model_config.hf_config.tts_config
     llm_dim = int(tts_config["llm_dim"] if isinstance(tts_config, dict) else tts_config.llm_dim)
     tokenizer = await engine.get_tokenizer()
@@ -114,7 +116,7 @@ async def _precapture_talker_prefill(engine, marker):
                     output_modalities=["audio"],
                     entry_stage_id=1,
                 )
-                await asyncio.wait_for(_drain_prefill(stream), timeout=30)
+                await asyncio.wait_for(_drain_prefill(stream), timeout=_PREFILL_REQUEST_TIMEOUT_S)
     finally:
         marker.unlink()
     logger.info("[talker-prefill-startup] finished synthetic handoffs")

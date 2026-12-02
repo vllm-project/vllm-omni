@@ -149,6 +149,8 @@ def _kv_rows(kv, indices):
 
 
 def run_prefill(runner, model_inputs, batch, desc, *, startup_path, thinker=False):
+    if runner.model_config.enforce_eager:
+        return None
     lengths = THINKER_STARTUP_LENGTHS if thinker else TALKER_STARTUP_LENGTHS
     if batch.num_reqs != 1 or batch.num_tokens not in lengths:
         return None

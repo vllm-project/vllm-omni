@@ -315,6 +315,16 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
         thinker = getattr(self.model, "thinker", None)
         return thinker if getattr(thinker, "rope_row_offsets", None) is not None else None
 
+    def _thinker_can_replay_prefill_rope(self, request_id: str) -> bool:
+        if request_id in self._minicpmo_native_rope_reqs:
+            return True
+        thinker = getattr(self.model, "thinker", None)
+        if thinker is None or thinker.rope_row_offsets is not None:
+            return False
+        config = thinker.llm.config
+        rope = getattr(config, "rope_parameters", None) or getattr(config, "rope_scaling", None) or {}
+        return rope.get("rope_type", rope.get("type", "default")) == "default"
+
     def add_requests(self, scheduler_output):
         if self._visual_a16_prefill:
             for data in scheduler_output.scheduled_new_reqs:
@@ -426,7 +436,7 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
             startup_path
             and input_batch.has_prefill
             and input_batch.num_reqs == 1
-            and input_batch.req_ids[0] in self._minicpmo_native_rope_reqs
+            and self._thinker_can_replay_prefill_rope(input_batch.req_ids[0])
         ):
             from vllm_omni.platforms.npu.worker.prefill_graph import run_prefill
 
@@ -461,8 +471,8 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
             and input_batch.num_reqs == 1
             and 2 <= input_batch.num_tokens <= 32
         ):
-            infos = model_inputs.get("model_intermediate_buffer") or ()
-            if len(infos) == 1 and isinstance(infos[0], dict):
+            infos = model_inputs.get("model_intermediate_buffer")
+            if infos and len(infos) == 1 and isinstance(infos[0], dict):
                 duplex = infos[0].get("duplex")
                 use_eager = not infos[0].get("native_duplex") and not (
                     isinstance(duplex, dict) and duplex.get("data_plane") is True

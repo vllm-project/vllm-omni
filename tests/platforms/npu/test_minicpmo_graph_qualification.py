@@ -4,6 +4,7 @@
 
 import asyncio
 from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -16,8 +17,32 @@ from vllm.config import CUDAGraphMode
 
 from tests.helpers.mark import hardware_marks
 from vllm_omni.platforms.npu.worker import prefill_graph, prefill_startup, talker_batched_decode, talker_fused_decode
+from vllm_omni.platforms.npu.worker.npu_omni_v2_model_runner import NPUOmniARModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
+
+
+@pytest.mark.parametrize(
+    ("rope", "request_offsets", "native_request", "expected"),
+    [
+        (None, False, False, True),
+        ({"rope_type": "default"}, False, False, True),
+        ({"rope_type": "yarn"}, False, False, False),
+        ({"rope_type": "yarn"}, True, False, False),
+        ({"rope_type": "yarn"}, True, True, True),
+    ],
+)
+def test_thinker_prefill_accepts_native_rope(rope, request_offsets, native_request, expected):
+    request_id = "request"
+    thinker = SimpleNamespace(
+        llm=SimpleNamespace(config=SimpleNamespace(rope_parameters=rope)),
+        rope_row_offsets=object() if request_offsets else None,
+    )
+    runner = SimpleNamespace(
+        model=SimpleNamespace(thinker=thinker),
+        _minicpmo_native_rope_reqs={request_id} if native_request else set(),
+    )
+    assert NPUOmniARModelRunner._thinker_can_replay_prefill_rope(runner, request_id) is expected
 
 
 @pytest.mark.parametrize("mismatch", [None, "hidden", "kv"])
@@ -49,6 +74,7 @@ def test_startup_prefill_qualifies_before_replay(tmp_path, monkeypatch, mismatch
         spec=[
             "model",
             "lora_config",
+            "model_config",
             "use_aux_hidden_state_outputs",
             "model_state",
             "vllm_config",
@@ -56,6 +82,7 @@ def test_startup_prefill_qualifies_before_replay(tmp_path, monkeypatch, mismatch
         ],
         model=model,
         lora_config=None,
+        model_config=Mock(enforce_eager=False),
         use_aux_hidden_state_outputs=False,
         model_state=Mock(attn_metadata={"layer": metadata}),
         _thinker_prefill_target_attention={"layer"},
@@ -105,6 +132,14 @@ def test_startup_prefill_qualifies_before_replay(tmp_path, monkeypatch, mismatch
         assert runner._exact_prefill_passed == {length}
         assert torch.equal(second, output) and second.data_ptr() != output.data_ptr()
         assert model.call_count == 1
+
+
+def test_prefill_uses_no_graph_when_eager_is_enforced(tmp_path):
+    runner = Mock(model_config=Mock(enforce_eager=True))
+    batch = Mock(num_reqs=1, num_tokens=prefill_graph.TALKER_STARTUP_LENGTHS.start)
+    marker = tmp_path / "prefill"
+    marker.touch()
+    assert prefill_graph.run_prefill(runner, {}, batch, None, startup_path=marker) is None
 
 
 def test_thinker_prefill_shapes_share_the_worker_pool(monkeypatch):

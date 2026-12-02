@@ -74,11 +74,29 @@ def test_duplex_mrv2_profile_keeps_deferred_platforms_on_v1(monkeypatch, platfor
 
 
 def test_duplex_mrv2_profile_npu_full_mrv2(monkeypatch) -> None:
-    # PR #10062 enables full-MRv2 three-stage serving on NPU.
-    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
-    config = _apply_platform_overrides(load_deploy_config(get_deploy_config_path(_DEPLOY)), platform="npu")
-    stages = merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)
+    config, stages = _resolve_stages(monkeypatch, "npu")
+    thinker, talker, _ = stages
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
+    assert [s.yaml_runtime["devices"] for s in stages] == ["0", "0", "0"]
+    assert [s.yaml_runtime["num_replicas"] for s in stages] == [1, 1, 1]
+    assert thinker.yaml_engine_args["additional_config"]["minicpmo_prefill_precapture"] is True
+    assert talker.yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
+    assert talker.yaml_engine_args["additional_config"] == {
+        "minicpmo_prefill_precapture": True,
+        "minicpmo_talker_compact_decode": True,
+        "minicpmo_talker_fused_decode": True,
+        "minicpmo_talker_hybrid_context": True,
+        "minicpmo_talker_short_prefill_eager": True,
+    }
+    assert talker.yaml_runtime["env"] == {
+        "MINICPMO_NPU_KSTEP_SKIP_TERMINAL_TAIL": "1",
+        "MINICPMO_TALKER_STATIC_EXCLUDED_OP": "ScatterPaKvCache",
+    }
+    extra = config.connectors["connector_of_shared_memory"]["extra"]
+    assert extra["code2wav_encoder_padded_flow_history"] == 416
+    assert extra["minicpmo_code2wav_sync_primary"] is True
+    assert extra["cfm_max_graphs"] == 32
+    assert extra["token2wav_setup_cache_size"] == 4
 
 
 def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
@@ -107,6 +125,9 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     assert (extra["token2wav_setup_cache_size"], extra["token2wav_setup_host_cache_size"]) == (64, 512)
     assert extra["cfm_graph_capture_frames"] == [16, 32, 48, 64, 80]
     assert extra["token2wav_runtime_prompt_cache_size"] == 512
+    assert extra["code2wav_encoder_padded_flow_history"] == 416
+    assert extra["code2wav_encoder_padded_flow_continuations"] is True
+    assert extra["minicpmo_code2wav_sync_primary"] is True
 
     # Talker also reads shared connector extras when initializing its scheduler.
     coalescing = {
@@ -121,14 +142,12 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     assert {key: vocoder_options[key] for key in coalescing} == coalescing
 
 
-def test_two_card_prefill_startup_uses_private_markers(monkeypatch) -> None:
+@pytest.mark.parametrize("deploy_name", [_DEPLOY, "minicpmo_4_5_2gpu.yaml"])
+def test_npu_prefill_startup_uses_private_markers(monkeypatch, deploy_name) -> None:
     keys = ("MINICPMO_NPU_THINKER_PREFILL_STARTUP", "MINICPMO_NPU_TALKER_PREFILL_STARTUP")
     for key in keys:
         monkeypatch.delenv(key, raising=False)
-    with npu_prefill_startup_environment(get_deploy_config_path(_DEPLOY)):
-        assert all(key not in os.environ for key in keys)
-
-    with npu_prefill_startup_environment(get_deploy_config_path("minicpmo_4_5_2gpu.yaml")):
+    with npu_prefill_startup_environment(get_deploy_config_path(deploy_name)):
         thinker, talker = (Path(os.environ[key]) for key in keys)
         assert thinker.parent == talker.parent and thinker != talker
         assert not thinker.exists() and not talker.exists()

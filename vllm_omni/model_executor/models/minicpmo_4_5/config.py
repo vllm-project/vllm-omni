@@ -69,23 +69,22 @@ def read_bool_flag(extra: Mapping[str, Any], key: str, default: bool) -> bool:
 @contextmanager
 def npu_prefill_startup_environment(deploy_config: str | Path) -> Iterator[None]:
     """Share private startup markers with this service's local stage workers."""
-    from vllm_omni.config.stage_config import _DEPLOY_DIR, resolve_deploy_yaml
+    from vllm_omni.config.stage_config import _DEPLOY_DIR, _apply_platform_overrides, load_deploy_config
 
     path = Path(deploy_config)
     if path.parent == Path(".") and not path.exists():
         path = _DEPLOY_DIR / path
-    deploy = resolve_deploy_yaml(path)
-    if deploy.get("pipeline") != "minicpmo_4_5":
+    deploy = load_deploy_config(path)
+    if deploy.pipeline != "minicpmo_4_5":
         yield
         return
 
     stage_names = {0: "THINKER", 1: "TALKER"}
     markers = []
-    for stage in deploy.get("platforms", {}).get("npu", {}).get("stages", ()):
-        role = stage_names.get(stage["stage_id"])
-        if role is not None and read_bool_flag(
-            stage.get("additional_config") or {}, "minicpmo_prefill_precapture", False
-        ):
+    for stage in _apply_platform_overrides(deploy, platform="npu").stages:
+        role = stage_names.get(stage.stage_id)
+        options = stage.engine_extras.get("additional_config") or {}
+        if role is not None and read_bool_flag(options, "minicpmo_prefill_precapture", False):
             key = f"MINICPMO_NPU_{role}_PREFILL_STARTUP"
             if key not in os.environ:
                 markers.append((key, role.lower()))

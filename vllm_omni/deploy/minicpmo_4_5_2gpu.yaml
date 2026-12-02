@@ -35,32 +35,22 @@ platforms:
             rope_theta: 1000000.0
             factor: 4.0
             original_max_position_embeddings: 10240
-        # additional_config replaces the inherited map.
-        additional_config:
-          encoder_enable_npu_graph: true
-          encoder_max_npu_graphs: 4
-          minicpmo_long_prefill_eager: true
-          minicpmo_prefill_precapture: true
-          minicpmo_request_rope: true
-          minicpmo_resampler_max_frames: 16
+        engine_extras:
+          additional_config:
+            minicpmo_long_prefill_eager: true
+            minicpmo_request_rope: true
+            minicpmo_resampler_max_frames: 16
         env:
           MINICPMO_NPU_DSPARK_NATIVE_GATHER: "1"
       - stage_id: 1
         devices: "1,0"
         num_replicas: 2
         max_num_seqs: 16
-        additional_config:
-          minicpmo_prefill_precapture: true
-          minicpmo_talker_compact_decode: true
-          minicpmo_talker_fused_decode: true
-          minicpmo_talker_hybrid_context: true
-          minicpmo_talker_replica_route: half
-          minicpmo_talker_short_prefill_eager: true
-          minicpmo_talker_refill_coalesce: true
-          minicpmo_talker_wide_graph_capacity: 256
-        env:
-          MINICPMO_NPU_KSTEP_SKIP_TERMINAL_TAIL: "1"
-          MINICPMO_TALKER_STATIC_EXCLUDED_OP: ScatterPaKvCache
+        engine_extras:
+          additional_config:
+            minicpmo_talker_replica_route: half
+            minicpmo_talker_refill_coalesce: true
+            minicpmo_talker_wide_graph_capacity: 256
       - stage_id: 2
         devices: "0,1"
         num_replicas: 2
@@ -91,6 +81,4 @@ platforms:
           token2wav_setup_host_cache_size: 512
           token2wav_ref_cpu_prefetch_workers: 4
           cfm_drop_upstream_att_buffer: true
-          code2wav_encoder_padded_flow_history: 416
           code2wav_encoder_padded_flow_continuations: true
-          minicpmo_code2wav_sync_primary: true

@@ -44,12 +44,14 @@ import asyncio
 import json
 import logging
 import signal
+import sys
 from argparse import Namespace
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any, NoReturn
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -789,6 +791,30 @@ async def _serve_assembled_app(
     await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), args or _minimal_args())
     (app,) = served
     return app
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stage_id", "master_address", "master_port", "warmup_expected"),
+    [(None, None, None, True), (0, None, None, False), (0, "127.0.0.1", 7000, True)],
+)
+async def test_minicpmo_prefill_startup_requires_full_pipeline(
+    monkeypatch, stage_id, master_address, master_port, warmup_expected
+):
+    prefill_startup = ModuleType("vllm_omni.platforms.npu.worker.prefill_startup")
+    precapture_prefill = AsyncMock()
+    monkeypatch.setattr(prefill_startup, "precapture_prefill", precapture_prefill, raising=False)
+    monkeypatch.setitem(sys.modules, prefill_startup.__name__, prefill_startup)
+    monkeypatch.setenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP", "marker")
+    args = _minimal_args(stage_id=stage_id, omni_master_address=master_address, omni_master_port=master_port)
+    engine_client = _FakeEngineClient()
+
+    await _serve_assembled_app(monkeypatch, engine_client, args)
+
+    if warmup_expected:
+        precapture_prefill.assert_awaited_once_with(engine_client, shared_dir=None)
+    else:
+        precapture_prefill.assert_not_called()
 
 
 @pytest.mark.asyncio

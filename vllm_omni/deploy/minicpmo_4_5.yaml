@@ -268,9 +268,11 @@ platforms:
         gpu_memory_utilization: 0.55
         # 32768 leaves no KV cache on 910B1 at the colocated budgets above.
         # Audio Conv1d stays eager; the transformer stack is what this graph replays.
-        additional_config:
-          encoder_enable_npu_graph: true
-          encoder_max_npu_graphs: 4  # Per encoder (vision/audio).
+        engine_extras:
+          additional_config:
+            encoder_enable_npu_graph: true
+            encoder_max_npu_graphs: 4  # Per encoder (vision/audio).
+            minicpmo_prefill_precapture: true
         max_num_batched_tokens: 8192
         # Moved here from the platform-shared block; see the base stage note.
         # Duplex KV window (window_kv.py) requires prefix caching disabled.
@@ -312,6 +314,16 @@ platforms:
         kv_cache_memory_bytes: 4294967296  # 4 GiB
         gpu_memory_utilization: 0.10
         max_num_batched_tokens: 8192
+        engine_extras:
+          additional_config:
+            minicpmo_prefill_precapture: true
+            minicpmo_talker_compact_decode: true
+            minicpmo_talker_fused_decode: true
+            minicpmo_talker_hybrid_context: true
+            minicpmo_talker_short_prefill_eager: true
+        env:
+          MINICPMO_NPU_KSTEP_SKIP_TERMINAL_TAIL: "1"
+          MINICPMO_TALKER_STATIC_EXCLUDED_OP: ScatterPaKvCache
         # The NPU Talker reserves sixteen codec positions with synchronous scheduling.
         speculative_config:
           method: ngram
@@ -372,6 +384,8 @@ platforms:
           token2wav_setup_host_cache_size: 64
           cfm_drop_upstream_att_buffer: true
           code2wav_encoder_tail_precapture: true
+          code2wav_encoder_padded_flow_history: 416
+          minicpmo_code2wav_sync_primary: true
           # Fit singleton, batch and tail captures in the 32-entry pool.
           cfm_graph_capture_frames: [64, 80]
           token2wav_ref_prefetch_setup: true

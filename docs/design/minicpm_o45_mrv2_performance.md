@@ -23,12 +23,19 @@ control on device. Code2Wav reuses mainline Whole-Euler Flow graphs and shared
 prompt state. The previous experimental block compilation, tiled attention,
 channels-last and merged-CFM implementations are removed.
 
-## Ascend two-card profile
+## Ascend profiles
 
-The [Ascend deployment recipe](gh-file:recipes/OpenBMB/MiniCPM-o-4_5-Ascend.md)
-keeps Thinker 40960, Talker 4096, two Talker and two Code2Wav replicas, and
-five-step CFM. Eligible graphs qualify against reference results before
-replay. Failed qualification keeps the reference path.
+The one-card profile provides the shared Talker decode and Code2Wav scheduling
+and tail graph settings. On the chat-capable frontend, passing the deploy
+profile explicitly also qualifies eligible Thinker and Talker prefill graphs
+at startup for full-pipeline serving. The Thinker admits the default native
+RoPE and requests that use the native table in the per-request YaRN profile.
+Stages with enforced eager execution and shapes that fail qualification use
+the reference path.
+
+The [two-card Ascend deployment recipe](gh-file:recipes/OpenBMB/MiniCPM-o-4_5-Ascend.md)
+inherits these settings and defines a 40,960-token Thinker, a 4,096-token
+Talker, two Talker and two Code2Wav replicas, and five-step CFM.
 
 ## Turn prefix-cache memory
 
