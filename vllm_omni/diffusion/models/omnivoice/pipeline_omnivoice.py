@@ -299,7 +299,7 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
         if not os.path.isdir(self.model_path):
             from vllm_omni.transformers_utils.repo_utils import hf_api
 
-            self.model_path = hf_api().snapshot_download(self.model_path)
+            self.model_path = hf_api().snapshot_download(self.model_path, revision=od_config.revision)
 
         # Load OmniVoice config
         config_path = os.path.join(self.model_path, "config.json")

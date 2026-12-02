@@ -7,7 +7,10 @@ from types import SimpleNamespace
 import pytest
 
 from vllm_omni.diffusion.data import TransformerConfig
-from vllm_omni.diffusion.models.omnivoice.pipeline_omnivoice import get_omnivoice_pre_process_func
+from vllm_omni.diffusion.models.omnivoice.pipeline_omnivoice import (
+    OmniVoicePipeline,
+    get_omnivoice_pre_process_func,
+)
 from vllm_omni.diffusion.registry import _DIFFUSION_PRE_PROCESS_FUNCS
 from vllm_omni.diffusion.sched import StepScheduler
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -78,3 +81,26 @@ def test_pre_process_is_registered_for_both_class_names(model_class_name):
     # The HF checkpoint declares architectures=["OmniVoice"], so the engine
     # resolves that name; the hook must be found under it, not only the alias.
     assert _DIFFUSION_PRE_PROCESS_FUNCS[model_class_name] == "get_omnivoice_pre_process_func"
+
+
+def test_worker_snapshot_uses_configured_revision(monkeypatch):
+    # The hook's default comes from config.json at od_config.revision, so the
+    # worker must download that same revision rather than the default branch.
+    class _StopAfterDownloadError(Exception):
+        pass
+
+    calls = []
+
+    class _FakeHfApi:
+        def snapshot_download(self, repo_id, **kwargs):
+            calls.append((repo_id, kwargs))
+            raise _StopAfterDownloadError
+
+    monkeypatch.setattr("vllm_omni.transformers_utils.repo_utils.hf_api", lambda: _FakeHfApi())
+    monkeypatch.setattr(OmniVoicePipeline, "_initialize_asr", lambda self, additional_config: None)
+    od_config = SimpleNamespace(model="org/omnivoice-not-a-local-dir", revision="0123abc", additional_config=None)
+
+    with pytest.raises(_StopAfterDownloadError):
+        OmniVoicePipeline(od_config=od_config)
+
+    assert calls == [("org/omnivoice-not-a-local-dir", {"revision": "0123abc"})]
