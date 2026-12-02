@@ -361,18 +361,35 @@ class MingFlashOmniProcessor(ProcessorMixin):
         encoder_feats_lengths: torch.Tensor,
         special_token: str = PLACEHOLDER_AUDIO_TOKEN_IN_TEXT,
     ) -> list[str]:
+        # The audio extractor packs every clip of the batch into a single
+        # row ([1, n_audios]), so zip(text, encoder_feats_lengths) only
+        # ever visited the first prompt and gave it every clip. Flatten
+        # the lengths and hand them out in order, one per placeholder,
+        # mirroring _expand_image_tokens/_expand_video_tokens.
+        lengths = encoder_feats_lengths.reshape(-1)
         prompt_strings = []
-        for sample, lengths_tensor in zip(text, encoder_feats_lengths):
-            for length in lengths_tensor:
-                num_patches = int(length.item())
+        audio_index = 0
+        for sample in text:
+            num_audios = sample.count(special_token)
+            for i in range(audio_index, audio_index + num_audios):
+                if i >= lengths.numel():
+                    break
+                num_patches = int(lengths[i].item())
                 if num_patches == 0:
                     continue
                 audio_text = DEFAULT_AU_START_TOKEN + (DEFAULT_AUDIO_PATCH_TOKEN * num_patches) + DEFAULT_AU_END_TOKEN
-                if special_token in sample:
-                    sample = sample.replace(special_token, audio_text, 1)
-                else:
-                    sample = sample + audio_text + "\n"
+                sample = sample.replace(special_token, audio_text, 1)
+            audio_index += num_audios
             prompt_strings.append(sample)
+        # Lengths without a placeholder (e.g. audios passed with no
+        # <AUDIO> token in the text) keep the previous behaviour of
+        # being appended to the first prompt.
+        for i in range(audio_index, lengths.numel()):
+            num_patches = int(lengths[i].item())
+            if num_patches == 0 or not prompt_strings:
+                continue
+            audio_text = DEFAULT_AU_START_TOKEN + (DEFAULT_AUDIO_PATCH_TOKEN * num_patches) + DEFAULT_AU_END_TOKEN
+            prompt_strings[0] = prompt_strings[0] + audio_text + "\n"
         return prompt_strings
 
     def apply_system_template(
