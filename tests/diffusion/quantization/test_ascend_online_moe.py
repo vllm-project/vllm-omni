@@ -20,11 +20,14 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
         ({"moe": {"weight": "mxfp8"}}, "mxfp8"),
         ({"moe": {"weight": "mxfp8"}, "ignore": ["model.experts"]}, None),
         ({"linear": {"weight": "mxfp8"}}, None),
+        ({"targets": {"*.experts": {"weight": "mxfp8"}}}, "mxfp8"),
+        ({"targets": {"*.proj": {"weight": "mxfp8"}}}, None),
     ],
 )
 def test_stage_expert_selection(monkeypatch, stage, spec, method):
     from vllm.config.quantization import QuantizationConfigArgs
     from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
+    from vllm_ascend.ops.fused_moe import routed_experts
 
     from vllm_omni.platforms.npu.platform import NPUOmniPlatform
     from vllm_omni.platforms.npu.quant import online_moe
@@ -33,8 +36,25 @@ def test_stage_expert_selection(monkeypatch, stage, spec, method):
     stage_config = None if stage == "ar" else OnlineQuantizationConfig(args)
     model = SimpleNamespace(quantization_config=args, hf_config=None)
     monkeypatch.setattr(online_moe, "get_current_vllm_config", lambda: SimpleNamespace(model_config=model))
-    chosen = NPUOmniPlatform.resolve_expert_quant_config(stage_config, "model.experts")
-    assert (chosen.get_name() if chosen else None) == method
+    config = NPUOmniPlatform.prepare_model_quant_config(stage_config, model_config=model)
+    experts = Mock(spec=online_moe.RoutedExperts, moe_config=Mock())
+
+    with (
+        patch.object(online_moe, "AscendOnlineMoEMethod") as quantized,
+        patch.object(routed_experts, "AscendUnquantizedFusedMoEMethod") as unquantized,
+    ):
+        selected = config.get_quant_method(experts, "model.experts")
+        if method is None:
+            assert selected is unquantized.return_value
+            unquantized.assert_called_once_with(experts.moe_config)
+        else:
+            assert selected is quantized.return_value
+            quantized.assert_called_once_with(method, experts.moe_config)
+        assert ("model.experts" in config.quantized_layers) == (method is not None)
+    linear = Mock()
+    with patch.object(OnlineQuantizationConfig, "get_quant_method") as upstream:
+        assert config.get_quant_method(linear, "model.proj") is upstream.return_value
+        upstream.assert_called_once_with(linear, "model.proj")
 
 
 @hardware_test(res={"npu": "A5"})
@@ -68,7 +88,7 @@ def test_online_expert_load(mode, weight_spec, monkeypatch):
     from vllm.model_executor.model_loader.weight_utils import default_weight_loader
     from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
-    from vllm_omni.platforms.npu.layers.online_moe import AscendOnlineMoEMethod
+    from vllm_omni.platforms.npu.layers.moe.online_moe import AscendOnlineMoEMethod
     from vllm_omni.platforms.npu.platform import NPUOmniPlatform
     from vllm_omni.platforms.npu.quant import online_moe
 
@@ -95,7 +115,7 @@ def test_online_expert_load(mode, weight_spec, monkeypatch):
     )
     monkeypatch.setattr(online_moe, "get_current_vllm_config", lambda: runtime)
     prefix = "model.experts"
-    config = NPUOmniPlatform.resolve_expert_quant_config(OnlineQuantizationConfig(args), prefix)
+    config = NPUOmniPlatform.prepare_model_quant_config(OnlineQuantizationConfig(args))
     experts = Mock(spec=RoutedExperts, moe_config=SimpleNamespace(has_bias=False, w13_num_shards=2))
     layer = torch.nn.Module()
     ascend_config = SimpleNamespace(
@@ -131,7 +151,7 @@ def test_online_expert_load(mode, weight_spec, monkeypatch):
             reference.register_parameter(name + "_scale", torch.nn.Parameter(scale, False))
         scheme.process_weights_after_loading(reference)
         assert layer._already_called_process_weights_after_loading
-        with patch("vllm_omni.platforms.npu.layers.online_moe.quantize_expert_weight") as quantize:
+        with patch("vllm_omni.platforms.npu.layers.moe.online_moe.quantize_expert_weight") as quantize:
             method.process_weights_after_loading(layer)
             quantize.assert_not_called()
         if mode == "int8":

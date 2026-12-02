@@ -186,7 +186,7 @@ class DiffusionMXFP8Config(QuantizationConfig):
                 # vLLM's online MoE methods take the FusedMoEConfig as keyword-only `moe`.
                 return VllmMxfp8OnlineMoEMethod(moe=layer.moe_config)
             if current_omni_platform.is_npu() and not self.is_checkpoint_mxfp8_serialized:
-                from vllm_omni.platforms.npu.layers.online_moe import AscendOnlineMoEMethod
+                from vllm_omni.platforms.npu.layers.moe.online_moe import AscendOnlineMoEMethod
 
                 return AscendOnlineMoEMethod("mxfp8", layer.moe_config)
             return None

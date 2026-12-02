@@ -542,12 +542,14 @@ class HunYuanModel(nn.Module, EagleModelMixin):
         vllm_config: VllmConfig,
         prefix: str = "",
         moe_block_cls: type[HunYuanSparseMoeBlock] = HunYuanSparseMoeBlock,
+        quant_config: QuantizationConfig | None = None,
     ):
         super().__init__()
 
         config = vllm_config.model_config.hf_config
         cache_config = vllm_config.cache_config
-        quant_config = vllm_config.quant_config
+        if quant_config is None:
+            quant_config = vllm_config.quant_config
 
         eplb_config = vllm_config.parallel_config.eplb_config
         enable_eplb = vllm_config.parallel_config.enable_eplb

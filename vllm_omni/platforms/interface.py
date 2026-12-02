@@ -64,8 +64,8 @@ class OmniPlatform(Platform):
         return self._omni_enum == OmniPlatformEnum.OOT
 
     @classmethod
-    def resolve_expert_quant_config(cls, quant_config, prefix: str):
-        """Select the quantization configuration for a routed expert layer."""
+    def prepare_model_quant_config(cls, quant_config, *, model_config=None):
+        """Adapt the stage quantization configuration before constructing its layers."""
         return quant_config
 
     @classmethod

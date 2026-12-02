@@ -8,7 +8,7 @@ from vllm.logger import init_logger
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
-from vllm_omni.platforms.npu.layers.expert_weight_quantization import (
+from vllm_omni.platforms.npu.layers.moe.expert_weight_quantization import (
     create_expert_staging_weights,
     quantize_expert_weight,
 )

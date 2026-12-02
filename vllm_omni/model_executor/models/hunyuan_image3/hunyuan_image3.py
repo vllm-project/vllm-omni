@@ -1441,7 +1441,7 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
             hidden_size=config.hidden_size,
             intermediate_size=intermediate_size,
             renormalize=False,
-            quant_config=current_omni_platform.resolve_expert_quant_config(quant_config, f"{prefix}.experts"),
+            quant_config=quant_config,
             prefix=f"{prefix}.experts",
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
@@ -1635,7 +1635,9 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
         super().__init__()
 
         config = vllm_config.model_config.hf_config
-        quant_config = vllm_config.quant_config
+        quant_config = current_omni_platform.prepare_model_quant_config(
+            vllm_config.quant_config, model_config=vllm_config.model_config
+        )
 
         # Use mRoPE to preserve 2D positional encoding for image tokens.
         if isinstance(config.rope_parameters, dict):
@@ -1650,7 +1652,12 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
         self.config = config
         self.quant_config = quant_config
         self.vllm_config = vllm_config
-        self.model = HunyuanModel(vllm_config=vllm_config, prefix="model", moe_block_cls=HunyuanImage3SparseMoeBlock)
+        self.model = HunyuanModel(
+            vllm_config=vllm_config,
+            prefix="model",
+            moe_block_cls=HunyuanImage3SparseMoeBlock,
+            quant_config=quant_config,
+        )
         if get_pp_group().is_last_rank:
             self.unpadded_vocab_size = config.vocab_size
             self.lm_head = ParallelLMHead(

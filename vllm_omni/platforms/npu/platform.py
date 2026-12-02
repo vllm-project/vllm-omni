@@ -69,10 +69,10 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
     dist_backend: str = "hccl"
 
     @classmethod
-    def resolve_expert_quant_config(cls, quant_config, prefix: str):
-        from vllm_omni.platforms.npu.quant.online_moe import resolve_expert_quant_config
+    def prepare_model_quant_config(cls, quant_config, *, model_config=None):
+        from vllm_omni.platforms.npu.quant.online_moe import prepare_model_quant_config
 
-        return resolve_expert_quant_config(quant_config, prefix)
+        return prepare_model_quant_config(quant_config, model_config=model_config)
 
     @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
@@ -330,13 +330,13 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
         if op_name != "fused_moe":
             return
 
-        from vllm_omni.platforms.npu.layers.fused_moe import prepare_fused_moe_runtime
+        from vllm_omni.platforms.npu.layers.moe.fused_moe import prepare_fused_moe_runtime
 
         prepare_fused_moe_runtime()
 
     @classmethod
     def register_additional_diffusion_fused_moe_hooks(cls, moe_runner: Any) -> None:
-        from vllm_omni.platforms.npu.layers.fused_moe import fused_moe_forward_context_pre_hook
+        from vllm_omni.platforms.npu.layers.moe.fused_moe import fused_moe_forward_context_pre_hook
 
         moe_runner.register_forward_pre_hook(
             fused_moe_forward_context_pre_hook,
@@ -345,7 +345,7 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
 
     @classmethod
     def reset_diffusion_fused_moe_forward_context(cls) -> None:
-        from vllm_omni.platforms.npu.layers.fused_moe import reset_fused_moe_forward_context
+        from vllm_omni.platforms.npu.layers.moe.fused_moe import reset_fused_moe_forward_context
 
         reset_fused_moe_forward_context()
 
