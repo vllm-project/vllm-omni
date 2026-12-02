@@ -59,7 +59,7 @@ def test_exact_rope_stack_and_input_device(monkeypatch, probe_result, hip, devic
     monkeypatch.setattr(torch.version, "hip", hip)
     probe = Mock(return_value=probe_result)
     monkeypatch.setattr(pointwise, "_probe_exact_rope_mode", probe)
-    monkeypatch.setattr(pointwise, "_is_cuda_graph_capturing", lambda: False)
+    monkeypatch.setattr(pointwise, "_is_cuda_graph_capturing", lambda device: False)
 
     target = torch.device(device)
     assert pointwise.supports_exact_rope(target) is expected
@@ -93,7 +93,7 @@ def test_unqualified_device_declines_before_allocation(monkeypatch, path):
     monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(pointwise, "HAS_TRITON", True)
     monkeypatch.setattr(fused_qk, "HAS_TRITON", True)
-    monkeypatch.setattr(pointwise, "_is_cuda_graph_capturing", lambda: False)
+    monkeypatch.setattr(pointwise, "_is_cuda_graph_capturing", lambda device: False)
     probe = Mock(return_value=None)
     monkeypatch.setattr(pointwise, "_probe_exact_rope_mode", probe)
     monkeypatch.setattr(torch, "empty", Mock(side_effect=AssertionError("unqualified kernel allocation")))
@@ -141,7 +141,7 @@ def test_exact_bf16_launches_under_input_device_context(monkeypatch, op):
     kernel = Mock()
     kernel.__getitem__ = Mock(return_value=launcher)
 
-    monkeypatch.setattr(torch.cuda, "device", record_device)
+    monkeypatch.setattr(torch, "get_device_module", lambda dev: Mock(device=record_device))
     monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(pointwise, "HAS_TRITON", True)
     monkeypatch.setattr(fused_qk, "HAS_TRITON", True)

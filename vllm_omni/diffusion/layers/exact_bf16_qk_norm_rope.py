@@ -132,7 +132,7 @@ def _eager_qk_rotary(
 def _probe_exact_qk_rotary_mode(device: torch.device, mode: tuple[bool, bool]) -> tuple[bool, bool] | None:
     """Verify that the fused RMSNorm + RoPE kernel matches ATen bit-for-bit on ``device``."""
     fuse_real_cos, fuse_real_sin = mode
-    with torch.no_grad(), torch.cuda.device(device):
+    with torch.no_grad(), torch.get_device_module(device).device(device):
         gen = torch.Generator(device=device).manual_seed(0)
         packed = torch.randn(1, 64, 3, 8, 128, generator=gen, device=device, dtype=torch.bfloat16)
         exponents = torch.randint(-8, 8, packed.shape, generator=gen, device=device).float()
@@ -183,7 +183,7 @@ def _resolve_exact_qk_rotary_mode(device: torch.device) -> tuple[bool, bool] | N
     dev_idx = _device_index(device)
     if dev_idx in _QK_ROTARY_MODE_CACHE:
         return _QK_ROTARY_MODE_CACHE[dev_idx]
-    if torch.compiler.is_compiling() or _is_cuda_graph_capturing():
+    if torch.compiler.is_compiling() or _is_cuda_graph_capturing(device):
         return None
     try:
         verified = _probe_exact_qk_rotary_mode(device, mode)
@@ -238,7 +238,7 @@ def qk_rotary(
     ok = torch.empty_like(oq)
     ff = torch.view_as_real(f)
     rows = q.numel() // 128
-    with torch.cuda.device(q.device):
+    with torch.get_device_module(q.device).device(q.device):
         _full[(triton.cdiv(rows, 4), 2)](
             q,
             k,

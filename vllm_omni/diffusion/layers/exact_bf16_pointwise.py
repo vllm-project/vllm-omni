@@ -26,7 +26,7 @@ def eligible(*values: torch.Tensor) -> bool:
 
 
 def _device_index(device: torch.device) -> int:
-    return device.index if device.index is not None else torch.cuda.current_device()
+    return device.index if device.index is not None else torch.get_device_module(device).current_device()
 
 
 def _eager_complex64_rope(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
@@ -34,8 +34,11 @@ def _eager_complex64_rope(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
     return torch.view_as_real(pairs * freqs.unsqueeze(0).unsqueeze(2)).flatten(3).to(x.dtype)
 
 
-def _is_cuda_graph_capturing() -> bool:
-    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+def _is_cuda_graph_capturing(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    device_module = torch.get_device_module(device)
+    return device_module.is_available() and device_module.is_current_stream_capturing()
 
 
 def _probe_exact_rope_mode(device: torch.device) -> tuple[bool, bool] | None:
@@ -50,10 +53,11 @@ def _probe_exact_rope_mode(device: torch.device) -> tuple[bool, bool] | None:
     """
     if not HAS_TRITON or device.type != "cuda" or torch.version.hip is not None:
         return None
-    if not torch.cuda.is_available() or torch.compiler.is_compiling() or _is_cuda_graph_capturing():
+    device_module = torch.get_device_module(device)
+    if not device_module.is_available() or torch.compiler.is_compiling() or _is_cuda_graph_capturing(device):
         return None
 
-    with torch.no_grad(), torch.cuda.device(device):
+    with torch.no_grad(), device_module.device(device):
         gen = torch.Generator(device=device).manual_seed(0)
         x = torch.randn(1, 64, 4, 128, generator=gen, device=device, dtype=torch.bfloat16)
         angles = torch.randn(64, 64, generator=gen, device=device, dtype=torch.float32)
@@ -123,7 +127,7 @@ def resolve_exact_rope_mode(device: torch.device) -> tuple[bool, bool] | None:
     dev_idx = _device_index(device)
     if dev_idx in _ROPE_FMA_MODE_CACHE:
         return _ROPE_FMA_MODE_CACHE[dev_idx]
-    if torch.compiler.is_compiling() or _is_cuda_graph_capturing():
+    if torch.compiler.is_compiling() or _is_cuda_graph_capturing(device):
         return None
     try:
         mode = _probe_exact_rope_mode(device)
@@ -184,7 +188,7 @@ def residual(
     if torch.compiler.is_compiling() or (not _validated and not eligible(hidden, update, gate)):
         return hidden + gate * update
     output = torch.empty_like(hidden)
-    with torch.cuda.device(hidden.device):
+    with torch.get_device_module(hidden.device).device(hidden.device):
         _residual_kernel[(triton.cdiv(hidden.numel(), 1024),)](
             hidden, update, gate, output, hidden.numel(), 1024, enable_fp_fusion=False
         )
@@ -195,7 +199,7 @@ def silu_mul(gate: torch.Tensor, up: torch.Tensor, *, _validated: bool = False) 
     if torch.compiler.is_compiling() or (not _validated and not eligible(gate, up)):
         return torch.nn.functional.silu(gate) * up
     output = torch.empty_like(gate)
-    with torch.cuda.device(gate.device):
+    with torch.get_device_module(gate.device).device(gate.device):
         _silu_mul_kernel[(triton.cdiv(gate.numel(), 1024),)](
             gate, up, output, gate.numel(), 1024, enable_fp_fusion=False
         )
@@ -269,7 +273,7 @@ def rotary(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor | None:
     output = torch.empty(x.shape, device=x.device, dtype=x.dtype)
     real_freqs = torch.view_as_real(freqs)
     elements = x.numel() // 2
-    with torch.cuda.device(x.device):
+    with torch.get_device_module(x.device).device(x.device):
         _rope_kernel[(triton.cdiv(elements, 256),)](
             x,
             real_freqs,
