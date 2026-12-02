@@ -497,6 +497,11 @@ _DIFFUSION_MODELS = {
         "pipeline_kandinsky6",
         "Kandinsky6TI2VAPipeline",
     ),
+    "KandinskyImageSRPipeline": (
+        "kandinsky_imagesr",
+        "pipeline_kandinsky_imagesr",
+        "KandinskyImageSRPipeline",
+    ),
     "MOSSImagePipeline": (
         "mossimage",
         "pipeline_mossimage",

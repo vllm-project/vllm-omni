@@ -20,7 +20,7 @@ import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from PIL import Image
+from PIL import ExifTags, Image
 from pytest_mock import MockerFixture
 from vllm import SamplingParams
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
@@ -29,6 +29,7 @@ from vllm.sampling_params import RequestOutputKind
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.omni_config import VllmOmniConfig
 from vllm_omni.config.resolver import resolve_omni_config
+from vllm_omni.distributed.omni_connectors.utils.serialization import OmniMsgpackDecoder, OmniMsgpackEncoder
 from vllm_omni.engine.omni_engine_base import _derive_supported_tasks
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.openai import media_input
@@ -1782,6 +1783,169 @@ def make_test_image_bytes(size=(64, 64)) -> bytes:
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
+
+
+@pytest.fixture
+def kandinsky_imagesr_client(test_client, mock_async_diffusion):
+    mock_async_diffusion.od_config = SimpleNamespace(model_class_name="KandinskyImageSRPipeline")
+    return test_client
+
+
+@pytest.mark.parametrize(
+    ("form", "stage_defaults", "size", "expected_extra_args"),
+    [
+        ({}, {}, (64, 32), {}),
+        ({"upscale_factor": "1", "creativity": "0"}, {}, (16, 8), {"upscale_factor": 1, "creativity": 0}),
+        ({"upscale_factor": "2", "size": "32x16"}, {}, (32, 16), {"upscale_factor": 2}),
+        ({}, {"upscale_factor": 2, "creativity": 8}, (32, 16), {"upscale_factor": 2, "creativity": 8}),
+        ({"upscale_factor": "2"}, {"upscale_factor": 4}, (32, 16), {"upscale_factor": 2}),
+    ],
+)
+def test_image_edits_kandinsky_imagesr_routes_options(
+    kandinsky_imagesr_client, mock_async_diffusion, form, stage_defaults, size, expected_extra_args
+):
+    mock_async_diffusion.default_sampling_params_list[0].extra_args = stage_defaults
+    response = kandinsky_imagesr_client.post(
+        "/v1/images/edits",
+        data={"prompt": "Enhance image", **form},
+        files=[("image", make_test_image_bytes((16, 8)))],
+    )
+
+    assert response.status_code == HTTPStatus.OK, response.text
+    sampling = mock_async_diffusion.captured_sampling_params_list[0]
+    assert (sampling.width, sampling.height) == size
+    assert sampling.extra_args == expected_extra_args
+    assert mock_async_diffusion.captured_prompt["multi_modal_data"]["image"][0].size == (16, 8)
+    assert response.json()["data"][0]["b64_json"]
+
+
+@pytest.mark.parametrize(
+    ("form", "message"),
+    [
+        ({"upscale_factor": "3"}, "upscale_factor must be one of"),
+        ({"creativity": "9"}, "creativity must be an integer between"),
+        ({"creativity": "1.5"}, "must be integers"),
+        ({"upscale_factor": "2", "size": "16x8"}, "size must match the scaled input size (32x16)"),
+        ({"resolution": "640"}, "uses upscale_factor instead of resolution"),
+        ({"n": "2"}, "ImageSR requires n=1"),
+        ({"mask_image": "unused.png"}, "without a mask or reference image"),
+        ({"reference_image": "unused.png"}, "without a mask or reference image"),
+    ],
+)
+def test_image_edits_kandinsky_imagesr_rejects_invalid_options(
+    kandinsky_imagesr_client, mock_async_diffusion, form, message
+):
+    response = kandinsky_imagesr_client.post(
+        "/v1/images/edits",
+        data={"prompt": "Enhance image", **form},
+        files=[("image", make_test_image_bytes((16, 8)))],
+    )
+
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert message in response.json()["detail"]
+    assert mock_async_diffusion.generate_calls == 0
+
+
+def _imagesr_stage_input(prompt):
+    request = OmniMsgpackEncoder().encode({"prompt": prompt})
+    return OmniMsgpackDecoder().decode(request)["prompt"]["multi_modal_data"]["image"][0]
+
+
+def test_image_edits_kandinsky_imagesr_honors_exif_orientation(kandinsky_imagesr_client, mock_async_diffusion):
+    raw = io.BytesIO()
+    exif = Image.Exif()
+    exif[ExifTags.Base.Orientation] = 6
+    Image.new("RGB", (16, 8)).save(raw, format="JPEG", exif=exif)
+    response = kandinsky_imagesr_client.post(
+        "/v1/images/edits",
+        data={"prompt": "Enhance image", "upscale_factor": "2", "size": "16x32"},
+        files=[("image", ("oriented.jpg", raw.getvalue(), "image/jpeg"))],
+    )
+
+    assert response.status_code == HTTPStatus.OK, response.text
+    sampling = mock_async_diffusion.captured_sampling_params_list[0]
+    assert (sampling.width, sampling.height) == (16, 32)
+    submitted = mock_async_diffusion.captured_prompt["multi_modal_data"]["image"][0]
+    assert submitted.getexif().get(ExifTags.Base.Orientation) is None
+    stage_input = _imagesr_stage_input(mock_async_diffusion.captured_prompt)
+    assert stage_input.mode == "RGB"
+    assert stage_input.size == (8, 16)
+
+
+_DISPLAY_P3_PROFILE = base64.b64decode(
+    "AAAByGxjbXMCEAAAbW50clJHQiBYWVogB+IAAwAUAAkADgAdYWNzcE1TRlQAAAAAc2F3c2N0cmwAAAAAAAAAAAAAAAAAAPbWAAEA"
+    "AAAA0y1oYW5ktKrdHxPIAzz1URRFKHqY4gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJZGVzYwAAAPAAAABeY3BydAAA"
+    "AQwAAAAMd3RwdAAAARgAAAAUclhZWgAAASwAAAAUZ1hZWgAAAUAAAAAUYlhZWgAAAVQAAAAUclRSQwAAAWgAAABgZ1RSQwAAAWgA"
+    "AABgYlRSQwAAAWgAAABgZGVzYwAAAAAAAAAEdVAzAAAAAAAAAAAAAAAAAHRleHQAAAAAQ0MwAFhZWiAAAAAAAADzUQABAAAAARbM"
+    "WFlaIAAAAAAAAIPfAAA9v////7tYWVogAAAAAAAASr8AALE3AAAKuVhZWiAAAAAAAAAoOAAAEQoAAMi5Y3VydgAAAAAAAAAqAAAA"
+    "fAD4AZwCdQODBMkGTggSChgMYg70Ec8U9hhqHC4gQySsKWoufjPrObM/1kZXTTZUdlwXZB1shnVWfo2ILJI2nKunjLLbvpnKx9dl"
+    "5Hfx+f//"
+)
+
+
+@pytest.mark.parametrize(
+    ("image_mode", "expected_color"),
+    [("P", (192, 64, 16)), ("RGBA", (192, 64, 16)), ("RGB", (208, 49, 0))],
+    ids=["palette", "transparent-rgba", "display-p3"],
+)
+def test_image_edits_kandinsky_imagesr_preserves_stage_input_colors(
+    kandinsky_imagesr_client, mock_async_diffusion, image_mode, expected_color
+):
+    """Verify RGB survives transport.
+
+    The DisplayP3-v2-micro profile is CC0 from https://github.com/saucecontrol/Compact-ICC-Profiles.
+    """
+    color = (192, 64, 16)
+    if image_mode == "P":
+        image = Image.new("P", (16, 8), 1)
+        image.putpalette([0, 0, 0, *color])
+    elif image_mode == "RGBA":
+        image = Image.new("RGBA", (16, 8), (*color, 0))
+    else:
+        image = Image.new("RGB", (16, 8), color)
+        image.info["icc_profile"] = _DISPLAY_P3_PROFILE
+    raw = io.BytesIO()
+    image.save(raw, format="PNG")
+    response = kandinsky_imagesr_client.post(
+        "/v1/images/edits",
+        data={"prompt": "Enhance image", "upscale_factor": "2", "size": "32x16"},
+        files=[("image", ("colored.png", raw.getvalue(), "image/png"))],
+    )
+
+    assert response.status_code == HTTPStatus.OK, response.text
+    sampling = mock_async_diffusion.captured_sampling_params_list[0]
+    assert (sampling.width, sampling.height) == (32, 16)
+    stage_input = _imagesr_stage_input(mock_async_diffusion.captured_prompt)
+    assert stage_input.mode == "RGB"
+    assert stage_input.size == (16, 8)
+    assert stage_input.getpixel((0, 0)) == expected_color
+
+
+def test_image_edits_kandinsky_imagesr_checks_scaled_output_size(kandinsky_imagesr_client, mock_async_diffusion):
+    kandinsky_imagesr_client.app.state.args.max_generated_image_size = 1024
+    response = kandinsky_imagesr_client.post(
+        "/v1/images/edits",
+        data={"prompt": "Enhance image"},
+        files=[("image", make_test_image_bytes((16, 8)))],
+    )
+
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert "64x32 exceeds the maximum" in response.json()["detail"]
+    assert mock_async_diffusion.generate_calls == 0
+
+
+def test_image_edits_ignores_imagesr_fields_for_other_models(test_client, mock_async_diffusion):
+    response = test_client.post(
+        "/v1/images/edits",
+        data={"prompt": "Edit image", "upscale_factor": "invalid", "creativity": "4"},
+        files=[("image", make_test_image_bytes((16, 8)))],
+    )
+
+    assert response.status_code == HTTPStatus.OK, response.text
+    sampling = mock_async_diffusion.captured_sampling_params_list[0]
+    assert (sampling.width, sampling.height) == (16, 8)
+    assert "upscale_factor" not in sampling.extra_args
+    assert "creativity" not in sampling.extra_args
 
 
 def test_image_edit_images_processing(async_omni_test_client):

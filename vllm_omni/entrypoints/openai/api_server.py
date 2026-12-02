@@ -120,6 +120,7 @@ from vllm_omni.entrypoints.openai.app_state import (
     OmniBatchChat,
     Omnichat,
     Omnispeech,
+    _get_diffusion_od_config,
     _get_engine_and_model,
 )
 from vllm_omni.entrypoints.openai.batch_serving import OmniOpenAIServingChatBatch
@@ -252,6 +253,14 @@ from vllm_omni.entrypoints.serve.utils.routes import (
 from vllm_omni.entrypoints.utils import PureDiffusionLauncherAdapter, mark_serve_cli_args
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt, absorb_attention_schedule_extra_args
+from vllm_omni.model_extras.kandinsky_imagesr import (
+    DEFAULT_UPSCALE_FACTOR,
+    normalize_imagesr_input,
+    validate_imagesr_options,
+)
+from vllm_omni.model_extras.kandinsky_imagesr import (
+    MODEL_CLASS_NAME as IMAGESR_MODEL_CLASS_NAME,
+)
 from vllm_omni.utils.forced_aligner import build_forced_aligner_config
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser, TrackingNamespace
 
@@ -2712,6 +2721,8 @@ async def edit_images(
     # vllm-omni extension for layered models (e.g., Qwen-Image-Layered)
     layers: int | None = Form(None),
     resolution: int | None = Form(None),  # See SUPPORTED_LAYERED_RESOLUTIONS
+    upscale_factor: str | None = Form(None),
+    creativity: str | None = Form(None),
     # /v1/images/edits is always IT2I; only the prompting knobs are exposed.
     bot_task: str | None = Form(None),
     sys_type: str | None = Form(None),
@@ -2750,6 +2761,10 @@ async def edit_images(
             detail="stream=true is only supported for multi-stage image editing pipelines.",
         )
     try:
+        od_config = _get_diffusion_od_config(raw_request, engine_client)
+        is_imagesr = getattr(od_config, "model_class_name", None) == IMAGESR_MODEL_CLASS_NAME
+        if is_imagesr and (mask_image is not None or reference_image is not None):
+            raise ValueError("ImageSR accepts one input image without a mask or reference image")
         # 2. Build prompt & images params
         cot_output = None
         omni_prompt = OmniTextPrompt(prompt=prompt, modalities=["image"])
@@ -2783,8 +2798,10 @@ async def edit_images(
             )
         # Match the offline path: RGB normalize when the caller opts into
         # Hunyuan-aware behavior. RGBA/P uploads otherwise diverge from offline.
-        normalize_edit_images_rgb = bot_task is not None or sys_type is not None
+        normalize_edit_images_rgb = not is_imagesr and (bot_task is not None or sys_type is not None)
         pil_images = await _load_input_images(input_images_list, normalize_rgb=normalize_edit_images_rgb)
+        if is_imagesr:
+            pil_images[0] = await asyncio.to_thread(normalize_imagesr_input, pil_images[0])
         omni_prompt["multi_modal_data"] = {}
         omni_prompt["multi_modal_data"]["image"] = pil_images
 
@@ -2835,7 +2852,26 @@ async def edit_images(
         # 3.3 Parse and add size if provided
         width, height = None, None
         size_was_auto = size.lower() == "auto"
-        if size_was_auto:
+        extra_args = dict(gen_params.extra_args or {})
+        if is_imagesr:
+            if gen_params.num_outputs_per_prompt != 1:
+                raise ValueError("ImageSR requires n=1")
+            if resolution is not None:
+                raise ValueError("ImageSR uses upscale_factor instead of resolution")
+            try:
+                if upscale_factor is not None:
+                    extra_args["upscale_factor"] = int(upscale_factor)
+                if creativity is not None:
+                    extra_args["creativity"] = int(creativity)
+            except ValueError as exc:
+                raise ValueError("upscale_factor and creativity must be integers") from exc
+            factor = extra_args.get("upscale_factor", DEFAULT_UPSCALE_FACTOR)
+            validate_imagesr_options(factor, extra_args.get("creativity"))
+            input_width, input_height = pil_images[0].size
+            width, height = input_width * factor, input_height * factor
+            if not size_was_auto and parse_size(size) != (width, height):
+                raise ValueError(f"ImageSR size must match the scaled input size ({width}x{height})")
+        elif size_was_auto:
             if resolution is None:
                 # No resolution specified, use input image size
                 width, height = pil_images[0].size
@@ -2881,7 +2917,6 @@ async def edit_images(
         _update_if_not_none(gen_params, "layers", layers)
         _update_if_not_none(gen_params, "resolution", resolution)
 
-        extra_args = dict(getattr(gen_params, "extra_args", {}) or {})
         edit_extra_args = _build_hunyuan_edit_extra_args(
             bot_task=bot_task,
             sys_type=sys_type,
