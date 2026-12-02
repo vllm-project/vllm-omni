@@ -704,7 +704,6 @@ class TestErrorHandling:
         assert payload["error"]["error_stage_id"] == expected_stage_id
         terminate_mock.assert_called_once()
 
-
     def test_api_server_already_dead_engine_includes_request_id(self):
         engine = _make_engine_client()
         engine.errored = True
