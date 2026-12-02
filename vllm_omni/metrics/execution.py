@@ -191,7 +191,7 @@ def engine_runtime(od_config: OmniDiffusionConfig) -> dict[str, Any] | None:
             "vllm_version": vllm.__version__,
             "torch_version": torch.__version__,
             "model": model,
-            "model_revision": od_config.revision or snapshot,
+            "model_revision": snapshot or od_config.revision,
             "model_class_name": od_config.model_class_name,
             "configured_dtype": _dtype_name(od_config.dtype),
             "quantization": getattr(quant, "get_name", lambda: quant)(),

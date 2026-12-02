@@ -30,7 +30,7 @@ from vllm_omni.config.stage_config import resolve_diffusion_stage_role
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.attention.schedule import (
     AttentionSchedule,
-    AttentionScheduleRange,
+    AttentionScheduleTrace,
     AttentionSigmaSchedule,
     batch_attention_schedule,
     batch_attention_sigma_schedule,
@@ -215,7 +215,7 @@ def _attention_schedule_scope(
     sigma_schedule: AttentionSigmaSchedule,
     *,
     from_request: bool = False,
-    trace: list[AttentionScheduleRange] | None = None,
+    trace: AttentionScheduleTrace | None = None,
 ) -> AbstractContextManager[Any]:
     """Bind non-empty step ranges or sigma windows; an unscheduled batch leaves the forward context untouched."""
     if not schedule and not sigma_schedule:
@@ -958,8 +958,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         attention_schedule = resolve_batch_attention_schedule(sampling_params, service)
         sigma_schedule = resolve_batch_attention_sigma_schedule(sampling_params, service)
         summary_enabled = self._execution_summary_enabled()
-        attention_schedule_trace: list[AttentionScheduleRange] | None = (
-            [] if summary_enabled and (attention_schedule or sigma_schedule) else None
+        attention_schedule_trace = (
+            AttentionScheduleTrace() if summary_enabled and (attention_schedule or sigma_schedule) else None
         )
 
         # Use no_grad() for HSDP compatibility, inference_mode() otherwise for
@@ -1120,12 +1120,12 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
     def _execution_summary_enabled(self) -> bool:
         return getattr(self.od_config, "enable_execution_summary", False) is True
 
-    def _request_execution_runtime(self, schedule: list[AttentionScheduleRange] | None) -> dict[str, Any]:
+    def _request_execution_runtime(self, schedule: AttentionScheduleTrace | None) -> dict[str, Any]:
         cache = getattr(self, "prompt_embed_cache", None)
         return {
             **(getattr(self, "_execution_runtime", None) or {}),
             "prompt_embed_cache": cache is not None and cache.enabled,
-            "attention_schedule": tuple(schedule) if schedule else None,
+            "attention_schedule": tuple(schedule.ranges) if schedule and schedule.ranges else None,
         }
 
     def _attach_stepwise_metadata(
@@ -1367,7 +1367,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 if self._execution_summary_enabled() and (
                     new_state.attention_schedule or new_state.attention_sigma_schedule
                 ):
-                    new_state.attention_schedule_trace = []
+                    new_state.attention_schedule_trace = AttentionScheduleTrace()
                 if sched_new_req.diffusion_kv_metadata is not None and self.od_config.kv_transfer_config is not None:
                     new_state.extra["kv_computed_tokens"] = tuple(
                         seq.num_computed_tokens for seq in sched_new_req.diffusion_kv_metadata.sequences

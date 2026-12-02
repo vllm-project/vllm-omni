@@ -128,11 +128,12 @@ class _PublishingRequestPipeline(DenoiseProgressMixin):
 
     supports_request_batch = True
 
-    def __init__(self, layer, *, fail_step=None, error=None, actual_steps=None):
+    def __init__(self, layer, *, fail_step=None, error=None, actual_steps=None, num_sequences=1):
         self.layer = layer
         self.actual_steps = actual_steps
         self.fail_step = fail_step
         self.error = error
+        self.num_sequences = num_sequences
         self.selected: list[tuple[Any, ...]] = []
         self.bound_schedules: list[Any] = []
 
@@ -145,13 +146,14 @@ class _PublishingRequestPipeline(DenoiseProgressMixin):
         if total is None:
             total = batch.requests[0].sampling_params.num_inference_steps
         self._select("encode")
-        begin_scheduled_denoise(total)
-        for step in range(total):
-            self.record_denoise_step(step, total_steps=total)
-            if step == self.fail_step:
-                raise self.error
-            self._select(step)
-        self.record_denoise_step(None)
+        for _ in range(self.num_sequences):
+            begin_scheduled_denoise(total)
+            for step in range(total):
+                self.record_denoise_step(step, total_steps=total)
+                if step == self.fail_step:
+                    raise self.error
+                self._select(step)
+            self.record_denoise_step(None)
         self._select("decode")
         return [DiffusionOutput(output={"request_id": request.request_id}) for request in batch.requests]
 
@@ -239,6 +241,19 @@ def test_request_runner_serves_an_inherited_default_longer_than_the_sequence(att
     runtime = execution_facts(request, output, None, config, None)["runtime"]
     assert runtime["attention_schedule"] == [{"start": 0, "end": 4, "profile": "dense"}]
     assert runtime["prompt_embed_cache"] is True
+
+
+def test_execution_summary_retains_ranges_from_each_denoise_sequence(attention_env, runner_platform):
+    config = _runner_config(_service())
+    config.enable_execution_summary = True
+    layer = attention_env.build(config)
+    runner = _make_runner(_PublishingRequestPipeline(layer, num_sequences=2), config)
+    ranges = [{"start": 0, "end": 1, "profile": "dense"}]
+    request = _request("multi-sequence", schedule=ranges)
+
+    output = runner.execute_model(request)
+
+    assert execution_facts(request, output, None, config, None)["runtime"]["attention_schedule"] == ranges * 2
 
 
 @pytest.mark.parametrize("batch_size", [1, 2])

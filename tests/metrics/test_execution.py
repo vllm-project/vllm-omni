@@ -116,7 +116,7 @@ def test_model_identity_survives_an_unreadable_directory(tmp_path, monkeypatch):
     assert execution._model_identity(str(tmp_path)) == (str(tmp_path), None)
 
 
-def test_engine_runtime_reports_cache_config_only_with_a_cache_backend():
+def test_engine_runtime_reports_cache_config_only_with_a_cache_backend(tmp_path):
     od_config = SimpleNamespace(
         model="org/name",
         revision="abc",
@@ -139,6 +139,12 @@ def test_engine_runtime_reports_cache_config_only_with_a_cache_backend():
     assert runtime["parallel_config"]["ulysses_degree"] == 2
     od_config.cache_backend = "tea_cache"
     assert execution.engine_runtime(od_config)["cache_config"] == {"rel_l1_thresh": 0.2}
+    snapshot_revision = "a" * 40
+    snapshot = tmp_path / "models--org--name" / "snapshots" / snapshot_revision
+    snapshot.mkdir(parents=True)
+    od_config.model = str(snapshot)
+    od_config.revision = "main"
+    assert execution.engine_runtime(od_config)["model_revision"] == snapshot_revision
 
 
 def test_weight_dtypes_count_parameters_and_packed_buffers_per_component():

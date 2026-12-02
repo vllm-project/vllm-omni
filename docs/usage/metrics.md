@@ -180,4 +180,5 @@ or generated (e.g. size when only `aspect_ratio` was sent) are reported over the
 `attention_schedule` is `null` when no profile was selected. It reports zero-based denoising
 ranges such as `[{"start": 0, "end": 10, "profile": "flash"}]`, including when profiles are
 selected by sigma. The end is exclusive. Gaps use the base backend. Step indices are local to each
-denoising sequence and can restart when a pipeline denoises multiple clips or windows.
+denoising sequence. When a pipeline denoises multiple clips or windows, the ranges for each
+sequence appear in execution order.

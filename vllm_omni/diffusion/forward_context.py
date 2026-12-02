@@ -16,7 +16,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
 )
 from vllm_omni.diffusion.attention.schedule import (
     AttentionSchedule,
-    AttentionScheduleRange,
+    AttentionScheduleTrace,
     AttentionSigmaSchedule,
     InvalidAttentionScheduleError,
     checked_sigma,
@@ -86,7 +86,7 @@ class ForwardContext:
     attention_sigma_schedule: AttentionSigmaSchedule | None = None
     # Whether the bound step ranges are the request's own rather than an inherited service default.
     attention_schedule_from_request: bool = False
-    attention_schedule_trace: list[AttentionScheduleRange] | None = None
+    attention_schedule_trace: AttentionScheduleTrace | None = None
     # Profile selected for the bound schedule and the published step or sigma;
     # every scheduled layer in one step reads it instead of selecting again.
     _attention_profile_key: tuple[AttentionSchedule, int, int] | tuple[AttentionSigmaSchedule, float] | None = None
@@ -344,7 +344,7 @@ def bind_attention_schedule(
     sigma_schedule: AttentionSigmaSchedule | None = None,
     *,
     from_request: bool = False,
-    trace: list[AttentionScheduleRange] | None = None,
+    trace: AttentionScheduleTrace | None = None,
 ):
     """Install one request's step ranges and sigma windows and restore the previous ones on any exit.
 
@@ -401,7 +401,7 @@ def get_attention_schedule_profile() -> str | None:
     return ctx._attention_profile
 
 
-def record_attention_schedule_step(*request_traces: list[AttentionScheduleRange] | None) -> None:
+def record_attention_schedule_step(*request_traces: AttentionScheduleTrace | None) -> None:
     """Append the selected profile at the current denoise position to the execution summary."""
     ctx = _forward_context
     if ctx is None or ctx.denoise_step_idx is None:
@@ -411,18 +411,15 @@ def record_attention_schedule_step(*request_traces: list[AttentionScheduleRange]
     profile = get_attention_schedule_profile()
     if profile is None:
         return
-    step = ctx.denoise_step_idx
     for trace in (ctx.attention_schedule_trace, *request_traces):
-        if trace is None:
-            continue
-        if trace and trace[-1].profile == profile:
-            last = trace[-1]
-            if last.end == step:
-                trace[-1] = AttentionScheduleRange(last.start, step + 1, profile)
-                continue
-            if last.end == step + 1:
-                continue  # A second evaluation at the same position selected the same profile.
-        trace.append(AttentionScheduleRange(step, step + 1, profile))
+        if trace is not None:
+            trace.record(ctx.denoise_step_idx, profile)
+
+
+def start_attention_schedule_sequence() -> None:
+    trace = getattr(_forward_context, "attention_schedule_trace", None)
+    if trace is not None:
+        trace.start_sequence()
 
 
 def set_forward_context_denoise_step_idx(step_idx: int | None) -> None:
@@ -451,6 +448,7 @@ def begin_scheduled_denoise(total_steps: int) -> int | None:
         return None
     if ctx.attention_schedule and ctx.attention_schedule_from_request:
         require_attention_schedule_fits(ctx.attention_schedule, total_steps)
+    start_attention_schedule_sequence()
     return total_steps
 
 
@@ -483,7 +481,7 @@ def request_denoise_progress(
     timestep: float | None = None,
     *,
     sigma: float | None = None,
-    attention_schedule_trace: list[AttentionScheduleRange] | None = None,
+    attention_schedule_trace: AttentionScheduleTrace | None = None,
 ):
     """Publish one request's progress around its own forward and restore the previous values on any exit.
 

@@ -22,7 +22,7 @@ from .latent_mask import MiniMaxH3LatentEdit
 from .scheduling_minimax_h3_euler_ancestral import minimax_h3_rf_v_to_x0
 
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.attention.schedule import AttentionScheduleRange
+    from vllm_omni.diffusion.attention.schedule import AttentionScheduleTrace
 
     from .denoise_loop import MiniMaxH3DenoiseBranch
 
@@ -55,7 +55,7 @@ class MiniMaxH3Model:
         model_rows: tuple[torch.Tensor, torch.Tensor] | None = None,
         attention_schedule=None,
         attention_sigma_schedule=(),
-        attention_schedule_trace: list[AttentionScheduleRange] | None = None,
+        attention_schedule_trace: AttentionScheduleTrace | None = None,
     ):
         self.transformer, self.branch, self.rows = transformer, branch, rows
         self.attention_schedule = attention_schedule
