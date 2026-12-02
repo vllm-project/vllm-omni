@@ -438,6 +438,7 @@ class OmniEngineArgs(EngineArgs):
     diffusion_compile_dynamic: bool | None = None
     enable_cuda_graph_decode: bool | None = None
     cuda_graph_persistent_decode: bool | None = None
+    diffusion_use_graph: bool | None = None
     enable_cfg_batching: bool | None = None
     cache_backend: str | None = None
     cache_config: str | None = None
@@ -880,7 +881,7 @@ class OrchestratorArgs:
     # (Qwen-Image-2.1). None defers to the transformer default (disabled);
     # enabling trades VRAM for recapture latency.
     cuda_graph_persistent_decode: bool | None = None
-    diffusion_use_graph: bool = False
+    diffusion_use_graph: bool | None = None
     diffusion_graph_release_after_denoise: bool = False
     # Run both CFG branches as one batched denoiser call on pipelines that
     # support it. None defers to the OmniDiffusionConfig default (disabled).
@@ -971,6 +972,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "diffusion_compile_dynamic",
         "enable_cuda_graph_decode",
         "cuda_graph_persistent_decode",
+        "diffusion_use_graph",
         "enable_cfg_batching",
         "cache_backend",
         "cache_config",

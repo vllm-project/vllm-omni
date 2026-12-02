@@ -783,6 +783,16 @@ class OmniServeCommand(CLISubcommand):
             ),
         )
         omni_config_group.add_argument(
+            "--diffusion-use-graph",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help=(
+                "Replay each fixed-shape denoiser step from a captured device graph on pipelines that "
+                "opt in. The first call of a shape captures the step; later calls replay it. "
+                "Off by default. --enforce-eager also disables it."
+            ),
+        )
+        omni_config_group.add_argument(
             "--enable-cfg-batching",
             action=argparse.BooleanOptionalAction,
             default=None,
