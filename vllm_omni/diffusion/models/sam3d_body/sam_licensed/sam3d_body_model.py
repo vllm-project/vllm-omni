@@ -10,8 +10,8 @@ parameter names follow the released checkpoint so its tensors load by name; the
 image encoder is Transformers' DINOv3 (see ``..backbone``). The hand decoder,
 its heads and the body decoder's hand-box outputs are not built.
 
-The MHR body rig is passed to ``forward`` as a ``BodyRig`` callable (see
-``..mhr_rig``): the decoder evaluates it after every layer to turn the pose
+The MHR body rig is passed to ``forward`` as a ``BodyRig`` callable (the
+checkpoint's ``assets/mhr_model.pt`` TorchScript archive): the decoder evaluates it after every layer to turn the pose
 token into keypoints that steer the next layer. A rig maps ``shape [B, 45]``,
 ``model_params [B, 204]`` and ``expression [B, 72]`` to ``vertices [B, V, 3]``
 in centimeters and ``skeleton_state [B, 127, 8]`` (joint position in
@@ -92,96 +92,30 @@ class Sam3DBodyConfig:
 
     @classmethod
     def from_dict(cls, config: Mapping[str, object]) -> Sam3DBodyConfig:
-        """Read the released ``model_config.yaml``.
+        """Check the released ``model_config.yaml`` and return the DINOv3-H+ sizes.
+
+        Only one configuration is released for this checkpoint, so the sizes
+        are the defaults; the config is read to reject the other release.
 
         Args:
             config: The parsed YAML, with its ``MODEL`` section.
 
         Returns:
-            The sizes of the DINOv3-H+ network with the decoder sizes of the
-            config.
+            ``Sam3DBodyConfig()``.
 
         Raises:
-            ValueError: The config describes a checkpoint this port does not
-                implement: another backbone (the ViT-H release), or a decoder,
-                prompt encoder or head variant other than the released
-                DINOv3-H+ one.
+            ValueError: The config names a backbone other than DINOv3-H+ (the
+                ViT-H release).
         """
-        model = _section(config, "MODEL")
-        backbone = _section(model, "BACKBONE").get("TYPE")
-        if backbone != "dinov3_vith16plus":
+        model = config.get("MODEL")
+        backbone = model.get("BACKBONE") if isinstance(model, Mapping) else None
+        backbone_type = backbone.get("TYPE") if isinstance(backbone, Mapping) else None
+        if backbone_type != "dinov3_vith16plus":
             raise ValueError(
-                f"SAM 3D Body backbone {backbone!r} is not supported; serve the DINOv3-H+ checkpoint "
+                f"SAM 3D Body backbone {backbone_type!r} is not supported; serve the DINOv3-H+ checkpoint "
                 "(facebook/sam-3d-body-dinov3)"
             )
-        decoder, prompt = _section(model, "DECODER"), _section(model, "PROMPT_ENCODER")
-        person = _section(model, "PERSON_HEAD")
-        mhr_head, camera_head = _section(model, "MHR_HEAD"), _section(model, "CAMERA_HEAD")
-        expected = {
-            "decoder type": (decoder.get("TYPE"), "sam"),
-            "condition type": (decoder.get("CONDITION_TYPE"), "cliff"),
-            "intrinsics center": (decoder.get("USE_INTRIN_CENTER"), True),
-            "layer-wise position embedding": (decoder.get("REPEAT_PE"), True),
-            "two-way attention": (decoder.get("ENABLE_TWOWAY"), False),
-            "FFN type": (decoder.get("FFN_TYPE"), "origin"),
-            "keypoint tokens": (decoder.get("DO_KEYPOINT_TOKENS"), True),
-            "3D keypoint tokens": (decoder.get("DO_KEYPOINT3D_TOKENS"), True),
-            "hand detection tokens": (decoder.get("DO_HAND_DETECT_TOKENS"), True),
-            "keypoint token update": (decoder.get("KEYPOINT_TOKEN_UPDATE"), "v2"),
-            "mask embedding": (prompt.get("MASK_EMBED_TYPE"), "v2"),
-            "mask prompt": (prompt.get("MASK_PROMPT"), "v1"),
-            "prompt keypoints": (prompt.get("PROMPT_KEYPOINTS"), "mhr70"),
-            "pose type": (person.get("POSE_TYPE"), "mhr"),
-            "camera type": (person.get("CAMERA_TYPE"), "perspective"),
-            "MHR head MLP": ((mhr_head.get("MLP_DEPTH"), mhr_head.get("MLP_CHANNEL_DIV_FACTOR")), (2, 1)),
-            "camera head MLP": ((camera_head.get("MLP_DEPTH"), camera_head.get("MLP_CHANNEL_DIV_FACTOR")), (2, 1)),
-        }
-        for what, (value, supported) in expected.items():
-            if value != supported:
-                raise ValueError(f"SAM 3D Body {what} {value!r} is not supported (expected {supported!r})")
-        image_size = model.get("IMAGE_SIZE")
-        if (
-            not isinstance(image_size, (list, tuple))
-            or len(image_size) != 2
-            or image_size[0] != image_size[1]
-            or not isinstance(image_size[0], int)
-        ):
-            raise ValueError(f"SAM 3D Body needs a square integer IMAGE_SIZE, got {image_size!r}")
-        sizes = {
-            name: decoder.get(key)
-            for name, key in (
-                ("decoder_dim", "DIM"),
-                ("decoder_depth", "DEPTH"),
-                ("decoder_heads", "HEADS"),
-                ("decoder_head_dim", "DIM_HEAD"),
-                ("decoder_mlp_dim", "MLP_DIM"),
-            )
-        }
-        if not all(isinstance(value, int) for value in sizes.values()):
-            raise ValueError(f"SAM 3D Body decoder sizes must be integers, got {sizes!r}")
-        return cls(
-            image_size=image_size[0],
-            image_mean=_triple(model.get("IMAGE_MEAN"), "IMAGE_MEAN"),
-            image_std=_triple(model.get("IMAGE_STD"), "IMAGE_STD"),
-            **sizes,
-        )
-
-
-def _section(config: Mapping[str, object], key: str) -> Mapping[str, object]:
-    """Return the sub-mapping ``config[key]``, or an empty mapping when it is absent or not a mapping."""
-    value = config.get(key)
-    return value if isinstance(value, Mapping) else {}
-
-
-def _triple(value: object, key: str) -> tuple[float, float, float]:
-    """Read three per-channel numbers of the config.
-
-    Raises:
-        ValueError: ``value`` is not a sequence of three numbers.
-    """
-    if not isinstance(value, (list, tuple)) or len(value) != 3 or not all(isinstance(v, (int, float)) for v in value):
-        raise ValueError(f"SAM 3D Body {key} must list three numbers, got {value!r}")
-    return float(value[0]), float(value[1]), float(value[2])
+        return cls()
 
 
 class LayerNorm32(nn.LayerNorm):

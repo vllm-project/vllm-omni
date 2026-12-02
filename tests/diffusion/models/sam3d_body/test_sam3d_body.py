@@ -35,7 +35,6 @@ from vllm_omni.diffusion.models.sam3d_body.backbone import (
     convert_backbone_state_dict,
 )
 from vllm_omni.diffusion.models.sam3d_body.checkpoints import is_sam3d_body_checkpoint
-from vllm_omni.diffusion.models.sam3d_body.payload import BODY_FIELDS
 from vllm_omni.diffusion.models.sam3d_body.sam_licensed import mhr_params
 from vllm_omni.diffusion.models.sam3d_body.sam_licensed.keypoints import KEYPOINT_NAMES, SKELETON
 from vllm_omni.diffusion.models.sam3d_body.sam_licensed.sam3d_body_model import (
@@ -69,35 +68,8 @@ TINY = Sam3DBodyConfig(
     num_vertices=40,
     num_faces=12,
 )
-RELEASED_CONFIG: dict[str, dict[str, object]] = {
-    "MODEL": {
-        "IMAGE_SIZE": [512, 512],
-        "IMAGE_MEAN": [0.485, 0.456, 0.406],
-        "IMAGE_STD": [0.229, 0.224, 0.225],
-        "BACKBONE": {"TYPE": "dinov3_vith16plus"},
-        "DECODER": {
-            "TYPE": "sam",
-            "DIM": 1024,
-            "DEPTH": 6,
-            "HEADS": 8,
-            "MLP_DIM": 1024,
-            "DIM_HEAD": 64,
-            "FFN_TYPE": "origin",
-            "ENABLE_TWOWAY": False,
-            "REPEAT_PE": True,
-            "CONDITION_TYPE": "cliff",
-            "USE_INTRIN_CENTER": True,
-            "DO_KEYPOINT_TOKENS": True,
-            "DO_HAND_DETECT_TOKENS": True,
-            "KEYPOINT_TOKEN_UPDATE": "v2",
-            "DO_KEYPOINT3D_TOKENS": True,
-        },
-        "PROMPT_ENCODER": {"PROMPT_KEYPOINTS": "mhr70", "MASK_EMBED_TYPE": "v2", "MASK_PROMPT": "v1"},
-        "PERSON_HEAD": {"POSE_TYPE": "mhr", "CAMERA_TYPE": "perspective"},
-        "MHR_HEAD": {"MLP_DEPTH": 2, "MLP_CHANNEL_DIV_FACTOR": 1},
-        "CAMERA_HEAD": {"MLP_DEPTH": 2, "MLP_CHANNEL_DIV_FACTOR": 1},
-    }
-}
+
+RELEASED_CONFIG: dict[str, dict[str, object]] = {"MODEL": {"BACKBONE": {"TYPE": "dinov3_vith16plus"}}}
 
 
 class FakeRig(nn.Module):
@@ -233,21 +205,12 @@ def test_checkpoints_are_recognized_by_repository_or_layout(tmp_path):
 
 
 def test_config_reads_the_released_yaml_and_rejects_other_checkpoints():
-    """The released config gives the default sizes; other backbones and decoder variants are refused."""
+    """The released config gives the default sizes; the ViT-H release and a hand-made patch size are refused."""
     assert Sam3DBodyConfig.from_dict(RELEASED_CONFIG) == Sam3DBodyConfig()
-    model = RELEASED_CONFIG["MODEL"]
     with pytest.raises(ValueError, match="serve the DINOv3-H\\+ checkpoint"):
-        Sam3DBodyConfig.from_dict({"MODEL": {**model, "BACKBONE": {"TYPE": "vit_hmr_512_384"}}})
-    decoder = model["DECODER"]
-    assert isinstance(decoder, dict)
-    with pytest.raises(ValueError, match="two-way attention True is not supported"):
-        Sam3DBodyConfig.from_dict({"MODEL": {**model, "DECODER": {**decoder, "ENABLE_TWOWAY": True}}})
-    with pytest.raises(ValueError, match="square integer IMAGE_SIZE"):
-        Sam3DBodyConfig.from_dict({"MODEL": {**model, "IMAGE_SIZE": [512, 384]}})
-    with pytest.raises(ValueError, match="decoder sizes must be integers"):
-        Sam3DBodyConfig.from_dict({"MODEL": {**model, "DECODER": {**decoder, "DEPTH": None}}})
-    with pytest.raises(ValueError, match="IMAGE_MEAN must list three numbers"):
-        Sam3DBodyConfig.from_dict({"MODEL": {**model, "IMAGE_MEAN": [0.5]}})
+        Sam3DBodyConfig.from_dict({"MODEL": {"BACKBONE": {"TYPE": "vit_hmr_512_384"}}})
+    with pytest.raises(ValueError, match="serve the DINOv3-H\\+ checkpoint"):
+        Sam3DBodyConfig.from_dict({})
     with pytest.raises(ValueError, match="patch size of 16"):
         Sam3DBody(Sam3DBodyConfig(patch_size=14))
 
@@ -418,7 +381,7 @@ def test_pipeline_is_built_from_a_checkpoint_directory(checkpoint_dir, monkeypat
         ["model.ckpt"],
     )
     assert pipeline.model.backbone.embeddings.mask_token.is_checkpoint_optional
-    assert isinstance(pipeline.rig.rig, torch.jit.ScriptModule) and P.Sam3DBodyPipeline.dummy_run_num_frames == 0
+    assert isinstance(pipeline.rig, torch.jit.ScriptModule) and P.Sam3DBodyPipeline.dummy_run_num_frames == 0
     state = torch.load(Path(checkpoint_dir) / "model.ckpt", weights_only=True)
     loaded = pipeline.load_weights((f"model.{name}", tensor) for name, tensor in state.items())
     assert "model.backbone.model.layer.0.attention.k_proj.bias" in loaded and "model.head_pose.faces" in loaded
@@ -756,7 +719,7 @@ def test_pipeline_runs_end_to_end_and_keypoints_reproject():
     assert shapes == {"keypoints_3d": (70, 3), "keypoints_2d": (70, 2), "camera_translation": (3,), "box": (4,)}
     sizes = {key: result[key].shape[1] for key in ("global_rotation", "body_pose", "hand_pose", "shape", "scale")}
     assert sizes == {"global_rotation": 3, "body_pose": 133, "hand_pose": 108, "shape": 45, "scale": 28}
-    assert all(result[key].dtype == np.float32 and np.isfinite(result[key]).all() for key in BODY_FIELDS)
+    assert all(result[key].dtype == np.float32 and np.isfinite(result[key]).all() for key in inputs.BODY_FIELDS)
     assert (result["focal_length"] == 90.0).all()
     assert result["vertices"].shape == (8, TINY.num_vertices, 3) and result["vertices"].dtype == np.float16
     assert result["faces"].shape == (TINY.num_faces, 3) and result["faces"].dtype == np.int32
@@ -832,7 +795,7 @@ def test_degenerate_boxes_give_finite_bodies():
     people = [{"id": 0, "box": [20.0, 10.0, 20.0, 30.0]}, {"id": 1, "box": [10, 10, 10.00000001, 10.00000001]}]
     result = pipeline.estimate(video, inputs.parse_frames([{"frame_index": 0, "instances": people}]))
     assert result["box"].tolist() == [[20.0, 10.0, 20.0, 30.0], [10.0, 10.0, 10.0, 10.0]]
-    assert all(np.isfinite(result[key]).all() for key in BODY_FIELDS)
+    assert all(np.isfinite(result[key]).all() for key in inputs.BODY_FIELDS)
 
 
 def test_non_finite_bodies_are_an_error_not_a_response(monkeypatch):
@@ -891,11 +854,11 @@ def test_forward_rejects_bad_requests(monkeypatch):
         (_request(3.5, frames=_prompts(video)), "cannot read a video of type float"),
         (
             _request(video, frames=[{"frame_index": 0, "instances": [{"id": 0, "box": [5, 5, 10**400, 40]}]}]),
-            "box must be \\[x0, y0, x1, y1\\]",
+            "coordinate beyond 1e\\+06 pixels",
         ),
         (
             _request(video, frames=_prompts(video), intrinsics=[[10**400, 0, 40], [0, 10**400, 24], [0, 0, 1]]),
-            "3x3 matrix",
+            "focal lengths from 1 to 1e\\+07 pixels",
         ),
         (
             _request(video, frames=[{"frame_index": 0, "instances": [{"id": 0, "box": _nested(100000)}]}]),
@@ -989,7 +952,6 @@ def test_importing_checkpoints_and_inputs_does_not_load_the_pipeline():
         "import sys\n"
         "import vllm_omni.diffusion.models.sam3d_body.checkpoints\n"
         "import vllm_omni.diffusion.models.sam3d_body.inputs\n"
-        "import vllm_omni.diffusion.models.sam3d_body.payload\n"
         f"assert {pipeline_module!r} not in sys.modules\n"
         "from vllm_omni.diffusion.models.sam3d_body import Sam3DBodyPipeline\n"
         f"assert Sam3DBodyPipeline.__module__ == {pipeline_module!r}\n"

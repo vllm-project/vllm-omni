@@ -9,9 +9,9 @@ passed on unchanged::
     [{"frame_index": 0, "instances": [{"id": 0, "box": [x0, y0, x1, y1], "mask": {"size": [h, w], "counts": [...]}}]}]
 
 ``parse_intrinsics`` validates camera matrices and ``decode_rle`` decodes a
-mask. Geometry is validated after the cast to float32, the precision the
-network computes in, so that a value which only overflows or collapses there
-is rejected or handled before any model work.
+mask. Numbers are range-checked on the JSON values, whose comparisons with
+the bounds are exact for any integer and fail for NaN and infinity, and then
+cast to float32, the precision the network computes in.
 
 Limits, and what they bound:
 
@@ -26,14 +26,16 @@ Limits, and what they bound:
   in pixels beyond any real video, which keep the crop and ray arithmetic
   finite.
 
+``BODY_FIELDS`` names the per-body float32 arrays of the ``video_bodies``
+payload, in response order, and maps each to the network output it is read
+from; the pipeline fills them and the API server renders them.
+
 Only torch-free code lives here: the API server validates requests with it
 before the upload reaches the model.
 """
 
 from __future__ import annotations
 
-import math
-import sys
 from dataclasses import dataclass
 
 import numpy as np
@@ -45,7 +47,18 @@ MAX_BOX_COORDINATE = 1e6
 MIN_FOCAL_LENGTH = 1.0
 MAX_INTRINSIC = 1e7
 _INT32_MIN, _INT32_MAX = -(2**31), 2**31 - 1
-_FLOAT64_INT_LIMIT = int(sys.float_info.max)
+
+BODY_FIELDS: dict[str, str] = {
+    "focal_length": "focal_length",
+    "camera_translation": "pred_cam_t",
+    "keypoints_3d": "pred_keypoints_3d",
+    "keypoints_2d": "pred_keypoints_2d",
+    "global_rotation": "global_rot",
+    "body_pose": "body_pose",
+    "hand_pose": "hand",
+    "shape": "shape",
+    "scale": "scale",
+}
 
 
 @dataclass(frozen=True)
@@ -71,18 +84,9 @@ def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _is_number(value: object) -> bool:
-    """Tell whether ``value`` is a number that float64 holds as a finite value.
-
-    Booleans are not numbers here. An integer beyond the float64 range, which
-    JSON can spell and Python cannot convert, is not one either; the check
-    never raises.
-    """
-    if isinstance(value, bool):
-        return False
-    if isinstance(value, int):
-        return -_FLOAT64_INT_LIMIT <= value <= _FLOAT64_INT_LIMIT
-    return isinstance(value, float) and math.isfinite(value)
+def _is_real(value: object) -> bool:
+    """Tell whether ``value`` is a number other than NaN; booleans are not numbers here."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value
 
 
 def _parse_box(where: str, box: object) -> tuple[float, float, float, float]:
@@ -99,12 +103,11 @@ def _parse_box(where: str, box: object) -> tuple[float, float, float, float]:
         ValueError: ``box`` is not four finite numbers, a coordinate exceeds
             ``MAX_BOX_COORDINATE`` in magnitude, or ``x0 > x1`` or ``y0 > y1``.
     """
-    if not isinstance(box, (list, tuple)) or len(box) != 4 or not all(_is_number(value) for value in box):
+    if not isinstance(box, (list, tuple)) or len(box) != 4 or not all(_is_real(value) for value in box):
         raise ValueError(f"{where}: box must be [x0, y0, x1, y1] in pixels, got {box!r}")
-    with np.errstate(over="ignore"):
-        x0, y0, x1, y1 = (float(value) for value in np.array(box, dtype=np.float64).astype(np.float32))
-    if not all(abs(value) <= MAX_BOX_COORDINATE for value in (x0, y0, x1, y1)):
+    if not all(abs(value) <= MAX_BOX_COORDINATE for value in box):
         raise ValueError(f"{where}: box {box!r} has a coordinate beyond {MAX_BOX_COORDINATE:.0e} pixels")
+    x0, y0, x1, y1 = (float(value) for value in np.array(box, dtype=np.float32))
     if x0 > x1 or y0 > y1:
         raise ValueError(f"{where}: box {box!r} needs x0 <= x1 and y0 <= y1")
     return x0, y0, x1, y1
@@ -225,8 +228,8 @@ def _parse_matrix(value: object, what: str) -> np.ndarray:
         The float32 ``[3, 3]`` matrix.
 
     Raises:
-        ValueError: ``value`` is not a 3x3 list of finite numbers, or, after
-            the cast to float32, not a pinhole matrix
+        ValueError: ``value`` is not a 3x3 list of numbers, or not a pinhole
+            matrix
             ``[[fx, 0, cx], [0, fy, cy], [0, 0, 1]]`` with focal lengths in
             ``[MIN_FOCAL_LENGTH, MAX_INTRINSIC]`` and a principal point within
             ``MAX_INTRINSIC`` pixels.
@@ -235,21 +238,19 @@ def _parse_matrix(value: object, what: str) -> np.ndarray:
         not isinstance(value, (list, tuple))
         or len(value) != 3
         or not all(isinstance(row, (list, tuple)) and len(row) == 3 for row in value)
-        or not all(_is_number(entry) for row in value for entry in row)
+        or not all(_is_real(entry) for row in value for entry in row)
     ):
         raise ValueError(f"SAM 3D Body {what} must be a 3x3 matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] in pixels")
-    with np.errstate(over="ignore"):
-        matrix = np.array(value, dtype=np.float64).astype(np.float32)
-    pinhole = matrix[0, 1] == 0 and matrix[1, 0] == 0 and matrix[2].tolist() == [0.0, 0.0, 1.0]
-    focal = all(MIN_FOCAL_LENGTH <= matrix[axis, axis] <= MAX_INTRINSIC for axis in (0, 1))
-    center = all(abs(matrix[axis, 2]) <= MAX_INTRINSIC for axis in (0, 1))
+    pinhole = value[0][1] == 0 and value[1][0] == 0 and list(value[2]) == [0, 0, 1]
+    focal = all(MIN_FOCAL_LENGTH <= value[axis][axis] <= MAX_INTRINSIC for axis in (0, 1))
+    center = all(abs(value[axis][2]) <= MAX_INTRINSIC for axis in (0, 1))
     if not (pinhole and focal and center):
         raise ValueError(
             f"SAM 3D Body {what} must be a pinhole matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] without skew, "
             f"with focal lengths from {MIN_FOCAL_LENGTH:g} to {MAX_INTRINSIC:.0e} pixels and a principal point "
             f"within {MAX_INTRINSIC:.0e} pixels, got {value!r}"
         )
-    return matrix
+    return np.array(value, dtype=np.float32)
 
 
 def parse_intrinsics(intrinsics: object, frame_indices: list[int]) -> dict[int, np.ndarray] | None:

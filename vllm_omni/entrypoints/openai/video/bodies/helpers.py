@@ -4,7 +4,7 @@
 
 ``read_json_form_field`` and ``parse_video_bodies_prompts`` turn the request's
 JSON fields into pipeline ``extra_args``; ``extract_video_bodies`` and
-``render_video_bodies_response`` turn the pipeline's ``VideoBodiesPayload``
+``render_video_bodies_response`` turn the pipeline's ``video_bodies`` payload
 into the response body.
 
 Limits: ``VIDEO_BODIES_MAX_BYTES`` bounds the video upload, which is streamed
@@ -28,16 +28,19 @@ import io
 import json
 import time
 import zipfile
-from collections.abc import Mapping
 from http import HTTPStatus
-from typing import cast
+from typing import Any
 
 import numpy as np
 import pybase64 as base64
 from fastapi import HTTPException, Request, UploadFile
 
-from vllm_omni.diffusion.models.sam3d_body.inputs import check_vertices_limit, parse_frames, parse_intrinsics
-from vllm_omni.diffusion.models.sam3d_body.payload import BODY_FIELDS, VideoBodiesPayload
+from vllm_omni.diffusion.models.sam3d_body.inputs import (
+    BODY_FIELDS,
+    check_vertices_limit,
+    parse_frames,
+    parse_intrinsics,
+)
 from vllm_omni.entrypoints.openai.app_state import _get_diffusion_od_config
 from vllm_omni.entrypoints.openai.protocol.videos import VideoBodiesFrame, VideoBodiesResponse, VideoBody
 
@@ -142,7 +145,7 @@ def parse_video_bodies_prompts(
     return decoded
 
 
-def extract_video_bodies(result: object) -> VideoBodiesPayload:
+def extract_video_bodies(result: object) -> dict[str, Any]:
     """Take the pipeline's ``video_bodies`` payload out of an engine result.
 
     Args:
@@ -161,7 +164,7 @@ def extract_video_bodies(result: object) -> VideoBodiesPayload:
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
             detail="The served model returned no video bodies output.",
         )
-    return cast(VideoBodiesPayload, payload)
+    return payload
 
 
 def _json_floats(values: np.ndarray) -> list:
@@ -175,7 +178,7 @@ def _json_floats(values: np.ndarray) -> list:
     return np.asarray(values, dtype=np.float32).astype("U32").astype(np.float64).tolist()
 
 
-def encode_vertices_npz(payload: VideoBodiesPayload) -> bytes:
+def encode_vertices_npz(payload: dict[str, Any]) -> bytes:
     """Pack the meshes of a payload into an NPZ archive.
 
     Float16 vertices barely compress, so the fastest deflate level is used.
@@ -187,16 +190,15 @@ def encode_vertices_npz(payload: VideoBodiesPayload) -> bytes:
         The archive with ``vertices``, the shared ``faces`` and the
         ``frame_index`` and ``id`` of the body each mesh belongs to.
     """
-    arrays = cast(Mapping[str, np.ndarray], payload)
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
         for name in _MESH_ENTRIES:
             with archive.open(f"{name}.npy", "w", force_zip64=True) as entry:
-                np.lib.format.write_array(entry, np.ascontiguousarray(arrays[name]))
+                np.lib.format.write_array(entry, np.ascontiguousarray(payload[name]))
     return buffer.getvalue()
 
 
-def build_video_bodies_response(payload: VideoBodiesPayload, model_name: str | None) -> VideoBodiesResponse:
+def build_video_bodies_response(payload: dict[str, Any], model_name: str | None) -> VideoBodiesResponse:
     """Build the response model for a payload.
 
     The keypoint names and skeleton come from the SAM-licensed package and are
@@ -216,8 +218,7 @@ def build_video_bodies_response(payload: VideoBodiesPayload, model_name: str | N
 
     frames: dict[int, list[VideoBody]] = {int(index): [] for index in payload["frames"]}
     num_bodies = len(payload["id"]) if "id" in payload else 0
-    arrays = cast(Mapping[str, np.ndarray], payload)
-    fields = {name: _json_floats(arrays[name]) for name in ("box", *BODY_FIELDS)} if num_bodies else {}
+    fields = {name: _json_floats(payload[name]) for name in ("box", *BODY_FIELDS)} if num_bodies else {}
     for row in range(num_bodies):
         frames[int(payload["frame_index"][row])].append(
             VideoBody(id=int(payload["id"][row]), **{name: values[row] for name, values in fields.items()})
@@ -237,7 +238,7 @@ def build_video_bodies_response(payload: VideoBodiesPayload, model_name: str | N
     )
 
 
-def render_video_bodies_response(payload: VideoBodiesPayload, model_name: str | None) -> bytes:
+def render_video_bodies_response(payload: dict[str, Any], model_name: str | None) -> bytes:
     """Render the response for a payload as JSON bytes.
 
     Args:

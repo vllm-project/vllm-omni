@@ -3,7 +3,7 @@
 """SAM 3D Body: 3D human bodies from person boxes.
 
 ``Sam3DBodyPipeline`` is exported lazily, so that the config resolver can
-import ``.checkpoints`` and the API server ``.inputs`` and ``.payload`` without
+import ``.checkpoints`` and the API server ``.inputs`` without
 the pipeline's dependencies.
 
 The network code in ``sam_licensed/`` is derived from Meta's reference

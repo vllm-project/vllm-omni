@@ -21,7 +21,6 @@ from vllm.entrypoints.openai.models.protocol import BaseModelPath
 
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.diffusion.models.sam3d_body import inputs
-from vllm_omni.diffusion.models.sam3d_body.payload import VideoBodiesPayload
 from vllm_omni.entrypoints.openai.api_server import router
 from vllm_omni.entrypoints.openai.models.serving import _DiffusionServingModels
 from vllm_omni.entrypoints.openai.video.bodies import helpers
@@ -54,7 +53,7 @@ def _frames() -> list[dict]:
     ]
 
 
-def _payload(frames: list[dict], with_vertices: bool) -> VideoBodiesPayload:
+def _payload(frames: list[dict], with_vertices: bool) -> dict:
     """Return what the pipeline returns for ``frames``: one body per instance, with consistent projections."""
     rows = [(frame["frame_index"], instance) for frame in frames for instance in frame["instances"]]
     count = len(rows)
@@ -65,7 +64,7 @@ def _payload(frames: list[dict], with_vertices: bool) -> VideoBodiesPayload:
     )
     points = keypoints_3d + translation[:, None]
     keypoints_2d = (points[..., :2] / points[..., 2:] * 10.0 + np.array([3.0, 2.0])).astype(np.float32)
-    payload: VideoBodiesPayload = {
+    payload: dict = {
         "width": WIDTH,
         "height": HEIGHT,
         "fps": 24.0,
@@ -102,7 +101,7 @@ class _OdConfig:
 class _EngineOutput:
     """The part of an engine result the route reads."""
 
-    multimodal_output: dict[str, VideoBodiesPayload]
+    multimodal_output: dict[str, dict]
 
 
 class FakeVideoBodiesEngine:
@@ -297,12 +296,12 @@ def test_video_bodies_reports_frames_without_people():
         (
             VIDEO,
             {"frames": '[{"frame_index": 0, "instances": [{"id": 0, "box": [0, 0, 1' + "0" * 400 + ", 2]}]}]"},
-            "box must be [x0, y0, x1, y1]",
+            "has a coordinate beyond 1e+06 pixels",
         ),
         (
             VIDEO,
             {"frames": json.dumps(_frames()), "intrinsics": "[[1" + "0" * 400 + ", 0, 3], [0, 10, 2], [0, 0, 1]]"},
-            "3x3 matrix",
+            "focal lengths from 1 to 1e+07 pixels",
         ),
         (VIDEO, {"frames": "[" * 100000 + "]" * 100000}, "'frames' is nested too deeply"),
         (

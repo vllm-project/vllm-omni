@@ -70,7 +70,7 @@ Not covered by this notice, and not derived from the SAM-licensed code:
   * The image encoder (../backbone.py) is built from the Apache-2.0
     DINOv3 implementation in Hugging Face Transformers. Its weights are part
     of the SAM-licensed checkpoint.
-  * The body rig (../mhr_rig.py) loads `assets/mhr_model.pt` from the
+  * The body rig (loaded in ../pipeline_sam3d_body.py) is `assets/mhr_model.pt` from the
     checkpoint repository. That file is byte-identical to
     assets/mhr_model.pt in the assets.zip of Meta's MHR release v1.2.2
     (https://github.com/facebookresearch/MHR; sha256

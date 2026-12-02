@@ -9,8 +9,8 @@ people to reconstruct: ``frames`` in the layout of a video segmentation
 response (per frame, instances with an ``id``, a pixel ``box`` and optionally
 an RLE ``mask``), plus optional camera ``intrinsics``, ``use_masks`` and
 ``return_vertices``. The pipeline returns
-``DiffusionOutput(output={"video_bodies": ...})``, a ``VideoBodiesPayload``
-with, per person and frame, 70 3D keypoints, their projection, the
+``DiffusionOutput(output={"video_bodies": ...})``, a dictionary (see
+``estimate``) with, per person and frame, 70 3D keypoints, their projection, the
 camera-frame translation and the MHR rig parameters, and on request the
 18439-vertex mesh.
 
@@ -53,7 +53,7 @@ import os
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import av
 import numpy as np
@@ -78,6 +78,7 @@ from vllm_omni.diffusion.models.sam3d_body.checkpoints import (
     is_sam3d_body_checkpoint,
 )
 from vllm_omni.diffusion.models.sam3d_body.inputs import (
+    BODY_FIELDS,
     MAX_VIDEO_FRAMES,
     BodyPrompt,
     check_vertices_limit,
@@ -85,8 +86,6 @@ from vllm_omni.diffusion.models.sam3d_body.inputs import (
     parse_frames,
     parse_intrinsics,
 )
-from vllm_omni.diffusion.models.sam3d_body.mhr_rig import MhrRig
-from vllm_omni.diffusion.models.sam3d_body.payload import BODY_FIELDS, VideoBodiesPayload
 from vllm_omni.diffusion.models.sam3d_body.sam_licensed.sam3d_body_model import Sam3DBody, Sam3DBodyConfig
 from vllm_omni.diffusion.models.sam3d_body.sam_licensed.transforms import (
     crop_transform,
@@ -310,6 +309,13 @@ class Sam3DBodyPipeline(nn.Module):
         is absent from the checkpoint and unused at inference; it is marked
         optional and stays at its zero initialization.
 
+        The rig, ``assets/mhr_model.pt``, is Meta's Momentum Human Rig as a
+        TorchScript archive, byte-identical to the one in the Apache-2.0 MHR
+        release v1.2.2; ``torch.jit.load`` restores its compiled graph, which
+        maps shape, rig parameters and expression to the 18439-vertex mesh and
+        the joint states. It runs under ``torch.inference_mode`` with the
+        network.
+
         Args:
             od_config: Serving config. ``model`` is a SAM 3D Body repository
                 id or local directory; ``dtype`` is the backbone precision.
@@ -340,7 +346,7 @@ class Sam3DBodyPipeline(nn.Module):
         root = model
         if not os.path.isdir(model):
             root = download_weights_from_hf_specific(model, None, [MHR_ASSET], od_config.revision)
-        self.rig = MhrRig(os.path.join(root, MHR_ASSET), device=self._device)
+        self.rig = torch.jit.load(os.path.join(root, MHR_ASSET), map_location=self._device)
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
                 model_or_path=model,
@@ -524,7 +530,7 @@ class Sam3DBodyPipeline(nn.Module):
             return_vertices: Whether to include the meshes.
 
         Returns:
-            Arrays keyed like ``VideoBodiesPayload``, one row per crop:
+            Arrays keyed like the payload of ``estimate``, one row per crop:
             ``frame_index``, ``id``, ``box``, the float32 arrays of
             ``BODY_FIELDS`` and, on request, ``vertices`` in ``VERTEX_DTYPE``.
 
@@ -554,7 +560,7 @@ class Sam3DBodyPipeline(nn.Module):
         intrinsics: dict[int, np.ndarray] | None = None,
         use_masks: bool = True,
         return_vertices: bool = False,
-    ) -> VideoBodiesPayload:
+    ) -> dict[str, Any]:
         """Reconstruct every prompted person of a video.
 
         Crops are reconstructed as soon as ``CHUNK_SIZE`` of them are ready,
@@ -570,7 +576,15 @@ class Sam3DBodyPipeline(nn.Module):
             return_vertices: Whether to return the meshes.
 
         Returns:
-            The payload; see ``VideoBodiesPayload``.
+            The ``video_bodies`` payload. ``width``, ``height``, ``fps`` and
+            ``num_frames`` describe the video and ``frames`` lists the
+            requested frame indices in order. The remaining entries hold one
+            row per body, ordered by frame and then by request order, and are
+            absent when the request lists no person: ``frame_index`` and
+            ``id`` (int32), ``box`` (float32 ``[N, 4]``) and the float32
+            arrays of ``BODY_FIELDS``. ``vertices`` (float16 ``[N, V, 3]``)
+            and ``faces`` (int32 ``[F, 3]``) are present when meshes were
+            requested; ``vertices`` only when there is at least one body.
 
         Raises:
             ValueError: The video cannot be used (see ``_video_frames``), a
@@ -605,7 +619,7 @@ class Sam3DBodyPipeline(nn.Module):
         if pending:
             chunks.append(self._reconstruct(pending, return_vertices))
 
-        result: VideoBodiesPayload = {
+        result: dict[str, Any] = {
             "width": width,
             "height": height,
             "fps": fps,
