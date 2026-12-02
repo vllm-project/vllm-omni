@@ -61,10 +61,10 @@ does not get reused for Seed's concurrency sweep; Seed tiers share one lifetime.
 The full-duplex JSON configurations use the same shared runner. CUDA and
 A3 nightly run Omni-DuplexEval `PR_correction` at c8 with 120 selected IDs
 and at c1 with the same fixed 16-ID subset on both platforms. Both cases
-enable async chunk and Thinker prefix caching. Each job runs c8 first and then
-c1 on the same model server, so c1 may reuse prefixes cached during c8. The
-c1 case requires a valid response-level busy RTF measurement. Accuracy scoring and calibrated
-busy RTF references apply to c8. CUDA uses device 2 for the judge and A3
+enable async chunk and Thinker prefix caching. Each job runs c1 first and then
+c8 on the same model server, so c8 may reuse prefixes cached during c1. The
+c1 case requires a valid response-level busy RTF measurement. Accuracy scoring
+and calibrated busy RTF references apply to c8. CUDA uses device 2 for the judge and A3
 uses device 3. CUDA also runs OmniInteract `1q1a_math` (60 sessions, c8).
 The five non-duplex NPU cases are available for local execution and await
 A3 qualification.

@@ -40,6 +40,53 @@
     },
     "benchmark_params": [
       {
+        "name": "c1_response_stats",
+        "dataset_name": "omni-duplex-eval",
+        "dataset_path": "Hothan/Omni-DuplexEval@de63329f76daa5e0c604363ef6a2c383dfba45f6",
+        "backend": "openai-realtime-duplex",
+        "endpoint": "/v1/realtime",
+        "num_prompts": [
+          16
+        ],
+        "max_concurrency": [
+          1
+        ],
+        "disable_shuffle": true,
+        "trust_remote_code": true,
+        "duplex_eval_split": "PR_correction",
+        "duplex_eval_turn_detection": "server_vad",
+        "duplex_eval_instructions": "You are a real-time video assistant. Reply to the user's latest request briefly, in one or two spoken sentences, in the language the user speaks.",
+        "duplex_eval_response_root": "tests/dfx/perf/results/omni_duplex_eval_qwen3_omni/PR_correction",
+        "percentile-metrics": "ttft,audio_ttfp,audio_rtf,e2el,audio_duration",
+        "duplex_metric_aggregation": "response",
+        "metric-percentiles": "50,95",
+        "duplex_eval_ids": [
+          "0",
+          "2",
+          "3",
+          "4",
+          "5",
+          "7",
+          "8",
+          "9",
+          "10",
+          "11",
+          "12",
+          "13",
+          "14",
+          "15",
+          "16",
+          "17"
+        ],
+        "ready_check_timeout_sec": 0,
+        "num_warmups": 2,
+        "save_detailed": true,
+        "duplex_eval_mix": "question",
+        "required_duplex_metrics": [
+          "duplex_busy_rtf"
+        ]
+      },
+      {
         "name": "c8_accuracy_response_stats",
         "dataset_name": "omni-duplex-eval",
         "dataset_path": "Hothan/Omni-DuplexEval@de63329f76daa5e0c604363ef6a2c383dfba45f6",
@@ -205,53 +252,6 @@
             ]
           }
         }
-      },
-      {
-        "name": "c1_response_stats",
-        "dataset_name": "omni-duplex-eval",
-        "dataset_path": "Hothan/Omni-DuplexEval@de63329f76daa5e0c604363ef6a2c383dfba45f6",
-        "backend": "openai-realtime-duplex",
-        "endpoint": "/v1/realtime",
-        "num_prompts": [
-          16
-        ],
-        "max_concurrency": [
-          1
-        ],
-        "disable_shuffle": true,
-        "trust_remote_code": true,
-        "duplex_eval_split": "PR_correction",
-        "duplex_eval_turn_detection": "server_vad",
-        "duplex_eval_instructions": "You are a real-time video assistant. Reply to the user's latest request briefly, in one or two spoken sentences, in the language the user speaks.",
-        "duplex_eval_response_root": "tests/dfx/perf/results/omni_duplex_eval_qwen3_omni/PR_correction",
-        "percentile-metrics": "ttft,audio_ttfp,audio_rtf,e2el,audio_duration",
-        "duplex_metric_aggregation": "response",
-        "metric-percentiles": "50,95",
-        "duplex_eval_ids": [
-          "0",
-          "2",
-          "3",
-          "4",
-          "5",
-          "7",
-          "8",
-          "9",
-          "10",
-          "11",
-          "12",
-          "13",
-          "14",
-          "15",
-          "16",
-          "17"
-        ],
-        "ready_check_timeout_sec": 0,
-        "num_warmups": 2,
-        "save_detailed": true,
-        "duplex_eval_mix": "question",
-        "required_duplex_metrics": [
-          "duplex_busy_rtf"
-        ]
       }
     ],
     "judge_server_params": {
@@ -303,6 +303,56 @@
       }
     },
     "benchmark_params": [
+      {
+        "name": "c1_response_stats",
+        "runtime_resource_aliases": {
+          "910": "A3"
+        },
+        "dataset_name": "omni-duplex-eval",
+        "dataset_path": "Hothan/Omni-DuplexEval@de63329f76daa5e0c604363ef6a2c383dfba45f6",
+        "backend": "openai-realtime-duplex",
+        "endpoint": "/v1/realtime",
+        "num_prompts": [
+          16
+        ],
+        "max_concurrency": [
+          1
+        ],
+        "disable_shuffle": true,
+        "trust_remote_code": true,
+        "duplex_eval_split": "PR_correction",
+        "duplex_eval_turn_detection": "server_vad",
+        "duplex_eval_instructions": "You are a real-time video assistant. Reply to the user's latest request briefly, in one or two spoken sentences, in the language the user speaks.",
+        "duplex_eval_response_root": "tests/dfx/perf/results/omni_duplex_eval_qwen3_omni/PR_correction",
+        "percentile-metrics": "ttft,audio_ttfp,audio_rtf,e2el,audio_duration",
+        "duplex_metric_aggregation": "response",
+        "metric-percentiles": "50,95",
+        "duplex_eval_ids": [
+          "0",
+          "2",
+          "3",
+          "4",
+          "5",
+          "7",
+          "8",
+          "9",
+          "10",
+          "11",
+          "12",
+          "13",
+          "14",
+          "15",
+          "16",
+          "17"
+        ],
+        "ready_check_timeout_sec": 0,
+        "num_warmups": 2,
+        "save_detailed": true,
+        "duplex_eval_mix": "question",
+        "required_duplex_metrics": [
+          "duplex_busy_rtf"
+        ]
+      },
       {
         "name": "c8_accuracy_response_stats",
         "runtime_resource_aliases": {
@@ -472,56 +522,6 @@
             ]
           }
         }
-      },
-      {
-        "name": "c1_response_stats",
-        "runtime_resource_aliases": {
-          "910": "A3"
-        },
-        "dataset_name": "omni-duplex-eval",
-        "dataset_path": "Hothan/Omni-DuplexEval@de63329f76daa5e0c604363ef6a2c383dfba45f6",
-        "backend": "openai-realtime-duplex",
-        "endpoint": "/v1/realtime",
-        "num_prompts": [
-          16
-        ],
-        "max_concurrency": [
-          1
-        ],
-        "disable_shuffle": true,
-        "trust_remote_code": true,
-        "duplex_eval_split": "PR_correction",
-        "duplex_eval_turn_detection": "server_vad",
-        "duplex_eval_instructions": "You are a real-time video assistant. Reply to the user's latest request briefly, in one or two spoken sentences, in the language the user speaks.",
-        "duplex_eval_response_root": "tests/dfx/perf/results/omni_duplex_eval_qwen3_omni/PR_correction",
-        "percentile-metrics": "ttft,audio_ttfp,audio_rtf,e2el,audio_duration",
-        "duplex_metric_aggregation": "response",
-        "metric-percentiles": "50,95",
-        "duplex_eval_ids": [
-          "0",
-          "2",
-          "3",
-          "4",
-          "5",
-          "7",
-          "8",
-          "9",
-          "10",
-          "11",
-          "12",
-          "13",
-          "14",
-          "15",
-          "16",
-          "17"
-        ],
-        "ready_check_timeout_sec": 0,
-        "num_warmups": 2,
-        "save_detailed": true,
-        "duplex_eval_mix": "question",
-        "required_duplex_metrics": [
-          "duplex_busy_rtf"
-        ]
       }
     ],
     "judge_server_params": {

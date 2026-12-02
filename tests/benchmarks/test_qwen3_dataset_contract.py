@@ -257,11 +257,11 @@ def test_a3_nightly_runs_qwen3_accuracy_and_perf_jobs():
     assert "test_qwen3_omni_non_full_duplex.json" not in commands
 
 
-def test_duplex_eval_c1_uses_the_same_fixed_subset_on_both_platforms():
+def test_duplex_eval_runs_fixed_c1_subset_before_c8_on_both_platforms():
     configs = json.loads((ROOT / "tests/dfx/perf/tests/test_qwen3_omni_duplex_omni_duplex_eval.json").read_text())
     subsets = []
     for config in configs:
-        c8, c1 = config["benchmark_params"]
+        c1, c8 = config["benchmark_params"]
         assert c8["max_concurrency"] == [8] and c8["num_prompts"] == [120]
         assert c1["max_concurrency"] == [1] and c1["num_prompts"] == [16]
         assert c1["disable_shuffle"] is True
