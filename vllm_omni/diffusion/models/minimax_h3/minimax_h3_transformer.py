@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 from bisect import bisect_left
 from collections.abc import Iterable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -70,6 +70,13 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache import MiniMaxH3ReferenceKVTier2State
 
 logger = init_logger(__name__)
+
+
+@dataclass(slots=True, eq=False)
+class MiniMaxH3RefinedText:
+    """Full refined text rows owned by one image denoise invocation."""
+
+    rows: torch.Tensor | None = field(default=None, init=False)
 
 
 # Packed multi-request forwards require the attention backend to actually
@@ -598,10 +605,22 @@ class MiniMaxH3FinalLayer(nn.Module):
         """
         from safetensors import safe_open
 
-        if self.pdd_steps is not None:
-            raise ValueError("fused PDD heads cannot replace the FastH3 pdd_steps heads")
         with safe_open(path, "pt", device="cpu") as handle:
             heads = {key: handle.get_tensor(key) for key in handle.keys()}
+        steps = self.check_fused_pdd_heads(heads)
+        device = self.video_out.weight.device
+        self.fused_pdd_heads = {key: value.to(device=device, dtype=_FP32_DTYPE) for key, value in heads.items()}
+        return steps
+
+    def check_fused_pdd_heads(self, heads: Mapping[str, torch.Tensor]) -> int:
+        """Hold a per-step head stack to this layer's projections; returns its step count.
+
+        Run when the heads are loaded, so a stack fused for another width or
+        without one of the heads is refused there rather than in the first
+        denoise step that projects with it.
+        """
+        if self.pdd_steps is not None:
+            raise ValueError("fused PDD heads cannot replace the FastH3 pdd_steps heads")
         names = ("video_out",) if self.audio_out is None else ("video_out", "audio_out")
         expected = {f"{name}.{suffix}" for name in names for suffix in ("weight", "bias")}
         if set(heads) != expected:
@@ -616,9 +635,21 @@ class MiniMaxH3FinalLayer(nn.Module):
                 key = f"{name}.{suffix}"
                 if steps == 0 or tuple(heads[key].shape) != shape:
                     raise ValueError(f"MiniMax-H3 PDD {key} must have shape {shape}, got {tuple(heads[key].shape)}")
-                heads[key] = heads[key].to(device=projection.weight.device, dtype=_FP32_DTYPE)
-        self.fused_pdd_heads = heads
         return steps
+
+    def set_fused_pdd_heads(self, heads: Mapping[str, torch.Tensor] | None) -> None:
+        """Project the next forwards with ``heads`` (one row per step), or with the released heads for ``None``.
+
+        A request-scoped PDD adapter owns its heads, so the pipeline binds them
+        per request instead of loading them once as a PDD release does.
+        """
+        if heads is None:
+            self.fused_pdd_heads = None
+            return
+        if self.pdd_steps is not None:
+            raise ValueError("fused PDD heads cannot replace the FastH3 pdd_steps heads")
+        device = self.video_out.weight.device
+        self.fused_pdd_heads = {key: value.to(device=device, dtype=_FP32_DTYPE) for key, value in heads.items()}
 
     def _fused_pdd_project(self, h: torch.Tensor, name: str, step: int | None) -> torch.Tensor:
         heads = self.fused_pdd_heads
@@ -812,9 +843,12 @@ class MiniMaxH3DiTModel(nn.Module):
         if type(enabled) is not bool:
             raise ValueError("minimax_h3_adaln_cache must be a boolean")
         offload = resolve_offload(od_config)
+        file_backed = (getattr(od_config, "additional_config", None) or {}).get("minimax_h3_file_backed_offload")
         conflicting_offload = (
-            offload.strategy is not OffloadStrategy.NONE and offload.offloads(DIT_COMPONENT)
-        ) or getattr(od_config.parallel_config, "use_hsdp", False)
+            file_backed is True
+            or (offload.strategy is not OffloadStrategy.NONE and offload.offloads(DIT_COMPONENT))
+            or getattr(od_config.parallel_config, "use_hsdp", False)
+        )
         # Default to host staging for the NPU image pipeline and SM120 CUDA.
         # Other pipelines/platforms keep resident weights unless opted in.
         # Use the worker's current device, not logical device zero.
@@ -845,8 +879,30 @@ class MiniMaxH3DiTModel(nn.Module):
                 raise ValueError("MiniMax H3 AdaLN offload requires CUDA or NPU")
             if quant_config is not None:
                 raise ValueError("MiniMax H3 AdaLN offload requires unquantized BF16 weights")
-            if conflicting_offload:
-                raise ValueError("MiniMax H3 AdaLN offload cannot be combined with DiT offload or HSDP")
+            parallel = od_config.parallel_config
+            hwr_mode = getattr(od_config, "host_weight_runtime_mode", "disabled")
+            compatible_dlo = (
+                current_omni_platform.is_cuda()
+                and getattr(od_config, "model_class_name", None) == "MiniMaxH3ImagePipeline"
+                and not self._diffusers_weights
+                and not arch.audio_enabled
+                and enabled
+                and offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+                and offload.offloads(DIT_COMPONENT)
+                and not offload.any_allgather
+                and not getattr(parallel, "use_hsdp", False)
+                and get_tensor_model_parallel_world_size() == 2
+                and getattr(parallel, "sequence_parallel_size", 1) == 1
+                and getattr(parallel, "data_parallel_size", 1) == 1
+                and hwr_mode == "disabled"
+            )
+            if conflicting_offload and not compatible_dlo:
+                raise ValueError(
+                    "MiniMax H3 AdaLN offload cannot be combined with DiT offload "
+                    "or HSDP outside native H3-Image CUDA TP2 rank-local DLO "
+                    "with exact caching "
+                    "and host_weight_runtime_mode='disabled'"
+                )
             logger.info("MiniMax H3 AdaLN weights remain on CPU; projections stage on cache misses only")
         self.adaln_cache = MiniMaxH3RuntimeAdalnCache(
             max_bytes=256 * 1024**2 if enabled else 0, offload_weights=offload_adaln
@@ -974,6 +1030,21 @@ class MiniMaxH3DiTModel(nn.Module):
                 for parameter in block.attn.to_gate_compress.parameters():
                     parameter.missing_param_init = "error"
         self.vsa_gates_enabled = True
+
+    def independently_managed_offload_paths(self) -> frozenset[str]:
+        """Declare CPU projections that retain their own staging under DLO."""
+        offload = resolve_offload(self.od_config)
+        if not (
+            self.adaln_cache.offload_weights
+            and offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+            and offload.offloads(DIT_COMPONENT)
+        ):
+            return frozenset()
+        return frozenset(
+            name
+            for name, module in self.named_modules()
+            if isinstance(module, MiniMaxH3AdalnProj) and module._offload_weights
+        )
 
     def enable_vdn(self, config: VDNConfig) -> None:
         """Convert every DiT block to VDN-H3 hybrid attention before loading.
@@ -1275,6 +1346,7 @@ class MiniMaxH3DiTModel(nn.Module):
         local_span: tuple[int, int],
         num_requests: int = 1,
         global_positions: torch.Tensor | None = None,
+        refined_text: MiniMaxH3RefinedText | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build this rank's packed multimodal embedding rows.
 
@@ -1331,14 +1403,18 @@ class MiniMaxH3DiTModel(nn.Module):
         else:
             audio_embed, _ = self.audio_patch_proj(audio_rows)
 
-        text_rows = text_embeddings_selected.to(device=device, dtype=_BF16_DTYPE)
-        text_embed, _ = self.condition_proj(text_rows)
-        text_embed = self.token_refiner(
-            text_embed,
-            cu_seqlens=refiner_cu_seqlens,
-            max_seqlen=refiner_max_seqlen,
-            num_requests=num_requests,
-        )
+        text_embed = None if refined_text is None else refined_text.rows
+        if text_embed is None:
+            text_rows = text_embeddings_selected.to(device=device, dtype=_BF16_DTYPE)
+            text_embed, _ = self.condition_proj(text_rows)
+            text_embed = self.token_refiner(
+                text_embed,
+                cu_seqlens=refiner_cu_seqlens,
+                max_seqlen=refiner_max_seqlen,
+                num_requests=num_requests,
+            )
+            if refined_text is not None:
+                refined_text.rows = text_embed
         if text_local_indices is not None:
             text_embed = text_embed.index_select(0, text_local_indices)
 
@@ -1407,7 +1483,13 @@ class MiniMaxH3DiTModel(nn.Module):
             device=device,
         )
 
-    def forward(self, *, pdd_step: int | None = None, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self,
+        *,
+        pdd_step: int | None = None,
+        refined_text: MiniMaxH3RefinedText | None = None,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Packed inference forward.
 
         Keyword names follow the checkpoint's serving contract.
@@ -1577,6 +1659,7 @@ class MiniMaxH3DiTModel(nn.Module):
             device=device,
             local_span=local_span,
             global_positions=(compact_local_positions if compact_reference and local_len != seq_len else None),
+            refined_text=refined_text,
         )
 
         combined_indices = (inverse_indices * MINIMAX_H3_ADALN_MODALITY_NUM + token_tags.clamp(min=0)).to(device)
