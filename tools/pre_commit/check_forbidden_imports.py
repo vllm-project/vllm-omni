@@ -241,24 +241,6 @@ def _shared_model_findings(path: str, source: bytes) -> Iterator[tuple[int, str,
         for module in sorted(modules & _VENDOR_MODULES):
             yield node.lineno, module, (f"Load {module} through platform dispatch or a vendor-specific backend.")
 
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
-            continue
-        func = node.func
-        if not isinstance(func.value, ast.Name) or func.value.id != "torch":
-            continue
-        keyword = {"device": "device", "autocast": "device_type"}.get(func.attr)
-        if keyword is None:
-            continue
-        device = next((kw.value for kw in node.keywords if kw.arg == keyword), node.args[0] if node.args else None)
-        if isinstance(device, ast.Constant) and isinstance(device.value, str):
-            if device.value.partition(":")[0] == "cuda":
-                yield (
-                    node.lineno,
-                    ast.dump(node),
-                    ("Use the tensor device or current_omni_platform.device_type in shared models."),
-                )
-
 
 def main():
     paths = [_normalize_path(path) for path in sys.argv[1:]]

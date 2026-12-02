@@ -123,7 +123,7 @@ repos:
 
     - id: check-mark
       name: Check CI test marks and card limits
-      entry: python tools/pre_commit/check_test_marks.py
+      entry: python tools/pre_commit/check_marks.py
       language: python
       types: [python]
       files: ^tests/
@@ -169,9 +169,10 @@ repos:
       types: [python]
       additional_dependencies: [regex]
 
-    - id: check-torch-cuda-call
-      name: Prevent new torch.cuda API calls
-      entry: python tools/pre_commit/check_torch_cuda.py
+    - id: check-forbidden-api
+      alias: check-torch-cuda-call
+      name: Check forbidden API calls
+      entry: python tools/pre_commit/check_forbidden_api.py
       language: python
       types: [python]
       additional_dependencies: [regex]

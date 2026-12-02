@@ -65,8 +65,8 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `check-tts-adapter-migration` | `self._tts_model_type` branches in `serving_speech.py` must not increase | runs |
 | `shellcheck` | `*.sh` quoting / undefined vars | PR only |
 | `check-spdx-header` | Omni SPDX header on `.py` / `.pyi` / `.sh` / `.rs` / `.proto` | PR only |
-| `check-forbidden-imports` | pickle, stdlib `re`/`base64`, Triton, TileLang, Hugging Face Hub download/API, and new shared-model portability violations | runs |
-| `check-torch-cuda-call` | Direct `torch.cuda.*` helpers outside platform adapters | runs |
+| `check-forbidden-imports` | pickle, stdlib `re`/`base64`, Triton, TileLang, Hugging Face Hub download/API, and new top-level vendor imports in shared models | runs |
+| `check-forbidden-api` | Direct `torch.cuda.*` helpers outside allowed paths and new literal CUDA selections in shared models | runs |
 | `check-merge-conflict`, `check-toml`, `check-json` | Conflict markers, TOML syntax, and JSON syntax | runs |
 | `check-added-large-files` | Files over 4096 KiB | runs |
 | `check-security` | Private key material via the upstream `detect-private-key` hook | runs |
@@ -76,9 +76,9 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `check-removed-config` | Removed serve flags in runnable examples and new uses of deprecated deploy fields | runs |
 | `check-buildkite` | `.buildkite/*.yml` against the Buildkite schema, with rendered CUDA step IDs and explicit dependencies validated | runs |
 
-The `check-forbidden-imports` hook also checks new literal CUDA device
-selection and unconditional top-level vendor imports in shared models.
-Platform implementations can continue to use their native APIs.
+In shared model trees, `check-forbidden-imports` checks new unconditional
+top-level vendor imports. `check-forbidden-api` checks new literal CUDA
+device selections. Platform implementations can continue to use native APIs.
 
 `check-removed-config` rejects the removed `--stage-configs-path` flag in
 runnable `vllm serve` examples. Use `--deploy-config` instead. The hook also
@@ -200,7 +200,7 @@ policy change and needs review — do not edit these just to make the hook pass.
 | Gate | File | What to edit |
 | ---- | ---- | ------------ |
 | pickle, `re`, `base64`, Hugging Face Hub, Triton/TileLang | [`tools/pre_commit/check_forbidden_imports.py`](https://github.com/vllm-project/vllm-omni/blob/main/tools/pre_commit/check_forbidden_imports.py) | `CHECK_IMPORTS[<rule>].allowed_files`. Use `allowed_dirs` only when a whole tree should stay exempt. |
-| `torch.cuda` | [`tools/pre_commit/check_torch_cuda.py`](https://github.com/vllm-project/vllm-omni/blob/main/tools/pre_commit/check_torch_cuda.py) | `ALLOWED_FILES`, or `ALLOWED_PREFIXES` for a platform adapter tree. |
+| `torch.cuda` | [`tools/pre_commit/check_forbidden_api.py`](https://github.com/vllm-project/vllm-omni/blob/main/tools/pre_commit/check_forbidden_api.py) | `ALLOWED_FILES`, or `ALLOWED_PREFIXES` for a platform adapter tree. |
 | TTS `_tts_model_type` branches | [`tools/pre_commit/check_tts_adapter.py`](https://github.com/vllm-project/vllm-omni/blob/main/tools/pre_commit/check_tts_adapter.py) | `MAX_MODEL_TYPE_BRANCHES` (down only, unless the PR justifies a raise). |
 | Buildkite skip list | [`tools/pre_commit/check_buildkite.py`](https://github.com/vllm-project/vllm-omni/blob/main/tools/pre_commit/check_buildkite.py) | `SKIP_FILES` for pipelines that cannot be expanded. |
 

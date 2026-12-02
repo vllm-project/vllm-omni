@@ -8,7 +8,7 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 
-from check_test_marks import is_test_file
+from check_marks import is_test_file
 from git_baseline import check_new_findings
 
 
