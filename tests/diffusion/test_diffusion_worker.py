@@ -68,6 +68,7 @@ def test_npu_pool_suppresses_diffusers_empty_cache(mocker: MockerFixture, mock_g
         "npu",
     )
     allocator = patch_cumem_allocator(mocker)
+    allocator.get_current_usage.return_value = 0
     mock_gpu_worker.od_config.enable_sleep_mode = True
     mock_gpu_worker._owns_sleep_pool = False
 
@@ -103,6 +104,7 @@ def test_npu_pool_uses_camem_allocator(mocker: MockerFixture, mock_gpu_worker):
     mock_gpu_worker.od_config.enable_sleep_mode = True
     mock_gpu_worker._owns_sleep_pool = False
     allocator = mocker.Mock()
+    allocator.get_current_usage.return_value = 0
     camem = types.ModuleType("vllm_ascend.device_allocator.camem")
     setattr(camem, "CaMemAllocator", types.SimpleNamespace(get_instance=lambda: allocator))
     mocker.patch.dict(sys.modules, {"vllm_ascend.device_allocator.camem": camem})
