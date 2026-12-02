@@ -2667,6 +2667,8 @@ def test_pinned_dit_keeps_the_ordinary_loader():
     plan = OffloadPlan(component_backing={"transformer": BackingKind.PINNED})
     assert [name for name, _ in _dit_modules_for_mmap_plan(modules, plan)] == ["transformer_2"]
     assert len(_dit_modules_for_mmap_plan(modules, None)) == 2
+
+
 def _encoder_mmap_plan(backing: BackingKind) -> OffloadPlan:
     return OffloadPlan(
         encoder_component_types={"text_encoder": "text_encoder"},

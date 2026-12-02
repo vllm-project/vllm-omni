@@ -1797,6 +1797,36 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         """
         return component.selected and self._using_rank_local_mmap and component.backing is BackingKind.CHECKPOINT_MMAP
 
+    def _reject_fused_bindings_on_collective_transport(
+        self,
+        components: Sequence[ResolvedComponent],
+        component_type: str,
+        plan: HostWeightPlan,
+    ) -> None:
+        """Fused runtime tensors are only assembled by rank-local staging.
+
+        A collective transport packs its parameters as they are, so a fused
+        binding would be packed from the ``torch.empty`` placeholder the mmap
+        loader leaves behind and silently produce garbage weights. Reject the
+        combination instead of supporting fused packing on collectives.
+        """
+        group_size = self._component_transport(component_type)[1]
+        if group_size <= 1:
+            return
+        prefixes = tuple(f"{component.path}." for component in components if component.selected)
+        if not prefixes:
+            return
+        fused = [
+            name
+            for name, binding in plan.bindings.items()
+            if isinstance(binding, FusedTensorBinding) and name.startswith(prefixes)
+        ]
+        if fused:
+            raise RuntimeError(
+                f"Fused checkpoint bindings require a rank-local transport, but {component_type} "
+                f"uses a {group_size}-rank collective (first fused tensor: {fused[0]!r})"
+            )
+
     def _install_hook_group(
         self,
         blocks: Sequence[nn.Module] | nn.ModuleList,
@@ -2079,6 +2109,10 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     self._host_weight_lease.provenance.resolution_id,
                 )
             elif host_weight_plan.backing_kind == "checkpoint_mmap":
+                self._reject_fused_bindings_on_collective_transport(resolved.dits, DIT_COMPONENT, host_weight_plan)
+                self._reject_fused_bindings_on_collective_transport(
+                    resolved.encoders, TEXT_ENCODER_COMPONENT, host_weight_plan
+                )
                 self._load_weights_via_mmap(
                     pipeline,
                     tuple(resolved.dits)
