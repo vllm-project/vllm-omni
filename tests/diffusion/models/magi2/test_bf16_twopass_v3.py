@@ -64,13 +64,14 @@ def test_sorted_bf16_out_of_resources_fallback_and_cache(monkeypatch):
     monkeypatch.setattr(kernels, "_RESOLVED_SORTED_BF16_CONFIG", {})
 
     launches = []
+    fail_on_bk64 = False
 
     class Probe:
         def __getitem__(self, grid):
             def launch(*args, **kwargs):
-                bn = args[-4]
-                launches.append((grid, bn, kwargs["num_warps"], kwargs["num_stages"]))
-                if bn == 256:
+                bn, bk = args[-4], args[-3]
+                launches.append((grid, bn, bk, kwargs["num_warps"], kwargs["num_stages"]))
+                if bn == 256 and (not fail_on_bk64 or bk == 64):
                     raise ResourceError("shared memory out of resources")
 
             return launch
@@ -103,13 +104,25 @@ def test_sorted_bf16_out_of_resources_fallback_and_cache(monkeypatch):
         num_stages=3,
         fuse_swiglu=False,
     )
+    fail_on_bk64 = True
     kernels.invoke_fused_moe_bf16_sorted(*args, **common)
     kernels.invoke_fused_moe_bf16_sorted(*args, **common)
-
     assert launches == [
-        ((1,), 256, 8, 3),
-        ((2,), 128, 4, 2),
-        ((2,), 128, 4, 2),
+        ((1,), 256, 64, 8, 3),
+        ((1,), 256, 32, 8, 2),
+        ((1,), 256, 32, 8, 2),
+    ]
+
+    launches.clear()
+    kernels._RESOLVED_SORTED_BF16_CONFIG.clear()
+    fail_on_bk64 = False
+    kernels.invoke_fused_moe_bf16_sorted(*args, **common)
+    kernels.invoke_fused_moe_bf16_sorted(*args, **common)
+    assert launches == [
+        ((1,), 256, 64, 8, 3),
+        ((1,), 256, 32, 8, 2),
+        ((2,), 128, 64, 4, 2),
+        ((2,), 128, 64, 4, 2),
     ]
 
 

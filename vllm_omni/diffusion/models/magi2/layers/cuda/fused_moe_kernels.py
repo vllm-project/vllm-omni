@@ -297,6 +297,8 @@ def _grouped_gemm_bf16_sorted_kernel(
     """Grouped BF16 GEMM writing/reading a contiguous sorted-padded intermediate."""
     N: tl.constexpr = 2 * DE if GATE else D
     KK: tl.constexpr = D if GATE else DE
+    EVEN_K: tl.constexpr = KK % BK == 0
+    EVEN_N: tl.constexpr = N % BN == 0
     NM: tl.constexpr = CAP // BM
     NN: tl.constexpr = triton.cdiv(N, BN)
     pid = tl.program_id(0)
@@ -310,8 +312,8 @@ def _grouped_gemm_bf16_sorted_kernel(
     routes = tl.load(Routes + rows)
     valid = routes < S * H * K
     expert = tl.load(Experts + mi).to(tl.int64)
-    ns = ni * BN + tl.arange(0, BN)
-    ks = tl.arange(0, BK)
+    ns = tl.max_contiguous(tl.multiple_of(ni * BN + tl.arange(0, BN), BN), BN)
+    ks = tl.max_contiguous(tl.multiple_of(tl.arange(0, BK), BK), BK)
     head = routes // (S * K)
     token = routes // K % S
     if GATE:
@@ -321,8 +323,18 @@ def _grouped_gemm_bf16_sorted_kernel(
     bp = W + expert * WE + ks[:, None].to(tl.int64) * WI + ns[None, :].to(tl.int64) * WN
     acc = tl.zeros((BM, BN), tl.float32)
     for inner in range(triton.cdiv(KK, BK)):
-        a = tl.load(ap, valid[:, None] & (inner * BK + ks < KK)[None, :], other=0)
-        b = tl.load(bp, (inner * BK + ks < KK)[:, None] & (ns < N)[None, :], other=0)
+        if EVEN_K:
+            a = tl.load(ap, valid[:, None], other=0)
+        else:
+            a = tl.load(ap, valid[:, None] & (inner * BK + ks < KK)[None, :], other=0)
+        if EVEN_K and EVEN_N:
+            b = tl.load(bp)
+        elif EVEN_K:
+            b = tl.load(bp, (ns < N)[None, :], other=0)
+        elif EVEN_N:
+            b = tl.load(bp, (inner * BK + ks < KK)[:, None], other=0)
+        else:
+            b = tl.load(bp, (inner * BK + ks < KK)[:, None] & (ns < N)[None, :], other=0)
         acc = tl.dot(a, b, acc)
         ap += BK * (XD if GATE else 1)
         bp += BK * WI
@@ -367,9 +379,13 @@ _RESOLVED_SORTED_BF16_CONFIG: dict[tuple[torch.device, int, int, int, bool], tup
 
 
 def _sorted_bf16_candidates(bn: int, bk: int, num_warps: int, num_stages: int) -> tuple[tuple[int, int, int, int], ...]:
-    requested = (bn, bk, num_warps, num_stages)
-    fallback = (min(bn, 128), min(bk, 32), 4, 2)
-    return (requested,) if requested == fallback else (requested, fallback)
+    candidates: list[tuple[int, int, int, int]] = [(bn, bk, num_warps, num_stages)]
+    if bn >= 256:
+        candidates.append((256, min(bk, 32), min(num_warps, 8), 2))
+    if bn >= 256 or bk >= 64:
+        candidates.append((min(bn, 128), min(bk, 64), 4, 2))
+    candidates.append((min(bn, 128), min(bk, 32), 4, 2))
+    return tuple(dict.fromkeys(candidates))
 
 
 def invoke_fused_moe_bf16_sorted(

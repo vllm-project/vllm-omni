@@ -556,11 +556,13 @@ def _bf16_v3_configuration(
     num_tokens: int,
     d_expert: int,
 ) -> tuple[int, tuple[int, int, int, int, int], tuple[int, int, int, int, int]]:
-    """Select adaptive (bm, gate_cfg, down_cfg) tuned on RTX PRO 6000 sm_120."""
+    """Select adaptive (bm, gate_cfg, down_cfg) for contiguous sorted BF16."""
     if num_tokens <= 256:
-        return 32, (128, 32, 4, 3, 16), (128, 64, 4, 2, 16)
+        return 16, (128, 32, 4, 3, 16), (128, 64, 4, 2, 16)
+    if num_tokens <= 1024:
+        return 32, (128, 64, 4, 2, 16), (128, 64, 4, 2, 8)
     if num_tokens <= 4096:
-        return 64, (128, 64, 4, 2, 16), (128, 64, 4, 2, 8)
+        return 64, (128, 32, 4, 3, 16), (256, 64, 8, 3, 8)
     gate = (128, 32, 4, 4 if d_expert >= 2048 else 3, 16)
     down = (256, 64, 8, 3, 8 if d_expert >= 2048 else 16)
     return 128, gate, down
