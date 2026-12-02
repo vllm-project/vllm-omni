@@ -197,6 +197,12 @@ def _run(
             ]
             tasks.append(model.encode(tile))
         if plan["world_size"] > 1:
+            if not tasks:
+                # Same rule as the checkpoint's own tiled gather: a rank that
+                # owns no task must fail loudly instead of stacking an empty
+                # list (which raises a shape error after the fact) or, worse,
+                # skipping the collective that the rest of the group has entered.
+                raise ValueError(f"tile-balance found no local tasks on sp rank {rank}")
             stacked = torch.stack(tasks)
             gathered = all_gather_var_shape(stacked, group=group)
             encoded = _reassemble(gathered, task_start, task_end, plan["world_size"])
