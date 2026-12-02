@@ -74,6 +74,11 @@ Earlier updates have `routed_experts=None`.
 | `CUMULATIVE` | Each update contains all generated IDs so far. Use `completion.token_ids` from the terminal update. |
 | `DELTA` | Each update contains only new IDs. Concatenate the updates or use the terminal `completion.cumulative_token_ids`. |
 
+The table shows the modes as used by `AsyncOmni`. For LLM stages,
+synchronous `Omni.generate()` keeps an explicit `DELTA` and converts
+`CUMULATIVE` to `FINAL_ONLY`, so a request using `CUMULATIVE` receives
+only the terminal update from that stage.
+
 A stop token or stop string can end generation partway through a step. The
 returned rows follow the retained token IDs, including when the stop string
 is omitted from the displayed text. An abort may return zero or partial
