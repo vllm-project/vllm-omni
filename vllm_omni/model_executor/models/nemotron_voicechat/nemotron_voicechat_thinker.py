@@ -750,6 +750,30 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
         self._sessions.update(sessions)
 
     @torch.inference_mode()
+    def preprocess_batch_mrv2(
+        self,
+        *,
+        req_infos: list[dict[str, Any]],
+        device: torch.device,
+    ) -> None:
+        """Batch duplex perception for MRv2 prefill rows.
+
+        Each appended duplex frame is a one-token prefill row, so MRv2 routes
+        it through this hook rather than the decode hook. Commit the step's
+        stable frames in one batched call; the per-row scalar fusion then
+        reuses them.
+        """
+        if not req_infos:
+            return
+
+        buffers = {require_request_id(info, "thinker"): info for info in req_infos}
+        self.preprocess_batch(
+            req_ids=list(buffers),
+            model_intermediate_buffer=buffers,
+            device=device,
+        )
+
+    @torch.inference_mode()
     def preprocess_decode_batch_mrv2(
         self,
         *,
