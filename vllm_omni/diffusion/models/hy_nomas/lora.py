@@ -72,7 +72,6 @@ class HyNomasLoRA:
             expected_shapes[f"{name}.lora_A.weight"] = (rank, in_features)
             expected_shapes[f"{name}.lora_B.weight"] = (out_features, rank)
 
-        # Validate the whole adapter from the header before loading any base weights.
         with safe_open(self.directory / "adapter.safetensors", framework="pt", device="cpu") as adapter:
             keys = adapter.keys()
             tensors = {}
@@ -102,7 +101,6 @@ class HyNomasLoRA:
                         raise ValueError(f"Hy-Nomas weight {name} has shape {weight.shape}, expected {target.shape}.")
                     a = adapter.get_tensor(tensors[f"{stem}.lora_A.weight"]).to(target.device, torch.float32)
                     b = adapter.get_tensor(tensors[f"{stem}.lora_B.weight"]).to(target.device, torch.float32)
-                    # Use the checkpoint precision for the input and round only after the FP32 merge.
                     merged = weight.to(target.device, torch.float32, copy=True).add_((b @ a).mul_(scale))
                     weight = merged.to(dtype=weight.dtype)
                 yield name, weight

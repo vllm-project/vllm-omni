@@ -315,7 +315,7 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
                 revision=None,
                 prefix="transformer.",
                 fall_back_to_pt=False,
-                allow_patterns_overrides=[escape(dit_checkpoint.name)],
+                allow_patterns_overrides=[escape(str(dit_checkpoint.absolute()))],
             )
         self.transformer = build_transformer(self.args, self.device, transformer_config)
         self.text_encoder = (

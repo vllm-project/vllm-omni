@@ -71,7 +71,8 @@ def test_quantization_cli_options_are_mutually_exclusive(monkeypatch):
     assert exc.value.code == 2
 
 
-def test_distill_lora_cli_forwards_zero_startup_scale(monkeypatch, mocker):
+@pytest.mark.parametrize("scale", [None, "0"], ids=["use-deployment-scale", "explicit-zero"])
+def test_distill_lora_cli_forwards_only_explicit_startup_scale(monkeypatch, mocker, scale):
     mod = _load_text_to_video()
 
     class StopBeforeModelLoadError(Exception):
@@ -92,8 +93,7 @@ def test_distill_lora_cli_forwards_zero_startup_scale(monkeypatch, mocker):
             "distill",
             "--lora-path",
             "/path/to/cinematic",
-            "--lora-scale",
-            "0",
+            *(["--lora-scale", scale] if scale is not None else []),
         ],
     )
 
@@ -102,7 +102,10 @@ def test_distill_lora_cli_forwards_zero_startup_scale(monkeypatch, mocker):
 
     assert omni.call_args.kwargs["lora_path"] == "/path/to/cinematic"
     assert omni.call_args.kwargs["lora_backend"] == "distill"
-    assert omni.call_args.kwargs["lora_scale"] == 0.0
+    if scale is None:
+        assert "lora_scale" not in omni.call_args.kwargs
+    else:
+        assert omni.call_args.kwargs["lora_scale"] == 0.0
 
 
 @pytest.mark.parametrize(

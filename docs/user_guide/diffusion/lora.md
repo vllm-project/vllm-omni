@@ -162,7 +162,7 @@ single object (a single object remains valid):
 
 #### Distill backend: fuse distilled LoRA at init
 
-For distilled few-step LoRAs, pass `lora_backend="distill"` together with one or more concrete `.safetensors` files. The weights are fused into the base model once at init; subsequent `generate()` calls do not need a `LoRARequest`.
+Pass `lora_backend="distill"` and the model's supported adapter path at startup. The weights are fused into the base model once at init. Subsequent `generate()` calls use the startup weights.
 
 For Qwen-Image pipelines, single-file `lora_A`/`lora_B` weights may include the `.default` adapter suffix (for example `<module>.lora_A.default.weight`). Bias deltas are named `<module>.bias` and do not use the `.default` suffix. Both may omit the `transformer.` prefix. These names are normalized before fusion. If no weights match the transformer, loading raises an error instead of registering the adapter as fused.
 
@@ -181,6 +181,7 @@ For Qwen-Image and Wan pipelines, the distill backend calls `pipeline.load_lora_
 | `QwenImagePipeline` | `lightx2v/Qwen-Image-2512-Lightning` | Used with Qwen-Image-2512 Lightning-style few-step inference. |
 | `Wan22Pipeline` | `lightx2v/Wan2.1-Distill-Loras`, `lightx2v/Wan2.2-Distill-Loras` | Wan2.1 uses one LoRA file. For dual-transformer Wan2.2 MoE, pass high-noise then low-noise LoRA files. |
 | `Wan22I2VPipeline` | `lightx2v/Wan2.2-Distill-Loras` | For dual-transformer Wan2.2 MoE, pass high-noise then low-noise LoRA files. |
+| `HyNomasPipeline` | `tencent/Hy-Nomas` | Pass one Cinematic or Dual Arm Robotics adapter directory containing `adapter_config.json` and `adapter.safetensors`. The worker merges it at startup for unquantized BF16. See the [Hy-Nomas recipe](../../../recipes/Tencent/Hy-Nomas.md#official-lora-adapters). |
 
 Other diffusion pipelines are not currently listed as supporting distilled LoRA. Use the PEFT backend for request-time adapters, or bake converted weights into a local Diffusers directory before serving.
 

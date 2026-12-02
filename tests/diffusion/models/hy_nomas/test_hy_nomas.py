@@ -923,9 +923,16 @@ def test_official_lora_loads_through_pipeline(checkpoint, tmp_path, monkeypatch,
     custom = {}
     expected = bundled
     if dit_override is not None:
-        path = tmp_path / "official[dit].safetensors"
+        directory = tmp_path / "weights[1]"
+        directory.mkdir()
+        path = directory / "official[dit].safetensors"
         selected = original + delta if dit_override == "merged" else original
         save_file({"base.weight": base, camera_name: selected}, path)
+        adjacent = tmp_path / "weights1"
+        adjacent.mkdir()
+        save_file(
+            {"base.weight": torch.zeros_like(base), camera_name: torch.zeros_like(selected)}, adjacent / path.name
+        )
         custom["dit_checkpoint"] = str(path)
         expected = (original + delta).bfloat16()
     adapter_dir = tmp_path / "adapter"
