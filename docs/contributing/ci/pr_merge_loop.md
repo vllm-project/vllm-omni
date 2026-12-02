@@ -288,6 +288,6 @@ Handoff steps:
 
 1. **Author** fills the table for the head SHA, links the named test, and records the exact local command and result.
 2. **Reviewer** follows the call path from the actual caller to the changed boundary, confirms the named test exercises that path, and checks that the before/after behavior matches the table. Unresolved findings go in the TODO checklist.
-3. **Maintainer** checks that every evidence row refers to the current head. Evidence for an older SHA does not count. Current-tip CUDA L2 (or the recorded docs-only skip) and applicable GitHub checks decide merge eligibility, as in the rules above.
+3. **Maintainer** checks that every evidence row refers to the current head. Evidence for an older SHA does not count. Merge eligibility requires tip-matched approval, applicable GitHub checks green, and current-tip CUDA L2 green, as in the rules above. The recorded docs-only skip replaces CUDA L2 only for a docs-only diff, so it does not apply to this runtime boundary change.
 
 Lessons from this format: list unrun checks explicitly rather than omitting them, and keep the table to the fields above so reviewers do not need a second template.
