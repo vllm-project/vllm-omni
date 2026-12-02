@@ -435,8 +435,11 @@ def main() -> None:
                     result["_task_type"] = task_type
                 all_results.append(result)
                 # Persist the metadata so plot_results.py can pick it up.
-                if args.output_dir and result_filename:
-                    result_path = Path(args.output_dir) / result_filename
+                # When --output-dir is omitted the result file is written
+                # to the current directory (see build_bench_args), so
+                # resolve against "." instead of skipping the write.
+                if result_filename:
+                    result_path = Path(args.output_dir or ".") / result_filename
                     if result_path.is_file():
                         result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
 
