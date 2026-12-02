@@ -40,7 +40,7 @@ def test_fp8_sla_matches_independent_block_reference(monkeypatch, record_propert
         head_size=dimension,
         softmax_scale=dimension**-0.5,
         prefix="blocks.0.attn",
-        role="self",
+        role="minimax_h3.dit",
         qkv_layout="BSND",
         backend_kwargs={"sla": {"precision": "fp8", "topk": 0.05, "blkq": block, "blkk": block}},
     )
@@ -137,7 +137,7 @@ def test_real_mindiesd_sla_projection_and_padding(precision):
         head_size=128,
         softmax_scale=128**-0.5,
         prefix="blocks.0.attn",
-        role="self",
+        role="minimax_h3.dit",
         qkv_layout="BSND",
         backend_kwargs={"sla": {"precision": precision}},
     )
@@ -164,7 +164,9 @@ def test_real_mindiesd_sla_projection_and_padding(precision):
 
 
 @pytest.mark.parametrize("precision", ["bf16", "fp8"])
-def test_h3_loader_and_shared_dispatch_reach_real_sla(monkeypatch, precision):
+@pytest.mark.parametrize("config_role", ["self", "minimax_h3.dit"])
+@pytest.mark.parametrize("role", ["self", "minimax_h3.dit"])
+def test_h3_loader_and_shared_dispatch_reach_real_sla(monkeypatch, precision, config_role, role):
     if not current_omni_platform.is_npu():
         pytest.skip("Ascend NPU is required")
     from torch import nn
@@ -180,7 +182,7 @@ def test_h3_loader_and_shared_dispatch_reach_real_sla(monkeypatch, precision):
     config = OmniDiffusionConfig(
         diffusion_attention_config=AttentionConfig(
             default={"backend": "FLASH_ATTN"},
-            per_role={"self": {"backend": "SLA_ATTN", "sla": {"precision": precision}}},
+            per_role={config_role: {"backend": "SLA_ATTN", "sla": {"precision": precision}}},
         )
     )
     with set_current_diffusion_config(config):
@@ -188,7 +190,7 @@ def test_h3_loader_and_shared_dispatch_reach_real_sla(monkeypatch, precision):
             blocks.MiniMaxH3DiTArchConfig(num_attention_heads=2, attention_head_dim=128, hidden_size=256),
             None,
             prefix="blocks.0.attn",
-            role="minimax_h3.dit",
+            role=role,
             role_category="self",
         ).to("npu")
     assert attn.attention.attn_backend.get_name() == "SLA_ATTN"

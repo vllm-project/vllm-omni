@@ -79,7 +79,11 @@ projection parameters with `zero_init=false`.
 }'
 ```
 
-Select SLA for the `self` role and keep `minimax_h3.token_refiner` dense.
+Select SLA for the `self` category or the exact `minimax_h3.dit` role,
+and keep `minimax_h3.token_refiner` dense. H3 supplies the exact role
+to the backend while preserving `self` as the configuration category.
+Legacy H3 block callers using `role="self"` are normalized inside H3.
+Generic self-attention callers, including Wan, cannot use this backend.
 Selecting `SLA_ATTN` globally also selects it for the token refiner and is
 rejected. Keep the backend fixed throughout the denoising schedule.
 

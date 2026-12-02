@@ -259,6 +259,11 @@ class MiniMaxH3Attention(nn.Module):
         self._prefix = prefix
         from .attention.fastvideo_h3 import MiniMaxH3VSAImpl
 
+        if role == "self" and prefix.startswith("blocks."):
+            role = "minimax_h3.dit"
+            if role_category is None:
+                role_category = "self"
+
         self.attention = Attention(
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,

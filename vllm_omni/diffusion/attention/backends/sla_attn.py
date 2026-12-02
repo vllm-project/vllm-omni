@@ -73,7 +73,7 @@ class SLAAttentionImpl(AttentionImpl):
         role: str | None = None,
         **extra_impl_args,
     ) -> None:
-        if role not in ("self", "minimax_h3.dit") or not prefix.startswith("blocks."):
+        if role != "minimax_h3.dit" or not prefix.startswith("blocks."):
             raise ValueError("SLA_ATTN supports MiniMax-H3 DiT blocks only; keep minimax_h3.token_refiner dense.")
         if causal or qkv_layout != "BSND" or num_kv_heads not in (None, num_heads):
             raise ValueError("SLA_ATTN requires noncausal BSND self-attention with equal Q/K/V heads.")

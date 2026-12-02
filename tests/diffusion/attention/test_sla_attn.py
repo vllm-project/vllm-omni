@@ -42,7 +42,7 @@ def make_impl(**updates):
         softmax_scale=0.25,
         qkv_layout="BSND",
         prefix="blocks.0.attn",
-        role="self",
+        role="minimax_h3.dit",
         backend_kwargs={"sla": {"topk": 1.0}},
     )
     return sla_attn.SLAAttentionImpl(**(options | updates))
@@ -99,15 +99,16 @@ def test_attention_spec():
         AttentionSpec("FLASH_ATTN", sla={"topk": 0.05})
 
 
-def test_per_role_config_keeps_refiner_dense():
+@pytest.mark.parametrize("config_role", ["self", "minimax_h3.dit"])
+def test_per_role_config_keeps_refiner_dense(config_role):
     config = AttentionConfig(
         default={"backend": "FLASH_ATTN"},
         per_role={
-            "self": {"backend": "SLA_ATTN", "sla": {"topk": 0.05, "zero_init": True}},
+            config_role: {"backend": "SLA_ATTN", "sla": {"topk": 0.05, "zero_init": True}},
             "minimax_h3.token_refiner": {"backend": "FLASH_ATTN"},
         },
     )
-    assert config.resolve_with_source("self")[0].sla.zero_init
+    assert config.resolve_with_source("minimax_h3.dit", "self")[0].sla.zero_init
     assert config.resolve_with_source("minimax_h3.token_refiner", "self")[0].backend == "FLASH_ATTN"
 
 
@@ -168,3 +169,20 @@ def test_provider_error_is_not_dense_fallback(impl, monkeypatch):
     q = torch.randn(1, 8, 2, 16, dtype=torch.bfloat16)
     with pytest.raises(RuntimeError, match="provider failed"):
         impl.forward_npu(q, q, q, metadata())
+
+
+@pytest.mark.parametrize(
+    "role,prefix",
+    [
+        ("self", "blocks.0.attn1"),
+        ("self", "blocks.0.attn"),
+        ("minimax_h3.token_refiner", "token_refiner.blocks.0.attn"),
+    ],
+)
+def test_non_h3_roles_rejected_before_provider(monkeypatch, role, prefix):
+    def unexpected_provider():
+        pytest.fail("Unsupported caller reached MindIE-SD provider construction")
+
+    monkeypatch.setattr(sla_attn, "_mindiesd_sla_cls", unexpected_provider)
+    with pytest.raises(ValueError, match="MiniMax-H3 DiT blocks only"):
+        make_impl(role=role, prefix=prefix)

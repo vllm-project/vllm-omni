@@ -23,6 +23,8 @@ def test_h3_registers_provider_projection_and_executes_sla(monkeypatch, zero_ini
     class CPUAttention(nn.Module):
         def __init__(self, **options):
             super().__init__()
+            assert options["role"] == "minimax_h3.dit"
+            assert options["role_category"] == "self"
             self.attn_backend = SLAAttentionBackend
             self.attention = sla_attn.SLAAttentionImpl(
                 **options, backend_kwargs={"sla": {"zero_init": zero_init, "topk": 1.0}}
@@ -49,7 +51,7 @@ def test_h3_registers_provider_projection_and_executes_sla(monkeypatch, zero_ini
         None,
         prefix="blocks.0.attn",
         role=role,
-        role_category="self",
+        role_category=None if role == "self" else "self",
     )
     assert attn.sla_module is attn.attention.attention.sla_module
     params = dict(attn.named_parameters())
