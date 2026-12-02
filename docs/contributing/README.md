@@ -66,7 +66,7 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `check-spdx-header` | Omni SPDX header on `.py` / `.pyi` / `.sh` / `.rs` / `.proto` | PR only |
 | `check-forbidden-imports` | pickle, stdlib `re`/`base64`, Triton, TileLang, Hugging Face Hub download/API | runs |
 | `check-torch-cuda-call` | Direct `torch.cuda.*` helpers outside platform adapters | runs |
-| `check-merge-conflict`, `check-toml`, `check-json` | Conflict markers, TOML syntax, and strict JSON under `.buildkite/` | runs |
+| `check-merge-conflict`, `check-toml`, `check-json` | Conflict markers, TOML syntax, and JSON syntax | runs |
 | `check-added-large-files`, `detect-private-key` | Files over 4096 KiB and private key material | runs |
 | `ruff-bugbear` | B006 and B023 in pre-commit tools, Buildkite scripts, and platform modules | runs |
 | `check-boolean-context` | Boolean expressions used as context managers in Python | runs |
