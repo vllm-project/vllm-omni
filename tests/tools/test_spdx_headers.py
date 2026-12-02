@@ -56,3 +56,31 @@ def test_duplicate_or_unsupported_license_is_reported_without_rewriting(tmp_path
     assert result.returncode == 1
     assert "Unsupported or duplicate" in result.stdout
     assert path.read_text() == source
+
+
+@pytest.mark.parametrize("prefix,suffix", [("#", ".py"), ("//", ".rs")])
+@pytest.mark.parametrize("spacing", ["", "  ", "\t"])
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_noncanonical_comment_spacing_cannot_hide_existing_license(tmp_path, prefix, suffix, spacing, duplicate):
+    path = tmp_path / ("derived" + suffix)
+    source = f"{prefix}{spacing}SPDX-License-Identifier: MIT\n"
+    if duplicate:
+        source = f"{prefix} SPDX-License-Identifier: Apache-2.0\n" + source
+    source += f"{prefix} SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project\n"
+    path.write_text(source)
+    assert check(path).returncode == 1
+    assert path.read_text() == source
+
+
+@pytest.mark.parametrize("suffix,prefix", [(".py", "#"), (".rs", "//")])
+@pytest.mark.parametrize("expression", ["Apache-2.0", "Apache-2.0 AND OpenMDW-1.1"])
+def test_missing_final_newline_does_not_join_license_and_copyright(tmp_path, suffix, prefix, expression):
+    path = tmp_path / ("derived" + suffix)
+    license_line = f"{prefix}SPDX-License-Identifier: {expression}"
+    path.write_text(license_line)
+    assert check(path).returncode == 1
+    assert check(path).returncode == 0
+    assert path.read_text().splitlines() == [
+        license_line,
+        f"{prefix} SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project",
+    ]

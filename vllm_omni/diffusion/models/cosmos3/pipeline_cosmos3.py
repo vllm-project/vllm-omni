@@ -3260,6 +3260,7 @@ class Cosmos3OmniDiffusersPipeline(
         session_id: str | None = None,
         generator: torch.Generator | None = None,
         trajectory: dict[str, list] | None = None,
+        complete_video: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         """Denoising loop with 3-mode CFG support (parallel, sequential, none).
 
@@ -3338,7 +3339,7 @@ class Cosmos3OmniDiffusersPipeline(
         current_step = 0
         publisher = None
         ready_schedule = None
-        if early_stop_actions is not None or action_stream is not None:
+        if (early_stop_actions is not None and not complete_video) or action_stream is not None:
             if action_times is None:
                 raise ValueError("Action readiness requires an Euler action schedule")
             ready_schedule = (action_times <= 1e-6).detach().cpu()
@@ -3355,7 +3356,11 @@ class Cosmos3OmniDiffusersPipeline(
                 publisher = ActionReadyPublisher(token, len(timesteps), early_stop_actions or action_latents.shape[1])
 
         def _prefix_complete() -> bool:
-            return early_stop_actions is not None and bool(ready_schedule[current_step + 1, :early_stop_actions].all())
+            return (
+                not complete_video
+                and early_stop_actions is not None
+                and bool(ready_schedule[current_step + 1, :early_stop_actions].all())
+            )
 
         def _set_action_time(step_index: int) -> None:
             nonlocal current_step
@@ -4853,7 +4858,7 @@ class Cosmos3OmniDiffusersPipeline(
                 _has_u0=self._get_sp_param(sp, "faster_u0", 0.9),
                 _has_formula=self._get_sp_param(sp, "faster_formula", "paper_v3"),
                 _action_stream=action_stream,
-                _early_stop_actions=early_stop_actions if not return_video else None,
+                _early_stop_actions=early_stop_actions,
                 _sampler_metrics=sampler_metrics,
             )
         if velocity_mask is not None:
@@ -4895,6 +4900,7 @@ class Cosmos3OmniDiffusersPipeline(
                 session_id=getattr(req, "request_id", None),
                 generator=generator,
                 trajectory=trajectory,
+                complete_video=native_policy and return_video,
             )
 
         if is_t2i and batch_size > 1 and self._can_batch_t2i_outputs():

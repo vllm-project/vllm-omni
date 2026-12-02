@@ -3,11 +3,15 @@
 
 """Exercise native policy forwarding with a deterministic production sampler."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from tests.diffusion.models.cosmos3.test_cosmos3_pipeline import (
     TestForwardRouting as ForwardRouting,
+)
+from tests.diffusion.models.cosmos3.test_cosmos3_pipeline import (
     _make_cosmos3_pipeline,
     make_request_batch,
     make_sampling_params,
@@ -19,7 +23,7 @@ from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def run_policy(*, prefix=None, return_video=None, seed=0, constant=False):
+def run_policy(*, prefix=None, return_video=None, seed=0, constant=False, stream=None):
     pipeline = _make_cosmos3_pipeline()
     pipeline.transformer = pipeline.transformer.__class__(latent_channel_size=2, action_gen=True, action_dim=64)
     ForwardRouting()._install_forward_stubs(pipeline)
@@ -40,6 +44,8 @@ def run_policy(*, prefix=None, return_video=None, seed=0, constant=False):
         "domain_name": "libero",
         "native_frame_size": [16, 16, 16, 16],
     }
+    if stream is not None:
+        extras["action_stream"] = stream
     if prefix is not None:
         extras["early_stop_actions"] = prefix
     if return_video is not None:
@@ -94,3 +100,43 @@ def test_native_profiles_accept_public_signed_seed_range(seed, constant):
     )
     torch.testing.assert_close(decoded[0], expected_decoded[0], rtol=0, atol=0)
     assert torch.isfinite(result.output["payload"]["actions"]).all()
+
+
+@pytest.mark.parametrize("prefix", [1, 4, 16])
+@pytest.mark.parametrize("return_video", [None, True, False])
+def test_streamed_prefix_matches_final_with_optional_video(monkeypatch, prefix, return_video):
+    from requests import Session
+
+    events = []
+
+    def post(self, url, *, json, timeout, allow_redirects):
+        assert allow_redirects is False
+        events.append(json)
+        return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
+
+    monkeypatch.setattr(Session, "post", post)
+    result, decoded, calls = run_policy(
+        prefix=prefix, return_video=return_video, stream={"version": 1, "token": "a" * 32}
+    )
+    indices = [index for event in events for index in event["action_indices"]]
+    assert indices == list(range(prefix))
+    actions = [action for event in events for action in event["actions"]]
+    torch.testing.assert_close(torch.tensor(actions), result.output["payload"]["actions"][0], rtol=0, atol=0)
+    assert len(calls) == (10 if return_video is not False else {1: 1, 4: 5, 16: 10}[prefix])
+    assert bool(decoded) == (return_video is not False)
+
+
+def test_full_video_without_stream_skips_unused_readiness_transfer(monkeypatch):
+    original = torch.Tensor.cpu
+    readiness_transfers = []
+
+    def cpu(tensor, *args, **kwargs):
+        if tensor.dtype == torch.bool and tensor.shape == (11, 16):
+            readiness_transfers.append(tensor.shape)
+        return original(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "cpu", cpu)
+    run_policy(prefix=1, return_video=True)
+    assert not readiness_transfers
+    run_policy(prefix=1, return_video=False)
+    assert len(readiness_transfers) == 1

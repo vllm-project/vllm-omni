@@ -40,7 +40,7 @@ class SPDXStatus(Enum):
 
 
 LICENSE_TEXT = "SPDX-License-Identifier: Apache-2.0"
-SUPPORTED_LICENSE_TEXTS = (LICENSE_TEXT, LICENSE_TEXT + " AND OpenMDW-1.1")
+SUPPORTED_LICENSE_EXPRESSIONS = ("Apache-2.0", "Apache-2.0 AND OpenMDW-1.1")
 COPYRIGHT_TEXT = "SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project"
 FILE_STYLES = {
     ".py": HeaderStyle("#", preserve_shebang=True),
@@ -79,6 +79,16 @@ def header_insertion_index(style, lines):
     return 0
 
 
+def read_license_expression(line, style):
+    """Recognize SPDX identifier comments independently of comment whitespace."""
+    text = line.strip()
+    if not text.startswith(style.comment_prefix):
+        return None
+    text = text[len(style.comment_prefix) :].lstrip()
+    marker = "SPDX-License-Identifier:"
+    return text[len(marker) :].strip() if text.startswith(marker) else None
+
+
 def check_spdx_header_status(file_path):
     """Check SPDX header status of the file"""
     style = file_style(file_path)
@@ -89,14 +99,15 @@ def check_spdx_header_status(file_path):
         # Empty file
         return SPDXStatus.EMPTY
 
-    license_lines = [
-        line.strip() for line in lines if line.strip().startswith(f"{style.comment_prefix} SPDX-License-Identifier:")
+    license_expressions = [
+        expression for line in lines if (expression := read_license_expression(line, style)) is not None
     ]
-    supported_license_lines = {f"{style.comment_prefix} {text}" for text in SUPPORTED_LICENSE_TEXTS}
-    if len(license_lines) > 1 or (license_lines and license_lines[0] not in supported_license_lines):
+    if len(license_expressions) > 1 or (
+        license_expressions and license_expressions[0] not in SUPPORTED_LICENSE_EXPRESSIONS
+    ):
         return SPDXStatus.INVALID_LICENSE
 
-    has_license = bool(license_lines)
+    has_license = bool(license_expressions)
     has_copyright = False
 
     # Check all lines for SPDX headers (not just the first two)
@@ -151,7 +162,9 @@ def add_header(file_path, status):
                     break
             if not replaced:
                 for i, line in enumerate(lines):
-                    if line.strip() in {f"{style.comment_prefix} {text}" for text in SUPPORTED_LICENSE_TEXTS}:
+                    if read_license_expression(line, style) in SUPPORTED_LICENSE_EXPRESSIONS:
+                        if not line.endswith("\n"):
+                            lines[i] = line + "\n"
                         lines.insert(i + 1, f"{copyright_line}\n")
                         break
 
