@@ -657,6 +657,25 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 len(running),
             )
 
+    def _is_duplex_stage0(self) -> bool:
+        """True for the duplex thinker stage, not a later talker stage."""
+        config = self.vllm_config.model_config
+        if getattr(config, "session_mode", "turn") != "duplex":
+            return False
+        return int(getattr(config, "stage_id", 0) or 0) == 0
+
+    def _duplex_stage0_parked_headroom(self) -> int:
+        """Parked stage-0 sessions to exclude from this step's admission count.
+
+        Upstream adds ``num_waiting_for_streaming_input`` before comparing with
+        ``max_num_active_reqs``. Those requests are between appends. The same
+        step also lists them in ``preempted_req_ids`` so the model runner
+        drops their slot; their KV blocks stay allocated.
+        """
+        if not self._is_duplex_stage0():
+            return 0
+        return int(getattr(self, "num_waiting_for_streaming_input", 0) or 0)
+
     def _talker_waiting_prefill_may_run(self) -> bool:
         """Whether a waiting request can be admitted into the current step.
 
@@ -863,8 +882,11 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         reserved_running_slots = (
             self._get_async_chunk_reserved_running_slots() if async_chunk_transport and self.use_v2_model_runner else 0
         )
-        if reserved_running_slots:
-            self.max_num_active_reqs = max(0, original_max_num_active_reqs - reserved_running_slots)
+        # Parked stage-0 duplex sessions hold KV, not a runner slot. Upstream
+        # still counts them, so a full park fills the admission cap.
+        parked_headroom = self._duplex_stage0_parked_headroom()
+        if reserved_running_slots or parked_headroom:
+            self.max_num_active_reqs = max(0, original_max_num_active_reqs - reserved_running_slots) + parked_headroom
         try:
             scheduler_output = super().schedule(throttle_prefills)
         finally:
@@ -2135,6 +2157,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         recorded before this call and that upstream still reports as resumed.
         """
         finished = super()._handle_stopped_request(request)
+        if not finished and request.status == RequestStatus.WAITING_FOR_STREAMING_REQ and self._is_duplex_stage0():
+            # The runner slot is freed on the next step. KV stays: this is
+            # not ``_preempt_request``, which would drop the blocks.
+            self.reset_preempted_req_ids.add(request.request_id)
         if finished:
             return True
         overflow = getattr(self, "_streaming_context_overflow", None)
