@@ -64,7 +64,7 @@ is removed before per-segment attention; `to_tokens` restores the local token
 rows. Whole spatial merger groups stay together, and `gather_vision_outputs`
 replicates final/DeepStack embeddings in original global merger order. Degrees
 are 1/2/4/8 and must divide the vision head count; see the
-[NPU recipe](../../../../recipes/MiniMaxAI/MiniMax-H3-NPU.md#qwen3-vl-vision-sequence-parallelism)
+[NPU recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/MiniMax-H3-NPU.md#qwen3-vl-vision-sequence-parallelism)
 for the supported pipeline and backend/shape-specific precision evidence.
 
 ## Safe-change guide
