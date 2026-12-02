@@ -174,7 +174,7 @@ def test_text_encoder_streams_without_dit_or_vae() -> None:
 
         benchmark_path = os.environ.get(BENCHMARK_ENV)
         if benchmark_path:
-            reference = torch.load(benchmark_path, map_location="cpu", weights_only=False)
+            reference = torch.load(benchmark_path, map_location="cpu", weights_only=True)
             ref_hidden = reference["hidden_states"]
             ref_tags = reference["token_tags"]
             assert ref_hidden.shape == hidden.shape, (

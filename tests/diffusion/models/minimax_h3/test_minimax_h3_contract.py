@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import json
+import logging
 import sys
 from contextlib import contextmanager, nullcontext
 from multiprocessing.reduction import ForkingPickler
@@ -4744,6 +4745,17 @@ def test_resolve_model_loaded_returns_components_in_constructor_order():
     assert pipeline_minimax_h3._resolve_model_loaded(
         {"transformer": False, "text_encoder": True, "vae_encoder": False, "vae_decoder": False}
     ) == (False, True, False, False)
+
+
+def test_resolve_model_loaded_accepts_the_legacy_vae_alias(caplog):
+    with caplog.at_level(logging.WARNING):
+        assert pipeline_minimax_h3._resolve_model_loaded({"vae": False}) == (True, True, True, False)
+    assert "deprecated" in caplog.text
+
+
+def test_resolve_model_loaded_rejects_legacy_and_new_vae_together():
+    with pytest.raises(ValueError, match="cannot be combined"):
+        pipeline_minimax_h3._resolve_model_loaded({"vae": False, "vae_decoder": True})
 
 
 def test_resolve_model_loaded_rejects_unknown_components():

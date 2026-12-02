@@ -166,7 +166,7 @@ def test_text_encoder_streams_from_disk() -> None:
         # loader's conditioning for the benchmark prompt does not.
         benchmark_path = os.environ.get(BENCHMARK_ENV)
         if benchmark_path:
-            reference = torch.load(benchmark_path, map_location="cpu", weights_only=False)
+            reference = torch.load(benchmark_path, map_location="cpu", weights_only=True)
             ref_hidden = reference["hidden_states"].to(hidden.device)
             ref_tags = reference["token_tags"].to(tags.device)
             assert ref_hidden.shape == hidden.shape, (

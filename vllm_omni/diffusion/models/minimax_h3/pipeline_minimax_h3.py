@@ -808,8 +808,16 @@ def _resolve_model_loaded(model_loaded: dict[str, bool]) -> tuple[bool, bool, bo
 
     Unknown keys and non-bool values used to fall through ``dict.get`` defaults,
     so a misspelled key silently left its component loaded and defeated the
-    memory bound the caller asked for.
+    memory bound the caller asked for. The historical ``vae`` key is accepted as
+    a deprecated alias of ``vae_decoder`` so existing deployment files keep
+    working after the default dictionary was corrected.
     """
+    if "vae" in model_loaded:
+        if "vae_decoder" in model_loaded:
+            raise ValueError("model_loaded.vae and model_loaded.vae_decoder cannot be combined")
+        logger.warning("model_loaded.vae is deprecated; use model_loaded.vae_decoder")
+        model_loaded = {**model_loaded, "vae_decoder": model_loaded["vae"]}
+        model_loaded.pop("vae")
     unknown = sorted(set(model_loaded) - set(MODEL_LOADED_COMPONENTS))
     if unknown:
         raise ValueError(f"Unknown model_loaded key(s) {unknown}; MiniMax H3 accepts {list(MODEL_LOADED_COMPONENTS)}")
