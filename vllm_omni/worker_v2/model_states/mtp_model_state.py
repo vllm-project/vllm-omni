@@ -434,6 +434,22 @@ class MTPState:
         codes_out = multimodal_outputs.get("codes", {}).get("audio")
         valid_out = multimodal_outputs.get("meta", {}).get("codec_frame_valid")
         if not isinstance(codes_out, torch.Tensor) or not isinstance(valid_out, torch.Tensor):
+            # Models with only the V1 talker_mtp hook (no mrv2_custom_sampler)
+            # don't produce multimodal outputs through the sampler path. Ask
+            # the model for placeholder tensors it can fill in below.
+            placeholder_fn = getattr(self.owner.model, "create_mtp_output_placeholders", None)
+            if callable(placeholder_fn):
+                placeholders = placeholder_fn(input_batch, text_hidden.device)
+                if placeholders is not None:
+                    codes_out, valid_out = placeholders
+                    multimodal_outputs.setdefault("codes", {})["audio"] = codes_out
+                    multimodal_outputs.setdefault("meta", {})["codec_frame_valid"] = valid_out
+                    # Also expose the codes as "audio_codes": the fish
+                    # stage-input processor (_extract_last_frame) reads this
+                    # key to buffer frames for the DAC codec stage. Same
+                    # tensor, so post_sample's index_copy_ updates both.
+                    multimodal_outputs["audio_codes"] = codes_out
+        if not isinstance(codes_out, torch.Tensor) or not isinstance(valid_out, torch.Tensor):
             raise RuntimeError("Eager Talker-MTP requires retained codes.audio and codec_frame_valid outputs")
         assert self._mtp_input_ids is not None and self._mtp_input_embeds is not None
         assert self._mtp_hidden is not None and self._mtp_text_step is not None
@@ -476,11 +492,11 @@ class MTPState:
         assert codes is not None
         rows = index_to_device(req_indices, device)
         self.embeds.index_copy_(0, rows, frame_embeds[:bsz].reshape(bsz, -1).to(self.embeds.dtype))
-        if self.owner.vllm_config.cache_config.enable_prefix_caching:
-            # Prefix-hit reconstruction reads the latest frame from the buffer.
-            self.owner.intermediate_buffer.update_gpu_tensor_rows(
-                req_indices, self.owner.model.mtp_output_key, codes[:bsz]
-            )
+        # Write the latest frame to the buffer for the native data plane
+        # (inter-stage connector reads from here) and prefix-hit
+        # reconstruction. Previously gated on prefix caching only, which
+        # left non-caching deployments without codes in the buffer.
+        self.owner.intermediate_buffer.update_gpu_tensor_rows(req_indices, self.owner.model.mtp_output_key, codes[:bsz])
         if codes_out.ndim != 2:
             raise RuntimeError(f"Eager Talker-MTP expects token-major codes.audio, got {tuple(codes_out.shape)}")
         codes_out.index_copy_(0, last_tokens, codes[:bsz].to(codes_out.dtype))
