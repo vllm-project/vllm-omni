@@ -99,8 +99,8 @@ from vllm_omni.model_executor.models.hunyuan_image3._hunyuan_v1_vendored import 
     _is_moe,
 )
 from vllm_omni.model_executor.models.hunyuan_image3.autoencoder_kl_3d import AutoencoderKLConv3D
-from vllm_omni.platforms import current_omni_platform
 from vllm_omni.model_executor.models.hunyuan_image3.siglip2 import LightProjector, Siglip2VisionTransformer
+from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.sample.sampler import Sampler as MRv2Sampler
