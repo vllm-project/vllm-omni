@@ -482,15 +482,16 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         the binding and synchronizes; external cancellation arrives at the
         serialized worker-call boundary and can release it immediately.
         """
-        super().release_step_requests(request_ids)
-        if self.kv_cache is None:
-            return
-        for request_id in request_ids:
-            if request_id == getattr(self, "_active_stepwise_request_id", None):
-                continue
-            self._stepwise_chunk_started.pop(request_id, None)
-            if request_id in self._sessions:
-                self._release_session(request_id, reset_model=False, reason="close", suppress_errors=True)
+        try:
+            super().release_step_requests(request_ids)
+        finally:
+            if self.kv_cache is not None:
+                for request_id in request_ids:
+                    if request_id == getattr(self, "_active_stepwise_request_id", None):
+                        continue
+                    self._stepwise_chunk_started.pop(request_id, None)
+                    if request_id in self._sessions:
+                        self._release_session(request_id, reset_model=False, reason="close", suppress_errors=True)
 
     def _release_scheduler_finished_sessions(self, scheduler_output: DiffusionSchedulerOutput) -> None:
         """Close sessions the scheduler retired, including aborted requests.

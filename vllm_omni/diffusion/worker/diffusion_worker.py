@@ -1321,11 +1321,13 @@ class DiffusionWorker:
     def release_step_requests(self, request_ids: list[str]) -> None:
         """Retire cancelled step state at the serialized worker-call boundary."""
         assert self.model_runner is not None, "Model runner not initialized"
-        self.model_runner.release_step_requests(request_ids)
-        for request_id in request_ids:
-            self._step_lora_state.pop(request_id, None)
-        # Reached on abort and on the error path, so these requests did not complete their shapes.
-        self._finish_flashinfer_tuning(request_ids, completed=False)
+        try:
+            self.model_runner.release_step_requests(request_ids)
+        finally:
+            for request_id in request_ids:
+                self._step_lora_state.pop(request_id, None)
+            # These requests did not complete tuning their shapes.
+            self._finish_flashinfer_tuning(request_ids, completed=False)
 
     def _activate_step_lora(self, scheduler_output: DiffusionSchedulerOutput) -> None:
         """Activate the LoRA adapter for the scheduled step batch.

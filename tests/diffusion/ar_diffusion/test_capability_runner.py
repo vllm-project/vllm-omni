@@ -12,9 +12,11 @@ import pytest
 import torch
 
 from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.distributed.pipeline_parallel import AsyncLatents
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+from vllm_omni.diffusion.worker.utils import StepRequestState
 from vllm_omni.experimental.ar_diffusion.capability import (
     ARDiffusionCrossAttentionKVSpec,
     ARDiffusionKVBranchSpec,
@@ -774,7 +776,8 @@ def test_execute_stepwise_closes_session_for_scheduler_aborted_request(monkeypat
     assert pipeline.closes == ["req-1"]
 
 
-def test_worker_release_held_request_closes_segmented_kv_without_another_wave():
+@pytest.mark.parametrize("feedback_error", [False, True])
+def test_worker_release_held_request_closes_segmented_kv_without_another_wave(feedback_error):
     from tests.diffusion.ar_diffusion.test_segmented_kv import append, make_cache, make_state
     from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 
@@ -790,7 +793,18 @@ def test_worker_release_held_request_closes_segmented_kv_without_another_wave():
     segments.prepare_layer_views(6, 0)
     segments.begin_commit((2, 4))
     assert cache.manager.block_pool.get_num_free_blocks() < free
-    runner.state_cache["held"] = SimpleNamespace(extra={"taomate_held": True})
+    state = StepRequestState(
+        request_id="held",
+        sampling=OmniDiffusionSamplingParams(),
+        extra={"taomate_held": True},
+    )
+
+    def fail_feedback():
+        raise RuntimeError("feedback failed")
+
+    if feedback_error:
+        state.latents = AsyncLatents({}, [SimpleNamespace(wait=fail_feedback)], [])
+    runner.state_cache["held"] = state
     runner._stepwise_chunk_started["held"] = 0.0
     runner.input_batch = SimpleNamespace(request_ids=["held"])
     worker = object.__new__(DiffusionWorker)
@@ -799,8 +813,11 @@ def test_worker_release_held_request_closes_segmented_kv_without_another_wave():
 
     # This is the cancellation RPC boundary. A held last request cannot rely
     # on another execute_stepwise call to retire either committed or pending KV.
-    worker.release_step_requests(["held"])
-    worker.release_step_requests(["held"])
+    if feedback_error:
+        with pytest.raises(RuntimeError, match="feedback failed"):
+            worker.release_step_requests(["held"])
+    else:
+        worker.release_step_requests(["held"])
 
     assert owner._closed
     assert not runner._sessions
@@ -811,6 +828,9 @@ def test_worker_release_held_request_closes_segmented_kv_without_another_wave():
     assert pipeline.closes == ["held"]
     assert not cache._adapters
     assert cache.manager.block_pool.get_num_free_blocks() == free
+
+    worker.release_step_requests(["held"])
+    assert pipeline.closes == ["held"]
 
 
 @pytest.mark.parametrize("outcome", ["finished", "error", "exception"])
