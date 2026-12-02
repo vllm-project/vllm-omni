@@ -47,6 +47,13 @@ _TRANSPORTABLE_FORMS = {
     "voice_clone_prompt": "its values as plain Python lists",
     "codes": "the precomputed_ref code as plain lists, e.g. [code.tolist()]",
 }
+_PROFILE_UPDATE = (
+    "A plain Qwen3-TTS streaming update (without meta.replace_streaming_prompt) must not set {keys} in "
+    "model_intermediate_buffer unless the same buffer also sends 'ref_audio' or 'voice_clone_prompt': the stage-0 "
+    "check cannot see the request's first chunk, so even an unchanged value is rejected, and over a stored voice a "
+    "changed value selects a different speaker-cache entry. Leave {keys} out to keep the first chunk's voice, send "
+    "the reference in the same buffer, or set meta.replace_streaming_prompt"
+)
 
 
 def _is_text(value: object) -> bool:
@@ -87,6 +94,24 @@ def _reference_values(info: Mapping[str, Any]) -> dict[str, Any]:
     return {**values, "codes": codes.get(PRECOMPUTED_REF_CODE_KEY) if isinstance(codes, Mapping) else None}
 
 
+def _has_ref_audio(info: Mapping[str, Any]) -> bool:
+    ref_audio = info.get("ref_audio")
+    first_ref = ref_audio[0] if isinstance(ref_audio, list) and ref_audio else None
+    return _is_text(first_ref) if isinstance(first_ref, str) else first_ref is not None
+
+
+def _is_stored_voice(info: Mapping[str, Any]) -> bool:
+    # A stored voice: the Talker resolves its profile from a cache this process cannot see.
+    speaker = info.get("speaker")
+    return (
+        not _has_ref_audio(info)
+        and Qwen3TTSPromptEmbedsBuilder._voice_clone_prompt_dict(info.get("voice_clone_prompt")) is None
+        and isinstance(speaker, list)
+        and bool(speaker)
+        and _is_text(speaker[0])
+    )
+
+
 def validate_voice_clone_request(info: Mapping[str, Any]) -> None:
     """Raise ``ValueError`` if a Base request lacks what the Talker needs."""
     if not _is_base(info):
@@ -96,15 +121,10 @@ def validate_voice_clone_request(info: Mapping[str, Any]) -> None:
         if not _reaches_engine(value):
             fix = _TRANSPORTABLE_FORMS.get(key, "a top-level tensor or plain Python lists")
             raise ValueError(_NOT_TRANSPORTABLE.format(field="additional_information", key=key, fix=fix))
-    ref_audio = info.get("ref_audio")
-    first_ref = ref_audio[0] if isinstance(ref_audio, list) and ref_audio else None
-    has_ref_audio = _is_text(first_ref) if isinstance(first_ref, str) else first_ref is not None
-    prompt = Qwen3TTSPromptEmbedsBuilder._voice_clone_prompt_dict(info.get("voice_clone_prompt"))
-    speaker = info.get("speaker")
-    if not has_ref_audio and prompt is None and isinstance(speaker, list) and speaker and _is_text(speaker[0]):
-        # A stored voice: the Talker resolves its profile from a cache this process cannot see.
+    if _is_stored_voice(info):
         return
-    prompt = prompt or {}
+    has_ref_audio = _has_ref_audio(info)
+    prompt = Qwen3TTSPromptEmbedsBuilder._voice_clone_prompt_dict(info.get("voice_clone_prompt")) or {}
 
     xvec = resolve_x_vector_only(dict(info))
     spk = prompt.get("ref_spk_embedding")
@@ -160,6 +180,7 @@ def check_voice_clone_prompt(prompt: Any, sampling_params_list: Sequence[Any]) -
 
 # A valid Base first chunk for each reference form that a plain update's buffer may be laid over.
 _SPK = {"voice_clone_prompt": [{"ref_spk_embedding": [0.0]}]}
+_STORED_VOICE = {"task_type": ["Base"], "speaker": ["stored"]}
 _FIRST_CHUNKS = tuple(
     {"task_type": ["Base"], **reference}
     for reference in (
@@ -170,15 +191,20 @@ _FIRST_CHUNKS = tuple(
         {**_SPK, "x_vector_only_mode": [True]},
         {**_SPK, "codes": {PRECOMPUTED_REF_CODE_KEY: [[[0] * 16]]}, "ref_text": ["ref"]},
         {REF_AUDIO_CACHE_KEY: ["ref"], "ref_text": ["ref"]},
-        {"speaker": ["stored"]},
     )
-)
+) + (_STORED_VOICE,)
+# Fields besides `speaker` that, over a stored voice, select the Talker's speaker-cache entry.
+_PROFILE_KEYS = ("x_vector_only_mode", "voice_created_at")
 
 
 def check_tts_update(prompt: Any, sampling_params_list: Sequence[Any]) -> Any:
     """Stage-0 update transform: the text check, then the voice-clone check of a replacement prompt,
     or of a plain update's buffer laid over each valid Base first chunk (the caller cannot see the
-    real one), as Model Runner V2 does: re-sending a usable reference passes, clearing one fails."""
+    real one), as Model Runner V2 does: re-sending a usable reference passes, clearing one fails.
+    In a plain update, ``x_vector_only_mode`` and ``voice_created_at`` need a non-blank ``ref_audio``
+    or a ``voice_clone_prompt`` dict in the same buffer (codes or the ref-audio cache key alone do
+    not count), even when unchanged and whatever the first chunk's task, since the check sees neither,
+    unless the buffer itself sets a task other than Base."""
     check_text_update(prompt, sampling_params_list)
     for item in prompt if isinstance(prompt, list) else (prompt,):
         if not isinstance(item, dict):
@@ -187,6 +213,10 @@ def check_tts_update(prompt: Any, sampling_params_list: Sequence[Any]) -> Any:
         if streaming_update_replaces_prompt((buffer, item.get("additional_information"))):
             check_voice_clone_prompt(item, sampling_params_list)
         elif isinstance(buffer, dict) and buffer:
+            keys = [key for key in _PROFILE_KEYS if key in buffer]
+            stored = _overlay(_STORED_VOICE, buffer)
+            if keys and _is_base(stored) and _is_stored_voice(stored):
+                raise ValueError(_PROFILE_UPDATE.format(keys=" and ".join(map(repr, keys))))
             for first in _FIRST_CHUNKS:
                 view = {"additional_information": first, "model_intermediate_buffer": buffer}
                 check_voice_clone_prompt(view, sampling_params_list)

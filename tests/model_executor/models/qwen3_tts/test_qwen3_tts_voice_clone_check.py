@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Frontend rejection of unusable Qwen3-TTS Base requests (#3707, #3708)."""
 
+import re
 from types import SimpleNamespace
 from typing import Any
 
@@ -14,6 +15,10 @@ from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.engine.core_client import _with_packed_prompt
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
+from tests.model_executor.models.qwen3_tts.test_qwen3_tts_talker_preprocess import (
+    _make_minimal_builder,
+    _stub_text_embedding,
+)
 from vllm_omni.engine import OmniEngineCoreRequest
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine, StageRuntimeInfo
 from vllm_omni.engine.serialization import deserialize_additional_information, serialize_additional_information
@@ -26,6 +31,7 @@ from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import (
     REF_AUDIO_CACHE_KEY,
     Qwen3TTSPromptEmbedsBuilder,
 )
+from vllm_omni.utils.speaker_cache import SpeakerEmbeddingCache
 from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -33,6 +39,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 NO_REF = "requires 'ref_audio' or 'speaker_embedding'"
 NO_TEXT = "requires non-empty 'ref_text'"
 NOT_INTACT = "does not reach the engine intact"
+PROFILE = r"plain Qwen3-TTS streaming update \(without meta\.replace_streaming_prompt\) must not set"
 AUDIO = ["ref.wav"]
 TEXT = ["Reference words."]
 SPK = [0.1] * 8
@@ -404,6 +411,7 @@ def test_pipelines_check_voice_clone_at_stage0(pipeline):
             "streaming_update",
             RuntimeError,
         ),
+        (_buffered(_base(), x_vector_only_mode=[True]), "streaming_update", (ValueError, PROFILE)),
     ],
     ids=[
         "invalid-request",
@@ -414,9 +422,11 @@ def test_pipelines_check_voice_clone_at_stage0(pipeline):
         "replace-update-without-reference",
         "buffer-replace-update-without-reference",
         "replace-update-with-reference",
+        "plain-update-sets-reference-mode",
     ],
 )
 def test_engine_rejects_before_input_processing(mocker: MockerFixture, prompt, message_type, error):
+    error, match = error if isinstance(error, tuple) else (error, None)
     engine = object.__new__(AsyncOmniEngine)
     params = SamplingParams(max_tokens=8)
     engine.default_sampling_params_list = [params]
@@ -426,7 +436,7 @@ def test_engine_rejects_before_input_processing(mocker: MockerFixture, prompt, m
     engine.input_processor.process_inputs.side_effect = RuntimeError("reached")
     engine.prompt_transform_func = resolve_obj_by_qualname(QWEN3_TTS_PIPELINE.stages[0].prompt_transform_func)
 
-    with pytest.raises(error):
+    with pytest.raises(error, match=match):
         engine._build_add_request_message(
             request_id="req-1",
             prompt=prompt,
@@ -466,6 +476,25 @@ _UPDATE_BUFFERS = {
     "empty-speaker": {"speaker": []},
     "blanks-speaker": {"speaker": [""]},
     "resends-embedding-reference": {"voice_clone_prompt": VCP_SPK, "x_vector_only_mode": [True]},
+    "sets-voice-created-at": {"voice_created_at": [1]},
+    "clears-voice-created-at": {"voice_created_at": None},
+    "turns-off-xvec-with-reference": {"x_vector_only_mode": [False], "ref_audio": AUDIO, "ref_text": TEXT},
+    "turns-on-xvec-with-ref-audio": {"x_vector_only_mode": [True], "ref_audio": AUDIO},
+    # A blank or empty reference is no reference, and the fields count when present, whatever their value.
+    "turns-on-xvec-with-blank-ref-audio": {"x_vector_only_mode": [True], "ref_audio": [""]},
+    "turns-on-xvec-with-empty-vcp": {"x_vector_only_mode": [True], "voice_clone_prompt": []},
+    # The ref-audio cache key is not a reference the Talker can rebuild the profile from.
+    "turns-on-xvec-with-cache-key": {**CACHED, "x_vector_only_mode": [True]},
+    "clears-xvec": {"x_vector_only_mode": None},
+    "sets-xvec-none": {"x_vector_only_mode": [None]},
+    # A blank speaker is no stored voice, so the missing-reference check applies.
+    "turns-on-xvec-blanks-speaker": {"speaker": [""], "x_vector_only_mode": [True]},
+    # Sets a non-Base task, so it is not checked as a voice clone: the separate task_type gap.
+    "turns-on-xvec-sets-custom-voice-task": {"task_type": ["CustomVoice"], "x_vector_only_mode": [True]},
+    "turns-on-xvec-sets-base-task": {"task_type": ["Base"], "x_vector_only_mode": [True]},
+    "sets-both-profile-keys": {"x_vector_only_mode": [True], "voice_created_at": [1]},
+    # Another stored name can be a legitimate cache hit, so the Talker checks it, as on first submission.
+    "changes-speaker": {"speaker": ["other"]},
     "next-text": {"text": ["Next words."]},
     # Needs the first chunk's task, which the caller cannot see: left to a follow-up.
     "only-sets-base-task": {"task_type": ["Base"]},
@@ -475,10 +504,28 @@ _UPDATE_REJECTS = {
     "empty-ref-audio": NO_REF,
     "blank-ref-audio": NO_REF,
     "blanks-ref-text": NO_TEXT,
-    "turns-off-xvec": NO_TEXT,
+    # Over a stored voice, these select another speaker-cache entry.
+    "turns-off-xvec": PROFILE,
+    "turns-off-xvec-with-ref-text": PROFILE,
+    # The whole message, so its remedies stay in it.
+    "turns-on-xvec": PROFILE
+    + " 'x_vector_only_mode' in model_intermediate_buffer .*"
+    + re.escape(
+        "Leave 'x_vector_only_mode' out to keep the first chunk's voice, send the reference in the same buffer, "
+        "or set meta.replace_streaming_prompt"
+    )
+    + "$",
+    "sets-voice-created-at": PROFILE,
+    "clears-voice-created-at": PROFILE,
+    "turns-on-xvec-with-blank-ref-audio": PROFILE,
+    "turns-on-xvec-with-empty-vcp": PROFILE,
+    "turns-on-xvec-with-cache-key": PROFILE,
+    "turns-on-xvec-sets-base-task": PROFILE,
+    "clears-xvec": PROFILE,
+    "sets-xvec-none": PROFILE,
+    "sets-both-profile-keys": PROFILE + " 'x_vector_only_mode' and 'voice_created_at' in model_intermediate_buffer",
+    "turns-on-xvec-blanks-speaker": NO_REF,
     "replaces-vcp": NO_TEXT,
-    # Over an embedding-only voice, in-context mode also needs a reference code.
-    "turns-off-xvec-with-ref-text": NO_REF,
     "drops-cached-artifacts": NO_REF,
     "drops-ref-ids": NO_TEXT,
     "drops-precomputed-ref-ids": NO_TEXT,
@@ -510,3 +557,63 @@ def test_accepted_plain_update_keeps_a_base_request_servable(first, name):
     info = _base(**_FIRST_CHUNKS[first])["additional_information"]
     buffer = _UPDATE_BUFFERS[name]
     assert _passes(_mrv2_view(info, buffer)[1])
+
+
+def _cached_voice_builder(mode):
+    # A Talker builder whose speaker cache holds the stored voice "stored" at voice_created_at 7.
+    builder = _make_minimal_builder()
+    builder._text_embedding = _stub_text_embedding(torch.nn.Parameter(torch.empty(0)))
+    builder._text_tokenizer = lambda *_a, **_k: {"input_ids": torch.arange(8).reshape(1, -1)}
+    builder._generate_icl_prompt = lambda **_kw: (torch.ones((1, 2, 4)), torch.ones((1, 4)))
+    builder._speaker_cache = SpeakerEmbeddingCache()
+    icl = mode == "icl"
+    key = builder._speaker_cache.make_cache_key("stored", model_type=f"qwen3_tts_{mode}", created_at=7)
+    builder._speaker_cache.put(
+        key,
+        {
+            "ref_code": torch.ones((3, 2), dtype=torch.long) if icl else None,
+            "ref_spk_embedding": torch.ones(4),
+            "icl_mode": icl,
+            "ref_text": "Words." if icl else None,
+        },
+    )
+    return builder
+
+
+@pytest.mark.parametrize(
+    "buffer, accepted, served",
+    [
+        pytest.param({"text": ["Next words."]}, True, True, id="next-text"),
+        pytest.param(lambda xvec: {"x_vector_only_mode": [not xvec]}, False, False, id="flips-mode"),
+        # The check cannot see the first chunk's mode or timestamp, so even an unchanged value is rejected.
+        pytest.param(lambda xvec: {"x_vector_only_mode": [xvec]}, False, True, id="keeps-mode"),
+        pytest.param({"voice_created_at": [8]}, False, False, id="new-created-at"),
+        pytest.param({"voice_created_at": None}, False, False, id="clears-created-at"),
+        pytest.param({"voice_created_at": [7]}, False, True, id="keeps-created-at"),
+    ],
+)
+@pytest.mark.parametrize("mode", ["icl", "xvec"])
+def test_plain_update_keeps_the_stored_voice_cache_entry(mode, buffer, accepted, served):
+    xvec = mode == "xvec"
+    buffer = buffer(xvec) if callable(buffer) else buffer
+    first = _base(speaker=["stored"], x_vector_only_mode=[xvec], voice_created_at=[7], non_streaming_mode=[False])
+    first = first["additional_information"]
+    builder = _cached_voice_builder(mode)
+    # The first chunk alone is served from the speaker cache.
+    builder.build_prompt_embeds(task_type="Base", info_dict=_mrv2_view(first, None)[1])
+    assert builder._speaker_cache.stats()["hits"] == 1
+
+    update = {"prompt_token_ids": [0], "model_intermediate_buffer": buffer}
+    if accepted:
+        assert check_tts_update(update, []) is update
+    else:
+        with pytest.raises(ValueError, match=PROFILE):
+            check_tts_update(update, [])
+    # build_prompt_embeds pops keys, so the update gets a fresh Talker view.
+    talker_info = _mrv2_view(first, buffer)[1]
+    if served:
+        builder.build_prompt_embeds(task_type="Base", info_dict=talker_info)
+        assert builder._speaker_cache.stats()["hits"] == 2
+    else:
+        with pytest.raises(ValueError, match="requested without ref_audio"):
+            builder.build_prompt_embeds(task_type="Base", info_dict=talker_info)
