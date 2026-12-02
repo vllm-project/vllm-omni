@@ -47,7 +47,6 @@ Weights:
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
 from typing import ClassVar
 
 import av
@@ -94,25 +93,6 @@ _UPSAMPLE_CHUNK = 16
 Frame = av.VideoFrame | PIL.Image.Image | np.ndarray
 
 
-@dataclass(frozen=True)
-class DepthOptions:
-    """The validated options of one request.
-
-    Attributes:
-        input_size: Long edge of the network input, a multiple of 14.
-        max_res: Bound on the long edge of the returned maps; -1 keeps the
-            source size.
-        frame_stride: Estimate frames ``0, s, 2s, ...``; ``None`` picks the
-            smallest stride that fits the clip under the view cap.
-        return_confidence: Also return the confidence maps.
-    """
-
-    input_size: int = DEFAULT_INPUT_SIZE
-    max_res: int = DEFAULT_MAX_RES
-    frame_stride: int | None = None
-    return_confidence: bool = True
-
-
 def _int_option(extra: dict[str, object], key: str, default: int | None) -> int | None:
     """Read an integer option.
 
@@ -135,7 +115,7 @@ def _int_option(extra: dict[str, object], key: str, default: int | None) -> int 
     return value
 
 
-def parse_options(extra: dict[str, object]) -> DepthOptions:
+def parse_options(extra: dict[str, object]) -> tuple[int, int, int | None, bool]:
     """Validate the options of a request.
 
     Args:
@@ -144,7 +124,8 @@ def parse_options(extra: dict[str, object]) -> DepthOptions:
             other keys belong to the serving stack and are ignored.
 
     Returns:
-        The options, with defaults for absent keys.
+        ``(input_size, max_res, frame_stride, return_confidence)``, with
+        defaults for absent keys; see ``estimate``.
 
     Raises:
         ValueError: ``input_size`` is not a multiple of 14 in [14, 1022],
@@ -167,7 +148,7 @@ def parse_options(extra: dict[str, object]) -> DepthOptions:
     return_confidence = extra.get("return_confidence", True)
     if not isinstance(return_confidence, bool):
         raise ValueError(f"Depth Anything 3 return_confidence must be a boolean, got {return_confidence!r}")
-    return DepthOptions(input_size, max_res, frame_stride, return_confidence)
+    return input_size, max_res, frame_stride, return_confidence
 
 
 def max_views(input_size: int) -> int:
@@ -426,10 +407,11 @@ class DepthAnything3Pipeline(nn.Module):
 
         Raises:
             ValueError: A tensor outside ``SKIPPED_WEIGHT_PREFIXES`` has no
-                parameter, or a parameter has no tensor.
+                parameter. A parameter without a tensor is reported by the
+                diffusion loader.
             AssertionError: A tensor's shape does not match its parameter.
         """
-        targets = dict(self.named_parameters()) | dict(self.named_buffers())
+        targets = dict(self.named_parameters())
         loaded = set()
         for name, tensor in weights:
             if name.startswith(SKIPPED_WEIGHT_PREFIXES):
@@ -438,9 +420,6 @@ class DepthAnything3Pipeline(nn.Module):
                 raise ValueError(f"Unexpected Depth Anything 3 weight {name!r}")
             default_weight_loader(targets[name], tensor)
             loaded.add(name)
-        missing = targets.keys() - loaded
-        if missing:
-            raise ValueError(f"Depth Anything 3 checkpoint lacks {len(missing)} weights, e.g. {sorted(missing)[:3]}")
         return loaded
 
     @property
@@ -602,9 +581,7 @@ class DepthAnything3Pipeline(nn.Module):
             return DiffusionOutput(error="Depth Anything 3 requires an input video.", error_status_code=400)
         try:
             options = parse_options(dict(getattr(req.sampling_params, "extra_args", None) or {}))
-            result = self.estimate(
-                data["video"], options.input_size, options.max_res, options.frame_stride, options.return_confidence
-            )
+            result = self.estimate(data["video"], *options)
         except (TypeError, ValueError, av.error.FFmpegError) as error:
             return DiffusionOutput(error=str(error), error_status_code=400)
         return DiffusionOutput(output={"video_depth": result})
