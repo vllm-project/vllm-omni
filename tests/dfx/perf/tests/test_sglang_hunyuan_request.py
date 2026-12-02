@@ -13,9 +13,6 @@ def test_hunyuan_image_http_preserves_prompt_controls():
     from sglang.multimodal_gen.configs.sample.hunyuan_image3 import HunyuanImage3SamplingParams
     from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import ImageGenerationsRequest
     from sglang.multimodal_gen.runtime.entrypoints.openai.utils import request_model_kwargs
-    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.hunyuan_image3.prompts import (
-        resolve_system_prompt,
-    )
 
     request = ImageGenerationsRequest(
         prompt="Random prompt 0 for benchmarking diffusion models",
@@ -30,4 +27,4 @@ def test_hunyuan_image_http_preserves_prompt_controls():
     assert sampling.guidance_scale == 5.0
     assert sampling.seed == 42
     assert sampling.bot_task == "auto"
-    assert resolve_system_prompt(sampling.system_prompt, sampling.bot_task) is None
+    assert sampling.system_prompt == "none"
