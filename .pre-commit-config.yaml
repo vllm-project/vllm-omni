@@ -171,7 +171,7 @@ repos:
       types: [python]
 
     - id: check-yaml-duplicate-keys
-      name: Check Buildkite and deploy YAML for duplicate keys
+      name: Check duplicate YAML keys and deprecated deploy fields
       entry: python tools/pre_commit/check_yaml_duplicate_keys.py
       language: python
       files: ^(\.buildkite/|vllm_omni/deploy/).*\.ya?ml$

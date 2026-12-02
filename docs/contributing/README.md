@@ -70,13 +70,17 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `check-added-large-files`, `detect-private-key` | Files over 4096 KiB and private key material | runs |
 | `ruff-bugbear` | B006 and B023 in pre-commit tools, Buildkite scripts, and platform modules | runs |
 | `check-boolean-context` | Boolean expressions used as context managers in Python | runs |
-| `check-yaml-duplicate-keys` | Duplicate explicit keys in Buildkite and deploy YAML | runs |
+| `check-yaml-duplicate-keys` | Duplicate explicit keys and new deprecated deploy batch limits | runs |
 | `check-removed-serve-flag` | Removed `--stage-configs-path` in `vllm serve` commands in docs, recipes, and examples | runs |
 | `check-buildkite` | `.buildkite/*.yml` against the Buildkite schema, with rendered CUDA step IDs and explicit dependencies validated | runs |
 
 The `check-forbidden-imports` hook also checks new literal CUDA device
 selection and unconditional top-level vendor imports in shared models.
 Platform implementations can continue to use their native APIs.
+
+The YAML hook also rejects new `runtime.max_batch_size` entries under
+`vllm_omni/deploy/`. Use the stage's `max_num_seqs` field in deploy
+configuration, or `engine_args.max_num_seqs` in a legacy stage config.
 
 Related config (not a new hook id): Ruff `TID251` also bans `librosa` and several
 `torch.cuda.*` names; typos is pinned and ignores git-describe hashes (`+g` +
