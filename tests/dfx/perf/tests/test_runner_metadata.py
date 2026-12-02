@@ -1564,6 +1564,58 @@ def test_minicpmo_duplex_eval_config_replays_pr_correction_ids_at_c8(monkeypatch
     assert call["accuracy_baseline"] is None
 
 
+def test_minicpmo_duplex_eval_c1_runs_performance_without_judge(monkeypatch, pytestconfig):
+    from tests.dfx.perf.scripts import run_benchmark
+    from vllm_omni.entrypoints.cli.benchmark.serve import OmniBenchmarkServingSubcommand
+    from vllm_omni.utils.tracking_parser import TrackingArgumentParser
+
+    config_dir = Path(__file__).parent
+    c1 = json.loads((config_dir / "test_minicpmo_4_5_omni_duplex_eval_c1_perf.json").read_text())[0]
+    c8 = json.loads((config_dir / "test_minicpmo_4_5_omni_duplex_eval.json").read_text())[0]
+    params = c1["benchmark_params"][0]
+    c8_params = c8["benchmark_params"][0]
+    sample_ids = set(params["duplex_eval_ids"])
+    assert len(sample_ids) == 15
+    assert params["duplex_eval_ids"] == [sample for sample in c8_params["duplex_eval_ids"] if sample in sample_ids]
+    assert c1["server_params"] == c8["server_params"]
+    assert params["duplex_eval_response_root"] != c8_params["duplex_eval_response_root"]
+    assert params["required_duplex_metrics"] == c8_params["required_duplex_metrics"]
+    assert not params.get("duplex_performance_only", False)
+
+    calls = []
+    monkeypatch.setattr(run_benchmark, "BENCHMARK_CONFIGS", [c1])
+    monkeypatch.setattr(run_benchmark, "get_runtime_resource_label", lambda: "H100")
+
+    def benchmark(**kwargs):
+        calls.append(kwargs)
+        return {"completed": 15}
+
+    monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
+    monkeypatch.setattr(run_benchmark, "assert_result", lambda *args, **kwargs: None)
+    assert run_benchmark._judge_server_params_for_test(c1["test_name"]) is None
+    run_benchmark.test_performance_benchmark(
+        ServerEndpoint(model=c1["server_params"]["model"]),
+        {"test_name": c1["test_name"], "params": params},
+        pytestconfig=pytestconfig,
+    )
+    (call,) = calls
+    parser = TrackingArgumentParser()
+    OmniBenchmarkServingSubcommand.add_cli_args(parser)
+    args = parser.parse_args(call["args"])
+    assert args.duplex_eval_ids == params["duplex_eval_ids"]
+    assert args.num_prompts == 15
+    assert args.max_concurrency == 1
+    assert args.duplex_eval_split == "PR_correction"
+    assert args.duplex_eval_mix == "question"
+    assert args.disable_shuffle
+    assert args.save_detailed
+    assert call["num_warmups"] == 0
+    assert not args.duplex_eval_evaluate
+    assert "--duplex-eval-judge-base-url" not in call["args"]
+    assert args.duplex_metric_aggregation == "response"
+    assert call["accuracy_baseline"] is None
+
+
 def test_minicpmo_pr_correction_accepts_zero_success_without_floor():
     from tests.dfx.perf.scripts.run_benchmark import assert_result
 

@@ -1,0 +1,80 @@
+[
+  {
+    "test_name": "test_minicpmo_4_5_omni_duplex_eval_c1_perf",
+    "description": "MiniCPM-o 4.5 C1 native-duplex performance on a fixed 15-ID subset of the nightly PR_correction workload. IDs are selected at duration quantile midpoints and replayed in C8 order with the question mix. Model topology, session admission and metric aggregation match C8. This job starts no judge.",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "cuda": ["H100", "B200"],
+            "npu": "A3"
+          },
+          "num_cards": 1
+        }
+      },
+      "full_model",
+      "omni"
+    ],
+    "server_params": {
+      "model": "openbmb/MiniCPM-o-4_5",
+      "extra_cli_args": [
+        "--deploy-config",
+        "vllm_omni/deploy/minicpmo_4_5.yaml",
+        "--trust-remote-code"
+      ],
+      "update": {
+        "duplex_session.max_sessions": 8,
+        "duplex_session.collect_stats": true,
+        "platforms.npu.stages.2.num_replicas": 2,
+        "platforms.npu.stages.2.devices": "0,0",
+        "platforms.npu.stages.2.gpu_memory_utilization": 0.11
+      }
+    },
+    "benchmark_params": [
+      {
+        "dataset_name": "omni-duplex-eval",
+        "dataset_path": "Hothan/Omni-DuplexEval",
+        "backend": "openai-realtime-duplex",
+        "endpoint": "/v1/realtime",
+        "num_prompts": [15],
+        "max_concurrency": [1],
+        "num_warmups": 0,
+        "save_detailed": true,
+        "ready_check_timeout_sec": 0,
+        "disable_shuffle": true,
+        "trust_remote_code": true,
+        "duplex_eval_split": "PR_correction",
+        "duplex_eval_mix": "question",
+        "duplex_eval_evaluate": false,
+        "duplex_eval_ids": [
+          "3",
+          "25",
+          "42",
+          "55",
+          "72",
+          "78",
+          "81",
+          "82",
+          "96",
+          "97",
+          "100",
+          "104",
+          "119",
+          "121",
+          "128"
+        ],
+        "duplex_eval_response_root": "tests/dfx/perf/results/minicpmo-omni-duplex-eval-c1/responses",
+        "percentile-metrics": "ttft,audio_ttfp,audio_rtf,e2el,audio_duration",
+        "metric-percentiles": "50,95",
+        "duplex_metric_aggregation": "response",
+        "required_duplex_metrics": [
+          "duplex_client_rtf",
+          "duplex_client_ttfp_ms",
+          "duplex_client_ttft_ms",
+          "duplex_busy_rtf",
+          "duplex_stall_ratio"
+        ]
+      }
+    ]
+  }
+]
