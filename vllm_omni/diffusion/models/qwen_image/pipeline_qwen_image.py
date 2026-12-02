@@ -941,6 +941,10 @@ class QwenImagePipeline(
             negative_kwargs = None
 
         output_slice = latents.size(1) if image_latents is not None else None
+        if output_slice is not None:
+            positive_kwargs["output_hidden_states_slice"] = output_slice
+            if negative_kwargs is not None:
+                negative_kwargs["output_hidden_states_slice"] = output_slice
         return positive_kwargs, negative_kwargs, output_slice
 
     def _decode_latents(

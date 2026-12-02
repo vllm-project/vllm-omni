@@ -110,6 +110,10 @@ class QwenImageCFGParallelMixin(CFGParallelMixin, ProgressBarMixin):
 
                 # For editing pipelines, we need to slice the output to remove condition latents
                 output_slice = latents.size(1) if image_latents is not None else None
+                if output_slice is not None:
+                    positive_kwargs["output_hidden_states_slice"] = output_slice
+                    if negative_kwargs is not None:
+                        negative_kwargs["output_hidden_states_slice"] = output_slice
 
                 # Predict noise with automatic CFG parallel handling
                 noise_pred = self.predict_noise_maybe_with_cfg(

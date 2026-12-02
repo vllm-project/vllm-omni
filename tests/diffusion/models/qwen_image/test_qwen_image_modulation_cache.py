@@ -211,6 +211,32 @@ def test_step_builder_shares_model_timestep_across_cfg_branches() -> None:
     assert positive_kwargs["timestep"] is negative_kwargs["timestep"]
 
 
+def test_step_builder_forwards_edit_output_slice_to_transformer() -> None:
+    latents = torch.zeros(1, 4, 8)
+    image_latents = torch.zeros(1, 7, 8)
+    positive_kwargs, negative_kwargs, output_slice = QwenImagePipeline._build_denoise_kwargs(
+        None,
+        latents=latents,
+        timestep=torch.tensor(500.0),
+        guidance=torch.tensor([1.0]),
+        prompt_embeds=torch.zeros(1, 2, 8),
+        prompt_embeds_mask=torch.ones(1, 2, dtype=torch.bool),
+        img_shapes=[(1, 2, 2), (1, 1, 7)],
+        txt_seq_lens=[2],
+        do_true_cfg=True,
+        negative_prompt_embeds=torch.zeros(1, 2, 8),
+        negative_prompt_embeds_mask=torch.ones(1, 2, dtype=torch.bool),
+        negative_txt_seq_lens=[2],
+        image_latents=image_latents,
+    )
+
+    assert output_slice == 4
+    assert positive_kwargs["hidden_states"].shape[1] == 11
+    assert positive_kwargs["output_hidden_states_slice"] == 4
+    assert negative_kwargs is not None
+    assert negative_kwargs["output_hidden_states_slice"] == 4
+
+
 class _Progress:
     def __enter__(self):
         return self
@@ -249,7 +275,7 @@ class _DummyCFG(QwenImageCFGParallelMixin):
         return latents
 
 
-def test_streaming_diffuse_shares_model_timestep_across_cfg_branches() -> None:
+def test_streaming_diffuse_forwards_shared_timestep_and_edit_output_slice() -> None:
     pipeline = _DummyCFG()
     tensor = torch.zeros(1, 2, 8)
     mask = torch.ones(1, 2, dtype=torch.bool)
@@ -259,16 +285,20 @@ def test_streaming_diffuse_shares_model_timestep_across_cfg_branches() -> None:
         negative_prompt_embeds=tensor,
         negative_prompt_embeds_mask=mask,
         latents=torch.zeros(1, 4, 8),
-        img_shapes=[(1, 2, 2)],
+        img_shapes=[(1, 2, 2), (1, 1, 7)],
         txt_seq_lens=torch.tensor([2]),
         negative_txt_seq_lens=torch.tensor([2]),
         timesteps=torch.tensor([500.0]),
         do_true_cfg=True,
         guidance=torch.tensor([1.0]),
         true_cfg_scale=4.0,
+        image_latents=torch.zeros(1, 7, 8),
     )
 
     assert pipeline.seen is not None
     positive_kwargs, negative_kwargs = pipeline.seen
     assert negative_kwargs is not None
     assert positive_kwargs["timestep"] is negative_kwargs["timestep"]
+    assert positive_kwargs["hidden_states"].shape[1] == 11
+    assert positive_kwargs["output_hidden_states_slice"] == 4
+    assert negative_kwargs["output_hidden_states_slice"] == 4

@@ -820,6 +820,70 @@ def _reference_qk_norm_rope(
     )
 
 
+def _reference_norm_rope(
+    value: torch.Tensor,
+    norm: nn.Module,
+    freqs: torch.Tensor,
+) -> torch.Tensor:
+    from diffusers.models.transformers.transformer_qwenimage import apply_rotary_emb_qwen
+
+    shape = value.shape
+    value = norm(value)
+    if freqs.ndim == 3:
+        value = value.flatten(0, 1).unsqueeze(0)
+        freqs = freqs.flatten(0, 1)
+    return apply_rotary_emb_qwen(value, freqs, use_real=False).reshape(shape)
+
+
+def _qwen_image_norm_rope(
+    value: torch.Tensor,
+    norm: nn.Module,
+    freqs: torch.Tensor,
+    rope: RotaryEmbedding,
+) -> torch.Tensor:
+    value = norm(value)
+    cos = torch.real(freqs).to(value.dtype)
+    sin = torch.imag(freqs).to(value.dtype)
+    if cos.dim() == 3:
+        shape = value.shape
+        tokens = shape[0] * shape[1]
+        value = rope(
+            value.reshape(tokens, shape[2], shape[3]),
+            cos.reshape(tokens, -1),
+            sin.reshape(tokens, -1),
+        )
+        return value.reshape(shape)
+    return rope(value, cos, sin)
+
+
+def _split_qkv_projection(
+    layer: nn.Module,
+    hidden_states: torch.Tensor,
+    query_tokens: int | None,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    method = getattr(layer, "quant_method", None)
+    assert type(layer) is QKVParallelLinear
+    assert type(method) in (UnquantizedLinearMethod, _ReferenceTextQKVMethod)
+    sizes = layer.output_partition_sizes
+    weights = layer.weight.split(sizes, dim=0)
+    biases = layer.bias.split(sizes, dim=0) if layer.bias is not None else (None, None, None)
+    query = None
+    if query_tokens is not None:
+        query = method._gemm_impl(layer, hidden_states[:, :query_tokens], weights[0], biases[0])
+    key = method._gemm_impl(layer, hidden_states, weights[1], biases[1])
+    value = method._gemm_impl(layer, hidden_states, weights[2], biases[2])
+    return query, key, value
+
+
+def _can_split_qkv_projection(layer: nn.Module) -> bool:
+    method = getattr(layer, "quant_method", None)
+    return (
+        type(layer) is QKVParallelLinear
+        and type(method) in (UnquantizedLinearMethod, _ReferenceTextQKVMethod)
+        and not envs.VLLM_BATCH_INVARIANT
+    )
+
+
 class QwenImageCrossAttention(nn.Module):
     def __init__(
         self,
@@ -935,7 +999,8 @@ class QwenImageCrossAttention(nn.Module):
         hidden_states_mask: torch.Tensor | None = None,
         encoder_hidden_states_mask: torch.Tensor | None = None,
         qk_norm_rope_table: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        output_hidden_states_slice: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # The packed MixFusion plan travels on the forward context (the
         # MixFusionDriver arms the step, the root hook fills it in) so this
         # signature stays free of MixFusion threading. No context / no armed
@@ -946,6 +1011,27 @@ class QwenImageCrossAttention(nn.Module):
             step = get_forward_context().mixfusion_step
             if step is not None:
                 mixfusion_plan = step.plan
+        can_use_image_prefix = (
+            output_hidden_states_slice is not None
+            and mixfusion_plan is None
+            and _can_split_qkv_projection(self.to_qkv)
+            and _can_split_qkv_projection(self.add_kv_proj)
+        )
+        if can_use_image_prefix:
+            if not 0 < output_hidden_states_slice <= hidden_states.shape[1]:
+                raise ValueError(
+                    "output_hidden_states_slice must be in [1, image sequence length], "
+                    f"got {output_hidden_states_slice} for {hidden_states.shape[1]} tokens"
+                )
+            return self._forward_image_prefix(
+                hidden_states=hidden_states,
+                encoder_hidden_states=encoder_hidden_states,
+                vid_freqs=vid_freqs,
+                txt_freqs=txt_freqs,
+                output_hidden_states_slice=output_hidden_states_slice,
+                hidden_states_mask=hidden_states_mask,
+                encoder_hidden_states_mask=encoder_hidden_states_mask,
+            )
         img_qkv, _ = self.to_qkv(hidden_states)
         q_size = self.query_num_heads * self.head_dim
         kv_size = self.kv_num_heads * self.head_dim
@@ -1094,6 +1180,68 @@ class QwenImageCrossAttention(nn.Module):
         txt_attn_output = self.to_add_out(txt_attn_output)
 
         return img_attn_output, txt_attn_output
+
+    def _forward_image_prefix(
+        self,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        vid_freqs: torch.Tensor,
+        txt_freqs: torch.Tensor,
+        output_hidden_states_slice: int,
+        hidden_states_mask: torch.Tensor | None,
+        encoder_hidden_states_mask: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, None]:
+        img_query, img_key, img_value = _split_qkv_projection(
+            self.to_qkv,
+            hidden_states,
+            output_hidden_states_slice,
+        )
+        _, txt_key, txt_value = _split_qkv_projection(
+            self.add_kv_proj,
+            encoder_hidden_states,
+            None,
+        )
+        assert img_query is not None
+
+        img_query = img_query.unflatten(-1, (self.query_num_heads, self.head_dim))
+        img_key = img_key.unflatten(-1, (self.kv_num_heads, self.head_dim))
+        img_value = img_value.unflatten(-1, (self.kv_num_heads, self.head_dim))
+        txt_key = txt_key.unflatten(-1, (self.add_kv_num_heads, self.head_dim))
+        txt_value = txt_value.unflatten(-1, (self.add_kv_num_heads, self.head_dim))
+
+        target_freqs = vid_freqs[:output_hidden_states_slice]
+        if self.reference_precision:
+            img_query = _reference_norm_rope(img_query, self.norm_q, target_freqs)
+            img_key = _reference_norm_rope(img_key, self.norm_k, vid_freqs)
+            txt_key = _reference_norm_rope(txt_key, self.norm_added_k, txt_freqs)
+        else:
+            img_query = _qwen_image_norm_rope(img_query, self.norm_q, target_freqs, self.rope)
+            img_key = _qwen_image_norm_rope(img_key, self.norm_k, vid_freqs, self.rope)
+            txt_key = _qwen_image_norm_rope(txt_key, self.norm_added_k, txt_freqs, self.rope)
+
+        joint_key = torch.cat([txt_key, img_key], dim=1)
+        joint_value = torch.cat([txt_value, img_value], dim=1)
+        attn_metadata = None
+        if hidden_states_mask is not None or encoder_hidden_states_mask is not None:
+            text_mask = encoder_hidden_states_mask
+            if text_mask is None:
+                text_mask = torch.ones(
+                    encoder_hidden_states.shape[:2],
+                    dtype=torch.bool,
+                    device=encoder_hidden_states.device,
+                )
+            image_mask = hidden_states_mask
+            if image_mask is None:
+                image_mask = torch.ones(
+                    hidden_states.shape[:2],
+                    dtype=torch.bool,
+                    device=hidden_states.device,
+                )
+            attn_metadata = AttentionMetadata(attn_mask=torch.cat([text_mask, image_mask], dim=1))
+
+        img_attn_output = self.attn(img_query, joint_key, joint_value, attn_metadata)
+        img_attn_output = img_attn_output.flatten(2, 3).to(img_query.dtype)
+        return self.to_out(img_attn_output), None
 
 
 def _modulation_linear(dim: int, quant_config: QuantizationConfig | None, prefix: str) -> nn.Module:
@@ -1252,6 +1400,7 @@ class QwenImageTransformerBlock(nn.Module):
         modulation_timestep: torch.Tensor | None = None,
         modulation_guidance: torch.Tensor | None = None,
         modulation_additional_t_cond: torch.Tensor | None = None,
+        output_hidden_states_slice: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Get modulation parameters for both streams
         img_mod_params, txt_mod_params = self._get_modulation_params(
@@ -1305,31 +1454,49 @@ class QwenImageTransformerBlock(nn.Module):
             hidden_states_mask=hidden_states_mask,
             encoder_hidden_states_mask=encoder_hidden_states_mask,
             qk_norm_rope_table=(joint_attention_kwargs or {}).get(QK_NORM_ROPE_TABLE_KEY),
+            output_hidden_states_slice=output_hidden_states_slice,
         )
 
         # QwenAttnProcessor2_0 returns (img_output, txt_output) when encoder_hidden_states is provided
         img_attn_output, txt_attn_output = attn_output
 
         # Apply attention gates and add residual (like in Megatron)
+        use_image_prefix = txt_attn_output is None
         hidden_states_before_attn = hidden_states
-        if not use_fused_select01:
-            hidden_states = hidden_states + img_gate1 * img_attn_output
-        encoder_hidden_states = encoder_hidden_states + txt_gate1 * txt_attn_output
+        if not use_image_prefix:
+            assert txt_attn_output is not None
+            if not use_fused_select01:
+                hidden_states = hidden_states + img_gate1 * img_attn_output
+            encoder_hidden_states = encoder_hidden_states + txt_gate1 * txt_attn_output
+        else:
+            assert output_hidden_states_slice is not None
+            hidden_states_before_attn = hidden_states_before_attn[:, :output_hidden_states_slice]
+            hidden_states = hidden_states[:, :output_hidden_states_slice]
+            img_gate1 = img_gate1[:, :output_hidden_states_slice]
+            img_attn_output = img_attn_output[:, :output_hidden_states_slice]
+            if not use_fused_select01:
+                hidden_states = hidden_states + img_gate1 * img_attn_output
 
         # Process image stream - norm2 + MLP
         if use_fused_select01:
+            target_modulate_index = modulate_index
+            if use_image_prefix:
+                target_modulate_index = target_modulate_index[:, :output_hidden_states_slice]
             img_modulated2, hidden_states, img_gate2 = fused_residual_layernorm_select01(
                 img_attn_output,
                 hidden_states_before_attn,
                 img_gate1,
                 img_mod2,
-                modulate_index,
+                target_modulate_index,
                 self.img_norm2.eps,
                 self.img_norm2.layernorm.weight,
                 self.img_norm2.layernorm.bias,
             )
         elif modulate_index is not None:
-            img_scale2, img_shift2, img_gate2 = select01_modulation_native(img_mod2, modulate_index)
+            target_modulate_index = modulate_index
+            if use_image_prefix:
+                target_modulate_index = target_modulate_index[:, :output_hidden_states_slice]
+            img_scale2, img_shift2, img_gate2 = select01_modulation_native(img_mod2, target_modulate_index)
             img_modulated2 = self.img_norm2(hidden_states, img_scale2, img_shift2)
         else:
             img_scale2, img_shift2, img_gate2 = self._modulate(img_mod2)
@@ -1338,15 +1505,14 @@ class QwenImageTransformerBlock(nn.Module):
         img_mlp_output = self.img_mlp(img_modulated2)
         hidden_states = hidden_states + img_gate2 * img_mlp_output
 
-        # Process text stream - norm2 + MLP
-        txt_scale2, txt_shift2, txt_gate2 = self._modulate(txt_mod2)
-        txt_modulated2 = self.txt_norm2(encoder_hidden_states, txt_scale2, txt_shift2)
-
-        txt_mlp_output = self.txt_mlp(txt_modulated2)
-        encoder_hidden_states = encoder_hidden_states + txt_gate2 * txt_mlp_output
+        if not use_image_prefix:
+            txt_scale2, txt_shift2, txt_gate2 = self._modulate(txt_mod2)
+            txt_modulated2 = self.txt_norm2(encoder_hidden_states, txt_scale2, txt_shift2)
+            txt_mlp_output = self.txt_mlp(txt_modulated2)
+            encoder_hidden_states = encoder_hidden_states + txt_gate2 * txt_mlp_output
 
         # Clip to prevent overflow for fp16
-        if encoder_hidden_states.dtype == torch.float16:
+        if not use_image_prefix and encoder_hidden_states.dtype == torch.float16:
             encoder_hidden_states = encoder_hidden_states.clip(-65504, 65504)
         if hidden_states.dtype == torch.float16:
             hidden_states = hidden_states.clip(-65504, 65504)
@@ -1577,6 +1743,7 @@ class QwenImageTransformer2DModel(CachedTransformer):
         guidance: torch.Tensor = None,  # TODO: this should probably be removed
         attention_kwargs: dict[str, Any] | None = None,
         additional_t_cond=None,
+        output_hidden_states_slice: int | None = None,
         return_dict: bool = True,
     ) -> torch.Tensor | Transformer2DModelOutput | list[torch.Tensor]:
         """
@@ -1597,6 +1764,9 @@ class QwenImageTransformer2DModel(CachedTransformer):
                 A kwargs dictionary that if specified is passed along to the `AttentionProcessor` as defined under
                 `self.processor` in
                 [diffusers.models.attention_processor](https://github.com/huggingface/diffusers/blob/main/src/diffusers/models/attention_processor.py).
+            output_hidden_states_slice (`int`, *optional*):
+                Image-token prefix consumed by the caller. The final block may compute only this prefix while
+                retaining the complete text and image key/value context.
             return_dict (`bool`, *optional*, defaults to `True`):
                 Whether or not to return a [`~models.transformer_2d.Transformer2DModelOutput`] instead of a plain
                 tuple.
@@ -1605,6 +1775,12 @@ class QwenImageTransformer2DModel(CachedTransformer):
             If `return_dict` is True, an [`~models.transformer_2d.Transformer2DModelOutput`] is returned, otherwise a
             `tuple` where the first element is the sample tensor.
         """
+        if output_hidden_states_slice is not None and not 0 < output_hidden_states_slice <= hidden_states.shape[1]:
+            raise ValueError(
+                "output_hidden_states_slice must be in [1, image sequence length], "
+                f"got {output_hidden_states_slice} for {hidden_states.shape[1]} tokens"
+            )
+
         # Set split_text_embed_in_sp = False for dual-stream attention
         # QwenImage uses *dual-stream* (text + image) and runs a *joint attention*.
         # Text embeddings must be replicated across SP ranks for correctness.
@@ -1702,6 +1878,22 @@ class QwenImageTransformer2DModel(CachedTransformer):
         elif attention_kwargs is not None:
             attention_kwargs = {k: v for k, v in attention_kwargs.items() if k != QK_NORM_ROPE_TABLE_KEY}
 
+        final_block_slice = output_hidden_states_slice
+        if final_block_slice is not None:
+            parallel = self.parallel_config
+            uses_distributed_dit = (
+                parallel.sequence_parallel_size > 1
+                or parallel.tensor_parallel_size > 1
+                or parallel.cfg_parallel_size > 1
+                or parallel.pipeline_parallel_size > 1
+                or parallel.data_parallel_size not in (None, 1)
+                or parallel.use_hsdp
+            )
+            if uses_distributed_dit:
+                final_block_slice = None
+            elif self.transformer_blocks[-1].attn.attn._schedule_configured:
+                final_block_slice = None
+
         for index_block, block in enumerate(self.transformer_blocks):
             encoder_hidden_states, hidden_states = block(
                 hidden_states=hidden_states,
@@ -1716,6 +1908,9 @@ class QwenImageTransformer2DModel(CachedTransformer):
                 modulation_timestep=modulation_timestep,
                 modulation_guidance=modulation_guidance,
                 modulation_additional_t_cond=modulation_additional_t_cond,
+                output_hidden_states_slice=(
+                    final_block_slice if index_block == len(self.transformer_blocks) - 1 else None
+                ),
             )
 
         if self.zero_cond_t:
@@ -1723,6 +1918,8 @@ class QwenImageTransformer2DModel(CachedTransformer):
         # Use only the image part (hidden_states) from the dual-stream blocks
         hidden_states = self.norm_out(hidden_states, temb)
         output = self.proj_out(hidden_states)
+        if output_hidden_states_slice is not None:
+            output = output[:, :output_hidden_states_slice]
 
         # Note: SP gather is handled automatically by _sp_plan's SequenceParallelGatherHook
         # on proj_out output. No manual all_gather needed here.
