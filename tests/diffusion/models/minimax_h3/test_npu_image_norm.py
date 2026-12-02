@@ -251,6 +251,23 @@ def test_910b_target_device_installs_fusion(monkeypatch):
     assert calls == [(1, 8, 1, 3, 5)]
 
 
+@pytest.mark.parametrize("soc", ["Ascend950PR_9579", "Ascend950DT_9582"])
+def test_ascend950_target_device_installs_fusion(monkeypatch, soc):
+    calls, fused = _fused_calls()
+    queries = []
+    _backend(monkeypatch, fused, soc=soc, queries=queries)
+    model = nn.Module()
+    model.encoder = EncoderFCN3D().eval()
+    device = Device()
+    assert ops.install_npu_group_norm_silu(model, device=device) == 1
+    assert queries == [device]
+    assert "forward" in model.encoder.__dict__
+    monkeypatch.setattr(ops, "_eligible", lambda *_: True)
+    x = torch.randn(1, 8, 1, 3, 5)
+    assert torch.equal(model.encoder(x), norm_silu(x, model.encoder.norm) + x)
+    assert calls == [(1, 8, 1, 3, 5)]
+
+
 @pytest.mark.parametrize("soc", ["Ascend910_9392", "Ascend910C", "Ascend310P3", "", None])
 def test_non_910b_or_unknown_soc_keeps_original_forward(monkeypatch, soc):
     calls, fused = _fused_calls()
