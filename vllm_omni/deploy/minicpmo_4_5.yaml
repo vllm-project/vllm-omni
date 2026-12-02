@@ -363,8 +363,8 @@ platforms:
     connectors:
       connector_of_shared_memory:
         extra:
-          # Use FP16 CFM while keeping the encoder and HiFT in FP32.
-          cfm_npu_float16: true
+          # Set to true to opt in to FP16 CFM.
+          cfm_npu_float16: false
           codec_chunk_frames: 32
           token2wav_spk_cpu_reference: true
           token2wav_runtime_prompt_cache_size: 64

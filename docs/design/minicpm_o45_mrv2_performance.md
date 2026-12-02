@@ -118,9 +118,29 @@ Ascend. The estimator and its CNN/attention caches use FP16. The noise table,
 CFG arithmetic, Euler integration and step sizes stay in FP32. The flow
 encoder, speaker extraction and HiFT keep their existing precision. Fused
 Whole-Euler and cross-reference batching accept matching FP16 caches. The
-bundled Ascend deploy profile enables FP16 CFM by default. Set
-`cfm_npu_float16: false` in its NPU connector override to select FP32 CFM.
+bundled Ascend deploy profile defaults to FP32 CFM.
 Both precisions use SDPA.
+
+To opt in to FP16 CFM, save this overlay as `minicpmo_4_5_ascend_fp16.yaml` and
+set `base_config` to the path of the bundled deployment YAML.
+
+```yaml
+base_config: /absolute/path/to/vllm_omni/deploy/minicpmo_4_5.yaml
+platforms:
+  npu:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          cfm_npu_float16: true
+```
+
+Pass `--deploy-config minicpmo_4_5_ascend_fp16.yaml` to `vllm serve --omni`.
+
+The Ascend C4 rerun at `d374f8a48` used the same 100 English Seed-TTS
+utterances in each of three rounds. Enabling FP16 increased audio throughput
+from 13.21 to 13.80 audio seconds per second (+4.41%). Mean utterance WER
+with Whisper-large-v3 increased from 2.3857% to 2.8735% (+0.488 percentage
+points). [C4 benchmark results](https://github.com/vllm-project/vllm-omni/pull/11282#issuecomment-7333648208)
 
 `token2wav_spk_cuda_graph: true` opts the CUDA Torch CAM++ backend into
 exact-shape graph replay. CPU/NPU or TensorRT speaker configurations keep their

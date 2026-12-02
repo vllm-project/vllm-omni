@@ -24,14 +24,14 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 @pytest.mark.parametrize(
-    ("platform", "disable_fp16", "expected"),
-    [("npu", False, True), ("npu", True, False), ("cuda", False, None)],
-    ids=["npu-default-fp16", "npu-explicit-fp32", "cuda-no-npu-flag"],
+    ("platform", "enable_fp16", "expected"),
+    [("npu", False, False), ("npu", True, True), ("cuda", False, None)],
+    ids=["npu-default-fp32", "npu-explicit-fp16", "cuda-no-npu-flag"],
 )
-def test_cfm_npu_float16_deploy_default(platform, disable_fp16, expected, tmp_path):
+def test_cfm_npu_float16_deploy_default(platform, enable_fp16, expected, tmp_path):
     base = load_path = Path(get_deploy_config_path("minicpmo_4_5.yaml"))
-    if disable_fp16:
-        load_path = tmp_path / "fp32.yaml"
+    if enable_fp16:
+        load_path = tmp_path / "fp16.yaml"
         load_path.write_text(
             f'base_config: "{base.as_posix()}"\n'
             "platforms:\n"
@@ -39,7 +39,7 @@ def test_cfm_npu_float16_deploy_default(platform, disable_fp16, expected, tmp_pa
             "    connectors:\n"
             "      connector_of_shared_memory:\n"
             "        extra:\n"
-            "          cfm_npu_float16: false\n",
+            "          cfm_npu_float16: true\n",
             encoding="utf-8",
         )
     deploy = _apply_platform_overrides(load_deploy_config(load_path), platform=platform)
