@@ -3,8 +3,8 @@
 The Cosmos3 pipeline supports opt-in HAS Euler and constant Euler action schedules.
 The existing scheduler and full-chunk return path remain the default. Per-action
 local times reach zero at different sampling steps; completed positions receive
-zero subsequent updates. The optional completed-prefix stop returns only valid
-completed actions. Readiness is checked after the Euler update.
+zero subsequent updates. All requested sampling steps execute and the full
+action chunk is returned. Readiness is checked after the Euler update.
 
 The worker-side publisher lives in
 `vllm_omni/diffusion/models/cosmos3/action_ready_stream.py`. It accepts only
@@ -34,10 +34,10 @@ this completed-device timing contract. Native sampler wall timing synchronizes t
 end timestamps. Input transfer and output conversion remain outside the interval.
 Legacy action requests retain support for the diffusion pipeline profiler.
 
-When `return_video` is true (the default), completed-prefix requests run the full
-sampling grid so that video latents finish denoising. The returned actions are
-still sliced to the requested prefix. Set `return_video=false` to allow the joint
-sampler to stop as soon as that prefix completes. Native profiles map the public
+`return_video` controls video decoding and delivery only. Both video-enabled and
+action-only requests finish the full sampling grid and return all 16 actions in
+the native profiles. Ready actions may be published during sampling while later
+actions continue denoising. Native profiles map the public
 signed seed deterministically into NumPy's unsigned 32-bit seed range by modulo
 `2**32`; seeds already in that range retain their existing noise sequence.
 

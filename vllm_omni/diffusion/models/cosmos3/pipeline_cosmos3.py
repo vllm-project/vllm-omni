@@ -3260,7 +3260,6 @@ class Cosmos3OmniDiffusersPipeline(
         session_id: str | None = None,
         generator: torch.Generator | None = None,
         trajectory: dict[str, list] | None = None,
-        complete_video: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         """Denoising loop with 3-mode CFG support (parallel, sequential, none).
 
@@ -3303,16 +3302,7 @@ class Cosmos3OmniDiffusersPipeline(
         has_u0 = float(shared_kwargs.pop("_has_u0", 0.9))
         has_formula = shared_kwargs.pop("_has_formula", "paper_v3")
         action_stream = shared_kwargs.pop("_action_stream", None)
-        early_stop_actions = shared_kwargs.pop("_early_stop_actions", None)
         sampler_metrics = shared_kwargs.pop("_sampler_metrics", None)
-        if early_stop_actions is not None:
-            if (
-                type(early_stop_actions) is not int
-                or action_latents is None
-                or not 1 <= early_stop_actions <= action_latents.shape[1]
-                or action_schedule not in {"constant_euler", "has_euler"}
-            ):
-                raise ValueError("early_stop_actions requires an Euler action schedule and integer 1 <= K <= H")
         global_times = action_times = None
         if action_schedule != "default":
             if pp_active:
@@ -3339,7 +3329,7 @@ class Cosmos3OmniDiffusersPipeline(
         current_step = 0
         publisher = None
         ready_schedule = None
-        if (early_stop_actions is not None and not complete_video) or action_stream is not None:
+        if action_stream is not None:
             if action_times is None:
                 raise ValueError("Action readiness requires an Euler action schedule")
             ready_schedule = (action_times <= 1e-6).detach().cpu()
@@ -3353,14 +3343,7 @@ class Cosmos3OmniDiffusersPipeline(
 
             token = validate_action_stream(action_stream)
             if _is_rank_zero():
-                publisher = ActionReadyPublisher(token, len(timesteps), early_stop_actions or action_latents.shape[1])
-
-        def _prefix_complete() -> bool:
-            return (
-                not complete_video
-                and early_stop_actions is not None
-                and bool(ready_schedule[current_step + 1, :early_stop_actions].all())
-            )
+                publisher = ActionReadyPublisher(token, len(timesteps))
 
         def _set_action_time(step_index: int) -> None:
             nonlocal current_step
@@ -3632,8 +3615,6 @@ class Cosmos3OmniDiffusersPipeline(
                     if kv_state is not None:
                         self._kv_capture_und(kv_state, is_negative=cfg_rank_is_negative)
                     _assign_step_out(_step(noise_pred, t, latents, action_latents, sound_latents), t)
-                    if _prefix_complete():
-                        break
 
             elif do_cfg:
                 cond_cache: tuple = (None, None)
@@ -3704,8 +3685,6 @@ class Cosmos3OmniDiffusersPipeline(
                         noise_pred = noise_cond
 
                     _assign_step_out(_step(noise_pred, t, latents, action_latents, sound_latents), t)
-                    if _prefix_complete():
-                        break
 
             else:
                 # No CFG: a single cond branch per step. Bespoke (state None) keeps
@@ -3730,8 +3709,6 @@ class Cosmos3OmniDiffusersPipeline(
                     if kv_state is not None:
                         self._kv_capture_und(kv_state, is_negative=False)
                     _assign_step_out(_step(noise_pred, t, latents, action_latents, sound_latents), t)
-                    if _prefix_complete():
-                        break
             if sampler_metrics is not None:
                 sampler_metrics.update(denoise_steps=current_step + 1, requested_denoise_steps=len(timesteps))
             if publisher is not None:
@@ -4691,10 +4668,6 @@ class Cosmos3OmniDiffusersPipeline(
         action_offset = 1
         policy_profile = self._get_sp_param(sp, "policy_profile", None)
         native_policy = policy_profile in {"libero10_native_nonstream_v1", "libero10_native_constant_v1"}
-        early_stop_actions = self._get_sp_param(sp, "early_stop_actions", None)
-        if early_stop_actions is not None:
-            if not native_policy or type(early_stop_actions) is not int or not 1 <= early_stop_actions <= 16:
-                raise ValueError("early_stop_actions requires a native LIBERO profile and integer 1 <= K <= 16")
         if policy_profile is not None and not native_policy:
             raise ValueError(f"Unsupported Cosmos3 policy_profile: {policy_profile!r}")
         return_video = bool(self._get_sp_param(sp, "return_video", True))
@@ -4858,7 +4831,6 @@ class Cosmos3OmniDiffusersPipeline(
                 _has_u0=self._get_sp_param(sp, "faster_u0", 0.9),
                 _has_formula=self._get_sp_param(sp, "faster_formula", "paper_v3"),
                 _action_stream=action_stream,
-                _early_stop_actions=early_stop_actions,
                 _sampler_metrics=sampler_metrics,
             )
         if velocity_mask is not None:
@@ -4900,7 +4872,6 @@ class Cosmos3OmniDiffusersPipeline(
                 session_id=getattr(req, "request_id", None),
                 generator=generator,
                 trajectory=trajectory,
-                complete_video=native_policy and return_video,
             )
 
         if is_t2i and batch_size > 1 and self._can_batch_t2i_outputs():
@@ -4967,7 +4938,7 @@ class Cosmos3OmniDiffusersPipeline(
         if action_enabled:
             if action_latents is None or raw_action_dim is None or domain_id is None:
                 raise ValueError("Cosmos3 action generation finished without action latents.")
-            action = action_latents[:, :early_stop_actions, :raw_action_dim].detach().cpu()
+            action = action_latents[:, :, :raw_action_dim].detach().cpu()
             payload = {"actions": action}
             if video is not None:
                 payload["video"] = video
@@ -4986,7 +4957,6 @@ class Cosmos3OmniDiffusersPipeline(
                                         "policy_timing": policy_timing,
                                         "timing_contract": MOH_TIMING_CONTRACT,
                                         "policy_profile": policy_profile,
-                                        "early_stop_actions": early_stop_actions,
                                         **sampler_metrics,
                                     }
                                     if native_policy

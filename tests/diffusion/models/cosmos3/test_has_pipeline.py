@@ -76,7 +76,7 @@ class Harness:
         return iterable
 
 
-def denoise(harness, *, stream=None, device="cpu", schedule="has_euler", early_stop=None, metrics=None):
+def denoise(harness, *, stream=None, device="cpu", schedule="has_euler", metrics=None):
     return Cosmos3OmniDiffusersPipeline.diffuse(
         harness,
         latents=torch.zeros(1, 1, 2, 1, 1, device=device),
@@ -89,7 +89,6 @@ def denoise(harness, *, stream=None, device="cpu", schedule="has_euler", early_s
         shared_kwargs={
             "_action_schedule": schedule,
             "_action_stream": stream,
-            "_early_stop_actions": early_stop,
             "_sampler_metrics": metrics,
         },
         action_latents=torch.zeros(1, 16, 64, device=device),

@@ -61,10 +61,9 @@ def action_callback_url(token: str) -> str:
 class ActionReadyPublisher:
     """Observe the latent *after* each previous Euler step, before the next forward."""
 
-    def __init__(self, token: str, total_steps: int, action_count: int = 16) -> None:
+    def __init__(self, token: str, total_steps: int) -> None:
         self.callback_url = action_callback_url(token)
         self.total_steps = total_steps
-        self.action_count = action_count
         self.seen = torch.zeros(16, dtype=torch.bool)
         self.forward_count = 0
         self.session = requests.Session()
@@ -74,7 +73,6 @@ class ActionReadyPublisher:
         if actions.ndim != 3 or actions.shape[0] != 1 or actions.shape[1] != 16 or actions.shape[2] < 10:
             raise ValueError("Streaming requires [1,16,D>=10] native action latents")
         newly_ready = ready.detach().to(device="cpu") & ~self.seen
-        newly_ready[self.action_count :] = False
         indices = torch.nonzero(newly_ready, as_tuple=False).flatten()
         if indices.numel() == 0:
             return
@@ -114,7 +112,7 @@ class ActionReadyPublisher:
 
     def verify_complete(self) -> None:
         """A successful full-chunk stream must finalize every position in-loop."""
-        if not bool(self.seen[: self.action_count].all()):
+        if not bool(self.seen.all()):
             raise RuntimeError("HAS denoising did not publish every completed action")
 
     def finish(self, actions: torch.Tensor) -> None:

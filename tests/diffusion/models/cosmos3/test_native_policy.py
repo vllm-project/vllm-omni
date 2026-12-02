@@ -23,7 +23,7 @@ from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def run_policy(*, prefix=None, return_video=None, seed=0, constant=False, stream=None):
+def run_policy(*, return_video=None, seed=0, constant=False, stream=None):
     pipeline = _make_cosmos3_pipeline()
     pipeline.transformer = pipeline.transformer.__class__(latent_channel_size=2, action_gen=True, action_dim=64)
     ForwardRouting()._install_forward_stubs(pipeline)
@@ -46,8 +46,6 @@ def run_policy(*, prefix=None, return_video=None, seed=0, constant=False, stream
     }
     if stream is not None:
         extras["action_stream"] = stream
-    if prefix is not None:
-        extras["early_stop_actions"] = prefix
     if return_video is not None:
         extras["return_video"] = return_video
     params = make_sampling_params(
@@ -72,16 +70,14 @@ def run_policy(*, prefix=None, return_video=None, seed=0, constant=False, stream
     return pipeline.forward(request), decoded, sampler.calls
 
 
-@pytest.mark.parametrize("prefix", [1, 4, 16])
 @pytest.mark.parametrize("return_video", [None, True, False])
-def test_completed_prefix_preserves_requested_video(prefix, return_video):
-    result, decoded, calls = run_policy(prefix=prefix, return_video=return_video)
+def test_native_policy_always_returns_full_chunk(return_video):
+    result, decoded, calls = run_policy(return_video=return_video)
     full, full_decoded, _ = run_policy()
     payload = result.output["payload"]
-    torch.testing.assert_close(payload["actions"], full.output["payload"]["actions"][:, :prefix], rtol=0, atol=0)
-    expected_steps = {1: 1, 4: 5, 16: 10}[prefix] if return_video is False else 10
-    assert len(calls) == result.output["metadata"]["actions"]["denoise_steps"] == expected_steps
-    assert payload["actions"].shape == (1, prefix, 10)
+    torch.testing.assert_close(payload["actions"], full.output["payload"]["actions"], rtol=0, atol=0)
+    assert len(calls) == result.output["metadata"]["actions"]["denoise_steps"] == 10
+    assert payload["actions"].shape == (1, 16, 10)
     if return_video is False:
         assert not decoded and "video" not in payload
     else:
@@ -102,9 +98,8 @@ def test_native_profiles_accept_public_signed_seed_range(seed, constant):
     assert torch.isfinite(result.output["payload"]["actions"]).all()
 
 
-@pytest.mark.parametrize("prefix", [1, 4, 16])
 @pytest.mark.parametrize("return_video", [None, True, False])
-def test_streamed_prefix_matches_final_with_optional_video(monkeypatch, prefix, return_video):
+def test_streamed_full_chunk_matches_final_with_optional_video(monkeypatch, return_video):
     from requests import Session
 
     events = []
@@ -115,28 +110,11 @@ def test_streamed_prefix_matches_final_with_optional_video(monkeypatch, prefix, 
         return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
 
     monkeypatch.setattr(Session, "post", post)
-    result, decoded, calls = run_policy(
-        prefix=prefix, return_video=return_video, stream={"version": 1, "token": "a" * 32}
-    )
+    result, decoded, calls = run_policy(return_video=return_video, stream={"version": 1, "token": "a" * 32})
     indices = [index for event in events for index in event["action_indices"]]
-    assert indices == list(range(prefix))
+    assert indices == list(range(16))
     actions = [action for event in events for action in event["actions"]]
     torch.testing.assert_close(torch.tensor(actions), result.output["payload"]["actions"][0], rtol=0, atol=0)
-    assert len(calls) == (10 if return_video is not False else {1: 1, 4: 5, 16: 10}[prefix])
+    assert len(calls) == 10
+    assert events[0]["step"] == 1 and events[-1]["step"] == 10
     assert bool(decoded) == (return_video is not False)
-
-
-def test_full_video_without_stream_skips_unused_readiness_transfer(monkeypatch):
-    original = torch.Tensor.cpu
-    readiness_transfers = []
-
-    def cpu(tensor, *args, **kwargs):
-        if tensor.dtype == torch.bool and tensor.shape == (11, 16):
-            readiness_transfers.append(tensor.shape)
-        return original(tensor, *args, **kwargs)
-
-    monkeypatch.setattr(torch.Tensor, "cpu", cpu)
-    run_policy(prefix=1, return_video=True)
-    assert not readiness_transfers
-    run_policy(prefix=1, return_video=False)
-    assert len(readiness_transfers) == 1
