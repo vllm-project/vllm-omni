@@ -1,6 +1,6 @@
 # FastPAN2 on B300
 
-> Text-to-video and image-to-video in eight transformer forwards with FastPAN2
+> Text-to-video and image-to-video in eight transformer forwards (or 1-32 on request) with FastPAN2
 
 ## Summary
 
@@ -27,14 +27,24 @@ reports where it differs from PAN 2.
 | Tasks | T2V; I2V from one first-frame image |
 | Prompt | One PAN 2 structured-caption prompt per request ([prompt format](PAN2.md#prompt-format)); no negative prompt |
 | Output | 704x1248 at 24 fps, 5-20 s; `num_frames` of the form `4k+1` (`121` = 5 s, `241` = 10 s, `481` = 20 s) |
-| Sampling | Fixed by the checkpoint's `fastvideo_inference.json`: 8 fused PDD blocks, shift 9, no CFG |
-| Attention | VSA2 on 128-token (4x4x8) tiles at sparsity 0.9; needs `--diffusion-attention-backend FASTVIDEO_VSA` |
-| Rejected | `num_inference_steps` other than 8, `guidance_scale` other than 1, a negative prompt, another `flow_shift` (HTTP 400) |
+| Sampling | From the checkpoint's `fastvideo_inference.json`: shift 9, no CFG; 8 forwards (the trained partition) by default, `num_inference_steps` 1-32 on FastVideo's balanced partition of the same 32-interval grid |
+| Attention | VSA2 on 128-token (4x4x8) tiles at sparsity 0.9, selected automatically (`FASTVIDEO_VSA`) |
+| Rejected | `num_inference_steps` outside 1-32, `guidance_scale` other than 1, a negative prompt, another `flow_shift` (HTTP 400) |
 
 The pipeline reads `fastvideo_inference.json` at load and refuses a contract it
-does not implement. Without `--diffusion-attention-backend FASTVIDEO_VSA` the
-server refuses to start, because any other backend would run the student with
-dense attention.
+does not implement. It runs the DiT attention on `FASTVIDEO_VSA` (VSA2) by
+itself; a server that explicitly configures another backend for it is refused
+at startup, because that backend would run the student with dense attention.
+Step counts other than 8 were not distilled for: 8 is the trained partition.
+
+VSA2 runs on FastVideo's fused `vsa2_train` kernels when they are available on
+an sm_100a / sm_103a GPU (B200, GB200, B300): point `FASTVIDEO_VSA2_TRAIN_DIR`
+at a FastVideo checkout's `fastvideo-kernel/vsa2_train` (it builds on first
+use with `nvcc` and `ninja`). Otherwise it runs its portable path (a torch
+router and the shared Triton block-sparse kernel). The log line
+`FastPAN2 VSA2 provider:` says which one ran;
+`--diffusion-attention-config '{"per_role": {"pan2.joint": {"backend": "FASTVIDEO_VSA", "fastvideo_vsa_provider": "triton"}}}'`
+forces the portable path.
 
 ## References
 
@@ -61,7 +71,7 @@ dense attention.
 
 ```bash
 pip install git+https://github.com/ifm-ai/pan2-guardrail  # PAN 2 guardrails
-vllm serve IFM/FastPAN2 --omni --port 8000 --diffusion-attention-backend FASTVIDEO_VSA
+vllm serve IFM/FastPAN2 --omni --port 8000
 ```
 
 The repository is private until release; set `HF_TOKEN`.
@@ -80,34 +90,35 @@ curl -X POST http://localhost:8000/v1/videos/sync \
 ```
 
 Image-to-video adds `-F "input_reference=@first_frame.jpg"`. Leave
-`num_inference_steps`, `guidance_scale` and `negative_prompt` unset.
+`guidance_scale` and `negative_prompt` unset; `-F "num_inference_steps=4"`
+trades quality for speed.
 
 Offline, with the shared examples:
 
 ```bash
-export DIFFUSION_ATTENTION_BACKEND=FASTVIDEO_VSA
 python examples/offline_inference/text_to_video/text_to_video.py \
   --model IFM/FastPAN2 --prompt "$(cat prompt.json)" \
-  --num-inference-steps 8 --guidance-scale 1 \
   --height 704 --width 1248 --num-frames 121 --output fastpan2_t2v.mp4
 
 python examples/offline_inference/image_to_video/image_to_video.py \
   --model IFM/FastPAN2 --image first_frame.jpg --prompt "$(cat prompt.json)" \
-  --num-inference-steps 8 --guidance-scale 1 \
   --height 704 --width 1248 --num-frames 121 --output fastpan2_i2v.mp4
 ```
 
 ## Verification
 
 A 5 s request returns a 121-frame 704x1248 MP4 at 24 fps. The server log
-shows `FASTVIDEO_VSA` resolved for the DiT attention and 8 denoising steps per
-request.
+shows `FASTVIDEO_VSA` resolved for `pan2.joint`, the `FastPAN2 VSA2 provider:`
+line, and 8 denoising steps per request.
 
 ## Notes
 
 - Memory: about 95 GiB (97,114 MiB reported by the worker) peak per GPU for 121 frames on one B300 (no offload).
-- Latency (warm, 1x B300, 121 frames, 704x1248, text encoding, 8 forwards and
-  VAE decode included): 19.1-19.8 s offline (8 forwards: 8.2 s); 22.5-23.2 s for `/v1/videos/sync` with MP4 encoding. With `--usp 2` on 2x B300 the 8 forwards take 6.6 s and the request about 20.4 s.
+- Latency (warm, 1x B300, 121 frames, 704x1248, text encoding, the forwards and
+  VAE decode included, offline `Omni.generate`): 13.2 s with the fused
+  `vsa2_train` kernels, 13.5 s on the portable path (8 forwards: about 7.7 s and
+  8.2 s); 9.2 s at 4 forwards and 21.9 s at 16 (portable). End-to-end time is
+  sensitive to host CPU load: a busy host added up to 6 s per request.
 - The VAE decodes in bf16, as for PAN 2.
 - Known limitations: CUDA only; no CFG parallelism or cache backend (the
   student has no guidance and nothing to cache); ring and all-gather sequence
@@ -118,7 +129,9 @@ request.
 | Feature | Status |
 | --- | --- |
 | Single GPU, resident | Validated (B300) |
-| [Ulysses sequence parallelism](../../docs/user_guide/diffusion/parallelism/overview.md) | Runtime-checked with `--usp 2` (5 s T2V): output within the bf16 rounding band of 1 GPU |
+| [Ulysses sequence parallelism](../../docs/user_guide/diffusion/parallelism/overview.md) | Runtime-checked with `--usp 2` (5 s T2V, portable path): output within the bf16 rounding band of 1 GPU; the 8 forwards took 6.6 s |
+| FastVideo `vsa2_train` fused kernels | Used automatically when available (B300 validated); portable path otherwise |
+| `num_inference_steps` other than 8 | 1-32 accepted (FastVideo's balanced partition); 4 and 16 run on B300, not distilled for |
 | Tensor parallelism | Implemented as for PAN 2 (heads are sharded, VSA2 is per head); not validated |
 | CFG parallelism, Cache-DiT, TeaCache | Refused at startup |
 | Layerwise offload | Not validated |
@@ -131,10 +144,10 @@ same prompt, seed 1234, 704x1248, 121 frames:
 | Check | Result |
 | --- | --- |
 | VSA2 vs FastVideo `vsa2_train` kernel (random inputs, 3 geometries) | identical tile selection; output rel-L2 0.0024-0.0028 |
-| T2V final latents vs FastVideo | cosine 0.971-0.986 (FastVideo's own fused vs unfused kernels: 0.983) |
-| T2V frames vs FastVideo | PSNR 25.0-28.2 dB, SSIM 0.89-0.93 (FastVideo fused vs unfused: 27.1 dB, 0.93) |
-| I2V frames vs FastVideo | PSNR 39.0 dB, SSIM 0.983 |
-| Warm latency, T2V 5 s, 1x B300 | vLLM-Omni 19.1-19.8 s, FastVideo 13.1 s (denoising 8.2 s vs 7.0 s) |
+| T2V final latents vs FastVideo (8 steps) | cosine 0.970-0.986, fused and portable paths alike (FastVideo's own fused vs unfused kernels: 0.983) |
+| T2V frames vs FastVideo (8 steps) | PSNR 24.9-28.2 dB, SSIM 0.89-0.93 (FastVideo fused vs unfused: 27.1 dB, 0.93) |
+| I2V frames vs FastVideo (8 steps) | PSNR 39-41 dB, SSIM 0.98-0.99 |
+| Warm latency, T2V 5 s, 1x B300, same host | vLLM-Omni 13.2 s (fused) / 13.5 s (portable), FastVideo 13.1 s |
 
 The distilled 8-step sampler amplifies bf16 rounding, so outputs match the reference within the band its own kernel
 variants span rather than bit for bit.

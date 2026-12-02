@@ -8,7 +8,7 @@ meta:
   difficulty: advanced
   tasks:
     - omni
-  performance_headline: "29B video DiT in 8 unguided forwards — 5 s of 704x1248 video in ~20 s on one B300"
+  performance_headline: "29B video DiT in 8 unguided forwards — 5 s of 704x1248 video in ~13 s on one B300"
   hardware:
     b300: verified
 
@@ -23,7 +23,7 @@ model:
   parameter_count: "29B"
   active_parameters: "29B"
   context_length: 0
-  base_args: ["--diffusion-attention-backend", "FASTVIDEO_VSA"]
+  base_args: []
   base_env: {}
 
 dependencies:
@@ -87,11 +87,13 @@ guide: |
   | Tasks | T2V; I2V from one first-frame image |
   | Prompt | One PAN 2 structured-caption prompt per request; no negative prompt |
   | Output | 704x1248 at 24 fps, 5-20 s; `num_frames` of the form `4k+1` |
-  | Sampling | 8 fused PDD blocks, shift 9, no CFG (fixed by the checkpoint) |
-  | Attention | VSA2, sparsity 0.9, 128-token tiles; `--diffusion-attention-backend FASTVIDEO_VSA` |
+  | Sampling | Shift 9, no CFG; 8 forwards (the trained partition) by default, 1-32 on request |
+  | Attention | VSA2, sparsity 0.9, 128-token tiles, selected automatically |
 
-  Requests that set another step count, a guidance scale other than 1, a
-  negative prompt or another flow shift are rejected with HTTP 400.
+  Requests with a step count outside 1-32, a guidance scale other than 1, a
+  negative prompt or another flow shift are rejected with HTTP 400. VSA2 uses
+  FastVideo's fused `vsa2_train` kernels when `FASTVIDEO_VSA2_TRAIN_DIR` points
+  at them on a B200/B300-class GPU, and its portable path otherwise.
 
   ## References
 
