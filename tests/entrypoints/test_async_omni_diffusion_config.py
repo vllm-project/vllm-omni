@@ -1129,3 +1129,21 @@ def test_removed_hsdp_loading_strategies_are_rejected(strategy):
 
     with pytest.raises(ValueError, match="hsdp_weight_load_strategy"):
         OmniDiffusionConfig(hsdp_weight_load_strategy=strategy)
+
+
+@pytest.mark.parametrize(
+    ("cli_flag", "expected"),
+    [([], None), (["--diffusion-quack-autotune"], True), (["--no-diffusion-quack-autotune"], False)],
+)
+def test_serve_cli_diffusion_quack_autotune_reaches_terminal_config(cli_flag, expected):
+    parser = TrackingArgumentParser()
+    subparsers = parser.add_subparsers(dest="command")
+    OmniServeCommand().subparser_init(subparsers)
+
+    args = parser.parse_args(["serve", "Qwen/Qwen-Image", "--omni", *cli_flag])
+    explicit_kwargs = args.get_explicit_kwargs_dict()
+    stage_cfg = StageConfigFactory.create_default_diffusion(explicit_kwargs)[0]
+    terminal = _terminal_config(stage_cfg)
+
+    assert args.diffusion_quack_autotune is expected
+    assert terminal.diffusion_quack_autotune is expected

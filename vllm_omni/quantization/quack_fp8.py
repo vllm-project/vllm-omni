@@ -16,6 +16,18 @@ logger = init_logger(__name__)
 
 _TRUTHY = {"1", "true", "yes", "on"}
 _gemm_interface = None
+_autotune = True
+
+
+@contextmanager
+def quack_autotune(enabled: bool):
+    global _autotune
+    previous = _autotune
+    _autotune = enabled
+    try:
+        yield
+    finally:
+        _autotune = previous
 
 
 def _is_quack_capable() -> bool:
@@ -133,11 +145,7 @@ def quack_scaled_fp8_mm(
         return None
     out = torch.empty(a.shape[0], b.shape[1], device=a.device, dtype=out_dtype)
     alpha = scale_a.reshape(1).float() * scale_b.reshape(1).float()
-    from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
-
-    config = get_forward_context().omni_diffusion_config if is_forward_context_available() else None
-    tuned = config is None or config.diffusion_quack_autotune is not False
-    gemm.gemm(a, b, out=out, bias=bias, alpha=alpha, tuned=tuned)
+    gemm.gemm(a, b, out=out, bias=bias, alpha=alpha, tuned=_autotune)
     return out
 
 
