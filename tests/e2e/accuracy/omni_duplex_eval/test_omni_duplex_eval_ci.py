@@ -42,7 +42,9 @@ def _soundtrack_accuracy_guard_params() -> dict:
 
 def _minicpmo_accuracy_guard_dfx_config() -> dict:
     dfx = json.loads(_MINICPMO_DFX.read_text())[0]
-    dfx["benchmark_params"][0].update(_soundtrack_accuracy_guard_params())
+    _, workload = dfx["benchmark_params"]
+    workload.update(_soundtrack_accuracy_guard_params())
+    dfx["benchmark_params"] = [workload]
     return dfx
 
 
@@ -319,7 +321,7 @@ def test_soundtrack_accuracy_config_accepts_matching_guard_params():
 
 
 def test_minicpmo_nightly_records_pr_correction_without_accuracy_config():
-    minicpm = json.loads(_MINICPMO_DFX.read_text())[0]["benchmark_params"][0]
+    minicpm = json.loads(_MINICPMO_DFX.read_text())[0]["benchmark_params"][1]
     qwen3 = json.loads(_QWEN3_DFX.read_text())[0]["benchmark_params"][0]
     assert "duplex_eval_accuracy_config" not in minicpm
     assert minicpm["duplex_eval_split"] == "PR_correction"

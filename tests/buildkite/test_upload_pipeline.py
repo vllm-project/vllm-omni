@@ -811,26 +811,23 @@ def test_unknown_source_file_dependencies_key() -> None:
 
 @pytest.mark.parametrize(
     "platform,mirror,preset",
-    [("cuda", None, "h100_1"), ("cuda", "b200", "b200_1"), ("npu", None, "a3_npu_2")],
+    [("cuda", None, "h100_2"), ("cuda", "b200", "b200_2"), ("npu", None, "a3_npu_2")],
 )
-def test_minicpmo_duplex_eval_c1_nightly_selects_expected_hardware(monkeypatch, platform, mirror, preset):
+def test_minicpmo_duplex_eval_nightly_uses_one_job(monkeypatch, platform, mirror, preset):
     monkeypatch.delenv("MIRROR_HW", raising=False)
     if mirror is not None:
         monkeypatch.setenv("MIRROR_HW", mirror)
     path = NIGHTLY_YAML if platform == "cuda" else Path(".buildkite/npu/test-npu-nightly.yml")
-    key = (
-        "nightly-omni-minicpmo-4-5-duplex-eval-c1-perf"
-        if platform == "cuda"
-        else "nightly-omni-minicpmo-4-5-npu-duplex-eval-c1-perf"
-    )
-    config = "tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval_c1_perf.json"
+    config = "tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json"
     doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     # Verify source filtering as well as the nightly hardware expansion.
     rendered = _render_test_pipeline(doc, changed_files=[config], pipeline_path=path)
-    assert config not in _load_source_file_dependencies()["omni_duplex_eval_ci"]
-    step = next(step for step in _iter_steps(rendered) if step.get("key") == key)
+    (step,) = [step for step in _iter_steps(rendered) if "MiniCPM-o 4.5 · Omni-DuplexEval" in step.get("label", "")]
+    commands = "\n".join(step["commands"])
+    assert commands.count(config) == 1
+    assert "cards_2" in commands
     assert step["agents"] == _load_mirror_hardwares()[preset]["agents"]
-    assert step["artifact_paths"] == ["tests/dfx/perf/results/minicpmo-omni-duplex-eval-c1/*.json"]
+    assert "tests/dfx/perf/results/*.json" in step["artifact_paths"]
 
 
 def test_source_file_dependencies_rejects_mixed_keys_and_paths() -> None:
