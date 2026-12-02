@@ -54,11 +54,13 @@ positions and poses of the actors, frame by frame.
 ## Command
 
 ```bash
-vllm serve jetjodh/sam-3d-body-dinov3 --omni --port 8092
+vllm serve jetjodh/sam-3d-body-dinov3 --revision 1f026b2cc9076fd460243dae553cff9b0dcd199d --omni --port 8092
 ```
 
 `jetjodh/sam-3d-body-dinov3` (revision `1f026b2c`) is an ungated copy of
-`facebook/sam-3d-body-dinov3`: its `model.ckpt`, `model_config.yaml`,
+`facebook/sam-3d-body-dinov3` by an unaffiliated account; keep `--revision`
+pinned, because the server loads its rig with `torch.jit.load` and later
+revisions have not been checked. At that revision its `model.ckpt`, `model_config.yaml`,
 `assets/mhr_model.pt` and `LICENSE` have the same sizes and git blob ids as
 the official files at revision `11aaa346`, and the server downloads it
 without an access token. The recipe was qualified with this repository, from
@@ -180,7 +182,7 @@ and masks, the tracker's `frames` passed on unchanged.
 | [Video Bodies API](../../docs/serving/video_bodies_api.md) | Supported: boxes, masks, intrinsics and meshes, for a video or a still image |
 | Offline `Omni.generate` | Supported: the video as a file path, a `[T, H, W, 3]` uint8 array or a list of frames ([API page](../../docs/serving/video_bodies_api.md#offline-inference)) |
 | Batching | Within a request, 64 person crops per forward; requests are not batched together |
-| Checkpoint source | The Hub id `jetjodh/sam-3d-body-dinov3`: served, downloaded by the server without a token. A local directory with `model.ckpt`, `model_config.yaml` and `assets/mhr_model.pt`: served. The Hub id `facebook/sam-3d-body-dinov3`: implemented, not exercised (gated, no access token). No other Hub id is recognized |
+| Checkpoint source | The Hub id `jetjodh/sam-3d-body-dinov3` at revision `1f026b2c`: served, downloaded by the server without a token, also with `--revision` pinned. A local directory with `model.ckpt`, `model_config.yaml` and `assets/mhr_model.pt`: served. The Hub id `facebook/sam-3d-body-dinov3`: implemented, not exercised (gated, no access token). No other Hub id is recognized |
 | Precision | `--dtype bfloat16` (default): served and measured. `--dtype float32`: served with the boxes-only and the boxes-and-masks request, and measured in-process |
 | `torch.compile` | Not used; `--enforce-eager` only skips the startup warm-up |
 | [Cache-DiT](../../docs/design/feature/cache_dit.md), [TeaCache](../../docs/design/feature/teacache.md), step execution | Not applicable (single forward, no denoising loop) |

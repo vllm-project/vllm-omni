@@ -24,14 +24,17 @@ Supported models: [SAM 3D Body](../models/supported_models.md)
 ## Quick Start
 
 ```bash
-vllm serve jetjodh/sam-3d-body-dinov3 --omni --port 8092
+vllm serve jetjodh/sam-3d-body-dinov3 --revision 1f026b2cc9076fd460243dae553cff9b0dcd199d --omni --port 8092
 ```
 
 `jetjodh/sam-3d-body-dinov3` is an ungated copy of the official
-`facebook/sam-3d-body-dinov3`: its `model.ckpt`, `model_config.yaml`,
+`facebook/sam-3d-body-dinov3`, published by an unaffiliated account: at
+revision `1f026b2c` its `model.ckpt`, `model_config.yaml`,
 `assets/mhr_model.pt` and `LICENSE` have the same sizes and git blob ids as
 those of the official repository at revision `11aaa346`, and it downloads
-without an access token. The files remain under the SAM License (see
+without an access token. Keep `--revision` pinned to that revision: the server
+loads the repository's rig with `torch.jit.load`, and later revisions of the
+copy have not been checked. The files remain under the SAM License (see
 [Licenses](#licenses)). The official repository is gated: to use it instead,
 accept its terms on the model page, export `HF_TOKEN` and serve
 `facebook/sam-3d-body-dinov3`; that id was not exercised for lack of an access
@@ -430,7 +433,7 @@ is `None` when the video is given as frames.
 from vllm_omni import Omni
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
-omni = Omni(model="jetjodh/sam-3d-body-dinov3")
+omni = Omni(model="jetjodh/sam-3d-body-dinov3", revision="1f026b2cc9076fd460243dae553cff9b0dcd199d")
 frames = [{"frame_index": 0, "instances": [{"id": 1, "box": [185, 371, 289, 647]}]}]
 output = omni.generate(
     {"prompt": "", "multi_modal_data": {"video": "walk.mp4"}},
