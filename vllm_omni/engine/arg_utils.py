@@ -391,6 +391,7 @@ class OmniEngineArgs(EngineArgs):
     quantization_config: Any | None = None
     force_cutlass_fp8: bool | None = None
     diffusion_flashinfer_autotune: bool | None = None
+    diffusion_quack_autotune: bool | None = None
     worker_type: str | None = None
     scheduling_metadata_adapter: str | None = None
     scheduler_window_policy: str | None = None

@@ -17,6 +17,20 @@ from vllm_omni.quantization import quack_fp8
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize("setting, expected", [(None, True), (True, True), (False, False)])
+def test_diffusion_quack_autotune(monkeypatch, setting, expected):
+    from vllm_omni.diffusion.forward_context import set_forward_context
+
+    gemm = Mock()
+    monkeypatch.setattr(quack_fp8, "_gemm_interface", SimpleNamespace(gemm=gemm))
+    config = SimpleNamespace(diffusion_quack_autotune=setting)
+    a = torch.ones(1, 1)
+    scale = torch.ones(1)
+    with set_forward_context(omni_diffusion_config=config):
+        quack_fp8.quack_scaled_fp8_mm(a, a, scale, scale, torch.float32)
+    assert gemm.call_args.kwargs["tuned"] is expected
+
+
 def test_compile_pool_checks_daemon_at_tuning_time(monkeypatch):
     process = SimpleNamespace(daemon=False)
     compiler_pool = object()
