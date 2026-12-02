@@ -79,6 +79,9 @@ async def test_closing_response_stream_releases_queue(started: bool) -> None:
     await stream.aclose()
 
     assert request.request_id not in engine._out_streams
+    engine._process_aborts_queue()
+    state = engine.scheduler.get_request_state(request.request_id)
+    assert state is not None and state.status == DiffusionRequestStatus.FINISHED_ABORTED
     # Keeping the closed stream must not retain its queue through the callback.
     del output_queue
     assert queue_ref() is None
@@ -97,6 +100,36 @@ async def test_unstarted_stream_close_preserves_reused_request_queue() -> None:
     await stream.aclose()
 
     assert engine._out_streams[request.request_id] is replacement
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_before_completion", [False, True])
+async def test_closing_old_stream_does_not_abort_reused_request(close_before_completion: bool) -> None:
+    engine = _make_engine()
+    engine.main_loop = None
+    request_id = "reused"
+    registry = Mock()
+    engine._request_cancellations = registry
+    old_stream = engine.async_add_req_and_stream_response(_make_request(request_id))
+    engine._put_output(request_id, DiffusionOutput(finished=False))
+    await anext(old_stream)
+    if close_before_completion:
+        await old_stream.aclose()
+        registry.cancel.assert_called_once_with([request_id])
+
+    engine.scheduler.finish_requests(request_id, DiffusionRequestStatus.FINISHED_COMPLETED)
+    engine._emit_finished_outputs({request_id})
+    new_stream = engine.async_add_req_and_stream_response(_make_request(request_id))
+    registry.cancel.reset_mock()
+    try:
+        if not close_before_completion:
+            await old_stream.aclose()
+        engine._process_aborts_queue()
+        state = engine.scheduler.get_request_state(request_id)
+        assert state is not None and state.status == DiffusionRequestStatus.WAITING
+        registry.cancel.assert_not_called()
+    finally:
+        await new_stream.aclose()
 
 
 @pytest.mark.asyncio
