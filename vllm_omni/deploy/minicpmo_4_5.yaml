@@ -317,12 +317,7 @@ platforms:
         engine_extras:
           additional_config:
             minicpmo_prefill_precapture: true
-            minicpmo_talker_compact_decode: true
-            minicpmo_talker_fused_decode: true
-            minicpmo_talker_hybrid_context: true
-            minicpmo_talker_short_prefill_eager: true
         env:
-          MINICPMO_NPU_KSTEP_SKIP_TERMINAL_TAIL: "1"
           MINICPMO_TALKER_STATIC_EXCLUDED_OP: ScatterPaKvCache
         # The NPU Talker reserves sixteen codec positions with synchronous scheduling.
         speculative_config:

@@ -29,6 +29,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import (
     MINICPMO_TALKER_FRAMES_MAX,
     talker_kstep_frames,
 )
+from vllm_omni.platforms.npu.worker.talker_context import is_minicpmo_talker, talker_optimization_enabled
 from vllm_omni.worker_v2.ngram_adapter import scheduler_ngram_factory, use_scheduler_ngram
 from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
 from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
@@ -466,7 +467,7 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
     def _call_talker_prefill(self, model_inputs, input_batch, batch_desc):
         use_eager = False
         if (
-            (self.vllm_config.additional_config or {}).get("minicpmo_talker_short_prefill_eager") is True
+            talker_optimization_enabled(self.vllm_config, "minicpmo_talker_short_prefill_eager")
             and not input_batch.is_dummy
             and input_batch.num_reqs == 1
             and 2 <= input_batch.num_tokens <= 32
@@ -535,8 +536,7 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
             hidden, _aux = self._split_fullgraph_output(replayed)
             return hidden
 
-        options = self.vllm_config.additional_config or {}
-        if static_replay and options.get("minicpmo_talker_fused_decode") is True:
+        if static_replay and talker_optimization_enabled(self.vllm_config, "minicpmo_talker_fused_decode"):
             from vllm_omni.platforms.npu.worker.talker_fused_decode import run_fused_step
 
             return run_fused_step(self, batch_desc, model_inputs, input_batch, run_model)
@@ -650,8 +650,7 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
         # live on the inner talker, which the wrapper only partially forwards.
         codec_model = getattr(self.model, "talker", self.model)
         frame_forward = None
-        options = self.vllm_config.additional_config or {}
-        if using_full_graph and options.get("minicpmo_talker_compact_decode") is True:
+        if using_full_graph and talker_optimization_enabled(self.vllm_config, "minicpmo_talker_compact_decode"):
             from vllm_omni.platforms.npu.worker.talker_batched_decode import prepare
 
             frame_forward = prepare(self, codec_model, model_inputs, input_batch, width)
@@ -666,6 +665,7 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
             model_kwargs_extra=model_kwargs_extra,
             narrow=None,
             frame_forward=frame_forward,
+            skip_terminal_tail=is_minicpmo_talker(cfg),
         )
         # Arm the per-step K-step state only after a successful frame loop:
         # drafts and postprocess now follow the frame-loop semantics until

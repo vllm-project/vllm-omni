@@ -81,15 +81,8 @@ def test_duplex_mrv2_profile_npu_full_mrv2(monkeypatch) -> None:
     assert [s.yaml_runtime["num_replicas"] for s in stages] == [1, 1, 1]
     assert thinker.yaml_engine_args["additional_config"]["minicpmo_prefill_precapture"] is True
     assert talker.yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
-    assert talker.yaml_engine_args["additional_config"] == {
-        "minicpmo_prefill_precapture": True,
-        "minicpmo_talker_compact_decode": True,
-        "minicpmo_talker_fused_decode": True,
-        "minicpmo_talker_hybrid_context": True,
-        "minicpmo_talker_short_prefill_eager": True,
-    }
+    assert talker.yaml_engine_args["additional_config"] == {"minicpmo_prefill_precapture": True}
     assert talker.yaml_runtime["env"] == {
-        "MINICPMO_NPU_KSTEP_SKIP_TERMINAL_TAIL": "1",
         "MINICPMO_TALKER_STATIC_EXCLUDED_OP": "ScatterPaKvCache",
     }
     extra = config.connectors["connector_of_shared_memory"]["extra"]
@@ -107,13 +100,13 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     assert thinker.yaml_engine_args["interleave_mm_strings"] is True
     assert thinker.yaml_engine_args["media_io_kwargs"]["video"] == {"fps": 1, "num_frames": 128}
     assert talker.yaml_runtime["num_replicas"] == 2
-    assert talker.yaml_runtime["env"]["MINICPMO_NPU_KSTEP_SKIP_TERMINAL_TAIL"] == "1"
-    options = talker.yaml_engine_args["additional_config"]
-    assert options["minicpmo_talker_fused_decode"] is True
-    assert options["minicpmo_talker_compact_decode"] is True
-    assert options["minicpmo_talker_hybrid_context"] is True
-    assert options["minicpmo_talker_replica_route"] == "half"
-    assert options["minicpmo_talker_refill_coalesce"] is True
+    assert talker.yaml_runtime["env"] == {"MINICPMO_TALKER_STATIC_EXCLUDED_OP": "ScatterPaKvCache"}
+    assert talker.yaml_engine_args["additional_config"] == {
+        "minicpmo_prefill_precapture": True,
+        "minicpmo_talker_replica_route": "half",
+        "minicpmo_talker_refill_coalesce": True,
+        "minicpmo_talker_wide_graph_capacity": 256,
+    }
     assert vocoder.yaml_runtime["num_replicas"] == 2
     assert vocoder.yaml_runtime["env"] == {
         "MINICPMO_CODE2WAV_SECONDARY_TIGHT_MEMORY": "1",

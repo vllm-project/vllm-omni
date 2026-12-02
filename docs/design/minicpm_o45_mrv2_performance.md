@@ -25,8 +25,16 @@ channels-last and merged-CFM implementations are removed.
 
 ## Ascend profiles
 
-The one-card profile provides the shared Talker decode and Code2Wav scheduling
-and tail graph settings. On the chat-capable frontend, passing the deploy
+On Ascend MRv2, the MiniCPM-o Talker selects fused or compact decode graphs,
+short-context replay, and short eager prefill using runtime eligibility.
+The existing `minicpmo_talker_fused_decode`, `minicpmo_talker_compact_decode`,
+`minicpmo_talker_hybrid_context`, and `minicpmo_talker_short_prefill_eager`
+options can each be set to `false` in the Talker's `additional_config`.
+Set `MINICPMO_NPU_KSTEP_SKIP_TERMINAL_TAIL=0` to disable skipping the remaining
+K-step slots after every request in an HTTP batch has stopped.
+
+The one-card profile provides the shared Code2Wav scheduling and tail graph
+settings. On the chat-capable frontend, passing the deploy
 profile explicitly also qualifies eligible Thinker and Talker prefill graphs
 at startup for full-pipeline serving. The Thinker admits the default native
 RoPE and requests that use the native table in the per-request YaRN profile.
