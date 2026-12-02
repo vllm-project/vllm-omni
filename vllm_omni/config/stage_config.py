@@ -582,6 +582,7 @@ class PipelineConfig:
     chat_template: str | None = None
     # Global CLI spelling -> (stage id, stage-local spelling).
     stage_cli_aliases: dict[str, tuple[int, str]] = field(default_factory=dict)
+    supports_transcription: bool = False
 
     def __post_init__(self) -> None:
         errors = self.get_validation_errors()

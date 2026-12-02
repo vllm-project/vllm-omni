@@ -5,6 +5,7 @@
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 
 from vllm_omni.config.endpoint_policy import (
     EndpointRestriction,
@@ -14,6 +15,7 @@ from vllm_omni.config.endpoint_policy import (
 from vllm_omni.model_executor.models.breeze_tts_2.pipeline import BREEZE_TTS_2_PIPELINE
 from vllm_omni.model_executor.models.cosyvoice3.pipeline import COSYVOICE3_PIPELINE
 from vllm_omni.model_executor.models.fish_omni.pipeline import FISH_OMNI_PIPELINE
+from vllm_omni.model_executor.models.glmasr.pipeline import GLMASR_PIPELINE
 from vllm_omni.model_executor.models.indextts2.pipeline import INDEXTTS2_PIPELINE, INDEXTTS25_PIPELINE
 from vllm_omni.model_executor.models.qwen3_tts.pipeline import QWEN3_TTS_FUSED_PIPELINE, QWEN3_TTS_PIPELINE
 
@@ -81,6 +83,21 @@ def _make_app_with_server_route():
         return {"ok": True}
 
     return app
+
+
+@pytest.mark.asyncio
+async def test_glmasr_rejects_translation_before_inference():
+    app = FastAPI()
+
+    @app.post("/v1/audio/translations")
+    async def translate():
+        pytest.fail("translation reached the inference handler")
+
+    shutdown_unsupported_routes(app, GLMASR_PIPELINE.endpoint_restrictions)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        result = await client.post("/v1/audio/translations", files={"file": ("sample.wav", b"audio")})
+    assert result.status_code == 400
+    assert "/v1/audio/transcriptions" in result.json()["error"]["message"]
 
 
 def test_restricted_completions_returns_400():

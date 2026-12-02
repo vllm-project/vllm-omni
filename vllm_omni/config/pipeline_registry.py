@@ -78,6 +78,7 @@ from vllm_omni.model_executor.models.fish_speech.pipeline import FISH_SPEECH_PIP
 from vllm_omni.model_executor.models.gepard.pipeline import GEPARD_PIPELINE
 from vllm_omni.model_executor.models.glm_image.pipeline import GLM_IMAGE_PIPELINE
 from vllm_omni.model_executor.models.glm_tts.pipeline import GLM_TTS_PIPELINE
+from vllm_omni.model_executor.models.glmasr.pipeline import GLMASR_PIPELINE
 from vllm_omni.model_executor.models.gr00t.pipeline import GR00T_N1D7_PIPELINE
 from vllm_omni.model_executor.models.haru.pipeline import HARU_PIPELINE
 from vllm_omni.model_executor.models.higgs_audio_v2.pipeline import HIGGS_AUDIO_V2_PIPELINE
@@ -215,6 +216,7 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "gepard": GEPARD_PIPELINE,
     "glm_image": GLM_IMAGE_PIPELINE,
     "glm_tts": GLM_TTS_PIPELINE,
+    "glmasr": GLMASR_PIPELINE,
     "Gr00tN1d7": GR00T_N1D7_PIPELINE,
     "gradium_phonon_tts": resolve_phonon_pipeline,
     "haru": HARU_PIPELINE,

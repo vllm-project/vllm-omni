@@ -139,6 +139,11 @@ return HTTP 503 before reaching the engine. Diffusion image models also support
 image generation through Chat Completions. Segmentation and depth routes check
 their own model capabilities.
 
+Standalone GLM-ASR declares file transcription on its pipeline. This enables
+the upstream multipart handler for `POST /v1/audio/transcriptions`. Its
+endpoint policy rejects translation requests before inference. Pipelines
+that use GLM-ASR internally advertise their own public tasks.
+
 Diffusion pipelines can declare additional output modalities alongside their
 default output. LingBot Video serves both images and videos; its image requests
 must set `num_frames=1` to override shared video defaults. LingBot World retains

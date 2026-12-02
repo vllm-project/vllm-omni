@@ -74,6 +74,36 @@ Q3_OMNI_ALL_STAGES_HF_CONFIG = Qwen3OmniMoeConfig(enable_audio_output=True)
 Q3_OMNI_THINKER_HF_CONFIG = Qwen3OmniMoeConfig(enable_audio_output=False)
 
 
+@pytest.mark.parametrize("hub_id", [True, False], ids=["hub-id", "local-snapshot"])
+def test_glmasr_checkpoint_resolves_standalone_transcription(tmp_path, monkeypatch, hub_id):
+    checkpoint = {"model_type": "glmasr", "architectures": ["GlmAsrForConditionalGeneration"]}
+    (tmp_path / "config.json").write_text(json.dumps(checkpoint))
+    model = "zai-org/GLM-ASR-Nano-2512" if hub_id else str(tmp_path)
+    if hub_id:
+        get_config = config_factory_module.get_config
+
+        def read_snapshot(model_id, **kwargs):
+            assert model_id == model
+            return get_config(str(tmp_path), **kwargs)
+
+        monkeypatch.setattr(config_factory_module, "get_config", read_snapshot)
+
+    config = StageConfigFactory.create_from_model(
+        model, trust_remote_code=False, cli_overrides={}, deploy_config_path=None
+    )
+    assert config is not None
+    assert config.pipeline_config.model_type == "glmasr"
+    assert config.pipeline_config.supports_transcription
+    (stage,) = config.stage_configs
+    assert stage.model_config.model == model
+    assert stage.model_config.model_arch == "GlmAsrForConditionalGeneration"
+    assert stage.is_comprehension and stage.requires_multimodal_data
+    assert stage.model_config.limit_mm_per_prompt == {"audio": 1}
+    assert stage.final_output and stage.final_output_type == stage.engine_output_type == "text"
+    assert stage.model_config.default_sampling_params["temperature"] == 0
+    assert stage.model_config.default_sampling_params["detokenize"] is True
+
+
 class TestStageType:
     """Tests for StageType enum."""
 
