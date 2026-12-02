@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
 import math
 import os
@@ -37,6 +38,7 @@ from vllm_omni.diffusion.cache.cachedit import (
     CacheDiTBackend,
     RequestScopedCacheDiTRuntime,
 )
+from vllm_omni.diffusion.cache.prompt_embed_cache import PromptEmbedCache
 from vllm_omni.diffusion.cache.teacache.hook import TeaCacheHook
 from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
@@ -764,6 +766,8 @@ class MiniMaxH3Pipeline(
 
     supports_step_execution: ClassVar[bool] = True
     denoise_step_updates_state: ClassVar[bool] = True
+    manages_prompt_embed_cache: ClassVar[bool] = True
+    _prompt_embed_cache: PromptEmbedCache | None = None
     # DiT implementation constructed for the primary ``transformer``.
     # ``None`` means this module's ``MiniMaxH3DiTModel`` (resolved at call time);
     # a derived pipeline may point this at a subclass.
@@ -3287,8 +3291,27 @@ class MiniMaxH3Pipeline(
             raise OmniClientError(str(exc)) from exc
         return videos
 
+    @staticmethod
+    def _prompt_embed_cache_key(prepared: PreparedEncoderInputs) -> tuple[object, ...]:
+        return (
+            prepared.prompt,
+            prepared.media.task,
+            tuple(prepared.condition_labels),
+            tuple(tuple(group) for group in prepared.video_timestamps),
+            tuple((image.mode, image.size, hashlib.sha256(image.tobytes()).digest()) for image in prepared.images),
+            tuple(
+                (frames.shape, frames.dtype.str, hashlib.sha256(memoryview(np.ascontiguousarray(frames))).digest())
+                for frames, _ in prepared.qwen_videos
+            ),
+        )
+
     def encode_prompt(self, prepared: PreparedEncoderInputs | None) -> tuple[torch.Tensor, torch.Tensor]:
-        _, rank, _ = _dit_rank_world()
+        group, rank, world_size = _dit_cpu_rank_world()
+        cache = self._prompt_embed_cache
+        if cache is not None and not cache.enabled:
+            cache = None
+        cache_key = None
+        cached: tuple[torch.Tensor, torch.Tensor] | None = None
         ids = tags = hidden = None
         vision_kwargs: dict[str, torch.Tensor] = {}
         error = None
@@ -3296,42 +3319,59 @@ class MiniMaxH3Pipeline(
             try:
                 if prepared is None:
                     raise ValueError("rank 0 must prepare MiniMax H3 text inputs")
-                if prepared.images:
-                    vision = self.processor.image_processor(images=prepared.images, return_tensors="pt")
-                    vision_kwargs.update(
-                        pixel_values=vision["pixel_values"],
-                        image_grid_thw=vision["image_grid_thw"],
+                if cache is not None:
+                    if self._text_encoder_uses_distributed_layerwise_offload():
+                        cache.record_bypass()
+                    else:
+                        cache_key = self._prompt_embed_cache_key(prepared)
+                        cached = cache.get(cache_key, default=None)
+                if cached is None:
+                    if prepared.images:
+                        vision = self.processor.image_processor(images=prepared.images, return_tensors="pt")
+                        vision_kwargs.update(
+                            pixel_values=vision["pixel_values"],
+                            image_grid_thw=vision["image_grid_thw"],
+                        )
+                    if prepared.qwen_videos:
+                        vision = self.processor.video_processor(
+                            videos=[frames for frames, _ in prepared.qwen_videos],
+                            do_sample_frames=False,
+                            return_tensors="pt",
+                        )
+                        vision_kwargs.update(
+                            pixel_values_videos=vision["pixel_values_videos"],
+                            video_grid_thw=vision["video_grid_thw"],
+                        )
+                    ids, tags = build_minimax_h3_presentation(
+                        self.tokenizer,
+                        prompt=prepared.prompt,
+                        task=prepared.media.task,
+                        condition_labels=prepared.condition_labels,
+                        image_grid_thw=vision_kwargs.get("image_grid_thw"),
+                        video_grid_thw=vision_kwargs.get("video_grid_thw"),
+                        video_timestamps=prepared.video_timestamps,
+                        merge_size=int(self.processor.image_processor.merge_size),
                     )
-                if prepared.qwen_videos:
-                    vision = self.processor.video_processor(
-                        videos=[frames for frames, _ in prepared.qwen_videos],
-                        do_sample_frames=False,
-                        return_tensors="pt",
-                    )
-                    vision_kwargs.update(
-                        pixel_values_videos=vision["pixel_values_videos"],
-                        video_grid_thw=vision["video_grid_thw"],
-                    )
-                ids, tags = build_minimax_h3_presentation(
-                    self.tokenizer,
-                    prompt=prepared.prompt,
-                    task=prepared.media.task,
-                    condition_labels=prepared.condition_labels,
-                    image_grid_thw=vision_kwargs.get("image_grid_thw"),
-                    video_grid_thw=vision_kwargs.get("video_grid_thw"),
-                    video_timestamps=prepared.video_timestamps,
-                    merge_size=int(self.processor.image_processor.merge_size),
-                )
+                else:
+                    hidden, tags = cached
             except Exception as exc:
                 error = exc
         _broadcast_rank0_exception(error)
-        if rank < self.text_encoder_tp_size:
+        hit = cached is not None
+        if cache is not None and world_size > 1:
+            cache_status = [hit]
+            dist.broadcast_object_list(cache_status, src=0, group=group)
+            hit = cache_status[0]
+        if not hit and rank < self.text_encoder_tp_size:
             ids = self._distribute_encode_inputs(ids, vision_kwargs)
             hidden = self._encode_text_hidden(ids, vision_kwargs)
-        return (
+        result = (
             _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device),
             _broadcast_tensor(tags, dtype=torch.long, device=self.device),
         )
+        if cache is not None and cache_key is not None and not hit:
+            cache.put(cache_key, result)
+        return result
 
     def _distribute_media_inputs(self, media: MiniMaxH3EncoderMediaInput | None) -> MiniMaxH3EncoderMediaInput:
         group, rank, world_size = _dit_cpu_rank_world()

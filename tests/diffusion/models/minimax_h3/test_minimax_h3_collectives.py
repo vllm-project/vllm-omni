@@ -5,13 +5,16 @@ import ast
 import inspect
 import os
 import time
+from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from PIL import Image
 
 from tests.helpers.mark import hardware_test
 
@@ -30,6 +33,11 @@ _OBJECT_COLLECTIVE_NAMES = frozenset(
 
 
 def _collective_worker(rank, rendezvous, backend):
+    from vllm_omni.diffusion.cache.prompt_embed_cache import (
+        install_prompt_embed_cache,
+        new_prompt_embed_cache_stats,
+        track_prompt_embed_cache_stats,
+    )
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
     from vllm_omni.errors import OmniClientError
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -92,7 +100,11 @@ def _collective_worker(rank, rendezvous, backend):
         model.processor = SimpleNamespace(image_processor=SimpleNamespace(merge_size=2))
         model.tokenizer = lambda text, **kwargs: {"input_ids": [1, 2, 3]}
 
+        encoder_calls = 0
+
         def encode_text(ids, kwargs):
+            nonlocal encoder_calls
+            encoder_calls += 1
             assert ids.tolist() == [1, 2, 3]
             assert not kwargs
             hidden = torch.ones(3, 5120, device=device, dtype=torch.bfloat16)
@@ -103,10 +115,23 @@ def _collective_worker(rank, rendezvous, backend):
         sampling = OmniDiffusionSamplingParams(
             height=32, width=32, num_frames=96, extra_args={"task": "t2va", "aspect_ratio": "1:1"}
         )
-        text_conditioning, window_text = model._prepare_local_conditioning({"prompt": "test"}, sampling)
-        assert window_text is None
-        torch.testing.assert_close(text_conditioning.hidden_states, torch.full_like(text_conditioning.hidden_states, 2))
-        assert text_conditioning.visual_condition is None
+        cache = install_prompt_embed_cache(model)
+        assert cache is not None
+        bypass_cache = False
+        model._text_encoder_uses_distributed_layerwise_offload = lambda: bypass_cache
+        for expected in ("misses", "hits", "hits", "bypassed"):
+            bypass_cache = expected == "bypassed"
+            stats = new_prompt_embed_cache_stats()
+            with track_prompt_embed_cache_stats(stats):
+                text_conditioning, window_text = model._prepare_local_conditioning({"prompt": "test"}, sampling)
+            assert window_text is None
+            torch.testing.assert_close(
+                text_conditioning.hidden_states, torch.full_like(text_conditioning.hidden_states, 2)
+            )
+            assert text_conditioning.visual_condition is None
+            assert stats == {name: int(rank == 0 and name == expected) for name in stats}
+        assert encoder_calls == 2
+        assert cache.stats()["size"] == int(rank == 0)
 
         media = (
             MiniMaxH3EncoderMediaInput(
@@ -160,6 +185,33 @@ def _run_collectives(tmp_path, backend):
 @pytest.mark.cpu
 def test_two_rank_conditioning_and_errors_gloo(tmp_path):
     _run_collectives(tmp_path, "gloo")
+
+
+@pytest.mark.cpu
+def test_prompt_embed_cache_key_covers_reference_contents():
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
+
+    image = Image.new("RGB", (32, 32), "red")
+    frames = np.zeros((4, 32, 32, 3), dtype=np.uint8)
+    media = module.MiniMaxH3EncoderMediaInput(
+        task="ref2va", height=32, width=32, num_frames=107, latent_t=32, audio_t=178
+    )
+    prepared = module.PreparedEncoderInputs(
+        prompt="test",
+        media=media,
+        images=[image],
+        qwen_videos=[(frames, {})],
+        video_timestamps=[[1.0]],
+        condition_labels=[("image", 1), ("video", 1)],
+    )
+    key = module.MiniMaxH3Pipeline._prompt_embed_cache_key
+    assert key(prepared) == key(replace(prepared, images=[image.copy()], qwen_videos=[(frames.copy(), {})]))
+    assert key(prepared) != key(replace(prepared, prompt="other"))
+    assert key(prepared) != key(replace(prepared, media=replace(media, task="fl2va")))
+    assert key(prepared) != key(replace(prepared, images=[Image.new("RGB", image.size, "blue")]))
+    assert key(prepared) != key(replace(prepared, qwen_videos=[(np.ones_like(frames), {})]))
+    assert key(prepared) != key(replace(prepared, video_timestamps=[[1.5]]))
+    assert key(prepared) != key(replace(prepared, condition_labels=list(reversed(prepared.condition_labels))))
 
 
 @pytest.mark.cpu

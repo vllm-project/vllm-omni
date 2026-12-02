@@ -184,6 +184,13 @@ when an argument cannot form a cache key. The counts are zero when the cache is
 disabled. If cache activity happened inside a batch and cannot be attributed to
 individual requests, the field is `null`.
 
+For MiniMax H3 video, the cache keys local text encoder outputs by prompt, task,
+and the prepared image and video presentation. Audio condition labels are part
+of that presentation. Reference audio samples go through the codec. Rank 0
+looks up the key and shares the result across ranks. The local encode path
+bypasses the cache when the text encoder uses distributed layerwise offload to
+preserve its phase order.
+
 `attention_schedule` is `null` when no profile was selected. It reports zero-based denoising
 ranges such as `[{"start": 0, "end": 10, "profile": "flash"}]`, including when profiles are
 selected by sigma. The end is exclusive. Gaps use the base backend. Step indices are local to each

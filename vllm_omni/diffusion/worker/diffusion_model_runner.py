@@ -1469,8 +1469,6 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                         if supports_interaction_apply(pipeline):
                             pipe = cast(SupportsInteractionApply, pipeline)
                             if state.pending_chunk_boundary:
-                                # The engine drains control RPCs (and waits for
-                                # playback, when enabled) before this next call.
                                 pipe.apply_interaction_at_chunk_boundary(state)
                                 state.pending_chunk_boundary = False
                             elif state.chunk_index == 0:
