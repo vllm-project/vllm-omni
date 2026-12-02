@@ -18,7 +18,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
 @pytest.mark.parametrize("zero_init", [False, True])
-def test_h3_registers_provider_projection_and_executes_sla(monkeypatch, zero_init):
+@pytest.mark.parametrize("role", ["self", "minimax_h3.dit"])
+def test_h3_registers_provider_projection_and_executes_sla(monkeypatch, zero_init, role):
     class CPUAttention(nn.Module):
         def __init__(self, **options):
             super().__init__()
@@ -47,6 +48,8 @@ def test_h3_registers_provider_projection_and_executes_sla(monkeypatch, zero_ini
         blocks.MiniMaxH3DiTArchConfig(num_attention_heads=2, attention_head_dim=16),
         None,
         prefix="blocks.0.attn",
+        role=role,
+        role_category="self",
     )
     assert attn.sla_module is attn.attention.attention.sla_module
     params = dict(attn.named_parameters())

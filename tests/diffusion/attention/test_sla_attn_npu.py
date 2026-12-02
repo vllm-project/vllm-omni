@@ -194,6 +194,8 @@ def test_h3_loader_and_shared_dispatch_reach_real_sla(monkeypatch, precision):
             blocks.MiniMaxH3DiTArchConfig(num_attention_heads=2, attention_head_dim=128, hidden_size=256),
             None,
             prefix="blocks.0.attn",
+            role="minimax_h3.dit",
+            role_category="self",
         ).to("npu")
     assert attn.attention.attn_backend.get_name() == "SLA_ATTN"
     assert attn.sla_module is attn.attention.attention.sla_module
