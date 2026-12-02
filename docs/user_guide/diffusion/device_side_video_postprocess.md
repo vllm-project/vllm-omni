@@ -143,3 +143,15 @@ Omit `video_mp4_output` to retain the existing defaults, or set both optimizatio
 booleans to `false`. Audio-first muxing, crop, continuation trimming, frame
 counts and output-rank ownership keep their existing contracts. These options
 do not select FFmpeg or segmented encoding backends.
+
+The recorded-frame consumer benchmark runs without loading a VAE:
+
+```bash
+python benchmarks/diffusion/chunked_mp4.py --input recorded-frames.pt \
+  --device cpu --transfer-slots 0 --single-chunk --output consumer.json
+```
+
+The input is a normalized floating BCTHW tensor, or a dictionary containing a
+`prequant` tensor. `--output` writes per-sample MP4s beside the JSON timing and
+checksum record, after the timed region. This benchmark measures consumption
+and encoding; VAE decode, audio and weight offload are outside its scope.

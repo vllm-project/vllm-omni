@@ -29,6 +29,8 @@ def main() -> None:
     parser.add_argument("--single-chunk", action="store_true")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
     if args.iterations <= 0 or args.warmup < 0:
         parser.error("iterations must be positive and warmup non-negative")
     data = torch.load(args.input, map_location="cpu", weights_only=True)
@@ -63,11 +65,18 @@ def main() -> None:
             elapsed = time.perf_counter() - started
             if index >= args.warmup:
                 samples.append(elapsed)
+                files = []
+                if args.output is not None:
+                    for batch, video in enumerate(videos):
+                        path = args.output.with_name(f"{args.output.stem}-{index - args.warmup + 1}-{batch}.mp4")
+                        path.write_bytes(video)
+                        files.append(path.name)
                 results.append(
                     {
                         "seconds": elapsed,
                         "bytes": [len(v) for v in videos],
                         "sha256": [hashlib.sha256(v).hexdigest() for v in videos],
+                        "files": files,
                     }
                 )
         finally:
@@ -83,7 +92,6 @@ def main() -> None:
     rendered = json.dumps(summary, indent=2)
     print(rendered)
     if args.output is not None:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(rendered + "\n")
 
 

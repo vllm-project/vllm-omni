@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import io
+import threading
+
+import av
 import pytest
 import torch
 
@@ -8,6 +12,7 @@ from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.models.minimax_h3.mp4_output import resolve_h3_mp4_output
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_decoder import MiniMaxH3DecoderPipeline
+from vllm_omni.diffusion.utils import media_utils
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -186,3 +191,38 @@ def test_h3_split_finish_aborts_on_failure(monkeypatch, failure):
         pipeline.decode_to_mp4(torch.zeros(1), torch.zeros(1), height=4, width=6)
     assert ("abort", "session") in events
     assert not video.active
+
+
+def test_real_mux_worker_finishes_while_decoder_offload_waits(monkeypatch):
+    offload_started = threading.Event()
+    mux_finished = threading.Event()
+    events: list[tuple[str, str | bool]] = []
+    original_mux = media_utils.mux_av_video_audio_bytes
+
+    def mux_during_offload(frames, **kwargs):
+        assert offload_started.wait(timeout=5)
+        result = original_mux(frames, **kwargs)
+        mux_finished.set()
+        return result
+
+    class WaitingVideo(_Component):
+        def offload_to_cpu(self):
+            offload_started.set()
+            assert mux_finished.wait(timeout=5), "mux worker could not finish during offload"
+            super().offload_to_cpu()
+
+    pipeline = object.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.video_vae = WaitingVideo("video", events)
+    pipeline.audio_vae = _Component("audio", events)
+    pipeline.device = torch.device("cpu")
+    pipeline.od_config = OmniDiffusionConfig(
+        enable_layerwise_offload=True,
+        additional_config={"video_mp4_output": {"finish_overlap": True}},
+    )
+    monkeypatch.setattr(media_utils, "mux_av_video_audio_bytes", mux_during_offload)
+    result = pipeline.decode_to_mp4(torch.zeros(1), torch.zeros(1), height=4, width=6)
+    assert offload_started.is_set() and mux_finished.is_set()
+    assert not pipeline.video_vae.active
+    with av.open(io.BytesIO(result)) as container:
+        assert len(list(container.decode(video=0))) == 2
