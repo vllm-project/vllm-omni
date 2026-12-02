@@ -72,7 +72,7 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `check-boolean-context` | Boolean expressions used as context managers in Python | runs |
 | `check-yaml-duplicate-keys` | Duplicate explicit keys in Buildkite and deploy YAML | runs |
 | `check-removed-serve-flag` | Removed `--stage-configs-path` in `vllm serve` commands in docs, recipes, and examples | runs |
-| `check-buildkite` | `.buildkite/*.yml` against the Buildkite schema | runs |
+| `check-buildkite` | `.buildkite/*.yml` against the Buildkite schema, with rendered CUDA step IDs and explicit dependencies validated | runs |
 
 Related config (not a new hook id): Ruff `TID251` also bans `librosa` and several
 `torch.cuda.*` names; typos is pinned and ignores git-describe hashes (`+g` +
