@@ -5,11 +5,15 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
+import PIL.Image
 import pytest
 import torch
+import yaml
 
+from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.models.abot_world.abot_world_transformer import (
     ABotAttentionCache,
@@ -24,6 +28,7 @@ from vllm_omni.diffusion.models.abot_world.pipeline_abot_world import (
     _ABotRequestInputs,
     _build_shifted_flow_schedule,
     _wan_decode_cache_bytes,
+    get_abot_world_pre_process_func,
 )
 from vllm_omni.diffusion.models.abot_world.taew2_2 import TAEW2Decoder
 from vllm_omni.diffusion.models.interface import SupportsInteractionApply
@@ -660,6 +665,92 @@ def test_unfilled_reference_slots_are_zero_and_masked() -> None:
     assert encoded["ref_latents"][:, 2:].abs().sum() == 0
 
 
+def test_reference_slots_are_positional_so_a_hole_stays_empty() -> None:
+    pipeline = _bare_pipeline(
+        transformer=SimpleNamespace(config=SimpleNamespace(in_channels=4)),
+        vae_scale_factor_spatial=16,
+        device=torch.device("cpu"),
+    )
+    pipeline._encode_first_frame = lambda image, height, width, dtype: torch.ones(1, 4, 1, 32, 32, dtype=dtype)
+
+    encoded = pipeline._encode_references((None, torch.zeros(3, 8, 8), None, torch.zeros(3, 8, 8)), torch.float32)
+
+    assert encoded["ref_mask"].tolist() == [[0.0, 1.0, 0.0, 1.0, 0.0]]
+    assert encoded["ref_latents"][:, 0].abs().sum() == 0
+
+
+def test_pre_process_keeps_a_none_placeholder_in_its_slot() -> None:
+    pre_process = get_abot_world_pre_process_func(SimpleNamespace())
+    image = PIL.Image.new("RGB", (8, 8))
+    request = OmniDiffusionRequest(
+        prompt={"prompt": "p", "multi_modal_data": {"image": image, "reference_images": [None, image]}},
+        sampling_params=OmniDiffusionSamplingParams(),
+        request_id="r",
+    )
+
+    refs = pre_process(request).prompt["multi_modal_data"]["reference_images"]
+
+    assert refs[0] is None and isinstance(refs[1], PIL.Image.Image)
+
+
+def test_iris_deploy_default_makes_an_omitted_num_frames_one_block() -> None:
+    stage = yaml.safe_load(Path(get_deploy_config_path("abot_world_iris_stepwise.yaml")).read_text())["stages"][0]
+    pipeline = _parsing_pipeline(relative=True)
+
+    # The shared default is a single frame, which Iris rejects: it generates whole blocks after the source frame.
+    with pytest.raises(ValueError, match="generated latent frames"):
+        _parse(pipeline, num_frames=OmniDiffusionSamplingParams().num_frames, refs=None)
+    assert _parse(pipeline, num_frames=stage["default_sampling_params"]["num_frames"], refs=None).num_latent_frames == 4
+
+
+@pytest.mark.parametrize(
+    ("script", "live", "expected"),
+    [
+        (None, (("w",), (), ()), (("w",), (), ())),
+        (_SCRIPT, _NO_SESSION, _SCRIPT[0]),
+        (None, _NO_SESSION, None),
+    ],
+)
+def test_source_frame_is_prefilled_once_with_the_first_chunks_actions(script, live, expected) -> None:
+    pipeline = _bare_pipeline(
+        transformer=SimpleNamespace(config=SimpleNamespace(use_relative_rope=True, out_channels=4)),
+        vae_scale_factor_spatial=16,
+        device=torch.device("cpu"),
+    )
+    prefilled: list = []
+    pipeline._prefill_source_frame = lambda state, caches, actions: prefilled.append(actions)
+    pipeline._build_action_tensor = lambda *args: torch.zeros(1)
+    pipeline._ar_text_caches = lambda *args, **kwargs: []
+    pipeline._ar_reference_caches = lambda: []
+    state = _stepwise_state(script=script, live=live)
+    state.chunk_index = 0
+
+    pipeline.prepare_next_chunk(state)
+    state.chunk_index = 1
+    pipeline.prepare_next_chunk(state)
+
+    assert prefilled == [expected]
+
+
+def test_iris_noise_is_the_official_bf16_frame_major_draw() -> None:
+    iris = _bare_pipeline(transformer=SimpleNamespace(config=SimpleNamespace(use_relative_rope=True)))
+    iris.device = torch.device("cpu")
+    shape = (1, 6, 3, 4, 5)
+
+    drawn = iris._draw_noise(shape, torch.Generator().manual_seed(7))
+
+    official = torch.randn((1, 3, 6, 4, 5), generator=torch.Generator().manual_seed(7), dtype=torch.bfloat16)
+    assert drawn.dtype == torch.float32
+    assert torch.equal(drawn, official.permute(0, 2, 1, 3, 4).float())
+
+    v0 = _bare_pipeline(transformer=SimpleNamespace(config=SimpleNamespace(use_relative_rope=False)))
+    v0.device = torch.device("cpu")
+    assert torch.equal(
+        v0._draw_noise(shape, torch.Generator().manual_seed(7)),
+        torch.randn(shape, generator=torch.Generator().manual_seed(7)),
+    )
+
+
 _REF_TOKENS = 2 * 4  # two 4x4-latent reference slots, 2x2 patches
 
 
@@ -759,7 +850,8 @@ def test_stepwise_publishes_reference_kv_beside_text_and_runs_the_first_chunk() 
         _ar_diffusion_kv_state=state,
         _module_offload=False,
     )
-    pipeline._build_action_tensor = lambda *args: None
+    built: list = []
+    pipeline._build_action_tensor = lambda *args: built.append(args[0])
     generator = torch.Generator().manual_seed(0)
     inputs = _ABotRequestInputs(
         prompt="p",
@@ -795,8 +887,11 @@ def test_stepwise_publishes_reference_kv_beside_text_and_runs_the_first_chunk() 
 
     with pytest.raises(RuntimeError, match="before it was populated"):
         pipeline._ar_reference_caches()
+    step.interaction_sessions["camera"] = ABotCameraSession(chunk_actions=(("w",), (), ()))
     with torch.no_grad():
-        pipeline._prefill_source_frame(step, pipeline._ar_text_caches(step.prompt_embeds, invalidate=False))
+        # The first chunk's call prefills the source frame, then prepares the block.
+        pipeline.prepare_next_chunk(step)
+        assert built == [(("w",), (), ()), (("w",),)], "the source frame carries the chunk's first-frame action"
         assert state.is_cross_attention_populated("main", "text")
         published = pipeline._ar_reference_caches()[0]
 
@@ -820,7 +915,6 @@ def test_stepwise_publishes_reference_kv_beside_text_and_runs_the_first_chunk() 
         assert torch.equal(published.key, dense.self_attention[0].key[:, :_REF_TOKENS])
         assert torch.equal(published.value, dense.self_attention[0].value[:, :_REF_TOKENS])
 
-        pipeline.prepare_next_chunk(step)
         assert step.extra["start_frame"] == 1
         for _ in range(step.chunk_num_steps):
             pipeline.step_scheduler(step, pipeline.denoise_step(None, states=[step]))

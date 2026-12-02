@@ -173,7 +173,7 @@ def _validate_latent_tensor(
 class _ABotRequestInputs:
     prompt: str
     image: PIL.Image.Image | torch.Tensor
-    reference_images: tuple[PIL.Image.Image | torch.Tensor, ...] | None
+    reference_images: tuple[PIL.Image.Image | torch.Tensor | None, ...] | None
     camera_action_script: tuple[tuple[tuple[str, ...], ...], ...] | None
     height: int
     width: int
@@ -341,12 +341,15 @@ def get_abot_world_pre_process_func(
             raise ValueError("multi_modal_data.image must be a PIL image, tensor, or file path.")
 
         reference_images = multi_modal_data.get("reference_images")
-        resolved_refs: list[PIL.Image.Image | torch.Tensor] = []
+        resolved_refs: list[PIL.Image.Image | torch.Tensor | None] = []
         if reference_images is not None:
             if not isinstance(reference_images, (list, tuple)):
                 raise ValueError("multi_modal_data.reference_images must be a list.")
             for ref in reference_images:
-                if isinstance(ref, (str, os.PathLike)):
+                if ref is None:
+                    # Slots are positional (head, front, left, right, back); None leaves one empty.
+                    resolved_refs.append(None)
+                elif isinstance(ref, (str, os.PathLike)):
                     resolved_refs.append(_load_source_image(ref))
                 elif isinstance(ref, PIL.Image.Image):
                     resolved_refs.append(_decode_source_image(ref))
@@ -672,7 +675,7 @@ class ABotWorldCausalPipeline(
             raise ValueError("source image pixel count must not exceed 4096 * 4096.")
 
         ref_raw = multi_modal_data.get("reference_images")
-        reference_images: tuple[PIL.Image.Image | torch.Tensor, ...] | None = None
+        reference_images: tuple[PIL.Image.Image | torch.Tensor | None, ...] | None = None
         if ref_raw is not None:
             resolved = []
             for r in ref_raw:
@@ -853,7 +856,7 @@ class ABotWorldCausalPipeline(
         return ((latent - mean) / std).to(dtype=dtype)
 
     def _encode_references(
-        self, references: tuple[PIL.Image.Image | torch.Tensor, ...] | None, dtype: torch.dtype
+        self, references: tuple[PIL.Image.Image | torch.Tensor | None, ...] | None, dtype: torch.dtype
     ) -> dict[str, torch.Tensor]:
         """Encode reference images into ``ref_latents`` [1, slots, C, 1, h, w] and ``ref_mask`` [1, slots].
 
@@ -881,6 +884,18 @@ class ABotWorldCausalPipeline(
             latents.append(self._encode_first_frame(image, size, size, dtype))
             mask[0, slot] = 1
         return {"ref_latents": torch.stack(latents, dim=1), "ref_mask": mask}
+
+    def _draw_noise(self, shape: tuple[int, ...], generator: torch.Generator) -> torch.Tensor:
+        """Draw noise of ``shape`` [B, C, F, H, W].
+
+        Iris draws it as the official stream does, bf16 in [B, F, C, H, W] order, so one seed gives the official
+        values. ABot-World-0 keeps its fp32 draw.
+        """
+        if not self.transformer.config.use_relative_rope:
+            return randn_tensor(shape, generator=generator, device=self.device, dtype=torch.float32)
+        b, c, f, h, w = shape
+        noise = randn_tensor((b, f, c, h, w), generator=generator, device=self.device, dtype=torch.bfloat16)
+        return noise.transpose(1, 2).float().contiguous()
 
     def _build_action_tensor(
         self,
@@ -1078,9 +1093,7 @@ class ABotWorldCausalPipeline(
             x0 = current_latents - sigma * flow_pred.float()
             if step_idx + 1 < len(schedule):
                 next_sigma = schedule[step_idx + 1][1]
-                noise = randn_tensor(
-                    current_latents.shape, generator=generator, device=self.device, dtype=torch.float32
-                )
+                noise = self._draw_noise(current_latents.shape, generator)
                 current_latents = (1.0 - next_sigma) * x0 + next_sigma * noise
             else:
                 current_latents = x0
@@ -1158,15 +1171,19 @@ class ABotWorldCausalPipeline(
             "dtype": dtype,
             "ref_kwargs": self._encode_references(inputs.reference_images, dtype) if relative else {},
         }
-        text_caches = self._ar_text_caches(prompt_embeds, invalidate=False)
-        if relative:
-            self._prefill_source_frame(state, text_caches)
         return state
 
-    def _prefill_source_frame(self, state: StepRequestState, text_caches: list[ABotAttentionCache]) -> None:
+    def _prefill_source_frame(
+        self,
+        state: StepRequestState,
+        text_caches: list[ABotAttentionCache],
+        actions: tuple[tuple[str, ...], ...] | None,
+    ) -> None:
         """Commit the clean source frame with the reference tokens, as request mode does before block one.
 
-        The reference K/V this call computes are published to the session's reference cache for every later call.
+        The source frame carries the first chunk's first-frame action, as the official prefill does, so this runs
+        once that chunk's actions are known. The reference K/V this call computes are published to the session's
+        reference cache for every later call.
         """
         kv_state = self._ar_diffusion_kv_state
         assert kv_state is not None
@@ -1186,7 +1203,9 @@ class ABotWorldCausalPipeline(
             cache=cache,
             start_frame=0,
             update_cache=True,
-            action_condition=self._build_action_tensor(None, 1, inputs.height, inputs.width, state.extra["dtype"]),
+            action_condition=self._build_action_tensor(
+                actions[:1] if actions else None, 1, inputs.height, inputs.width, state.extra["dtype"]
+            ),
             **state.extra["ref_kwargs"],
         )
         kv_state.populate_cross_attention(
@@ -1215,14 +1234,13 @@ class ABotWorldCausalPipeline(
             cast(torch.Tensor, state.prompt_embeds),
             invalidate=False,
         )
+        if relative and state.chunk_index == 0:
+            self._prefill_source_frame(state, state.extra["ar_cross_attention"], actions)
         state.extra["ar_reference"] = self._ar_reference_caches() if relative else None
         latent_h = inputs.height // self.vae_scale_factor_spatial
         latent_w = inputs.width // self.vae_scale_factor_spatial
-        state.latents = randn_tensor(
-            (1, int(self.transformer.config.out_channels), block_frames, latent_h, latent_w),
-            generator=inputs.generator,
-            device=self.device,
-            dtype=torch.float32,
+        state.latents = self._draw_noise(
+            (1, int(self.transformer.config.out_channels), block_frames, latent_h, latent_w), inputs.generator
         )
         state.timesteps = torch.tensor(
             [timestep for timestep, _ in state.extra["schedule"]], device=self.device, dtype=torch.float32
@@ -1283,12 +1301,7 @@ class ABotWorldCausalPipeline(
         x0 = latents - sigma * noise_pred.float()
         if step + 1 < len(schedule):
             next_sigma = schedule[step + 1][1]
-            noise = randn_tensor(
-                latents.shape,
-                generator=state.extra["inputs"].generator,
-                device=self.device,
-                dtype=torch.float32,
-            )
+            noise = self._draw_noise(latents.shape, state.extra["inputs"].generator)
             state.latents = (1.0 - next_sigma) * x0 + next_sigma * noise
         else:
             state.latents = x0
@@ -1437,12 +1450,7 @@ class ABotWorldCausalPipeline(
 
         with self.progress_bar(total=total_steps) as progress_bar:
             for local_start in range(first_block_start, inputs.num_latent_frames, block_frames):
-                noise = randn_tensor(
-                    (1, out_channels, block_frames, latent_h, latent_w),
-                    generator=inputs.generator,
-                    device=self.device,
-                    dtype=torch.float32,
-                )
+                noise = self._draw_noise((1, out_channels, block_frames, latent_h, latent_w), inputs.generator)
                 generated_blocks.append(
                     self._generate_block(
                         noise_latent=noise,

@@ -1224,7 +1224,7 @@ class ABotWorldCausalTransformer3DModel(nn.Module):
             cache.self_attention = [layer_context.to_layer_inputs() for layer_context in cache.self_attention]
             if relative is not None:
                 layer = cache.self_attention[0]
-                positions = torch.arange(int(layer.seq_lens[0]), device=hidden_states.device)
+                positions = torch.arange(forward_context.kv_len, device=hidden_states.device)
                 relative.window_slots = (
                     layer.block_table[0, positions // layer.block_size].long() * layer.block_size
                     + positions % layer.block_size

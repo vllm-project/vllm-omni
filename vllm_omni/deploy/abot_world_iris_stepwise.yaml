@@ -26,6 +26,8 @@ stages:
     streaming_output: true
     default_sampling_params:
       num_inference_steps: 4
+      # One block: the source frame plus 12 frames. The shared sampling default of 1 would be rejected.
+      num_frames: 13
       output_type: pil
       extra_args:
         flow_shift: 5.0
