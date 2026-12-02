@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Fish Speech S2 Pro -- Slow AR model (Stage 0).
 
 Uses vLLM's ``Qwen3Model`` as the transformer backbone.  Adds:
@@ -191,6 +194,10 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
         self._num_codebooks = int(self.text_config.num_codebooks)
 
         self.have_multimodal_outputs = True
+        # MRv2: declare current-step MTP so OmniModelState's MTP handling
+        # picks up the existing talker_mtp hook (Fast AR codebook prediction).
+        self.has_talker_mtp = True
+        self.mtp_output_key = ("codes", "audio")
         self.has_preprocess = True
         self.has_postprocess = True
         self.mtp_hidden_size = int(self.text_config.hidden_size)
@@ -364,6 +371,23 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
         return OmniOutput(text_hidden_states=hidden, multimodal_outputs=mm)
 
     # -------------------- preprocess / postprocess --------------------
+
+    def mtp_frame_valid(self, layer0: torch.Tensor) -> torch.Tensor:
+        """Rows whose CB0 is a codec id rather than EOS/special."""
+        return (layer0 >= 0) & (layer0 < self._codebook_size)
+
+    def create_mtp_output_placeholders(self, input_batch, device):
+        """Allocate the codes/validity tensors MRv2's post_sample fills in.
+
+        Called by the MTP state when the sampler path produced no multimodal
+        outputs (models with only the V1 talker_mtp hook). Returns
+        (codes_tensor, validity_tensor) sized for the batch's token span.
+        """
+        num_tokens = int(input_batch.query_start_loc[-1])
+        return (
+            torch.zeros((num_tokens, self._num_codebooks), dtype=torch.long, device=device),
+            torch.zeros(num_tokens, dtype=torch.bool, device=device),
+        )
 
     def preprocess(
         self,
