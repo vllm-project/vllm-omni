@@ -167,12 +167,11 @@ def test_bf16_pdd_head_fuses_like_fastvideo(step):
 
 
 def test_student_requests_must_keep_the_distilled_sampler():
-    """Requests may not change the step count, guidance, negative prompt or shift of the student."""
+    """Requests may not change the guidance, negative prompt or shift of the student; the step count is ignored."""
     contract = _parse(RELEASED_CONTRACT)
     _check_pan2_request(OmniDiffusionSamplingParams(), {"prompt": "x"}, 32, contract)
-    _check_pan2_request(OmniDiffusionSamplingParams(num_inference_steps=8), {"prompt": "x"}, 32, contract)
+    _check_pan2_request(OmniDiffusionSamplingParams(num_inference_steps=50), {"prompt": "x"}, 32, contract)
     for params, prompt, match in (
-        (OmniDiffusionSamplingParams(num_inference_steps=50), {"prompt": "x"}, "exactly 8"),
         (OmniDiffusionSamplingParams(guidance_scale=2.5, guidance_scale_provided=True), {"prompt": "x"}, "guidance"),
         (OmniDiffusionSamplingParams(), {"prompt": "x", "negative_prompt": "y"}, "negative prompt"),
         (OmniDiffusionSamplingParams(extra_args={"flow_shift": 5.0}), {"prompt": "x"}, "flow shift"),

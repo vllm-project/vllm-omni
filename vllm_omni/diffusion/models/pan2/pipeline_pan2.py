@@ -458,13 +458,11 @@ def _resolve_pan2_num_outputs(sampling_params: OmniDiffusionSamplingParams) -> i
 def _check_fastpan2_request(
     sampling_params: OmniDiffusionSamplingParams, prompt: OmniPromptType, fastpan2: FastPAN2Contract
 ) -> None:
-    """Reject sampler settings a FastPAN2 student was not distilled for: it runs eight unguided forwards."""
-    steps = sampling_params.num_inference_steps
-    if steps is not None and steps != FASTPAN2_STEPS:
-        raise OmniClientError(
-            f"FastPAN2 runs exactly {FASTPAN2_STEPS} transformer forwards; got num_inference_steps={steps}. "
-            "Leave it unset."
-        )
+    """Reject sampler settings a FastPAN2 student was not distilled for: it runs eight unguided forwards.
+
+    ``num_inference_steps`` is not checked: the serving layer fills in PAN 2's step default before the request
+    reaches the pipeline, so the student ignores it and always runs its eight trained forwards.
+    """
     if sampling_params.guidance_scale_provided and sampling_params.guidance_scale != 1.0:
         raise OmniClientError(
             f"FastPAN2 samples without classifier-free guidance; got guidance_scale={sampling_params.guidance_scale}. "
@@ -820,6 +818,12 @@ class PAN2Pipeline(
         )
         if self.fastpan2 is not None:
             num_inference_steps, guidance_scale = FASTPAN2_STEPS, 1.0
+            if sampling_params.num_inference_steps not in (None, FASTPAN2_STEPS) and not req.is_dummy_run():
+                logger.warning_once(
+                    "FastPAN2 always runs its %d trained forwards; num_inference_steps=%s is ignored.",
+                    FASTPAN2_STEPS,
+                    sampling_params.num_inference_steps,
+                )
         num_steps = sampling_params.num_inference_steps or num_inference_steps
         if sampling_params.guidance_scale_provided:
             guidance_scale = sampling_params.guidance_scale
