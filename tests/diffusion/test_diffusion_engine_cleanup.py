@@ -133,6 +133,27 @@ async def test_closing_old_stream_does_not_abort_reused_request(close_before_com
 
 
 @pytest.mark.asyncio
+async def test_stream_close_releases_output_when_worker_cancellation_fails() -> None:
+    engine = _make_engine()
+    engine.main_loop = None
+    request_id = "failed-signal"
+    registry = Mock()
+    registry.cancel.side_effect = RuntimeError("signal unavailable")
+    engine._request_cancellations = registry
+    stream = engine.async_add_req_and_stream_response(_make_request(request_id))
+    engine._put_output(request_id, DiffusionOutput(async_output_id="abandoned"))
+
+    with pytest.raises(RuntimeError, match="signal unavailable"):
+        await stream.aclose()
+
+    engine._process_aborts_queue()
+    state = engine.scheduler.get_request_state(request_id)
+    assert state is not None and state.status == DiffusionRequestStatus.FINISHED_ABORTED
+    engine.executor.drop_output.assert_called_once_with("abandoned")
+    assert not engine._unclaimed_async_outputs
+
+
+@pytest.mark.asyncio
 async def test_delayed_stream_iteration_uses_original_queue() -> None:
     engine = _make_engine()
     request = _make_request("reused")

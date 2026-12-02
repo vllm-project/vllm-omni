@@ -1773,20 +1773,23 @@ class DiffusionEngine:
     def _release_output_stream(
         self, request_id: str, queue: asyncio.Queue[DiffusionOutput], *, abort_unfinished: bool
     ) -> None:
-        with self._cv:
-            if self._out_streams.get(request_id) is queue:
-                self._out_streams.pop(request_id, None)
-                if abort_unfinished and not self._closed:
-                    state = self.scheduler.get_request_state(request_id)
-                    if state is not None and not state.is_finished():
-                        if self._request_cancellations is not None:
-                            self._request_cancellations.cancel([request_id])
-                        self.abort_queue.put(state)
-                        self._cv.notify_all()
-            abandoned_ids = self._unclaimed_async_outputs.pop(queue, set())
-            self._shutdown_output_futures.pop(queue, None)
-        for async_output_id in abandoned_ids:
-            self.executor.drop_output(async_output_id)
+        abandoned_ids: set[str] = set()
+        try:
+            with self._cv:
+                abandoned_ids = self._unclaimed_async_outputs.pop(queue, abandoned_ids)
+                self._shutdown_output_futures.pop(queue, None)
+                if self._out_streams.get(request_id) is queue:
+                    self._out_streams.pop(request_id, None)
+                    if abort_unfinished and not self._closed:
+                        state = self.scheduler.get_request_state(request_id)
+                        if state is not None and not state.is_finished():
+                            self.abort_queue.put(state)
+                            self._cv.notify_all()
+                            if self._request_cancellations is not None:
+                                self._request_cancellations.cancel([request_id])
+        finally:
+            for async_output_id in abandoned_ids:
+                self.executor.drop_output(async_output_id)
 
     def async_add_req_and_stream_response(self, request: OmniDiffusionRequest) -> AsyncGenerator[DiffusionOutput, None]:
         request_id = self.add_request(request)
