@@ -216,6 +216,8 @@ def translate_realtime_command(
         final = payload.get("final", True)
         create_response = payload.get("response_create", payload.get("create_response"))
         is_speech = payload.get("is_speech")
+        if "memory_relevance" in payload or "memory_restore_opening" in payload:
+            raise DuplexCommandError("History retrieval is server-owned", code="bad_event", event_id=event_id)
         return Commit(
             event_id=event_id,
             final=bool(final) if isinstance(final, bool) else True,

@@ -282,3 +282,19 @@ def test_final_exact_chunk_append_reserves_one_unit_not_two(seq):
         return len(prompt["prompt_token_ids"])
 
     assert _budget(seq=seq, final=True) == _budget(seq=seq, final=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["basic", "evidence"])
+async def test_voice_deployment_uses_one_commit_boundary_for_both_windows(monkeypatch, mode):
+    _stub_tokenizer(monkeypatch)
+    monkeypatch.setenv("VLLM_OMNI_MINICPM_DUPLEX_VOICE_RETRIEVER", "server.Provider")
+    config = DuplexSessionConfig(
+        modalities=("text",),
+        extra_body={"sliding_window_mode": mode, **({"evidence_query_retrieval": True} if mode == "evidence" else {})},
+    )
+    runtime = await _plugin().prepare_runtime_config(config, model_config=None)
+    assert runtime["duplex_wait_for_voice_commit"]
+    assert ("duplex_voice_retriever" in runtime) == (mode == "evidence")
+    with pytest.raises(module.MiniCPMO45ClientRuntimeConfigError):
+        _plugin().validate_client_extra_body({"duplex_wait_for_voice_commit": False})

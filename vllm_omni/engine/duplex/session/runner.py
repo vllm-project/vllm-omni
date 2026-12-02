@@ -30,6 +30,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field
 from fractions import Fraction
+from importlib import import_module
 from typing import TYPE_CHECKING, TypeVar, cast
 
 import pybase64 as base64
@@ -1370,6 +1371,8 @@ class DuplexSessionRunner:
         # A clear starts a new turn: drop the detector's speech (and semantic
         # pause) state too, or a later stop would commit the cleared turn.
         self.control.reset_vad()
+        self._voice_input_generation = getattr(self, "_voice_input_generation", 0) + 1
+        self._voice_query_frontend = None
         projector = self.out.projector
         if projector is not None:
             clear_input_buffer(projector)
@@ -1836,7 +1839,13 @@ class DuplexSessionRunner:
                     ack, samples=helpers.pcm_sample_count(audio, fmt), sample_rate_hz=int(sample_rate_hz)
                 )
             try:
-                detected = await self.control.run_turn_detection(event)
+                if has_video and self._server_controls_voice_boundary():
+                    # Joint shared-media audio and frames are indexed as
+                    # history. The independently streamed mic drives VAD.
+                    event["is_speech"] = False
+                    detected = [(event, None)]
+                else:
+                    detected = await self.control.run_turn_detection(event)
             except TurnDetectionAudioError as exc:
                 # Nothing of the append was buffered: refused like audio that
                 # failed to decode (its acknowledgement is ``rejected``).
@@ -1940,6 +1949,8 @@ class DuplexSessionRunner:
             payload["format"] = fmt
             payload["sample_rate_hz"] = sample_rate_hz
             payload["is_speech"] = False
+            if isinstance(event.get("audio_end_ms"), int):
+                payload["audio_end_ms"] = event["audio_end_ms"]
         else:
             payload["audio"] = audio
             payload["format"] = fmt
@@ -2064,6 +2075,7 @@ class DuplexSessionRunner:
                 session.release_input_bytes(-pending_delta)
             if pcm_reservation is not None:
                 pcm_reservation.commit()
+            self._observe_voice_packet(payload)
             # A buffer can retain video while dropping an incomplete float PCM sample.
             if payload["is_speech"] and raw_audio_bytes > 0 and (fmt != "pcm_f32le" or raw_audio_bytes % 4 == 0):
                 session.touch_lease(DuplexLeaseActivity.APPEND)
@@ -2075,6 +2087,7 @@ class DuplexSessionRunner:
             return
         if pcm_reservation.byte_count == 0:
             session.release_input_bytes(raw_audio_bytes)
+        self._observe_voice_packet(payload)
         append_payload = pcm_reservation.payload
         await self._start_append(append_payload, final=False, pcm_reservation=pcm_reservation)
         if allow_emit:
@@ -2107,19 +2120,60 @@ class DuplexSessionRunner:
             return True
         return not tail.cancelled() and tail.exception() is None and tail.result() is not False
 
+    def _observe_voice_packet(self, payload: dict[str, object]) -> None:
+        frontend_path = self._input_clock_runtime_config().get("duplex_voice_query_frontend")
+        audio = payload.get("audio")
+        if not isinstance(frontend_path, str) or not isinstance(audio, str):
+            return
+        if payload.get("video_frames") or payload.get("format") != "pcm_f32le":
+            return
+        frontend = getattr(self, "_voice_query_frontend", None)
+        if frontend is None and not payload.get("is_speech"):
+            return
+        try:
+            if frontend is None:
+                module, _, name = frontend_path.rpartition(".")
+                frontend = self._voice_query_frontend = getattr(import_module(module), name)()
+            frontend.observe(
+                base64.b64decode(audio),
+                payload.get("sample_rate_hz"),
+                prepare=self.model_state.voice_archive_ready,
+            )
+        except Exception:
+            logger.exception("Duplex voice packet preparation failed")
+            self._voice_query_frontend = None
+
+    async def _finish_voice_packets(self) -> dict | None:
+        frontend = getattr(self, "_voice_query_frontend", None)
+        self._voice_query_frontend = None
+        if frontend is None or not self.model_state.voice_archive_ready:
+            return None
+        try:
+            return await frontend.finish()
+        except Exception:
+            logger.exception("Duplex voice packet confirmation failed")
+            return None
+
+    def _server_voice_retrieval(self) -> bool:
+        return bool(self._input_clock_runtime_config().get("duplex_voice_retriever"))
+
+    def _server_controls_voice_boundary(self) -> bool:
+        return bool(self._input_clock_runtime_config().get("duplex_wait_for_voice_commit"))
+
     async def _maybe_commit_vad_turn(self, vad_result: TurnDetectionResult | None) -> None:
         """Commit at the detected boundary, before later audio can enter the buffer."""
         if vad_result is None or not vad_result.should_commit:
             return
         if self._session_auto_responds():
-            # A model-native session decides its own turns; server VAD is there
-            # to hear the user (speech_started / speech_stopped, barge-in), not
-            # to end the turn. Committing at the detector's stop cuts the
-            # utterance short: the model listens on that early final unit, the
-            # trailing silence lands in a second, near-empty turn, and the
-            # client's own commit then has nothing left to answer. The old
-            # translator synthesized this commit for turn-based server VAD only.
-            return
+            if not self._server_controls_voice_boundary():
+                # Ordinary native sessions use VAD for speech and barge-in
+                # events. The model owns their dialogue boundary.
+                return
+            if vad_result.create_response:
+                # The terminal residual can contain speech from a packet
+                # whose VAD state was still active. Its listen hint must end
+                # with the utterance, or it suppresses the committed reply.
+                self.model_state.audio_buffer.clear_force_listen()
         command = Commit(final=True, create_response=vad_result.create_response)
         resolved = resolve_commit(self._require_projector(), command)
         self._emit_events(resolved.events)
@@ -2272,6 +2326,10 @@ class DuplexSessionRunner:
                 unanswered_source_ids = tuple(
                     dict.fromkeys((*unanswered_source_ids, *session.user_source_ids_for_items(item_ids)))
                 )
+        if self._server_voice_retrieval():
+            payload = {**payload, "voice_input_generation": getattr(self, "_voice_input_generation", 0)}
+            if final and (prepared_voice := await self._finish_voice_packets()) is not None:
+                payload["server_voice_query"] = prepared_voice
         attempt = AppendAttempt(
             ctx=self.ctx,
             out=self.out,
@@ -2337,6 +2395,8 @@ class DuplexSessionRunner:
         An input-clocked session never submits silence of its own.
         """
         sample_rate = payload.get("sample_rate_hz")
+        if payload.get("real_audio_samples") == 0:
+            return Fraction(0)
         if not isinstance(sample_rate, int | float) or int(sample_rate) <= 0:
             return Fraction(0)
         model_state = self.model_state
@@ -3478,6 +3538,10 @@ class DuplexSessionRunner:
             else:
                 final_payload = prior_committed
         commit_reservation.commit()
+        if final_payload is None and model_state.speech_since_commit and self._server_controls_voice_boundary():
+            # An exact-second utterance has no buffered tail. Submit a final
+            # model unit to apply the window plan without adding to the query.
+            final_payload = {**self.model.silence_unit_payload(), "real_audio_samples": 0}
         if final_payload is not None:
             model_state.retain_committed_audio(
                 final_payload,

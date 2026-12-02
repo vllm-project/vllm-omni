@@ -70,6 +70,9 @@ def _duplex_row_outputs(request_infos: list[Any]) -> dict[str, Any]:
     # audio follows text on the same resumable scheduler request.
     outputs["duplex_text_input"] = [info.get("text_input") is True for info in duplex_rows]
     outputs["duplex_explicit_reply"] = [info.get("duplex_explicit_reply") is True for info in duplex_rows]
+    ready_rows = [info.get("duplex_voice_archive_ready") for info in duplex_rows]
+    if any(isinstance(ready, bool) for ready in ready_rows):
+        outputs["duplex_voice_archive_ready"] = ready_rows
     prompt_rows = []
     for duplex_info in duplex_rows:
         prompt_token_ids = duplex_info.get("duplex_prompt_token_ids")
@@ -331,6 +334,15 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         talker = getattr(self, "talker", None)
         return getattr(talker, "tts_model", None) if talker is not None else None
 
+    def warmup_duplex_kv_relocation(self, runner: Any) -> None:
+        if self.model_stage != "llm" or not callable(getattr(self, "preprocess_batch_mrv2", None)):
+            return
+        from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import (
+            MiniCPMO45DuplexWorkerHelper,
+        )
+
+        MiniCPMO45DuplexWorkerHelper.warmup_local_prefill_relocation(runner)
+
     def apply_duplex_kv_reanchor(self, runner: Any, scheduler_output: Any = None) -> None:
         """Apply in-place Stage-0 KV reanchor and rotation on worker before model forward."""
         from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import (
@@ -572,6 +584,8 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 return input_ids, embeds, {"duplex": {"prefill_success": False, "reason": str(exc)}}
             result = helper._stage_prefill_embeddings_only(state, audio_waveform, **prefill_kwargs)
         update_result = dict(result)
+        if isinstance(ready := duplex.get("duplex_voice_archive_ready"), bool):
+            update_result["duplex_voice_archive_ready"] = ready
         update_result["duplex_explicit_reply"] = (
             duplex.get("final") is True and payload.get("_native_explicit_reply") is True
         )

@@ -168,6 +168,9 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
         # its JIT monitor (#9069).
         warm_up_moe_prefill_kernels(self)
         register_top_k_top_p_warmup(self)
+        warm_duplex_relocation = getattr(self.model_runner.model, "warmup_duplex_kv_relocation", None)
+        if callable(warm_duplex_relocation):
+            warm_duplex_relocation(self.model_runner)
         return super().compile_or_warm_up_model()
 
     def handle_sleep_task(self, task: OmniSleepTask | dict) -> OmniACK | None:

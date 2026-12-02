@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import base64
 import binascii
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from numpy.typing import NDArray
@@ -22,6 +22,7 @@ class _PcmSpan:
     byte_count: int
     force_listen: bool
     is_speech: bool
+    shared_media: bool = False
 
 
 def _frame_group_bytes(frames: object) -> int:
@@ -190,7 +191,7 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
         self._turn_had_speech = False
 
     def clear_force_listen(self) -> None:
-        self._spans = [_PcmSpan(span.byte_count, False, span.is_speech) for span in self._spans]
+        self._spans = [replace(span, force_listen=False) for span in self._spans]
 
     def has_pending(self) -> bool:
         return bool(self._buffer or self._vision_queue)
@@ -219,13 +220,10 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
             self._spans
             and self._spans[-1].force_listen == span.force_listen
             and self._spans[-1].is_speech == span.is_speech
+            and self._spans[-1].shared_media == span.shared_media
         ):
             previous = self._spans[-1]
-            self._spans[-1] = _PcmSpan(
-                previous.byte_count + span.byte_count,
-                span.force_listen,
-                span.is_speech,
-            )
+            self._spans[-1] = replace(span, byte_count=previous.byte_count + span.byte_count)
             return
         self._spans.append(span)
 
@@ -237,15 +235,11 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
                 raise RuntimeError("MiniCPM-o PCM metadata is shorter than buffered audio")
             span = self._spans.pop(0)
             take = min(remaining, span.byte_count)
-            consumed.append(_PcmSpan(take, span.force_listen, span.is_speech))
+            consumed.append(replace(span, byte_count=take))
             if take < span.byte_count:
                 self._spans.insert(
                     0,
-                    _PcmSpan(
-                        span.byte_count - take,
-                        span.force_listen,
-                        span.is_speech,
-                    ),
+                    replace(span, byte_count=span.byte_count - take),
                 )
             remaining -= take
         return consumed
@@ -314,6 +308,7 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
                 len(raw),
                 bool(payload.get("force_listen", False)),
                 bool(payload.get("is_speech", False)),
+                bool(payload.get("video_frames")),
             )
         )
         frames_in = payload.get("video_frames")
@@ -337,6 +332,7 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
         # A frame group is a complete VISION unit; no synthetic audio is needed.
         if self._vision_queue:
             out = self._vision_queue.pop(0)
+            out["real_audio_samples"] = 0
             frames = out["video_frames"]
             reservation = MiniCPMO45PcmAppendReservation(
                 owner=self,
@@ -381,6 +377,19 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
         out.pop("video_frames", None)
         out["audio"] = base64.b64encode(emit_raw).decode("ascii")
         out["sample_rate_hz"] = sample_rate_hz
+        out["real_audio_samples"] = emit_samples
+        voice_spans = []
+        offset = 0
+        for span in reserved_spans:
+            if span.shared_media:
+                # Only the microphone audio after the last shared-media span
+                # belongs to the utterance at the end of this unit.
+                voice_spans.clear()
+                out["voice_query_reset"] = True
+            else:
+                voice_spans.append((offset // 4, (offset + span.byte_count) // 4, span.is_speech))
+            offset += span.byte_count
+        out["voice_query_spans"] = voice_spans
         # Omni duplex: attach at most one queued frame *group* per emitted
         # model unit (official cadence: one ``frame_list`` per 1 s chunk). The
         # engine budgets scheduler slots for every frame in this payload.
