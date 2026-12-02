@@ -4602,8 +4602,13 @@ async def test_input_identity_survives_speaking_unit_decode_but_not_next_segment
     # The next unit starts a new segment and may clear the identity.
     assert (await deliver({key: cleared}, finished=True))[key] is cleared
 
-    # MRv2 Thinkers keep the identity off the client channel.
-    assert (await deliver(None, pooling={key: later, "latent": torch.ones(16, 8)}, finished=True))[key] is later
+    # A placeholder can arrive before the new unit's actual prefill.
+    await deliver({key: cleared})
+    assert (await deliver(None, pooling={key: later}))[key] is later
+    assert (await deliver({key: identity}, finished=True))[key] is later
+
+    # An empty client-side value can also coincide with a valid MRv2 pooling ID.
+    assert (await deliver({key: cleared}, pooling={key: later}, finished=True))[key] is later
 
 
 @pytest.mark.asyncio

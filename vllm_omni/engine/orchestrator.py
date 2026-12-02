@@ -1267,14 +1267,17 @@ class OrchestratorBase:
                 # Retain only this small identity within the current segment;
                 # never retain activations or inherit it across a boundary.
                 # Batched steps republish every row's current buffer payload,
-                # so the first identity of a segment wins over later ones.
+                # so keep the first nonempty identity of a segment. An empty
+                # tensor can arrive before this row completes its own prefill.
                 # MRv2 Thinkers carry it only in pooling_output.
                 input_key = "meta.duplex_input_item_id_utf8"
                 previous_segment = req_state.streaming.segment(stage_id)
                 input_item_id = None if previous_segment.finished else previous_segment.output_metadata.get(input_key)
                 if input_item_id is None:
                     for channel in (raw_mm, getattr(eco, "pooling_output", None)):
-                        if isinstance(channel, dict) and (input_item_id := channel.get(input_key)) is not None:
+                        candidate = channel.get(input_key) if isinstance(channel, dict) else None
+                        if isinstance(candidate, torch.Tensor) and candidate.numel():
+                            input_item_id = candidate
                             break
                 if input_item_id is not None:
                     output_metadata[input_key] = input_item_id
