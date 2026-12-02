@@ -322,7 +322,7 @@ def resolve_pipeline_config(
     """Resolve a registry key to a concrete pipeline config.
 
     ``revision`` is the model revision ``hf_config`` was loaded at. It is passed
-    to resolvers that declare a ``revision`` keyword, for those that read more
+    to resolvers that accept ``revision`` as a keyword, for those that read more
     files of the checkpoint than its root config.
     """
     if model_type not in OMNI_PIPELINES:
@@ -331,6 +331,10 @@ def resolve_pipeline_config(
     pipeline = OMNI_PIPELINES[model_type]
     if not callable(pipeline):
         return pipeline
-    if "revision" in inspect.signature(pipeline).parameters:
+    parameter = inspect.signature(pipeline).parameters.get("revision")
+    if parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
         return pipeline(hf_config, revision=revision)
     return pipeline(hf_config)

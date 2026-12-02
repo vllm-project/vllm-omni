@@ -236,6 +236,11 @@ class SophonBuffer(PcmAppendBuffer):
         # their result, and an armed or speculative reply for that audio is dropped.
         with self.lock:
             self.utt.clear()
+            # Audio from before the clear may not reach the next turn through the pre-onset ring, the partial frame
+            # or the onset counter either.
+            self.pre.clear()
+            self.rem = np.zeros(0, np.float32)
+            self.voiced_ms = 0.0
             self.speech_ms = 0.0
             self.silence_ms = 0.0
             for r in self.reservations:

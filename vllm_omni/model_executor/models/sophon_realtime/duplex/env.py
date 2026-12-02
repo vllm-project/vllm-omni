@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Find the served Sophon-Realtime directory / port and whether its thinker has a vision tower (no config plumbing
-needed)."""
+"""Find the served Sophon-Realtime directory / address and whether its thinker has a vision tower, from the
+``vllm serve`` command line and its ``--config`` file (no config plumbing needed)."""
 
 import os
 import sys
+
+import yaml
+
+_LOOPBACK_HOSTS = (None, "", "0.0.0.0", "::")
 
 
 def _argv_after(flag):
@@ -17,6 +21,29 @@ def _argv_after(flag):
     return None
 
 
+def _config_file_value(name):
+    """``name`` from the YAML file of ``vllm serve --config``, under its dashed or underscored spelling."""
+    path = _argv_after("--config")
+    if not path:
+        return None
+    try:
+        with open(path) as f:
+            data = yaml.safe_load(f)
+    except (OSError, yaml.YAMLError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    for key in (name, name.replace("-", "_")):
+        if data.get(key) is not None:
+            return str(data[key])
+    return None
+
+
+def serve_arg(name):
+    """A ``vllm serve`` option: the command line wins over the ``--config`` file, as in vLLM."""
+    return _argv_after("--" + name) or _config_file_value(name)
+
+
 def model_dir():
     """SOPHON_MODEL, else the positional model of `vllm serve <model>` (local dir or HF id)."""
     if os.environ.get("SOPHON_MODEL"):
@@ -26,16 +53,25 @@ def model_dir():
         i = a.index("serve")
         if i + 1 < len(a) and not a[i + 1].startswith("-"):
             return a[i + 1]
-    return _argv_after("--model")
+    return serve_arg("model")
 
 
 def port():
-    return os.environ.get("SOPHON_PORT") or _argv_after("--port") or "8000"
+    return os.environ.get("SOPHON_PORT") or serve_arg("port") or "8000"
+
+
+def base_url():
+    """This server's own address: https when it serves TLS, its bound host unless that is a wildcard."""
+    scheme = "https" if serve_arg("ssl-keyfile") else "http"
+    host = serve_arg("host")
+    host = "127.0.0.1" if host in _LOOPBACK_HOSTS else host
+    host = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{host}:{port()}"
 
 
 def api_key():
     """The key `vllm serve` checks (``--api-key``, else ``VLLM_API_KEY``), for calls to this server's own endpoints."""
-    return _argv_after("--api-key") or os.environ.get("VLLM_API_KEY") or None
+    return serve_arg("api-key") or os.environ.get("VLLM_API_KEY") or None
 
 
 def vision():
@@ -50,7 +86,7 @@ def vision():
     try:  # vLLM's hub helper: a local folder is read directly, a repo id from the hub cache (same as the root config)
         from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 
-        cfg = get_hf_file_to_dict("thinker/config.json", d, revision=_argv_after("--revision"))
+        cfg = get_hf_file_to_dict("thinker/config.json", d, revision=serve_arg("revision"))
     except Exception:  # noqa: BLE001
         cfg = None
     if cfg is not None:

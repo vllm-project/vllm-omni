@@ -120,6 +120,38 @@ def test_clear_discards_a_turn_check_started_before_it(plugin):
     assert not buf.check_inflight
 
 
+def _append_pcm(buf, samples):
+    payload = {
+        "format": "pcm_f32le",
+        "sample_rate_hz": 16000,
+        "audio": base64.b64encode(np.asarray(samples, "<f4").tobytes()).decode(),
+    }
+    buf.prepare_append(payload, operation_id="op", chunk_period_ms=100, allow_emit=False)
+
+
+def test_audio_cleared_before_onset_never_reaches_the_next_turn(plugin):
+    """A clear acknowledged before speech onset dropped only the utterance: the 0.6 s pre-onset ring and the partial
+    frame survived and were copied into the next turn when the user started speaking."""
+    _, buf = _session(plugin, "s")
+    _append_pcm(buf, np.full(8000 + 100, 0.004))  # quiet (no onset) 0.5 s plus a partial 20 ms frame
+    buf.clear()
+    _append_pcm(buf, np.full(4800, 0.2))  # 0.3 s of speech: onset after 100 ms
+    assert buf.speech_ms > 0
+    heard = np.frombuffer(bytes(buf.utt), "<f4")
+    assert 0 < heard.size <= 4800
+    assert np.all(heard == np.float32(0.2))
+
+
+def test_onset_count_restarts_after_a_clear(plugin):
+    """Voiced frames counted before a clear made the next turn start after fewer than 100 ms of new speech."""
+    _, buf = _session(plugin, "s")
+    _append_pcm(buf, np.full(960, 0.2))  # 60 ms of speech: below the 100 ms onset
+    buf.clear()
+    _append_pcm(buf, np.concatenate([np.full(640, 0.2), np.zeros(3200, np.float32)]))  # 40 ms, then silence
+    assert buf.speech_ms == 0
+    assert not buf.utt
+
+
 def test_clear_drops_the_speculative_reply(plugin):
     _, buf = _session(plugin, "s")
     dropped = []

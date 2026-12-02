@@ -18,6 +18,7 @@ import asyncio
 import io
 import json
 import os
+import ssl
 import threading
 import time
 import urllib.error
@@ -37,11 +38,18 @@ from vllm_omni.model_executor.models.sophon_realtime.core.turn_question import (
 )
 
 from .env import api_key as _api_key
-from .env import port as _port
+from .env import base_url as _base_url
 
 logger = init_logger(__name__)
 SR = 16000
 _REQUEST_TIMEOUT_S = 10
+
+
+def _unverified_context() -> ssl.SSLContext:
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
 
 
 class TurnChecker(Protocol):
@@ -55,7 +63,9 @@ class LoopbackTurnChecker:
     """Stopgap (#10406 item 4): ask this server's own ``/v1/chat/completions``."""
 
     def __init__(self, base_url: str | None = None, api_key: str | None = None):
-        self.base_url = base_url or "http://127.0.0.1:" + _port()
+        self.base_url = base_url or _base_url()
+        # The loopback call reaches this same server, whose certificate names its public host, not 127.0.0.1.
+        self.ssl_context = _unverified_context() if self.base_url.startswith("https://") else None
         self.api_key = api_key if api_key is not None else _api_key()
         self._model_id: str | None = None
 
@@ -65,7 +75,9 @@ class LoopbackTurnChecker:
 
     def _get(self, path: str, timeout: float):
         return urllib.request.urlopen(
-            urllib.request.Request(self.base_url + path, headers=self.auth_headers()), timeout=timeout
+            urllib.request.Request(self.base_url + path, headers=self.auth_headers()),
+            timeout=timeout,
+            context=self.ssl_context,
         )
 
     def _model(self) -> str:
@@ -109,7 +121,7 @@ class LoopbackTurnChecker:
             data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json", **self.auth_headers()},
         )
-        with urllib.request.urlopen(req, timeout=_REQUEST_TIMEOUT_S) as r:
+        with urllib.request.urlopen(req, timeout=_REQUEST_TIMEOUT_S, context=self.ssl_context) as r:
             j = json.load(r)
         top = {t["token"]: t["logprob"] for t in j["choices"][0]["logprobs"]["content"][0]["top_logprobs"]}
         probs = answer_probabilities(top, order)
@@ -184,7 +196,8 @@ def _ws_connect(url: str, headers: dict[str, str]):
         if "additional_headers" in inspect.signature(websockets.connect).parameters
         else "extra_headers"
     )
-    return websockets.connect(url, max_size=None, **({kw: headers} if headers else {}))
+    tls = {"ssl": _unverified_context()} if url.startswith("wss://") else {}
+    return websockets.connect(url, max_size=None, **({kw: headers} if headers else {}), **tls)
 
 
 def _warm_realtime(base_url: str, headers: dict[str, str] | None = None) -> bool:

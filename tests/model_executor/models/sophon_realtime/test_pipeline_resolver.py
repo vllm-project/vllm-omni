@@ -43,6 +43,8 @@ def hub_cache(tmp_path, monkeypatch):
     cache = tmp_path / "hub"
     monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_CACHE", str(cache))
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    # huggingface_hub reads the variable at import, so the constant is what turns offline mode on.
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", True)
 
     def make(repo_id, talker, thinker, commit="0123456789abcdef0123456789abcdef01234567"):
         repo = cache / ("models--" + repo_id.replace("/", "--"))
@@ -115,16 +117,28 @@ def test_talker_kind_in_the_root_config_wins(tmp_path):
     assert P._talker_kind(_config(tmp_path, talker_kind="qwen3_tts")) == "qwen3_tts"
 
 
-def test_resolvers_without_a_revision_keyword_keep_working():
+def _plain(hf_config):
+    return hf_config
+
+
+def _positional_revision(hf_config, revision="stable", /):
+    return (hf_config, revision)
+
+
+@pytest.mark.parametrize(
+    ("resolver", "expected"),
+    [(_plain, "cfg"), (_positional_revision, ("cfg", "stable"))],
+)
+def test_resolvers_without_a_revision_keyword_keep_working(resolver, expected):
+    """Only a resolver that accepts ``revision`` as a keyword gets it; the one-argument call still works for the
+    rest, including a positional-only ``revision`` that used to get its default."""
     from vllm_omni.config import pipeline_registry as R
 
-    seen = []
-    R.OMNI_PIPELINES["_test_plain"] = lambda hf_config: seen.append(hf_config) or P.SOPHON_REALTIME_TAG_PIPELINE
+    R.OMNI_PIPELINES["_test_plain"] = resolver
     try:
-        assert R.resolve_pipeline_config("_test_plain", None, revision="x") is P.SOPHON_REALTIME_TAG_PIPELINE
+        assert R.resolve_pipeline_config("_test_plain", "cfg", revision="x") == expected
     finally:
         del R.OMNI_PIPELINES["_test_plain"]
-    assert seen == [None]
 
 
 def test_plugin_vision_flag_agrees_with_the_resolver_for_a_repo_id(hub_cache, monkeypatch):
@@ -140,3 +154,23 @@ def test_plugin_vision_flag_agrees_with_the_resolver_for_a_repo_id(hub_cache, mo
     assert env.vision() is False
     monkeypatch.setattr("sys.argv", ["vllm", "serve", REPO, "--omni", "--revision", old])
     assert env.vision() is True
+
+
+def test_plugin_reads_the_serve_config_file(hub_cache, monkeypatch, tmp_path):
+    """Revision, port, host and TLS given in ``vllm serve --config`` reach the vision flag and the turn checker."""
+    from vllm_omni.model_executor.models.sophon_realtime.duplex import env
+
+    monkeypatch.delenv("SOPHON_VISION", raising=False)
+    monkeypatch.delenv("SOPHON_MODEL", raising=False)
+    monkeypatch.delenv("SOPHON_PORT", raising=False)
+    old = hub_cache(REPO, TAG_TALKER, VISION_THINKER, commit="a" * 40)
+    repo = Path(huggingface_hub.constants.HF_HUB_CACHE) / "models--adventists-ai--Sophon-Realtime-4B-Flash"
+    _write(repo / "snapshots" / ("b" * 40), FLASH_TALKER, AUDIO_THINKER)
+    (repo / "refs" / "main").write_text("b" * 40)
+    config = tmp_path / "serve.yaml"
+    config.write_text(f"revision: {old}\nport: 9123\nhost: 10.0.0.5\nssl_keyfile: /etc/key.pem\n")
+    monkeypatch.setattr("sys.argv", ["vllm", "serve", REPO, "--omni", "--config", str(config)])
+    assert env.vision() is True
+    assert env.base_url() == "https://10.0.0.5:9123"
+    monkeypatch.setattr("sys.argv", ["vllm", "serve", REPO, "--omni", "--config", str(config), "--port", "9200"])
+    assert env.base_url() == "https://10.0.0.5:9200"
