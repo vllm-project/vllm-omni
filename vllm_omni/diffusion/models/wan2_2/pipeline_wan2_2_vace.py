@@ -220,8 +220,6 @@ class Wan22VACEPipeline(Wan22Pipeline, SupportImageInput):
                 "Wan22VACEPipeline currently supports only the FULL diffusion stage; "
                 f"role {stage_role.value!r} has no VACE stage adapter."
             )
-        if getattr(od_config, "step_execution", False) or getattr(od_config, "streaming_output", False):
-            raise ValueError("Wan22VACEPipeline does not support step execution or streaming output.")
         # VACE defaults to flow_shift=3.0 for 480p (base WAN T2V uses 5.0 for 720p)
         if od_config.flow_shift is None:
             # Preserve runtime-only config provenance (including compact

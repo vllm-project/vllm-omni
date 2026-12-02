@@ -183,7 +183,6 @@ def test_request_batch_sanitizes_each_request(pipeline):
 def test_wan_explicit_operator_runs_dmd2_request_preparation():
     pipeline = _make_pipeline(WanT2VDMD2Pipeline)
     pipeline.stage_role = DiffusionStageRole.FULL
-    pipeline.initialize_stage_execution(step_execution=False)
     request = _make_request(
         prompt={"prompt": "a cat", "negative_prompt": "blurry"},
         num_inference_steps=40,

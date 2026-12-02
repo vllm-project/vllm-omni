@@ -459,9 +459,9 @@ class Wan22Pipeline(
     supports_request_batch = True
     _stage_dummy_methods = {
         DiffusionStageOperator.DIFFUSE: "_prepare_dummy_denoise_payload",
+        DiffusionStageOperator.DIFFUSE_DECODE: "_prepare_dummy_denoise_payload",
         DiffusionStageOperator.DECODE: "_prepare_dummy_decode_payload",
     }
-    _stage_operator_validators = {DiffusionStageOperator.DECODE: "_validate_decode_batch_options"}
     _dit_modules: ClassVar[list[str]] = ["transformer", "transformer_2"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
@@ -517,8 +517,6 @@ class Wan22Pipeline(
 
         self.boundary_ratio = od_config.boundary_ratio
 
-        # DiffusionStageMixin resolves the role and dispatches execution.
-        # Component loading uses that role; native forward performs E/G/D.
         role = self.stage_role
         load_encoder = role_loads_component(role, "encoder") and bool(self._encoder_modules)
         load_dit = role_loads_component(role, "dit") and bool(self._dit_modules)
@@ -844,7 +842,6 @@ class Wan22Pipeline(
         for req in batch.requests:
             sequence_length = req.sampling_params.max_sequence_length or 512
             prompt = req.prompt if isinstance(req.prompt, dict) else {"prompt": req.prompt}
-            # Per-request payloads are stacked into the batch dim downstream.
             prompt_embeds = DiffusionRequestBatch.get_prompt_field(prompt, "prompt_embeds")
             if not isinstance(prompt_embeds, torch.Tensor):
                 prompt_embeds = torch.zeros(
@@ -898,7 +895,6 @@ class Wan22Pipeline(
             prompt = req.prompt if isinstance(req.prompt, dict) else {"prompt": req.prompt}
             if isinstance(DiffusionRequestBatch.get_prompt_field(prompt, "latents"), torch.Tensor):
                 continue
-            # ``decode_batch`` concatenates per-request BCTHW latents.
             prompt["latents"] = torch.zeros(
                 1,
                 self.vae.config.z_dim,
@@ -930,7 +926,6 @@ class Wan22Pipeline(
         return self.vae.decode(latents / latents_std + latents_mean, return_dict=False)[0]
 
     def decode_batch(self, batch: DiffusionRequestBatch) -> list[DiffusionOutput]:
-        self._validate_decode_batch_options(batch)
         latents_per_request: list[torch.Tensor] = []
         output_types: list[str] = []
         for req in batch.requests:
@@ -943,9 +938,13 @@ class Wan22Pipeline(
                 raise ValueError(f"Wan decode expects 5-D BCTHW latents, got shape {tuple(latents.shape)}.")
             latents_per_request.append(latents)
             output_types.append(getattr(req.sampling_params, "output_type", None) or "np")
+            if resolve_wan_preencode_mp4(req.sampling_params, output_type=output_types[-1]):
+                raise ValueError("preencode_mp4 is not supported by the Wan EGD decode stage yet.")
 
         if not latents_per_request:
             return []
+        if len(set(output_types)) != 1:
+            raise ValueError("Wan decode request batch requires the same output_type for all requests.")
         latent_shape = latents_per_request[0].shape[1:]
         if any(latents.shape[1:] != latent_shape for latents in latents_per_request[1:]):
             raise ValueError("Wan decode request batch requires matching latent CTHW shapes.")
@@ -986,16 +985,6 @@ class Wan22Pipeline(
                 )
             )
         return outputs
-
-    @staticmethod
-    def _validate_decode_batch_options(batch: DiffusionRequestBatch) -> None:
-        """Validate decoder options before a composed G->D operation starts."""
-        output_types = [getattr(req.sampling_params, "output_type", None) or "np" for req in batch.requests]
-        if len(set(output_types)) > 1:
-            raise ValueError("Wan decode request batch requires the same output_type for all requests.")
-        for request, output_type in zip(batch.requests, output_types, strict=True):
-            if resolve_wan_preencode_mp4(request.sampling_params, output_type=output_type):
-                raise ValueError("preencode_mp4 is not supported for the Wan decoder operator yet.")
 
     @staticmethod
     def _denoise_outputs(
@@ -1259,11 +1248,7 @@ class Wan22Pipeline(
             settings.append(current)
         validate_wan_batch_settings(settings, stage="generation")
 
-    def diffuse_batch(self, req: DiffusionRequestBatch) -> list[DiffusionOutput]:
-        """Consume encoded conditioning and produce final latents, without E/D."""
-        self._validate_generation_batch(req, uses_text_encoder=False)
-        if self.expand_timesteps:
-            self._stage_image_condition(req)
+    def _validate_stage_conditioning(self, req: DiffusionRequestBatch) -> None:
         for request in req.requests:
             positive = DiffusionRequestBatch.get_prompt_field(request.prompt, "prompt_embeds")
             negative = DiffusionRequestBatch.get_prompt_field(request.prompt, "negative_prompt_embeds")
@@ -1276,10 +1261,14 @@ class Wan22Pipeline(
             )
             if max(guidance) > 1.0 and negative is None:
                 raise ValueError("Wan generation stage requires 'negative_prompt_embeds' when CFG is enabled.")
-        latents = self._generate_latents(req)
+
+    def diffuse_batch(self, req: DiffusionRequestBatch) -> list[DiffusionOutput]:
+        """Consume encoded conditioning and produce final latents."""
+        self._validate_stage_conditioning(req)
+        latents = self._generate_latents(req, use_stage_conditioning=True)
         return self._denoise_outputs(req, latents, req.sampling_params_list[0].num_outputs_per_prompt or 1)
 
-    def _generate_latents(self, req: DiffusionRequestBatch) -> torch.Tensor:
+    def _generate_latents(self, req: DiffusionRequestBatch, *, use_stage_conditioning: bool = False) -> torch.Tensor:
         """Shared native generation, retaining FULL's encoding and RNG order."""
         sampling_params_list = req.sampling_params_list
         common = sampling_params_list[0]
@@ -1331,10 +1320,7 @@ class Wan22Pipeline(
         num_outputs_per_prompt = common.num_outputs_per_prompt or 1
         attention_kwargs: dict | None = None
 
-        has_image_payload = self.expand_timesteps and any(
-            DiffusionRequestBatch.get_prompt_field(prompt, "wan_conditioning_metadata") is not None
-            for prompt in req.prompts
-        )
+        has_image_payload = self.expand_timesteps and use_stage_conditioning
         stage_condition = self._stage_image_condition(req) if has_image_payload else None
 
         # record guidance for properties
@@ -1436,7 +1422,7 @@ class Wan22Pipeline(
             _t_latent_prep_start = time.perf_counter()
         # G never opens media or invokes a VAE encoder; original controls may
         # remain on the request for handoff/debugging without being consumed.
-        images = [] if has_image_payload else [self._request_image(prompt) for prompt in req.prompts]
+        images = [] if use_stage_conditioning else [self._request_image(prompt) for prompt in req.prompts]
 
         latent_condition = None
         first_frame_mask = None
@@ -1553,7 +1539,17 @@ class Wan22Pipeline(
         return latents
 
     def forward(self, req: DiffusionRequestBatch) -> list[DiffusionOutput]:
-        """Complete E/G/D computation; role selection is owned by run_stage."""
+        """Run the native full pipeline."""
+        return self._generate_and_decode(req)
+
+    def diffuse_decode_batch(self, req: DiffusionRequestBatch) -> list[DiffusionOutput]:
+        """Generate and decode using conditioning from the encoder worker."""
+        self._validate_stage_conditioning(req)
+        return self._generate_and_decode(req, use_stage_conditioning=True)
+
+    def _generate_and_decode(
+        self, req: DiffusionRequestBatch, *, use_stage_conditioning: bool = False
+    ) -> list[DiffusionOutput]:
         common = req.sampling_params_list[0]
         validate_wan_batch_settings(
             [{"output_type": sampling.output_type or "np"} for sampling in req.sampling_params_list],
@@ -1563,7 +1559,7 @@ class Wan22Pipeline(
         preencode_mp4 = resolve_wan_preencode_mp4(common, output_type=output_type)
         preencode_batch_frames = resolve_wan_preencode_batch_frames(common) if preencode_mp4 else 17
         num_outputs_per_prompt = common.num_outputs_per_prompt or 1
-        latents = self._generate_latents(req)
+        latents = self._generate_latents(req, use_stage_conditioning=use_stage_conditioning)
         if DEBUG_PERF:
             _t_decode_start = time.perf_counter()
         media = None

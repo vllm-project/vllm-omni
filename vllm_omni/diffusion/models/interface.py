@@ -202,31 +202,17 @@ def supports_step_execution(pipeline: object) -> bool:
 
 # --- Generic role-based component loading for diffusion disaggregation ---------
 
-# These are the canonical component declarations from SupportsComponentDiscovery;
-# stage roles only select among them and do not maintain a second module list.
-_COMPONENT_MODULE_ATTRIBUTES: dict[str, str] = {
-    "encoder": "_encoder_modules",
-    "dit": "_dit_modules",
-    "vae": "_vae_modules",
+_COMPONENT_STAGES: dict[str, DiffusionStage] = {
+    "encoder": DiffusionStage.ENCODE,
+    "dit": DiffusionStage.DENOISE,
+    "vae": DiffusionStage.DECODE,
 }
-
-_STAGE_COMPONENT_ATTRIBUTES: dict[DiffusionStage, str] = {
-    DiffusionStage.ENCODE: "_encoder_modules",
-    DiffusionStage.DENOISE: "_dit_modules",
-    DiffusionStage.DECODE: "_vae_modules",
-}
-
-
-def stage_component_attributes(role: DiffusionStageRole | str) -> frozenset[str]:
-    """Return ``SupportsComponentDiscovery`` attributes required by a role."""
-    resolved_role = resolve_diffusion_stage_role(role)
-    return frozenset(_STAGE_COMPONENT_ATTRIBUTES[stage] for stage in resolved_role.stages)
 
 
 def stage_component_groups(role: DiffusionStageRole | str) -> frozenset[str]:
     """Return the component groups (``encoder``/``dit``/``vae``) a role loads."""
-    attributes = stage_component_attributes(role)
-    return frozenset(group for group, attribute in _COMPONENT_MODULE_ATTRIBUTES.items() if attribute in attributes)
+    stages = resolve_diffusion_stage_role(role).stages
+    return frozenset(group for group, stage in _COMPONENT_STAGES.items() if stage in stages)
 
 
 def role_loads_component(role: DiffusionStageRole | str, group: Literal["encoder", "dit", "vae"]) -> bool:
@@ -240,7 +226,7 @@ def role_loads_component(role: DiffusionStageRole | str, group: Literal["encoder
         if role_loads_component(role, "vae"):
             self.vae = ...
     """
-    return _COMPONENT_MODULE_ATTRIBUTES[group] in stage_component_attributes(role)
+    return group in stage_component_groups(role)
 
 
 @runtime_checkable
