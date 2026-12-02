@@ -158,7 +158,7 @@ Content-Type: application/json
 | `extra_params` | object | null | Model-specific generation controls. See the model sections for supported fields. |
 | `stream` | bool | false | When true, stream OpenAI `speech.audio.*` SSE events (requires `response_format="pcm"` or `"wav"`). For raw PCM/WAV byte streaming, set `stream_format="audio"`. |
 | `stream_format` | string | null | Streaming output format. `"audio"` streams raw audio bytes as they are decoded; `"sse"` streams OpenAI `speech.audio.*` Server-Sent Events (and optional `speech.metrics`). If omitted, `stream=true` selects SSE and `stream=false` remains non-streaming. See [Response Format](#response-format). |
-| `return_stage_metrics` | bool | false | When true, emit a `speech.metrics` SSE event with per-stage performance data. Requires SSE (`stream=true` or `stream_format="sse"`). Invalid with `stream_format="audio"` or a non-streaming request. This is a first-class JSON field on `POST /v1/audio/speech`, not chat `extra_body`. |
+| `return_stage_metrics` | bool | false | When true, emit a `speech.metrics` SSE event with per-stage performance data. Requires SSE (`stream=true` or `stream_format="sse"`). Invalid with `stream_format="audio"` or a non-streaming request. This is a first-class JSON field on `POST /v1/audio/speech`, not chat `extra_body`. Diffusion TTS (OmniVoice) ignores it and returns one `audio/*` body instead of SSE. |
 | `cache_salt` | string | null | Caller-supplied prefix-cache salt namespace. Composed with the server-derived conditioning identity (adapter-computed or the derived default), so callers narrow sharing (tenants, sessions) without dropping voice/input isolation. |
 
 For Step-Audio2, `max_new_tokens` overrides the first (Thinker) stage's token
@@ -374,6 +374,10 @@ curl -N http://localhost:8091/v1/audio/speech \
         "return_stage_metrics": true
     }'
 ```
+
+Diffusion TTS does not emit these events: `return_stage_metrics=true` still
+returns HTTP 200 with one audio body. Other streaming requests to diffusion
+models return HTTP 400.
 
 The `usage` object on `speech.audio.done` is the same shape returned per item by the
 [batch endpoint](#batch-speech-generation):

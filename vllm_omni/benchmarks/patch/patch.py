@@ -4457,7 +4457,6 @@ async def benchmark(
     metrics: Any
     actual_output_lens: list[int] | int
     if task_type == TaskType.GENERATION:
-        have_stage = _outputs_have_stage_metrics(outputs)
         metrics, actual_output_lens = calculate_metrics(
             input_requests=input_requests,
             outputs=outputs,
@@ -4470,7 +4469,7 @@ async def benchmark(
             max_concurrency=max_concurrency,
             request_rate=request_rate,
             benchmark_duration=benchmark_duration,
-            print_stage=_PRINT_STAGE and have_stage,
+            print_stage=_PRINT_STAGE,
             backend=endpoint_type,
             duplex_metric_aggregation=_DUPLEX_METRIC_AGGREGATION,
         )

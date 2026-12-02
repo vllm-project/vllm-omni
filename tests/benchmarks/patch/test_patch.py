@@ -16,13 +16,14 @@ from types import SimpleNamespace
 import pytest
 from pytest_mock import MockerFixture
 from vllm.benchmarks.lib.endpoint_request_func import RequestFuncInput
+from vllm.benchmarks.serve import TaskType
 
 from vllm_omni.benchmarks.data_modules.seed_tts_dataset import (
     SeedTTSSampleRequest,
     SeedTTSTextSampleRequest,
     SeedTTSTurn,
 )
-from vllm_omni.benchmarks.metrics.metrics import _build_stage_metrics_from_outputs
+from vllm_omni.benchmarks.metrics.metrics import _build_stage_metrics_from_outputs, calculate_metrics
 from vllm_omni.benchmarks.patch import patch
 from vllm_omni.benchmarks.patch.patch import (
     DIFFUSION_TTS_STAGE_OMITTED_MSG,
@@ -40,6 +41,7 @@ from vllm_omni.benchmarks.patch.patch import (
     _iter_image_reference_inputs,
     _iter_video_reference_inputs,
     _omni_request_timeout_s,
+    _outputs_have_stage_metrics,
     _print_diffusion_stage_omitted,
     _should_print_diffusion_stage_omitted,
     async_request_openai_audio_speech,
@@ -1640,6 +1642,43 @@ async def test_speech_sse_delta_without_done_is_not_success(mocker: MockerFixtur
     assert output.success is False
     assert "speech.audio.done" in output.error
     assert output.audio_frames == 2400
+
+
+def test_print_stage_reports_duplex_response_snapshots(capsys):
+    """Duplex snapshots live in stage_metrics_by_response, not stage_metrics."""
+    output = MixRequestFuncOutput(success=True)
+    output.prompt_len = 4
+    output.latency = 1.0
+    output.stage_metrics_by_response = {
+        "resp-1": {
+            "0": {
+                "stage_name": "thinker",
+                "final_output_type": "text",
+                "output_unit_type": "token",
+                "num_tokens_out": 8,
+            }
+        }
+    }
+
+    assert _outputs_have_stage_metrics([output]) is False
+
+    calculate_metrics(
+        input_requests=[],
+        outputs=[output],
+        dur_s=1.0,
+        tokenizer=None,
+        selected_percentiles=[50.0],
+        goodput_config_dict={},
+        task_type=TaskType.GENERATION,
+        selected_percentile_metrics=["e2el"],
+        max_concurrency=None,
+        request_rate=float("inf"),
+        benchmark_duration=1.0,
+        print_stage=True,
+    )
+    shown = capsys.readouterr().out
+    assert "Stage Benchmark Result" in shown
+    assert "thinker" in shown
 
 
 def test_should_print_diffusion_stage_omitted_only_for_audio_body_fallback():
