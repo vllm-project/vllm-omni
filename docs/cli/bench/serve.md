@@ -455,12 +455,13 @@ judged, and `mean_all_success` must be finite in `[0, 1]`. The shared
 soundtrack 66-ID accuracy-config floors remain available for other callers that
 set `duplex_eval_accuracy_config`.
 
-Each session decodes its media in a
-worker thread after acquiring a concurrency slot, and releases the decoded input
-when the request finishes. `--max-concurrency` therefore bounds the number of
-decoded clips held in memory; the reference audio is encoded once and shared.
-Preparation is excluded from individual session latency, but any preparation
-stalls are included in the total benchmark duration and throughput.
+For measured requests, `--max-concurrency N` allows up to N live sessions.
+The client prepares media in worker threads and admits up to N + 1 clips
+across preparation and serving. This lets it prepare the next clip while N
+sessions are streaming. Each completed request releases its decoded input.
+The client encodes the reference audio once and shares it across requests.
+The batch duration includes media preparation and the wait for a session slot.
+Individual session latency starts after admission.
 `--omni-request-timeout-s` bounds each complete session after preparation (default
 900 seconds). Readiness and warmups replay complete
 sessions but do not contribute metrics or judge artifacts; the example disables
