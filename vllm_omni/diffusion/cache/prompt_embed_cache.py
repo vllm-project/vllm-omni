@@ -329,7 +329,6 @@ def _wrap_encode_prompt(pipeline: Any, *, max_size: int, enabled: bool, tag: str
         cache.put(key, out)
         return out
 
-    cached_encode_prompt.__wrapped__ = encode_fn  # type: ignore[attr-defined]
     # Use object.__setattr__ to bypass diffusers ModelMixin attribute checks.
     try:
         pipeline.encode_prompt = cached_encode_prompt  # type: ignore[assignment]

@@ -17,7 +17,7 @@ from dataclasses import fields, replace
 from functools import partial
 from itertools import groupby
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, TypeVar
 
 import numpy as np
 import torch
@@ -241,6 +241,7 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.worker.utils import StepRequestState
 
 logger = init_logger(__name__)
+_Rank0Result = TypeVar("_Rank0Result")
 
 # A PDD adapter's fused heads are held per adapter ID, while a stack is cached
 # under a composed ID without its sources; and no stacked output has been checked.
@@ -651,8 +652,8 @@ def _dit_cpu_rank_world() -> tuple[Any, int, int]:
     return group, dist.get_rank(group), dist.get_world_size(group)
 
 
-def _broadcast_rank0_exception(exc: Exception | None) -> None:
-    """Synchronize a rank-0-only exception across every DiT rank.
+def _broadcast_rank0_result(result: _Rank0Result, exc: Exception | None) -> _Rank0Result:
+    """Share rank-0 metadata or raise its exception on every DiT rank.
 
     H3 reference-video preparation runs only on rank 0; the other DiT ranks
     return ``None`` without touching disk. When rank 0 raises inside that
@@ -666,25 +667,20 @@ def _broadcast_rank0_exception(exc: Exception | None) -> None:
     if world_size == 1:
         if exc is not None:
             raise exc
-        return
-    if rank == 0:
-        if exc is None:
-            payload: list[Any] = [None]
-        else:
-            payload = [
-                {
-                    "type": type(exc).__name__,
-                    "message": str(exc),
-                    "status_code": getattr(exc, "status_code", None),
-                    "error_type": getattr(exc, "error_type", None),
-                }
-            ]
-    else:
-        payload = [None]
+        return result
+    info = None
+    if rank == 0 and exc is not None:
+        info = {
+            "type": type(exc).__name__,
+            "message": str(exc),
+            "status_code": getattr(exc, "status_code", None),
+            "error_type": getattr(exc, "error_type", None),
+        }
+    payload = [(result, info)]
     dist.broadcast_object_list(payload, src=0, group=group)
-    info = payload[0]
+    result, info = payload[0]
     if info is None:
-        return
+        return result
     if rank == 0:
         assert exc is not None
         raise exc
@@ -3306,7 +3302,7 @@ class MiniMaxH3Pipeline(
         )
 
     def encode_prompt(self, prepared: PreparedEncoderInputs | None) -> tuple[torch.Tensor, torch.Tensor]:
-        group, rank, world_size = _dit_cpu_rank_world()
+        _, rank, _ = _dit_cpu_rank_world()
         cache = self._prompt_embed_cache
         if cache is not None and not cache.enabled:
             cache = None
@@ -3356,12 +3352,7 @@ class MiniMaxH3Pipeline(
                     hidden, tags = cached
             except Exception as exc:
                 error = exc
-        _broadcast_rank0_exception(error)
-        hit = cached is not None
-        if cache is not None and world_size > 1:
-            cache_status = [hit]
-            dist.broadcast_object_list(cache_status, src=0, group=group)
-            hit = cache_status[0]
+        hit = _broadcast_rank0_result(cached is not None, error)
         if not hit and rank < self.text_encoder_tp_size:
             ids = self._distribute_encode_inputs(ids, vision_kwargs)
             hidden = self._encode_text_hidden(ids, vision_kwargs)
@@ -3600,7 +3591,7 @@ class MiniMaxH3Pipeline(
         Returns initial conditioning and optional request-owned window embeddings.
         Invalid continuation prompts are broadcast before any encoder collective.
         """
-        group, rank, world_size = _dit_cpu_rank_world()
+        _, rank, _ = _dit_cpu_rank_world()
         prompts = (sampling.extra_args or {}).get("continuation_prompts")
         prepared = text_conditioning = None
         initial_noise_params = None
@@ -3750,19 +3741,16 @@ class MiniMaxH3Pipeline(
                         }
             except Exception as exc:
                 error = exc
-        _broadcast_rank0_exception(error)
-        header = [
-            (
-                text_conditioning is not None,
-                initial_noise_params,
-                visual_noise_params,
-                base_encode_needed,
-                text_only_windows,
-            )
-        ]
-        if world_size > 1:
-            dist.broadcast_object_list(header, src=0, group=group)
-        reuse_text, initial_noise_params, visual_noise_params, base_encode_needed, text_only_windows = header[0]
+        header = (
+            text_conditioning is not None,
+            initial_noise_params,
+            visual_noise_params,
+            base_encode_needed,
+            text_only_windows,
+        )
+        reuse_text, initial_noise_params, visual_noise_params, base_encode_needed, text_only_windows = (
+            _broadcast_rank0_result(header, error)
+        )
         executor = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="minimax_h3_initial_noise")
             if initial_noise_params is not None
