@@ -56,7 +56,8 @@ class VSA2Geometry:
     and ``live_windows`` which windows hold a token. ``slot_tokens`` lists, for every slot of every tile in the
     tile's own ``(t, h, w)`` raster order, the video token there, or ``T * H * W`` where the latent's edge leaves the
     slot empty; ``window_sources`` maps each window to itself when live and to its tile's first window (always live)
-    otherwise.
+    otherwise. ``window_counts``, ``dead_windows`` and ``rows`` (prefix then video rows) are kept here so the
+    per-layer call does no host synchronization.
     """
 
     prefix_blocks: int
@@ -68,6 +69,9 @@ class VSA2Geometry:
     live_windows: torch.Tensor
     slot_tokens: torch.Tensor
     window_sources: torch.Tensor
+    window_counts: torch.Tensor
+    dead_windows: torch.Tensor
+    rows: torch.Tensor
 
     @property
     def blocks(self) -> int:
@@ -111,7 +115,8 @@ def vsa2_geometry(
     rank[order] = torch.arange(tile.numel(), device=device) - starts[tile[order]]
     video_rows = (prefix_blocks + tile) * VSA2_BLOCK_ROWS + rank
     video_windows = tile * VSA2_WINDOWS_PER_TILE + window
-    live_windows = torch.bincount(video_windows, minlength=video_blocks * VSA2_WINDOWS_PER_TILE) > 0
+    window_counts = torch.bincount(video_windows, minlength=video_blocks * VSA2_WINDOWS_PER_TILE)
+    live_windows = window_counts > 0
     slot_tokens = torch.full((video_blocks * VSA2_BLOCK_ROWS,), tile.numel(), dtype=torch.long, device=device)
     slot_tokens[tile * VSA2_BLOCK_ROWS + slot] = torch.arange(tile.numel(), device=device)
     window_sources = torch.arange(live_windows.numel(), device=device)
@@ -122,16 +127,20 @@ def vsa2_geometry(
     full, remainder = divmod(prefix_len, VSA2_BLOCK_ROWS)
     prefix_sizes = torch.tensor([VSA2_BLOCK_ROWS] * full + ([remainder] if remainder else []), device=device)
     block_sizes = torch.cat([prefix_sizes.to(video_sizes.dtype), video_sizes]).to(torch.int32)
+    prefix_rows = torch.arange(prefix_len, device=device)
     return VSA2Geometry(
         prefix_blocks=prefix_blocks,
         video_blocks=video_blocks,
         block_sizes=block_sizes,
-        prefix_rows=torch.arange(prefix_len, device=device),
+        prefix_rows=prefix_rows,
         video_rows=video_rows,
         video_windows=video_windows,
         live_windows=live_windows,
         slot_tokens=slot_tokens,
         window_sources=window_sources,
+        window_counts=window_counts.clamp(min=1),
+        dead_windows=(~live_windows).nonzero().flatten(),
+        rows=torch.cat([prefix_rows, video_rows]),
     )
 
 
@@ -146,8 +155,7 @@ def _window_means(x: torch.Tensor, geometry: VSA2Geometry) -> torch.Tensor:
     (bt, bh, bw), (rt, rh, rw) = VSA2_TILE, VSA2_WINDOW
     slots = slots.view(batch, geometry.video_blocks, bt // rt, rt, bh // rh, rh, bw // rw, rw, heads, head_dim)
     sums = slots.sum(dim=(3, 5, 7), dtype=torch.float32).reshape(batch, -1, heads, head_dim)
-    counts = torch.bincount(geometry.video_windows, minlength=sums.shape[1]).clamp(min=1)
-    return (sums / counts[None, :, None, None]).permute(0, 2, 1, 3)
+    return (sums / geometry.window_counts[None, :, None, None]).permute(0, 2, 1, 3)
 
 
 @torch.no_grad()
@@ -162,7 +170,6 @@ def vsa2_router_scores(
     num_tiles = geometry.video_blocks
     window_queries = window_queries.reshape(batch * heads, num_windows, head_dim)
     window_keys_t = window_keys.reshape(batch * heads, num_windows, head_dim).transpose(1, 2)
-    dead_windows = (~geometry.live_windows).nonzero().flatten()
     query_live = geometry.live_windows.to(torch.float32)
 
     scores = torch.empty(batch * heads, num_tiles, num_tiles, device=query_video.device, dtype=torch.float32)
@@ -172,7 +179,7 @@ def vsa2_router_scores(
         rows = slice(start * per_tile, stop * per_tile)
         probs = torch.bmm(window_queries[:, rows], window_keys_t, out_dtype=torch.float32)
         probs.sub_(probs.amax(dim=-1, keepdim=True)).exp_()
-        probs.index_fill_(-1, dead_windows, 0.0)
+        probs.index_fill_(-1, geometry.dead_windows, 0.0)
         key_tiles = probs.view(batch * heads, -1, num_tiles, per_tile).sum(dim=-1)
         key_tiles.mul_((query_live[rows] / key_tiles.sum(dim=-1))[..., None])
         scores[:, start:stop] = key_tiles.view(batch * heads, stop - start, per_tile, num_tiles).sum(dim=2)
@@ -229,9 +236,8 @@ def vsa2_attention(
         )
     geometry = vsa2_geometry(int(query_prefix.shape[1]), tuple(video_grid), first_time_tile, query_video.device)
     total_rows = geometry.blocks * VSA2_BLOCK_ROWS
-    rows = torch.cat([geometry.prefix_rows, geometry.video_rows])
     tiled = [
-        _tile(torch.cat([prefix, video], dim=1), rows, total_rows)
+        _tile(torch.cat([prefix, video], dim=1), geometry.rows, total_rows)
         for prefix, video in ((query_prefix, query_video), (key_prefix, key_video), (value_prefix, value_video))
     ]
     query, key, value = tiled
@@ -262,4 +268,4 @@ def vsa2_attention(
     video_blocks = geometry.video_rows // VSA2_BLOCK_ROWS
 
     video_out = fine[:, geometry.video_rows].float() + gate_video.float() * coarse[:, video_blocks]
-    return video_out.to(query_video.dtype), fine[:, geometry.prefix_rows]
+    return video_out.to(query_video.dtype), fine[:, : query_prefix.shape[1]]

@@ -531,6 +531,8 @@ def _check_fastpan2_deployment(od_config: OmniDiffusionConfig, transformer: PAN2
             "FastPAN2 was distilled for VSA2 sparse attention at 90% sparsity; any other backend would run it as dense "
             "attention. Serve it with --diffusion-attention-backend FASTVIDEO_VSA."
         )
+    if any(block.attn.attn.attention.precision != "bf16" for block in transformer.transformer_blocks):
+        raise ValueError("FastPAN2's VSA2 attention runs in bf16; serve it without the FASTVIDEO_VSA sage precision.")
 
 
 class PAN2Pipeline(

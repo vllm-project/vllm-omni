@@ -75,9 +75,11 @@ def test_fastpan2_generates_requested_video(omni_runner: OmniRunner, task: str):
     assert video.std() > 5
 
 
-# Keep this test last: a rejected request stops the offline engine that the module's tests share.
 @hardware_test(res={"cuda": "B200"}, num_cards=1)
 def test_fastpan2_rejects_guidance(omni_runner: OmniRunner):
-    """The student samples without CFG, so a guidance scale is refused before dispatch."""
+    """The student samples without CFG, so a guidance scale is refused before dispatch.
+
+    It stays the module's last test: a rejected request stops the offline engine the module's tests share.
+    """
     with pytest.raises(OmniClientError, match="without classifier-free guidance"):
         _generate(omni_runner, None, guidance_scale=2.5)
