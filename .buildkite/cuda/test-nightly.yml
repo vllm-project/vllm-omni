@@ -603,6 +603,13 @@ steps:
         commands:
           - pytest -sv tests/diffusion/quantization -m 'full_model and cuda and H100 and B200 and cards_1' --run-level "full_model"
 
+      - label: ":full_moon: Diffusion · Cosmos3 NVFP4 QKV · Single B200"
+        source_file_dependencies: diffusion_quantization
+        mirror_hardwares: b200_1
+        timeout_in_minutes: 30
+        commands:
+          - pytest -sv tests/diffusion/quantization/test_cosmos3_mixed_precision_tp.py::test_nvfp4_qkv_requantize_native_and_a16 -m 'full_model and cuda and B200 and cards_1' --run-level full_model
+
       - label: ":full_moon: Diffusion · MiniMax H3 FP8 Quality Test with H100 · 2-GPU"
         source_file_dependencies: diffusion_minimax_h3_function
         timeout_in_minutes: 60

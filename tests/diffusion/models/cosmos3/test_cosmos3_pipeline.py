@@ -983,14 +983,17 @@ def stub_real_pipeline_init(monkeypatch: pytest.MonkeyPatch):
     class _StubAutoTokenizer:
         @classmethod
         def from_pretrained(cls, *args, **kwargs):
-            return SimpleNamespace()
+            return SimpleNamespace(revision=kwargs.get("revision"))
 
     class _StubDiffusersVAE:
+        revision: str | None
         config = SimpleNamespace(scale_factor_temporal=4, scale_factor_spatial=8)
 
         @classmethod
         def from_pretrained(cls, *args, **kwargs):
-            return cls()
+            vae = cls()
+            vae.revision = kwargs.get("revision")
+            return vae
 
         def to(self, _device):
             return self
@@ -1073,6 +1076,19 @@ def test_pipeline_init_skips_tokenizer_when_sound_disabled(stub_real_pipeline_in
     assert pipeline.transformer.sound_gen is False
     assert not hasattr(pipeline.transformer, "audio_proj_in")
     assert not hasattr(pipeline.transformer, "audio_proj_out")
+
+
+def test_pipeline_init_uses_same_revision_for_components(stub_real_pipeline_init) -> None:
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import Cosmos3OmniDiffusersPipeline
+
+    od_config = _make_od_config(sound_gen=False)
+    od_config.revision = "video-checkpoint"
+    pipeline = Cosmos3OmniDiffusersPipeline(od_config=od_config)
+
+    assert stub_real_pipeline_init.load_config_calls[0]["kwargs"]["revision"] == od_config.revision
+    assert pipeline.tokenizer.revision == od_config.revision
+    assert pipeline.vae.revision == od_config.revision
+    assert pipeline.weights_sources[0].revision == od_config.revision
 
 
 def test_pipeline_init_uses_flow_unipc_with_cosmos3_defaults(stub_real_pipeline_init) -> None:
