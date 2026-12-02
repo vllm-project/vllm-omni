@@ -14,6 +14,7 @@ import asyncio
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
@@ -210,6 +211,38 @@ class InlineStageDiffusionClient(StageClientBase):
                 raise EngineDeadError(f"Stage-{self.stage_id} inline diffusion engine is dead")
             return None
 
+    async def get_dit_load_async(self) -> tuple[int, int, list[str], list[str]] | None:
+        """Return ``(num_waiting, num_running, waiting_ids, running_ids)``.
+
+        the Orchestrator polls each DiT replica's queue depth +
+        request-id sets every loop tick and feeds them to the shared
+        :class:`DitLoadState`, which the AR scheduler's DTPS component reads to
+        decide whether the DiT stage is idle (feed t2i/it2i) or busy (let i2t
+        interleave). The ids let the AR scheduler de-duplicate its blind
+        in-flight set (requests that finished AR but haven't surfaced in a DiT
+        poll yet).
+        """
+        try:
+            engine = getattr(self, "_engine", None)
+            if engine is None:
+                return (0, 0, [], [])
+            scheduler = getattr(engine, "scheduler", None)
+            if scheduler is None:
+                return (0, 0, [], [])
+            waiting = len(getattr(scheduler, "_waiting", ()) or ())
+            running = len(getattr(scheduler, "_running", ()) or ())
+            waiting_ids = list(getattr(scheduler, "_waiting", ()) or [])
+            running_ids = list(getattr(scheduler, "_running", ()) or [])
+            return (int(waiting), int(running), waiting_ids, running_ids)
+        except Exception:
+            logger.debug(
+                "[InlineStageDiffusionClient] get_dit_load_async failed on stage-%s rep-%s",
+                self.stage_id,
+                self.replica_id,
+                exc_info=True,
+            )
+            return None
+
     async def abort_requests_async(self, request_ids: list[str]) -> None:
         for rid in request_ids:
             # Keep the consumer alive until the engine emits its terminal
@@ -244,7 +277,7 @@ class InlineStageDiffusionClient(StageClientBase):
     ) -> Any:
         # Playback only updates condition-protected host state. A worker RPC
         # may occupy the single executor thread for a whole GPU chunk.
-        if method in ("update_streaming_playback", "release_streaming_output"):
+        if method in ("update_streaming_playback", "track_streaming_interaction", "release_streaming_output"):
             return getattr(self._engine, method)(*args, **(kwargs or {}))
 
         loop = asyncio.get_running_loop()
@@ -256,9 +289,7 @@ class InlineStageDiffusionClient(StageClientBase):
                 profile_prefix = f"stage_{self.stage_id}_rep_{self.replica_id}_diffusion_{int(time.time())}"
             return await loop.run_in_executor(
                 self._executor,
-                self._engine.profile,
-                is_start,
-                profile_prefix,
+                partial(self._engine.profile, is_start, profile_prefix, **(kwargs or {})),
             )
 
         kwargs = kwargs or {}

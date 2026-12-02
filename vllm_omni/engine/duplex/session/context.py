@@ -32,7 +32,9 @@ if TYPE_CHECKING:
     )
     from vllm_omni.engine.duplex.plugin import DuplexModelPlugin, DuplexModelSessionState
     from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
+    from vllm_omni.engine.duplex.session.history_calibration import HistoryCalibration
     from vllm_omni.engine.duplex.session.manager import DuplexSessionManager
+    from vllm_omni.engine.duplex.session.tool_calls import ToolCallLedger
     from vllm_omni.metrics.stats import StageRequestStats
 
 _OffloadT = TypeVar("_OffloadT")
@@ -58,17 +60,34 @@ class DuplexRunState:
     runtime_closed: bool = False
     #: Request id of the resumable data-plane stream currently bound to the session.
     stream_request_id: str | None = None
+    #: Suppress output until the ordered resident interruption reaches Stage 0.
+    pending_interruptions: int = 0
+    #: Late downstream output from these model turns must not reopen a reply.
+    interrupted_through_turn: tuple[int, int] | None = None
+    #: Model-confirmed (epoch, turn) allowed to continue past incomplete PCM.
+    partial_input_continuation_turn: tuple[int, int] | None = None
     #: Plugin signaled that the next user commit may start while the current
     #: assistant audio is still draining. Cleared on barge-in/cancel, or when
-    #: the next ephemeral turn begins. Orthogonal to barge-in (which aborts).
+    #: the next ephemeral turn begins. Orthogonal to barge-in (which cancels the reply).
     concurrent_turn_requests_released: bool = False
+    #: The plugin wants the next silence append issued immediately instead of on
+    #: the 80 ms pacing clock (for example while a model decodes a tool call).
+    fast_path_active: bool = False
+    #: Invalidate queued fast appends and dropping across session updates.
+    fast_path_config_generation: int | None = None
+    #: Client frames dropped because the model was on the fast path.
+    fast_path_dropped_frames: int = 0
+
+    @property
+    def interruption_pending(self) -> bool:
+        return self.pending_interruptions > 0
 
 
 class RunnerServices(Protocol):
     """The only things a component may ask the runner for.
 
-    Deliberately two methods. A component that needs more than task scheduling
-    from the runner is reaching for orchestration that belongs in the runner.
+    Scheduling and terminal bookkeeping stay in the runner; components do not
+    acquire their own delivery queue or call-lifecycle authority.
     """
 
     def spawn(self, coro: Awaitable[None], *, name: str) -> None:
@@ -77,6 +96,10 @@ class RunnerServices(Protocol):
 
     async def offload(self, fn: Callable[..., _OffloadT], *args: object, **kwargs: object) -> _OffloadT:
         """Run a blocking call off the orchestrator loop."""
+        ...
+
+    def finalize_tool_call(self, call_id: str) -> bool:
+        """Finalize terminal plugin bookkeeping before acknowledging a result."""
         ...
 
 
@@ -96,6 +119,11 @@ class DuplexSessionContext:
     tasks: DuplexSessionTasks
     run: DuplexRunState
     services: RunnerServices
+    #: Admission authority for ``function_call_output`` items (see
+    #: ``session.tool_calls``): the calls this session exposed and their one
+    #: terminal state each.
+    tool_calls: ToolCallLedger
+    history_calibration: HistoryCalibration | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -142,7 +170,8 @@ class DuplexSessionTasks:
         return task is not None and task in self.runner_cancelled
 
     def has_response_bound_append_tasks(self) -> bool:
-        return any(meta.response_bound for meta in self.append_tasks.values())
+        # A finished task can remain tracked until its done callback runs.
+        return any(meta.response_bound and not task.done() for task, meta in self.append_tasks.items())
 
     async def cancel_append_tasks(self, timeout_s: float = 0.25, *, response_bound_only: bool = False) -> bool:
         """Cancel the tracked appends; the caller owns their responses from here on.

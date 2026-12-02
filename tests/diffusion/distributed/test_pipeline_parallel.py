@@ -32,9 +32,9 @@ from vllm_omni.diffusion.distributed.parallel_state import (
 from vllm_omni.diffusion.distributed.pipeline_parallel import AsyncLatents, PipelineParallelMixin
 from vllm_omni.platforms import current_omni_platform
 
-_L4_TWO_GPU = hardware_marks(res={"cuda": ["L4", "B200"]}, num_cards=2)
-_L4_THREE_GPU = hardware_marks(res={"cuda": ["L4", "B200"]}, num_cards=3)
-_L4_FOUR_GPU = hardware_marks(res={"cuda": ["L4", "B200"]}, num_cards=4)
+_TWO_GPU = hardware_marks(res={"cuda": ["L4", "B200"], "rocm": "MI325"}, num_cards=2)
+_THREE_GPU = hardware_marks(res={"cuda": ["L4", "B200"], "rocm": "MI325"}, num_cards=3)
+_FOUR_GPU = hardware_marks(res={"cuda": ["L4", "B200"], "rocm": "MI325"}, num_cards=4)
 
 DeviceKind = Literal["cpu", "cuda"]
 _UNIT_MARKS = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -170,6 +170,66 @@ class MockPipelineParallel(PipelineParallelMixin, CFGParallelMixin):
         if not pp_group.is_last_rank:
             return IntermediateTensors({"hidden_states": x})
         return x
+
+
+@pytest.mark.core_model
+@pytest.mark.diffusion
+@pytest.mark.cpu
+def test_pp_predict_noise_sets_transformer_do_true_cfg(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PP>1 path sets ``transformer.do_true_cfg`` before each ``predict_noise`` call."""
+
+    class _StubPPGroup:
+        is_first_rank = True
+        is_last_rank = True
+
+        def irecv_tensor_dict(self):
+            raise AssertionError("unexpected recv in stub last rank")
+
+        def isend_tensor_dict(self, *args, **kwargs):
+            return []
+
+    class _FlagTransformer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen_at_predict: list[bool | None] = []
+
+    class _MiniPPPipeline(PipelineParallelMixin, CFGParallelMixin):
+        def __init__(self) -> None:
+            self.transformer = _FlagTransformer()
+
+        def predict_noise(self, **kwargs) -> torch.Tensor:
+            self.transformer.seen_at_predict.append(getattr(self.transformer, "do_true_cfg", None))
+            return torch.ones(2, 4)
+
+    monkeypatch.setattr(pp_module, "get_pipeline_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(pp_module, "get_pp_group", lambda: _StubPPGroup())
+    monkeypatch.setattr(pp_module, "get_classifier_free_guidance_world_size", lambda: 1)
+
+    pipeline = _MiniPPPipeline()
+    positive_kwargs = {"x": torch.zeros(2, 4)}
+    negative_kwargs = {"x": torch.ones(2, 4)}
+
+    with torch.inference_mode():
+        pipeline.predict_noise_maybe_with_cfg(
+            do_true_cfg=True,
+            true_cfg_scale=4.0,
+            positive_kwargs=positive_kwargs,
+            negative_kwargs=negative_kwargs,
+            cfg_normalize=False,
+        )
+        assert pipeline.transformer.seen_at_predict == [True, True]
+        assert pipeline.transformer.do_true_cfg is True
+
+        pipeline.predict_noise_maybe_with_cfg(
+            do_true_cfg=False,
+            true_cfg_scale=1.0,
+            positive_kwargs=positive_kwargs,
+            negative_kwargs=None,
+            cfg_normalize=False,
+        )
+
+    assert pipeline.transformer.seen_at_predict[-1] is False
+    assert pipeline.transformer.do_true_cfg is False
 
 
 # ---------------------------------------------------------------------------
@@ -551,7 +611,7 @@ def test_isend_irecv_tensor_dict(pp_size: int):
 @pytest.mark.full_model
 @pytest.mark.diffusion
 @pytest.mark.parallel
-@pytest.mark.parametrize("pp_size", [pytest.param(2, marks=_L4_TWO_GPU)])
+@pytest.mark.parametrize("pp_size", [pytest.param(2, marks=_TWO_GPU)])
 def test_isend_irecv_tensor_dict_parity(pp_size: int):
     """Nightly: isend/irecv on real multi-GPU NCCL."""
     _run_isend_irecv(pp_size, device_kind="cuda", init_method=get_file_store_init_method())
@@ -721,7 +781,7 @@ _GPU_PREDICT_NOISE_CASES = [
         100,
         1e-5,
         1e-5,
-        marks=_L4_TWO_GPU,
+        marks=_TWO_GPU,
         id="pp2-no_cfg-float32",
     ),
     pytest.param(
@@ -733,7 +793,7 @@ _GPU_PREDICT_NOISE_CASES = [
         100,
         1e-2,
         1e-2,
-        marks=_L4_TWO_GPU,
+        marks=_TWO_GPU,
         id="pp2-no_cfg-bfloat16",
     ),
     pytest.param(
@@ -745,7 +805,7 @@ _GPU_PREDICT_NOISE_CASES = [
         100,
         1e-2,
         1e-2,
-        marks=_L4_TWO_GPU,
+        marks=_TWO_GPU,
         id="pp2-seq_cfg-bfloat16",
     ),
     pytest.param(
@@ -757,7 +817,7 @@ _GPU_PREDICT_NOISE_CASES = [
         100,
         1e-2,
         1e-2,
-        marks=_L4_FOUR_GPU,
+        marks=_FOUR_GPU,
         id="pp2-cfg2-bfloat16",
     ),
     pytest.param(
@@ -769,7 +829,7 @@ _GPU_PREDICT_NOISE_CASES = [
         100,
         1e-2,
         1e-2,
-        marks=_L4_THREE_GPU,
+        marks=_THREE_GPU,
         id="pp3-no_cfg-bfloat16",
     ),
 ]
@@ -976,8 +1036,8 @@ def test_scheduler_step(pp_size, cfg_size, do_true_cfg, input_seed):
 @pytest.mark.parametrize(
     "pp_size, cfg_size, do_true_cfg, input_seed",
     [
-        pytest.param(2, 1, False, 300, marks=_L4_TWO_GPU, id="pp2-no_cfg"),
-        pytest.param(2, 2, True, 600, marks=_L4_FOUR_GPU, id="pp2-cfg2-true_cfg"),
+        pytest.param(2, 1, False, 300, marks=_TWO_GPU, id="pp2-no_cfg"),
+        pytest.param(2, 2, True, 600, marks=_FOUR_GPU, id="pp2-cfg2-true_cfg"),
     ],
 )
 def test_scheduler_step_parity(pp_size, cfg_size, do_true_cfg, input_seed):
