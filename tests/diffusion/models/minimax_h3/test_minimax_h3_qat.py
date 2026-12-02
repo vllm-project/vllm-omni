@@ -282,7 +282,6 @@ def _merged_checkpoint(tmp_path, *, config=None, release=None):
     root = tmp_path / "merged" / "transformer"
     root.mkdir(parents=True)
     (root / "config.json").write_text(json.dumps(config or {}))
-    # Only metadata resolution is under test; no weight loader reads this file.
     (root / "model.safetensors").touch()
     if release is None:
         release = {

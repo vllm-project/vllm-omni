@@ -902,6 +902,12 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
         od_config.model_loaded["text_encoder"] = load_text_encoder
         od_config.model_loaded["vae_encoder"] = load_text_encoder
     pipeline_cls = CustomPipeline if custom_transformer else pipeline_module.MiniMaxH3Pipeline
+    if expected_dits == 2 and load_text_encoder is False:
+        serialized_partition = "FL2VA" if trust_remote_code else "Ref2VA"
+        metadata = {"quantization_config": {"quant_method": "mxfp4", "is_checkpoint_mxfp4_serialized": True}}
+        (tmp_path / serialized_partition / "transformer" / "config.json").write_text(json.dumps(metadata))
+    else:
+        serialized_partition = None
     pipeline = pipeline_cls(od_config=od_config)
     expect_encoder = load_text_encoder is not False
 
@@ -916,6 +922,12 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
         assert pipeline.default_video_shift == 10 and pipeline.default_audio_shift == 2
     assert len(created["dit"]) == expected_dits
     assert all(kwargs["diffusers_weights"] is False for _, kwargs in created["dit"])
+    for partition_name, (_, kwargs) in zip(source_partitions, created["dit"], strict=True):
+        quant_config = kwargs["quant_config"]
+        if partition_name == serialized_partition:
+            assert quant_config.is_checkpoint_mxfp4_serialized
+        else:
+            assert quant_config is None
     component_path = tmp_path / component_partition
     assert created["video_vae"] == [str(component_path / "video_vae")]
     assert created["audio_vae"] == [str(component_path / "audio_vae")]

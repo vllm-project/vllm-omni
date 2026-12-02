@@ -44,6 +44,9 @@ script may emit a complete BF16 transformer without FP4 values or scales.
 Such an artifact can use the existing load-time MXFP4 method once its runtime
 quantization rules match training. It must not be mislabeled as serialized MX.
 Alternatively, an exporter can produce the serialized storage contract below.
+In combined mode each DiT reads quantization metadata from its own transformer
+configuration. An explicit runtime quantization request is checked against each
+partition's checkpoint metadata.
 Runtime LoRA is rejected for that serialized path, including dynamically
 loaded adapters, to avoid applying an adapter to already quantized weights.
 

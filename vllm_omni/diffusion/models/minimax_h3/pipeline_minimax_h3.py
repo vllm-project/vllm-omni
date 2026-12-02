@@ -807,9 +807,10 @@ class MiniMaxH3Pipeline(
     ) -> tuple[LoRAModel, PEFTHelper] | None:
         if getattr(self, "_transformer_checkpoint", None) is not None:
             raise OmniClientError("transformer_checkpoint contains merged adapters; remove runtime LoRA options")
-        if getattr(getattr(self, "transformer", None), "_serialized_mxfp4", False):
+        transformers = (getattr(self, "transformer", None), getattr(self, "transformers_ref", None))
+        if any(getattr(transformer, "_serialized_mxfp4", False) for transformer in transformers):
             raise OmniClientError("MiniMax-H3 serialized MXFP4 requires LoRA to be merged before quantization export")
-        if getattr(getattr(self, "transformer", None), "_fake_mxfp4", False):
+        if any(getattr(transformer, "_fake_mxfp4", False) for transformer in transformers):
             raise OmniClientError("MiniMax-H3 fake quantization requires LoRA to be merged before loading")
         # A cache eviction may be followed by a different adapter reusing the
         # same client-supplied ID. Every real load replaces the classification.
@@ -1292,7 +1293,11 @@ class MiniMaxH3Pipeline(
         if partition != expected_partition:
             raise ValueError(f"invalid MiniMax-H3 {expected_partition} partition at {model_path}")
 
-        from .qat import resolve_h3_transformer_checkpoint, resolve_h3_transformer_quant_config
+        from .qat import (
+            read_transformer_quant_metadata,
+            resolve_h3_transformer_checkpoint,
+            resolve_h3_transformer_quant_config,
+        )
 
         tf_config = od_config.tf_model_config
         self._transformer_checkpoint = resolve_h3_transformer_checkpoint(
@@ -1378,20 +1383,21 @@ class MiniMaxH3Pipeline(
                 )
             )
             self._dit_modules.append("transformers_ref")
-        transformer_quant_config = _resolve_component_quant_config(
-            od_config.quantization_config,
-            "transformer",
-        )
-        transformer_config_path = transformer_path / "config.json"
-        transformer_disk_config = (
-            json.loads(transformer_config_path.read_text()) if transformer_config_path.is_file() else {}
-        )
+        requested_quant_config = _resolve_component_quant_config(od_config.quantization_config, "transformer")
         transformer_quant_config = resolve_h3_transformer_quant_config(
-            transformer_quant_config,
-            transformer_disk_config.get("quantization_config"),
+            requested_quant_config,
+            read_transformer_quant_metadata(transformer_path),
             diffusers_weights=modular,
             runtime_lora=bool(od_config.lora_path),
         )
+        ref_quant_config = None
+        if ref2va_model_path is not None:
+            ref_quant_config = resolve_h3_transformer_quant_config(
+                requested_quant_config,
+                read_transformer_quant_metadata(ref2va_model_path / "transformer"),
+                diffusers_weights=modular,
+                runtime_lora=bool(od_config.lora_path),
+            )
         from vllm_omni.quantization.fp8_config import SerializedPerChannelFp8Config
 
         if isinstance(transformer_quant_config, SerializedPerChannelFp8Config):
@@ -1450,8 +1456,11 @@ class MiniMaxH3Pipeline(
         if ref2va_model_path is not None:
             self.transformers_ref = MiniMaxH3DiTModel(
                 od_config,
-                quant_config=transformer_quant_config,
+                quant_config=ref_quant_config,
                 diffusers_weights=modular,
+            )
+            self.transformers_ref._fake_mxfp4 = (
+                ref_quant_config is not None and ref_quant_config.get_name() == "mxfp4_fake"
             )
 
         self._vdn = VDNCheckpoint.from_od_config(od_config, self.transformer)
@@ -1499,7 +1508,7 @@ class MiniMaxH3Pipeline(
                 "minimax_h3_ref_adaln_cache_path",
                 "ref2va",
                 None,
-                eligible=transformer_quant_config is None and not modular,
+                eligible=ref_quant_config is None and not modular,
             )
 
         if self.load_text_encoder:

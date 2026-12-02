@@ -1246,8 +1246,6 @@ class MiniMaxH3DiTModel(nn.Module):
             else:
                 weight_loader(param, loaded_weight)
             loaded.add(name)
-        # Serialized MXFP4 uses native names; Diffusers RoPE reconstruction
-        # below does not contribute parameters to this completeness check.
         if getattr(self, "_serialized_mxfp4", False):
             required_mx = {
                 name for name, param in self.named_parameters() if not getattr(param, "is_checkpoint_optional", False)

@@ -97,8 +97,6 @@ def test_h3_mxfp4_linears_and_sla_match_representable_reference(
         )
     )
     arch = blocks.MiniMaxH3DiTArchConfig(num_attention_heads=2, attention_head_dim=128, hidden_size=256)
-    # No constructor or projection doubles: these are real vLLM parallel
-    # linears, their real weight loaders and their real NPU quant methods.
     with set_current_diffusion_config(od_config), set_default_torch_dtype(torch.bfloat16), torch.device("npu"):
         attention = blocks.MiniMaxH3Attention(arch, config, prefix="blocks.0.attn")
     model = MiniMaxH3DiTModel.__new__(MiniMaxH3DiTModel)
@@ -110,8 +108,6 @@ def test_h3_mxfp4_linears_and_sla_match_representable_reference(
     model._serialized_mxfp4 = serialized
 
     values = {}
-    # Native rows: [head0 Q,K,V, head1 Q,K,V]. All powers of two are
-    # representable in both tested MX algorithms, so no QAT recipe is assumed.
     qkv = torch.tensor([1, 2, 4, 8, 16, 32], dtype=torch.float32).repeat_interleave(128)[:, None] / 64
     qkv = qkv.expand(768, 256).to(torch.bfloat16)
     for name, param in model.named_parameters():
@@ -132,15 +128,12 @@ def test_h3_mxfp4_linears_and_sla_match_representable_reference(
     for linear in (attention.qkv_proj, attention.out_proj):
         assert isinstance(linear.quant_method, MXFP4FakeLinearMethod if fake else NPUMxfp4LinearMethod)
         linear.quant_method.process_weights_after_loading(linear)
-        # torch-npu exposes FP4 as a kernel dtype enum; storage is packed
-        # bytes, rather than a torch.dtype with one element per value.
         if fake:
             assert linear.weight.dtype == torch.bfloat16
         else:
             assert linear.weight.dtype in (torch.uint8, torch.int8)
             assert linear.weight.numel() * 2 == linear.output_size_per_partition * linear.input_size_per_partition
             assert linear.weight_scale.numel() > 0
-    # MindIE-SD owns the projection dtype (its linear branch may use FP32).
     assert attention.sla_module.proj_l.weight.is_floating_point()
     assert isinstance(attention.sla_module.proj_l, nn.Linear)
 
@@ -159,8 +152,6 @@ def test_h3_mxfp4_linears_and_sla_match_representable_reference(
     assert calls == ([] if fake else [(torch_npu.float4_e2m1fn_x2, torch_npu.float4_e2m1fn_x2)] * 2)
     assert output.shape == x.shape and output.dtype == torch.bfloat16
     assert torch.isfinite(output).all()
-    # With constant rows, every selected KV block has identical V. V for
-    # the two heads is 1/4 and 2; output projection gives 128*(1/4+2)/64=4.5.
     torch.testing.assert_close(
         output[:1280].cpu(), torch.full((1280, 256), 4.5, dtype=torch.bfloat16), atol=0.04, rtol=0
     )
@@ -283,8 +274,6 @@ def test_native_c7_fp8_sla_nonconstant_reference(h3_npu_parallel, monkeypatch, r
     length, total = 1313, 1408
     x = (torch.randn(total, 256, generator=generator) * 0.3).to(torch.bfloat16)
     x[length:] = 256
-    # Independently permute native head-interleaved rows and execute floating
-    # QDQ GEMM. The reference does not call either quantized projection.
     qkv_weight = values["blocks.0.attn.qkv_proj.weight"].reshape(2, 3, 128, 256)
     qkv_weight = qkv_weight.permute(1, 0, 2, 3).reshape(768, 256)
     projected = torch.nn.functional.linear(c7_qdq(x[:length]), c7_qdq(qkv_weight))

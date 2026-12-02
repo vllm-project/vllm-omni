@@ -19,7 +19,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
 def _scalar_reference(row):
-    # Independent scalar oracle: frexp for exponent; exhaustive codebook search.
     maximum = max(abs(value) for value in row)
     scale = 2.0 ** max(-127, min(127, math.frexp(maximum)[1] - 3)) if maximum else 2.0**-127
     levels = [0, 0.5, 1, 1.5, 2, 3, 4, 6]
@@ -100,7 +99,6 @@ def test_weight_and_activation_both_participate_in_floating_gemm():
     parameter = layer.weight
     method.process_weights_after_loading(layer)
     assert layer.weight is parameter
-    # Both 0.7 values round to 0.5; 6*6 + 31*.5*.5 + .25 = 44.
     output = method.apply(layer, x, torch.tensor([0.25, 0.25]))
     torch.testing.assert_close(output, torch.full((2, 3, 2), 44.0), atol=0, rtol=0)
     assert layer.weight.is_floating_point()
@@ -108,8 +106,6 @@ def test_weight_and_activation_both_participate_in_floating_gemm():
 
 
 def _c7_scalar_reference(row):
-    # Independent finite FP32 oracle: choose the nearest code with ties away
-    # from zero, rather than repeating the delivered private-exponent formula.
     maximum = max(abs(value) for value in row)
     exponent = max(-127, min(127, math.ceil(math.log2(max(maximum, 1.17e-38) / 7))))
     scale = 2.0**exponent
@@ -139,8 +135,6 @@ def test_c7_preserves_delivered_bf16_intermediate_rounding():
     x[0, :2] = torch.tensor([6, 0.2490234375])
     actual = fake_quantize_mxfp4(x, "mxfp4_c7")
     promoted = fake_quantize_mxfp4(x.float(), "mxfp4_c7").bfloat16()
-    # BF16 rounds 0.498046875 + 0.5 to 1 before floor. Promoting to FP32
-    # silently changes the supplied recipe and rounds this element to zero.
     assert actual.dtype == x.dtype
     assert actual[0, 1] == 0.5
     assert promoted[0, 1] == 0
@@ -184,7 +178,6 @@ def test_c7_config_routes_weight_and_activation_to_delivered_recipe():
     parameter = layer.weight
     method.process_weights_after_loading(layer)
     output = method.apply(layer, x)
-    # Both weight and activation .25 become .5; reference RNE gives 36.
     torch.testing.assert_close(output, torch.tensor([[36.25]], dtype=torch.bfloat16), atol=0, rtol=0)
     assert layer.weight is parameter and set(layer.state_dict()) == {"weight"}
     assert config.get_quant_method(nn.Linear(32, 1), "blocks.0.attn.sla_module.proj_l") is None

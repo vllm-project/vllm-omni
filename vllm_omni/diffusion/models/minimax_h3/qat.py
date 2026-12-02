@@ -87,6 +87,17 @@ def is_serialized_mxfp4(config: "QuantizationConfig | None") -> bool:
     )
 
 
+def read_transformer_quant_metadata(transformer_path: Path) -> dict[str, Any] | str | None:
+    """Read runtime quantization metadata from the partition's transformer config."""
+    config_path = transformer_path / "config.json"
+    if not config_path.is_file():
+        return None
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise ValueError(f"Expected a JSON object in MiniMax-H3 transformer config: {config_path}")
+    return config.get("quantization_config")
+
+
 def resolve_h3_transformer_quant_config(
     config: "QuantizationConfig | None",
     disk_config: dict[str, Any] | str | None,
@@ -137,8 +148,6 @@ def resolve_h3_transformer_quant_config(
         disk_config.get("quant_scheme") == "mxfp4_c7" or disk_config.get("use_torch_fake_quant")
     ):
         if config is None:
-            # A fake-quant training config does not serialize low-bit weights.
-            # Keep a merged BF16 baseline dense unless quantization is requested.
             return None
         raise ValueError(
             "MiniMax-H3 training fake-quant metadata is not a runtime MXFP4 contract; "

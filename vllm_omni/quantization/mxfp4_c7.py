@@ -39,7 +39,6 @@ def pack_mxfp4_c7(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         stop = min(start + chunk_rows, flat.shape[0])
         values = flat[start:stop]
         elements, exponent = c7_elements_and_exponents(values)
-        # E2M1 magnitude codes 0..7 encode 0,.5,1,1.5,2,3,4,6.
         magnitude = elements.abs()
         codes = torch.zeros_like(elements, dtype=torch.uint8)
         for code, level in enumerate((0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0), 1):
