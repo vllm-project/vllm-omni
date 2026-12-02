@@ -139,7 +139,7 @@ def timed_startup(name):
                     end_s=ended,
                     elapsed_s=ended - started,
                     outcome=outcome,
-                    host="Huawei",
+                    host=socket.gethostname(),
                     included_in_closed_loop=False,
                 )
                 fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)

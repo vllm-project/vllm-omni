@@ -80,3 +80,25 @@ def test_timing_context_is_restored_when_trace_emission_fails(monkeypatch):
     with pytest.raises(OSError, match="unwritable trace"):
         Pipeline().forward()
     assert timing._CURRENT.get() is None
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_startup_trace_records_worker_hostname(monkeypatch, tmp_path, fails):
+    path = tmp_path / "startup.jsonl"
+    monkeypatch.setenv("COSMOS3_WORKER_STARTUP_TIMELINE", str(path))
+    monkeypatch.setattr(timing.socket, "gethostname", lambda: "worker-unit-02")
+
+    @timing.timed_startup("initialize")
+    def initialize():
+        if fails:
+            raise RuntimeError("startup failed")
+        return 7
+
+    if fails:
+        with pytest.raises(RuntimeError, match="startup failed"):
+            initialize()
+    else:
+        assert initialize() == 7
+    row = json.loads(path.read_text())
+    assert row["host"] == "worker-unit-02"
+    assert row["outcome"] == ("RuntimeError" if fails else "complete")

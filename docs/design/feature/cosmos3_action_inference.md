@@ -33,3 +33,14 @@ The native sampler uses `moh_sample_actions_v2`; v1 values do not establish
 this completed-device timing contract. Native sampler wall timing synchronizes the worker device before its start and
 end timestamps. Input transfer and output conversion remain outside the interval.
 Legacy action requests retain support for the diffusion pipeline profiler.
+
+When `return_video` is true (the default), completed-prefix requests run the full
+sampling grid so that video latents finish denoising. The returned actions are
+still sliced to the requested prefix. Set `return_video=false` to allow the joint
+sampler to stop as soon as that prefix completes. Native profiles map the public
+signed seed deterministically into NumPy's unsigned 32-bit seed range by modulo
+`2**32`; seeds already in that range retain their existing noise sequence.
+
+The existing CPU Simple Test lane selects `tests/` with `core_model and cpu`,
+including the model tests in this first layer. It does not require the later
+policy HTTP lane, client package or benchmark installation.

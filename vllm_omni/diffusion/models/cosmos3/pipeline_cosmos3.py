@@ -4692,6 +4692,7 @@ class Cosmos3OmniDiffusersPipeline(
                 raise ValueError("early_stop_actions requires a native LIBERO profile and integer 1 <= K <= 16")
         if policy_profile is not None and not native_policy:
             raise ValueError(f"Unsupported Cosmos3 policy_profile: {policy_profile!r}")
+        return_video = bool(self._get_sp_param(sp, "return_video", True))
         action_stream = self._get_sp_param(sp, "action_stream", None)
         if action_stream is not None and policy_profile != "libero10_native_nonstream_v1":
             raise ValueError("Action streaming requires the native LIBERO HAS policy profile")
@@ -4812,7 +4813,7 @@ class Cosmos3OmniDiffusersPipeline(
         if native_policy:
 
             def _native_noise(shape):
-                array = np.random.RandomState(seed).standard_normal(tuple(shape[1:])).astype(np.float32)
+                array = np.random.RandomState(seed % (2**32)).standard_normal(tuple(shape[1:])).astype(np.float32)
                 return torch.from_numpy(array).unsqueeze(0).to(self.device)
 
             latents = (
@@ -4852,7 +4853,7 @@ class Cosmos3OmniDiffusersPipeline(
                 _has_u0=self._get_sp_param(sp, "faster_u0", 0.9),
                 _has_formula=self._get_sp_param(sp, "faster_formula", "paper_v3"),
                 _action_stream=action_stream,
-                _early_stop_actions=early_stop_actions,
+                _early_stop_actions=early_stop_actions if not return_video else None,
                 _sampler_metrics=sampler_metrics,
             )
         if velocity_mask is not None:
@@ -4933,7 +4934,7 @@ class Cosmos3OmniDiffusersPipeline(
         if _is_rank_zero():
             logger.info("Decoding video...")
         decode_start = time.time()
-        action_only = native_policy and not bool(self._get_sp_param(sp, "return_video", True))
+        action_only = native_policy and not return_video
         video = None if action_only else self._decode_latents(latents)
         if _is_rank_zero():
             logger.info("Video decoded in %.2fs", time.time() - decode_start)
