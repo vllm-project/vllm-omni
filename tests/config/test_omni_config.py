@@ -1748,6 +1748,32 @@ def test_first_frame_respects_worker_hub_cache(monkeypatch, modelscope, override
     assert spec.get("first_frame_codec_stage_id") == (2 if enabled else None)
 
 
+@pytest.mark.parametrize("declares_hook", [True, False])
+def test_first_frame_requires_codec_match_hook(monkeypatch, declares_hook):
+    """A pipeline reusing the Qwen3-Omni Talker without the hook keeps Code2Wav."""
+    from vllm_omni.engine.stage_init_utils import get_stage_connector_spec, load_omni_transfer_config_for_model
+    from vllm_omni.model_executor.models.qwen3_omni.codec_config import talker_first_audio_enabled
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    deploy = str(_DEPLOY_DIR / "qwen3_omni_moe.yaml")
+    config = VllmOmniConfig.from_pipeline_config(
+        _qwen3_omni_pipeline(), deploy_config_path=deploy, cli_overrides={"model": "/checkpoint"}
+    )
+    talker = config.stage_configs[1]
+    transfer = load_omni_transfer_config_for_model("/checkpoint", deploy)
+    spec = get_stage_connector_spec(
+        transfer,
+        talker.stage_id,
+        True,
+        stage_config=talker if declares_hook else None,
+        local_stages=config.stage_configs,
+    )
+    assert spec["extra"]["talker_first_audio"] is True
+    worker_config, _ = _first_audio_test_config(talker, "/checkpoint", spec)
+    assert talker_first_audio_enabled(worker_config) is declares_hook
+
+
 def _first_audio_test_config(stage, model, stage_connector_spec, **kwargs):
     # Mirror the copy EngineArgs makes for a worker. Device eligibility can be
     # exercised on CPU without allocating a CUDA context.

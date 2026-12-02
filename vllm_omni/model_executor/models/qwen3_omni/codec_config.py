@@ -23,6 +23,10 @@ if TYPE_CHECKING:
     from vllm_omni.config.omni_config import BaseVllmOmniStageConfig
     from vllm_omni.engine.stage_init_utils import ReplicaInitPlan
 
+# Written only by resolve_first_frame_connector_spec after the codec match. A
+# pipeline that reuses this Talker without that hook keeps the Code2Wav path.
+FIRST_FRAME_DECODER_VERIFIED_KEY = "_first_frame_decoder_verified"
+
 _CODEC_KERNEL_DEFAULTS = {
     "codec_cudnn_fp32_fallback": True,
     "codec_cudnn_benchmark": False,
@@ -40,7 +44,10 @@ def talker_first_audio_enabled(vllm_config: VllmConfig) -> bool:
         getattr(vllm_config.model_config, "stage_connector_config", None),
         getattr(vllm_config, "additional_config", None),
     )
-    if not parse_bool_config(options.get("talker_first_audio")):
+    if (
+        not parse_bool_config(options.get("talker_first_audio"))
+        or options.get(FIRST_FRAME_DECODER_VERIFIED_KEY) is not True
+    ):
         return False
     ramp = parse_chunk_ramp(options)
     initial_frames = ramp[0] if ramp else int(options.get("initial_codec_chunk_frames") or 0)
@@ -147,6 +154,8 @@ def resolve_first_frame_connector_spec(
     """Link the Talker to a local Code2Wav whose decoder it can duplicate."""
     from vllm_omni.config.omni_config import BaseVllmOmniStageConfig
 
+    extra = {key: value for key, value in spec.get("extra", {}).items() if key != FIRST_FRAME_DECODER_VERIFIED_KEY}
+    spec["extra"] = extra
     # The Talker loads code2wav.* from its own checkpoint. A separately
     # launched or independently updated codec must render the entire stream.
     codec = (
@@ -173,6 +182,7 @@ def resolve_first_frame_connector_spec(
         options = stage_options(spec, talker.runtime_config.additional_config)
         if parse_bool_config(options.get("talker_first_audio")):
             spec["first_frame_codec_stage_id"] = codec.stage_id
+            spec["extra"] = {**extra, FIRST_FRAME_DECODER_VERIFIED_KEY: True}
         return spec
     spec["extra"] = {**spec.get("extra", {}), "talker_first_audio": False}
     return spec

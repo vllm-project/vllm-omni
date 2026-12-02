@@ -5,7 +5,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_omni.model_executor.models.qwen3_omni.codec_config import talker_first_audio_enabled
+from vllm_omni.model_executor.models.qwen3_omni.codec_config import (
+    FIRST_FRAME_DECODER_VERIFIED_KEY,
+    talker_first_audio_enabled,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -27,6 +30,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
     ],
 )
 def test_talker_first_audio_default_and_conditions(monkeypatch, env, extra, async_chunk, expected):
+    # The launcher's codec match marks the Talker spec it verified.
+    extra = {**extra, FIRST_FRAME_DECODER_VERIFIED_KEY: True}
     if env is None:
         monkeypatch.delenv("VLLM_OMNI_TALKER_FIRST_AUDIO", raising=False)
     else:
@@ -54,6 +59,9 @@ def test_talker_first_audio_default_and_conditions(monkeypatch, env, extra, asyn
             patch.setattr(getattr(config, section), field, value)
             assert not talker_first_audio_enabled(config)
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+    assert not talker_first_audio_enabled(config)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    del config.model_config.stage_connector_config["extra"][FIRST_FRAME_DECODER_VERIFIED_KEY]
     assert not talker_first_audio_enabled(config)
 
 

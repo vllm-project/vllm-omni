@@ -125,6 +125,8 @@ def test_deploy_option_reaches_both_decoder_placements(
     mocker, blackwell_cudnn, tmp_path, first_frame_enabled, fallback
 ):
     from tests.helpers.stage_config import get_deploy_config_path
+    from vllm_omni.config.omni_config import VllmOmniConfig
+    from vllm_omni.config.pipeline_registry import resolve_pipeline_config
     from vllm_omni.config.stage_config import resolve_deploy_yaml
     from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
     from vllm_omni.engine.arg_utils import OmniEngineArgs
@@ -145,9 +147,20 @@ def test_deploy_option_reaches_both_decoder_placements(
     )
     checkpoint_dir = tmp_path / "model"
     config.save_pretrained(checkpoint_dir)
+    stages = VllmOmniConfig.from_pipeline_config(
+        resolve_pipeline_config("qwen3_omni_moe", config),
+        deploy_config_path=str(overlay),
+        cli_overrides={"model": str(checkpoint_dir)},
+    ).stage_configs
     decoders = []
     for stage_id in (1, 2):
-        spec = get_stage_connector_spec(transfer, stage_id, async_chunk=True)
+        spec = get_stage_connector_spec(
+            transfer,
+            stage_id,
+            async_chunk=True,
+            stage_config=next(stage for stage in stages if stage.stage_id == stage_id),
+            local_stages=stages,
+        )
         model_config = OmniEngineArgs(
             model=str(checkpoint_dir),
             skip_tokenizer_init=True,

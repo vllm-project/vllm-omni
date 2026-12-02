@@ -68,11 +68,35 @@ separately on stage 0; it does not control Talker first-frame eligibility.
 
 One run per configuration on two NVIDIA L20X GPUs with the default stage
 placement with `Qwen/Qwen3-Omni-30B-A3B-Instruct`, the default
-deploy YAML and `vllm-omni bench serve` on seed-tts English with
+deploy YAML and `vllm-omni bench serve --omni` on seed-tts English with
 `--seed-tts-wer-eval` (20 prompts at concurrency 1, 256 at concurrency 16).
-The control is main at `67688ee17a`, which ran the regular Code2Wav path; the
-tuned server logged in-stage first-frame decoding and captured decoder graphs
-for batch sizes `[1, 2, 4, 8]`.
+The control is main at `67688ee17a`, which ran the regular Code2Wav path. The
+tuned defaults are this change at `ee0f38a38d`; that server logged in-stage
+first-frame decoding and captured decoder graphs for batch sizes `[1, 2, 4, 8]`.
+Both used vLLM 0.34.0. Each server ran from its own checkout:
+
+```bash
+export VLLM_USE_FLASHINFER_MOE_FP16=0
+vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 28931 \
+  --stage-init-timeout 1200 --init-timeout 2400 --log-stats
+```
+
+The benchmark used `--max-concurrency 1 --num-prompts 20`, then
+`--max-concurrency 16 --num-prompts 256`, against each server:
+
+```bash
+# Run the WER model on the second GPU.
+export SEED_TTS_EVAL_DEVICE=cuda:1
+vllm-omni bench serve --omni --port 28931 --model Qwen/Qwen3-Omni-30B-A3B-Instruct \
+  --backend openai-chat-omni --endpoint /v1/chat/completions \
+  --dataset-name seed-tts --dataset-path /path/to/seed-tts-eval \
+  --disable-shuffle --no-oversample \
+  --max-concurrency 16 --num-prompts 256 --num-warmups 3 \
+  --seed-tts-wer-eval --print-stage \
+  --percentile-metrics ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration \
+  --extra-body '{"modalities":["text","audio"],"task_type":"Base"}' \
+  --save-result --result-dir results --result-filename tuned_c16.json
+```
 
 | Concurrency | Metric | Control | Tuned defaults |
 | --- | --- | ---: | ---: |
