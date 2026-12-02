@@ -69,6 +69,7 @@ def test_npu_pool_suppresses_diffusers_empty_cache(mocker: MockerFixture, mock_g
     )
     allocator = patch_cumem_allocator(mocker)
     allocator.get_current_usage.return_value = 0
+    allocator.use_memory_pool = mocker.MagicMock()
     mock_gpu_worker.od_config.enable_sleep_mode = True
     mock_gpu_worker._owns_sleep_pool = False
 
