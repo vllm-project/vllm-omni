@@ -18,7 +18,6 @@ from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     init_int8_linear_kernel,
 )
-from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import (
     LinearBase,
     LinearMethodBase,
@@ -249,20 +248,6 @@ class DiffusionInt8Config(QuantizationConfig):
                 else:
                     raise NotImplementedError("The current platform is not supported int8 offline quant.")
                 return offline_method
-        if (
-            isinstance(layer, RoutedExperts)
-            and current_omni_platform.is_npu()
-            and not self.is_checkpoint_int8_serialized
-        ):
-            if is_layer_skipped(
-                prefix=prefix, ignored_layers=self.ignored_layers, fused_mapping=self.packed_modules_mapping
-            ):
-                from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
-
-                return AscendUnquantizedFusedMoEMethod(layer.moe_config)
-            from vllm_omni.platforms.npu.layers.online_moe import AscendOnlineMoEMethod
-
-            return AscendOnlineMoEMethod("int8", layer.moe_config)
         return None
 
 

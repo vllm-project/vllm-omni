@@ -2,16 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
-import torch
 
-from tests.helpers.mark import hardware_marks
+from tests.helpers.mark import hardware_marks, hardware_test
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"npu": "A5"})]
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
+@hardware_test(res={"npu": "A5"})
 @pytest.mark.parametrize("stage", ["ar", "dit"])
 @pytest.mark.parametrize(
     ("spec", "method"),
@@ -37,41 +37,82 @@ def test_stage_expert_selection(monkeypatch, stage, spec, method):
     assert (chosen.get_name() if chosen else None) == method
 
 
-@pytest.mark.parametrize("mode", ["mxfp8", "int8"])
-def test_online_expert_load(mode):
+@hardware_test(res={"npu": "A5"})
+def test_global_int8_leaves_routed_experts_unquantized():
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+    from vllm_omni.quantization.factory import build_quant_config
+
+    config = build_quant_config("int8")
+    assert config.get_quant_method(Mock(spec=RoutedExperts), "model.experts") is None
+
+
+@pytest.mark.parametrize(
+    ("mode", "weight_spec"),
+    [
+        pytest.param(
+            "int8",
+            "int8_per_channel_static",
+            marks=[*hardware_marks(res={"npu": "A2"}), *hardware_marks(res={"npu": "A3"})],
+        ),
+        pytest.param("mxfp8", "mxfp8", marks=hardware_marks(res={"npu": "A5"})),
+    ],
+)
+def test_online_expert_load(mode, weight_spec, monkeypatch):
     """Compare load-time quantization with native packing of independently quantized expert matrices."""
-    torch_npu = pytest.importorskip("torch_npu")
+    import torch
+    import torch_npu
+    from vllm.config.quantization import QuantizationConfigArgs
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
     from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-    from vllm_ascend.quantization.methods.w8a8 import w8a8_dynamic, w8a8_mxfp8
     from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
     from vllm_omni.platforms.npu.layers.online_moe import AscendOnlineMoEMethod
+    from vllm_omni.platforms.npu.platform import NPUOmniPlatform
+    from vllm_omni.platforms.npu.quant import online_moe
 
-    soc = get_ascend_device_type()
-    if mode == "mxfp8" and soc == AscendDeviceType.A5:
-        module = w8a8_mxfp8
-        cls = module.AscendW8A8MXFP8DynamicFusedMoEMethod
-    elif mode == "int8" and soc in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5):
-        module = w8a8_dynamic
-        cls = module.AscendW8A8DynamicFusedMoEMethod
+    supported = (AscendDeviceType.A2, AscendDeviceType.A3) if mode == "int8" else (AscendDeviceType.A5,)
+    if get_ascend_device_type() not in supported:
+        pytest.skip(f"{mode} packing requires {supported}")
+
+    if mode == "int8":
+        from vllm_ascend.quantization.methods.w8a8 import w8a8_dynamic as module
+
+        expected_scheme = module.AscendW8A8DynamicFusedMoEMethod
+        monkeypatch.setattr(module, "get_mc2_group", lambda: None)
     else:
-        pytest.skip(f"Unsupported device {soc}")
-    scheme = cls.__new__(cls)
-    scheme.use_expert_weight_list = False
-    scheme.group_size = 32
-    method = AscendOnlineMoEMethod.__new__(AscendOnlineMoEMethod)
-    method.mode = mode
-    method.quant_method = scheme
-    method.moe = SimpleNamespace(has_bias=False, w13_num_shards=2)
+        from vllm_ascend.quantization.methods.w8a8 import w8a8_mxfp8 as module
+
+        expected_scheme = module.AscendW8A8MXFP8DynamicFusedMoEMethod
+
+    args = QuantizationConfigArgs(moe={"weight": weight_spec})
+    runtime = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=None, dtype=torch.bfloat16, quantization_config=args),
+        quant_config=None,
+        use_v2_model_runner=False,
+        parallel_config=SimpleNamespace(enable_eplb=False),
+    )
+    monkeypatch.setattr(online_moe, "get_current_vllm_config", lambda: runtime)
+    prefix = "model.experts"
+    config = NPUOmniPlatform.resolve_expert_quant_config(OnlineQuantizationConfig(args), prefix)
+    experts = Mock(spec=RoutedExperts, moe_config=SimpleNamespace(has_bias=False, w13_num_shards=2))
     layer = torch.nn.Module()
-    layer.quant_method = method
+    ascend_config = SimpleNamespace(
+        enable_fused_mc2=0, eplb_config=SimpleNamespace(dynamic_eplb=False), weight_nz_mode=1
+    )
     with (
         torch.device("npu"),
-        patch.object(module, "get_current_vllm_config"),
+        patch.object(module, "get_current_vllm_config", return_value=runtime),
         patch.object(module, "use_cann_megamoe", return_value=False),
-        patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=1)),
-        patch.object(module, "get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=0)),
+        patch("vllm_ascend.utils.get_ascend_config", return_value=ascend_config),
+        patch.object(module, "get_ascend_config", return_value=ascend_config),
     ):
+        method = config.get_quant_method(experts, prefix)
+        assert isinstance(method, AscendOnlineMoEMethod)
+        scheme = method.quant_method
+        assert isinstance(scheme, expected_scheme)
+        layer.quant_method = method
         method.create_weights(layer, 2, 128, 64, torch.bfloat16, weight_loader=default_weight_loader)
         reference = torch.nn.Module()
         for name in ("w13_weight", "w2_weight"):

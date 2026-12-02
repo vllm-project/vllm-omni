@@ -2,6 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from vllm.config import get_current_vllm_config
+from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+from vllm_omni.quantization.int8_config import DiffusionInt8Config
+
+
+class AscendOnlineInt8ExpertConfig(DiffusionInt8Config):
+    def get_quant_method(self, layer, prefix):
+        if isinstance(layer, RoutedExperts):
+            from vllm_omni.platforms.npu.layers.online_moe import AscendOnlineMoEMethod
+
+            return AscendOnlineMoEMethod("int8", layer.moe_config)
+        return super().get_quant_method(layer, prefix)
 
 
 def resolve_expert_quant_config(quant_config, prefix):
@@ -23,14 +35,11 @@ def resolve_expert_quant_config(quant_config, prefix):
         from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
 
         return DiffusionMXFP8Config()
-    from vllm_omni.quantization.int8_config import DiffusionInt8Config
-
-    return DiffusionInt8Config()
+    return AscendOnlineInt8ExpertConfig()
 
 
 def resolve_online_expert_mode(online, prefix: str, hf_config) -> str | None:
     """Resolve the requested online precision independently of the expert runner."""
-    from vllm.model_executor.layers.fused_moe import RoutedExperts
     from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8StaticChannelSym, kMxfp8Static
 
     resolved = online.resolve_quant_method_cls(RoutedExperts, prefix)
