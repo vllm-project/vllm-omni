@@ -41,6 +41,7 @@ from vllm_omni.model_executor.models.cosyvoice3.runtime import (
     cosyvoice3_packed_streaming_enabled,
     cosyvoice3_stage1_npu_graph_enabled,
 )
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.configs.cosyvoice3 import CosyVoice3Config
 
 logger = init_logger(__name__)
@@ -496,7 +497,7 @@ class CosyVoice3Code2Wav(nn.Module):
                 if trim_mel > 0:
                     row_feat = row_feat[:, :, trim_mel:]
                 state = item.get("cache_state")
-                if row_feat.device.type != "cuda":
+                if row_feat.device.type != "cuda" or not current_omni_platform.is_cuda():
                     results[index] = self._stream_hift_from_feat(row_feat, cache_state=state, finalize=finalize)
                     continue
                 # One HiFT call shares its window length and absolute noise offset.
