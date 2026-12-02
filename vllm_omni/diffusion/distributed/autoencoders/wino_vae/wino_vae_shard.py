@@ -27,8 +27,11 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm
 import torch.nn.functional as F
+from vllm.logger import init_logger
 
 from .jit_norm import FrameGeometry, HaloPush
+
+logger = init_logger(__name__)
 
 
 def _align_up(n: int, align: int) -> int:
@@ -211,7 +214,18 @@ class Shard:
                 failure = exc
             if self.agree(failure is None):
                 self._group_name = name
+                if self.rank == 0:
+                    logger.info("WinoVae sharding: %d ranks trade halo lines through symmetric memory", self.world_size)
                 return True
+        if not required:
+            # The NCCL exchange costs several times the direct one per call and can erase the gain from sharding,
+            # so the fallback must be visible. Each rank reports its own cause, or that another rank failed.
+            logger.warning(
+                "WinoVae sharding: symmetric memory is unavailable (%s); halo lines go over NCCL, which can cost "
+                "most of the speedup from sharding. The ranks must map each other's memory: one NVLink domain, "
+                "and on GB200/GB300 an IMEX channel in the job (/dev/nvidia-caps-imex-channels).",
+                f"{type(failure).__name__}: {failure}" if failure is not None else "failed on another rank",
+            )
         if required:
             raise RuntimeError(
                 "halo_exchange='direct' needs the VAE ranks in one peer-access domain "
