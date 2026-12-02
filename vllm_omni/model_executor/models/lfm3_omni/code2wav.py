@@ -43,7 +43,7 @@ class Lfm3OmniCode2Wav(nn.Module):
         )
 
     def preprocess(self, input_ids, input_embeds, **info):
-        return input_ids, self.embed_input_ids(input_ids), {"request_id": info.get("request_id") or info.get("req_id")}
+        return input_ids, self.embed_input_ids(input_ids), {"request_id": info.get("req_id") or info.get("request_id")}
 
     def make_omni_output(self, model_outputs, **kwargs):
         if isinstance(model_outputs, OmniOutput):
@@ -55,7 +55,7 @@ class Lfm3OmniCode2Wav(nn.Module):
         device = self.codec.from_quantizer.weight.device
         audios = []
         for info in infos:
-            req_id = info.get("request_id") or info.get("req_id")
+            req_id = info.get("req_id") or info.get("request_id")
             if req_id is None and "codes" not in info and "codes.audio" not in info:
                 # Model Runner V2 dummy batches have rows that carry neither a
                 # request nor a codec payload. Each still gets its own (empty)

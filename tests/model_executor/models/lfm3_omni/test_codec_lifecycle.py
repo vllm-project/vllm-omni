@@ -95,6 +95,20 @@ def test_mrv2_req_id_identifies_the_stream():
     assert embeds.shape == (2, 4)
 
 
+def test_scheduler_req_id_wins_over_the_payload_request_id():
+    model = make_model()
+    payload = chunk("shared")
+    payload["req_id"] = "a"
+    model(runtime_additional_information=[payload])
+    assert set(model._streams) == {"a"}
+    model.on_requests_finished(["a"])
+    assert model._streams == {}
+    model.model_config.hf_config.text_config.hidden_size = 4
+    model.model_config.dtype = torch.float32
+    _, _, updates = model.preprocess(torch.tensor([1, 2]), None, req_id="a", request_id="shared")
+    assert updates == {"request_id": "a"}
+
+
 def test_transport_coalescing_preserves_reference_decode_chunks():
     model = make_model()
     model(runtime_additional_information=[chunk("a", finished=True, frames=10)])

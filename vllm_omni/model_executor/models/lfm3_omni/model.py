@@ -28,8 +28,10 @@ from .reference import reference_module
 
 
 def _request_id(info: dict) -> str | None:
-    # Model Runner V2 keys its per-request buffers by ``req_id``.
-    return info.get("request_id") or info.get("req_id")
+    # Model Runner V2 keys its per-request buffers and cleanup by the
+    # scheduler's ``req_id``. ``request_id`` can come from the prompt's
+    # additional information, so it is only a fallback.
+    return info.get("req_id") or info.get("request_id")
 
 
 def _sampling_extra_args(info: dict) -> dict:
@@ -335,8 +337,13 @@ class Lfm3OmniForConditionalGeneration(nn.Module, SupportsMultiModal):
             return hidden
         return OmniOutput(text_hidden_states=hidden, multimodal_outputs={"codes": {"audio": frames}})
 
+    def compute_prompt_logits(self, hidden_states):
+        # Prompt chunks have no rows of the last decode batch, so they get no
+        # per-request forced-token or text-only masks.
+        return self.lm_head(hidden_states).float()
+
     def compute_logits(self, hidden_states):
-        logits = self.lm_head(hidden_states).float()
+        logits = self.compute_prompt_logits(hidden_states)
         c = self.config
         logits[:, self._placeholder_token_ids] = -torch.inf
         for row, forced in enumerate(self._forced_tokens):

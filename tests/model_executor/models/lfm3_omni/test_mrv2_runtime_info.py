@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -129,6 +130,58 @@ def test_preprocess_accepts_either_request_id_key(key, monkeypatch):
     _, _, updates = model.preprocess(torch.tensor([3, 4]), None, **{key: "a"}, _omni_is_prefill=True, _omni_seed=7)
     assert updates == {"lfm3_span": 2, "request_id": "a"}
     assert set(model._states) == {"a"}
+
+
+def test_scheduler_req_id_wins_over_a_prompt_request_id(monkeypatch):
+    # Chat requests can carry the same ``request_id`` in additional information.
+    model = make_model()
+    model.lm_head = nn.Linear(4, 16, bias=False)
+    model._placeholder_token_ids = []
+    monkeypatch.setattr(model, "embed_input_ids", lambda ids: embed(model, ids))
+    infos = []
+    for req_id in ("a", "b"):
+        info = {"req_id": req_id, "request_id": "shared", "sampling_params": SamplingParams()}
+        _, _, updates = model.preprocess(torch.tensor([3, 4]), None, **info, _omni_is_prefill=True)
+        assert updates == {"lfm3_span": 2, "request_id": req_id}
+        infos.append(info | updates | {"request_id": "shared"})
+    assert set(model._states) == {"a", "b"}
+    model(torch.arange(4), torch.arange(4), inputs_embeds=torch.zeros(4, 4), runtime_additional_information=infos)
+    states = [state for _, _, state in model.model.language_model.requests]
+    assert states == [model._states["a"], model._states["b"]]
+    model.on_requests_finished(["a", "b"])
+    assert model._states == {}
+
+
+def test_prompt_logits_ignore_the_decode_batch_masks():
+    model = make_model()
+    model.lm_head = nn.Linear(4, 16, bias=False)
+    model._placeholder_token_ids = [model.config.audio_out_token_id]
+    model.config.text_config = SimpleNamespace(eos_token_id=2)
+    model._states = {"a": RequestState(mode="finished"), "b": RequestState(), "c": RequestState()}
+    text_only = SamplingParams(extra_args={"generation_mode": "text"})
+    infos = [
+        {"req_id": "a", "lfm3_span": 1, "sampling_params": SamplingParams()},
+        {"req_id": "b", "lfm3_span": 1, "sampling_params": SamplingParams()},
+        {"req_id": "c", "lfm3_span": 1, "sampling_params": text_only},
+    ]
+    model(torch.arange(3), torch.arange(3), inputs_embeds=torch.zeros(3, 4), runtime_additional_information=infos)
+    assert model._forced_tokens == [2, None, None]
+    # A two-row prompt chunk scheduled with that batch: decode row 0 forces EOS
+    # and decode row 2 (text-only) lies past the end of the chunk.
+    hidden = torch.randn(2, 4)
+    torch.testing.assert_close(model.compute_prompt_logits(hidden), model.lm_head(hidden).float(), rtol=0, atol=0)
+    decode = model.compute_logits(torch.randn(3, 4))
+    assert torch.isinf(decode[0]).sum() == 15
+    assert torch.isinf(decode[2]).sum() == 3
+    assert torch.isinf(decode[:, model.config.audio_out_token_id]).all()
+
+
+def test_runner_scores_prompt_chunks_with_the_stateless_logits():
+    from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+
+    model = make_model()
+    runner = SimpleNamespace(model=model)
+    assert OmniGPUModelRunner._prompt_logits_fn(runner) == model.compute_prompt_logits
 
 
 def test_preprocess_rejects_a_row_without_request_id(monkeypatch):
