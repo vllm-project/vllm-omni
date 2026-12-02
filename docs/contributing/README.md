@@ -64,7 +64,7 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `check-tts-adapter-migration` | `self._tts_model_type` branches in `serving_speech.py` must not increase | runs |
 | `shellcheck` | `*.sh` quoting / undefined vars | PR only |
 | `check-spdx-header` | Omni SPDX header on `.py` / `.pyi` / `.sh` / `.rs` / `.proto` | PR only |
-| `check-forbidden-imports` | pickle, stdlib `re`/`base64`, Triton, TileLang, Hugging Face Hub download/API | runs |
+| `check-forbidden-imports` | pickle, stdlib `re`/`base64`, Triton, TileLang, Hugging Face Hub download/API, and new shared-model portability violations | runs |
 | `check-torch-cuda-call` | Direct `torch.cuda.*` helpers outside platform adapters | runs |
 | `check-merge-conflict`, `check-toml`, `check-json` | Conflict markers, TOML syntax, and JSON syntax | runs |
 | `check-added-large-files`, `detect-private-key` | Files over 4096 KiB and private key material | runs |
@@ -73,6 +73,10 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `check-yaml-duplicate-keys` | Duplicate explicit keys in Buildkite and deploy YAML | runs |
 | `check-removed-serve-flag` | Removed `--stage-configs-path` in `vllm serve` commands in docs, recipes, and examples | runs |
 | `check-buildkite` | `.buildkite/*.yml` against the Buildkite schema, with rendered CUDA step IDs and explicit dependencies validated | runs |
+
+The `check-forbidden-imports` hook also checks new literal CUDA device
+selection and unconditional top-level vendor imports in shared models.
+Platform implementations can continue to use their native APIs.
 
 Related config (not a new hook id): Ruff `TID251` also bans `librosa` and several
 `torch.cuda.*` names; typos is pinned and ignores git-describe hashes (`+g` +
