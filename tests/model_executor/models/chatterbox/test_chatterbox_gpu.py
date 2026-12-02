@@ -10,6 +10,7 @@ the scheduler hands them over. Only the scheduler is played by the test.
 
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -36,11 +37,17 @@ from tests.model_executor.models.chatterbox.helpers import (
     model_parallel,
     random_voice,
     stage_vllm_config,
+    write_model_dir,
 )
 from vllm_omni.core.sched.output import OmniNewRequestData, OmniSchedulerOutput
 from vllm_omni.engine.serialization import serialize_additional_information
 from vllm_omni.model_executor.models.chatterbox.cfg_sampler import ChatterboxMRv2CFGSampler
-from vllm_omni.model_executor.models.chatterbox.chatterbox_s3gen import S3GenDecoder
+from vllm_omni.model_executor.models.chatterbox.chatterbox_s3gen import (
+    ChatterboxS3Gen,
+    Chunk,
+    Reference,
+    S3GenDecoder,
+)
 from vllm_omni.model_executor.models.chatterbox.chatterbox_t3 import prefill_embeds
 from vllm_omni.model_executor.models.chatterbox.conditioning import build_prompt
 from vllm_omni.model_executor.stage_input_processors.chatterbox import (
@@ -420,3 +427,159 @@ def test_stage_1_noise_is_the_same_draw_when_built_on_the_gpu(model_dir: str) ->
 
     assert stage.flow_noise.device.type == stage.trim_fade.device.type == "cuda"
     assert torch.equal(stage.flow_noise.cpu(), on_cpu.flow_noise)
+
+
+def _gpu_reference(prompt_tokens: int, device: torch.device) -> Reference:
+    return Reference(
+        prompt_token=torch.randint(0, 6560, (1, prompt_tokens), device=device, dtype=torch.long),
+        prompt_feat=torch.randn(1, prompt_tokens * 2, 80, device=device, dtype=torch.float32),
+        embedding=torch.randn(1, 192, device=device, dtype=torch.float32),
+    )
+
+
+def _stage_1_batches(device: torch.device) -> tuple[list[Chunk], list[Chunk]]:
+    """An equal-length and a mixed-length batch of first chunks."""
+    ref_a, ref_b = _gpu_reference(40, device), _gpu_reference(32, device)
+
+    def chunk(tokens: int, ref: Reference, final: bool) -> Chunk:
+        return Chunk(torch.randint(0, 6560, (tokens,), device=device), 0, ref, None, final, start=0)
+
+    return [chunk(23, ref_a, False), chunk(23, ref_a, False)], [chunk(23, ref_a, False), chunk(20, ref_b, True)]
+
+
+def _cosine(a: list[torch.Tensor], b: list[torch.Tensor]) -> float:
+    flat_a, flat_b = (torch.cat([m.reshape(-1) for m in mels]) for mels in (a, b))
+    assert torch.isfinite(flat_a).all() and torch.isfinite(flat_b).all()
+    return torch.nn.functional.cosine_similarity(flat_a, flat_b, dim=0).item()
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.parametrize("variant", ["turbo", "original"])
+def test_stage_1_flow_mirror_matches_autocast(variant: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The BF16 mirror gives the mels of the FP32 flow under BF16 autocast, on equal and mixed batches."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(7)
+    cfg = ChatterboxConfig(variant=variant, flow_dtype="bfloat16")
+    decoder = S3GenDecoder(cfg, max_utterance_tokens=512, noise_seed=0).to(device).eval()
+
+    for chunks in _stage_1_batches(device):
+        with monkeypatch.context() as patch:
+            patch.setattr(decoder, "_get_flow_mirror", lambda: None)
+            expected = decoder.chunk_mels(chunks)
+        assert _cosine(expected, decoder.chunk_mels(chunks)) > 0.999
+
+    assert decoder._flow_mirror is not None
+    assert decoder._flow_mirror.flow.input_embedding.weight.dtype == torch.bfloat16
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.parametrize("variant", ["turbo", "original"])
+def test_stage_1_varlen_runs_on_mixed_batches_only_and_matches_sdpa(variant: str) -> None:
+    """Only mixed-length batches call the varlen kernel, whose mels match masked SDPA's."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(7)
+    cfg = ChatterboxConfig(variant=variant, flow_dtype="bfloat16")
+    decoder = S3GenDecoder(cfg, max_utterance_tokens=512, noise_seed=0).to(device).eval()
+    mirror = decoder._get_flow_mirror()
+    assert mirror is not None
+    estimator = mirror.estimator
+    if not estimator.uses_fa_varlen:
+        pytest.skip("vLLM's FlashAttention varlen kernel does not support this GPU")
+
+    kernel = estimator.fa_varlen
+    calls: list[int] = []
+
+    def record(*args, **kwargs):
+        calls.append(kwargs["fa_version"])
+        return kernel(*args, **kwargs)
+
+    blocks = [tb for group in (estimator.down_tbs, estimator.mid_tbs, estimator.up_tbs) for tbs in group for tb in tbs]
+    for block in blocks:
+        block.fa_varlen = record
+    equal, mixed = _stage_1_batches(device)
+
+    decoder.chunk_mels(equal)
+    assert not calls
+    varlen = decoder.chunk_mels(mixed)
+    assert calls == [estimator.fa_version] * (len(blocks) * cfg.n_cfm_timesteps)
+
+    calls.clear()
+    estimator.fa_varlen = None
+    sdpa = decoder.chunk_mels(mixed)
+    assert not calls
+    assert _cosine(sdpa, varlen) > 0.999
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_stage_1_flow_mirror_keeps_fp32_weights_and_drops_on_reload() -> None:
+    """The mirror leaves the FP32 state dict and module hooks alone.
+
+    Loading weights into the whole decoder or only into its flow replaces it.
+    """
+    device = torch.device("cuda:0")
+    torch.manual_seed(11)
+    cfg = ChatterboxConfig(variant="turbo", flow_dtype="bfloat16")
+    decoder = S3GenDecoder(cfg, max_utterance_tokens=512, noise_seed=0).to(device).eval()
+    keys = set(decoder.state_dict())
+    chunks = [Chunk(torch.randint(0, 6560, (23,), device=device), 0, _gpu_reference(30, device), None, True)]
+
+    before = decoder.chunk_mels(chunks)
+    assert decoder._flow_mirror is not None
+    assert set(decoder.state_dict()) == keys
+    assert all(p.dtype == torch.float32 for p in decoder.flow.parameters())
+
+    torch.manual_seed(99)
+    other = S3GenDecoder(cfg, max_utterance_tokens=512, noise_seed=0).to(device).eval()
+    decoder.load_state_dict(other.state_dict(), strict=True)
+    assert decoder._flow_mirror is None
+    after = decoder.chunk_mels(chunks)
+    assert not torch.allclose(before[0], after[0])
+    assert torch.equal(after[0], other.chunk_mels(chunks)[0])
+    decoder.flow.load_state_dict(other.flow.state_dict(), strict=True)
+    assert decoder._flow_mirror is None
+
+    flow_dtypes: list[torch.dtype] = []
+    vocoder_dtypes: list[torch.dtype] = []
+    hooks = [
+        decoder.flow.decoder.register_forward_hook(lambda _m, _inp, out: flow_dtypes.append(out[0].dtype)),
+        decoder.mel2wav.conv_pre.register_forward_pre_hook(lambda _m, inp: vocoder_dtypes.append(inp[0].dtype)),
+    ]
+    try:
+        ((audio, state),) = decoder.chunked_decode_streaming(chunks)
+    finally:
+        for hook in hooks:
+            hook.remove()
+    assert flow_dtypes == [torch.bfloat16]
+    assert vocoder_dtypes == [torch.float32]
+    assert audio.dtype == torch.float32 and torch.isfinite(audio).all() and state is None
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_stage_1_startup_hook_runs_the_varlen_kernel(tmp_path: Path) -> None:
+    """``load_weights`` builds the mirror and the worker's startup hook runs its varlen kernel once."""
+    device = torch.device("cuda:0")
+    with torch.device(device):
+        stage = ChatterboxS3Gen(vllm_config=stage_vllm_config(write_model_dir(tmp_path), DEPLOY["turbo"], 1))
+    assert stage._flow_mirror is None
+    stage.load_weights([(name, tensor.to(device)) for name, tensor in stage.state_dict().items()])
+    stage.eval()
+    mirror = stage._flow_mirror
+    assert mirror is not None
+    if not mirror.estimator.uses_fa_varlen:
+        pytest.skip("vLLM's FlashAttention varlen kernel does not support this GPU")
+
+    block = mirror.estimator.mid_tbs[0][0]
+    kernel = block.fa_varlen
+    seqlens: list[list[int]] = []
+
+    def record(*args, **kwargs):
+        out = kernel(*args, **kwargs)
+        assert torch.isfinite(out).all()
+        seqlens.append(kwargs["cu_seqlens_q"].tolist())
+        return out
+
+    block.fa_varlen = record
+    stage.capture_auxiliary_graphs()
+
+    assert seqlens == [[0, 1, 2]]
+    assert stage._flow_mirror is mirror
