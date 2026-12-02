@@ -132,26 +132,6 @@ def _parse_watermark_config(value: str) -> WatermarkConfig:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
-# Omni diffusion fields that have a dedicated serve flag. Kept explicit because
-# ``validate`` has no reliable dest-to-flag table; fields without an entry are
-# still reported, with stage/deploy config as the suggested route.
-_MISPLACED_OMNI_FLAGS: dict[str, str] = {
-    "vae_patch_parallel_size": "--vae-patch-parallel-size",
-    "vae_parallel_mode": "--vae-parallel-mode",
-    "vae_use_tiling": "--vae-use-tiling",
-    "vae_use_slicing": "--vae-use-slicing",
-    "text_encoder_tp_size": "--text-encoder-tp-size",
-    "ulysses_degree": "--ulysses-degree",
-    "ring_degree": "--ring-degree",
-    "allgather_degree": "--allgather-degree",
-    "cfg_parallel_size": "--cfg-parallel-size",
-    "use_hsdp": "--use-hsdp",
-    "hsdp_shard_size": "--hsdp-shard-size",
-    "hsdp_replicate_size": "--hsdp-replicate-size",
-    "cache_backend": "--cache-backend",
-}
-
-
 def _omni_diffusion_field_names() -> tuple[frozenset[str], frozenset[str]]:
     """Return Omni field names for the top level and for nested ``parallel_config``.
 
@@ -169,7 +149,10 @@ def _omni_diffusion_field_names() -> tuple[frozenset[str], frozenset[str]]:
     return top_level_fields, nested_fields
 
 
-def _warn_on_misplaced_omni_config(args: argparse.Namespace) -> None:
+def _warn_on_misplaced_omni_config(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser | None = None,
+) -> None:
     """Warn when ``--additional-config`` names Omni diffusion fields.
 
     ``--additional-config`` is forwarded unchanged to the platform plugin via
@@ -191,9 +174,16 @@ def _warn_on_misplaced_omni_config(args: argparse.Namespace) -> None:
     if not paths:
         return
 
+    flag_by_dest: dict[str, str] = {}
+    if parser is not None:
+        for action in parser._actions:
+            long_options = [option for option in action.option_strings if option.startswith("--")]
+            if long_options:
+                flag_by_dest.setdefault(action.dest, long_options[0])
+
     suggestions = []
     for path in paths:
-        flag = _MISPLACED_OMNI_FLAGS.get(path.rsplit(".", maxsplit=1)[-1])
+        flag = flag_by_dest.get(path.rsplit(".", maxsplit=1)[-1])
         suggestions.append(f"{path} -> {flag}" if flag is not None else f"{path} -> stage/deploy config")
 
     logger.warning(
@@ -396,7 +386,7 @@ class OmniServeCommand(CLISubcommand):
         # vLLM equivalents on the command line would silently disagree with
         # those sources of truth, so reject them at parse time.
         if getattr(args, "omni", False):
-            _warn_on_misplaced_omni_config(args)
+            _warn_on_misplaced_omni_config(args, getattr(self, "_parser", None))
 
             explicit_cli_keys: set[str] = getattr(args, "_cli_explicit_keys", set()) or set()
             prohibited_with_omni: dict[str, str] = {
@@ -1493,6 +1483,7 @@ class OmniServeCommand(CLISubcommand):
         # sandboxed globals dict via ``DummySelf``) doesn't fail on a NameError.
         type(self)._parser = serve_parser
 
+        self._parser = serve_parser
         return serve_parser
 
 

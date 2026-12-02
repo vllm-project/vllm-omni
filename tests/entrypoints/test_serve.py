@@ -779,7 +779,7 @@ def test_validate_warns_for_omni_diffusion_fields_in_additional_config(mocker: M
             "fake-model",
             "--omni",
             "--additional-config",
-            '{"cache_backend":"tea_cache","vae_use_slicing":true,"parallel_config":'
+            '{"cache_backend":"tea_cache","flow_shift":5.0,"vae_use_slicing":true,"parallel_config":'
             '{"vae_patch_parallel_size":2,"vae_use_tiling":true,"mask_sp_padding":true,'
             '"hsdp_replicate_size":2}}',
         ]
@@ -798,6 +798,7 @@ def test_validate_warns_for_omni_diffusion_fields_in_additional_config(mocker: M
     assert "parallel_config.vae_patch_parallel_size -> --vae-patch-parallel-size" in message
     assert "parallel_config.mask_sp_padding -> stage/deploy config" in message
     assert "cache_backend -> --cache-backend" in message
+    assert "flow_shift -> --flow-shift" in message
     assert "parallel_config.hsdp_replicate_size -> --hsdp-replicate-size" in message
     assert args.additional_config == original_config
 
