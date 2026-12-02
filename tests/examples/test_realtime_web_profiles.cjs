@@ -575,7 +575,7 @@ test('shared shell sends standard manual turns and keeps the Realtime session op
         format: { type: 'audio/pcm', rate: 24000 },
         turn_detection: null,
       } },
-      instructions: 'You are a helpful assistant. Answer clearly and concisely.',
+      instructions: profiles['qwen3-turn'](config).presets.assistant,
     },
   });
   app.ui.capture(); app.ui.flushCapture();
