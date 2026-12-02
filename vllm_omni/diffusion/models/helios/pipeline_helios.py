@@ -23,7 +23,7 @@ from typing_extensions import override
 from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.utils.math_utils import round_down
 
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig, resolve_vae_dtype
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
@@ -108,16 +108,6 @@ def _block_noise_cholesky_factor(
         # factor this tiny CPU float64 matrix.
         factor = torch.from_numpy(np.linalg.cholesky(cov.detach().numpy()))
     return factor.to(device=device, dtype=torch.float32)
-
-
-def resolve_vae_dtype(vae_dtype: str | None, default: torch.dtype = torch.float32) -> torch.dtype:
-    """Map the ``vae_dtype`` config value (a torch dtype name) to a dtype."""
-    if vae_dtype is None:
-        return default
-    resolved = getattr(torch, vae_dtype, None)
-    if resolved not in (torch.float32, torch.float16, torch.bfloat16):
-        raise ValueError(f"Invalid vae_dtype {vae_dtype!r}; expected float32, float16, or bfloat16")
-    return resolved
 
 
 def load_json_config(model_path: str, subfolder: str, filename: str, local_files_only: bool = True) -> dict:
@@ -264,13 +254,16 @@ class HeliosPipeline(
         # that ``embed_tokens`` shares ``shared.weight`` as intended.
         text_enc_cfg = AutoConfig.from_pretrained(model, subfolder="text_encoder", local_files_only=local_files_only)
         text_enc_cfg.tie_word_embeddings = True
+        # Resolve the VAE dtype before any heavy from_pretrained call, so an
+        # invalid value fails fast instead of after loading the text encoder.
+        vae_dtype = resolve_vae_dtype(getattr(od_config, "vae_dtype", None))
         self.text_encoder = UMT5EncoderModel.from_pretrained(
             model, subfolder="text_encoder", config=text_enc_cfg, torch_dtype=dtype, local_files_only=local_files_only
         ).to(self.device)
         self.vae = AutoencoderKLWan.from_pretrained(
             model,
             subfolder="vae",
-            torch_dtype=resolve_vae_dtype(getattr(od_config, "vae_dtype", None)),
+            torch_dtype=vae_dtype,
             local_files_only=local_files_only,
         ).to(self.device)
 
