@@ -505,6 +505,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "MingImagePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "MiniMaxH3DecoderPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "MiniMaxH3ImagePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "Motubrain2Pipeline": _not_capable("native robot policy pipeline without a merged-LoRA contract"),
     "OmniGen2Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "OmniVoice": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "OmniVoicePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
@@ -571,12 +572,18 @@ AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "Audio8TTSCodecDecoder": _not_capable(_NON_LLM_STAGE),
     "Audio8TTSSlowARForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "AuraQwen3VLForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
+    "AuraQwen3_5ForConditionalGeneration": _not_capable(
+        "inherits upstream SupportsLoRA and packed_modules_mapping; "
+        "the AURA duplex stage does not implement SupportsMergedLoRA"
+    ),
     "BailingMM2NativeForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "BailingMoeV3AudioForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "BailingTalker2": _not_capable(_PENDING_AR_MAPPING),
     "BreezeCode2Wav": _not_capable(_NON_LLM_STAGE),
     "BreezeForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "ChatterboxForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
+    "Confucius4TTSS2ADecoder": _not_capable(_NON_LLM_STAGE),
+    "Confucius4TTSTalkerForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "CosyVoice3Model": _not_capable(_PENDING_AR_MAPPING),
     "CovoAudioCode2WavModel": _not_capable(_NON_LLM_STAGE),
     "CovoAudioForCausalLM": _not_capable(_PENDING_AR_MAPPING),
