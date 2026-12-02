@@ -30,6 +30,7 @@ from vllm_omni.config.stage_config import resolve_diffusion_stage_role
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.attention.schedule import (
     AttentionSchedule,
+    AttentionScheduleRange,
     AttentionSigmaSchedule,
     batch_attention_schedule,
     batch_attention_sigma_schedule,
@@ -210,12 +211,16 @@ def _abort_stepwise_prep(
 
 
 def _attention_schedule_scope(
-    schedule: AttentionSchedule, sigma_schedule: AttentionSigmaSchedule, *, from_request: bool = False
+    schedule: AttentionSchedule,
+    sigma_schedule: AttentionSigmaSchedule,
+    *,
+    from_request: bool = False,
+    trace: list[AttentionScheduleRange] | None = None,
 ) -> AbstractContextManager[Any]:
     """Bind non-empty step ranges or sigma windows; an unscheduled batch leaves the forward context untouched."""
     if not schedule and not sigma_schedule:
         return nullcontext()
-    return bind_attention_schedule(schedule, sigma_schedule, from_request=from_request)
+    return bind_attention_schedule(schedule, sigma_schedule, from_request=from_request, trace=trace)
 
 
 class DiffusionModelRunner(DiffusionStagePayloadMixin):
@@ -952,6 +957,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         sampling_params = [req.sampling_params for req in reqs]
         attention_schedule = resolve_batch_attention_schedule(sampling_params, service)
         sigma_schedule = resolve_batch_attention_sigma_schedule(sampling_params, service)
+        summary_enabled = self._execution_summary_enabled()
+        attention_schedule_trace: list[AttentionScheduleRange] | None = (
+            [] if summary_enabled and (attention_schedule or sigma_schedule) else None
+        )
 
         # Use no_grad() for HSDP compatibility, inference_mode() otherwise for
         # better perf. HSDP2's fully_shard pre-forward hooks need tensor version
@@ -1046,8 +1055,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                     attention_schedule,
                     sigma_schedule,
                     from_request=any(req.sampling_params.attention_schedule is not None for req in reqs),
+                    trace=attention_schedule_trace,
                 ),
-                count_denoise_steps(enabled=self._execution_summary_enabled()) as denoise_steps,
+                count_denoise_steps(enabled=summary_enabled) as denoise_steps,
             ):
                 with record_function(record_name):
                     try:
@@ -1074,10 +1084,11 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 if denoise_steps is not None:
                     completed = denoise_steps[0]
                     cached = cached_step_count(self.pipeline) if od_config.cache_backend == "cache_dit" else None
+                    runtime = self._request_execution_runtime(attention_schedule_trace)
                     for output in outputs:
                         output.num_completed_steps = completed
                         output.num_cached_steps = cached
-                        output.execution_runtime = getattr(self, "_execution_runtime", None)
+                        output.execution_runtime = runtime
                 with record_function("prepare_output_for_transport"):
                     outputs = [
                         self._prepare_output_for_transport(output, req.sampling_params)
@@ -1109,6 +1120,14 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
     def _execution_summary_enabled(self) -> bool:
         return getattr(self.od_config, "enable_execution_summary", False) is True
 
+    def _request_execution_runtime(self, schedule: list[AttentionScheduleRange] | None) -> dict[str, Any]:
+        cache = getattr(self, "prompt_embed_cache", None)
+        return {
+            **(getattr(self, "_execution_runtime", None) or {}),
+            "prompt_embed_cache": cache is not None and cache.enabled,
+            "attention_schedule": tuple(schedule) if schedule else None,
+        }
+
     def _attach_stepwise_metadata(
         self,
         state: StepRequestState,
@@ -1121,7 +1140,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         attach_stage_durations(state, output)
         if self._execution_summary_enabled():
             output.num_completed_steps = state.step_index
-            output.execution_runtime = getattr(self, "_execution_runtime", None)
+            output.execution_runtime = self._request_execution_runtime(state.attention_schedule_trace)
 
         # In streaming output mode with interaction, acknowledge which events are handled in this chunk.
         meta = state.interaction_chunk_metadata
@@ -1345,6 +1364,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                         sched_new_req.req.sampling_params, self.od_config.diffusion_attention_schedule
                     ),
                 )
+                if self._execution_summary_enabled() and (
+                    new_state.attention_schedule or new_state.attention_sigma_schedule
+                ):
+                    new_state.attention_schedule_trace = []
                 if sched_new_req.diffusion_kv_metadata is not None and self.od_config.kv_transfer_config is not None:
                     new_state.extra["kv_computed_tokens"] = tuple(
                         seq.num_computed_tokens for seq in sched_new_req.diffusion_kv_metadata.sequences

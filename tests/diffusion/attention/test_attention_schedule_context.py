@@ -38,6 +38,7 @@ from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput, NewRequestData
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.metrics.execution import execution_facts
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -171,14 +172,19 @@ def test_request_runner_override_replaces_or_disables_default(
     attention_env, runner_platform, schedule, bound, expected
 ):
     config = _runner_config(_service())
+    config.enable_execution_summary = True
     layer = attention_env.build(config)
     pipeline = _PublishingRequestPipeline(layer)
     runner = _make_runner(pipeline, config)
 
-    DiffusionModelRunner.execute_model(runner, _request("req-a", schedule=schedule))
+    request = _request("req-a", schedule=schedule)
+    output = DiffusionModelRunner.execute_model(runner, request)
 
     assert pipeline.bound_schedules == [bound]
     assert [name for _phase, name in _names(layer, pipeline.selected)] == expected
+    runtime = execution_facts(request, output, None, config, None)["runtime"]
+    assert runtime["attention_schedule"] == (schedule or None)
+    assert runtime["prompt_embed_cache"] is False
 
 
 @pytest.mark.parametrize(
@@ -219,14 +225,20 @@ def test_request_runner_serves_an_inherited_default_longer_than_the_sequence(att
         profiles=_service().profiles, default=[{"start": 0, "end": 6, "profile": "dense"}]
     )
     config = _runner_config(service)
+    config.enable_execution_summary = True
     layer = attention_env.build(config)
     pipeline = _PublishingRequestPipeline(layer, actual_steps=4)
     runner = _make_runner(pipeline, config)
+    runner.prompt_embed_cache = SimpleNamespace(enabled=True, stats=dict)
 
-    output = DiffusionModelRunner.execute_model(runner, _request("req-a", steps=8))
+    request = _request("req-a", steps=8)
+    output = DiffusionModelRunner.execute_model(runner, request)
 
     assert output.error is None
     assert [name for _phase, name in _names(layer, pipeline.selected)] == ["base", *["dense"] * 4, "base"]
+    runtime = execution_facts(request, output, None, config, None)["runtime"]
+    assert runtime["attention_schedule"] == [{"start": 0, "end": 4, "profile": "dense"}]
+    assert runtime["prompt_embed_cache"] is True
 
 
 @pytest.mark.parametrize("batch_size", [1, 2])

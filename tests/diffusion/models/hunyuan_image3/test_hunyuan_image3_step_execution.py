@@ -654,6 +654,8 @@ def test_scheduled_step_requests_run_separately_with_their_own_progress(monkeypa
     records: list = []
     pipeline = _recording_step_pipeline(monkeypatch, records)
     states = [_scheduled_state("req-a", 2, 8, 1.0), _scheduled_state("req-b", 5, 10, 2.0)]
+    for state in states:
+        state.attention_schedule_trace = []
 
     with _denoise_context(_STEP_SCHEDULE, stale_timestep=0.9, stale_total=99) as ctx:
         out = pipeline.denoise_step(InputBatch.make_batch(states))
@@ -665,6 +667,8 @@ def test_scheduled_step_requests_run_separately_with_their_own_progress(monkeypa
     ]
     torch.testing.assert_close(out, torch.tensor([[10.0], [20.0]]))
     assert after == (None, 99, 0.9, None)
+    assert states[0].attention_schedule_trace == []
+    assert states[1].attention_schedule_trace == [AttentionScheduleRange(5, 6, "sparse")]
 
 
 def test_scheduled_step_rejects_a_scheduler_it_cannot_normalize(monkeypatch):

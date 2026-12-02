@@ -1190,6 +1190,7 @@ def test_sigma_scheduled_step_batch_packs_only_at_one_step_and_sigma(case):
     states = _same_progress_states(model, [(), ()])
     for state in states:
         state.attention_sigma_schedule = windows
+        state.attention_schedule_trace = []
     if case == "mixed-progress":
         _set_step_index(states[1], 2)
     if case == "different-windows":
@@ -1197,6 +1198,9 @@ def test_sigma_scheduled_step_batch_packs_only_at_one_step_and_sigma(case):
     with set_forward_context(), bind_attention_schedule(None, windows):
         result = _step_pipeline(model).denoise_step(InputBatch.make_batch(states), states=states)
     assert result == {state.request_id: None for state in states}
+    assert states[0].attention_schedule_trace == [AttentionScheduleRange(1, 2, "sparse")]
+    second_step = 2 if case == "mixed-progress" else 1
+    assert states[1].attention_schedule_trace == [AttentionScheduleRange(second_step, second_step + 1, "sparse")]
 
     sigmas = states[0].extra[pipeline_minimax_h3._STEP_SAMPLING_STATE].sigmas[0]
     if case == "one-progress":
