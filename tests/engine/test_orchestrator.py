@@ -4136,6 +4136,39 @@ async def test_stage_pool_abort_requests_logs_when_binding_is_missing(caplog) ->
 
 
 @pytest.mark.asyncio
+async def test_diffusion_snapshot_rpc_failure_reaches_caller(orchestrator_factory) -> None:
+    async def worker_rpc(*, method, **kwargs):
+        if method == "check_health":
+            return True
+        if method == "restore_step_requests":
+            raise TimeoutError("restore timed out")
+        raise ValueError("snapshot rejected")
+
+    stage = FakeCollectiveRpcStageClient(stage_type="diffusion", final_output=True)
+    stage.collective_rpc_async = worker_rpc
+    fixture = orchestrator_factory([stage])
+    for method in (
+        "export_step_requests",
+        "release_step_requests",
+        "restore_step_requests",
+        "export_runtime_lora",
+        "restore_runtime_lora",
+        "check_health",
+    ):
+        fixture.request_sync_q.put_nowait(
+            CollectiveRPCRequestMessage(rpc_id=method, method=method, timeout=1, args=(), kwargs={}, stage_ids=[0])
+        )
+        result = await _get_rpc_message(fixture)
+        assert result.rpc_id == method
+        if method == "check_health":
+            assert result.results == [True]
+        else:
+            (rejection,) = result.results
+            assert rejection["supported"] is False
+            assert ("timed out" if method == "restore_step_requests" else "snapshot rejected") in rejection["error"]
+
+
+@pytest.mark.asyncio
 async def test_collective_rpc_ignores_invalid_stage_ids(orchestrator_factory, caplog) -> None:
     stage0 = FakeCollectiveRpcStageClient(stage_type="llm", final_output=True, rpc_result={"stage": 0})
     stage1 = FakeCollectiveRpcStageClient(stage_type="llm", final_output=True, rpc_result={"stage": 1})
