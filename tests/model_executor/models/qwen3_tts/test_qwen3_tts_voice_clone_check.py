@@ -40,6 +40,8 @@ NO_REF = "requires 'ref_audio' or 'speaker_embedding'"
 NO_TEXT = "requires non-empty 'ref_text'"
 NOT_INTACT = "does not reach the engine intact"
 PROFILE = r"plain Qwen3-TTS streaming update \(without meta\.replace_streaming_prompt\) must not set"
+NO_INPUT_TEXT = "first item is non-blank"
+REPLACE = {"meta": {"replace_streaming_prompt": True}}
 AUDIO = ["ref.wav"]
 TEXT = ["Reference words."]
 SPK = [0.1] * 8
@@ -512,7 +514,9 @@ _UPDATE_REJECTS = {
     + " 'x_vector_only_mode' in model_intermediate_buffer .*"
     + re.escape(
         "Leave 'x_vector_only_mode' out to keep the first chunk's voice, send the reference in the same buffer, "
-        "or set meta.replace_streaming_prompt"
+        "or send a complete replacement prompt with meta.replace_streaming_prompt set, whose "
+        "additional_information carries the text and a valid Base voice (task_type ['Base'], a reference, "
+        "and 'x_vector_only_mode' or 'ref_text'), as on first submission"
     )
     + "$",
     "sets-voice-created-at": PROFILE,
@@ -557,6 +561,74 @@ def test_accepted_plain_update_keeps_a_base_request_servable(first, name):
     info = _base(**_FIRST_CHUNKS[first])["additional_information"]
     buffer = _UPDATE_BUFFERS[name]
     assert _passes(_mrv2_view(info, buffer)[1])
+
+
+@pytest.mark.parametrize(
+    "update, error",
+    [
+        pytest.param(
+            {"prompt_token_ids": [0], "model_intermediate_buffer": {"x_vector_only_mode": [True], **REPLACE}},
+            NO_INPUT_TEXT,
+            id="buffer-flag-only",
+        ),
+        pytest.param(
+            {
+                "prompt_token_ids": [0],
+                "additional_information": REPLACE,
+                "model_intermediate_buffer": {"x_vector_only_mode": [True]},
+            },
+            NO_INPUT_TEXT,
+            id="info-flag-only",
+        ),
+        pytest.param(
+            {
+                "prompt_token_ids": [0],
+                "additional_information": {"task_type": ["Base"], "ref_audio": AUDIO, "x_vector_only_mode": [True]},
+                "model_intermediate_buffer": {"text": ["Next words."], **REPLACE},
+            },
+            NO_INPUT_TEXT,
+            id="text-in-buffer-only",
+        ),
+        pytest.param(_base(x_vector_only_mode=[True], **REPLACE), NO_REF, id="without-voice"),
+        # The additional_information view is checked alone, so the mode must be there too.
+        pytest.param(
+            _buffered(_base(ref_audio=AUDIO), x_vector_only_mode=[True], **REPLACE), NO_TEXT, id="mode-only-in-buffer"
+        ),
+        pytest.param(
+            _buffered(_base(ref_audio=AUDIO, x_vector_only_mode=[True]), ref_audio=[""], **REPLACE),
+            NO_REF,
+            id="buffer-blanks-ref-audio",
+        ),
+        pytest.param(_base(ref_audio=AUDIO, x_vector_only_mode=[True], **REPLACE), None, id="xvec-ref-audio"),
+        pytest.param(
+            _buffered(_base(ref_audio=AUDIO, x_vector_only_mode=[True]), **REPLACE),
+            None,
+            id="buffer-flag-xvec-ref-audio",
+        ),
+        # A replacing buffer may set the mode fields: the plain-update rule does not apply.
+        pytest.param(
+            _buffered(_base(ref_audio=AUDIO, ref_text=TEXT), x_vector_only_mode=[True], **REPLACE),
+            None,
+            id="buffer-xvec-over-icl",
+        ),
+        pytest.param(
+            _base(ref_audio=AUDIO, ref_text=TEXT, x_vector_only_mode=[False], voice_created_at=[8], **REPLACE),
+            None,
+            id="icl-new-created-at",
+        ),
+        pytest.param(
+            _base(voice_clone_prompt=VCP_SPK, x_vector_only_mode=[True], **REPLACE), None, id="xvec-embedding"
+        ),
+    ],
+)
+def test_replacing_update_needs_a_complete_prompt(update, error):
+    # A replacing update installs both payloads, so it gets the first-submission checks: the text
+    # and a valid Base voice must be in additional_information, not only the flag or the buffer.
+    if error is None:
+        assert check_tts_update(update, []) is update
+    else:
+        with pytest.raises(ValueError, match=error):
+            check_tts_update(update, [])
 
 
 def _cached_voice_builder(mode):

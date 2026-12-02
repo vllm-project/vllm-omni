@@ -52,7 +52,9 @@ _PROFILE_UPDATE = (
     "model_intermediate_buffer unless the same buffer also sends 'ref_audio' or 'voice_clone_prompt': the stage-0 "
     "check cannot see the request's first chunk, so even an unchanged value is rejected, and over a stored voice a "
     "changed value selects a different speaker-cache entry. Leave {keys} out to keep the first chunk's voice, send "
-    "the reference in the same buffer, or set meta.replace_streaming_prompt"
+    "the reference in the same buffer, or send a complete replacement prompt with meta.replace_streaming_prompt "
+    "set, whose additional_information carries the text and a valid Base voice (task_type ['Base'], a reference, "
+    "and 'x_vector_only_mode' or 'ref_text'), as on first submission"
 )
 
 
