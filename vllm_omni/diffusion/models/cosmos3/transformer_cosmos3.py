@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
@@ -40,7 +41,7 @@ from vllm.sequence import IntermediateTensors
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.layer import Attention as FrameworkAttention
 from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import BlockSparseAttentionSpec, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.parallel_state import (
     get_pipeline_parallel_world_size,
     is_pipeline_first_stage,
@@ -67,7 +68,7 @@ from .mixed_precision import (
     Cosmos3MixedPrecisionRuntime,
     resolve_mixed_precision_config,
 )
-from .norm import RMSNorm
+from .norm import QKRMSNorm, RMSNorm
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.offloader.sequential_backend import SequentialOffloadHook
@@ -680,8 +681,8 @@ class Cosmos3CausalAttention(nn.Module):
             prefix=f"{prefix}.to_out",
         )
 
-        self.norm_q = RMSNorm(self.head_dim, eps=rms_norm_eps)
-        self.norm_k = RMSNorm(self.head_dim, eps=rms_norm_eps)
+        self.norm_q = QKRMSNorm(self.head_dim, eps=rms_norm_eps)
+        self.norm_k = QKRMSNorm(self.head_dim, eps=rms_norm_eps)
         self.k_norm_und_for_gen = RMSNorm(self.head_dim, eps=rms_norm_eps) if use_und_k_norm_for_gen else None
 
         # skip_sequence_parallel=True because the UND pathway is
@@ -691,6 +692,8 @@ class Cosmos3CausalAttention(nn.Module):
             num_heads=self.num_heads,
             head_size=self.head_dim,
             causal=True,
+            role="cosmos3.und",
+            role_category="self",
             softmax_scale=1.0 / (self.head_dim**0.5),
             num_kv_heads=self.num_kv_heads,
             skip_sequence_parallel=True,
@@ -709,8 +712,8 @@ class Cosmos3CausalAttention(nn.Module):
         v = self.to_v(hidden_states).view(B, S, self.num_kv_heads_local, self.head_dim)
 
         # Per-head QK norm
-        q = F.rms_norm(q, (self.head_dim,), self.norm_q.weight, eps=self.norm_q.variance_epsilon)
-        k = F.rms_norm(k, (self.head_dim,), self.norm_k.weight, eps=self.norm_k.variance_epsilon)
+        q = self.norm_q(q)
+        k = self.norm_k(k)
 
         # Qwen3-style RoPE
         q, k = self.rotary_embedding(q, k, freqs_cos, freqs_sin)
@@ -800,28 +803,38 @@ class Cosmos3CrossAttention(nn.Module):
 
         self.qk_norm = qk_norm
         if self.qk_norm:
-            self.norm_q = RMSNorm(self.head_dim, eps=rms_norm_eps)
-            self.norm_k = RMSNorm(self.head_dim, eps=rms_norm_eps)
+            self.norm_q = QKRMSNorm(self.head_dim, eps=rms_norm_eps)
+            self.norm_k = QKRMSNorm(self.head_dim, eps=rms_norm_eps)
 
+        # GEN already supplies BSND tensors; keep that layout in Ascend flash attention.
+        qkv_layout = "BSND" if current_omni_platform.is_npu() else None
+        # Attention consumes the rank-local heads produced by the TP projections.
         self.attn = FrameworkAttention(
-            num_heads=self.num_heads,
+            num_heads=self.num_heads_local,
             head_size=self.head_dim,
             causal=False,
+            # Keep legacy per_role.self routing; exact roles opt into overrides.
+            role="cosmos3.gen",
+            role_category="self",
             softmax_scale=1.0 / (self.head_dim**0.5),
-            num_kv_heads=self.num_kv_heads,
+            num_kv_heads=self.num_kv_heads_local,
+            qkv_layout=qkv_layout,
         )
         # Multi-control attention operates on one full [control_i, target]
         # sequence at a time. Keep those sequences replicated when Ulysses is
         # active; sharding the concatenated [control_1, ..., control_N, target]
         # layout would split the per-control ranges across ranks.
         self.multi_control_attn = FrameworkAttention(
-            num_heads=self.num_heads,
+            num_heads=self.num_heads_local,
             head_size=self.head_dim,
             causal=False,
+            role="cosmos3.gen_multi_control",
+            role_category="self",
             softmax_scale=1.0 / (self.head_dim**0.5),
-            num_kv_heads=self.num_kv_heads,
+            num_kv_heads=self.num_kv_heads_local,
             prefix=f"{prefix}.multi_control_attn",
             skip_sequence_parallel=True,
+            qkv_layout=qkv_layout,
         )
 
     # TODO(follow-up): collapse _forward_local and _forward_sp into a single
@@ -843,7 +856,8 @@ class Cosmos3CrossAttention(nn.Module):
         k_all = torch.cat([k_und, k], dim=1)
         v_all = torch.cat([v_und, v], dim=1)
 
-        out = self.attn(q, k_all, v_all)
+        metadata = AttentionMetadata(extra={"protected_kv_prefix": k_und.shape[1]})
+        out = self.attn(q, k_all, v_all, metadata)
         return out.reshape(B, S_gen, -1)
 
     # -- SP path: framework Attention with joint_key/value -------------------
@@ -866,9 +880,12 @@ class Cosmos3CrossAttention(nn.Module):
 
         gen_mask = None
         joint_mask = None
+        sparse_sp_padding = 0
         if is_forward_context_available():
             ctx = get_forward_context()
-            if ctx.sp_original_seq_len is not None and ctx.sp_padding_size > 0:
+            if isinstance(getattr(self.attn, "attn_spec", None), BlockSparseAttentionSpec):
+                sparse_sp_padding = ctx.sp_padding_size
+            elif ctx.sp_original_seq_len is not None and ctx.sp_padding_size > 0:
                 padded_seq_len = ctx.sp_original_seq_len + ctx.sp_padding_size
                 gen_mask = torch.ones(B, padded_seq_len, dtype=torch.bool, device=q.device)
                 gen_mask[:, ctx.sp_original_seq_len :] = False
@@ -883,6 +900,7 @@ class Cosmos3CrossAttention(nn.Module):
             joint_key=k_und,
             joint_value=v_und,
             joint_strategy="front",
+            extra={"protected_kv_prefix": k_und.shape[1], "ulysses_sp_padding": sparse_sp_padding},
         )
         out = self.attn(q, k, v, attn_metadata)
         return out.reshape(B, S_gen, -1)
@@ -932,6 +950,7 @@ class Cosmos3CrossAttention(nn.Module):
         v_target = v[:, control_tokens:]
         control_outputs: list[torch.Tensor] = []
         target_output: torch.Tensor | None = None
+        metadata = AttentionMetadata(extra={"protected_kv_prefix": k_und.shape[1]})
         start = 0
         for size, weight in zip(control_token_sizes, control_weights, strict=True):
             if size <= 0:
@@ -943,7 +962,7 @@ class Cosmos3CrossAttention(nn.Module):
             q_pair = torch.cat([q_control, q_target], dim=1)
             k_pair = torch.cat([k_und, k_control, k_target], dim=1)
             v_pair = torch.cat([v_und, v_control, v_target], dim=1)
-            pair_output = self.multi_control_attn(q_pair, k_pair, v_pair)
+            pair_output = self.multi_control_attn(q_pair, k_pair, v_pair, metadata)
             control_outputs.append(pair_output[:, :size])
             weighted_target = pair_output[:, size:] * weight
             target_output = weighted_target if target_output is None else target_output + weighted_target
@@ -984,8 +1003,8 @@ class Cosmos3CrossAttention(nn.Module):
 
         # Per-head QK norm
         if self.qk_norm:
-            q = F.rms_norm(q, (self.head_dim,), self.norm_q.weight, eps=self.norm_q.variance_epsilon)
-            k = F.rms_norm(k, (self.head_dim,), self.norm_k.weight, eps=self.norm_k.variance_epsilon)
+            q = self.norm_q(q)
+            k = self.norm_k(k)
 
         # Qwen3-style RoPE
         q, k = self.rotary_embedding(q, k, freqs_cos, freqs_sin)
@@ -1064,10 +1083,7 @@ class Cosmos3UndDecoderLayer(nn.Module):
 
         cos, sin = freqs
         attn_out, k, v = self.self_attn(hidden_states, cos, sin)
-        hidden_states = residual + attn_out
-
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
         hidden_states = residual + self.mlp(hidden_states)
 
         return hidden_states, k, v
@@ -1113,12 +1129,6 @@ class Cosmos3GenDecoderLayer(nn.Module):
             prefix=f"{prefix}.mlp",
         )
 
-    def _forward_mlp(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.mlp(self.post_attention_layernorm(hidden_states))
-
-    def _add_residual(self, output: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
-        return residual + output
-
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1155,10 +1165,11 @@ class Cosmos3GenDecoderLayer(nn.Module):
             control_weights=control_weights,
             multiview_layout=multiview_layout,
         )
-        hidden_states = self._add_residual(hidden_states, residual)
+        return self._forward_post_attention(hidden_states, residual)
 
-        residual = hidden_states
-        hidden_states = self._add_residual(self._forward_mlp(hidden_states), residual)
+    def _forward_post_attention(self, attn_out: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+        hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
+        hidden_states = residual + self.mlp(hidden_states)
 
         return hidden_states
 
@@ -1608,6 +1619,21 @@ class Cosmos3VFMTransformer(nn.Module):
         if release_completed_blocks_to_meta:
             for layer in self.gen_layers[self.start_layer : self.end_layer]:
                 release_module_parameters_to_meta(layer)
+
+        gen_attentions = [
+            module
+            for module in self.gen_layers.modules()
+            if isinstance(module, FrameworkAttention) and getattr(module, "role", None) == "cosmos3.gen"
+        ]
+        if gen_attentions and all(isinstance(attn.attn_spec, BlockSparseAttentionSpec) for attn in gen_attentions):
+            # Sparse attention removes the synthetic suffix after all-to-all.
+            self._sp_plan = {
+                **self._sp_plan,
+                "gen_sp_prepare": {
+                    index: replace(spec, mask_free_padding=True)
+                    for index, spec in self._sp_plan["gen_sp_prepare"].items()
+                },
+            }
 
         self.mixed_precision_runtime: Cosmos3MixedPrecisionRuntime | None = None
         if mixed_precision_config is not None:
@@ -2076,6 +2102,7 @@ class Cosmos3VFMTransformer(nn.Module):
         control_token_sizes: tuple[int, ...] | None = None,
         control_weights: tuple[float, ...] | None = None,
         multiview_layout: Any | None = None,
+        final_multiview_layout: Any | None = None,
     ) -> torch.Tensor:
         """Run the shared GEN stack, including sequence parallelism and cache-dit wrappers.
 
@@ -2107,10 +2134,14 @@ class Cosmos3VFMTransformer(nn.Module):
             if _pp_parallel_active():
                 own_layers = self.gen_layers[self.start_layer : self.end_layer]
                 own_kv = und_kv[self.start_layer : self.end_layer]
+                first_index = self.start_layer
             else:
                 own_layers = self.gen_layers
                 own_kv = und_kv
-            for layer, (k_und, v_und) in zip(own_layers, own_kv, strict=True):
+                first_index = 0
+            for index, (layer, (k_und, v_und)) in enumerate(zip(own_layers, own_kv, strict=True), start=first_index):
+                if final_multiview_layout is not None and index == len(self.gen_layers) - 1:
+                    layer_kwargs["multiview_layout"] = final_multiview_layout
                 hidden_gen = layer(
                     hidden_gen,
                     k_und=k_und,
