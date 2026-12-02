@@ -329,6 +329,8 @@ class MiniMaxH3ImagePipeline(
 ):
     """MiniMax-H3-Image t2i / edit (one image per request)."""
 
+    supports_request_cancellation: ClassVar[bool] = True
+
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]

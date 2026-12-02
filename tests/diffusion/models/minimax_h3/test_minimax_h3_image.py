@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -12,8 +13,9 @@ import pytest
 import torch
 from PIL import Image
 
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
-from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
+from vllm_omni.diffusion.cancellation import RequestCancellationRegistry, request_cancellation_scope
+from vllm_omni.diffusion.data import DiffusionOutput, DiffusionRequestAbortedError, OmniDiffusionConfig
+from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, supports_request_cancellation
 from vllm_omni.diffusion.models.minimax_h3 import image_vae
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_image as h3i
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3DiTArchConfig
@@ -21,6 +23,7 @@ from vllm_omni.diffusion.models.minimax_h3.packed_sequence import minimax_h3_pac
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -70,6 +73,44 @@ def test_reference_short_edge_bounds(size, bounds, expected):
 def test_reference_grid_is_even_16px_cells():
     assert h3i.minimax_h3_image_reference_grid(1024, 1024) == (64, 64)
     assert h3i.minimax_h3_image_reference_grid(1050, 1000) == (62, 64)
+
+
+def test_cancellation_stops_before_next_denoise_step(monkeypatch):
+    monkeypatch.setattr(current_omni_platform, "synchronize", lambda: None)
+    pipe = h3i.MiniMaxH3ImagePipeline.__new__(h3i.MiniMaxH3ImagePipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.device = torch.device("cpu")
+    pipe.pdd_sigmas = h3i.minimax_h3_image_pdd_grid(_RELEASE_PDD)
+    pipe._reuse_refined_text = False
+    pipe.set_progress_bar_config(disable=True)
+    noise = torch.zeros(1, 96)
+    steps = []
+    registry = RequestCancellationRegistry()
+
+    def denoise_step(*, pdd_step, **kwargs):
+        steps.append(pdd_step)
+        registry.cancel(["request"])
+        return torch.zeros_like(noise), None
+
+    pipe.transformer = denoise_step
+    config = SimpleNamespace(model_class_name="MiniMaxH3ImagePipeline")
+    try:
+        signal = registry.create("request")
+        enabled = supports_request_cancellation(config)
+        with request_cancellation_scope([signal], enabled=enabled), pytest.raises(DiffusionRequestAbortedError):
+            pipe._denoise(
+                hidden=torch.zeros(1, 4),
+                text_tags=torch.ones(1, dtype=torch.long),
+                grids=[],
+                anchors=noise[:0],
+                target_noise=noise,
+                latent_h=2,
+                latent_w=2,
+                num_steps=6,
+            )
+    finally:
+        registry.close()
+    assert steps == [0]
 
 
 def test_release_pdd_grid_and_run_sigmas():
