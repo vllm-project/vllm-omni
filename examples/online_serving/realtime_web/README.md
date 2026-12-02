@@ -281,8 +281,8 @@ python -m examples.online_serving.realtime_web --profile qwen3-turn \
 
 The browser's semantic mode uses INT8 Smart Turn on CPU with the `high` setting.
 It checks after 300 ms of silence and can wait up to 2 s when the turn seems
-incomplete. Missing Smart Turn artifacts stop the browser
-session with setup guidance; the UI does not silently switch detection modes.
+incomplete. A pause between clauses can end the turn early. Missing Smart Turn
+artifacts stop the browser session and display setup guidance.
 
 Stop the existing UI process before starting another on the same port, then
 refresh the browser and reconnect. To enable VAD on a default backend, restart

@@ -81,6 +81,11 @@
   // AURA vision clock only. Other profiles leave this empty and never read it.
   let visionFollowQueue = [];
   let visionTurnLocked = false;
+  const cameraCommitGenerations = new Map();
+  const recentCameraTurns = new Map();
+  const MAX_RECENT_CAMERA_TURNS = 32;
+  const responseCameraGenerations = new Map();
+  let speechCameraGeneration = null;
   let suppressedPlaybackId = null;
   let pttHeld = false;
   let pttUploadedInput = false;
@@ -119,6 +124,7 @@
   const transcriptDoneResponses = new Set();
   let connectionReady = false;
   let turnCounter = 0;
+  let starting = null;
   let stopping = null;
   let turnTimeout = null;
 
@@ -330,7 +336,10 @@
       const presented = profile.presentAssistantText(turn.value);
       turn.text.textContent = presented.displayText;
       turn.row.hidden = presented.displayText.length === 0;
-      drawVideoHighlights(presented.boxes);
+      const responseId = turn.responseId?.replace(/^item_/, '');
+      if (responseCameraGenerations.get(responseId) === cameraRequest) {
+        drawVideoHighlights(presented.boxes);
+      }
       return;
     }
     turn.text.textContent = turn.value;
@@ -363,9 +372,10 @@
     return turn;
   }
 
-  function addTranscript(role, delta) {
+  function addTranscript(role, delta, responseId) {
     if (!delta) return;
     const turn = ensureTurn(role);
+    if (role === 'assistant') turn.responseId = responseId;
     // Deltas are incremental, including a longer one that starts with the
     // previous delta ("哈" then "哈哈"). Cumulative text arrives as text-final.
     turn.value += delta;
@@ -481,6 +491,40 @@
     if (visionFollowQueue.length > 2) visionFollowQueue.shift();
   }
 
+  function commitAuraTurn(generation) {
+    const eventId = `web-camera-${++commitCounter}`;
+    cameraCommitGenerations.set(eventId, generation);
+    for (const event of profile.commitMessages()) {
+      socket.send(JSON.stringify({ ...event, event_id: eventId }));
+    }
+  }
+
+  function trackAuraCameraResponse(event, responseId) {
+    const commitId = event.event?.realtime_event_id;
+    if (event.type === 'input_audio_buffer.committed' && cameraCommitGenerations.has(commitId)) {
+      const generation = cameraCommitGenerations.get(commitId);
+      cameraCommitGenerations.delete(commitId);
+      const { turn_id: turnId, no_response: noResponse, overlap_deferred: deferred } = event.event;
+      if (noResponse || deferred || !Number.isInteger(turnId)) return;
+      const previous = recentCameraTurns.get(turnId);
+      recentCameraTurns.set(turnId, previous === undefined || previous === generation ? generation : null);
+      if (recentCameraTurns.size > MAX_RECENT_CAMERA_TURNS) {
+        recentCameraTurns.delete(recentCameraTurns.keys().next().value);
+      }
+      return;
+    }
+    if (event.type === 'error') {
+      cameraCommitGenerations.delete(event.error?.event_id);
+      return;
+    }
+    const turnId = event.metadata?.vllm_omni?.model_turn_id;
+    if (responseId && recentCameraTurns.has(turnId) && !responseCameraGenerations.has(responseId)) {
+      responseCameraGenerations.set(responseId, recentCameraTurns.get(turnId));
+      const turn = assistantRowByResponse.get(responseId);
+      if (turn) showTurnText(turn, 'assistant');
+    }
+  }
+
   function commitVisionFollow() {
     // Two frames still gate the turn (client commit). Both frames are one clip;
     // the server packs them as a single <|video_pad|>, same as Native.
@@ -489,7 +533,7 @@
     const silent = new Int16Array(SILENT_PCM_SAMPLES);
     const event = profile.append(int16ToBase64(silent), frames, { isSpeech: false });
     socket.send(JSON.stringify(event));
-    for (const message of profile.commitMessages()) socket.send(JSON.stringify(message));
+    commitAuraTurn(cameraRequest);
   }
 
   function releaseVisionTurn(responseId) {
@@ -583,6 +627,7 @@
     socket.send(JSON.stringify(appendEvent));
     inputSamplesSent += pcm.length;
     if (profile.pushToTalk) pttUploadedInput = true;
+    if (frame && profile.visionFollowWhileSpeaking) speechCameraGeneration ??= cameraRequest;
   }
 
   function submitObservation(frame) {
@@ -617,6 +662,7 @@
     if (held) {
       pttHeld = true;
       pttUploadedInput = false;
+      speechCameraGeneration = null;
       if (!profile.cameraObservations) suppressLocalPlayback();
       pttButton.classList.toggle('is-active', true);
       setModel('Talking');
@@ -628,6 +674,7 @@
     const committed = pttUploadedInput && socket && socket.readyState === WebSocket.OPEN;
     if (committed) {
       if (profile.cameraObservations) submitTurn();
+      else if (profile.visionFollowWhileSpeaking) commitAuraTurn(speechCameraGeneration);
       else for (const event of profile.commitMessages()) socket.send(JSON.stringify(event));
     }
     // Lock vision before clearing pttHeld. Stage0/1 are max_num_seqs=1: a
@@ -768,7 +815,7 @@
       return;
     }
     if (action.kind === 'text') {
-      addTranscript(action.role, action.text);
+      addTranscript(action.role, action.text, responseId);
       if (action.role === 'assistant' && responseId && liveAssistantTurn) {
         assistantRowByResponse.set(responseId, liveAssistantTurn);
       }
@@ -777,6 +824,7 @@
     if (profile.deduplicateTranscript && action.role === 'assistant') {
       if (action.text) {
         const turn = ensureTurn('assistant');
+        turn.responseId = responseId;
         turn.value = action.text;
         showTurnText(turn, 'assistant');
         if (responseId) assistantRowByResponse.set(responseId, turn);
@@ -788,6 +836,7 @@
     appendEventLog(event);
     const responseId = action.responseId || responseIdOf(event);
     if (responseId && interruptedResponses.has(responseId) && action.kind !== 'interrupt') return;
+    if (profile.visionFollowWhileSpeaking) trackAuraCameraResponse(event, responseId);
     switch (action.kind) {
       case 'connected':
         setConnection('Connected', 'online');
@@ -869,6 +918,7 @@
         if (!pendingCommits.size) clearTimeout(turnTimeout);
         responseComplete = true;
         finishTranscript('assistant');
+        responseCameraGenerations.delete(responseId);
         // Hold vision-follow until the tool follow-up answers, or a camera
         // commit can preempt it. Say so out loud: this turn has no speech of its own.
         if (action.toolCall) announceToolWait(action.toolCall);
@@ -904,10 +954,11 @@
     }
   }
 
-  async function openPlayback() {
+  async function openPlayback(signal) {
     playbackContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: OUTPUT_RATE });
     playbackRate = playbackContext.sampleRate;
     await playbackContext.audioWorklet.addModule(staticAssetUrl('static/playback_worklet.js'));
+    signal.throwIfAborted();
     playbackNode = new AudioWorkletNode(playbackContext, 'fullduplex-pcm-playback');
     const currentPlaybackNode = playbackNode;
     playbackNode.port.onmessage = (message) => {
@@ -927,8 +978,8 @@
     await playbackContext.resume();
   }
 
-  async function openCapture() {
-    mediaStream = await navigator.mediaDevices.getUserMedia({
+  async function openCapture(signal) {
+    const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         channelCount: 1,
         echoCancellation: true,
@@ -937,6 +988,11 @@
         sampleRate: { ideal: INPUT_RATE },
       },
     });
+    if (signal.aborted) {
+      for (const track of stream.getTracks()) track.stop();
+      signal.throwIfAborted();
+    }
+    mediaStream = stream;
     try {
       captureContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: INPUT_RATE });
     } catch (_error) {
@@ -944,6 +1000,7 @@
     }
     captureRate = captureContext.sampleRate;
     await captureContext.audioWorklet.addModule(staticAssetUrl('static/pcm_worklet.js'));
+    signal.throwIfAborted();
     const source = captureContext.createMediaStreamSource(mediaStream);
     captureNode = new AudioWorkletNode(captureContext, 'fullduplex-pcm-capture');
     captureNode.port.onmessage = (message) => {
@@ -970,7 +1027,8 @@
     });
   }
 
-  function openSocket() {
+  function openSocket(signal) {
+    signal?.throwIfAborted();
     return new Promise((resolve, reject) => {
       const url = realtimeUrl();
       const current = new WebSocket(url);
@@ -980,16 +1038,27 @@
       let settled = false;
       const timer = window.setTimeout(() => {
         if (settled) return;
-        settled = true;
         current.onclose = null;
         current.close();
-        reject(new Error(`Session handshake timed out. ${profile.connectionHint}`));
+        rejectOnce(`Session handshake timed out. ${profile.connectionHint}`);
       }, 15000);
-      const rejectOnce = (message) => {
+      const finishHandshake = () => {
+        settled = true;
         clearTimeout(timer);
-        if (!settled) { settled = true; reject(new Error(message)); }
+        signal?.removeEventListener('abort', abortHandshake);
       };
+      const abortHandshake = () => {
+        finishHandshake();
+        reject(signal.reason);
+      };
+      const rejectOnce = (message) => {
+        if (settled) return;
+        finishHandshake();
+        reject(new Error(message));
+      };
+      signal?.addEventListener('abort', abortHandshake, { once: true });
       current.onopen = () => {
+        if (socket !== current) return;
         const instructions = systemPromptInput.value.trim();
         for (const event of profile.initialMessages(config, instructions)) current.send(JSON.stringify(event));
         appendLog(`websocket open  ${url}`);
@@ -1017,8 +1086,7 @@
           return;
         }
         if (event.type === profile.readyEvent && !settled) {
-          clearTimeout(timer);
-          settled = true;
+          finishHandshake();
           connectionReady = true;
           runtimeDetail.textContent = `${captureRate} Hz capture / ${playbackRate} Hz playback`;
           resolve();
@@ -1055,7 +1123,10 @@
   }
 
   async function startSession() {
-    if (running) return;
+    if (running || starting || stopping) return;
+    const attempt = new AbortController();
+    const { signal } = attempt;
+    starting = attempt;
     callButton.disabled = true;
     setConnection('Connecting', 'connecting');
     runtimeDetail.textContent = profile.videoOnly ? 'Connecting to the server' : 'Requesting microphone access';
@@ -1064,9 +1135,11 @@
       audioChain = Promise.resolve();
       interruptedResponses.clear();
       pendingEvents.clear();
-      await openPlayback();
-      if (!profile.videoOnly) await openCapture();
-      await openSocket();
+      await openPlayback(signal);
+      signal.throwIfAborted();
+      if (!profile.videoOnly) await openCapture(signal);
+      await openSocket(signal);
+      signal.throwIfAborted();
       running = true;
       muted = false;
       inputSamplesSent = 0;
@@ -1087,12 +1160,16 @@
       setModel(profile.waiting);
       appendLog('session started');
     } catch (error) {
+      if (signal.aborted) return;
       appendLog(`start failed: ${error.message || error}`, true);
       await stopSession({ terminal: false });
       setConnection('Error', 'error');
       runtimeDetail.textContent = String(error.message || error);
     } finally {
-      callButton.disabled = false;
+      if (starting === attempt) {
+        starting = null;
+        callButton.disabled = false;
+      }
     }
   }
 
@@ -1278,6 +1355,8 @@
   }
 
   async function cleanupSession({ terminal = true, waitForCloseAck = true } = {}) {
+    starting?.abort();
+    starting = null;
     sessionGeneration += 1;
     pendingEvents.clear();
     connectionReady = false;
@@ -1288,6 +1367,9 @@
     playbackComplete = true;
     turnSubmitted = false;
     pendingCommits.clear();
+    cameraCommitGenerations.clear();
+    recentCameraTurns.clear();
+    responseCameraGenerations.clear();
     pendingCommitsOwnBusy = false;
     assistantTextChannel = null;
     assistantRowByResponse.clear();
@@ -1348,6 +1430,7 @@
     meterFill.style.width = '0%';
     sessionTimer.textContent = '00:00';
     callButton.textContent = 'Start session';
+    callButton.disabled = false;
     callButton.classList.remove('is-active');
     muteButton.textContent = 'Mute';
     muteButton.classList.remove('is-active');

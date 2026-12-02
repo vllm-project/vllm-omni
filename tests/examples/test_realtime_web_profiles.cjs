@@ -178,7 +178,8 @@ function shell(profileName, turnMode = 'manual', options = {}) {
     connect(target) { return target; }
   }
   const ctx = vm.createContext({
-    URL, document, AudioContext, AudioWorkletNode, WebSocket: Socket,
+    URL, AbortController, document, AudioContext, AudioWorkletNode, WebSocket: Socket,
+    getComputedStyle: () => ({ objectFit: 'contain' }),
     HTMLMediaElement: { HAVE_CURRENT_DATA: 2 },
     ResizeObserver: class { observe() {} },
     navigator: { mediaDevices: {
@@ -249,9 +250,30 @@ test('switching cameras drops queued video and restores the previous lens on fai
   await run.ui.startSession();
   await run.ui.startCamera();
   const clips = () => run.sockets[0].sent.filter(event => event.video_frames?.length === 2);
+  const commits = () => run.sockets[0].sent.filter(event => event.type === 'input_audio_buffer.commit');
+  run.elements.get('cameraPreview').getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 300 });
+  const boxes = () => run.elements.get('highlightLayer').children;
+  async function deliverVision(turn, responseId, label) {
+    await run.ui.handleEvent({ type: 'response.created', response_id: responseId });
+    await run.ui.handleEvent({
+      type: 'response.speak', response_id: responseId, metadata: { vllm_omni: { model_turn_id: turn } },
+    });
+    await run.ui.handleEvent({
+      type: 'response.output_text.done', response_id: responseId,
+      text: label + ' <|box_start|>(100,100),(500,500)<|box_end|>',
+    });
+  }
+  run.ui.setPendingFrame('front-first');
+  run.ui.flushCapture();
+  run.ui.setPendingFrame('front-second');
+  run.ui.flushCapture();
+  await run.ui.handleEvent({
+    type: 'input_audio_buffer.committed',
+    event: { turn_id: 1, realtime_event_id: commits()[0].event_id },
+  });
   run.ui.setPendingFrame('front');
   run.ui.flushCapture();
-  assert.equal(clips().length, 0);
+  assert.equal(clips().length, 1);
   const front = videoTrack;
   await run.ui.switchCamera();
   const rear = videoTrack;
@@ -259,10 +281,20 @@ test('switching cameras drops queued video and restores the previous lens on fai
   assert.equal(rear.getSettings().facingMode, 'environment');
   run.ui.setPendingFrame('rear-first');
   run.ui.flushCapture();
-  assert.equal(clips().length, 0, 'a front and rear frame must not form one clip');
+  assert.equal(clips().length, 1, 'a front and rear frame must not form one clip');
   run.ui.setPendingFrame('rear-second');
   run.ui.flushCapture();
-  assert.deepEqual(clips().map(event => event.video_frames), [['rear-first', 'rear-second']]);
+  assert.deepEqual(clips().map(event => event.video_frames), [['front-first', 'front-second'], ['rear-first', 'rear-second']]);
+  await run.ui.handleEvent({
+    type: 'input_audio_buffer.committed',
+    event: { turn_id: 2, realtime_event_id: commits()[1].event_id },
+  });
+  await deliverVision(1, 'front-response', 'Front view');
+  assert.equal(boxes().length, 0, 'late front-camera boxes must not appear on the rear preview');
+  assert.equal(run.elements.get('conversation').children.at(-1).children[1].textContent, 'Front view');
+  await run.ui.handleEvent({ type: 'response.done', response_id: 'front-response' });
+  await deliverVision(2, 'rear-response', 'Rear view');
+  assert.equal(boxes().length, 1, 'a result from the rear camera can still draw a box');
 
   rejectFront = true;
   await run.ui.switchCamera();
@@ -691,6 +723,40 @@ test('AURA hides a box-only reply in the transcript', async () => {
   await app.ui.stopSession({ terminal: false });
 });
 
+test('AURA draws a box-only reply even after a newer commit from the same camera', async () => {
+  const track = { stop() {} };
+  const app = shell('aura-ptt', 'manual', {
+    mediaDevices: {
+      getUserMedia: async () => ({ getTracks: () => [track], getVideoTracks: () => [track] }),
+    },
+  });
+  await app.ui.startSession();
+  await app.ui.startCamera();
+  app.elements.get('cameraPreview').getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 300 });
+  for (const turn of [1, 2]) {
+    app.ui.setPendingFrame(`frame-${turn}-first`);
+    app.ui.flushCapture();
+    app.ui.setPendingFrame(`frame-${turn}-second`);
+    app.ui.flushCapture();
+    const commit = app.sockets[0].sent.at(-1);
+    assert.equal(commit.type, 'input_audio_buffer.commit');
+    await app.ui.handleEvent({
+      type: 'input_audio_buffer.committed', event: { turn_id: turn, realtime_event_id: commit.event_id },
+    });
+  }
+  await app.ui.handleEvent({ type: 'response.created', response_id: 'box-response' });
+  await app.ui.handleEvent({
+    type: 'response.output_audio_transcript.delta',
+    response_id: 'box-response',
+    delta: '<|box_start|>(100,100),(500,500)<|box_end|>',
+    metadata: { vllm_omni: { model_turn_id: 1 } },
+  });
+  await app.ui.handleEvent({ type: 'response.done', response_id: 'box-response' });
+  assert.equal(app.elements.get('highlightLayer')?.children.length ?? 0, 1);
+  assert.equal(app.elements.get('conversation').children.at(-1).hidden, true);
+  await app.ui.stopSession({ terminal: false });
+});
+
 test('Qwen does not duplicate text and audio-transcript channels', async () => {
   const app = shell('qwen3-turn', 'vad');
   await app.ui.startSession();
@@ -725,6 +791,41 @@ test('leaving the page closes the Qwen session and releases media without waitin
   assert.equal(socket.readyState, 3);
   assert.equal(microphoneStopped, true);
   await flushTasks();
+  assert.equal(app.ui.state().running, false);
+});
+
+test('leaving during microphone permission disposes the late stream and never opens a socket', async () => {
+  let grantMicrophone;
+  let stopped = false;
+  const app = shell('qwen3-turn', 'semantic_vad', {
+    mediaDevices: {
+      getUserMedia: () => new Promise(resolve => { grantMicrophone = resolve; }),
+    },
+  });
+  const starting = app.ui.startSession();
+  await flushTasks();
+  assert.equal(typeof grantMicrophone, 'function');
+  app.windowListeners.get('pagehide')();
+  await flushTasks();
+  assert.equal(app.elements.get('callButton').disabled, false);
+  grantMicrophone({ getTracks: () => [{ stop() { stopped = true; } }] });
+  await starting;
+  assert.equal(stopped, true);
+  assert.equal(app.sockets.length, 0);
+  assert.equal(app.ui.state().running, false);
+});
+
+test('leaving during the Realtime handshake stops a pending start immediately', async () => {
+  const app = shell('qwen3-turn', 'semantic_vad', { silent: true });
+  const starting = app.ui.startSession();
+  await flushTasks();
+  const socket = app.sockets[0];
+  app.windowListeners.get('pagehide')();
+  await flushTasks();
+  assert.equal(app.elements.get('callButton').disabled, false);
+  await starting;
+  assert.equal(socket.readyState, 3);
+  assert.equal(socket.sent.at(-1).type, 'session.close');
   assert.equal(app.ui.state().running, false);
 });
 
