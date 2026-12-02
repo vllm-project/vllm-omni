@@ -132,6 +132,11 @@ eligible MXFP8 feed-forward block to fuse the gate/up projection, SwiGLU, and
 requantization. The fallback retains the selected MXFP8 projections and
 applies SwiGLU separately.
 
+The MiniMax H3 DiT has its own `minimax_h3_dit_quantmm_swiglu` opt-in for
+native NPU MXFP8. Resident MLPs prepare NZ gate/up weights after online or
+offline weight processing. Ordinary DiT layerwise offload runs the fusion
+with the ND weight restored by the block prefetch.
+
 ## Online and pre-quantized checkpoints
 
 The same method name can represent two different loading paths:

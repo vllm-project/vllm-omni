@@ -494,13 +494,13 @@ it.
 
 ## Optional quantized SwiGLU on Ascend A5
 
-For a resident MiniMax-H3 DiT with compatible online MXFP8 projections and
-DiT TP=1, set `minimax_h3_dit_quantmm_swiglu` to `true` in
-`--additional-config` to use the CANN fused gate/up projection, SwiGLU, and
-output requantization. The gate/up weight is converted to NZ during loading
-and reused by the existing matmul when falling back. The original path runs when
-the CANN interface or NZ layout is unavailable, or the inputs are unsupported.
-This option does not select or change quantization.
+For MiniMax-H3 DiT on Ascend A5 with TP=1, set
+`minimax_h3_dit_quantmm_swiglu` to `true` in `--additional-config` to fuse
+the gate/up projection, SwiGLU and output requantization. Both MLP projections
+must use native NPU MXFP8, either online or from a serialized MXFP8 checkpoint.
+A resident DiT prepares the gate/up weight in NZ format at load time.
+Ordinary DiT layerwise offload uses the ND weight restored for each block.
+Unsupported configurations, inputs and CANN interfaces use the separate projections.
 
 ## Optional LiteVAE video decoder
 

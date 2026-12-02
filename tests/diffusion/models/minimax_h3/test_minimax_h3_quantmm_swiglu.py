@@ -11,29 +11,77 @@ from vllm_omni.diffusion.layers import npu_quantmm_swiglu as fusion
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize("serialized", [False, True], ids=["online", "offline"])
+@pytest.mark.parametrize(
+    ("offload_options", "can_fuse", "prepare_nz"),
+    [
+        ({}, True, True),
+        ({"enable_layerwise_offload": True}, True, False),
+        ({"enable_distributed_layerwise_offload": True}, False, False),
+    ],
+    ids=["resident", "layerwise", "distributed"],
+)
 @pytest.mark.parametrize(("quantize_fc1", "quantize_fc2"), [(True, False), (False, True), (True, True)])
-def test_dit_prepares_nz_only_for_two_online_mxfp8_projections(mocker, quantize_fc1, quantize_fc2):
+def test_dit_mxfp8_fusion_policy(mocker, serialized, offload_options, can_fuse, prepare_nz, quantize_fc1, quantize_fc2):
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
     from vllm_omni.diffusion.config import set_current_diffusion_config
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
-    from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config, NPUMxfp8OnlineLinearMethod
+    from vllm_omni.quantization.mxfp8_config import (
+        DiffusionMXFP8Config,
+        NPUMxfp8LinearMethod,
+        NPUMxfp8OnlineLinearMethod,
+    )
 
-    quant_config = DiffusionMXFP8Config()
+    quant_config = DiffusionMXFP8Config(is_checkpoint_mxfp8_serialized=serialized)
+    method = NPUMxfp8LinearMethod if serialized else NPUMxfp8OnlineLinearMethod
     for name, quantized in (("MergedColumnParallelLinear", quantize_fc1), ("RowParallelLinear", quantize_fc2)):
         layer = torch.nn.Module()
         layer.tp_size = 1
-        layer.quant_method = NPUMxfp8OnlineLinearMethod(quant_config) if quantized else UnquantizedLinearMethod()
+        layer.quant_method = method(quant_config) if quantized else UnquantizedLinearMethod()
         mocker.patch.object(blocks, name, return_value=layer)
 
-    config = OmniDiffusionConfig(additional_config={"minimax_h3_dit_quantmm_swiglu": True})
+    config = OmniDiffusionConfig(additional_config={"minimax_h3_dit_quantmm_swiglu": True}, **offload_options)
     with set_current_diffusion_config(config):
         mlp = blocks.MiniMaxH3MLP(blocks.MiniMaxH3DiTArchConfig(), quant_config, prefix="mlp")
 
     eligible = quantize_fc1 and quantize_fc2
-    assert mlp._quantmm_swiglu_enabled is eligible
-    assert getattr(mlp.fc1, "_prepare_nz_for_quantmm_swiglu", False) is eligible
+    assert mlp._quantmm_swiglu_enabled is (eligible and can_fuse)
+    assert getattr(mlp.fc1, "_prepare_nz_for_quantmm_swiglu", False) is (eligible and prepare_nz)
+
+
+def test_dit_uses_restored_nd_weight_and_requires_nz_for_resident_weight(mocker):
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3MLP
+    from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config, NPUMxfp8LinearMethod
+
+    mlp = MiniMaxH3MLP.__new__(MiniMaxH3MLP)
+    torch.nn.Module.__init__(mlp)
+    dev = mocker.Mock(spec=torch.device, type="npu")
+    x = mocker.Mock(spec=torch.Tensor, shape=(8, 64), device=dev, dtype=torch.bfloat16)
+    x.numel.return_value = 512
+    for name, shape in (("fc1", (64, 256)), ("fc2", (128, 64))):
+        layer = torch.nn.Module()
+        layer.weight = mocker.Mock(spec=torch.Tensor, shape=shape, ndim=2, device=dev)
+        layer.weight_scale = mocker.Mock(spec=torch.Tensor, device=dev)
+        layer.bias = None
+        layer.quant_method = NPUMxfp8LinearMethod(DiffusionMXFP8Config(is_checkpoint_mxfp8_serialized=True))
+        layer._already_called_process_weights_after_loading = True
+        setattr(mlp, name, layer)
+    mlp.eval()
+    fused = mocker.patch.object(fusion, "try_quantmm_swiglu", return_value=(object(), object()))
+    down = mocker.patch.object(mlp.fc2.quant_method, "_quant_matmul", return_value=torch.empty(8, 64))
+
+    assert mlp._try_quantmm_swiglu(x).shape == (8, 64)
+    fused.assert_called_once_with(x, mlp.fc1.weight, mlp.fc1.weight_scale, mlp.fc1.quant_method._quantize_activation)
+    down.assert_called_once_with(*fused.return_value, mlp.fc2, None, x.dtype)
+
+    mlp.fc1._prepare_nz_for_quantmm_swiglu = True
+    assert mlp._try_quantmm_swiglu(x) is None
+    mlp.fc1._quantmm_swiglu_nz_ready = True
+    mlp.fc2.weight_scale.device = torch.device("cpu")
+    assert mlp._try_quantmm_swiglu(x) is None
+    assert fused.call_count == 1
 
 
 def test_optional_package_missing_keeps_existing_kernel(monkeypatch):

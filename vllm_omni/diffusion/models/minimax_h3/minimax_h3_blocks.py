@@ -41,7 +41,7 @@ from vllm_omni.diffusion.layers.indexed_modulation import (
 )
 from vllm_omni.diffusion.layers.norm import RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbedding
-from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload
+from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy, resolve_offload
 from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache, PinnedModuleStager
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
@@ -636,15 +636,18 @@ class MiniMaxH3MLP(nn.Module):
             enabled = additional.get("minimax_h3_dit_quantmm_swiglu", False)
             if not isinstance(enabled, bool):
                 raise ValueError("minimax_h3_dit_quantmm_swiglu must be a boolean")
+            if not enabled:
+                return
+            offload = resolve_offload(config)
+            resident = offload.strategy is OffloadStrategy.NONE
             self._quantmm_swiglu_enabled = (
-                enabled
-                and self.fc1.tp_size == self.fc2.tp_size == 1
-                and resolve_offload(config).strategy is OffloadStrategy.NONE
+                self.fc1.tp_size == self.fc2.tp_size == 1
+                and (resident or (offload.strategy is OffloadStrategy.LAYER_WISE and offload.offloads(DIT_COMPONENT)))
                 and not additional.get("minimax_h3_file_backed_offload")
                 and not config.parallel_config.use_hsdp
-                and self._has_online_mxfp8_projections()
+                and self._has_mxfp8_projections()
             )
-            if self._quantmm_swiglu_enabled:
+            if self._quantmm_swiglu_enabled and resident:
                 self.fc1._prepare_nz_for_quantmm_swiglu = True
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -660,12 +663,11 @@ class MiniMaxH3MLP(nn.Module):
         out, _ = self.fc2(hidden)
         return out
 
-    def _has_online_mxfp8_projections(self) -> bool:
-        from vllm_omni.quantization.mxfp8_config import NPUMxfp8OnlineLinearMethod
+    def _has_mxfp8_projections(self) -> bool:
+        from vllm_omni.quantization.mxfp8_config import NPUMxfp8LinearMethod, NPUMxfp8OnlineLinearMethod
 
-        return type(self.fc1.quant_method) is NPUMxfp8OnlineLinearMethod and (
-            type(self.fc2.quant_method) is NPUMxfp8OnlineLinearMethod
-        )
+        supported = (NPUMxfp8LinearMethod, NPUMxfp8OnlineLinearMethod)
+        return type(self.fc1.quant_method) in supported and type(self.fc2.quant_method) in supported
 
     def _try_quantmm_swiglu(self, x: torch.Tensor) -> torch.Tensor | None:
         if (
@@ -684,11 +686,17 @@ class MiniMaxH3MLP(nn.Module):
 
         fc1, fc2 = self.fc1, self.fc2
         if (
-            not self._has_online_mxfp8_projections()
-            or not getattr(fc1, "_quantmm_swiglu_nz_ready", False)
+            not self._has_mxfp8_projections()
+            or not getattr(fc1, "_already_called_process_weights_after_loading", False)
             or not getattr(fc2, "_already_called_process_weights_after_loading", False)
+            or (
+                getattr(fc1, "_prepare_nz_for_quantmm_swiglu", False)
+                and not getattr(fc1, "_quantmm_swiglu_nz_ready", False)
+            )
+            or fc2.weight.ndim != 2
             or fc1.weight.shape != (x.shape[-1], 2 * fc2.weight.shape[0])
             or fc2.weight.device != x.device
+            or fc2.weight_scale.device != x.device
         ):
             return None
         hidden = try_quantmm_swiglu(x, fc1.weight, fc1.weight_scale, fc1.quant_method._quantize_activation)
