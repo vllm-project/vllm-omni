@@ -443,11 +443,17 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             from .vae_npu_fia import install_vae_npu_fia
             from .vae_npu_qkv import install_vae_npu_qkv
 
-            # The fused QKV operator owns Q/K normalization and RoPE. Install it
-            # before the A5 fused-ops pass, which otherwise replaces attention
-            # forward with its standalone RoPE binding and blocks this install.
             install_vae_npu_fia(decoder, device, logger, enabled=use_fused_infer_attention)
-            install_vae_npu_qkv(decoder, device, logger, enabled=use_qkv_fusion)
+            install_vae_npu_qkv(
+                decoder,
+                device,
+                logger,
+                enabled=use_qkv_fusion and lightvae_decoder_path is None,
+            )
+            if use_qkv_fusion and lightvae_decoder_path is not None:
+                logger.info("[H3_VAE_NPU_QKV] leaving attention unchanged: LiteVAE decoder")
+        elif use_qkv_fusion:
+            logger.info("[H3_VAE_NPU_QKV] leaving attention unchanged: no native video decoder")
         # LiteVAE retains native transformer blocks and has a separate validation scope.
         if decoder is not None and decoder_path is None and (device.type != "npu" or lightvae_decoder_path is None):
             install_h3_vae_optimizations(

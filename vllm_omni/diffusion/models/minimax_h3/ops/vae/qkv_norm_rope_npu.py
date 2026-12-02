@@ -21,26 +21,40 @@ _QKV_WIDTH = 3 * _HEAD_DIM
 
 _operator = None
 _load_attempted = False
+_load_error = None
 
 
 def _load_operator():
     """Import the MindIE-SD entry point once; return None when unavailable."""
 
-    global _operator, _load_attempted
+    global _operator, _load_attempted, _load_error
     if not _load_attempted:
         _load_attempted = True
         try:
             from mindiesd.layers.h3_vae_qkv_norm_rope import h3_vae_qkv_norm_rope
-        except Exception:
+        except (ImportError, OSError, RuntimeError, AttributeError) as exc:
+            _load_error = f"{type(exc).__name__}: {exc}"
             h3_vae_qkv_norm_rope = None
         _operator = h3_vae_qkv_norm_rope
     return _operator
 
 
+def h3_vae_npu_qkv_unavailable_reason(device: torch.device) -> str | None:
+    """Return why the AscendC operator cannot run here, or None when it can."""
+
+    if device.type != "npu":
+        return f"device {device.type} is not NPU"
+    if _load_operator() is not None:
+        return None
+    if _load_error is not None:
+        return f"MindIE-SD operator failed to import ({_load_error})"
+    return "MindIE-SD operator is not installed"
+
+
 def supports_h3_vae_npu_qkv(device: torch.device) -> bool:
     """Return whether the AscendC operator applies to this device type."""
 
-    return device.type == "npu" and _load_operator() is not None
+    return h3_vae_npu_qkv_unavailable_reason(device) is None
 
 
 def _supported_inputs(
@@ -82,7 +96,6 @@ def _run(qkv, rotary_pos_emb, eps, *, copy_value):
         return None
     cos, sin = rotary_pos_emb
     out = operator(qkv, cos, sin, float(eps), copy_value)
-    # [branches,B,H,S,D] -> logical BSND views over the BNSD-backed buffer.
     return tuple(out.transpose(2, 3).unbind(0))
 
 
@@ -118,6 +131,7 @@ def try_fused_qkv_norm_rope_npu(
 
 
 __all__ = [
+    "h3_vae_npu_qkv_unavailable_reason",
     "supports_h3_vae_npu_qkv",
     "try_fused_qkv_norm_rope_npu",
     "try_qk_norm_rope_npu",

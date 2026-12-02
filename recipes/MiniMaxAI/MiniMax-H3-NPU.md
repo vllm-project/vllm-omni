@@ -705,6 +705,16 @@ The option is a JSON boolean. Omitting it or passing `false` keeps the checkpoin
 
 FIA restores the BSND output layout and applies `nan_to_num(0.0)`, matching the attention helper in the validated Ref2VA checkpoint. This maps NaN to zero and positive/negative infinity to the output dtype's largest/smallest finite value. Operator exceptions still propagate. This output normalization does not establish numerical correctness or compatibility with other custom checkpoint helpers.
 
+### Video VAE QKV RMSNorm + RoPE fusion
+
+To fuse the per-block Q/K RMSNorm and RoPE of the Video VAE decoder into one AscendC operator, enable the FIA option above and add:
+
+```bash
+--additional-config '{"video_vae_fused_infer_attention": true, "video_vae_qkv_fusion": true}'
+```
+
+The option is a JSON boolean, defaults to `false`, and raises `ValueError` at startup when enabled without `video_vae_fused_infer_attention`. The fused operator returns BNSD Q/K/V buffers that the FIA wrapper consumes directly, without a transpose copy. It requires the `h3_vae_qkv_norm_rope` operator from MindIE-SD (`mindiesd`). When the operator is unavailable, the decoder is LiteVAE or replaced, or a block does not match the expected 32 heads x 64 dim FP32 RMSNorm layout, the decoder keeps its original attention and logs `[H3_VAE_NPU_QKV] leaving attention unchanged: <reason>`.
+
 ### VAE decode ablation
 
 Use separate Python environments containing editable installs of the baseline and candidate sources on the same vLLM and CANN stack. Run the arms serially on the same cards with the same checkpoint, input latents and unrelated optimization settings.

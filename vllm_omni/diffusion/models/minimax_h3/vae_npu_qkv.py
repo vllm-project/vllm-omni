@@ -16,6 +16,7 @@ from torch import nn
 
 from .ops.vae import _optimized_attention, _uses_fp32_attention_norm
 from .ops.vae.qkv_norm_rope_npu import (
+    h3_vae_npu_qkv_unavailable_reason,
     supports_h3_vae_npu_qkv,
     try_fused_qkv_norm_rope_npu,
 )
@@ -78,12 +79,22 @@ def install_vae_npu_qkv(
     decoder: torch.nn.Module | None, device: torch.device, logger: Logger, *, enabled: bool
 ) -> None:
     """Bind the fused QKV operator to each original attention once."""
-    if not enabled or not supports_h3_vae_npu_qkv(device) or decoder is None:
+    if not enabled:
+        return
+    if not supports_h3_vae_npu_qkv(device):
+        logger.info(
+            "[H3_VAE_NPU_QKV] leaving attention unchanged: %s",
+            h3_vae_npu_qkv_unavailable_reason(device),
+        )
+        return
+    if decoder is None:
+        logger.info("[H3_VAE_NPU_QKV] leaving attention unchanged: no video decoder")
         return
     if getattr(decoder, "_h3_npu_qkv_installed", False):
         return
     blocks = list(getattr(decoder, "transformer_blocks", []))
     if not blocks:
+        logger.info("[H3_VAE_NPU_QKV] leaving attention unchanged: decoder has no transformer blocks")
         return
     reason = _unsupported_reason(blocks)
     if reason is not None:

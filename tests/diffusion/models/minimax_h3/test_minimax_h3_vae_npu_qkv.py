@@ -264,9 +264,7 @@ def test_qkv_install_precedes_a5_fused_ops_install():
     module = importlib.import_module("vllm_omni.diffusion.models.minimax_h3.vae")
     tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
     calls = {
-        ast.unparse(node.func).rsplit(".", 1)[-1]: node.lineno
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
+        ast.unparse(node.func).rsplit(".", 1)[-1]: node.lineno for node in ast.walk(tree) if isinstance(node, ast.Call)
     }
     assert calls["install_vae_npu_qkv"] < calls["install_h3_vae_optimizations"]
 
@@ -289,3 +287,128 @@ def test_a5_fused_ops_keeps_installed_qkv_forward(npu_device, monkeypatch):
     for block in decoder.transformer_blocks:
         assert block.attn.forward.__func__ is _optimized_attention
         assert block.attn._omni_qkv_norm_rope is qkv_module.try_fused_qkv_norm_rope_npu
+
+
+class _NpuTensor(torch.Tensor):
+    @property
+    def device(self):
+        return torch.device("npu:0")
+
+
+def _make_qkv(*, batch=1, seq=4, heads=32, width=192, dtype=torch.float16, noncontiguous=False):
+    shape = (batch, seq, heads, width)
+    if noncontiguous:
+        strides = tuple(stride * 2 for stride in (seq * heads * width, heads * width, width, 1))
+        return torch.empty_strided(shape, strides, dtype=dtype).as_subclass(_NpuTensor)
+    return torch.empty(shape, dtype=dtype).as_subclass(_NpuTensor)
+
+
+def _make_rope(*, batch=1, seq=4, head_axis=1, rotary_dim=48, dtype=torch.float16, noncontiguous=False):
+    shape = (batch, seq, head_axis, rotary_dim)
+    if noncontiguous:
+        strides = tuple(stride * 2 for stride in (seq * head_axis * rotary_dim, head_axis * rotary_dim, rotary_dim, 1))
+        return torch.empty_strided(shape, strides, dtype=dtype).as_subclass(_NpuTensor)
+    return torch.empty(shape, dtype=dtype).as_subclass(_NpuTensor)
+
+
+def _contract_inputs():
+    return _make_qkv(), (_make_rope(), _make_rope()), 1e-5
+
+
+_REJECTIONS = [
+    ("rotary-list", lambda: (_make_qkv(), [_make_rope(), _make_rope()], 1e-5)),
+    ("rotary-arity", lambda: (_make_qkv(), (_make_rope(),), 1e-5)),
+    ("qkv-type", lambda: (object(), (_make_rope(), _make_rope()), 1e-5)),
+    ("cos-type", lambda: (_make_qkv(), (object(), _make_rope()), 1e-5)),
+    ("sin-type", lambda: (_make_qkv(), (_make_rope(), object()), 1e-5)),
+    ("qkv-device", lambda: (torch.empty(1, 4, 32, 192, dtype=torch.float16), (_make_rope(), _make_rope()), 1e-5)),
+    ("cos-device", lambda: (_make_qkv(), (torch.empty(1, 4, 1, 48, dtype=torch.float16), _make_rope()), 1e-5)),
+    ("qkv-dtype", lambda: (_make_qkv(dtype=torch.bfloat16), (_make_rope(), _make_rope()), 1e-5)),
+    ("cos-dtype", lambda: (_make_qkv(), (_make_rope(dtype=torch.bfloat16), _make_rope()), 1e-5)),
+    ("qkv-ndim", lambda: (_make_qkv()[0], (_make_rope(), _make_rope()), 1e-5)),
+    ("qkv-heads", lambda: (_make_qkv(heads=16), (_make_rope(), _make_rope()), 1e-5)),
+    ("qkv-width", lambda: (_make_qkv(width=128), (_make_rope(), _make_rope()), 1e-5)),
+    ("qkv-empty", lambda: (_make_qkv(seq=0), (_make_rope(seq=0), _make_rope(seq=0)), 1e-5)),
+    ("qkv-noncontiguous", lambda: (_make_qkv(noncontiguous=True), (_make_rope(), _make_rope()), 1e-5)),
+    ("cos-shape", lambda: (_make_qkv(), (_make_rope(seq=3), _make_rope()), 1e-5)),
+    ("cos-ndim", lambda: (_make_qkv(), (_make_rope()[0], _make_rope()[0]), 1e-5)),
+    ("cos-batch", lambda: (_make_qkv(), (_make_rope(batch=2), _make_rope(batch=2)), 1e-5)),
+    ("cos-seq", lambda: (_make_qkv(), (_make_rope(seq=3), _make_rope(seq=3)), 1e-5)),
+    ("cos-head-axis", lambda: (_make_qkv(), (_make_rope(head_axis=2), _make_rope(head_axis=2)), 1e-5)),
+    ("cos-rotary-dim", lambda: (_make_qkv(), (_make_rope(rotary_dim=32), _make_rope(rotary_dim=32)), 1e-5)),
+    ("cos-noncontiguous", lambda: (_make_qkv(), (_make_rope(noncontiguous=True), _make_rope()), 1e-5)),
+    ("eps-bool", lambda: (_make_qkv(), (_make_rope(), _make_rope()), True)),
+    ("eps-zero", lambda: (_make_qkv(), (_make_rope(), _make_rope()), 0.0)),
+    ("eps-negative", lambda: (_make_qkv(), (_make_rope(), _make_rope()), -1e-5)),
+    ("eps-inf", lambda: (_make_qkv(), (_make_rope(), _make_rope()), float("inf"))),
+    ("eps-nan", lambda: (_make_qkv(), (_make_rope(), _make_rope()), float("nan"))),
+    ("eps-string", lambda: (_make_qkv(), (_make_rope(), _make_rope()), "1e-5")),
+]
+
+
+def test_supported_inputs_accepts_operator_contract():
+    qkv, rotary, eps = _contract_inputs()
+    with torch.no_grad():
+        assert op_module._supported_inputs(qkv, rotary, eps) is True
+
+
+@pytest.mark.parametrize("make_args", [case[1] for case in _REJECTIONS], ids=[case[0] for case in _REJECTIONS])
+def test_supported_inputs_rejects_outside_contract(make_args):
+    qkv, rotary, eps = make_args()
+    with torch.no_grad():
+        assert op_module._supported_inputs(qkv, rotary, eps) is False
+
+
+def test_supported_inputs_rejects_gradient_tracking():
+    qkv, rotary, eps = _contract_inputs()
+    assert torch.is_grad_enabled()
+    assert op_module._supported_inputs(qkv, rotary, eps) is False
+
+
+def test_supported_inputs_rejects_compiling(monkeypatch):
+    qkv, rotary, eps = _contract_inputs()
+    monkeypatch.setattr(op_module.torch.compiler, "is_compiling", lambda: True)
+    with torch.no_grad():
+        assert op_module._supported_inputs(qkv, rotary, eps) is False
+
+
+def test_unavailable_reason_reports_import_error(monkeypatch):
+    monkeypatch.setattr(op_module, "_operator", None)
+    monkeypatch.setattr(op_module, "_load_attempted", True)
+    monkeypatch.setattr(op_module, "_load_error", "ImportError: boom")
+    reason = op_module.h3_vae_npu_qkv_unavailable_reason(Mock(spec=torch.device, type="npu"))
+    assert "ImportError: boom" in reason
+
+
+def test_install_logs_unavailable_operator(npu_device, monkeypatch):
+    decoder = _FakeDecoder()
+    logger = Mock()
+    monkeypatch.setattr(qkv_module, "supports_h3_vae_npu_qkv", lambda device: False)
+    monkeypatch.setattr(
+        qkv_module,
+        "h3_vae_npu_qkv_unavailable_reason",
+        lambda device: "MindIE-SD operator is not installed",
+    )
+    _install(decoder, npu_device, logger=logger)
+    assert logger.info.call_args.args[1] == "MindIE-SD operator is not installed"
+
+
+def test_install_logs_decoder_without_blocks(npu_device, monkeypatch):
+    decoder = _FakeDecoder(num_blocks=0)
+    logger = Mock()
+    monkeypatch.setattr(qkv_module, "supports_h3_vae_npu_qkv", lambda device: True)
+    _install(decoder, npu_device, logger=logger)
+    assert "no transformer blocks" in logger.info.call_args.args[0]
+
+
+def test_qkv_install_disabled_for_lightvae():
+    module = importlib.import_module("vllm_omni.diffusion.models.minimax_h3.vae")
+    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and ast.unparse(node.func).endswith("install_vae_npu_qkv")
+    ]
+    assert len(calls) == 1
+    enabled = {kw.arg: ast.unparse(kw.value) for kw in calls[0].keywords}["enabled"]
+    assert "lightvae_decoder_path is None" in enabled
