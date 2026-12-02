@@ -59,8 +59,13 @@ of hits and defaults to twice `kv_refresh_interval`.
 `cache_dit_policy="refresh"` keeps the original scheduling. Hit priority
 requires a positive refresh interval; an explicit maximum must be an integer
 at least as large as that interval and is accepted only with `hit`.
-Refresh/layout changes still invalidate incompatible residual and
-TaylorSeer history.
+Without the supported single Cache-DiT wrapper, with separate-CFG caching,
+or with `kv_refresh_interval=1`, execution falls back to fixed refresh.
+The interval-one fallback avoids a compact probe followed by full replay on
+every step. The effective policy is logged after wrapper selection.
+Refresh/layout changes still invalidate incompatible residual and TaylorSeer
+history. In the summary, `h2d_steps` includes compact probes that replay as
+`refresh_steps`; these counters are not mutually exclusive logical-step counts.
 
 #### Experimental MiniMax-H3 Reference Isolation
 
@@ -77,7 +82,7 @@ vllm serve /path/to/MiniMax-H3 --omni --task-type ref2va --kv-isolate
 | Configuration | Behavior |
 |---------------|----------|
 | Neither KV flag | Existing model path |
-| Only `--kv-offload-config` | Existing periodic reference-KV refresh policy |
+| Only `--kv-offload-config` | Fixed refresh by default; optional Cache-DiT hit-priority policy as described above |
 | Only `--kv-isolate` | Isolation, one-time capture, Host INT8 and asynchronous prefetch |
 | Both flags | Same as isolation alone; the entire offload configuration is ignored |
 

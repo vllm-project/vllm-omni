@@ -1389,7 +1389,9 @@ class MiniMaxH3DiTModel(nn.Module):
             global_reference_rows=global_reference_rows,
             device=device,
         )
-        configure_reference_cache_schedule(self.blocks, state)
+        # Cache-DiT installs temporary blocks inside forward; decide there.
+        if not hasattr(self, "_context_manager"):
+            configure_reference_cache_schedule(self.blocks, state)
         return state
 
     def forward(self, *, pdd_step: int | None = None, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:

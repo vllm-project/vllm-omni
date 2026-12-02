@@ -259,9 +259,13 @@ Before the maximum reference age, the compact prefix probe can keep a hit
 and postpone refresh. A miss requests one full-layout replay before the
 middle-block result and solver update are committed. A request/step-specific,
 single-use token prevents the replay from advancing the Cache-DiT clock again;
-calibrators are initialized after incompatible layout/version history is reset.
+implicit context refresh is deferred until the next logical evaluation.
+Calibrators are initialized after incompatible layout/version history is reset.
 The hard age limit takes precedence over hits. Pending copy-stream reads
 complete before the old Host reference data is overwritten.
+
+Unsupported wrappers, separate-CFG caching and a target interval of one use
+fixed refresh. The last case avoids a compact probe and full replay every step.
 
 ## Testing
 

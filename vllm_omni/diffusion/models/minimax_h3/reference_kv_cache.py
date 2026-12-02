@@ -23,6 +23,8 @@ class ReferenceKVRefreshRequiredError(RuntimeError):
 
 @dataclass
 class MiniMaxH3ReferenceKVStats:
+    """H2D attempts include probes that replay as refreshes; counts can overlap."""
+
     block_cached_layers: int = 0
     refresh_steps: int = 0
     h2d_steps: int = 0
@@ -150,9 +152,7 @@ class _MiniMaxH3ReferenceKVBase:
         """
         if not self.refresh_due:
             raise RuntimeError("only a due active Cache-DiT probe can request refresh")
-        copy_stream = getattr(self, "_copy_stream", None)
-        if copy_stream is not None:
-            copy_stream.synchronize()
+        self._wait_for_pending_copies()
         self._layers_seen.clear()
         self._global_refresh = self._refresh = True
         self.refresh_reason = "cache_dit_miss"
@@ -161,6 +161,11 @@ class _MiniMaxH3ReferenceKVBase:
             self._slot_layers = [None] * self.ring_size
             self._ready_events = [None] * self.ring_size
             self._consumed_events = [None] * self.ring_size
+
+    def _wait_for_pending_copies(self) -> None:
+        copy_stream = getattr(self, "_copy_stream", None)
+        if copy_stream is not None:
+            copy_stream.synchronize()
 
     def _commit_reference_refresh(self) -> None:
         if self._global_refresh:
@@ -701,6 +706,7 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
             raise RuntimeError(f"reference-KV Tier2 step {self._step} is still active")
         self._start_step(step)
         if self._refresh:
+            self._wait_for_pending_copies()
             self.stats.refresh_steps += 1
             return
         if self._host_pool is None:
@@ -827,7 +833,8 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
             "projection_skipped_layers=%d, projection_skipped_rows=%d, "
             "projection_total_rows=%d, cache_layout=post_ulysses, "
             "host_quantization=%s, effective_host_quantization=%s, "
-            "dequantized_layers=%d, quantization_fallbacks=%d",
+            "dequantized_layers=%d, quantization_fallbacks=%d; "
+            "h2d_steps includes refresh probes (not mutually exclusive with refresh_steps)",
             self.host_bytes,
             self.device_staging_bytes,
             self.stats.refresh_steps,

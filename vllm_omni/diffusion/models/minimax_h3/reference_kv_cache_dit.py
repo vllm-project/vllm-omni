@@ -41,6 +41,18 @@ class _ReferenceCacheManager:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._manager, name)
 
+    def set_context(self, name: str) -> Any:
+        owner = self._owner()
+        key = owner._reference_resume_key if owner is not None else None
+        if owner is not None and key is not None:
+            state, step = key
+            state = state()
+            if state is not None and state.current_step == step and name == owner.cache_context:
+                # Implicit refresh belongs to the next logical evaluation,
+                # not the full-layout replay of an already-counted probe.
+                return self._manager.get_context()
+        return self._manager.set_context(name)
+
     def can_cache(self, *args, **kwargs) -> bool:
         owner = self._owner()
         state = owner._reference_state if owner is not None else None
@@ -177,6 +189,7 @@ def configure_reference_cache_schedule(blocks: nn.ModuleList, state: MiniMaxH3Re
         return
     supported = (
         isinstance(state, MiniMaxH3ReferenceKVTier2State)
+        and state.refresh_interval > 1
         and len(blocks) == 1
         and isinstance(blocks[0], MiniMaxH3CachedBlocks)
         and len(list(iter_minimax_h3_blocks(blocks))) == state.num_layers
