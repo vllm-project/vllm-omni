@@ -24,20 +24,20 @@ Supported models: [SAM 3D Body](../models/supported_models.md)
 ## Quick Start
 
 ```bash
-vllm serve facebook/sam-3d-body-dinov3 --omni --port 8092
+vllm serve jetjodh/sam-3d-body-dinov3 --omni --port 8092
 ```
 
-`facebook/sam-3d-body-dinov3` is gated: accept its terms on the model page and
-export `HF_TOKEN` before starting the server. This command was not exercised
-for lack of an access token, so resolving and downloading the checkpoint from
-the Hub has not been run. What was run is a local directory,
-`vllm serve /path/to/snapshot --omni`, holding a snapshot of
-`jetjodh/sam-3d-body-dinov3` (revision `1f026b2c`): an ungated repository
-whose `model.ckpt`, `model_config.yaml`, `assets/mhr_model.pt` and `LICENSE`
-are identical to those of the official repository at revision `11aaa346`.
-Only the two `facebook/` repository ids and directories that hold these three
-files are recognized as SAM 3D Body checkpoints; other Hub ids, the copy's
-included, are not.
+`jetjodh/sam-3d-body-dinov3` is an ungated copy of the official
+`facebook/sam-3d-body-dinov3`: its `model.ckpt`, `model_config.yaml`,
+`assets/mhr_model.pt` and `LICENSE` have the same sizes and git blob ids as
+those of the official repository at revision `11aaa346`, and it downloads
+without an access token. The files remain under the SAM License (see
+[Licenses](#licenses)). The official repository is gated: to use it instead,
+accept its terms on the model page, export `HF_TOKEN` and serve
+`facebook/sam-3d-body-dinov3`; that id was not exercised for lack of an access
+token. A local directory holding the three files also works,
+`vllm serve /path/to/snapshot --omni`. Other Hub ids are not recognized as SAM
+3D Body checkpoints.
 
 The checkpoint's body rig, `assets/mhr_model.pt`, is a TorchScript archive
 that the server loads with `torch.jit.load`. Serve checkpoints only from
@@ -181,7 +181,7 @@ height ratio first.
 ```json
 {
   "created": 1796155377,
-  "model": "facebook/sam-3d-body-dinov3",
+  "model": "jetjodh/sam-3d-body-dinov3",
   "width": 480,
   "height": 832,
   "num_frames": 124,
@@ -362,7 +362,7 @@ meshes took 3.0 s.
 
 | Component | License |
 | --------- | ------- |
-| Checkpoints `facebook/sam-3d-body-dinov3` (all weights, including the DINOv3 backbone's) | [SAM License](https://huggingface.co/facebook/sam-3d-body-dinov3/blob/main/LICENSE) |
+| Checkpoints `facebook/sam-3d-body-dinov3` and its copy `jetjodh/sam-3d-body-dinov3` (all weights, including the DINOv3 backbone's; the copy ships the same `LICENSE`) | [SAM License](https://huggingface.co/facebook/sam-3d-body-dinov3/blob/main/LICENSE) |
 | Network code derived from [facebookresearch/sam-3d-body](https://github.com/facebookresearch/sam-3d-body) (`vllm_omni/diffusion/models/sam3d_body/sam_licensed/`: decoder, heads, prompt and camera encoders, pose conversions, crop preprocessing, keypoint names) | SAM License; a copy is in that directory |
 | DINOv3 backbone architecture | Hugging Face Transformers' implementation, Apache-2.0 |
 | MHR body rig: the `assets/mhr_model.pt` file in the checkpoint repository | Apache-2.0 (byte-identical to `assets/mhr_model.pt` in the `assets.zip` of [MHR](https://github.com/facebookresearch/MHR) release v1.2.2) |
@@ -430,7 +430,7 @@ is `None` when the video is given as frames.
 from vllm_omni import Omni
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
-omni = Omni(model="facebook/sam-3d-body-dinov3")
+omni = Omni(model="jetjodh/sam-3d-body-dinov3")
 frames = [{"frame_index": 0, "instances": [{"id": 1, "box": [185, 371, 289, 647]}]}]
 output = omni.generate(
     {"prompt": "", "multi_modal_data": {"video": "walk.mp4"}},

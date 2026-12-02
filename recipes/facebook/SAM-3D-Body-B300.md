@@ -26,7 +26,7 @@ positions and poses of the actors, frame by frame.
 | Options | `intrinsics` (one 3x3 matrix or one per frame; default focal length = image diagonal), `use_masks` (default true), `return_vertices` (default false) |
 | Output | Per person and frame: 70 3D keypoints in meters relative to the body root, the root's camera-frame translation, 2D keypoints in input pixels, MHR rotation, pose, shape and scale parameters; optionally float16 meshes (18439 vertices) as NPZ |
 | Limits | 4096 person instances per request, 1024 with meshes; only listed frames are processed; boxes are used as given |
-| Checkpoints | `facebook/sam-3d-body-dinov3`, from the Hub or a local directory with `model.ckpt`, `model_config.yaml` and `assets/mhr_model.pt` |
+| Checkpoints | `jetjodh/sam-3d-body-dinov3` (an ungated copy of `facebook/sam-3d-body-dinov3`) or the official repository, from the Hub or a local directory with `model.ckpt`, `model_config.yaml` and `assets/mhr_model.pt` |
 | Licenses | Checkpoints and the network code derived from the reference implementation: SAM License (not open source: a non-transferable grant, redistribution only under the same agreement with a copy of it, trade-control and use restrictions, an indemnity and termination terms). DINOv3 architecture code from Transformers and the MHR rig asset: Apache-2.0. See the [API page](../../docs/serving/video_bodies_api.md#licenses) |
 | Not covered | The hand decoder (the reference's full body + hands inference), the ViT-H checkpoint `facebook/sam-3d-body-vith`, the reference's detector, segmentor and field-of-view estimator, keypoint prompts, face expression, rendering |
 
@@ -54,19 +54,18 @@ positions and poses of the actors, frame by frame.
 ## Command
 
 ```bash
-vllm serve facebook/sam-3d-body-dinov3 --omni --port 8092
+vllm serve jetjodh/sam-3d-body-dinov3 --omni --port 8092
 ```
 
-`facebook/sam-3d-body-dinov3` is gated: accept its terms on Hugging Face and
-export `HF_TOKEN` first. This command was not exercised for lack of an access
-token, so resolving and downloading the checkpoint from the Hub has not been
-run. The recipe was qualified with a local directory,
-`vllm serve /path/to/snapshot --omni`, holding a snapshot of
-`jetjodh/sam-3d-body-dinov3` (revision `1f026b2c`): an ungated repository
-whose `model.ckpt`, `model_config.yaml`, `assets/mhr_model.pt` and `LICENSE`
-are identical to those of the official repository at revision `11aaa346`.
-Other Hub ids, the copy's included, are not recognized as SAM 3D Body
-checkpoints.
+`jetjodh/sam-3d-body-dinov3` (revision `1f026b2c`) is an ungated copy of
+`facebook/sam-3d-body-dinov3`: its `model.ckpt`, `model_config.yaml`,
+`assets/mhr_model.pt` and `LICENSE` have the same sizes and git blob ids as
+the official files at revision `11aaa346`, and the server downloads it
+without an access token. The recipe was qualified with this repository, from
+the Hub and from a local snapshot of it. The official repository is gated:
+accept its terms on Hugging Face, export `HF_TOKEN` and serve
+`facebook/sam-3d-body-dinov3` instead; that id was not exercised for lack of an
+access token. Other Hub ids are not recognized as SAM 3D Body checkpoints.
 
 The backbone runs in BF16, as the checkpoint stores it and as the reference
 runs it; the decoder, the heads and the body rig run in FP32. `--dtype float32`
@@ -181,7 +180,7 @@ and masks, the tracker's `frames` passed on unchanged.
 | [Video Bodies API](../../docs/serving/video_bodies_api.md) | Supported: boxes, masks, intrinsics and meshes, for a video or a still image |
 | Offline `Omni.generate` | Supported: the video as a file path, a `[T, H, W, 3]` uint8 array or a list of frames ([API page](../../docs/serving/video_bodies_api.md#offline-inference)) |
 | Batching | Within a request, 64 person crops per forward; requests are not batched together |
-| Checkpoint source | A local directory with `model.ckpt`, `model_config.yaml` and `assets/mhr_model.pt`: served. The Hub id `facebook/sam-3d-body-dinov3`: implemented, not exercised (gated, no access token); no other Hub id is recognized |
+| Checkpoint source | The Hub id `jetjodh/sam-3d-body-dinov3`: served, downloaded by the server without a token. A local directory with `model.ckpt`, `model_config.yaml` and `assets/mhr_model.pt`: served. The Hub id `facebook/sam-3d-body-dinov3`: implemented, not exercised (gated, no access token). No other Hub id is recognized |
 | Precision | `--dtype bfloat16` (default): served and measured. `--dtype float32`: served with the boxes-only and the boxes-and-masks request, and measured in-process |
 | `torch.compile` | Not used; `--enforce-eager` only skips the startup warm-up |
 | [Cache-DiT](../../docs/design/feature/cache_dit.md), [TeaCache](../../docs/design/feature/teacache.md), step execution | Not applicable (single forward, no denoising loop) |

@@ -218,8 +218,11 @@ def test_checkpoints_are_recognized_by_repository_or_layout(tmp_path):
     """A Hub id is matched by name; a local copy needs the state dict, the config and the rig asset."""
     assert is_sam3d_body_checkpoint("facebook/sam-3d-body-dinov3")
     assert is_sam3d_body_checkpoint("Facebook/SAM-3D-Body-DINOv3/")
+    assert is_sam3d_body_checkpoint("jetjodh/sam-3d-body-dinov3")
     assert not is_sam3d_body_checkpoint("facebook/sam3")
+    assert not is_sam3d_body_checkpoint("jetjodh/sam3")
     assert resolve_native_diffusion_model_class("facebook/sam-3d-body-dinov3") == "Sam3DBodyPipeline"
+    assert resolve_native_diffusion_model_class("jetjodh/sam-3d-body-dinov3") == "Sam3DBodyPipeline"
     (tmp_path / "assets").mkdir()
     for name in ("model.ckpt", "model_config.yaml"):
         (tmp_path / name).touch()
