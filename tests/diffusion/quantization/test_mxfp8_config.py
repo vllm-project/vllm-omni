@@ -432,6 +432,40 @@ def test_weight_scale_reshape_contract(n: int, k_groups: int, expected_groups: i
     assert s.is_contiguous()
 
 
+def test_online_mxfp8_formats_the_registered_weight_for_swiglu(monkeypatch, mocker):
+    import sys
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.layers import npu_quantmm_swiglu
+    from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config, NPUMxfp8OnlineLinearMethod
+
+    raw_weight = torch.empty((128, 64), dtype=torch.float8_e4m3fn)
+    raw_scales = torch.empty((128, 1, 2), dtype=torch.uint8)
+    torch_npu = SimpleNamespace(
+        float8_e4m3fn=292, npu_dynamic_mx_quant=mocker.Mock(return_value=(raw_weight, raw_scales))
+    )
+    monkeypatch.setitem(sys.modules, "torch_npu", torch_npu)
+    layer = Module()
+    layer.weight = torch.nn.Parameter(torch.empty((128, 64)), requires_grad=False)
+    layer._prepare_nz_for_quantmm_swiglu = True
+    formatted = torch.empty((64, 128), dtype=torch.float8_e4m3fn)
+    registered = []
+
+    def format_registered(weight):
+        assert weight.shape == (64, 128)
+        assert weight.data_ptr() == layer.weight.data_ptr()
+        registered.append(layer.weight)
+        return formatted
+
+    prepare = mocker.patch.object(npu_quantmm_swiglu, "prepare_quantmm_swiglu_nz", side_effect=format_registered)
+    NPUMxfp8OnlineLinearMethod(DiffusionMXFP8Config()).process_weights_after_loading(layer)
+
+    prepare.assert_called_once()
+    assert layer.weight is registered[0]
+    assert layer.weight.data_ptr() == formatted.data_ptr()
+    assert layer._quantmm_swiglu_nz_ready
+
+
 def test_num_groups_formula():
     """K_groups formula: ceil(K / 32) — spot-check boundary values."""
     assert (31 + 31) // 32 == 1  # K=31 → 1 group

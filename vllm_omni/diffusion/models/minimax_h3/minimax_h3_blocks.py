@@ -29,6 +29,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
 from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate
+from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION
 from vllm_omni.diffusion.layers.activation import SiluAndMul
@@ -40,6 +41,7 @@ from vllm_omni.diffusion.layers.indexed_modulation import (
 )
 from vllm_omni.diffusion.layers.norm import RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbedding
+from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload
 from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache, PinnedModuleStager
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
@@ -627,8 +629,29 @@ class MiniMaxH3MLP(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.fc2",
         )
+        self._quantmm_swiglu_enabled = False
+        config = get_current_diffusion_config_or_none()
+        if config is not None:
+            additional = config.additional_config or {}
+            enabled = additional.get("minimax_h3_dit_quantmm_swiglu", False)
+            if not isinstance(enabled, bool):
+                raise ValueError("minimax_h3_dit_quantmm_swiglu must be a boolean")
+            self._quantmm_swiglu_enabled = (
+                enabled
+                and self.fc1.tp_size == self.fc2.tp_size == 1
+                and resolve_offload(config).strategy is OffloadStrategy.NONE
+                and not additional.get("minimax_h3_file_backed_offload")
+                and not config.parallel_config.use_hsdp
+                and self._has_online_mxfp8_projections()
+            )
+            if self._quantmm_swiglu_enabled:
+                self.fc1._prepare_nz_for_quantmm_swiglu = True
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self._quantmm_swiglu_enabled:
+            result = self._try_quantmm_swiglu(x)
+            if result is not None:
+                return result
         if self._fuse_fc1_swiglu(x):
             hidden = fc1_swiglu(x, self.fc1.weight)
         else:
@@ -636,6 +659,43 @@ class MiniMaxH3MLP(nn.Module):
             hidden = self.act_fn(hidden)
         out, _ = self.fc2(hidden)
         return out
+
+    def _has_online_mxfp8_projections(self) -> bool:
+        from vllm_omni.quantization.mxfp8_config import NPUMxfp8OnlineLinearMethod
+
+        return type(self.fc1.quant_method) is NPUMxfp8OnlineLinearMethod and (
+            type(self.fc2.quant_method) is NPUMxfp8OnlineLinearMethod
+        )
+
+    def _try_quantmm_swiglu(self, x: torch.Tensor) -> torch.Tensor | None:
+        if (
+            self.training
+            or x.device.type != "npu"
+            or x.dtype != torch.bfloat16
+            or not x.numel()
+            or torch.compiler.is_compiling()
+            or isinstance(self.fc1, BaseLayerWithLoRA)
+            or isinstance(self.fc2, BaseLayerWithLoRA)
+            or self.fc1.bias is not None
+            or self.fc2.bias is not None
+        ):
+            return None
+        from vllm_omni.diffusion.layers.npu_quantmm_swiglu import try_quantmm_swiglu
+
+        fc1, fc2 = self.fc1, self.fc2
+        if (
+            not self._has_online_mxfp8_projections()
+            or not getattr(fc1, "_quantmm_swiglu_nz_ready", False)
+            or not getattr(fc2, "_already_called_process_weights_after_loading", False)
+            or fc1.weight.shape != (x.shape[-1], 2 * fc2.weight.shape[0])
+            or fc2.weight.device != x.device
+        ):
+            return None
+        hidden = try_quantmm_swiglu(x, fc1.weight, fc1.weight_scale, fc1.quant_method._quantize_activation)
+        if hidden is None:
+            return None
+        result = fc2.quant_method._quant_matmul(*hidden, fc2, None, x.dtype)
+        return result.reshape(*x.shape[:-1], -1)
 
     def _fuse_fc1_swiglu(self, x: torch.Tensor) -> bool:
         fc1 = self.fc1

@@ -514,6 +514,13 @@ class NPUMxfp8OnlineLinearMethod(_LazyWeightMixin, NPUMxfp8LinearMethod):
         weight_fp8 = weight_fp8.transpose(0, 1).contiguous()
 
         replace_parameter(layer, "weight", weight_fp8)
+        if getattr(layer, "_prepare_nz_for_quantmm_swiglu", False):
+            from vllm_omni.diffusion.layers.npu_quantmm_swiglu import prepare_quantmm_swiglu_nz
+
+            nz_weight = prepare_quantmm_swiglu_nz(layer.weight.data)
+            if nz_weight is not None:
+                layer.weight.data = nz_weight
+                layer._quantmm_swiglu_nz_ready = True
         replace_parameter(layer, "weight_scale", weight_scale)
         layer._already_called_process_weights_after_loading = True
 
