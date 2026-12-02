@@ -3273,7 +3273,12 @@ async def _async_request_omniinteract(
     return output
 
 
-async def _async_request_duplex_eval(request: RequestFuncInput, *, pbar: tqdm | None) -> MixRequestFuncOutput:
+async def _async_request_duplex_eval(
+    request: RequestFuncInput,
+    *,
+    pbar: tqdm | None,
+    session_limit: contextlib.AbstractAsyncContextManager[object] | None = None,
+) -> MixRequestFuncOutput:
     from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import generate_sample
     from vllm_omni.clients.duplex import DuplexProtocolError, metric_mean
 
@@ -3281,14 +3286,14 @@ async def _async_request_duplex_eval(request: RequestFuncInput, *, pbar: tqdm | 
     output.prompt_len = request.prompt_len
     output.start_time = time.perf_counter()
     output.tpot_measured = False
+    admission = contextlib.AsyncExitStack()
     try:
         sample = getattr(request, "duplex_eval_sample", None)
         if not isinstance(sample, OmniDuplexEvalSampleRequest) or sample.sample is None:
             raise ValueError("Omni-DuplexEval requires a dataset sample")
-        # The benchmark's concurrency slot bounds live decoded inputs. Keep
-        # preparation off the event loop and outside this session's latency;
-        # throughput still includes any client preparation stalls.
         prepared = await asyncio.to_thread(prepare_duplex_eval_sample, sample)
+        if session_limit is not None:
+            await admission.enter_async_context(session_limit)
         headers = _get_headers()
         _update_headers_common(headers, request)
         result = None
@@ -3393,6 +3398,8 @@ async def _async_request_duplex_eval(request: RequestFuncInput, *, pbar: tqdm | 
     except Exception:
         output.error = traceback.format_exc()
         logger.error("Omni-DuplexEval Realtime request failed: %s", output.error)
+    finally:
+        await admission.aclose()
     output.latency = time.perf_counter() - output.start_time
     if pbar:
         pbar.update(1)
@@ -3598,6 +3605,8 @@ async def async_request_openai_realtime_duplex(
     request_func_input: RequestFuncInput,
     session: aiohttp.ClientSession,
     pbar: tqdm | None = None,
+    *,
+    duplex_eval_session_limit: contextlib.AbstractAsyncContextManager[object] | None = None,
 ) -> MixRequestFuncOutput:
     from vllm_omni.clients.duplex import summarize_session_request_metrics, wait_for_condition
 
@@ -3605,7 +3614,7 @@ async def async_request_openai_realtime_duplex(
     if getattr(request_func_input, "omniinteract_case", None) is not None:
         return await _async_request_omniinteract(request_func_input, pbar=pbar)
     if getattr(request_func_input, "duplex_eval_sample", None) is not None:
-        return await _async_request_duplex_eval(request_func_input, pbar=pbar)
+        return await _async_request_duplex_eval(request_func_input, pbar=pbar, session_limit=duplex_eval_session_limit)
     output = MixRequestFuncOutput()
     output.prompt_len = request_func_input.prompt_len
     output.start_time = time.perf_counter()
@@ -4197,8 +4206,23 @@ async def benchmark(
     pbar = None if disable_tqdm else tqdm(total=len(input_requests))
 
     semaphore = _async_limiter(max_concurrency)
+    # One extra decoded sample can wait for a live session while the other
+    # clips stream. Both preparation and admission stay on the batch clock.
+    duplex_eval_inputs = (
+        asyncio.Semaphore(max_concurrency + 1)
+        if max_concurrency and request_func is async_request_openai_realtime_duplex
+        else None
+    )
 
     async def limited_request_func(request_func_input, session, pbar):
+        if duplex_eval_inputs is not None and getattr(request_func_input, "duplex_eval_sample", None) is not None:
+            async with duplex_eval_inputs:
+                return await request_func(
+                    request_func_input=request_func_input,
+                    session=session,
+                    pbar=pbar,
+                    duplex_eval_session_limit=semaphore,
+                )
         async with semaphore:
             return await request_func(request_func_input=request_func_input, session=session, pbar=pbar)
 
