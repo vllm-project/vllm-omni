@@ -124,38 +124,38 @@ def test_load_policy_selects_checkpoint(monkeypatch, tmp_path, mxfp8, files, mis
             pipeline_motubrain2._load_policy(*args)
 
 
-@pytest.mark.parametrize("setting", [None, False, True, "false"])
-def test_native_encoder_offload(monkeypatch, tmp_path, setting):
+@pytest.mark.parametrize(
+    ("options", "supported", "error"),
+    [
+        ({}, False, None),
+        ({"encoder_offload": False}, False, None),
+        ({"encoder_offload": True}, True, None),
+        ({"encoder_offload": "false"}, True, (ValueError, "encoder_offload must be true or false")),
+        ({"encoder_offload": True, "encoder_device": "cpu"}, True, (ValueError, "requires a CUDA encoder_device")),
+        ({"encoder_offload": True}, False, (ImportError, "--encoder-offload")),
+    ],
+)
+def test_native_encoder_offload(monkeypatch, tmp_path, options, supported, error):
+    def add_policy_options(parser):
+        if supported:
+            parser.add_argument("--encoder-offload", action="store_true")
+
     policy = SimpleNamespace(from_options=lambda args: args)
-    cli = SimpleNamespace(
-        add_policy_options=lambda parser: parser.add_argument("--encoder-offload", action="store_true")
-    )
+    cli = SimpleNamespace(add_policy_options=add_policy_options)
     monkeypatch.setitem(sys.modules, "motubrain2.inference.policy", SimpleNamespace(RawPolicy=policy))
     monkeypatch.setitem(sys.modules, "motubrain2.inference.__main__", cli)
     monkeypatch.setattr(pipeline_motubrain2, "_check_native_dit_cache", lambda args: None)
     for name in ("config.json", "profile.json", "model.safetensors"):
         (tmp_path / name).touch()
-    config = {"bundle": str(tmp_path), "text_encoder": "text", "wan": "wan", "encoder_device": "cuda"}
-    if setting is not None:
-        config["encoder_offload"] = setting
-    args = config, str(tmp_path), torch.device("cpu"), torch.bfloat16
-    if isinstance(setting, str):
-        with pytest.raises(ValueError, match="encoder_offload must be true or false"):
+    config = {"bundle": tmp_path, "text_encoder": "text", "wan": "wan", **options}
+    args = config, str(tmp_path), torch.device("cuda"), torch.bfloat16
+    if error:
+        with pytest.raises(error[0], match=error[1]):
             pipeline_motubrain2._load_policy(*args)
         return
     loaded = pipeline_motubrain2._load_policy(*args)
-    if setting is None:
-        assert not hasattr(loaded, "encoder_offload")
-    else:
-        assert loaded.encoder_offload is setting
-    if setting is True:
-        config["encoder_device"] = "cpu"
-        with pytest.raises(ValueError, match="requires a CUDA encoder_device"):
-            pipeline_motubrain2._load_policy(*args)
-        config["encoder_device"] = "cuda"
-        monkeypatch.setattr(cli, "add_policy_options", lambda parser: None)
-        with pytest.raises(ImportError, match="--encoder-offload"):
-            pipeline_motubrain2._load_policy(*args)
+    missing = object()
+    assert getattr(loaded, "encoder_offload", missing) is options.get("encoder_offload", missing)
 
 
 class _RecordingPolicy:

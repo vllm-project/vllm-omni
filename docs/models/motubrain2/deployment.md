@@ -84,19 +84,13 @@ local copies in `stages[0].engine_extras.model_config`. For an original Wan
 `wan_subfolder` to null. For a standalone DA3 safetensors file set
 `da3_config` to its model config.
 
-For [Nano-Base](https://huggingface.co/GensPI/Motubrain2.0-Nano-Base), use
-the Astribot S1 deployment with the Nano checkpoint and its own
-`astribot_s1_profile.json` and adjacent action statistics. The native
-loader reads the activation and timestep conditioning from the checkpoint.
-BF16 is the default. To load the standalone Nano MXFP8 weights, set
-`model_config.mxfp8: true`.
+For [Nano-Base](https://huggingface.co/GensPI/Motubrain2.0-Nano-Base), use the
+Astribot S1 deployment with its `astribot_s1_profile.json` and adjacent action statistics.
 
-To reduce GPU memory, set `encoder_offload: true` under
-`stages[0].engine_extras.model_config`. The DiT remains on the GPU.
-Wan, DA3 and T5Gemma compute on the CUDA encoder device and keep idle
-weights on the CPU. T5Gemma transfers one layer at a time. Explicit
-`false` keeps the encoders on their configured device. With the option
-omitted, the native runtime retains its `MOTUBRAIN_ENCODER_OFFLOAD` default.
+Set `encoder_offload: true` under `stages[0].engine_extras.model_config` to
+run Wan, DA3 and T5Gemma on CUDA and store idle encoder weights on the CPU.
+T5Gemma transfers one layer at a time. Set the option to `false` to disable
+offload, or omit it to use the native `MOTUBRAIN_ENCODER_OFFLOAD` setting.
 
 When the policy bundle embeds robot profiles, select one with
 `model_config.embodiment`; otherwise supply `model_config.profile` or the
