@@ -202,7 +202,7 @@ def test_pytorch_checkpoints_use_pytorch_iterator(mocker, torchao_serialized, su
         loader.quant_config = ComponentQuantizationConfig({"transformer": torchao_config})
     loader.load_config.pt_load_map_location = "cpu"
     files = [f"/weights/model-10{suffix}", f"/weights/model-2{suffix}"]
-    mocker.patch.object(loader, "_prepare_weights", return_value=("/weights", files, False))
+    resolve = mocker.patch.object(loader, "_prepare_weights", return_value=("/weights", files, False))
     pt_iterator = mocker.patch.object(
         loader_module,
         "pt_weights_iterator",
@@ -217,7 +217,10 @@ def test_pytorch_checkpoints_use_pytorch_iterator(mocker, torchao_serialized, su
         prefix="transformer.",
     )
 
+    # If construction inspects the source, loading must consume the same resolved files.
+    assert loader.prepare_source(source)[1] == files
     weights = list(loader._get_weights_iterator(source))
+    resolve.assert_called_once()
 
     pt_iterator.assert_called_once_with(
         [f"/weights/model-2{suffix}", f"/weights/model-10{suffix}"],

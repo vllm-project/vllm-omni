@@ -15,7 +15,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from tests.helpers.mark import hardware_marks
+from tests.helpers.mark import hardware_marks, hardware_test
 
 pytestmark = [pytest.mark.full_model, pytest.mark.diffusion]
 
@@ -401,3 +401,167 @@ def test_modelopt_maps_parallel(tmp_path, precision, backend, topology) -> None:
         join=True,
         daemon=True,
     )
+
+
+@hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=1)
+def test_fp8_qkv_requantize_native_and_a16(tmp_path):
+    """Check the two MAPS paths against independent per-projection references."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.linear import QKVParallelLinear
+
+    from vllm_omni.diffusion.distributed.parallel_state import destroy_distributed_environment, destroy_model_parallel
+    from vllm_omni.diffusion.models.cosmos3.mixed_precision import (
+        Cosmos3MixedPrecisionConfig,
+        Cosmos3MixedPrecisionRuntime,
+    )
+
+    initialize_parallel(0, f"file://{tmp_path / 'rendezvous'}", (1, 1, 1))
+    config = VllmConfig()
+    config.kernel_config.linear_backend = "cutlass"
+    try:
+        with set_current_vllm_config(config), torch.device("cuda"), torch.inference_mode():
+            config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+            layer = QKVParallelLinear(
+                hidden_size=128,
+                head_size=32,
+                total_num_heads=4,
+                total_num_kv_heads=2,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=_quant_config("fp8"),
+                prefix="gen_layers.0.cross_attention.to_qkv",
+                return_bias=False,
+            )
+            transformer = torch.nn.Module()
+            transformer.gen_layers = torch.nn.ModuleList([layer])
+            runtime = Cosmos3MixedPrecisionRuntime(
+                Cosmos3MixedPrecisionConfig(first_steps=1, last_steps=0, reasoner="native")
+            )
+            runtime.install(transformer)
+
+            shared_scale = 1 / 8
+            input_scale = 1 / 16
+            dense_shards = []
+            for i, (shard, width, scale) in enumerate(zip("qkv", [128, 64, 64], [3 / 64, 5 / 64, shared_scale])):
+                values = torch.arange(width * 128).view(width, 128).add(i).remainder(27).sub(13).to(torch.float8_e4m3fn)
+                for name, value in (
+                    ("weight", values),
+                    ("weight_scale", torch.tensor(scale)),
+                    ("input_scale", torch.tensor(input_scale)),
+                ):
+                    parameter = getattr(layer, name)
+                    parameter.weight_loader(parameter, value, shard)
+                dense = values.float() * scale
+                rounded = (dense / shared_scale).to(torch.float8_e4m3fn).float() * shared_scale
+                if scale != shared_scale:
+                    assert (dense != rounded).any()
+                dense_shards.append(rounded.bfloat16())
+            layer.quant_method.process_weights_after_loading(layer)
+            torch.testing.assert_close(
+                layer.quant_method.strategy.materialize(layer), torch.cat(dense_shards), rtol=0, atol=0
+            )
+
+            # One nonzero per row isolates weight and activation rounding from
+            # accumulation order. 1.03125 is BF16-exact and rounds to 1 in FP8.
+            x = torch.eye(128, dtype=torch.bfloat16)[:16] * 1.03125
+            quantized_x = ((x / input_scale).to(torch.float8_e4m3fn).float() * input_scale).bfloat16()
+            for step, activation in enumerate((x, quantized_x)):
+                runtime.set_step(step, 2)
+                reference = torch.cat([F.linear(activation, weight) for weight in dense_shards], dim=-1)
+                torch.testing.assert_close(layer(x), reference, rtol=0, atol=0)
+    finally:
+        destroy_model_parallel()
+        destroy_distributed_environment()
+
+
+@hardware_test(res={"cuda": "B200"}, num_cards=1)
+def test_nvfp4_qkv_requantize_native_and_a16(tmp_path):
+    """Load raw Q/K/V shards and compare packed W4A4 and MAPS A16 to dense references."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.kernels.linear.nvfp4.cutlass import CutlassNvFp4LinearKernel
+    from vllm.model_executor.layers.linear import QKVParallelLinear
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
+    from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import ref_nvfp4_quant_dequant
+
+    from vllm_omni.diffusion.distributed.parallel_state import destroy_distributed_environment, destroy_model_parallel
+    from vllm_omni.diffusion.models.cosmos3.mixed_precision import (
+        Cosmos3MixedPrecisionConfig,
+        Cosmos3MixedPrecisionRuntime,
+    )
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import Cosmos3OmniDiffusersPipeline
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("Native NVFP4 requires an SM10x GPU")
+    initialize_parallel(0, f"file://{tmp_path / 'rendezvous'}", (1, 1, 1))
+    config = VllmConfig()
+    config.kernel_config.linear_backend = "cutlass"
+    try:
+        with set_current_vllm_config(config), torch.device("cuda"), torch.inference_mode():
+            config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+            layer = QKVParallelLinear(
+                hidden_size=128,
+                head_size=32,
+                total_num_heads=4,
+                total_num_kv_heads=2,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=ModelOptNvFp4Config.from_config({"quant_algo": "NVFP4", "group_size": 16}),
+                prefix="gen_layers.0.cross_attention.to_qkv",
+                return_bias=False,
+            )
+            assert isinstance(layer.quant_method.kernel, CutlassNvFp4LinearKernel)
+            pipeline = Cosmos3OmniDiffusersPipeline.__new__(Cosmos3OmniDiffusersPipeline)
+            torch.nn.Module.__init__(pipeline)
+            pipeline.od_config = SimpleNamespace(additional_config={"cosmos3_qkv_fusion": "requantize"})
+            transformer = pipeline.transformer = torch.nn.Module()
+            transformer.post_load_weights = lambda: None
+            transformer.validate_loaded_weights = lambda loaded: None
+            block = torch.nn.Module()
+            transformer.gen_layers = torch.nn.ModuleList([block])
+            block.cross_attention = torch.nn.Module()
+            block.cross_attention.qkv_layout = "packed"
+            block.cross_attention.to_qkv = layer
+            runtime = Cosmos3MixedPrecisionRuntime(
+                Cosmos3MixedPrecisionConfig(first_steps=1, last_steps=0, reasoner="native")
+            )
+            runtime.install(transformer)
+
+            lut = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6])
+            shared = 1 / 8
+            input_global = torch.tensor(1 / 512)
+            checkpoint, packed_shards, dense_shards = [], [], []
+            for i, (shard, width, scale) in enumerate(zip("qkv", [128, 64, 64], [3 / 64, 5 / 64, shared])):
+                codes = ((torch.arange(width * 128).reshape(width, 128) // 3 + i) % 16).byte()
+                packed = codes[:, 0::2] | (codes[:, 1::2] << 4)
+                blocks = ((torch.arange(width * 8).reshape(width, 8) + i) % 13 + 1).to(torch.float8_e4m3fn)
+                for suffix, tensor in (
+                    ("weight", packed),
+                    ("weight_scale", blocks),
+                    ("weight_scale_2", torch.tensor(scale)),
+                    ("input_scale", input_global),
+                ):
+                    checkpoint.append((f"layers.0.self_attn.add_{shard}_proj.{suffix}", tensor))
+                rebased = (blocks.float() * (scale / shared)).to(torch.float8_e4m3fn).float()
+                if scale != shared:
+                    assert (rebased * shared != blocks.float() * scale).any()
+                packed_shards.append(packed)
+                dense_shards.append((lut[codes.long()] * rebased.repeat_interleave(16, dim=1) * shared).bfloat16())
+
+            pipeline.load_weights(reversed(checkpoint))
+            torch.testing.assert_close(layer.weight, torch.cat(packed_shards), rtol=0, atol=0)
+            layer.quant_method.process_weights_after_loading(layer)
+            torch.testing.assert_close(
+                layer.quant_method.strategy.materialize(layer), torch.cat(dense_shards), rtol=0, atol=0
+            )
+
+            # One nonzero per row checks every column independently of GEMM reduction order.
+            x = torch.eye(128, dtype=torch.bfloat16)
+            quantized_x = ref_nvfp4_quant_dequant(x, input_global.reciprocal(), 16)
+            assert not torch.equal(x, quantized_x)
+            for step, activation in enumerate((x, quantized_x)):
+                runtime.set_step(step, 2)
+                reference = torch.cat([F.linear(activation, weight) for weight in dense_shards], dim=-1)
+                torch.testing.assert_close(layer(x), reference, rtol=0, atol=0)
+    finally:
+        destroy_model_parallel()
+        destroy_distributed_environment()
