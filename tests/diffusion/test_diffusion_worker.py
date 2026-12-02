@@ -73,8 +73,8 @@ def test_npu_pool_suppresses_diffusers_empty_cache(mocker: MockerFixture, mock_g
 
     modeling_utils = types.ModuleType("diffusers.models.modeling_utils")
     torch_utils = types.ModuleType("diffusers.utils.torch_utils")
-    modeling_utils.empty_device_cache = mocker.Mock()
-    torch_utils.empty_device_cache = mocker.Mock()
+    setattr(modeling_utils, "empty_device_cache", mocker.Mock())
+    setattr(torch_utils, "empty_device_cache", mocker.Mock())
     mocker.patch.dict(
         sys.modules,
         {
@@ -86,6 +86,7 @@ def test_npu_pool_suppresses_diffusers_empty_cache(mocker: MockerFixture, mock_g
     with mock_gpu_worker._maybe_get_memory_pool_context("weights"):
         modeling_utils.empty_device_cache()
         torch_utils.empty_device_cache("npu")
+        torch_utils.empty_device_cache("npu:0")
         torch_utils.empty_device_cache("cuda")
 
     allocator.use_memory_pool.assert_called_once_with(tag="weights")
@@ -103,7 +104,7 @@ def test_npu_pool_uses_camem_allocator(mocker: MockerFixture, mock_gpu_worker):
     mock_gpu_worker._owns_sleep_pool = False
     allocator = mocker.Mock()
     camem = types.ModuleType("vllm_ascend.device_allocator.camem")
-    camem.CaMemAllocator = types.SimpleNamespace(get_instance=lambda: allocator)
+    setattr(camem, "CaMemAllocator", types.SimpleNamespace(get_instance=lambda: allocator))
     mocker.patch.dict(sys.modules, {"vllm_ascend.device_allocator.camem": camem})
 
     mock_gpu_worker._maybe_get_memory_pool_context("weights")

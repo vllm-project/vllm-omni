@@ -460,7 +460,7 @@ def _use_diffusion_memory_pool(allocator: Any, tag: str):
     original_torch_empty_cache = torch_utils.empty_device_cache
 
     def empty_device_cache(device_type: str | None = None):
-        if device_type is None or device_type == "npu":
+        if device_type is None or torch.device(device_type).type == "npu":
             return
         return original_torch_empty_cache(device_type)
 
