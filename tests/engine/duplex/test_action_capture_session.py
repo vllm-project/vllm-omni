@@ -36,7 +36,7 @@ from tests.engine.duplex.test_session_runner import (
     types,
 )
 from vllm_omni.engine.duplex import commands
-from vllm_omni.engine.duplex.messages import CloseDuplexSessionMessage
+from vllm_omni.engine.duplex.messages import CloseDuplexSessionMessage, CollectActionRecordsMessage, DuplexSessionError
 from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
 from vllm_omni.protocol.duplex.action_records import (
@@ -829,6 +829,124 @@ async def test_open_with_capture_is_rejected_when_the_deployment_vetoes_it() -> 
         assert "duplex-vetoed" not in h.manager.runners
     finally:
         await close_harness(h)
+
+
+# --------------------------------------------------------------------------- #
+# Origin of a commit flush, liveness of the terminal cache                    #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_commit_flush_audio_is_client_origin_until_the_model_replays_it() -> None:
+    """The first submission of committed audio is the model's first look at it.
+
+    Only a later resubmission of audio the model already consumed is engine
+    origin; trainers replay engine-injected units, so the label decides what
+    they replay.
+    """
+    h = await open_capture_harness(auto_response=False)
+    try:
+        await h.run(append_audio())
+        events = await h.run(commands.Commit(event_id="evt-commit", create_response=True))
+        assert "error" not in types(events)
+        request_id = h.stage0_request_id()
+        await h.deliver_and_settle(
+            listen_output(request_id),
+            stage_id=0,
+            segment_finished=True,
+            capture_payload=_unit_payload(seq=1),
+        )
+        sets = await drain_after_close(h)
+        [set_] = [s for s in sets if s.num_units()]
+        assert set_.input_origins == ("client",)
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_collect_while_the_session_is_open_is_refused() -> None:
+    """Retrieval is post-close only: an in-flight read would take sets the drain owes."""
+    h = await open_capture_harness()
+    try:
+        await open_response_scope_with_units(h)
+        with pytest.raises(DuplexSessionError) as exc_info:
+            h.manager.take_terminal_action_records(SESSION_ID)
+        assert exc_info.value.code == "action_capture_session_open"
+        await h.manager.handle(CollectActionRecordsMessage(control_id="c-early", session_id=SESSION_ID))
+        result = await asyncio.wait_for(h.results.get(), timeout=2.0)
+        assert result.error_code == "action_capture_session_open"
+        sets = await drain_after_close(h)
+        assert [s.response_id is None for s in sets] == [False, True]
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_live_spills_outlive_their_deadline_until_close() -> None:
+    """The TTL bounds a closed session's cache entry, never a live session's spills."""
+    h = await open_capture_harness()
+    try:
+        await h.run(append_audio())
+        request_id = h.stage0_request_id()
+        for seq in (1, 2, 3):
+            await h.deliver_and_settle(
+                listen_output(request_id),
+                stage_id=0,
+                segment_finished=True,
+                capture_payload=_unit_payload(seq=seq, token_ids=(10 + seq, LISTEN_TOKEN_ID)),
+            )
+            h.session.begin_response(turn_id=seq - 1)
+            h.session.complete_model_turn(seq - 1)
+            h.session.end_response(commit_text=False)
+        deadline, sets = h.manager._terminal_action_records[SESSION_ID]
+        assert len(sets) == 5
+        h.manager._terminal_action_records[SESSION_ID] = (h.manager._clock() - 1.0, sets)
+        h.manager._evict_expired_terminal_action_records()
+        assert h.manager._terminal_action_records[SESSION_ID][1] is sets
+        drained = await drain_after_close(h)
+        assert len(drained) == 6
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_request_cleanup_end_stashes_the_records() -> None:
+    """A session ended by request cleanup, not the close path, still hands its sealed sets over."""
+    h = await open_capture_harness()
+    try:
+        response_id = await open_response_scope_with_units(h)
+        request_id = h.stage0_request_id()
+        closed = h.manager.close_sessions_for_request_ids([request_id], abort=True, cleanup_in_progress=True)
+        assert closed == {SESSION_ID: [request_id]}
+        await h.manager.finalize_closed_sessions([SESSION_ID])
+        await h.settle()
+        set_ = h.manager.take_terminal_action_records(SESSION_ID)
+        assert set_ is not None
+        assert (set_.response_id, set_.status) == (response_id, "truncated_close")
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.parametrize("patch", [{"action_capture": None}, {"action_capture": 1}])
+@pytest.mark.asyncio
+async def test_session_update_rejects_non_boolean_action_capture(patch: dict[str, object]) -> None:
+    h = await open_capture_harness()
+    try:
+        events = await h.run(commands.UpdateSession(patch=patch, event_id="evt-type"))
+        assert types(events) == ["error"]
+        assert events[0].code == "invalid_action_capture"
+        assert h.session.config.action_capture is True
+    finally:
+        await close_harness(h)
+
+
+def test_open_rejects_a_null_action_capture() -> None:
+    from vllm_omni.engine.duplex.config import DuplexConfigError, DuplexSessionConfig
+
+    assert DuplexSessionConfig.from_event({}).action_capture is False
+    with pytest.raises(DuplexConfigError) as exc_info:
+        DuplexSessionConfig.from_event({"action_capture": None})
+    assert exc_info.value.code == "invalid_action_capture"
 
 
 # --------------------------------------------------------------------------- #

@@ -57,6 +57,7 @@ REALTIME_ERROR_TYPES_BY_CODE: dict[str, str] = {
     "action_capture_invalid": "server_error",
     "action_capture_retention_overflow": "rate_limit_error",
     "action_capture_not_retained": "invalid_request_error",
+    "action_capture_session_open": "invalid_request_error",
     "action_capture_update_unsupported": "invalid_request_error",
     "invalid_seed": "invalid_request_error",
     "invalid_action_capture": "invalid_request_error",

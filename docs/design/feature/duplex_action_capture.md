@@ -110,9 +110,16 @@ sealed, columnar `DuplexActionRecordSet`s, one per scope: a response, or a
 listening period (units sampled while no response is bound are policy too).
 Consecutive payloads sharing a `unit_index` are one unit's decode steps and
 fold into one record with several actions; `seq` must be strictly monotone per
-scope and `unit_index` monotone non-decreasing. A unit still in flight when
-listening seals folds back into that sealed set while it is inside the
-retention window.
+scope and `unit_index` monotone non-decreasing. Gaps in `seq` are not checked:
+the counter's cadence is the producer's, and a lost delivery is caught one
+level earlier, by the producer's `action_capture_expected` flag making a
+unit-bearing delivery without a payload session-fatal. Every check runs before
+the ledger stores anything, so a rejected payload leaves the scope as it was.
+The payload's `session_id`, epoch and stage must match the delivery and the
+ledger's session. A unit still in flight when listening seals folds back into
+that sealed set while it is inside the retention window: it is recognized by
+the submit-time `response_index` of the listening scope and by continuing that
+scope's last unit, with or without a seed.
 
 Each record set carries flat token-level arrays (`token_ids`, `logprobs`,
 `action_kinds`, `reason_codes`, `stream_names`), per-unit columns
@@ -132,16 +139,20 @@ Records reflect actual RNG consumption: an action that implies a draw which
 did not happen breaks fixed-seed replay.
 
 Input units carry a modality and an origin: `client` for chunks the consumer
-fed, `engine` for units the runtime injected (silence continuation, a commit
-flush of audio already consumed, a model-minted continuation). The trainer
-replays engine-injected units, so only the engine can report them.
+fed, `engine` for units the runtime injected (silence continuation, a resubmission
+of committed audio the model already consumed, a model-minted continuation). A
+commit flush that submits buffered audio for the first time is `client`: the
+model has not seen it before. The trainer replays engine-injected units, so
+only the engine can report them.
 
 Retention is bounded and nothing is dropped. The ledger holds the open scope
 plus the most recently sealed one; before every non-forced seal the session
-spills the oldest sealed set into the manager-side terminal cache, whose only
-bound is a TTL (300 s by default; eviction logs one error naming the session
-and the dropped set count). A ledger without a spill sink keeps the loud
-`action_capture_retention_overflow`.
+spills the oldest sealed set into the manager-side terminal cache. The cache
+entry's deadline (300 s by default) is refreshed by every spill and by the
+close-time stash, and eviction never touches a session that is still open, so
+a long episode keeps every spilled set until it closes; an abandoned closed
+entry is dropped with one error naming the session and the dropped set count.
+A ledger without a spill sink keeps the loud `action_capture_retention_overflow`.
 
 The funnel that terminates a scope owns its seal status: a natural end seals
 `completed`, a client `response.cancel` (once accepted) seals
@@ -151,7 +162,7 @@ The seal happens before the epoch advances, so no path seals a scope twice. A
 scope may seal empty and is kept.
 
 Validation failure is session-fatal and loud: a payload that fails schema
-validation, a record with gaps or reordering, or a unit-bearing delivery
+validation, a record with reordered steps, or a unit-bearing delivery
 without a payload emits the typed error `action_capture_invalid` and closes
 the session. Capture never silently degrades to off.
 
@@ -163,7 +174,9 @@ sealed set from the terminal cache, most recent first when `response_id` is
 `None`, and raises `DuplexSessionError(code="action_capture_not_retained")`
 once the cache is empty, so a consumer drains until that error. There is no
 in-flight read: a collect racing a live scope cannot win the one-sealed-set
-window. A Realtime wire route is deferred.
+window, and a collect on a session that is still open is refused with
+`action_capture_session_open` before the cache is touched. A Realtime wire
+route is deferred.
 
 The typed error codes, on the existing error surfaces:
 
@@ -173,9 +186,10 @@ The typed error codes, on the existing error surfaces:
 | `action_capture_update_unsupported` | `invalid_request_error` | `session.update` changes `action_capture` or `seed` after open. |
 | `invalid_seed` | `invalid_request_error` | A session seed is not an integer or null. |
 | `invalid_action_capture` | `invalid_request_error` | `action_capture` is present but not a boolean. |
-| `action_capture_invalid` | `server_error` | A payload fails validation, a scope has gaps or reordering, or a unit-bearing delivery lost its payload. Session-fatal. |
+| `action_capture_invalid` | `server_error` | A payload fails validation, a scope's steps arrive out of order, or a unit-bearing delivery lost its payload. Session-fatal. |
 | `action_capture_retention_overflow` | `rate_limit_error` | A ledger without a spill sink would exceed its retention window. |
 | `action_capture_not_retained` | `invalid_request_error` | A post-close drain finds no retained set. |
+| `action_capture_session_open` | `invalid_request_error` | A collect arrives while the session is still open. |
 
 ## Log-probability measure
 
@@ -187,9 +201,11 @@ evaluate this measure from inputs they hold (the logits, the mask, the
 temperature); the truncated distribution the draw actually used is not
 recorded, because reconstructing it trainer-side needs the repetition-penalty
 history and the tie-share rule. Greedy draws record the argmax token's
-log-probability at temperature 1 under the same rule. Forced and re-emitted
-actions record no draw (`logprob` is `None`); a sampled action's log-probability
-is always finite.
+log-probability at temperature 1 under the same rule. Ingest enforces the
+per-kind shape: a sampled action carries a finite log-probability, a re-emitted
+action carries none, and a forced action carries either none (resolved before
+any draw) or the finite log-probability of the policy's own draw it was forced
+to emit. Any other shape is a validation failure.
 
 This point has no exact upstream `logprobs_mode`. vLLM's `raw_logprobs` is
 read from the logits before any processor, temperature or truncation, and
@@ -214,7 +230,8 @@ authoritative.
   mid-response returns the partial set, a multi-turn episode spills and drains
   every set in order, the cancel and interruption funnels own their statuses,
   admission rejection, `session.update` immutability.
-- Scheduler forwarding: `tests/core/sched/test_omni_ar_scheduler_fast_decode.py`
+- Scheduler forwarding, including a capture-only step and a step the model would
+  otherwise withhold: `tests/core/sched/test_omni_ar_scheduler_fast_decode.py`
   and `tests/core/sched/test_omni_generation_scheduler_update_session.py`.
 - Carrier roundtrip: `tests/engine/test_wire_multimodal_output.py`.
 - Routing parity over the control vocabulary:

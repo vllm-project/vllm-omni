@@ -223,9 +223,14 @@ class SessionActionLedger:
         model-asserted ``seq`` is strictly monotone per scope and ``unit_index`` monotone
         non-decreasing. Consecutive payloads sharing a ``unit_index`` are one model unit's
         decode steps: the first opens the unit's row, the rest extend its columns, and the
-        unit keeps its first step's input annotation and emission time.
+        unit keeps its first step's input annotation and emission time. Every check runs
+        before any state changes, so a rejected payload leaves the ledger as it was.
         """
         record = decode_unit_payload(payload)
+        if record["session_id"] != self._session_id:
+            raise ActionLedgerError(
+                f"capture payload session {record['session_id']!r} does not belong to session {self._session_id!r}"
+            )
         if int(record["epoch"]) != int(epoch):
             raise ActionLedgerError(f"capture payload epoch {record['epoch']} != delivery epoch {epoch}")
         if int(record["stage_id"]) != int(stage_id):
@@ -236,20 +241,34 @@ class SessionActionLedger:
         if absorbed is not None:
             return absorbed
         seq = int(record["seq"])
+        unit_index = int(record["unit_index"])
+        seed = record.get("effective_seed")
+        seed = None if seed is None else int(seed)
+        target = self._open
+        if (
+            target is not None
+            and target.epoch == epoch
+            and (response_id is None or target.is_listening or target.response_id == response_id)
+        ):
+            # The scope that will receive this payload exists: check against it before
+            # anything is stored, so a rejected step cannot leave its tokens behind.
+            if target.last_seq is not None and seq <= target.last_seq:
+                raise ActionLedgerError(
+                    f"capture payload seq {seq} is not after {target.last_seq} in scope "
+                    f"{target.response_id or 'listening'}"
+                )
+            last = target.units[-1] if target.units else None
+            if last is not None and unit_index < last.unit_index:
+                raise ActionLedgerError(
+                    f"capture payload unit_index {unit_index} is behind the scope's unit {last.unit_index}"
+                )
+            if seed is not None and target.effective_seed is not None and target.effective_seed != seed:
+                raise ActionLedgerError(f"capture payload seed {seed} contradicts scope seed {target.effective_seed}")
         scope = self._require_open(epoch=epoch, response_id=response_id, turn_id=turn_id)
         payload_index = record.get("response_index")
         if payload_index is not None and scope.response_index is None:
             scope.response_index = int(payload_index)
-        if scope.last_seq is not None and seq <= scope.last_seq:
-            raise ActionLedgerError(
-                f"capture payload seq {seq} is not after {scope.last_seq} in scope {scope.response_id or 'listening'}"
-            )
-        unit_index = int(record["unit_index"])
         last = scope.units[-1] if scope.units else None
-        if last is not None and unit_index < last.unit_index:
-            raise ActionLedgerError(
-                f"capture payload unit_index {unit_index} is behind the scope's unit {last.unit_index}"
-            )
         scope.last_seq = seq
         offset = len(scope.token_ids)
         count = len(record["token_ids"])
@@ -267,10 +286,7 @@ class SessionActionLedger:
             scope.streams.setdefault(key, DuplexActionStream(name=key[0], stage=key[1], modality=key[2]))
         if any(kind == ACTION_SAMPLED for kind in record["action_kinds"]):
             scope.num_sampled += 1
-        if record.get("effective_seed") is not None:
-            seed = int(record["effective_seed"])
-            if scope.effective_seed is not None and scope.effective_seed != seed:
-                raise ActionLedgerError(f"capture payload seed {seed} contradicts scope seed {scope.effective_seed}")
+        if seed is not None:
             scope.effective_seed = seed
         model_extension = record.get("model") or {}
         if model_extension:
@@ -306,32 +322,33 @@ class SessionActionLedger:
         """Fold a payload drawn under a just-sealed listening scope back into that scope.
 
         Per-unit generation leaves one unit in flight when the response bind
-        seals listening. Its seed is the listening scope's. ``None`` means this
-        payload is not that straggler. Only a sealed set still in the retention
-        window can be reached.
+        seals listening. Such a payload carries the submit-time response index
+        of the listening scope, not of the response now open, and continues that
+        scope's last unit. ``None`` means this payload is not that straggler.
+        Only a sealed set still in the retention window can be reached.
         """
         if response_id is None or self._open is None or self._open.is_listening:
             return None
         payload_index = record.get("response_index")
-        if self._open.response_id != response_id or record.get("effective_seed") is None or payload_index is None:
+        if self._open.response_id != response_id or payload_index is None:
             return None
-        seed = int(record["effective_seed"])
         payload_index = int(payload_index)
         # A payload already consistent with the open scope is not a straggler.
         if self._open.response_index == payload_index:
             return None
+        seed = record.get("effective_seed")
+        seed = None if seed is None else int(seed)
         seq = int(record["seq"])
         unit_index = int(record["unit_index"])
         for key in reversed(self._sealed):
             sealed = self._sealed[key]
             last_seq, last_unit, scope_index = self._sealed_cursors.get(key, (None, None, None))
-            if (
-                sealed.response_id is not None
-                or sealed.epoch != epoch
-                or sealed.effective_seed != seed
-                or scope_index != payload_index
-            ):
+            if sealed.response_id is not None or sealed.epoch != epoch or scope_index != payload_index:
                 continue
+            if seed is not None and sealed.effective_seed is not None and sealed.effective_seed != seed:
+                raise ActionLedgerError(
+                    f"capture payload seed {seed} contradicts sealed listening scope seed {sealed.effective_seed}"
+                )
             if last_seq is None or last_unit is None or seq <= last_seq or unit_index < last_unit:
                 raise ActionLedgerError(
                     f"capture payload seq {seq} unit_index {unit_index} is not a monotone continuation "

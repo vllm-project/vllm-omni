@@ -1046,8 +1046,9 @@ class DuplexSessionManager:
         """A live session's spill target: the manager's terminal cache.
 
         The ledger retains one sealed set; before the next seal the session
-        spills older ones here, so a multi-turn episode never overflows and
-        every sealed set is drained after close. TTL eviction stays the only bound.
+        spills older ones here, so a multi-turn episode never overflows. The
+        entry's deadline is refreshed on every spill and the close-time stash,
+        and eviction never touches a session that is still open.
         """
 
         def spill(set_: DuplexActionRecordSet) -> None:
@@ -1081,7 +1082,15 @@ class DuplexSessionManager:
         The cache holds mid-session retention spills merged with the terminal
         stash. ``response_id=None`` takes the most recently sealed set. The
         caller (the engine surface) reports absence loudly instead of silently.
+        A session that is still open raises: an in-flight read would take sets
+        the live session spilled and the post-close drain could not return.
         """
+        if self._session_is_live(session_id):
+            raise DuplexSessionError(
+                f"action records for session {session_id} are collectable only after it closes",
+                code="action_capture_session_open",
+                session_id=session_id,
+            )
         entry = self._terminal_action_records.get(session_id)
         if entry is None:
             return None
@@ -1105,10 +1114,17 @@ class DuplexSessionManager:
             self._terminal_action_records.pop(session_id, None)
         return set_
 
+    def _session_is_live(self, session_id: str) -> bool:
+        return session_id in self.runners or session_id in self._closing or session_id in self._admitting
+
     def _evict_expired_terminal_action_records(self) -> None:
-        """Drop past-deadline terminal records loudly (called by the reaper)."""
+        """Drop past-deadline terminal records of closed sessions loudly (called by the reaper)."""
         now = self._clock()
-        expired = [(sid, sets) for sid, (deadline, sets) in self._terminal_action_records.items() if now > deadline]
+        expired = [
+            (sid, sets)
+            for sid, (deadline, sets) in self._terminal_action_records.items()
+            if now > deadline and not self._session_is_live(sid)
+        ]
         for sid, _sets in expired:
             self._terminal_action_records.pop(sid, None)
         for sid, sets in expired:
@@ -1373,6 +1389,7 @@ class DuplexSessionManager:
             if session is not None and session.lease.terminal_reason is not None:
                 session.release_all_requests()
                 session.close()
+                self._stash_terminal_action_records(session)
             if closing is not None:
                 self._release_session_admission(session_id)
             self._unregister_session_requests(session_id)

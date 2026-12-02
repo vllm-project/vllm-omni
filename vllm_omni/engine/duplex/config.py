@@ -67,9 +67,7 @@ def _output_modalities(payload: Mapping[str, object]) -> tuple[str, ...] | None:
 
 
 def _session_action_capture(value: object) -> bool:
-    """A JSON boolean; ``None`` at open keeps capture off."""
-    if value is None:
-        return False
+    """A JSON boolean; an explicit null is rejected like any other non-boolean."""
     if not isinstance(value, bool):
         raise DuplexConfigError(
             "action_capture must be a boolean", code="invalid_action_capture", param="action_capture"
@@ -766,8 +764,8 @@ class DuplexSessionConfig:
                 or payload.get("max_output_tokens")
                 or payload.get("max_tokens")
             ),
-            "action_capture": payload.get("action_capture"),
-            "seed": payload.get("seed"),
+            **({"action_capture": payload["action_capture"]} if "action_capture" in payload else {}),
+            **({"seed": payload["seed"]} if "seed" in payload else {}),
             "speed": speed,
             "idle_timeout_s": payload.get("idle_timeout_s") or 300.0,
             "watermarking": payload.get("watermarking"),

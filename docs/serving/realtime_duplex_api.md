@@ -1236,7 +1236,8 @@ Records are retrieved in process after the session has closed: once
 `omni.collect_action_records(session_id)` repeatedly until it raises
 `DuplexSessionError` with code `action_capture_not_retained`; each call returns
 one sealed `DuplexActionRecordSet` (one per response or listening period,
-most recent first). A session that ended mid-response returns its partial set
+most recent first); a collect on a session that is still open is rejected with
+`action_capture_session_open`. A session that ended mid-response returns its partial set
 with status `truncated_close`, `truncated_interruption` or `truncated_cancel`.
 A capture failure (an invalid or lost payload) closes the session with the
 `action_capture_invalid` error; the engine never silently degrades to off. The

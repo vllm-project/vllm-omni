@@ -292,17 +292,21 @@ def build_unit_payload(
 
     Args:
         session_id: Session the unit belongs to.
-        stage_id / seq / epoch: Delivery identity; ``seq`` is the model-asserted
-            unit key.
+        stage_id: Stage that sampled the unit.
+        seq: Model-asserted per-scope capture counter, strictly monotone.
+        epoch: Session epoch the unit was sampled in.
         unit_index: The model's monotone per-session unit counter; the ledger
             folds consecutive payloads with the same ``unit_index`` into one
             record, so a unit's decode steps (and the terminator restated at
             the next unit's open under ``reemit``) become that record's actions.
-        token_ids / logprobs / action_kinds: Parallel columns; ``logprobs[i]``
-            is the pre-truncation joint logprob of ``token_ids[i]``, ``None``
-            only for draws that did not happen (``reemit``).
-        reason_codes / stream_names / streams: Per-token reasons and stream
-            labels (padded to the token count when omitted).
+        token_ids: Sampled or forced action token ids.
+        logprobs: Parallel to ``token_ids``; ``logprobs[i]`` is the
+            pre-truncation joint logprob of ``token_ids[i]``, ``None`` for
+            ``reemit`` rows and for forced rows that drew nothing.
+        action_kinds: Parallel to ``token_ids``; one of ``sampled``, ``forced``, ``reemit``.
+        reason_codes: Per-token forcing reasons, padded to the token count when omitted.
+        stream_names: Per-token stream labels, padded to the token count when omitted.
+        streams: Named token sequences over the flat arrays.
         terminators: Model-sampled terminator tokens with their kinds.
         sampling_params: Effective per-unit sampling parameters.
         effective_seed: The derived per-response seed, when set.
@@ -381,7 +385,10 @@ def decode_unit_payload(data: bytes | Mapping[str, Any]) -> dict[str, Any]:
     Raises:
         ActionPayloadError: On unknown schema version, unknown or missing
             universal keys, wrong column lengths or element types, invalid
-            action kinds, or non-finite logprobs.
+            action kinds, a sampled action without a finite logprob, a reemit
+            action with one, or any element of the wrong type. ``streams`` and
+            ``terminators`` must be lists when present; the producer always
+            emits both, empty when there is nothing to carry.
     """
     try:
         payload = json.loads(data) if isinstance(data, (bytes, bytearray)) else dict(data)
@@ -414,26 +421,55 @@ def decode_unit_payload(data: bytes | Mapping[str, Any]) -> dict[str, Any]:
         value = payload.get(name)
         if not isinstance(value, int) or isinstance(value, bool):
             raise ActionPayloadError(f"action capture field {name!r} must be an integer")
+    if not isinstance(payload.get("session_id"), str) or not payload["session_id"]:
+        raise ActionPayloadError("action capture field 'session_id' must be a non-empty string")
     for value in kinds:
-        if value not in ACTION_KINDS:
+        if not isinstance(value, str) or value not in ACTION_KINDS:
             raise ActionPayloadError(f"invalid action kind: {value!r}")
-    for value in logprobs:
-        if value is not None:
-            if not isinstance(value, int | float) or isinstance(value, bool):
-                raise ActionPayloadError("action capture logprob must be a number or null")
-            if value != value or value in (float("inf"), float("-inf")):
-                raise ActionPayloadError("action capture logprob must be finite")
+    for kind, value in zip(kinds, logprobs, strict=True):
+        if kind == ACTION_REEMIT:
+            if value is not None:
+                raise ActionPayloadError("action capture reemit actions must not carry a logprob")
+        elif value is None:
+            if kind == ACTION_SAMPLED:
+                raise ActionPayloadError("action capture sampled actions must carry a logprob")
+        elif (
+            not isinstance(value, int | float)
+            or isinstance(value, bool)
+            or value != value
+            or value
+            in (
+                float("inf"),
+                float("-inf"),
+            )
+        ):
+            raise ActionPayloadError("action capture logprob must be a finite number or null")
     for name in ("reason_codes", "stream_names"):
         column = payload.get(name)
-        if column is not None and len(column) != len(token_ids):
+        if column is None:
+            continue
+        if not isinstance(column, list) or len(column) != len(token_ids):
             raise ActionPayloadError(f"action capture column {name!r} length mismatch")
-    for stream in payload.get("streams") or ():
-        if not isinstance(stream, dict) or not isinstance(stream.get("name"), str):
-            raise ActionPayloadError("action capture stream entries must name a string name")
-    for term in payload.get("terminators") or ():
+        if any(not isinstance(value, str) for value in column):
+            raise ActionPayloadError(f"action capture column {name!r} entries must be strings")
+    streams = payload.get("streams")
+    if not isinstance(streams, list):
+        raise ActionPayloadError("action capture 'streams' must be a list")
+    for stream in streams:
+        if not isinstance(stream, dict):
+            raise ActionPayloadError("action capture stream entries must be objects")
+        if not isinstance(stream.get("name"), str) or not isinstance(stream.get("modality"), str):
+            raise ActionPayloadError("action capture stream entries must carry string name and modality")
+        if not isinstance(stream.get("stage"), int) or isinstance(stream.get("stage"), bool):
+            raise ActionPayloadError("action capture stream entries must carry an integer stage")
+    terminators = payload.get("terminators")
+    if not isinstance(terminators, list):
+        raise ActionPayloadError("action capture 'terminators' must be a list")
+    for term in terminators:
         if (
             not isinstance(term, dict)
             or not isinstance(term.get("token_id"), int)
+            or isinstance(term.get("token_id"), bool)
             or not isinstance(term.get("kind"), str)
         ):
             raise ActionPayloadError("action capture terminator entries must carry int token_id and str kind")

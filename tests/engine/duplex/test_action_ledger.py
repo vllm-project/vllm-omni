@@ -508,3 +508,103 @@ def test_empty_model_namespace_keeps_an_earlier_entry() -> None:
     [set_] = ledger.take_terminal_sets()
     assert set_.num_units() == 2
     assert set_.model == {"producer": {"raw_draw": 7}}
+
+
+def test_rejected_seed_mismatch_leaves_the_scope_unchanged() -> None:
+    """A step whose seed contradicts its scope is rejected whole, tokens included."""
+    ledger = SessionActionLedger(session_id="s1")
+    ledger.bind_response("r1", epoch=0, turn_id=1)
+    ledger.ingest(_payload(seq=1), epoch=0, turn_id=1, response_id="r1", stage_id=0, input_modality="")
+    with pytest.raises(ActionLedgerError, match="contradicts scope seed"):
+        ledger.ingest(
+            _payload(seq=2, unit_index=2, token_ids=(12,), seed=43),
+            epoch=0,
+            turn_id=1,
+            response_id="r1",
+            stage_id=0,
+            input_modality="",
+        )
+    ledger.seal_active_response("r1")
+    [set_] = ledger.take_terminal_sets()
+    assert set_.token_ids == (11,)
+    assert set_.effective_seed == 42
+
+
+def test_payload_for_another_session_is_rejected_before_any_change() -> None:
+    ledger = SessionActionLedger(session_id="s1")
+    with pytest.raises(ActionLedgerError, match="does not belong to session"):
+        ledger.ingest(
+            _payload(seq=1, session_id="s2"), epoch=0, turn_id=1, response_id=None, stage_id=0, input_modality=""
+        )
+    assert ledger.has_open_scope is False
+
+
+def test_straggler_without_a_seed_folds_into_the_sealed_listening_scope() -> None:
+    """A unit in flight when listening seals returns to its own set without a seed to match on."""
+    ledger = SessionActionLedger(session_id="s1")
+    ledger.ingest(
+        _payload(seq=1, seed=None, response_index=0),
+        epoch=0,
+        turn_id=1,
+        response_id=None,
+        stage_id=0,
+        input_modality="",
+    )
+    ledger.bind_response("r1", epoch=0, turn_id=2)
+    ledger.ingest(
+        _payload(seq=2, unit_index=1, seed=None, response_index=0),
+        epoch=0,
+        turn_id=2,
+        response_id="r1",
+        stage_id=0,
+        input_modality="",
+    )
+    [listening] = ledger.take_terminal_sets()
+    assert listening.response_id is None
+    assert listening.num_units() == 1
+    assert listening.unit_offsets == (0, 2)
+    assert listening.token_ids == (11, 11)
+
+
+def test_straggler_with_a_contradicting_seed_is_invalid() -> None:
+    ledger = SessionActionLedger(session_id="s1")
+    ledger.ingest(
+        _payload(seq=1, seed=42, response_index=0), epoch=0, turn_id=1, response_id=None, stage_id=0, input_modality=""
+    )
+    ledger.bind_response("r1", epoch=0, turn_id=2)
+    with pytest.raises(ActionLedgerError, match="contradicts sealed listening scope seed"):
+        ledger.ingest(
+            _payload(seq=2, unit_index=1, seed=43, response_index=0),
+            epoch=0,
+            turn_id=2,
+            response_id="r1",
+            stage_id=0,
+            input_modality="",
+        )
+
+
+def test_decode_rejects_mistyped_columns_with_the_typed_error() -> None:
+    """Every schema violation surfaces as ActionPayloadError, never as a bare TypeError or KeyError."""
+    base = dict(decode_unit_payload(_payload(seq=1)))
+    bad_payloads = {
+        "kind not a string": {
+            **base,
+            "action_kinds": [["sampled"], "sampled"],
+            "token_ids": [11, 12],
+            "logprobs": [-0.1, -0.1],
+        },
+        "stream missing stage": {**base, "streams": [{"name": "content"}]},
+        "sampled without logprob": {**base, "logprobs": [None]},
+        "reemit with logprob": {**base, "action_kinds": ["reemit"]},
+        "session id not a string": {**base, "session_id": 7},
+        "reason code not a string": {**base, "reason_codes": [1]},
+        "terminators not a list": {**base, "terminators": {"token_id": 1, "kind": "chunk_eos"}},
+    }
+    for name, bad in bad_payloads.items():
+        with pytest.raises(ActionPayloadError):
+            decode_unit_payload(bad)
+        assert name  # each case is its own assertion target
+    forced_with_the_policy_draw = {**base, "action_kinds": ["forced"], "logprobs": [-0.25]}
+    assert decode_unit_payload(forced_with_the_policy_draw)["action_kinds"] == ["forced"]
+    forced_without_a_draw = {**base, "action_kinds": ["forced"], "logprobs": [None]}
+    assert decode_unit_payload(forced_without_a_draw)["logprobs"] == [None]
