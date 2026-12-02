@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""AscendC QKV RMSNorm + RoPE for the MiniMax-H3 video VAE decoder.
+
+The operator lives in MindIE-SD and consumes the packed ``[B,S,32,192]``
+projection output before it is split. It returns BNSD-backed buffers, so the
+fused-infer attention wrapper's ``transpose(1, 2).contiguous()`` is a view
+instead of a copy.
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+_HEADS = 32
+_HEAD_DIM = 64
+_ROTARY_DIM = 48
+_QKV_WIDTH = 3 * _HEAD_DIM
+
+_operator = None
+_load_attempted = False
+
+
+def _load_operator():
+    """Import the MindIE-SD entry point once; return None when unavailable."""
+
+    global _operator, _load_attempted
+    if not _load_attempted:
+        _load_attempted = True
+        try:
+            from mindiesd.layers.h3_vae_qkv_norm_rope import h3_vae_qkv_norm_rope
+        except Exception:
+            h3_vae_qkv_norm_rope = None
+        _operator = h3_vae_qkv_norm_rope
+    return _operator
+
+
+def supports_h3_vae_npu_qkv(device: torch.device) -> bool:
+    """Return whether the AscendC operator applies to this device type."""
+
+    return device.type == "npu" and _load_operator() is not None
+
+
+def _supported_inputs(
+    qkv: torch.Tensor,
+    rotary_pos_emb: tuple[torch.Tensor, torch.Tensor],
+    eps: float,
+) -> bool:
+    if not isinstance(rotary_pos_emb, tuple) or len(rotary_pos_emb) != 2:
+        return False
+    cos, sin = rotary_pos_emb
+    if not (isinstance(qkv, torch.Tensor) and isinstance(cos, torch.Tensor) and isinstance(sin, torch.Tensor)):
+        return False
+    if qkv.device.type != "npu" or cos.device != qkv.device or sin.device != qkv.device:
+        return False
+    if qkv.dtype != torch.float16 or cos.dtype != torch.float16 or sin.dtype != torch.float16:
+        return False
+    if qkv.ndim != 4 or qkv.shape[2] != _HEADS or qkv.shape[3] != _QKV_WIDTH or 0 in qkv.shape:
+        return False
+    if not qkv.is_contiguous():
+        return False
+    if cos.shape != sin.shape or cos.ndim != 4:
+        return False
+    if cos.shape[0] not in (1, qkv.shape[0]) or cos.shape[1] != qkv.shape[1]:
+        return False
+    if cos.shape[2] != 1 or cos.shape[3] != _ROTARY_DIM:
+        return False
+    if not cos.is_contiguous() or not sin.is_contiguous():
+        return False
+    if torch.is_grad_enabled() or torch.compiler.is_compiling():
+        return False
+    if isinstance(eps, bool) or not isinstance(eps, (int, float)) or not math.isfinite(eps) or eps <= 0:
+        return False
+    return True
+
+
+def _run(qkv, rotary_pos_emb, eps, *, copy_value):
+    operator = _load_operator()
+    if operator is None or not _supported_inputs(qkv, rotary_pos_emb, eps):
+        return None
+    cos, sin = rotary_pos_emb
+    out = operator(qkv, cos, sin, float(eps), copy_value)
+    # [branches,B,H,S,D] -> logical BSND views over the BNSD-backed buffer.
+    return tuple(out.transpose(2, 3).unbind(0))
+
+
+def try_qkv_norm_rope_npu(
+    qkv: torch.Tensor,
+    rotary_pos_emb: tuple[torch.Tensor, torch.Tensor],
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Return fused Q/K/V logical BSND views, or ``None`` outside the contract."""
+
+    return _run(qkv, rotary_pos_emb, eps, copy_value=True)
+
+
+def try_qk_norm_rope_npu(
+    qkv: torch.Tensor,
+    rotary_pos_emb: tuple[torch.Tensor, torch.Tensor],
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Return fused Q/K logical BSND views and leave V to the caller."""
+
+    return _run(qkv, rotary_pos_emb, eps, copy_value=False)
+
+
+def try_fused_qkv_norm_rope_npu(
+    qkv: torch.Tensor,
+    rotary_pos_emb: tuple[torch.Tensor, torch.Tensor],
+    eps: float,
+) -> tuple[torch.Tensor, ...] | None:
+    """Prefer the deep fusion; fall back to Q/K only before the native path."""
+
+    fused = try_qkv_norm_rope_npu(qkv, rotary_pos_emb, eps)
+    return fused if fused is not None else try_qk_norm_rope_npu(qkv, rotary_pos_emb, eps)
+
+
+__all__ = [
+    "supports_h3_vae_npu_qkv",
+    "try_fused_qkv_norm_rope_npu",
+    "try_qk_norm_rope_npu",
+    "try_qkv_norm_rope_npu",
+]

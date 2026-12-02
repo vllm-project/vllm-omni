@@ -232,6 +232,7 @@ from .vae import (
 )
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
 from .vae_npu_fia import resolve_video_vae_fused_infer_attention
+from .vae_npu_qkv import resolve_video_vae_qkv_fusion
 from .variant import BASE_H3, FASTH3_PREVIEW, H3Variant, control_task
 from .vdnh3 import VDNCheckpoint
 
@@ -1550,6 +1551,7 @@ class MiniMaxH3Pipeline(
                 stack_decode_tiles=od_config.vae_stack_tiles,
                 quantization_config=od_config.quantization_config,
                 use_fused_infer_attention=resolve_video_vae_fused_infer_attention(od_config.additional_config),
+                use_qkv_fusion=resolve_video_vae_qkv_fusion(od_config.additional_config),
                 allow_decoder_compile=vae_compile_allowed(
                     bool(od_config.enforce_eager),
                     current_omni_platform,

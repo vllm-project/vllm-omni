@@ -378,6 +378,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         allow_decoder_compile: bool = False,
         stack_decode_tiles: bool = True,
         use_fused_infer_attention: bool = False,
+        use_qkv_fusion: bool = False,
     ) -> None:
         super().__init__()
         self._device_target = device
@@ -387,6 +388,8 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         self.decode_only = bool(decode_only)
         if self.encode_only and self.decode_only:
             raise ValueError("MiniMax H3 video VAE cannot be both encode-only and decode-only")
+        if use_qkv_fusion and not use_fused_infer_attention:
+            raise ValueError("Video VAE QKV fusion requires fused-infer attention")
         if lightvae_decoder_path is not None and decoder_source is not None:
             raise ValueError("lightvae_decoder_path cannot be combined with video_vae_decoder")
         from .vae_nvfp4 import (
@@ -436,6 +439,15 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             self.decode_dtype = torch.bfloat16
             self.remote.to(device=initial_device)
         decoder = getattr(self.remote.model, "decoder", None)
+        if decoder is not None and decoder_path is None:
+            from .vae_npu_fia import install_vae_npu_fia
+            from .vae_npu_qkv import install_vae_npu_qkv
+
+            # The fused QKV operator owns Q/K normalization and RoPE. Install it
+            # before the A5 fused-ops pass, which otherwise replaces attention
+            # forward with its standalone RoPE binding and blocks this install.
+            install_vae_npu_fia(decoder, device, logger, enabled=use_fused_infer_attention)
+            install_vae_npu_qkv(decoder, device, logger, enabled=use_qkv_fusion)
         # LiteVAE retains native transformer blocks and has a separate validation scope.
         if decoder is not None and decoder_path is None and (device.type != "npu" or lightvae_decoder_path is None):
             install_h3_vae_optimizations(
@@ -445,10 +457,6 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if decoder_quant is not None:
             install_h3_vae_mxfp8(decoder, decoder_quant, device=device, load_device=initial_device)
             self.remote.to(device=initial_device)
-        if decoder is not None and decoder_path is None:
-            from .vae_npu_fia import install_vae_npu_fia
-
-            install_vae_npu_fia(decoder, device, logger, enabled=use_fused_infer_attention)
         install_temporal_stream_patches(self.remote.model, pixel_transform=self._pixel_transform)
         # The three decoder fast paths below are XPU-only: they were written
         # against the XPU kernels/compile stack and validated there. CUDA and

@@ -79,12 +79,22 @@ def _optimized_attention(
         -1,
         3 * self.dim_head,
     )
+    fused_qkv = getattr(self, "_omni_qkv_norm_rope", None)
+    if fused_qkv is not None:
+        optimized_qkv = fused_qkv(qkv, rotary_pos_emb, float(self.norm_q.eps))
+        if optimized_qkv is not None:
+            if len(optimized_qkv) == 3:
+                query, key, value = optimized_qkv
+            else:
+                query, key = optimized_qkv
+                value = qkv[..., 2 * self.dim_head :]
+            hidden_states = self.perform_attention(query, key, value, pack_info)
+            return self.to_out(hidden_states.reshape(batch_size, sequence, -1))
+
     query, key, value = qkv.chunk(3, dim=-1)
-    optimized_qk = self._omni_qk_norm_rope(
-        query,
-        key,
-        rotary_pos_emb,
-        float(self.norm_q.eps),
+    qk_norm_rope = getattr(self, "_omni_qk_norm_rope", None)
+    optimized_qk = (
+        None if qk_norm_rope is None else qk_norm_rope(query, key, rotary_pos_emb, float(self.norm_q.eps))
     )
     if optimized_qk is None:
         return type(self).forward(self, hidden_states, rotary_pos_emb, pack_info)
