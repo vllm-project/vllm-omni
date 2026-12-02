@@ -64,7 +64,9 @@ def _check_session_fits(
 ) -> None:
     """A model that doesn't trim must hold a whole real-time session in stage 0."""
     units = math.ceil(deploy.session_lifetime_s * processor_cls.units_per_second())
-    needed = units * processor_cls.max_tokens_per_unit() + processor_cls.max_prefix_tokens(model_path)
+    # One extra position: at the largest prefill the last frame's prompt fills
+    # the context exactly, leaving no slot to sample its text token.
+    needed = units * processor_cls.max_tokens_per_unit() + processor_cls.max_prefix_tokens(model_path) + 1
     if max_model_len < needed:
         raise ValueError(
             f"Stage 0 max_model_len {max_model_len} can't hold a {deploy.session_lifetime_s} s Live session "

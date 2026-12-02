@@ -21,6 +21,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import anyio
@@ -75,6 +76,9 @@ _COMPLETION_SETTLE_S = 2.0
 # A Live session has no end-of-response event and MiniCPM-o emits nothing while
 # it listens, so output counts as drained after this much server silence.
 _LIVE_SETTLE_S = 5.0
+# One-shot capability probe: a hung server must not stall the run before its
+# per-request timeout applies.
+_LIVE_MODELS_TIMEOUT_S = 10.0
 #: Slack over the input duration when bounding a drain: the reply can
 #: legitimately outlast the clip (a 37 s soundtrack can answer for close to a minute).
 _DRAIN_SLACK_S = 120.0
@@ -211,6 +215,23 @@ def _cached_response_mix(output: Path) -> str:
     if mix not in MIX_MODES:
         raise ValueError(f"{meta_path} records unsupported mix={mix!r}")
     return str(mix)
+
+
+def _cached_response_backend(output: Path) -> str:
+    """Return the backend recorded for an existing sample; missing metadata is Realtime."""
+    meta_path = output.with_name(output.stem + ".meta.json")
+    if not meta_path.exists():
+        return BACKEND_REALTIME
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"cannot read backend from {meta_path}: {exc}") from exc
+    if not isinstance(meta, dict):
+        raise ValueError(f"cannot read backend from {meta_path}: metadata must be a JSON object")
+    backend = meta.get("backend", BACKEND_REALTIME)
+    if backend not in BACKENDS:
+        raise ValueError(f"{meta_path} records unsupported backend={backend!r}")
+    return str(backend)
 
 
 def _cached_response_has_chunks(output: Path) -> bool:
@@ -919,6 +940,43 @@ async def _admitted_session(
         yield client
 
 
+def _served_model_root(url: str, model: str, additional_headers: dict[str, str] | None) -> str | None:
+    """Resolve a served model id to the checkpoint path the server loaded.
+
+    ``/v1/models`` reports the client-facing ``--served-model-name`` as ``id``
+    and the loaded checkpoint as ``root`` (vLLM's ``BaseModelPath.model_path``),
+    so an alias such as ``voice`` does not hide the model family from the Live
+    capability checks. An empty ``model`` selects the server default, which is
+    the first card.
+    """
+    import urllib.request
+
+    parts = urlsplit(url)
+    scheme = {"ws": "http", "wss": "https"}.get(parts.scheme, parts.scheme)
+    if scheme not in {"http", "https"} or not parts.netloc:
+        raise ValueError(f"Unsupported server URL: {url!r}")
+    request = urllib.request.Request(
+        urlunsplit((scheme, parts.netloc, "/v1/models", "", "")),
+        headers=dict(additional_headers or {}),
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=_LIVE_MODELS_TIMEOUT_S) as response:
+            payload = json.load(response)
+    except (OSError, ValueError) as exc:
+        # The session connect below reports a dead or non-conforming server;
+        # the requested name remains the best available capability signal.
+        logger.warning("DuplexEval: could not resolve served model %r via /v1/models: %s", model, exc)
+        return None
+    cards = payload.get("data") if isinstance(payload, dict) else None
+    for card in cards or []:
+        if not isinstance(card, dict):
+            continue
+        if not model or card.get("id") == model:
+            root = card.get("root")
+            return str(root) if root else None
+    return None
+
+
 async def generate_sample(
     sample: DuplexSample,
     *,
@@ -950,10 +1008,11 @@ async def generate_sample(
     ``duplex_metrics.json``; they are not written into meta.
     ``server_vad`` uses one detector frame per append, overriding the native
     ``unit_ms`` setting while keeping the decoded video samples unchanged.
-    An existing sample is reused only when its metadata records the same ``mix``
-    and, for proactive-reminder samples, the response carries ``chunks``.
-    Metadata written before mix was recorded counts as ``question``. RTD only
-    reads sentences, so its bare sentence lists are still reused.
+    An existing sample is reused only when its metadata records the same
+    ``backend`` and ``mix`` and, for proactive-reminder samples, the response
+    carries ``chunks``. Metadata written before these fields were recorded
+    counts as Realtime and ``question``. RTD only reads sentences, so its bare
+    sentence lists are still reused.
     """
     # The CLI imports this module while composing the server. Load client
     # libraries only when a benchmark session actually runs.
@@ -973,6 +1032,14 @@ async def generate_sample(
             raise ValueError("Live sessions use the model's native turn-taking; turn_detection must be 'none'")
         if ref_audio is not None or (prepared is not None and prepared.ref_audio is not None):
             raise ValueError("Live sessions select a voice by name; ref_audio is not supported")
+        served_root = None
+        if "personaplex" not in model.lower():
+            served_root = await asyncio.to_thread(_served_model_root, url, model, additional_headers)
+        if any("personaplex" in identity.lower() for identity in (model, served_root or "")):
+            raise ValueError(
+                "PersonaPlex Live sessions return no output transcripts, so Omni-DuplexEval cannot score them; "
+                "use --backend openai-realtime-duplex for PersonaPlex quality evaluation"
+            )
     elif voice is not None:
         raise ValueError("voice is only supported by the Live backend")
     server_turns = turn_detection == TURN_DETECTION_SERVER_VAD
@@ -980,6 +1047,12 @@ async def generate_sample(
         raise ValueError("server_vad requires pace='realtime' to preserve turn and playback timing")
     output = Path(output_root) / sample.split / f"{sample.id}.json"
     if not defer_artifacts and output.exists() and not overwrite:
+        cached_backend = _cached_response_backend(output)
+        if cached_backend != backend:
+            raise ValueError(
+                f"existing response {output} was generated with backend={cached_backend!r}, not {backend!r}; "
+                "pass --overwrite or choose another response directory"
+            )
         cached_mix = _cached_response_mix(output)
         if cached_mix != mix:
             raise ValueError(
@@ -1250,6 +1323,7 @@ async def generate_sample(
         "fps": fps,
         "unit_ms": unit_ms,
         "model": model,
+        "backend": BACKEND_REALTIME,
         "turn_detection": turn_detection,
         "frame_transport": frame_transport,
         "admission_retry_count": admission.retry_count,
@@ -1337,6 +1411,23 @@ async def generate_sample(
     return result
 
 
+def _pad_pcm16_to_whole_units(
+    pcm: bytes,
+    unit_ms: int,
+    *,
+    bytes_per_sample: int,
+    sample_rate_hz: int,
+) -> bytes:
+    """Zero-pad the final partial input unit so the server commits it."""
+    if unit_ms <= 0:
+        return pcm
+    unit_bytes = sample_rate_hz * bytes_per_sample * unit_ms // 1000
+    remainder = len(pcm) % unit_bytes
+    if not remainder:
+        return pcm
+    return pcm + b"\x00" * (unit_bytes - remainder)
+
+
 async def _generate_live_sample(
     sample: DuplexSample,
     *,
@@ -1365,6 +1456,15 @@ async def _generate_live_sample(
     realtime = pace == "realtime"
     pcm = prepared.pcm
     input_duration_s = len(pcm) / (PCM16_SAMPLE_RATE * PCM16_BYTES_PER_SAMPLE)
+    # A Live session advances only on whole input units. A partial final unit
+    # would never reach the model before the session closes, so a short
+    # question clip would be scored as if the model heard nothing.
+    pcm = _pad_pcm16_to_whole_units(
+        pcm,
+        unit_ms,
+        bytes_per_sample=PCM16_BYTES_PER_SAMPLE,
+        sample_rate_hz=PCM16_SAMPLE_RATE,
+    )
     client = LiveClient(url, sample_rate_hz=PCM16_SAMPLE_RATE, additional_headers=additional_headers)
     drained = False
     drain_timeout = None

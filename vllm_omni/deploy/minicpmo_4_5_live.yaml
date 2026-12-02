@@ -13,7 +13,8 @@ live_session_config:
   # cache of up to ~150 MB on the Stage 0 GPU that vLLM's memory profiling does
   # not count (~1.2 GB for 8). On smaller GPUs lower max_sessions or Stage 0
   # max_model_len: sessions that do not fit stall until max_input_backlog_s
-  # closes them.
+  # closes them. The CUDA profile below reserves this pool explicitly instead
+  # of inheriting the duplex profile's fixed 8 GiB.
   max_sessions: 8
   # Input audio queued behind the model before the session is closed (a
   # server error to the client); a real-time client stays under 1 s.
@@ -37,7 +38,23 @@ platforms:
     stages:
       - stage_id: 0
         speculative_config: null
+        # 8 sessions x 16,384 tokens at ~144 KB/token is ~18 GiB; 20 GiB leaves
+        # block-rounding and trim slack. The base profile's 8 GiB pool would
+        # admit 8 sessions it cannot hold.
+        kv_cache_memory_bytes: 21474836480  # 20 GiB
   npu:
     stages:
       - stage_id: 0
         speculative_config: null
+      - stage_id: 1
+        # The NPU Talker's K-step frame loop needs session_mode: duplex; Live
+        # runs turn-based sessions, and mrv2_custom_sampler rejects that mix
+        # while loading the model. CUDA keeps its K-step because the fused
+        # graph path supports turn rows.
+        speculative_config: null
+        # K-step also supplies stop id 1, which is only the K-step stop head's
+        # marker. The one-frame head emits ordinary codec ids (1 included), so
+        # inheriting the marker truncates speech on the first codec 1; keep
+        # only the pipeline's codec EOS.
+        default_sampling_params:
+          stop_token_ids: [6561]

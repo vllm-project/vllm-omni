@@ -451,11 +451,12 @@ def tts2code2wav_async_chunk(
     if not flush_pending and len(pending) < chunk_frames:
         return None
 
+    # Native duplex may hold a sub-minimum tail across a segment boundary until
+    # its turn-end flush. A Live unit's segment end is its only flush before the
+    # next unit, so holding that tail would strand it until more codes arrive
+    # (or lose it on abort).
     hold_short_unit = (
-        (native_duplex or live)
-        and flush_pending
-        and not last_chunk
-        and 0 < len(pending) < _MINICPMO45_MIN_STREAM_BODY_FRAMES
+        native_duplex and flush_pending and not last_chunk and 0 < len(pending) < _MINICPMO45_MIN_STREAM_BODY_FRAMES
     )
     new_token_count = 0 if hold_short_unit else (len(pending) if flush_pending else chunk_frames)
     new_codes = pending[:new_token_count]

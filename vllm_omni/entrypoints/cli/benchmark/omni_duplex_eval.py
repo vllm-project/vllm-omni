@@ -89,7 +89,8 @@ def add_cli_args(parser: argparse.ArgumentParser) -> None:
         default=BACKEND_REALTIME,
         help=(
             "'openai-realtime-duplex' drives /v1/realtime?duplex=1; 'openai-live' drives the OpenAI Live "
-            "/v1/live/sessions endpoint (native full-duplex models, audio only: the clip's video is not sent)."
+            "/v1/live/sessions endpoint (native full-duplex models, audio only: the clip's video is not sent). "
+            "Live scoring needs the model's output transcripts; PersonaPlex Live is audio-only and is rejected."
         ),
     )
     generate.add_argument(

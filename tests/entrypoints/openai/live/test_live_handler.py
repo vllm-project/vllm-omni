@@ -529,9 +529,10 @@ def test_live_refuses_to_start_with_several_api_servers(monkeypatch, count):
 @pytest.mark.parametrize(
     ("max_model_len", "ok"),
     [
-        # 60 s of 100 ms units = 600 units of 1 token, plus a 50-token prefix
-        pytest.param(650, True, id="fits"),
-        pytest.param(649, False, id="one-short"),
+        # 60 s of 100 ms units = 600 units of 1 token, plus a 50-token prefix and
+        # one position to sample the last frame's text token.
+        pytest.param(651, True, id="fits"),
+        pytest.param(650, False, id="one-short"),
     ],
 )
 def test_live_without_a_trim_must_hold_a_whole_session(monkeypatch, max_model_len, ok):
@@ -542,7 +543,7 @@ def test_live_without_a_trim_must_hold_a_whole_session(monkeypatch, max_model_le
         serving.init_live_app_state(engine_client, state)
         assert state.live_session_processor_cls is _NoTrimProcessor
     else:
-        with pytest.raises(ValueError, match="max_model_len 649"):
+        with pytest.raises(ValueError, match="max_model_len 650"):
             serving.init_live_app_state(engine_client, state)
 
 
