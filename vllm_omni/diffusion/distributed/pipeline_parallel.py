@@ -5,6 +5,7 @@ from functools import wraps
 from typing import TYPE_CHECKING, Any
 
 import torch
+from vllm.logger import init_logger
 from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
 
 from vllm_omni.diffusion.distributed.cfg_parallel import (
@@ -25,6 +26,8 @@ from vllm_omni.diffusion.distributed.parallel_state import (
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.worker.utils import StepRequestState
+
+logger = init_logger(__name__)
 
 
 class AsyncLatents:
@@ -209,10 +212,20 @@ class PipelineParallelMixin("CFGParallelMixin" if TYPE_CHECKING else object):  #
         from the last iteration are completed before any subsequent
         collective (e.g. VAE decode broadcast) or tensor reuse.
         """
-        if self._pp_send_work:
-            for handle in self._pp_send_work:
+        if not self._pp_send_work:
+            return
+        pending, self._pp_send_work = self._pp_send_work, []
+        first_error: Exception | None = None
+        for handle in pending:
+            try:
                 handle.wait()
-            self._pp_send_work = []
+            except Exception as exc:  # noqa: BLE001 - drain remaining send handles
+                if first_error is None:
+                    first_error = exc
+                else:
+                    logger.exception("Additional error waiting on PP send handle")
+        if first_error is not None:
+            raise first_error
 
     def release_step_request(self, state: "StepRequestState") -> None:
         """Drain PP sends before retiring a completed, cancelled or failed request."""
