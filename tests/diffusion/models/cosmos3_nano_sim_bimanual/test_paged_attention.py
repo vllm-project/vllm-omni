@@ -41,22 +41,22 @@ def runner_for_page(page, device="cpu", dtype=torch.float32):
 
 @pytest.mark.cpu
 def test_cosmos_uses_shared_session_and_exact_frame_pages():
-    runner = runner_for_page(5)
-    assert runner.kv_cache.block_size == 5
+    runner = runner_for_page(12)
+    assert runner.kv_cache.block_size == 12
     state = runner._get_or_create_session("test")
 
     def transformer(hidden, timestep, **kwargs):
         assert kwargs["dense_history"] is kwargs["dense_attention"] is None
-        assert kwargs["paged_kv"][0].require_paged
+        assert kwargs["paged_kv"][0].attention_backend == "flash_attn_4"
         return SimpleNamespace(current_kv=[])
 
     runner.pipeline.transformer = transformer
     with runner.pipeline.bind_ar_diffusion_state("test", state):
         runner.pipeline._transformer_forward(
             SimpleNamespace(dense_kv_by_branch={}),
-            torch.zeros(1, 64, 1, 1, 5),
+            torch.zeros(1, 64, 1, 1, 12),
             torch.zeros(1),
-            geometry=SimpleNamespace(tokens_per_frame=lambda _: 5),
+            geometry=SimpleNamespace(tokens_per_frame=lambda _: 12),
             text_kv=[],
             real_text_kv_len=3,
             frame_start=0,
@@ -74,7 +74,7 @@ def test_cosmos_uses_shared_session_and_exact_frame_pages():
 
 
 @hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=1)
-@pytest.mark.parametrize("page", [394, 924])
+@pytest.mark.parametrize("page", [396, 924])
 @pytest.mark.parametrize("compiled", [False, True])
 @torch.no_grad()
 def test_paged_cosmos_matches_dense_across_window_rolls(page, compiled, monkeypatch):
@@ -103,7 +103,7 @@ def test_paged_cosmos_matches_dense_across_window_rolls(page, compiled, monkeypa
             context = state.get_kv_caches("main", length, commit)[0].forward_ctx
             context.max_video_tokens = (1 + 2 + frames) * page
             context.prepare(torch.device("cuda"), action_len=page + 3, query_len=length)
-            inputs = context.layer_inputs(0)._replace(require_paged=True)
+            inputs = context.layer_inputs(0)
             actual, _, _ = paged_attention(hidden, paged_context=inputs, **common)
             torch.testing.assert_close(actual, expected, atol=0.015, rtol=0.025)
             state.commit_paged_context("main")

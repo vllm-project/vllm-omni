@@ -334,7 +334,6 @@ class Cosmos3NanoSimBimanualPipeline(Cosmos3OmniDiffusersPipeline):
             num_kv_heads=self.transformer.num_kv_heads_local,
             head_size=self.transformer.head_dim,
             tokens_per_frame=page,
-            block_size=page,
             frames_per_block=self.manifest.chunk_size,
             window_frames=window,
             sink_frames=self.manifest.sink_frames,
@@ -564,7 +563,7 @@ class Cosmos3NanoSimBimanualPipeline(Cosmos3OmniDiffusersPipeline):
                     self.manifest.sink_frames + self.manifest.window_frames + hidden_states.shape[2]
                 ) * tokens_per_frame
             context.prepare(hidden_states.device, action_len=real_text_kv_len, query_len=seq_len)
-            paged_kv = [ctx.to_layer_inputs()._replace(require_paged=True) for ctx in contexts]
+            paged_kv = [ctx.to_layer_inputs() for ctx in contexts]
             dense_cache = dense_history = None
 
         output = self.transformer(

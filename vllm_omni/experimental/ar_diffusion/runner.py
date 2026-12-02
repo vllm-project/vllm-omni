@@ -290,8 +290,11 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         memory_bytes = self._available_memory_bytes() if available_bytes is None else available_bytes
         if spec.segmented is not None:
             memory_bytes = self._segmented_all_rank_min(memory_bytes)
-        block_size = spec.block_size or paging_block_size(
-            spec.segmented.block_size if spec.segmented else spec.tokens_per_frame
+        from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import supported_kernel_block_sizes
+
+        supported = supported_kernel_block_sizes(config.attention_backend)
+        block_size = paging_block_size(
+            spec.segmented.block_size if spec.segmented else spec.tokens_per_frame, supported
         )
         visibility_block_size = block_size
         if config.superpage_tokens:
@@ -301,7 +304,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             if (
                 page > 0
                 and page % block_size == 0
-                and paging_block_size(page) == page
+                and paging_block_size(page, supported) == page
                 and _resolve_fa_version(spec.head_size) in (3, 4)
             ):
                 block_size = page
