@@ -124,6 +124,40 @@ def test_load_policy_selects_checkpoint(monkeypatch, tmp_path, mxfp8, files, mis
             pipeline_motubrain2._load_policy(*args)
 
 
+@pytest.mark.parametrize("setting", [None, False, True, "false"])
+def test_native_encoder_offload(monkeypatch, tmp_path, setting):
+    policy = SimpleNamespace(from_options=lambda args: args)
+    cli = SimpleNamespace(
+        add_policy_options=lambda parser: parser.add_argument("--encoder-offload", action="store_true")
+    )
+    monkeypatch.setitem(sys.modules, "motubrain2.inference.policy", SimpleNamespace(RawPolicy=policy))
+    monkeypatch.setitem(sys.modules, "motubrain2.inference.__main__", cli)
+    monkeypatch.setattr(pipeline_motubrain2, "_check_native_dit_cache", lambda args: None)
+    for name in ("config.json", "profile.json", "model.safetensors"):
+        (tmp_path / name).touch()
+    config = {"bundle": str(tmp_path), "text_encoder": "text", "wan": "wan", "encoder_device": "cuda"}
+    if setting is not None:
+        config["encoder_offload"] = setting
+    args = config, str(tmp_path), torch.device("cpu"), torch.bfloat16
+    if isinstance(setting, str):
+        with pytest.raises(ValueError, match="encoder_offload must be true or false"):
+            pipeline_motubrain2._load_policy(*args)
+        return
+    loaded = pipeline_motubrain2._load_policy(*args)
+    if setting is None:
+        assert not hasattr(loaded, "encoder_offload")
+    else:
+        assert loaded.encoder_offload is setting
+    if setting is True:
+        config["encoder_device"] = "cpu"
+        with pytest.raises(ValueError, match="requires a CUDA encoder_device"):
+            pipeline_motubrain2._load_policy(*args)
+        config["encoder_device"] = "cuda"
+        monkeypatch.setattr(cli, "add_policy_options", lambda parser: None)
+        with pytest.raises(ImportError, match="--encoder-offload"):
+            pipeline_motubrain2._load_policy(*args)
+
+
 class _RecordingPolicy:
     def __init__(self, field=None):
         self.model = torch.nn.Linear(1, 1)

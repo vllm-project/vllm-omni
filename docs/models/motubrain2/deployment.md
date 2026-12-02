@@ -69,7 +69,7 @@ directory to the worker's Python path lets it share vLLM's NumPy 2 environment.
 
 ```bash
 git clone https://github.com/shengshu-ai/Motubrain-2.0.git /opt/Motubrain-2.0
-git -C /opt/Motubrain-2.0 checkout 308137cd0ce9de48ec5e6ed3bd0619859db22c9f
+git -C /opt/Motubrain-2.0 checkout 9d2ff20cdd3802312c7a54965c7834bee4976820
 uv pip install /opt/Motubrain-2.0 einops omegaconf addict
 git clone https://github.com/ByteDance-Seed/Depth-Anything-3.git /opt/Depth-Anything-3
 git -C /opt/Depth-Anything-3 checkout 3d835ec1a5802d64a8b8b15f817a1ab54809bfe4
@@ -83,6 +83,20 @@ local copies in `stages[0].engine_extras.model_config`. For an original Wan
 `.pth` file set `wan_config` to the matching VAE config directory and
 `wan_subfolder` to null. For a standalone DA3 safetensors file set
 `da3_config` to its model config.
+
+For [Nano-Base](https://huggingface.co/GensPI/Motubrain2.0-Nano-Base), use
+the Astribot S1 deployment with the Nano checkpoint and its own
+`astribot_s1_profile.json` and adjacent action statistics. The native
+loader reads the activation and timestep conditioning from the checkpoint.
+BF16 is the default. To load the standalone Nano MXFP8 weights, set
+`model_config.mxfp8: true`.
+
+To reduce GPU memory, set `encoder_offload: true` under
+`stages[0].engine_extras.model_config`. The DiT remains on the GPU.
+Wan, DA3 and T5Gemma compute on the CUDA encoder device and keep idle
+weights on the CPU. T5Gemma transfers one layer at a time. Explicit
+`false` keeps the encoders on their configured device. With the option
+omitted, the native runtime retains its `MOTUBRAIN_ENCODER_OFFLOAD` default.
 
 When the policy bundle embeds robot profiles, select one with
 `model_config.embodiment`; otherwise supply `model_config.profile` or the

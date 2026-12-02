@@ -108,20 +108,27 @@ def _load_policy(config: Mapping[str, Any], model_root: str, device: torch.devic
     for path in files:
         if not path.is_file():
             raise FileNotFoundError(f"Motubrain serving bundle is missing {path}")
-    if mxfp8:
-        if dtype != torch.bfloat16:
-            raise ValueError("Motubrain MXFP8 requires a bfloat16 denoiser.")
+    encoder_offload = config.get("encoder_offload", False)
+    if type(encoder_offload) is not bool:
+        raise ValueError("model_config.encoder_offload must be true or false.")
+    if mxfp8 and dtype != torch.bfloat16:
+        raise ValueError("Motubrain MXFP8 requires a bfloat16 denoiser.")
+    if mxfp8 or encoder_offload:
         # Older native runtimes silently ignore unfamiliar options and load BF16.
         from motubrain2.inference.__main__ import add_policy_options
 
         parser = argparse.ArgumentParser(add_help=False)
         add_policy_options(parser)
-        if parser.get_default("mxfp8") is not False:
+        if mxfp8 and parser.get_default("mxfp8") is not False:
             raise ImportError("Install the Motubrain runtime with standalone --mxfp8 support.")
+        if encoder_offload and parser.get_default("encoder_offload") is not False:
+            raise ImportError("Install a Motubrain runtime with --encoder-offload support.")
     for name in ("wan", "text_encoder"):
         if not config.get(name):
             raise ValueError(f"Motubrain requires model_config.{name} for its frozen encoders.")
     encoder_device = torch.device(config.get("encoder_device") or device)
+    if encoder_offload and encoder_device.type != "cuda":
+        raise ValueError("model_config.encoder_offload requires a CUDA encoder_device.")
     if encoder_device.type == "cuda" and encoder_device.index is not None:
         if encoder_device.index >= torch.accelerator.device_count():
             raise ValueError(f"Motubrain encoder_device {encoder_device} is not visible to this worker.")
@@ -156,6 +163,8 @@ def _load_policy(config: Mapping[str, Any], model_root: str, device: torch.devic
         multistream=config.get("multistream", "off"),
         async_io=config.get("async_io", False),
     )
+    if "encoder_offload" in config:
+        args.encoder_offload = encoder_offload
     _check_native_dit_cache(args)
     # The diffusion loader sets the default device and dtype around pipeline
     # construction. Native preprocessing owns several CPU/FP32 tensors.
