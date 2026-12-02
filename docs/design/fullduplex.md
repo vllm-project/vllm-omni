@@ -1028,7 +1028,8 @@ for queue updates and the final validity check before delivery.
   boundary. The benchmark waits for this identity before ending the clip, including
   under cold compilation, and never forces a response to satisfy the barrier.
   Models opt in through `supports_input_processing_ack`; commits without a
-  distinct submitted item do not advertise the barrier. Cancellation fences
+  distinct submitted item do not advertise the barrier. This includes deferred
+  commits that can still be coalesced behind an active response. Cancellation fences
   consumption events by epoch like other session outputs.
 - **Coalesced camera commits.** Single-terminal models such as JoyAI combine
   frames from retained camera commits in capture order. The newest commit

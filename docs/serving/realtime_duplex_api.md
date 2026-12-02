@@ -2318,7 +2318,8 @@ decision and does not require a generated response. Any open response must
 still finish before a client closes the session. A response failure terminates
 the request without promising a processing event.
 
-Deferred commit during an active response (`event.response_create_deferred`):
+A commit deferred behind an active response can be combined with later input before
+Stage0 receives it. Its acceptance event omits `processing_required`, as shown below.
 
 ```json
 {
