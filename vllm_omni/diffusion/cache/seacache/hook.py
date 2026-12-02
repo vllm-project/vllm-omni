@@ -219,6 +219,18 @@ class SeaCacheRootHook(ModelHook):
     def _synchronize_compute(self, compute: bool, device: torch.device) -> bool:
         return bool(self._synchronize_decision(int(compute), device))
 
+    @staticmethod
+    def _all_reduce_tp_decision(decision: torch.Tensor) -> None:
+        import vllm.distributed.parallel_state as vllm_parallel_state
+
+        tp_group = getattr(vllm_parallel_state, "_TP", None)
+        if tp_group is not None and tp_group.world_size > 1:
+            torch.distributed.all_reduce(
+                decision,
+                op=torch.distributed.ReduceOp.MAX,
+                group=tp_group.device_group,
+            )
+
     def _synchronize_decision(self, decision_value: int, device: torch.device) -> int:
         """MAX of skip=0, compute=1, bypass=2 across transformer collective peers."""
         if not torch.distributed.is_available() or not torch.distributed.is_initialized():
@@ -244,6 +256,7 @@ class SeaCacheRootHook(ModelHook):
                     op=torch.distributed.ReduceOp.MAX,
                     group=get_sp_group().device_group,
                 )
+            self._all_reduce_tp_decision(decision)
             return int(decision.item())
 
         for group in self._collective_skip_groups:
@@ -263,6 +276,7 @@ class SeaCacheRootHook(ModelHook):
                 op=torch.distributed.ReduceOp.MAX,
                 group=get_sp_group().device_group,
             )
+        self._all_reduce_tp_decision(decision)
         return int(decision.item())
 
     @torch.compiler.disable
