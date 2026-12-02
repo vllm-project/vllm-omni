@@ -4,7 +4,7 @@
 # Copyright 2026 Tencent.
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -132,12 +132,12 @@ class CovoAudioMultiModalProcessor(OmniMultiModalProcessor[CovoAudioProcessingIn
                 audio_array = item
             raw_audios.append(audio_array)
             # MultiModalDataParser resamples to AUDIO_SAMPLE_RATE.
-            if len(audio_array) > AUDIO_CHUNK_LENGTH * AUDIO_SAMPLE_RATE:
+            num_tokens = _calc_audio_num_tokens(len(audio_array), AUDIO_SAMPLE_RATE)
+            if num_tokens > MAX_AUDIO_TOKENS:
                 raise ValueError(
                     f"CoVo audio is {len(audio_array) / AUDIO_SAMPLE_RATE:.2f}s ({len(audio_array)} samples); "
-                    f"at most {AUDIO_CHUNK_LENGTH}s is supported"
+                    f"requires {num_tokens} audio tokens, maximum is {MAX_AUDIO_TOKENS}"
                 )
-            num_tokens = _calc_audio_num_tokens(len(audio_array), AUDIO_SAMPLE_RATE)
             num_tokens_list.append(num_tokens)
 
         features = feature_extractor(
@@ -162,7 +162,7 @@ class CovoAudioMultiModalProcessor(OmniMultiModalProcessor[CovoAudioProcessingIn
     ) -> Mapping[str, MultiModalFieldConfig]:
         return {
             "audio_features": MultiModalFieldConfig.batched("audio"),
-            "audio_num_tokens": MultiModalFieldConfig.batched("audio"),
+            "audio_num_tokens": MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
         }
 
     def _get_prompt_updates(
@@ -211,6 +211,7 @@ class CovoAudioForConditionalGeneration(
 ):
     requires_raw_input_tokens: bool = True
     encoder_cudagraph_single_replay = True
+    preprocess_keeps_mm_inputs = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:

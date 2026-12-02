@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -9,13 +8,14 @@ import numpy as np
 import pytest
 import torch
 from torch import nn
-from vllm.config import CUDAGraphMode, ModelConfig, VllmConfig
+from transformers import BatchFeature
+from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalConfig
-from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+from vllm.multimodal.inputs import MultiModalKwargsItems
+from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.model_executor.models.covo_audio.covo_audio import (
-    AUDIO_CHUNK_LENGTH,
     AUDIO_SAMPLE_RATE,
     MAX_AUDIO_TOKENS,
     CovoAudioForConditionalGeneration,
@@ -23,7 +23,7 @@ from vllm_omni.model_executor.models.covo_audio.covo_audio import (
 )
 from vllm_omni.model_executor.models.covo_audio.covo_audio_llm import CovoAudioLLMForConditionalGeneration
 from vllm_omni.worker.encoder_cudagraph import SingleReplayEncoderCudaGraphManager
-from vllm_omni.worker.gpu_model_runner import OmniGPUModelRunner
+from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
 
 pytestmark = [pytest.mark.core_model]
 
@@ -56,11 +56,15 @@ def _stage0_model(device: str) -> CovoAudioForConditionalGeneration:
     nn.Module.__init__(inner)
     inner.encoder = _TinyEncoder()
     inner.audio_adapter = _TinyAudioAdapter()
+    inner.llm = nn.Module()
+    inner.llm.embed_input_ids = nn.Embedding(1, 6)
 
     model = CovoAudioForConditionalGeneration.__new__(CovoAudioForConditionalGeneration)
     nn.Module.__init__(model)
     model.model_stage = "fused_thinker_talker"
     model.fused_thinker_talker = inner
+    model.has_preprocess = True
+    model.model = inner
     return model.eval().to(device)
 
 
@@ -72,41 +76,21 @@ def _inputs(lengths: list[int], device: str, seed: int) -> dict[str, torch.Tenso
     }
 
 
-def _runner(model: CovoAudioForConditionalGeneration, config: VllmConfig, device: str):
-    runner = OmniGPUModelRunner.__new__(OmniGPUModelRunner)
-    runner.compilation_config = config.compilation_config
-    runner.supports_mm_inputs = True
-    runner.get_model = lambda: model
-    runner.vllm_config = config
-    runner.device = torch.device(device)
-    runner.dtype = torch.float32
-    return runner
-
-
-def _run_encoder_step(monkeypatch, model, manager, inputs):
-    import vllm.v1.worker.gpu_model_runner as runner_module
-
-    num_items = inputs["audio_features"].shape[0]
-    monkeypatch.setattr(
-        runner_module, "group_and_batch_mm_kwargs", lambda *args, **kwargs: iter([("audio", num_items, inputs)])
+def _model_state(model, device: str, enabled: bool):
+    config = VllmConfig()
+    config.model_config = Mock(
+        dtype=torch.float32,
+        enforce_eager=False,
+        enable_prompt_embeds=False,
+        uses_mrope=False,
+        max_model_len=512,
+        multimodal_config=MultiModalConfig(),
     )
-    keys = [f"audio{index}" for index in range(num_items)]
-    cached: dict[str, torch.Tensor] = {}
-    runner = SimpleNamespace(
-        _batch_mm_inputs_from_scheduler=lambda _: (keys, [("audio", {}) for _ in keys], []),
-        observability_config=None,
-        model=model,
-        lora_config=None,
-        device=inputs["audio_features"].device,
-        is_multimodal_pruning_enabled=False,
-        requires_sequential_video_encoding=False,
-        timed_encoder_operation=lambda *args: nullcontext(),
-        encoder_cudagraph_manager=manager,
-        _cache_encoder_output=lambda key, value, *args: cached.__setitem__(key, value),
-    )
-    scheduler = SimpleNamespace(ec_manager_metadata=None, free_encoder_mm_hashes=[])
-    GPUModelRunner._execute_mm_encoder(runner, scheduler)
-    return [cached[key] for key in keys]
+    config.model_config.get_inputs_embeds_size.return_value = 6
+    config.compilation_config.cudagraph_mm_encoder = enabled
+    config.compilation_config.encoder_cudagraph_token_budgets = [188, 376]
+    config.compilation_config.encoder_cudagraph_max_vision_items_per_batch = 2
+    return OmniModelState(config, model, EncoderCache(), torch.device(device))
 
 
 @pytest.mark.cpu
@@ -147,21 +131,21 @@ def test_stage0_rejects_invalid_audio_lengths(num_tokens: int) -> None:
 
 
 @pytest.mark.cpu
-@pytest.mark.parametrize("extra_samples", [0, 1])
-def test_processor_audio_duration_boundary(extra_samples: int) -> None:
+@pytest.mark.parametrize("num_samples", [481_439, 481_440])
+def test_processor_audio_duration_boundary(num_samples: int) -> None:
     processor = CovoAudioMultiModalProcessor.__new__(CovoAudioMultiModalProcessor)
     processor.info = Mock()
     processor.info.get_tokenizer.return_value.encode.return_value = [1]
     extractor = processor.info.get_feature_extractor.return_value
     extractor.return_value = {"input_features": torch.zeros(1, 128, 3000)}
-    audio = np.zeros(AUDIO_CHUNK_LENGTH * AUDIO_SAMPLE_RATE + extra_samples, dtype=np.float32)
+    audio = np.zeros(num_samples, dtype=np.float32)
 
-    if extra_samples:
+    if num_samples == 481_440:
         with pytest.raises(ValueError) as exc_info:
             processor._call_hf_processor("audio", {"audio": [(audio, AUDIO_SAMPLE_RATE)]}, {}, {})
         assert str(exc_info.value) == (
             f"CoVo audio is {len(audio) / AUDIO_SAMPLE_RATE:.2f}s ({len(audio)} samples); "
-            f"at most {AUDIO_CHUNK_LENGTH}s is supported"
+            f"requires {MAX_AUDIO_TOKENS + 1} audio tokens, maximum is {MAX_AUDIO_TOKENS}"
         )
         extractor.assert_not_called()
     else:
@@ -175,16 +159,8 @@ def test_processor_audio_duration_boundary(extra_samples: int) -> None:
 @torch.inference_mode()
 def test_stage0_stays_eager_without_cuda_or_opt_in(enabled: bool) -> None:
     model = _stage0_model("cpu")
-    config = VllmConfig()
-    config.compilation_config.cudagraph_mm_encoder = enabled
-    config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-    runner = _runner(model, config, "cpu")
-    runner.encoder_cudagraph_manager = None
-    if enabled:
-        assert runner.capture_model() == 0
-    else:
-        assert runner._create_encoder_cudagraph_manager() is None
-    assert runner.encoder_cudagraph_manager is None
+    state = _model_state(model, "cpu", enabled)
+    assert state.encoder_runner.cudagraph_manager is None
 
     assert model.embed_multimodal(**_inputs([35], "cpu", seed=0))[0].shape == (35, 6)
 
@@ -194,43 +170,44 @@ def test_stage0_stays_eager_without_cuda_or_opt_in(enabled: bool) -> None:
 @torch.inference_mode()
 def test_stage0_encoder_graph_matches_eager_and_preserves_large_batches(monkeypatch) -> None:
     model = _stage0_model("cuda")
-    config = VllmConfig()
-    config.model_config = ModelConfig.__new__(ModelConfig)
-    config.model_config.multimodal_config = MultiModalConfig()
-    config.compilation_config.cudagraph_mm_encoder = True
-    config.compilation_config.encoder_cudagraph_token_budgets = [188, 376]
-    config.compilation_config.encoder_cudagraph_max_vision_items_per_batch = 2
-    manager = _runner(model, config, "cuda")._create_encoder_cudagraph_manager()
+    state = _model_state(model, "cuda", True)
+    assert state.preprocess_keeps_mm_inputs
+    manager = state.encoder_runner.cudagraph_manager
     assert isinstance(manager, SingleReplayEncoderCudaGraphManager)
-    manager.capture(None)
+    manager.capture(torch.cuda.graph_pool_handle())
 
     assert manager.get_cumulative_stats()["num_budgets"] == 2
     embed_multimodal = model.embed_multimodal
     eager_batch_sizes: list[int] = []
 
     def record_eager_batch(**kwargs):
+        # V2 batches the inputs before choosing graph replay or eager fallback.
+        assert kwargs["audio_num_tokens"].device.type == "cpu"
         eager_batch_sizes.append(kwargs["audio_features"].shape[0])
         return embed_multimodal(**kwargs)
 
     monkeypatch.setattr(model, "embed_multimodal", record_eager_batch)
-    retained_output = None
-    for lengths, seed in [([35], 0), ([35, 161], 1), ([35, 161, 50], 2)]:
-        inputs = _inputs(lengths, "cuda", seed)
-        expected = embed_multimodal(**inputs)
-        actual = _run_encoder_step(monkeypatch, model, manager, inputs)
-        assert len(actual) == len(expected)
+    processor = CovoAudioMultiModalProcessor.__new__(CovoAudioMultiModalProcessor)
+    for seed, lengths in enumerate(([35], [35], [35, 161], [35, 161, 50])):
+        inputs = _inputs(lengths, "cpu", seed)
+        expected = embed_multimodal(**{**inputs, "audio_features": inputs["audio_features"].to("cuda")})
+        hf_inputs = BatchFeature(inputs)
+        fields = processor._get_mm_fields_config(hf_inputs, {})
+        items = MultiModalKwargsItems.from_hf_inputs(hf_inputs, fields)["audio"]
+        actual = state.encoder_runner.execute_mm_encoder([("audio", item) for item in items])
         for graph_output, eager_output in zip(actual, expected, strict=True):
             torch.testing.assert_close(graph_output, eager_output)
-        if retained_output is None:
+        if seed == 0:
             retained_output = actual[0]
-            retained_expected = expected[0].clone()
+            retained_expected = retained_output.clone()
+        elif seed == 1:
+            torch.testing.assert_close(retained_output, retained_expected, rtol=0, atol=0)
 
-    torch.testing.assert_close(retained_output, retained_expected)
-    assert set(manager.budget_graphs["default"]) == {188, 376}
+    assert manager.path_token_budgets["default"] == [188, 376]
 
     # The oversized group reaches the encoder in one eager call, without splitting.
     assert eager_batch_sizes == [3]
     stats = manager.get_cumulative_stats()
-    assert stats["graph_hits"] == 3
+    assert stats["graph_hits"] == 4
     assert stats["graph_misses"] == 3
     manager.clear()
