@@ -58,7 +58,7 @@ def qwen_image_performance_job(benchmark: dict) -> dict:
                 'export HF_TOKEN="$${VLLM_CI_HF_TOKEN}"',
                 'export PYTHONPATH="$$PWD$${PYTHONPATH:+:$$PYTHONPATH}"',
                 "export BENCHMARK_DIR=tests/dfx/perf/results",
-                "python3 .buildkite/cuda/scripts/check_vllm_runtime.py",
+                "python3 .buildkite/cuda/scripts/check_vllm_runtime.py --benchmark-client",
                 "python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py "
                 '--test-config-file "$${COMPARISON_CONFIG}" --run-level full_model',
                 "jq -se 'length == 1 and (.[0] | .completed == 10 and .failed == 0 and .total_images == 10 "
@@ -118,7 +118,7 @@ def video_performance_job(benchmark: dict, case: str, *, weekly: bool = False) -
             'CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 /opt/sglang/bin/python3 -m pytest '
             "--noconftest -o addopts='' -q " + " ".join(f"tests/dfx/perf/tests/{test}" for test in checks),
             "export COMPARISON_VIDEO_PATCH=1",
-            "python3 .buildkite/cuda/scripts/check_vllm_runtime.py",
+            "python3 .buildkite/cuda/scripts/check_vllm_runtime.py --benchmark-client",
         ]
     )
     if case == "hunyuanvideo15":
@@ -211,7 +211,7 @@ def cosmos_performance_job(benchmark: dict) -> dict:
                 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"',
                 'export HF_TOKEN="$${VLLM_CI_HF_TOKEN}"',
                 'export PYTHONPATH="$$PWD$${PYTHONPATH:+:$$PYTHONPATH}"',
-                "python3 .buildkite/cuda/scripts/check_vllm_runtime.py",
+                "python3 .buildkite/cuda/scripts/check_vllm_runtime.py --benchmark-client",
                 "export BENCHMARK_DIR=tests/dfx/perf/results/cosmos-smoke",
                 "jq '.[0].benchmark_params[0] += {num_prompts:1,num_warmups:0}' "
                 '"$${COMPARISON_CONFIG}" > /tmp/cosmos-smoke.json',
@@ -386,7 +386,7 @@ def smoke_pipeline(
                 commands.extend(
                     [
                         "export BENCHMARK_DIR=tests/dfx/perf/results",
-                        "python3 .buildkite/cuda/scripts/check_vllm_runtime.py",
+                        "python3 .buildkite/cuda/scripts/check_vllm_runtime.py --benchmark-client",
                         "pytest -s -v tests/dfx/perf/scripts/run_benchmark.py "
                         "--test-config-file tests/dfx/perf/tests/test_minicpmo_4_5_sglang.json --run-level full_model",
                         "jq -se 'length == 1 and (.[0] | .completed == 32 and .failed == 0 "

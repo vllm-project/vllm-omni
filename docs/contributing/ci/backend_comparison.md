@@ -1,10 +1,11 @@
 # Scheduled backend comparison
 
-PR #1994 provides weekly comparisons for Qwen3-Omni, Qwen3-TTS,
-Qwen-Image-2.1, MiniCPM-o 4.5, Cosmos3 T2I, HunyuanVideo-1.5, MiniMax-H3 and
+PR #1994 is a long-lived experimental branch, periodically synchronized with
+main and kept open for CI. It provides weekly comparisons for Qwen3-Omni, Qwen3-TTS,
+Qwen-Image-2.1, MiniCPM-o 4.5, MiniMax-H3 and
 Wan2.2 I2V on H100 GPUs. Each weekly build resolves SGLang-Omni main once,
 uses its declared compatible SGLang dependency, and builds one immutable
-image for all eight models. Reuse the existing daily vLLM-Omni H100 artifacts for the other side
+image for all six models. Reuse the existing daily vLLM-Omni H100 artifacts for the other side
 of the comparison.
 
 ```mermaid
@@ -12,7 +13,7 @@ flowchart LR
     S[Buildkite native schedule: weekly] --> P[Existing pipeline: comparison-only entry]
     P --> R[Freeze upstream main SHA and declared dependencies]
     R --> I[Build and verify image; record immutable digest]
-    I --> B[Eight SGLang model benchmarks share this image]
+    I --> B[Six SGLang model benchmarks share this image]
     B --> A[Metrics, environment lock and media audits]
     N[Existing daily vLLM-Omni H100 job] --> V[Existing JSON artifacts]
     A --> C[Consumer verifies source and workload]
@@ -62,12 +63,12 @@ The weekly YAML contains `image-build-sglang-omni` and these benchmark jobs:
 | Qwen3-TTS | `nightly-sglang-omni-qwen3-tts` | 2 | 20 voice-clone requests, C1 |
 | Qwen-Image-2.1 | `perf-sglang-qwen-image-21` | 1 | 10 images, 512×512, 20 steps, C1 |
 | MiniCPM-o 4.5 | `perf-sglang-minicpm-o` | 1 | Smoke then 32 audio requests, C1 |
-| Cosmos3 T2I | `perf-sglang-cosmos3-t2i` | 2 | Smoke then 3 images, 1024×1024, 4 steps, C1 |
-| HunyuanVideo-1.5 | `perf-sglang-hunyuanvideo15` | 1 | Smoke then 10 videos, 832×480, 33 frames, 24fps, 4 steps, C1 |
 | MiniMax-H3 | `perf-sglang-minimax-h3` | 4 | Smoke then 3 videos with audio, 1344×768, 209 frames, 24fps, 8 steps, C1 |
 | Wan2.2 I2V | `perf-sglang-wan22-i2v` | 1 | Smoke then 10 videos, 832×480, 81 frames, 16fps, 4 steps, C1 |
 
-Cosmos3's formal workload passed in
+Cosmos3 and HunyuanVideo-1.5 are paused outside the current priority scope;
+their historical data remains available. HunyuanImage is still under validation
+and is not part of this schedule. Cosmos3's previous formal workload passed in
 [build #19030](https://buildkite.com/vllm/vllm-omni/builds/19030).
 HunyuanVideo's formal workload and cached configuration audit passed in
 [build #19558](https://buildkite.com/vllm/vllm-omni/builds/19558), with all 12
@@ -186,15 +187,19 @@ the image's compatibility checks.
 
 After pushing the image, the producer records its digest, installed package
 inventories, upstream installation identity, patch status and runtime source
-hashes in `comparison-environment.json`. Only then are the eight GPU jobs
+hashes in `comparison-environment.json`. Only then are the six GPU jobs
 uploaded. They download this artifact from the image job and use the same
 image digest. A failed update stops this build without silently substituting
 an older backend. Retries after a completed image reuse its environment lock.
 
 The common benchmark client stays in its separate environment, built from
-the comparison checkout with the vLLM 0.32.0 wheel pin. That client sends
-requests to SGLang and does not run a vLLM inference comparison. The vLLM
-comparison data continues to come from existing nightly artifacts.
+the comparison checkout with the vLLM release and commit declared in
+`docker/Dockerfile.ci` (0.34.0 at this synchronization). The image checks the
+client's version, commit and benchmark imports on CPU. Comparison jobs use
+`check_vllm_runtime.py --benchmark-client`; the standard CUDA inference gate
+continues to check cuDNN and LMCache for ordinary vLLM jobs. The client sends
+requests to the independently installed SGLang runtime. The vLLM comparison
+data continues to come from existing nightly artifacts.
 
 Manual diagnostic selections retain explicit historical inputs for replay
 (SGLang-Omni `137eaa97b`, SGLang `0.5.22`, or the previously validated native

@@ -7,9 +7,9 @@ ARG APP_DIR=/opt/vllm-omni
 ARG SGLANG_OMNI_COMMIT
 ARG UCX_COMMIT
 ARG SGLANG_BASE_IMAGE
-# Match docker/Dockerfile.ci and the shared GPU runtime check.
-ARG VLLM_PRECOMPILED_WHEEL_COMMIT=5df63a7203cdb9328d824a27b682e77c7b9928be
-ARG VLLM_VERSION=0.32.0
+# Keep the common benchmark client aligned with docker/Dockerfile.ci.
+ARG VLLM_PRECOMPILED_WHEEL_COMMIT=62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+ARG VLLM_VERSION=0.34.0
 
 ENV VLLM_OMNI_VENV=/opt/vllm-omni-benchmark
 ENV SGLANG_OMNI_EXECUTABLE=/opt/sglang/bin/sgl-omni
@@ -72,11 +72,22 @@ RUN uv pip install --python /opt/sglang/bin/python3 --no-build-isolation --prere
     uv pip install --python /opt/sglang/bin/python3 --no-deps --reinstall -r /tmp/sglang-flashinfer.txt && \
     rm -rf /tmp/sglang-omni /tmp/sglang-overrides.txt /tmp/sglang-flashinfer.txt && \
     uv venv --python /opt/sglang/bin/python3 "${VLLM_OMNI_VENV}" && \
-    VLLM_OMNI_TARGET_DEVICE=cuda uv pip install --python "${VLLM_OMNI_VENV}/bin/python" \
-      "vllm @ https://wheels.vllm.ai/${VLLM_PRECOMPILED_WHEEL_COMMIT}/vllm-${VLLM_VERSION}-cp38-abi3-manylinux_2_28_$(uname -m).whl" \
-      -e ".[dev]"
+    "${VLLM_OMNI_VENV}/bin/python" tools/build_gradio_pillow13.py --output-dir /tmp/gradio-pillow13 && \
+    UV_OVERRIDE="" VLLM_OMNI_TARGET_DEVICE=cuda uv pip install --python "${VLLM_OMNI_VENV}/bin/python" \
+      -r requirements/cuda-runtime.txt --override requirements/cuda-telemetry-overrides.txt \
+      "nvidia-nccl-cu13==2.30.7" \
+      /tmp/gradio-pillow13/gradio-6.31.0+omni.pillow13-py3-none-any.whl \
+      "vllm==${VLLM_VERSION}" -e ".[dev]" && \
+    "${VLLM_OMNI_VENV}/bin/python" tools/prepare_ci_telemetry.py --check-runtime --repair-cusparselt && \
+    rm -rf /tmp/gradio-pillow13
 
-RUN "${VLLM_OMNI_VENV}/bin/python" -c "from vllm._version import __commit_id__; commit = (__commit_id__ or '').removeprefix('g'); assert len(commit) >= 8 and '${VLLM_PRECOMPILED_WHEEL_COMMIT}'.startswith(commit), __commit_id__"
+# Exercise client imports and test collection on the CPU builder. The vLLM
+# inference gate and cuDNN overlay do not apply to this isolated client venv.
+RUN CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 \
+      "${VLLM_OMNI_VENV}/bin/python" .buildkite/cuda/scripts/check_vllm_runtime.py --benchmark-client && \
+    CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 "${VLLM_OMNI_VENV}/bin/python" -m pytest \
+      --collect-only -q tests/dfx/perf/scripts/run_benchmark.py \
+      --test-config-file tests/dfx/perf/tests/test_qwen3_tts_sglang.json --run-level full_model
 
 # Every comparison job consumes these patches once, from the shared image.
 # Upstream fixes are accepted only when the same CPU semantic tests pass.
