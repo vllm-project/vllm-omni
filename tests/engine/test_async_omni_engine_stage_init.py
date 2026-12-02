@@ -18,12 +18,13 @@ from omegaconf import OmegaConf
 from vllm.v1.engine.utils import EngineZmqAddresses
 
 from tests.helpers.mock import patch_hf_snapshot_download
+from tests.helpers.stage_metadata import make_stage_metadata
 from vllm_omni.config.omni_config import OmniStageRuntimeConfig, VllmOmniARStageConfig
 from vllm_omni.config.stage_config import StagePipelineConfig
 from vllm_omni.config.watermarking import WatermarkConfig
 from vllm_omni.diffusion.data import AttentionConfig
 from vllm_omni.engine import omni_engine_base as async_omni_engine_module
-from vllm_omni.engine import stage_init_utils
+from vllm_omni.engine import stage_init_utils, stage_runtime
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
 from vllm_omni.engine.stage_engine_startup import StageReplicaResources
 from vllm_omni.engine.stage_init_utils import (
@@ -57,6 +58,7 @@ class _FakeVllmConfig:
 @dataclass
 class _FakeRuntimeConfig:
     devices: str
+    num_replicas: int = 1
 
 
 @dataclass
@@ -65,6 +67,30 @@ class _FakeStageConfig:
     stage_type: str
     engine_args: dict[str, object]
     runtime: _FakeRuntimeConfig
+    final_output_type: str | None = None
+
+
+@dataclass
+class _FakeModelConfig:
+    hf_config: object = field(default_factory=object)
+
+
+@dataclass
+class _FakeEngineConfig:
+    quant_config: object
+    model_config: _FakeModelConfig = field(default_factory=_FakeModelConfig)
+
+
+_NATIVE_KV_PRODUCER = types.SimpleNamespace(
+    metadata=make_stage_metadata(stage_id=0, stage_type="llm"),
+    stage_vllm_config=types.SimpleNamespace(kv_transfer_config=types.SimpleNamespace(kv_role="kv_producer")),
+    stage_cfg=types.SimpleNamespace(engine_args={}),
+)
+_NATIVE_KV_CONSUMER = types.SimpleNamespace(
+    metadata=make_stage_metadata(stage_id=1, stage_type="diffusion", engine_input_source=[0]),
+    stage_vllm_config=None,
+    stage_cfg=types.SimpleNamespace(engine_args={"kv_transfer_config": types.SimpleNamespace(kv_role="kv_consumer")}),
+)
 
 
 def test_stage_runtime_env_accepts_typed_runtime_config(monkeypatch):
@@ -215,7 +241,9 @@ def test_build_vllm_config_forwards_text_watermark_config(
     )
     forwarded: list[dict[str, object] | None] = []
 
-    with pytest.raises(_StopAfterEngineArgsError):
+    expected_error = _StopAfterEngineArgsError if use_v2_model_runner else ValueError
+    expected_match = None if use_v2_model_runner else "Model Runner V1 is not supported"
+    with pytest.raises(expected_error, match=expected_match):
         # start to build the vLLM config and ensure the Omni watermark config is properly parsed
         build_vllm_config(
             stage,
@@ -224,7 +252,42 @@ def test_build_vllm_config_forwards_text_watermark_config(
             watermark_config=WatermarkConfig({"text": {"key": 1234, "algorithm": "gumbel"}}),
         )
 
-    assert forwarded == [expected]
+    assert forwarded == ([expected] if use_v2_model_runner else [])
+
+
+def test_build_vllm_config_upgrades_inc_quant_config_in_place(monkeypatch):
+    original_quant_config = object()
+    upgraded_quant_config = object()
+    fake_config = _FakeEngineConfig(quant_config=original_quant_config)
+    sentinel_executor = object()
+
+    monkeypatch.setattr(
+        stage_init_utils.OmniEngineArgs,
+        "create_engine_config",
+        lambda _self, **_kwargs: fake_config,
+    )
+    monkeypatch.setattr(stage_init_utils.Executor, "get_class", lambda _config: sentinel_executor)
+    monkeypatch.setattr(
+        stage_init_utils.OmniINCConfig,
+        "maybe_upgrade",
+        lambda quant_config: upgraded_quant_config if quant_config is original_quant_config else quant_config,
+    )
+    stage = _FakeStageConfig(
+        stage_id=0,
+        stage_type="llm",
+        engine_args={},
+        runtime=_FakeRuntimeConfig(devices="0"),
+    )
+
+    vllm_config, executor_class = build_vllm_config(
+        stage,
+        "dummy-model",
+        engine_args_dict={"tensor_parallel_size": 1, "use_v2_model_runner": True},
+    )
+
+    assert vllm_config is fake_config
+    assert vllm_config.quant_config is upgraded_quant_config
+    assert executor_class is sentinel_executor
 
 
 def test_orchestrator_startup_timeout_warns_how_to_raise_limits(monkeypatch):
@@ -259,15 +322,12 @@ def _make_llm_metadata(
     final_output_type: str | None = None,
     is_comprehension: bool = False,
 ):
-    return types.SimpleNamespace(
+    return make_stage_metadata(
         stage_id=stage_id,
-        stage_type="llm",
         runtime_cfg={},
-        prompt_expand_func=None,
         final_output=final_output,
         final_output_type=final_output_type,
         default_sampling_params=types.SimpleNamespace(name=f"sp-{stage_id}-{replica_id}"),
-        custom_process_input_func=None,
         engine_input_source=[] if stage_id == 0 else [stage_id - 1],
         engine_output_type="text",
         replica_id=replica_id,
@@ -276,17 +336,13 @@ def _make_llm_metadata(
 
 
 def _make_diffusion_metadata(stage_id: int, *, replica_id: int = 0, final_output_type: str = "image"):
-    return types.SimpleNamespace(
+    return make_stage_metadata(
         stage_id=stage_id,
         stage_type="diffusion",
         runtime_cfg={"devices": str(replica_id)},
-        prompt_expand_func=None,
         final_output=True,
         final_output_type=final_output_type,
         default_sampling_params=types.SimpleNamespace(name=f"dsp-{stage_id}-{replica_id}"),
-        custom_process_input_func=None,
-        engine_input_source=[],
-        cfg_kv_collect_func=None,
         replica_id=replica_id,
     )
 
@@ -407,7 +463,11 @@ def test_async_omni_engine_initialize_stages_passes_log_stats_and_client_config_
     import vllm_omni.engine.omni_engine_base as engine_mod
 
     engine = object.__new__(AsyncOmniEngine)
-    engine.stage_configs = [types.SimpleNamespace()]
+    engine.stage_configs = [
+        VllmOmniARStageConfig(
+            stage_pipeline_config=StagePipelineConfig(stage_id=0, model_stage="text_encoder", owns_tokenizer=True)
+        )
+    ]
     engine.model = "dummy-model"
     engine.config_path = "dummy-config"
     engine.single_stage_mode = False
@@ -426,7 +486,7 @@ def test_async_omni_engine_initialize_stages_passes_log_stats_and_client_config_
     engine._parallel_stage_init = False
 
     captured: dict[str, object] = {}
-    runtime = types.SimpleNamespace(stage_pools=[], initialize=lambda: None)
+    runtime = types.SimpleNamespace(stage_pools=[], stage_metadata=[make_stage_metadata()], initialize=lambda: None)
 
     def _capture_create_stage_runtime(**kwargs):
         captured.update(kwargs)
@@ -446,7 +506,11 @@ def test_async_omni_engine_initialize_stages_retains_stage0_prompt_transform(mon
     import vllm_omni.engine.omni_engine_base as engine_mod
 
     engine = object.__new__(AsyncOmniEngine)
-    engine.stage_configs = [types.SimpleNamespace()]
+    engine.stage_configs = [
+        VllmOmniARStageConfig(
+            stage_pipeline_config=StagePipelineConfig(stage_id=0, model_stage="text_encoder", owns_tokenizer=True)
+        )
+    ]
     engine.model = "dummy-model"
     engine.config_path = "dummy-config"
     engine.single_stage_mode = False
@@ -478,7 +542,11 @@ def test_async_omni_engine_initialize_stages_retains_stage0_prompt_transform(mon
         stage_vllm_config=None,
         output_processor=None,
     )
-    runtime = types.SimpleNamespace(stage_pools=[pool], initialize=lambda: None)
+    runtime = types.SimpleNamespace(
+        stage_pools=[pool],
+        stage_metadata=[make_stage_metadata(prompt_transform_func=prompt_transform)],
+        initialize=lambda: None,
+    )
     monkeypatch.setattr(engine_mod, "create_stage_runtime", lambda **_kwargs: runtime)
 
     engine._initialize_stages(stage_init_timeout=7)
@@ -1039,6 +1107,32 @@ def test_stage_runtime_initializes_stage_pools(monkeypatch):
     assert runtime.stage_pools[1].output_processor is stage1_output_processor
 
 
+def test_stage_runtime_initializes_pool_for_stage_without_replicas(monkeypatch):
+    """Ensure a stage with no replicas still gets a pool with its config and output processor."""
+    runtime = StageRuntime(
+        stage_configs=[types.SimpleNamespace()],
+        model="dummy-model",
+        config_path="dummy-config",
+        stage_init_timeout=1,
+        async_chunk=False,
+    )
+    vllm_config = types.SimpleNamespace(model_config=types.SimpleNamespace(max_model_len=64))
+    plan = LogicalStageInitPlan(
+        stage_idx=0, stage_id=0, replicas=[], metadata=_make_llm_metadata(0), stage_vllm_config=vllm_config
+    )
+    output_processor = object()
+    monkeypatch.setattr(runtime, "_prepare_stage_plans", lambda: [plan])
+    monkeypatch.setattr(runtime, "_initialize_stage_replicas", lambda *_: {0: []})
+    monkeypatch.setattr(stage_runtime, "build_llm_stage_output_processor", lambda *_args, **_kw: output_processor)
+
+    runtime.initialize()
+
+    (pool,) = runtime.stage_pools
+    assert pool.stage_client is None
+    assert pool.stage_vllm_config is vllm_config
+    assert pool.output_processor is output_processor
+
+
 def test_stage_runtime_passes_log_stats_to_llm_replica_launch(monkeypatch):
     import vllm_omni.engine.stage_runtime as runtime_mod
 
@@ -1585,6 +1679,61 @@ def test_initialize_stage_replicas_collects_results_by_stage_and_replica_id(monk
         0: [clients[(0, 0)], clients[(0, 1)]],
         1: [clients[(1, 0)], clients[(1, 1)]],
     }
+
+
+def test_startup_crash_preserves_sibling_and_replica_id(monkeypatch):
+    from vllm_omni.engine.stage_engine_startup import LocalReplicaStartupError
+
+    runtime = StageRuntime([], "dummy", None, stage_init_timeout=1, async_chunk=False)
+    plan = _make_llm_plan(0, stage_id=0, vllm_config=_FakeVllmConfig(), num_replicas=2)
+    survivor = types.SimpleNamespace()
+
+    def initialize(replica, _timeout):
+        if replica.replica_id == 0:
+            raise LocalReplicaStartupError("exited before READY")
+        return survivor
+
+    monkeypatch.setattr(runtime, "_prepare_stage_plans", lambda: [plan])
+    monkeypatch.setattr(runtime, "_build_init_groups", lambda _: {"shared": [(0, r) for r in plan.replicas]})
+    monkeypatch.setattr(runtime, "_initialize_replica", initialize)
+    monkeypatch.setattr("vllm_omni.engine.stage_runtime.build_llm_stage_output_processor", lambda *args, **kwargs: None)
+
+    runtime.initialize()
+
+    assert runtime.stage_pools[0].clients == [None, survivor]
+    assert runtime.stage_pools[0].available_replica_ids() == [1]
+
+
+@pytest.mark.parametrize("cancelled", [False, True], ids=["all_replicas_exit", "cancelled"])
+def test_startup_failure_cleans_up_initialized_clients(monkeypatch, mocker, cancelled):
+    from vllm_omni.engine.stage_engine_startup import LocalReplicaStartupError
+
+    runtime = StageRuntime([], "dummy", None, stage_init_timeout=1, async_chunk=False)
+    plans = [_make_llm_plan(i, stage_id=i, vllm_config=_FakeVllmConfig(), num_replicas=n) for i, n in enumerate([1, 2])]
+    other_stage_client = mocker.Mock()
+    sibling = mocker.Mock()
+
+    def initialize(replica, _timeout):
+        if replica.metadata.stage_id == 0:
+            return other_stage_client
+        if cancelled:
+            if replica.replica_id == 0:
+                return sibling
+            runtime._init_cancelled.set()
+        raise LocalReplicaStartupError("exited before READY")
+
+    groups = {"shared": [(plan.stage_idx, replica) for plan in plans for replica in plan.replicas]}
+    monkeypatch.setattr(runtime, "_prepare_stage_plans", lambda: plans)
+    monkeypatch.setattr(runtime, "_build_init_groups", lambda _: groups)
+    monkeypatch.setattr(runtime, "_initialize_replica", initialize)
+
+    error = RuntimeError if cancelled else LocalReplicaStartupError
+    message = "cancelled" if cancelled else "exited before READY"
+    with pytest.raises(error, match=message):
+        runtime.initialize()
+    other_stage_client.shutdown.assert_called_once_with()
+    if cancelled:
+        sibling.shutdown.assert_called_once_with()
 
 
 def test_remote_replicas_use_distinct_init_group_keys():
@@ -2661,7 +2810,7 @@ def test_engine_async_chunk_includes_downstream_stages(monkeypatch, stage_modes,
 
 
 @pytest.mark.parametrize("typed", [False, True], ids=["legacy", "typed"])
-def test_dist_stage_runtime_applies_local_dp_to_stage_config(typed):
+def test_dist_stage_runtime_preserves_stage_total_when_local_dp_is_set(typed):
     from vllm_omni.config.omni_config import VllmOmniARStageConfig
     from vllm_omni.config.stage_config import StagePipelineConfig
     from vllm_omni.engine.stage_runtime import DistStageRuntime
@@ -2672,6 +2821,7 @@ def test_dist_stage_runtime_applies_local_dp_to_stage_config(typed):
     else:
         runtime_cfg = types.SimpleNamespace(num_replicas=1)
         stage = types.SimpleNamespace(stage_id=0, runtime=runtime_cfg)
+    runtime_cfg.num_replicas = 3
     runtime = DistStageRuntime(
         stage_configs=[stage],
         model="dummy-model",
@@ -2686,7 +2836,10 @@ def test_dist_stage_runtime_applies_local_dp_to_stage_config(typed):
 
     runtime._validate_single_stage_mode_replica_constraints()
 
-    assert runtime_cfg.num_replicas == 2
+    assert runtime_cfg.num_replicas == 3
+    assert runtime._get_replica_launch_mode(0, 0) == "local"
+    assert runtime._get_replica_launch_mode(0, 1) == "local"
+    assert runtime._get_replica_launch_mode(0, 2) == "remote"
 
 
 @pytest.mark.parametrize("num_replicas", [1, 2, 3])
@@ -2835,7 +2988,7 @@ def test_native_kv_topology_rejects_silent_legacy_fallback(roles, sources, async
             stage_vllm_config=None if diffusion else types.SimpleNamespace(kv_transfer_config=config),
             stage_cfg=types.SimpleNamespace(engine_args={"kv_transfer_config": config}),
         )
-        plans.append(types.SimpleNamespace(stage_id=stage_id, replicas=[replica]))
+        plans.append(LogicalStageInitPlan(stage_idx=stage_id, stage_id=stage_id, replicas=[replica]))
     runtime = object.__new__(StageRuntime)
     runtime._async_chunk = async_chunk
     if valid:
@@ -2843,6 +2996,32 @@ def test_native_kv_topology_rejects_silent_legacy_fallback(roles, sources, async
     else:
         with pytest.raises(ValueError, match="two-stage"):
             runtime._validate_native_kv_topology(plans)
+
+
+@pytest.mark.parametrize(
+    ("producer_replicas", "consumer_replicas"),
+    [([_NATIVE_KV_PRODUCER], []), ([], [_NATIVE_KV_CONSUMER])],
+    ids=["consumer-on-another-server", "producer-on-another-server"],
+)
+def test_native_kv_topology_rejects_server_without_every_stage(producer_replicas, consumer_replicas):
+    """Ensure native AR-to-DiT KV cannot run when another server holds a stage, since the KV has no known receiver."""
+    plans = [
+        LogicalStageInitPlan(
+            stage_idx=0, stage_id=0, replicas=producer_replicas, metadata=_NATIVE_KV_PRODUCER.metadata
+        ),
+        LogicalStageInitPlan(
+            stage_idx=1, stage_id=1, replicas=consumer_replicas, metadata=_NATIVE_KV_CONSUMER.metadata
+        ),
+    ]
+    runtime = StageRuntime(
+        stage_configs=[types.SimpleNamespace(), types.SimpleNamespace()],
+        model="dummy-model",
+        config_path=None,
+        stage_init_timeout=1,
+        async_chunk=False,
+    )
+    with pytest.raises(ValueError, match="needs every stage in one deployment"):
+        runtime._validate_native_kv_topology(plans)
 
 
 @pytest.mark.parametrize("explicit", [None, "1"])
