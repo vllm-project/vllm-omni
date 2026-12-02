@@ -211,6 +211,23 @@ def _cached_response_mix(output: Path) -> str:
     return str(mix)
 
 
+def _cached_response_backend(output: Path) -> str:
+    """Return the backend recorded for an existing sample; missing metadata is Realtime."""
+    meta_path = output.with_name(output.stem + ".meta.json")
+    if not meta_path.exists():
+        return BACKEND_REALTIME
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"cannot read backend from {meta_path}: {exc}") from exc
+    if not isinstance(meta, dict):
+        raise ValueError(f"cannot read backend from {meta_path}: metadata must be a JSON object")
+    backend = meta.get("backend", BACKEND_REALTIME)
+    if backend not in BACKENDS:
+        raise ValueError(f"{meta_path} records unsupported backend={backend!r}")
+    return str(backend)
+
+
 def _cached_response_has_chunks(output: Path) -> bool:
     """Whether a cached response can be scored by chunk time.
 
@@ -763,10 +780,11 @@ async def generate_sample(
     ``duplex_metrics.json``; they are not written into meta.
     ``server_vad`` uses one detector frame per append, overriding the native
     ``unit_ms`` setting while keeping the decoded video samples unchanged.
-    An existing sample is reused only when its metadata records the same ``mix``
-    and, for proactive-reminder samples, the response carries ``chunks``.
-    Metadata written before mix was recorded counts as ``question``. RTD only
-    reads sentences, so its bare sentence lists are still reused.
+    An existing sample is reused only when its metadata records the same
+    ``backend`` and ``mix`` and, for proactive-reminder samples, the response
+    carries ``chunks``. Metadata written before these fields were recorded
+    counts as Realtime and ``question``. RTD only reads sentences, so its bare
+    sentence lists are still reused.
     """
     # The CLI imports this module while composing the server. Load client
     # libraries only when a benchmark session actually runs.
@@ -786,6 +804,11 @@ async def generate_sample(
             raise ValueError("Live sessions use the model's native turn-taking; turn_detection must be 'none'")
         if ref_audio is not None or (prepared is not None and prepared.ref_audio is not None):
             raise ValueError("Live sessions select a voice by name; ref_audio is not supported")
+        if "personaplex" in model.lower():
+            raise ValueError(
+                "PersonaPlex Live sessions return no output transcripts, so Omni-DuplexEval cannot score them; "
+                "use --backend openai-realtime-duplex for PersonaPlex quality evaluation"
+            )
     elif voice is not None:
         raise ValueError("voice is only supported by the Live backend")
     server_turns = turn_detection == TURN_DETECTION_SERVER_VAD
@@ -793,6 +816,12 @@ async def generate_sample(
         raise ValueError("server_vad requires pace='realtime' to preserve turn and playback timing")
     output = Path(output_root) / sample.split / f"{sample.id}.json"
     if not defer_artifacts and output.exists() and not overwrite:
+        cached_backend = _cached_response_backend(output)
+        if cached_backend != backend:
+            raise ValueError(
+                f"existing response {output} was generated with backend={cached_backend!r}, not {backend!r}; "
+                "pass --overwrite or choose another response directory"
+            )
         cached_mix = _cached_response_mix(output)
         if cached_mix != mix:
             raise ValueError(
@@ -1048,6 +1077,7 @@ async def generate_sample(
         "fps": fps,
         "unit_ms": unit_ms,
         "model": model,
+        "backend": BACKEND_REALTIME,
         "turn_detection": turn_detection,
         "frame_transport": frame_transport,
         "instructions": instructions,
@@ -1134,6 +1164,23 @@ async def generate_sample(
     return result
 
 
+def _pad_pcm16_to_whole_units(
+    pcm: bytes,
+    unit_ms: int,
+    *,
+    bytes_per_sample: int,
+    sample_rate_hz: int,
+) -> bytes:
+    """Zero-pad the final partial input unit so the server commits it."""
+    if unit_ms <= 0:
+        return pcm
+    unit_bytes = sample_rate_hz * bytes_per_sample * unit_ms // 1000
+    remainder = len(pcm) % unit_bytes
+    if not remainder:
+        return pcm
+    return pcm + b"\x00" * (unit_bytes - remainder)
+
+
 async def _generate_live_sample(
     sample: DuplexSample,
     *,
@@ -1162,6 +1209,15 @@ async def _generate_live_sample(
     realtime = pace == "realtime"
     pcm = prepared.pcm
     input_duration_s = len(pcm) / (PCM16_SAMPLE_RATE * PCM16_BYTES_PER_SAMPLE)
+    # A Live session advances only on whole input units. A partial final unit
+    # would never reach the model before the session closes, so a short
+    # question clip would be scored as if the model heard nothing.
+    pcm = _pad_pcm16_to_whole_units(
+        pcm,
+        unit_ms,
+        bytes_per_sample=PCM16_BYTES_PER_SAMPLE,
+        sample_rate_hz=PCM16_SAMPLE_RATE,
+    )
     client = LiveClient(url, sample_rate_hz=PCM16_SAMPLE_RATE, additional_headers=additional_headers)
     drained = False
     drain_timeout = None

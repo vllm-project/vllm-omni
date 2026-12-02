@@ -482,6 +482,46 @@ def test_model_binding_commit_and_batch_compaction():
     assert [flag.item() for flag in output.multimodal_outputs["meta"]["finished"]] == [True, False]
 
 
+def test_commit_cuda_kstep_carries_live_metadata():
+    """The fused graph must publish the Live rows the processor flushes on."""
+    from types import SimpleNamespace
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
+        MiniCPMO45OmniTTSForConditionalGeneration,
+    )
+
+    model = SimpleNamespace(
+        _request_audio_states={},
+        _request_codec_history={},
+        _request_generators={},
+        _codec_min_tokens=0,
+        _codec_max_tokens=10,
+        _codec_temperature=0,
+        _codec_repetition_penalty=1,
+        _codec_top_k=0,
+        _codec_top_p=1,
+        _codec_seed=7,
+        _codec_eos_id=VOCAB_SIZE - 1,
+        _codec_fused_prelude=True,
+        _codec_fused_tail=True,
+        _merge_request_codec_params=lambda *args, **kwargs: None,
+    )
+    hidden = torch.zeros(2, 4)
+    infos = [
+        {"request_id": "a", "minicpmo_live": {"turn_end": True}},
+        {"request_id": "b", "minicpmo_live": {"turn_end": False}},
+    ]
+    kwargs = {"model_intermediate_buffer": infos, "request_token_spans": [(0, 1), (1, 2)]}
+    state = MiniCPMO45OmniTTSForConditionalGeneration.prepare_cuda_kstep(model, hidden, 2, **kwargs)
+    assert state is not None
+    state.sample(logits([3, 4]), 0, VOCAB_SIZE - 1)
+
+    output = MiniCPMO45OmniTTSForConditionalGeneration.commit_cuda_kstep(model, hidden)
+    meta = output.multimodal_outputs["meta"]
+    assert [flag.item() for flag in meta["minicpmo_live"]] == [True, True]
+    assert [flag.item() for flag in meta["live_turn_end"]] == [True, False]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 @pytest.mark.parametrize("eos_frame", [0, 1, 2])
 def test_native_model_graph_eos_restores_request_rng(eos_frame):

@@ -53,6 +53,9 @@ def test_live_deploy_disables_thinker_speculation(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "cuda", "minicpmo_4_5_live.yaml")
     assert config.live_session_config is not None
     assert stages[0].yaml_engine_args.get("speculative_config") is None
+    # The inherited duplex profile's 8 GiB pool cannot hold 8 x 16,384-token
+    # Live sessions (~18 GiB at 144 KiB/token).
+    assert stages[0].yaml_engine_args["kv_cache_memory_bytes"] == 20 * 1024**3
     assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
     # Live resumable requests cross MRv2 receivers, so every stage keeps the
     # pipeline's native streaming-session declaration.
@@ -63,6 +66,15 @@ def test_live_deploy_disables_thinker_speculation(monkeypatch) -> None:
     structured = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=config)
     assert all(stage.model_config.supports_duplex_mrv2 for stage in structured.stage_configs)
     assert all(stage.model_config.supports_live_sessions for stage in structured.stage_configs)
+
+
+def test_live_deploy_npu_clears_talker_kstep(monkeypatch) -> None:
+    # The NPU Talker's K-step frame loop only runs in duplex sessions; Live
+    # uses turn sessions and the model refuses to load that combination.
+    config, stages = _resolve_stages(monkeypatch, "npu", "minicpmo_4_5_live.yaml")
+    assert config.session_mode == "turn"
+    assert stages[0].yaml_engine_args.get("speculative_config") is None
+    assert stages[1].yaml_engine_args.get("speculative_config") is None
 
 
 def test_non_live_deploys_do_not_enable_live_sessions(monkeypatch) -> None:

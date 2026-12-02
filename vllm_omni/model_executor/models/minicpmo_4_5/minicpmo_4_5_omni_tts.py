@@ -2866,11 +2866,16 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         # compute_logits expects request-major [B*K, 2] control rows.
         stop = workspace.stops.transpose(0, 1).reshape(-1, 1).long()
         self.batch_stop_logits = hidden.new_full((stop.shape[0], 2), float("-inf")).scatter_(1, stop, 0.0)
+        meta_outputs: dict[str, Any] = {"finished": finished_flags, "codec_frame_valid": valids}
+        # The fused graph skips make_omni_output, so it must carry the same
+        # Live rows: without them tts2code2wav_async_chunk cannot tell a unit
+        # segment end from the request end and would retire the codec stream.
+        meta_outputs.update(MiniCPMO45OmniTTSForConditionalGeneration._live_output_meta(infos))
         return OmniOutput(
             text_hidden_states=hidden,
             multimodal_outputs={
                 "codes": {"audio": deltas},
-                "meta": {"finished": finished_flags, "codec_frame_valid": valids},
+                "meta": meta_outputs,
             },
         )
 
@@ -3303,12 +3308,17 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         _, stop, _, finished, _ = self._step_constants(hidden)
         empty_delta = self._host_sample_empty_delta
         empty_valid = empty_delta.reshape(-1).bool()
+        meta_outputs: dict[str, Any] = {
+            "finished": [finished] * len(infos),
+            "codec_frame_valid": [empty_valid] * len(infos),
+        }
+        meta_outputs.update(MiniCPMO45OmniTTSForConditionalGeneration._live_output_meta(infos))
         return (
             OmniOutput(
                 text_hidden_states=hidden,
                 multimodal_outputs={
                     "codes": {"audio": [empty_delta] * len(infos)},
-                    "meta": {"finished": [finished] * len(infos), "codec_frame_valid": [empty_valid] * len(infos)},
+                    "meta": meta_outputs,
                 },
             ),
             stop.expand(len(infos), -1),
