@@ -117,6 +117,16 @@ integrations must verify the actual runtime prefixes, especially when a
 a layer to the default configuration, so component-routing tests should cover
 both positive matches and fall-through behavior.
 
+MiniMax H3 uses an explicit `video_vae` component for its native Ascend A5
+decoder. It eagerly quantizes the decoder block projections from a floating
+checkpoint before offload snapshots and uses the same component selection for
+eligible MXFP8 attention. The global configuration and component default do not
+activate this path. An explicit non-null component configuration must select
+Omni online MXFP8. The native decoder rejects non-null `video_vae.*` entries
+and also rejects `null` child entries when this path is enabled. See the
+[MXFP8 guide](../../user_guide/quantization/mxfp8.md) for supported checkpoints
+and residency modes.
+
 ## Online and pre-quantized checkpoints
 
 The same method name can represent two different loading paths:
@@ -192,6 +202,12 @@ factory. This keeps configuration parsing portable while allowing CUDA, ROCm, NP
 and XPU methods to select different kernels or reject unsupported execution at
 model construction time. The user guide is the source of truth for the current
 hardware support matrix.
+
+ROCm online FP8 requires each linear layer's local contracted and output
+dimensions to be divisible by 16. When tensor-parallel sharding leaves either
+local dimension non-aligned, that layer remains in its original precision and
+emits an explicit warning; aligned layers in the same model remain quantized.
+CUDA and pre-quantized FP8 paths retain their existing behavior.
 
 Diffusion INT8 routes CUDA and ROCm to the shared vLLM linear methods for both
 online and serialized weights. Omni adapts batched activations to a matrix at
