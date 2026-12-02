@@ -1854,6 +1854,7 @@ def test_sub_config_fields_match_structured_scopes():
         "generation_config",
         "override_generation_config",
         "enable_prompt_embeds",
+        "dit_load_aware_config",
         "scheduling_metadata_adapter",
         "scheduler_window_policy",
     }
@@ -3121,18 +3122,6 @@ def test_diffusion_quantization_origin_survives_projection_and_transport(monkeyp
 def test_diffusion_config_entrypoints_reject_unknown_none(factory):
     with pytest.raises((ValueError, ValidationError), match="enable_sleep_mod"):
         factory(enable_sleep_mod=None)
-
-
-def test_diffusion_config_projection_rejects_unknown_none():
-    with pytest.raises(ValueError, match="enable_sleep_mod"):
-        omni_config_module._DiffusionConfigProjection.from_kwargs(enable_sleep_mod=None)
-
-
-def test_runtime_diffusion_config_rejects_unknown_none():
-    from vllm_omni.diffusion.data import OmniDiffusionConfig
-
-    with pytest.raises(ValueError, match="enable_sleep_mod"):
-        OmniDiffusionConfig.from_kwargs(enable_sleep_mod=None)
 
 
 def test_direct_diffusion_aliases_promote_none_and_reject_real_conflicts(monkeypatch):
