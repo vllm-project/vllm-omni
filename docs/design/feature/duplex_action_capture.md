@@ -67,8 +67,9 @@ request id. It never rides `multimodal_outputs`, where a non-`None` value
 replaces the forward's multimodal payload. The model runner encodes each
 payload onto the `OmniModelRunnerOutput.action_capture_payloads` bytes carrier
 and records, in `action_capture_expected`, which requests sampled a unit this
-step; a request whose payload fails to encode fails the step rather than
-being reported as sampled-nothing. `worker_v2` is the only publish point.
+step. An entry keyed by anything but a request of the step's batch, a
+non-mapping payload, or a payload that does not encode fails the step rather
+than being reported as sampled-nothing. `worker_v2` is the only publish point.
 
 The scheduler forwards both fields onto `OmniEngineCoreOutput` on every emit
 arm that can carry a sampled token: both AR-scheduler arms (general and
@@ -116,8 +117,9 @@ level earlier, by the producer's `action_capture_expected` flag making a
 unit-bearing delivery without a payload session-fatal. Every check runs before
 the ledger stores anything, so a rejected payload leaves the scope as it was.
 The payload's `session_id`, epoch and stage must match the delivery and the
-ledger's session. A unit still in flight when listening seals folds back into
-that sealed set while it is inside the retention window: it is recognized by
+ledger's session, and `effective_seed` must be an integer or null. A unit
+still in flight when listening seals folds back into that sealed set while it
+is inside the retention window: it is recognized by
 the submit-time `response_index` of the listening scope and by continuing that
 scope's last unit, with or without a seed.
 

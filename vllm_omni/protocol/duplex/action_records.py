@@ -480,6 +480,9 @@ def decode_unit_payload(data: bytes | Mapping[str, Any]) -> dict[str, Any]:
     response_index = payload.get("response_index")
     if response_index is not None and (not isinstance(response_index, int) or isinstance(response_index, bool)):
         raise ActionPayloadError("action capture field 'response_index' must be an integer or null")
+    effective_seed = payload.get("effective_seed")
+    if effective_seed is not None and (not isinstance(effective_seed, int) or isinstance(effective_seed, bool)):
+        raise ActionPayloadError("action capture field 'effective_seed' must be an integer or null")
     return payload
 
 

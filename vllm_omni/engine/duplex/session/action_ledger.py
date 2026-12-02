@@ -355,7 +355,14 @@ class SessionActionLedger:
                     f"of sealed listening scope {key}"
                 )
             self._sealed[key] = self._extend_sealed(
-                sealed, record, epoch=epoch, seq=seq, unit_index=unit_index, stage_id=stage_id, last_unit=last_unit
+                sealed,
+                record,
+                epoch=epoch,
+                seq=seq,
+                unit_index=unit_index,
+                stage_id=stage_id,
+                last_unit=last_unit,
+                seed=seed,
             )
             self._sealed_cursors[key] = (seq, unit_index, payload_index)
             return self._sealed[key].num_units() - 1
@@ -371,8 +378,14 @@ class SessionActionLedger:
         unit_index: int,
         stage_id: int,
         last_unit: int,
+        seed: int | None,
     ) -> DuplexActionRecordSet:
-        """Append one payload's columns onto a sealed set, folding a repeated unit index."""
+        """Append one payload's columns onto a sealed set, folding a repeated unit index.
+
+        A seed the sealed scope never had is recorded from the first late step that
+        carries one; later late steps must agree with it.
+        """
+        effective_seed = sealed.effective_seed if sealed.effective_seed is not None else seed
         count = len(record["token_ids"])
         reasons = list(record.get("reason_codes") or ())[:count]
         names = list(record.get("stream_names") or ())[:count]
@@ -405,6 +418,7 @@ class SessionActionLedger:
                 terminators=unit_terminators,
                 streams=stream_values,
                 model=model,
+                effective_seed=effective_seed,
             )
         modality, origin, commit_ns = self.claim_input_unit(epoch)
         return replace(
@@ -424,6 +438,7 @@ class SessionActionLedger:
             terminators=sealed.terminators + (terminators,),
             streams=stream_values,
             model=model,
+            effective_seed=effective_seed,
         )
 
     # ---- sealing ----

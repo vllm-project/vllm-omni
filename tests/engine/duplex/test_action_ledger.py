@@ -599,6 +599,10 @@ def test_decode_rejects_mistyped_columns_with_the_typed_error() -> None:
         "session id not a string": {**base, "session_id": 7},
         "reason code not a string": {**base, "reason_codes": [1]},
         "terminators not a list": {**base, "terminators": {"token_id": 1, "kind": "chunk_eos"}},
+        "seed not an integer": {**base, "effective_seed": []},
+        "seed string": {**base, "effective_seed": "bad"},
+        "seed boolean": {**base, "effective_seed": True},
+        "seed float": {**base, "effective_seed": 1.5},
     }
     for name, bad in bad_payloads.items():
         with pytest.raises(ActionPayloadError):
@@ -608,3 +612,58 @@ def test_decode_rejects_mistyped_columns_with_the_typed_error() -> None:
     assert decode_unit_payload(forced_with_the_policy_draw)["action_kinds"] == ["forced"]
     forced_without_a_draw = {**base, "action_kinds": ["forced"], "logprobs": [None]}
     assert decode_unit_payload(forced_without_a_draw)["logprobs"] == [None]
+
+
+def test_late_listening_step_seed_is_recorded_and_later_steps_must_agree() -> None:
+    """A sealed listening scope without a seed takes the first late step's seed, then holds it."""
+    ledger = SessionActionLedger(session_id="s1")
+    ledger.ingest(
+        _payload(seq=1, seed=None, response_index=0),
+        epoch=0,
+        turn_id=1,
+        response_id=None,
+        stage_id=0,
+        input_modality="",
+    )
+    ledger.bind_response("r1", epoch=0, turn_id=2)
+    ledger.ingest(
+        _payload(seq=2, unit_index=1, seed=42, response_index=0),
+        epoch=0,
+        turn_id=2,
+        response_id="r1",
+        stage_id=0,
+        input_modality="",
+    )
+    [listening] = ledger.take_terminal_sets()
+    assert listening.effective_seed == 42
+    assert listening.num_units() == 1
+
+
+def test_late_listening_step_with_another_seed_is_rejected_once_the_scope_has_one() -> None:
+    ledger = SessionActionLedger(session_id="s1")
+    ledger.ingest(
+        _payload(seq=1, seed=None, response_index=0),
+        epoch=0,
+        turn_id=1,
+        response_id=None,
+        stage_id=0,
+        input_modality="",
+    )
+    ledger.bind_response("r1", epoch=0, turn_id=2)
+    ledger.ingest(
+        _payload(seq=2, unit_index=1, seed=42, response_index=0),
+        epoch=0,
+        turn_id=2,
+        response_id="r1",
+        stage_id=0,
+        input_modality="",
+    )
+    with pytest.raises(ActionLedgerError, match="contradicts sealed listening scope seed"):
+        ledger.ingest(
+            _payload(seq=3, unit_index=1, seed=43, response_index=0),
+            epoch=0,
+            turn_id=2,
+            response_id="r1",
+            stage_id=0,
+            input_modality="",
+        )

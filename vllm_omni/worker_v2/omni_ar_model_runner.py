@@ -43,7 +43,7 @@ from vllm_omni.model_executor.models.interfaces import SupportsMRv2MultiFrameDec
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.utils.mm_outputs import partition_flat_payload, snapshot_mm_payload
-from vllm_omni.worker.action_capture import encode_action_capture_entries
+from vllm_omni.worker.action_capture import encode_action_capture_step
 from vllm_omni.worker.sparse_audio import resolve_sparse_mm_routing
 from vllm_omni.worker_v2.mooncake_capture import snapshot_mooncake_output
 from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
@@ -395,18 +395,9 @@ class OmniARModelRunner(OmniGPUModelRunner):
             self._last_multimodal_snapshot_slot = None
 
         if sampling_output.action_capture is not None:
-            entries = sampling_output.action_capture
-            expected_ids = {req_id for req_id in entries if isinstance(req_id, str)}
-            encoded = encode_action_capture_entries(entries)
-            missing = sorted(expected_ids - set(encoded))
-            if missing:
-                raise RuntimeError(
-                    "duplex action capture did not encode for "
-                    + ", ".join(missing)
-                    + "; a unit-bearing step cannot be reported as sampled-nothing"
-                )
-            self._action_capture_step = encoded
-            self._action_capture_expected_ids = expected_ids
+            self._action_capture_step, self._action_capture_expected_ids = encode_action_capture_step(
+                sampling_output.action_capture, input_batch.req_ids
+            )
         else:
             self._action_capture_step = {}
             self._action_capture_expected_ids = set()
