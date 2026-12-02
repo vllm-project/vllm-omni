@@ -685,16 +685,30 @@ class SanaWmPipeline(
     def current_sigma(self) -> float | torch.Tensor | None:
         return self._current_sigma
 
+    def _prepare_cache_sigmas(self, scheduler: Any) -> list[float] | None:
+        if not (
+            callable(getattr(self, "_cache_begin_step", None))
+            or callable(getattr(self, "_cache_context_factory", None))
+        ):
+            return None
+        sigmas = getattr(scheduler, "sigmas", None)
+        if sigmas is None:
+            return None
+        if isinstance(sigmas, torch.Tensor):
+            return [float(value) for value in sigmas.detach().cpu().tolist()]
+        return [float(value) for value in sigmas]
+
     def _set_denoise_step_metadata(
         self,
         step_index: int,
-        timesteps: torch.Tensor,
-        scheduler: Any,
+        num_timesteps: int,
+        host_sigmas: list[float] | None,
     ) -> None:
         self._current_step_index = step_index
-        self._num_timesteps = len(timesteps)
-        sigmas = getattr(scheduler, "sigmas", None)
-        self._current_sigma = sigmas[step_index] if sigmas is not None and step_index < len(sigmas) else None
+        self._num_timesteps = num_timesteps
+        self._current_sigma = (
+            host_sigmas[step_index] if host_sigmas is not None and step_index < len(host_sigmas) else None
+        )
 
     def _clear_denoise_step_metadata(self) -> None:
         self._current_step_index = None
@@ -881,9 +895,11 @@ class SanaWmPipeline(
         condition_mask[:, :, 0] = 1.0
 
         cache_branches = ("positive", "negative") if do_cfg else ("positive",)
+        num_timesteps = len(timesteps)
+        host_sigmas = self._prepare_cache_sigmas(scheduler)
         try:
             for step_index, timestep in enumerate(timesteps):
-                self._set_denoise_step_metadata(step_index, timesteps, scheduler)
+                self._set_denoise_step_metadata(step_index, num_timesteps, host_sigmas)
                 self._begin_cache_evaluation(cache_branches)
                 # (B, 1, F) per-frame timestep, frame 0 forced to 0. Stays fp32:
                 # casting through the bf16 latent dtype would quantise it before

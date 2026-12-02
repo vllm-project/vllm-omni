@@ -2097,6 +2097,47 @@ class SanaWmTransformer3DModel(nn.Module):
             noisy_frame_mask=noisy_frame_mask,
         )
 
+    def compute_first_block_modulated_input(self, prep: _SanaWmPreparedInputs) -> torch.Tensor:
+        """Compute block-0 norm1 modulated input for TeaCache indicators.
+
+        When per-frame modulation is active (frame 0 pinned at t=0 for I2V
+        conditioning) and more than one frame is present, exclude frame 0 so
+        the static conditioning frame does not dilute the relative L1 distance.
+        """
+        block0 = self.blocks[0]
+        hidden_states = prep.hidden_states
+        timestep_modulation = prep.timestep_modulation
+        batch_size, _token_count, hidden_size = hidden_states.shape
+
+        if timestep_modulation.ndim > 2:
+            frames, height, width = prep.spatial_shape
+            spatial_tokens = height * width
+            t_per_frame = timestep_modulation.reshape(batch_size, frames, 6, -1)
+            shift_msa, scale_msa, _, _, _, _ = (block0.scale_shift_table[None, None, :, :] + t_per_frame).chunk(
+                6, dim=-2
+            )
+            x_4d = hidden_states.reshape(batch_size, frames, spatial_tokens, hidden_size)
+            if (
+                frames > 1
+                and prep.noisy_frame_mask is not None
+                and prep.noisy_frame_mask.numel() == batch_size * frames
+            ):
+                # In standard I2V frame 0 has t=0 and frames 1..F-1 are noisy.
+                # Slice frames 1..F-1 before norm1 so static frame 0 neither
+                # wastes norm work nor dilutes relative L1 distance.
+                mask = prep.noisy_frame_mask.reshape(batch_size, frames)
+                if bool(((~mask[:, 0]).all() & mask[:, 1:].any()).item()):
+                    x_4d = x_4d[:, 1:].contiguous()
+                    scale_msa = scale_msa[:, 1:]
+                    shift_msa = shift_msa[:, 1:]
+            modulated = block0.norm1(x_4d, scale_msa, shift_msa)
+            return modulated.reshape(batch_size, -1, hidden_size)
+
+        shift_msa, scale_msa, _, _, _, _ = (
+            block0.scale_shift_table[None] + timestep_modulation.reshape(batch_size, 6, -1)
+        ).chunk(6, dim=1)
+        return block0.norm1(hidden_states, scale_msa, shift_msa)
+
     def _run_blocks(self, hidden_states: torch.Tensor, prep: _SanaWmPreparedInputs) -> torch.Tensor:
         for block in self.blocks:
             hidden_states = block(
