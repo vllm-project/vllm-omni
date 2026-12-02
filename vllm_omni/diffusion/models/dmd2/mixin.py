@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from __future__ import annotations
 
@@ -81,6 +81,10 @@ class DMD2PipelineMixin:
             if isinstance(p, dict) and "negative_prompt" in p:
                 logger.warning("DMD2: ignoring negative_prompt.")
                 request.prompt = {k: v for k, v in p.items() if k != "negative_prompt"}
+
+    def _prepare_stage_request(self, req: DiffusionRequestBatch) -> None:
+        """Keep explicit stage operators on the DMD2 request contract."""
+        self._sanitize_dmd2_request(req)
 
     def forward(self, req: DiffusionRequestBatch, **kwargs) -> list[DiffusionOutput]:
         self._sanitize_dmd2_request(req)
