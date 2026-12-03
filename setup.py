@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from setuptools import Distribution, setup
+from setuptools import setup
 from setuptools_scm import get_version
 
 
@@ -230,24 +230,6 @@ def get_install_requires() -> list[str]:
     return requirements
 
 
-class Fa4RequirementsDistribution(Distribution):
-    """Attach the ``fa4`` extra from ``requirements/fa4.txt``.
-
-    Static ``[project.optional-dependencies]`` replaces ``extras_require``
-    and does not merge one extra into that table. The other extras stay
-    static; this adds ``fa4`` after they are applied.
-    """
-
-    def parse_config_files(self, filenames=None, ignore_option_errors=False):
-        super().parse_config_files(filenames, ignore_option_errors)
-        fa4_file = Path(__file__).parent / "requirements" / "fa4.txt"
-        extras = dict(self.extras_require or {})
-        extras["fa4"] = load_requirements(fa4_file)
-        self.extras_require = extras
-        # Publish the added extra into core metadata (Provides-Extra / Requires-Dist).
-        self._finalize_requires()
-
-
 if __name__ == "__main__":
     # Get platform-specific dependencies
     install_requires = get_install_requires()
@@ -256,5 +238,4 @@ if __name__ == "__main__":
     setup(
         version=get_vllm_omni_version(),
         install_requires=install_requires,
-        distclass=Fa4RequirementsDistribution,
     )
