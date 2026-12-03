@@ -1820,13 +1820,14 @@ def test_h3_latent_edit_uploads_reach_generation_and_are_cleaned(endpoint, test_
     assert not Path(multi_modal_data["source_audio"]).exists()
 
 
-def test_h3_regenerate_forwards_a_maskless_draft(test_client, mocker: MockerFixture):
+@pytest.mark.parametrize("architecture", ["MiniMaxH3Pipeline", "RegenerateH3Pipeline"])
+def test_h3_regenerate_forwards_a_maskless_draft(test_client, mocker: MockerFixture, architecture):
     mocker.patch(
         "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
         return_value=b"fake-video",
     )
     engine = test_client.app.state.openai_serving_video._engine_client
-    engine.model_class_name = "MiniMaxH3Pipeline"
+    engine.model_class_name = architecture
 
     response = test_client.post(
         "/v1/videos/sync",

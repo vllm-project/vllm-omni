@@ -29,6 +29,14 @@ need current-head qualification. See the [student model rows and scope](diffusio
 [Pika recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/Pika-H3-Flex.md)
 and [DMAD recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/DMAD-H3.md).
 
+Pika NVFP4 QAD uses its merged packed checkpoint without a second adapter.
+The supported release retains BF16 attention; the FP4-attention variant is not
+qualified. IC is the default 2K refinement recipe after a draft and uses eager,
+unquantized Ref2VA, the original VAE and local encoders. It rejects approximate
+caches, CFG, request LoRA and custom sigma grids. The existing FL2VA Regenerate
+weights remain an explicit alternative. See the
+[IC recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-IC.md).
+
 ## Common Combinations
 
 ### 1. Cache + Sequence Parallelism (Recommended)

@@ -1381,6 +1381,7 @@ class MiniMaxH3DiTModel(nn.Module):
         refiner_max_seqlen: int,
         seq_len: int,
         device: torch.device,
+        endpoint_timesteps: torch.Tensor | None = None,
         local_span: tuple[int, int],
         num_requests: int = 1,
         global_positions: torch.Tensor | None = None,
@@ -1478,6 +1479,11 @@ class MiniMaxH3DiTModel(nn.Module):
         )
 
         t_emb = self.time_embedder(unique_timesteps)
+        if hasattr(self, "hyperflow_endpoint"):
+            if endpoint_timesteps is None or endpoint_timesteps.shape != unique_timesteps.shape:
+                raise ValueError("HyperFlow needs one endpoint for each unique timestep")
+            endpoint = self.hyperflow_endpoint(endpoint_timesteps.to(device))
+            t_emb = t_emb + self.hyperflow_gate * (endpoint - t_emb)
         return embeddings, t_emb
 
     def create_reference_kv_state(
@@ -1525,6 +1531,7 @@ class MiniMaxH3DiTModel(nn.Module):
         self,
         *,
         pdd_step: int | None = None,
+        endpoint_timesteps: torch.Tensor | None = None,
         refined_text: MiniMaxH3RefinedText | None = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1710,6 +1717,7 @@ class MiniMaxH3DiTModel(nn.Module):
             audio_x=audio_x,
             text_embeddings_selected=text_selected,
             unique_timesteps=unique_timesteps.view(-1).to(device),
+            endpoint_timesteps=endpoint_timesteps,
             img_pos=img_pos.to(device),
             audio_pos=audio_pos.to(device),
             text_pos=text_pos.to(device),

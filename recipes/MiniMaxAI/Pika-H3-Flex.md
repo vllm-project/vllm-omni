@@ -10,12 +10,52 @@ This recipe covers the official open weights at native 480p / 768p. Pika's
 also provides 1080p, 2K and 4K generation; those API extensions are outside
 the local open-weight integration.
 
-The [FastVideo Pika optimization](https://haoailab.com/blogs/pika-h3-flex/)
-uses a separate runtime and includes NVFP4 checkpoints. This recipe does not
-load those checkpoints or reproduce its reported speedups.
-[Open-H3-Regenerate-2K-IC](https://huggingface.co/Efficient-Large-Model/Open-H3-Regenerate-2K-IC)
-also needs its own Ref2VA adapter, latent upscaler, decoder and sampling recipe;
-it is not covered by this Pika adapter integration.
+The [NVFP4 QAD profile](#nvfp4-qad) loads FastVideo's already-merged packed
+Pika weights through the existing native H3 quantized projection loaders.
+Use the [IC recipe](../Efficient-Large-Model/Open-H3-Regenerate-2K-IC.md) for
+the default 2K regeneration stage after a 768p Pika draft. These native paths
+do not establish the speedups reported for the separate FastVideo runtime.
+
+## NVFP4 QAD
+
+The supported profile is `FastVideo/Pika-H3-Flex-NVFP4-QAD`, using NVFP4
+DiT/text-encoder linears with BF16 attention and the supplied NVFP4 decoder.
+Both FL2VA and Ref2VA trunks already contain their matching adapter. The
+resolver downloads only the selected trunk and never applies the Pika LoRA
+again. NVFP4 requires supported NVIDIA Blackwell hardware and FlashInfer.
+
+```bash
+VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_OMNI_VAE_LEGACY_TEMPORAL=1 \
+vllm serve FastVideo/Pika-H3-Flex-NVFP4-QAD --omni --trust-remote-code \
+  --revision 0434eb89466c15ab451cb92fdd20995b4a2d1f1a \
+  --task-type fl2va --num-gpus 1 --tensor-parallel-size 1 \
+  --text-encoder-tp-size 1 --usp 1 --ring 1 --vae-use-tiling \
+  --vae-parallel-mode tile --vae-patch-parallel-size 1 \
+  --enforce-eager --diffusion-attention-backend CUDNN_ATTN \
+  --host 127.0.0.1 --port 8000
+```
+
+Use `--task-type ref2va` for reference-conditioned generation. The original
+native VAEs are resolved at the pinned base revision; an existing download
+can be supplied with `additional_config.pika_base_model_path`. Startup and
+request LoRA overrides, DiT offload and BF16 reference numerics are rejected
+for this fixed quantized checkpoint. FP4 attention and its separately trained
+checkpoint are outside this profile.
+
+Generate the draft for IC with the original prompt saved in `prompt.txt`:
+
+```bash
+curl --fail-with-body http://127.0.0.1:8000/v1/videos/sync \
+  --form-string "prompt=$(cat prompt.txt)" \
+  -F 'size=1344x768' -F 'num_frames=124' -F 'fps=24' -F 'seed=42' \
+  -F 'num_inference_steps=6' \
+  -F 'extra_params={"task":"t2va","aspect_ratio":"16:9","flow_shift":12,"audio_flow_shift":3}' \
+  --output pika-draft.mp4
+```
+
+Serve IC in a second process, or stop the Pika process before loading IC when
+the two models do not fit together. The IC recipe keeps the same draft/prompt
+and defaults to three-step 2K regeneration.
 
 For official numerical comparison, start with the [reference configuration](#compare-with-official-numerical-results) and [complex people examples](#complex-people-examples-and-numerical-evidence).
 

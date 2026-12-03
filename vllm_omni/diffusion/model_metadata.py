@@ -132,6 +132,14 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         attention_mask_free=True,
         default_attention_backends=((10, "FLASHINFER_ATTN"),),
     ),
+    "RegenerateH3Pipeline": DiffusionModelMetadata(
+        supports_multimodal_inputs=True,
+        max_multimodal_image_inputs=0,
+        supports_mixed_reference_inputs=True,
+        supports_latent_mask_editing=True,
+        final_output_type="video",
+        attention_mask_free=True,
+    ),
     "PikaH3Pipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=9,

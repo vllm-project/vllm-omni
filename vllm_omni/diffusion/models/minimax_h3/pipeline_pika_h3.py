@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Serve a Pika release directly, with its pinned base and fixed adapter."""
 
+import json
 from pathlib import Path
 from typing import ClassVar
 
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
 from vllm_omni.diffusion.models.minimax_h3.pika import PIKA_BASE_REVISION, PikaSpec, read_pika_spec
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
     MiniMaxH3Pipeline,
@@ -15,6 +16,8 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.model_extras.pika_h3 import PIKA_MODEL_ID, PIKA_REVISION
+
+from .pika_checkpoint import PikaNVFP4Checkpoint
 
 __all__ = ["PikaH3Pipeline", "get_minimax_h3_post_process_func"]
 
@@ -84,6 +87,25 @@ class PikaH3Pipeline(MiniMaxH3Pipeline):
         if od_config.lora_path is not None or od_config.lora_scale != 1.0:
             raise ValueError("Pika bundles its matching adapter at scale 1; remove the startup LoRA override")
         additional = od_config.additional_config or {}
+        packed = PikaNVFP4Checkpoint.resolve(
+            str(od_config.model),
+            task_type=od_config.task_type,
+            revision=od_config.revision,
+            native_base=additional.get("pika_base_model_path"),
+        )
+        if packed is not None:
+            self._pika_checkpoint = packed
+            self._fixed_pika_spec = packed.spec
+            od_config.model = str(packed.root)
+            od_config.revision = None
+            od_config.task_type = packed.partition
+            od_config.set_tf_model_config(
+                TransformerConfig.from_dict(
+                    json.loads((packed.root / packed.transformer_component / "config.json").read_text())
+                )
+            )
+            super().__init__(od_config=od_config, prefix=prefix)
+            return
         base, adapter, spec = resolve_pika_h3_release(
             str(od_config.model),
             task_type=od_config.task_type,

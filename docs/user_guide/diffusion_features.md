@@ -272,8 +272,15 @@ The following tables show which models support each feature:
 > qualification remains pending, including the other feature combinations marked
 > ❓. See the [Pika recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/Pika-H3-Flex.md)
 > and [DMAD recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/DMAD-H3.md)
-> for historical evidence and configuration limits. FastVideo NVFP4 and
-> Regenerate-2K-IC are separate integrations.
+> for historical evidence and configuration limits. The Pika NVFP4 QAD release
+> uses the existing packed DiT, text encoder and decoder owners with BF16
+> attention. It rejects reference numerics, extra quantization and DiT offload.
+> IC uses the existing Regenerate path with its fixed adapter bundle, eager
+> unquantized Ref2VA and local encoders. Its default is three steps; four and
+> eight steps select the other released grids. Its current silence asset
+> requires 124 frames at 24 fps. See the
+> [IC recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-IC.md)
+> for the separate refinement-stage requirements.
 
 > **Step execution note:** Helios supports single-request step execution only;
 > use `max_num_seqs=1`.

@@ -61,7 +61,10 @@ def is_minimax_h3_modular(model: str, revision: str | None = None) -> bool:
         # the marker files that FastH3 modular releases carry.
         if any((path / partition / "model_index.json").is_file() for partition in _NATIVE_PARTITIONS):
             return False
-        return (path / "modular_model_index.json").is_file() or (path / "fastvideo_inference.json").is_file()
+        return any(
+            (path / name).is_file()
+            for name in ("modular_model_index.json", "fastvideo_inference.json", "pika_h3_flex_merged.json")
+        )
     # The FastVideo release is the modular checkpoint handled by this
     # resolver.  Do not classify the native MiniMax-H3 Hub repository from
     # its class name alone; its partition files are still required here.

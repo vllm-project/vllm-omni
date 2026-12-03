@@ -10,14 +10,18 @@ from vllm_omni.model_extras.video_generation import VideoGenerationDefaults
 
 PIKA_MODEL_ID = "Pika-Labs/Pika-H3-Flex"
 PIKA_REVISION = "3ff166447d5edb1406107ab8370c42000ce173e4"
+PIKA_NVFP4_MODEL_ID = "FastVideo/Pika-H3-Flex-NVFP4-QAD"
+PIKA_NVFP4_REVISION = "0434eb89466c15ab451cb92fdd20995b4a2d1f1a"
 
 
 def is_pika_h3_model(model: str) -> bool:
-    if model.rstrip("/") == PIKA_MODEL_ID:
+    if model.rstrip("/") in {PIKA_MODEL_ID, PIKA_NVFP4_MODEL_ID}:
         return True
     root = Path(model)
     if not root.is_dir():
         return False
+    if (root / "pika_h3_flex_merged.json").is_file():
+        return True
     for path in (root / "manifest.json", root / "fl2va/manifest.json", root / "ref2va/manifest.json"):
         if path.is_file():
             try:
