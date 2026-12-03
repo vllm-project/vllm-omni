@@ -23,6 +23,7 @@ from typing import Any
 import pytest
 from vllm.v1.engine.exceptions import EngineDeadError
 
+from tests.helpers.stage_metadata import stage_metadata_for_client
 from vllm_omni.engine.messages import ShutdownRequestMessage
 from vllm_omni.engine.orchestrator import Orchestrator
 from vllm_omni.engine.stage_pool import StagePool
@@ -102,6 +103,7 @@ def _build_idle_orchestrator(
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
         dit_load_aware_config=[{"ar_stage_id": 0, "dit_stage_id": 1, "threshold": 2}],
     )
     return orchestrator, pools[0], pools[1]
