@@ -83,13 +83,14 @@ def test_kstep_talker_prefill_skips_compile_for_graph_reference_and_fallback(mon
         model_config=SimpleNamespace(model_stage="tts", architectures=["MiniCPMO45OmniForConditionalGeneration"]),
         additional_config={} if eager_enabled else {"minicpmo_talker_short_prefill_eager": False},
     )
-    monkeypatch.setenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP", "startup-marker")
+    runner._talker_prefill_startup_path = "startup-marker"
     runner._kstep_ran_last = True
     context = SimpleNamespace(skip_compiled=False)
     monkeypatch.setattr(npu_omni_v2_model_runner, "get_forward_context", lambda: context)
 
     def replay(*args, startup_path):
         assert context.skip_compiled is eager_enabled
+        assert startup_path == "startup-marker"
         return "graph" if graph_hit else None
 
     def eager(*args, **kwargs):
@@ -107,16 +108,8 @@ def test_kstep_talker_prefill_skips_compile_for_graph_reference_and_fallback(mon
     assert not context.skip_compiled
 
 
-@pytest.mark.parametrize(
-    ("configured", "override", "forwards"),
-    [(True, None, 1), (True, "0", 3), (False, None, 3), (False, "1", 1)],
-)
-def test_kstep_terminal_tail_preserves_environment_override(monkeypatch, configured, override, forwards):
-    key = "MINICPMO_NPU_KSTEP_SKIP_TERMINAL_TAIL"
-    if override is None:
-        monkeypatch.delenv(key, raising=False)
-    else:
-        monkeypatch.setenv(key, override)
+@pytest.mark.parametrize(("enabled", "forwards"), [(True, 1), (False, 3)])
+def test_npu_kstep_terminal_tail(monkeypatch, enabled, forwards):
     output = SimpleNamespace(text_hidden_states=object())
     model = Mock()
     model.make_omni_output.return_value = output
@@ -132,6 +125,6 @@ def test_kstep_terminal_tail_preserves_environment_override(monkeypatch, configu
         frames=3,
         model_kwargs={},
         model_kwargs_extra={"request_token_spans": [(0, 3)], "model_intermediate_buffer": [{}]},
-        skip_terminal_tail=configured,
+        skip_terminal_tail=enabled,
     )
     assert run_model.call_count == forwards

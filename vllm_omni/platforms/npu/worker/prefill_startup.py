@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import asyncio
-import os
 import random
 from contextlib import aclosing
 from pathlib import Path
@@ -12,46 +11,35 @@ from filelock import AsyncFileLock
 from vllm import SamplingParams
 from vllm.logger import init_logger
 
-from vllm_omni.model_executor.models.minicpmo_4_5.config import read_bool_flag
+from vllm_omni.model_executor.models.minicpmo_4_5.config import TALKER_STARTUP_PREFIX, THINKER_STARTUP_PREFIX
 from vllm_omni.model_executor.models.minicpmo_4_5.handoff import pack_handoff_tensor
-from vllm_omni.platforms.npu.worker.prefill_graph import (
-    TALKER_STARTUP_LENGTHS,
-    TALKER_STARTUP_PREFIX,
-    THINKER_STARTUP_LENGTHS,
-    THINKER_STARTUP_PREFIX,
-)
+from vllm_omni.platforms.npu.worker.prefill_graph import TALKER_STARTUP_LENGTHS, THINKER_STARTUP_LENGTHS
 
 logger = init_logger(__name__)
 
 _PREFILL_REQUEST_TIMEOUT_S = 180
 
 
-async def precapture_prefill(engine, *, shared_dir: str | None = None):
+async def precapture_prefill(engine, paths: dict[int, Path], *, shared_dir: str | None = None):
     if shared_dir is None:
-        await _run_prefill_precapture(engine)
+        await _run_prefill_precapture(engine, paths)
         return
 
     directory = Path(shared_dir)
     done = directory / "minicpmo-prefill.done"
     async with AsyncFileLock(directory / "minicpmo-prefill.lock"):
         if not done.exists():
-            await _run_prefill_precapture(engine)
+            await _run_prefill_precapture(engine, paths)
             done.touch()
 
 
-async def _run_prefill_precapture(engine):
+async def _run_prefill_precapture(engine, paths: dict[int, Path]):
     if "MiniCPMO45" not in str(engine.model_config.architectures):
         raise ValueError("Prefill precapture requires MiniCPM-o 4.5")
-    eligible_stage_ids = {
-        stage.stage_id
-        for stage in engine.stage_configs
-        if not stage.model_config.enforce_eager
-        and read_bool_flag(stage.runtime_config.additional_config or {}, "minicpmo_prefill_precapture", True)
-    }
-    if 0 in eligible_stage_ids and (marker := os.getenv("MINICPMO_NPU_THINKER_PREFILL_STARTUP")):
-        await _precapture_thinker_prefill(engine, Path(marker))
-    if 1 in eligible_stage_ids and (marker := os.getenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP")):
-        await _precapture_talker_prefill(engine, Path(marker))
+    if thinker_path := paths.get(0):
+        await _precapture_thinker_prefill(engine, thinker_path)
+    if talker_path := paths.get(1):
+        await _precapture_talker_prefill(engine, talker_path)
 
 
 async def _drain_prefill(stream):

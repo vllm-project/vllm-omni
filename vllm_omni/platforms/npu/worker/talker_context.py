@@ -13,7 +13,9 @@ MODEL_CONTEXT = 4096
 
 def is_minicpmo_talker(config: "VllmConfig") -> bool:
     model = config.model_config
-    return model.model_stage == "tts" and "MiniCPMO45OmniForConditionalGeneration" in (model.architectures or ())
+    return getattr(model, "model_stage", None) == "tts" and "MiniCPMO45OmniForConditionalGeneration" in (
+        model.architectures or ()
+    )
 
 
 def talker_optimization_enabled(config: "VllmConfig", key: str) -> bool:

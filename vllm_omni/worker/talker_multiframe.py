@@ -62,7 +62,6 @@ Off when stage 1's deploy config carries no speculative_config.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -263,12 +262,7 @@ def run(
     frame_stop_logits = []
     frame_hidden = []
     terminal_tail = None
-    if (
-        narrow is None
-        and inputs_embeds is not None
-        and inputs_embeds.device.type == "npu"
-        and os.getenv("MINICPMO_NPU_KSTEP_SKIP_TERMINAL_TAIL", "1" if skip_terminal_tail else "0") == "1"
-    ):
+    if skip_terminal_tail and narrow is None and inputs_embeds is not None and inputs_embeds.device.type == "npu":
         terminal_tail = getattr(model, "terminal_kstep_tail", None)
     for frame in range(frames):
         if frame > 0 and terminal_tail is not None:

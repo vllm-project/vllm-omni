@@ -177,6 +177,7 @@ class OmniEngineBase:
         trust_remote_code: bool | None = None,
         client_config: OmniClientConfig | None = None,
         otlp_traces_endpoint: str | None = None,
+        npu_prefill_startup_dir: str | None = None,
         **kwargs: Any,
     ) -> None:
         from vllm_omni.tracing import create_tracer_provider
@@ -344,6 +345,13 @@ class OmniEngineBase:
                     if stage_cfg.stage_id != self._single_stage_id_filter:
                         stage_cfg.runtime_config.num_replicas = 0
                         stage_cfg.runtime_config.devices = None
+
+        if npu_prefill_startup_dir is not None and (self._single_stage_id_filter is None or self.single_stage_mode):
+            from vllm_omni.model_executor.models.minicpmo_4_5.config import configure_npu_prefill_startup
+
+            configure_npu_prefill_startup(
+                self.stage_configs, npu_prefill_startup_dir, local_stage_id=self._single_stage_id_filter
+            )
 
         if self._config_resolution is None:
             # Same model, trust_remote_code and deploy path as the resolution

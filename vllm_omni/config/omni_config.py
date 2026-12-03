@@ -826,6 +826,7 @@ class OmniStageRuntimeConfig:
 
     # LLM backend extensions; diffusion owns these in its config projection.
     additional_config: dict[str, Any] | None = None
+    minicpmo_prefill_startup_path: str | None = field(init=False, default=None)
     distributed_executor_backend: Any = None
     worker_cls: str | None = None
     devices: str | None = None

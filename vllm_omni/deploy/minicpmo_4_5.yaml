@@ -317,8 +317,6 @@ platforms:
         engine_extras:
           additional_config:
             minicpmo_prefill_precapture: true
-        env:
-          MINICPMO_TALKER_STATIC_EXCLUDED_OP: ScatterPaKvCache
         # The NPU Talker reserves sixteen codec positions with synchronous scheduling.
         speculative_config:
           method: ngram

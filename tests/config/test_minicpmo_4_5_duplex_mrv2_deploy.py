@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Resolve the MiniCPM-o default duplex deployment's CUDA and non-CUDA runners."""
 
-import os
 from pathlib import Path
 
 import pytest
@@ -16,8 +15,11 @@ from vllm_omni.config.stage_config import (
     resolve_deploy_yaml,
 )
 from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
-from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
-from vllm_omni.model_executor.models.minicpmo_4_5.config import npu_prefill_startup_environment
+from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config, get_stage_connector_spec
+from vllm_omni.model_executor.models.minicpmo_4_5.config import (
+    configure_npu_prefill_startup,
+    prefill_startup_paths,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
 from vllm_omni.platforms import current_omni_platform
 
@@ -82,9 +84,7 @@ def test_duplex_mrv2_profile_npu_full_mrv2(monkeypatch) -> None:
     assert thinker.yaml_engine_args["additional_config"]["minicpmo_prefill_precapture"] is True
     assert talker.yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
     assert talker.yaml_engine_args["additional_config"] == {"minicpmo_prefill_precapture": True}
-    assert talker.yaml_runtime["env"] == {
-        "MINICPMO_TALKER_STATIC_EXCLUDED_OP": "ScatterPaKvCache",
-    }
+    assert not talker.yaml_runtime.get("env")
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["code2wav_encoder_padded_flow_history"] == 416
     assert vocoder.yaml_engine_args["async_scheduling"] is False
@@ -101,7 +101,7 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     assert thinker.yaml_engine_args["interleave_mm_strings"] is True
     assert thinker.yaml_engine_args["media_io_kwargs"]["video"] == {"fps": 1, "num_frames": 128}
     assert talker.yaml_runtime["num_replicas"] == 2
-    assert talker.yaml_runtime["env"] == {"MINICPMO_TALKER_STATIC_EXCLUDED_OP": "ScatterPaKvCache"}
+    assert not talker.yaml_runtime.get("env")
     assert talker.yaml_engine_args["additional_config"] == {
         "minicpmo_prefill_precapture": True,
         "minicpmo_talker_replica_route": "half",
@@ -161,18 +161,41 @@ def test_single_card_code2wav_allows_async_scheduling_override(monkeypatch) -> N
 
 
 @pytest.mark.parametrize("deploy_name", [_DEPLOY, "minicpmo_4_5_2gpu.yaml"])
-def test_npu_prefill_startup_uses_private_markers(monkeypatch, deploy_name) -> None:
-    keys = ("MINICPMO_NPU_THINKER_PREFILL_STARTUP", "MINICPMO_NPU_TALKER_PREFILL_STARTUP")
-    for key in keys:
-        monkeypatch.delenv(key, raising=False)
-    with npu_prefill_startup_environment(get_deploy_config_path(deploy_name)):
-        thinker, talker = (Path(os.environ[key]) for key in keys)
-        assert thinker.parent == talker.parent and thinker != talker
-        assert not thinker.exists() and not talker.exists()
-        talker.touch()
+@pytest.mark.parametrize("local_stage_id", [None, 1])
+def test_npu_prefill_startup_projects_private_markers(monkeypatch, tmp_path, deploy_name, local_stage_id) -> None:
+    config, _ = _resolve_stages(monkeypatch, "npu", deploy_name)
+    stages = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=config).stage_configs
+    configure_npu_prefill_startup(stages, str(tmp_path), local_stage_id=local_stage_id)
+    paths = prefill_startup_paths(stages)
+    expected_ids = {0, 1} if local_stage_id is None else {1}
+    assert paths == {stage_id: tmp_path / f"minicpmo-prefill-{stage_id}" for stage_id in expected_ids}
+    assert not any(path.exists() for path in paths.values())
+    for stage in stages:
+        args = build_engine_args_dict_from_omni_stage_config(stage, "openbmb/MiniCPM-o-4_5")
+        marker = paths.get(stage.stage_id)
+        assert args.get("minicpmo_prefill_startup_path") == (str(marker) if marker else None)
 
-    assert all(key not in os.environ for key in keys)
-    assert not talker.parent.exists()
+
+def test_two_card_deploy_can_disable_talker_prefill_in_yaml(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    deploy = tmp_path / "no-talker-precapture.yaml"
+    base = Path(get_deploy_config_path("minicpmo_4_5_2gpu.yaml"))
+    deploy.write_text(
+        f"base_config: {base.as_posix()}\n"
+        "platforms:\n"
+        "  npu:\n"
+        "    stages:\n"
+        "      - stage_id: 1\n"
+        "        engine_extras:\n"
+        "          additional_config:\n"
+        "            minicpmo_prefill_precapture: false\n",
+        encoding="utf-8",
+    )
+    config = _apply_platform_overrides(load_deploy_config(deploy), platform="npu")
+    stages = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=config).stage_configs
+    configure_npu_prefill_startup(stages, str(tmp_path))
+    assert prefill_startup_paths(stages) == {0: tmp_path / "minicpmo-prefill-0"}
+    assert stages[1].runtime_config.num_replicas == 2
 
 
 @pytest.mark.parametrize(("cards", "code2wav_device"), [(2, "1"), (3, "2")])

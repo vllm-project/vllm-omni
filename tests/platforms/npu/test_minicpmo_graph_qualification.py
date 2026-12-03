@@ -19,7 +19,7 @@ from tests.helpers.mark import hardware_marks
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.resolver import resolve_omni_config
-from vllm_omni.model_executor.models.minicpmo_4_5.config import npu_prefill_startup_environment
+from vllm_omni.model_executor.models.minicpmo_4_5.config import configure_npu_prefill_startup, prefill_startup_paths
 from vllm_omni.platforms.npu.worker import prefill_graph, prefill_startup, talker_batched_decode, talker_fused_decode
 from vllm_omni.platforms.npu.worker.npu_omni_v2_model_runner import NPUOmniARModelRunner
 
@@ -191,15 +191,13 @@ def test_thinker_prefill_shapes_share_the_worker_pool(monkeypatch):
     ],
 )
 async def test_startup_prefill_honors_resolved_stage_settings(
-    monkeypatch, deploy_name, stage_overrides, request_counts
+    monkeypatch, tmp_path, deploy_name, stage_overrides, request_counts
 ):
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setattr(current_omni_platform, "device_name", "npu")
     monkeypatch.setattr(StageConfigFactory, "try_infer_model_type", lambda **_: None)
     monkeypatch.setattr(StageConfigFactory, "get_hf_config", lambda **_: None)
-    monkeypatch.delenv("MINICPMO_NPU_THINKER_PREFILL_STARTUP", raising=False)
-    monkeypatch.delenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP", raising=False)
     deploy_path = get_deploy_config_path(deploy_name)
     resolved = resolve_omni_config(
         "openbmb/MiniCPM-o-4_5",
@@ -229,8 +227,8 @@ async def test_startup_prefill_honors_resolved_stage_settings(
         generate=Mock(side_effect=generate),
     )
 
-    with npu_prefill_startup_environment(deploy_path):
-        await prefill_startup.precapture_prefill(engine)
+    configure_npu_prefill_startup(resolved.stage_configs, str(tmp_path))
+    await prefill_startup.precapture_prefill(engine, prefill_startup_paths(resolved.stage_configs))
 
     modalities = [call.kwargs["output_modalities"] for call in engine.generate.call_args_list]
     thinker_count, talker_count = request_counts
@@ -243,20 +241,22 @@ async def test_shared_prefill_startup_runs_once_and_waits_for_completion(tmp_pat
     finish = asyncio.Event()
     calls = []
 
-    async def warmup(engine):
-        calls.append(engine)
+    paths = {0: tmp_path / "minicpmo-prefill-0"}
+
+    async def warmup(engine, stage_paths):
+        calls.append((engine, stage_paths))
         entered.set()
         await finish.wait()
 
     monkeypatch.setattr(prefill_startup, "_run_prefill_precapture", warmup)
-    first = asyncio.create_task(prefill_startup.precapture_prefill("first", shared_dir=str(tmp_path)))
+    first = asyncio.create_task(prefill_startup.precapture_prefill("first", paths, shared_dir=str(tmp_path)))
     await asyncio.wait_for(entered.wait(), timeout=5)
-    second = asyncio.create_task(prefill_startup.precapture_prefill("second", shared_dir=str(tmp_path)))
+    second = asyncio.create_task(prefill_startup.precapture_prefill("second", paths, shared_dir=str(tmp_path)))
     await asyncio.sleep(0)
     assert not second.done()
     finish.set()
     await asyncio.wait_for(asyncio.gather(first, second), timeout=5)
-    assert calls == ["first"]
+    assert calls == [("first", paths)]
 
 
 @pytest.mark.parametrize("matches", [False, True])

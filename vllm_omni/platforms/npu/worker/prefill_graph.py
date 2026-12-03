@@ -12,12 +12,11 @@ from vllm.forward_context import BatchDescriptor, get_forward_context, override_
 from vllm.logger import init_logger
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 
+from vllm_omni.model_executor.models.minicpmo_4_5.config import TALKER_STARTUP_PREFIX, THINKER_STARTUP_PREFIX
 from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticShapeAttentionBackendImpl
 
 logger = init_logger(__name__)
-THINKER_STARTUP_PREFIX = "minicpmo-thinker-startup-"
 THINKER_STARTUP_LENGTHS = range(128, 161)
-TALKER_STARTUP_PREFIX = "minicpmo-talker-startup-"
 TALKER_STARTUP_LENGTHS = range(7, 24)
 PREFILL_CAPTURE_FREE_BYTES = 6 * 1024**3
 

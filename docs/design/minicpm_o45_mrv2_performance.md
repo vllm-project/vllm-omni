@@ -30,18 +30,20 @@ short-context replay, and short eager prefill using runtime eligibility.
 The existing `minicpmo_talker_fused_decode`, `minicpmo_talker_compact_decode`,
 `minicpmo_talker_hybrid_context`, and `minicpmo_talker_short_prefill_eager`
 options can each be set to `false` in the Talker's `additional_config`.
-Set `MINICPMO_NPU_KSTEP_SKIP_TERMINAL_TAIL=0` to disable skipping the remaining
-K-step slots after every request in an HTTP batch has stopped.
+The NPU K-step fallback skips the remaining slots after every request in an
+HTTP batch has stopped.
+The MiniCPM-o Talker excludes `ScatterPaKvCache` from the static attention backend.
 
 The one-card profile provides the shared Code2Wav tail graph settings. Its
 Code2Wav stage defaults to `async_scheduling: false` and accepts a stage
 override. The two-card profile applies synchronous scheduling to its primary
 Code2Wav replica through the connector policy.
 
-On the chat-capable frontend, passing the deploy profile explicitly also
-qualifies eligible Thinker and Talker prefill graphs at startup for
-full-pipeline serving. The frontend skips a stage's sweep when its resolved
-configuration sets `enforce_eager: true` or `minicpmo_prefill_precapture: false`.
+On the chat-capable Ascend frontend, the resolved deployment qualifies
+eligible local Thinker and Talker prefill graphs at startup. The default and
+two-card profiles both enable `minicpmo_prefill_precapture` for these stages.
+Set `engine_extras.additional_config.minicpmo_prefill_precapture` to `false` in
+a stage's deploy YAML to skip its sweep. Eager execution also skips the sweep.
 The Thinker sweep reserves one token for output within the resolved context
 limit. The Thinker admits the default native RoPE and requests that use the
 native table in the per-request YaRN profile. Eager stages and shapes that

@@ -261,8 +261,6 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
     _scheduler_ngram = False
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        import os
-
         # The static-shape decode backend rewrites AscendAttentionBackend's
         # impl/builder classes process-wide. It is a MiniCPM-o MRv2 optimizer
         # (fixed-capacity FULL graph replays for the talker's K-step frame
@@ -272,15 +270,14 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
         # the stock backend, so arm the install only for MiniCPM-o stages.
         cfg = kwargs.get("vllm_config") or (args[0] if args else None)
         architectures = getattr(getattr(cfg, "model_config", None), "architectures", None) or []
-        excluded_op = os.environ.get("MINICPMO_TALKER_STATIC_EXCLUDED_OP")
-        if excluded_op and getattr(getattr(cfg, "model_config", None), "model_stage", None) == "tts":
+        if cfg is not None and is_minicpmo_talker(cfg):
             from vllm_ascend.compilation import compiler_interface
 
             set_blacklist = compiler_interface._set_static_kernel_blacklist
 
             def set_talker_blacklist(blacklist):
-                set_blacklist([*blacklist, excluded_op])
-                logger.info("MiniCPM-o Talker static kernel keeps %s on the default path", excluded_op)
+                set_blacklist([*blacklist, "ScatterPaKvCache"])
+                logger.info("MiniCPM-o Talker static kernel keeps ScatterPaKvCache on the default path")
 
             compiler_interface._set_static_kernel_blacklist = set_talker_blacklist
         if (
@@ -306,11 +303,9 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
             and (self.vllm_config.additional_config or {}).get("minicpmo_visual_a16_prefill") is True
         )
         self._visual_a16_reqs: set[str] = set()
-        self._thinker_prefill_startup_path = (
-            os.getenv("MINICPMO_NPU_THINKER_PREFILL_STARTUP")
-            if self.model_config.model_stage == "llm" and "MiniCPMO45" in str(self.model_config.architectures)
-            else None
-        )
+        startup_path = getattr(self.model_config, "minicpmo_prefill_startup_path", None)
+        self._thinker_prefill_startup_path = startup_path if self.model_config.model_stage == "llm" else None
+        self._talker_prefill_startup_path = startup_path if self.model_config.model_stage == "tts" else None
 
     def _minicpmo_rope_model(self):
         thinker = getattr(self.model, "thinker", None)
@@ -487,7 +482,7 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
             previous = context.skip_compiled
             context.skip_compiled = True
         try:
-            startup_path = os.getenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP")
+            startup_path = self._talker_prefill_startup_path
             if startup_path:
                 from vllm_omni.platforms.npu.worker.prefill_graph import run_prefill
 

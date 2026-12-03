@@ -5,16 +5,20 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
 
+if TYPE_CHECKING:
+    from vllm_omni.config.omni_config import StageConfigType
+
 logger = init_logger(__name__)
+
+THINKER_STARTUP_PREFIX = "minicpmo-thinker-startup-"
+TALKER_STARTUP_PREFIX = "minicpmo-talker-startup-"
 
 
 def stage_connector_extra(vllm_config: object) -> dict[str, Any]:
@@ -66,40 +70,31 @@ def read_bool_flag(extra: Mapping[str, Any], key: str, default: bool) -> bool:
     return parse_bool_flag(value, key)
 
 
-@contextmanager
-def npu_prefill_startup_environment(deploy_config: str | Path) -> Iterator[None]:
-    """Share private startup markers with this service's local stage workers."""
-    from vllm_omni.config.stage_config import _DEPLOY_DIR, _apply_platform_overrides, load_deploy_config
+def configure_npu_prefill_startup(
+    stages: Sequence[StageConfigType], directory: str, *, local_stage_id: int | None = None
+) -> None:
+    """Pass service-owned markers to the eligible local Thinker and Talker."""
+    for stage in stages:
+        if local_stage_id is not None and stage.stage_id != local_stage_id:
+            continue
+        if stage.stage_id not in (0, 1) or stage.model_config.model_arch != "MiniCPMO45OmniForConditionalGeneration":
+            continue
+        if stage.model_config.enforce_eager or not stage.model_config.use_v2_model_runner:
+            continue
+        options = stage.runtime_config.additional_config or {}
+        if read_bool_flag(options, "minicpmo_prefill_precapture", False):
+            stage.runtime_config.minicpmo_prefill_startup_path = str(
+                Path(directory) / f"minicpmo-prefill-{stage.stage_id}"
+            )
 
-    path = Path(deploy_config)
-    if path.parent == Path(".") and not path.exists():
-        path = _DEPLOY_DIR / path
-    deploy = load_deploy_config(path)
-    if deploy.pipeline != "minicpmo_4_5":
-        yield
-        return
 
-    stage_names = {0: "THINKER", 1: "TALKER"}
-    markers = []
-    for stage in _apply_platform_overrides(deploy, platform="npu").stages:
-        role = stage_names.get(stage.stage_id)
-        options = stage.engine_extras.get("additional_config") or {}
-        if role is not None and read_bool_flag(options, "minicpmo_prefill_precapture", False):
-            key = f"MINICPMO_NPU_{role}_PREFILL_STARTUP"
-            if key not in os.environ:
-                markers.append((key, role.lower()))
-    if not markers:
-        yield
-        return
-
-    with TemporaryDirectory(prefix="minicpmo-prefill-") as directory:
-        for key, role in markers:
-            os.environ[key] = str(Path(directory) / role)
-        try:
-            yield
-        finally:
-            for key, _ in markers:
-                os.environ.pop(key, None)
+def prefill_startup_paths(stages: Sequence[StageConfigType]) -> dict[int, Path]:
+    """Return the stage marker paths assigned by the serving process."""
+    paths = {}
+    for stage in stages:
+        if path := getattr(getattr(stage, "runtime_config", None), "minicpmo_prefill_startup_path", None):
+            paths[stage.stage_id] = Path(path)
+    return paths
 
 
 # Legacy environment switches for the Token2Wav TensorRT path (#6232). Each one

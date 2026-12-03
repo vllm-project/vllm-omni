@@ -8,9 +8,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import os
 from dataclasses import dataclass
 from multiprocessing.reduction import ForkingPickler
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -651,14 +651,9 @@ def test_build_multi_api_stage_runtime_rejects_sleep_enabled_in_stage_config(
         serve_module._build_multi_api_stage_runtime(args, 2)
 
 
-def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(
-    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(mocker: MockerFixture) -> None:
     from vllm_omni.entrypoints.cli import serve as serve_module
 
-    marker_keys = ("MINICPMO_NPU_THINKER_PREFILL_STARTUP", "MINICPMO_NPU_TALKER_PREFILL_STARTUP")
-    for key in marker_keys:
-        monkeypatch.delenv(key, raising=False)
     mocker.patch.object(platforms, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
     args = TrackingNamespace(
         argparse.Namespace(api_server_count=2, shutdown_timeout=1, deploy_config="minicpmo_4_5_2gpu.yaml"),
@@ -674,10 +669,12 @@ def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(
         resources=[StageReplicaResources(addresses=primary_addresses)],
     )
     runtime = mocker.MagicMock()
-    inherited_markers: dict[str, str] = {}
+    launch_dirs: list[Path] = []
 
     def launch_engines(_count):
-        inherited_markers.update((key, os.environ[key]) for key in marker_keys)
+        directory = Path(args._omni_api_server_shared_dir)
+        assert directory.is_dir()
+        launch_dirs.append(directory)
         return runtime.launch_stage_engines.return_value
 
     runtime.launch_stage_engines.side_effect = launch_engines
@@ -694,7 +691,8 @@ def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(
     mocker.patch("vllm.v1.metrics.prometheus.setup_multiprocess_prometheus")
 
     def start_frontends(**_kwargs):
-        assert inherited_markers == {key: os.environ[key] for key in marker_keys}
+        assert launch_dirs == [Path(args._omni_api_server_shared_dir)]
+        assert launch_dirs[0].is_dir()
         return manager
 
     start_manager = mocker.patch.object(serve_module, "_start_api_server_process_manager", side_effect=start_frontends)
@@ -711,7 +709,7 @@ def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(
     assert engine_launch.watched_frontend_processes == manager.processes
     runtime.shutdown.assert_called_once_with()
     socket.close.assert_called_once_with()
-    assert not any(key in os.environ for key in marker_keys)
+    assert not launch_dirs[0].exists()
 
 
 def test_start_api_server_process_manager_cleans_up_partial_start(mocker: MockerFixture) -> None:

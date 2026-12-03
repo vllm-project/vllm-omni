@@ -68,6 +68,7 @@ from vllm_omni.entrypoints.client_request_state import ClientRequestState
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams
 from vllm_omni.metrics.stats import StageRequestStats, StageStats
+from vllm_omni.model_executor.models.minicpmo_4_5.config import TALKER_STARTUP_PREFIX
 from vllm_omni.outputs import OmniRequestOutput, StagePostWarmupMemoryStats
 from vllm_omni.outputs.output_processor import MultimodalOutputProcessor
 from vllm_omni.watermarking import AudioTensor, AudioWatermarkerBase
@@ -1139,6 +1140,37 @@ def test_processed_stage_request_preserves_metadata_forms(metadata_kind, buffer)
     )
     assert deserialize_additional_information(getattr(upgraded, "additional_information", None)) == (info or {})
     assert getattr(upgraded, "model_intermediate_buffer", None) == buffer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker_present", [False, True])
+async def test_talker_startup_handoff_requires_live_stage_marker(tmp_path, marker_present):
+    marker = tmp_path / "minicpmo-prefill-1"
+    if marker_present:
+        marker.touch()
+    params = _sampling_params()
+    request_id = f"{TALKER_STARTUP_PREFIX}0-0"
+    prompt = {"prompt_token_ids": [0, 0]}
+    req_state = OrchestratorRequestState(
+        request_id=request_id, prompt=prompt, sampling_params_list=[params, params], final_stage_id=2
+    )
+    orchestrator = object.__new__(Orchestrator)
+    config = SimpleNamespace(model_config=SimpleNamespace(minicpmo_prefill_startup_path=str(marker)))
+    orchestrator.stage_pools = [None, SimpleNamespace(stage_vllm_config=config)]
+    next_stage = AsyncMock(return_value=_processed_request(request_id, params))
+    process_inputs = AsyncMock(return_value=_processed_request(request_id, params))
+    orchestrator._build_next_stage_request = next_stage
+    orchestrator._process_stage_inputs = process_inputs
+
+    result = await orchestrator._build_entry_stage_request(request_id, 1, prompt, req_state)
+
+    assert result.request_id == request_id
+    if marker_present:
+        next_stage.assert_awaited_once_with(request_id, 1, prompt, params, replica_id=None)
+        process_inputs.assert_not_called()
+    else:
+        next_stage.assert_not_called()
+        process_inputs.assert_awaited_once()
 
 
 @pytest.mark.asyncio
