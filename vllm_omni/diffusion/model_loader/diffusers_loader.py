@@ -202,19 +202,27 @@ class _PreShardedHSDPLoadPlan:
     binding_names: frozenset[str]
 
 
-def _dit_modules_for_mmap_plan(modules: object, plan: object) -> tuple[tuple[str, nn.Module], ...]:
+def _dit_modules_for_mmap_plan(
+    modules: object, plan: object, *, selected: bool = True
+) -> tuple[tuple[str, nn.Module], ...]:
     """DiTs whose resolved backing keeps the checkpoint-mmap plan.
 
     A DiT declaring ``PINNED`` (or a reserved ``DISK`` declaration the resolver
     degrades) keeps the ordinary loader and pinned staging; planning it from
-    the checkpoint would leave meta parameters behind.
+    the checkpoint would leave meta parameters behind. A DiT the run did not
+    select is not planned at all: the ordinary loader must keep its weights,
+    because the backend only realizes selected components.
     """
+    if not selected:
+        return ()
     declared = plan.component_backing if plan is not None else {}
     return tuple(
         (name, dit)
         for name, dit in zip(modules.dit_names, modules.dits)
         if declared.get(name, BackingKind.CHECKPOINT_MMAP) is BackingKind.CHECKPOINT_MMAP
     )
+
+
 def _meta_components_outside_plan(
     plan: object,
     component_modules: Sequence[tuple[str, nn.Module]],
@@ -225,10 +233,7 @@ def _meta_components_outside_plan(
         prefix
         for prefix, module in component_modules
         if f"{prefix}." not in planned
-        and any(
-            getattr(tensor, "is_meta", False)
-            for tensor in (*module.parameters(), *module.buffers())
-        )
+        and any(getattr(tensor, "is_meta", False) for tensor in (*module.parameters(), *module.buffers()))
     ]
 
 
@@ -904,7 +909,9 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 # checkpoint would skip ordinary materialization while the
                 # backend's per-component eligibility keeps it out of mmap
                 # realization, leaving meta parameters behind.
-                dit_mmap_modules = _dit_modules_for_mmap_plan(modules, plan)
+                dit_mmap_modules = _dit_modules_for_mmap_plan(
+                    modules, plan, selected=resolved_offload.offloads(DIT_COMPONENT)
+                )
                 weight_sources = self._get_weight_sources(model)
                 hwr_state = None
                 if not self._force_canonical_load:
@@ -995,7 +1002,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             "DLO checkpoint-mmap planning left meta tensors in component(s) "
                             f"{stranded} whose weight sources are outside the host-weight plan; "
                             "the ordinary loader cannot materialize meta parameters "
-                            f"(planning reason: {getattr(plan_result, 'fallback_reason', None) or 'component preflight failed'})"
+                            "(planning reason: "
+                            f"{getattr(plan_result, 'fallback_reason', None) or 'component preflight failed'})"
                         )
                     logger.info(
                         "DLO host-weight plan active (%s, %s): skipping ordinary materialization for %s",
