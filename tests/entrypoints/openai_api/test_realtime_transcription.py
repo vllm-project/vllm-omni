@@ -207,6 +207,52 @@ async def test_transcription_session_over_wire() -> None:
 
 
 @pytest.mark.asyncio
+async def test_transcription_session_turn_detection_null_disables_vad() -> None:
+    """An explicit ``turn_detection: null`` update disables server VAD."""
+    hold = asyncio.Event()
+    websocket = _InboundFakeWebSocket(
+        [
+            json.dumps(
+                {
+                    "type": "session.update",
+                    "session": {
+                        "type": "transcription",
+                        "audio": {"input": {"turn_detection": {"type": "server_vad"}}},
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "session.update",
+                    "session": {
+                        "type": "transcription",
+                        "audio": {"input": {"turn_detection": None}},
+                    },
+                }
+            ),
+        ],
+        disconnect_event=hold,
+    )
+    connection = _make_connection(websocket, _TranscribingEngine([]))
+    conn_task = asyncio.create_task(connection.handle_connection())
+
+    assert await _wait_for(lambda: len(_events_of_type(websocket, "session.updated")) == 2), (
+        f"session updates never completed; got: {[e.get('type') for e in _sent_events(websocket)]}"
+    )
+    hold.set()
+    await asyncio.wait_for(conn_task, timeout=5.0)
+
+    updates = _events_of_type(websocket, "session.updated")
+    assert len(updates) == 2
+    assert updates[0]["session"]["audio"]["input"]["turn_detection"]["type"] == "server_vad"
+    assert "turn_detection" not in updates[1]["session"]["audio"]["input"]
+    audio_input = connection.session.config.audio.input
+    assert audio_input is not None
+    assert audio_input.turn_detection is None
+    assert connection._turn_detector is None
+
+
+@pytest.mark.asyncio
 async def test_realtime_session_transcribes_committed_audio() -> None:
     """audio.input.transcription uses the same worker in a conversation session."""
     websocket = _FakeWebSocket()
@@ -267,6 +313,97 @@ async def test_realtime_session_transcribes_committed_audio() -> None:
     await asyncio.wait_for(connection._response_task, timeout=5.0)
     assert submitted == [{"prompt": "transcription-input"}]
     assert _events_of_type(websocket, "response.created")
+
+
+@pytest.mark.asyncio
+async def test_realtime_transcription_and_response_complete_concurrently(monkeypatch) -> None:
+    """ASR and a VAD-triggered response run at the same time and both finish."""
+    release_asr = asyncio.Event()
+    asr_started = asyncio.Event()
+    response_done = asyncio.Event()
+    response_inputs: list[dict] = []
+
+    async def _inline_to_thread(func, /, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", _inline_to_thread)
+
+    class _HeldASREngine(SimpleNamespace):
+        def __init__(self) -> None:
+            super().__init__(
+                model_config=SimpleNamespace(max_model_len=100),
+                default_sampling_params_list=[SamplingParams()],
+            )
+
+        def generate(self, *, prompt, request_id, sampling_params_list, output_modalities):
+            asr_started.set()
+
+            async def _stream():
+                await release_asr.wait()
+                yield SimpleNamespace(outputs=[SimpleNamespace(text="hello")])
+
+            return _stream()
+
+    websocket = _FakeWebSocket()
+    connection = _make_connection(websocket, _HeldASREngine())
+    session = types.RealtimeSessionCreateRequest.model_validate(
+        {
+            "type": "realtime",
+            "audio": {
+                "input": {
+                    "transcription": {"language": "en"},
+                    "turn_detection": {"type": "server_vad", "create_response": True},
+                }
+            },
+        }
+    )
+    await connection._handle_session_update(types.SessionUpdateEvent(type="session.update", session=session))
+    connection._turn_detector = _FakeTurnDetector(
+        [
+            TurnDetectionResult(
+                is_speech=False,
+                speech_active=False,
+                speech_stopped=True,
+                should_commit=True,
+                create_response=True,
+            )
+        ]
+    )
+
+    async def _run_response(_response_id, _response, engine_input):
+        response_inputs.append(engine_input)
+        response_done.set()
+        connection.session.active_response = None
+
+    async def _no_preflight(_response):
+        return []
+
+    connection._run_response = _run_response
+    connection._truncate_prompt_items = _no_preflight
+
+    await connection._handle_audio_append(
+        types.InputAudioBufferAppendEvent(
+            type="input_audio_buffer.append",
+            audio=base64.b64encode(b"\x01\x02" * 100).decode("ascii"),
+        )
+    )
+
+    assert await _wait_for(lambda: asr_started.is_set() and response_done.is_set()), (
+        f"ASR and response did not overlap; got: {[e.get('type') for e in _sent_events(websocket)]}"
+    )
+    assert connection._response_task is not None
+    await asyncio.wait_for(connection._response_task, timeout=5.0)
+    assert response_inputs == [{"prompt": "transcription-input"}]
+    assert _events_of_type(websocket, "response.created")
+    assert not _events_of_type(websocket, "conversation.item.input_audio_transcription.completed")
+
+    release_asr.set()
+    await asyncio.wait_for(connection._transcription_queue.join(), timeout=5.0)
+    await connection._cancel_active_transcription()
+
+    completed = _events_of_type(websocket, "conversation.item.input_audio_transcription.completed")
+    assert len(completed) == 1
+    assert completed[0]["transcript"] == "hello"
 
 
 @pytest.mark.asyncio
@@ -658,6 +795,30 @@ async def test_committed_turns_snapshot_their_asr_options() -> None:
     assert "Context: board meeting" in turn_b
     # C was committed after the update: it uses the new language.
     assert "The language is fr." in turn_c
+    # The prompt was omitted from the update, so it must keep its prior value.
+    assert "Context: board meeting" in turn_c
+
+
+@pytest.mark.asyncio
+async def test_flat_transcription_prompt_null_clears_prompt() -> None:
+    """An explicit prompt null clears it while omitted options are retained."""
+    connection = _make_connection(_FakeWebSocket(), _TranscribingEngine([]))
+    normalized = connection._absorb_transcription_session(_transcription_update())
+    await connection._handle_session_update(types.SessionUpdateEvent.model_validate(json.loads(normalized)))
+
+    clear_prompt = json.dumps(
+        {
+            "type": "session.update",
+            "session": {"type": "transcription", "input_audio_transcription": {"prompt": None}},
+        }
+    )
+    normalized = connection._absorb_transcription_session(clear_prompt)
+    await connection._handle_session_update(types.SessionUpdateEvent.model_validate(json.loads(normalized)))
+
+    transcription = connection.session.config.audio.input.transcription
+    assert transcription is not None
+    assert transcription.language == "en"
+    assert transcription.prompt is None
 
 
 @pytest.mark.asyncio
@@ -796,6 +957,30 @@ def test_absorb_without_type_keeps_the_mode() -> None:
     connection._absorb_transcription_session(json.dumps({"type": "session.update", "session": {"type": "realtime"}}))
     connection._commit_transcription_session()
     assert connection._transcription_mode is False
+
+
+@pytest.mark.asyncio
+async def test_switching_back_to_realtime_clears_transcription_config() -> None:
+    """A type-only realtime switch must not keep the old transcription knobs."""
+    websocket = _FakeWebSocket()
+    connection = _make_connection(websocket, _TranscribingEngine([]))
+    normalized = connection._absorb_transcription_session(_transcription_update())
+    await connection._handle_session_update(types.SessionUpdateEvent.model_validate(json.loads(normalized)))
+    assert connection._transcription_mode is True
+
+    switch = json.dumps({"type": "session.update", "session": {"type": "realtime"}})
+    normalized = connection._absorb_transcription_session(switch)
+    await connection._handle_session_update(types.SessionUpdateEvent.model_validate(json.loads(normalized)))
+
+    assert connection._transcription_mode is False
+    audio_input = connection.session.config.audio.input
+    assert audio_input is not None
+    assert audio_input.transcription is None
+    assert _events_of_type(websocket, "session.updated")[-1]["session"]["type"] == "realtime"
+
+    connection.session.input_audio_buffer.extend(b"\x01\x02" * 100)
+    await connection._handle_audio_commit(types.InputAudioBufferCommitEvent(type="input_audio_buffer.commit"))
+    assert connection._transcription_task is None
 
 
 def test_absorb_passes_other_frames_through() -> None:

@@ -317,6 +317,17 @@ class OpenAIFullDuplexConnection:
     async def _handle_session_update(self, event: types.SessionUpdateEvent):
         s = self.session
         candidate_config = merge_session_config(s.config, event.session)
+        if self._transcription_mode and isinstance(event.session, types.RealtimeSessionCreateRequest):
+            # Switching from a transcription session back to realtime is a
+            # mode change, not a partial audio update. Clear the old ASR
+            # settings unless this update explicitly replaces them.
+            update_audio = event.session.audio
+            update_input = update_audio.input if update_audio is not None else None
+            if update_input is None or "transcription" not in update_input.model_fields_set:
+                audio = candidate_config.audio
+                audio_input = audio.input if audio is not None else None
+                if audio_input is not None:
+                    audio_input.transcription = None
         # For watermarking, the OpenAI session model keeps it as an extra field for now
         session_extra = event.session.model_extra or {}
         if "watermarking" in session_extra and not isinstance(session_extra["watermarking"], bool):
@@ -774,7 +785,10 @@ class OpenAIFullDuplexConnection:
             audio.input = audio.input or types.RealtimeTranscriptionSessionAudioInput()
             audio.input.transcription = types.AudioTranscription.model_validate(flat)
             transcription_session.audio = audio
-        normalized = transcription_session.model_dump(exclude_none=True)
+        # Keep only fields the client set, including explicit nulls such as
+        # ``turn_detection: null``; the merge applies them over the current
+        # session config.
+        normalized = transcription_session.model_dump(exclude_unset=True)
         normalized["type"] = "realtime"
         raw["session"] = normalized
         self._pending_transcription_mode = True
