@@ -1638,8 +1638,9 @@ async def test_image_limit_rejects_atomically_and_delete_reclaims_capacity():
         await h.manager.shutdown()
 
 
+@pytest.mark.parametrize("with_audio", [False, True])
 @pytest.mark.asyncio
-async def test_a_truncated_image_is_refused_instead_of_poisoning_every_later_turn():
+async def test_a_truncated_image_is_refused_instead_of_poisoning_every_later_turn(with_audio):
     """Admission decodes, because history does not get a second chance.
 
     A header-only check admitted anything starting with the JPEG or PNG magic
@@ -1657,11 +1658,17 @@ async def test_a_truncated_image_is_refused_instead_of_poisoning_every_later_tur
             "role": "user",
             "content": [{"type": "input_image", "image_url": "data:image/png;base64,iVBORw=="}],
         }
+        if with_audio:
+            broken["content"].append(
+                {"type": "input_audio", "audio": pcm16_base64(), "format": "pcm16", "sample_rate_hz": 16000}
+            )
         events = await h.run(CreateItem(item=broken))
 
         wire = [e.to_realtime() for e in events]
         assert [e["type"] for e in wire if e["type"] == "error"], "a truncated image must be reported"
         assert [e.get("error", {}).get("code") for e in wire if e["type"] == "error"] == ["invalid_image"]
+        assert "broken_1" not in h.runner.out.require_projector().conversation_items
+        assert not h.port.submissions
         assert list(h.session.history) == [], "the item must not reach conversation history"
 
         # The session still works: a normal turn goes through afterwards.

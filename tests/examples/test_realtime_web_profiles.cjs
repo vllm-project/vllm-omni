@@ -805,6 +805,14 @@ test('the camera retires its oldest image instead of exhausting the session budg
   assert.equal(plain(p.imageMessages('JPEG')).length, 1);
 });
 
+test('a withdrawn camera image frees its place in the Qwen frame history', () => {
+  const p = profiles['qwen3-turn']({ ...config, turnMode: 'vad' });
+  const ids = Array.from({ length: 8 }, () => p.imageMessages('JPEG')[0].item.id);
+  p.mapEvent({ type: 'conversation.item.deleted', item_id: ids[0] });
+  assert.deepEqual(plain(p.imageMessages('JPEG')).map(message => message.type), ['conversation.item.create']);
+  assert.deepEqual(plain(p.imageMessages('JPEG'))[0], { type: 'conversation.item.delete', item_id: ids[1] });
+});
+
 test('AURA PTT profile sets duplex, is_speech append, commit on release, and shell flags', () => {
   const aura = profiles['aura-ptt']();
   const url = new URL(aura.url({ ...config, model: 'aurateam/AURA' }, 'http://localhost/'));

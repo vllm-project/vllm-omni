@@ -48,6 +48,7 @@ _REEXPORTED_FROM_PROTOCOL = (
     "text_chars_for_audio_ms_from_marks",
     "truncate_realtime_item_content",
     "validate_conversation_item_audio_formats",
+    "validate_realtime_image_data_url",
     "validate_realtime_item_truncate",
     "validate_realtime_response_audio_formats",
     "validate_realtime_session_audio_formats",

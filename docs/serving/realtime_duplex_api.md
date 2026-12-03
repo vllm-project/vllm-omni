@@ -53,6 +53,11 @@ Set `stages[0].limit_mm_per_prompt` in a deployment overlay to impose smaller
 counts. Session image admission remains capped at 200 images / 32 MiB of encoded
 URLs by default, separately from per-request counts and context tokens.
 
+A client can receive `conversation.item.created` before the engine finishes
+validating an image. If admission fails, the server emits an `error` followed
+by `conversation.item.deleted` for the client’s item ID. Remove that ID from
+local history. The engine discards any audio attached to the rejected item.
+
 To restore the previous clipping behavior, select `recent` in a deployment overlay:
 
 ```yaml
