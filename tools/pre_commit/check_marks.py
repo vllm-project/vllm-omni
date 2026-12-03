@@ -36,7 +36,6 @@ import os
 import re
 import sys
 import tokenize
-from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
 from types import ModuleType
@@ -549,28 +548,8 @@ def _failure_summary(findings: dict[str, list[str]]) -> tuple[str, str]:
     )
 
 
-def _card_limit_findings(path: str, source: bytes) -> Iterator[tuple[int, str, str]]:
-    if not is_test_file(path) or path.startswith(("tests/buildkite/", "tests/helpers/")):
-        return
-    tree = ast.parse(source, filename=path)
-    helpers = _hardware_helper_names(tree)
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or _name(node.func) not in helpers:
-            continue
-        for keyword in node.keywords:
-            if keyword.arg != "num_cards":
-                continue
-            cards = _literal(keyword.value)
-            counts = cards.values() if isinstance(cards, dict) else (cards,)
-            if any(isinstance(count, int) and count > 4 for count in counts):
-                yield node.lineno, ast.dump(node), "New CI tests may request at most four accelerator cards per case."
-
-
 if __name__ == "__main__":
-    from git_baseline import check_new_findings
-
     paths = [_normalize_path(path) for path in sys.argv[1:]]
-    policy_error = check_new_findings((path for path in paths if is_test_file(path)), _card_limit_findings)
     missing = get_files_missing_markers(paths)
 
     if missing:
@@ -592,4 +571,3 @@ if __name__ == "__main__":
             "To skip: SKIP=check-mark git commit ..."
         )
         sys.exit(1)
-    sys.exit(policy_error)

@@ -122,7 +122,7 @@ repos:
       stages: [manual]
 
     - id: check-mark
-      name: Check CI test marks and card limits
+      name: Check CI test marks
       entry: python tools/pre_commit/check_marks.py
       language: python
       types: [python]

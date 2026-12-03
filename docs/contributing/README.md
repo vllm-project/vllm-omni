@@ -64,7 +64,7 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `markdownlint-cli2` | Markdown in `docs/`, `recipes/`, `README.md`, `CONTRIBUTING.md` (not `.claude/` / `.cursor/` / `CLAUDE.md`) | runs |
 | `mypy-3.10` | Type-check changed `vllm_omni/` files (model trees excluded). `tests/` uses `--follow-imports skip` | runs |
 | `mypy-3.11` / `3.12` / `3.13` | Same checker, extra Python versions | manual workflow or `pre-commit run --hook-stage manual mypy-3.12` |
-| `check-mark` | Every `tests/**/test_*.py` has a CI level mark and a hardware platform mark or helper; no direct `pytest.mark.H100` / SKU, and no new literal card requests above four | runs |
+| `check-mark` | Every `tests/**/test_*.py` has a CI level mark and a hardware platform mark or helper; no direct `pytest.mark.H100` / SKU | runs |
 | `check-test` | New direct test-case imports and selected module-level process launches | runs |
 | `check-tts-adapter-migration` | `self._tts_model_type` branches in `serving_speech.py` must not increase | runs |
 | `shellcheck` | `*.sh` quoting / undefined vars | runs |
@@ -78,7 +78,7 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `check-code-style` | Boolean expressions used as context managers in Python | runs |
 | `check-yaml` | YAML syntax, plus duplicate explicit keys in Buildkite and deploy YAML | runs |
 | `check-removed-config` | Removed serve flags in runnable examples and new uses of deprecated deploy fields | runs |
-| `check-buildkite` | `.buildkite/*.yml` against the Buildkite schema, with rendered CUDA step IDs and explicit dependencies validated | runs |
+| `check-buildkite` | `.buildkite/*.yml` against the Buildkite schema, with CUDA step dependencies and CUDA test-job GPU limits | runs |
 
 In shared model trees, `check-forbidden-imports` checks new unconditional
 top-level vendor imports. `check-forbidden-api` checks new literal CUDA
@@ -171,9 +171,10 @@ PR and push CI and on staged files locally. See the
 
 On changed test files, `check-test` rejects new direct imports of test cases
 from other test modules and selected module-level process launches.
-`check-mark` rejects new literal hardware helper requests above four cards. Infrastructure tests under
-`tests/buildkite/` and `tests/helpers/` may exercise higher card counts as
-fixtures. Validate dynamic card counts in the target job.
+`check-buildkite` enforces the four-GPU allocation limit on test pipelines
+under `.buildkite/cuda/`. Declare GPU counts as whole numbers in `podSpec.containers`
+or a hardware preset. Test modules can still declare hardware requirements for
+runs outside CUDA CI.
 
 #### TTS adapter ratchet
 
