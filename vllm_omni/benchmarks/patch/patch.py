@@ -4329,7 +4329,9 @@ async def benchmark(
             request_func_input = bind_realtime_video(request, request_func_input)
             request_func_inputs.append(request_func_input)
             tasks.append(
-                asyncio.create_task(limited_request_func(request_func_input=request_func_input, session=session, pbar=pbar))
+                asyncio.create_task(
+                    limited_request_func(request_func_input=request_func_input, session=session, pbar=pbar)
+                )
             )
         if _FAIL_FAST_ON_TIMEOUT:
             outputs = await _gather_request_outputs(tasks, request_func_inputs, pbar=pbar)
