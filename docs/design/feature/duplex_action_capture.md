@@ -161,7 +161,9 @@ The funnel that terminates a scope owns its seal status: a natural end seals
 `truncated_cancel`, a barge-in or user-speech interruption seals
 `truncated_interruption`, and close or lease expiry seals `truncated_close`.
 The seal happens before the epoch advances, so no path seals a scope twice. A
-scope may seal empty and is kept.
+scope may seal empty and is kept. `STATUS_IN_PROGRESS` is exported beside the
+four seal statuses for a consumer's vocabulary: it names a mid-flight snapshot
+the engine never seals, which a consumer rejects rather than reads.
 
 Validation failure is session-fatal and loud: a payload that fails schema
 validation, a record with reordered steps, or a unit-bearing delivery

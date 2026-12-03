@@ -13,6 +13,8 @@ from vllm_omni.engine.duplex.session.action_ledger import (
 )
 from vllm_omni.protocol.duplex.action_records import (
     ACTION_CAPTURE_WIRE_VERSION,
+    RECORD_STATUSES,
+    STATUS_IN_PROGRESS,
     ActionPayloadError,
     DuplexActionRecordSet,
     build_unit_payload,
@@ -667,3 +669,10 @@ def test_late_listening_step_with_another_seed_is_rejected_once_the_scope_has_on
             stage_id=0,
             input_modality="",
         )
+
+
+def test_in_progress_is_exported_beside_the_seal_statuses() -> None:
+    """Consumers pin their status vocabulary to this module: the engine seals only the four."""
+    assert STATUS_IN_PROGRESS == "in_progress"
+    assert STATUS_IN_PROGRESS not in RECORD_STATUSES
+    assert RECORD_STATUSES == {"completed", "truncated_close", "truncated_interruption", "truncated_cancel"}

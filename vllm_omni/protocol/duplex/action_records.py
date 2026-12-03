@@ -36,6 +36,9 @@ STATUS_TRUNCATED_CANCEL = "truncated_cancel"
 RECORD_STATUSES = frozenset(
     {STATUS_COMPLETED, STATUS_TRUNCATED_CLOSE, STATUS_TRUNCATED_INTERRUPTION, STATUS_TRUNCATED_CANCEL}
 )
+# Reserved for a mid-flight snapshot of a still-open scope, which the engine
+# does not seal; consumers reject the status instead of reading the set.
+STATUS_IN_PROGRESS = "in_progress"
 
 # ---- Input origins ----
 
@@ -504,6 +507,7 @@ __all__ = [
     "ORIGIN_ENGINE",
     "RECORD_STATUSES",
     "STATUS_COMPLETED",
+    "STATUS_IN_PROGRESS",
     "STATUS_TRUNCATED_CANCEL",
     "STATUS_TRUNCATED_CLOSE",
     "STATUS_TRUNCATED_INTERRUPTION",
