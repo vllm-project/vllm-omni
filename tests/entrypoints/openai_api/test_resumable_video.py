@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from fastapi import FastAPI, WebSocket
 from starlette.testclient import TestClient
+from starlette.types import Message
 
 from vllm_omni.entrypoints.openai.serving_video_output_stream import OmniStreamingVideoOutputHandler
 from vllm_omni.entrypoints.openai.video.generation.resumable import RESUME_SUBPROTOCOL
@@ -92,8 +93,7 @@ class FakeEngine:
         yield result
 
 
-def build_client(**options):
-    engine = FakeEngine(**options)
+def build_app(engine):
     handler = OmniStreamingVideoOutputHandler(engine_client=engine, model_name="hy-nomas")
     app = FastAPI()
 
@@ -101,7 +101,12 @@ def build_client(**options):
     async def stream(websocket: WebSocket):
         await handler.handle_session(websocket)
 
-    return TestClient(app), engine
+    return app
+
+
+def build_client(**options):
+    engine = FakeEngine(**options)
+    return TestClient(build_app(engine)), engine
 
 
 def connect(client):
@@ -135,6 +140,62 @@ def pause(websocket):
 
 async def wait_for_worker_close(engine):
     await asyncio.wait_for(engine.closed.wait(), timeout=4)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["session.next", "session.finish"])
+async def test_disconnect_cancels_inflight_generation_before_worker_close(command):
+    tick_started = asyncio.Event()
+    release_tick = asyncio.Event()
+    lifecycle = []
+
+    class BlockedEngine(FakeEngine):
+        async def generate(self, prompt, *, request_id, **kwargs):
+            tick_started.set()
+            try:
+                await release_tick.wait()
+            except asyncio.CancelledError:
+                lifecycle.append("abort")
+                raise
+            async for result in super().generate(prompt, request_id=request_id, **kwargs):
+                yield result
+
+        async def collective_rpc(self, method, **kwargs):
+            lifecycle.append(method)
+            return await super().collective_rpc(method, **kwargs)
+
+    engine = BlockedEngine()
+    inbox: asyncio.Queue[Message] = asyncio.Queue()
+    outbox: asyncio.Queue[Message] = asyncio.Queue()
+    scope = {
+        "type": "websocket",
+        "scheme": "ws",
+        "path": "/v1/realtime/video",
+        "query_string": b"",
+        "headers": [],
+        "subprotocols": [RESUME_SUBPROTOCOL],
+    }
+    task = asyncio.create_task(build_app(engine)(scope, inbox.get, outbox.put))
+    try:
+        inbox.put_nowait({"type": "websocket.connect"})
+        inbox.put_nowait({"type": "websocket.receive", "text": '{"type":"session.start","prompt":"garden"}'})
+        assert (await asyncio.wait_for(outbox.get(), timeout=3))["subprotocol"] == RESUME_SUBPROTOCOL
+        assert json.loads((await asyncio.wait_for(outbox.get(), timeout=3))["text"])["type"] == "video.start"
+        inbox.put_nowait({"type": "websocket.receive", "text": json.dumps({"type": command})})
+        await asyncio.wait_for(tick_started.wait(), timeout=3)
+        inbox.put_nowait({"type": "websocket.disconnect", "code": 1001})
+        done, _ = await asyncio.wait({task}, timeout=3)
+        assert task in done
+        task.result()
+        reserve, abort, *closes = lifecycle
+        assert (reserve, abort) == ("reserve_ar_diffusion_session", "abort")
+        assert closes and set(closes) == {"close_ar_diffusion_session"}
+        assert outbox.empty()
+    finally:
+        release_tick.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def test_pause_reconnect_preserves_controls_and_media_timeline():

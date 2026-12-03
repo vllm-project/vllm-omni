@@ -274,6 +274,10 @@ class VideoResumeRegistry:
 
 async def receive_resume_message(websocket: WebSocket, *, timeout: float, max_size: int) -> dict[str, Any]:
     packet = await asyncio.wait_for(websocket.receive(), timeout=timeout)
+    return _parse_resume_message(packet, max_size=max_size)
+
+
+def _parse_resume_message(packet: dict[str, Any], *, max_size: int) -> dict[str, Any]:
     if packet["type"] == "websocket.disconnect":
         raise WebSocketDisconnect(packet.get("code", 1000))
     text = packet.get("text")
@@ -297,12 +301,26 @@ async def run_resumable_video(
     timeout: float,
     max_command_size: int,
 ) -> None:
+    packets: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1)
     detached = False
-    try:
+
+    async def receive_packets() -> None:
+        while True:
+            packet = await websocket.receive()
+            if packet["type"] == "websocket.disconnect":
+                raise WebSocketDisconnect(packet.get("code", 1000))
+            try:
+                packets.put_nowait(packet)
+            except asyncio.QueueFull as exc:
+                raise ValueError("Wait for the current video reply before sending another command.") from exc
+
+    async def run_commands() -> None:
+        nonlocal detached
         await asyncio.wait_for(state.start(websocket, resumed=resumed), timeout)
         while True:
+            packet = await asyncio.wait_for(packets.get(), timeout)
             try:
-                message = await receive_resume_message(websocket, timeout=timeout, max_size=max_command_size)
+                message = _parse_resume_message(packet, max_size=max_command_size)
             except ValueError as exc:
                 await state.send(websocket, "error", code="invalid_command", message=str(exc))
                 continue
@@ -332,17 +350,15 @@ async def run_resumable_video(
                     continue
                 detached = True
                 try:
-                    await asyncio.wait_for(
-                        state.send(
+                    with anyio.fail_after(timeout):
+                        await state.send(
                             websocket,
                             "session.paused",
                             resume_token=token,
                             expires_in=registry.ttl_seconds,
                             frame_start=state.frame_end,
                             generation_chunk_index=state.session.chunk_index,
-                        ),
-                        timeout,
-                    )
+                        )
                 except BaseException:
                     with anyio.CancelScope(shield=True):
                         await registry.discard(token)
@@ -350,7 +366,17 @@ async def run_resumable_video(
                 return
             else:
                 await state.send(websocket, "error", code="invalid_command", message="Unrecognized session command.")
+
+    reader = asyncio.create_task(receive_packets())
+    commands = asyncio.create_task(run_commands())
+    try:
+        done, _ = await asyncio.wait({reader, commands}, return_when=asyncio.FIRST_COMPLETED)
+        await (commands if commands in done else reader)
     finally:
-        if not detached:
-            with anyio.CancelScope(shield=True):
+        with anyio.CancelScope(shield=True):
+            for task in (reader, commands):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(reader, commands, return_exceptions=True)
+            if not detached:
                 await registry.close_active(state)
