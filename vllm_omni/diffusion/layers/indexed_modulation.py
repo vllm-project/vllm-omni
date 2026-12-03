@@ -14,6 +14,15 @@ from vllm_omni.platforms import current_omni_platform
 # Ascend CANN limits the launch coreDim to uint16.
 _MAX_1D_GRID_SIZE = 65535
 _GATE_BLOCK_N = 2048
+# MindIE-SD eagle_indexed_gate_norm_modulate currently registers A2 (910B) and A5 (950), not A3 (910_93).
+_EAGLE_INDEXED_GATE_SUPPORTED_SOC_PREFIXES = ("ascend910b", "ascend950")
+
+
+def _supports_eagle_indexed_gate_norm_modulate(device: torch.device) -> bool:
+    if not current_omni_platform.is_npu():
+        return False
+    device_name = current_omni_platform.get_device_name(device.index or 0).lower()
+    return device_name.startswith(_EAGLE_INDEXED_GATE_SUPPORTED_SOC_PREFIXES)
 
 
 def _iter_row_chunks(rows: int):
@@ -371,7 +380,7 @@ def _indexed_gate_rms_norm_scale_shift_impl(
             input_dtype
         )
         return residual_out, modulated_out
-    if current_omni_platform.is_npu():
+    if _supports_eagle_indexed_gate_norm_modulate(residual.device):
         try:
             from mindiesd.fused_ops import eagle_indexed_gate_norm_modulate
         except ImportError:
