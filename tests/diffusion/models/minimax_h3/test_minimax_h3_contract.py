@@ -1865,57 +1865,65 @@ def test_packed_attention_rejects_backends_without_multi_doc_capability(backend_
         )
 
 
-def test_rainfusion_packed_padding_stays_mask_free_on_unaligned_lengths():
-    """Regression for the #5543 follow-up crash fixed in #7235.
-
-    MiniMax-H3 pads every packed request to a multiple of 64 rows, so any
-    non-64-aligned length reaches this path with used < packed_total. Before
-    RAINFUSION_ATTN advertised supports_prefix_kv_slicing, the model built a
-    padding mask here that _assert_metadata_compatible then rejected at the
-    first sparse layer. This drives the real backend class (not a fake flag)
-    through the packed path; both the sparse dispatch and the dense fallback
-    share this metadata construction and neither ever reads attn_mask.
-    """
+@pytest.mark.parametrize(("is_npu", "reference_rows"), [(True, 0), (True, 2), (False, 0)])
+def test_rainfusion_packed_padding_stays_mask_free_on_unaligned_lengths(monkeypatch, is_npu, reference_rows):
+    """Sparse attention and dense fallback share the valid lengths, including compact reference K/V."""
     from vllm_omni.diffusion.attention.backends.rainfusion_attn import (
         RainFusionAttentionBackend,
     )
-    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import (
-        MiniMaxH3Attention,
-    )
+    from vllm_omni.platforms import current_omni_platform
 
-    class FakeAttention(torch.nn.Module):
-        attn_backend = RainFusionAttentionBackend
-
-        def __init__(self):
-            super().__init__()
-            self.metadata = None
-
-        def effective_attention(self):
-            return self, self.attn_backend, None
-
-        def forward(self, query, key, value, metadata):
-            self.metadata = metadata
-            return query
-
-    attention = object.__new__(MiniMaxH3Attention)
-    torch.nn.Module.__init__(attention)
-    attention.attention = FakeAttention()
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: is_npu)
+    attention = _scheduled_packed_attention(RainFusionAttentionBackend, RainFusionAttentionBackend)
     q = torch.randn(8, 2, 4)
-
     attention._run_packed_attention(
         q,
         q,
         q,
-        # One request: 5 valid rows padded to the 8-row alignment boundary.
         cu_seqlens=torch.tensor([0, 5, 8], dtype=torch.int32),
         max_seqlen=5,
         packed_total=8,
+        reference_kv_state=SimpleNamespace(global_reference_rows=reference_rows) if reference_rows else None,
+        reference_kv_layer_index=0,
+        reference_kv_compact=bool(reference_rows),
     )
 
     metadata = attention.attention.metadata
-    assert metadata is not None
     assert metadata.attn_mask is None
-    assert metadata.extra["valid_kv_length"] == 5
+    assert metadata.extra["valid_kv_length"] == 5 + reference_rows
+    if is_npu:
+        padding = metadata.packed_padding
+        assert (padding.q_length, padding.kv_length) == (5, 5 + reference_rows)
+    else:
+        assert metadata.packed_padding is None
+
+
+def test_reference_isolation_runs_quantized_fallback_for_each_dense_call(monkeypatch):
+    from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
+    from vllm_omni.diffusion.attention.backends.rainfusion_attn import RainFusionAttentionBackend
+    from vllm_omni.diffusion.attention.layer import Attention
+    from vllm_omni.diffusion.models.minimax_h3.reference_isolation import MiniMaxH3ReferenceIsolation
+
+    impl = RainFusionAttentionBackend.get_impl_cls()(
+        num_heads=2,
+        head_size=4,
+        softmax_scale=0.5,
+        qkv_layout="BSND",
+        backend_kwargs={"fallback_quant": {"precision": "fp8"}},
+    )
+    layer = SimpleNamespace(qkv_layout="BSND", attn_backend=RainFusionAttentionBackend, attention=impl)
+    quant_attention = Mock(side_effect=lambda q, k, v, **kwargs: q)
+    monkeypatch.setitem(sys.modules, "mindiesd", SimpleNamespace(quant_attention=quant_attention))
+    q = torch.randn(1, 8, 2, 4)
+    state = MiniMaxH3ReferenceIsolation(
+        torch.tensor([1, 3]), sequence_rows=8, used_rows=5, condition_timestep=0, device=q.device
+    )
+    dense_forward = Attention._reference_isolation_dense_forward(layer)
+    state.attend(q, q, q, AttentionMetadata(), compact=False, dense_forward=dense_forward)
+    assert [(args[0].shape[1], args[1].shape[1], kw["precision"]) for args, kw in quant_attention.call_args_list] == [
+        (2, 2, "fp8"),
+        (3, 5, "fp8"),
+    ]
 
 
 def test_sage_packed_padding_publishes_valid_kv_length_instead_of_a_mask():
