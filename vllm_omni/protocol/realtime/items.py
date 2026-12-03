@@ -79,7 +79,7 @@ def validate_realtime_video_frames(video_frames: object, max_slice_nums: object)
     return None
 
 
-def validate_realtime_image_data_url(url: object) -> str | None:
+def validate_realtime_image_data_url(url: object, max_pixels: int = MAX_IMAGE_PIXELS) -> str | None:
     """Admit an ``input_image`` data URL only if it really decodes.
 
     The header check ``validate_realtime_video_frames`` performs is enough for
@@ -108,10 +108,12 @@ def validate_realtime_image_data_url(url: object) -> str | None:
             if image.format not in {"JPEG", "PNG"}:
                 return "input_image must be a JPEG or PNG image"
             width, height = image.size
-            if width * height > MAX_IMAGE_PIXELS:
-                return f"input_image exceeds {MAX_IMAGE_PIXELS // 1_000_000} megapixels"
+            if max_pixels > 0 and width * height > max_pixels:
+                return f"input_image exceeds the configured limit of {max_pixels} pixels"
             # Structure alone does not survive the prompt build; the pixels do.
             image.load()
+    except Image.DecompressionBombError:
+        return "input_image exceeds the decoder pixel limit"
     except Exception:
         return "input_image is not a decodable JPEG or PNG image"
     return None

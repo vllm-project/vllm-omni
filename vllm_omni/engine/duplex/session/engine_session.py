@@ -1867,10 +1867,12 @@ class DuplexEngineSession:
             derived.append(derived_item_id)
 
     def delete_history_item(self, item_id: str) -> bool:
-        deleted = self._delete_one_history_item(item_id)
-        for derived_item_id in self._conversation.derived_item_ids.pop(item_id, []):
-            deleted = self._delete_one_history_item(derived_item_id) or deleted
-        return deleted
+        return bool(self.delete_history_items(item_id))
+
+    def delete_history_items(self, item_id: str) -> list[str]:
+        """Remove the item and its derived items, returning the IDs actually removed."""
+        item_ids = [item_id, *self._conversation.derived_item_ids.pop(item_id, [])]
+        return [key for key in item_ids if self._delete_one_history_item(key)]
 
     def _delete_one_history_item(self, item_id: str) -> bool:
         response_id = item_id.removeprefix("item_") if item_id.startswith("item_") else None

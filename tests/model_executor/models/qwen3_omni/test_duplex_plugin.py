@@ -1690,6 +1690,11 @@ async def test_a_rejected_item_is_withdrawn_from_the_client_that_was_already_tol
         assert [e["type"] for e in wire if e["type"] == "error"], "the ninth image is still refused"
         deleted = [e for e in wire if e["type"] == "conversation.item.deleted"]
         assert [e["item_id"] for e in deleted] == ["overflow"], "an acked item must not linger as retrievable"
+        acknowledged = next(
+            i for i, event in enumerate(wire)
+            if event["type"] == "conversation.item.created" and event["item"]["id"] == "overflow"
+        )
+        assert acknowledged < wire.index(deleted[0])
         assert "overflow" not in h.runner.out.projector.conversation_items
     finally:
         await h.manager.shutdown()
@@ -1723,7 +1728,12 @@ async def test_deleting_a_spoken_item_also_deletes_the_images_it_was_split_into(
         await h.run(translate_realtime_command({"type": "conversation.item.create", "item": mixed("mixed_1")}))
         assert _stored_image_urls(h), "the picture is stored under a derived id"
 
+        retrieve = translate_realtime_command({"type": "conversation.item.retrieve", "item_id": "mixed_1_image"})
+        before = [event.to_realtime() for event in await h.run(retrieve)]
+        assert any(event["type"] == "conversation.item.retrieved" for event in before)
         await h.run(DeleteItem(item_id="mixed_1"))
+        after = [event.to_realtime() for event in await h.run(retrieve)]
+        assert any(event["type"] == "error" and event["error"]["code"] == "item_not_found" for event in after)
 
         assert _stored_image_urls(h) == [], "deleting the item the client named must take its images"
     finally:

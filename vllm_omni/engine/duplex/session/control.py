@@ -21,6 +21,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
 
+from vllm import envs
 from vllm.logger import init_logger
 
 from vllm_omni.engine.duplex.commands import CancelFunctionCall
@@ -234,15 +235,20 @@ class SessionControl:
         if turn_event == "conversation.item.delete":
             payload = event.get("payload")
             item_id = payload.get("item_id") if isinstance(payload, dict) else None
-            deleted = session.delete_history_item(item_id) if isinstance(item_id, str) else False
-            self._out.emit(
-                {
-                    "type": "conversation.item.deleted",
-                    "session_id": session.session_id,
-                    "item_id": item_id,
-                    "deleted": deleted,
-                }
-            )
+            removed = session.delete_history_items(item_id) if isinstance(item_id, str) else []
+            if item_id not in removed:
+                removed_events = [item_id, *removed]
+            else:
+                removed_events = removed
+            for key in removed_events:
+                self._out.emit(
+                    {
+                        "type": "conversation.item.deleted",
+                        "session_id": session.session_id,
+                        "item_id": key,
+                        "deleted": key in removed,
+                    }
+                )
             return
         if turn_event == "conversation.item.truncate":
             if not self.check_audio_truncate_support(event_id=realtime_event_id):
@@ -556,7 +562,9 @@ class SessionControl:
             for part in images:
                 url = part.get("image_url")
                 # Decoding is the point, so it does not run on the shared loop.
-                error = await self._ctx.services.offload(validate_realtime_image_data_url, url)
+                error = await self._ctx.services.offload(
+                    validate_realtime_image_data_url, url, envs.VLLM_MAX_IMAGE_PIXELS
+                )
                 if error:
                     self._reject_created_item(client_item_id, "invalid_image", error)
                     return
