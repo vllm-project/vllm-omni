@@ -1330,10 +1330,14 @@ class DuplexSessionRunner:
             previous_user_items = session.unanswered_user_items()
             control = resolve_create_item(projector, command)
             self._emit_events(control.events)
+            item_id = str(command.item["id"])
+            acknowledged = item_id in projector.conversation_items
             for payload in control.payloads:
                 await self._run_internal_payload(payload)
+                if acknowledged and item_id not in projector.conversation_items:
+                    return
             if session.unanswered_user_items() > previous_user_items:
-                self.memory.note_user_item(command.payload(), str(command.item["id"]))
+                self.memory.note_user_item(command.payload(), item_id)
         elif isinstance(command, DeleteItem):
             deleted_user_source = bool(session.user_source_ids_for_items((command.item_id,)))
             control = resolve_delete_item(projector, command)

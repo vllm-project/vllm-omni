@@ -1672,8 +1672,9 @@ async def test_a_truncated_image_is_refused_instead_of_poisoning_every_later_tur
         await h.manager.shutdown()
 
 
+@pytest.mark.parametrize("with_audio", [False, True])
 @pytest.mark.asyncio
-async def test_a_rejected_item_is_withdrawn_from_the_client_that_was_already_told_about_it():
+async def test_a_rejected_item_is_withdrawn_from_the_client_that_was_already_told_about_it(with_audio):
     """The acks are emitted before this validation, so a refusal has to undo them."""
     from vllm_omni.engine.duplex.commands import CreateItem
     from vllm_omni.engine.duplex.realtime_commands import translate_realtime_command
@@ -1682,12 +1683,16 @@ async def test_a_rejected_item_is_withdrawn_from_the_client_that_was_already_tol
     try:
         for i in range(8):
             await h.run(CreateItem(item=image_item(f"camera_{i}")))
-        events = await h.run(
-            translate_realtime_command({"type": "conversation.item.create", "item": image_item("overflow")})
-        )
+        item = image_item("overflow")
+        if with_audio:
+            item["content"].append(
+                {"type": "input_audio", "audio": pcm16_base64(), "format": "pcm16", "sample_rate_hz": 16000}
+            )
+        events = await h.run(translate_realtime_command({"type": "conversation.item.create", "item": item}))
 
         wire = [e.to_realtime() for e in events]
         assert [e["type"] for e in wire if e["type"] == "error"], "the ninth image is still refused"
+        assert all(event["type"] != "input_audio_buffer.committed" for event in wire)
         deleted = [e for e in wire if e["type"] == "conversation.item.deleted"]
         assert [e["item_id"] for e in deleted] == ["overflow"], "an acked item must not linger as retrievable"
         acknowledged = next(
