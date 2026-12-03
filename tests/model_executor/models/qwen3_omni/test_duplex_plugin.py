@@ -1691,7 +1691,8 @@ async def test_a_rejected_item_is_withdrawn_from_the_client_that_was_already_tol
         deleted = [e for e in wire if e["type"] == "conversation.item.deleted"]
         assert [e["item_id"] for e in deleted] == ["overflow"], "an acked item must not linger as retrievable"
         acknowledged = next(
-            i for i, event in enumerate(wire)
+            i
+            for i, event in enumerate(wire)
             if event["type"] == "conversation.item.created" and event["item"]["id"] == "overflow"
         )
         assert acknowledged < wire.index(deleted[0])
