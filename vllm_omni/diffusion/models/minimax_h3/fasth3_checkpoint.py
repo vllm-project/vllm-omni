@@ -144,13 +144,16 @@ class FastH3CheckpointSpec:
             "base_schedule": list(FASTH3_V2_BASE_SCHEDULE.base_schedule),
         }
 
-    def resolve_native_vaes(self, model_root: Path) -> Path:
+    def resolve_native_vaes(self, model_root: Path, *, load_vaes: bool = True) -> Path:
         """Reuse the frozen base VAEs with Omni's native tiled/parallel runtime.
 
         Only VAE components are fetched; the student and text encoder come
         directly from the FastVideo release. Honor an explicit provenance pin;
         public V2 exports without that file use the adapter's compatibility pin.
+        A worker that loads neither VAE skips this fetch altogether.
         """
+        if not load_vaes:
+            return model_root
         revision = FASTH3_V2_NATIVE_VAE_REVISION
         provenance_path = model_root / "provenance.json"
         if provenance_path.exists():
@@ -281,10 +284,16 @@ class FastH3OmniCheckpointSpec(FastH3CheckpointSpec):
             "base_schedule": [0.999 * (1 - i / 32) for i in range(0, 33, 4)],
         }
 
-    def resolve_base_components(self, *, load_text_encoder: bool) -> Path:
-        patterns = ["Ref2VA/video_vae/**", "Ref2VA/audio_vae/**"]
+    def resolve_base_components(self, *, load_text_encoder: bool, load_vaes: bool = True) -> Path:
+        patterns: list[str] = []
+        if load_vaes:
+            patterns += ["Ref2VA/video_vae/**", "Ref2VA/audio_vae/**"]
         if load_text_encoder:
             patterns += ["Ref2VA/text_encoder/**", "Ref2VA/tokenizer/**", "Ref2VA/processor/**"]
+        if not patterns:
+            # A text-only worker with the encoder bundled in the release needs
+            # no base fetch; the returned path is not read by any VAE factory.
+            return Path(FASTH3_BASE_MODEL)
         return (
             Path(
                 download_weights_from_hf_specific(
@@ -298,8 +307,8 @@ class FastH3OmniCheckpointSpec(FastH3CheckpointSpec):
             / "Ref2VA"
         )
 
-    def resolve_native_vaes(self, model_root: Path) -> Path:
-        return self.resolve_base_components(load_text_encoder=False)
+    def resolve_native_vaes(self, model_root: Path, *, load_vaes: bool = True) -> Path:
+        return self.resolve_base_components(load_text_encoder=False, load_vaes=load_vaes)
 
     def check_request(self, sampling: OmniDiffusionSamplingParams, *, step_execution: bool = False) -> None:
         super().check_request(sampling, step_execution=step_execution)

@@ -1409,10 +1409,14 @@ class MiniMaxH3Pipeline(
             release = self._fasth3_checkpoint.release_metadata()
             if isinstance(self._fasth3_checkpoint, FastH3OmniCheckpointSpec):
                 vae_model_path = self._fasth3_checkpoint.resolve_base_components(
-                    load_text_encoder=self.load_text_encoder and not (model_root / "text_encoder/config.json").is_file()
+                    load_text_encoder=self.load_text_encoder
+                    and not (model_root / "text_encoder/config.json").is_file(),
+                    load_vaes=self.load_vae_decoder or file_backed,
                 )
             else:
-                vae_model_path = self._fasth3_checkpoint.resolve_native_vaes(model_root)
+                vae_model_path = self._fasth3_checkpoint.resolve_native_vaes(
+                    model_root, load_vaes=self.load_vae_decoder or file_backed
+                )
         else:
             model_path = model_root / ("Ref2VA" if self.partition == "ref2va" else "FL2VA")
             model_index = json.loads((model_path / "model_index.json").read_text(encoding="utf-8"))
