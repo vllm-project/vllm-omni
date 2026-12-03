@@ -118,6 +118,39 @@ async def test_processed_input_reports_thinker_only_unit_outcome(token_ids: list
 
 
 @pytest.mark.asyncio
+async def test_processed_listen_after_length_capped_unit_uses_its_own_tokens() -> None:
+    h = await open_harness(plugin=_thinker_only_plugin(), stage_count=1)
+    try:
+        await h.run(append_audio(samples=16001))
+        committed = find(await h.run(commands.Commit()), "input_audio_buffer.committed")
+        request_id = h.stage0_request_id()
+        prior_tokens = [SPEAK, A, B, TURN_EOS]
+        prior = _stage0(request_id, prior_tokens, "嗯，好的", stop=True)
+        prior.outputs[0].finish_reason = "length"
+        prior.outputs[0].stop_reason = None
+        h.deliver(prior, stage_id=0, segment_finished=True, segment_token_ids=[TURN_EOS])
+        listen = _stage0(request_id, [LISTEN], "", stop=True)
+        listen.outputs[0].cumulative_token_ids = [*prior_tokens, LISTEN]
+        h.deliver(
+            listen,
+            stage_id=0,
+            segment_finished=True,
+            segment_token_ids=[LISTEN],
+            segment_output_metadata={
+                "meta.duplex_input_item_id_utf8": torch.tensor(list(committed.item_id.encode()), dtype=torch.uint8)
+            },
+        )
+        events = await h.settle()
+        assert find(events, "response.done").status == "failed"
+        assert find(events, "response.listen").details["model_listen"] is True
+        processed = find(events, "duplex.input.processed").to_realtime()["event"]
+        assert processed["item_id"] == committed.item_id
+        assert processed["model_listen"] is True
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
 async def test_turn_runs_from_listen_to_response_done() -> None:
     h = await open_harness(plugin=_thinker_only_plugin(), stage_count=1)
     try:
