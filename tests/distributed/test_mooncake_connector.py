@@ -23,8 +23,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     KVConnectorTransferResults,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.connector import MooncakeStoreConnector
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.connector import MooncakeStoreConnector
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
     BlobBlockHashes,
     LoadSpec,
     MooncakeLookupResult,
@@ -32,9 +32,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
     ReqMeta,
     TailKeyBoundary,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.metrics import MooncakeStoreConnectorStats
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.scheduler import MooncakeStoreScheduler
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.worker import (
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import MooncakeStoreConnectorStats
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import MooncakeStoreScheduler
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
     KVCacheStoreSendingThread,
     LookupKeyClient,
     MooncakeStoreWorker,
@@ -42,8 +42,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.worker import (
 from vllm.multimodal.parse import AudioProcessorItems, MultiModalDataItems
 from vllm.renderers.base import BaseRenderer
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-from vllm.v1.kv_cache_interface import CrossAttentionSpec, FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+
+# Upstream #61452 retired the spec classes and the flat KVCacheGroupSpec:
+# ordinary full attention is the pin's AttentionSpec allocated by
+# FullAttentionManager; the vendored SlidingWindowSpec stands in for the
+# retired CrossAttentionSpec in the rejection case (any non-plain
+# AttentionSpec subclass is rejected by the connector's startup guard).
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
@@ -60,6 +66,8 @@ from vllm_omni.distributed.kv_transfer.mooncake.connector import (
     cache_namespace,
 )
 from vllm_omni.distributed.kv_transfer.mooncake.thinker_captures import RequestHS, encode_hs, hs_key
+from vllm_omni.v1_compat.kv_cache_spec_registry import register_all_kvcache_specs
+from vllm_omni.v1_compat.kv_specs import SlidingWindowSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -967,6 +975,11 @@ def test_native_save_job_retirement_preserves_only_normal_finish(connector, reas
         )
     )
     connector.get_transfer_results(set())
+    # The pin moved preempted-ledger invalidation out of
+    # _close_ended_store_requests into wait_for_save; run both halves of the
+    # worker's per-step sequence the connector relies on.
+    for req_id in connector.meta.preempted_req_ids:
+        send.delete_finished_stored_request(req_id)
     worker._close_ended_store_requests(connector.native_retired, connector.meta)
     assert send.is_live_store_job(job) == (reason == "finished")
     if reason == "finished":
@@ -979,6 +992,24 @@ def test_native_save_job_retirement_preserves_only_normal_finish(connector, reas
     assert send.take_completed_saves() == {17: 1}
 
 
+def _full_attention_group(layer: str, spec: AttentionSpec) -> KVCacheGroup:
+    """A pin-shaped group the mooncake connector's startup guard accepts.
+
+    Upstream #61452 carries the allocation policy on the group: an ordinary
+    full-attention layer is the pin's ``AttentionSpec`` allocated by
+    ``FullAttentionManager``. The group takes the layer config's inner
+    ``ManagerConfig`` (with ``manager_cls``/``params``), not the
+    ``KVCacheLayerConfig`` wrapper itself.
+    """
+    layer_config = FullAttentionManager.layer_config(spec)
+    return KVCacheGroup(
+        dict.fromkeys([layer], layer_config.spec),
+        layer_config.manager_config,
+        layer_config.spec.block_size,
+        layer_config.spec.dcp_sharded,
+    )
+
+
 @pytest.fixture
 def supported_config(monkeypatch):
     monkeypatch.setattr(
@@ -989,9 +1020,12 @@ def supported_config(monkeypatch):
             kv_connector="OmniMooncakeStoreConnector", kv_load_failure_policy="recompute", kv_role="kv_both"
         )
     )
-    spec = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=3, dtype=torch.float32)
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=3, dtype=torch.float32)
     return config, KVCacheConfig(
-        num_blocks=16, kv_cache_tensors=[], kv_cache_groups=[KVCacheGroupSpec(["layer"], spec)], kv_cache_layout="LBHNC"
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[_full_attention_group("layer", spec)],
+        kv_cache_layout="LBHNC",
     )
 
 
@@ -1066,8 +1100,9 @@ def test_non_cuda_platform_fails_at_startup(supported_config, monkeypatch):
     [
         [],
         [
-            KVCacheGroupSpec(
-                ["layer"], CrossAttentionSpec(block_size=4, num_kv_heads=1, head_size=3, dtype=torch.float32)
+            _full_attention_group(
+                "layer",
+                SlidingWindowSpec(block_size=4, num_kv_heads=1, head_size=3, dtype=torch.float32, sliding_window=8),
             )
         ],
     ],
@@ -1204,7 +1239,7 @@ def test_online_connector_reset_is_rejected(connector):
 def namespace_for(monkeypatch, config, *, version="5.19.0", revision="pinned-model-revision"):
     monkeypatch.setattr(transformers.configuration_utils, "__version__", version)
     settings = MooncakeConfig(config_file="unused.json", namespace="qwen-test", model_revision=revision)
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=4, head_size=128, dtype=torch.bfloat16)
+    spec = AttentionSpec(block_size=16, num_kv_heads=4, head_size=128, dtype=torch.bfloat16)
     return cache_namespace(settings, config, config.talker_config.accept_hidden_layer, torch.bfloat16, spec, "LBHNC")
 
 
@@ -1233,7 +1268,7 @@ BLOCK16_KV_CONFIG = KVCacheConfig(
     kv_cache_tensors=[],
     kv_cache_layout="LBHNC",
     kv_cache_groups=[
-        KVCacheGroupSpec(["layer"], FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16))
+        _full_attention_group("layer", AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16))
     ],
 )
 
@@ -1262,7 +1297,7 @@ def lookup_scheduler(vllm_config, kv_cache_config):
     scheduler.lookup_async = options.get("lookup_async", False)
     scheduler.load_async = options.get("load_async", True)
     scheduler.enable_partial_hash_hits = False
-    scheduler._block_size = kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
+    scheduler._block_size = next(iter(kv_cache_config.kv_cache_groups[0].kv_cache_specs.values())).block_size
     scheduler._hash_block_size = scheduler._block_size
     scheduler.client = LookupKeyClient(vllm_config)
     scheduler.load_specs = {}

@@ -272,9 +272,18 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "pi0": PI0_PIPELINE,
     "pi05": PI05_PIPELINE,
     "qwen2_5_omni": QWEN2_5_OMNI_PIPELINE,
+    # Upstream (eff4de9be3) unwraps thinker-nested checkpoints in `get_config`
+    # (`_THINKER_MODEL_TYPES`), so the same Qwen2.5-Omni checkpoint now infers
+    # model_type `qwen2_5_omni_thinker` with architectures
+    # Qwen2_5OmniThinkerForConditionalGeneration. Alias the full pipeline under
+    # the new inferred type; explicit deploy configs naming `qwen2_5_omni`
+    # keep resolving exactly as before.
+    "qwen2_5_omni_thinker": QWEN2_5_OMNI_PIPELINE,
     "qwen2_5_omni_thinker_only": QWEN2_5_OMNI_THINKER_ONLY_PIPELINE,
     "qwen3_omni_moe": resolve_qwen3_omni_pipeline,
     "qwen3_omni_moe_resumable": QWEN3_OMNI_RESUMABLE_PIPELINE,
+    # Same upstream thinker unwrap applies to Qwen3-Omni-MoE checkpoints.
+    "qwen3_omni_moe_thinker": resolve_qwen3_omni_pipeline,
     "qwen3_omni_moe_thinker_only": QWEN3_OMNI_THINKER_ONLY_PIPELINE,
     "qwen3_tts": QWEN3_TTS_PIPELINE,
     "qwen3_tts_fused": QWEN3_TTS_FUSED_PIPELINE,

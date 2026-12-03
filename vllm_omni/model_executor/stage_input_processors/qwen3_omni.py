@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 import torch
-from transformers import PretrainedConfig
+from transformers import AutoConfig, PretrainedConfig
 from vllm.inputs import TextPrompt
 
 from vllm_omni.data_entry_keys import (
@@ -72,7 +72,23 @@ def _get_hf_config(transfer_manager: Any) -> PretrainedConfig:
         mc = transfer_manager._get_model_config()
     else:
         mc = getattr(transfer_manager, "config", None)
-    return mc.hf_config
+    hf_config = mc.hf_config
+    # Post-eff4de9be3, upstream get_config unwraps _THINKER_MODEL_TYPES
+    # checkpoints, so this receives the bare thinker config, which carries
+    # neither talker_config nor the top-level token ids the Talker handoff
+    # reads below. Reload the checkpoint's top-level config — the same
+    # reload OmniStageConfig.draw_hf_text_config performs — and read the
+    # talker fields from there; on failure keep the loaded config.
+    if not hasattr(hf_config, "talker_config"):
+        name_or_path = getattr(hf_config, "name_or_path", None)
+        if name_or_path:
+            try:
+                top_config = AutoConfig.from_pretrained(name_or_path)
+            except Exception as e:
+                logger.debug(f"Failed to reload top-level config from {name_or_path}: {e}")
+            else:
+                return top_config
+    return hf_config
 
 
 def _get_accept_hidden_layer_index(transfer_manager: Any) -> int:

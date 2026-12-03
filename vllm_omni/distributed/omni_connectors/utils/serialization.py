@@ -10,6 +10,7 @@ import numpy as np
 import torch
 from msgspec import msgpack
 from PIL import Image
+from vllm.logprobs import Logprob
 from vllm.outputs import CompletionOutput, RequestOutput
 
 # Type markers for custom serialization
@@ -22,6 +23,9 @@ _REQUEST_OUTPUT_KEYS = frozenset({"request_id", "prompt", "prompt_token_ids", "o
 
 # Keys that identify a CompletionOutput dict (for reconstruction)
 _COMPLETION_OUTPUT_KEYS = frozenset({"index", "text", "token_ids", "finish_reason"})
+
+# Init fields of the upstream CompletionOutput dataclass (manual decode).
+_COMPLETION_OUTPUT_FIELDS = frozenset(f.name for f in fields(CompletionOutput) if f.init)
 
 # Keys that identify an OmniRequestOutput dict (for reconstruction)
 # OmniRequestOutput has 'final_output_type' which is unique, or can be identified by
@@ -308,9 +312,23 @@ class OmniMsgpackDecoder:
         return Image.fromarray(arr, mode=mode)
 
     def _decode_completion_output(self, obj: dict[str, Any]) -> CompletionOutput:
-        """Decode dict to CompletionOutput using msgspec.convert."""
+        """Decode dict to CompletionOutput.
+
+        msgspec.convert can no longer target CompletionOutput directly:
+        upstream #60542 widened the logprobs annotations to
+        ``FlatLogprobs | list[dict[int, Logprob]]`` and msgspec rejects unions
+        of two custom types at schema time (regardless of the value). The
+        list shape is still msgspec-supported standalone, so it is decoded
+        separately and the dataclass is constructed manually, mirroring
+        ``_decode_request_output``.
+        """
         mm_output = obj.pop("multimodal_output", None)
-        co = msgspec.convert(obj, CompletionOutput)
+        logprobs = obj.pop("logprobs", None)
+        known = {k: v for k, v in obj.items() if k in _COMPLETION_OUTPUT_FIELDS}
+        # logprobs was popped for separate decoding, but it is a required
+        # __init__ argument (even when the value is None), so always set it.
+        known["logprobs"] = None if logprobs is None else msgspec.convert(logprobs, list[dict[int, Logprob]])
+        co = CompletionOutput(**known)
         if mm_output is not None:
             setattr(co, "multimodal_output", mm_output)
         return co

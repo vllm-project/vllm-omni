@@ -61,6 +61,7 @@ from vllm_omni.benchmarks.data_modules.mixed_omni_dataset import (
 )
 from vllm_omni.benchmarks.data_modules.omniinteract_dataset import (
     DEFAULT_OMNIINTERACT_REPO,
+    OmniInteractCase,
     OmniInteractDataset,
     OmniInteractEvaluationOptions,
     OmniInteractPreparedInput,
@@ -70,10 +71,11 @@ from vllm_omni.benchmarks.data_modules.omniinteract_dataset import (
 from vllm_omni.benchmarks.data_modules.random_multi_modal_dataset import OmniRandomMultiModalDataset
 from vllm_omni.benchmarks.data_modules.seed_tts_dataset import (
     SEED_TTS_DEFAULT_OMNI_SYSTEM_PROMPT,
-    SeedTTSDataset,
     SeedTTSDesignDataset,
+    SeedTTSDataset,
     SeedTTSSampleRequest,
     SeedTTSTextDataset,
+    SeedTTSTurn,
 )
 from vllm_omni.benchmarks.data_modules.sound_effect_dataset import SoundEffectDataset
 from vllm_omni.benchmarks.data_modules.ttsd_dataset import TTSDDataset
@@ -1142,6 +1144,32 @@ class AudioStreamDetails(TypedDict):
     chunk_arrival_times_s: list[float]
     chunk_sizes_bytes: list[int]
     response_end_s: float | None
+
+
+@dataclass
+class MixRequestFuncInput(RequestFuncInput):
+    """Request input carrying vLLM-Omni per-request metadata.
+
+    Upstream made ``RequestFuncInput`` a ``slots=True`` dataclass, so the
+    ``_attach_*`` helpers' out-of-field attributes need a non-slots carrier —
+    the input-side twin of ``MixRequestFuncOutput``. ``video_sample`` and
+    ``measured`` stay deliberately undeclared: tests branch on
+    ``hasattr(request, "video_sample")`` and only ``bind_realtime_video`` /
+    ``make_realtime_video_warmup`` set them.
+    """
+
+    omni_chat_messages: list[dict[str, Any]] | None = None
+    mm_position: Literal["first", "last"] | None = None
+    seed_tts_row: bool = False
+    seed_tts_system_prompt: str | None = None
+    seed_tts_speech_extra: dict[str, Any] | None = None
+    seed_tts_turns: tuple[SeedTTSTurn, ...] = ()
+    seed_tts_utterance_id: str | None = None
+    seed_tts_input_audio: str | None = None
+    omniinteract_case: OmniInteractCase | None = None
+    omniinteract_options: OmniInteractSessionOptions | None = None
+    omniinteract_prepared_input: OmniInteractPreparedInput | None = None
+    duplex_eval_sample: OmniDuplexEvalSampleRequest | None = None
 
 
 @dataclass
@@ -4064,7 +4092,7 @@ async def benchmark(
         or isinstance(test_mm_content, dict)
         or (isinstance(test_mm_content, list) and all(isinstance(item, dict) for item in test_mm_content))
     ), "multi_modal_data must be a dict or list[dict]"
-    test_input = RequestFuncInput(
+    test_input = MixRequestFuncInput(
         model=model_id,
         model_name=model_name,
         prompt=test_prompt,
@@ -4274,7 +4302,7 @@ async def benchmark(
             req_lora_module = next(lora_iter)
             req_model_id, req_model_name = req_lora_module, req_lora_module
 
-        request_func_input = RequestFuncInput(
+        request_func_input = MixRequestFuncInput(
             model=req_model_id,
             model_name=req_model_name,
             prompt=prompt,

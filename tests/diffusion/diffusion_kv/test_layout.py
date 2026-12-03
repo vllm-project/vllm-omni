@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import CacheConfig
-from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_omni.diffusion.diffusion_kv.layout import (
@@ -20,6 +19,7 @@ from vllm_omni.diffusion.diffusion_kv.layout import (
     get_connector_required_kv_cache_layout,
     resolve_diffusion_kv_cache_layout,
 )
+from vllm_omni.v1_compat.kv_specs import FullAttentionSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 

@@ -13,7 +13,6 @@ import numpy as np
 import pytest
 import torch
 from torch import nn
-from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from tests.helpers.kv_layout import layout_for_backend
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionImpl
@@ -32,6 +31,7 @@ from vllm_omni.diffusion.forward_context import (
     set_forward_context,
     set_forward_context_denoise_step_idx,
 )
+from vllm_omni.v1_compat.kv_specs import FullAttentionSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 

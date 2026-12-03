@@ -4,7 +4,6 @@
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import SlidingWindowSpec
 from vllm.v1.worker.gpu.block_table import BlockTables
 
 from tests.helpers.device import DEVICE_TYPE
@@ -13,6 +12,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import (
     duplex_window_geometry,
     duplex_window_spec,
 )
+from vllm_omni.v1_compat.kv_specs import SlidingWindowSpec
 
 pytestmark = pytest.mark.core_model
 

@@ -8,13 +8,13 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.platforms.interface import DeviceCapability
-from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 import vllm_omni.diffusion.diffusion_kv.initialization as initialization
 import vllm_omni.diffusion.vllm_config as diffusion_vllm_config
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.sched.request_scheduler import RequestScheduler
 from vllm_omni.quantization import build_quant_config
+from vllm_omni.v1_compat.kv_specs import FullAttentionSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 

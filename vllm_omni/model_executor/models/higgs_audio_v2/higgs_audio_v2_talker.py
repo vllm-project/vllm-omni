@@ -66,7 +66,7 @@ from vllm_omni.worker_v2.omni_sampler import OmniSampler, OmniSamplingOutput, St
 from vllm_omni.worker_v2.warmup import is_warmup_request
 
 if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
+    from vllm_omni.v1_compat.sampling import SamplingMetadata
 
 __all__ = [
     "HiggsAudioV2DecoderLayer",
@@ -1315,7 +1315,7 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
         """
         sampler = getattr(self, "_stock_sampler", None)
         if sampler is None:
-            from vllm.v1.sample.sampler import Sampler
+            from vllm_omni.v1_compat.sampling import Sampler
 
             sampler = Sampler()
             self._stock_sampler = sampler

@@ -6,7 +6,8 @@ from collections.abc import Callable
 import torch
 from torch import nn
 from vllm.config import VllmConfig
-from vllm.model_executor.models.qwen2 import Qwen2Model
+
+from vllm_omni.model_executor.models.qwen2_native import Qwen2Model
 
 
 class VLLMQwen2Encoder(torch.nn.Module):

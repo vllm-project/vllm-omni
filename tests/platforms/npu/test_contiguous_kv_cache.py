@@ -12,13 +12,14 @@ pytest.importorskip("vllm_ascend")
 
 import vllm.v1.worker.gpu.spec_decode.speculator  # noqa: F401 -- Populate the module referenced by Ascend V2.
 import vllm_ascend.ops  # noqa: F401 -- Register Ascend operations before importing runners.
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, KVCacheTensor
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 from vllm_ascend.attention import utils
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.worker.v2 import attn_utils
 
 from tests.helpers.mark import hardware_marks
 from vllm_omni.platforms.npu.platform import apply_contiguous_kv_patch
+from vllm_omni.v1_compat.kv_specs import FullAttentionSpec, KVCacheGroupSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
 

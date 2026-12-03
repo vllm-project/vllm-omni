@@ -40,7 +40,7 @@ from vllm_omni.worker.sampling_utils import get_tts_local_seed
 from vllm_omni.worker_v2.first_audio_sender import supports_in_process_first_audio
 
 if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
+    from vllm_omni.v1_compat.sampling import SamplingMetadata
 
 logger = init_logger(__name__)
 

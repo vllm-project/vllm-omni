@@ -16,12 +16,11 @@ import pybase64 as base64
 import pytest
 import websockets
 from aiohttp import web
-from vllm.benchmarks.lib.endpoint_request_func import RequestFuncInput
-
 from tests.helpers.assertions import assert_duplex_artifact_publication
 from vllm_omni.benchmarks.duplex import omni_duplex_eval_runner as runner
 from vllm_omni.benchmarks.duplex import omni_duplex_eval_serving as adapter
 from vllm_omni.benchmarks.metrics.metrics import _build_stage_metrics_from_outputs
+from vllm_omni.benchmarks.patch.patch import MixRequestFuncInput
 from vllm_omni.benchmarks.patch import patch
 from vllm_omni.clients import duplex as duplex_client
 from vllm_omni.clients import realtime as realtime_client
@@ -81,7 +80,7 @@ def _samples(tmp_path):
 
 
 def _request(sample, *, measured=True):
-    request = RequestFuncInput(
+    request = MixRequestFuncInput(
         model="mock",
         model_name="served-model",
         prompt="",

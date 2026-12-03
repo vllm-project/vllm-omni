@@ -36,7 +36,7 @@ def _line_index(lines: list[str], prefix: str) -> int:
 
 
 def test_rocm_base_tracks_cuda_release() -> None:
-    # Every platform defaults to the matching published release image.
+    # CUDA and ROCm use matching published bases when an RC image is unavailable.
     assert _docker_arg(CUDA_CI_DOCKERFILE, "VLLM_BASE_IMAGE") == "vllm/vllm-openai"
     assert "@sha256:" in _docker_arg(CUDA_CI_DOCKERFILE, "VLLM_BASE_TAG")
     assert len(_docker_arg(CUDA_CI_DOCKERFILE, "VLLM_PRECOMPILED_WHEEL_COMMIT")) == 40
@@ -68,8 +68,13 @@ def test_rocm_restores_the_rocm_mooncake_build_at_the_dev_pin() -> None:
     assert dockerfile.count("--force-reinstall --no-deps") >= 2
 
 
-def test_rocm_defaults_to_the_published_runtime() -> None:
-    assert _docker_arg(ROCM_DOCKERFILE, "USE_NIGHTLY_BUILD") == "0"
+def test_rocm_rebuilds_the_same_vllm_revision_as_cuda_by_default() -> None:
+    assert _docker_arg(ROCM_DOCKERFILE, "USE_NIGHTLY_BUILD") == "1"
+    assert (
+        _docker_arg(ROCM_DOCKERFILE, "VLLM_VERSION_OR_COMMIT_HASH")
+        == _docker_arg(CUDA_CI_DOCKERFILE, "VLLM_PRECOMPILED_WHEEL_COMMIT")
+        == _docker_arg(CUDA_RELEASE_DOCKERFILE, "VLLM_PRECOMPILED_WHEEL_COMMIT")
+    )
 
 
 def test_amd_build_uses_registry_cache() -> None:

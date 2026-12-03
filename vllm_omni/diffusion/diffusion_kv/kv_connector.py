@@ -303,6 +303,11 @@ def install_mooncake_cfg_fanout(connector: KVConnectorBase_V1) -> None:
     if worker is None or worker.is_kv_consumer or getattr(worker, "_omni_cfg_fanout_installed", False):
         return
     build_transfer_params = worker._build_transfer_params
+    # SendBlockMeta is a slots dataclass at this pin, so the per-ticket row
+    # marker can no longer ride on it. Keep it in a side dict keyed by the
+    # transfer id and prune entries whose ticket upstream no longer tracks
+    # (completion or expiry), matching the lifecycle the attribute had.
+    marked_rows: dict[str, int] = {}
 
     async def build_with_fanout(ready_reqs, agent_meta, local_regions, remote_regions):
         # commit_kv_load registers all rows before build_connector_meta. Thus
@@ -313,7 +318,7 @@ def install_mooncake_cfg_fanout(connector: KVConnectorBase_V1) -> None:
         tickets = {send_meta.transfer_id: send_meta for _, send_meta in ready_reqs}
         for transfer_id, send_meta in tickets.items():
             rows = rows_per_ticket[transfer_id]
-            previous = getattr(send_meta, "_omni_cfg_rows", None)
+            previous = marked_rows.get(transfer_id)
             if rows < 1 or (previous is not None and previous != rows):
                 # Use the upstream transfer-error path: it decrements sending
                 # without incrementing sent, so a malformed rank cannot free
@@ -322,10 +327,12 @@ def install_mooncake_cfg_fanout(connector: KVConnectorBase_V1) -> None:
         # No await between checking and updating: all handlers run on the
         # sender loop. The marker belongs to the ticket, not to a request-global
         # variable; it disappears with the upstream ticket on completion/expiry.
+        for transfer_id in [tid for tid in marked_rows if tid not in worker.reqs_need_send and tid not in tickets]:
+            del marked_rows[transfer_id]
         for transfer_id, send_meta in tickets.items():
-            if getattr(send_meta, "_omni_cfg_rows", None) is None:
+            if transfer_id not in marked_rows:
                 send_meta.need_send *= rows_per_ticket[transfer_id]
-                send_meta._omni_cfg_rows = rows_per_ticket[transfer_id]
+                marked_rows[transfer_id] = rows_per_ticket[transfer_id]
         return await build_transfer_params(ready_reqs, agent_meta, local_regions, remote_regions)
 
     worker._build_transfer_params = build_with_fanout  # type: ignore[method-assign]
@@ -371,8 +378,8 @@ def commit_kv_load(
             transfer_tokens = request.kv_transfer_params["num_transfer_tokens"]
         prefix_blocks = KVCacheBlocks(
             tuple(
-                group[: (transfer_tokens + spec.kv_cache_spec.block_size - 1) // spec.kv_cache_spec.block_size]
-                for group, spec in zip(blocks.blocks, manager.kv_cache_config.kv_cache_groups, strict=True)
+                group[: (transfer_tokens + kv_cache_group.block_size - 1) // kv_cache_group.block_size]
+                for group, kv_cache_group in zip(blocks.blocks, manager.kv_cache_config.kv_cache_groups, strict=True)
             )
         )
         allocations.append((request, prefix_blocks, num_tokens))

@@ -9,7 +9,8 @@ Stage 2: Code2Wav — RVQ codes → audio waveform
 
 from dataclasses import replace
 
-from transformers import Qwen3OmniMoeConfig
+from transformers import AutoConfig, Qwen3OmniMoeConfig, Qwen3OmniMoeThinkerConfig
+from vllm.logger import init_logger
 
 from vllm_omni.config.endpoint_policy import EndpointRestriction, OmniServingCapability
 from vllm_omni.config.stage_config import (
@@ -20,6 +21,8 @@ from vllm_omni.config.stage_config import (
 )
 
 _PROC = "vllm_omni.model_executor.stage_input_processors.qwen3_omni"
+
+logger = init_logger(__name__)
 
 QWEN3_OMNI_PIPELINE = PipelineConfig(
     model_type="qwen3_omni_moe",
@@ -126,16 +129,32 @@ QWEN3_OMNI_THINKER_ONLY_PIPELINE = PipelineConfig(
 )
 
 
-@pipeline_cfg_resolver(config_type=Qwen3OmniMoeConfig)
+@pipeline_cfg_resolver(config_type=(Qwen3OmniMoeConfig, Qwen3OmniMoeThinkerConfig))
 def resolve_qwen3_omni_pipeline(
-    hf_config: Qwen3OmniMoeConfig,
+    hf_config: Qwen3OmniMoeConfig | Qwen3OmniMoeThinkerConfig,
 ) -> PipelineConfig:
     """Select the right pipeline variant based on the HF config, since some variants,
     e.g., Qwen3-Omni-30B-A3B-Captioner, are thinker only.
 
     By default, we load the full pipeline, as this is the common case.
     """
+    if isinstance(hf_config, Qwen3OmniMoeThinkerConfig):
+        # Post-eff4de9be3, upstream get_config unwraps _THINKER_MODEL_TYPES
+        # checkpoints, so this resolver receives the bare thinker config,
+        # which carries neither enable_audio_output nor talker_config.
+        # Reload the top-level checkpoint config — the same reload
+        # OmniStageConfig.draw_hf_text_config performs — to read the variant
+        # signal; on failure keep the documented full-pipeline default.
+        name_or_path = getattr(hf_config, "name_or_path", None)
+        top_config = None
+        if name_or_path:
+            try:
+                top_config = AutoConfig.from_pretrained(name_or_path)
+            except Exception as e:
+                logger.debug(f"Failed to reload top-level config from {name_or_path}: {e}")
+        if top_config is not None:
+            hf_config = top_config
     # If we have a config and it explicitly disabled audio input, load thinker only
-    if not hf_config.enable_audio_output:
+    if not getattr(hf_config, "enable_audio_output", True):
         return QWEN3_OMNI_THINKER_ONLY_PIPELINE
     return QWEN3_OMNI_PIPELINE

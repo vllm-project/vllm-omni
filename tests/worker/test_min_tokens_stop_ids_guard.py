@@ -118,6 +118,16 @@ def test_guard_handles_multiple_requests():
     assert int((out == -float("inf")).sum()) == 2
 
 
+def test_guard_noops_when_v1_masking_retired():
+    """On pins without the V1 masking implementation the sanitizer no-ops
+    instead of raising; the live guard there is
+    ``sanitize_sampling_params_min_tokens_stop_ids``."""
+    from types import SimpleNamespace
+
+    procs = SimpleNamespace(non_argmax_invariant=[])
+    sanitize_min_tokens_stop_ids(procs, TALKER_VOCAB)
+
+
 def test_sampling_params_guard_filters_only_unreachable_min_tokens_ids():
     params = SamplingParams(min_tokens=2, stop_token_ids=[CODEC_EOS])
     params.update_from_generation_config({}, TEXT_EOS)

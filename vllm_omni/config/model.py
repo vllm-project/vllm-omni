@@ -12,7 +12,6 @@ from vllm.config.utils import CompileFactors, config
 from vllm.logger import init_logger
 from vllm.transformers_utils.config import (
     get_hf_text_config,
-    thinker_uses_mrope,
 )
 from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
@@ -219,10 +218,19 @@ class OmniModelConfig(ModelConfig):
             # talker_config/thinker_config/etc
             stage_config = getattr(self.hf_config, self.hf_config_name, None)
             if stage_config is None:
-                # Check the named sub-config's text_config directly.
-                # Handles mrope resolution of stage-specific cls
-                # (e.g., talker runs as a standalone cls)
-                return thinker_uses_mrope(self.hf_config)
+                # The config itself is the stage: either a standalone stage
+                # cls (e.g. talker), or a _THINKER_MODEL_TYPES checkpoint
+                # (qwen2_5_omni / qwen3_omni_moe / qwen3_asr) whose upstream
+                # get_config unwrap hands every stage the bare thinker
+                # config, which carries neither the named stage sub-config
+                # nor a self-nested thinker_config. Resolving only
+                # thinker_uses_mrope() there flips mrope stages (thinker,
+                # talker) to rope_state=None and 1-D positions, which the
+                # pin's IR RoPE rejects for mrope-section models. The base
+                # uses_mrope() covers the stage's own text_config section —
+                # the same config the stage rope is built from — and still
+                # includes the nested-thinker fallback for wrapped configs.
+                return super().uses_mrope
         return super().uses_mrope
 
     @property
@@ -267,12 +275,35 @@ class OmniModelConfig(ModelConfig):
             stage_config = getattr(self.hf_config, self.hf_config_name)
             return stage_config.get_text_config()
         except AttributeError:
-            # Fallback: if the attribute doesn't exist, use the default get_hf_text_config
-            logger.warning(
-                f"Config attribute '{self.hf_config_name}' not found in hf_config, "
-                "falling back to default get_hf_text_config"
-            )
-            return get_hf_text_config(self.hf_config)
+            pass
+        # Post-eff4de9be3, upstream get_config unwraps _THINKER_MODEL_TYPES
+        # checkpoints (qwen2_5_omni / qwen3_omni_moe / qwen3_asr), so every
+        # stage receives the bare thinker config, which no longer carries the
+        # named stage sub-config. The stage's true text config (vocab size,
+        # hidden size, num heads differ per stage) still lives in the
+        # checkpoint's top-level config: reload it and draw the text config
+        # from the named stage, exactly like the omni model wrappers reload
+        # the same top-level config for module construction.
+        name_or_path = getattr(self.hf_config, "name_or_path", None)
+        if name_or_path:
+            from transformers import AutoConfig
+
+            try:
+                top_config = AutoConfig.from_pretrained(
+                    name_or_path,
+                    trust_remote_code=bool(self.trust_remote_code),
+                )
+            except Exception as e:
+                logger.debug(f"Failed to reload top-level config from {name_or_path}: {e}")
+            else:
+                stage_config = getattr(top_config, self.hf_config_name, None)
+                if stage_config is not None:
+                    return stage_config.get_text_config()
+        logger.warning(
+            f"Config attribute '{self.hf_config_name}' not found in hf_config, "
+            "falling back to default get_hf_text_config"
+        )
+        return get_hf_text_config(self.hf_config)
 
     def _validate_startup_task_type(self) -> None:
         """Validate startup-only task selectors owned by an AR model."""

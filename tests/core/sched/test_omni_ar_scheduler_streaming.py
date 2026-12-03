@@ -86,6 +86,18 @@ def _make_scheduler(*, stage_id: int = 0, session_mode: str = "turn") -> OmniARS
     # default); the super()._update_request_as_session call at the pinned
     # target truncates session.block_hashes with it.
     sched.hash_block_size = 16
+    # The pinned Scheduler.__init__ derives num_sampled_tokens_per_step from
+    # the runner type (0 only for pooling / diffusion); an AR stage-0 session
+    # samples one token per step and the session-update path reads it directly.
+    sched.num_sampled_tokens_per_step = 1
+    # The pinned Scheduler.__init__ wires the encoder-cache connector (None
+    # unless EC is configured); the inherited add_request path reads it.
+    sched.ec_connector = None
+    # Upstream _update_request_as_session reads max_model_len (and appends to
+    # dropped_streaming_updates on overflow) unguarded; tests that exercise
+    # overflow semantics override max_model_len after _make_scheduler.
+    sched.max_model_len = 512
+    sched.dropped_streaming_updates = []
     sched.chunk_transfer_adapter = None
     # vLLM 0.34 Scheduler state reached via the inherited upstream requeue /
     # cleanup paths; __new__ bypasses the __init__ that creates them.
@@ -341,6 +353,9 @@ def _run_resumable_segment_stop(
     model_runner_output.sampled_token_ids = [[42]]
     model_runner_output.logprobs = None
     model_runner_output.prompt_logprobs_dict = {}
+    # The pin added this field to ModelRunnerOutput; a spec'd mock must carry
+    # the real default or .get() returns a child mock instead of None.
+    model_runner_output.prompt_token_id_logprobs_dict = {}
     model_runner_output.pooler_output = None
     model_runner_output.num_nans_in_logits = None
     model_runner_output.kv_connector_output = None
@@ -522,6 +537,9 @@ def test_running_decode_step_without_inter_stage_payload_does_not_raise(
     model_runner_output.sampled_token_ids = [new_token_ids]
     model_runner_output.logprobs = None
     model_runner_output.prompt_logprobs_dict = {}
+    # The pin added this field to ModelRunnerOutput; a spec'd mock must carry
+    # the real default or .get() returns a child mock instead of None.
+    model_runner_output.prompt_token_id_logprobs_dict = {}
     model_runner_output.pooler_output = None
     model_runner_output.num_nans_in_logits = None
     model_runner_output.kv_connector_output = None
@@ -622,6 +640,9 @@ def test_stale_async_frame_is_dropped_before_output_processing() -> None:
     model_runner_output.sampled_token_ids = [[42]]
     model_runner_output.logprobs = None
     model_runner_output.prompt_logprobs_dict = {}
+    # The pin added this field to ModelRunnerOutput; a spec'd mock must carry
+    # the real default or .get() returns a child mock instead of None.
+    model_runner_output.prompt_token_id_logprobs_dict = {}
     model_runner_output.pooler_output = None
     model_runner_output.multimodal_outputs = None
     model_runner_output.inter_stage_outputs = [{"hidden": object()}]
@@ -699,6 +720,9 @@ def test_legacy_stale_async_marker_bypasses_real_placeholder_accounting() -> Non
     model_runner_output.sampled_token_ids = [[42]]
     model_runner_output.logprobs = None
     model_runner_output.prompt_logprobs_dict = {}
+    # The pin added this field to ModelRunnerOutput; a spec'd mock must carry
+    # the real default or .get() returns a child mock instead of None.
+    model_runner_output.prompt_token_id_logprobs_dict = {}
     model_runner_output.pooler_output = None
     model_runner_output.multimodal_outputs = None
     model_runner_output.inter_stage_outputs = None

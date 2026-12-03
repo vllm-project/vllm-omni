@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 import torch.nn as nn
+from transformers import AutoConfig
 from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
     Qwen3OmniMoeCode2WavConfig,
     Qwen3OmniMoeConfig,
@@ -79,7 +80,7 @@ from vllm_omni.utils.device_copy import to_device_nonblocking
 from vllm_omni.worker.sampling_utils import get_tts_local_seed
 
 if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
+    from vllm_omni.v1_compat.sampling import SamplingMetadata
 
 # Voice used when a request names no speaker. Matches the reference
 # ``Qwen3OmniMoeForConditionalGeneration.generate(speaker="Ethan")``; the
@@ -255,6 +256,19 @@ class Qwen3OmniMoeForConditionalGeneration(
         self.has_postprocess = False
         self.use_async_omni_output = False
         config: Qwen3OmniMoeConfig = vllm_config.model_config.hf_config
+        if not hasattr(config, "thinker_config"):
+            # Upstream (eff4de9be3) unwraps thinker-nested checkpoints inside
+            # ``get_config`` (``_THINKER_MODEL_TYPES``), so every omni stage of
+            # Qwen3-Omni-MoE receives the bare thinker config. The omni
+            # thinker+talker+code2wav stage wrappers still need the top-level
+            # wrapper config for the talker and code2wav sub-configs, so reload
+            # it from the checkpoint source (HF cache).
+            name_or_path = getattr(config, "name_or_path", None)
+            if name_or_path:
+                config = AutoConfig.from_pretrained(
+                    name_or_path,
+                    trust_remote_code=bool(vllm_config.model_config.trust_remote_code),
+                )
         multimodal_config = vllm_config.model_config.multimodal_config
 
         # Keep vllm_config for later submodule init
@@ -639,7 +653,7 @@ class Qwen3OmniMoeForConditionalGeneration(
     @cached_property
     def sampler(self):
         """Get sampler from active model."""
-        from vllm.v1.sample.sampler import Sampler
+        from vllm_omni.v1_compat.sampling import Sampler
 
         if hasattr(self.model, "sampler"):
             return self.model.sampler

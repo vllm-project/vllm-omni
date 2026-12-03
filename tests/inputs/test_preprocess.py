@@ -381,7 +381,10 @@ def test_build_omni_renderer_resolves_like_upstream(monkeypatch):
     )
     monkeypatch.setattr(preprocess_mod, "tokenizer_args_from_config", lambda mc: ("fake-mode", None))
     load_cls = Mock(return_value=_CtorRenderer)
-    monkeypatch.setattr(preprocess_mod.RENDERER_REGISTRY, "load_renderer_cls", load_cls)
+    # Upstream #67297 made RendererRegistry a slots=True dataclass, so its
+    # instances reject attribute writes; patch the module global the builder
+    # reads instead of the registry instance.
+    monkeypatch.setattr(preprocess_mod, "RENDERER_REGISTRY", Mock(load_renderer_cls=load_cls))
     built = build_omni_renderer(config)
     load_cls.assert_called_once_with("fake-mode")
     assert isinstance(built, OmniRenderer) and isinstance(built, _CtorRenderer)

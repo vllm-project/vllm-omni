@@ -1056,9 +1056,13 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 spec_decoding_stats = self.make_spec_decoding_stats(
                     spec_decoding_stats,
                     num_draft_tokens=num_draft_tokens,
-                    num_accepted_tokens=num_accepted,
-                    num_invalid_spec_tokens=scheduler_output.num_invalid_spec_tokens,
-                    request_id=req_id,
+                    num_accepted_tokens=max(num_accepted, 0),
+                    # Upstream (eff4de9be3) renamed the retired
+                    # ``num_invalid_spec_tokens`` kwarg to ``num_verified_tokens``
+                    # and no longer takes ``request_id``. The omni runner does not
+                    # report per-request verified counts, so mirror upstream's own
+                    # out-of-tree-runner fallback: verified == scheduled drafts.
+                    num_verified_tokens=num_draft_tokens,
                 )
 
             # Free encoder inputs only after the step has actually executed.
@@ -1310,11 +1314,16 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         return engine_core_outputs
 
-    def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> None:
+    def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> bool:
         """
         Override: Just replace the existing session with the next streaming update.
 
         Do not expend prompt id using update.
+
+        The replacement re-enters admission, so the update always reports
+        applied per the pinned upstream ``_update_request_as_session`` bool
+        contract (``_handle_stopped_request`` parks the session otherwise).
         """
         set_request_perf_chunk(session, perf_chunk_from_buffer(getattr(update, "model_intermediate_buffer", None)))
         self._replace_streaming_session(session, update)
+        return True

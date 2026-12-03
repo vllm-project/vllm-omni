@@ -889,6 +889,9 @@ def test_async_output_slices_request_payloads_with_graph_padding(
     batch.num_scheduled_tokens = np.array(lengths)
     batch.num_reqs = len(lengths)
     batch.num_tokens_after_padding = padded_total
+    # Real InputBatch field (upstream default: zeros); the async output slices
+    # it into _num_computed_tokens_np on non-async-chunk paths.
+    batch.num_computed_tokens_np = np.zeros(len(lengths), dtype=np.int32)
     output = _async_output(
         req_ids=[f"req-{i}" for i in range(len(lengths))],
         sampler_output=SamplerOutput(
@@ -936,6 +939,7 @@ def test_gepard_sparse_audio_routes_by_request_id_without_hidden_fallback(monkey
     batch.num_scheduled_tokens = np.array([1, 1])
     batch.num_reqs = 2
     batch.num_tokens_after_padding = 2
+    batch.num_computed_tokens_np = np.zeros(2, dtype=np.int32)
 
     output = _async_output(
         req_ids=["req-a", "req-b"],
@@ -1017,6 +1021,7 @@ def test_async_output_drops_rejected_draft_rows(monkeypatch, mocker, async_chunk
     batch.num_scheduled_tokens = np.array([4, 4])
     batch.num_reqs = 2
     batch.num_tokens_after_padding = 8
+    batch.num_computed_tokens_np = np.zeros(2, dtype=np.int32)
     output = _async_output(
         req_ids=["req-0", "req-1"],
         sampler_output=SamplerOutput(
@@ -1057,6 +1062,7 @@ def test_rejected_rows_trim_latent_and_ledger_together_and_spare_prefill(monkeyp
     batch.num_scheduled_tokens = np.array([3, 4])
     batch.num_reqs = 2
     batch.num_tokens_after_padding = 8
+    batch.num_computed_tokens_np = np.zeros(2, dtype=np.int32)
     output = _async_output(
         req_ids=["prefill", "verify"],
         sampler_output=SamplerOutput(

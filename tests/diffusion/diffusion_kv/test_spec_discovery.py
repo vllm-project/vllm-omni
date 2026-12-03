@@ -9,15 +9,16 @@ import pytest
 import torch
 from torch import nn
 from vllm.config import CacheConfig, KVTransferConfig, VllmConfig
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 import vllm_omni.diffusion.worker.diffusion_worker as diffusion_worker_module
 from tests.helpers.kv_layout import build_kv_cache_tensor, layout_for_backend
-from vllm_omni.diffusion.attention.layer import Attention
+from vllm_omni.diffusion.attention.layer import Attention, DiffusionFullAttentionSpec
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+from vllm_omni.v1_compat.kv_specs import KVCacheGroupSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -78,7 +79,9 @@ def test_runner_discovers_native_spec_from_loaded_attention() -> None:
 
     assert set(specs) == {"image_attention"}
     spec = specs["image_attention"]
-    assert isinstance(spec, FullAttentionSpec)
+    # Upstream #61452 retired FullAttentionSpec; an opted-in diffusion layer
+    # resolves the omni-local full-attention geometry instead.
+    assert isinstance(spec, DiffusionFullAttentionSpec)
     assert spec.block_size == 4
     assert spec.num_kv_heads == 2
     assert spec.head_size == 8

@@ -854,7 +854,7 @@ class BailingMoeV2ForCausalLM(nn.Module, CustomProcessMixin):
         logits: torch.Tensor,
         sampling_metadata,
     ) -> SamplerOutput | None:
-        from vllm.v1.sample.sampler import Sampler
+        from vllm_omni.v1_compat.sampling import Sampler
 
         self.sampler = Sampler()
         next_tokens = self.sampler(logits, sampling_metadata)

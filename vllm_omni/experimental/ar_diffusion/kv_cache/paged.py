@@ -23,8 +23,9 @@ from dataclasses import dataclass
 
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-from vllm.v1.kv_cache_interface import SlidingWindowSpec
-from vllm.v1.kv_cache_spec_registry import register_kv_cache_spec
+
+from vllm_omni.v1_compat.kv_cache_spec_registry import register_kv_cache_spec
+from vllm_omni.v1_compat.kv_specs import SlidingWindowSpec
 
 # ── Slot mapping ────────────────────────────────────────────────────────────
 
@@ -216,6 +217,20 @@ class ChunkWindowManager(SlidingWindowManager):
     ``self.sliding_window`` is set by the base ``__init__``; the chunk fields are
     read from ``self.kv_cache_spec`` (a :class:`ChunkWindowSpec`).
     """
+
+    def __init__(self, kv_cache_group, **kwargs) -> None:
+        # Upstream #61452 moved the spec off the group into a per-layer dict;
+        # the chunk-window policy stays uniform per group, so recover the
+        # single spec the flat shape (and this subclass) reads.
+        super().__init__(kv_cache_group, **kwargs)
+        specs = getattr(kv_cache_group, "kv_cache_specs", None) or {}
+        flat = getattr(kv_cache_group, "kv_cache_spec", None)
+        self.kv_cache_spec = flat if flat is not None else next(iter(specs.values()))
+        # The pin's SlidingWindowManager stopped materializing
+        # ``self.sliding_window`` (reach now lives in the manager params);
+        # the chunk-window policy reads the reach directly.
+        if not hasattr(self, "sliding_window"):
+            self.sliding_window = getattr(self.kv_cache_spec, "sliding_window", None)
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         spec = self.kv_cache_spec

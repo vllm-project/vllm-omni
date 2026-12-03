@@ -28,7 +28,7 @@ from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
+    from vllm_omni.v1_compat.sampling import SamplingMetadata
 
 logger = logging.getLogger(__name__)
 
@@ -1025,7 +1025,7 @@ class MiMoAudioToken2WavForConditionalGenerationVLLM(nn.Module):
     ) -> SamplerOutput | None:
         # code2wav stage does not need sampling, but needs to return a valid SamplerOutput to avoid CUDA errors
         # Use Sampler to handle sampling, even though the result will not be used
-        from vllm.v1.sample.sampler import Sampler
+        from vllm_omni.v1_compat.sampling import Sampler
 
         if logits is None or logits.numel() == 0:
             return None

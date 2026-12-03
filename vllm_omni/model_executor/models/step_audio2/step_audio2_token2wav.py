@@ -46,7 +46,7 @@ from vllm_omni.model_executor.models.step_audio2.step_audio2_constants import (
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
+    from vllm_omni.v1_compat.sampling import SamplingMetadata
 
 logger = init_logger(__name__)
 
@@ -860,7 +860,7 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
 
     @property
     def sampler(self):
-        from vllm.v1.sample.sampler import Sampler
+        from vllm_omni.v1_compat.sampling import Sampler
 
         return Sampler()
 

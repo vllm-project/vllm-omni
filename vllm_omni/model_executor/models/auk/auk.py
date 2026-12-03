@@ -139,7 +139,7 @@ class AuKForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsPP, Sup
 
     @cached_property
     def sampler(self):
-        from vllm.v1.sample.sampler import Sampler
+        from vllm_omni.v1_compat.sampling import Sampler
 
         if hasattr(self.thinker, "sampler"):
             return self.thinker.sampler

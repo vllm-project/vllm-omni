@@ -9,8 +9,7 @@ KV stack on CPU (block bookkeeping only, no GPU tensors).
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheSpecKind, get_kv_cache_spec_kind
-from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+from vllm.v1.kv_cache_interface import KVCacheSpecKind
 from vllm.v1.request import RequestStatus
 
 from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionKVBranchSpec
@@ -25,6 +24,8 @@ from vllm_omni.experimental.ar_diffusion.kv_cache import (
     compute_num_blocks,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged import chunk_window_skipped_tokens
+from vllm_omni.v1_compat.kv_cache_spec_registry import KVCacheSpecRegistry
+from vllm_omni.v1_compat.kv_specs import get_kv_cache_spec_kind
 
 BLOCK = 16
 
@@ -184,7 +185,7 @@ def test_key_and_value_caches_do_not_share_storage():
         dtype=torch.float32,
         device=torch.device("cpu"),
     )
-    seen = set()
+    seen: set[int] = set()
     for layer, (key_cache, value_cache) in enumerate(kv_pools):
         k_storage = key_cache.untyped_storage().data_ptr()
         v_storage = value_cache.untyped_storage().data_ptr()

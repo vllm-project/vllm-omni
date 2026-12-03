@@ -76,6 +76,12 @@ def _replace_streaming_session(session: Request) -> None:
     # default); the super()._update_request_as_session call at the pinned
     # target truncates session.block_hashes with it.
     sched.hash_block_size = 16
+    # The pinned _update_request_as_session reads num_sampled_tokens_per_step
+    # and max_model_len unguarded (AR: one sampled token per step; the drain
+    # fixture's sessions are far below any overflow).
+    sched.num_sampled_tokens_per_step = 1
+    sched.max_model_len = 512
+    sched.dropped_streaming_updates = []
     sched.chunk_transfer_adapter = None
     sched.kv_holding_waiting = set()
     sched.deferred_waiting = set()
@@ -129,6 +135,9 @@ def _run_step(sched: MagicMock, session: Request, *, num_scheduled: int, token: 
     model_runner_output.sampled_token_ids = [[token]]
     model_runner_output.logprobs = None
     model_runner_output.prompt_logprobs_dict = {}
+    # The pin added this field to ModelRunnerOutput; a spec'd mock must carry
+    # the real default or .get() returns a child mock instead of None.
+    model_runner_output.prompt_token_id_logprobs_dict = {}
     model_runner_output.pooler_output = None
     model_runner_output.num_nans_in_logits = None
     model_runner_output.kv_connector_output = None

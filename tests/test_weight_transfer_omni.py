@@ -252,14 +252,17 @@ def test_custom_pipeline_reload_rebinds_weight_transfer(monkeypatch, has_existin
     if has_existing_engine:
         worker._init_weight_transfer_engine()
         previous = worker.weight_transfer_engine
-        previous._packed_importer = MagicMock()
+        previous._packed_consumer = MagicMock()
     worker.load_model = lambda **kwargs: setattr(worker.model_runner, "pipeline", replacement)
     worker.init_lora_manager = MagicMock()
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
 
+    # The pin's shutdown (eff4de9be3) drops _packed_consumer, so capture the
+    # double before re_init_pipeline; re_init closes it before shutdown.
+    packed_consumer = previous._packed_consumer if has_existing_engine else None
     CustomPipelineWorkerExtension.re_init_pipeline(worker, {"pipeline_class": "test.Pipeline"})
     if has_existing_engine:
-        previous._packed_importer.close.assert_called_once()
+        packed_consumer.close.assert_called_once()
     for value in (1.0, 2.0):
         worker.init_weight_transfer_engine({"packed": True})
         worker.start_weight_update()

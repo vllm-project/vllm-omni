@@ -187,9 +187,13 @@ class StageConfigFactory:
         """
         hf_config = None
         try:
+            # Upstream `get_config` declares `trust_remote_code: bool`; at the
+            # eff4de9be3 pin it does `trust_remote_code |= kwargs.get(...)`,
+            # which TypeErrors on None. The omni resolver threads an optional
+            # flag through, so normalize unspecified (None) to False here.
             return get_config(
                 _materialize_object_storage_configs(model),
-                trust_remote_code=trust_remote_code,
+                trust_remote_code=bool(trust_remote_code),
                 revision=revision,
             )
         except Exception as e:

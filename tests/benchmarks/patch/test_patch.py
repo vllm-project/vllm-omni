@@ -25,6 +25,7 @@ from vllm_omni.benchmarks.data_modules.seed_tts_dataset import (
 from vllm_omni.benchmarks.metrics.metrics import _build_stage_metrics_from_outputs
 from vllm_omni.benchmarks.patch import patch
 from vllm_omni.benchmarks.patch.patch import (
+    MixRequestFuncInput,
     MixRequestFuncOutput,
     _add_combined_video_form_references,
     _add_video_extra_body_to_form,
@@ -51,8 +52,8 @@ from vllm_omni.clients.duplex import DuplexProtocolError, DuplexSessionClosedErr
 pytestmark = [pytest.mark.core_model, pytest.mark.benchmark, pytest.mark.cpu]
 
 
-def _seed_tts_request_func_input() -> RequestFuncInput:
-    return RequestFuncInput(
+def _seed_tts_request_func_input() -> MixRequestFuncInput:
+    return MixRequestFuncInput(
         model="test-model",
         model_name="test-model",
         prompt="target text",
@@ -258,7 +259,7 @@ async def test_seed_tts_realtime_duplex_exports_per_request_metrics(monkeypatch,
         "vllm_omni.benchmarks.patch.patch._RealtimeTTSProbe",
         FakeRealtimeClient,
     )
-    request_input = RequestFuncInput(
+    request_input = MixRequestFuncInput(
         model="openbmb/MiniCPM-o-4_5",
         model_name="openbmb/MiniCPM-o-4_5",
         prompt="hello",

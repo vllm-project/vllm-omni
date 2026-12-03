@@ -13,7 +13,6 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_omni.diffusion.diffusion_kv import model_runner_backend as model_runner_backend_module
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
@@ -25,6 +24,7 @@ from vllm_omni.diffusion.diffusion_kv.metadata import (
 from vllm_omni.diffusion.diffusion_kv.model_runner_backend import DiffusionKVModelRunnerBackend
 from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+from vllm_omni.v1_compat.kv_specs import FullAttentionSpec, KVCacheGroupSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -352,8 +352,8 @@ def _runner(
     config = SimpleNamespace(
         num_blocks=32,
         kv_cache_groups=[
-            SimpleNamespace(layer_names=["layer-0"], kv_cache_spec=_FakeSpec(4)),
-            SimpleNamespace(layer_names=["layer-1"], kv_cache_spec=_FakeSpec(8)),
+            KVCacheGroupSpec(layer_names=["layer-0"], kv_cache_spec=_FakeSpec(4)),
+            KVCacheGroupSpec(layer_names=["layer-1"], kv_cache_spec=_FakeSpec(8)),
         ],
     )
     backend.initialize_kv_cache(config)
@@ -426,8 +426,8 @@ def test_initialize_failure_does_not_publish_partial_cache_state(
     config = SimpleNamespace(
         num_blocks=32,
         kv_cache_groups=[
-            SimpleNamespace(layer_names=["layer-0"], kv_cache_spec=_FakeSpec(4)),
-            SimpleNamespace(layer_names=["layer-1"], kv_cache_spec=_FakeSpec(8)),
+            KVCacheGroupSpec(layer_names=["layer-0"], kv_cache_spec=_FakeSpec(4)),
+            KVCacheGroupSpec(layer_names=["layer-1"], kv_cache_spec=_FakeSpec(8)),
         ],
     )
 

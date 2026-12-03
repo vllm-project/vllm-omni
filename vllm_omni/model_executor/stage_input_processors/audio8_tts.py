@@ -45,7 +45,14 @@ def _request_initial_chunk_frames(request: Any, default: int) -> int:
 
 
 def extract_last_frame(multimodal_output: Mapping[str, Any]) -> torch.Tensor | None:
-    """Return the newest valid frame, if this step produced one."""
+    """Return the newest valid frame, if this step produced one.
+
+    Current-step MTP publishes token-major ``codes.audio`` rows with a
+    ``meta.codec_frame_valid`` flag (post_sample fills the last token row of
+    each request span); the flat ``audio_codes`` / ``audio_code_valid`` keys
+    are the legacy layout. Prefill steps emit an all-zero placeholder frame,
+    which must not be forwarded to the decoder.
+    """
     codes = multimodal_output.get("codes")
     meta = multimodal_output.get("meta")
     if isinstance(codes, Mapping) and "audio" in codes:
@@ -60,6 +67,10 @@ def extract_last_frame(multimodal_output: Mapping[str, Any]) -> torch.Tensor | N
         raise ValueError(f"Invalid audio_codes shape for Audio8 TTS async_chunk: {tuple(audio_codes.shape)}")
 
     frame = audio_codes if audio_codes.ndim == 1 else audio_codes[-1]
+    if frame.numel() == 0:
+        return None
+    # Explicit validity beats the value-dependent heuristic: a real frame of
+    # all-zero codes is still a frame.
     if isinstance(valid, torch.Tensor):
         is_valid = valid.numel() > 0 and bool(valid.reshape(-1)[-1].item())
     elif valid is not None:

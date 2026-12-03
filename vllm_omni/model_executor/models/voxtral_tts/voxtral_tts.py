@@ -35,7 +35,7 @@ from vllm_omni.transformers_utils.repo_utils import hf_api
 from vllm_omni.worker.sampling_utils import get_tts_local_seed
 
 if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
+    from vllm_omni.v1_compat.sampling import SamplingMetadata
 
 logger = init_logger(__name__)
 
@@ -223,7 +223,7 @@ class VoxtralTTSForConditionalGeneration(
     # -------------------- Device utilities --------------------
     @cached_property
     def sampler(self):
-        from vllm.v1.sample.sampler import Sampler
+        from vllm_omni.v1_compat.sampling import Sampler
 
         if hasattr(self.model, "sampler"):
             return self.model.sampler

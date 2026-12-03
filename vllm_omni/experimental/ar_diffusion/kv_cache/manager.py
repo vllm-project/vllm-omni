@@ -23,11 +23,7 @@ from typing import Any, cast
 import torch
 from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.kv_cache_interface import (
-    KVCacheConfig,
-    KVCacheGroupSpec,
-    KVCacheSpec,
-)
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.request import RequestStatus
 
 from vllm_omni.diffusion.diffusion_kv.layout import build_kv_cache_tensor
@@ -48,6 +44,7 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.paged import (
     visible_window_blocks,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import SegmentedStaging
+from vllm_omni.v1_compat.kv_specs import KVCacheGroupSpec
 
 _log = init_logger(__name__)
 

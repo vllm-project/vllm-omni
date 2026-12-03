@@ -38,6 +38,7 @@ from vllm.distributed.weight_transfer.ipc_engine import (
     IPCWeightTransferEngine,
     IPCWeightTransferUpdateInfo,
 )
+from vllm.distributed.weight_transfer.packed_tensor import PackedIpcConsumer
 from vllm.logger import init_logger
 
 from vllm_omni.lora.binding import normalize_target_modules
@@ -245,6 +246,9 @@ class MergedLoRAIPCWeightTransferEngine(IPCWeightTransferEngine):
     _last_abort_was_non_mutating: bool = False
     _update_id: str | None = None
     _skip_next_end_weight_update: bool = False
+    # Upstream assigns this per packed session; the class-level default keeps
+    # cleanup/shutdown safe on instances that never started one.
+    _packed_consumer: PackedIpcConsumer | None = None
 
     def __init__(
         self,
@@ -257,7 +261,7 @@ class MergedLoRAIPCWeightTransferEngine(IPCWeightTransferEngine):
         warn_if_expandable_segments_disabled(device)
 
     def _cleanup_session(self, *, suppress_errors: bool) -> None:
-        """Release staged tensors, packed importer handles, and target overrides.
+        """Release staged tensors, the packed IPC consumer, and target overrides.
 
         When ``suppress_errors`` is True (cleaning up either a failed session
         or a session whose new weights have already committed), cleanup
@@ -269,7 +273,7 @@ class MergedLoRAIPCWeightTransferEngine(IPCWeightTransferEngine):
         if hasattr(self, "_staged"):
             self._staged.tensors.clear()
         for label, step in (
-            ("close packed IPC importer", self._packed_importer.close),
+            ("close packed IPC transfer", self._close_packed_transfer),
             ("reset weight update target", self.reset_weight_update_target),
         ):
             try:
@@ -338,6 +342,12 @@ class MergedLoRAIPCWeightTransferEngine(IPCWeightTransferEngine):
         else:
             self.model = self._staged
             try:
+                # Adapter sessions bypass upstream's start_weight_update, so
+                # the packed consumer it creates would never exist here. The
+                # previous pin built its importer at construction time.
+                if self.packed and self._packed_consumer is None:
+                    gpu_uuid, device_index = self._local_gpu()
+                    self._packed_consumer = PackedIpcConsumer(device_index, gpu_uuid)
                 super().receive_weights(update_info)
             finally:
                 self.reset_weight_update_target()
@@ -369,6 +379,18 @@ class MergedLoRAIPCWeightTransferEngine(IPCWeightTransferEngine):
         self._error = None
         self._cleanup_session(suppress_errors=True)
         return non_mutating
+
+    def _close_packed_transfer(self) -> None:
+        """Close the current packed transfer, mirroring upstream's finish path.
+
+        The importer of the previous pin was created unconditionally and closed
+        explicitly; this pin hands out a consumer per packed session instead.
+        ``_cleanup_session`` is the only caller and decides whether a close
+        failure (a transfer cut short) is raised or logged.
+        """
+        consumer, self._packed_consumer = self._packed_consumer, None
+        if consumer is not None:
+            consumer.close()  # raises if the transfer was cut short
 
     def update_weights(self, update_info: dict) -> None:
         """Receive a chunk, discarding staged tensors if receiving fails.
@@ -440,6 +462,11 @@ class MergedLoRAIPCWeightTransferEngine(IPCWeightTransferEngine):
         """Disconnect the trainer while retaining the live merged policy."""
         if hasattr(self, "_staged"):
             self._staged.tensors.clear()
+        # Release an in-flight packed transfer's buffers; upstream's shutdown
+        # only drops the reference (an active consumer holds IPC mappings).
+        # The reference itself is kept so a double shutdown closes once.
+        if self._packed_consumer is not None:
+            self._packed_consumer.close()
         super().shutdown()
 
 

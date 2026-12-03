@@ -160,6 +160,9 @@ def test_resumable_generation_stop_marks_segment_boundary() -> None:
     model_runner_output.sampled_token_ids = [[]]
     model_runner_output.logprobs = None
     model_runner_output.prompt_logprobs_dict = {}
+    # The pin added this field to ModelRunnerOutput; a spec'd mock must carry
+    # the real default or .get() returns a child mock instead of None.
+    model_runner_output.prompt_token_id_logprobs_dict = {}
     model_runner_output.pooler_output = None
     model_runner_output.num_nans_in_logits = None
     model_runner_output.kv_connector_output = None
@@ -233,6 +236,9 @@ def test_rejected_grammar_finishes_and_frees_generation_request(prompt_complete:
     model_runner_output.sampled_token_ids = [[7]]
     model_runner_output.logprobs = None
     model_runner_output.prompt_logprobs_dict = {}
+    # The pin added this field to ModelRunnerOutput; a spec'd mock must carry
+    # the real default or .get() returns a child mock instead of None.
+    model_runner_output.prompt_token_id_logprobs_dict = {}
     model_runner_output.pooler_output = None
     model_runner_output.num_nans_in_logits = None
     model_runner_output.kv_connector_output = None
@@ -337,6 +343,9 @@ def test_native_input_terminal_finishes_resumable_code2wav() -> None:
     model_runner_output.sampled_token_ids = [[]]
     model_runner_output.logprobs = None
     model_runner_output.prompt_logprobs_dict = {}
+    # The pin added this field to ModelRunnerOutput; a spec'd mock must carry
+    # the real default or .get() returns a child mock instead of None.
+    model_runner_output.prompt_token_id_logprobs_dict = {}
     model_runner_output.pooler_output = None
     model_runner_output.multimodal_outputs = None
     model_runner_output.num_nans_in_logits = None

@@ -107,8 +107,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import torch
-from vllm.v1.kv_cache_interface import KVCacheSpec, SlidingWindowSpec
-from vllm.v1.kv_cache_spec_registry import register_kv_cache_spec
+from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_omni.core.sched.window_policy import WindowCut, WindowOperation, duplex_window_replay_enabled
 from vllm_omni.engine.duplex.contracts import parse_duplex_resource_request_id
@@ -134,6 +133,8 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import (
     prepare_stage0_window,
     stage0_unit_closure_tokens,
 )
+from vllm_omni.v1_compat.kv_cache_spec_registry import register_kv_cache_spec
+from vllm_omni.v1_compat.kv_specs import SlidingWindowSpec
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput

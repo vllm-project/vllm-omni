@@ -8,9 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-import vllm.v1.core.single_type_kv_cache_manager as native_kv_managers
 from pytest_mock import MockerFixture
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 
 from tests.helpers.kv_layout import build_kv_cache_tensor
@@ -39,6 +38,8 @@ from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import PER_SAMPLE_KV_COUNT_KEY
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.v1_compat import kv_cache_spec_registry as compat_spec_registry
+from vllm_omni.v1_compat.kv_specs import FullAttentionSpec, KVCacheGroupSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -123,7 +124,7 @@ def _initialize_paged_scheduler(
     max_num_seqs: int = 1,
     enable_prefix_caching: bool = False,
 ) -> None:
-    native_kv_managers.register_all_kvcache_specs(None)
+    compat_spec_registry.register_all_kvcache_specs(None)
     spec = FullAttentionSpec(
         block_size=4,
         num_kv_heads=2,

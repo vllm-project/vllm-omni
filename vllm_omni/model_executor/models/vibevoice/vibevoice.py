@@ -24,9 +24,10 @@ from transformers.models.vibevoice_acoustic_tokenizer.modeling_vibevoice_acousti
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.models.interfaces import SupportsMultiModal
-from vllm.model_executor.models.qwen2 import Qwen2Model
 from vllm.model_executor.models.utils import AutoWeightsLoader, maybe_prefix
 from vllm.multimodal import MULTIMODAL_REGISTRY
+
+from vllm_omni.model_executor.models.qwen2_native import Qwen2Model
 
 from .diffusion import (
     VIBEVOICE_DEFAULT_GUIDANCE_SCALE,

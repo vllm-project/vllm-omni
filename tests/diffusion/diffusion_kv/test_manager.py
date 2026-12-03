@@ -3,12 +3,13 @@
 
 import pytest
 import torch
-import vllm.v1.core.single_type_kv_cache_manager as native_kv_managers
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from tests.helpers.kv_layout import build_kv_cache_tensor
 from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVAdmissionError, DiffusionKVCacheManager
 from vllm_omni.diffusion.diffusion_kv.request import DiffusionKVContext, DiffusionKVRequest
+from vllm_omni.v1_compat import kv_cache_spec_registry as compat_spec_registry
+from vllm_omni.v1_compat.kv_specs import FullAttentionSpec, KVCacheGroupSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -16,7 +17,7 @@ BLOCK_SIZE = 4
 
 
 def _config(num_blocks: int) -> KVCacheConfig:
-    native_kv_managers.register_all_kvcache_specs(None)
+    compat_spec_registry.register_all_kvcache_specs(None)
     spec = FullAttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=2,

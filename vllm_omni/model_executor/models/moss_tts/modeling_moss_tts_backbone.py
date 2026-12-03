@@ -13,10 +13,11 @@ names and every other op are vLLM's Qwen3.
 import torch
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.models.qwen2 import Qwen2Model
 from vllm.model_executor.models.qwen3 import Qwen3DecoderLayer
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+
+from vllm_omni.model_executor.models.qwen2_native import Qwen2Model
 
 from .triton_launch import cuda_pdl_launch_kwargs
 

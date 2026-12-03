@@ -102,7 +102,9 @@ def _normalize_stage_backend_fields(stage: StageDeployConfig) -> None:
                 )
 
 
-def pipeline_cfg_resolver(config_type: type[PretrainedConfig]):
+def pipeline_cfg_resolver(
+    config_type: type[PretrainedConfig] | tuple[type[PretrainedConfig], ...],
+):
     """Wraps a resolver such that we return None if a hf_config of the wrong type is provided."""
 
     def resolver_builder(func):

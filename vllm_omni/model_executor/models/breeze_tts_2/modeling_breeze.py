@@ -31,7 +31,7 @@ from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.worker_v2.warmup import is_warmup_request
 
 if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
+    from vllm_omni.v1_compat.sampling import SamplingMetadata
 
 
 class BreezeSampling(TypedDict):

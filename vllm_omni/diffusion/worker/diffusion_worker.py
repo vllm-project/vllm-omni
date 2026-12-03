@@ -1816,7 +1816,14 @@ class CustomPipelineWorkerExtension:
             raise RuntimeError("Cannot replace the pipeline during an active weight update.")
         # Release the engine's reference to the old pipeline before replacing it.
         if worker.weight_transfer_engine is not None:
+            # The pin's upstream shutdown (eff4de9be3) drops the packed
+            # consumer without closing it; re-init keeps this worker alive, so
+            # release an in-flight transfer's IPC mapping deterministically
+            # (the previous pin closed the importer inside shutdown).
+            packed_consumer = getattr(worker.weight_transfer_engine, "_packed_consumer", None)
             worker.weight_transfer_engine.shutdown()
+            if packed_consumer is not None:
+                packed_consumer.close()
             worker.weight_transfer_engine = None
 
         # Clean up old pipeline

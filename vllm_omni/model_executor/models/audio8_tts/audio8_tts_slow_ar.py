@@ -32,7 +32,6 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.models.qwen2 import Qwen2Model
 from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix
 from vllm.sequence import IntermediateTensors
 from vllm.v1.outputs import SamplerOutput
@@ -41,6 +40,7 @@ from vllm.v1.worker.gpu.sample.logits_processor.interface import LogitsContext
 from vllm.v1.worker.gpu.sample.sampler import Sampler as MRv2Sampler
 
 from vllm_omni.model_executor.models.output_templates import OmniOutput
+from vllm_omni.model_executor.models.qwen2_native import Qwen2Model
 from vllm_omni.utils.speaker_cache import get_speaker_cache
 from vllm_omni.worker.sampling_utils import get_tts_local_seed
 
@@ -146,6 +146,11 @@ class Audio8TTSSlowARForConditionalGeneration(nn.Module):
 
     prefer_model_sampler = True
 
+    # Flipped by OmniModelState when current-step MTP is active. Kept for that
+    # runtime flag only: make_omni_output always publishes the retained
+    # codes.audio/codec_frame_valid rows that post_sample fills.
+    eager_frames_active = False
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.vllm_config = vllm_config
@@ -169,6 +174,9 @@ class Audio8TTSSlowARForConditionalGeneration(nn.Module):
 
         self.have_multimodal_outputs = True
         self.has_preprocess = True
+        # Current-step MTP protocol: preprocess emits mtp_inputs, post_sample
+        # runs ``mtp`` and fills the retained output rows, and the next step's
+        # preprocess consumes the cached frame embedding as the decode input.
         self.has_talker_mtp = True
         self.mtp_output_key = ("codes", "audio")
 

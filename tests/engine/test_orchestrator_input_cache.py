@@ -186,12 +186,17 @@ async def test_unsent_cached_item_does_not_desynchronize_lru_eviction(cache_pipe
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [ValueError, asyncio.CancelledError])
 async def test_rollback_preserves_outstanding_shm_media(cache_pipeline, monkeypatch, failure):
-    monkeypatch.setenv("VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME", f"pr8031-{uuid.uuid4().hex}")
+    # Upstream #68900 deprecated VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME: the
+    # buffer name now lives on the multimodal config itself, and it must be
+    # ONE stable name shared by the sender and the receiver.
+    buffer_name = f"pr8031-{uuid.uuid4().hex}"
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(world_size=1),
         model_config=SimpleNamespace(
             get_multimodal_config=lambda: SimpleNamespace(
-                mm_processor_cache_gb=0.001, mm_shm_cache_max_object_size_mb=1
+                mm_processor_cache_gb=0.001,
+                mm_shm_cache_max_object_size_mb=1,
+                mm_shm_cache_buffer_name=buffer_name,
             )
         ),
     )
@@ -216,13 +221,19 @@ async def test_rollback_preserves_outstanding_shm_media(cache_pipeline, monkeypa
 @pytest.fixture
 def shm_pipeline(cache_pipeline, monkeypatch, request):
     p = cache_pipeline
-    monkeypatch.setenv("VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME", f"pr8031-{uuid.uuid4().hex}")
     readers = request.param
+    # Upstream #68900 deprecated VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME: the
+    # buffer name now lives on the multimodal config itself. Capture it ONCE:
+    # the sender and the receiver must get the same name (the lambda runs for
+    # both), and it must stay stable across calls.
+    buffer_name = f"pr8031-{uuid.uuid4().hex}"
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(world_size=readers),
         model_config=SimpleNamespace(
             get_multimodal_config=lambda: SimpleNamespace(
-                mm_processor_cache_gb=0.001, mm_shm_cache_max_object_size_mb=1
+                mm_processor_cache_gb=0.001,
+                mm_shm_cache_max_object_size_mb=1,
+                mm_shm_cache_buffer_name=buffer_name,
             )
         ),
     )

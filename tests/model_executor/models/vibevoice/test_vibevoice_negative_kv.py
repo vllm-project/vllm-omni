@@ -7,10 +7,10 @@ import torch
 from vllm.config import VllmConfig
 from vllm.forward_context import create_forward_context, get_forward_context, override_forward_context
 from vllm.model_executor.layers.attention import Attention
-from vllm.model_executor.models.qwen2 import Qwen2Attention, Qwen2DecoderLayer, Qwen2Model
 from vllm.v1.attention.backend import AttentionMetadataBuilder
 
 from vllm_omni.config.model import OmniModelConfig
+from vllm_omni.model_executor.models.qwen2_native import Qwen2Attention, Qwen2DecoderLayer, Qwen2Model
 from vllm_omni.model_executor.models.vibevoice.negative_kv import VibeVoiceNegativeKV
 from vllm_omni.transformers_utils.configs.vibevoice import VibeVoiceConfig
 

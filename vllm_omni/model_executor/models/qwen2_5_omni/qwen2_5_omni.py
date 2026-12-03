@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 import torch.nn as nn
-from transformers import PretrainedConfig
+from transformers import AutoConfig, PretrainedConfig
 from transformers.models.qwen2_5_omni.configuration_qwen2_5_omni import (
     Qwen2_5OmniConfig,
     Qwen2_5OmniTalkerConfig,
@@ -48,7 +48,7 @@ from vllm_omni.model_executor.models.utils import add_prefix_to_loaded_weights, 
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
+    from vllm_omni.v1_compat.sampling import SamplingMetadata
 
 # `get_llm_pos_ids_for_vision` was removed from upstream vLLM (commit
 # 0cf49a5d15); vllm-omni keeps an identical copy as a static method on
@@ -94,6 +94,19 @@ class Qwen2_5OmniForConditionalGeneration(
         self.has_preprocess = False
         self.have_multimodal_outputs = True
         config: Qwen2_5OmniConfig = vllm_config.model_config.hf_config
+        if not hasattr(config, "thinker_config"):
+            # Upstream (eff4de9be3) unwraps thinker-nested checkpoints inside
+            # ``get_config`` (``_THINKER_MODEL_TYPES``), so every omni stage of
+            # Qwen2.5-Omni receives the bare ``Qwen2_5OmniThinkerConfig``. The
+            # omni thinker+talker+code2wav stage wrappers still need the
+            # top-level wrapper config for the talker and token2wav
+            # sub-configs, so reload it from the checkpoint source (HF cache).
+            name_or_path = getattr(config, "name_or_path", None)
+            if name_or_path:
+                config = AutoConfig.from_pretrained(
+                    name_or_path,
+                    trust_remote_code=bool(vllm_config.model_config.trust_remote_code),
+                )
         multimodal_config = vllm_config.model_config.multimodal_config
         # keep vllm_config for later submodule init
         self.vllm_config = vllm_config
@@ -238,7 +251,7 @@ class Qwen2_5OmniForConditionalGeneration(
 
     @cached_property
     def sampler(self):
-        from vllm.v1.sample.sampler import Sampler
+        from vllm_omni.v1_compat.sampling import Sampler
 
         if hasattr(self.model, "sampler"):
             return self.model.sampler

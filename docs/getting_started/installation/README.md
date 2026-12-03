@@ -1,9 +1,7 @@
 # Installation
 
 !!! important
-    This source checkout targets the official [vLLM 0.34.0 release](https://github.com/vllm-project/vllm/releases/tag/v0.34.0), at commit `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca`. CUDA uses PyTorch 2.14.0 and CUDA 13.0; ROCm and XPU retain their upstream platform runtimes. The CUDA, ROCm and XPU Dockerfiles use published upstream 0.34.0 images. Install the platform runtime that matches the Omni release.
-
-    CI results obtained with vLLM 0.34.0rc3 do not qualify the final 0.34.0 artifacts. Final-release model validation and ROCm/XPU runtime qualification remain pending.
+    This source checkout targets [vLLM 0.35.0rc0](https://github.com/vllm-project/vllm/releases/tag/v0.35.0rc0) at commit `6b013f57739fd3d7d3d009921b5391b27825cc49`. CUDA uses the commit-scoped CUDA 13.2 wheel. The ROCm Dockerfile builds vLLM from the same source revision. See the platform guides for runtime requirements.
 
 The CUDA Dockerfiles rebuild LMCache 0.5.6 against the selected Torch 2.14
 runtime to preserve the extension's native ABI. They retain its CUDA architecture

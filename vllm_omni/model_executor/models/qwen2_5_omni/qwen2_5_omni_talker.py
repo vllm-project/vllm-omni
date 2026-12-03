@@ -28,7 +28,7 @@ from vllm.v1.outputs import SamplerOutput
 from vllm_omni.quantization.component_config import ComponentQuantizationConfig
 
 if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
+    from vllm_omni.v1_compat.sampling import SamplingMetadata
 
 
 class Qwen2_5OmniTalkerForConditionalGeneration(
@@ -99,7 +99,7 @@ class Qwen2_5OmniTalkerForConditionalGeneration(
 
     @cached_property
     def sampler(self):
-        from vllm.v1.sample.sampler import Sampler
+        from vllm_omni.v1_compat.sampling import Sampler
 
         if hasattr(self.language_model, "sampler"):
             return self.language_model.sampler

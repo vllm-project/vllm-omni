@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_ascend.platform import NPUPlatform
 
 from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
@@ -46,7 +46,7 @@ def _get_strict_ulysses_paged_backend() -> type:
     return AscendStrictUlyssesPagedBackend
 
 
-def _requires_contiguous_kv_cache(layer: nn.Module | None, vllm_config: VllmConfig, spec: FullAttentionSpec) -> bool:
+def _requires_contiguous_kv_cache(layer: nn.Module | None, vllm_config: VllmConfig, spec: AttentionSpec) -> bool:
     # Preserve the unpadded K/V layout used in vLLM-Ascend 0.30.0 and earlier to avoid performance regressions.
     # Keep padded pages on the packed path: V2's separate K/V allocation requires unpadded pages.
     return spec.page_size_bytes == spec.real_page_size_bytes

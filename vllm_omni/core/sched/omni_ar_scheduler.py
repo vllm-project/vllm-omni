@@ -1820,9 +1820,13 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 spec_decoding_stats = self.make_spec_decoding_stats(
                     spec_decoding_stats,
                     num_draft_tokens=num_draft_tokens,
-                    num_accepted_tokens=num_accepted,
-                    num_invalid_spec_tokens=scheduler_output.num_invalid_spec_tokens,
-                    request_id=req_id,
+                    num_accepted_tokens=max(num_accepted, 0),
+                    # Upstream (eff4de9be3) renamed the retired
+                    # ``num_invalid_spec_tokens`` kwarg to ``num_verified_tokens``
+                    # and no longer takes ``request_id``. The omni runner does not
+                    # report per-request verified counts, so mirror upstream's own
+                    # out-of-tree-runner fallback: verified == scheduled drafts.
+                    num_verified_tokens=num_draft_tokens,
                 )
             elif self._talker_kstep_armed() and scheduled_spec_token_ids and sampled_token_ids:
                 # This request had drafts scheduled but its row
@@ -2303,7 +2307,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         return engine_core_outputs
 
-    def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> None:
+    def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> bool:
         """Apply the next streaming update to a persistent session.
 
         Stage 0 uses upstream prompt extension. A MiniCPM Talker preserves its
@@ -2313,6 +2317,13 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         Discards the last sampled output token from the prior input chunk at
         stage 0.
+
+        Returns whether the update was applied, per the pinned upstream
+        contract: ``_handle_stopped_request`` resumes a session only on a
+        truthy result and parks it (``WAITING_FOR_STREAMING_REQ``) otherwise.
+        Every replacement path here ends with the session re-entering
+        admission, so it reports True; an overflow reports False and is
+        drained by ``_handle_stopped_request``'s overflow guard.
         """
         req_id = session.request_id
         set_request_perf_chunk(session, perf_chunk_from_buffer(getattr(update, "model_intermediate_buffer", None)))
@@ -2382,7 +2393,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
                 if self.log_stats:
                     session.record_event(EngineCoreEventType.QUEUED)
-                return
+                # The segment is resumed with its polling re-armed.
+                return True
         if self._window_policy is not None:
             replacement_len = self._window_policy.prepare_append(
                 self,
@@ -2392,11 +2404,16 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 completed_terminator=completed_terminator,
             )
             if replacement_len is not None:
+                # The rebuilt prompt is bounded by the client's window settings,
+                # not by the model, so it needs the same max_model_len check as
+                # a plain extension. The policy replaces the whole prompt, so the
+                # replacement length is the projection, not the session's current
+                # prompt plus an extension.
                 if self._streaming_update_overflows(session, update, projected_len=replacement_len):
-                    return
+                    return False
                 self._release_replaced_streaming_prompt_cache(session)
                 self._replace_streaming_session(session, update)
-                return
+                return True
         streaming_prompt_payload = next(
             (
                 info
@@ -2435,7 +2452,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     self._streaming_context_overflow[req_id] = (session.client_index, str(exc))
                     if not session.is_finished():
                         self.finish_requests((req_id,), RequestStatus.FINISHED_ERROR)
-                return
+                # Not applied: the failure is recorded and the request is
+                # finished (or failed by the adapter), never resumed.
+                return False
             if replaced is not None:
                 if replaced:
                     # The window recipe needs the old prompt and confirmed
@@ -2456,13 +2475,13 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                             )
                         session.mm_features.extend(update.mm_features)
                 self._finish_streaming_session_update(session, update)
-                return
+                return True
         if _streaming_update_replaces_prompt(update_infos):
             self._release_replaced_streaming_prompt_cache(session)
             self._replace_streaming_session(session, update)
-            return
+            return True
         if self._streaming_update_overflows(session, update):
-            return
+            return False
         session._omni_segment_generation = int(getattr(session, "_omni_segment_generation", 0) or 0) + 1
         # The pin truncates at ``num_tokens - 1`` and asserts that
         # ``num_computed_tokens`` does not pass that index. Omni still keeps
@@ -2473,9 +2492,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             session._all_token_ids.append(session._all_token_ids[-1])
         if session.num_tokens > 0 and session.num_computed_tokens > session.num_tokens - 1:
             session.num_computed_tokens = session.num_tokens - 1
-        super()._update_request_as_session(session, update)
+        applied = super()._update_request_as_session(session, update)
         if hasattr(update, "model_intermediate_buffer"):
             session.model_intermediate_buffer = update.model_intermediate_buffer
+        # Stage 0 extends the prompt through upstream's body; propagate its
+        # applied/dropped verdict for the pinned _handle_stopped_request loop.
+        return applied
 
     def _update_native_streaming_prompt(self, session: Request, payload: dict[str, Any]) -> bool | None:
         """Delegate streaming prompt policy to the stage's payload processor."""

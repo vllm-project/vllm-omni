@@ -70,7 +70,10 @@ def producer(monkeypatch, mooncake_clock):
     worker._producer_cache_is_replicated = Mock(return_value=False)
     worker._encoder = msgspec.msgpack.Encoder()
     worker._sender_executor = None
-    worker._send_blocks = Mock(return_value=0)
+    # _send_blocks returns "why it failed, or None on success" at this pin
+    # (eff4de9be3); the previous pin returned an int transfer-engine code
+    # that the send path stringified itself.
+    worker._send_blocks = Mock(return_value=None)
     worker.xfer_stats = Mock()
     worker._build_transfer_params = AsyncMock(return_value=([1], [2], [16], [], None))
     # vLLM ce08bb5b34 (#56033) calls _align_transfer_regions with the
@@ -193,7 +196,7 @@ async def test_failed_rank_does_not_report_source_complete(producer, mooncake_cl
     ticket = await register(worker, "request")
     await send(worker, 0, 2, {"request": 2})
     if failure == "transport":
-        worker._send_blocks.return_value = -1
+        worker._send_blocks.return_value = "Mooncake transfer engine returned -1"
     responses = await send(worker, 1, 2, {"request": 1 if failure == "row_count" else 2})
     assert any(response.err_reqs for response in responses)
     assert ticket.sent == 2 and ticket.need_send == 4 and ticket.sending == 0

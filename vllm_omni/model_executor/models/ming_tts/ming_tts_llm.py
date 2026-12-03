@@ -12,7 +12,6 @@ import torch.nn as nn
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.models.bailing_moe import BailingMoeModel
-from vllm.model_executor.models.qwen2 import Qwen2Model
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
 from vllm.sequence import IntermediateTensors
 from vllm.v1.outputs import SamplerOutput
@@ -26,6 +25,7 @@ from vllm_omni.model_executor.models.common.ming.cfm_head import FlowLoss
 from vllm_omni.model_executor.models.common.ming.cfm_solver import DEFAULT_CFM_STEPS
 from vllm_omni.model_executor.models.common.ming.continuous_tts import STOP_REASON_CODES
 from vllm_omni.model_executor.models.output_templates import OmniOutput
+from vllm_omni.model_executor.models.qwen2_native import Qwen2Model
 from vllm_omni.platforms import current_omni_platform
 
 from .config_ming_tts import (
@@ -55,7 +55,7 @@ from .patch_emission import (
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
+    from vllm_omni.v1_compat.sampling import SamplingMetadata
 
 logger = init_logger(__name__)
 

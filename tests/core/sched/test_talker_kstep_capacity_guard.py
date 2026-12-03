@@ -204,6 +204,10 @@ def test_dynamic_width_is_booked_by_real_upstream_accounting():
         num_tokens: int
         num_output_placeholders: int
         use_structured_output: bool
+        # The pinned schedule() body frees consumed encoder inputs at
+        # schedule time and reads this attribute on every request; a text-only
+        # Talker session carries the disabled default.
+        has_encoder_inputs: bool = False
 
     sched = object.__new__(OmniARScheduler)
     fixture = _dynamic_sched()
