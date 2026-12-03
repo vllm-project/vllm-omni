@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -60,9 +60,22 @@ def test_minimum_nz_width_can_install(native):
 @pytest.mark.parametrize("initial_format", [False, True])
 def test_residency_test_restores_format_after_failure(native, monkeypatch, mocker, initial_format):
     config = SimpleNamespace(allow_internal_format=initial_format)
-    monkeypatch.setattr(residency.torch, "npu", SimpleNamespace(config=config, current_device=lambda: 0))
+    monkeypatch.setattr(
+        residency.torch,
+        "npu",
+        SimpleNamespace(
+            config=config,
+            current_device=lambda: 0,
+            set_option=lambda options: setattr(
+                config, "allow_internal_format", options["ALLOW_INTERNAL_FORMAT"] == "enable"
+            ),
+        ),
+    )
+    torch_npu = SimpleNamespace(
+        _C=SimpleNamespace(_npu_getOption=lambda key: b"enable" if config.allow_internal_format else b"disable")
+    )
     monkeypatch.setattr(residency.current_omni_platform, "is_npu", lambda: True)
-    monkeypatch.setattr(residency.pytest, "importorskip", lambda name: ModuleType(name))
+    monkeypatch.setattr(residency.pytest, "importorskip", lambda name: torch_npu)
     mocker.patch.object(residency, "PinnedModuleStager", side_effect=RuntimeError("stager probe"))
     with pytest.raises(RuntimeError, match="stager probe"):
         residency.test_byte_storage_residency_packs_real_nz_and_preserves_output()
