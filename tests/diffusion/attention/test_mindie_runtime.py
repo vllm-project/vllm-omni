@@ -12,7 +12,7 @@ import torch
 from vllm_omni.diffusion.attention import layer as layer_mod
 from vllm_omni.diffusion.attention.backends import flash_attn, rainfusion_attn
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata, VideoTokenLayout
-from vllm_omni.diffusion.data import AttentionSpec
+from vllm_omni.diffusion.data import AttentionSpec, BlockSparseAttentionSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 _DEFAULT_SKIP_STEPS = frozenset({0, 1, 38, 39})
@@ -355,6 +355,16 @@ def make_layer(runtime, monkeypatch, method="mxfp8", skip_steps=_DEFAULT_SKIP_ST
     )
     layer._init_kv_cache_quantization(cfg)
     return layer
+
+
+def test_block_sparse_spec_does_not_enable_dense_quantization(runtime, monkeypatch):
+    layer = make_layer(runtime, monkeypatch, method=None)
+    layer.attn_spec = BlockSparseAttentionSpec(name="block_sparse")
+
+    layer._init_kv_cache_quantization(SimpleNamespace(diffusion_kv_cache_dtype=None))
+
+    assert layer._kv_cache_dtype is None
+    assert not layer._has_spec_quantization
 
 
 @pytest.mark.parametrize("skip_reason", ["step", "layer", "optout"])

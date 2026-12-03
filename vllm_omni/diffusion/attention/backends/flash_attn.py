@@ -5,6 +5,7 @@ import os
 from collections.abc import Callable
 from dataclasses import replace
 from functools import cache, partial
+from importlib.metadata import version
 from typing import NamedTuple
 
 import torch
@@ -15,6 +16,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionBackend,
     AttentionImpl,
     AttentionMetadata,
+    BlockSparseAdapter,
     QueryRange,
 )
 from vllm_omni.diffusion.attention.backends.sdpa import _maybe_reshape_attn_mask
@@ -22,6 +24,7 @@ from vllm_omni.diffusion.attention.backends.utils.piecewise_attn import (
     piecewise_attn,
     run_paged_piecewise_plan,
 )
+from vllm_omni.diffusion.attention.block_selection.abstract import BlockSelection
 from vllm_omni.diffusion.attention.capabilities import (
     AttentionComputation,
     CapabilityResult,
@@ -98,6 +101,151 @@ if not hasattr(torch.ops.vllm_omni, "fa4_dense_attention"):
 
 
 _fa4_dense_attention_op = torch.ops.vllm_omni.fa4_dense_attention
+
+
+if not hasattr(torch.ops.vllm_omni, "fa4_selected_attention"):
+
+    @torch.library.custom_op("vllm_omni::fa4_selected_attention", mutates_args=())
+    def _fa4_selected_attention_op(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        scale: float,
+        indices: torch.Tensor,
+        counts: torch.Tensor,
+        block_q: int,
+        block_kv: int,
+    ) -> torch.Tensor:
+        query, key, value = (t.contiguous() if t.stride(-1) != 1 else t for t in (query, key, value))
+        return FA4SparseAdapter._run(query, key, value, indices, scale, (block_q, block_kv), counts)
+
+    @_fa4_selected_attention_op.register_fake
+    def _fa4_selected_attention_fake(query, key, value, scale, indices, counts, block_q, block_kv):
+        return query.new_empty((*query.shape[:-1], value.shape[-1]))
+
+
+_fa4_selected_attention_op = torch.ops.vllm_omni.fa4_selected_attention
+
+
+class FA4SparseAdapter(BlockSparseAdapter):
+    """Provider-specific preparation and sparse metadata conversion only."""
+
+    provider = "FLASH_ATTN"
+    kernel_variant = "fa4"
+    compilation_mode = CompilationMode.CUSTOM_OP
+
+    @staticmethod
+    @cache
+    def _load_api():
+        """Cache dependency callables only; request tensors remain invocation-local."""
+        from flash_attn.cute import flash_attn_func
+        from flash_attn.cute.block_sparsity import BlockSparseTensorsTorch
+
+        return flash_attn_func, BlockSparseTensorsTorch, version("flash-attn-4")
+
+    @classmethod
+    def _run(cls, query, key, value, indices, scale, block_size, counts):
+        """Pass the logical sparse geometry directly to FA4, without retile conversion."""
+        flash_attn_func, sparse_type, _ = cls._load_api()
+        sparse = sparse_type(
+            mask_block_cnt=counts,
+            mask_block_idx=indices,
+            full_block_cnt=torch.zeros_like(counts),
+            full_block_idx=indices,
+            block_size=block_size,
+        )
+        try:
+            result = flash_attn_func(
+                query,
+                key,
+                value,
+                softmax_scale=scale,
+                causal=False,
+                num_splits=1,
+                pack_gqa=False,
+                block_sparse_tensors=sparse,
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"FA4 sparse attention rejected the request with block_size={list(block_size)}. "
+                f"Check the attention configuration. FA4 reported: {exc}"
+            ) from exc
+        return (result[0] if isinstance(result, tuple) else result).contiguous()
+
+    @staticmethod
+    def validate_selection(implementation: str, head_size: int) -> None:
+        if implementation != "auto":
+            raise ValueError("FA4 has no kernel-ID selection interface; use implementation='auto'")
+
+    def prepare(
+        self,
+        implementation: str,
+        head_size: int,
+        num_heads: int,
+        num_kv_heads: int,
+        device: torch.device,
+        block_size: tuple[int, int],
+    ) -> None:
+        self.validate_selection(implementation, head_size)
+        # FA4 tile compatibility is intentionally deferred to execute() with
+        # actual Q/K/V; see docs/design/feature/fa4_subblock_poc.md.
+        _, _, self.dependency_version = self._load_api()
+
+    def execute(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        selection: BlockSelection,
+        scale: float,
+        block_size: tuple[int, int],
+    ) -> torch.Tensor:
+        return _fa4_selected_attention_op(query, key, value, scale, selection.indices, selection.counts, *block_size)
+
+
+# AITER's flash_attn_func is a Python autograd.Function whose dispatch calls
+# os.stat and lru_cache helpers. Dynamo graph-breaks inside it, and the split
+# graphs fail AOTAutograd view-input merging under dynamic shapes, so keep the
+# call opaque to torch.compile.
+if not hasattr(torch.ops.vllm_omni, "aiter_dense_attention"):
+
+    @torch.library.custom_op("vllm_omni::aiter_dense_attention", mutates_args=())
+    def _aiter_dense_attention_op(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        softmax_scale: float,
+        causal: bool,
+        deterministic: bool,
+    ) -> torch.Tensor:
+        from vllm_omni.diffusion.attention.backends.utils.fa import flash_attn_func
+
+        if flash_attn_func is None:
+            raise RuntimeError("AITER FlashAttention is unavailable")
+        kwargs = {
+            "causal": causal,
+            "softmax_scale": softmax_scale,
+        }
+        if deterministic:
+            kwargs["deterministic"] = True
+        out = flash_attn_func(query, key, value, **kwargs)
+        out = out[0] if isinstance(out, tuple) else out
+        # AITER slices padded head dimensions; return the layout the fake declares.
+        return out.contiguous()
+
+    @_aiter_dense_attention_op.register_fake
+    def _aiter_dense_attention_fake(
+        query,
+        key,
+        value,
+        softmax_scale,
+        causal,
+        deterministic,
+    ):
+        return query.new_empty((*query.shape[:-1], value.shape[-1]))
+
+
+_aiter_dense_attention_op = torch.ops.vllm_omni.aiter_dense_attention
 
 
 _PACKED_KEYS = ("cu_seqlens_q", "cu_seqlens_k", "max_seqlen_q", "max_seqlen_k")
@@ -191,6 +339,10 @@ class FlashAttentionBackend(AttentionBackend):
     accept_output_buffer: bool = True
     supports_piecewise_spans: bool = True
     supports_paged_kv: bool = True
+
+    @classmethod
+    def get_block_sparse_adapter(cls) -> type[FA4SparseAdapter]:
+        return FA4SparseAdapter
 
     @classmethod
     def supports_packed_mask_free(cls) -> bool:
@@ -753,6 +905,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         """CUDA/ROCm/MUSA flash attention implementation."""
         from vllm_omni.diffusion.attention.backends.utils.fa import (
             HAS_FLASH_ATTN,
+            IS_AITER,
             IS_FLASH_ATTN_4,
             dense_flash_attn_func_for,
             flash_attn_func,
@@ -841,6 +994,15 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         if dense_attn_func is not None:
             if IS_FLASH_ATTN_4:
                 return _fa4_dense_attention_op(
+                    query,
+                    key,
+                    value,
+                    self.softmax_scale,
+                    self.causal,
+                    self.fa_deterministic,
+                )
+            if IS_AITER:
+                return _aiter_dense_attention_op(
                     query,
                     key,
                     value,
@@ -1113,11 +1275,14 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         return self.forward_fa_npu(query, key, value, attn_metadata)
 
     @staticmethod
-    def _load_quant_runtime(method: str) -> Callable[..., torch.Tensor]:
+    def load_quant_runtime(method: str) -> Callable[..., torch.Tensor]:
+        """Load the callable MindIE-SD dense quantized attention entry point."""
         if method not in ("fp8", "mxfp8", "mxfp4"):
             raise ValueError(f"Unsupported NPU attention quantization method {method!r}.")
         from mindiesd import quant_attention
 
+        if not callable(quant_attention):
+            raise ImportError("MindIE-SD requires a callable mindiesd.quant_attention")
         return quant_attention
 
     def _validate_quant_request(
@@ -1189,7 +1354,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
                 query_padding = query[:, q_length:]
             query, key, value = query[:, :q_length], key[:, :kv_length], value[:, :kv_length]
         try:
-            runtime = self._load_quant_runtime(method)
+            runtime = self.load_quant_runtime(method)
         except ImportError as exc:
             raise ImportError(
                 f"NPU attention precision {method!r} requires a compatible MindIE-SD "
