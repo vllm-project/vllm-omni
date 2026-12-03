@@ -46,6 +46,8 @@ def _matching_host_group(group: dist.ProcessGroup, cpu_group: dist.ProcessGroup 
         if dist.get_backend(group) != "gloo":
             raise ValueError("MiniMax H3 reference encode needs a matching CPU process group")
         return group
+    if group is _encode_tile_group.get() and cpu_group is _encode_tile_cpu_group.get():
+        return cpu_group
     if dist.get_backend(cpu_group) != "gloo" or dist.get_process_group_ranks(cpu_group) != dist.get_process_group_ranks(
         group
     ):
@@ -126,8 +128,9 @@ def _gather_clip_results(
             len(moments) == expected_count
             and len(cls_tokens) == (expected_count if header[0][1] is not None else 0)
             and all(
-                not values or (values[0].shape, values[0].dtype) == layout
+                (value.shape, value.dtype) == layout
                 for values, layout in zip((moments, cls_tokens), header[0])
+                for value in values
             )
         ],
         dtype=torch.int32,
