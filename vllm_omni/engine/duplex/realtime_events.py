@@ -1554,18 +1554,6 @@ def resolve_truncate_item(state: RealtimeProjectionState, command: TruncateItem,
     return ResolvedControl(payloads=[command.payload(), ack_payload], events=[])
 
 
-def _duplicate_function_call_output(state: RealtimeProjectionState, call_id: object) -> tuple[bool, bool]:
-    matching_call = any(
-        known.get("type") == "function_call" and known.get("call_id") == call_id
-        for known in state.conversation_items.values()
-    )
-    duplicate_output = any(
-        known.get("type") == "function_call_output" and known.get("call_id") == call_id
-        for known in state.conversation_items.values()
-    )
-    return matching_call, duplicate_output
-
-
 def _unused_derived_item_id(state: RealtimeProjectionState, item_id: str) -> str:
     """An id for the image half of a spoken item that no client item owns."""
     candidate = f"{item_id}_image"
