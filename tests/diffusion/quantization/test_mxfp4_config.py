@@ -1273,3 +1273,54 @@ def test_xpu_online_method_keeps_vllm_weight_lifecycle():
 
     for name in ("create_weights", "process_weights_after_loading"):
         assert getattr(VllmMxfp4OnlineLinearMethod, name) is getattr(Mxfp4OnlineLinearMethod, name)
+
+
+@pytest.mark.parametrize("recipe", ["default", "mxfp4_c7"])
+@pytest.mark.parametrize("declare_recipe", [False, True])
+def test_runtime_recipe_survives_checkpoint_policy_rebuild(recipe, declare_recipe):
+    from vllm_omni.quantization.factory import resolve_quant_config_from_disk
+    from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config
+
+    active = DiffusionMXFP4Config(mxfp4_recipe=recipe)
+    disk = {"quant_method": "mxfp4", "ignored_layers": ["proj_out"]}
+    if declare_recipe:
+        disk["mxfp4_recipe"] = recipe
+    resolved = resolve_quant_config_from_disk(active, disk)
+    assert resolved.mxfp4_recipe == recipe
+    assert resolved.ignored_layers == ["proj_out"]
+    assert active.ignored_layers == [] and active.mxfp4_recipe == recipe
+    assert ("mxfp4_recipe" in disk) == declare_recipe
+
+
+def test_runtime_c7_rejects_serialized_checkpoint_during_rebuild():
+    from vllm_omni.quantization.factory import resolve_quant_config_from_disk
+    from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config
+
+    active = DiffusionMXFP4Config(mxfp4_recipe="mxfp4_c7")
+    with pytest.raises(ValueError, match="native C7 requires floating weights"):
+        resolve_quant_config_from_disk(active, {"quant_method": "mxfp4", "is_checkpoint_mxfp4_serialized": True})
+    assert active.mxfp4_recipe == "mxfp4_c7"
+    assert not active.is_checkpoint_mxfp4_serialized
+
+
+@pytest.mark.parametrize("runtime_recipe,disk_recipe", [("mxfp4_c7", "default"), ("default", "mxfp4_c7")])
+def test_conflicting_runtime_and_disk_recipes_fail_before_rebuild(runtime_recipe, disk_recipe):
+    from vllm_omni.quantization.factory import resolve_quant_config_from_disk
+    from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config
+
+    active = DiffusionMXFP4Config(mxfp4_recipe=runtime_recipe)
+    with pytest.raises(ValueError, match="mxfp4_recipe"):
+        resolve_quant_config_from_disk(active, {"quant_method": "mxfp4", "mxfp4_recipe": disk_recipe})
+
+
+def test_c7_disk_detection_and_method_only_metadata_remain_supported():
+    from vllm_omni.quantization.factory import resolve_quant_config_from_disk
+    from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config
+
+    disk = {"quant_method": "mxfp4", "mxfp4_recipe": "mxfp4_c7", "ignored_layers": ["proj_out"]}
+    detected = resolve_quant_config_from_disk(None, disk)
+    assert detected.mxfp4_recipe == "mxfp4_c7"
+    assert detected.ignored_layers == ["proj_out"]
+    active = DiffusionMXFP4Config(mxfp4_recipe="mxfp4_c7")
+    assert resolve_quant_config_from_disk(active, "mxfp4") is active
+    assert resolve_quant_config_from_disk(active, {"quant_method": "mxfp4"}) is active

@@ -47,8 +47,21 @@ Alternatively, an exporter can produce the serialized storage contract below.
 In combined mode each DiT reads quantization metadata from its own transformer
 configuration. An explicit runtime quantization request is checked against each
 partition's checkpoint metadata.
+A component map resolving `transformer` to `None` disables transformer
+quantization for both partitions, including a `default: null` fallback.
+If either partition then resolves a checkpoint quantization policy, startup
+rejects the conflict before constructing either DiT. With no runtime
+configuration, checkpoint auto-detection remains enabled. Training-only fake
+quantization metadata on floating weights can still leave the baseline dense.
 Runtime LoRA is rejected for that serialized path, including dynamically
 loaded adapters, to avoid applying an adapter to already quantized weights.
+The same offline-merge requirement applies to H3 fake MXFP4 and native C7.
+Startup validates the resolved policy, including disk auto-detection. Each DiT
+retains its resolved adapter restriction; either partition can reject a load.
+The common manager calls H3's optional `_validate_diffusion_lora_load()` hook
+before file or tensor adapter parsing and before adapter-state mutation.
+The H3 file loader also checks direct calls. Pipelines without this hook keep
+the existing load path; ordinary dense H3 adapters remain supported.
 
 A training-only scheme name such as `mxfp4_c7` or `use_torch_fake_quant=true`
 does not define a runtime format. It must not be assumed equivalent to OCP MX

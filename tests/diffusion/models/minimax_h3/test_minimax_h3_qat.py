@@ -9,6 +9,7 @@ from torch import nn
 
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTArchConfig, MiniMaxH3DiTModel
 from vllm_omni.diffusion.models.minimax_h3.qat import (
+    h3_quantization_lora_error,
     is_serialized_mxfp4,
     resolve_h3_transformer_checkpoint,
     resolve_h3_transformer_quant_config,
@@ -184,11 +185,14 @@ def test_unrelated_checkpoint_format_is_unchanged():
 def test_serialized_mxfp4_rejects_dynamic_adapter_before_file_access(mocker):
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
     from vllm_omni.errors import OmniClientError
+    from vllm_omni.quantization import build_quant_config
 
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
     nn.Module.__init__(pipeline)
     pipeline.transformer = _native_model()
-    pipeline.transformer._serialized_mxfp4 = True
+    pipeline.transformer._quantization_lora_error = h3_quantization_lora_error(
+        build_quant_config({"method": "mxfp4", "is_checkpoint_mxfp4_serialized": True})
+    )
     with pytest.raises(OmniClientError, match="LoRA to be merged"):
         pipeline._load_diffusion_lora_adapter(
             lora_request=mocker.Mock(), lora_path="/does-not-exist.safetensors", dtype=torch.bfloat16
@@ -267,11 +271,12 @@ def test_explicit_fake_recipe_accepts_c7_training_metadata(recipe):
 def test_fake_reference_rejects_dynamic_lora_before_file_access(mocker):
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
     from vllm_omni.errors import OmniClientError
+    from vllm_omni.quantization import build_quant_config
 
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
     nn.Module.__init__(pipeline)
     pipeline.transformer = nn.Module()
-    pipeline.transformer._fake_mxfp4 = True
+    pipeline.transformer._quantization_lora_error = h3_quantization_lora_error(build_quant_config("mxfp4_fake"))
     with pytest.raises(OmniClientError, match="LoRA to be merged"):
         pipeline._load_diffusion_lora_adapter(
             lora_request=mocker.Mock(), lora_path="/does-not-exist.safetensors", dtype=torch.bfloat16
@@ -365,3 +370,85 @@ def test_merged_transformer_rejects_dynamic_adapter_before_file_access(mocker):
         pipeline._load_diffusion_lora_adapter(
             lora_request=mocker.Mock(), lora_path="/does-not-exist.safetensors", dtype=torch.bfloat16
         )
+
+
+@pytest.mark.parametrize("runtime_lora", [False, True])
+def test_disk_detected_native_c7_enforces_lora_policy(runtime_lora):
+    disk = {"quant_method": "mxfp4", "mxfp4_recipe": "mxfp4_c7"}
+    if runtime_lora:
+        with pytest.raises(ValueError, match="native C7 requires LoRA to be merged"):
+            resolve_h3_transformer_quant_config(None, disk, diffusers_weights=False, runtime_lora=True)
+    else:
+        resolved = resolve_h3_transformer_quant_config(None, disk, diffusers_weights=False, runtime_lora=False)
+        assert resolved.mxfp4_recipe == "mxfp4_c7"
+
+
+@pytest.mark.parametrize("partition", ["transformer", "transformers_ref"])
+@pytest.mark.parametrize("tensor_request", [False, True])
+@pytest.mark.parametrize("quant_method", ["c7", "fake", "serialized", "merged_checkpoint"])
+def test_h3_rejects_adapter_before_file_or_tensor_load(mocker, partition, tensor_request, quant_method):
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+    from vllm_omni.errors import OmniClientError
+    from vllm_omni.lora.manager import LoRAManager
+    from vllm_omni.lora.request import LoRARequest, TensorLoRARequest
+    from vllm_omni.quantization import build_quant_config
+
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    nn.Module.__init__(pipeline)
+    transformer = nn.Module()
+    setattr(pipeline, partition, transformer)
+    configs = {
+        "c7": {"method": "mxfp4", "mxfp4_recipe": "mxfp4_c7"},
+        "fake": "mxfp4_fake",
+        "serialized": {"method": "mxfp4", "is_checkpoint_mxfp4_serialized": True},
+    }
+    if quant_method == "merged_checkpoint":
+        pipeline._transformer_checkpoint = object()
+    else:
+        transformer._quantization_lora_error = h3_quantization_lora_error(build_quant_config(configs[quant_method]))
+    clear_cache = mocker.patch.object(pipeline, "_clear_adaln_caches")
+    prune = mocker.patch.object(pipeline, "_prune_lora_specs")
+    file_path = mocker.patch("vllm_omni.lora.manager.get_adapter_absolute_path")
+    tensor_loader = mocker.patch("vllm_omni.lora.manager.LoRAModel.from_lora_tensors")
+    # Use the actual common ingest boundary; a rejected request needs no parsing state.
+    manager = LoRAManager.__new__(LoRAManager)
+    manager.pipeline = pipeline
+    manager._expected_lora_modules = {"qkv_proj"}
+    request_type = TensorLoRARequest if tensor_request else LoRARequest
+    request = request_type("adapter", 1, "/does-not-exist")
+    if not tensor_request:
+        with pytest.raises(OmniClientError, match="merged"):
+            pipeline._load_diffusion_lora_adapter(
+                lora_request=request, lora_path="/does-not-exist", dtype=torch.bfloat16
+            )
+    with pytest.raises(OmniClientError, match="merged"):
+        manager._load_adapter(request)
+    clear_cache.assert_not_called()
+    prune.assert_not_called()
+    file_path.assert_not_called()
+    tensor_loader.assert_not_called()
+
+
+@pytest.mark.parametrize("method", [None, "mxfp4"])
+def test_dense_and_default_recipe_keep_h3_dynamic_lora(method, mocker):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+    from vllm_omni.lora.request import LoRARequest
+    from vllm_omni.quantization import build_quant_config
+
+    pipeline = pipeline_module.MiniMaxH3Pipeline.__new__(pipeline_module.MiniMaxH3Pipeline)
+    nn.Module.__init__(pipeline)
+    pipeline.transformer = nn.Module()
+    pipeline.transformer._quantization_lora_error = h3_quantization_lora_error(build_quant_config(method))
+    pipeline._turbo_lora_specs = {}
+    pipeline._native_lora_specs = {}
+    pipeline.partition = "fl2va"
+    mocker.patch.object(pipeline, "_clear_adaln_caches")
+    mocker.patch.object(pipeline, "_prune_lora_specs")
+    # A supported loader result must still reach the caller unchanged.
+    result = (mocker.Mock(), mocker.Mock(), mocker.Mock())
+    loader = mocker.patch.object(pipeline_module, "load_minimax_h3_turbo_lora", return_value=result)
+    loaded = pipeline._load_diffusion_lora_adapter(
+        lora_request=LoRARequest("adapter", 1, "/adapter"), lora_path="/adapter", dtype=torch.bfloat16
+    )
+    assert loaded == result[:2]
+    loader.assert_called_once()

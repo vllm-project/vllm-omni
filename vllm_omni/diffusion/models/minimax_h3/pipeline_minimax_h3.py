@@ -127,6 +127,9 @@ from vllm_omni.quantization import (
     resolve_component_quant_config as _resolve_component_quant_config,
 )
 from vllm_omni.quantization.component_config import (
+    ComponentQuantizationConfig,
+)
+from vllm_omni.quantization.component_config import (
     resolve_encoder_quant_config as _resolve_encoder_quant_config,
 )
 
@@ -798,6 +801,15 @@ class MiniMaxH3Pipeline(
     # Set from --lora-path when it names an Open-H3-Regenerate release.
     _regenerate: MiniMaxH3RegenerateAdapter | None = None
 
+    def _validate_diffusion_lora_load(self) -> None:
+        """Reject adapters before file/tensor loading or adapter-state mutation."""
+        if getattr(self, "_transformer_checkpoint", None) is not None:
+            raise OmniClientError("transformer_checkpoint contains merged adapters; remove runtime LoRA options")
+        for name in ("transformer", "transformers_ref"):
+            error = getattr(getattr(self, name, None), "_quantization_lora_error", None)
+            if error is not None:
+                raise OmniClientError(error)
+
     def _load_diffusion_lora_adapter(
         self,
         *,
@@ -805,13 +817,8 @@ class MiniMaxH3Pipeline(
         lora_path: str | Path,
         dtype: torch.dtype,
     ) -> tuple[LoRAModel, PEFTHelper] | None:
-        if getattr(self, "_transformer_checkpoint", None) is not None:
-            raise OmniClientError("transformer_checkpoint contains merged adapters; remove runtime LoRA options")
-        transformers = (getattr(self, "transformer", None), getattr(self, "transformers_ref", None))
-        if any(getattr(transformer, "_serialized_mxfp4", False) for transformer in transformers):
-            raise OmniClientError("MiniMax-H3 serialized MXFP4 requires LoRA to be merged before quantization export")
-        if any(getattr(transformer, "_fake_mxfp4", False) for transformer in transformers):
-            raise OmniClientError("MiniMax-H3 fake quantization requires LoRA to be merged before loading")
+        # Retain the check for callers invoking the file loader directly.
+        self._validate_diffusion_lora_load()
         # A cache eviction may be followed by a different adapter reusing the
         # same client-supplied ID. Every real load replaces the classification.
         self._clear_adaln_caches()
@@ -1294,6 +1301,7 @@ class MiniMaxH3Pipeline(
             raise ValueError(f"invalid MiniMax-H3 {expected_partition} partition at {model_path}")
 
         from .qat import (
+            h3_quantization_lora_error,
             read_transformer_quant_metadata,
             resolve_h3_transformer_checkpoint,
             resolve_h3_transformer_quant_config,
@@ -1384,6 +1392,9 @@ class MiniMaxH3Pipeline(
             )
             self._dit_modules.append("transformers_ref")
         requested_quant_config = _resolve_component_quant_config(od_config.quantization_config, "transformer")
+        quantization_disabled = (
+            isinstance(od_config.quantization_config, ComponentQuantizationConfig) and requested_quant_config is None
+        )
         transformer_quant_config = resolve_h3_transformer_quant_config(
             requested_quant_config,
             read_transformer_quant_metadata(transformer_path),
@@ -1397,6 +1408,12 @@ class MiniMaxH3Pipeline(
                 read_transformer_quant_metadata(ref2va_model_path / "transformer"),
                 diffusers_weights=modular,
                 runtime_lora=bool(od_config.lora_path),
+            )
+        if quantization_disabled and (transformer_quant_config is not None or ref_quant_config is not None):
+            raise ValueError(
+                "Quantization is disabled for MiniMax-H3 transformer components, "
+                "but a checkpoint declares quantization. "
+                "Use BF16 checkpoints or enable the matching quantization method."
             )
         from vllm_omni.quantization.fp8_config import SerializedPerChannelFp8Config
 
@@ -1433,9 +1450,7 @@ class MiniMaxH3Pipeline(
                 quant_config=transformer_quant_config,
                 diffusers_weights=modular,
             )
-        self.transformer._fake_mxfp4 = (
-            transformer_quant_config is not None and transformer_quant_config.get_name() == "mxfp4_fake"
-        )
+        self.transformer._quantization_lora_error = h3_quantization_lora_error(transformer_quant_config)
         if self._fasth3_checkpoint is not None:
             spec = self._fasth3_checkpoint
             if isinstance(spec, FastH3OmniCheckpointSpec) and self.transformer.arch.pdd_steps != 32:
@@ -1459,9 +1474,7 @@ class MiniMaxH3Pipeline(
                 quant_config=ref_quant_config,
                 diffusers_weights=modular,
             )
-            self.transformers_ref._fake_mxfp4 = (
-                ref_quant_config is not None and ref_quant_config.get_name() == "mxfp4_fake"
-            )
+            self.transformers_ref._quantization_lora_error = h3_quantization_lora_error(ref_quant_config)
 
         self._vdn = VDNCheckpoint.from_od_config(od_config, self.transformer)
         if self._vdn is not None:

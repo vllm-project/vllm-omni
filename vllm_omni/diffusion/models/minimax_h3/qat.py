@@ -87,6 +87,21 @@ def is_serialized_mxfp4(config: "QuantizationConfig | None") -> bool:
     )
 
 
+def h3_quantization_lora_error(config: "QuantizationConfig | None") -> str | None:
+    """Return the offline-merge requirement for an H3 quantization policy."""
+    if is_serialized_mxfp4(config):
+        return (
+            "MiniMax-H3 serialized MXFP4 requires LoRA to be merged before quantization export; "
+            "remove runtime LoRA options"
+        )
+    if config is not None:
+        if config.get_name() == "mxfp4_fake":
+            return "MiniMax-H3 fake quantization requires LoRA to be merged before loading"
+        if config.get_name() == "mxfp4" and getattr(config, "mxfp4_recipe", None) == "mxfp4_c7":
+            return "native C7 requires LoRA to be merged before loading"
+    return None
+
+
 def read_transformer_quant_metadata(transformer_path: Path) -> dict[str, Any] | str | None:
     """Read runtime quantization metadata from the partition's transformer config."""
     config_path = transformer_path / "config.json"
@@ -113,9 +128,11 @@ def resolve_h3_transformer_quant_config(
     """
     from vllm_omni.quantization.factory import resolve_quant_config_from_disk
 
+    lora_error = h3_quantization_lora_error(config)
+    if runtime_lora and lora_error is not None:
+        raise ValueError(lora_error)
+
     if config is not None and config.get_name() == "mxfp4_fake":
-        if runtime_lora:
-            raise ValueError("MiniMax-H3 fake quantization requires LoRA to be merged before loading")
         if isinstance(disk_config, str) and disk_config not in {"mxfp4", "mxfp4_fake"}:
             raise ValueError("MiniMax-H3 fake quantization requires a floating MXFP4 QAT checkpoint")
         if isinstance(disk_config, dict):
@@ -130,8 +147,6 @@ def resolve_h3_transformer_quant_config(
         return config
 
     if config is not None and config.get_name() == "mxfp4" and getattr(config, "mxfp4_recipe", None) == "mxfp4_c7":
-        if runtime_lora:
-            raise ValueError("native C7 requires LoRA to be merged before loading")
         if isinstance(disk_config, dict):
             if disk_config.get("is_checkpoint_mxfp4_serialized") or disk_config.get("is_checkpoint_serialized"):
                 raise ValueError("native C7 requires floating checkpoint weights")
@@ -163,9 +178,7 @@ def resolve_h3_transformer_quant_config(
                 "MiniMax-H3 serialized MXFP4 requires native H3 tensor names and grouped-by-head QKV; "
                 "export a native checkpoint before loading Diffusers QAT weights"
             )
-        if runtime_lora:
-            raise ValueError(
-                "MiniMax-H3 serialized MXFP4 requires LoRA to be merged before quantization export; "
-                "remove runtime LoRA options"
-            )
+    lora_error = h3_quantization_lora_error(resolved)
+    if runtime_lora and lora_error is not None:
+        raise ValueError(lora_error)
     return resolved

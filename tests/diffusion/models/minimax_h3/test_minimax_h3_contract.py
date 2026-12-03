@@ -765,6 +765,7 @@ def test_encoder_task_validation_and_transformer_routing():
 @pytest.mark.parametrize("load_text_encoder", [None, True, False])
 @pytest.mark.parametrize("trust_remote_code", [False, True])
 @pytest.mark.parametrize("custom_transformer", [False, True])
+@pytest.mark.parametrize("quantization_request", [None, {"transformer": None, "default": None}, {"default": None}])
 def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     monkeypatch,
     tmp_path,
@@ -778,6 +779,7 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     load_text_encoder,
     trust_remote_code,
     custom_transformer,
+    quantization_request,
 ):
     from vllm_omni.diffusion.data import (
         DiffusionParallelConfig,
@@ -891,7 +893,7 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
         trust_remote_code=trust_remote_code,
         revision=None,
         task_type=task_type,
-        quantization_config=None,
+        quantization_config=quantization_request,
         additional_config={"transformer_checkpoint": str(merged_path)} if merged_transformer else {},
         parallel_config=DiffusionParallelConfig(
             cfg_parallel_size=1,
@@ -908,6 +910,11 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
         (tmp_path / serialized_partition / "transformer" / "config.json").write_text(json.dumps(metadata))
     else:
         serialized_partition = None
+    if quantization_request is not None and serialized_partition is not None:
+        with pytest.raises(ValueError, match="Quantization is disabled"):
+            pipeline_cls(od_config=od_config)
+        assert not created["dit"]
+        return
     pipeline = pipeline_cls(od_config=od_config)
     expect_encoder = load_text_encoder is not False
 
@@ -924,6 +931,10 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     assert all(kwargs["diffusers_weights"] is False for _, kwargs in created["dit"])
     for partition_name, (_, kwargs) in zip(source_partitions, created["dit"], strict=True):
         quant_config = kwargs["quant_config"]
+        from vllm_omni.diffusion.models.minimax_h3.qat import h3_quantization_lora_error
+
+        dit = pipeline.transformers_ref if partition_name == "Ref2VA" and expected_dits == 2 else pipeline.transformer
+        assert dit._quantization_lora_error == h3_quantization_lora_error(quant_config)
         if partition_name == serialized_partition:
             assert quant_config.is_checkpoint_mxfp4_serialized
         else:

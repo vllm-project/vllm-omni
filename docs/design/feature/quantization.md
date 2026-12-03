@@ -137,6 +137,9 @@ with each transformer's checkpoint metadata. Its invariants are:
 - If no active configuration exists, valid checkpoint metadata can be used for
   auto-detection.
 - A method mismatch is an error rather than an implicit conversion.
+- An active MXFP4 recipe survives storage-policy rebuilds. An explicitly
+  different checkpoint recipe is rejected; omitted recipe metadata preserves
+  the active recipe, while disk auto-detection still uses the disk recipe.
 - Serialized-checkpoint flags rebuild an online configuration into the
   matching offline configuration.
 - Checkpoint-specific `ignored_layers` are preserved by rebuilding the active
