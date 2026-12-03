@@ -368,6 +368,44 @@ an explicit option. Recent history is functional qualification work, not a
 real-time performance guarantee. GPU qualification status must be read with
 the revision and workloads in [Verification](#verification).
 
+### Experimental archived history sampling
+
+AR-Diffusion deployments also accept `uniform`, `recent_mix_uniform`, and
+`temporal_context` for `ar_history_mode`. These modes rebuild a bounded GPU
+working set from the CPU archive. `uniform` spreads selected frames across
+history; `recent_mix_uniform` reserves half the video-frame budget, rounded
+down, for the newest frames and samples the older portion uniformly.
+`temporal_context` uses a recency-weighted grid controlled by
+`ar_history_temporal_gamma` (default `2.0`, finite and strictly positive).
+The default history mode remains `full`.
+
+All three policies require a positive integer `ar_history_archive_max_bytes`;
+its default `0` disables archival and is rejected with these policies.
+`ar_history_archive_max_frames` is a separate positive integer limit, default
+`4096`. These limits bound archived tensor payload and latent-frame metadata,
+respectively; they do not measure host RSS. Exhausting either limit fails the
+session explicitly; close/reset it or increase its limits.
+
+Unlike `recent`, sampled policies interpret `ar_history_latent_frames` as a
+**video-only** latent-frame budget (default `72`). Each represented prompt
+segment additionally retains one text block. Capacity also reserves the old
+working set and an unpublished replacement until all SP ranks agree to commit.
+`ar_max_total_latent_frames` and `ar_max_total_segments` still bound generation.
+Changing only the resident history budget does not enlarge the CPU archive.
+
+For example, add the following to the AR deployment command, replacing the
+byte quota with the host-memory budget for your workload:
+
+```bash
+--custom-pipeline-args '{"ar_history_mode":"temporal_context","ar_history_latent_frames":36,"ar_history_temporal_gamma":2.0,"ar_history_archive_max_bytes":1073741824,"ar_history_archive_max_frames":4096}'
+```
+
+This example's 1 GiB payload quota does not guarantee a particular session
+length. Selection preserves absolute positions, masks, action offsets, and
+one text block per represented segment. These policies remain experimental:
+functional and reference-comparison tests do not establish W6 visual-quality
+acceptance or a performance improvement.
+
 ## Multi-turn continuation
 
 ```bash
