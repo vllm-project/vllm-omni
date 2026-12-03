@@ -223,8 +223,7 @@ class FlashInferSparseAdapter(BlockSparseAdapter):
 
     @staticmethod
     def validate_selection(implementation: str, head_size: int) -> None:
-        if not isinstance(implementation, str) or not implementation:
-            raise ValueError("FlashInfer implementation must be a nonempty provider backend ID")
+        """Let FlashInfer determine which implementation IDs and head sizes it supports."""
 
     def prepare(
         self,
@@ -235,7 +234,6 @@ class FlashInferSparseAdapter(BlockSparseAdapter):
         device: torch.device,
         block_size: tuple[int, int],
     ) -> None:
-        self.validate_selection(implementation, head_size)
         if device.type != "cuda":
             raise ValueError("FlashInfer block-sparse attention requires CUDA")
         if num_heads != num_kv_heads:

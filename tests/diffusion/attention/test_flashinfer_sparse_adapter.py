@@ -11,8 +11,11 @@ from tests.helpers.block_sparse import (
     selected_attention_reference,
 )
 from tests.helpers.mark import hardware_test
+from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata
 from vllm_omni.diffusion.attention.backends.flashinfer_attn import FlashInferSparseAdapter
 from vllm_omni.diffusion.attention.block_selection.abstract import BlockSelection
+from vllm_omni.diffusion.attention.block_sparse import BlockSparseAttention
+from vllm_omni.diffusion.data import BlockSparseAttentionSpec
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 
@@ -54,6 +57,13 @@ def test_rejects_unsupported_heads_before_dependency_loading(monkeypatch):
     monkeypatch.setattr(FlashInferSparseAdapter, "_load_api", staticmethod(unexpected_load))
     with pytest.raises(ValueError, match="requires MHA"):
         FlashInferSparseAdapter().prepare("auto", 128, 4, 2, torch.device("cuda"), (64, 64))
+
+
+@pytest.mark.cpu
+def test_rejects_mismatched_value_head_dimension():
+    q = torch.empty(1, 1, 4, 128)
+    with pytest.raises(ValueError, match="equal Q/K/V head dimensions"):
+        FlashInferSparseAdapter().validate_inputs(q, q, q[..., :64])
 
 
 @pytest.mark.cpu
@@ -100,10 +110,6 @@ def test_padding_tails_and_preparation_through_shared_dispatch(implementation):
     if implementation == "fa3" and torch.cuda.get_device_capability()[0] != 9:
         pytest.skip("This FA3 case requires Hopper")
     pytest.importorskip("flashinfer.sparse")
-    from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata
-    from vllm_omni.diffusion.attention.block_sparse import BlockSparseAttention
-    from vllm_omni.diffusion.data import BlockSparseAttentionSpec
-
     q, k, v = make_attention_inputs(heads=2, kv_heads=2, q_len=65, kv_len=130, head_size=64)
     indices = torch.tensor([0, 2, -999], device=q.device, dtype=torch.int32).expand(2, 2, 2, 3).contiguous()
     counts = torch.full((2, 2, 2), 2, device=q.device, dtype=torch.int32)

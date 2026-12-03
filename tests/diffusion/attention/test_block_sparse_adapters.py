@@ -19,14 +19,8 @@ pytestmark = [
 ]
 
 
-@pytest.fixture(
-    params=[
-        pytest.param("FLASH_ATTN", marks=hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=1)),
-        pytest.param("FLASHINFER_ATTN", marks=hardware_marks(res={"cuda": "H100"}, num_cards=1)),
-    ]
-)
+@pytest.fixture
 def sparse_adapter(request):
-    # Add a provider here and its dependency/device setup below to run the same contract.
     if not torch.cuda.is_available():
         pytest.skip("Requires CUDA")
     if request.param == "FLASH_ATTN":
@@ -45,26 +39,50 @@ def sparse_adapter(request):
 
 
 @pytest.mark.parametrize(
-    "kv_heads,dtype,pattern,compile_case",
+    "sparse_adapter,kv_heads,dtype,pattern,compile_case,value_size",
     [
-        (1, torch.float16, "per_row", False),
-        (2, torch.bfloat16, "per_row", True),
-        (4, torch.float16, "per_row", False),
-        (4, torch.bfloat16, "full", False),
-        (4, torch.bfloat16, "per_row", True),
+        pytest.param(
+            "FLASH_ATTN",
+            kv_heads,
+            dtype,
+            pattern,
+            compile_case,
+            value_size,
+            marks=hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=1),
+        )
+        for value_size in (64, 128)
+        for kv_heads, dtype, pattern, compile_case in (
+            (1, torch.float16, "per_row", False),
+            (2, torch.bfloat16, "per_row", True),
+            (4, torch.float16, "per_row", False),
+            (4, torch.bfloat16, "full", False),
+            (4, torch.bfloat16, "per_row", True),
+        )
+    ]
+    + [
+        pytest.param(
+            "FLASHINFER_ATTN",
+            4,
+            dtype,
+            pattern,
+            compile_case,
+            128,
+            marks=hardware_marks(res={"cuda": "H100"}, num_cards=1),
+        )
+        for dtype, pattern, compile_case in (
+            (torch.float16, "per_row", False),
+            (torch.bfloat16, "full", False),
+            (torch.bfloat16, "per_row", True),
+        )
     ],
+    indirect=["sparse_adapter"],
 )
-@pytest.mark.parametrize("value_size", [64, 128])
 @torch.inference_mode()
 def test_selected_attention_contract(sparse_adapter, kv_heads, dtype, pattern, compile_case, value_size):
     # FA4 b33 adapts tiles to 64x64 on Hopper. Blackwell defaults to
     # tile_n=128 and two 128-row Q stages for these sequence lengths.
     blackwell = sparse_adapter.provider == "FLASH_ATTN" and torch.cuda.get_device_capability()[0] == 10
     block_size = (256, 128) if blackwell else (64, 64)
-    if sparse_adapter.provider == "FLASHINFER_ATTN" and kv_heads != 4:
-        with pytest.raises(ValueError, match="requires MHA"):
-            sparse_adapter.prepare("auto", 128, 4, kv_heads, torch.device("cuda"), block_size)
-        return
     q, k, v = make_attention_inputs(
         kv_heads=kv_heads,
         q_len=513 if blackwell else 129,
@@ -72,10 +90,6 @@ def test_selected_attention_contract(sparse_adapter, kv_heads, dtype, pattern, c
         value_size=value_size,
         dtype=dtype,
     )
-    if sparse_adapter.provider == "FLASHINFER_ATTN" and value_size != 128:
-        with pytest.raises(ValueError, match="equal Q/K/V head dimensions"):
-            sparse_adapter.validate_inputs(q, k, v)
-        return
     q, k, v = (torch.stack((t, t), dim=-1)[..., 0] for t in (q, k, v))
     scale = q.shape[-1] ** -0.5
     rows = (q.shape[0], q.shape[2], math.ceil(q.shape[1] / block_size[0]))
