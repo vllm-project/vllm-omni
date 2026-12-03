@@ -15,9 +15,11 @@ from pathlib import Path
 
 import soundfile as sf
 import torch
-import torch_npu  # noqa: F401
 
 from vllm_omni.diffusion.models.minimax_h3 import vae
+
+_EXPECTED_FIR_MODULES = 254
+_EXPECTED_STAGE_MODULES = 7
 
 
 def _digest(path: Path) -> str:
@@ -62,8 +64,10 @@ def _measure(model, waveform_path: Path, output: Path, warmups: int, repeats: in
         for m in model.model.decoder.modules()
         if hasattr(m, "_h3_stage_original_forward")
     ]
-    if optimized != bool(fir and stages) or (not optimized and (fir or stages)):
-        raise RuntimeError(f"Unexpected Audio VAE installation: FIR={len(fir)}, stages={len(stages)}")
+    installed = (len(fir), len(stages))
+    expected = (_EXPECTED_FIR_MODULES, _EXPECTED_STAGE_MODULES) if optimized else (0, 0)
+    if installed != expected:
+        raise RuntimeError(f"Unexpected Audio VAE installation (FIR, stages): {installed}, expected {expected}")
     fir_modules = [m for m, _, _ in fir]
     stage_modules = [m for m, _, _ in stages]
     arms = [("off", False, False)]
@@ -88,17 +92,26 @@ def _measure(model, waveform_path: Path, output: Path, warmups: int, repeats: in
             torch.npu.synchronize()
             elapsed = time.perf_counter() - start
             fir_calls = _counter(fir_modules, "_h3_fir_c16_calls") - fir_before
+            fir_fallbacks = _counter(fir_modules, "_h3_fir_fallback_calls") - fallback_before
             stage_calls = _counter(stage_modules, "_h3_stage_polyphase_calls") - stage_before
-            expected_stage_calls = len(stages) if use_stage and stages_eligible else 0
-            if bool(fir_calls) != use_fir or stage_calls != expected_stage_calls:
-                raise RuntimeError(f"{name}: unexpected FIR/stage execution counts: {fir_calls}/{stage_calls}")
+            actual = (fir_calls, fir_fallbacks, stage_calls)
+            expected_counts = (
+                _EXPECTED_FIR_MODULES if use_fir else 0,
+                0,
+                _EXPECTED_STAGE_MODULES if use_stage and stages_eligible else 0,
+            )
+            if actual != expected_counts:
+                raise RuntimeError(
+                    f"{name}: unexpected execution counts (FIR hits, FIR fallbacks, stages): "
+                    f"{actual}, expected {expected_counts}"
+                )
             sample = {
                 "kind": "warmup" if index < warmups else "measurement",
                 "seconds": elapsed,
                 "peak_allocated_bytes": torch.npu.max_memory_allocated(),
                 "peak_reserved_bytes": torch.npu.max_memory_reserved(),
                 "fir_calls": fir_calls,
-                "fir_fallbacks": _counter(fir_modules, "_h3_fir_fallback_calls") - fallback_before,
+                "fir_fallbacks": fir_fallbacks,
                 "stage_calls": stage_calls,
             }
             if index >= warmups:
@@ -139,6 +152,15 @@ def main() -> None:
     args = parser.parse_args()
     if args.warmups < 0 or args.repeats <= 0:
         parser.error("warmups must be nonnegative and repeats must be positive")
+    inputs_by_stem: dict[str, Path] = {}
+    for waveform in args.waveform:
+        previous = inputs_by_stem.get(waveform.stem)
+        if previous is not None:
+            parser.error(f"duplicate waveform stem {waveform.stem!r}: {previous} and {waveform}")
+        inputs_by_stem[waveform.stem] = waveform
+
+    import torch_npu
+
     device = torch.device("npu", 0)
     torch.npu.set_device(device)
     args.output.mkdir(parents=True)

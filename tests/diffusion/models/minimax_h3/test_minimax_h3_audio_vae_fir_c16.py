@@ -136,7 +136,7 @@ def test_install_wraps_modules_and_is_idempotent():
     up, low = UpSample1d(_taps()), LowPassFilter1d(_taps())
     model = _FakeAudioVAE(up, low)
     assert pack.install(model) == 2
-    assert hasattr(up, "_h3_dense_fir") and hasattr(up, "_h3_phase_fir")
+    assert hasattr(up, "_h3_phase_fir") and not hasattr(up, "_h3_dense_fir")
     assert hasattr(low, "_h3_dense_fir")
     assert hasattr(up, "_h3_fir_original") and hasattr(low, "_h3_fir_original")
     assert pack.install(model) == 0
@@ -170,7 +170,7 @@ def test_install_preserves_unsupported_native_filters(unsupported):
         up.ratio = 3
     assert pack.install(_FakeAudioVAE(up, low)) == 1
     assert getattr(up.forward, "__func__") is getattr(original, "__func__")
-    assert not hasattr(up, "_h3_dense_fir")
+    assert not hasattr(up, "_h3_phase_fir")
 
 
 def test_bigvgan_rewrite_crops_to_native_length_with_bias():

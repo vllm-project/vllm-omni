@@ -28,7 +28,7 @@ _DEFAULT_WIDTH = 16
 
 def _pack_width(count: int) -> int:
     """Largest 16/8/4/2/1 divisor of ``count``."""
-    for width in (16, 8, 4, 2, 1):
+    for width in (16, 8, 4, 2):
         if count % width == 0:
             return width
     return 1
@@ -40,10 +40,8 @@ def _diagonal_filter(filter_: torch.Tensor, width: int) -> torch.Tensor:
 
 
 def _phase_filter(filter_: torch.Tensor, width: int) -> torch.Tensor:
-    """Build ``[2*width, width, 6]`` even/odd polyphase weights."""
+    """Build ``[2*width, width, 6]`` polyphase weights from validated 12-tap filters."""
     taps = filter_.reshape(-1)
-    if taps.numel() != 12:
-        raise ValueError(f"expected 12 FIR taps, got {taps.numel()}")
     result = filter_.new_zeros((width * 2, width, 6))
     for channel in range(width):
         result[2 * channel, channel] = taps[0::2].flip(-1)
@@ -98,18 +96,20 @@ def install(model: torch.nn.Module) -> int:
     installed = 0
     for module in model.decoder.modules():
         name = type(module).__name__
-        if name not in ("UpSample1d", "LowPassFilter1d") or hasattr(module, "_h3_dense_fir"):
+        if name not in ("UpSample1d", "LowPassFilter1d") or hasattr(module, "_h3_fir_original"):
             continue
         filter_ = getattr(module, "filter", None)
         if not isinstance(filter_, torch.Tensor) or filter_.shape != (1, 1, 12):
             continue
-        if name == "UpSample1d" and (module.stride != 2 or module.ratio != 2 or module.pad_right <= 0):
-            continue
-        module.register_buffer("_h3_dense_fir", _diagonal_filter(filter_, _DEFAULT_WIDTH), persistent=False)
         if name == "UpSample1d":
+            if module.stride != 2 or module.ratio != 2 or module.pad_right <= 0:
+                continue
             module.register_buffer("_h3_phase_fir", _phase_filter(filter_, _DEFAULT_WIDTH), persistent=False)
+            packed_forward = _up_phase
+        else:
+            module.register_buffer("_h3_dense_fir", _diagonal_filter(filter_, _DEFAULT_WIDTH), persistent=False)
+            packed_forward = _low
         module._h3_fir_original = module.forward
-        packed_forward = _up_phase if name == "UpSample1d" else _low
         module.forward = types.MethodType(partial(_fir_forward, packed_forward=packed_forward), module)
         installed += 1
     return installed
