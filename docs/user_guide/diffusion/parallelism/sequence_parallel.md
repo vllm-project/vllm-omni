@@ -111,7 +111,9 @@ latency. When `step_execution=False`, `cfg_parallel_size=1`, and no custom
 scheduler, trajectory collection, or frame conditioning is requested, it also
 keeps the latent shard local across the denoising loop and gathers once for VAE
 decode. Stepwise `denoise_step` and CFG-parallel execution still gather the
-latent every step. Full K/V must fit on each rank, sequence shards must be equal
+latent every step. Both optimizations apply to plain AllGather-KV only
+(`ulysses_degree=1`); Ulysses × AllGather-KV runs BAGEL on the regular path
+without them. Full K/V must fit on each rank, sequence shards must be equal
 and unmasked, and quantized QKV projections must expose independent projection
 slices to use the overlap path. A ready-made recipe is
 `vllm_omni/deploy/bagel_allgather_kv4.yaml`.

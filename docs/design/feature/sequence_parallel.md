@@ -108,6 +108,11 @@ persistent-shard loop is used when no custom scheduler, trajectory recording,
 or frame-conditioning tokens are requested; those paths keep the per-step
 gather.
 
+Both BAGEL fast paths (projection overlap and the persistent shard) require
+plain AllGather-KV (`ulysses_degree=1`), where the AllGather group spans every
+SP rank. Ulysses × AllGather-KV keeps the fused projection, the strategy's own
+gather, and the per-step latent gather.
+
 Only the sharded denoising sequence goes through the strategy. BAGEL's
 prefill-time phases (text, ViT and VAE cache updates, understanding) see the
 full sequence replicated on every rank; under AllGather-KV those layers are

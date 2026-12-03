@@ -372,6 +372,18 @@ def test_forward_gen_uses_fused_path_when_separate_projection_is_unsupported() -
         )
 
 
+@pytest.mark.parametrize(
+    ("ulysses_degree", "allgather_degree", "expected"),
+    [(1, 4, True), (2, 2, False), (4, 1, False)],
+)
+def test_fast_paths_require_pure_allgather_kv(ulysses_degree: int, allgather_degree: int, expected: bool) -> None:
+    # Under Ulysses x AllGather-KV each AllGather group covers only a stride of
+    # the SP ranks, so a group-wide reduction would see part of the image.
+    config = SimpleNamespace(ulysses_degree=ulysses_degree, allgather_degree=allgather_degree)
+    assert bagel_transformer._is_pure_allgather_kv(config) is expected
+    assert bagel_transformer._is_pure_allgather_kv(None) is False
+
+
 def test_global_cfg_renorm_reduces_norms_across_the_allgather_group(monkeypatch: pytest.MonkeyPatch) -> None:
     local_v = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
     local_cfg = torch.tensor([[0.5, 1.0], [1.5, 2.0]])

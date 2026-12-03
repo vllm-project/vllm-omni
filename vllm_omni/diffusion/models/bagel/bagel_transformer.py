@@ -430,6 +430,10 @@ class BaseNavitOutputWithPast(ModelOutput):
     past_key_values: NaiveCache | None = None
 
 
+def _is_pure_allgather_kv(parallel_config: DiffusionParallelConfig | None) -> bool:
+    return parallel_config is not None and parallel_config.allgather_degree > 1 and parallel_config.ulysses_degree == 1
+
+
 class PackedAttentionMoT(nn.Module):
     """Packed attention with Mixture-of-Tokens routing for understanding/generation.
 
@@ -519,7 +523,7 @@ class PackedAttentionMoT(nn.Module):
         return get_forward_context().sp_active
 
     def _is_allgather_kv_active(self) -> bool:
-        return self._is_sp_active() and self.parallel_config is not None and self.parallel_config.allgather_degree > 1
+        return self._is_sp_active() and _is_pure_allgather_kv(self.parallel_config)
 
     def _forward_gen_allgather_kv(
         self,
@@ -2129,8 +2133,7 @@ class Bagel(CFGParallelMixin, nn.Module):
             )
 
         use_persistent_allgather_kv = (
-            self.parallel_config is not None
-            and self.parallel_config.allgather_degree > 1
+            _is_pure_allgather_kv(self.parallel_config)
             and scheduler is None
             and not return_trajectory_latents
             and frame_condition_token_indexes is None
