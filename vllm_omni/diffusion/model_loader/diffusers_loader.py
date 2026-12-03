@@ -215,6 +215,21 @@ def _dit_modules_for_mmap_plan(modules: object, plan: object) -> tuple[tuple[str
         for name, dit in zip(modules.dit_names, modules.dits)
         if declared.get(name, BackingKind.CHECKPOINT_MMAP) is BackingKind.CHECKPOINT_MMAP
     )
+def _meta_components_outside_plan(
+    plan: object,
+    component_modules: Sequence[tuple[str, nn.Module]],
+) -> list[str]:
+    """Components left on meta although the plan does not own their source."""
+    planned = plan.planned_source_prefixes
+    return [
+        prefix
+        for prefix, module in component_modules
+        if f"{prefix}." not in planned
+        and any(
+            getattr(tensor, "is_meta", False)
+            for tensor in (*module.parameters(), *module.buffers())
+        )
+    ]
 
 
 class DiffusersPipelineLoader(HWRLoaderMixin):
@@ -919,6 +934,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 if hwr_active and hwr_state is not None:
                     self.host_weight_plan = cast(HostWeightPlan | None, hwr_state.get("plan"))
                 plan_result = None
+                encoder_mmap_modules: tuple[tuple[str, nn.Module], ...] = ()
                 if distributed_offload and not hwr_active and not self._force_canonical_load:
                     lora_backend = self.od_config.lora_backend
                     has_distilled_lora = lora_backend in (LoRABackend.DISTILL, "distill") and bool(
@@ -946,26 +962,41 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                         ),
                         uses_allgather=encoder_uses_allgather,
                     )
-                    if dit_mmap_modules or encoder_mmap_modules:
-                        # Scope the online-quantization preflight to the DiTs
-                        # actually being planned: an unselected DiT cannot
-                        # disqualify an otherwise eligible encoder.
-                        plan_result = build_checkpoint_mmap_plan(
-                            model,
-                            dit_modules=dit_mmap_modules,
-                            sources=weight_sources,
-                            model_path=str(self.od_config.model) or None,
-                            tensor_parallel_size=tensor_parallel_size,
-                            use_hsdp=use_hsdp,
-                            online_quantization=any(self._has_online_quant(module) for _, module in dit_mmap_modules),
-                            has_distilled_lora=has_distilled_lora,
-                            encoder_modules=encoder_mmap_modules,
-                        )
-                        self.host_weight_plan = plan_result.plan
+                    # Scope the online-quantization preflight to the DiTs
+                    # actually being planned: an unselected DiT cannot
+                    # disqualify an otherwise eligible encoder.
+                    plan_result = build_checkpoint_mmap_plan(
+                        model,
+                        dit_modules=dit_mmap_modules,
+                        sources=weight_sources,
+                        model_path=str(self.od_config.model) or None,
+                        tensor_parallel_size=tensor_parallel_size,
+                        use_hsdp=use_hsdp,
+                        online_quantization=any(self._has_online_quant(module) for _, module in dit_mmap_modules),
+                        has_distilled_lora=has_distilled_lora,
+                        encoder_modules=encoder_mmap_modules,
+                    )
+                    self.host_weight_plan = plan_result.plan
 
                 host_weight_plan = self.host_weight_plan
 
                 if host_weight_plan is not None:
+                    stranded = _meta_components_outside_plan(
+                        host_weight_plan, (*dit_mmap_modules, *encoder_mmap_modules)
+                    )
+                    if stranded:
+                        # A component preflight can drop one component while the
+                        # rest of the plan succeeds (for example an incompatible
+                        # encoder fusion). The dropped component was still built
+                        # on meta for the mmap path, so the ordinary loader would
+                        # copy into parameters without storage. Fail with the
+                        # planning reason instead.
+                        raise RuntimeError(
+                            "DLO checkpoint-mmap planning left meta tensors in component(s) "
+                            f"{stranded} whose weight sources are outside the host-weight plan; "
+                            "the ordinary loader cannot materialize meta parameters "
+                            f"(planning reason: {getattr(plan_result, 'fallback_reason', None) or 'component preflight failed'})"
+                        )
                     logger.info(
                         "DLO host-weight plan active (%s, %s): skipping ordinary materialization for %s",
                         "AllGather" if dit_uses_allgather and data_parallel_size > 1 else "rank-local",

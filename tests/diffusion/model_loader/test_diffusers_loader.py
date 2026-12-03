@@ -2972,3 +2972,51 @@ def test_dlo_plan_failure_on_a_meta_model_fails_loudly(monkeypatch):
 
     with pytest.raises(RuntimeError, match="checkpoint shape mismatch"):
         loader.load_model(load_device="cpu", device=torch.device("cpu"))
+
+
+def test_fused_source_shapes_must_match_each_projection(tmp_path):
+    """A fusion that concatenates to the right total can still misalign rows."""
+    from safetensors.torch import save_file
+
+    from vllm_omni.diffusion.model_loader.host_weight_plan import (
+        FusedTensorBinding,
+        _validate_source_metadata,
+    )
+
+    path = tmp_path / "fused.safetensors"
+    save_file(
+        {
+            "q_proj.weight": torch.zeros(3, 2),
+            "k_proj.weight": torch.zeros(3, 2),
+            "v_proj.weight": torch.zeros(2, 2),
+        },
+        str(path),
+    )
+    target = torch.empty(8, 2, device="meta")
+    binding = FusedTensorBinding(
+        checkpoint_keys=("q_proj.weight", "k_proj.weight", "v_proj.weight"),
+        file_paths=(str(path), str(path), str(path)),
+        fuse=torch.cat,
+        expected_shapes=((4, 2), (2, 2), (2, 2)),
+    )
+    with pytest.raises(RuntimeError, match="shape mismatch for fused source"):
+        _validate_source_metadata(
+            {"text_encoder.qkv_proj.weight": target},
+            {"text_encoder.qkv_proj.weight": binding},
+        )
+
+
+def test_meta_component_outside_a_partial_plan_is_rejected():
+    """An encoder preflight can drop one component while the DiT plan survives."""
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.model_loader.diffusers_loader import _meta_components_outside_plan
+
+    transformer = nn.Linear(2, 2, bias=False)
+    transformer.weight = nn.Parameter(torch.empty(2, 2, device="meta"), requires_grad=False)
+    encoder = nn.Linear(2, 2, bias=False)
+    encoder.weight = nn.Parameter(torch.empty(2, 2, device="meta"), requires_grad=False)
+    plan = SimpleNamespace(planned_source_prefixes=frozenset({"transformer."}))
+    assert _meta_components_outside_plan(plan, (("transformer", transformer), ("encoder", encoder))) == ["encoder"]
+    encoder.weight = nn.Parameter(torch.zeros(2, 2), requires_grad=False)
+    assert _meta_components_outside_plan(plan, (("transformer", transformer), ("encoder", encoder))) == []

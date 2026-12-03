@@ -52,6 +52,7 @@ class FusedTensorBinding:
     checkpoint_keys: tuple[str, ...]
     file_paths: tuple[str, ...]
     fuse: FuseTransform | None = None
+    expected_shapes: tuple[tuple[int, ...], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -387,6 +388,20 @@ def _validate_source_metadata(
             fused_slices[(file_path, checkpoint_key)]
             for checkpoint_key, file_path in zip(binding.checkpoint_keys, binding.file_paths, strict=True)
         ]
+        if binding.expected_shapes is not None:
+            if len(binding.expected_shapes) != len(slices):
+                raise _PlanIncompatibleError(
+                    f"fused tensor {runtime_name!r} declares {len(binding.expected_shapes)} source shapes "
+                    f"for {len(slices)} checkpoint slices"
+                )
+            for index, (checkpoint_key, slice_meta, expected) in enumerate(
+                zip(binding.checkpoint_keys, slices, binding.expected_shapes, strict=True)
+            ):
+                if tuple(slice_meta.shape) != tuple(expected):
+                    raise _PlanIncompatibleError(
+                        f"shape mismatch for fused source {checkpoint_key!r} of {runtime_name!r} "
+                        f"(source {index + 1}): checkpoint={tuple(slice_meta.shape)}, expected={tuple(expected)}"
+                    )
         if binding.fuse is None:
             raise _PlanIncompatibleError(
                 f"fused tensor {runtime_name!r} has no fusion callable; a multi-entry binding cannot be staged"
@@ -490,6 +505,7 @@ def build_checkpoint_binding_plan(
                 checkpoint_keys=tuple(key for key, _ in ordered),
                 file_paths=tuple(path for _, path in ordered),
                 fuse=policy.fuse,
+                expected_shapes=policy.expected_shapes,
             )
 
         _validate_source_metadata(required, bindings)
