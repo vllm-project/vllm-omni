@@ -55,9 +55,12 @@ def _talker(*, async_chunk: bool = True) -> Qwen3OmniMoeForConditionalGeneration
     return model
 
 
-def test_projection_cache_follows_merged_rows_across_requests():
+@pytest.mark.parametrize("capacity", [1, 2])
+def test_projection_cache_follows_merged_rows_across_requests(capacity):
     model = _talker()
     model._projected_text = {}
+    model._text_cache_bytes = 0
+    model._text_cache_max_bytes = capacity * _H * torch.float32.itemsize
     model._text_cache_hits = model._text_cache_misses = 0
     model.talker.text_projection = nn.Linear(_H, _H)
     device = torch.device("cpu")
@@ -72,8 +75,9 @@ def test_projection_cache_follows_merged_rows_across_requests():
             actual = model._thinker_decode_to_talker_decode({"embed": embed}, device, update)
             torch.testing.assert_close(actual, model.talker.text_projection(rows[i : i + 1]), rtol=0, atol=0)
             embed.update(update["embed"])
-    assert (model._text_cache_hits, model._text_cache_misses) == (2, 2)
-    assert set(model._projected_text) == {7, 8}
+    assert (model._text_cache_hits, model._text_cache_misses) == (capacity, 4 - capacity)
+    assert set(model._projected_text) == set(range(7, 7 + capacity))
+    assert model._text_cache_bytes == model._text_cache_max_bytes
     assert model._queued_text_ids({"decode": rows, "decode_text_ids": [8]}) == [None] * 3
 
 

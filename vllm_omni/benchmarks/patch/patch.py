@@ -2251,6 +2251,7 @@ async def async_request_openai_chat_omni_completions(
                         if not chunk_bytes:
                             continue
 
+                        chunk_received_at = time.perf_counter()
                         messages = handler.add_chunk(chunk_bytes)
                         for message in messages:
                             if type(message) is bytes:
@@ -2297,16 +2298,14 @@ async def async_request_openai_chat_omni_completions(
                                     choice = choices[0]
                                     delta = choice.get("delta") or {}
                                     content = delta.get("content")
+                                    audio = delta.get("audio")
+                                    audio_data = audio.get("data") if isinstance(audio, dict) else None
                                     if modality is None:
-                                        # Standard OpenAI SSE does not require the Omni
-                                        # modality extension. Infer it only from an
-                                        # actual payload, never a usage-only finish.
-                                        if isinstance(content, str):
+                                        # Untagged SSE events need a nonempty payload.
+                                        if isinstance(content, str) and content:
                                             modality = "text"
-                                        elif isinstance(delta.get("audio"), dict):
+                                        elif isinstance(audio_data, str) and audio_data:
                                             modality = "audio"
-                                    if not content and isinstance(delta.get("audio"), dict):
-                                        content = delta["audio"].get("data")
                                     if modality == "text":
                                         token_delta, completion_tokens_seen = _resolve_token_delta_from_usage(
                                             completion_tokens,
@@ -2334,11 +2333,14 @@ async def async_request_openai_chat_omni_completions(
                                         if has_text_content:
                                             generated_text += content
                                     elif modality == "audio":
-                                        if content:
+                                        audio_payload = audio_data or content
+                                        if audio_payload:
+                                            # Events delivered in one read share an arrival time.
+                                            audio_arrival = chunk_received_at - st
                                             if output.audio_ttfp == 0.0:
-                                                output.audio_ttfp = timestamp - st
-                                            output.audio_latency = timestamp - st
-                                            audio_bytes = base64.b64decode(content)
+                                                output.audio_ttfp = audio_arrival
+                                            output.audio_latency = audio_arrival
+                                            audio_bytes = base64.b64decode(audio_payload)
                                             if response_format == "wav":
                                                 try:
                                                     with wave.open(io.BytesIO(audio_bytes), "rb") as wav_reader:
@@ -2357,7 +2359,7 @@ async def async_request_openai_chat_omni_completions(
                                                         chunk_pcm = wav_reader.readframes(wav_reader.getnframes())
                                                         wav_pcm_buffer.extend(chunk_pcm)
                                                         if capture_packets and chunk_pcm:
-                                                            packet_times.append(timestamp - st)
+                                                            packet_times.append(audio_arrival)
                                                             packet_sizes.append(len(chunk_pcm))
                                                 except Exception as ex:
                                                     logger.warning("Failed to parse wav audio chunk: %s", ex)

@@ -19,8 +19,8 @@ from vllm.triton_utils import tl, triton
 from vllm_omni.utils.device_copy import DeviceStager
 
 
-@triton.jit
-def _seeded_uniform_kernel(output, metadata, active_rows: tl.constexpr, steps: tl.constexpr, block: tl.constexpr):
+@triton.jit(do_not_specialize=("active_rows",), do_not_specialize_on_alignment=("active_rows",))
+def _seeded_uniform_kernel(output, metadata, active_rows, steps: tl.constexpr, block: tl.constexpr):
     row = tl.program_id(0)
     step = tl.program_id(1)
     x = tl.program_id(2) * block + tl.arange(0, block)

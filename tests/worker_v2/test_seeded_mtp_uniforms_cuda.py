@@ -14,7 +14,7 @@ pytestmark = [
 ]
 
 
-@pytest.mark.parametrize("batch,padding", [(1, 1), (3, 4), (32, 32), (64, 64)])
+@pytest.mark.parametrize("batch,padding", [(1, 1), (3, 4), (7, 8), (8, 8), (32, 32), (64, 64)])
 @pytest.mark.parametrize("seed", [0, 42, (1 << 63) + 77])
 def test_exact_seeded_uniforms_across_steps_order_and_padding(batch, padding, seed):
     from vllm_omni.worker_v2.model_states.seeded_mtp_uniforms import SeededMTPUniforms
@@ -63,3 +63,14 @@ def test_resumed_large_rng_offset_keeps_high_counter_bits():
     assert SeededMTPUniforms().draw(actual, [fused])
     assert torch.equal(actual, expected)
     assert torch.equal(native.get_state(), fused.get_state())
+
+
+def test_same_padded_batch_reuses_seeded_uniform_kernel():
+    from vllm_omni.worker_v2.model_states.seeded_mtp_uniforms import _seeded_uniform_kernel
+
+    output = torch.empty((8, 15, 2048), device="cuda", dtype=torch.float32)
+    metadata = torch.zeros((8, 2), device="cuda", dtype=torch.int64)
+    launch = _seeded_uniform_kernel[(8, 15, 8)]
+    compiled = launch(output, metadata, 7, 15, 256)
+    for active_rows in (8, 7, 8):
+        assert launch(output, metadata, active_rows, 15, 256) is compiled

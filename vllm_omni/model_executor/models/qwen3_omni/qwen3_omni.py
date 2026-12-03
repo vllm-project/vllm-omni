@@ -440,16 +440,20 @@ class Qwen3OmniMoeForConditionalGeneration(
             # suppress tokens by setting their probability to ~1e-9 (finite very small)
             self.suppressed_tokens = self._get_talker_suppressed_tokens()
             self._projected_text = None
+            extra = self._get_codec_connector_extra()
             if (
-                self._get_codec_connector_extra().get("talker_text_projection_cache") is True
+                extra.get("talker_text_projection_cache") is True
                 and getattr(vllm_config.model_config, "use_v2_model_runner", False)
                 and vllm_config.lora_config is None
             ):
+                max_mib = extra.get("talker_text_projection_cache_max_mib", 300)
+                if type(max_mib) is not int or max_mib < 0:
+                    raise ValueError("talker_text_projection_cache_max_mib must be a nonnegative integer")
                 self._projected_text = {}
+                self._text_cache_max_bytes = max_mib * 1024**2
+                self._text_cache_bytes = 0
                 self._text_cache_hits = self._text_cache_misses = 0
-                self._text_cache_verify_remaining = int(
-                    self._get_codec_connector_extra().get("talker_text_projection_verify_hits", 0)
-                )
+                self._text_cache_verify_remaining = int(extra.get("talker_text_projection_verify_hits", 0))
             self.requires_raw_input_tokens = True
             # Keys that should stay on GPU in model_intermediate_buffer to avoid CPU↔GPU round-trips
             self.gpu_resident_buffer_keys: set[tuple[str, str]] = {
@@ -1748,7 +1752,10 @@ class Qwen3OmniMoeForConditionalGeneration(
         value = self._projected_text.get(projection_id)
         if value is None:
             value = self.talker.text_projection(pending[:1]).to(device)
-            self._projected_text[projection_id] = value.detach()
+            cache_bytes = self._text_cache_bytes + value.untyped_storage().nbytes()
+            if cache_bytes <= self._text_cache_max_bytes:
+                self._projected_text[projection_id] = value.detach()
+                self._text_cache_bytes = cache_bytes
             self._text_cache_misses += 1
         else:
             if getattr(self, "_text_cache_verify_remaining", 0) > 0:
@@ -1761,7 +1768,10 @@ class Qwen3OmniMoeForConditionalGeneration(
             self._text_cache_hits += 1
         if (self._text_cache_hits + self._text_cache_misses) % 1024 == 1:
             logger.info(
-                "Talker text projection cache hits=%d misses=%d", self._text_cache_hits, self._text_cache_misses
+                "Talker text projection cache hits=%d misses=%d bytes=%d",
+                self._text_cache_hits,
+                self._text_cache_misses,
+                self._text_cache_bytes,
             )
         return value
 
@@ -2177,6 +2187,7 @@ class Qwen3OmniMoeForConditionalGeneration(
         elif self.talker:
             if getattr(self, "_projected_text", None) is not None:
                 self._projected_text.clear()
+                self._text_cache_bytes = 0
                 self._text_cache_hits = self._text_cache_misses = 0
             talker_loaded = self.talker.load_weights(stage_weights("talker."))
             talker_loaded = add_prefix_to_loaded_weights(talker_loaded, "talker")

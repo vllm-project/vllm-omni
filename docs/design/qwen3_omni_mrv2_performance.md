@@ -46,7 +46,11 @@ vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
 Code2Wav retains transformer and convolution history in 32 request-owned slots;
 slot exhaustion or a sequence gap uses the existing decoder. The projection
 cache accepts only explicitly tagged static text embeddings and is disabled
-for LoRA and resumable requests. Its entries are cleared when weights reload.
+for LoRA and resumable requests. The retained projection storage is capped at
+300 MiB per Talker worker by default. Set
+`talker_text_projection_cache_max_mib` in the connector's `extra` to set a
+different budget. A miss beyond the budget projects the embedding directly.
+Weight reload clears the entries and resets the storage count.
 
 cuDNN search restores process settings on exit and has startup cost. Kernel
 arithmetic is not bitwise-equivalent; the first-frame decoder uses additional
