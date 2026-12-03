@@ -16,10 +16,7 @@ from vllm_omni.config.stage_config import (
 )
 from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
 from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config, get_stage_connector_spec
-from vllm_omni.model_executor.models.minicpmo_4_5.config import (
-    configure_npu_prefill_startup,
-    prefill_startup_paths,
-)
+from vllm_omni.engine.startup_warmup import configure_startup_warmup
 from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
 from vllm_omni.platforms import current_omni_platform
 
@@ -97,7 +94,8 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "npu", "minicpmo_4_5_2gpu.yaml")
     thinker, talker, vocoder = stages
     assert thinker.yaml_engine_args["max_model_len"] == 40960
-    assert thinker.yaml_runtime["env"]["MINICPMO_NPU_DSPARK_NATIVE_GATHER"] == "1"
+    assert thinker.yaml_engine_args["additional_config"]["minicpmo_dspark_native_gather"] is True
+    assert not thinker.yaml_runtime.get("env")
     assert thinker.yaml_engine_args["interleave_mm_strings"] is True
     assert thinker.yaml_engine_args["media_io_kwargs"]["video"] == {"fps": 1, "num_frames": 128}
     assert talker.yaml_runtime["num_replicas"] == 2
@@ -110,13 +108,12 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     }
     assert vocoder.yaml_runtime["num_replicas"] == 2
     assert "async_scheduling" not in vocoder.yaml_engine_args
-    assert vocoder.yaml_runtime["env"] == {
-        "MINICPMO_CODE2WAV_SECONDARY_TIGHT_MEMORY": "1",
-    }
+    assert not vocoder.yaml_runtime.get("env")
     assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [16, 16, 32]
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["token2wav_n_timesteps"] == 5
     assert (extra["micro_batch_size"], extra["secondary_vocoder_micro_batch_size"]) == (8, 4)
+    assert extra["secondary_vocoder_tight_memory"] is True
     assert (extra["token2wav_setup_cache_size"], extra["token2wav_setup_host_cache_size"]) == (64, 512)
     assert extra["cfm_graph_capture_frames"] == [16, 32, 48, 64, 80]
     assert extra["token2wav_runtime_prompt_cache_size"] == 512
@@ -165,15 +162,20 @@ def test_single_card_code2wav_allows_async_scheduling_override(monkeypatch) -> N
 def test_npu_prefill_startup_projects_private_markers(monkeypatch, tmp_path, deploy_name, local_stage_id) -> None:
     config, _ = _resolve_stages(monkeypatch, "npu", deploy_name)
     stages = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=config).stage_configs
-    configure_npu_prefill_startup(stages, str(tmp_path), local_stage_id=local_stage_id)
-    paths = prefill_startup_paths(stages)
+    warmup = configure_startup_warmup(
+        MINICPMO_4_5_PIPELINE, stages, lambda: str(tmp_path), local_stage_id=local_stage_id
+    )
+    assert warmup is not None
+    paths = warmup.paths
     expected_ids = {0, 1} if local_stage_id is None else {1}
-    assert paths == {stage_id: tmp_path / f"minicpmo-prefill-{stage_id}" for stage_id in expected_ids}
+    assert paths == {stage_id: tmp_path / f"stage-{stage_id}-warmup" for stage_id in expected_ids}
     assert not any(path.exists() for path in paths.values())
     for stage in stages:
         args = build_engine_args_dict_from_omni_stage_config(stage, "openbmb/MiniCPM-o-4_5")
         marker = paths.get(stage.stage_id)
-        assert args.get("minicpmo_prefill_startup_path") == (str(marker) if marker else None)
+        assert args.get("startup_warmup_path") == (str(marker) if marker else None)
+        if stage.stage_id in (0, 1):
+            assert args["worker_cls"] == "vllm_omni.platforms.npu.models.minicpmo_worker.MiniCPMONPUARWorker"
 
 
 def test_two_card_deploy_can_disable_talker_prefill_in_yaml(monkeypatch, tmp_path) -> None:
@@ -193,8 +195,9 @@ def test_two_card_deploy_can_disable_talker_prefill_in_yaml(monkeypatch, tmp_pat
     )
     config = _apply_platform_overrides(load_deploy_config(deploy), platform="npu")
     stages = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=config).stage_configs
-    configure_npu_prefill_startup(stages, str(tmp_path))
-    assert prefill_startup_paths(stages) == {0: tmp_path / "minicpmo-prefill-0"}
+    warmup = configure_startup_warmup(MINICPMO_4_5_PIPELINE, stages, lambda: str(tmp_path))
+    assert warmup is not None
+    assert warmup.paths == {0: tmp_path / "stage-0-warmup"}
     assert stages[1].runtime_config.num_replicas == 2
 
 

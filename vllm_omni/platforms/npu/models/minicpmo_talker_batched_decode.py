@@ -13,7 +13,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 
 from vllm_omni.platforms.npu.attention import static_shape_decode
 from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticShapeAttentionBackendImpl
-from vllm_omni.platforms.npu.worker.talker_context import (
+from vllm_omni.platforms.npu.models.minicpmo_talker_context import (
     SHORT_CONTEXT,
     hybrid_enabled,
     scheduled_length,

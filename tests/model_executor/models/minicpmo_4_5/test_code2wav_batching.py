@@ -244,6 +244,29 @@ def _config(minimum: int = 1, initial: int = 0, *, runtime_prompt_cache_size: in
 
 
 @pytest.mark.parametrize(
+    ("replica_id", "enabled", "expected"), [("0", True, False), ("1", False, False), ("1", True, True)]
+)
+def test_code2wav_tight_memory_is_configured_per_secondary_replica(monkeypatch, replica_id, enabled, expected):
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setenv("VLLM_OMNI_REPLICA_ID", replica_id)
+    config = _config(setup_cache_size=64)
+    config.model_config.stage_connector_config["extra"].update(
+        secondary_vocoder_tight_memory=enabled,
+        secondary_vocoder_micro_batch_size=4,
+        micro_batch_size=8,
+        token2wav_setup_host_cache_size=512,
+    )
+    model = MiniCPMO45Code2Wav(vllm_config=config)
+    extra = model._extra_config()
+    assert extra["token2wav_setup_cache_size"] == (2 if expected else 64)
+    assert extra["token2wav_setup_host_cache_size"] == (64 if expected else 512)
+    assert extra["micro_batch_size"] == (4 if expected else 8)
+    assert model._cfm_graph_config["att_copy_max_bytes"] == (64 * 2**20 if expected else 0)
+
+
+@pytest.mark.parametrize(
     ("cuda", "extra", "env", "expected"),
     [
         (True, {}, None, True),

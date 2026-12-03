@@ -514,6 +514,9 @@ class MiniCPMO45Code2Wav(nn.Module):
             "max_serial_batch": max_serial_batch,
             "max_graph_batch": max_graph_batch,
             "micro_batch_size": micro_batch_size,
+            "att_copy_max_bytes": int(extra.get("cfm_attention_copy_max_bytes", 0))
+            if current_omni_platform.is_npu()
+            else 0,
             "pad_max_rows": extra.get("whole_euler_pad_max_rows"),
             # CUDA FP32 fusion respects the TF32 opt-out. CUDA/ROCm FP16 CFM
             # and NPU fusion do not depend on TF32. An explicit
@@ -627,10 +630,11 @@ class MiniCPMO45Code2Wav(nn.Module):
 
     def _extra_config(self) -> dict[str, Any]:
         result = stage_connector_extra(self.vllm_config)
-        if os.getenv("MINICPMO_CODE2WAV_SECONDARY_TIGHT_MEMORY") == "1" and os.getenv("VLLM_OMNI_REPLICA_ID") == "1":
+        if os.getenv("VLLM_OMNI_REPLICA_ID") == "1" and read_bool_flag(result, "secondary_vocoder_tight_memory", False):
             result["token2wav_setup_cache_size"] = 2
             result["token2wav_setup_host_cache_size"] = 64
             result["micro_batch_size"] = int(result.get("secondary_vocoder_micro_batch_size", 2))
+            result["cfm_attention_copy_max_bytes"] = 64 * 2**20
         return result
 
     def embed_input_ids(self, input_ids: torch.Tensor, **_: Any) -> torch.Tensor:

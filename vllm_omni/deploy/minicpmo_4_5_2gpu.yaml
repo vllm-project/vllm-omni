@@ -40,8 +40,7 @@ platforms:
             minicpmo_long_prefill_eager: true
             minicpmo_request_rope: true
             minicpmo_resampler_max_frames: 16
-        env:
-          MINICPMO_NPU_DSPARK_NATIVE_GATHER: "1"
+            minicpmo_dspark_native_gather: true
       - stage_id: 1
         devices: "1,0"
         num_replicas: 2
@@ -67,8 +66,6 @@ platforms:
           generation_max_wait_ms: 25
           generation_first_chunk_express: true
           generation_first_chunk_express_min_slack_s: 0.30
-        env:
-          MINICPMO_CODE2WAV_SECONDARY_TIGHT_MEMORY: "1"
     connectors:
       connector_of_shared_memory:
         extra:
@@ -76,6 +73,7 @@ platforms:
           cfm_graph_capture_frames: [16, 32, 48, 64, 80]
           micro_batch_size: 8
           secondary_vocoder_micro_batch_size: 4
+          secondary_vocoder_tight_memory: true
           whole_euler_pad_max_rows: 2
           token2wav_runtime_prompt_cache_size: 512
           token2wav_setup_cache_size: 64

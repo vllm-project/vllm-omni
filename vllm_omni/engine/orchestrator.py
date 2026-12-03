@@ -100,12 +100,11 @@ from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClientBase
 from vllm_omni.engine.stage_init_utils import StageMetadata
 from vllm_omni.engine.stage_pool import StagePool, StageRequestMetrics, StageUnavailableError
 from vllm_omni.errors import DEFAULT_CLIENT_ERROR_TYPE, OmniClientError
-from vllm_omni.inputs.data import OmniPromptType, OmniSamplingParams
+from vllm_omni.inputs.data import OmniPromptType, OmniSamplingParams, PreprocessedStagePrompt
 from vllm_omni.metrics import definitions as metric_defs
 from vllm_omni.metrics.prometheus import OmniRequestCounter
 from vllm_omni.metrics.stat_logger import OmniPrometheusStatLogger
 from vllm_omni.metrics.utils import DIFFUSION_METRICS_ONLY_REQUEST_ID
-from vllm_omni.model_executor.models.minicpmo_4_5.config import TALKER_STARTUP_PREFIX
 from vllm_omni.outputs import OmniRequestOutput, StagePostWarmupMemoryStats
 from vllm_omni.tracing import RequestTrace
 
@@ -3042,18 +3041,11 @@ class OrchestratorBase:
     ) -> Any:
         """Process a bypassing request's raw prompt with the input processor that also prepares the
         prompts forwarded to this stage, so the stage keeps a single multimodal cache sender."""
-        if stage_id == 1 and req_id.startswith(TALKER_STARTUP_PREFIX) and self._next_stage_input_is_tokens(prompt):
-            config = self.stage_pools[stage_id].stage_vllm_config
-            startup_marker = getattr(getattr(config, "model_config", None), "minicpmo_prefill_startup_path", None)
-            if startup_marker and os.path.isfile(startup_marker):
-                request = await self._build_next_stage_request(
-                    req_id,
-                    stage_id,
-                    prompt,
-                    req_state.sampling_params_list[stage_id],
-                    replica_id=replica_id,
-                )
-                return apply_omni_final_stage_metadata(request, req_state.final_stage_id)
+        if isinstance(prompt, PreprocessedStagePrompt):
+            request = await self._build_next_stage_request(
+                req_id, stage_id, prompt, req_state.sampling_params_list[stage_id], replica_id=replica_id
+            )
+            return apply_omni_final_stage_metadata(request, req_state.final_stage_id)
         if replica_id is not None:
             prompt = await asyncio.to_thread(self._scope_stage_mm_cache_to_replica, stage_id, prompt, replica_id)
         request = await self._process_stage_inputs(

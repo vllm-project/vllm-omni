@@ -9,9 +9,10 @@ import pytest
 
 pytest.importorskip("vllm_ascend")
 
-from vllm_omni.platforms.npu.worker import npu_omni_v2_model_runner, prefill_graph
-from vllm_omni.platforms.npu.worker.npu_omni_v2_model_runner import NPUOmniARModelRunner, _minicpmo_mixed_long_prefill
-from vllm_omni.platforms.npu.worker.talker_context import hybrid_enabled, talker_optimization_enabled
+from vllm_omni.platforms.npu.models import minicpmo_prefill_graph as prefill_graph
+from vllm_omni.platforms.npu.models import minicpmo_runner
+from vllm_omni.platforms.npu.models.minicpmo_runner import MiniCPMONPUARModelRunner, _minicpmo_mixed_long_prefill
+from vllm_omni.platforms.npu.models.minicpmo_talker_context import hybrid_enabled, talker_optimization_enabled
 from vllm_omni.worker import talker_multiframe
 from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
 
@@ -78,7 +79,7 @@ def test_talker_hybrid_context_preserves_capacity_and_override(capacity, enabled
 @pytest.mark.parametrize("graph_hit", [False, True])
 @pytest.mark.parametrize("eager_enabled", [False, True])
 def test_kstep_talker_prefill_skips_compile_for_graph_reference_and_fallback(monkeypatch, graph_hit, eager_enabled):
-    runner = object.__new__(NPUOmniARModelRunner)
+    runner = object.__new__(MiniCPMONPUARModelRunner)
     runner.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(model_stage="tts", architectures=["MiniCPMO45OmniForConditionalGeneration"]),
         additional_config={} if eager_enabled else {"minicpmo_talker_short_prefill_eager": False},
@@ -86,7 +87,7 @@ def test_kstep_talker_prefill_skips_compile_for_graph_reference_and_fallback(mon
     runner._talker_prefill_startup_path = "startup-marker"
     runner._kstep_ran_last = True
     context = SimpleNamespace(skip_compiled=False)
-    monkeypatch.setattr(npu_omni_v2_model_runner, "get_forward_context", lambda: context)
+    monkeypatch.setattr(minicpmo_runner, "get_forward_context", lambda: context)
 
     def replay(*args, startup_path):
         assert context.skip_compiled is eager_enabled

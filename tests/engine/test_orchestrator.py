@@ -66,9 +66,8 @@ from vllm_omni.engine.stage_init_utils import StageMetadata
 from vllm_omni.engine.stage_pool import StagePool, StageUnavailableError
 from vllm_omni.entrypoints.client_request_state import ClientRequestState
 from vllm_omni.errors import OmniClientError
-from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams, PreprocessedStagePrompt
 from vllm_omni.metrics.stats import StageRequestStats, StageStats
-from vllm_omni.model_executor.models.minicpmo_4_5.config import TALKER_STARTUP_PREFIX
 from vllm_omni.outputs import OmniRequestOutput, StagePostWarmupMemoryStats
 from vllm_omni.outputs.output_processor import MultimodalOutputProcessor
 from vllm_omni.watermarking import AudioTensor, AudioWatermarkerBase
@@ -1143,20 +1142,16 @@ def test_processed_stage_request_preserves_metadata_forms(metadata_kind, buffer)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("marker_present", [False, True])
-async def test_talker_startup_handoff_requires_live_stage_marker(tmp_path, marker_present):
-    marker = tmp_path / "minicpmo-prefill-1"
-    if marker_present:
-        marker.touch()
+@pytest.mark.parametrize("preprocessed", [False, True])
+async def test_only_internal_preprocessed_stage_prompts_bypass_input_processing(preprocessed):
     params = _sampling_params()
-    request_id = f"{TALKER_STARTUP_PREFIX}0-0"
-    prompt = {"prompt_token_ids": [0, 0]}
+    request_id = "warmup-handoff"
+    tokens = {"prompt_token_ids": [0, 0]}
+    prompt = PreprocessedStagePrompt(tokens) if preprocessed else tokens
     req_state = OrchestratorRequestState(
         request_id=request_id, prompt=prompt, sampling_params_list=[params, params], final_stage_id=2
     )
     orchestrator = object.__new__(Orchestrator)
-    config = SimpleNamespace(model_config=SimpleNamespace(minicpmo_prefill_startup_path=str(marker)))
-    orchestrator.stage_pools = [None, SimpleNamespace(stage_vllm_config=config)]
     next_stage = AsyncMock(return_value=_processed_request(request_id, params))
     process_inputs = AsyncMock(return_value=_processed_request(request_id, params))
     orchestrator._build_next_stage_request = next_stage
@@ -1165,7 +1160,7 @@ async def test_talker_startup_handoff_requires_live_stage_marker(tmp_path, marke
     result = await orchestrator._build_entry_stage_request(request_id, 1, prompt, req_state)
 
     assert result.request_id == request_id
-    if marker_present:
+    if preprocessed:
         next_stage.assert_awaited_once_with(request_id, 1, prompt, params, replica_id=None)
         process_inputs.assert_not_called()
     else:

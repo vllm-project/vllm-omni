@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Eligibility for replaying a short Talker graph on a full-context worker."""
+"""Eligibility for replaying a short MiniCPM-o Talker graph on Ascend."""
 
 from typing import TYPE_CHECKING
 

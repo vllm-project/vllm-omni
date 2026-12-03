@@ -5,20 +5,18 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from vllm.logger import init_logger
-
-if TYPE_CHECKING:
-    from vllm_omni.config.omni_config import StageConfigType
 
 logger = init_logger(__name__)
 
 THINKER_STARTUP_PREFIX = "minicpmo-thinker-startup-"
 TALKER_STARTUP_PREFIX = "minicpmo-talker-startup-"
+THINKER_STARTUP_LENGTHS = range(128, 161)
+TALKER_STARTUP_LENGTHS = range(7, 24)
 
 
 def stage_connector_extra(vllm_config: object) -> dict[str, Any]:
@@ -68,33 +66,6 @@ def read_bool_flag(extra: Mapping[str, Any], key: str, default: bool) -> bool:
     if value is None:
         return default
     return parse_bool_flag(value, key)
-
-
-def configure_npu_prefill_startup(
-    stages: Sequence[StageConfigType], directory: str, *, local_stage_id: int | None = None
-) -> None:
-    """Pass service-owned markers to the eligible local Thinker and Talker."""
-    for stage in stages:
-        if local_stage_id is not None and stage.stage_id != local_stage_id:
-            continue
-        if stage.stage_id not in (0, 1) or stage.model_config.model_arch != "MiniCPMO45OmniForConditionalGeneration":
-            continue
-        if stage.model_config.enforce_eager or not stage.model_config.use_v2_model_runner:
-            continue
-        options = stage.runtime_config.additional_config or {}
-        if read_bool_flag(options, "minicpmo_prefill_precapture", False):
-            stage.runtime_config.minicpmo_prefill_startup_path = str(
-                Path(directory) / f"minicpmo-prefill-{stage.stage_id}"
-            )
-
-
-def prefill_startup_paths(stages: Sequence[StageConfigType]) -> dict[int, Path]:
-    """Return the stage marker paths assigned by the serving process."""
-    paths = {}
-    for stage in stages:
-        if path := getattr(getattr(stage, "runtime_config", None), "minicpmo_prefill_startup_path", None):
-            paths[stage.stage_id] = Path(path)
-    return paths
 
 
 # Legacy environment switches for the Token2Wav TensorRT path (#6232). Each one

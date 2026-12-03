@@ -38,8 +38,13 @@ The one-card profile provides the shared Code2Wav tail graph settings. Its
 Code2Wav stage defaults to `async_scheduling: false` and accepts a stage
 override. The two-card profile applies synchronous scheduling to its primary
 Code2Wav replica through the connector policy.
+It also sets `secondary_vocoder_tight_memory` in the connector's `extra`
+configuration, which limits the secondary replica's prompt caches, microbatch
+size, and attention-cache copy chunks. The two-card Thinker sets
+`additional_config.minicpmo_dspark_native_gather` for synchronous DSpark on NPU.
 
-On the chat-capable Ascend frontend, the resolved deployment qualifies
+The MiniCPM-o pipeline registers a startup warmup for chat-capable Ascend
+serving. The resolved deployment qualifies
 eligible local Thinker and Talker prefill graphs at startup. The default and
 two-card profiles both enable `minicpmo_prefill_precapture` for these stages.
 Set `engine_extras.additional_config.minicpmo_prefill_precapture` to `false` in

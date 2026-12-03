@@ -298,18 +298,18 @@ def test_scheduler_window_policy_preserves_the_model_compile_key():
     assert hash_config(config) == original
 
 
-def test_minicpmo_prefill_startup_path_preserves_the_model_compile_key(tmp_path):
+def test_startup_warmup_path_preserves_the_model_compile_key(tmp_path):
     model_dir = tmp_path / "model"
     Qwen3Config(architectures=["Qwen3ForCausalLM"]).save_pretrained(model_dir)
     marker = str(tmp_path / "minicpmo-prefill-1")
     config = OmniEngineArgs(
-        model=str(model_dir), worker_cls=AR_WORKER_CLS, minicpmo_prefill_startup_path=marker
+        model=str(model_dir), worker_cls=AR_WORKER_CLS, startup_warmup_path=marker
     ).create_engine_config()
-    assert config.model_config.minicpmo_prefill_startup_path == marker
+    assert config.model_config.startup_warmup_path == marker
     with_marker = hash_config(config)
-    config.model_config.minicpmo_prefill_startup_path = str(tmp_path / "next-service")
+    config.model_config.startup_warmup_path = str(tmp_path / "next-service")
     assert hash_config(config) == with_marker
-    config.model_config.minicpmo_prefill_startup_path = None
+    config.model_config.startup_warmup_path = None
     assert hash_config(config) == with_marker
 
 

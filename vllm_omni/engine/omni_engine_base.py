@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -177,7 +177,7 @@ class OmniEngineBase:
         trust_remote_code: bool | None = None,
         client_config: OmniClientConfig | None = None,
         otlp_traces_endpoint: str | None = None,
-        npu_prefill_startup_dir: str | None = None,
+        startup_warmup_directory: Callable[[], str] | None = None,
         **kwargs: Any,
     ) -> None:
         from vllm_omni.tracing import create_tracer_provider
@@ -346,11 +346,15 @@ class OmniEngineBase:
                         stage_cfg.runtime_config.num_replicas = 0
                         stage_cfg.runtime_config.devices = None
 
-        if npu_prefill_startup_dir is not None and (self._single_stage_id_filter is None or self.single_stage_mode):
-            from vllm_omni.model_executor.models.minicpmo_4_5.config import configure_npu_prefill_startup
+        self.startup_warmup = None
+        if startup_warmup_directory is not None and (self._single_stage_id_filter is None or self.single_stage_mode):
+            from vllm_omni.engine.startup_warmup import configure_startup_warmup
 
-            configure_npu_prefill_startup(
-                self.stage_configs, npu_prefill_startup_dir, local_stage_id=self._single_stage_id_filter
+            self.startup_warmup = configure_startup_warmup(
+                resolution.pipeline_config if resolution is not None else pipeline_config,
+                self.stage_configs,
+                startup_warmup_directory,
+                local_stage_id=self._single_stage_id_filter,
             )
 
         if self._config_resolution is None:

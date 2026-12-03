@@ -44,13 +44,12 @@ import asyncio
 import json
 import logging
 import signal
-import sys
 from argparse import Namespace
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Any, NoReturn
 from unittest.mock import AsyncMock
 
@@ -70,7 +69,6 @@ from vllm.entrypoints.serve.tokenize.protocol import DetokenizeResponse, Tokeniz
 from vllm.exceptions import RetryableRequestError
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
-from vllm_omni import platforms
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.engine.omni_engine_base import OmniEngineBase, _derive_supported_tasks
 from vllm_omni.entrypoints.openai import api_server
@@ -199,20 +197,19 @@ def test_omni_api_worker_sets_parent_death_signal_before_validation(mocker):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shared", [False, True])
-async def test_npu_prefill_startup_directory_lives_with_engine(monkeypatch, tmp_path, shared):
+async def test_startup_warmup_directory_lives_with_engine(monkeypatch, tmp_path, shared):
     args = _minimal_args(_omni_api_server_shared_dir=str(tmp_path) if shared else None)
     engine = _FakeEngineClient()
     seen = []
 
     @asynccontextmanager
-    async def build_engine(_args, *, disable_frontend_multiprocessing, client_config, npu_prefill_startup_dir):
-        directory = Path(npu_prefill_startup_dir)
+    async def build_engine(_args, *, disable_frontend_multiprocessing, client_config, startup_warmup_directory):
+        directory = Path(startup_warmup_directory())
         seen.append(directory)
         assert directory.is_dir()
         yield engine
         assert directory.is_dir()
 
-    monkeypatch.setattr(platforms.current_omni_platform, "is_npu", lambda: True)
     monkeypatch.setattr(api_server, "build_async_omni_from_stage_config", build_engine)
     async with api_server.build_async_omni(args) as started:
         assert started is engine
@@ -826,22 +823,18 @@ async def _serve_assembled_app(
     ("stage_id", "master_address", "master_port", "warmup_expected"),
     [(None, None, None, True), (0, None, None, False), (0, "127.0.0.1", 7000, True)],
 )
-async def test_minicpmo_prefill_startup_requires_full_pipeline(
-    monkeypatch, tmp_path, stage_id, master_address, master_port, warmup_expected
+async def test_startup_warmup_requires_full_pipeline(
+    monkeypatch, stage_id, master_address, master_port, warmup_expected
 ):
-    prefill_startup = ModuleType("vllm_omni.platforms.npu.worker.prefill_startup")
     precapture_prefill = AsyncMock()
-    monkeypatch.setattr(prefill_startup, "precapture_prefill", precapture_prefill, raising=False)
-    monkeypatch.setitem(sys.modules, prefill_startup.__name__, prefill_startup)
     args = _minimal_args(stage_id=stage_id, omni_master_address=master_address, omni_master_port=master_port)
-    marker = tmp_path / "minicpmo-prefill-1"
-    stage = SimpleNamespace(stage_id=1, runtime_config=SimpleNamespace(minicpmo_prefill_startup_path=str(marker)))
-    engine_client = _FakeEngineClient(stage_configs=[stage])
+    engine_client = _FakeEngineClient()
+    engine_client.engine.startup_warmup = SimpleNamespace(execute=precapture_prefill)
 
     await _serve_assembled_app(monkeypatch, engine_client, args)
 
     if warmup_expected:
-        precapture_prefill.assert_awaited_once_with(engine_client, {1: marker}, shared_dir=None)
+        precapture_prefill.assert_awaited_once_with(engine_client, shared_dir=None)
     else:
         precapture_prefill.assert_not_called()
 
@@ -1147,15 +1140,13 @@ async def test_api_server_assembly_replaces_upstream_routes_and_mounts_omni_rout
 
 @pytest.mark.asyncio
 async def test_session_only_frontend_starts_without_prefill_generation(monkeypatch) -> None:
-    prefill_startup = ModuleType("vllm_omni.platforms.npu.worker.prefill_startup")
     precapture_prefill = AsyncMock()
-    monkeypatch.setattr(prefill_startup, "precapture_prefill", precapture_prefill, raising=False)
-    monkeypatch.setitem(sys.modules, prefill_startup.__name__, prefill_startup)
-    stage = SimpleNamespace(stage_id=0, runtime_config=SimpleNamespace(minicpmo_prefill_startup_path="marker"))
 
     @asynccontextmanager
     async def build_engine(*_args, **_kwargs):
-        yield _FakeEngineClient(stage_configs=[stage], session_only=True)
+        engine_client = _FakeEngineClient(session_only=True)
+        engine_client.engine.startup_warmup = SimpleNamespace(execute=precapture_prefill)
+        yield engine_client
 
     async def serve_http(_app, **_kwargs):
         return asyncio.create_task(asyncio.sleep(0))

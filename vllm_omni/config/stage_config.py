@@ -492,7 +492,15 @@ class StagePipelineConfig:
     scheduling_metadata_adapter: str | None = None
     # Optional scheduler-side streaming window policy, owned by this stage.
     scheduler_window_policy: str | None = None
+    worker_cls_by_platform: dict[str, str] = field(default_factory=dict)
     extras: dict[str, Any] = field(default_factory=dict)
+
+    def default_worker_cls(self) -> str | None:
+        if not self.worker_cls_by_platform:
+            return None
+        from vllm_omni.platforms import current_omni_platform
+
+        return self.worker_cls_by_platform.get(current_omni_platform.device_name)
 
 
 @dataclass(frozen=True)
@@ -533,6 +541,7 @@ class PipelineConfig:
     # Dotted path of the model's ``DuplexModelPlugin``. Online serving uses
     # DuplexOmni only when the deploy configuration selects session_mode: duplex.
     duplex_plugin: str | None = None
+    startup_warmup: str | None = None
     # Preserve legacy turn deployments when adding an optional duplex plugin.
     default_session_mode: str | None = None
     # Legacy duplex wiring of the model that is not ported to the plugin
@@ -1561,6 +1570,8 @@ def _build_engine_args(
                 continue
             engine_args[k] = v
         engine_args.update(ds.engine_extras)
+    if engine_args.get("worker_cls") in (None, "auto") and (worker_cls := ps.default_worker_cls()):
+        engine_args["worker_cls"] = worker_cls
     engine_args["async_chunk"] = resolve_stage_async_chunk(deploy, ds)
     engine_args["session_mode"] = deploy.session_mode
     if deploy.session_mode == "duplex":

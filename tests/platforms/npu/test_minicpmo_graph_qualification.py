@@ -19,9 +19,18 @@ from tests.helpers.mark import hardware_marks
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.resolver import resolve_omni_config
-from vllm_omni.model_executor.models.minicpmo_4_5.config import configure_npu_prefill_startup, prefill_startup_paths
-from vllm_omni.platforms.npu.worker import prefill_graph, prefill_startup, talker_batched_decode, talker_fused_decode
-from vllm_omni.platforms.npu.worker.npu_omni_v2_model_runner import NPUOmniARModelRunner
+from vllm_omni.engine.startup_warmup import StartupWarmup, configure_startup_warmup
+from vllm_omni.inputs.data import PreprocessedStagePrompt
+from vllm_omni.platforms.npu.models import (
+    minicpmo_prefill_graph as prefill_graph,
+)
+from vllm_omni.platforms.npu.models import (
+    minicpmo_talker_batched_decode as talker_batched_decode,
+)
+from vllm_omni.platforms.npu.models import (
+    minicpmo_talker_fused_decode as talker_fused_decode,
+)
+from vllm_omni.platforms.npu.models.minicpmo_runner import MiniCPMONPUARModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
 
@@ -46,7 +55,7 @@ def test_thinker_prefill_accepts_native_rope(rope, request_offsets, native_reque
         model=SimpleNamespace(thinker=thinker),
         _minicpmo_native_rope_reqs={request_id} if native_request else set(),
     )
-    assert NPUOmniARModelRunner._thinker_can_replay_prefill_rope(runner, request_id) is expected
+    assert MiniCPMONPUARModelRunner._thinker_can_replay_prefill_rope(runner, request_id) is expected
 
 
 @pytest.mark.parametrize("mismatch", [None, "hidden", "kv"])
@@ -213,6 +222,8 @@ async def test_startup_prefill_honors_resolved_stage_settings(
     async def generate(**kwargs):
         if kwargs["output_modalities"] == ["text"]:
             assert len(kwargs["prompt"]["prompt_token_ids"]) + kwargs["sampling_params"].max_tokens <= thinker_context
+        else:
+            assert isinstance(kwargs["prompt"], PreprocessedStagePrompt)
         yield None
 
     engine = SimpleNamespace(
@@ -227,8 +238,9 @@ async def test_startup_prefill_honors_resolved_stage_settings(
         generate=Mock(side_effect=generate),
     )
 
-    configure_npu_prefill_startup(resolved.stage_configs, str(tmp_path))
-    await prefill_startup.precapture_prefill(engine, prefill_startup_paths(resolved.stage_configs))
+    warmup = configure_startup_warmup(resolved.pipeline_config, resolved.stage_configs, lambda: str(tmp_path))
+    if warmup is not None:
+        await warmup.execute(engine)
 
     modalities = [call.kwargs["output_modalities"] for call in engine.generate.call_args_list]
     thinker_count, talker_count = request_counts
@@ -236,7 +248,7 @@ async def test_startup_prefill_honors_resolved_stage_settings(
 
 
 @pytest.mark.asyncio
-async def test_shared_prefill_startup_runs_once_and_waits_for_completion(tmp_path, monkeypatch):
+async def test_shared_prefill_startup_runs_once_and_waits_for_completion(tmp_path):
     entered = asyncio.Event()
     finish = asyncio.Event()
     calls = []
@@ -248,10 +260,10 @@ async def test_shared_prefill_startup_runs_once_and_waits_for_completion(tmp_pat
         entered.set()
         await finish.wait()
 
-    monkeypatch.setattr(prefill_startup, "_run_prefill_precapture", warmup)
-    first = asyncio.create_task(prefill_startup.precapture_prefill("first", paths, shared_dir=str(tmp_path)))
+    startup = StartupWarmup(paths, warmup)
+    first = asyncio.create_task(startup.execute("first", shared_dir=str(tmp_path)))
     await asyncio.wait_for(entered.wait(), timeout=5)
-    second = asyncio.create_task(prefill_startup.precapture_prefill("second", paths, shared_dir=str(tmp_path)))
+    second = asyncio.create_task(startup.execute("second", shared_dir=str(tmp_path)))
     await asyncio.sleep(0)
     assert not second.done()
     finish.set()

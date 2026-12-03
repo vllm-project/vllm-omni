@@ -1463,12 +1463,9 @@ def _build_multi_api_stage_runtime(args: TrackingNamespace, num_api_servers: int
     stage_configs = list(resolved.stage_configs)
     shared_dir = getattr(args, "_omni_api_server_shared_dir", None)
     if shared_dir is not None:
-        from vllm_omni.platforms import current_omni_platform
+        from vllm_omni.engine.startup_warmup import configure_startup_warmup
 
-        if current_omni_platform.is_npu():
-            from vllm_omni.model_executor.models.minicpmo_4_5.config import configure_npu_prefill_startup
-
-            configure_npu_prefill_startup(stage_configs, shared_dir)
+        configure_startup_warmup(resolved.pipeline_config, stage_configs, lambda: shared_dir)
 
     if resolved.weight_sharing is not None:
         raise ValueError("weight sharing requires one API server with local stage ownership")

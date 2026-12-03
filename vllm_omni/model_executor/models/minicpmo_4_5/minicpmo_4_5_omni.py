@@ -19,7 +19,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -1089,9 +1088,11 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 return duplex_sampler, None
 
             if current_omni_platform.is_npu() and spec.method == "dspark":
+                from vllm_omni.model_executor.models.minicpmo_4_5.config import read_bool_flag
+
                 if self.vllm_config.scheduler_config.async_scheduling:
                     raise ValueError("MiniCPM-o MRv2 duplex DSpark requires synchronous Thinker scheduling")
-                if os.environ.get("MINICPMO_NPU_DSPARK_NATIVE_GATHER") == "1":
+                if read_bool_flag(self.vllm_config.additional_config or {}, "minicpmo_dspark_native_gather", False):
                     from vllm.v1.worker.gpu.spec_decode import rejection_sampler as rejection_module
 
                     def gather_draft_sampled(
