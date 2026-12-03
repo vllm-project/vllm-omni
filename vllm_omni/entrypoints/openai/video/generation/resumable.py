@@ -303,22 +303,29 @@ async def run_resumable_video(
 ) -> None:
     packets: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1)
     detached = False
+    receive_ended = False
 
     async def receive_packets() -> None:
-        while True:
-            packet = await websocket.receive()
-            if packet["type"] == "websocket.disconnect":
-                raise WebSocketDisconnect(packet.get("code", 1000))
-            try:
-                packets.put_nowait(packet)
-            except asyncio.QueueFull as exc:
-                raise ValueError("Wait for the current video reply before sending another command.") from exc
+        nonlocal receive_ended
+        try:
+            while True:
+                packet = await websocket.receive()
+                if packet["type"] == "websocket.disconnect":
+                    raise WebSocketDisconnect(packet.get("code", 1000))
+                try:
+                    packets.put_nowait(packet)
+                except asyncio.QueueFull as exc:
+                    raise ValueError("Wait for the current video reply before sending another command.") from exc
+        finally:
+            receive_ended = True
 
     async def run_commands() -> None:
         nonlocal detached
         await asyncio.wait_for(state.start(websocket, resumed=resumed), timeout)
-        while True:
+        while not receive_ended:
             packet = await asyncio.wait_for(packets.get(), timeout)
+            if receive_ended:
+                return
             try:
                 message = _parse_resume_message(packet, max_size=max_command_size)
             except ValueError as exc:
@@ -371,7 +378,7 @@ async def run_resumable_video(
     commands = asyncio.create_task(run_commands())
     try:
         done, _ = await asyncio.wait({reader, commands}, return_when=asyncio.FIRST_COMPLETED)
-        await (commands if commands in done else reader)
+        await (reader if reader in done else commands)
     finally:
         with anyio.CancelScope(shield=True):
             for task in (reader, commands):

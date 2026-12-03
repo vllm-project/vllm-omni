@@ -252,9 +252,9 @@ remains active. If the server lacks capacity to restore a valid paused
 snapshot, `resume_unavailable` permits another attempt before expiry.
 `invalid_resume_token` covers unknown, expired, canceled, or consumed
 tokens. Disconnecting from an active session cancels any in-flight generation
-tick and releases the session. An acknowledged
-pause survives the disconnect until resume, cancellation, or TTL expiry. A
-service restart discards the snapshots and tokens.
+tick and releases the session. An acknowledged pause survives the disconnect
+until resume, cancellation, or TTL expiry. A service restart discards the
+snapshots and tokens.
 
 ### Media segments and presentation time
 

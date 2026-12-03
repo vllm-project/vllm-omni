@@ -11,12 +11,12 @@ from unittest.mock import AsyncMock
 import av
 import numpy as np
 import pytest
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from starlette.testclient import TestClient
 from starlette.types import Message
 
 from vllm_omni.entrypoints.openai.serving_video_output_stream import OmniStreamingVideoOutputHandler
-from vllm_omni.entrypoints.openai.video.generation.resumable import RESUME_SUBPROTOCOL
+from vllm_omni.entrypoints.openai.video.generation.resumable import RESUME_SUBPROTOCOL, run_resumable_video
 from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionChunkMetadata, ARDiffusionTickRequest
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.outputs import OmniRequestOutput
@@ -193,6 +193,44 @@ async def test_disconnect_cancels_inflight_generation_before_worker_close(comman
         assert outbox.empty()
     finally:
         release_tick.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_disconnect_drops_buffered_command_at_tick_boundary():
+    inbox: asyncio.Queue[Message] = asyncio.Queue()
+    tick_started = asyncio.Event()
+    tick_completed = asyncio.get_running_loop().create_future()
+    lifecycle = []
+
+    async def next_segment(*args):
+        lifecycle.append("tick")
+        tick_started.set()
+        await tick_completed
+
+    async def close_active(state):
+        lifecycle.append("close")
+
+    socket = SimpleNamespace(receive=inbox.get)
+    state = SimpleNamespace(start=AsyncMock(), next_segment=next_segment)
+    registry = SimpleNamespace(close_active=close_active)
+    command: Message = {"type": "websocket.receive", "text": '{"type":"session.next"}'}
+    inbox.put_nowait(command)
+    task = asyncio.create_task(
+        run_resumable_video(socket, registry, state, resumed=False, timeout=300, max_command_size=1024)
+    )
+    try:
+        await asyncio.wait_for(tick_started.wait(), timeout=3)
+        inbox.put_nowait(command)
+        inbox.put_nowait({"type": "websocket.disconnect", "code": 1001})
+        await asyncio.sleep(0)
+        tick_completed.set_result(None)
+        with pytest.raises(WebSocketDisconnect):
+            await asyncio.wait_for(task, timeout=3)
+        assert lifecycle == ["tick", "close"]
+    finally:
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
