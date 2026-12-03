@@ -845,7 +845,6 @@ source_file_dependencies:
     - requirements/cudnn-runtime.txt
     - tools/prepare_ci_telemetry.py
     - .buildkite/cuda/scripts/build-ci-image.sh
-    - .buildkite/cuda/test-nightly.yml
 
   ci_npu:
     - vllm_omni/platforms/npu/__init__.py
@@ -861,7 +860,6 @@ source_file_dependencies:
     - docker/Dockerfile.npu.ci
     - requirements/npu.txt
     - .buildkite/npu/scripts/build-npu-image.sh
-    - .buildkite/npu/test-npu-nightly.yml
 
   ci_rocm:
     - *gpu_v1_workers
@@ -872,7 +870,6 @@ source_file_dependencies:
     - requirements/rocm.txt
     - tools/install_torchcodec_rocm.sh
     - .buildkite/amd/scripts/build-ci-image.sh
-    - .buildkite/amd/test-amd-nightly.yml
     - .buildkite/amd/test-template-amd-omni.j2
 
   omni_qwen3_omni_reliability:

@@ -802,6 +802,50 @@ def test_source_filter_npu_patches_do_not_select_cuda_ready(
     assert _e2e_labels(CUDA_READY_YAML, changed_file).isdisjoint(_CUDA_READY_MODELS_FOR_NPU_PATCHES)
 
 
+def test_source_filter_nightly_yaml_does_not_select_ready_platform_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nightly YAML is not a ci_* dependency, so it does not select Ready jobs."""
+    monkeypatch.setenv("VLLM_OMNI_SKIP_SHARD_TIMINGS_DOWNLOAD", "1")
+    monkeypatch.setenv("VLLM_OMNI_SKIP_SHARD_FILE_WRITE", "1")
+    _load_source_file_dependencies.cache_clear()
+    registry = _load_source_file_dependencies()
+    assert ".buildkite/cuda/test-nightly.yml" not in registry["ci_cuda"]
+    assert ".buildkite/npu/test-npu-nightly.yml" not in registry["ci_npu"]
+    assert ".buildkite/amd/test-amd-nightly.yml" not in registry["ci_rocm"]
+    assert ".buildkite/amd/test-template-amd-omni.j2" in registry["ci_rocm"]
+
+    def platform_labels(path: Path, platform_key: str) -> set[str]:
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        labels: set[str] = set()
+        for step in _iter_steps(doc):
+            deps = step.get("source_file_dependencies")
+            if isinstance(deps, str):
+                deps = [deps]
+            if isinstance(deps, list) and platform_key in deps and "label" in step:
+                labels.add(step["label"])
+        return labels
+
+    cuda_jobs = platform_labels(CUDA_READY_YAML, "ci_cuda")
+    npu_jobs = platform_labels(NPU_READY_YAML, "ci_npu")
+    assert npu_jobs
+    assert _e2e_labels(CUDA_READY_YAML, ".buildkite/cuda/test-nightly.yml").isdisjoint(cuda_jobs)
+    assert _e2e_labels(NPU_READY_YAML, ".buildkite/npu/test-npu-nightly.yml").isdisjoint(npu_jobs)
+
+    mixed = _render_test_pipeline(
+        yaml.safe_load(NPU_READY_YAML.read_text(encoding="utf-8")),
+        changed_files=[
+            ".buildkite/npu/test-npu-nightly.yml",
+            "vllm_omni/platforms/npu/models/qwen3_tts.py",
+        ],
+        pipeline_path=NPU_READY_YAML,
+    )
+    group = next(step for step in mixed["steps"] if "E2E Test" in step.get("group", ""))
+    mixed_labels = {step["label"] for step in group.get("steps", []) if "label" in step}
+    assert ":sound: TTS · Qwen3-TTS CustomVoice Test" in mixed_labels
+    assert mixed_labels.isdisjoint(npu_jobs - {":sound: TTS · Qwen3-TTS CustomVoice Test"})
+
+
 def test_source_filter_sequential_backend_does_not_select_hunyuan_ready(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

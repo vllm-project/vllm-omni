@@ -633,8 +633,12 @@ Other models can opt into a platform key without inheriting these runtime choice
 Shared scheduling, engine, SHM transport, data contracts, serving, configuration,
 benchmark infrastructure, and test fixtures select both accuracy and performance
 on all three platforms, including the existing CUDA Duplex performance jobs.
-Platform workers, CI images, requirements, build scripts,
-and nightly YAML select the corresponding platform. Accuracy datasets/evaluators
+Platform workers, CI images, requirements, and build scripts select the
+corresponding platform. A change to the nightly pipeline file being uploaded
+keeps every job in that upload through the pipeline-file fallback. Ready and
+other non-nightly jobs that compose `ci_cuda`, `ci_npu`, or `ci_rocm` are not
+selected by a nightly YAML change, including when that change is mixed with
+another matching path. Accuracy datasets/evaluators
 and performance runners also have their own dependencies; Duplex helpers select
 the existing CUDA Duplex jobs.
 

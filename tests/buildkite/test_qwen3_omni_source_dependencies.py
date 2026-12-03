@@ -124,18 +124,15 @@ def test_v2_runtime_selects_relevant_jobs(nightly, changed_file):
         ("docker/Dockerfile.ci", {"cuda"}),
         ("requirements/cuda.txt", {"cuda"}),
         (".buildkite/cuda/scripts/build-ci-image.sh", {"cuda"}),
-        (".buildkite/cuda/test-nightly.yml", {"cuda"}),
         ("vllm_omni/platforms/npu/attention/static_shape_decode.py", {"npu"}),
         ("vllm_omni/platforms/npu/platform.py", {"npu"}),
         ("docker/Dockerfile.npu.ci", {"npu"}),
         ("requirements/npu.txt", {"npu"}),
         (".buildkite/npu/scripts/build-npu-image.sh", {"npu"}),
-        (".buildkite/npu/test-npu-nightly.yml", {"npu"}),
         ("vllm_omni/platforms/rocm/platform.py", {"rocm"}),
         ("docker/Dockerfile.rocm", {"rocm"}),
         ("requirements/rocm.txt", {"rocm"}),
         (".buildkite/amd/scripts/build-ci-image.sh", {"rocm"}),
-        (".buildkite/amd/test-amd-nightly.yml", {"rocm"}),
         (".buildkite/amd/test-template-amd-omni.j2", {"rocm"}),
     ],
 )
@@ -172,6 +169,19 @@ def test_tooling_and_optional_features_select_relevant_jobs(nightly, changed_fil
     qwen_labels = set().union(*families.values())
     expected = set().union(*(families[family] for family in expected_families))
     assert _selected(nightly, [changed_file, MINICPM]) & qwen_labels == expected
+
+
+def test_uploaded_nightly_yaml_keeps_jobs_via_fallback(nightly):
+    """The nightly file being uploaded keeps that upload even without ci_*."""
+    _, path, doc, _ = nightly
+    assert _selected(nightly, [path.as_posix()]) == {step["label"] for step in _leaves(doc)}
+
+
+def test_nightly_yaml_mixed_with_another_model_does_not_select_platform_jobs(nightly):
+    """A nightly YAML change does not select ci_* jobs once fallback is off."""
+    _, path, _, families = nightly
+    qwen_labels = set().union(*families.values())
+    assert _selected(nightly, [path.as_posix(), MINICPM]) & qwen_labels == set()
 
 
 def test_full_nightly_keeps_all_jobs(nightly):
