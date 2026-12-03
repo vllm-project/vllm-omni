@@ -34,7 +34,7 @@ committed history until all layers and SP ranks validate the replacement.
 Failed preparation leaves the old committed history and archive intact.
 Total generation limits remain separate from resident and archived capacity.
 
-See the [Hy-Nomas recipe](../../../recipes/Tencent/Hy-Nomas.md#experimental-archived-history-sampling)
+See the [Hy-Nomas recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Tencent/Hy-Nomas.md#experimental-archived-history-sampling)
 for policy configuration and quota semantics. W6 visual-quality acceptance
 remains outstanding; these experimental policies do not change the `full`
 default or establish quality/performance equivalence.
