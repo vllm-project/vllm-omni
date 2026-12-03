@@ -1678,7 +1678,7 @@ async def test_a_rejected_item_is_withdrawn_from_the_client_that_was_already_tol
     from vllm_omni.engine.duplex.commands import CreateItem
     from vllm_omni.engine.duplex.realtime_commands import translate_realtime_command
 
-    h = await open_qwen()
+    h = await open_qwen(history_policy="recent")
     try:
         for i in range(8):
             await h.run(CreateItem(item=image_item(f"camera_{i}")))

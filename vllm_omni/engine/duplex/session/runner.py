@@ -2446,33 +2446,22 @@ class DuplexSessionRunner:
         if not predecessor_ok:
             # Appends queued behind a failed predecessor stop; a later
             # command is an explicit retry and starts a new chain.
-            self.tasks.append_tail = None
+            self.tasks.clear_append_tail(predecessor)
 
     async def _wait_for_append_tail(self) -> bool:
         predecessor = self.tasks.append_tail
         if predecessor is None:
             return True
-        if predecessor.done() and self.tasks.append_tail_final:
-            # A turn that already concluded is not this command's predecessor:
-            # nothing of this command was queued behind it, so its result says
-            # nothing about whether this command can be applied.
-            # ``_start_append`` already treats a later append as an explicit
-            # retry that starts a new chain; commands that wait on the tail
-            # follow the same rule, or one failed turn would abort every
-            # command after it for the rest of the session -- which is how a
-            # plugin that only appends on commit loses the session entirely.
-            #
-            # A mid-utterance append is different: the command waiting on it
-            # owns the same input, which is incomplete without that append, so
-            # its failure still aborts the command below.
-            if self.tasks.append_tail is predecessor:
-                self.tasks.clear_append_tail(predecessor)
-            return True
+        completed_turn = predecessor.done() and self.tasks.append_tail_final
         try:
             clock = self._input_clock
             if clock is not None and not await self._input_clock_wait_for_append(clock, predecessor):
                 return False
-            return await predecessor
+            succeeded = await predecessor
+            if completed_turn and not succeeded:
+                self.tasks.clear_append_tail(predecessor)
+                return True
+            return succeeded
         except asyncio.CancelledError:
             if helpers.task_is_cancelling(asyncio.current_task()):
                 raise
