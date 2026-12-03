@@ -646,8 +646,7 @@ These are direct dependencies, so a diff containing both `tests/helpers/runtime.
 and MiniCPM model code retains Qwen3 accuracy/performance even when another job
 matches. CUDA V2 and prefix-cache dependencies select the existing CUDA jobs;
 selection alone does not add a cache-hit workload or exercise every deploy
-override. Scheduled full uploads still keep every job. Routing regressions live
-in `tests/buildkite/test_qwen3_omni_source_dependencies.py`.
+override. Scheduled full uploads still keep every job.
 
 ### YAML examples
 
