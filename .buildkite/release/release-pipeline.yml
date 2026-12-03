@@ -106,6 +106,38 @@ steps:
         env:
           DOCKER_BUILDKIT: "1"
 
+      - label: "Build nightly image - x86_64 - Rubin CUDA 13.5"
+        key: build-nightly-image-x86-cu135
+        depends_on: ~
+        if: build.env("NIGHTLY") == "1"
+        agents:
+          queue: cpu_queue_release
+        commands:
+          - "aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7"
+          - |
+            DOCKER_BUILDKIT=1 docker build --target rubin \
+              --build-arg BASE_IMAGE=vllm/vllm-openai:cu135-nightly \
+              --tag public.ecr.aws/q9t5s3a7/vllm-omni-release-repo:$BUILDKITE_COMMIT-$(uname -m)-cu135 \
+              --progress plain \
+              -f docker/Dockerfile.cuda .
+          - "docker push public.ecr.aws/q9t5s3a7/vllm-omni-release-repo:$BUILDKITE_COMMIT-$(uname -m)-cu135"
+
+      - label: "Build nightly image - aarch64 - Rubin CUDA 13.5"
+        key: build-nightly-image-arm64-cu135
+        depends_on: ~
+        if: build.env("NIGHTLY") == "1"
+        agents:
+          queue: arm64_cpu_queue_release
+        commands:
+          - "aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7"
+          - |
+            DOCKER_BUILDKIT=1 docker build --target rubin \
+              --build-arg BASE_IMAGE=vllm/vllm-openai:cu135-nightly \
+              --tag public.ecr.aws/q9t5s3a7/vllm-omni-release-repo:$BUILDKITE_COMMIT-$(uname -m)-cu135 \
+              --progress plain \
+              -f docker/Dockerfile.cuda .
+          - "docker push public.ecr.aws/q9t5s3a7/vllm-omni-release-repo:$BUILDKITE_COMMIT-$(uname -m)-cu135"
+
       # x86_64 only: the vllm/vllm-openai-xpu base image has no arm64 build.
       - label: "Build release image - XPU"
         key: build-release-image-xpu
@@ -135,6 +167,27 @@ steps:
     commands:
       - "bash .buildkite/release/scripts/publish-release-images.sh nightly"
       - "bash .buildkite/release/scripts/cleanup-nightly-builds.sh"
+    secrets:
+      RELEASE_DOCKERHUB_TOKEN: OMNI_DOCKERHUB_TOKEN
+    plugins:
+      - docker-login#v3.0.0:
+          username: "vllm"
+          password-env: RELEASE_DOCKERHUB_TOKEN
+    env:
+      DOCKER_BUILDKIT: "1"
+      DOCKERHUB_USERNAME: "vllm"
+
+  - label: "Publish nightly Rubin image to DockerHub"
+    depends_on:
+      - build-nightly-image-x86-cu135
+      - build-nightly-image-arm64-cu135
+    if: build.env("NIGHTLY") == "1"
+    key: publish-nightly-images-dockerhub-cu135
+    agents:
+      queue: small_cpu_queue_release
+    commands:
+      - "bash .buildkite/release/scripts/publish-release-images.sh nightly cu135"
+      - "bash .buildkite/release/scripts/cleanup-nightly-builds.sh vllm/vllm-omni cu135-nightly-"
     secrets:
       RELEASE_DOCKERHUB_TOKEN: OMNI_DOCKERHUB_TOKEN
     plugins:

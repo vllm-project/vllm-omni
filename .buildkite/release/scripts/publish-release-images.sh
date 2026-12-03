@@ -1,5 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 #
 # Publish Docker images from ECR staging to DockerHub.
 #
@@ -43,6 +44,16 @@ case "${MODE}" in
     ;;
 esac
 
+if [ "${VARIANT}" = "cu135" ]; then
+  if [ "${MODE}" != "nightly" ]; then
+    echo "The cu135 variant supports nightly publication only"
+    exit 2
+  fi
+  DOCKERHUB_REPO="vllm/vllm-omni"
+  PRIMARY_TAGS=("cu135-nightly")
+  EXTRA_MANIFEST_TAGS=("cu135-nightly-${COMMIT}")
+fi
+
 echo "========================================"
 echo "Publishing ${MODE} images to ${DOCKERHUB_REPO}"
 echo "  Commit: ${COMMIT}"
@@ -55,8 +66,7 @@ echo "========================================"
 aws ecr-public get-login-password --region us-east-1 | \
   docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7
 
-# A variant image has one architecture, so it gets plain tags, no manifest.
-if [ -n "${VARIANT}" ]; then
+if [ -n "${VARIANT}" ] && [ "${VARIANT}" != "cu135" ]; then
   SRC="${ECR_REPO}:${COMMIT}-${VARIANT}"
   docker pull "${SRC}"
   for tag in "${PRIMARY_TAGS[@]}" ${EXTRA_MANIFEST_TAGS[@]+"${EXTRA_MANIFEST_TAGS[@]}"}; do
@@ -67,8 +77,8 @@ if [ -n "${VARIANT}" ]; then
   exit 0
 fi
 
-SRC_X86="${ECR_REPO}:${COMMIT}-x86_64"
-SRC_ARM="${ECR_REPO}:${COMMIT}-aarch64"
+SRC_X86="${ECR_REPO}:${COMMIT}-x86_64${VARIANT:+-$VARIANT}"
+SRC_ARM="${ECR_REPO}:${COMMIT}-aarch64${VARIANT:+-$VARIANT}"
 
 docker pull "${SRC_X86}"
 docker pull "${SRC_ARM}"

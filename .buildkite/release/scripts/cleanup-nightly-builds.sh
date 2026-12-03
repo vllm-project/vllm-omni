@@ -1,15 +1,12 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-#
-# Clean up old nightly builds from DockerHub (vllm/vllm-omni, or the repo in $1), keeping the
-# newest 14 tags with the nightly- prefix.
 
 # Keep credentials and bearer tokens out of shell traces.
 set +x
 set -eo pipefail
 
-TAG_PREFIX="nightly-"
+TAG_PREFIX="${2:-nightly-}"
 REPO="${1:-vllm/vllm-omni}"
 REPO_API_URL="https://hub.docker.com/v2/namespaces/${REPO%/*}/repositories/${REPO#*/}/tags"
 
