@@ -215,11 +215,10 @@ class H3VAEInt8Linear(nn.Module):
         if not bool(torch.isfinite(weight).all().item()):
             raise ValueError("H3 Video VAE weight overflows its FP16/BF16 quantization input dtype")
         result.register_parameter("weight", nn.Parameter(weight, requires_grad=False))
-        result.register_parameter("weight_scale", None)
-        bias = source.bias.detach().to(dtype=torch.float32) if source.bias is not None else None
-        result.register_parameter("bias", nn.Parameter(bias, requires_grad=False) if bias is not None else None)
         result._int8_method = NPUInt8OnlineLinearMethod(quant_config)
         result._int8_method.process_weights_after_loading(result)
+        bias = source.bias.detach().to(dtype=torch.float32) if source.bias is not None else None
+        result.register_parameter("bias", nn.Parameter(bias, requires_grad=False) if bias is not None else None)
         if (
             result.weight.dtype != torch.int8
             or tuple(result.weight.shape) != (result.in_features, result.out_features)
