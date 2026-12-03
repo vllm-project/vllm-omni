@@ -224,7 +224,8 @@ workloads are aligned and validated.
 
 ## Reuse a CUDA workload for another backend
 
-Comparison adapters select one existing CUDA case and one named workload.
+Comparison adapters select one existing CUDA case and one workload, using
+either its name or a unique field match for cases without workload names.
 The resolver inherits dataset identity, prompts, concurrency, warmup, request
 settings and quality checks from that source. Adapters describe backend
 deployment and explicit request differences. A source change that conflicts
@@ -235,7 +236,7 @@ does not fetch changing remote configuration during measurement.
 
 ```mermaid
 flowchart LR
-    C[CUDA case and named workload] --> R[CPU configuration resolver]
+    C[CUDA case and selected workload] --> R[CPU configuration resolver]
     A[Backend adapter and deployment] --> R
     R --> E[Resolved JSON and source evidence]
     E --> B[Existing benchmark runner]
@@ -243,13 +244,13 @@ flowchart LR
 
 The resolver preserves accuracy thresholds and removes the source backend's
 performance baselines. Generated configurations record the selected source,
-adapter and deployment fingerprints; the runner records the final JSON's
+adapter and deployment fingerprints, including inherited source YAMLs; the runner records the final JSON's
 fingerprint and actual sweep values. Retain the generated evidence directory
 with the result artifacts. Sharing inputs does not establish deployment or
 metric equivalence.
 
 Adapters live outside the default test-discovery directory. The initial
-migration covers the manual Qwen Seed-TTS candidate below; existing weekly
+migration covers the manual Qwen and MiniCPM Seed-TTS candidates below; existing weekly
 jobs keep their qualified configurations until individually migrated and
 validated. Resolving an adapter does not start a model or schedule tests.
 
@@ -316,6 +317,40 @@ For the C64 candidate after smoke passes, select `resolved.json` instead,
 use a separate result directory, and set `SEED_TTS_EVAL_DEVICE=cuda:1` and
 `SEED_TTS_SIM_DEVICE=cuda:1` for scoring after measurement. Results retain
 `comparison_status: candidate` until the documented alignment gaps are resolved.
+
+## Manual MiniCPM-o Seed-TTS candidates
+
+`adapters/minicpmo_seed_tts_h100.json` selects the C64 Seed-TTS workload
+from `test_minicpmo_4_5_async_prefix`. It inherits the current 1088 requests,
+zero warmups and WER/SIM gates. The adapter pins the dataset revision observed
+in the existing vLLM nightly log, adds the chat reference-audio mapping and
+retains the nightly scorer environment. Source fields added later cannot be
+silently overwritten by these additions.
+
+The H100 candidate reserves two devices: inference on GPU 0 with two separate
+Code2Wav processes, and Whisper/SIM scoring on GPU 1. Its source deployment
+inherits `minicpmo_4_5.yaml`; both source YAMLs are fingerprinted and archived.
+To prepare it without starting a model:
+
+```bash
+python -m tests.dfx.perf.scripts.resolve_comparison_config \
+  --adapter tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json \
+  --output-dir /tmp/minicpmo-seed-tts-h100
+```
+
+The audited SGLang turn-speech pipeline vocodes the completed codec payload
+once. Its audio TTFP therefore measures the arrival of a complete waveform;
+it does not establish streaming equivalence or inter-chunk latency. The source
+CUDA deployment uses Talker speculation, while the candidate disables it.
+Memory capacity, quality and checkpoint identity still require validation.
+
+`sgl_minicpmo_seed_tts_ascend.yaml` is a separate placement candidate: Thinker
+and Talker on visible device 0, Code2Wav in its own process on device 1. The
+Qwen NPU candidate `sgl_qwen3_omni_seed_tts_npu_replica2.yaml` uses Thinker
+TP2 on visible devices 0/1, Talker on 2 and two Code2Wav processes on 2.
+These indices are relative to `ASCEND_RT_VISIBLE_DEVICES`. Neither candidate
+declares an NPU runner allocation or enters weekly CI. Physical-card/die
+mapping, scoring allocation, runtime support and capacity need host evidence.
 
 ## Artifact metadata contract
 

@@ -29,6 +29,8 @@ RUNTIME_FILES = (
     "multimodal_gen/runtime/entrypoints/openai/image_api.py",
     "multimodal_gen/runtime/entrypoints/openai/utils.py",
     "multimodal_gen/runtime/pipelines/hunyuan_image3.py",
+    "multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/hunyuan_image3/ar_stage.py",
+    "multimodal_gen/runtime/models/schedulers/scheduling_flow_match_euler_discrete.py",
 )
 
 

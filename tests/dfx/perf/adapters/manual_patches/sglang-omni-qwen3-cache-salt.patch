@@ -1,0 +1,78 @@
+--- a/sglang_omni/serve/protocol.py
++++ b/sglang_omni/serve/protocol.py
+@@ -209,6 +209,9 @@
+     # Per-stage sampling overrides (sglang-omni specific)
+     stage_sampling: dict[str, dict[str, object]] | None = None
+     stage_params: dict[str, dict[str, object]] | None = None
++
++    # Namespace for the Qwen3-Omni thinker prefix cache.
++    cache_salt: str | None = Field(default=None, min_length=1)
+
+     # Talker-specific overrides for Qwen3-Omni speech output
+     talker_temperature: float | None = None
+--- a/sglang_omni/serve/openai_api.py
++++ b/sglang_omni/serve/openai_api.py
+@@ -1485,8 +1485,9 @@
+     else:
+         pass
+
+-    extra_params: dict[str, int | float] = {}
++    extra_params: dict[str, object] = {}
+     for field_name, value in (
++        ("cache_salt", req.cache_salt),
+         ("talker_temperature", req.talker_temperature),
+         ("talker_top_p", req.talker_top_p),
+         ("talker_top_k", req.talker_top_k),
+--- a/sglang_omni/models/qwen3_omni/request_builders.py
++++ b/sglang_omni/models/qwen3_omni/request_builders.py
+@@ -884,6 +884,7 @@
+         origin_input_ids=input_ids_list,
+         sampling_params=sampling_params,
+         vocab_size=vocab_size,
++        cache_salt=params.get("cache_salt"),
+     )
+     req.tokenizer = tokenizer
+     if has_prompt_rows:
+--- a/tests/unit_test/qwen3_omni/test_request_builder_text_only.py
++++ b/tests/unit_test/qwen3_omni/test_request_builder_text_only.py
+@@ -42,6 +42,40 @@
+     )
+
+
++def test_chat_cache_salt_partitions_thinker_prefixes(monkeypatch):
++    from sglang.srt.mem_cache.common import touch_waiting_prefix
++
++    from sglang_omni.scheduling.omni_scheduler import OmniScheduler
++
++    patch_sampling_validation(monkeypatch)
++    child_keys = []
++    cache = SimpleNamespace(
++        swa_reprefill_tail_tokens=lambda req: 0,
++        touch_prefix=lambda key: child_keys.append(key.child_key()),
++    )
++    for salt in (None, "warmup", "measure", "measure"):
++        body = {"messages": [{"role": "user", "content": "hello"}]}
++        if salt is not None:
++            body["cache_salt"] = salt
++        chat = ChatCompletionRequest.model_validate(body)
++        request = Client.build_omni_request(build_chat_generate_request(chat))
++        thinker = build_sglang_thinker_request(
++            make_qwen_state(),
++            params=request.params,
++            tokenizer=FakeQwenTokenizer(),
++            vocab_size=256,
++            capture_prompt_hidden_states=False,
++            speaks=True,
++        ).req
++        assert thinker.cache_salt == salt
++        OmniScheduler.normalize_req_token_arrays(thinker)
++        touch_waiting_prefix(thinker, cache)
++
++    unsalted, warmup, first, second = child_keys
++    assert len({unsalted, warmup, first}) == 3
++    assert first == second
++
++
+ def test_empty_model_inputs_are_not_replaced_by_the_flat_state(monkeypatch):
+     patch_sampling_validation(monkeypatch)
+     merged = merge_for_thinker({"preprocessing": make_qwen_payload(make_qwen_state())})

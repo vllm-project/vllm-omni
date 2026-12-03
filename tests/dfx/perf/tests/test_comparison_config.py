@@ -239,3 +239,57 @@ def test_cli_rejects_source_change_between_resolution_and_snapshot(recipe, monke
     with pytest.raises(ValueError, match="changed during materialization"):
         resolver.main()
     assert not (output / "resolved.json").exists()
+
+
+def test_unnamed_workload_match_inherits_prompt_count(recipe):
+    root, adapter = recipe
+    path, configs, _, params = source_case(root, adapter)
+    del params["name"]
+    params["num_prompts"] = [17]
+    del adapter["source"]["benchmark_name"]
+    adapter["source"]["benchmark_match"] = {"dataset_name": params["dataset_name"], "max_concurrency": [64]}
+    del adapter["benchmark_overrides"]["name"]
+    path.write_text(json.dumps(configs))
+    (root / ADAPTER).write_text(json.dumps(adapter))
+    result = resolve(recipe)["benchmark_params"][0]
+    assert result["num_prompts"] == [17]
+    assert result["result_metadata"]["comparison_config"]["source"]["benchmark_match"] == {
+        "dataset_name": "seed-tts",
+        "max_concurrency": [64],
+    }
+    configs[0] = next(case for case in configs if case["test_name"] == adapter["source"]["test_name"])
+    configs[0]["benchmark_params"].append(copy.deepcopy(params))
+    path.write_text(json.dumps([configs[0]]))
+    with pytest.raises(ValueError, match="Expected one benchmark_match"):
+        resolve(recipe)
+
+
+def test_benchmark_addition_records_provenance_and_rejects_source_collision(recipe):
+    root, adapter = recipe
+    path, configs, _, source = source_case(root, adapter)
+    source.pop("benchmark_env", None)
+    path.write_text(json.dumps(configs))
+    adapter["benchmark_additions"] = {
+        "benchmark_env": {"value": {"SEED_TTS_EVAL_DEVICE": "cuda:1"}, "reason": "Use the existing scorer allocation."}
+    }
+    (root / ADAPTER).write_text(json.dumps(adapter))
+    params = resolve(recipe)["benchmark_params"][0]
+    assert params["benchmark_env"] == {"SEED_TTS_EVAL_DEVICE": "cuda:1"}
+    assert params["result_metadata"]["comparison_config"]["benchmark_additions"] == adapter["benchmark_additions"]
+    path, configs, _, source = source_case(root, adapter)
+    source["benchmark_env"] = {"SEED_TTS_EVAL_DEVICE": "cuda:2"}
+    path.write_text(json.dumps(configs))
+    with pytest.raises(ValueError, match="Source already supplies"):
+        resolve(recipe)
+
+
+def test_deploy_chain_tracks_parent_bytes_and_rejects_cycle(tmp_path):
+    leaf, base = tmp_path / "turn.yaml", tmp_path / "base.yaml"
+    leaf.write_text("base_config: base.yaml\nsession_mode: turn\n")
+    base.write_text("pipeline: minicpmo_4_5\n")
+    documents, evidence = resolver._deploy_chain(leaf, tmp_path)
+    assert documents == [{"base_config": "base.yaml", "session_mode": "turn"}, {"pipeline": "minicpmo_4_5"}]
+    assert evidence[1] == {"path": "base.yaml", "sha256": hashlib.sha256(base.read_bytes()).hexdigest()}
+    base.write_text("base_config: turn.yaml\n")
+    with pytest.raises(ValueError, match="Cyclic"):
+        resolver._deploy_chain(leaf, tmp_path)

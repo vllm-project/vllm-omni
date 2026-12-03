@@ -56,6 +56,31 @@ CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 "$SG_PYTHON" -m pytest \
   --noconftest -o addopts= -q tests/dfx/perf/tests/test_sglang_hunyuan_request.py
 ```
 
+For the Instruct TP4 quality diagnostic, apply the separate denoising patch
+to the same isolated 0.5.23 installation. It uses the checkpoint's shifted
+sigma grid and retains FP32 latents between Euler updates. With 8 steps and
+shift 3, the last model timestep is 300. CPU comparisons at 1, 2, 8, and 50
+steps covered the scheduler. Image quality still requires a checkpoint run.
+Set `RUN_DIR` to a parent evidence directory for the fingerprints. Pass a new,
+uncreated child such as `$RUN_DIR/smoke` or `$RUN_DIR/measured` as the runner's
+`--output-dir`; the runner creates that directory itself.
+
+```bash
+mkdir -p "${RUN_DIR:?Set RUN_DIR to the diagnostic output directory}"
+SG_DENOISING_PATCH="$PWD/docker/patches/sglang-hunyuan-image-denoising.patch"
+SG_RUNTIME="$SG_SOURCE_ROOT/sglang/multimodal_gen/runtime"
+SG_DENOISING_FILES=("$SG_RUNTIME/pipelines/hunyuan_image3.py"
+  "$SG_RUNTIME/pipelines_core/stages/model_specific_stages/hunyuan_image3/ar_stage.py")
+sha256sum "$SG_DENOISING_PATCH" "${SG_DENOISING_FILES[@]}" > "$RUN_DIR/denoising-before.sha256"
+git -C /tmp apply --check --ignore-space-change --unsafe-paths \
+  --directory="$SG_SOURCE_ROOT" "$SG_DENOISING_PATCH"
+git -C /tmp apply --ignore-space-change --unsafe-paths \
+  --directory="$SG_SOURCE_ROOT" "$SG_DENOISING_PATCH"
+sha256sum "${SG_DENOISING_FILES[@]}" > "$RUN_DIR/denoising-after.sha256"
+CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 "$SG_PYTHON" -m pytest \
+  --noconftest -o addopts= -q tests/dfx/perf/adapters/manual_patches/hunyuan_denoising_check.py
+```
+
 Within an approved four-GPU reservation, run from this worktree; use a new
 output directory and the exact path printed by `hf download`. First create a
 one-request config and run it with the same entry below, using a separate

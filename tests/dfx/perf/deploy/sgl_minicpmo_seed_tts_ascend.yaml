@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+# Placement candidate for two visible Ascend devices. Confirm the 910C
+# physical-card/die mapping on the host before selecting a runner allocation.
+# Adapted from examples/configs/minicpm_o_npu.yaml at SGLang-Omni ec55779c.
+config_cls: MiniCPMOSpeechPipelineConfig
+model_path: openbmb/MiniCPM-o-4_5
+stages:
+  thinker:
+    gpu: 0
+    engine:
+      attention_backend: ascend
+      disable_cuda_graph: false
+      enable_torch_compile: false
+      chunked_prefill_size: 8192
+      max_running_requests: 64
+      mem_fraction_static: 0.70
+      sampling_backend: pytorch
+      disable_speculative_decoding: true
+      disable_radix_cache: false
+  talker:
+    gpu: 0
+    engine:
+      attention_backend: ascend
+      disable_cuda_graph: false
+      enable_torch_compile: false
+      max_running_requests: 32
+      mem_fraction_static: 0.15
+      sampling_backend: pytorch
+      disable_speculative_decoding: true
+  code2wav:
+    process: code2wav
+    gpu: 1
+    factory:
+      enable_dit_torch_compile: false
+      enable_hift_torch_compile: false

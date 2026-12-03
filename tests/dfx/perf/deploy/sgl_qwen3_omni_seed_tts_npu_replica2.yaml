@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: Apache-2.0
+# Manual Seed-TTS C64 candidate. Indices are relative to ASCEND_RT_VISIBLE_DEVICES.
+# Mirrors vllm_omni/deploy/qwen3_omni_moe.yaml's NPU logical stage placement,
+# with two independent code2wav processes on the talker's device. The physical
+# card mapping, memory capacity and audio quality require an Ascend run.
+config_cls: Qwen3OmniSpeechPipelineConfig
+model_path: Qwen/Qwen3-Omni-30B-A3B-Instruct
+
+processes:
+  code2wav:
+    num_replicas: 2
+    replica_devices: [2, 2]
+
+stages:
+  image_encoder:
+    gpu: 0
+    gpu_memory_fraction: 0.02
+  audio_encoder:
+    gpu: 0
+    gpu_memory_fraction: 0.02
+  thinker:
+    gpu: [0, 1]
+    tp_size: 2
+    gpu_memory_fraction: 0.60
+    engine:
+      attention_backend: ascend
+      sampling_backend: pytorch
+      enable_torch_compile: false
+      disable_radix_cache: true
+  talker_ar:
+    gpu: 2
+    gpu_memory_fraction: 0.60
+    engine:
+      attention_backend: ascend
+      sampling_backend: pytorch
+      enable_torch_compile: false
+      disable_radix_cache: true
+      max_running_requests: 64
+    factory:
+      codec_coalesce_first_frames: 4
+      codec_coalesce_early_frames: 0
+      codec_coalesce_frames: 25
+  code2wav:
+    gpu: 2
+    # Split the source stage's 0.30 memory fraction between two processes.
+    gpu_memory_fraction: 0.15
+    factory:
+      initial_codec_chunk_frames: 4
+      stream_chunk_size: 25
+      left_context_size: 25
