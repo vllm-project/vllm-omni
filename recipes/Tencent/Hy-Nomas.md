@@ -7,7 +7,7 @@
 - Task: text-to-video with segment prompts and optional camera control
 - Modes: offline generation, `/v1/videos`, realtime streaming, and multi-turn continuation
 - Hardware: one or two NVIDIA H200 GPUs, 141 GB per device
-- Runtime: native `HyNomasPipeline`, BF16
+- Runtime: native `HyNomasPipeline`, BF16 with optional FP8 PixelUMM decoding
 - Maintainer: vLLM-Omni community
 
 Use this recipe for text-controlled video generation and interactive continuation.
@@ -154,6 +154,45 @@ pass `--custom-pipeline-args '{"text_encoder":"/path/to/Qwen2.5-VL-7B-Instruct"}
 to the server, or `custom_pipeline_args={"text_encoder": "/path/to/Qwen2.5-VL-7B-Instruct"}`
 to the Python API.
 
+### Opt-in FP8 PixelUMM decoding
+
+Download Tencent's single-file decoder to a path visible to every worker:
+
+```bash
+hf download tencent/Hy-Nomas \
+  VAE/PixelUMM_FT_FP8/diffusion_pytorch_model_fp8.safetensors \
+  --revision c01402b66c18dd8fe2b6c0b9977768e2e7bcdc07 --local-dir ./Hy-Nomas
+```
+
+Pass `--custom-pipeline-args '{"pixelumm_fp8_checkpoint":"/absolute/path/to/Hy-Nomas/VAE/PixelUMM_FT_FP8/diffusion_pytorch_model_fp8.safetensors"}'`
+to the server or set the same key in the Python `custom_pipeline_args` dictionary.
+Keep the Diffusers model ID or directory for the decoder configuration, DiT, text
+encoder, and scheduler. Only decoder tensors are read from the new file.
+Q, O, gate, up, and down projections use vLLM's block-scaled FP8 linear kernels
+with the serialized 128×128 weight scales and dynamic activation quantization.
+K/V and the other decoder weights use BF16. Omit the option for the standard BF16
+decoder. Use a GPU with a native block-scaled FP8 backend.
+
+On one H20, a 49-frame, 224×128 decoder comparison used identical latents and
+noise (seed 42). Median per-frame RGB PSNR against BF16 was 41.00 dB with the
+default DeepGEMM path and 43.63 dB with CUTLASS. Each backend's streamed and
+offline RGB pixels matched after clipping to the display range. Decoder
+parameter storage before backend packing was 6.80 GiB for FP8 and 12.99 GiB
+for BF16. Blocks were staged from host memory for this comparison.
+
+To run the existing 120-second recent-history serving test with these weights,
+set `HY_NOMAS_PIXELUMM_FP8_CHECKPOINT` to the same absolute file path and run:
+
+```bash
+pytest -q 'tests/e2e/online_serving/test_hy_nomas_expansion.py::test_recent_history_delivers_120_seconds_through_shared_client[fp8]'
+```
+
+Two L20Z GPUs passed this test with SP2, recent history of 36 latents, four
+denoising steps, and seed 42. Both the FP8 and BF16 runs delivered 2,881 frames
+at 1280×704 and 24 fps. The FP8 server selected DeepGEMM. Client completion took
+291.42 seconds with FP8 and 316.01 seconds with BF16. Each mode was run once,
+with FP8 first and a shared compilation cache.
+
 ## Offline generation
 
 Run commands from the vLLM-Omni repository:
@@ -244,6 +283,9 @@ when sending protocol messages directly. A camera event uses
 `event.multi_modal_data.camera={"camera_trajectory":"pan_left"}`; a null
 `camera_trajectory` disables camera control. Composite prompt/camera updates
 are validated together. Chunk metadata acknowledges applied and coalesced event IDs.
+
+The [shared Gradio demo](../../examples/online_serving/streaming_video_generation/README.md#hy-nomas-camera-controls)
+also sends these camera events from arrow keys and on-screen directional buttons.
 
 PixelUMM emits stable frames and retains an overlapping tail between chunks.
 Short chunks may emit no frames. Completion flushes the tail; cancellation or
@@ -357,7 +399,7 @@ MP4 incrementally instead of retaining all decoded frames in host memory.
 | [Sequence parallelism](../../docs/user_guide/diffusion/parallelism/sequence_parallel.md) | Strict Ulysses with the existing worker group. Ring, AllGather-KV, and UAA are unsupported. |
 | [CPU offload](../../docs/user_guide/diffusion/cpu_offload.md) | Module offload, including with SP; layerwise and distributed layerwise offload are unsupported. |
 | [Other parallelism](../../docs/user_guide/diffusion/parallelism/overview.md) | Experimental PixelUMM window decoding uses the Ulysses group. TP, PP, DP, CFG, HSDP, text encoder sharding, and VAE patch parallelism are unsupported. |
-| [Other acceleration](../../docs/user_guide/diffusion_features.md) | Quantization, LoRA, and Cache-DiT are unsupported. Use eager execution; full-transformer compilation is rejected and generic regional compilation leaves the cached reference forward unchanged. FlexAttention retains its own kernel compilation. |
+| [Other acceleration](../../docs/user_guide/diffusion_features.md) | PixelUMM supports the official block-FP8 checkpoint. DiT quantization, LoRA, and Cache-DiT are unsupported. Use eager execution; full-transformer compilation is rejected and generic regional compilation leaves the cached reference forward unchanged. FlexAttention retains its own kernel compilation. |
 
 ## Verification
 
@@ -375,7 +417,7 @@ the recorded adapter revisions; native GPU requalification is pending. Relative 
 | A3 | Session-bound rolling decode, positions, empty stable metadata, normal final flush | Full cancellation/transport qualification |
 | A4 | Full/recent transactional retention; offline AR and normal realtime/typed output; 18/36 precision and 120+ second delivery | Remaining A4 service matrix, 72 precision, complete high-water accounting and broad W6/full-vs-recent quality |
 | B1–B9 | Basic SP/module offload; experimental window decoding | Window decoding needs real-model requalification, including sustained workloads, offload, and SP4/SP8/SP16; media/kernel/attention/staging optimization, chunk residency/prefetch, encoder sharding, regional compile/graphs and sparsity |
-| C1–C8 | Full/recent through AR state interfaces | CPU archival, other history sampling, KV/weight quantization, undo and pause/resume |
+| C1–C8 | Full/recent through AR state interfaces and 120-second recent-history serving with opt-in FP8 PixelUMM | CPU archival, other history sampling, KV/DiT quantization, undo and pause/resume |
 | D1–D3 | Camera trajectory conditioning | Nomas-PE, official LoRA and browser camera UI |
 
 The shared runtime retains its existing cancellation, timeout, quota and
