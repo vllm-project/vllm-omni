@@ -319,9 +319,10 @@ transcripts matched the text exactly, and the median error rate was 0.
 
 The reference implementation on the same GPU and the same sentences, one
 request at a time, with the same sampling settings and the same 250-frame
-limit. Its rows time `generate()` and the codec decode in one process and
-return complete audio; the pipeline's rows above are client-side times of
-streamed requests.
+limit; the static-cache row is capped by total length instead, as described
+below the code. Its rows time `generate()` and the codec decode in one
+process and return complete audio; the pipeline's rows above are client-side
+times of streamed requests.
 
 ```python
 import torch
@@ -342,7 +343,7 @@ codes = model.generate(**inputs, **sampling, max_new_tokens=250)[0]
 # Static-cache row: set once before the first call, then call generate() without max_new_tokens.
 model.generation_config.cache_implementation = "static"
 model.depth_decoder.generation_config.cache_implementation = "static"
-model.generation_config.max_length = 33 + 250  # longest prompt of the 32 sentences + the frame limit
+model.generation_config.max_length = 33 + 250  # total length: the longest prompt of the 32 sentences + 250
 model.generation_config.max_new_tokens = None
 ```
 
@@ -355,7 +356,11 @@ and the frames before the first all-zero frame are decoded with
 benchmark's own evaluator (`compute_seed_tts_wer_metrics`), so the
 transcription and the error rate are computed as for the pipeline's rows.
 With a static cache `generate()` compiles the forward pass itself: the first
-warm-up call took 11.5 s, against 1.7 s without it.
+warm-up call took 11.5 s, against 1.7 s without it. The static-cache row is
+capped at a total length of 283 tokens, prompt included, rather than at 250
+new frames, so a prompt shorter than 33 tokens may generate more than 250
+frames (up to 273 for the shortest of these prompts, 10 tokens). No output
+of that row reached its cap or 250 frames: the longest stopped after 175.
 
 | Implementation | Sentences | Per frame (ms) | RTF, mean / P99 | Audio seconds per wall second | WER, mean / median | Exact transcripts |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
