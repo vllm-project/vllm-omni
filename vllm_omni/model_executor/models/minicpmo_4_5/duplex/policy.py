@@ -186,8 +186,10 @@ class MiniCPMO45DuplexPolicy:
         """Whether a unit ending in LISTEN closes speech rather than deciding to listen.
 
         ``<|turn_eos|>`` ends the turn but not the unit: the model keeps
-        decoding until a unit terminator, and on silent input the policy forces
-        that terminator to be LISTEN. Such a unit still carries the turn's final
+        decoding until a unit terminator. Silent input normally forces LISTEN.
+        On Realtime-Venus audio, the step immediately after turn EOS is sampled
+        so the model can emit the unit terminator itself, unless LISTEN was
+        explicitly requested. A unit ending in LISTEN still carries the turn's final
         speech and ``<|turn_eos|>`` for the Talker, so it is not a LISTEN
         decision. Only the current unit counts: the scan stops at the previous
         unit terminator.
