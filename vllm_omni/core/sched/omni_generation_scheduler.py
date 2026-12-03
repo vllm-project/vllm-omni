@@ -638,7 +638,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 # Put the current request back to the head of the waiting queue
                 # Note: the original queue order is preserved
                 break
-            if self.log_stats:
+            if self.collect_stats:
                 request.record_event(EngineCoreEventType.SCHEDULED, scheduled_timestamp)
             if num_computed_tokens == 0:
                 self._record_prefill_stats(request)
@@ -753,7 +753,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             request = request_queue.pop_request()
             self.deferred_waiting.discard(request)
             self.running.append(request)
-            if self.log_stats:
+            if self.collect_stats:
                 request.record_event(EngineCoreEventType.SCHEDULED, scheduled_timestamp)
             if request.num_computed_tokens == 0:
                 self._record_prefill_stats(request)

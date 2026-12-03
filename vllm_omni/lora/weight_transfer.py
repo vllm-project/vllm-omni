@@ -249,6 +249,12 @@ class MergedLoRAIPCWeightTransferEngine(IPCWeightTransferEngine):
     # Upstream assigns this per packed session; the class-level default keeps
     # cleanup/shutdown safe on instances that never started one.
     _packed_consumer: PackedIpcConsumer | None = None
+    # Session state is assigned in start_weight_update; the defaults keep an
+    # abort that arrives before any start (or twice) a harmless no-op.
+    _kind: str | None = None
+    _peft_config: dict | None = None
+    _adapter_id: int = 1
+    _error: Exception | None = None
 
     def __init__(
         self,
@@ -385,8 +391,10 @@ class MergedLoRAIPCWeightTransferEngine(IPCWeightTransferEngine):
 
         The importer of the previous pin was created unconditionally and closed
         explicitly; this pin hands out a consumer per packed session instead.
-        ``_cleanup_session`` is the only caller and decides whether a close
-        failure (a transfer cut short) is raised or logged.
+        ``finish_weight_update`` calls this before preparing so a transfer cut
+        short fails the session while the previous policy is still live;
+        ``_cleanup_session`` calls it again for every other exit. The consumer
+        is detached before closing, so a repeated call is a no-op.
         """
         consumer, self._packed_consumer = self._packed_consumer, None
         if consumer is not None:
@@ -437,6 +445,14 @@ class MergedLoRAIPCWeightTransferEngine(IPCWeightTransferEngine):
             error = self._error
             prepared = None
             if error is None:
+                # A packed transfer that never reached its last chunk staged an
+                # incomplete adapter. Detect it before preparing or committing
+                # so it joins the rank vote and the previous policy is kept.
+                try:
+                    self._close_packed_transfer()
+                except Exception as exc:
+                    error = exc
+            if error is None:
                 try:
                     request = TensorLoRARequest(
                         lora_name="merged",
@@ -464,10 +480,20 @@ class MergedLoRAIPCWeightTransferEngine(IPCWeightTransferEngine):
             self._staged.tensors.clear()
         # Release an in-flight packed transfer's buffers; upstream's shutdown
         # only drops the reference (an active consumer holds IPC mappings).
-        # The reference itself is kept so a double shutdown closes once.
-        if self._packed_consumer is not None:
-            self._packed_consumer.close()
-        super().shutdown()
+        # close() raises when the transfer was cut short, which is expected
+        # here: nothing is committed at shutdown, so log it and keep tearing
+        # down. Detaching first makes a repeated shutdown close only once.
+        consumer, self._packed_consumer = self._packed_consumer, None
+        try:
+            if consumer is not None:
+                consumer.close()
+        except Exception as exc:
+            logger.warning(
+                "Discarded an unfinished packed IPC transfer during merged LoRA shutdown: %s",
+                exc,
+            )
+        finally:
+            super().shutdown()
 
 
 class LoRAAdapterWeightSource(WeightSource):

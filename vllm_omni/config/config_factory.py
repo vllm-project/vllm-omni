@@ -202,6 +202,67 @@ class StageConfigFactory:
 
     @classmethod
     @functools.cache
+    def get_top_level_hf_config(
+        cls, model: str, trust_remote_code: bool, *, revision: str | None = None
+    ) -> PretrainedConfig | None:
+        """Rebuild the checkpoint's top-level config when upstream unwrapped it.
+
+        Upstream ``get_config`` returns only the nested thinker config for
+        thinker-wrapped checkpoints, dropping top-level fields that select the
+        pipeline variant (e.g. ``enable_audio_output``). This reads
+        ``config.json`` from the same source and revision ``get_hf_config``
+        used -- the materialized object-storage directory, a local directory,
+        or the HF cache entry that call just populated -- so the pinned
+        revision is honoured and no second hub round trip is needed.
+
+        No remote code is loaded: only config classes already registered with
+        transformers are instantiated, so ``trust_remote_code`` only keys the
+        ``get_hf_config`` lookup.
+
+        Returns:
+            The top-level config, or None when the checkpoint was not
+            unwrapped or the top-level config cannot be rebuilt.
+        """
+        hf_config = cls.get_hf_config(model=model, trust_remote_code=trust_remote_code, revision=revision)
+        if hf_config is None:
+            return None
+        try:
+            config_source = _materialize_object_storage_configs(model)
+            config_dict = get_hf_file_to_dict("config.json", config_source, revision=revision)
+            if not config_dict or "thinker_config" not in config_dict:
+                return None
+            top_model_type = config_dict.get("model_type")
+            if not top_model_type or top_model_type == hf_config.model_type:
+                return None
+            from transformers import CONFIG_MAPPING
+
+            return CONFIG_MAPPING[top_model_type].from_dict(config_dict, name_or_path=str(config_source))
+        except Exception as e:
+            logger.debug(f"Failed to rebuild the top-level config for {model}: {e}")
+            return None
+
+    @classmethod
+    def _hf_config_for_resolver(
+        cls,
+        pipeline_key: str | None,
+        hf_config: PretrainedConfig | None,
+        *,
+        model: str,
+        trust_remote_code: bool,
+        revision: str | None,
+    ) -> PretrainedConfig | None:
+        """Give resolver-backed registry keys the pinned top-level config.
+
+        Static ``PipelineConfig`` entries ignore the HF config, so the extra
+        ``config.json`` read only happens for keys registered to a resolver.
+        """
+        if hf_config is None or pipeline_key is None or not callable(OMNI_PIPELINES.get(pipeline_key)):
+            return hf_config
+        top_config = cls.get_top_level_hf_config(model=model, trust_remote_code=trust_remote_code, revision=revision)
+        return hf_config if top_config is None else top_config
+
+    @classmethod
+    @functools.cache
     def try_infer_model_type(cls, model: str, trust_remote_code: bool, *, revision: str | None = None) -> str | None:
         """Auto-detect model_type from model directory and apply any model
         specific patches to get the correct model_type str. If we are unable
@@ -318,13 +379,31 @@ class StageConfigFactory:
         # If the pipeline is explicitly set, it takes highest priority
         if user_deploy_config is None:
             user_deploy_config = cls._load_user_deploy_config(deploy_config_path)
-        deploy_config_pipe = cls._get_deploy_override_pipe_config(hf_config, user_deploy_config)
+        deploy_config_pipe = cls._get_deploy_override_pipe_config(
+            cls._hf_config_for_resolver(
+                user_deploy_config.pipeline if user_deploy_config is not None else None,
+                hf_config,
+                model=model,
+                trust_remote_code=trust_remote_code,
+                revision=revision,
+            ),
+            user_deploy_config,
+        )
         if deploy_config_pipe is not None:
             return deploy_config_pipe
 
         # Pipeline isn't set in the yaml spec, so we need infer it ourselves.
         if model_type and model_type in OMNI_PIPELINES:
-            pipeline_cfg = resolve_pipeline_config(model_type, hf_config)
+            pipeline_cfg = resolve_pipeline_config(
+                model_type,
+                cls._hf_config_for_resolver(
+                    model_type,
+                    hf_config,
+                    model=model,
+                    trust_remote_code=trust_remote_code,
+                    revision=revision,
+                ),
+            )
             if pipeline_cfg is not None:
                 return pipeline_cfg
 

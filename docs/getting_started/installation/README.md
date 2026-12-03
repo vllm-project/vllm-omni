@@ -1,7 +1,7 @@
 # Installation
 
 !!! important
-    This source checkout targets [vLLM 0.35.0rc0](https://github.com/vllm-project/vllm/releases/tag/v0.35.0rc0) at commit `6b013f57739fd3d7d3d009921b5391b27825cc49`. CUDA uses the commit-scoped CUDA 13.2 wheel. The ROCm Dockerfile builds vLLM from the same source revision. See the platform guides for runtime requirements.
+    The CUDA and ROCm source builds target [vLLM 0.35.0rc0](https://github.com/vllm-project/vllm/releases/tag/v0.35.0rc0) at commit `6b013f57739fd3d7d3d009921b5391b27825cc49`. CUDA uses the commit-scoped CUDA 13.2 wheel. The ROCm Dockerfile builds vLLM from the same source revision. XPU continues to use vLLM 0.34.0. See the platform guides for runtime requirements.
 
 The CUDA Dockerfiles rebuild LMCache 0.5.6 against the selected Torch 2.14
 runtime to preserve the extension's native ABI. They retain its CUDA architecture
@@ -29,7 +29,7 @@ any stage that resolves to `model_runner: v1` fails at startup.
 
 ## Source development and demo dependencies
 
-For this 0.34 source checkout, the `[dev]` and `[demo]` extras need a temporary
+For a source installation, the `[dev]` and `[demo]` extras need a temporary
 Gradio source backport to satisfy vLLM's Pillow 13 requirement. From the repository
 root, after installing the matching vLLM runtime for your platform. The builder
 requires Git and uv 0.11.8 or newer:

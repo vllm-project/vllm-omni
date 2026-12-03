@@ -92,6 +92,9 @@ def test_stage_scoped_weight_transfer_config_targets_one_stage():
     assert build_stage_runtime_overrides(0, cli) == {}
 
 
+# --- Qwen3-Omni pipeline selection from an unwrapped thinker config ---
+
+
 # --- AR stage: inherited from upstream GPUWorker ---
 
 
@@ -160,6 +163,103 @@ def test_ar_merged_finish_failure_uses_pinned_worker_cleanup(monkeypatch):
 
     assert worker._weight_update_active is False
     engine.reset_weight_update_target.assert_called_once_with()
+
+
+# --- Merged-LoRA engine: packed adapter sessions ---
+
+
+def _bare_merged_adapter_engine(consumer):
+    """An adapter session with staged tensors, with __init__ and CUDA bypassed."""
+    import torch
+
+    from vllm_omni.lora.weight_transfer import MergedLoRAIPCWeightTransferEngine
+
+    engine = object.__new__(MergedLoRAIPCWeightTransferEngine)
+    engine.lora_manager = MagicMock()
+    engine.reset_weight_update_target = MagicMock()
+    engine.packed = True
+    engine.start_weight_update()
+    engine._kind = "adapter"
+    engine._peft_config = {"r": 1}
+    engine._staged.tensors["lora_A"] = torch.zeros(1)
+    engine._packed_consumer = consumer
+    return engine
+
+
+def _unfinished_packed_consumer():
+    """A real upstream consumer left mid-transfer (no chunk carried ``last``)."""
+    from vllm.distributed.weight_transfer.packed_tensor import PackedIpcConsumer
+
+    consumer = PackedIpcConsumer(0, "gpu-uuid")
+    consumer._unpacker = object()
+    return consumer
+
+
+def test_merged_adapter_finish_rejects_missing_last_chunk_before_commit(monkeypatch):
+    """A packed transfer cut short must fail the vote before prepare or commit."""
+    from vllm_omni.lora import weight_transfer
+
+    engine = _bare_merged_adapter_engine(_unfinished_packed_consumer())
+    engine.cpu_group = group = object()
+    votes = []
+
+    def record_vote(error, vote_group):
+        votes.append((error, vote_group))
+        if error is not None:
+            raise error
+
+    monkeypatch.setattr(weight_transfer, "check_merge_error", record_vote)
+
+    with pytest.raises(RuntimeError, match="before its last chunk"):
+        engine.finish_weight_update()
+
+    engine.lora_manager.prepare_merged_adapter.assert_not_called()
+    engine.lora_manager.commit_merged_adapter.assert_not_called()
+    assert len(votes) == 1
+    assert isinstance(votes[0][0], RuntimeError) and votes[0][1] is group
+    assert engine._packed_consumer is None
+    assert engine._staged.tensors == {}
+    engine.reset_weight_update_target.assert_called_once_with()
+
+
+def test_merged_adapter_finish_closes_complete_transfer_before_prepare(monkeypatch):
+    """Completion is validated first, and a committed session closes only once."""
+    from vllm_omni.lora import weight_transfer
+
+    order = MagicMock()
+    engine = _bare_merged_adapter_engine(order.consumer)
+    engine.lora_manager = order.manager
+    order.manager.prepare_merged_adapter.return_value = ("prepared",)
+    monkeypatch.setattr(weight_transfer, "TensorLoRARequest", MagicMock())
+
+    engine.finish_weight_update()
+
+    steps = [call[0] for call in order.mock_calls]
+    assert steps == ["consumer.close", "manager.prepare_merged_adapter", "manager.commit_merged_adapter"]
+    order.manager.commit_merged_adapter.assert_called_once_with("prepared", group=None)
+    assert engine._packed_consumer is None
+
+
+def test_merged_adapter_shutdown_and_abort_cleanup_are_idempotent():
+    """Tearing down an unfinished packed session never raises or double-closes."""
+    from vllm_omni.lora.weight_transfer import MergedLoRAIPCWeightTransferEngine
+
+    consumer = MagicMock()
+    consumer.close.side_effect = RuntimeError("packed IPC transfer ended before its last chunk")
+    engine = _bare_merged_adapter_engine(consumer)
+    engine.shutdown()
+    engine.shutdown()
+    consumer.close.assert_called_once_with()
+    assert engine._packed_consumer is None
+
+    engine = _bare_merged_adapter_engine(_unfinished_packed_consumer())
+    assert engine.abort_weight_update() is True
+    assert engine.abort_weight_update() is True
+    assert engine._packed_consumer is None and engine._staged.tensors == {}
+
+    never_started = object.__new__(MergedLoRAIPCWeightTransferEngine)
+    never_started.reset_weight_update_target = MagicMock()
+    assert never_started.abort_weight_update() is True
 
 
 # --- Diffusion stage: implemented on DiffusionWorker ---

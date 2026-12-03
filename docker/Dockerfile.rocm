@@ -15,7 +15,7 @@ FROM ${BASE_IMAGE} AS deps
 # commit are checked together in tests/buildkite/test_rocm_dockerfile.py.
 ARG USE_NIGHTLY_BUILD=1
 ARG VLLM_VERSION_OR_COMMIT_HASH=6b013f57739fd3d7d3d009921b5391b27825cc49
-# The rebuild verifies that the installed vLLM reports the checked-out commit.
+ARG VLLM_VERSION=0.35.0rc0
 ARG ARG_PYTORCH_ROCM_ARCH
 ENV PYTORCH_ROCM_ARCH=${ARG_PYTORCH_ROCM_ARCH:-${PYTORCH_ROCM_ARCH}}
 
@@ -31,23 +31,22 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 # Step 2: Conditionally reinstall vllm from source for nightly builds
-RUN if [ "${USE_NIGHTLY_BUILD}" = "1" ]; then \
-        python3 -m pip uninstall -y vllm && rm -rf vllm && \
-        git clone https://github.com/vllm-project/vllm.git && \
-        cd vllm && \
-        git checkout ${VLLM_VERSION_OR_COMMIT_HASH} && \
-        VLLM_SOURCE_COMMIT="$(git rev-parse HEAD)" && \
-        python3 -m pip install -r requirements/rocm.txt && \
-        python3 setup.py clean --all && \
-        PYTORCH_ROCM_ARCH=${PYTORCH_ROCM_ARCH} python3 setup.py develop && \
-        cd ../ && \
-        rm -rf vllm/.git && \
-        python3 -c "from vllm._version import __commit_id__; commit = (__commit_id__ or '').removeprefix('g'); assert len(commit) >= 8 and '${VLLM_SOURCE_COMMIT}'.startswith(commit), __commit_id__"; \
-    fi
-
-# Fail during image construction instead of letting every AMD test fail at
-# runtime when the base image and vLLM-Omni target incompatible vLLM APIs.
-RUN python3 -c "import vllm; from vllm.v1.kv_cache_interface import compute_layout_strides; from vllm.v1.kv_cache_layout import KVCacheLayout; print(f'Validated vLLM {vllm.__version__}')"
+RUN set -eu; \
+    expected_commit="$VLLM_VERSION_OR_COMMIT_HASH"; \
+    if [ "$USE_NIGHTLY_BUILD" = "1" ]; then \
+        python3 -m pip uninstall -y vllm; \
+        rm -rf vllm; \
+        git clone https://github.com/vllm-project/vllm.git; \
+        cd vllm; \
+        git checkout "$VLLM_VERSION_OR_COMMIT_HASH"; \
+        expected_commit="$(git rev-parse HEAD)"; \
+        python3 -m pip install -r requirements/rocm.txt; \
+        python3 setup.py clean --all; \
+        PYTORCH_ROCM_ARCH="$PYTORCH_ROCM_ARCH" python3 setup.py develop; \
+        cd ../; \
+        rm -rf vllm/.git; \
+    fi; \
+    printf '%s\n' "$expected_commit" > /tmp/vllm-source-commit
 
 # Build TorchCodec after any optional nightly vLLM reinstall so it targets the
 # final torch/ROCm ABI. Keep this layer before COPY . so source changes do not
@@ -97,6 +96,25 @@ RUN python3 tools/build_gradio_pillow13.py --output-dir /tmp/gradio-pillow13 && 
         "mooncake-transfer-engine-rocm==0.3.14" && \
     python3 -c "import importlib.metadata as m; from mooncake.engine import TransferEngine; assert not any(d.metadata['Name'] == 'mooncake-transfer-engine-cuda13' for d in m.distributions())" && \
     python3 -c "from torchcodec.decoders import VideoDecoder"
+
+RUN VLLM_EXPECTED_VERSION="$VLLM_VERSION" python3 - <<'PYTHON'
+import os
+from pathlib import Path
+
+import torch
+import vllm._C
+import vllm._rocm_C
+from vllm._version import __commit_id__, __version__
+from vllm.v1.kv_cache_interface import compute_layout_strides
+from vllm.v1.kv_cache_layout import KVCacheLayout
+
+expected_commit = Path("/tmp/vllm-source-commit").read_text().strip()
+commit = (__commit_id__ or "").removeprefix("g")
+assert len(commit) >= 8 and expected_commit.startswith(commit), __commit_id__
+assert __version__.partition("+")[0] == os.environ["VLLM_EXPECTED_VERSION"], __version__
+assert torch.version.hip is not None, torch.__version__
+print(f"Validated vLLM {__version__} ({commit}) with ROCm {torch.version.hip}")
+PYTHON
 
 RUN ln -sf /usr/bin/python3 /usr/bin/python
 

@@ -2391,7 +2391,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     self.kv_holding_waiting.remove_requests((session,))
                     self._enqueue_waiting_request(session)
 
-                if self.log_stats:
+                if self.collect_stats:
                     session.record_event(EngineCoreEventType.QUEUED)
                 # The segment is resumed with its polling re-armed.
                 return True

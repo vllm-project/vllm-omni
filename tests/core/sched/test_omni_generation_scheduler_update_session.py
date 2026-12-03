@@ -438,6 +438,29 @@ class TestReplaceSessionWithStreamingUpdate:
         assert session.events
         assert session.events[-1].type == EngineCoreEventType.QUEUED
 
+    def test_records_queued_event_when_collect_stats_enabled(self) -> None:
+        """vLLM 0.35 only sets ``collect_stats``; resuming must not need ``log_stats``."""
+        sched = _SchedulerStub()
+        del sched.log_stats
+        sched.collect_stats = True
+        session = _make_request()
+        session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+        sched._update_request_as_session(session, _make_update())
+
+        assert session.events
+        assert session.events[-1].type == EngineCoreEventType.QUEUED
+
+    def test_resume_without_stats_under_collect_stats_only(self) -> None:
+        sched = _SchedulerStub()
+        del sched.log_stats
+        sched.collect_stats = False
+        session = _make_request()
+        session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+        sched._update_request_as_session(session, _make_update())
+
+        assert session.status == RequestStatus.WAITING
+        assert not session.events
+
 
 class _RealignSchedulerStub(OmniSchedulerMixin):
     """Minimal scheduler surface for ``_realign_request_status_to_queues``.

@@ -7,9 +7,11 @@ Stage 1: Talker  — text embeddings → RVQ codec codes
 Stage 2: Code2Wav — RVQ codes → audio waveform
 """
 
+import json
 from dataclasses import replace
+from pathlib import Path
 
-from transformers import AutoConfig, Qwen3OmniMoeConfig, Qwen3OmniMoeThinkerConfig
+from transformers import Qwen3OmniMoeConfig, Qwen3OmniMoeThinkerConfig
 from vllm.logger import init_logger
 
 from vllm_omni.config.endpoint_policy import EndpointRestriction, OmniServingCapability
@@ -140,21 +142,37 @@ def resolve_qwen3_omni_pipeline(
     """
     if isinstance(hf_config, Qwen3OmniMoeThinkerConfig):
         # Post-eff4de9be3, upstream get_config unwraps _THINKER_MODEL_TYPES
-        # checkpoints, so this resolver receives the bare thinker config,
-        # which carries neither enable_audio_output nor talker_config.
-        # Reload the top-level checkpoint config — the same reload
-        # OmniStageConfig.draw_hf_text_config performs — to read the variant
-        # signal; on failure keep the documented full-pipeline default.
-        name_or_path = getattr(hf_config, "name_or_path", None)
-        top_config = None
-        if name_or_path:
-            try:
-                top_config = AutoConfig.from_pretrained(name_or_path)
-            except Exception as e:
-                logger.debug(f"Failed to reload top-level config from {name_or_path}: {e}")
-        if top_config is not None:
-            hf_config = top_config
-    # If we have a config and it explicitly disabled audio input, load thinker only
-    if not getattr(hf_config, "enable_audio_output", True):
+        # checkpoints into the bare thinker config, which carries neither
+        # enable_audio_output nor talker_config. StageConfigFactory therefore
+        # passes this resolver the top-level config rebuilt from the pinned
+        # source and revision. A bare thinker config only reaches here from a
+        # direct caller, where the pin is unknown: read the signal from a
+        # local checkpoint directory (which has no revision), and never
+        # refetch from the hub at its default revision.
+        enable_audio_output = _local_enable_audio_output(hf_config)
+    else:
+        enable_audio_output = getattr(hf_config, "enable_audio_output", True)
+    # If we have a config and it explicitly disabled audio output, load thinker only
+    if not enable_audio_output:
         return QWEN3_OMNI_THINKER_ONLY_PIPELINE
     return QWEN3_OMNI_PIPELINE
+
+
+def _local_enable_audio_output(hf_config: Qwen3OmniMoeThinkerConfig) -> bool:
+    """Read ``enable_audio_output`` from a local checkpoint's top-level config.
+
+    Returns the documented full-pipeline default (True) when ``name_or_path``
+    is not a local directory holding ``config.json`` or the file is unreadable.
+    """
+    name_or_path = getattr(hf_config, "name_or_path", None)
+    if not name_or_path:
+        return True
+    config_path = Path(name_or_path) / "config.json"
+    try:
+        if not config_path.is_file():
+            return True
+        with config_path.open(encoding="utf-8") as config_file:
+            return bool(json.load(config_file).get("enable_audio_output", True))
+    except (OSError, ValueError, AttributeError) as e:
+        logger.debug(f"Failed to read top-level config from {config_path}: {e}")
+        return True

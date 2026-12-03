@@ -292,6 +292,7 @@ class OmniModelConfig(ModelConfig):
                 top_config = AutoConfig.from_pretrained(
                     name_or_path,
                     trust_remote_code=bool(self.trust_remote_code),
+                    revision=self.revision,
                 )
             except Exception as e:
                 logger.debug(f"Failed to reload top-level config from {name_or_path}: {e}")

@@ -346,14 +346,12 @@ def test_rocm_source_ref_tracks_cuda_vllm_release() -> None:
 def test_rocm_dockerfile_contains_vllm_api_canary() -> None:
     dockerfile = ROCM_DOCKERFILE.read_text(encoding="utf-8")
     lines = dockerfile.splitlines()
-    nightly_start = _line_index(lines, 'RUN if [ "${USE_NIGHTLY_BUILD}" = "1" ]; then')
-    canary = (
-        'RUN python3 -c "import vllm; '
-        "from vllm.v1.kv_cache_interface import compute_layout_strides; "
-        "from vllm.v1.kv_cache_layout import KVCacheLayout;"
-    )
-    canary_index = _line_index(lines, canary)
-
-    assert any(line.strip() == "fi" for line in lines[nightly_start + 1 : canary_index]), (
-        "vLLM API canary must follow the optional nightly source reinstall block"
-    )
+    nightly_start = _line_index(lines, '    if [ "$USE_NIGHTLY_BUILD" = "1" ]; then')
+    canary_index = _line_index(lines, 'RUN VLLM_EXPECTED_VERSION=')
+    assert any(line.strip().startswith("fi;") for line in lines[nightly_start + 1 : canary_index])
+    assert dockerfile.index('from torchcodec.decoders import VideoDecoder') < dockerfile.index('RUN VLLM_EXPECTED_VERSION=')
+    canary = "\n".join(lines[canary_index:]).split("\nPYTHON", 1)[0]
+    assert "from vllm.v1.kv_cache_interface import compute_layout_strides" in canary
+    assert "from vllm.v1.kv_cache_layout import KVCacheLayout" in canary
+    assert "import vllm._rocm_C" in canary
+    assert "expected_commit.startswith(commit)" in canary
