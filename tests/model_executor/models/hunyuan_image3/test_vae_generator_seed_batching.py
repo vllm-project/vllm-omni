@@ -2,12 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Regression tests for the HunyuanImage3 VAE generator seeding path (issue #9362).
 
-When independent single-image requests are batched, ``embed_multimodal`` must
-give each image a fresh ``torch.Generator`` seeded with that image's own
-request-local ``vae_generator_seed`` entry. Sharing one generator across the
-per-image loop leaks the first request's seed to the rest of the batch and
-advances the RNG stream across images, so latents depend on batch composition
-and order.
+Independent requests must each start their own RNG stream, even with the
+same seed. References within a request must advance that request's stream
+in order, including when some earlier references are already cached.
 
 The tests extract the production methods verbatim from the checkout sources
 (``_parse_and_validate_image_input``, ``_vae_encode``, ``embed_multimodal``,
@@ -27,6 +24,9 @@ Invariants enforced here:
 
 import ast
 import logging
+from dataclasses import dataclass, replace
+from hashlib import sha256
+from itertools import groupby
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -110,7 +110,7 @@ class _TinyVAE:
 
     def encode(self, images: torch.Tensor):
         # Real posterior shape math, synthetic parameters: mean=pixels, std=1.
-        mean = images[:, :1]
+        mean = images[:, :1].unsqueeze(2)
         posterior = DiagonalGaussianDistribution(torch.cat((mean, torch.zeros_like(mean)), dim=1))
 
         def sample(generator=None):
@@ -123,7 +123,7 @@ class _TinyVAE:
             )
             return latent
 
-        return SimpleNamespace(latent_dist=SimpleNamespace(sample=sample))
+        return SimpleNamespace(latent_dist=SimpleNamespace(mean=mean, sample=sample))
 
 
 class _TinyHunyuanModel:
@@ -147,7 +147,7 @@ class _TinyHunyuanModel:
         return torch.zeros((1, 2))
 
     def patch_embed(self, latent, time_embedding):
-        return latent.reshape(1, 2, 2), None, None
+        return latent.reshape(1, -1, 2), None, None
 
 
 # Each entry is one independent single-image request: distinct synthetic pixels
@@ -174,39 +174,27 @@ def _request_kwargs(label: str) -> dict:
     }
     if request["seed"] is not None:
         kwargs["vae_generator_seed"] = torch.tensor([request["seed"]], dtype=torch.long)
+        kwargs["vae_rng_prefix_grids"] = torch.empty((1, 0, 2), dtype=torch.long)
     return kwargs
 
 
-def _batch_requests(labels: list[str]) -> dict:
-    """Merge single-request payloads into one batched embed_multimodal call.
-
-    Mirrors what ``group_and_batch_mm_kwargs`` produces for same-shaped items:
-    per-image fields are concatenated along the image dimension, and seeded
-    requests are never grouped with unseeded ones.
-    """
-    single = [_request_kwargs(label) for label in labels]
-    batch = {
-        "vit_pixel_values": torch.cat([kw["vit_pixel_values"] for kw in single], dim=0),
-        "vit_pixel_attention_mask": torch.cat([kw["vit_pixel_attention_mask"] for kw in single], dim=0),
-        "vit_spatial_shapes": torch.cat([kw["vit_spatial_shapes"] for kw in single], dim=0),
-        "vae_pixel_values": torch.cat([kw["vae_pixel_values"] for kw in single], dim=0),
-        "vae_pixel_size": torch.cat([kw["vae_pixel_size"] for kw in single], dim=0),
-        "vae_token_grid_hw": torch.cat([kw["vae_token_grid_hw"] for kw in single], dim=0),
-    }
-    if all("vae_generator_seed" in kw for kw in single):
-        batch["vae_generator_seed"] = torch.cat([kw["vae_generator_seed"] for kw in single], dim=0)
-    return batch
+def _batch_requests(labels: list[str]):
+    # vLLM v0.32.0 splits consecutive items with different field sets:
+    # https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/multimodal/utils.py#L168-L189
+    for keys, group in groupby((_request_kwargs(label) for label in labels), key=lambda kw: kw.keys()):
+        items = list(group)
+        yield {key: torch.cat([item[key] for item in items]) for key in keys}
 
 
 def _run(labels: list[str]) -> list[dict]:
-    """Run one embed_multimodal call and return per-request latent records."""
+    """Run the encoder batches and return per-request latent records."""
     model = _TinyHunyuanModel()
-    outputs = model.embed_multimodal(**_batch_requests(labels))
+    outputs = [output for batch in _batch_requests(labels) for output in model.embed_multimodal(**batch)]
     assert len(outputs) == len(labels), f"expected {len(labels)} embeddings, got {len(outputs)}"
     assert len(model.records) == len(labels), f"expected {len(labels)} VAE samples, got {len(model.records)}"
     results = []
     for label, record, output in zip(labels, model.records, outputs, strict=True):
-        assert record["latent"].shape == (1, 1, 2, 2)
+        assert record["latent"].shape == (1, 1, 1, 2, 2)
         assert output.shape == (4, 2)
         results.append(
             {
@@ -242,7 +230,7 @@ def test_single_image_uses_fresh_generator_with_request_seed():
         [observed] = _run([label])
 
         vae_image = torch.full((1, 3, 2, 2), _REQUESTS[label]["marker"])
-        mean = vae_image[:, :1]
+        mean = vae_image[:, :1].unsqueeze(2)
         posterior = DiagonalGaussianDistribution(torch.cat((mean, torch.zeros_like(mean)), dim=1))
         reference = posterior.sample(torch.Generator(device="cpu").manual_seed(seed))
 
@@ -262,7 +250,7 @@ def test_reversed_order_batch_matches_standalone():
         _assert_matches_standalone(observed, expected)
 
 
-def test_same_seed_batch_matches_standalone():
+def test_independent_same_seed_requests_match_standalone():
     """Two different images with the same seed must not share one RNG stream."""
     standalone = {r["label"]: r for r in (_run(["A"])[0], _run(["C"])[0])}
     for observed, expected in zip(_run(["A", "C"]), standalone.values(), strict=True):
@@ -285,7 +273,7 @@ def test_batch_subset_matches_standalone():
 
 @pytest.mark.parametrize("seeds", [torch.tensor([42]), torch.tensor([42, 123, 456])])
 def test_seed_count_must_match_image_count(seeds: torch.Tensor):
-    kwargs = _batch_requests(["A", "B"])
+    [kwargs] = _batch_requests(["A", "B"])
     kwargs["vae_generator_seed"] = seeds
 
     model = _TinyHunyuanModel()
@@ -303,3 +291,164 @@ def test_unseeded_requests_run_without_generator():
     pair = _run(["U", "U"])
     assert len(pair) == 2
     assert all(record["used_seed"] is None for record in pair)
+
+
+def test_seeded_and_unseeded_requests_use_separate_batches():
+    [seeded, unseeded] = _run(["A", "U"])
+    _assert_matches_standalone(seeded, _run(["A"])[0])
+    assert unseeded["used_seed"] is None
+
+
+@pytest.mark.parametrize("only_second_reference", [False, True], ids=["full-request", "cache-hit"])
+@pytest.mark.parametrize("first_grid", [(2, 2), (3, 6)], ids=["identical-reference", "different-resolution"])
+def test_same_request_references_advance_rng(only_second_reference: bool, first_grid: tuple[int, int]):
+    labels = ["A"] if only_second_reference else ["A", "A"]
+    [kwargs] = _batch_requests(labels)
+    prefix = torch.tensor([first_grid])
+    if only_second_reference:
+        kwargs["vae_rng_prefix_grids"] = prefix.unsqueeze(0)
+    else:
+        kwargs["vae_rng_prefix_grids"] = [prefix[:0], prefix]
+        kwargs["vae_token_grid_hw"][0] = prefix[0]
+        first_size = 3 * first_grid[0] * first_grid[1]
+        kwargs["vae_pixel_values"] = torch.ones(first_size + 12)
+        kwargs["vae_pixel_size"][0] = first_size
+    model = _TinyHunyuanModel()
+    model.embed_multimodal(**kwargs)
+
+    generator = torch.Generator().manual_seed(42)
+    expected = []
+    for height, width in (first_grid, (2, 2)):
+        mean = torch.ones((1, 1, 1, height, width))
+        posterior = DiagonalGaussianDistribution(torch.cat((mean, torch.zeros_like(mean)), dim=1))
+        expected.append(posterior.sample(generator))
+    if only_second_reference:
+        expected = expected[1:]
+    for record, latent in zip(model.records, expected, strict=True):
+        assert torch.equal(record["latent"], latent)
+
+
+def test_new_request_with_same_seed_restarts_after_multi_reference_request():
+    [kwargs] = _batch_requests(["A", "A", "A"])
+    empty = torch.empty((0, 2), dtype=torch.long)
+    kwargs["vae_rng_prefix_grids"] = [empty, torch.tensor([[2, 2]]), empty]
+    model = _TinyHunyuanModel()
+    model.embed_multimodal(**kwargs)
+    first, second, standalone = [record["latent"] for record in model.records]
+    assert not torch.equal(first, second)
+    assert torch.equal(first, standalone)
+
+
+class _ImageProcessor:
+    def __call__(self, prompt, images, **kwargs):
+        return {"vae_token_grid_hw": torch.tensor([(height, width) for width, height in images])}
+
+
+class _CacheHasher:
+    @staticmethod
+    def hash_kwargs(algorithm, *, image, vae_rng_prefix):
+        return sha256(f"{image}:{vae_rng_prefix}".encode()).hexdigest()
+
+
+@dataclass
+class _Field:
+    data: torch.Tensor
+
+
+@dataclass
+class _PromptDetails:
+    vae_token_grid_hw: tuple[int, int]
+
+
+class _SenderCache:
+    def __init__(self, cached_update, cached_payload):
+        self.cached_update = cached_update
+        self.cached_payload = cached_payload
+        self.touched = []
+        self.lookups = []
+
+    def touch_sender_cache_item(self, image_hash):
+        self.touched.append(image_hash)
+
+    def get_and_update_item(self, item, image_hash):
+        assert self.touched == ["cached", "miss"]
+        self.lookups.append(image_hash)
+        if image_hash == "cached":
+            assert item is None
+            return self.cached_payload, [self.cached_update]
+        assert item is not None
+        return item
+
+
+@pytest.fixture
+def processor_methods():
+    namespace = {
+        "torch": torch,
+        "logger": logging.getLogger(__name__),
+        "replace": replace,
+        "HunyuanImage3PromptUpdateDetails": _PromptDetails,
+        "MultiModalKwargsItem": dict,
+        "MultiModalKwargsItems": dict,
+        "MultiModalHasher": _CacheHasher,
+        "super": lambda: SimpleNamespace(_get_mm_hashes=lambda inputs: {"image": list(inputs.image_hashes)}),
+    }
+    _compile_members(
+        _MODEL_FILE.read_text(encoding="utf-8"),
+        str(_MODEL_FILE),
+        {"_get_mm_hashes", "_merge_mm_kwargs", "_call_hf_processor"},
+        namespace,
+        class_name="HunyuanImage3MultiModalProcessor",
+    )
+    info = SimpleNamespace(
+        get_image_processor=lambda **kwargs: _ImageProcessor(),
+        ctx=SimpleNamespace(get_mm_config=lambda: SimpleNamespace(mm_hasher_algorithm="sha256")),
+    )
+    return SimpleNamespace(
+        info=info,
+        _recompute_cached_prompt_update=lambda update, index: SimpleNamespace(content=update.content, item_idx=index),
+    ), namespace
+
+
+@pytest.mark.parametrize("cached_payload", [None, {"address": object()}], ids=["sender-lru", "shared-memory"])
+def test_processor_keeps_rng_prefix_for_uuid_only_cache_hit(processor_methods, cached_payload):
+    processor, methods = processor_methods
+    processor_kwargs = {"vae_generator_seed": 42}
+    process = methods["_call_hf_processor"]
+    full = process(processor, "", {"images": [(6, 3), (2, 2)]}, processor_kwargs, {})
+    missing = process(processor, "", {"images": [(2, 2)]}, processor_kwargs, {})
+    cache = _SenderCache(SimpleNamespace(content=_PromptDetails((3, 6))), cached_payload)
+    [miss_prefix] = missing["vae_rng_prefix_grids"]
+    payload = {"vae_rng_prefix_grids": _Field(miss_prefix)}
+    kwargs, updates = methods["_merge_mm_kwargs"](
+        processor,
+        cache,
+        {"image": ["cached", "miss"]},
+        {"image": [True, False]},
+        {"image": [payload]},
+        {"image": [[SimpleNamespace(content=_PromptDetails((2, 2)))]]},
+    )
+    assert full["vae_rng_prefix_grids"][0].shape == (0, 2)
+    assert kwargs["image"][0] is cached_payload
+    assert torch.equal(kwargs["image"][1]["vae_rng_prefix_grids"].data, full["vae_rng_prefix_grids"][1])
+    assert torch.equal(payload["vae_rng_prefix_grids"].data, miss_prefix)
+    assert [update.item_idx for [update] in updates["image"]] == [0, 1]
+    assert cache.lookups == ["cached", "miss"]
+
+    [encoder_batch] = _batch_requests(["A"])
+    encoder_batch["vae_rng_prefix_grids"] = kwargs["image"][1]["vae_rng_prefix_grids"].data.unsqueeze(0)
+    model = _TinyHunyuanModel()
+    model.embed_multimodal(**encoder_batch)
+    generator = torch.Generator().manual_seed(42)
+    randn_tensor((1, 1, 1, 3, 6), generator=generator)
+    expected = 1 + randn_tensor((1, 1, 1, 2, 2), generator=generator)
+    assert torch.equal(model.records[0]["latent"], expected)
+
+
+def test_repeated_reference_gets_a_distinct_cache_key(processor_methods):
+    processor, methods = processor_methods
+    inputs = SimpleNamespace(hf_processor_mm_kwargs={"vae_generator_seed": 42}, image_hashes=["A", "A"])
+    full = methods["_get_mm_hashes"](processor, inputs)["image"]
+    inputs.image_hashes = ["A"]
+    standalone = methods["_get_mm_hashes"](processor, inputs)["image"]
+    assert full[:1] == standalone
+    assert full[1] != full[0]

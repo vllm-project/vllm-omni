@@ -4,11 +4,13 @@ import gc
 import math
 import typing
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any, Literal, TypeAlias
 
 import numpy as np
 import regex as re
 import torch
+from diffusers.utils.torch_utils import randn_tensor
 from einops import rearrange
 from PIL import Image
 from torch import nn
@@ -27,7 +29,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
-from vllm.inputs import MultiModalDataDict
+from vllm.inputs import MultiModalDataDict, MultiModalHashes
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory as SharedFusedMoE
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
@@ -62,10 +64,14 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.cache import BaseMultiModalProcessorCache
+from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalFieldConfig,
+    MultiModalKwargsItem,
     MultiModalKwargsItems,
+    MultiModalKwargsOptionalItems,
 )
 from vllm.multimodal.parse import (
     MultiModalDataItems,
@@ -73,10 +79,12 @@ from vllm.multimodal.parse import (
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
     BaseProcessingInfo,
+    ProcessorInputs,
     PromptReplacement,
     PromptUpdate,
     PromptUpdateDetails,
 )
+from vllm.multimodal.processing.processor import MultiModalIsCached, MultiModalPromptUpdates
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers import get_tokenizer
 from vllm.utils.tensor_schema import TensorSchema
@@ -915,12 +923,10 @@ class HunyuanImage3Processor:
             image_width, image_height = self.reso_group.get_target_size(image.width, image.height)
             resized_image = self._resize_and_crop(image, (image_width, image_height))
             vae_pixel_values = self.vae_processor(resized_image).squeeze(0)
-            token_height = image_height // (self.hf_config.vae_downsample_factor[0] * self.hf_config.patch_size)
-            token_width = image_width // (self.hf_config.vae_downsample_factor[1] * self.hf_config.patch_size)
 
             current_info["vae_pixel_values_flat"] = vae_pixel_values.reshape(-1)
             current_info["vae_pixel_size"] = torch.tensor(vae_pixel_values.numel(), dtype=torch.long)
-            current_info["vae_token_grid_hw"] = torch.tensor([token_height, token_width])
+            current_info["vae_token_grid_hw"] = torch.tensor(self._vae_token_grid_size(image_width, image_height))
 
             base_size, ratio_index = self.reso_group.get_base_size_and_ratio_index(image_width, image_height)
             current_info["base_size"] = torch.tensor(base_size)
@@ -953,6 +959,11 @@ class HunyuanImage3Processor:
         logger.info(f"Successfully processed {len(images)} image(s). Final tensor shapes: {shapes_info}")
 
         return final_image_info
+
+    def _vae_token_grid_size(self, width: int, height: int) -> tuple[int, int]:
+        patch_size = self.hf_config.patch_size
+        downsample_h, downsample_w = self.hf_config.vae_downsample_factor
+        return height // (downsample_h * patch_size), width // (downsample_w * patch_size)
 
     def _resize_and_crop(
         self,
@@ -1028,8 +1039,69 @@ class HunyuanImage3DummyInputsBuilder(BaseDummyInputsBuilder[HunyuanImage3Proces
         }
 
 
+@dataclass(kw_only=True)
+class HunyuanImage3PromptUpdateDetails(PromptUpdateDetails):
+    vae_token_grid_hw: tuple[int, int]
+
+
 class HunyuanImage3MultiModalProcessor(OmniMultiModalProcessor[HunyuanImage3ProcessingInfo]):
     """Multimodal processor for HunyuanImage3 model."""
+
+    def _get_mm_hashes(self, inputs: ProcessorInputs) -> MultiModalHashes:
+        hashes = super()._get_mm_hashes(inputs)
+        if inputs.hf_processor_mm_kwargs.get("vae_generator_seed") is not None:
+            image_hashes = hashes.get("image", [])
+            algorithm = self.info.ctx.get_mm_config().mm_hasher_algorithm
+            # The same reference can appear at different RNG positions. Include
+            # its ordered prefix in both processor and encoder cache identity.
+            for index in range(1, len(image_hashes)):
+                image_hashes[index] = MultiModalHasher.hash_kwargs(
+                    algorithm, image=image_hashes[index], vae_rng_prefix=image_hashes[index - 1]
+                )
+        return hashes
+
+    def _merge_mm_kwargs(
+        self,
+        cache: BaseMultiModalProcessorCache,
+        mm_hashes: MultiModalHashes,
+        mm_is_cached: MultiModalIsCached,
+        mm_missing_kwargs: MultiModalKwargsItems,
+        mm_missing_prompt_updates: MultiModalPromptUpdates,
+    ) -> tuple[MultiModalKwargsOptionalItems, MultiModalPromptUpdates]:
+        cached = mm_is_cached.get("image", [])
+        missing = mm_missing_kwargs.get("image", [])
+        if not any(cached) or not missing or "vae_rng_prefix_grids" not in missing[0]:
+            return super()._merge_mm_kwargs(
+                cache, mm_hashes, mm_is_cached, mm_missing_kwargs, mm_missing_prompt_updates
+            )
+
+        # Rebuild prefixes in original image order as each cache entry is
+        # consumed. Sender caches retain prompt updates even for UUID-only
+        # hits whose tensor payload is only available on the receiver.
+        image_hashes = mm_hashes["image"]
+        for image_hash in image_hashes:
+            cache.touch_sender_cache_item(image_hash)
+
+        missed_images = iter(zip(missing, mm_missing_prompt_updates["image"], strict=True))
+        grids: list[tuple[int, int]] = []
+        merged_kwargs = []
+        merged_updates = []
+        for index, (image_hash, is_cached) in enumerate(zip(image_hashes, cached, strict=True)):
+            cache_item = None
+            if not is_cached:
+                item, updates = next(missed_images)
+                item = MultiModalKwargsItem(item)
+                prefix = torch.tensor(grids, dtype=torch.long).reshape(-1, 2)
+                item["vae_rng_prefix_grids"] = replace(item["vae_rng_prefix_grids"], data=prefix)
+                cache_item = (item, updates)
+            kwargs, updates = cache.get_and_update_item(cache_item, image_hash)
+            [update] = updates
+            content = update.content
+            assert isinstance(content, HunyuanImage3PromptUpdateDetails)
+            grids.append(content.vae_token_grid_hw)
+            merged_kwargs.append(kwargs)
+            merged_updates.append([self._recompute_cached_prompt_update(update, index)])
+        return MultiModalKwargsItems({"image": merged_kwargs}), {"image": merged_updates}
 
     def _call_hf_processor(
         self,
@@ -1045,6 +1117,8 @@ class HunyuanImage3MultiModalProcessor(OmniMultiModalProcessor[HunyuanImage3Proc
         vae_generator_seed = mm_kwargs.get("vae_generator_seed")
         if vae_generator_seed is not None and images:
             batch_feature["vae_generator_seed"] = torch.full((len(images),), int(vae_generator_seed), dtype=torch.long)
+            grids = batch_feature["vae_token_grid_hw"]
+            batch_feature["vae_rng_prefix_grids"] = [grids[:index] for index in range(len(images))]
         return batch_feature
 
     def _get_mm_fields_config(
@@ -1075,6 +1149,8 @@ class HunyuanImage3MultiModalProcessor(OmniMultiModalProcessor[HunyuanImage3Proc
             config["ratio_index"] = MultiModalFieldConfig.batched("image")
         if "vae_generator_seed" in hf_inputs:
             config["vae_generator_seed"] = MultiModalFieldConfig.batched("image")
+        if "vae_rng_prefix_grids" in hf_inputs:
+            config["vae_rng_prefix_grids"] = MultiModalFieldConfig.batched("image", keep_on_cpu=True)
         return config
 
     def _get_prompt_updates(
@@ -1149,9 +1225,12 @@ class HunyuanImage3MultiModalProcessor(OmniMultiModalProcessor[HunyuanImage3Proc
                 + [eoi_token_id]
             )
             logger.debug(f"actual replacement token count: {timestep_token_num + vae_token_num + vit_token_num}")
-            return PromptUpdateDetails.select_token_ids(
+            details = PromptUpdateDetails.select_token_ids(
                 replacement,
                 embed_token_ids=[img_token_id, joint_img_sep_token_id],
+            )
+            return HunyuanImage3PromptUpdateDetails(
+                details.full, details.is_embed, vae_token_grid_hw=(_vae_token_grid_hw[0], _vae_token_grid_hw[1])
             )
 
         return [
@@ -1752,6 +1831,7 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
         kwargs.pop("vae_pixel_size", None)
         vae_token_grid_hw = kwargs.pop("vae_token_grid_hw", None)
         vae_generator_seed = kwargs.pop("vae_generator_seed", None)
+        vae_rng_prefix_grids = kwargs.pop("vae_rng_prefix_grids", None)
 
         if vit_pixel_values is None or vae_pixel_values is None:
             return None
@@ -1792,6 +1872,7 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
                 "vae_pixel_values": vae_image_list,
                 "vae_token_grid_hw": vae_token_grid_hw,
                 "vae_generator_seed": vae_generator_seed,
+                "vae_rng_prefix_grids": vae_rng_prefix_grids,
             },
         )
 
@@ -1800,6 +1881,7 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
         images: torch.Tensor,
         cfg_factor: int = 1,
         generator: torch.Generator | None = None,
+        rng_skip_grids: tuple[tuple[int, int], ...] = (),
     ) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
         """
         Encode images through VAE encoder.
@@ -1818,8 +1900,19 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
         if images.dtype != self.vae.dtype:
             images = images.to(dtype=self.vae.dtype)
 
-        vae_encode_result = self.vae.encode(images)
-        latents = vae_encode_result.latent_dist.sample(generator)
+        posterior = self.vae.encode(images).latent_dist
+        if rng_skip_grids:
+            # Replay exactly one posterior noise draw per skipped reference.
+            # Device RNG consumption depends on each draw's shape and dtype.
+            patch_size = self.config.patch_size
+            for height, width in rng_skip_grids:
+                randn_tensor(
+                    (*posterior.mean.shape[:-2], height * patch_size, width * patch_size),
+                    generator=generator,
+                    device=posterior.mean.device,
+                    dtype=posterior.mean.dtype,
+                )
+        latents = posterior.sample(generator)
 
         # Apply shift and scaling factors if present
         if hasattr(config, "shift_factor") and config.shift_factor:
@@ -1952,6 +2045,8 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
         vit_spatial_shapes = pixel_values["vit_spatial_shapes"]
         vae_pixel_values = pixel_values["vae_pixel_values"]
         vae_generator_seeds = pixel_values.get("vae_generator_seed")
+        vae_rng_prefix_grids = pixel_values.get("vae_rng_prefix_grids")
+        seeds = None
         if vae_generator_seeds is not None:
             vae_generator_seeds = vae_generator_seeds.reshape(-1)
             num_vae_images = len(vae_pixel_values)
@@ -1961,6 +2056,9 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
                     f"Number of VAE generator seeds ({num_vae_seeds}) does not match "
                     f"number of VAE images ({num_vae_images})."
                 )
+            if vae_rng_prefix_grids is not None and len(vae_rng_prefix_grids) != num_vae_images:
+                raise ValueError("Number of VAE RNG prefixes must match the number of VAE images.")
+            seeds = vae_generator_seeds.tolist()
 
         # Perform ViT encoding
         vit_embeddings = self._vit_encode(vit_pixel_values, vit_pixel_attention_mask, vit_spatial_shapes)
@@ -1968,16 +2066,31 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
         # VAE encode + patch_embed per image — each cond image is at its own
         # `reso_group` bucket so shapes are ragged across the image-batch dim.
         vae_token_embeddings = []
+        vae_generator = None
+        generator_seed = None
+        next_prefix: tuple[tuple[int, int], ...] = ()
+        image_grids = pixel_values["vae_token_grid_hw"].tolist() if vae_rng_prefix_grids is not None else None
         for image_i, vae_image_i in enumerate(vae_pixel_values):
-            # One fresh generator per image, seeded with that image's request
-            # seed. A single generator shared across the loop leaks the first
-            # image's seed to the rest of the batch and advances its RNG state
-            # across images, so latents depend on batch composition and order.
-            vae_generator = None
-            if vae_generator_seeds is not None:
-                seed_i = vae_generator_seeds[image_i].item()
-                vae_generator = torch.Generator(device=vae_image_i.device).manual_seed(int(seed_i))
-            t_i, latents_i = self._vae_encode(vae_image_i.unsqueeze(0), vae_cfg_factor, generator=vae_generator)
+            rng_skip_grids: tuple[tuple[int, int], ...] = ()
+            if seeds is not None:
+                seed = int(seeds[image_i])
+                prefix = (
+                    tuple((height, width) for height, width in vae_rng_prefix_grids[image_i].tolist())
+                    if vae_rng_prefix_grids is not None
+                    else ()
+                )
+                # A request starts at an empty prefix. For subsequent references,
+                # continue from an equivalent RNG state or replay the missing draws.
+                if not prefix or seed != generator_seed or prefix != next_prefix:
+                    vae_generator = torch.Generator(device=vae_image_i.device).manual_seed(seed)
+                    generator_seed = seed
+                    rng_skip_grids = prefix
+                if image_grids is not None:
+                    height, width = image_grids[image_i]
+                    next_prefix = (*prefix, (height, width))
+            t_i, latents_i = self._vae_encode(
+                vae_image_i.unsqueeze(0), vae_cfg_factor, generator=vae_generator, rng_skip_grids=rng_skip_grids
+            )
             t_emb = self.time_embed(t_i[0])
             vae_tokens, _, _ = self.patch_embed(latents_i, t_emb)
             vae_token_embeddings.append(vae_tokens)
