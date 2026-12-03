@@ -133,9 +133,12 @@ def _patched_conv_transpose_forward(
 ) -> torch.Tensor:
     # ``output_padding`` and an explicit ``output_size`` change the output
     # length in ways the phase decomposition does not model, so both stay on
-    # the module's own forward (BigVGAN's ``ups`` use neither).
+    # the module's own forward (BigVGAN's ``ups`` use neither). Unbatched
+    # ``(C_in, L)`` inputs are also left to the module: the helper reads a
+    # three-axis ``(batch, channel, length)`` tensor.
     if (
         _tconv_enabled_on_input(x)
+        and x.dim() == 3
         and self.weight.dtype == x.dtype
         and self.groups == 1
         and self.dilation[0] == 1

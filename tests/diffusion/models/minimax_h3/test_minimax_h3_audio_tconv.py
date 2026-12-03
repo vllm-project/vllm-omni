@@ -172,6 +172,22 @@ def test_conv_transpose_fast_path_skips_explicit_output_size(monkeypatch):
     torch.testing.assert_close(value, expected, rtol=0, atol=0)
 
 
+def test_conv_transpose_fast_path_skips_unbatched_input(monkeypatch):
+    """The phase helper is batched-only; unbatched 2D input stays on stock."""
+    monkeypatch.setattr(audio_tconv, "_tconv_enabled_on_input", lambda x: True)
+    torch.manual_seed(0)
+    layer = nn.ConvTranspose1d(4, 3, 4, stride=2, padding=1)
+    x = torch.randn(4, 5)
+    expected = layer(x).clone()
+    root = nn.Module()
+    root.layer = layer
+
+    assert install_audio_vae_tconv_conv1d(root) == (0, 1)
+    value = layer(x)
+    assert value.shape == expected.shape == (3, 10)
+    torch.testing.assert_close(value, expected, rtol=0, atol=0)
+
+
 class _CountingUpSample1d(UpSample1d):
     """Remote-shaped module that records whether its own forward ran."""
 
