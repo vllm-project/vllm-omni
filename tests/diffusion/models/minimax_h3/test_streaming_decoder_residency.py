@@ -5,13 +5,14 @@ import pytest
 import torch
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from vllm_omni.diffusion.models.minimax_h3.vae import MiniMaxH3VideoVAE, _VideoVAEPartProxy
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 
-def _stub_pipeline(monkeypatch, events):
+def _stub_pipeline(monkeypatch, events, *, patch_release=True):
     class Stager:
         def __init__(self, name):
             self.name = name
@@ -59,7 +60,8 @@ def _stub_pipeline(monkeypatch, events):
     pipeline.audio_vae = Audio()
     pipeline.device = torch.device("cpu")
     pipeline.od_config = OmniDiffusionConfig(enable_distributed_layerwise_offload=True)
-    monkeypatch.setattr(MiniMaxH3Pipeline, "_release_stage_cache", lambda self: events.append(("release", "stage")))
+    if patch_release:
+        monkeypatch.setattr(MiniMaxH3Pipeline, "_release_stage_cache", lambda self: events.append(("release", "stage")))
     return pipeline, vae, Session
 
 
@@ -115,3 +117,29 @@ def test_streaming_decode_releases_stage_cache_after_the_chunks(monkeypatch, fai
     assert order.index("decoded") < order.index("release")
     if fail_decode:
         assert order.index("abort") < order.index("release")
+
+
+def test_release_failure_does_not_mask_the_decode_error(monkeypatch):
+    events = []
+    pipeline, _vae, Session = _stub_pipeline(monkeypatch, events, patch_release=False)
+
+    def decode(video_vae, latent, **kwargs):
+        raise RuntimeError("decode failed")
+
+    def fail_empty_cache():
+        raise RuntimeError("cleanup failed")
+
+    monkeypatch.setattr(pipeline_module.current_omni_platform, "empty_cache", fail_empty_cache)
+    monkeypatch.setattr(
+        pipeline_module.logger,
+        "exception",
+        lambda message, *args, **kwargs: events.append(("log", message)),
+    )
+    monkeypatch.setattr("vllm_omni.diffusion.utils.chunked_video.ChunkedVideoMP4Session", Session)
+    monkeypatch.setattr("vllm_omni.diffusion.utils.chunked_video.decode_to_mp4", decode)
+
+    with pytest.raises(RuntimeError, match="decode failed") as error:
+        pipeline.decode_to_mp4(torch.zeros(1), torch.zeros(1), height=2, width=2)
+    assert error.value.__context__ is None
+    assert [name for name, _ in events].count("abort") == 1
+    assert any(name == "log" and "allocator" in message for name, message in events)

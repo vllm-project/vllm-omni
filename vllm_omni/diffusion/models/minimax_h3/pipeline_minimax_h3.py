@@ -3008,7 +3008,10 @@ class MiniMaxH3Pipeline(
             except BaseException:
                 logger.exception("Failed to release retained allocator cache at stage boundary")
             return
-        current_omni_platform.empty_cache()
+        try:
+            current_omni_platform.empty_cache()
+        except BaseException:
+            logger.exception("Failed to release idle allocator pages at stage boundary")
 
     def decode(
         self,
