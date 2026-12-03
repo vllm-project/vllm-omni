@@ -27,7 +27,7 @@ from vllm_omni.model_executor.models.model_local_kv import (
     spec_from_hf_config,
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
-from vllm_omni.model_executor.stage_input_processors.csm import DEFAULT_CHUNK_FRAMES
+from vllm_omni.model_executor.stage_input_processors.csm import codec_chunk_sizes
 
 logger = init_logger(__name__)
 
@@ -45,11 +45,9 @@ def _split_by_request(ids: torch.Tensor, seq_token_counts: Sequence[int] | None)
 def _chunk_frames(vllm_config: VllmConfig) -> int:
     """Frames in the largest chunk the talker stage sends, from this stage's connector config."""
     connector = getattr(vllm_config.model_config, "stage_connector_config", None)
-    extra = connector.get("extra", connector) if isinstance(connector, Mapping) else {}
-    frames = int(extra.get("codec_chunk_frames", DEFAULT_CHUNK_FRAMES))
-    if frames <= 0:
-        raise ValueError(f"Invalid codec chunk config: codec_chunk_frames={frames}")
-    return frames
+    # Also checks the settings only the talker stage uses: there they would fail on the first request.
+    chunk, _ = codec_chunk_sizes(connector if isinstance(connector, Mapping) else None)
+    return chunk
 
 
 def _payload_codes(info: Any) -> torch.Tensor | None:

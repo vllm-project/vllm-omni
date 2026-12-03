@@ -64,13 +64,12 @@ def _checkpoint(reference: MimiModel, *, flat: bool) -> dict[str, torch.Tensor]:
     return state
 
 
-def _build(config: CsmConfig, *, chunk_frames: int | None = None) -> CsmCode2Wav:
+def _build(config: CsmConfig, *, chunk_frames: int | None = None, **extra: int) -> CsmCode2Wav:
     model_config = SimpleNamespace(hf_config=config)
     if chunk_frames is not None:
-        model_config.stage_connector_config = {
-            "name": "SharedMemoryConnector",
-            "extra": {"codec_chunk_frames": chunk_frames},
-        }
+        extra["codec_chunk_frames"] = chunk_frames
+    if extra:
+        model_config.stage_connector_config = {"name": "SharedMemoryConnector", "extra": extra}
     return CsmCode2Wav(vllm_config=SimpleNamespace(model_config=model_config)).eval()
 
 
@@ -369,9 +368,19 @@ def test_declared_decoder_kv_is_what_a_long_request_holds(
     assert held == spec.bytes_per_row
 
 
-def test_a_chunk_size_of_zero_is_rejected_when_the_stage_is_built(config: CsmConfig) -> None:
-    with pytest.raises(ValueError, match="Invalid codec chunk config"):
-        _build(config, chunk_frames=0)
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ({"codec_chunk_frames": 0}, "Invalid codec chunk config"),
+        ({"codec_chunk_frames": 5, "initial_codec_chunk_frames": 0}, "Invalid codec chunk config"),
+        ({"codec_chunk_frames": 5, "codec_left_context_frames": 25}, "keeps its decoder state"),
+    ],
+)
+def test_unsupported_connector_settings_are_rejected_when_the_stage_is_built(
+    config: CsmConfig, extra: dict[str, int], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _build(config, **extra)
 
 
 def test_non_sampling_stage_contract(model: CsmCode2Wav) -> None:

@@ -16,9 +16,12 @@ from vllm_omni.data_entry_keys import CodesStruct, MetaStruct, OmniPayloadStruct
 DEFAULT_CHUNK_FRAMES = 5
 
 
-def _chunk_sizes(transfer_manager: Any) -> tuple[int, int]:
-    """Frames per chunk and frames in a request's first chunk, from the connector config."""
-    config = getattr(getattr(transfer_manager, "connector", None), "config", None) or {}
+def codec_chunk_sizes(connector_config: Mapping[str, Any] | None) -> tuple[int, int]:
+    """Frames per chunk and frames in a request's first chunk, from a connector config.
+
+    The codec stage calls this when it is built, so a setting that is rejected here stops the server at startup.
+    """
+    config = connector_config or {}
     extra = config.get("extra", config)
     chunk = int(extra.get("codec_chunk_frames", DEFAULT_CHUNK_FRAMES))
     raw_initial = extra.get("initial_codec_chunk_frames")
@@ -77,7 +80,7 @@ def talker2code2wav_async_chunk(
     if frame is not None:
         pending.append(frame)
 
-    chunk, initial = _chunk_sizes(transfer_manager)
+    chunk, initial = codec_chunk_sizes(getattr(getattr(transfer_manager, "connector", None), "config", None))
     progress = transfer_manager.request_payload.setdefault(request_id, {"chunks": 0})
     if not finished and len(pending) < (initial if progress["chunks"] == 0 else chunk):
         return None
