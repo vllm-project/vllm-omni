@@ -125,6 +125,11 @@ platforms:
           quantization_config: null
 
   npu:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          # Capture consecutive steady-window row counts within the NPU graph budget.
+          codec_graph_batch_sizes: []
     stages:
       - stage_id: 0
         enable_prefix_caching: false
