@@ -1999,10 +1999,12 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             )
 
         # Apply hooks for each DiT module
+        resident_eligibility: set[bool] = set()
         for component, stack in iter_streamable_dits(resolved, self.device):
             streaming = list(stack.streaming)
             if stack.resident_head:
                 self._resident_blocks.extend(stack.resident)
+                resident_eligibility.add(self._component_mmap_eligible(component))
                 logger.info(
                     "Keeping %d leading blocks resident on %s; streaming %d tail blocks",
                     stack.resident_head,
@@ -2018,12 +2020,24 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
 
             self._install_hook_group(streaming, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component))
         if self._resident_blocks:
+            if len(resident_eligibility) > 1:
+                # Residents with different host backings cannot share one
+                # pinned group: the group keeps either checkpoint views or
+                # pinned masters, not both. Fail closed instead of letting the
+                # resident head and the streamed tail of one DiT diverge.
+                raise RuntimeError(
+                    "DLO resident layers come from components with different host backings; "
+                    "a single PinnedResidentLayerGroup cannot serve both. Use one backing "
+                    "declaration for the resident components or keep them streamed."
+                )
             self._resident_layer_group = PinnedResidentLayerGroup(
                 self._resident_blocks,
                 self.device,
                 self.copy_stream,
                 self.config.pin_cpu_memory,
-                rank_local_mmap=self._using_rank_local_mmap,
+                rank_local_mmap=next(iter(resident_eligibility))
+                if resident_eligibility
+                else self._using_rank_local_mmap,
                 defer_staging=bool(self._all_hook_groups),
                 tensor_transforms=self._mmap_transforms_by_tensor_id,
                 tensor_inventory=self._tensor_inventory,
