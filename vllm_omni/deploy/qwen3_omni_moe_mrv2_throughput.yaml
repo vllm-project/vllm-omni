@@ -7,7 +7,7 @@ connectors:
   connector_of_shared_memory:
     extra:
       initial_codec_chunk_frames: 4
-      codec_chunk_frames: 10
+      codec_chunk_frames: 25
       codec_left_context_frames: 25
       code_predictor_kv_cache: true
       code_predictor_short_kv: true

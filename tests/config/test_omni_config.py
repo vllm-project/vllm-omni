@@ -1617,7 +1617,7 @@ def test_qwen3_omni_throughput_profile_projects_one_replica_per_stage():
     assert all(s.runtime_config.cuda_mps and s.runtime_config.num_replicas == 1 for s in structured.stage_configs)
     assert all(s.yaml_runtime["num_replicas"] == 1 for s in legacy)
     extra = deploy.connectors["connector_of_shared_memory"]["extra"]
-    assert (extra["initial_codec_chunk_frames"], extra["codec_chunk_frames"]) == (4, 10)
+    assert (extra["initial_codec_chunk_frames"], extra["codec_chunk_frames"]) == (4, 25)
     assert extra["codec_state_slots"] == 32
     assert extra["talker_text_projection_cache"] is True
     assert extra["code_predictor_fused_seeded_uniforms"] is True

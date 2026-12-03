@@ -33,7 +33,7 @@ Model quality and end-to-end speed still require workload measurements.
 `qwen3_omni_moe_mrv2_throughput.yaml` combines request-owned Code2Wav state,
 Talker text-projection caching and fused seeded residual-codebook draws. It
 uses one replica on two GPUs: Thinker on GPU 0, Talker and Code2Wav on GPU 1
-with MPS. Audio starts with four codec frames and continues in ten-frame chunks.
+with MPS. Audio starts with four codec frames and continues in 25-frame chunks.
 Thinker uses 16-token KV cache blocks so prefix caching can reuse more
 complete blocks from short shared prompts.
 The standard deployment remains unchanged.
