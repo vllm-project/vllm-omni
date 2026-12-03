@@ -26,6 +26,7 @@ from vllm_omni.experimental.ar_diffusion.capability import (
     ARDiffusionKVCacheSpec,
     SupportsARDiffusionNoisyKV,
     SupportsARDiffusionPipeline,
+    SupportsARDiffusionSessionPause,
     SupportsARDiffusionWarmup,
     supports_chunk_step_grouping,
 )
@@ -131,6 +132,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         self._ar_diffusion_noisy_kv_capability: SupportsARDiffusionNoisyKV | None = None
         self._ar_diffusion_kv_cache_spec: ARDiffusionKVCacheSpec | None = None
         self._sessions: OrderedDict[str, ARDiffusionKVState] = OrderedDict()
+        self._resumable_sessions: set[str] = set()
         self._session_capacity = 0
         self._perf_e2e_times: list[float] = []
         # Wall-clock start of each request's in-flight stepwise chunk, so
@@ -373,6 +375,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         suppress_errors: bool = False,
     ) -> None:
         """One release path for reset, close, eviction, and failed forwards."""
+        self._resumable_sessions.discard(session_id)
         state = self._sessions.pop(session_id, None)
         errors: list[Exception] = []
         if state is not None:
@@ -415,11 +418,86 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         """Release KV and notify the pipeline to drop model-owned state."""
         self._release_session(session_id, reset_model=False, reason="close")
 
+    def reserve_session(self, session_id: str) -> bool:
+        """Authorize typed ticks for a transport-owned session before its first tick."""
+        pipeline = self._ar_diffusion_capability
+        if not isinstance(pipeline, SupportsARDiffusionSessionPause):
+            return False
+        available = (
+            pipeline.is_ar_diffusion_session_resumable(session_id)
+            and session_id not in self._resumable_sessions
+            and session_id not in self._sessions
+        )
+        if not self._agree_segmented_allocation(available):
+            return False
+        self._resumable_sessions.add(session_id)
+        return True
+
+    def pause_session(self, session_id: str) -> bool:
+        pipeline = self._ar_diffusion_capability
+        owner = self._sessions.get(session_id)
+        if not isinstance(pipeline, SupportsARDiffusionSessionPause):
+            return False
+        snapshot = None
+        if owner is not None and session_id in self._resumable_sessions:
+            try:
+                snapshot = pipeline.prepare_ar_diffusion_pause(owner, time.monotonic())
+            except Exception:
+                logger.exception("Unable to archive an AR-Diffusion session.")
+        if not self._agree_segmented_allocation(snapshot is not None):
+            return False
+        assert owner is not None and snapshot is not None
+        pipeline.commit_ar_diffusion_pause(session_id, snapshot)
+        owner.release_history(session_id)
+        del self._sessions[session_id]
+        self._resumable_sessions.remove(session_id)
+        return True
+
+    def resume_session(self, session_id: str) -> bool:
+        pipeline = self._ar_diffusion_capability
+        if not isinstance(pipeline, SupportsARDiffusionSessionPause):
+            return False
+        full = len(self._sessions) >= self._session_capacity
+        evict = self._evictable_session() if full else None
+        has_slot = (
+            pipeline.is_ar_diffusion_session_resumable(session_id)
+            and session_id not in self._resumable_sessions
+            and (not full or evict is not None)
+        )
+        if not self._agree_segmented_allocation(has_slot):
+            return False
+        owner = None
+        snapshot = None
+        try:
+            if evict is not None:
+                self._release_session(evict, reset_model=False, reason="lru_eviction")
+            owner = self._new_session_state(session_id)
+            snapshot = pipeline.prepare_ar_diffusion_resume(owner, time.monotonic())
+            if snapshot is not None:
+                current_omni_platform.synchronize()
+        except Exception:
+            logger.exception("Unable to restore an archived AR-Diffusion session.")
+            snapshot = None
+        if not self._agree_segmented_allocation(snapshot is not None):
+            if owner is not None:
+                owner.release_history(session_id)
+            return False
+        assert owner is not None and snapshot is not None
+        pipeline.commit_ar_diffusion_resume(session_id, snapshot)
+        self._sessions[session_id] = owner
+        self._resumable_sessions.add(session_id)
+        return True
+
+    def _evictable_session(self) -> str | None:
+        return next((session_id for session_id in self._sessions if session_id not in self._resumable_sessions), None)
+
     def _get_or_create_session(self, session_id: str) -> ARDiffusionKVState:
         state = self._sessions.get(session_id)
         if state is None:
             while len(self._sessions) >= self._session_capacity:
-                oldest = next(iter(self._sessions))
+                oldest = self._evictable_session()
+                if oldest is None:
+                    raise RuntimeError("AR-Diffusion resident capacity is held by active resumable sessions.")
                 self._release_session(oldest, reset_model=False, reason="lru_eviction")
             state = self._new_session_state(session_id)
             self._sessions[session_id] = state
@@ -624,6 +702,19 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             raise RuntimeError("AR-Diffusion capability missing after KV cache initialization")
 
         session_id, extra_args, tick = self._request_session(req)
+        pipeline = self._ar_diffusion_capability
+        if (
+            isinstance(pipeline, SupportsARDiffusionSessionPause)
+            and pipeline.is_ar_diffusion_session_resumable(session_id)
+            and (session_id not in self._resumable_sessions or tick is None or tick.reset)
+        ):
+            return DiffusionOutput(error="Resumable AR-Diffusion ticks require an active service lease.")
+        if (
+            session_id not in self._sessions
+            and len(self._sessions) >= self._session_capacity
+            and self._evictable_session() is None
+        ):
+            return DiffusionOutput(error="AR-Diffusion resident capacity is held by active resumable sessions.")
         reset = tick.reset if tick is not None else bool(extra_args.get("reset", False))
         close_session = tick.close_session if tick is not None else bool(extra_args.get("close_session", False))
         if reset:

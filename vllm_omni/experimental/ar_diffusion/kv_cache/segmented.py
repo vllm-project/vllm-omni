@@ -9,7 +9,7 @@ This path does not change the frame-window attention contract.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -178,25 +178,82 @@ class ARDiffusionSegmentedKVState:
             raise ValueError("Invalid segmented KV pending segment lengths")
         if sum(lengths) != self._prepared[0]:
             raise ValueError("Pending segment lengths must exactly cover current media rows")
+        self._pending = self._reserve_segments(lengths)
+        self._assembled.clear()
+        return self._pending.handles
+
+    def _reserve_segments(self, lengths: Sequence[int], *, restoring_history: bool = False) -> _Pending:
         handles: list[SegmentHandle] = []
         try:
             for length in lengths:
                 handle = SegmentHandle(length)
                 request_id = f"{self.request_id}__segment_{self._next_id}"
                 self._next_id += 1
-                adapter = self.cache.begin_segment(request_id, length)
+                adapter = self.cache.begin_segment(request_id, length, restoring_history=restoring_history)
+                try:
+                    slots = compute_slot_mapping(self.cache.block_table(adapter), range(length), self.cache.block_size)
+                    self._allocations[handle] = _Allocation(adapter, slots.to(device=self.cache.device))
+                except BaseException:
+                    self.cache.release_history(adapter)
+                    raise
                 handles.append(handle)
-                self._allocations[handle] = _Allocation(adapter, torch.empty(0, device=self.cache.device))
-                slots = compute_slot_mapping(self.cache.block_table(adapter), range(length), self.cache.block_size)
-                self._allocations[handle].slots = slots.to(device=self.cache.device)
-            pending_slots = torch.cat([self._allocations[handle].slots for handle in handles])
+            return _Pending(tuple(handles), torch.cat([self._allocations[handle].slots for handle in handles]))
         except BaseException:
             for handle in handles:
                 self._release(handle)
             raise
-        self._pending = _Pending(tuple(handles), pending_slots)
-        self._assembled.clear()
-        return tuple(handles)
+
+    def iter_cpu_history(self) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+        """Copy committed rows to CPU in retention order, one layer at a time."""
+        self._check_open()
+        if self._pending is not None:
+            raise RuntimeError("Cannot export segmented KV during a commit")
+        if not self._retained:
+            raise ValueError("No retained segmented KV to export")
+        slots = torch.cat([self._allocations[handle].slots for handle in self._retained])
+        revision = self._revision
+        for key, value in zip(self.cache._k_pools, self.cache._v_pools, strict=True):
+            if self._closed or self._pending is not None or self._revision != revision:
+                raise RuntimeError("Segmented KV changed during export")
+            yield key.detach().index_select(0, slots).cpu(), value.detach().index_select(0, slots).cpu()
+
+    @torch.no_grad()
+    def restore_history(
+        self, segment_lengths: Sequence[int], layers: Iterable[tuple[torch.Tensor, torch.Tensor]]
+    ) -> tuple[SegmentHandle, ...]:
+        """Restore all archived layers into new segments before publishing any rows."""
+        self._check_open()
+        if self._pending is not None or self._allocations:
+            raise RuntimeError("Restoring segmented KV requires an empty state")
+        lengths = tuple(segment_lengths)
+        if not lengths or any(type(length) is not int or length <= 0 for length in lengths):
+            raise ValueError("Restoring segmented KV requires positive segment lengths")
+        tokens = sum(lengths)
+        if len(lengths) > self.spec.max_retained_segments or tokens > self.spec.max_retained_tokens:
+            raise ValueError("Archived segmented KV exceeds the declared retention bound")
+        pending = self._reserve_segments(lengths, restoring_history=True)
+        self._pending = pending
+        shape = (tokens, self.cache.num_kv_heads, self.cache.head_size)
+        try:
+            for layer, (key, value) in enumerate(layers):
+                if layer >= self.cache.num_layers:
+                    raise ValueError("Archived segmented KV has too many layers")
+                if any(
+                    tensor.shape != shape
+                    or tensor.dtype != self.cache.dtype
+                    or tensor.device.type != "cpu"
+                    or tensor.layout != torch.strided
+                    for tensor in (key, value)
+                ):
+                    raise ValueError("Archived segmented KV has incompatible CPU tensor geometry or dtype")
+                self.cache._k_pools[layer].index_copy_(0, pending.slots, key.to(device=self.cache.device))
+                self.cache._v_pools[layer].index_copy_(0, pending.slots, value.to(device=self.cache.device))
+                pending.written_layers.add(layer)
+            self.commit(retain=pending.handles)
+        except BaseException:
+            self.rollback()
+            raise
+        return pending.handles
 
     def stage(self, layer_idx: int) -> None:
         """Write this clean layer's assembled media into unpublished pages."""

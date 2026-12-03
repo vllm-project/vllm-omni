@@ -223,6 +223,126 @@ def test_retention_handles_are_ordered_and_session_local():
     assert state.handles == handles[::-1]
 
 
+def test_history_restore_preserves_order_and_releases_fresh_pages():
+    cache = make_cache()
+    pool = cache.manager.block_pool
+    free = pool.get_num_free_blocks()
+    owner = make_state(cache)
+    state = owner.segmented("main")
+    first = append(state, (17, 5), offset=2)
+    second = append(state, (13, 4), offset=7, retain=lambda new: (*new[::-1], first[0]))
+    staging = state._staging()
+    staging_before = (staging.owner, staging.revision, state.history_gathers)
+    packed = tuple(state.iter_cpu_history())
+    assert (staging.owner, staging.revision, state.history_gathers) == staging_before
+    lengths = (4, 13, 17)
+    assert sum(lengths) > SPEC.max_pending_tokens and len(lengths) > SPEC.max_pending_segments
+    for layer, (key, value) in enumerate(packed):
+        expected = torch.cat(
+            (rows(17, 7 + layer * 100)[13:], rows(17, 7 + layer * 100)[:13], rows(22, 2 + layer * 100)[:17])
+        )
+        torch.testing.assert_close(key, expected, rtol=0, atol=0)
+        torch.testing.assert_close(value, -expected, rtol=0, atol=0)
+        key.fill_(1)
+    preserved = tuple(state.iter_cpu_history())
+    assert all(not torch.equal(key, fresh_key) for (key, _), (fresh_key, _) in zip(packed, preserved, strict=True))
+    interrupted = state.iter_cpu_history()
+    next(interrupted)
+    owner.close()
+    with pytest.raises(RuntimeError, match="changed during export"):
+        next(interrupted)
+    assert pool.get_num_free_blocks() == free
+
+    restored = make_state(cache)
+    fresh = restored.segmented("main")
+    handles = fresh.restore_history(lengths, iter(preserved))
+    assert handles == fresh.handles and not set(handles).intersection((*first, *second))
+    assert tuple(handle.num_tokens for handle in handles) == lengths
+    assert free - pool.get_num_free_blocks() == sum((length + 15) // 16 for length in lengths)
+    fresh.prepare_layer_views(1, 0)
+    for layer, (expected_key, expected_value) in enumerate(preserved):
+        key, value = fresh.assemble(layer, rows(0), rows(0), rows(1), -rows(1))
+        torch.testing.assert_close(key[: sum(lengths)], expected_key, rtol=0, atol=0)
+        torch.testing.assert_close(value[: sum(lengths)], expected_value, rtol=0, atol=0)
+    with pytest.raises(RuntimeError, match="requires an empty state"):
+        fresh.restore_history(lengths, preserved)
+    fresh.prepare_layer_views(1, 0)
+    fresh.begin_commit((1,))
+    with pytest.raises(RuntimeError, match="during a commit"):
+        next(fresh.iter_cpu_history())
+    restored.close()
+    assert pool.get_num_free_blocks() == free
+
+
+def test_restore_history_accepts_individual_segments_larger_than_pending_limit():
+    cache = make_cache()
+    owner = make_state(cache)
+    state = owner.segmented("main")
+    size = SPEC.max_pending_tokens + 1
+    archive = tuple((rows(size, layer), -rows(size, layer)) for layer in range(cache.num_layers))
+    (restored,) = state.restore_history((size,), archive)
+    assert restored.num_tokens == size
+    for (key, value), (expected_key, expected_value) in zip(state.iter_cpu_history(), archive, strict=True):
+        torch.testing.assert_close(key, expected_key, rtol=0, atol=0)
+        torch.testing.assert_close(value, expected_value, rtol=0, atol=0)
+    owner.close()
+
+
+@pytest.mark.parametrize("failure", ["allocation", "dtype", "shape", "too_few", "too_many", "copy"])
+def test_restore_history_rolls_back_mid_operation_and_can_retry(monkeypatch, failure):
+    cache = make_cache()
+    pool = cache.manager.block_pool
+    owner = make_state(cache)
+    state = owner.segmented("main")
+    free = pool.get_num_free_blocks()
+    archive = [(rows(7, layer), -rows(7, layer)) for layer in range(cache.num_layers)]
+    with monkeypatch.context() as context:
+        if failure == "allocation":
+            allocate = cache.allocate_token_slots
+
+            def fail_second(adapter, count):
+                if count == 4:
+                    raise RuntimeError("injected allocator failure")
+                return allocate(adapter, count)
+
+            context.setattr(cache, "allocate_token_slots", fail_second)
+        if failure == "copy":
+
+            class FailingCopy:
+                def index_copy_(self, *_):
+                    raise RuntimeError("injected device copy failure")
+
+            context.setattr(cache, "_v_pools", [cache._v_pools[0], FailingCopy()])
+        bad = {
+            "dtype": [archive[0], (rows(7, dtype=torch.float64), rows(7))],
+            "shape": [archive[0], (rows(6), rows(6))],
+            "too_few": archive[:1],
+            "too_many": [*archive, archive[0]],
+        }.get(failure, archive)
+        with pytest.raises(
+            (RuntimeError, ValueError), match="failure|Archived segmented KV|missing transformer layers"
+        ):
+            state.restore_history((3, 4), iter(bad))
+        assert state.handles == () and not state.commit_active
+        assert pool.get_num_free_blocks() == free
+        assert len(cache._adapters) == 1
+    assert len(state.restore_history((3, 4), archive)) == 2
+    owner.close()
+    assert pool.get_num_free_blocks() == free
+
+
+@pytest.mark.parametrize("lengths", [(), (False,), (1.5,), (-1,), (65,), (1,) * 6])
+def test_history_restore_rejects_invalid_lengths_before_allocation(lengths):
+    cache = make_cache()
+    state = make_state(cache).segmented("main")
+    free = cache.manager.block_pool.get_num_free_blocks()
+    with pytest.raises(ValueError, match="segment lengths|retention bound"):
+        state.restore_history(lengths, ())
+    with pytest.raises(ValueError, match="No retained segmented KV"):
+        next(state.iter_cpu_history())
+    assert cache.manager.block_pool.get_num_free_blocks() == free
+
+
 def test_shared_staging_invalidates_when_switching_sessions():
     cache = make_cache()
     a = make_state(cache, "a").segmented("main")

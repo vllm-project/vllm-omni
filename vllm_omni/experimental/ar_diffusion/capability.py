@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.request import OmniDiffusionRequest
@@ -225,6 +225,21 @@ class SupportsARDiffusionPipeline(Protocol):
     def close_ar_diffusion_session(self, session_id: str) -> None:
         """Drop model-owned state after close, eviction, or failed forward."""
         ...
+
+
+@runtime_checkable
+class SupportsARDiffusionSessionPause(Protocol):
+    """Model-owned freeze/thaw with runner-owned, all-rank publication."""
+
+    def is_ar_diffusion_session_resumable(self, session_id: str) -> bool: ...
+
+    def prepare_ar_diffusion_pause(self, owner: ARDiffusionKVState, now: float) -> Any: ...
+
+    def commit_ar_diffusion_pause(self, session_id: str, snapshot: Any) -> None: ...
+
+    def prepare_ar_diffusion_resume(self, owner: ARDiffusionKVState, now: float) -> Any: ...
+
+    def commit_ar_diffusion_resume(self, session_id: str, snapshot: Any) -> None: ...
 
 
 @runtime_checkable

@@ -92,6 +92,15 @@ def test_camera_preset_preprocessing_accepts_extrinsics_only(boundaries):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+def test_camera_preset_ignores_files_in_remote_sessions(tmp_path, monkeypatch):
+    options = {"num_frames": 49, "device": torch.device("cpu"), "dtype": torch.bfloat16}
+    expected = prepare_camera_inputs("pan_left", **options)["norm_extrinsics"]
+    monkeypatch.chdir(tmp_path)
+    Path("pan_left").write_text("not a trajectory")
+    actual = prepare_camera_inputs("pan_left", **options, allow_local_paths=False)["norm_extrinsics"]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_production_package_has_no_reference_imports():
     directory = Path(pipeline_hy_nomas.__file__).parent
     for path in directory.glob("*.py"):

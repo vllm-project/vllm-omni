@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Internal realtime session control plane for AR-Diffusion.
 
 This module owns transport-level identity, event ordering, backpressure, and
@@ -198,7 +199,7 @@ class ARDiffusionWorkerLifecycle:
         self._stage_ids = normalized_stage_ids
         self._timeout = timeout
 
-    async def _invoke(self, method: str, session_id: str) -> None:
+    async def _invoke(self, method: str, session_id: str, *, allow_refusal: bool = False) -> bool:
         results = await self._rpc_client.collective_rpc(
             method=method,
             timeout=self._timeout,
@@ -210,14 +211,24 @@ class ARDiffusionWorkerLifecycle:
         _collect_rpc_support_results(results, errors=errors, supported=supported)
         if errors:
             raise ARDiffusionSessionError(f"{method} failed: {'; '.join(errors)}")
-        if not supported or not all(supported):
+        if not supported or (not allow_refusal and not all(supported)):
             raise ARDiffusionSessionError(f"{method} is not supported by every selected worker.")
+        return all(supported)
 
     async def reset_session(self, session_id: str) -> None:
         await self._invoke("reset_ar_diffusion_session", session_id)
 
     async def close_session(self, session_id: str) -> None:
         await self._invoke("close_ar_diffusion_session", session_id)
+
+    async def reserve_session(self, session_id: str) -> bool:
+        return await self._invoke("reserve_ar_diffusion_session", session_id, allow_refusal=True)
+
+    async def pause_session(self, session_id: str) -> bool:
+        return await self._invoke("pause_ar_diffusion_session", session_id, allow_refusal=True)
+
+    async def resume_session(self, session_id: str) -> bool:
+        return await self._invoke("resume_ar_diffusion_session", session_id, allow_refusal=True)
 
 
 def _default_request_id(session_id: str, chunk_index: int) -> str:
@@ -334,7 +345,7 @@ class ARDiffusionSession(Generic[TickOutputT]):
             )
 
     def _build_tick_locked(
-        self,
+        self, *, close_session: bool = False
     ) -> tuple[
         ARDiffusionTickRequest,
         str | None,
@@ -379,6 +390,7 @@ class ARDiffusionSession(Generic[TickOutputT]):
             applied_event_ids=event_ids,
             prompt=prompt,
             controls=tuple(_copy_control(controls[track]) for track in sorted(controls)),
+            close_session=close_session,
         )
         self._inflight_event_floor = event_ids[-1] if event_ids else None
         return tick, prompt, controls, prepared_controls
@@ -405,6 +417,11 @@ class ARDiffusionSession(Generic[TickOutputT]):
             self._controls = controls
             self._chunk_index += 1
             self._inflight_event_floor = None
+            if tick.close_session:
+                self._pending_events.clear()
+                self._prompt = None
+                self._controls.clear()
+                self._status = ARDiffusionSessionStatus.CLOSED
 
     async def _fail_tick(self, tick_error: BaseException) -> None:
         async with self._state_lock:
@@ -422,12 +439,12 @@ class ARDiffusionSession(Generic[TickOutputT]):
                 f"session cleanup also failed: {cleanup_error}"
             ) from tick_error
 
-    async def next_chunk(self) -> TickOutputT:
+    async def next_chunk(self, *, close_session: bool = False) -> TickOutputT:
         """Execute and atomically commit one chunk-boundary snapshot."""
         async with self._tick_lock:
             async with self._state_lock:
                 self._require_active()
-                tick, prompt, controls, prepared_controls = self._build_tick_locked()
+                tick, prompt, controls, prepared_controls = self._build_tick_locked(close_session=close_session)
 
             expected_metadata = ARDiffusionChunkMetadata.from_tick(tick)
             try:

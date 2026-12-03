@@ -39,7 +39,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import aclosing
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import anyio
 import numpy as np
@@ -47,6 +47,7 @@ import torch
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 from PIL import Image
 from pydantic import ValidationError
+from starlette.websockets import WebSocketState
 from vllm.logger import init_logger
 
 from vllm_omni.entrypoints.async_omni import AsyncOmni
@@ -59,6 +60,15 @@ from vllm_omni.entrypoints.openai.stage_params import (
     resolve_diffusion_sampling_params,
 )
 from vllm_omni.entrypoints.openai.utils import is_video_generation_pipeline, parse_lora_requests
+from vllm_omni.entrypoints.openai.video.generation.resumable import (
+    RESUME_SUBPROTOCOL,
+    ResumableVideoSession,
+    VideoResumeRegistry,
+    receive_resume_message,
+    resumable_stage,
+    run_resumable_video,
+    validate_resumable_camera,
+)
 from vllm_omni.entrypoints.openai.video_api_utils import (
     FragmentedMP4VideoEncoder,
     StreamingVideoFormat,
@@ -74,6 +84,9 @@ from vllm_omni.inputs.data import (
 )
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.outputs.output_metadata import DiffusionPayloadValue
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.models.hy_nomas.configuration_hy_nomas import HyNomasARConfig
 
 logger = init_logger(__name__)
 
@@ -116,6 +129,7 @@ class OmniStreamingVideoOutputHandler:
         self._stage_configs = stage_configs
         self._stall_timeout = stall_timeout
         self._start_timeout = start_timeout
+        self._video_resume_registry: VideoResumeRegistry | None = None
 
     async def warmup(self, request_path: str, *, timeout: float = 180.0) -> None:
         """Drain a configured generation and its encoder before HTTP admission.
@@ -166,6 +180,9 @@ class OmniStreamingVideoOutputHandler:
         logger.info("Streaming video startup warmup completed in %.2f seconds", time.monotonic() - started)
 
     async def handle_session(self, websocket: WebSocket) -> None:
+        if RESUME_SUBPROTOCOL in getattr(websocket, "scope", {}).get("subprotocols", ()):
+            await self._handle_resumable(websocket)
+            return
         await websocket.accept()
 
         request_id: str | None = None
@@ -352,6 +369,172 @@ class OmniStreamingVideoOutputHandler:
                     await asyncio.gather(response_task, return_exceptions=True)
                 if request_id is not None and not generation_done:
                     await self._abort_request(request_id)
+
+    async def _handle_resumable(self, websocket: WebSocket) -> None:
+        await websocket.accept(subprotocol=RESUME_SUBPROTOCOL)
+        try:
+            message = await receive_resume_message(
+                websocket, timeout=self._start_timeout, max_size=_MAX_START_MESSAGE_SIZE
+            )
+            stages = list(self._stage_configs or self._engine_client.stage_configs)
+            try:
+                stage_id, ar = resumable_stage(stages)
+            except ValueError as exc:
+                await self._send_error(websocket, str(exc), code="pause_unsupported")
+                return
+            if self._video_resume_registry is None:
+                self._video_resume_registry = VideoResumeRegistry(
+                    active_limit=ar.session_capacity,
+                    paused_limit=ar.pause_max_sessions,
+                    ttl_seconds=ar.pause_ttl_seconds,
+                )
+            registry = self._video_resume_registry
+            resumed = message.get("type") == "session.resume"
+            if resumed or message.get("type") == "session.cancel":
+                token = message.get("resume_token")
+                if (
+                    message.keys() != {"type", "resume_token"}
+                    or not isinstance(token, str)
+                    or not 32 <= len(token) <= 64
+                ):
+                    await self._send_error(websocket, "Invalid resume token.", code="invalid_resume_token")
+                    return
+                if not resumed:
+                    with anyio.CancelScope(shield=True):
+                        cancelled = await registry.cancel(token)
+                    if cancelled:
+                        await asyncio.wait_for(
+                            websocket.send_json({"type": "session.done", "stopped": True}), self._stall_timeout
+                        )
+                    else:
+                        await self._send_error(websocket, "Invalid resume token.", code="invalid_resume_token")
+                    return
+                state, error = await registry.resume(token)
+                if state is None:
+                    await self._send_error(websocket, "Could not resume this session.", code=error)
+                    return
+            elif message.get("type") == "session.start":
+                try:
+                    state = await self._build_resumable_session(message, stages, stage_id, ar)
+                except (ValueError, HTTPException) as exc:
+                    detail = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+                    await self._send_error(websocket, detail, code="invalid_start")
+                    return
+                if not await registry.admit(state):
+                    await self._send_error(websocket, "Active session capacity exceeded.", code="session_capacity")
+                    return
+            else:
+                await self._send_error(
+                    websocket, "Expected session.start, session.resume or session.cancel.", code="invalid_command"
+                )
+                return
+            await run_resumable_video(
+                websocket,
+                registry,
+                state,
+                resumed=resumed,
+                timeout=self._stall_timeout,
+                max_command_size=_MAX_CONTROL_MESSAGE_SIZE,
+            )
+        except WebSocketDisconnect:
+            return
+        except asyncio.TimeoutError:
+            await self._send_error(websocket, "Resumable video session timed out.", code="session_timeout")
+        except Exception:
+            logger.warning("Resumable video session failed.", exc_info=True)
+            await self._send_error(websocket, "Resumable video session failed.", code="session_failed")
+        finally:
+            if websocket.client_state == websocket.application_state == WebSocketState.CONNECTED:
+                await websocket.close()
+
+    async def _build_resumable_session(
+        self, message: dict[str, Any], stages: list[Any], stage_id: int, ar: HyNomasARConfig
+    ) -> ResumableVideoSession:
+        from vllm_omni.diffusion.models.hy_nomas.configuration_hy_nomas import MODEL_ID
+        from vllm_omni.diffusion.models.hy_nomas.processing_hy_nomas import normalize_request
+        from vllm_omni.experimental.ar_diffusion.consumer import ARDiffusionOmniTickConsumer
+        from vllm_omni.experimental.ar_diffusion.session import ARDiffusionSession, ARDiffusionWorkerLifecycle
+        from vllm_omni.experimental.ar_diffusion.tick_protocol import RESUMABLE_VIDEO_SESSION_PREFIX
+
+        output_format = self._coerce_output_format(message.get("format", "m4s"))
+        lifecycle_fields = {"session_id", "reset", "close_session", "ar_diffusion_tick", "chunk_base", "resume_token"}
+        if message.keys() & lifecycle_fields:
+            raise ValueError("Resumable video lifecycle fields are managed by the server.")
+        request = VideoGenerationRequest(**self._coerce_request_data(message))
+        if request.model not in (None, self._model_name, MODEL_ID):
+            raise ValueError("Requested model does not match the served model.")
+        if request.streaming_buffer_seconds is not None or (
+            request.streaming_pacing is not None and request.streaming_pacing.enabled
+        ):
+            raise ValueError("Resumable video is paced by session.next.")
+        if "|||" in request.prompt or any(
+            reference is not None
+            for reference in (request.image_reference, request.video_reference, request.audio_reference)
+        ):
+            raise ValueError("Resumable video requires a single text prompt without input media.")
+        extra = request.extra_params or {}
+        if extra.keys() & lifecycle_fields:
+            raise ValueError("Resumable video lifecycle fields are managed by the server.")
+        if "video_codec_options" in extra:
+            raise ValueError("Resumable video uses fixed codec settings for consistent segment timestamps.")
+        prompt, params, vp = await self._build_prompt_and_sampling_params(request)
+        params.extra_args.pop("video_codec_options", None)
+        if vp.num_frames is None and params.num_frames in (None, 1) and "duration" not in params.extra_args:
+            params.num_frames = 4 * (ar.chunk_latent_frames - 1) + 1
+        normalized = normalize_request(prompt, params)
+        validate_resumable_camera(normalized.camera_trajectory)
+        if normalized.width > ar.width or normalized.height > ar.height:
+            raise ValueError("Resumable video resolution exceeds the deployed ar_width/ar_height.")
+        latent_frames = (normalized.num_frames - 1) // 4 + 1
+        if latent_frames > min(ar.max_chunk_latent_frames, ar.max_total_latent_frames):
+            raise ValueError("Each session.next must fit one Hy-Nomas generation tick.")
+        params.seed = normalized.seed
+        config = request.model_dump(exclude_none=True)
+        config.update(
+            num_frames=normalized.num_frames, width=normalized.width, height=normalized.height, seed=normalized.seed
+        )
+        consumer = ARDiffusionOmniTickConsumer(
+            self._engine_client,
+            prompt_provider=lambda tick: prompt,
+            sampling_params_list=build_stage_sampling_params_list(
+                stages,
+                get_default_sampling_params_list(self._engine_client),
+                diffusion_params=params,
+                replace_diffusion_params=True,
+            ),
+            diffusion_stage_id=stage_id,
+            output_modalities=["video"],
+        )
+        lifecycle = ARDiffusionWorkerLifecycle(self._engine_client, stage_ids=[stage_id], timeout=self._stall_timeout)
+        session = ARDiffusionSession(
+            f"{RESUMABLE_VIDEO_SESSION_PREFIX}{uuid.uuid4().hex}",
+            tick_consumer=consumer,
+            lifecycle=lifecycle,
+            max_pending_events=1,
+        )
+
+        def encode_segment(result: OmniRequestOutput) -> tuple[int, int, bytes]:
+            start = self._extract_stream_metadata(result).get("frame_start")
+            if type(start) is not int or start < 0:
+                raise ValueError("Missing committed frame_start from the Hy-Nomas worker.")
+            videos = self._extract_video_outputs(result)
+            if len(videos) != 1:
+                raise ValueError("A resumable Hy-Nomas tick must return one video.")
+            count = self._num_video_frames(videos[0])
+            if count == 0:
+                return start, 0, b""
+            encoder = create_streaming_video_encoder(
+                output_format=output_format,
+                fps=24,
+                video_codec_options={"preset": "ultrafast", "tune": "zerolatency"},
+            )
+            try:
+                encoded = encoder.encode(videos[0])
+            finally:
+                trailer = encoder.close()
+            return start, count, encoded + trailer
+
+        return ResumableVideoSession(session, lifecycle, encode_segment, config, f"video-{uuid.uuid4().hex}")
 
     async def _receive_start(self, websocket: WebSocket) -> tuple[VideoGenerationRequest, StreamingVideoFormat] | None:
         try:
@@ -1096,6 +1279,7 @@ class OmniStreamingVideoOutputHandler:
         if not lora_requests:
             return
 
+        assert lora_scales is not None
         gen_params.lora_request = lora_requests
         gen_params.lora_scale = lora_scales
 

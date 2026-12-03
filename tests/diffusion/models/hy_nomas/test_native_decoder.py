@@ -180,6 +180,26 @@ def test_bounded_qk_matches_unsplit_math(monkeypatch):
 
 
 @torch.no_grad()
+def test_rolling_decoder_snapshot_preserves_pending_pixels_and_final_tail():
+    model = tiny_decoder(tail_hold_latents=1)
+    decoder = model.create_streaming_decode_session(to_cpu=True, retain_history=False, rolling=True)
+    rng = torch.Generator().manual_seed(20)
+    for count in (3, 4, 3):
+        decoder.final_segment = False
+        decoder.push(torch.randn(1, 32, count, 1, 1, generator=rng))
+    frozen = decoder.copy_for_pause(torch.device("cpu"))
+    restored = frozen.copy_for_pause(torch.device("cpu"))
+    assert frozen.pause_payload_bytes > 0
+    assert restored.buffer.data_ptr() != decoder.buffer.data_ptr()
+    assert restored.push_latent_frames is not decoder.push_latent_frames
+    tail = torch.randn(1, 32, 3, 1, 1, generator=rng)
+    for session in (decoder, restored):
+        session.final_segment = True
+    torch.testing.assert_close(decoder.push(tail, pixel_frames=9), restored.push(tail, pixel_frames=9), rtol=0, atol=0)
+    torch.testing.assert_close(decoder.finish(), restored.finish(), rtol=0, atol=0)
+
+
+@torch.no_grad()
 def test_native_rolling_stream_preserves_output_and_bounds_state():
     """Repeated eviction preserves absolute noise, cropped segments and the final tail."""
     native = tiny_decoder()

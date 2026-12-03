@@ -46,6 +46,7 @@ actual loaded component bytes; 8.55B describes the DiT alone.
 | Video generation | Shared `text_to_video.py` or `/v1/videos` | One prompt or multiple text segments; optional camera trajectory | One silent video |
 | Live interaction | `/v1/realtime/video` and the shared streaming client | Initial prompt, then prompt/camera updates at chunk boundaries | Stable video chunks followed by the final decoder tail |
 | Multi-turn continuation | `hy_nomas_session.py` using AR-Diffusion ticks | Successive prompt/control snapshots with one session ID | Stable video chunks sharing the session history |
+| Pause and resume | `/v1/realtime/video` with `vllm.video.resume.v1` | Client-driven ticks and a same-service reconnect token | Separately initialized fMP4 segments on one frame timeline |
 
 | Parameter | Contract |
 | --- | --- |
@@ -367,6 +368,35 @@ above with `--num-frames 2881`. The default remains eight steps; four steps are
 an explicit option. Recent history is functional qualification work, not a
 real-time performance guarantee. GPU qualification status must be read with
 the revision and workloads in [Verification](#verification).
+
+### Pause and resume
+
+Start the opt-in request-mode AR-Diffusion profile with recent history.
+
+```bash
+vllm serve ./Hy-Nomas-Diffusers --omni --port 8098 \
+  --deploy-config vllm_omni/deploy/hy_nomas_ar_resumable.yaml
+```
+
+The profile uses two GPUs and one active session. It also permits one paused
+session for 300 seconds, with up to 8 GiB of snapshot tensor payload per worker
+rank. Keep `ar_history_mode=recent`, `step_execution=false`, and
+`streaming_output=false` for this profile. Its limits are configured through
+`custom_pipeline_args`.
+
+| Custom pipeline argument | Meaning |
+| --- | --- |
+| `ar_session_capacity` | Active session limit |
+| `ar_pause_max_sessions` | Simultaneous paused session limit |
+| `ar_pause_max_bytes` | Total paused snapshot tensor payload allowed per worker rank |
+| `ar_pause_ttl_seconds` | Resume-token lifetime in seconds |
+
+Pausing returns the session's KV pages to the GPU pool and moves the rolling
+decoder and retained history to CPU. The service and model weights remain
+loaded. Reconnect to the same running service before the token expires.
+Use a client that offers `vllm.video.resume.v1` and follows the
+[resumable video protocol](../../docs/serving/streaming_video_output_api.md#hy-nomas-pause-and-resume)
+on `/v1/realtime/video`.
 
 ## Multi-turn continuation
 
