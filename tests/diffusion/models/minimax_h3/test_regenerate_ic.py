@@ -159,6 +159,22 @@ def test_direct_ic_routing_and_default_refinement_are_up3():
     assert (defaults.width, defaults.height, defaults.num_inference_steps) == (1344, 768, 3)
 
 
+def test_ic_registry_formats_native_video_audio_and_metadata(tmp_path):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.registry import get_diffusion_post_process_func
+
+    config = OmniDiffusionConfig(model=str(tmp_path), model_class_name="RegenerateH3Pipeline")
+    postprocess = get_diffusion_post_process_func(config)
+    assert postprocess is not None
+    video = torch.zeros(1, 2, 4, 6, 3, dtype=torch.uint8)
+    audio = torch.zeros(1, 2, 16)
+    output = postprocess((video, audio), output_type="pt")
+    assert output["video"] is video
+    assert output["audio"] is audio
+    assert output["fps"] == 24
+    assert output["audio_sample_rate"] == 32000
+
+
 def test_ic_wrapper_preserves_caller_media_and_sampling(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3.pipeline_regenerate_h3 import (
         MiniMaxH3Pipeline,
