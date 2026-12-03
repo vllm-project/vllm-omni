@@ -1551,7 +1551,7 @@ def test_minicpmo_duplex_eval_config_replays_pr_correction_ids_at_c8(monkeypatch
     assert args.duplex_eval_split == "PR_correction"
     assert args.duplex_eval_mix == "question"
     assert args.disable_shuffle
-    assert call["num_warmups"] == 0
+    assert call["num_warmups"] == 2
     assert args.ready_check_timeout_sec == 0
     assert args.trust_remote_code
     assert args.duplex_eval_evaluate
@@ -1613,7 +1613,7 @@ def test_minicpmo_duplex_eval_c1_shares_server_and_skips_judging(monkeypatch, py
     assert args.duplex_eval_mix == "question"
     assert args.disable_shuffle
     assert args.save_detailed
-    assert call["num_warmups"] == 0
+    assert call["num_warmups"] == 2
     assert not args.duplex_eval_evaluate
     assert "--duplex-eval-judge-base-url" not in call["args"]
     assert args.duplex_metric_aggregation == "response"

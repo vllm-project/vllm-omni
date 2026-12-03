@@ -50,7 +50,7 @@
         "max_concurrency": [
           1
         ],
-        "num_warmups": 0,
+        "num_warmups": 2,
         "save_detailed": true,
         "ready_check_timeout_sec": 0,
         "disable_shuffle": true,
@@ -94,7 +94,7 @@
         "endpoint": "/v1/realtime",
         "num_prompts": [120],
         "max_concurrency": [8],
-        "num_warmups": 0,
+        "num_warmups": 2,
         "save_detailed": true,
         "ready_check_timeout_sec": 0,
         "disable_shuffle": true,

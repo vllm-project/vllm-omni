@@ -175,7 +175,7 @@ steps:
             EXIT=$$?
             buildkite-agent artifact upload "tests/dfx/perf/results/*.json"
             exit $$EXIT
-      - label: ":full_moon: Omni · MiniCPM-o 4.5 · Omni-DuplexEval C1 Perf and C8 Accuracy + Perf"
+      - label: ":full_moon: Omni · MiniCPM-o 4.5 · Async Duplex Omni-DuplexEval Accuracy and Perf Test"
         source_file_dependencies: omni_duplex_eval_ci
         key: nightly-omni-minicpmo-4-5-npu-async-duplex-eval
         timeout_in_minutes: 240
