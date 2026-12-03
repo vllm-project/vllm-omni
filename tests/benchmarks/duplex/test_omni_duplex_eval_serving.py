@@ -11,6 +11,7 @@ import time
 import weakref
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pybase64 as base64
 import pytest
@@ -1489,6 +1490,29 @@ async def test_benchmark_bounds_decoded_media_and_shares_reference(tmp_path, pre
     assert result["completed"] == 5 and result["omni_duplex_eval"]["published"] == 5
     assert len(refs) == 6 and all(ref() is None for ref in refs)
     assert reference_reads == 1 and all(reference is samples[0].ref_audio for reference in references)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_replay_stops_server_profiler(monkeypatch):
+    calls = []
+    replaying = asyncio.Event()
+
+    async def request(url, session, extra_headers):
+        calls.append(url)
+        return SimpleNamespace(success=True)
+
+    async def replay():
+        async with patch._profile_replay(True, "http://localhost", None, {}):
+            replaying.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(patch, "async_request_profile", request)
+    task = asyncio.create_task(replay())
+    await replaying.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert calls == ["http://localhost/start_profile", "http://localhost/stop_profile"]
 
 
 def test_artifact_io_failure_preserves_service_results(tmp_path, prepared, monkeypatch):
