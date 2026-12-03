@@ -9,7 +9,7 @@ It does not make attention faster.
 
 import math
 import os
-from functools import lru_cache
+from functools import cache
 
 import torch
 from vllm.logger import init_logger
@@ -28,7 +28,7 @@ _MODES = ("bf16", "fp8", "nvfp4", "deco", "kernel")
 _V_FORMATS = ("fp8", "bf16")
 
 
-@lru_cache(maxsize=None)
+@cache
 def _hadamard_128_cpu() -> torch.Tensor:
     h = torch.ones(1, 1, dtype=torch.float32)
     while h.shape[0] < _HEAD_DIM:
@@ -175,12 +175,8 @@ def deco_attention(
     basis_q = basis_k.repeat_interleave(rep, dim=1)  # [B,Hq,128,r]
     dq = q_r - q_hat
     dk = k_r - k_hat
-    q_prime = torch.cat(
-        [q_hat, nvfp4_fake_quant(dq @ basis_q), nvfp4_fake_quant(q_hat @ basis_q)], dim=-1
-    )
-    k_prime = torch.cat(
-        [k_hat, nvfp4_fake_quant(k_hat @ basis_k), nvfp4_fake_quant(dk @ basis_k)], dim=-1
-    )
+    q_prime = torch.cat([q_hat, nvfp4_fake_quant(dq @ basis_q), nvfp4_fake_quant(q_hat @ basis_q)], dim=-1)
+    k_prime = torch.cat([k_hat, nvfp4_fake_quant(k_hat @ basis_k), nvfp4_fake_quant(dk @ basis_k)], dim=-1)
     del q_r, k_r, q_hat, k_hat, dq, dk
     v_pad = torch.nn.functional.pad(vq, (0, k_prime.shape[-1] - _HEAD_DIM))
     o = _sdpa(q_prime.to(out_dtype), k_prime.to(out_dtype), v_pad.to(out_dtype), scale=1.0 / math.sqrt(_HEAD_DIM))
@@ -213,7 +209,7 @@ def deco_kernel_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> 
         dk.workspace_size(b, skv, hq, q.device, pv="fp8", kv_heads=hkv), dtype=torch.uint8, device=q.device
     )
     out = torch.empty_like(q)
-    with torch.cuda.device(q.device):
+    with torch.accelerator.device_index(q.device.index):
         dk.attention(dk.prepare(q, k, v, workspace, pv="fp8"), out)
     return out[:, skv - sq :]
 
@@ -281,7 +277,9 @@ class DeCoAttentionImpl(SDPAImpl):
         if attn_metadata is not None:
             if attn_metadata.attn_mask is not None:
                 return "attn_mask is set"
-            if any(t is not None for t in (attn_metadata.joint_query, attn_metadata.joint_key, attn_metadata.joint_value)):
+            if any(
+                t is not None for t in (attn_metadata.joint_query, attn_metadata.joint_key, attn_metadata.joint_value)
+            ):
                 return "joint tensors are set"
         if key.shape[2] == 0 or query.shape[2] % key.shape[2]:
             return "query heads are not a multiple of K/V heads"

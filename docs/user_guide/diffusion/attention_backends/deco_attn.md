@@ -47,8 +47,12 @@ The kernels use rank 32 and FP8 V (E4M3, V smoothed over 128 keys).
   (B200, GB300, Rubin) with FP8 PV. The `sm120` kernels are vendored too, but
   the backend only uses the FP8 PV format (`pv="fp8"`). The package needs
   `nvidia-cutlass-dsl` 4.8.x.
-- **GQA by expansion:** the kernels take equal head counts, so K and V are
-  expanded to the number of Q heads (`repeat_interleave`) before each call.
+- **Native GQA:** the `tcgen05` kernels take K and V with fewer heads than Q
+  (the Q head count must be a multiple of the K/V head count). K' and V stay
+  at the K/V head count. The preparation computes one compensation basis per
+  K/V group (the K/V head and its Q heads). Native GQA is validated on
+  SM100 (B200) only. The `sm120` kernels take equal head counts only. See
+  `deco_kernels/NOTICE.md` for the changes to the vendored code.
 - **Q padding:** the kernels take Q and K of one length. When `Sq < Skv`, Q is
   zero-padded at the front to `Skv` rows (text keys come first in Cosmos3, so
   the video queries are the last rows) and the last `Sq` rows of the output

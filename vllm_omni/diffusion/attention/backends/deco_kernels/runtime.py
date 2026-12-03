@@ -99,7 +99,7 @@ def pdl_enabled() -> bool:
 def num_sms(device: torch.device | str) -> int:
     """Return the SM count of a device ("cuda": the current device), cached per device index."""
     device = torch.device(device)
-    index = device.index if device.index is not None else torch.cuda.current_device()
+    index = device.index if device.index is not None else torch.accelerator.current_device_index()
     return _num_sms(index)
 
 

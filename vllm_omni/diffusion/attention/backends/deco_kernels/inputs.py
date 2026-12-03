@@ -44,7 +44,7 @@ def _indexed(device: torch.device | str) -> torch.device:
     """Return the device with its index ("cuda": the current CUDA device), so that cached tensors stay per device."""
     device = torch.device(device)
     if device.type == "cuda" and device.index is None:
-        return torch.device("cuda", torch.cuda.current_device())
+        return torch.device("cuda", torch.accelerator.current_device_index())
     return device
 
 

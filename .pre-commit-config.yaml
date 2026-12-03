@@ -49,7 +49,8 @@ repos:
         args: [--fix]
         files: (^docs/|^recipes/|(^|/)README\.md$|^CONTRIBUTING\.md$)
         # Agent skill docs and CLAUDE.md are not user-facing docs/READMEs.
-        exclude: (^|/)CLAUDE\.md$|^\.claude/|^\.cursor/
+        # The vendored DeCo kernels keep their upstream README.
+        exclude: (^|/)CLAUDE\.md$|^\.claude/|^\.cursor/|^vllm_omni/diffusion/attention/backends/deco_kernels/
 
   # Keep `local` last so `suggestion` stays the final hook. Autofix repos
   # (ruff, typos, markdownlint, trailing-whitespace, etc.) must run first;
@@ -141,7 +142,8 @@ repos:
       language: python
       types_or: [python, pyi, rust, proto, shell]
       files: \.(py|pyi|rs|proto|sh)$
-      exclude: ^vllm_omni/diffusion/models/sam3d_body/sam_licensed/
+      # Vendored third-party code keeps its upstream license headers.
+      exclude: ^vllm_omni/diffusion/(models/sam3d_body/sam_licensed|attention/backends/deco_kernels)/
 
     - id: check-forbidden-imports
       name: Check forbidden imports

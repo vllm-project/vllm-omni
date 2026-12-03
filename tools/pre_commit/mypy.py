@@ -34,6 +34,8 @@ SEPARATE_GROUPS = [
 EXCLUDE = [
     r"vllm_omni/model_executor/models/",
     r"vllm_omni/diffusion/models/",
+    # Vendored CuTe DSL kernels (NVIDIA/TensorRT-LLM PR #22614).
+    r"vllm_omni/diffusion/attention/backends/deco_kernels/",
 ]
 
 

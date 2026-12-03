@@ -239,6 +239,10 @@ exclude = [
     "vllm_omni.egg-info",
 ]
 
+[tool.ruff.format]
+# Vendored DeCo-Attention kernels keep the upstream formatting (see deco_kernels/NOTICE.md).
+exclude = ["vllm_omni/diffusion/attention/backends/deco_kernels/**"]
+
 [tool.ruff.lint]
 select = [
     "E",      # pycodestyle errors
@@ -278,6 +282,10 @@ ignore = [
 "vllm_omni/diffusion/models/kandinsky6/kandinsky6_transformer.py" = ["N803", "E741"]
 "vllm_omni/diffusion/models/kandinsky6/pipeline_kandinsky6.py" = ["N803"]
 "vllm_omni/diffusion/models/kandinsky6/modeling_kandinsky6_audio.py" = ["E501", "E741", "N803", "UP008"]
+# DeCo-Attention CuTe DSL kernels vendored from NVIDIA/TensorRT-LLM PR #22614
+# (see deco_kernels/NOTICE.md). Upstream style is kept so the package stays
+# diffable against upstream. TID251 and the other F rules still apply.
+"vllm_omni/diffusion/attention/backends/deco_kernels/**" = ["E402", "E501", "F841", "I001", "N803", "UP006", "UP031", "UP033", "UP035"]
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "librosa".msg = "The librosa module is banned, use vllm.multimodal helpers instead"
@@ -387,6 +395,10 @@ sigterm = true
 [tool.coverage.report]
 show_missing = true
 skip_covered = true
+
+[tool.typos.files]
+# Vendored DeCo-Attention kernels keep upstream CuTe names (tOt..., subtile).
+extend-exclude = ["vllm_omni/diffusion/attention/backends/deco_kernels/"]
 
 [tool.typos.default]
 extend-ignore-identifiers-re = [
