@@ -16,7 +16,7 @@ from vllm_omni.diffusion.models.flux3.flux3_transformer import _build_lora_weigh
 from vllm_omni.diffusion.models.flux3.lora import load_flux3_raw_lora
 from vllm_omni.lora.request import LoRARequest
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 _HIDDEN = 4
 _MLP = 6
