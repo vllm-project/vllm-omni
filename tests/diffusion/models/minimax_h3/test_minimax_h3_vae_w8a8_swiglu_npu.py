@@ -20,22 +20,26 @@ def test_byte_storage_residency_packs_real_nz_and_preserves_output():
     pytest.importorskip("mindiesd.layers._custom_ops")
     if not hasattr(torch.ops.mindiesd, "eagle_quant_batch_matmul_swiglu_vae"):
         pytest.skip("The paired MindIE-SD VAE operator is required")
+    original_format = torch.npu.config.allow_internal_format
     torch.npu.config.allow_internal_format = True
-    device = torch.device("npu", torch.npu.current_device())
-    module = _W8A8SwiGLU(nn.Linear(32, 64))
-    identity = id(module.weight)
-    stager = PinnedModuleStager(module, device)
-    with torch.inference_mode():
-        stager.load()
-        assert torch_npu.get_npu_format(module.weight) == 2
-        x = torch.randn(2, 3, 32, device=device, dtype=torch.float16)
-        expected = module(x).cpu()
-        assert torch_npu.get_npu_format(module.weight) == 29
-        stager.offload()
-        assert module.weight.device.type == "cpu"
-        stager.load()
-        actual = module(x).cpu()
-        assert torch_npu.get_npu_format(module.weight) == 29
-        assert id(module.weight) == identity
-        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
-        stager.offload()
+    try:
+        device = torch.device("npu", torch.npu.current_device())
+        module = _W8A8SwiGLU(nn.Linear(32, 64))
+        identity = id(module.weight)
+        stager = PinnedModuleStager(module, device)
+        with torch.inference_mode():
+            stager.load()
+            assert torch_npu.get_npu_format(module.weight) == 2
+            x = torch.randn(2, 3, 32, device=device, dtype=torch.float16)
+            expected = module(x).cpu()
+            assert torch_npu.get_npu_format(module.weight) == 29
+            stager.offload()
+            assert module.weight.device.type == "cpu"
+            stager.load()
+            actual = module(x).cpu()
+            assert torch_npu.get_npu_format(module.weight) == 29
+            assert id(module.weight) == identity
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+            stager.offload()
+    finally:
+        torch.npu.config.allow_internal_format = original_format

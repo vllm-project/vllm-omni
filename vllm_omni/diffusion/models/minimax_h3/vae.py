@@ -380,6 +380,8 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         use_w8a8_swiglu: bool = False,
     ) -> None:
         super().__init__()
+        if not isinstance(use_w8a8_swiglu, bool):
+            raise ValueError("video_vae_w8a8_swiglu must be a JSON boolean")
         self._device_target = device
         self.stack_decode_tiles = bool(stack_decode_tiles)
         self._pin_memory = pin_memory
