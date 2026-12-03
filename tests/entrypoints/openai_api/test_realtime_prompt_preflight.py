@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from fastapi import WebSocketDisconnect
 from openai.types import realtime as types
 from pydantic import ValidationError
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
@@ -84,6 +85,20 @@ class _FakeWebSocket:
 
     async def send_text(self, message: str) -> None:
         self.messages.append(message)
+
+
+class _ScriptedWebSocket(_FakeWebSocket):
+    def __init__(self, incoming: list[str]) -> None:
+        super().__init__()
+        self.incoming = list(incoming)
+
+    async def accept(self) -> None:
+        pass
+
+    async def receive_text(self) -> str:
+        if self.incoming:
+            return self.incoming.pop(0)
+        raise WebSocketDisconnect()
 
 
 def _make_connection(
@@ -1953,3 +1968,42 @@ def test_realtime_watermarking_rejects_non_booleans(watermarking: object) -> Non
                 }
             )
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("frame", "expected_message", "expected_param", "expected_event_id"),
+    [
+        ("{not-json", "Invalid JSON", None, None),
+        (json.dumps({"type": "unknown.event"}), "does not match any of the expected tags", None, None),
+        (json.dumps({"type": "session.update"}), "Field required", "session", None),
+        (
+            json.dumps(
+                {
+                    "type": "session.update",
+                    "event_id": "evt_invalid",
+                    "session": {"type": "realtime", "watermarking": None},
+                }
+            ),
+            "Input should be a valid boolean",
+            "session.realtime.watermarking",
+            "evt_invalid",
+        ),
+    ],
+)
+async def test_realtime_invalid_event_returns_pydantic_detail(
+    frame: str,
+    expected_message: str,
+    expected_param: str | None,
+    expected_event_id: str | None,
+) -> None:
+    websocket = _ScriptedWebSocket([frame])
+    connection, _ = _make_connection(websocket=websocket)
+
+    await connection.handle_connection()
+
+    error = next(event for event in _websocket_events(websocket) if event["type"] == "error")
+    assert error["error"]["code"] == "invalid_event"
+    assert expected_message in error["error"]["message"]
+    assert error["error"].get("param") == expected_param
+    assert error["error"].get("event_id") == expected_event_id

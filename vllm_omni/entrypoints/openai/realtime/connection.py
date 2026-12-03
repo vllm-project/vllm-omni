@@ -10,7 +10,7 @@ import json
 import warnings
 import wave
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, get_args
 
 import numpy as np
 import pybase64 as base64
@@ -33,7 +33,7 @@ from openai.types.realtime.realtime_response_create_mcp_tool import RealtimeResp
 from openai.types.realtime.realtime_tools_config_union import Mcp
 from openai.types.responses.tool_choice_mcp import ToolChoiceMcp
 from opentelemetry import context, trace
-from pydantic import StrictBool, TypeAdapter, ValidatorFunctionWrapHandler, WrapValidator
+from pydantic import Field, StrictBool, TypeAdapter, ValidationError, ValidatorFunctionWrapHandler, WrapValidator
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
@@ -84,7 +84,10 @@ class _RealtimeSessionCreateRequest(types.RealtimeSessionCreateRequest):
 
 
 class _SessionUpdateEvent(types.SessionUpdateEvent):
-    session: _RealtimeSessionCreateRequest | types.RealtimeTranscriptionSessionCreateRequest
+    session: Annotated[
+        _RealtimeSessionCreateRequest | types.RealtimeTranscriptionSessionCreateRequest,
+        Field(discriminator="type"),
+    ]
 
 
 _SESSION_UPDATE_ADAPTER: TypeAdapter[_SessionUpdateEvent] = TypeAdapter(_SessionUpdateEvent)
@@ -98,12 +101,28 @@ def _route_client_event(value: Any, handler: ValidatorFunctionWrapHandler) -> An
 
 
 _CLIENT_EVENT_ADAPTER: TypeAdapter[types.RealtimeClientEvent] = TypeAdapter(
-    Annotated[types.RealtimeClientEvent, WrapValidator(_route_client_event)]
+    Annotated[
+        get_args(types.RealtimeClientEvent)[0],
+        Field(discriminator="type"),
+        WrapValidator(_route_client_event),
+    ]
 )
 
 
 def _parse_client_event(text: str) -> types.RealtimeClientEvent:
     return _CLIENT_EVENT_ADAPTER.validate_json(text, extra="ignore")
+
+
+def _client_event_id(text: str) -> str | None:
+    """Recover a client event id from a frame that failed validation."""
+    try:
+        raw = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    event_id = raw.get("event_id")
+    return event_id if isinstance(event_id, str) else None
 
 
 _MCP_UNSUPPORTED_MESSAGE = "Remote MCP tools are not supported"
@@ -267,10 +286,20 @@ class OpenAIFullDuplexConnection:
                     # from the raw JSON before validating the rest.
                     text = self._absorb_transcription_session(text)
                     event = _parse_client_event(text)
+                except ValidationError as exc:
+                    error = exc.errors(include_url=False)[0]
+                    await self._send_error(
+                        error["msg"],
+                        "invalid_event",
+                        event_id=_client_event_id(text),
+                        param=".".join(map(str, error["loc"])) or None,
+                    )
+                    continue
                 except Exception:
                     await self._send_error(
                         "Invalid or unrecognized client event",
                         "invalid_event",
+                        event_id=_client_event_id(text),
                     )
                     continue
                 await self._dispatch_event(event)
