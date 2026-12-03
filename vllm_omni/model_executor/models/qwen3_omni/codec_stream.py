@@ -205,8 +205,15 @@ class CodecStream:
                 # observes the unused suffix of a terminal row before its cut.
                 for i, (row, _, _, left, frames) in enumerate(batch):
                     replay.codes[i, :, :frames].copy_(codes[row, :, left : left + frames])
-                replay.slots.copy_(torch.tensor([b[1] for b in batch], device="cpu"), non_blocking=True)
-                replay.starts.copy_(torch.tensor([b[2] for b in batch], device="cpu"), non_blocking=True)
+                # Pinned staging lets the queued copies outlive these locals.
+                replay.slots.copy_(
+                    torch.tensor([b[1] for b in batch], device="cpu", pin_memory=replay.slots.is_cuda),
+                    non_blocking=True,
+                )
+                replay.starts.copy_(
+                    torch.tensor([b[2] for b in batch], device="cpu", pin_memory=replay.starts.is_cuda),
+                    non_blocking=True,
+                )
                 replay.graph.replay()
                 # Preserve outputs across replays of the same shared graph pool.
                 waves = replay.output.clone()

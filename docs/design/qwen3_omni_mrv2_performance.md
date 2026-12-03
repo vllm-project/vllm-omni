@@ -43,8 +43,12 @@ vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
   --deploy-config vllm_omni/deploy/qwen3_omni_moe_mrv2_throughput.yaml
 ```
 
-Code2Wav retains transformer and convolution history in 32 request-owned slots;
-slot exhaustion or a sequence gap uses the existing decoder. The projection
+Code2Wav retains transformer and convolution history in 32 request-owned slots.
+A request that misses slot admission uses the windowed decoder throughout
+its stream. A sequence gap also switches the request to that decoder, which
+reconstructs history from the transmitted left-context frames. Deployments
+that enable `codec_chunk_ramp` use the windowed decoder from the first chunk.
+The projection
 cache accepts only explicitly tagged static text embeddings and is disabled
 for LoRA and resumable requests. The retained projection storage is capped at
 300 MiB per Talker worker by default. Set

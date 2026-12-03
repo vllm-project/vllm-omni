@@ -81,6 +81,35 @@ def test_projection_cache_follows_merged_rows_across_requests(capacity):
     assert model._queued_text_ids({"decode": rows, "decode_text_ids": [8]}) == [None] * 3
 
 
+@pytest.mark.parametrize("ramp", [None, [4, 6, 10]], ids=["fixed", "ramp"])
+def test_code2wav_state_slots_require_fixed_chunk_sizes(monkeypatch, ramp):
+    monkeypatch.setattr(model_module, "init_vllm_registered_model", lambda **_: nn.Identity())
+    monkeypatch.setattr(model_module.current_omni_platform, "is_cuda", lambda: True)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            model_stage="code2wav",
+            hf_config=Qwen3OmniMoeConfig(),
+            multimodal_config=SimpleNamespace(),
+            async_chunk=True,
+            enforce_eager=False,
+            stage_connector_config={
+                "extra": {
+                    "codec_state_slots": 1,
+                    "initial_codec_chunk_frames": 4,
+                    "codec_chunk_frames": 10,
+                    "codec_chunk_ramp": ramp,
+                },
+            },
+        ),
+        with_hf_config=lambda *args, **kwargs: None,
+    )
+
+    model = Qwen3OmniMoeForConditionalGeneration(vllm_config=config)
+
+    assert hasattr(model, "codec_stream") is (ramp is None)
+    assert model._get_codec_ramp_windows() == ([4, 10, 20] if ramp else [])
+
+
 def _mtp_state() -> MTPState:
     owner = object.__new__(OmniModelState)
     owner.model = _talker()

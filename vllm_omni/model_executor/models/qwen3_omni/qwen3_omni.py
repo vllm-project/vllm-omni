@@ -487,7 +487,9 @@ class Qwen3OmniMoeForConditionalGeneration(
             slots = extra.get("codec_state_slots", 0)
             if type(slots) is not int or slots < 0:
                 raise ValueError("codec_state_slots must be a nonnegative integer")
-            if slots:
+            # Incremental graphs carry state across fixed-width chunks. A
+            # ramp stays on the windowed decoder for the entire request.
+            if slots and parse_chunk_ramp(dict(extra)) is None:
                 if (
                     not current_omni_platform.is_cuda()
                     or not vllm_config.model_config.async_chunk
