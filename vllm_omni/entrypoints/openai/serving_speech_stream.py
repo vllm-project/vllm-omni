@@ -301,22 +301,16 @@ class OmniStreamingSpeechHandler:
                             return  # Error already sent, connection closing
                         continue  # Keep serving with the previous config
                     else:
-                        logger.info("Streaming speech session configured: ")
+                        base_message = "Streaming speech session configured: "
                         if self._speech_service.request_logger is not None:
-                            logger.debug("Debug mode entered")
-                            max_log_len = self._speech_service.request_logger.max_log_len
                             debug_message = new_config.debug()
-                            if max_log_len is not None and len(debug_message) > max_log_len:
-                                index = 0
-                                while index < len(debug_message):
-                                    end = min(index + max_log_len, len(debug_message))
-                                    msg = debug_message[index:end]
-                                    logger.debug(msg)
-                                    index = end
-                            else:
-                                logger.debug(debug_message)
+                            base_len = len(base_message)
+                            raw_max = self._speech_service.request_logger.max_log_len
+                            cap = raw_max if isinstance(raw_max, int) else 200
+                            msg = debug_message[: max(cap - base_len, 0)]
+                            logger.debug(base_message + msg)
                         else:
-                            logger.info(new_config)
+                            logger.info(base_message + str(new_config))
 
                     config = new_config
                     splitter = SpeechTextSplitter(config.split_granularity)

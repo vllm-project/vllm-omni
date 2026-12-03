@@ -4,6 +4,7 @@
 import asyncio
 import base64
 import json
+import logging
 import math
 import threading
 import time
@@ -57,6 +58,7 @@ def _build_test_app(
     idle_timeout=30.0,
     config_timeout=10.0,
     commitment_supported=False,
+    request_logger: RequestLogger | None = None,
     mocker: MockerFixture | None = None,
 ):
     if speech_service is None:
@@ -93,7 +95,7 @@ def _build_test_app(
         adapter.text_commitment = Qwen3TTSAdapter.text_commitment
         speech_service._get_tts_adapter.return_value = adapter
 
-    speech_service.request_logger = RequestLogger(max_log_len=None)
+    speech_service.request_logger = request_logger
 
     handler = OmniStreamingSpeechHandler(
         speech_service=speech_service,
@@ -2080,6 +2082,93 @@ class TestStreamingSpeechWebSocket:
                 assert session_done == {"type": "session.done", "utterance_index": 0, "total_sentences": 1}
 
         assert speech_service._generate_audio_bytes.await_count == 1
+
+
+class TestSessionConfigLogging:
+    def test_info_logging_without_request_logger_shows_safe_fields_only(self, mocker: MockerFixture, caplog):
+        app, speech_service = _build_test_app(mocker=mocker)
+
+        with caplog.at_level("INFO", logger="vllm_omni.entrypoints.openai.serving_speech_stream"):
+            with TestClient(app) as client:
+                with client.websocket_connect("/v1/audio/speech/stream") as ws:
+                    ws.send_json(
+                        {
+                            "type": "session.config",
+                            "voice": "vivian",
+                            "instructions": "Be happy and energetic",
+                            "speed": 1.0,
+                            "watermarking": True,
+                        }
+                    )
+                    ws.send_json({"type": "session.close"})
+
+        assert "Streaming speech session configured:" in caplog.text
+        # Assert safe fields present in the logs
+        assert "model" in caplog.text
+        assert "speed" in caplog.text
+        # Assert sensitive fields are not in the logs
+        assert "voice" not in caplog.text
+        assert "instructions" not in caplog.text
+        assert "watermarking" not in caplog.text
+
+    def test_debug_logging_with_request_logger_shows_all_fields_with_truncation(
+        self, mocker: MockerFixture, monkeypatch, caplog
+    ):
+        monkeypatch.setenv("VLLM_LOGGING_LEVEL", "DEBUG")
+        logging.getLogger("vllm_omni.entrypoints.openai.serving_speech_stream").setLevel(logging.DEBUG)
+        logging.getLogger("vllm").setLevel(logging.DEBUG)
+        app, _ = _build_test_app(mocker=mocker, request_logger=RequestLogger(max_log_len=1000))
+
+        long_instructions = "A" * 150  # Over 100 chars to trigger truncation
+        long_ref_text = "B" * 150
+
+        with caplog.at_level(logging.DEBUG, logger="vllm_omni.entrypoints.openai.serving_speech_stream"):
+            with TestClient(app) as client:
+                with client.websocket_connect("/v1/audio/speech/stream") as ws:
+                    ws.send_json(
+                        {
+                            "type": "session.config",
+                            "voice": "vivian",
+                            "instructions": long_instructions,
+                            "ref_text": long_ref_text,
+                            "speaker_embedding": [0.1, 0.2, 0.3],
+                            "speed": 1.0,
+                        }
+                    )
+                    ws.send_json({"type": "session.close"})
+
+        assert "voice" in caplog.text
+        assert "sample_rate" in caplog.text
+        assert "speed" in caplog.text
+        assert "speaker_embedding" in caplog.text
+        # Long text fields should be truncated to 100 chars
+        assert "A" * 100 + "..." in caplog.text  # instructions truncated
+        assert "B" * 100 + "..." in caplog.text  # ref_text truncated
+
+    @pytest.mark.parametrize(("max_log_len"), [0, 50])
+    def test_debug_logging_respects_max_log_len(self, mocker: MockerFixture, monkeypatch, caplog, max_log_len):
+        monkeypatch.setenv("VLLM_LOGGING_LEVEL", "DEBUG")
+        logging.getLogger("vllm_omni.entrypoints.openai.serving_speech_stream").setLevel(logging.DEBUG)
+        logging.getLogger("vllm").setLevel(logging.DEBUG)
+        app, _ = _build_test_app(mocker=mocker, request_logger=RequestLogger(max_log_len=max_log_len))
+
+        base_message = "Streaming speech session configured: "
+
+        with caplog.at_level(logging.DEBUG, logger="vllm_omni.entrypoints.openai.serving_speech_stream"):
+            with TestClient(app) as client:
+                with client.websocket_connect("/v1/audio/speech/stream") as ws:
+                    ws.send_json(
+                        {
+                            "type": "session.config",
+                            "voice": "vivian",
+                            "speed": 1.0,
+                            "watermarking": True,
+                        }
+                    )
+
+                    message = caplog.record_tuples[0][2]
+                    assert message.startswith(base_message)
+                    assert len(message) == max(max_log_len, len(base_message))
 
 
 class TestWebSocketSentenceSplitting:
