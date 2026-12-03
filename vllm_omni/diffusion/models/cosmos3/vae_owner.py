@@ -110,28 +110,44 @@ class OwnerScheduler:
                 self.rank, distributed, len(order), len(mine),
                 {t.key: (owners[t.key] if owners else self.rank) for t in order},
             )
-        results = {}
+        results: dict[str, torch.Tensor] = {}
         failures: list[tuple[str, Exception]] = []
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cosmos3_vae_prepare") as pool:
             prepared = _prefetched(pool, mine)
+            local: dict[str, torch.Tensor] = {}
+            # Run every locally-owned task first. The old loop interleaved a
+            # broadcast after each task, so a rank that did not own the current
+            # task blocked until it finished (e.g. the single LiDAR encode on
+            # one rank while the other rank idled). Nothing is exchanged until
+            # all local work is done.
+            for task in mine:
+                run = partial(_run_prepared, task, next(prepared))
+                _t0 = time.perf_counter()
+                local[task.key] = self._run_owned(task, run, failures) if distributed else _checked(task, run())
+                if _VAE_TRACE:
+                    logger.info(
+                        "VAE task %-14s owner=%d rank=%d %.2f s",
+                        task.key,
+                        self.rank if owners is None else owners[task.key],
+                        self.rank,
+                        time.perf_counter() - _t0,
+                    )
+            if not distributed:
+                return local
+            # Every rank has finished its local work, so these broadcasts are
+            # pure data movement instead of waiting for a remote owner.
             for task in order:
-                owner = self.rank if owners is None else owners[task.key]
-                if owner == self.rank:
-                    run = partial(_run_prepared, task, next(prepared))
-                    _t0 = time.perf_counter()
-                    value = self._run_owned(task, run, failures) if distributed else _checked(task, run())
-                    if _VAE_TRACE:
-                        logger.info("VAE task %-14s owner=%d rank=%d %.2f s",
-                                    task.key, owner, self.rank, time.perf_counter() - _t0)
-                else:
-                    value = torch.empty(task.shape, dtype=task.dtype, device=self.device)
-                if distributed:
-                    value = value.contiguous()
-                    self._broadcast(value, owner)
+                owner = owners[task.key]
+                value = (
+                    local[task.key]
+                    if owner == self.rank
+                    else torch.empty(task.shape, dtype=task.dtype, device=self.device)
+                )
+                value = value.contiguous()
+                self._broadcast(value, owner)
                 results[task.key] = value
-        if distributed:
-            _stream_module(self.device).current_stream(self.device).wait_stream(self.stream)
-            self._raise_if_failed(failures)
+        _stream_module(self.device).current_stream(self.device).wait_stream(self.stream)
+        self._raise_if_failed(failures)
         return results
 
     def run_to_output(self, tasks: Sequence[VaeTask], outputs: Mapping[str, torch.Tensor] | None) -> None:
