@@ -120,9 +120,12 @@ def _gather_clip_results(
     header = [tuple(layouts)]
     host_group = _matching_host_group(group, cpu_group or _encode_tile_cpu_group.get())
     dist.broadcast_object_list(header, group=host_group, src=dist.get_global_rank(host_group, 0))
+    expected_count = len(range(dist.get_rank(group), tile_count * clip_count, dist.get_world_size(group)))
     valid = torch.tensor(
         [
-            all(
+            len(moments) == expected_count
+            and len(cls_tokens) == (expected_count if header[0][1] is not None else 0)
+            and all(
                 not values or (values[0].shape, values[0].dtype) == layout
                 for values, layout in zip((moments, cls_tokens), header[0])
             )
@@ -132,7 +135,7 @@ def _gather_clip_results(
     )
     dist.all_reduce(valid, op=dist.ReduceOp.MIN, group=host_group)
     if not bool(valid.item()):
-        raise ValueError("MiniMax H3 encoder tile ranks returned different per-task tensor layouts")
+        raise ValueError("MiniMax H3 encoder tile ranks returned different per-task tensor layouts or counts")
     moment_layout, cls_layout = header[0]
     return (
         _gather_clip_tiles(moments, moment_layout, tile_count, clip_count, group, device),
