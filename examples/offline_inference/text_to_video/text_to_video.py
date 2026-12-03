@@ -472,14 +472,14 @@ def parse_args() -> argparse.Namespace:
         type=str,
         nargs="+",
         default=None,
-        help="Path to LoRA adapter folder (PEFT format) or concrete LoRA checkpoint files. Loaded at initialization and used for generation."
+        help="Path to a LoRA adapter directory or checkpoint files. Loaded at initialization and used for generation. "
         "Note: for Wan2.2 MoE models, two checkpoints positionally mapped to high-noise and low-noise modules.",
     )
     parser.add_argument(
         "--lora-scale",
         type=float,
-        default=1.0,
-        help="Scale factor for LoRA weights (default: 1.0).",
+        default=None,
+        help="Scale for LoRA weights. Defaults to the deployment's setting for distill and 1.0 for PEFT.",
     )
     parser.add_argument(
         "--lora-backend",
@@ -613,6 +613,8 @@ def main():
             lora_path = lora_path[0]
         omni_kwargs["lora_path"] = lora_path
         omni_kwargs["lora_backend"] = args.lora_backend
+        if args.lora_backend == "distill" and args.lora_scale is not None:
+            omni_kwargs["lora_scale"] = args.lora_scale
     if args.use_hsdp:
         omni_kwargs["use_hsdp"] = args.use_hsdp
         omni_kwargs["hsdp_shard_size"] = args.hsdp_shard_size
@@ -671,7 +673,7 @@ def main():
     extra_args = {}
     if lora_request:
         extra_args["lora_request"] = lora_request
-        extra_args["lora_scale"] = args.lora_scale
+        extra_args["lora_scale"] = args.lora_scale if args.lora_scale is not None else 1.0
 
     sampling_kwargs = dict(
         height=args.height,

@@ -71,6 +71,43 @@ def test_quantization_cli_options_are_mutually_exclusive(monkeypatch):
     assert exc.value.code == 2
 
 
+@pytest.mark.parametrize("scale", [None, "0"], ids=["use-deployment-scale", "explicit-zero"])
+def test_distill_lora_cli_forwards_only_explicit_startup_scale(monkeypatch, mocker, scale):
+    mod = _load_text_to_video()
+
+    class StopBeforeModelLoadError(Exception):
+        pass
+
+    omni = mocker.patch.object(mod, "Omni", side_effect=StopBeforeModelLoadError)
+    monkeypatch.setattr(mod, "current_omni_platform", SimpleNamespace(device_type="cpu"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "text_to_video.py",
+            "--model",
+            "tencent/Hy-Nomas-Diffusers",
+            "--model-class-name",
+            "HyNomasPipeline",
+            "--lora-backend",
+            "distill",
+            "--lora-path",
+            "/path/to/cinematic",
+            *(["--lora-scale", scale] if scale is not None else []),
+        ],
+    )
+
+    with pytest.raises(StopBeforeModelLoadError):
+        mod.main()
+
+    assert omni.call_args.kwargs["lora_path"] == "/path/to/cinematic"
+    assert omni.call_args.kwargs["lora_backend"] == "distill"
+    if scale is None:
+        assert "lora_scale" not in omni.call_args.kwargs
+    else:
+        assert omni.call_args.kwargs["lora_scale"] == 0.0
+
+
 @pytest.mark.parametrize(
     ("negative_prompt", "expected_negative_prompt"),
     [(None, None), ("", ""), ("blurry", "blurry")],
