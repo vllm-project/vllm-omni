@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_hunyuan import (
     DistributedAutoencoderKLHunyuan,
 )
@@ -118,7 +119,7 @@ def _oracle_run(tasks: list[TileTask], *, decode_fn, batch_size: int, device: to
 
 
 @pytest.mark.core_model
-@pytest.mark.cuda
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("batch_size", [1, 2, 4])
 def test_hunyuan_eager_runner_matches_native_tiles_and_merge(batch_size: int):
     if not torch.cuda.is_available():
