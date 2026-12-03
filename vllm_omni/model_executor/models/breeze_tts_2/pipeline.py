@@ -23,6 +23,9 @@ BREEZE_TTS_2_PIPELINE = PipelineConfig(
             async_chunk_process_next_stage_input_func=(
                 "vllm_omni.model_executor.stage_input_processors.breeze_tts_2.talker2code2wav_async_chunk"
             ),
+            # INFERENG-12000: kept literal — 2051 is the audio vocab-size
+            # boundary (audio_vocab_size), not an eos; the config's
+            # eos_token_id (1) is unrelated and ignore_eos is set.
             sampling_constraints={"detokenize": False, "stop_token_ids": [2051], "ignore_eos": True, "min_tokens": 0},
         ),
         StagePipelineConfig(

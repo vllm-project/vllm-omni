@@ -967,10 +967,11 @@ def stage_config_path_for_run_level(stage_config_path: str | None, run_level: st
 
 def _synthetic_finalize_config(model_type: str):
     """Checkpoint stand-in for a pipeline whose definition carries LazyCfgValue
-    markers. Each entry emulates the family's reference checkpoint
-    (fish_qwen3_omni -> fishaudio/s2-pro, fish_omni -> fishaudio/drama-3) so
-    finalized values match what production sees for those models. Extend when
-    converting further pipelines (INFERENG-12000).
+    markers. Each entry emulates the family's reference checkpoint (e.g.
+    fish_qwen3_omni -> fishaudio/s2-pro, fish_omni -> fishaudio/drama-3,
+    higgs_audio_v2 -> bosonai/higgs-audio-v2-generation-3B-base) so finalized
+    values match what production sees for those models. Extend when converting
+    further pipelines (INFERENG-12000).
     """
     if model_type == "fish_qwen3_omni":
         from vllm_omni.model_executor.models.fish_speech.configuration_fish_speech import (
@@ -982,6 +983,18 @@ def _synthetic_finalize_config(model_type: str):
         from vllm_omni.model_executor.models.fish_omni.configuration_fish_omni import FishOmniConfig
 
         return FishOmniConfig()
+    if model_type == "higgs_audio_v2":
+        from vllm_omni.model_executor.models.higgs_audio_v2.configuration_higgs_audio_v2 import (
+            HiggsAudioV2Config,
+        )
+
+        return HiggsAudioV2Config()
+    if model_type == "arktts":
+        from vllm_omni.model_executor.models.audio8_tts.configuration_audio8_tts import (
+            Audio8TTSConfig,
+        )
+
+        return Audio8TTSConfig()
     return None
 
 

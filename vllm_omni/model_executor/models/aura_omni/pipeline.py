@@ -76,6 +76,8 @@ AURA_OMNI_PIPELINE = PipelineConfig(
             recompute_preemption="fail",
             sampling_constraints={
                 "detokenize": False,
+                # INFERENG-12000: kept literal — 2150 is the Qwen audio-BPE
+                # end-of-speech id; no config field declares it.
                 "stop_token_ids": [2150],
             },
         ),

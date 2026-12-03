@@ -70,6 +70,8 @@ QWEN3_OMNI_PIPELINE = PipelineConfig(
             supports_duplex_mrv2=True,
             sampling_constraints={
                 "detokenize": False,
+                # INFERENG-12000: kept literal — 2150 is the Qwen audio-BPE
+                # end-of-speech id; no config field declares it.
                 "stop_token_ids": [2150],
             },
             requires_full_payload_input=True,
