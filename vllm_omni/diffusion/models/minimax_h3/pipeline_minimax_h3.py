@@ -1834,9 +1834,11 @@ class MiniMaxH3Pipeline(
                 if encode_audio:
                     self.audio_vae = audio_factory(encode_only=True, decode_only=False, pin_memory=False)
             else:
-                # Reuse full native loading, including the unused video encoder.
-                self.video_vae = video_factory(decode_only=False, pin_memory=False, meta_load=True)
-                self.audio_vae = audio_factory(decode_only=False, pin_memory=False)
+                # The decode stage never runs the video encoder, so load the
+                # decoder-only branch and keep the unused encoder tensors out of
+                # the VAE and its host stager.
+                self.video_vae = video_factory(decode_only=True, pin_memory=False, meta_load=True)
+                self.audio_vae = audio_factory(decode_only=True, pin_memory=False)
             self.vae = self.video_vae
             yield
         finally:

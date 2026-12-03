@@ -229,3 +229,27 @@ def test_file_backed_cold_start_keeps_the_full_partition(monkeypatch):
         file_backed=True,
     )
     assert calls == [list(pipeline_module.MINIMAX_H3_TASK_DOWNLOAD_PATTERNS["fl2va"])]
+
+
+@pytest.mark.cpu
+def test_file_backed_decode_stage_builds_decoder_only_vaes():
+    """The decode stage must not materialize the unused video encoder."""
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    seen = {}
+
+    def video_factory(**kwargs):
+        seen["video"] = kwargs
+        return object()
+
+    def audio_factory(**kwargs):
+        seen["audio"] = kwargs
+        return object()
+
+    pipeline._file_backed_vae_factories = (video_factory, audio_factory)
+    pipeline._release_stage_cache = lambda: None
+    with pipeline._file_backed_vaes():
+        pass
+    assert seen["video"]["decode_only"] is True
+    assert seen["audio"]["decode_only"] is True
