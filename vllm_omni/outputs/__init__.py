@@ -234,7 +234,6 @@ class OmniRequestOutput(RequestOutput):
     error_status_code: int | None = None
     error_type: str | None = None
 
-    # Peak allocated device memory in MiB, sampled alongside peak_memory_mb.
     peak_memory_allocated_mb: float = 0.0
 
     def _copy_content_from(self, source: object) -> None:
