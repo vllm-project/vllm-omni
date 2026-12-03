@@ -1970,13 +1970,13 @@ class OmniDiffusionConfig:
                 )
             else:
                 cfg = get_hf_file_to_dict("config.json", self.model, revision=self.revision)
+                native_model_class = resolve_native_diffusion_model_class(self.model)
+                if native_model_class is not None:
+                    self.model_class_name = native_model_class
+                    self.set_tf_model_config(TransformerConfig())
+                    self.update_multimodal_support()
+                    return
                 if cfg is None:
-                    native_model_class = resolve_native_diffusion_model_class(self.model)
-                    if native_model_class is not None:
-                        self.model_class_name = native_model_class
-                        self.set_tf_model_config(TransformerConfig())
-                        self.update_multimodal_support()
-                        return
                     # Lance ships its top-level config.json one directory above
                     # the per-checkpoint subfolders (``Lance_3B/`` or
                     # ``Lance_3B_Video/``).  Try to recover that case before

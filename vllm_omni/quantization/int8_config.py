@@ -18,6 +18,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     init_int8_linear_kernel,
 )
+from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import (
     LinearBase,
     LinearMethodBase,
@@ -174,10 +175,13 @@ class DiffusionInt8Config(QuantizationConfig):
         is_checkpoint_int8_serialized: bool = False,
         activation_scheme: str = "dynamic",
         ignored_layers: list[str] | None = None,
+        *,
+        quantize_experts: bool = False,
     ) -> None:
         super().__init__()
 
         self.is_checkpoint_int8_serialized = is_checkpoint_int8_serialized
+        self.quantize_experts = quantize_experts
 
         if activation_scheme not in ACTIVATION_SCHEMES:
             raise ValueError(f"Unsupported activation scheme {activation_scheme}")
@@ -248,6 +252,15 @@ class DiffusionInt8Config(QuantizationConfig):
                 else:
                     raise NotImplementedError("The current platform is not supported int8 offline quant.")
                 return offline_method
+        if (
+            self.quantize_experts
+            and isinstance(layer, RoutedExperts)
+            and current_omni_platform.is_npu()
+            and not self.is_checkpoint_int8_serialized
+        ):
+            from vllm_omni.platforms.npu.layers.moe.online_moe import AscendOnlineMoEMethod
+
+            return AscendOnlineMoEMethod("int8", layer.moe_config)
         return None
 
 
