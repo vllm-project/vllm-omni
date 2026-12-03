@@ -1,0 +1,241 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""CPU contracts for shared workloads and explicit backend adaptations."""
+
+import copy
+import hashlib
+import json
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+from tests.dfx.perf.scripts import resolve_comparison_config as resolver
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+ADAPTER = Path("tests/dfx/perf/adapters/qwen3_omni_seed_tts_replica2.json")
+
+
+@pytest.fixture
+def recipe(tmp_path):
+    adapter = json.loads((resolver.ROOT / ADAPTER).read_text())
+    files = [
+        ADAPTER,
+        Path(adapter["source"]["file"]),
+        Path(adapter["source_deploy"]["file"]),
+        Path(adapter["server_params"]["serve_args"]["config"]),
+    ]
+    for path in files:
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(resolver.ROOT / path, tmp_path / path)
+    return tmp_path, adapter
+
+
+def source_case(root, adapter):
+    path = root / adapter["source"]["file"]
+    configs = json.loads(path.read_text())
+    case = next(case for case in configs if case["test_name"] == adapter["source"]["test_name"])
+    params = next(
+        params for params in case["benchmark_params"] if params["name"] == adapter["source"]["benchmark_name"]
+    )
+    return path, configs, case, params
+
+
+def resolve(recipe):
+    root, _ = recipe
+    return resolver.resolve_comparison_config(ADAPTER, repo_root=root)[0]
+
+
+def test_shared_workload_updates_propagate_without_editing_adapter(recipe):
+    root, adapter = recipe
+    path, configs, _, params = source_case(root, adapter)
+    before_adapter = (root / ADAPTER).read_bytes()
+    params.update(
+        num_prompts=[7], max_concurrency=[3], num_warmups=2, seed_tts_system_prompt="Read this exact text.", seed=11
+    )
+    params["dataset_source"]["revision"] = "a" * 40
+    params["extra_body"]["modalities"] = ["audio"]
+    params["baseline_confirmation"] = {"attempts": 3}
+    path.write_text(json.dumps(configs))
+    source_bytes = path.read_bytes()
+    result = resolve(recipe)
+    workload = result["benchmark_params"][0]
+    for field in ("num_prompts", "max_concurrency", "num_warmups", "seed_tts_system_prompt", "seed", "dataset_source"):
+        assert workload[field] == params[field]
+    assert workload["result_validation"] == params["result_validation"]
+    assert "baseline" not in workload and "baseline_confirmation" not in workload
+    assert workload["result_metadata"]["comparison_status"] == "candidate"
+    assert "model_runner" not in workload["result_metadata"]
+    assert workload["extra_body"]["modalities"] == workload["result_metadata"]["modalities"] == ["audio"]
+    assert result["mark"][0]["hardware_marks"]["res"] == {"cuda": "H100"}
+    assert result["server_params"]["model"] == adapter["source"]["model"]
+    assert path.read_bytes() == source_bytes
+    assert (root / ADAPTER).read_bytes() == before_adapter
+
+
+@pytest.mark.parametrize("mutation", ["missing", "duplicate_case", "duplicate_workload", "disabled"])
+def test_selector_must_be_unique_and_enabled(recipe, mutation):
+    root, adapter = recipe
+    path, configs, case, params = source_case(root, adapter)
+    if mutation == "missing":
+        params["name"] = "renamed"
+    elif mutation == "duplicate_case":
+        configs.append(copy.deepcopy(case))
+    elif mutation == "duplicate_workload":
+        case["benchmark_params"].append(copy.deepcopy(params))
+    else:
+        params["enabled"] = False
+    path.write_text(json.dumps(configs))
+    with pytest.raises(ValueError, match="Expected one|disabled"):
+        resolve(recipe)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "audio",
+        "seed",
+        "talker_top_p",
+        "voice",
+        "speaker",
+        "stage_sampling_params",
+        "tts_local_seed",
+        "ref_audio",
+        "ref_text",
+    ],
+)
+def test_source_request_semantics_cannot_be_silently_overridden(recipe, field):
+    root, adapter = recipe
+    path, configs, _, params = source_case(root, adapter)
+    params["extra_body"][field] = "new-source-value"
+    path.write_text(json.dumps(configs))
+    with pytest.raises(ValueError, match="Source (now supplies|supplies)"):
+        resolve(recipe)
+
+
+@pytest.mark.parametrize(
+    "field", ["model", "endpoint", "hardware", "cache_override", "stage_update", "duplicate_deploy"]
+)
+def test_source_contract_changes_require_review(recipe, field):
+    root, adapter = recipe
+    path, configs, case, params = source_case(root, adapter)
+    if field == "model":
+        case["server_params"]["model"] = "different/model"
+    elif field == "endpoint":
+        params["endpoint"] = "/v1/audio/speech"
+    elif field == "hardware":
+        case["mark"][0]["hardware_marks"]["num_cards"] = 4
+    elif field == "cache_override":
+        params["omni_isolate_prefix_cache"] = False
+    elif field == "stage_update":
+        case["server_params"]["update"]["stages"]["1"]["default_sampling_params"] = {"temperature": 0.3}
+    else:
+        case["server_params"]["extra_cli_args"].extend(["--deploy-config", "another-deploy.yaml"])
+    path.write_text(json.dumps(configs))
+    with pytest.raises(ValueError, match="review|reviewed"):
+        resolve(recipe)
+
+
+def test_sampling_comes_from_effective_cuda_stage1_not_stage2(recipe):
+    root, adapter = recipe
+    path = root / adapter["source_deploy"]["file"]
+    deploy = yaml.safe_load(path.read_text())
+    deploy["stages"][1]["default_sampling_params"].update(seed=17, temperature=0.7, top_p=0.93)
+    deploy["stages"][2]["default_sampling_params"]["top_p"] = 0.2
+    deploy["platforms"]["cuda"]["stages"].append({"stage_id": 1, "default_sampling_params": {"temperature": 0.6}})
+    path.write_text(yaml.safe_dump(deploy))
+    extra = resolve(recipe)["benchmark_params"][0]["extra_body"]
+    assert (extra["seed"], extra["talker_temperature"], extra["talker_top_p"]) == (17, 0.6, 0.93)
+    assert "voice" not in extra["audio"]
+
+
+def test_cuda_cache_override_has_runtime_precedence_over_source_update(recipe):
+    root, adapter = recipe
+    path = root / adapter["source_deploy"]["file"]
+    deploy = yaml.safe_load(path.read_text())
+    deploy["platforms"]["cuda"]["stages"][0]["enable_prefix_caching"] = False
+    path.write_text(yaml.safe_dump(deploy))
+    with pytest.raises(ValueError, match="Source deployment changed"):
+        resolve(recipe)
+
+
+@pytest.mark.parametrize("field", ["replicas", "cache", "placement", "chunk", "model"])
+def test_target_changes_cannot_retain_stale_candidate_metadata(recipe, field):
+    root, adapter = recipe
+    path = root / adapter["server_params"]["serve_args"]["config"]
+    deploy = yaml.safe_load(path.read_text())
+    if field == "replicas":
+        deploy["processes"]["code2wav"]["num_replicas"] = 3
+    elif field == "cache":
+        deploy["stages"]["thinker"]["engine"]["disable_radix_cache"] = False
+    elif field == "placement":
+        deploy["stages"]["talker_ar"]["gpu"] = 0
+    elif field == "chunk":
+        deploy["stages"]["code2wav"]["factory"]["stream_chunk_size"] = 12
+    else:
+        deploy["model_path"] = "different/model"
+    path.write_text(yaml.safe_dump(deploy))
+    with pytest.raises(ValueError, match="SGLang"):
+        resolve(recipe)
+
+
+def test_provenance_hashes_the_bytes_that_were_parsed(recipe, monkeypatch):
+    root, adapter = recipe
+    path, configs, _, params = source_case(root, adapter)
+    original = path.read_bytes()
+    params["num_prompts"] = [99]
+    read_bytes = Path.read_bytes
+
+    def change_after_read(self):
+        raw = read_bytes(self)
+        if self == path:
+            self.write_text(json.dumps(configs))
+        return raw
+
+    monkeypatch.setattr(Path, "read_bytes", change_after_read)
+    workload = resolve(recipe)["benchmark_params"][0]
+    assert workload["num_prompts"] == [1088]
+    assert workload["result_metadata"]["comparison_config"]["source"]["sha256"] == hashlib.sha256(original).hexdigest()
+
+
+def test_cli_saves_exact_source_evidence_and_does_not_overwrite(recipe, monkeypatch):
+    root, _ = recipe
+    output = root / "rendered"
+    monkeypatch.setattr(resolver, "ROOT", root)
+    monkeypatch.setattr(sys, "argv", ["resolve", "--adapter", str(ADAPTER), "--output-dir", str(output)])
+    resolver.main()
+    configs = json.loads((output / "resolved.json").read_text())
+    evidence = configs[0]["benchmark_params"][0]["result_metadata"]["comparison_config"]
+    assert evidence["schema_version"] == 1
+    frozen_deploy = Path(configs[0]["server_params"]["serve_args"]["config"])
+    assert frozen_deploy == (output / "target-deploy.yaml").resolve()
+    assert hashlib.sha256(frozen_deploy.read_bytes()).hexdigest() == evidence["target_deploy"]["sha256"]
+    for key, filename in (
+        ("source", "source.json"),
+        ("adapter", "adapter.json"),
+        ("source_deploy", "source-deploy.yaml"),
+        ("target_deploy", "target-deploy.yaml"),
+    ):
+        assert hashlib.sha256((output / filename).read_bytes()).hexdigest() == evidence[key]["sha256"]
+    with pytest.raises(FileExistsError):
+        resolver.main()
+
+
+def test_cli_rejects_source_change_between_resolution_and_snapshot(recipe, monkeypatch):
+    root, adapter = recipe
+    output = root / "rendered"
+    resolve_original = resolver.resolve_comparison_config
+
+    def resolve_then_mutate(*args, **kwargs):
+        result = resolve_original(*args, **kwargs)
+        (root / adapter["source"]["file"]).write_text("[]")
+        return result
+
+    monkeypatch.setattr(resolver, "resolve_comparison_config", resolve_then_mutate)
+    monkeypatch.setattr(resolver, "ROOT", root)
+    monkeypatch.setattr(sys, "argv", ["resolve", "--adapter", str(ADAPTER), "--output-dir", str(output)])
+    with pytest.raises(ValueError, match="changed during materialization"):
+        resolver.main()
+    assert not (output / "resolved.json").exists()

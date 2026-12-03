@@ -103,6 +103,14 @@ confirmed median.
 
 ## Qwen3-Omni dataset accuracy and performance
 
+Backend comparison workloads can be materialized on CPU from one selected
+CUDA case and named benchmark plus an explicit backend adapter. Shared input
+and quality fields follow the source; deployment and incompatible request
+fields remain reviewed backend differences. Generated evidence identifies
+the source, adapter, deployment and effective configuration. Performance
+baselines belonging to the source backend are not inherited. This explicit
+preparation does not expand ordinary test discovery or weekly job selection.
+
 Qwen3-Omni's dataset scenarios use the shared DFX JSON runner. An explicit
 accuracy flag selects scoring independently of concurrency. Accuracy scenarios
 share their measured inference requests with performance collection and use the

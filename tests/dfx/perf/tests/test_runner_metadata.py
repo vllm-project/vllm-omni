@@ -177,17 +177,23 @@ def test_default_runner_discovery_excludes_sglang():
 @pytest.mark.parametrize(
     ("config_name", "model_type"),
     [
-        ("test_qwen3_tts_sglang.json", "tts"),
-        ("test_qwen3_omni_sglang.json", "omni"),
-        ("test_qwen3_omni_sglang_seed_tts_replica2.json", "omni"),
+        ("tests/test_qwen3_tts_sglang.json", "tts"),
+        ("tests/test_qwen3_omni_sglang.json", "omni"),
+        ("adapters/qwen3_omni_seed_tts_replica2.json", "omni"),
     ],
 )
-def test_explicit_sglang_config_uses_shared_marks(monkeypatch, config_name: str, model_type: str):
+def test_explicit_sglang_config_uses_shared_marks(monkeypatch, tmp_path, config_name: str, model_type: str):
     import runpy
     import sys
     from pathlib import Path
 
-    config = Path(__file__).with_name(config_name)
+    config = Path(__file__).parents[1] / config_name
+    if config.parent.name == "adapters":
+        from tests.dfx.perf.scripts.resolve_comparison_config import resolve_comparison_config
+
+        resolved = resolve_comparison_config(config)
+        config = tmp_path / "resolved.json"
+        config.write_text(json.dumps(resolved), encoding="utf-8")
     runner = Path(__file__).parents[1] / "scripts" / "run_benchmark.py"
     monkeypatch.setattr(sys, "argv", ["pytest", "--test-config-file", str(config)])
     module = runpy.run_path(str(runner))

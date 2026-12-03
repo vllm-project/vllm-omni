@@ -222,10 +222,44 @@ Chelsie. Shared request counts and chunk sizes do not establish voice
 equivalence. Keep these observations labeled with that difference until the
 workloads are aligned and validated.
 
+## Reuse a CUDA workload for another backend
+
+Comparison adapters select one existing CUDA case and one named workload.
+The resolver inherits dataset identity, prompts, concurrency, warmup, request
+settings and quality checks from that source. Adapters describe backend
+deployment and explicit request differences. A source change that conflicts
+with an adaptation must be reviewed before running it.
+Resolution uses files from the executing checkout and freezes their bytes for
+that run. Updating the PR from main updates those shared inputs; the resolver
+does not fetch changing remote configuration during measurement.
+
+```mermaid
+flowchart LR
+    C[CUDA case and named workload] --> R[CPU configuration resolver]
+    A[Backend adapter and deployment] --> R
+    R --> E[Resolved JSON and source evidence]
+    E --> B[Existing benchmark runner]
+```
+
+The resolver preserves accuracy thresholds and removes the source backend's
+performance baselines. Generated configurations record the selected source,
+adapter and deployment fingerprints; the runner records the final JSON's
+fingerprint and actual sweep values. Retain the generated evidence directory
+with the result artifacts. Sharing inputs does not establish deployment or
+metric equivalence.
+
+Adapters live outside the default test-discovery directory. The initial
+migration covers the manual Qwen Seed-TTS candidate below; existing weekly
+jobs keep their qualified configurations until individually migrated and
+validated. Resolving an adapter does not start a model or schedule tests.
+
 ## Manual Qwen3-Omni Seed-TTS replica candidate
 
-`test_qwen3_omni_sglang_seed_tts_replica2.json` is a manual candidate on two
-H100s: 1088 pinned English Seed-TTS requests, concurrency 64 and 64 warmups.
+`adapters/qwen3_omni_seed_tts_replica2.json` selects the CUDA
+`test_qwen3_omni_datasets_cuda_async_seed` case and its
+`async-prefix-seed-tts-c64` workload from
+`test_qwen3_omni_non_full_duplex.json`. Its current workload is 1088 pinned
+English Seed-TTS requests, concurrency 64 and 64 warmups, on two H100s.
 Thinker runs on GPU 0; one Talker and two independent Code2Wav processes share
 GPU 1. The codec windows remain 4/25/25. It uses the default Ethan voice;
 the Seed-TTS reference WAV does not establish voice-cloning support in this
@@ -239,15 +273,23 @@ as a matched comparison. Inter-chunk latency also remains unmeasured.
 No weekly or Buildkite smoke route selects this configuration.
 
 Use an allocated two-H100 host with the comparison image/client environment
-and matching SGLang-Omni source. From the repository root, first prepare a
-temporary single-request smoke configuration; this command uses no GPU:
+and matching SGLang-Omni source. From the repository root, resolve the current
+source once into a fresh evidence directory. This command uses no GPU:
+
+```bash
+python -m tests.dfx.perf.scripts.resolve_comparison_config \
+  --adapter tests/dfx/perf/adapters/qwen3_omni_seed_tts_replica2.json \
+  --output-dir /tmp/qwen3-omni-seed-replica2
+```
+
+Prepare a single-request smoke from that resolved configuration:
 
 ```bash
 python - <<'PY'
 import json
 from pathlib import Path
 
-source = Path("tests/dfx/perf/tests/test_qwen3_omni_sglang_seed_tts_replica2.json")
+source = Path("/tmp/qwen3-omni-seed-replica2/resolved.json")
 config = json.loads(source.read_text())
 params = config[0]["benchmark_params"][0]
 params.update(num_prompts=[1], max_concurrency=[1], num_warmups=1)
@@ -270,7 +312,7 @@ pytest -sv tests/dfx/perf/scripts/run_benchmark.py \
   -m 'full_model and cuda and cards_2' --run-level full_model
 ```
 
-For the C64 candidate after smoke passes, select the checked-in JSON instead,
+For the C64 candidate after smoke passes, select `resolved.json` instead,
 use a separate result directory, and set `SEED_TTS_EVAL_DEVICE=cuda:1` and
 `SEED_TTS_SIM_DEVICE=cuda:1` for scoring after measurement. Results retain
 `comparison_status: candidate` until the documented alignment gaps are resolved.

@@ -10,6 +10,7 @@ import pytest
 import yaml
 
 from tests.dfx.perf.scripts import experiment_metadata, sglang_omni_server
+from tests.dfx.perf.scripts.resolve_comparison_config import resolve_comparison_config
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -176,7 +177,7 @@ def test_gpu_count_without_hardware_declaration_is_unknown():
 def test_seed_tts_replica2_candidate_preserves_source_and_reports_alignment_gaps():
     root = Path(__file__).parents[4]
     configs = root / "tests/dfx/perf/tests"
-    candidate = json.loads((configs / "test_qwen3_omni_sglang_seed_tts_replica2.json").read_text())[0]
+    candidate = resolve_comparison_config(root / "tests/dfx/perf/adapters/qwen3_omni_seed_tts_replica2.json")[0]
     reference = next(
         item
         for item in json.loads((configs / "test_qwen3_omni_non_full_duplex.json").read_text())
@@ -203,7 +204,7 @@ def test_seed_tts_replica2_candidate_preserves_source_and_reports_alignment_gaps
     assert deploy["stages"]["talker_ar"]["engine"]["disable_radix_cache"] is True
     # Existing weekly and smoke routes must keep their previously qualified workload.
     for path in (".buildkite/cuda/test-sglang-omni.yml", ".buildkite/cuda/scripts/comparison_smoke_pipeline.py"):
-        assert "test_qwen3_omni_sglang_seed_tts_replica2.json" not in (root / path).read_text()
+        assert "qwen3_omni_seed_tts_replica2" not in (root / path).read_text()
 
 
 def test_resolved_sweep_preserves_unknown_seed_and_excludes_baselines():

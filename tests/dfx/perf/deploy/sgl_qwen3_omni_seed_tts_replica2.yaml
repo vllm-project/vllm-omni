@@ -2,7 +2,7 @@
 config_cls: Qwen3OmniSpeechPipelineConfig
 model_path: Qwen/Qwen3-Omni-30B-A3B-Instruct
 # Manual candidate: Seed-TTS C64, two H100s, stage2/code2wav replicas only.
-# Select test_qwen3_omni_sglang_seed_tts_replica2.json explicitly; no weekly route.
+# Resolve adapters/qwen3_omni_seed_tts_replica2.json explicitly; no weekly route.
 # Process topology audited at SGLang-Omni ec55779c82fd19cfb9efa6e767515b8e9216cef7.
 # Keep radix cache disabled: the chat endpoint does not propagate cache_salt.
 # This differs from the existing vLLM async-prefix/single-code2wav baseline.
