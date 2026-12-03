@@ -12,6 +12,8 @@ platforms:
     stages:
       - stage_id: 0
         # Keep the turn engine's upstream kernel and compilation defaults.
+        hf_overrides:
+          vision_cuda_graph: false
         kernel_config: {}
         compilation_config: {}
   rocm:

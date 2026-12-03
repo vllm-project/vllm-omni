@@ -33,6 +33,20 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
     return config, merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)
 
 
+def test_h200_cuda_keeps_stage_hf_overrides(monkeypatch):
+    _, stages = _resolve_stages(monkeypatch, "cuda", "minicpmo_4_5_duplex_h200.yaml")
+    flags = stages[0].yaml_engine_args["hf_overrides"]
+    for key in (
+        "duplex_incremental_fbank",
+        "vision_fused_layers",
+        "vision_cuda_graph",
+        "duplex_audio_encoder_cuda_graph",
+        "duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions",
+        "duplex_audio_encoder_pinned_h2d",
+    ):
+        assert flags[key] is True
+
+
 def test_duplex_mrv2_cuda_profile(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "cuda")
     assert config.session_mode == "duplex"
