@@ -262,8 +262,11 @@ def test_ic_build_and_denoise_keep_reference_anchor_and_audio_fixed(tmp_path):
     adapter = _bundle(tmp_path)
     pipeline, _ = _regenerate_pipeline(adapter)
     pipeline._regenerate_silence_rows = lambda *_args, **_kwargs: torch.zeros(6, 32)
-    model = _SegmentMeanModel()
-    model.hyperflow_gate = 0.25
+
+    class HyperflowModel(_SegmentMeanModel):
+        hyperflow_gate = 0.25
+
+    model = HyperflowModel()
     pipeline.transformer = model
     pipeline._transformer_for_task = lambda _: model
     pipeline.partition = "ref2va"
