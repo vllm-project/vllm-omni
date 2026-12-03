@@ -3,6 +3,7 @@
 
 import pytest
 
+from tests.diffusion.offloader.helpers import patch_offload_runtime
 from vllm_omni.platforms import current_omni_platform
 
 
@@ -12,7 +13,7 @@ def _cpu_runtime_without_accelerator(request, monkeypatch):
         return
     monkeypatch.setattr("vllm.lora.lora_model.PIN_MEMORY", False)
     if not callable(current_omni_platform.empty_cache):
-        monkeypatch.setattr(current_omni_platform, "empty_cache", lambda: None)
+        patch_offload_runtime(monkeypatch, current_omni_platform, synchronize=True)
         monkeypatch.setattr(
             "vllm_omni.diffusion.models.minimax_h3.vae.MiniMaxH3VideoVAE._pin_memory", False, raising=False
         )
