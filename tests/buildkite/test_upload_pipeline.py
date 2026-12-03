@@ -634,6 +634,7 @@ def test_pipeline_source_file_dependency_keys_are_registered() -> None:
         | _pipeline_dep_keys(Path(".buildkite/cuda/test-weekly.yml"))
         | _pipeline_dep_keys(Path(".buildkite/amd/test-amd-nightly.yml"))
         | _pipeline_dep_keys(Path(".buildkite/amd/test-amd-weekly.yml"))
+        | _pipeline_dep_keys(Path(".buildkite/npu/test-npu-ready.yml"))
         | _pipeline_dep_keys(Path(".buildkite/npu/test-npu-nightly.yml"))
     )
     missing = used - set(registry)
@@ -665,6 +666,66 @@ def test_npu_platform_change_does_not_select_shared_minimax_h3_jobs() -> None:
         ]
     }
     assert not _surviving_labels(doc, ["vllm_omni/platforms/npu/platform.py"])
+
+
+NPU_READY_YAML = Path(".buildkite/npu/test-npu-ready.yml")
+
+# MiniMax-H3 Image lists vllm_omni/platforms/npu/ and the offloader directory.
+# MiniMax-H3 DLO lists the offloader directory. Those broader prefixes stay
+# allowed; every other Ready model must stay out.
+_MINIMAX_IMAGE_READY = "Diffusion · MiniMax-H3-Image · Generation and Editing · A3"
+_MINIMAX_DLO_READY = "Diffusion · MiniMax-H3 DLO DP2 T2VA Test"
+
+
+def _npu_ready_e2e_labels(changed_file: str) -> set[str]:
+    doc = yaml.safe_load(NPU_READY_YAML.read_text(encoding="utf-8"))
+    rendered = _render_test_pipeline(
+        doc,
+        changed_files=[changed_file],
+        pipeline_path=NPU_READY_YAML,
+    )
+    group = next(step for step in rendered["steps"] if "E2E Test" in step.get("group", ""))
+    return {step["label"] for step in group.get("steps", []) if "label" in step}
+
+
+@pytest.mark.parametrize(
+    ("changed_file", "selected", "also_allowed"),
+    [
+        (
+            "vllm_omni/platforms/npu/models/qwen3_tts.py",
+            {":sound: TTS · Qwen3-TTS CustomVoice Test"},
+            {_MINIMAX_IMAGE_READY},
+        ),
+        (
+            "vllm_omni/platforms/npu/models/qwen3_tts_tokenizer_v2.py",
+            {":sound: TTS · Qwen3-TTS CustomVoice Test"},
+            {_MINIMAX_IMAGE_READY},
+        ),
+        (
+            "vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py",
+            {
+                "Omni · MiniCPM-o 4.5 Test",
+                "Omni · MiniCPM-o 4.5 Duplex Test",
+                "Omni · MiniCPM-o 4.5 Perf Test",
+            },
+            {_MINIMAX_IMAGE_READY},
+        ),
+        (
+            "vllm_omni/diffusion/offloader/sequential_backend.py",
+            {"Diffusion · HunyuanVideo-1.5 Test"},
+            {_MINIMAX_IMAGE_READY, _MINIMAX_DLO_READY},
+        ),
+    ],
+)
+def test_source_filter_npu_ready_single_file_selects_model_job(
+    changed_file: str,
+    selected: set[str],
+    also_allowed: set[str],
+) -> None:
+    """One model file selects its Ready job and leaves unrelated models out."""
+    labels = _npu_ready_e2e_labels(changed_file)
+    assert selected <= labels
+    assert labels <= selected | also_allowed
 
 
 @pytest.mark.parametrize(

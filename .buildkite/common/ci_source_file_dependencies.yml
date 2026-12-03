@@ -970,6 +970,9 @@ source_file_dependencies:
     - .buildkite/amd/scripts/assert-pytest-collection.sh
     - *minicpmo_4_5
     - *minicpmo_4_5_functional_runtime
+    # platform.py applies this patch on every NPU MiniCPM-o run. ci_npu lists
+    # platform.py and not the patch, so keep it on this model's jobs only.
+    - vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py
     - tests/e2e/offline_inference/test_minicpmo_4_5.py
     - tests/e2e/online_serving/test_minicpmo_4_5.py
     - tests/e2e/online_serving/test_minicpmo_4_5_expansion.py
@@ -1017,6 +1020,7 @@ source_file_dependencies:
 
   omni_minicpmo_4_5_perf:
     - *minicpmo_4_5
+    - vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py
     - tests/dfx/perf/scripts/run_benchmark.py
     - tests/dfx/conftest.py
     - tests/e2e/accuracy/helpers.py
@@ -1050,6 +1054,7 @@ source_file_dependencies:
   omni_minicpmo_4_5_duplex_function:
     - *minicpmo_4_5
     - *minicpmo_4_5_duplex
+    - vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py
     - tests/e2e/online_serving/test_minicpmo_4_5_duplex.py
     - tests/e2e/online_serving/test_minicpmo_4_5_duplex_expansion.py
     - tests/e2e/online_serving/test_minicpmo_4_5_window.py
@@ -1113,6 +1118,10 @@ source_file_dependencies:
     - vllm_omni/model_executor/stage_input_processors/forced_aligner.py
     - vllm_omni/outputs/
     - vllm_omni/utils/forced_aligner.py
+    # platform.py applies both patches for Qwen3-TTS. The tokenizer patch
+    # replaces the 12Hz decoder RMSNorm and RoPE used by CustomVoice code2wav.
+    - vllm_omni/platforms/npu/models/qwen3_tts.py
+    - vllm_omni/platforms/npu/models/qwen3_tts_tokenizer_v2.py
 
   tts_audex_weekly:
     - .buildkite/amd/scripts/run-rocm-full-model-nightly.sh
@@ -2104,6 +2113,9 @@ source_file_dependencies:
   diffusion_hunyuan_video_function:
     - *hunyuan_video
     - tests/e2e/online_serving/test_hunyuan_video_15_expansion.py
+    # The core_model case passes --enable-cpu-offload, which selects
+    # ModelLevelOffloadBackend from this module.
+    - vllm_omni/diffusion/offloader/sequential_backend.py
 
   diffusion_hunyuan_video_cachedit:
     - *hunyuan_video
