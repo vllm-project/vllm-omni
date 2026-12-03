@@ -1509,8 +1509,11 @@ class TestSequenceParallelPaddedGather:
         from vllm_omni.diffusion.distributed import sp_sharding as mod
 
         chunks = list(torch.chunk(global_tensor, world_size, dim=dim))
+        assert len(chunks) == world_size, "valid layout expected"
         chunk = max(int(c.size(dim)) for c in chunks)
         monkeypatch.setattr(mod, "get_sequence_parallel_world_size", lambda: world_size)
+        rank_holder = {"rank": 0}
+        monkeypatch.setattr(mod, "get_sequence_parallel_rank", lambda: rank_holder["rank"])
 
         class FoldGroup:
             def all_gather(self, tensor, dim):
@@ -1525,22 +1528,50 @@ class TestSequenceParallelPaddedGather:
                 return torch.cat(parts, dim=dim)
 
         monkeypatch.setattr(mod, "get_sp_group", lambda: FoldGroup())
-        return chunks
+        return chunks, rank_holder
 
-    @pytest.mark.parametrize(("total", "world"), [(10, 4), (9, 4), (11, 3), (12, 4)])
+    @pytest.mark.parametrize(("total", "world"), [(10, 4), (11, 3), (12, 4), (240, 16)])
     @pytest.mark.parametrize("dim", [0, 1])
-    def test_uneven_shards_are_padded_then_trimmed(self, monkeypatch, total, world, dim):
-        from vllm_omni.diffusion.distributed.sp_sharding import sp_gather_padded
+    def test_every_rank_shards_and_regathers(self, monkeypatch, total, world, dim):
+        from vllm_omni.diffusion.distributed.sp_sharding import sp_gather_padded, sp_shard
 
         torch.manual_seed(0)
         shape = [total, 2, 3] if dim == 0 else [2, total, 3]
         global_tensor = torch.randn(*shape)
-        chunks = self._fake_group(monkeypatch, global_tensor, dim=dim, world_size=world)
+        chunks, rank_holder = self._fake_group(monkeypatch, global_tensor, dim=dim, world_size=world)
 
-        for rank, local in enumerate(chunks):
-            value = sp_gather_padded(local.clone(), dim=dim, global_size=total)
+        # Exercise sp_shard on every rank: enumerating torch.chunk()'s output
+        # would silently skip the trailing ranks of a short layout.
+        for rank in range(world):
+            rank_holder["rank"] = rank
+            local = sp_shard(global_tensor, dim, validate=False)
+            assert int(local.size(dim)) == int(chunks[rank].size(dim))
+            value = sp_gather_padded(local, dim=dim, global_size=total)
             assert value.shape == global_tensor.shape
             torch.testing.assert_close(value, global_tensor, rtol=0, atol=0)
+
+    @pytest.mark.parametrize(("total", "world"), [(9, 4), (193, 16), (225, 16)])
+    @pytest.mark.parametrize("dim", [0, 1])
+    def test_missing_rank_layouts_fail_fast_on_every_rank(self, monkeypatch, total, world, dim):
+        """torch.chunk() can return fewer chunks than the SP world size.
+
+        The guard must raise the same ValueError on every rank (the chunk count
+        only depends on the size), not IndexError on the trailing rank while
+        the others enter a collective.
+        """
+        from vllm_omni.diffusion.distributed import sp_sharding as mod
+        from vllm_omni.diffusion.distributed.sp_sharding import sp_shard
+
+        monkeypatch.setattr(mod, "get_sequence_parallel_world_size", lambda: world)
+        rank_holder = {"rank": 0}
+        monkeypatch.setattr(mod, "get_sequence_parallel_rank", lambda: rank_holder["rank"])
+        shape = [total, 2, 3] if dim == 0 else [2, total, 3]
+        tensor = torch.randn(*shape)
+
+        for rank in range(world):
+            rank_holder["rank"] = rank
+            with pytest.raises(ValueError, match="splits into only"):
+                sp_shard(tensor, dim, validate=False)
 
     def test_rejects_a_shard_larger_than_the_global_chunk(self, monkeypatch):
         from vllm_omni.diffusion.distributed.sp_sharding import sp_gather_padded

@@ -46,6 +46,13 @@ def sp_shard(
 
     Raises:
         ValueError: If validate=True and tensor size is not divisible by world_size.
+        ValueError: If the size cannot be split into one chunk per rank (see below).
+
+    ``torch.chunk`` derives its chunk count from ``ceil(size / world_size)`` and
+    may return fewer than ``world_size`` chunks for small sizes. The check below
+    runs on every rank (the chunk count only depends on the size), so such a
+    layout fails fast everywhere instead of raising ``IndexError`` on the
+    trailing rank while the others enter a collective.
 
     Example:
         # In model forward:
@@ -70,7 +77,16 @@ def sp_shard(
             f"Tensor size along dim {dim} ({size}) must be >= world_size ({world_size}). Tensor shape: {tensor.shape}"
         )
 
-    return tensor.chunk(world_size, dim=dim)[rank]
+    chunks = tensor.chunk(world_size, dim=dim)
+    if len(chunks) != world_size:
+        raise ValueError(
+            f"Tensor size along dim {dim} ({size}) splits into only {len(chunks)} chunks for "
+            f"world_size ({world_size}); torch.chunk sizes chunks by ceil(size / world_size), so "
+            f"the trailing rank(s) would have no shard. Prefer a size of at least "
+            f"{world_size * (world_size - 1)} rows, or a size divisible by {world_size}."
+        )
+
+    return chunks[rank]
 
 
 def sp_gather(
