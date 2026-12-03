@@ -495,6 +495,27 @@ class Magi2TransformerLayer(nn.Module):
             sinkhorn_iterations=self.config.mhc.sinkhorn_iterations,
             sinkhorn_epsilon=self.config.mhc.sinkhorn_epsilon,
         )
+        self._phi_scaled_cache: dict[str, tuple[tuple, torch.Tensor]] = {}
+        self._fused_add_rmsnorm = os.environ.get("MAGI2_FUSED_ADD_RMSNORM", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+
+    def _phi_scaled(self, branch: str) -> torch.Tensor:
+        """Return ``phi_fused * (mhc_norm.weight + 1)`` folded across the feature axis."""
+
+        phi = getattr(self, f"mhc_phi_fused_{branch}")
+        weight = self.mhc_norm.weight
+        key = (phi._version, weight._version, phi.device, weight.device, phi.dtype)
+        cached = self._phi_scaled_cache.get(branch)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        with torch.no_grad():
+            gamma = weight.detach().to(device=phi.device, dtype=torch.float32) + 1.0
+            scaled = phi.detach() * gamma.unsqueeze(-1)
+        self._phi_scaled_cache[branch] = (key, scaled)
+        return scaled
 
     def _branch_logits(
         self,
@@ -507,6 +528,17 @@ class Magi2TransformerLayer(nn.Module):
             partial(self.mhc_norm, modality_dispatcher=dispatcher),
             getattr(self, f"mhc_phi_fused_{branch}"),
         )
+
+    def _branch_logits_fused(
+        self,
+        x1: torch.Tensor,
+        x2: torch.Tensor,
+        branch: str,
+        eps: float,
+    ) -> tuple[MHCTensorTuple, torch.Tensor]:
+        """Logits from a fused add+RMSNorm plus the bf16 sum for the next stream."""
+
+        return self.mhc_handler.compute_logits_fused(x1, x2, self._phi_scaled(branch), eps)
 
     def _branch_input(
         self,
@@ -525,15 +557,14 @@ class Magi2TransformerLayer(nn.Module):
             out_dtype=streams.dtype,
         )
 
-    def _connect(
+    def _post_residual(
         self,
-        streams: torch.Tensor,
-        output: torch.Tensor,
         branch: str,
         logits: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-    ) -> torch.Tensor:
+        out_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         _, post_logits, residual_logits = logits
-        post, residual = self.mhc_handler.compute_post_residual(
+        return self.mhc_handler.compute_post_residual(
             (
                 getattr(self, f"mhc_alpha_post_{branch}"),
                 getattr(self, f"mhc_bias_post_{branch}"),
@@ -544,9 +575,28 @@ class Magi2TransformerLayer(nn.Module):
                 getattr(self, f"mhc_bias_res_{branch}"),
                 residual_logits,
             ),
-            out_dtype=streams.dtype,
+            out_dtype=out_dtype,
         )
+
+    def _connect(
+        self,
+        streams: torch.Tensor,
+        output: torch.Tensor,
+        branch: str,
+        logits: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        post, residual = self._post_residual(branch, logits, streams.dtype)
         return self.mhc_handler.hyper_connect(streams, output, post, residual)
+
+    def _connect_pair(
+        self,
+        streams: torch.Tensor,
+        output: torch.Tensor,
+        branch: str,
+        logits: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        post, residual = self._post_residual(branch, logits, streams.dtype)
+        return self.mhc_handler.hyper_connect_pair(streams, output, post, residual)
 
     # The layer forward is split into compile regions around the two eager
     # kernels: packed attention and the multi-head MoE.
@@ -572,8 +622,17 @@ class Magi2TransformerLayer(nn.Module):
         modality_dispatcher: ModalityDispatcher,
     ) -> tuple[torch.Tensor, MHCTensorTuple, torch.Tensor]:
         attention_output = self.attention.output(attention, gates, modality_dispatcher)
-        streams = self._connect(streams, attention_output, "attn", attention_logits)
-        mlp_logits = self._branch_logits(streams, "mlp", modality_dispatcher)
+        if (
+            self._fused_add_rmsnorm
+            and not torch.compiler.is_compiling()
+            and streams.device.type == "npu"
+            and self.mhc_norm.num_modality == 1
+        ):
+            mixed, branch = self._connect_pair(streams, attention_output, "attn", attention_logits)
+            mlp_logits, streams = self._branch_logits_fused(mixed, branch, "mlp", self.mhc_norm.eps)
+        else:
+            streams = self._connect(streams, attention_output, "attn", attention_logits)
+            mlp_logits = self._branch_logits(streams, "mlp", modality_dispatcher)
         return streams, mlp_logits, self._branch_input(streams, "mlp", mlp_logits)
 
     def _dense_output(

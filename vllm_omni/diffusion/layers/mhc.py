@@ -223,14 +223,30 @@ class MHCMix(CustomOp):
     """Mix four streams and add a separately rounded branch term."""
 
     @staticmethod
+    def forward_pair(
+        streams: torch.Tensor,
+        branch_output: torch.Tensor,
+        post_coefficients: torch.Tensor,
+        residual_matrix: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the two addends before the residual sum.
+
+        Callers that fuse the stream addition (for example into an NPU
+        add+RMSNorm) use this so both operands stay separately rounded.
+        """
+
+        branch = torch.einsum("tn,tc->tnc", post_coefficients, branch_output)
+        mixed = torch.einsum("tij,tjc->tic", residual_matrix, streams)
+        return mixed, branch
+
+    @staticmethod
     def forward_native(
         streams: torch.Tensor,
         branch_output: torch.Tensor,
         post_coefficients: torch.Tensor,
         residual_matrix: torch.Tensor,
     ) -> torch.Tensor:
-        branch = torch.einsum("tn,tc->tnc", post_coefficients, branch_output)
-        mixed = torch.einsum("tij,tjc->tic", residual_matrix, streams)
+        mixed, branch = MHCMix.forward_pair(streams, branch_output, post_coefficients, residual_matrix)
         return mixed + branch
 
     def forward_cuda(
