@@ -1,0 +1,23 @@
+{
+  "default": {
+    "backend": "RAINFUSION_ATTN",
+    "block_sparse": {
+      "sparsity": 0.8,
+      "precision": "mix",
+      "start_step": 0,
+      "end_step": 0,
+      "image_sparsity": 0.9,
+      "sparse_type": "rf_v3",
+      "bsa_backend": "eagle",
+      "parallel": {
+        "overlap_comm": true,
+        "optimize_attention_pipeline": true,
+        "rainfusion_reorder_hoist": true,
+        "quantized_comm": false
+      }
+    },
+    "rainfusion": {
+      "image_sparsity": 0.9
+    }
+  }
+}
