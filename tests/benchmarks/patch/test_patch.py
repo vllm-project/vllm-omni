@@ -99,6 +99,24 @@ async def test_chat_wav_packets_and_cache_usage(mocker: MockerFixture, explicit_
         assert details["response_end_s"] >= details["chunk_arrival_times_s"][-1]
 
 
+@pytest.mark.asyncio
+async def test_untagged_text_token_with_empty_delta_still_contributes_to_itl(mocker: MockerFixture):
+    items = [
+        {"choices": [{"delta": {"content": "hello"}}]},
+        {"choices": [{"delta": {"content": ""}, "token_ids": [123]}]},
+        {"choices": [{"delta": {"content": " world"}}]},
+    ]
+    response = MockResponse(200, [*(create_sse_chunk(item) for item in items), b"data: [DONE]\n\n"])
+    session = mocker.Mock()
+    session.post.return_value = response
+
+    output = await async_request_openai_chat_omni_completions(_seed_tts_request_func_input(), session)
+
+    assert output.success, output.error
+    assert output.generated_text == "hello world"
+    assert len(output.itl) == 2
+
+
 def _seed_tts_request_func_input() -> RequestFuncInput:
     return RequestFuncInput(
         model="test-model",

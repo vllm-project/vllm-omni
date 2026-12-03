@@ -2306,6 +2306,8 @@ async def async_request_openai_chat_omni_completions(
                                             modality = "text"
                                         elif isinstance(audio_data, str) and audio_data:
                                             modality = "audio"
+                                        elif choice.get("token_ids"):
+                                            modality = "text"
                                     if modality == "text":
                                         token_delta, completion_tokens_seen = _resolve_token_delta_from_usage(
                                             completion_tokens,
