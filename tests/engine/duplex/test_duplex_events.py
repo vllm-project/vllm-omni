@@ -11,6 +11,7 @@ import inspect
 import numpy as np
 import pytest
 
+from vllm_omni.clients.duplex import AudioFormat, SessionConfig
 from vllm_omni.engine.duplex import events as events_module
 from vllm_omni.engine.duplex.commands import CancelResponse, ClearOutputAudio, DeleteItem, TruncateItem
 from vllm_omni.engine.duplex.events import (
@@ -277,9 +278,16 @@ def _types(events: list[DuplexEvent]) -> list[str]:
     return [event.type for event in events]
 
 
-def test_pcm16_applies_session_output_rate_to_each_delta():
+@pytest.mark.parametrize(
+    "session_payload",
+    [
+        pytest.param({"audio": {"output": {"format": {"type": "audio/pcm", "rate": 16_000}}}}, id="realtime"),
+        pytest.param(SessionConfig(output_audio=AudioFormat("pcm16", 16_000)).to_session_payload(model="m"), id="sdk"),
+    ],
+)
+def test_pcm16_applies_session_output_rate_to_each_delta(session_payload):
     state = RealtimeProjectionState(session_id="s")
-    state.apply_session_defaults({"audio": {"output": {"format": {"type": "audio/pcm", "rate": 16_000}}}})
+    state.apply_session_defaults(session_payload)
     project_internal_event(state, {"type": "response.created", "response_id": "r"})
     samples = np.rint(12_000 * np.sin(2 * np.pi * 440 * np.arange(2400) / 24_000)).astype("<i2")
     event = {"type": "response.output_audio.delta", "response_id": "r", "format": "pcm16", "sample_rate_hz": 24_000}
