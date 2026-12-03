@@ -15,6 +15,7 @@ from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
     apply_rotary_pos_emb,
 )
 from vllm.config import KernelConfig, ModelConfig, ParallelConfig, VllmConfig, set_current_vllm_config
+from vllm.distributed.parallel_state import get_dp_group, get_tp_group
 from vllm.model_executor.layers.fused_moe import fused_experts
 from vllm.model_executor.layers.fused_moe import fused_moe as fused_moe_module
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -327,10 +328,11 @@ def test_triton_loaded_moe_matches_hf_router_with_fused_experts(_dist, tmp_path)
 @_requires_cuda_or_xpu
 def test_moe_all_reduces_the_rank_output_under_tensor_parallelism(_dist, tmp_path, monkeypatch):
     torch.manual_seed(0)
+    monkeypatch.setattr(get_tp_group(), "world_size", 2)
     layer = _build_layer(tmp_path, enforce_eager=True)
-    _load_hf_experts(layer, _hf_moe_block(torch.bfloat16))
+    hf_block = _hf_moe_block(torch.bfloat16)
+    _load_hf_experts(layer, hf_block)
     x = torch.randn(9, 32, dtype=torch.bfloat16, device=DEVICE_TYPE)
-    rank_output = layer.mlp(x)
     reduced = []
 
     def all_reduce(tensor: torch.Tensor) -> torch.Tensor:
@@ -338,9 +340,13 @@ def test_moe_all_reduces_the_rank_output_under_tensor_parallelism(_dist, tmp_pat
         return tensor + 1
 
     monkeypatch.setattr(hf_numerics, "tensor_model_parallel_all_reduce", all_reduce)
-    monkeypatch.setattr(layer.mlp, "tp_size", 2)
     out = layer.mlp(x)
 
+    # Rank 0 of two holds the first half of the intermediate dimension.
+    gate_up, down = hf_block.experts.gate_up_proj, hf_block.experts.down_proj
+    half = down.shape[-1] // 2
+    rank_gate_up = torch.cat([gate_up[:, :half], gate_up[:, 2 * half : 3 * half]], dim=1)
+    rank_output = hf_moe(x, hf_block.gate.weight, rank_gate_up, down[..., :half].contiguous(), 2, True)
     assert len(reduced) == 1
     torch.testing.assert_close(reduced[0], rank_output, rtol=0, atol=0)
     torch.testing.assert_close(out, rank_output + 1, rtol=0, atol=0)
@@ -349,8 +355,17 @@ def test_moe_all_reduces_the_rank_output_under_tensor_parallelism(_dist, tmp_pat
 @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 @_requires_cuda_or_xpu
 def test_expert_parallelism_is_rejected(_dist, tmp_path):
-    with pytest.raises(ValueError, match="needs no expert parallelism"):
+    with pytest.raises(ValueError, match="needs no expert, data or prefill context parallelism"):
         _build_layer(tmp_path, enforce_eager=True, enable_expert_parallel=True)
+
+
+@hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
+@_requires_cuda_or_xpu
+def test_data_parallelism_is_rejected(_dist, tmp_path, monkeypatch):
+    # The MoE slices its weights over the data parallel ranks too.
+    monkeypatch.setattr(get_dp_group(), "world_size", 2)
+    with pytest.raises(ValueError, match="needs no expert, data or prefill context parallelism"):
+        _build_layer(tmp_path, enforce_eager=True)
 
 
 @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
