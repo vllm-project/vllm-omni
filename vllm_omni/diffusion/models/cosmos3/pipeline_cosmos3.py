@@ -3333,7 +3333,6 @@ class Cosmos3OmniDiffusersPipeline(
             if action_times is None:
                 raise ValueError("Action readiness requires an Euler action schedule")
             ready_schedule = (action_times <= 1e-6).detach().cpu()
-        if action_stream is not None:
             if action_schedule != "has_euler" or action_latents.shape[:2] != (1, 16):
                 raise ValueError("Action streaming requires batch=1, horizon=16 and HAS-Euler")
             from vllm_omni.diffusion.models.cosmos3.action_ready_stream import (
@@ -3536,9 +3535,7 @@ class Cosmos3OmniDiffusersPipeline(
                 ready = ready_schedule[current_step + 1]
                 newly_ready = ready & ~ready_schedule[current_step]
                 if bool(newly_ready.any()):
-                    publisher.after_step(
-                        current_step, len(timesteps), [action_latents[0]], newly_ready[None], ready[None]
-                    )
+                    publisher.after_step(current_step, action_latents, ready)
             outputs = [latents]
             if action_latents is not None:
                 outputs.append(action_latents)

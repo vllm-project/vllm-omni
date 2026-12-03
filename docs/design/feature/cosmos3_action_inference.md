@@ -41,9 +41,12 @@ actions continue denoising. Native profiles map the public
 signed seed deterministically into NumPy's unsigned 32-bit seed range by modulo
 `2**32`; seeds already in that range retain their existing noise sequence.
 
-The existing CPU Simple Test lane selects `tests/` with `core_model and cpu`,
-including the model tests in this first layer. It does not require the later
-policy HTTP lane, client package or benchmark installation.
+The first-layer `Cosmos3 · core CPU contracts` lane in
+`.buildkite/cuda/test-ready.yml` runs the model and platform regressions and
+uploads the checked-out SHA, package versions and JUnit report. It does not
+require the later policy HTTP lane, client package or benchmark installation.
+The existing Simple Test sweep also selects the CPU-marked cases.
+Project CI admission and its result are separate from author-run reports.
 
 A manual real-weight runner is available at
 `tests/e2e/online_serving/cosmos3/full_chunk_real_weights.py`. It submits the same

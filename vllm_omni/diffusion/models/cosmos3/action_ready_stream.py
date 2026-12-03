@@ -6,7 +6,6 @@
 """Publish completed action positions without changing the model's denoising state."""
 
 import os
-from typing import Any
 from urllib.parse import urlsplit
 
 import requests
@@ -59,13 +58,12 @@ def action_callback_url(token: str) -> str:
 
 
 class ActionReadyPublisher:
-    """Observe the latent *after* each previous Euler step, before the next forward."""
+    """Publish actions after the Euler update that completes their local schedule."""
 
     def __init__(self, token: str, total_steps: int) -> None:
         self.callback_url = action_callback_url(token)
         self.total_steps = total_steps
         self.seen = torch.zeros(16, dtype=torch.bool)
-        self.forward_count = 0
         self.session = requests.Session()
         self.session.trust_env = False
 
@@ -96,29 +94,13 @@ class ActionReadyPublisher:
             raise RuntimeError(f"Policy action callback returned HTTP {response.status_code}; redirects are disabled")
         self.seen |= newly_ready
 
-    def before_forward(self, _module: Any, _args: Any, kwargs: dict[str, Any]) -> None:
-        times = kwargs.get("action_timesteps")
-        actions = kwargs.get("action_latents")
-        if times is None or times.shape != (1, 16) or actions is None:
-            raise ValueError("Action streaming requires the aligned HAS transformer inputs")
-        self._publish(actions, times[0] <= 1e-3, self.forward_count)
-        self.forward_count += 1
-
-    def after_step(self, step, total, chunks, newly_ready, cumulative_ready) -> None:
-        """Publish native sampler callbacks immediately after the Euler update."""
-        if total != self.total_steps or len(chunks) != 1:
-            raise ValueError("Streaming requires one native action chunk")
-        self._publish(chunks[0].unsqueeze(0), cumulative_ready[0], step + 1)
+    def after_step(self, step: int, actions: torch.Tensor, ready: torch.Tensor) -> None:
+        self._publish(actions, ready, step + 1)
 
     def verify_complete(self) -> None:
         """A successful full-chunk stream must finalize every position in-loop."""
         if not bool(self.seen.all()):
             raise RuntimeError("HAS denoising did not publish every completed action")
-
-    def finish(self, actions: torch.Tensor) -> None:
-        if self.forward_count != self.total_steps or not bool(self.seen.any()):
-            raise RuntimeError("The backend did not publish actions during HAS denoising")
-        self._publish(actions, torch.ones(16, dtype=torch.bool), self.total_steps)
 
     def close(self) -> None:
         self.session.close()

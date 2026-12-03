@@ -68,8 +68,8 @@ def receivers(monkeypatch):
 
 
 def publish(publisher):
-    ready = torch.ones(1, 16, dtype=torch.bool)
-    publisher.after_step(0, 10, [torch.zeros(16, 64)], ready, ready)
+    ready = torch.ones(16, dtype=torch.bool)
+    publisher.after_step(0, torch.zeros(1, 16, 64), ready)
 
 
 def test_callback_uses_only_worker_origin(receivers):
