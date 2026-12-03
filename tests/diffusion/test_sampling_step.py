@@ -24,6 +24,7 @@ def test_taomate_keeps_separate_scheduler_updates(monkeypatch):
     assert MiniMaxH3Pipeline.denoise_step_updates_state is True
     assert TaoMateH3Pipeline.denoise_step_updates_state is False
     pipeline = object.__new__(TaoMateH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
     pipeline.calls = []
     for name in ("prepare_encode", "denoise_step", "step_scheduler", "post_decode"):
         monkeypatch.setattr(pipeline, name, getattr(_LegacyPipeline, name).__get__(pipeline))
