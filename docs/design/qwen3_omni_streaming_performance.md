@@ -1,7 +1,10 @@
 # Qwen3-Omni streaming performance
 
-The default `qwen3_omni_moe.yaml` includes the streaming codec tuning: one-frame
-first audio on eligible CUDA Talkers, a `[1, 2, 4, 8, 16, 25]` chunk ramp,
+Existing deployments that select the bundled `qwen3_omni_moe.yaml` get new
+codec settings on upgrade without changing their launch command. The chunk
+sizes now ramp through `[1, 2, 4, 8, 16, 25]`, starting with one frame
+instead of four. Eligible CUDA Talkers can deliver that first frame directly.
+The default also enables
 length-grouped codec graph buckets and CUDA fused Snake blocks. The Thinker
 prefix cache stays on for CUDA, as before; the Talker and Code2Wav keep prefix
 caching disabled. The duplex and H200 profiles inherit the codec settings
