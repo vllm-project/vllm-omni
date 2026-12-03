@@ -16,6 +16,15 @@ kept answering.
 The failure is now published to every rank, so all ranks raise the same
 error together.
 
+The publication reaches the peers only while every encoder rank can still get
+to it: a rank that leaves the encoder group strands the peers of the
+collective it was in, and they never reach the publication point. Both cases
+below inject the failure into the encoder forward, after the encoder ranks
+have completed their last internal collective, and the encoder group is
+stubbed out, so no internal collective can strand a peer. A failure that
+strands a peer inside an encoder collective is not publishable and is not
+covered here.
+
 With ``text_encoder_tp_size > 1`` more than one rank runs the encoder, so
 the failure can come from any of them. ``_broadcast_rank0_exception`` only
 carries rank 0's failure and ignores the payload of every other rank, so a

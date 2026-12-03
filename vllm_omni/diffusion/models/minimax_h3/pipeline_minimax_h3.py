@@ -706,6 +706,14 @@ def _publish_any_rank_exception(exc: Exception | None) -> None:
     lowest failing rank owns the error and every other rank raises the same
     failure. It is a collective like its rank-0 counterpart, so every rank
     has to call it before any subsequent collective.
+
+    The publication reaches the peers only while every rank can still get to
+    it. A rank that leaves the group strands the peers of the collective it
+    was in - they block in it until the timeout and never reach this helper,
+    so the failure stays unreported - and the same happens when the failing
+    rank skips a collective its peers still have to run. Publishing a failure
+    therefore requires that it happened after the peers completed their last
+    collective, or that the peers have no collective left to run.
     """
     # The payload is a Python object, so it has to travel host-side over the
     # gloo group instead of the device group: a device-group object collective
@@ -3223,13 +3231,24 @@ class MiniMaxH3Pipeline(
             # collective nobody will join, and the whole worker wedges until
             # the collective times out.
             #
-            # The input distribution is inside the guard because it can fail
-            # before its own collective. A failure *inside* one of its
-            # encoder-group broadcasts leaves the DiT group intact but strands
-            # the peers of that broadcast, so they never reach the
-            # publication below and the request still times out - that is the
-            # known in-collective limitation, not something this guard can
-            # repair.
+            # The publication below only reaches the peers while every
+            # encoder rank can still get to the publication point: a rank
+            # that leaves the encoder group strands the peers of the
+            # collective it was in, and those peers never get there, so they
+            # never learn the failure.
+            #
+            # With ``text_encoder_tp_size == 1`` the encoder group has no
+            # peer, so every failure of this work is publishable. With more
+            # than one encoder rank only a failure that happens after the
+            # encoder ranks have completed their last internal collective is
+            # publishable, and the input distribution is not part of that
+            # window: a failure there skips the collectives its peers still
+            # have to run, so they are stranded in the next one - an
+            # allocation that fails between the shape broadcast and the
+            # payload broadcast of ``_encoder_group_broadcast_tensor``, for
+            # example. Publishing such a failure needs the encoder ranks to
+            # exchange their status before they enter the collective they
+            # would otherwise block in.
             try:
                 ids = self._distribute_encode_inputs(ids, vision_kwargs)
                 hidden = self._encode_text_hidden(ids, vision_kwargs)
