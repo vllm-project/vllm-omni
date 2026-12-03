@@ -604,6 +604,22 @@ class VideoSegmentationResponse(BaseModel):
     frames: list[VideoSegmentationFrame]
 
 
+class VideoDepthCameras(BaseModel):
+    """One pinhole camera per returned depth map."""
+
+    convention: str = Field(
+        ...,
+        description=(
+            "'opencv_world_to_camera': extrinsics map world to camera coordinates (x right, y down, "
+            "z forward) and the world frame is the first returned frame's camera"
+        ),
+    )
+    intrinsics: list[list[list[float]]] = Field(
+        ..., description="[num_frames, 3, 3] camera matrices in pixels of the returned depth maps"
+    )
+    extrinsics: list[list[list[float]]] = Field(..., description="[num_frames, 3, 4] world-to-camera [R | t]")
+
+
 class VideoDepthResponse(BaseModel):
     """Per-frame depth of a video, as a video and optionally as raw values."""
 
@@ -611,10 +627,16 @@ class VideoDepthResponse(BaseModel):
     model: str | None = Field(None, description="Served model name")
     width: int = Field(..., description="Depth map width in pixels (the input after the max_res bound)")
     height: int = Field(..., description="Depth map height in pixels (the input after the max_res bound)")
-    num_frames: int
-    fps: float | None = Field(None, description="Input frame rate, when the container reports one")
-    metric: bool = Field(
-        ..., description="True: depth in meters. False: relative inverse depth (larger is nearer), unitless"
+    num_frames: int = Field(..., description="Number of returned depth maps")
+    fps: float | None = Field(
+        None,
+        description="Frame rate of the returned maps (the input rate over the frame stride), when the container "
+        "reports one",
+    )
+    frame_indices: list[int] | None = Field(None, description="Input frame index of every returned depth map")
+    metric: bool = Field(..., description="True: depth in meters. False: unitless values, see 'inverse'")
+    inverse: bool | None = Field(
+        None, description="True: values are inverse depth (larger is nearer). False: values grow with distance"
     )
     depth_min: float = Field(..., description="Smallest depth value over the whole video")
     depth_max: float = Field(..., description="Largest depth value over the whole video")
@@ -623,5 +645,8 @@ class VideoDepthResponse(BaseModel):
         description="Base64 H.264 MP4 of the depth, normalized by depth_min and depth_max over the whole video",
     )
     depth: str | None = Field(
-        None, description="Base64 NPZ with a float16 'depth' array [num_frames, height, width], if requested"
+        None,
+        description="Base64 NPZ, if requested: float16 'depth' [num_frames, height, width] and, from models that "
+        "predict it, 'conf' of the same shape",
     )
+    cameras: VideoDepthCameras | None = Field(None, description="Cameras, from models that estimate them")
