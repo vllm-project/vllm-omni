@@ -2006,7 +2006,8 @@ async def test_diffusion_supported_tasks_set_handlers(diffusion_handler, tasks, 
         (("x2v",), {"openai_serving_video"}),
     ],
 )
-async def test_supported_tasks_set_handlers(multistage_handler, tasks, wired):
+@pytest.mark.parametrize(("tts_streaming_idle_timeout"), [(5, 5), (None, 30)])
+async def test_supported_tasks_set_handlers(multistage_handler, tasks, wired, tts_streaming_idle_timeout):
     engine = _FakeEngineClient(
         stage_configs=[object(), object()],
         vllm_config=SimpleNamespace(
@@ -2016,6 +2017,7 @@ async def test_supported_tasks_set_handlers(multistage_handler, tasks, wired):
         ),
         supported_tasks=tasks,
     )
+    engine.tts_streaming_idle_timeout = tts_streaming_idle_timeout[0]
     state = State()
     await api_server.omni_init_app_state(engine, state, _minimal_args())
 
@@ -2025,6 +2027,9 @@ async def test_supported_tasks_set_handlers(multistage_handler, tasks, wired):
         must_be_wired=_MULTISTAGE_MUST_BE_WIRED | wired,
         must_be_none=_MULTISTAGE_MUST_BE_NONE | (_MODALITY_HANDLERS - wired),
     )
+
+    if "speech" in tasks:
+        assert state.openai_streaming_speech._idle_timeout == tts_streaming_idle_timeout[1]
 
 
 @pytest.mark.parametrize(
@@ -2139,28 +2144,3 @@ def test_video_lifecycle_guard_precedes_processing(monkeypatch, count, status, m
     with TestClient(app) as client:
         response = client.request(method, path)
     assert response.status_code == status
-
-
-@pytest.mark.parametrize(("tts_streaming_idle_timeout", "expected_timeout"), [(45, 45), (5, 5), (None, 30)])
-def test_tts_streaming_idle_timeout_forwarded(mocker, tts_streaming_idle_timeout, expected_timeout):
-    app = FastAPI()
-    app.state.engine_client = mocker.MagicMock()
-    app.state.openai_serving_speech = mocker.MagicMock(spec=api_server.OmniOpenAIServingSpeech)
-
-    if tts_streaming_idle_timeout is not None:
-        app.state.engine_client.tts_streaming_idle_timeout = tts_streaming_idle_timeout
-    else:
-        # Simulate the attribute not being set at all
-        del app.state.engine_client.tts_streaming_idle_timeout
-
-    idle_timeout = getattr(app.state.engine_client, "tts_streaming_idle_timeout", None)
-    if idle_timeout is not None:
-        app.state.openai_streaming_speech = api_server.OmniStreamingSpeechHandler(
-            speech_service=app.state.openai_serving_speech, idle_timeout=idle_timeout
-        )
-    else:
-        app.state.openai_streaming_speech = api_server.OmniStreamingSpeechHandler(
-            speech_service=app.state.openai_serving_speech,
-        )
-
-    assert app.state.openai_streaming_speech._idle_timeout == expected_timeout
