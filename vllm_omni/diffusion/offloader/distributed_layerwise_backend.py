@@ -2217,7 +2217,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             streaming = list(stack.streaming)
             if stack.resident_head:
                 self._resident_blocks.extend(stack.resident)
-                resident_eligibility.add(self._component_mmap_eligible(component))
+                resident_eligibility.add(self._component_mmap_eligible(component, DIT_COMPONENT))
                 logger.info(
                     "Keeping %d leading blocks resident on %s; streaming %d tail blocks",
                     stack.resident_head,

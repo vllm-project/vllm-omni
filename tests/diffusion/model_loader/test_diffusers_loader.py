@@ -2742,6 +2742,25 @@ def test_pinned_dit_keeps_the_ordinary_loader():
     assert len(_dit_modules_for_mmap_plan(modules, None)) == 2
 
 
+def test_unselected_dit_keeps_the_ordinary_loader():
+    """A DiT the run did not select must not enter the checkpoint-mmap plan.
+
+    The backend only realizes selected components, so planning an unselected
+    DiT would skip its ordinary weight source and leave random weights on the
+    device it is subsequently placed on.
+    """
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.model_loader.diffusers_loader import _dit_modules_for_mmap_plan
+
+    modules = SimpleNamespace(
+        dit_names=["transformer"],
+        dits=[nn.Linear(2, 2, bias=False)],
+    )
+    assert _dit_modules_for_mmap_plan(modules, None) == (("transformer", modules.dits[0]),)
+    assert _dit_modules_for_mmap_plan(modules, None, selected=False) == ()
+
+
 def _encoder_mmap_plan(backing: BackingKind) -> OffloadPlan:
     return OffloadPlan(
         encoder_component_types={"text_encoder": "text_encoder"},
