@@ -191,8 +191,17 @@ class HFNumericsDecoderLayer(Qwen3MoeDecoderLayer):
         self.self_attn.rotary_emb = HFNumericsRotaryEmbedding(config)
         if not isinstance(self.mlp, Qwen3MoeSparseMoeBlock):
             raise ValueError("hf_numerics supports MoE decoder layers only")
-        if vllm_config.parallel_config.enable_expert_parallel or self.mlp.is_sequence_parallel:
-            raise ValueError("hf_numerics needs no expert parallelism and no sequence-parallel MoE")
+        # The MoE slices its weights over the data and prefill context parallel ranks too, while
+        # HFNumericsSparseMoeBlock only sums over the tensor parallel ranks.
+        moe_tp_size = self.mlp.experts.routed_experts.moe_config.moe_parallel_config.tp_size
+        if (
+            vllm_config.parallel_config.enable_expert_parallel
+            or moe_tp_size != self.mlp.tp_size
+            or self.mlp.is_sequence_parallel
+        ):
+            raise ValueError(
+                "hf_numerics needs no expert, data or prefill context parallelism and no sequence-parallel MoE"
+            )
         if self.mlp.shared_expert is not None:
             raise ValueError("hf_numerics does not support shared experts")
         quant_method = self.mlp.experts.routed_experts.quant_method
