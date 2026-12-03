@@ -505,11 +505,10 @@ class DuplexSessionRunner:
                     _Internal(
                         "input_processed",
                         {
-                            "type": "input.processed",
-                            "session_id": self.session.session_id,
                             "epoch": self.session.epoch,
                             "item_id": item_id,
-                            "model_listen": self.plugin.data_plane.processed_input_is_listen(output, decision),
+                            "model_listen": decision is not None and decision.metadata.get("model_listen") is True,
+                            "final_stage0_output": output if context.final_stage_id == 0 and decision is None else None,
                         },
                     )
                 )
@@ -1137,7 +1136,20 @@ class DuplexSessionRunner:
                 and not self.run.closing
                 and self.session.state == DuplexSessionState.OPEN
             ):
-                self.emit(item.payload)
+                output = item.payload.get("final_stage0_output")
+                self.emit(
+                    {
+                        "type": "input.processed",
+                        "session_id": self.session.session_id,
+                        "epoch": self.session.epoch,
+                        "item_id": item.payload["item_id"],
+                        "model_listen": (
+                            self.plugin.data_plane.final_stage0_is_listen(output)
+                            if output is not None
+                            else item.payload["model_listen"]
+                        ),
+                    }
+                )
             return
         if item.kind == "stage_metrics":
             stage_metrics = item.payload.get("stage_metrics")

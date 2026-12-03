@@ -1022,10 +1022,11 @@ for queue updates and the final validity check before delivery.
   `processing_required: true` acknowledges queue acceptance. The model carries
   the committed input item identity through Stage0; after that unit finishes,
   the session publishes `input.processed` with the same item and epoch and its
-  listen decision. The Thinker-only pipeline uses the same Stage0 token boundary
-  to classify the acknowledgement and project the text or listen event.
-  An old queued unit's listen cannot acknowledge the new
-  input. Batched output can carry an empty identity before a row finishes
+  listen decision. The Thinker-only pipeline classifies the acknowledgement
+  on the session mailbox using the text projector's current token position.
+  A previous unit's length stop therefore cannot change the next unit's
+  listen outcome. An old queued unit's listen cannot acknowledge the new input.
+  Batched output can carry an empty identity before a row finishes
   prefill. The orchestrator retains the first nonempty identity through the
   segment's terminal decode and clears it at the boundary. Intermediate
   snapshots carry only the identity. The benchmark waits for it before ending the clip, including

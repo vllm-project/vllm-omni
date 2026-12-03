@@ -13,7 +13,6 @@ from tokenizers.decoders import DecodeStream
 from vllm.logger import init_logger
 
 from vllm_omni.engine.duplex.contracts import (
-    DuplexOutputDecision,
     duplex_resource_request_belongs_to_session,
 )
 from vllm_omni.engine.duplex.plugin import DuplexDataPlane, DuplexDataPlaneContext
@@ -132,14 +131,14 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         self.thinker_only = False
         self.tokenizer: Tokenizer | None = None
 
-    def processed_input_is_listen(self, output: object, decision: DuplexOutputDecision | None) -> bool:
-        if decision is not None or not self.thinker_only:
-            return super().processed_input_is_listen(output, decision)
+    def final_stage0_is_listen(self, output: object) -> bool:
         completion = first_completion(output)
-        _, tail = _stage0_snapshot_ids(completion, -2)
-        if not tail:
+        end, tail = _stage0_snapshot_ids(completion, -2)
+        state = self._requests.get(getattr(output, "request_id", None))
+        start = state.stage0_consumed_tokens if state is not None else 0
+        if end <= start or not tail:
             return False
-        previous = tail[-2] if len(tail) == 2 else None
+        previous = tail[-2] if end - start > 1 and len(tail) == 2 else None
         special = _special_token_ids(multimodal_output(output, completion))
         return _stage0_unit_outcome(tail[-1], previous, special) == "listen"
 
