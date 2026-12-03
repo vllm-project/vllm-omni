@@ -93,6 +93,8 @@ from vllm.utils.system_utils import decorate_logs, set_process_title
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 from vllm_omni.config.endpoint_policy import (
+    OmniServingCapability,
+    shutdown_full_pipeline_routes,
     shutdown_unsupported_routes,
 )
 from vllm_omni.config.speech_cache import SpeechCacheConfig
@@ -460,6 +462,10 @@ async def omni_run_server_worker(
         get_od_config = getattr(engine_client, "get_diffusion_od_config", None)
         od_config = get_od_config() if callable(get_od_config) else None
         model_class_name = getattr(od_config, "model_class_name", None) or getattr(args, "model_class_name", None)
+        if model_class_name == "Motubrain2Pipeline":
+            from vllm_omni.entrypoints.motubrain2 import router as motubrain2_router
+
+            app.include_router(motubrain2_router)
         if model_class_name == "SeedVR2Pipeline":
             from vllm_omni.diffusion.models.seedvr2.long_video import register_routes
 
@@ -545,6 +551,20 @@ async def omni_run_server_worker(
                 "stage in your deploy YAML. See docs/contributing/profiling.md."
             )
 
+        # If we are running a stage by itself with no master, we shutdown all endpoints that may
+        # require the full pipeline, and also all inference should be done through /v1/run calls
+        stage_id = getattr(args, "stage_id", None)
+        has_master = (
+            getattr(args, "omni_master_address", None) is not None
+            and getattr(args, "omni_master_port", None) is not None
+        )
+        if stage_id is not None and not has_master:
+            shutdown_full_pipeline_routes(
+                app,
+                f"This server runs only stage {stage_id}; send each stage's request to "
+                f"{OmniServingCapability.RUN.path} on the server for that stage.",
+            )
+
         vllm_config = await openai_app_state._get_vllm_config(engine_client)
 
         # Check if pure diffusion mode (vllm_config will be None)
@@ -570,6 +590,15 @@ async def omni_run_server_worker(
                 vllm_config.parallel_config._api_process_rank,
                 listen_address,
             )
+
+        if (idle_timeout := getattr(args, "idle_sleep_timeout", None)) is not None:
+            if (
+                not isinstance(engine_client, AsyncOmni)
+                or isinstance(engine_client, DuplexOmni)
+                or api_server_count != 1
+            ):
+                raise ValueError("Idle sleep requires AsyncOmni with one frontend; duplex is unsupported")
+            engine_client.enable_idle_sleep(idle_timeout)
 
         class _TimestampMiddleware:
             """Pure-ASGI outermost wrapper that stamps HTTP request arrival time.
@@ -789,6 +818,7 @@ async def build_async_omni_from_stage_config(
         kwargs = args.get_explicit_kwargs_dict()
         # This controls only the API-process WebSocket and is not an AsyncOmni option.
         kwargs.pop("robot_openpi_idle_timeout", None)
+        kwargs.pop("idle_sleep_timeout", None)
         model = kwargs.pop("model", None) or args.model
         if args.disable_log_stats:
             kwargs["log_stats"] = False
@@ -3190,11 +3220,36 @@ async def estimate_video_depth(
     video: UploadFile | None = File(None),
     input_size: int | None = Form(None),
     max_res: int | None = Form(None),
+    frame_stride: int | None = Form(None),
     colormap: str = Form("grayscale"),
     return_depth: bool = Form(False),
     model: str | None = Form(None),
 ) -> Response:
-    """Estimate temporally consistent depth for every frame of a video."""
+    """Estimate depth and, with multi-view models, cameras for the frames of a video.
+
+    The served pipeline validates ``input_size``, ``max_res`` and
+    ``frame_stride``, including whether it takes a frame stride at all, and is
+    told through ``return_confidence`` whether raw maps were requested.
+
+    Args:
+        raw_request: The HTTP request.
+        video: The uploaded video.
+        input_size: Network input size; the model's default when omitted.
+        max_res: Bound on the longer side of the returned maps.
+        frame_stride: Estimate every ``frame_stride``-th frame, for models
+            that sample frames.
+        colormap: Rendering of the depth video.
+        return_depth: Also return the raw maps as a base64 NPZ archive.
+        model: Must match the served model when given.
+
+    Returns:
+        A JSON ``VideoDepthResponse``, or an error response of the engine.
+
+    Raises:
+        HTTPException: 400 for a model mismatch, a model without video depth
+            support, a missing upload, an unknown colormap or a request the
+            pipeline rejects; 500 for other failures.
+    """
     engine_client, model_name, stage_configs = _get_engine_and_model(raw_request)
     if model not in (None, "auto", model_name):
         raise HTTPException(
@@ -3221,9 +3276,9 @@ async def estimate_video_depth(
         path = await _persist_uploaded_reference(
             video, field_name="video", suffix=suffix, max_bytes=VIDEO_DEPTH_MAX_BYTES
         )
-        extra_args = {
-            key: value for key, value in (("input_size", input_size), ("max_res", max_res)) if value is not None
-        }
+        options = (("input_size", input_size), ("max_res", max_res), ("frame_stride", frame_stride))
+        extra_args = {key: value for key, value in options if value is not None}
+        extra_args["return_confidence"] = return_depth
         result = await _generate_with_async_omni(
             engine_client=engine_client,
             gen_params=OmniDiffusionSamplingParams(extra_args=extra_args),
@@ -3669,6 +3724,8 @@ async def omni_sleep(request: OmniSleepRequest, raw_request: Request):
     sleeping_set = raw_request.app.state.sleeping_stages
     if not hasattr(engine_client, "sleep"):
         raise HTTPException(status_code=501, detail="Engine does not support sleep")
+    if isinstance(getattr(engine_client, "_idle_timeout_s", None), (int, float)):
+        raise HTTPException(status_code=409, detail="Automatic idle sleep owns the lifecycle")
     try:
         acks = await engine_client.sleep(stage_ids=request.stage_ids, level=request.level)
     except ValueError as e:
@@ -3689,6 +3746,8 @@ async def omni_wakeup(request: OmniWakeupRequest, raw_request: Request):
     _reject_process_local_state_with_multiple_api_workers(raw_request, "Wakeup")
     engine_client = raw_request.app.state.engine_client
     sleeping_set = raw_request.app.state.sleeping_stages
+    if isinstance(getattr(engine_client, "_idle_timeout_s", None), (int, float)):
+        raise HTTPException(status_code=409, detail="Automatic idle sleep owns the lifecycle")
     if not any(sid in sleeping_set for sid in request.stage_ids):
         return {"status": "SKIPPED", "reason": "Target stages are not sleeping."}
     if not hasattr(engine_client, "wake_up"):
