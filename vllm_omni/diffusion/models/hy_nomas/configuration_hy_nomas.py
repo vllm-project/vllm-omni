@@ -35,6 +35,7 @@ class HyNomasARConfig:
     max_total_segments: int = 1024
     history_archive_max_bytes: int = 0
     history_archive_max_frames: int = 4096
+    enable_undo: bool = False
 
     @property
     def max_chunk_latent_frames(self) -> int:
@@ -49,6 +50,9 @@ class HyNomasARConfig:
         if isinstance(gamma, bool) or not isinstance(gamma, Real) or not math.isfinite(gamma) or gamma <= 0:
             raise ValueError("Hy-Nomas ar_history_temporal_gamma must be finite and positive.")
         archive_bytes = values.pop("history_archive_max_bytes")
+        enable_undo = values.pop("enable_undo")
+        if type(enable_undo) is not bool:
+            raise ValueError("Hy-Nomas ar_enable_undo must be a boolean.")
         if type(archive_bytes) is not int or archive_bytes < 0:
             raise ValueError("Hy-Nomas ar_history_archive_max_bytes must be a nonnegative integer.")
         if archive_bytes and mode == "full":
@@ -59,6 +63,8 @@ class HyNomasARConfig:
             )
         if mode in ARCHIVED_HISTORY_MODES and not archive_bytes:
             raise ValueError("Hy-Nomas archived history sampling requires a positive archive byte quota.")
+        if enable_undo and (not archive_bytes or mode != "recent"):
+            raise ValueError("Hy-Nomas ar_enable_undo requires recent history with a bounded CPU history archive.")
         for name, value in values.items():
             if type(value) is not int or value <= 0:
                 raise ValueError(f"Hy-Nomas ar_{name} must be a positive integer.")
@@ -69,5 +75,9 @@ class HyNomasARConfig:
         if mode == "recent" and values["chunk_latent_frames"] > values["history_latent_frames"]:
             raise ValueError("Hy-Nomas nominal chunk size must not exceed its recent history budget.")
         return cls(
-            history_mode=mode, history_temporal_gamma=float(gamma), history_archive_max_bytes=archive_bytes, **values
+            history_mode=mode,
+            history_temporal_gamma=float(gamma),
+            history_archive_max_bytes=archive_bytes,
+            enable_undo=enable_undo,
+            **values,
         )

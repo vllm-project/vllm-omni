@@ -179,3 +179,11 @@ def test_sampled_configuration_requires_archive_quota(mode):
     assert config.history_mode == mode and config.history_temporal_gamma == 0.5
     assert config.history_latent_frames == 9
     assert HyNomasARConfig.from_args({}).history_mode == "full"
+
+
+@pytest.mark.parametrize("mode", ARCHIVED_HISTORY_MODES)
+def test_sampled_history_rejects_recent_only_undo(mode):
+    with pytest.raises(ValueError, match="ar_enable_undo requires recent history"):
+        HyNomasARConfig.from_args(
+            {"ar_history_mode": mode, "ar_history_archive_max_bytes": 1024, "ar_enable_undo": True}
+        )

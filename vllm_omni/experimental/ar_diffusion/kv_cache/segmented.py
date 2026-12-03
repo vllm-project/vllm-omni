@@ -187,6 +187,7 @@ class ARDiffusionSegmentedKVState:
         ):
             raise ValueError("Invalid segmented KV pending segment lengths")
         handles: list[SegmentHandle] = []
+        empty_slots = torch.empty(0, dtype=torch.long, device=self.cache.device)
         try:
             for length in lengths:
                 handle = SegmentHandle(length)
@@ -194,7 +195,7 @@ class ARDiffusionSegmentedKVState:
                 self._next_id += 1
                 adapter = self.cache.begin_segment(request_id, length)
                 handles.append(handle)
-                self._allocations[handle] = _Allocation(adapter, torch.empty(0, device=self.cache.device))
+                self._allocations[handle] = _Allocation(adapter, empty_slots)
                 slots = compute_slot_mapping(self.cache.block_table(adapter), range(length), self.cache.block_size)
                 self._allocations[handle].slots = slots.to(device=self.cache.device)
             pending_slots = torch.cat([self._allocations[handle].slots for handle in handles])
@@ -211,19 +212,19 @@ class ARDiffusionSegmentedKVState:
         segment_lengths: Sequence[int],
         layers: Iterable[tuple[torch.Tensor, torch.Tensor]],
     ) -> tuple[SegmentHandle, ...]:
-        """Restore CPU rows into unpublished pages, keeping old history intact.
+        """Stage archived rows in new pages, leaving committed handles available.
 
-        Consume one layer at a time through budgeted shared staging. The caller
-        validates/agrees with peers before commit; any copy/allocation failure
-        releases replacement pages. Rollback forces the next forward to gather
-        the unchanged committed history again.
+        Each local layer supplies a CPU K/V pair in cache dtype, each shaped
+        ``(sum(segment_lengths), num_kv_heads, head_size)`` in segment order.
+        After rank agreement, commit can interleave these handles with survivors
+        in checkpoint order. A failed copy or rollback preserves the old pages.
         """
         self._check_open()
         if self._pending is not None:
             raise RuntimeError("Finish the active commit before staging a replacement")
         lengths = tuple(segment_lengths)
-        handles = self._reserve_pending(lengths)
         staging = self._staging()
+        handles = self._reserve_pending(lengths)
         staging.owner, staging.revision = None, -1
         self._prepared = None
         count = sum(lengths)
