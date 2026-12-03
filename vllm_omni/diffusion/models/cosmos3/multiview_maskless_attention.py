@@ -16,6 +16,7 @@ production; a pure-torch kernel serves CPU tests.
 
 import logging
 import math
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import cache
@@ -138,6 +139,63 @@ def torch_reference_pass_kernel(
     return out, lse
 
 
+@cache
+def _laser_segment_enabled() -> bool:
+    """Whether the LASER (mindiesd ``la``) kernel serves eligible self-attention segments."""
+    return os.environ.get("COSMOS3_FA_LASER", "1") != "0"
+
+
+def _laser_segment_attention(
+    queries: torch.Tensor,
+    keys: torch.Tensor,
+    values: torch.Tensor,
+    heads: int,
+    scale: float,
+    align: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """LASER segment attention with its softmax LSE (natural log).
+
+    ~1.6x faster than npu_fusion_attention on the self-attention shapes this pass
+    produces.  The vendor kernel must be the patched build that publishes
+    ``softmaxLogMaxSumOut`` (see laser_lse_kernel.patch).  Requires |q| == |k|,
+    length >= 4000, head_dim <= 128, bf16 q/k with fp16 v, and sequences padded
+    to a multiple of ``align``; the padding is trimmed from both outputs.
+    """
+    import mindiesd  # noqa: F401  (registers torch.ops.mindiesd and the custom opp path)
+    from mindiesd.layers import _custom_ops as mindie_ops
+
+    length = queries.shape[0]
+    pad = (-length) % align
+    padded = length + pad
+
+    def _bnsd(tensor: torch.Tensor, dtype: torch.dtype | None = None) -> torch.Tensor:
+        view = tensor.transpose(0, 1).unsqueeze(0)
+        if dtype is not None:
+            view = view.to(dtype)
+        if not pad:
+            return view.contiguous()
+        buf = torch.zeros(1, view.shape[1], padded, view.shape[3], dtype=view.dtype, device=view.device)
+        buf[:, :, :length] = view
+        return buf
+
+    lse_out, attn_out = mindie_ops.laser_attention(
+        _bnsd(queries),
+        _bnsd(keys),
+        _bnsd(values, torch.float16),
+        None,
+        None,
+        None,
+        scale,
+        heads,
+        "BNSD",
+        1.0,
+        pad,
+        1,
+        True,
+    )
+    return attn_out[0, :, :length].transpose(0, 1), lse_out[0, :, :length].float().transpose(0, 1)
+
+
 def _make_npu_pass_kernel() -> PassKernel:
     """Ascend pass kernel: one BSND ``npu_fusion_attention`` call per varlen segment.
 
@@ -175,7 +233,17 @@ def _make_npu_pass_kernel() -> PassKernel:
             cu_seqlens_k[:-1].tolist(),
             cu_seqlens_k[1:].tolist(),
         )
+        laser_eligible = _laser_segment_enabled() and head_dim <= 128
         for q_start, q_stop, k_start, k_stop in bounds:
+            seg_q = q_stop - q_start
+            seg_k = k_stop - k_start
+            if laser_eligible and seg_q == seg_k and seg_q >= 4000:
+                seg_out, seg_lse = _laser_segment_attention(
+                    q[q_start:q_stop], k[k_start:k_stop], v[k_start:k_stop], heads, scale
+                )
+                out[q_start:q_stop] = seg_out
+                lse[q_start:q_stop] = seg_lse
+                continue
             queries = q[q_start:q_stop].unsqueeze(0)
             keys = k[k_start:k_stop].unsqueeze(0)
             values = v[k_start:k_stop].unsqueeze(0)
@@ -266,6 +334,116 @@ def _merge_step_for(device: torch.device) -> Callable[..., tuple[torch.Tensor, t
     if _compiled_merge_step is None:
         _compiled_merge_step = torch.compile(merge_step, fullgraph=True, dynamic=True)
     return _compiled_merge_step
+
+
+_NPU_ROW_MAP_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] = {}
+_NPU_ROW_MAP_CACHE_MAX = 16
+
+
+@cache
+def _merge_fast_enabled() -> bool:
+    """Whether NPU merges reorder into GEN order and use two fused kernels."""
+    return os.environ.get("COSMOS3_MERGE_FAST", "1") != "0"
+
+
+def _npu_row_perm(q_index: torch.Tensor, planned_tokens: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Inverse permutation of a pass's ``q_index``, cached per plan tensor.
+
+    Returns ``(inv, mask)`` where ``inv[gen_row]`` is the pass position of that row
+    (0 for rows the pass does not cover) and ``mask`` marks covered rows (``None``
+    when the pass covers every row).  Reordering a pass's output into GEN order is
+    then one bf16 ``index_select`` (a fast gather) instead of an fp32 chunked
+    ``index_copy_`` scatter, and every later merge touches contiguous rows.
+    """
+    key = id(q_index)
+    hit = _NPU_ROW_MAP_CACHE.get(key)
+    if hit is not None and hit[0] is q_index:
+        return hit[1], hit[2]
+    rows = q_index.numel()
+    if rows == planned_tokens:
+        inv = torch.empty(planned_tokens, dtype=torch.int64, device=q_index.device)
+        inv[q_index] = torch.arange(rows, dtype=torch.int64, device=q_index.device)
+        mask = None
+    else:
+        inv = torch.zeros(planned_tokens, dtype=torch.int64, device=q_index.device)
+        mask = torch.zeros(planned_tokens, dtype=torch.bool, device=q_index.device)
+        mask[q_index] = True
+        inv[q_index] = torch.arange(rows, dtype=torch.int64, device=q_index.device)
+    if len(_NPU_ROW_MAP_CACHE) >= _NPU_ROW_MAP_CACHE_MAX:
+        _NPU_ROW_MAP_CACHE.clear()
+    _NPU_ROW_MAP_CACHE[key] = (q_index, inv, mask)
+    return inv, mask
+
+
+def _merge_fused_inplace(
+    acc: torch.Tensor, acc_lse: torch.Tensor, out: torch.Tensor, lse: torch.Tensor
+) -> None:
+    """In-place NATTEN merge with two fused kernels instead of ~8 elementwise passes.
+
+    ``acc <- lerp(acc, out, sigmoid(lse - acc_lse))`` and
+    ``acc_lse <- logaddexp(acc_lse, lse)`` is algebraically identical to
+    :func:`merge_step` (``acc_lse - logsigmoid(acc_lse - lse)``).  Rows with
+    ``lse == -inf`` (not covered by this pass) keep their accumulator.
+    """
+    weight = torch.sigmoid(lse - acc_lse).unsqueeze(-1)
+    acc.copy_(torch.lerp(acc.float(), out.float(), weight))
+    acc_lse.copy_(torch.logaddexp(acc_lse, lse))
+
+
+def _npu_merge_pass(
+    acc: torch.Tensor,
+    acc_lse: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    q_index: torch.Tensor,
+    identity_q: bool,
+    first_pass: bool,
+) -> bool:
+    """GEN-order merge for NPU; returns False to fall back to the generic loop.
+
+    Every pass output is reordered into GEN row order once, so the merge below
+    is contiguous and the final assembly is a plain copy (no second scatter).
+    """
+    if acc.device.type != "npu" or not _merge_fast_enabled():
+        return False
+    if acc.dtype != torch.float32:
+        # num_passes <= 2 keeps a bf16 accumulator: the fp32 temporaries this path
+        # needs cost more than the scatter it replaces, so keep the generic merge.
+        return False
+    rows = acc.shape[0]
+    if identity_q:
+        if first_pass:
+            # Chunked so the bf16 -> fp32 cast never materializes a full-tensor
+            # temporary (2.1 GiB at 278460 x 16 x 128, which OOMed in practice).
+            for start in range(0, rows, MERGE_CHUNK_SIZE):
+                chunk = slice(start, start + MERGE_CHUNK_SIZE)
+                acc[chunk].copy_(out[chunk])
+            acc_lse.copy_(lse)
+        else:
+            for start in range(0, rows, MERGE_CHUNK_SIZE):
+                chunk = slice(start, start + MERGE_CHUNK_SIZE)
+                _merge_fused_inplace(acc[chunk], acc_lse[chunk], out[chunk], lse[chunk])
+        return True
+    inv, covered = _npu_row_perm(q_index, rows)
+    if first_pass and covered is not None:
+        # A partial seed must leave non-covered rows untouched: keep the scatter.
+        return False
+    out_gen = out.index_select(0, inv)
+    lse_gen = lse.index_select(0, inv)
+    if covered is not None:
+        lse_gen = lse_gen.masked_fill(~covered.unsqueeze(1), float("-inf"))
+    if first_pass:
+        # Chunked cast for the same reason as the identity branch above.
+        for start in range(0, rows, MERGE_CHUNK_SIZE):
+            chunk = slice(start, start + MERGE_CHUNK_SIZE)
+            acc[chunk].copy_(out_gen[chunk])
+        acc_lse.copy_(lse_gen)
+    else:
+        for start in range(0, rows, MERGE_CHUNK_SIZE):
+            chunk = slice(start, start + MERGE_CHUNK_SIZE)
+            _merge_fused_inplace(acc[chunk], acc_lse[chunk], out_gen[chunk], lse_gen[chunk])
+    del out_gen, lse_gen
+    return True
 
 
 def _merge_pass(
@@ -397,6 +575,9 @@ def _maskless_attention_impl(
                 seed=index == 0,
                 result=result[0] if index == num_passes - 1 else None,
             ):
+                del out, lse
+                continue
+            if _npu_merge_pass(acc, acc_lse, out, lse, q_index, identity_q, index == 0):
                 del out, lse
                 continue
             if fused_merge:

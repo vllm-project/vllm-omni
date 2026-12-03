@@ -307,3 +307,4 @@ shellcheck*/
 lingbot-artifacts/
 
 .local_private/
+kernel_meta/
