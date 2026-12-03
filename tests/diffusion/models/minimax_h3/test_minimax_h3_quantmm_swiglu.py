@@ -13,16 +13,19 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 @pytest.mark.parametrize("serialized", [False, True], ids=["online", "offline"])
 @pytest.mark.parametrize(
-    ("offload_options", "can_fuse", "prepare_nz"),
+    ("offload_options", "can_fuse", "nz_timing"),
     [
-        ({}, True, True),
-        ({"enable_layerwise_offload": True}, True, False),
-        ({"enable_distributed_layerwise_offload": True}, False, False),
+        ({}, True, "load"),
+        ({"enable_layerwise_offload": True}, True, None),
+        ({"enable_distributed_layerwise_offload": True}, False, None),
+        ({"diffusion_offload_config": {"mode": "layer", "components": ["text_encoder"]}}, True, "forward"),
+        ({"diffusion_offload_config": {"mode": "module", "components": ["text_encoder"]}}, True, "forward"),
+        ({"diffusion_offload_config": {"mode": "module", "components": ["dit"]}}, False, None),
     ],
-    ids=["resident", "layerwise", "distributed"],
+    ids=["resident", "layerwise", "distributed", "layer-encoder", "module-encoder", "module-dit"],
 )
 @pytest.mark.parametrize(("quantize_fc1", "quantize_fc2"), [(True, False), (False, True), (True, True)])
-def test_dit_mxfp8_fusion_policy(mocker, serialized, offload_options, can_fuse, prepare_nz, quantize_fc1, quantize_fc2):
+def test_dit_mxfp8_fusion_policy(mocker, serialized, offload_options, can_fuse, nz_timing, quantize_fc1, quantize_fc2):
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
     from vllm_omni.diffusion.config import set_current_diffusion_config
@@ -48,10 +51,12 @@ def test_dit_mxfp8_fusion_policy(mocker, serialized, offload_options, can_fuse, 
 
     eligible = quantize_fc1 and quantize_fc2
     assert mlp._quantmm_swiglu_enabled is (eligible and can_fuse)
-    assert getattr(mlp.fc1, "_prepare_nz_for_quantmm_swiglu", False) is (eligible and prepare_nz)
+    assert getattr(mlp.fc1, "_prepare_nz_for_quantmm_swiglu", False) is (eligible and nz_timing == "load")
+    assert mlp._prepare_nz_on_first_use is (eligible and nz_timing == "forward")
 
 
-def test_dit_uses_restored_nd_weight_and_requires_nz_for_resident_weight(mocker):
+@pytest.fixture
+def dit_mlp_and_input(mocker):
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3MLP
     from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config, NPUMxfp8LinearMethod
 
@@ -69,6 +74,13 @@ def test_dit_uses_restored_nd_weight_and_requires_nz_for_resident_weight(mocker)
         layer._already_called_process_weights_after_loading = True
         setattr(mlp, name, layer)
     mlp.eval()
+    mlp._quantmm_swiglu_enabled = True
+    mlp._prepare_nz_on_first_use = False
+    return mlp, x
+
+
+def test_dit_uses_restored_nd_weight_and_requires_nz_for_resident_weight(mocker, dit_mlp_and_input):
+    mlp, x = dit_mlp_and_input
     fused = mocker.patch.object(fusion, "try_quantmm_swiglu", return_value=(object(), object()))
     down = mocker.patch.object(mlp.fc2.quant_method, "_quant_matmul", return_value=torch.empty(8, 64))
 
@@ -82,6 +94,35 @@ def test_dit_uses_restored_nd_weight_and_requires_nz_for_resident_weight(mocker)
     mlp.fc2.weight_scale.device = torch.device("cpu")
     assert mlp._try_quantmm_swiglu(x) is None
     assert fused.call_count == 1
+
+
+@pytest.mark.parametrize("nz_available", [True, False])
+def test_encoder_offload_prepares_resident_nz_once_on_device(mocker, dit_mlp_and_input, nz_available):
+    mlp, x = dit_mlp_and_input
+    mlp._prepare_nz_on_first_use = True
+    weight = mlp.fc1.weight
+    nd = weight.data
+    nz = mocker.Mock(spec=torch.Tensor) if nz_available else None
+    prepare = mocker.patch.object(fusion, "prepare_quantmm_swiglu_nz", return_value=nz)
+    fused = mocker.patch.object(fusion, "try_quantmm_swiglu", return_value=(object(), object()))
+    mocker.patch.object(mlp.fc2.quant_method, "_quant_matmul", return_value=torch.empty(8, 64))
+
+    weight.device = torch.device("cpu")
+    assert mlp._try_quantmm_swiglu(x) is None
+    prepare.assert_not_called()
+    weight.device = x.device
+
+    if nz_available:
+        for _ in range(2):
+            assert mlp._try_quantmm_swiglu(x).shape == (8, 64)
+        assert weight.data is nz
+        assert fused.call_count == 2
+    else:
+        assert mlp._try_quantmm_swiglu(x) is None
+        assert weight.data is nd
+        assert not mlp._quantmm_swiglu_enabled
+        fused.assert_not_called()
+    prepare.assert_called_once_with(nd)
 
 
 def test_optional_package_missing_keeps_existing_kernel(monkeypatch):

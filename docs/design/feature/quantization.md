@@ -133,9 +133,11 @@ requantization. The fallback retains the selected MXFP8 projections and
 applies SwiGLU separately.
 
 The MiniMax H3 DiT has its own `minimax_h3_dit_quantmm_swiglu` opt-in for
-native NPU MXFP8. Resident MLPs prepare NZ gate/up weights after online or
-offline weight processing. Ordinary DiT layerwise offload runs the fusion
-with the ND weight restored by the block prefetch.
+native NPU MXFP8. With offload disabled, resident MLPs prepare NZ gate/up
+weights during online or offline weight processing. If the offload policy
+excludes the DiT, each MLP prepares NZ once on its first eligible forward
+after device placement. Ordinary DiT layerwise offload uses the ND weight
+restored by block prefetch.
 
 ## Online and pre-quantized checkpoints
 

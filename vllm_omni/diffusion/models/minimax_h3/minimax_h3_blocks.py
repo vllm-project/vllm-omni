@@ -630,6 +630,7 @@ class MiniMaxH3MLP(nn.Module):
             prefix=f"{prefix}.fc2",
         )
         self._quantmm_swiglu_enabled = False
+        self._prepare_nz_on_first_use = False
         config = get_current_diffusion_config_or_none()
         if config is not None:
             additional = config.additional_config or {}
@@ -639,16 +640,19 @@ class MiniMaxH3MLP(nn.Module):
             if not enabled:
                 return
             offload = resolve_offload(config)
-            resident = offload.strategy is OffloadStrategy.NONE
+            dit_resident = offload.strategy is OffloadStrategy.NONE or not offload.offloads(DIT_COMPONENT)
             self._quantmm_swiglu_enabled = (
                 self.fc1.tp_size == self.fc2.tp_size == 1
-                and (resident or (offload.strategy is OffloadStrategy.LAYER_WISE and offload.offloads(DIT_COMPONENT)))
+                and (dit_resident or offload.strategy is OffloadStrategy.LAYER_WISE)
                 and not additional.get("minimax_h3_file_backed_offload")
                 and not config.parallel_config.use_hsdp
                 and self._has_mxfp8_projections()
             )
-            if self._quantmm_swiglu_enabled and resident:
-                self.fc1._prepare_nz_for_quantmm_swiglu = True
+            if self._quantmm_swiglu_enabled and dit_resident:
+                if offload.strategy is OffloadStrategy.NONE:
+                    self.fc1._prepare_nz_for_quantmm_swiglu = True
+                else:
+                    self._prepare_nz_on_first_use = True
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self._quantmm_swiglu_enabled:
@@ -682,7 +686,7 @@ class MiniMaxH3MLP(nn.Module):
             or self.fc2.bias is not None
         ):
             return None
-        from vllm_omni.diffusion.layers.npu_quantmm_swiglu import try_quantmm_swiglu
+        from vllm_omni.diffusion.layers.npu_quantmm_swiglu import prepare_quantmm_swiglu_nz, try_quantmm_swiglu
 
         fc1, fc2 = self.fc1, self.fc2
         if (
@@ -695,10 +699,18 @@ class MiniMaxH3MLP(nn.Module):
             )
             or fc2.weight.ndim != 2
             or fc1.weight.shape != (x.shape[-1], 2 * fc2.weight.shape[0])
+            or fc1.weight.device != x.device
             or fc2.weight.device != x.device
             or fc2.weight_scale.device != x.device
         ):
             return None
+        if self._prepare_nz_on_first_use:
+            nz_weight = prepare_quantmm_swiglu_nz(fc1.weight.data)
+            if nz_weight is None:
+                self._quantmm_swiglu_enabled = False
+                return None
+            fc1.weight.data = nz_weight
+            self._prepare_nz_on_first_use = False
         hidden = try_quantmm_swiglu(x, fc1.weight, fc1.weight_scale, fc1.quant_method._quantize_activation)
         if hidden is None:
             return None
