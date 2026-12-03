@@ -360,64 +360,24 @@ def test_voxcpm2_streaming_output_owns_channels_and_finalizes_once(monkeypatch, 
         assert output.multimodal_outputs == [{}, {}]
 
 
-@pytest.mark.parametrize(
-    "sampling_mode", ["none", "history", "grid", "grid_draft", "grid_adaptive_trimmed", "grid_adaptive_redistributed"]
-)
+@pytest.mark.parametrize("needs_history", [False, True])
 @pytest.mark.parametrize("include_hidden", [None, False, True])
 @pytest.mark.parametrize("engine_output_type", ["text", "latent"])
 @pytest.mark.cpu
 def test_last_pp_rank_orchestration_and_kv_resolver(
-    monkeypatch, sampling_mode, include_hidden, engine_output_type
+    monkeypatch, needs_history, include_hidden, engine_output_type
 ) -> None:
     # Native prompt-logprob preparation otherwise pins memory using CUDA.
     monkeypatch.setattr("vllm.utils.torch_utils.PIN_MEMORY", False)
     runner = OmniARModelRunner.__new__(OmniARModelRunner)
-    needs_history = sampling_mode == "history"
-    needs_runtime_info = sampling_mode.startswith("grid")
-    adaptive = sampling_mode.startswith("grid_adaptive")
-    req_ids = ["req", "image-a", "image-b"] if adaptive else ["req"]
-    prompt_lens = np.array([3, 5, 7] if adaptive else [3])
-    scheduled_tokens = np.array([3, 4, 2] if adaptive else [3])
-    query_start_loc = np.r_[0, scheduled_tokens.cumsum()]
-    input_batch = SimpleNamespace(
-        req_ids=req_ids,
-        num_reqs=len(req_ids),
-        idx_mapping=torch.arange(len(req_ids)),
-        idx_mapping_np=np.arange(len(req_ids)),
-        seq_lens=torch.tensor([3, 9, 12] if adaptive else [3]),
-        query_start_loc=torch.from_numpy(query_start_loc),
-        query_start_loc_np=query_start_loc,
-        num_scheduled_tokens=scheduled_tokens,
-        num_computed_prefill_tokens_np=np.array([0, 5, 7] if adaptive else [0]),
-        prefill_len_np=prompt_lens,
-        num_draft_tokens=0,
-    )
-    expected_lengths, expected_row_counts = [0], None
-    if adaptive:
-        input_batch.num_draft_tokens = 4
-        input_batch.positions = torch.tensor([0, 1, 2, 5, 6, 7, 8, 10, 11])
-        input_batch.logits_indices = torch.arange(2, 9)
-        input_batch.expanded_idx_mapping = torch.tensor([0, 1, 1, 1, 1, 2, 2])
-        input_batch.cu_num_logits = torch.tensor([0, 1, 5, 7])
-        # The CPU estimate can have the same total but assign rows to the wrong request.
-        input_batch.cu_num_logits_np = np.array(
-            [0, 1, 5, 9] if sampling_mode == "grid_adaptive_trimmed" else [0, 1, 4, 7]
-        )
-        input_batch.num_admitted_draft_tokens = None
-        expected_lengths, expected_row_counts = [0, 1, 2, 3, 4, 4, 5], [1, 4, 2]
-    elif sampling_mode == "grid_draft":
-        input_batch.num_draft_tokens = 1
-        input_batch.seq_lens = torch.tensor([7])
-        input_batch.positions = torch.tensor([4, 5, 6])
-        input_batch.logits_indices = torch.tensor([1, 2])
-        input_batch.expanded_idx_mapping = torch.tensor([0, 0])
-        input_batch.cu_num_logits = torch.tensor([0, 2])
-        input_batch.cu_num_logits_np = np.array([0, 2])
-        input_batch.num_admitted_draft_tokens = None
-        expected_lengths, expected_row_counts = [3, 4], [2]
-    text_hidden = torch.zeros(int(query_start_loc[-1]), 2)
-    text_hidden[:3] = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
-    state = SimpleNamespace(input_batch=input_batch, hidden_states=text_hidden)
+    input_batch = SimpleNamespace(req_ids=["req"], num_reqs=1, seq_lens=torch.tensor([3]))
+    input_batch.idx_mapping, input_batch.query_start_loc = torch.tensor([0]), torch.tensor([0, 1])
+    input_batch.idx_mapping_np = np.array([0])
+    input_batch.num_computed_prefill_tokens_np = np.array([0])
+    input_batch.num_scheduled_tokens = np.array([3])
+    input_batch.prefill_len_np = np.array([3])
+    input_batch.query_start_loc_np = np.array([0, 3])
+    state = SimpleNamespace(input_batch=input_batch, hidden_states=torch.zeros(1, 2))
     state.finished_req_ids, state.ec_connector_output = {"finished"}, None
     runner.execute_model_state = state
     runner._kv_extracted_req_ids = runner._last_aux_output = runner._last_multimodal_outputs = None
@@ -427,42 +387,33 @@ def test_last_pp_rank_orchestration_and_kv_resolver(
     runner.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(engine_output_type=engine_output_type), kv_transfer_config=None
     )
-    multimodal_outputs = {"codes": {"audio": torch.ones(text_hidden.shape[0], 1)}}
+    text_hidden = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+    multimodal_outputs = {"codes": {"audio": torch.ones(3, 1)}}
     runner.model_state = SimpleNamespace(
         postprocess_model_output=MagicMock(return_value=(text_hidden, multimodal_outputs)),
         run_postprocess=MagicMock(),
     )
-    runtime_infos = [{"req_id": req_id, "omni_task": ["t2i"]} for req_id in req_ids]
-    runner.model_state.intermediate_buffer = SimpleNamespace(
-        buffers={0: {"global_request_id": "global-req"}}, gather=MagicMock(return_value=runtime_infos)
-    )
-    runner.req_states = SimpleNamespace(req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)})
-    runner.req_states.all_token_ids = SimpleNamespace(gpu=torch.ones(len(req_ids), 1, dtype=torch.long))
-    runner.req_states.num_computed_tokens = SimpleNamespace(gpu=torch.zeros(len(req_ids), dtype=torch.long))
-    runner.req_states.prompt_len = SimpleNamespace(np=prompt_lens, gpu=torch.from_numpy(prompt_lens))
+    runner.model_state.intermediate_buffer = SimpleNamespace(buffers={0: {"global_request_id": "global-req"}})
+    runner.req_states = SimpleNamespace(req_id_to_index={"req": 0})
+    runner.req_states.all_token_ids = SimpleNamespace(gpu=torch.tensor([[1]]))
+    runner.req_states.num_computed_tokens = SimpleNamespace(gpu=torch.tensor([0]))
+    runner.req_states.prompt_len = SimpleNamespace(np=np.array([3]), gpu=torch.tensor([3]))
     runner.main_stream = runner.output_copy_stream = MagicMock()
     runner.eplb = runner._finalize_native_data_plane_output = runner._reserve_native_data_plane_outputs = MagicMock()
-    sampler_out = (SimpleNamespace(sampled_token_ids=torch.full((len(req_ids), 1), 2)), MagicMock(), MagicMock())
+    sampler_out = (SimpleNamespace(sampled_token_ids=torch.tensor([[2]])), MagicMock(), MagicMock())
     sampling_active = False
 
     @contextmanager
-    def sampling_context(*, req_ids, num_output_tokens, **kwargs):
+    def sampling_context(*, req_ids, num_output_tokens):
         nonlocal sampling_active
-        assert sampling_mode != "none" and req_ids == input_batch.req_ids
-        assert num_output_tokens.tolist() == expected_lengths
-        expected = {"runtime_additional_information": runtime_infos} if needs_runtime_info else {}
-        if expected_row_counts is not None:
-            expected["num_logits_per_req"] = expected_row_counts
-        assert kwargs == expected
+        assert needs_history and req_ids == ["req"]
         sampling_active = True
         yield
         sampling_active = False
 
     # Exercise the deferred structured-output branch in one existing matrix
     # case without doubling the full orchestration parametrization.
-    requires_multimodal_postprocess = (
-        sampling_mode == "none" and include_hidden is None and engine_output_type == "text"
-    )
+    requires_multimodal_postprocess = not needs_history and include_hidden is None and engine_output_type == "text"
 
     def compute_prompt_logits(hidden):
         return hidden
@@ -471,7 +422,6 @@ def test_last_pp_rank_orchestration_and_kv_resolver(
         compute_logits=lambda hidden: hidden,
         compute_prompt_logits=compute_prompt_logits,
         logitsprocs_need_output_token_ids=needs_history,
-        mrv2_sampling_needs_runtime_info=needs_runtime_info,
         postprocess_requires_multimodal_outputs=requires_multimodal_postprocess,
     )
     if include_hidden is not None:
@@ -481,11 +431,9 @@ def test_last_pp_rank_orchestration_and_kv_resolver(
     runner.speculator = None
     runner.num_speculative_steps = 0
     runner.sample = MagicMock(return_value=sampler_out)
-    runner.sample.side_effect = lambda *_: (
-        sampler_out if sampling_active == (sampling_mode != "none") else pytest.fail()
-    )
+    runner.sample.side_effect = lambda *_: sampler_out if sampling_active is needs_history else pytest.fail()
     logprobs_mock = MagicMock(side_effect=lambda *_: pytest.fail("inside ctx") if sampling_active else {})
-    runner.prompt_logprobs_worker = PromptLogprobsWorker(len(req_ids), torch.device("cpu"), logprobs_mode="raw_logits")
+    runner.prompt_logprobs_worker = PromptLogprobsWorker(1, torch.device("cpu"), logprobs_mode="raw_logits")
     runner.prompt_logprobs_worker.add_request(
         "req", 0, SamplingParams(prompt_logprob_token_ids=np.array([[1, 0], [1, 0]]))
     )
@@ -502,10 +450,6 @@ def test_last_pp_rank_orchestration_and_kv_resolver(
     monkeypatch.setattr(omni_ar_model_runner, "OmniAsyncOutput", MagicMock(return_value=mock_out))
 
     assert runner.sample_tokens(None) is mock_out
-    if needs_runtime_info:
-        runner.model_state.intermediate_buffer.gather.assert_called_once_with(input_batch)
-    else:
-        runner.model_state.intermediate_buffer.gather.assert_not_called()
     assert logprobs_mock.call_args.args[0] is compute_prompt_logits
     if requires_multimodal_postprocess:
         runner.model_state.run_postprocess.assert_called_once_with(text_hidden, input_batch, multimodal_outputs)
@@ -523,6 +467,117 @@ def test_last_pp_rank_orchestration_and_kv_resolver(
     torch.testing.assert_close(built.prompt_token_id_logprobs_dict["req"], torch.tensor([[2.0, 1.0], [4.0, 3.0]]))
     assert runner._resolve_global_request_id("req") == "global-req"  # from the intermediate buffer
     assert runner._resolve_global_request_id("unknown") == "unknown"  # fallback to the local id
+
+
+@pytest.mark.parametrize("sampling_mode", ["grid", "grid_draft", "grid_adaptive_trimmed", "grid_adaptive_redistributed"])
+@pytest.mark.cpu
+def test_last_pp_rank_grid_sampling_metadata(monkeypatch, mocker, sampling_mode) -> None:
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+
+    adaptive = sampling_mode.startswith("grid_adaptive")
+    req_ids = ["req", "image-a", "image-b"] if adaptive else ["req"]
+    prompt_lens = np.array([3, 5, 7] if adaptive else [3])
+    query_start_loc = [0, 3, 7, 9] if adaptive else [0, 3]
+    input_batch = mocker.Mock(
+        spec=InputBatch,
+        req_ids=req_ids,
+        num_reqs=len(req_ids),
+        idx_mapping=torch.arange(len(req_ids)),
+        query_start_loc=torch.tensor(query_start_loc),
+        seq_lens=torch.tensor([3, 9, 12] if adaptive else [3]),
+        num_draft_tokens=0,
+    )
+    expected_lengths = [0]
+    expected_row_counts = None
+    if adaptive:
+        input_batch.num_draft_tokens = 4
+        input_batch.positions = torch.tensor([0, 1, 2, 5, 6, 7, 8, 10, 11])
+        input_batch.logits_indices = torch.arange(2, 9)
+        input_batch.expanded_idx_mapping = torch.tensor([0, 1, 1, 1, 1, 2, 2])
+        input_batch.cu_num_logits = torch.tensor([0, 1, 5, 7])
+        # The CPU estimate can overcount or place the boundary at the wrong row.
+        input_batch.cu_num_logits_np = np.array(
+            [0, 1, 5, 9] if sampling_mode == "grid_adaptive_trimmed" else [0, 1, 4, 7]
+        )
+        input_batch.num_admitted_draft_tokens = None
+        expected_lengths, expected_row_counts = [0, 1, 2, 3, 4, 4, 5], [1, 4, 2]
+    elif sampling_mode == "grid_draft":
+        input_batch.num_draft_tokens = 1
+        input_batch.seq_lens = torch.tensor([7])
+        input_batch.positions = torch.tensor([4, 5, 6])
+        input_batch.logits_indices = torch.tensor([1, 2])
+        input_batch.expanded_idx_mapping = torch.tensor([0, 0])
+        input_batch.cu_num_logits = torch.tensor([0, 2])
+        input_batch.cu_num_logits_np = np.array([0, 2])
+        input_batch.num_admitted_draft_tokens = None
+        expected_lengths, expected_row_counts = [3, 4], [2]
+
+    hidden = torch.zeros(query_start_loc[-1], 2)
+    runtime_infos = [{"req_id": req_id, "omni_task": ["t2i"]} for req_id in req_ids]
+    gather = mocker.Mock(return_value=runtime_infos)
+    calls = []
+
+    @contextmanager
+    def sampling_context(*, req_ids, num_output_tokens, runtime_additional_information, **kwargs):
+        assert req_ids == input_batch.req_ids
+        assert runtime_additional_information is runtime_infos
+        assert num_output_tokens.tolist() == expected_lengths
+        expected_kwargs = {} if expected_row_counts is None else {"num_logits_per_req": expected_row_counts}
+        assert kwargs == expected_kwargs
+        calls.append("enter")
+        yield
+        calls.append("exit")
+
+    def sample(*_):
+        calls.append("sample")
+        tokens = SimpleNamespace(sampled_token_ids=torch.full((len(req_ids), 1), 2))
+        return tokens, torch.ones(len(req_ids), dtype=torch.int32), torch.zeros(len(req_ids), dtype=torch.int32)
+
+    def compute_prompt_logprobs(*_):
+        calls.append("prompt_logprobs")
+        return {}
+
+    runner = OmniARModelRunner.__new__(OmniARModelRunner)
+    runner.execute_model_state = SimpleNamespace(
+        input_batch=input_batch, hidden_states=hidden, finished_req_ids=set(), ec_connector_output=None
+    )
+    runner._kv_extracted_req_ids = runner._last_aux_output = runner._last_multimodal_outputs = None
+    runner.is_last_pp_rank, runner.pp_handler, runner.check_ep_fault = True, None, False
+    runner.aux_output_connector = None
+    runner.model_config = SimpleNamespace(async_chunk=False)
+    runner.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(engine_output_type="latent"), kv_transfer_config=None
+    )
+    runner.model = SimpleNamespace(
+        compute_logits=lambda hidden: hidden,
+        mrv2_sampling_needs_runtime_info=True,
+        mrv2_sampling_context=sampling_context,
+    )
+    runner.model_state = SimpleNamespace(
+        postprocess_model_output=lambda *_: (hidden, {}),
+        intermediate_buffer=SimpleNamespace(gather=gather),
+    )
+    runner.req_states = SimpleNamespace(
+        prompt_len=SimpleNamespace(np=prompt_lens, gpu=torch.from_numpy(prompt_lens)),
+        all_token_ids=SimpleNamespace(gpu=torch.ones(len(req_ids), 1, dtype=torch.long)),
+        num_computed_tokens=SimpleNamespace(gpu=torch.zeros(len(req_ids), dtype=torch.long)),
+    )
+    runner.main_stream = runner.output_copy_stream = mocker.Mock()
+    runner.eplb = runner._finalize_native_data_plane_output = runner._reserve_native_data_plane_outputs = mocker.Mock()
+    runner.sampler = runner.speculator = None
+    runner.num_speculative_steps = 0
+    runner.sample = sample
+    runner.prompt_logprobs_worker = SimpleNamespace(
+        compute_prompt_logprobs=compute_prompt_logprobs, compute_prompt_token_id_logprobs=lambda *_: {}
+    )
+    runner.postprocess_sampled = mocker.Mock()
+    runner.kv_connector = SimpleNamespace(post_forward=mocker.Mock())
+    monkeypatch.setattr(omni_ar_model_runner, "OmniAsyncOutput", lambda **_: SimpleNamespace(copy_event=None))
+
+    runner.sample_tokens(None)
+
+    gather.assert_called_once_with(input_batch)
+    assert calls == ["enter", "sample", "exit", "prompt_logprobs"]
 
 
 @pytest.mark.parametrize("num_spec_tokens", [3, 2])
