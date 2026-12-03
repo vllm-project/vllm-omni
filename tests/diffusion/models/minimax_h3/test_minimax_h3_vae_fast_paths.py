@@ -211,6 +211,41 @@ def test_fp16_weights_warns_when_the_decoder_structure_is_rejected(
     assert any("does not match the fused-path structure" in line for line in warned)
 
 
+def test_fp16_weights_defers_to_video_vae_mxfp8(
+    component_dir, compile_spy, linears, fake_checkpoint, monkeypatch
+):
+    """MXFP8 owns the decoder-block linears, so an enabled switch must stand down and say why.
+
+    ``install_h3_vae_mxfp8`` replaces each block ``nn.Linear`` with its own adapter holding a
+    BF16 weight in the MXFP8 (possibly NZ) layout, so casting those tensors to FP16 is never
+    right. The installer is stubbed here, which leaves real castable linears in place: the
+    switch must still refuse them, and must name MXFP8 rather than fall through to the
+    structural warning, which would blame the checkpoint for a configuration that is only
+    redundant.
+    """
+    for var in ("H3_VAE_XEFMHA", "H3_VAE_COMPILE", "H3_VAE_FP16_WEIGHTS"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("H3_VAE_FP16_WEIGHTS", "1")
+    monkeypatch.setattr(vae_module, "resolve_h3_vae_mxfp8", lambda _config, _device: object())
+    installed: list[object] = []
+    monkeypatch.setattr(
+        vae_module,
+        "install_h3_vae_mxfp8",
+        lambda decoder, _config, *, device, load_device: installed.append(decoder),
+    )
+    infos: list[str] = []
+    warned: list[str] = []
+    monkeypatch.setattr(vae_module.logger, "info", lambda msg, *a: infos.append(msg % a if a else msg))
+    monkeypatch.setattr(vae_module.logger, "warning", lambda msg, *a: warned.append(msg % a if a else msg))
+
+    MiniMaxH3VideoVAE(component_dir, device=_NpuDevice(), trust_remote_code=True, allow_decoder_compile=True)
+
+    assert installed, "the MXFP8 installer must still run"
+    assert all(lin.weight.dtype == torch.float32 for lin in linears)
+    assert any("video_vae MXFP8 owns the decoder-block" in line for line in infos)
+    assert not any("does not match the fused-path structure" in line for line in warned)
+
+
 def test_xpu_compile_denied_keeps_other_two(component_dir, compile_spy, linears, fake_checkpoint, monkeypatch):
     for var in ("H3_VAE_XEFMHA", "H3_VAE_COMPILE", "H3_VAE_FP16_WEIGHTS"):
         monkeypatch.delenv(var, raising=False)
@@ -252,19 +287,24 @@ def test_pipeline_passes_the_compile_decision_to_the_vae():
     pipeline actually passes it. Pin the one production construction site:
     ``allow_decoder_compile=vae_compile_allowed(bool(od_config.enforce_eager),
     current_omni_platform)``. Deleting the keyword or the call turns this red.
+    The site may call the class directly or bind it with ``partial`` (the
+    file-backed path builds the VAEs per stage from that factory).
     Source-level: importing the pipeline module needs the full serving stack.
     """
     import ast
 
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3
 
+    def _name(node):
+        return getattr(node, "id", None) or getattr(node, "attr", None)
+
+    def _constructs_video_vae(node):
+        if _name(node.func) == "MiniMaxH3VideoVAE":
+            return True
+        return _name(node.func) == "partial" and bool(node.args) and _name(node.args[0]) == "MiniMaxH3VideoVAE"
+
     tree = ast.parse(open(pipeline_minimax_h3.__file__.rstrip("c"), encoding="utf-8").read())
-    calls = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and (getattr(node.func, "id", None) or getattr(node.func, "attr", None)) == "MiniMaxH3VideoVAE"
-    ]
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and _constructs_video_vae(node)]
     assert len(calls) == 1, f"expected exactly one video-VAE construction site, found {len(calls)}"
     keywords = {kw.arg: kw.value for kw in calls[0].keywords}
     assert "allow_decoder_compile" in keywords, "pipeline no longer passes the compile decision"

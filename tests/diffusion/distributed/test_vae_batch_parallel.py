@@ -206,6 +206,41 @@ def test_batch_mode_rejects_implicitly_resolved_data_parallelism():
         config.resolve_data_parallel_size(2)
 
 
+@pytest.mark.parametrize("config_type", [DiffusionParallelConfig, OmniStageDiffusionParallelConfig])
+@pytest.mark.parametrize("shard_size,replicate_size", [(2, 1), (1, 2)])
+def test_batch_mode_rejects_hsdp_data_parallelism(config_type, shard_size, replicate_size):
+    with pytest.raises(ValueError, match="batch.*DP, PP, and CFG"):
+        config_type(
+            use_hsdp=True,
+            hsdp_data_parallel=True,
+            hsdp_shard_size=shard_size,
+            hsdp_replicate_size=replicate_size,
+            vae_parallel_mode="batch",
+        )
+
+
+@pytest.mark.parametrize("config_type", [DiffusionParallelConfig, OmniStageDiffusionParallelConfig])
+@pytest.mark.parametrize("hsdp_data_parallel,shard_size", [(False, 2), (True, 1)])
+def test_batch_mode_accepts_hsdp_with_single_data_parallel_lane(config_type, hsdp_data_parallel, shard_size):
+    config = config_type(
+        use_hsdp=True,
+        hsdp_data_parallel=hsdp_data_parallel,
+        hsdp_shard_size=shard_size,
+        vae_parallel_mode="batch",
+    )
+    if isinstance(config, DiffusionParallelConfig):
+        config.resolve_data_parallel_size(shard_size)
+    assert config.data_parallel_size == 1
+    assert config.world_size == shard_size
+
+
+def test_batch_mode_rejects_hsdp_data_parallelism_during_resolution():
+    config = DiffusionParallelConfig(use_hsdp=True, hsdp_data_parallel=True, hsdp_shard_size=2)
+    config.vae_parallel_mode = "batch"
+    with pytest.raises(ValueError, match="batch.*DP, PP, and CFG"):
+        config.resolve_data_parallel_size(2)
+
+
 @pytest.mark.parametrize("tiling", [False, True])
 def test_registry_preserves_requested_tiling_in_batch_mode(monkeypatch, mocker, tiling):
     vae = _make_vae()
@@ -272,3 +307,25 @@ def test_klein_uses_distributed_vae_only_for_batch_mode(monkeypatch, tmp_path, m
     config = OmniDiffusionConfig(model=str(tmp_path), parallel_config=DiffusionParallelConfig(vae_parallel_mode=mode))
     with pytest.raises(StopAtVaeLoadError):
         module.Flux2KleinPipeline(od_config=config)
+
+
+def test_registry_configures_wan_spatial_temporal_chunk_size(monkeypatch, mocker):
+    vae = DistributedAutoencoderKLWan.__new__(DistributedAutoencoderKLWan)
+    nn.Module.__init__(vae)
+    vae.distributed_executor = mocker.Mock(spec=DistributedVaeExecutor)
+
+    class Pipeline(nn.Module):
+        def __init__(self, od_config):
+            super().__init__()
+            self.vae = vae
+
+    monkeypatch.setattr(registry.DiffusionModelRegistry, "_try_load_model_cls", lambda _: Pipeline)
+    monkeypatch.setattr(registry, "_apply_vae_fast_paths_if_enabled", lambda *args: None)
+    config = OmniDiffusionConfig(
+        model_class_name="test_wan_vae",
+        vae_fast_path="off",
+        vae_spatial_temporal_chunk_size=2,
+        parallel_config=DiffusionParallelConfig(vae_patch_parallel_size=2, vae_parallel_mode="spatial_shard_width"),
+    )
+    assert registry.initialize_model(config).vae.spatial_temporal_chunk_size == 2
+    vae.distributed_executor.set_parallel_size.assert_called_once_with(2, mode="spatial_shard_width")

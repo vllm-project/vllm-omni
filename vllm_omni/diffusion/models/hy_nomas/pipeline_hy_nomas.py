@@ -7,6 +7,7 @@ import json
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
+from glob import escape as escape_glob
 from itertools import groupby
 from pathlib import Path
 from typing import Any, ClassVar
@@ -23,6 +24,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm_omni.diffusion.compile import regionally_compile
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+from vllm_omni.diffusion.distributed.ulysses_transport import require_default_ulysses_transport
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
 from vllm_omni.diffusion.interaction.types import ChunkMediaSpec
@@ -111,11 +113,11 @@ def read_component_config(root: Path, component: str, filename: str, class_name:
     return config
 
 
-def build_decoder(config: dict[str, Any], device: torch.device) -> nn.Module:
-    """Construct the native PixelUMM decoder in BF16, excluding checkpoint metadata."""
+def build_decoder(config: dict[str, Any], device: torch.device, *, fp8_checkpoint: Path | None = None) -> nn.Module:
+    """Construct the native decoder with BF16 activations and optional serialized FP8 weights."""
     kwargs = {name: value for name, value in config.items() if not name.startswith("_")}
     with set_default_torch_dtype(torch.bfloat16), torch.device(device):
-        vae = PixelUMMDecoder(**kwargs)
+        vae = PixelUMMDecoder(**kwargs, fp8_checkpoint=fp8_checkpoint)
     return vae.eval().requires_grad_(False)
 
 
@@ -144,8 +146,9 @@ def validate_config(config: OmniDiffusionConfig) -> None:
         raise ValueError("Hy-Nomas only supports Ulysses SP, without TP, PP, DP, CFG parallelism or HSDP.")
     if 16 % parallel.ulysses_degree:
         raise ValueError("Hy-Nomas ulysses_degree must divide its 16 attention heads.")
-    if parallel.ulysses_mode != "strict" or parallel.ulysses_a2a_permute:
+    if parallel.ulysses_mode != "strict":
         raise ValueError("Hy-Nomas requires strict Ulysses SP.")
+    require_default_ulysses_transport(parallel, "Hy-Nomas")
     if parallel.vae_patch_parallel_size != 1 or parallel.text_encoder_tp_size != 1 or parallel.enable_expert_parallel:
         raise ValueError("Hy-Nomas does not support VAE, text encoder or expert parallelism.")
     if config.dtype != torch.bfloat16:
@@ -153,7 +156,9 @@ def validate_config(config: OmniDiffusionConfig) -> None:
     if config.cache_backend not in (None, "none"):
         raise ValueError("Hy-Nomas does not support a diffusion cache backend.")
     if config.quantization_config is not None or config.lora_path:
-        raise ValueError("Hy-Nomas currently supports the unquantized distilled checkpoint without LoRA.")
+        raise ValueError(
+            "Hy-Nomas requires an unquantized DiT without LoRA. Use pixelumm_fp8_checkpoint for FP8 decoding."
+        )
     if config.flow_shift not in (None, 5.0):
         raise ValueError("Hy-Nomas requires flow_shift=5.")
     _validate_compile(config)
@@ -163,10 +168,15 @@ def validate_config(config: OmniDiffusionConfig) -> None:
     allowed = {
         "text_encoder",
         "decoder_parallel_mode",
+        "pixelumm_fp8_checkpoint",
         *(f"ar_{name}" for name in HyNomasARConfig.__dataclass_fields__),
     }
     if custom.keys() - allowed:
         raise ValueError(f"Unsupported Hy-Nomas custom_pipeline_args: {sorted(custom.keys() - allowed)}")
+    if "pixelumm_fp8_checkpoint" in custom:
+        path = custom["pixelumm_fp8_checkpoint"]
+        if not isinstance(path, str) or not path.endswith(".safetensors") or not Path(path).expanduser().is_file():
+            raise ValueError("pixelumm_fp8_checkpoint must name a local safetensors file on every worker")
     decoder_mode = custom.get("decoder_parallel_mode", "none")
     if decoder_mode not in ("none", "window"):
         raise ValueError("Hy-Nomas decoder_parallel_mode must be none or window.")
@@ -280,15 +290,25 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
         text_encoder = text_encoder_override or str(root / "text_encoder")
         validate_sequence_parallelism(self.sp_size)
         self.args = build_model_config(self.sp_size)
+        fp8_file = (od_config.custom_pipeline_args or {}).get("pixelumm_fp8_checkpoint")
+        fp8_path = Path(fp8_file).expanduser().absolute() if fp8_file else None
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
                 model_or_path=od_config.model,
-                subfolder=component,
+                subfolder="transformer",
                 revision=od_config.revision,
-                prefix=prefix,
+                prefix="transformer.",
                 fall_back_to_pt=False,
-            )
-            for component, prefix in (("transformer", "transformer."), ("decoder", "vae."))
+            ),
+            DiffusersPipelineLoader.ComponentSource(
+                model_or_path=str(fp8_path.parent) if fp8_path else od_config.model,
+                subfolder=None if fp8_path else "decoder",
+                revision=None if fp8_path else od_config.revision,
+                prefix="vae.",
+                fall_back_to_pt=False,
+                allow_patterns_overrides=[escape_glob(str(fp8_path))] if fp8_path else None,
+                weight_name_patterns=("decoder.*",) if fp8_path else None,
+            ),
         ]
         self.transformer = build_transformer(self.args, self.device, transformer_config)
         self.text_encoder = (
@@ -300,7 +320,7 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
             .eval()
             .requires_grad_(False)
         )
-        self.vae = build_decoder(decoder_config, self.device)
+        self.vae = build_decoder(decoder_config, self.device, fp8_checkpoint=fp8_path)
         # Error propagation must not allocate device memory after an OOM.
         self._sp_error_status = (
             torch.empty(1, dtype=torch.int32, device=next(self.vae.parameters()).device) if self.sp_size > 1 else None

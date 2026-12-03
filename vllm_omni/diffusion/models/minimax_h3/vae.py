@@ -10,7 +10,7 @@ import os
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
 import torch
@@ -36,7 +36,11 @@ from vllm_omni.platforms import current_omni_platform
 from .chunked_decode import decode_h3_chunks
 from .ops import install_h3_vae_optimizations
 from .packed_tokens import minimax_h3_patchify_video_latent
+from .vae_mxfp8 import install_h3_vae_mxfp8, resolve_h3_vae_mxfp8
 from .vae_temporal import install_temporal_stream_patches
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 MINIMAX_H3_KEYFRAME_ENCODE_SEED = 42
 MINIMAX_H3_AUDIO_SAMPLE_RATE = 32000
@@ -353,6 +357,10 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
 
     decode_dtype: torch.dtype = torch.float16
     _pixel_transform: Callable[[torch.Tensor], torch.Tensor] | None = None
+    stack_decode_tiles: bool = True
+    # Upper bound on the tiles one stacked decoder call takes, so a one-rank
+    # decode (every tile of the grid on one rank) stays near the serial peak.
+    max_stacked_decode_tiles: int | None = 7
 
     def __init__(
         self,
@@ -362,13 +370,18 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         load_device: torch.device | None = None,
         encode_only: bool = False,
         decode_only: bool = False,
+        pin_memory: bool = True,
         trust_remote_code: bool = False,
         decoder_source: str | Mapping[str, str] | None = None,
         lightvae_decoder_path: str | None = None,
+        quantization_config: QuantizationConfig | None = None,
         allow_decoder_compile: bool = False,
+        stack_decode_tiles: bool = True,
     ) -> None:
         super().__init__()
         self._device_target = device
+        self.stack_decode_tiles = bool(stack_decode_tiles)
+        self._pin_memory = pin_memory
         self.encode_only = bool(encode_only)
         self.decode_only = bool(decode_only)
         if self.encode_only and self.decode_only:
@@ -385,6 +398,9 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         self._pixel_transform = released_decoder_pixels if decoder_path is not None else None
         if self.encode_only and decoder_path is not None:
             raise ValueError("An encode-only VAE cannot load a replacement video decoder")
+        decoder_quant = resolve_h3_vae_mxfp8(quantization_config, device)
+        if decoder_quant is not None and (self.encode_only or decoder_path is not None or lightvae_decoder_path):
+            raise ValueError("video_vae MXFP8 requires the native MiniMax H3 video decoder")
         self.config_dict = _load_component_config(component_path)
         _check_trust_remote_code(component_path, self.config_dict, trust_remote_code)
         if self.encode_only:
@@ -410,25 +426,32 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         # weights may be materialized in FP16 because reference decode casts
         # those same tensors through CUDA autocast on every tile.
         initial_device = load_device or device
-        weight_device = torch.device("cpu") if decoder_path is not None else initial_device
+        weight_device = torch.device("cpu") if decoder_path is not None or decoder_quant is not None else initial_device
         self.remote.eval().to(device=weight_device, dtype=torch.float32)
         if decoder_path is not None:
             install_nvfp4_video_decoder(self.remote.model, decoder_path)
             self.decode_dtype = torch.bfloat16
             self.remote.to(device=initial_device)
         decoder = getattr(self.remote.model, "decoder", None)
-        if decoder is not None and decoder_path is None:
+        # LiteVAE retains native transformer blocks and has a separate validation scope.
+        if decoder is not None and decoder_path is None and (device.type != "npu" or lightvae_decoder_path is None):
             install_h3_vae_optimizations(
                 decoder,
                 device=device,
             )
+        if decoder_quant is not None:
+            install_h3_vae_mxfp8(decoder, decoder_quant, device=device, load_device=initial_device)
+            self.remote.to(device=initial_device)
         install_temporal_stream_patches(self.remote.model, pixel_transform=self._pixel_transform)
         # The three decoder fast paths below were written against the XPU
         # kernels/compile stack and validated there; the FP16 weight cast alone
-        # is also available on NPU, as an opt-in. CUDA keeps its own
-        # fused-operator path (install_h3_vae_optimizations above); on
-        # every other device the checkpoint's reference decoder runs unchanged
-        # and none of the switches prints or installs anything. Like
+        # is also available on NPU, as an opt-in. CUDA and Ascend A5 use the
+        # installer above instead -- install_h3_vae_optimizations binds the
+        # fused CUDA operators, or on A5 the NPU operators behind
+        # additional_config.video_vae_fused_ops, and neither of those paths
+        # persists the decoder weights in FP16, so this cast stays orthogonal to
+        # them. On every other device the checkpoint's reference decoder runs
+        # unchanged and none of the switches prints or installs anything. Like
         # install_h3_vae_optimizations, they target the checkpoint's own
         # decoder, so a replacement (NVFP4) decoder skips them too.
         _xpu = device.type == "xpu" and decoder_path is None
@@ -443,7 +466,8 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                 logger.exception("[H3_VAE_XEFMHA] install failed; decoder attention left unchanged")
         # Env-gated (default on): the remote ViT3DDecoder defines no _repeated_blocks,
         # so regional compilation never touches it and on XPU install_h3_vae_optimizations() returns False (operator
-        # table is CUDA sm90/100/103 only) -> every decoder block runs unfused eager elementwise/cast/rope kernels.
+        # table is CUDA sm89/90/100/103/120 only) -> every decoder block runs unfused eager elementwise/cast/rope
+        # kernels.
         # ``allow_decoder_compile`` is the pipeline's eager/inductor decision
         # (see ``vae_compile_allowed``); the env switch cannot override a veto.
         if _xpu and allow_decoder_compile and os.environ.get("H3_VAE_COMPILE", "1") == "1" and decoder is not None:
@@ -468,23 +492,39 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             # every weight on every tile; on XPU that path is never installed. Same cast, env-gated.
             from vllm_omni.diffusion.models.minimax_h3.ops.vae import _decoder_block_linears as _h3_dbl
 
-            _linears = _h3_dbl(decoder) or []
-            for _lin in _linears:
-                _lin.to(dtype=torch.float16)
-            if _linears:
+            if decoder_quant is not None:
+                # ``install_h3_vae_mxfp8`` above replaced every decoder-block ``nn.Linear`` with its
+                # own MXFP8 adapter, which keeps the weight in BF16 and may already have been
+                # transposed to the NZ layout. ``_decoder_block_linears`` matches on ``nn.Linear``,
+                # so it finds nothing and this cast is a no-op either way -- but report that reason
+                # rather than fall through to the structural warning below, which would blame the
+                # checkpoint for a combination that is merely redundant. MXFP8 is the stronger
+                # setting of the two and keeps its own weights.
                 logger.info(
-                    "[H3_VAE_FP16_WEIGHTS] %d decoder-block linears persisted as fp16 device=%s", len(_linears), device
-                )
-            else:
-                # _decoder_block_linears returns None unless the decoder matches the CUDA fused
-                # path's structural contract, so an enabled switch can legitimately cast nothing
-                # (a Lite or future decoder). Name that reason rather than report a count of zero,
-                # which reads as if the switch were installed and found no work.
-                logger.warning(
-                    "[H3_VAE_FP16_WEIGHTS] enabled but this decoder does not match the fused-path structure, "
-                    "so no weights were cast device=%s",
+                    "[H3_VAE_FP16_WEIGHTS] not applied: video_vae MXFP8 owns the decoder-block "
+                    "linears and holds them in its own layout device=%s",
                     device,
                 )
+            else:
+                _linears = _h3_dbl(decoder) or ()
+                for _lin in _linears:
+                    _lin.to(dtype=torch.float16)
+                if _linears:
+                    logger.info(
+                        "[H3_VAE_FP16_WEIGHTS] %d decoder-block linears persisted as fp16 device=%s",
+                        len(_linears),
+                        device,
+                    )
+                else:
+                    # _decoder_block_linears returns None unless the decoder matches the CUDA fused
+                    # path's structural contract, so an enabled switch can legitimately cast nothing
+                    # (a Lite or future decoder). Name that reason rather than report a count of zero,
+                    # which reads as if the switch were installed and found no work.
+                    logger.warning(
+                        "[H3_VAE_FP16_WEIGHTS] enabled but this decoder does not match the fused-path structure, "
+                        "so no weights were cast device=%s",
+                        device,
+                    )
         self.model = self.remote.model
         self._stager = None
         self._encoder_stager = None
@@ -527,18 +567,18 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             self._encoder_stager = PinnedModuleStager(
                 [self.model.encoder, self.model.quant_conv],
                 device,
-                pin_memory=True,
+                pin_memory=getattr(self, "_pin_memory", True),
             )
             self._decoder_stager = PinnedModuleStager(
                 [self.model.post_quant_conv, self.model.decoder],
                 device,
-                pin_memory=True,
+                pin_memory=getattr(self, "_pin_memory", True),
             )
             return
         self._stager = PinnedModuleStager(
             self.remote,
             device,
-            pin_memory=True,
+            pin_memory=getattr(self, "_pin_memory", True),
         )
 
     def _part_stager(self, part: str) -> PinnedModuleStager | None:
@@ -1260,8 +1300,49 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                 num_tiles,
                 self.parallel_size,
             )
-            return self._rank_local_tiling()
-        return nullcontext()
+            return self._stacked_decode_tiles(self._rank_local_tiling())
+        return self._stacked_decode_tiles(nullcontext())
+
+    @contextmanager
+    def _stacked_decode_tiles(self, tiling: AbstractContextManager) -> Iterator[None]:
+        """Decode a rank's spatial tiles in batches (the checkpoint's ``stack_tiling``).
+
+        The checkpoint stacks all of a rank's tiles into one decoder call. On
+        one VAE rank that is the whole grid (28 tiles at 720p), so the tiles
+        go through in batches of at most ``max_stacked_decode_tiles``.
+        """
+        model = self.model
+        if not self.stack_decode_tiles or not hasattr(model, "stack_tiling"):
+            with tiling:
+                yield
+            return
+        cap = self.max_stacked_decode_tiles
+        run_tile_tasks = getattr(model, "_run_tile_tasks", None)
+        bound = cap is not None and callable(run_tile_tasks)
+
+        def run_bounded(tiles, tile_indices, forward_fn, stack_tiling, cls_agg=None):
+            if not stack_tiling or cls_agg is not None or len(tile_indices) <= cap:
+                return run_tile_tasks(tiles, tile_indices, forward_fn, stack_tiling, cls_agg)
+            outputs = []
+            for start in range(0, len(tile_indices), cap):
+                outputs.extend(run_tile_tasks(tiles, tile_indices[start : start + cap], forward_fn, True))
+            return outputs
+
+        saved = model.stack_tiling
+        saved_runner = model.__dict__.get("_run_tile_tasks")
+        model.stack_tiling = True
+        if bound:
+            model._run_tile_tasks = run_bounded
+        try:
+            with tiling:
+                yield
+        finally:
+            model.stack_tiling = saved
+            if bound:
+                if saved_runner is None:
+                    del model._run_tile_tasks
+                else:
+                    model._run_tile_tasks = saved_runner
 
     @torch.inference_mode()
     def decode_latent(self, latent: torch.Tensor) -> torch.Tensor:
@@ -1391,6 +1472,7 @@ class MiniMaxH3AudioVAE(nn.Module):
         load_device: torch.device | None = None,
         encode_only: bool = False,
         decode_only: bool = False,
+        pin_memory: bool = True,
         trust_remote_code: bool = False,
     ) -> None:
         super().__init__()
@@ -1416,7 +1498,7 @@ class MiniMaxH3AudioVAE(nn.Module):
             self._stager = PinnedModuleStager(
                 self.remote,
                 device,
-                pin_memory=True,
+                pin_memory=pin_memory,
             )
         self.model = self.remote.model
         self.sample_rate = int(self.config_dict["sample_rate"])
