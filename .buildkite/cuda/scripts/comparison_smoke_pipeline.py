@@ -5,9 +5,11 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import shlex
 import subprocess
+import sys
 from copy import deepcopy
 from pathlib import Path
 
@@ -30,6 +32,12 @@ WEEKLY_MODEL_KEYS = {
     "minicpm-o": "perf-sglang-minicpm-o",
     "minimax-h3": "perf-sglang-minimax-h3",
     "wan22-i2v": "perf-sglang-wan22-i2v",
+}
+
+
+CANDIDATE_ADAPTERS = {
+    "qwen3-omni-seed-tts-c64": "qwen3_omni_seed_tts_replica2.json",
+    "minicpm-o-seed-tts-c64": "minicpmo_seed_tts_h100.json",
 }
 
 
@@ -234,6 +242,49 @@ def cosmos_performance_job(benchmark: dict) -> dict:
     return job
 
 
+def shared_candidate_job(benchmark: dict, case: str) -> dict:
+    if importlib.util.find_spec("yaml") is None:
+        subprocess.run([sys.executable, "-m", "pip", "install", "PyYAML==6.0.3"], stdout=sys.stderr, check=True)
+    root = PIPELINE.parents[2]
+    sys.path.insert(0, str(root))
+    from tests.dfx.perf.scripts.resolve_comparison_config import resolve_comparison_config
+
+    adapter = f"tests/dfx/perf/adapters/{CANDIDATE_ADAPTERS[case]}"
+    (spec,) = resolve_comparison_config(adapter, repo_root=root)
+    (hardware,) = [
+        mark["hardware_marks"] for mark in spec["mark"] if isinstance(mark, dict) and "hardware_marks" in mark
+    ]
+    if hardware["res"] != {"cuda": "H100"}:
+        raise ValueError("The candidate comparison queue requires H100")
+    cards = hardware["num_cards"]
+    test_name = spec["test_name"]
+    result_dir = "tests/dfx/perf/results"
+    snapshot = f"{result_dir}/generated/{case}"
+    config = f"{snapshot}/resolved.json"
+    result = f"{result_dir}/result_{test_name}_*.json"
+    job = deepcopy(benchmark)
+    container = next(iter(job["plugins"][0].values()))["podSpec"]["containers"][0]
+    container["resources"]["limits"]["nvidia.com/gpu"] = cards
+    job.update(
+        key=f"candidate-sglang-{case}",
+        label=f":speaker: SGLang-Omni · {case} · {cards} H100 · unqualified candidate",
+        env={"COMPARISON_CONFIG": config},
+        artifact_paths=[result, f"{snapshot}/*.json", f"{snapshot}/*.yaml"],
+        commands=[
+            f"python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter {adapter} --output-dir {snapshot}",
+            f"jq -e --arg name {shlex.quote(test_name)} --argjson hardware {shlex.quote(json.dumps(hardware))} "
+            "'length == 1 and (.[0] | .test_name == $$name and "
+            "[.mark[] | objects | .hardware_marks // empty] == [$$hardware])' "
+            '"$${COMPARISON_CONFIG}"',
+            *benchmark["commands"],
+            'jq -se --arg config "$${COMPARISON_CONFIG}" '
+            "'length == 1 and (.[0] | .completed > 0 and .completed == .num_prompts and .failed == 0 "
+            f"and .experiment_metadata.test_config.path == $$config)' {result}",
+        ],
+    )
+    return job
+
+
 def weekly_job(job: dict, environment: dict) -> None:
     """Attach every weekly job to the same immutable build and recorded versions."""
     container = next(iter(job["plugins"][0].values()))["podSpec"]["containers"][0]
@@ -276,13 +327,14 @@ def weekly_job(job: dict, environment: dict) -> None:
 def smoke_pipeline(
     cases: list[str], *, weekly: bool = False, environment: dict | None = None, only_models: list[str] | None = None
 ) -> dict:
+    selectable_models = WEEKLY_MODEL_KEYS.keys() | CANDIDATE_ADAPTERS.keys()
     if only_models is not None and (
         not weekly
         or not only_models
         or len(only_models) != len(set(only_models))
-        or set(only_models) - WEEKLY_MODEL_KEYS.keys()
+        or set(only_models) - selectable_models
     ):
-        raise ValueError(f"Select distinct weekly model keys from: {', '.join(WEEKLY_MODEL_KEYS)}")
+        raise ValueError(f"Select distinct comparison model keys from: {', '.join(sorted(selectable_models))}")
     qwen_performance = cases == ["qwen-image-21-perf"]
     video_cases = {"wan22-i2v-perf", "hunyuanvideo15-perf", "minimax-h3-perf"}
     video_performance = len(cases) == 1 and cases[0] in video_cases
@@ -300,6 +352,7 @@ def smoke_pipeline(
     weekly_steps = {step["key"]: step for step in pipeline["steps"]}
     image = weekly_steps["image-build-sglang-omni"]
     benchmark = weekly_steps["nightly-sglang-omni-qwen3-omni"]
+    candidates = [shared_candidate_job(benchmark, model) for model in only_models or [] if model in CANDIDATE_ADAPTERS]
     if weekly and environment is None:
         image["commands"] = [
             'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"',
@@ -421,8 +474,8 @@ def smoke_pipeline(
         pipeline["steps"].append(job)
     if weekly:
         if only_models is not None:
-            selected_keys = {WEEKLY_MODEL_KEYS[model] for model in only_models}
-            pipeline["steps"] = [job for job in pipeline["steps"] if job["key"] in selected_keys]
+            selected_keys = {WEEKLY_MODEL_KEYS[model] for model in only_models if model in WEEKLY_MODEL_KEYS}
+            pipeline["steps"] = [job for job in pipeline["steps"] if job["key"] in selected_keys] + candidates
         for job in pipeline["steps"]:
             weekly_job(job, environment)
     return pipeline
@@ -434,7 +487,9 @@ if __name__ == "__main__":
     selection.add_argument("cases", nargs="?", help="Comma-separated model keys")
     selection.add_argument("--weekly", action="store_true", help="Run the validated comparison workloads")
     parser.add_argument("--environment-lock", type=Path, help="Built weekly image and exact package versions")
-    parser.add_argument("--only-models", help="Comma-separated weekly model keys to rerun with a freshly locked image")
+    parser.add_argument(
+        "--only-models", help="Comma-separated comparison model keys to run with a freshly locked image"
+    )
     args = parser.parse_args()
     try:
         cases = ["minicpm-o-perf"] if args.weekly else args.cases.split(",")

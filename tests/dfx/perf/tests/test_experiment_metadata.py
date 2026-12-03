@@ -202,9 +202,7 @@ def test_seed_tts_replica2_candidate_preserves_source_and_reports_alignment_gaps
     assert deploy["processes"] == {"code2wav": {"num_replicas": 2, "replica_devices": [1, 1]}}
     assert deploy["stages"]["thinker"]["engine"]["disable_radix_cache"] is True
     assert deploy["stages"]["talker_ar"]["engine"]["disable_radix_cache"] is True
-    # Existing weekly and smoke routes must keep their previously qualified workload.
-    for path in (".buildkite/cuda/test-sglang-omni.yml", ".buildkite/cuda/scripts/comparison_smoke_pipeline.py"):
-        assert "qwen3_omni_seed_tts_replica2" not in (root / path).read_text()
+    assert "qwen3_omni_seed_tts_replica2" not in (root / ".buildkite/cuda/test-sglang-omni.yml").read_text()
 
 
 def test_resolved_sweep_preserves_unknown_seed_and_excludes_baselines():

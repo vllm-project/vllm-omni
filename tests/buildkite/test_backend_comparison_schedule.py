@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -44,7 +46,9 @@ def comparison_runner(tmp_path: Path):
     git.write_text('#!/bin/bash\nprintf "%s\\n" "$TEST_CHECKOUT"\n')
     git.chmod(0o755)
     # Set up the checked-out renderer path used by the real upload command.
-    (bindir / "python3").symlink_to(sys.executable)
+    python = bindir / "python3"
+    python.write_text(f'#!/bin/bash\nexec {shlex.quote(sys.executable)} "$@"\n')
+    python.chmod(0o755)
     (tmp_path / ".buildkite").symlink_to(ROOT / ".buildkite", target_is_directory=True)
     entry = yaml.safe_load(ENTRY.read_text())
     command = next(step for step in entry["steps"] if step["key"] == "upload-backend-comparison")["commands"][0]
@@ -92,6 +96,8 @@ def comparison_runner(tmp_path: Path):
     [
         ("api", "wan22-i2v", True),
         ("api", "qwen3-tts", True),
+        ("api", "qwen3-omni-seed-tts-c64", True),
+        ("schedule", "qwen3-omni-seed-tts-c64", False),
         ("schedule", "wan22-i2v", False),
         ("webhook", "wan22-i2v", False),
         ("api", "", False),
@@ -163,6 +169,91 @@ def test_targeted_refresh_uploads_only_tts_without_schedule_condition(comparison
     assert container["resources"]["limits"]["nvidia.com/gpu"] == 2
     assert container["image"].endswith("@" + digest)
     assert "artifact download" in job["command"]
+
+
+@pytest.mark.parametrize("case", ["qwen3-omni-seed-tts-c64", "minicpm-o-seed-tts-c64"])
+def test_shared_candidate_freezes_config_in_benchmark_job(comparison_runner, tmp_path, case):
+    digest = "sha256:" + "c" * 64
+    environment = {
+        "image_digest": digest,
+        "sglang_omni_revision": "b" * 40,
+        "installed_packages": {"sglang": {"sglang": "0.5.23"}},
+    }
+    result, calls = comparison_runner({}, environment, only_models=case)
+    assert result.returncode == 0, result.stderr
+    assert calls == ["buildkite-agent pipeline upload"]
+    (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
+    assert job["key"] == f"candidate-sglang-{case}" and "unqualified candidate" in job["label"]
+    assert job["agents"]["queue"] == "mithril-h100-pool"
+    container = next(iter(job["plugins"][0].values()))["podSpec"]["containers"][0]
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == 2
+    assert container["image"].endswith("@" + digest)
+    config = Path(job["env"]["COMPARISON_CONFIG"])
+    assert config == Path(f"tests/dfx/perf/results/generated/{case}/resolved.json")
+    lines = job["command"].replace("$$", "$").splitlines()
+    materialize = next(line for line in lines if " -m tests.dfx.perf.scripts.resolve_comparison_config " in line)
+    check = next(line for line in lines if line.startswith("jq -e "))
+    run = next(line for line in lines if "--test-config-file" in line)
+    audit = next(line for line in lines if line.startswith("jq -se "))
+    assert '--test-config-file "${COMPARISON_CONFIG}"' in run
+    assert lines.index(materialize) < lines.index(check) < lines.index(run) < lines.index(audit)
+    env = {**os.environ, "PYTHONPATH": str(ROOT), "COMPARISON_CONFIG": str(config)}
+    subprocess.run([sys.executable, *shlex.split(materialize)[1:]], cwd=tmp_path, env=env, check=True)
+    subprocess.run(["bash", "-c", check], cwd=tmp_path, env=env, check=True)
+    (case_spec,) = json.loads((tmp_path / config).read_text())
+    snapshot = tmp_path / config.parent
+    assert case_spec["server_params"]["serve_args"]["config"] == str(snapshot.resolve() / "target-deploy.yaml")
+    assert {p.name for p in snapshot.iterdir()} >= {
+        "resolved.json",
+        "source.json",
+        "adapter.json",
+        "source-deploy.yaml",
+        "target-deploy.yaml",
+    }
+    result_file = tmp_path / f"tests/dfx/perf/results/result_{case_spec['test_name']}_example.json"
+    result_file.write_text(
+        json.dumps(
+            {
+                "completed": 1088,
+                "num_prompts": 1088,
+                "failed": 0,
+                "experiment_metadata": {"test_config": {"path": str(config)}},
+            }
+        )
+    )
+    subprocess.run(["bash", "-c", audit], cwd=tmp_path, env=env, check=True)
+    archived = {path for glob in job["artifact_paths"] for path in tmp_path.glob(glob)}
+    assert archived == {result_file, *snapshot.iterdir()}
+    case_spec["mark"][0]["hardware_marks"]["num_cards"] = 1
+    (tmp_path / config).write_text(json.dumps([case_spec]))
+    assert subprocess.run(["bash", "-c", check], cwd=tmp_path, env=env).returncode != 0
+
+
+def test_invalid_shared_source_stops_before_image_job(comparison_runner, tmp_path):
+    (tmp_path / ".buildkite").unlink()
+    paths = [
+        ".buildkite/cuda/scripts/comparison_smoke_pipeline.py",
+        "tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json",
+        "tests/dfx/perf/tests/test_minicpmo_4_5.json",
+    ]
+    for path in paths:
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / path, tmp_path / path)
+    source = tmp_path / paths[-1]
+    cases = json.loads(source.read_text())
+    for spec in cases:
+        spec["enabled"] = False
+    source.write_text(json.dumps(cases))
+    result, calls = comparison_runner(
+        {
+            "BACKEND_COMPARISON_ONLY": "refresh",
+            "BUILDKITE_SOURCE": "api",
+            "BACKEND_COMPARISON_CASES": "minicpm-o-seed-tts-c64",
+            "PYTHONPATH": str(ROOT),
+        }
+    )
+    assert result.returncode != 0 and "disabled" in result.stderr
+    assert calls == []
 
 
 def test_schedule_first_uploads_only_cpu_image_builder(comparison_runner, tmp_path):
@@ -301,6 +392,7 @@ def test_invalid_comparison_stops_without_uploading_any_pipeline(comparison_runn
         ("smoke", "webhook", "qwen-image", False),
         ("smoke", "schedule", "qwen-image", False),
         ("smoke", "api", "npu", False),
+        ("smoke", "api", "qwen3-omni-seed-tts-c64", False),
         ("smoke", "api", "", False),
     ],
 )

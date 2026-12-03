@@ -111,7 +111,15 @@ the source, adapter, deployment (including parent YAMLs) and effective configura
 baselines belonging to the source backend are not inherited. This explicit
 preparation does not expand ordinary test discovery or weekly job selection.
 
-The opt-in [Ascend comparison smoke](../../contributing/ci/backend_comparison_npu.md)
+CUDA generated candidates require explicit selection in a manual comparison
+refresh. The uploader resolves and validates the shared source before building
+an image and derives accelerator resources from that resolved case. The model
+job freezes the same commit's inputs, checks the planned configuration, and
+passes the frozen `resolved.json` to DFX. Its artifacts include nested source
+and deployment snapshots alongside the measured results. Candidate execution
+does not qualify a scene for weekly scheduling or cross-backend comparison.
+
+The opt-in Ascend comparison smoke
 uses the same Seed-TTS manifest parser without loading the vLLM runtime. It
 records its single-request overrides and executed Ascend deployment separately
 from the shared CUDA workload. A smoke WAV establishes response validity;
