@@ -387,6 +387,29 @@ def test_pipeline_loads_selected_file_for_each_task(
     assert id(transformer.time_embedder.table) not in backend._mmap_transforms_by_tensor_id
 
 
+def test_single_file_rejects_file_backed_offload(tmp_path, checkpoint_tensors, monkeypatch):
+    # File-backed offload reads per-component manifests, which a single file does not have.
+    monkeypatch.setattr(pipeline_module, "get_local_device", lambda: torch.device("cuda"))
+    monkeypatch.setattr(pipeline_module, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
+    root = tmp_path / "base" / "FL2VA"
+    root.mkdir(parents=True)
+    (root / "model_index.json").write_text(json.dumps({"_minimax_h3": {"partition": "fl2va"}}))
+    path = tmp_path / "h3.safetensors"
+    save_file(checkpoint_tensors, path)
+    config = OmniDiffusionConfig(
+        model=str(path),
+        model_class_name="MiniMaxH3Pipeline",
+        task_type="fl2va",
+        num_gpus=1,
+        enforce_eager=True,
+        custom_pipeline_args={"base_model": str(tmp_path / "base")},
+        additional_config={"minimax_h3_file_backed_offload": True},
+    )
+    config.enrich_config()
+    with pytest.raises(ValueError, match="file-backed offload requires native BF16 FL2VA"):
+        pipeline_module.MiniMaxH3Pipeline(od_config=config)
+
+
 @pytest.mark.parametrize("partition", ["fl2va", "ref2va"])
 def test_single_file_base_download_excludes_dense_dits(monkeypatch, tmp_path, partition):
     captured = {}

@@ -266,6 +266,12 @@ def add_multi_stage_cli_args(parser: argparse.ArgumentParser) -> None:
     """Add CLI arguments for vLLM-Omni multi-stage benchmarks."""
     group = parser.add_argument_group("vLLM-Omni Multi-stage Benchmark Options")
     group.add_argument(
+        "--omni-isolate-prefix-cache",
+        action="store_true",
+        help="Give measured chat requests a shared, fresh prefix-cache salt per run. "
+        "Ready checks and warmups keep independent salts. Does not isolate multimodal processor caches.",
+    )
+    group.add_argument(
         "--print-stage",
         action="store_true",
         default=False,
@@ -542,6 +548,7 @@ _OMNI_BENCH_DATASET_CHOICES = (
     "ttsd",
     "sound-effect",
     "videomme",
+    "mixed-omni",
 )
 
 
@@ -734,6 +741,13 @@ def add_omni_args(parser: argparse.ArgumentParser) -> None:
     add_multi_stage_cli_args(parser)
     add_diffusion_cli_args(parser)
     add_realtime_video_cli_args(parser)
+    group = parser.add_argument_group("Mixed-Omni Benchmark Options")
+    group.add_argument(
+        "--mixed-omni-config",
+        default=None,
+        help='JSON config for mixed-omni dataset, e.g. \'{"i2t":14,"t2i":3,"it2i":3,"seed":1}\'. '
+        "Used with --dataset-name mixed-omni --backend openai-chat-omni.",
+    )
 
 
 def preprocess_serve_args(args: argparse.Namespace) -> None:
