@@ -6,6 +6,7 @@ The adapter delegates to the real NPU INT8 method. These tests verify Python
 routing and tensor contracts, not Ascend kernel support, quality or performance.
 """
 
+import weakref
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -389,3 +390,35 @@ def test_dtype_cast_after_install_is_rejected_before_quantized_matmul(cpu_kernel
     with pytest.raises(RuntimeError, match="scale dtypes"):
         layer(torch.randn(2, 8))
     assert not cpu_kernels.matmuls
+
+
+def test_installer_releases_replaced_source_weights_before_later_layers_convert(cpu_kernels, quant_config, monkeypatch):
+    decoder = _decoder(2)
+    source_weights = [
+        weakref.ref(getattr(getattr(block, parent_name), leaf).weight)
+        for block in decoder.transformer_blocks
+        for parent_name, leaf in vae_int8._LEAVES
+    ]
+    alive_before_conversion = []
+    convert = vae_int8.H3VAEInt8Linear._from_validated_linear
+
+    def observing_convert(source, *args, **kwargs):
+        alive_before_conversion.append(sum(ref() is not None for ref in source_weights))
+        return convert(source, *args, **kwargs)
+
+    monkeypatch.setattr(vae_int8.H3VAEInt8Linear, "_from_validated_linear", observing_convert)
+
+    _install(decoder, quant_config)
+
+    assert alive_before_conversion == [8, 7, 6, 5, 4, 3, 2, 1]
+    assert all(ref() is None for ref in source_weights)
+
+
+def test_state_dict_pre_hook_is_rejected_before_any_conversion(cpu_kernels, quant_config):
+    decoder = _decoder(2)
+    original = decoder.transformer_blocks[0].attn.to_qkv
+    decoder.transformer_blocks[1].attn.to_out.register_state_dict_pre_hook(lambda module, prefix, local_metadata: None)
+    with pytest.raises(ValueError, match="registered hooks"):
+        _install(decoder, quant_config)
+    assert decoder.transformer_blocks[0].attn.to_qkv is original
+    assert not cpu_kernels.dynamic_inputs

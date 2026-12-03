@@ -129,6 +129,7 @@ def _check_linear(source: nn.Module, path: str) -> None:
         "_backward_hooks",
         "_backward_pre_hooks",
         "_state_dict_hooks",
+        "_state_dict_pre_hooks",
         "_load_state_dict_pre_hooks",
         "_load_state_dict_post_hooks",
     )
@@ -272,14 +273,14 @@ class VAEInt8InstallReport:
 class _LinearPlan:
     parent: nn.Module
     leaf: str
-    source: nn.Linear
 
 
 def _check_aliases(decoder: nn.Module, selected: list[_LinearPlan]) -> None:
+    sources = [getattr(plan.parent, plan.leaf) for plan in selected]
     module_counts = Counter(id(module) for _, module in decoder.named_modules(remove_duplicate=False))
-    if any(module_counts[id(plan.source)] != 1 for plan in selected):
+    if any(module_counts[id(source)] != 1 for source in sources):
         raise ValueError("H3 Video VAE INT8 does not support shared Linear modules")
-    selected_parameters = {id(parameter) for plan in selected for parameter in plan.source.parameters()}
+    selected_parameters = {id(parameter) for source in sources for parameter in source.parameters()}
     storages: dict[tuple[torch.device, int, int], list[int]] = {}
     for _, parameter in decoder.named_parameters(remove_duplicate=False):
         if parameter.is_meta or parameter.numel() == 0:
@@ -335,13 +336,13 @@ def install_h3_video_vae_int8(
             )
             if not ignored:
                 _check_linear(source, path)
-                plans.append(_LinearPlan(parent, leaf, source))
+                plans.append(_LinearPlan(parent, leaf))
     if not plans:
         raise ValueError("H3 Video VAE INT8 was enabled but ignored_layers excludes every candidate")
     _check_aliases(decoder, plans)
     for plan in plans:
         converted = H3VAEInt8Linear._from_validated_linear(
-            plan.source,
+            getattr(plan.parent, plan.leaf),
             quant_config,
             quant_device=quant_device,
             storage_device=storage_device,
