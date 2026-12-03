@@ -442,8 +442,29 @@ async def test_payload_less_unit_bearing_delivery_stays_fatal() -> None:
 
 
 @pytest.mark.asyncio
+async def test_terminal_unit_bearing_delivery_without_payload_stays_fatal() -> None:
+    """The producer's expected flag decides: a finished step that sampled a unit owes its payload."""
+    h = await open_capture_harness()
+    try:
+        await h.run(append_audio())
+        request_id = h.stage0_request_id()
+        events = await h.deliver_and_settle(
+            _turn_end_output(request_id),
+            stage_id=0,
+            segment_finished=True,
+            capture_payload=None,
+            segment_unit_bearing=True,
+        )
+        assert "error" in types(events)
+        assert next(event for event in events if event.type == "error").code == "action_capture_invalid"
+        assert h.session.state.name == "CLOSED"
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
 async def test_closure_without_payload_is_skipped_and_the_response_seals_completed() -> None:
-    """A natural turn end samples no unit, so the closure legitimately carries no payload.
+    """A natural turn end samples no unit, so its closure is not unit-bearing and carries no payload.
 
     Treating that as a transit loss killed every episode of a thinker-only
     capture session, where a response closes within seconds of its commit.
@@ -460,6 +481,7 @@ async def test_closure_without_payload_is_skipped_and_the_response_seals_complet
             stage_id=0,
             segment_finished=True,
             capture_payload=None,
+            segment_unit_bearing=False,
         )
         assert "error" not in types(events)
         assert h.session.state.name == "OPEN"

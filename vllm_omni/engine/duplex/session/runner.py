@@ -449,6 +449,21 @@ class DuplexSessionRunner:
             return
         self._mailbox.put_nowait(_RefusedInput(clock.admit_input(command.wire_type, refused=code)))
 
+    def submit_capture_step(self, stage_id: int, request_id: str, context: DuplexOutputContext) -> None:
+        """Queue one step's action-capture payload for ledger ingest, nothing else."""
+        self._mailbox.put_nowait(
+            StageOutput(
+                stage_id=stage_id,
+                output=None,
+                metrics=None,
+                request_id=request_id,
+                context=context,
+                decision=None,
+                project_output=False,
+                capture_only=True,
+            )
+        )
+
     def on_stage_output(
         self,
         stage_id: int,
@@ -1035,6 +1050,9 @@ class DuplexSessionRunner:
     async def _handle_item(self, item: DuplexCommand | StageOutput | StageProgress | _RefusedInput | _Internal) -> None:
         session = self.session
         if isinstance(item, StageOutput):
+            if item.capture_only:
+                await self.model.on_stage_output_item(item)
+                return
             if item.stage_id == 0 and (item.context.final_stage_id == 0 or item.decision is not None):
                 # The clear ahead of a direct/final result still sees pending input.
                 self._note_resident_stage0_end(item.request_id, item.context, forwarded=False)

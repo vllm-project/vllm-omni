@@ -77,18 +77,20 @@ fast-decode) and the generation scheduler's step arm. Finish-only and error
 arms leave the off defaults (`None`, `false`), which mean "this delivery
 sampled nothing".
 
-The orchestrator's streaming segment snapshot keeps the payload whenever it is
-attached, including on the terminal poll, whose own payload is recovered so a
-unit's final step is not lost. `DuplexOutputContext` carries
-`segment_capture_payload` and `segment_unit_bearing` into the session; every
-delivery of a capture stage reaches the session mailbox for ingest, whether
-or not the plugin produces an output decision, and ingest runs before the
-data plane's terminal check.
+The orchestrator delivers each capture-bearing poll on its own: a capture
+step carrying `segment_capture_payload` and `segment_unit_bearing` on its
+`DuplexOutputContext` is queued on the owning session's mailbox ahead of any
+ordinary output of the same poll, terminal poll included. Ordinary outputs
+carry no capture payload, so a capture stage's output kind cannot suppress
+the step's actions: `RequestOutputKind.FINAL_ONLY` withholds its nonfinal
+outputs, and the steps still reach the ledger in poll order. Ingest runs
+before the data plane handles the poll's output, so a closed request still
+delivers its final unit.
 
-Payload presence is a per-delivery fact from the producer. A closure, or a
-delivery the producer marks not unit-bearing (prompt ingestion, a park), may
-arrive without a payload and is skipped. A unit-bearing delivery of a capture
-stage without one lost it in transit and fails the session.
+Payload presence is a per-step fact from the producer. A poll that sampled
+nothing (prompt ingestion, a park, a closure after the last unit) is not
+unit-bearing and is not routed; a unit-bearing step without its payload lost
+it in transit and fails the session, whether or not the poll finished.
 
 The payload is self-describing and versioned (`schema_version`), serialized
 as compact JSON on the bytes carrier because the tensor-only

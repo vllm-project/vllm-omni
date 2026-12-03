@@ -238,20 +238,33 @@ class Harness:
     ) -> bool:
         session = self.session
         fence = session.fence if epoch is None else session.fence.__class__(SESSION_ID, epoch=epoch)
+        identity = DuplexRequestIdentity(session_id=SESSION_ID, fence=fence)
+        final_stage_id = self.port.stage_count - 1
+        request_id = getattr(output, "request_id", None)
+        if not isinstance(request_id, str):
+            raise AssertionError("stage output is missing request_id")
+        if capture_payload is not None or (segment_unit_bearing and session.config.action_capture):
+            # The orchestrator queues a capture step ahead of the step's ordinary output.
+            self.runner.submit_capture_step(
+                stage_id,
+                request_id,
+                DuplexOutputContext(
+                    identity=identity,
+                    final_stage_id=final_stage_id,
+                    segment_finished=segment_finished,
+                    segment_capture_payload=capture_payload,
+                    segment_unit_bearing=segment_unit_bearing,
+                ),
+            )
         context = DuplexOutputContext(
-            identity=DuplexRequestIdentity(session_id=SESSION_ID, fence=fence),
-            final_stage_id=self.port.stage_count - 1,
+            identity=identity,
+            final_stage_id=final_stage_id,
             segment_finished=segment_finished,
             segment_token_ids=tuple(segment_token_ids),
             segment_output_metadata=dict(segment_output_metadata or {}),
             perf_chunks={(row[1], row[2]) for row in stage_work} | ({output_chunk} if output_chunk else set()),
             model_turn_id=model_turn_id,
-            segment_capture_payload=capture_payload,
-            segment_unit_bearing=segment_unit_bearing,
         )
-        request_id = getattr(output, "request_id", None)
-        if not isinstance(request_id, str):
-            raise AssertionError("stage output is missing request_id")
         # The orchestrator hands spans over with the raw output, before the session output.
         self.runner.on_stage_work(stage_work)
         return self.runner.on_stage_output(stage_id, output, metrics, request_id=request_id, context=context)

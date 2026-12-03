@@ -6,9 +6,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import struct
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -868,65 +869,152 @@ async def test_streaming_segment_stop_keeps_response_open_until_real_terminal(mo
         await orchestrator.session_manager.shutdown()
 
 
-@pytest.mark.asyncio
-async def test_non_finished_capture_delivery_keeps_its_payload_in_the_segment_snapshot(mocker) -> None:
-    """Per-unit capture deliveries are non-finished by design; the snapshot must keep their payload.
+class _CapturePlugin(MiniCPMO45DuplexPlugin):
+    """The duplex plugin with the capture capability declared for the test."""
 
-    Zeroing it for every non-finished poll drops each unit's records before the
-    session can ingest them, so a capture session yields an empty ledger.
+    def capabilities(self, *, max_sessions: int):
+        return replace(super().capabilities(max_sessions=max_sessions), supports_action_capture=True)
+
+    def action_capture_stage_ids(self) -> frozenset[int]:
+        return frozenset({0})
+
+
+async def _open_capture(orchestrator: DuplexOrchestrator, rpc_q: asyncio.Queue) -> DuplexControlResultMessage:
+    message = _open_message()
+    message.session_config = replace(message.session_config, action_capture=True)
+    await orchestrator._dispatch_message(message)
+    result = await asyncio.wait_for(rpc_q.get(), timeout=2.0)
+    assert isinstance(result, DuplexControlResultMessage)
+    return result
+
+
+def _capture_poll(
+    request_id: str, *, payload: bytes | None, expected: bool, finished: bool = False
+) -> OmniEngineCoreOutput:
+    return OmniEngineCoreOutput(
+        request_id=request_id,
+        new_token_ids=[11] if not finished else [],
+        is_segment_finished=False,
+        finish_reason=FinishReason.STOP if finished else None,
+        action_capture_payload=payload,
+        action_capture_expected=expected,
+    )
+
+
+@pytest.mark.asyncio
+async def test_capture_steps_reach_the_session_ahead_of_withheld_outputs(mocker) -> None:
+    """Each capture-bearing poll is its own delivery to the session, whatever the output kind.
+
+    A FINAL_ONLY stage withholds every nonfinal output
+    (``OmniRequestState.make_request_output`` returns None), so a payload that
+    only rode ordinary outputs would be overwritten by the next poll before
+    the ledger saw it. The orchestrator queues a capture step per poll ahead
+    of any processed output, and the ordinary delivery carries no payload.
     """
-    orchestrator, _, rpc_q, _ = _build(stages=2)
-    await _open(orchestrator, rpc_q)
+    orchestrator, _, rpc_q, _ = _build(stages=2, plugin=_CapturePlugin(_encode_audio))
+    opened = await _open_capture(orchestrator, rpc_q)
+    assert opened.ok, opened
     request_id = _stage0_request_id()
     await _submit(orchestrator, _append_audio())
     request_state = orchestrator.request_states[request_id]
     runner = orchestrator.session_manager.runner_for_request_id(request_id)
     assert runner is not None and request_state.streaming.enabled
     mocker.patch.object(orchestrator, "_handle_kv_ready_raw_outputs", new_callable=mocker.AsyncMock)
+
+    def final_only_process(replica_id, raw_outputs, iteration_stats=None):
+        # The FINAL_ONLY rule of the real output processor: no output until finished.
+        return [
+            _audio_request_output(eco.request_id, samples=0, finished=True)
+            for eco in raw_outputs.outputs
+            if eco.finish_reason is not None
+        ]
+
+    mocker.patch.object(
+        orchestrator.stage_pools[0],
+        "process_llm_raw_outputs",
+        new_callable=mocker.AsyncMock,
+        side_effect=final_only_process,
+    )
+    payloads = [b'{"schema_version":1,"seq":1}', b'{"schema_version":1,"seq":2}', b'{"schema_version":1,"seq":3}']
+    polls = [
+        _capture_poll(request_id, payload=payloads[0], expected=True),
+        _capture_poll(request_id, payload=payloads[1], expected=True),
+        # A park samples nothing: no payload, not unit-bearing, nothing to deliver.
+        _capture_poll(request_id, payload=None, expected=False),
+        _capture_poll(request_id, payload=payloads[2], expected=True, finished=True),
+    ]
+    submit_capture_step = mocker.patch.object(runner, "submit_capture_step")
+    on_stage_output = mocker.patch.object(runner, "on_stage_output", return_value=False)
+    try:
+        for poll in polls:
+            processed = await orchestrator._process_llm_stage_outputs(
+                0, 0, OmniEngineCoreOutputs(outputs=[poll]), set()
+            )
+            await orchestrator._handle_processed_outputs(0, 0, processed)
+        routed = [call.args[2] for call in submit_capture_step.call_args_list]
+        assert [context.segment_capture_payload for context in routed] == payloads
+        assert [context.segment_unit_bearing for context in routed] == [True, True, True]
+        assert [context.segment_finished for context in routed] == [False, False, False]
+        # FINAL_ONLY produced one ordinary output, the terminal one; it carries no payload.
+        assert on_stage_output.call_count == 1
+        assert on_stage_output.call_args.kwargs["context"].segment_capture_payload is None
+        assert not hasattr(request_state.streaming.segment(0), "capture_payload")
+    finally:
+        await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_capture_steps_ingest_through_the_session_mailbox(mocker) -> None:
+    """The queued steps reach the ledger in poll order, three units for three capture-bearing polls."""
+    orchestrator, _, rpc_q, _ = _build(stages=2, plugin=_CapturePlugin(_encode_audio))
+    opened = await _open_capture(orchestrator, rpc_q)
+    assert opened.ok, opened
+    request_id = _stage0_request_id()
+    await _submit(orchestrator, _append_audio())
+    runner = orchestrator.session_manager.runner_for_request_id(request_id)
+    assert runner is not None and runner.session.actions is not None
+    mocker.patch.object(orchestrator, "_handle_kv_ready_raw_outputs", new_callable=mocker.AsyncMock)
     mocker.patch.object(
         orchestrator.stage_pools[0], "process_llm_raw_outputs", new_callable=mocker.AsyncMock, return_value=[]
     )
-    payload = b'{"schema_version":1}'
-    output = OmniEngineCoreOutput(
-        request_id=request_id,
-        new_token_ids=[11],
-        is_segment_finished=False,
-        action_capture_payload=payload,
-        action_capture_expected=True,
-    )
+    mocker.patch.object(runner, "on_stage_output", return_value=False)
+
+    def unit(seq: int) -> bytes:
+        return json.dumps(
+            {
+                "schema_version": 1,
+                "session_id": SESSION_ID,
+                "stage_id": 0,
+                "unit_index": seq,
+                "seq": seq,
+                "epoch": 0,
+                "token_ids": [11],
+                "logprobs": [-0.5],
+                "action_kinds": ["sampled"],
+                "streams": [],
+                "terminators": [],
+            }
+        ).encode()
+
     try:
-        await orchestrator._process_llm_stage_outputs(0, 0, OmniEngineCoreOutputs(outputs=[output]), set())
-        segment = request_state.streaming.segment(0)
-        assert segment.finished is False
-        assert segment.capture_payload == payload
-        # The same bytes ride the duplex context handed to the session.
-        on_stage_output = mocker.patch.object(runner, "on_stage_output", return_value=False)
-        assert (
-            await orchestrator._intercept_stage_output(
-                0, 0, _audio_request_output(request_id, samples=0, finished=False), request_state, None, None
+        for seq in (1, 2, 3):
+            await orchestrator._process_llm_stage_outputs(
+                0,
+                0,
+                OmniEngineCoreOutputs(outputs=[_capture_poll(request_id, payload=unit(seq), expected=True)]),
+                set(),
             )
-            is False
-        )
-        context = on_stage_output.call_args.kwargs["context"]
-        assert context.segment_finished is False
-        assert context.segment_capture_payload == payload
-        assert segment.unit_bearing is True
-        assert context.segment_unit_bearing is True
-        parked = OmniEngineCoreOutput(
-            request_id=request_id,
-            new_token_ids=[],
-            is_segment_finished=False,
-            action_capture_expected=False,
-        )
-        await orchestrator._process_llm_stage_outputs(0, 0, OmniEngineCoreOutputs(outputs=[parked]), set())
-        assert request_state.streaming.segment(0).unit_bearing is False
-        assert (
-            await orchestrator._intercept_stage_output(
-                0, 0, _audio_request_output(request_id, samples=0, finished=False), request_state, None, None
-            )
-            is False
-        )
-        assert on_stage_output.call_args.kwargs["context"].segment_unit_bearing is False
+        for _ in range(200):
+            if runner._mailbox.empty():
+                break
+            await asyncio.sleep(0.01)
+        assert runner._mailbox.empty()
+        ledger = runner.session.actions
+        assert ledger is not None
+        runner.session.close()
+        [record_set] = ledger.take_terminal_sets()
+        assert record_set.token_ids == (11, 11, 11)
+        assert record_set.unit_offsets == (0, 1, 2, 3)
     finally:
         await orchestrator.session_manager.shutdown()
 

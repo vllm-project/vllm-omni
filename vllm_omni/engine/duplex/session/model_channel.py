@@ -953,11 +953,11 @@ class ModelChannel:
                 perf.mark_handled(item.context.perf_chunks)
 
     async def _ingest_action_capture(self, item: StageOutput, expected_epoch: int) -> None:
-        """Ingest one delivery's capture payload.
+        """Ingest one capture step's payload.
 
-        A closure, or a delivery the producer marked as not unit-bearing, may
-        carry no payload. A unit-bearing delivery without one lost it in
-        transit. An invalid payload closes the session either way.
+        A step the producer marked as not unit-bearing may carry no payload. A
+        unit-bearing step without one lost it in transit, terminal or not. An
+        invalid payload closes the session either way.
         """
         session = self._ctx.session
         actions = session.actions
@@ -967,15 +967,12 @@ class ModelChannel:
             return
         payload = item.context.segment_capture_payload
         if payload is None:
-            if item.context.segment_finished or not item.context.segment_unit_bearing:
+            if not item.context.segment_unit_bearing:
                 logger.info(
-                    "duplex action capture delivery without payload: session=%s stage=%s request=%s "
-                    "finished=%s unit_bearing=%s",
+                    "duplex action capture step without payload: session=%s stage=%s request=%s",
                     session.session_id,
                     item.stage_id,
                     item.request_id,
-                    item.context.segment_finished,
-                    item.context.segment_unit_bearing,
                 )
                 return
             await self._fail_action_capture(
@@ -1021,9 +1018,11 @@ class ModelChannel:
             session.capture_pending_error_code = None
             await self._fail_action_capture(pending_capture_error, code=pending_code)
             return None
-        # Before the terminal check, after the epoch/lease guards: a closed
-        # request still delivers its final unit here.
-        await self._ingest_action_capture(item, expected_epoch)
+        if item.capture_only:
+            # After the epoch/lease guards and before any data-plane check: a
+            # closed request still delivers its final unit here.
+            await self._ingest_action_capture(item, expected_epoch)
+            return None
         if self._ctx.plugin.data_plane.is_terminal(item.request_id):
             return None
         if self._out.auto_responds():

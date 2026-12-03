@@ -434,11 +434,6 @@ class StreamingSegmentState:
     # processed RequestOutput used by the routing layer.
     token_ids: list[int] = field(default_factory=list)
     output_metadata: dict[str, Any] = field(default_factory=dict)
-    # Serialized per-step capture payload; also populated on the terminal
-    # poll so the response's final unit is never lost.
-    capture_payload: bytes | None = None
-    # The producing step sampled a unit. False is a park or a prompt step.
-    unit_bearing: bool = False
 
 
 @dataclass
@@ -1266,23 +1261,24 @@ class OrchestratorBase:
             # Only streaming requests maintain the per-stage segment snapshot.
             if req_state.streaming.enabled:
                 raw_mm = self._completion_multimodal_output(eco, None)
-                # Recover the terminal poll's own payload: the snapshot below
-                # stores empty fields there, which would lose the final unit.
-                capture_payload = getattr(eco, "action_capture_payload", None)
                 req_state.streaming.segments[stage_id] = StreamingSegmentState(
                     finished=segment_finished,
                     token_ids=(self._coerce_int_list(getattr(eco, "new_token_ids", None)) if segment_finished else []),
                     output_metadata=(dict(raw_mm) if segment_finished and isinstance(raw_mm, dict) else {}),
-                    # The payload is part of the delivery contract: per-step
-                    # deliveries are non-finished by design and must keep theirs.
-                    capture_payload=bytes(capture_payload) if capture_payload is not None else None,
-                    unit_bearing=bool(getattr(eco, "action_capture_expected", False)),
                 )
                 req_state.streaming.new_prompt_len_snapshot = getattr(
                     eco,
                     "new_prompt_len_snapshot",
                     None,
                 )
+
+            # A capture step is delivered on its own, ahead of any ordinary output
+            # of the same poll: output kinds that withhold nonfinal outputs
+            # (FINAL_ONLY) must not withhold the step's actions.
+            if getattr(eco, "action_capture_payload", None) is not None or getattr(
+                eco, "action_capture_expected", False
+            ):
+                await self._route_capture_step(stage_id, eco, req_state, segment_finished)
 
             if await self._apply_raw_terminal_stage_finish(
                 stage_id,
@@ -1929,6 +1925,14 @@ class OrchestratorBase:
             if pending_get is not None:
                 cleanup.append(pending_get)
             await asyncio.gather(*cleanup, return_exceptions=True)
+
+    async def _route_capture_step(self, stage_id: int, eco: Any, req_state: Any, segment_finished: bool) -> None:
+        """Hand one step's action-capture payload to the request's session.
+
+        The base orchestrator has no session to deliver to; the duplex
+        orchestrator queues a capture step on the owning session's mailbox.
+        """
+        del stage_id, eco, req_state, segment_finished
 
     async def _handle_processed_outputs(self, stage_id: int, replica_id: int, outputs: list[Any]) -> None:
         """Route processed stage outputs produced by one stage poll."""
