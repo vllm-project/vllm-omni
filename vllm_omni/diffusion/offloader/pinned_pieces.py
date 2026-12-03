@@ -97,6 +97,17 @@ class PinnedPieces:
             _empty_piece(self._shape_with(count), dtype, self.device, pinned) for count in counts or [shape[self.dim]]
         ]
 
+    @classmethod
+    def wrap(cls, tensor: torch.Tensor, *, dim: int = 0) -> PinnedPieces:
+        """Present an existing host tensor, such as a shared mapping, as a one-piece buffer."""
+        buffer = cls.__new__(cls)
+        buffer.dim = dim % tensor.dim()
+        buffer.shape = tensor.shape
+        buffer.dtype = tensor.dtype
+        buffer.device = tensor.device
+        buffer.pieces = [tensor]
+        return buffer
+
     def _shape_with(self, length: int) -> tuple[int, ...]:
         return (*self.shape[: self.dim], length, *self.shape[self.dim + 1 :])
 

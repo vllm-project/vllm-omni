@@ -101,6 +101,34 @@ See the [layerwise design](../../../design/feature/offloader/layerwise_offload.m
 for the discovery and hook invariants. Both ordinary and distributed layerwise
 offload consume the same `OffloadPlan` metadata.
 
+## Sharing the host copy between engines
+
+Independent engines of the same model on one node, for example one engine per
+GPU, each pin their own host copy of the streamed blocks. Point them at one
+directory and they share a single copy:
+
+```bash
+mkdir /dev/shm/offload-weights
+export VLLM_OMNI_LAYERWISE_SHARED_STORE=/dev/shm/offload-weights
+```
+
+The first engine to reach a block writes it into the directory; every engine
+maps the file and streams from the mapping. The stored bytes are the layout
+that layerwise offload would have pinned privately, so quantized checkpoints
+work like any other.
+
+- The directory must be on a memory-backed filesystem (tmpfs) that all engines
+  see, with room for the streamed blocks.
+- Whoever starts the engines owns the directory: create it empty for each
+  deployment and remove it afterwards. Entries are keyed by block and layout,
+  not by model, so do not reuse a directory for another model.
+- An engine compares its own loaded weights with an entry before using it.
+  `VLLM_OMNI_LAYERWISE_SHARED_STORE_VERIFY=0` skips the comparison.
+- If the device runtime cannot page-lock the shared mappings, the engine keeps
+  a private pinned copy and logs a warning.
+- Every engine still loads the checkpoint, and streamed text-encoder blocks
+  stay private to each engine.
+
 ## Limitations
 
 - The default weight transfer is `rank-local`. Set a selected component's

@@ -19,6 +19,7 @@ from vllm_omni.diffusion.offloader.host_registration import (
     HostRegistrationBudgetError,
     HostRegistrationCleanupError,
     HostRegistrationError,
+    read_only_host_registration_supported,
     register_host_mappings,
 )
 from vllm_omni.host_weight_runtime import MappedHostRegion
@@ -87,13 +88,18 @@ def test_platform_dispatch_and_unsupported_device(monkeypatch: pytest.MonkeyPatc
     sentinel = object()
     regions = (_region("weights", 0x1000, 4096),)
 
-    def create(actual_regions, *, max_bytes):
+    seen: list[bool] = []
+
+    def create(actual_regions, *, max_bytes, allow_writable):
         assert actual_regions is regions
         assert max_bytes == 4096
+        seen.append(allow_writable)
         return sentinel
 
     monkeypatch.setattr(CudaHostRegistration, "create", staticmethod(create))
     assert register_host_mappings(regions, device=torch.device("cuda"), max_bytes=4096) is sentinel
+    assert register_host_mappings(regions, device=torch.device("cuda"), max_bytes=4096, allow_writable=True) is sentinel
+    assert seen == [False, True]
     with pytest.raises(HostRegistrationError, match="not supported on cpu"):
         register_host_mappings(regions, device=torch.device("cpu"), max_bytes=None)
 
@@ -122,6 +128,56 @@ def test_registration_rejects_writable_or_over_budget_before_cuda(monkeypatch: p
     with pytest.raises(HostRegistrationBudgetError, match="exceeding"):
         CudaHostRegistration.create((_region("weights", 0x1003, 4096),), max_bytes=4096)
     assert runtime.registered == []
+
+
+def test_writable_mappings_register_with_the_default_flag_when_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A device without read-only registration: the capability is not even asked for.
+    runtime = _FakeRuntime([0, 0], read_only_supported=False)
+    monkeypatch.setattr(registration_module.torch.cuda, "cudart", lambda: runtime)
+    regions = (
+        _region("first.bin", 0x1000, 4096, read_only=False),
+        _region("second.bin", 0x4000, 4096, read_only=False),
+    )
+
+    registration = CudaHostRegistration.create(regions, max_bytes=None, allow_writable=True)
+
+    assert runtime.attribute_queries == []
+    assert runtime.registered == [
+        (0x1000, 4096, registration_module._CUDA_HOST_REGISTER_DEFAULT),
+        (0x4000, 4096, registration_module._CUDA_HOST_REGISTER_DEFAULT),
+    ]
+    assert registration.close() == () and runtime.unregistered == [0x4000, 0x1000]
+
+
+def test_read_only_and_writable_mappings_do_not_mix(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = _FakeRuntime([0])
+    monkeypatch.setattr(registration_module.torch.cuda, "cudart", lambda: runtime)
+
+    with pytest.raises(HostRegistrationError, match="cannot be registered together"):
+        CudaHostRegistration.create(
+            (_region("first.bin", 0x1000, 4096), _region("second.bin", 0x4000, 4096, read_only=False)),
+            max_bytes=None,
+            allow_writable=True,
+        )
+    assert runtime.registered == []
+
+
+def test_allowing_writable_keeps_read_only_mappings_read_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = _FakeRuntime([0])
+    monkeypatch.setattr(registration_module.torch.cuda, "cudart", lambda: runtime)
+
+    CudaHostRegistration.create((_region("weights", 0x1000, 4096),), max_bytes=None, allow_writable=True)
+
+    assert runtime.registered == [(0x1000, 4096, registration_module._CUDA_HOST_REGISTER_READ_ONLY)]
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_read_only_support_query(monkeypatch: pytest.MonkeyPatch, supported: bool) -> None:
+    runtime = _FakeRuntime([], read_only_supported=supported)
+    monkeypatch.setattr(registration_module.torch.cuda, "cudart", lambda: runtime)
+
+    assert read_only_host_registration_supported(torch.device("cuda")) is supported
+    assert read_only_host_registration_supported(torch.device("cpu")) is False
 
 
 def test_registration_requires_read_only_capability(monkeypatch: pytest.MonkeyPatch) -> None:

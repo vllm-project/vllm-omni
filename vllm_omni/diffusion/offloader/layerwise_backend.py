@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
-from itertools import chain
+from itertools import accumulate, chain
 from typing import Any
 
 import torch
@@ -12,6 +12,7 @@ from torch import nn
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.hooks import HookRegistry, ModelHook
+from vllm_omni.host_weight_runtime import MappedHostRegion
 from vllm_omni.platforms import current_omni_platform
 
 from .base import OffloadBackend, OffloadConfig, run_cleanup_steps
@@ -22,9 +23,15 @@ from .component_utils import (
     prepare_pipeline_components,
     set_encoder_layerwise_state,
 )
-
+from .host_registration import (
+    HostRegistration,
+    HostRegistrationError,
+    read_only_host_registration_supported,
+    register_host_mappings,
+)
 from .pinned_pieces import PinnedPieces
 from .plan_resolver import ResolvedComponent, resolve_offload_plan
+from .shared_host_store import SharedHostBuffer, SharedHostStore
 from .tensor_utils import (
     clear_block_storage,
     clear_tensor_storage,
@@ -69,6 +76,9 @@ class LayerwiseOffloadHook(ModelHook):
         stream: current_omni_platform.Stream | None = None,
         pin_memory: bool = True,
         materialization_probe_tensor: torch.Tensor | None = None,
+        *,
+        shared_store: SharedHostStore | None = None,
+        shared_name: str | None = None,
     ):
         assert isinstance(next_block, nn.Module), "transformer block must be type `torch.nn.Module`"
 
@@ -89,6 +99,12 @@ class LayerwiseOffloadHook(ModelHook):
         self.dtype_metadata: dict[torch.dtype, list[dict[str, Any]]] = {}
         self._materialization_probe = materialization_probe_tensor
 
+        # With a store, the next block's host copy is a mapping shared with the
+        # other engines on the node (shared_host_store.py), named ``shared_name``.
+        self._shared_store = shared_store if shared_name is not None else None
+        self._shared_name = shared_name
+        self.shared_buffers: list[SharedHostBuffer] = []
+
     def initialize_hook(self, module: nn.Module) -> nn.Module:
         # This all happen during the hook instance being registered to hook registry;
         # the input module is kept intact
@@ -107,6 +123,9 @@ class LayerwiseOffloadHook(ModelHook):
             self.next_block_parameters,
             self.next_block_buffers,
             self.pin_memory,
+            shared_store=self._shared_store,
+            shared_name=self._shared_name,
+            shared_buffers=self.shared_buffers,
         )
 
         return module
@@ -116,6 +135,10 @@ class LayerwiseOffloadHook(ModelHook):
         params: dict[str, nn.Parameter],
         bufs: dict[str, torch.Tensor],
         pin_memory: bool = True,
+        *,
+        shared_store: SharedHostStore | None = None,
+        shared_name: str | None = None,
+        shared_buffers: list[SharedHostBuffer] | None = None,
     ) -> tuple[dict[torch.dtype, PinnedPieces], dict[torch.dtype, list[dict[str, Any]]]]:
         """Helper method to move block parameters and buffers to CPU, flattening by dtype.
 
@@ -123,6 +146,11 @@ class LayerwiseOffloadHook(ModelHook):
         transfers; with VLLM_OMNI_LAYERWISE_PINNED_PIECES=1 it is built from pinned
         pieces the host allocator does not round up. Replaces original tensors with
         empty placeholders.
+
+        With ``shared_store`` the buffer is the store's mapping for
+        ``shared_name`` instead: this engine writes it only if no other engine has,
+        and otherwise checks that its own loaded weights equal the stored ones.
+        The mappings are appended to ``shared_buffers``.
 
         Returns:
             Tuple of
@@ -138,17 +166,38 @@ class LayerwiseOffloadHook(ModelHook):
             # total # of parameters + buffers
             specs = describe_tensor_storage(named_weights)
             total_numel = sum(spec.storage_numel for spec in specs)
-            cpu_buffer = PinnedPieces((total_numel,), dtype, pin_memory=pin_memory, split=PINNED_PIECES)
+            offsets = list(accumulate((spec.storage_numel for spec in specs), initial=0))[:-1]
 
-            current_offset = 0
-            for spec in specs:
-                flat_storage = flatten_physical_storage(spec.value, spec.storage_numel)
-                cpu_buffer.write(current_offset, flat_storage)
-                dtype_metadata.setdefault(dtype, []).append(
-                    tensor_storage_metadata(spec, current_offset, include_device=True)
-                )
+            if shared_store is not None and shared_name is not None and total_numel:
+
+                def fill(flat: torch.Tensor, specs=specs, offsets=offsets) -> None:
+                    for spec, offset in zip(specs, offsets, strict=True):
+                        flat.narrow(0, offset, spec.storage_numel).copy_(
+                            flatten_physical_storage(spec.value, spec.storage_numel)
+                        )
+
+                def matches(flat: torch.Tensor, specs=specs, offsets=offsets) -> bool:
+                    # Bytes, not values: NaN payloads and signed zeros must match too.
+                    return all(
+                        torch.equal(
+                            flat.narrow(0, offset, spec.storage_numel).view(torch.uint8),
+                            flatten_physical_storage(spec.value, spec.storage_numel).contiguous().view(torch.uint8),
+                        )
+                        for spec, offset in zip(specs, offsets, strict=True)
+                    )
+
+                shared = shared_store.acquire(shared_name, dtype, total_numel, fill=fill, matches=matches)
+                if shared_buffers is not None:
+                    shared_buffers.append(shared)
+                cpu_buffer = PinnedPieces.wrap(shared.tensor)
+            else:
+                cpu_buffer = PinnedPieces((total_numel,), dtype, pin_memory=pin_memory, split=PINNED_PIECES)
+                for spec, offset in zip(specs, offsets, strict=True):
+                    cpu_buffer.write(offset, flatten_physical_storage(spec.value, spec.storage_numel))
+
+            for spec, offset in zip(specs, offsets, strict=True):
+                dtype_metadata.setdefault(dtype, []).append(tensor_storage_metadata(spec, offset, include_device=True))
                 targets_to_offload.append(spec.target)
-                current_offset += spec.storage_numel
 
             dtype_cpu_flattened_weights[dtype] = cpu_buffer
 
@@ -157,6 +206,15 @@ class LayerwiseOffloadHook(ModelHook):
         clear_tensor_storage(targets_to_offload)
 
         return dtype_cpu_flattened_weights, dtype_metadata
+
+    def privatize_shared_buffers(self) -> None:
+        """Replace shared mappings with private host copies of the same bytes."""
+        for shared in self.shared_buffers:
+            dtype = shared.tensor.dtype
+            private = PinnedPieces(shared.tensor.shape, dtype, pin_memory=self.pin_memory, split=PINNED_PIECES)
+            private.write(0, shared.tensor)
+            self.dtype_cpu_flattened_weights[dtype] = private
+        self.shared_buffers.clear()
 
     @property
     def is_materialized(self) -> bool:
@@ -259,6 +317,8 @@ def apply_block_hook(
     pin_memory: bool = True,
     *,
     materialization_probe_tensor: torch.Tensor | None = None,
+    shared_store: SharedHostStore | None = None,
+    shared_name: str | None = None,
 ) -> LayerwiseOffloadHook:
     registry = HookRegistry.get_or_create(module)
     hook = LayerwiseOffloadHook(
@@ -267,6 +327,8 @@ def apply_block_hook(
         stream,
         pin_memory,
         materialization_probe_tensor,
+        shared_store=shared_store,
+        shared_name=shared_name,
     )
     registry.register_hook(LayerwiseOffloadHook._HOOK_NAME, hook)
 
@@ -285,9 +347,17 @@ def _install_layerwise_hook_group(
     device: torch.device,
     stream: Any,
     pin_memory: bool,
+    *,
+    shared_store: SharedHostStore | None = None,
+    shared_group: str | None = None,
 ) -> list[LayerwiseOffloadHook]:
-    """Install one circular hook ring and roll it back transactionally."""
+    """Install one circular hook ring and roll it back transactionally.
+
+    With ``shared_store``, block ``i`` of the ring takes its host copy from the
+    store entry ``<shared_group>/<i>``.
+    """
     block_list = list(blocks)
+    share = shared_store is not None and shared_group is not None
     if len(block_list) <= 1:
         raise ValueError("A layerwise hook group requires at least two blocks")
 
@@ -295,10 +365,12 @@ def _install_layerwise_hook_group(
     hooked_blocks: list[nn.Module] = []
     probes = {id(block): module_materialization_probe(block) for block in block_list}
     try:
-        for block, next_block in zip(
-            chain((block_list[-1],), block_list[:-1]),
-            block_list,
-            strict=True,
+        for index, (block, next_block) in enumerate(
+            zip(
+                chain((block_list[-1],), block_list[:-1]),
+                block_list,
+                strict=True,
+            )
         ):
             hooks.append(
                 apply_block_hook(
@@ -308,6 +380,8 @@ def _install_layerwise_hook_group(
                     stream,
                     pin_memory,
                     materialization_probe_tensor=probes[id(block)],
+                    shared_store=shared_store if share else None,
+                    shared_name=f"{shared_group}/{index}" if share else None,
                 )
             )
             hooked_blocks.append(block)
@@ -419,6 +493,118 @@ class LayerWiseOffloadBackend(OffloadBackend):
         self._hooked_dit_blocks: list[nn.Module] = []
         self._encoder_modules: list[nn.Module] = []
         self._staged_components: list[nn.Module] = []
+        # Device-runtime registrations of shared host mappings (shared_host_store.py).
+        self._shared_registrations: list[HostRegistration] = []
+
+    @staticmethod
+    def _shared_region(shared: SharedHostBuffer) -> MappedHostRegion:
+        return MappedHostRegion(
+            file_name=str(shared.path), address=shared.address, length=shared.nbytes, read_only=shared.read_only
+        )
+
+    def _open_shared_store(self) -> SharedHostStore | None:
+        """The deployment's shared host store, if this engine can stream from it.
+
+        Entries are mapped read-only where the device runtime can page-lock a
+        read-only mapping, and writable where it cannot: it then needs write
+        access to lock the pages, although nothing writes through them. The
+        chosen mode is tried on a throwaway page first, so an engine that
+        cannot register shared mappings writes nothing to the store and keeps
+        private copies.
+        """
+        store = SharedHostStore.from_env()
+        if store is None or not self.config.pin_cpu_memory or self.device.type != "cuda":
+            return store
+        try:
+            read_only = read_only_host_registration_supported(self.device)
+        except HostRegistrationError:
+            read_only = False
+        store.writable = not read_only
+        try:
+            # A region carries only the address, so the page stays mapped
+            # exactly as long as this reference to its buffer lives.
+            probe = store.probe()
+            registration = register_host_mappings(
+                [self._shared_region(probe)], device=self.device, max_bytes=None, allow_writable=True
+            )
+        except (HostRegistrationError, OSError) as error:
+            logger.warning(
+                "Shared host store %s is not used: its mappings cannot be registered for direct H2D copies (%s); "
+                "this engine keeps private pinned copies",
+                store.root,
+                error,
+            )
+            return None
+        for message in registration.close():
+            logger.warning("Releasing the shared host store probe registration failed: %s", message)
+        del probe
+        logger.info(
+            "Layer-wise offloading uses the shared host store %s with %s mappings",
+            store.root,
+            "read-only" if read_only else "writable",
+        )
+        return store
+
+    def _register_shared_buffers(self, hooks: Sequence[LayerwiseOffloadHook]) -> None:
+        """Page-lock the shared host mappings of one hook ring for direct H2D copies.
+
+        The mappings are shared with other engines, so they are registered
+        with the device runtime instead of coming from the pinned allocator.
+        Where that fails, each block falls back to a private pinned copy of
+        the same bytes.
+        """
+        buffers = [shared for hook in hooks for shared in hook.shared_buffers]
+        if not buffers:
+            return
+        logger.info(
+            "Layer-wise offloading shares %d host buffers (%.2f GiB) with other engines: "
+            "%d written by this engine, %d found in the store",
+            len(buffers),
+            sum(shared.nbytes for shared in buffers) / (1 << 30),
+            sum(shared.created for shared in buffers),
+            sum(not shared.created for shared in buffers),
+        )
+        if not self.config.pin_cpu_memory or self.device.type != "cuda":
+            return
+        try:
+            registration = register_host_mappings(
+                [self._shared_region(shared) for shared in buffers],
+                device=self.device,
+                max_bytes=None,
+                allow_writable=True,
+            )
+        except HostRegistrationError as error:
+            logger.warning(
+                "Shared host buffers cannot be registered for direct H2D copies (%s); "
+                "this engine keeps private pinned copies instead",
+                error,
+            )
+            for hook in hooks:
+                hook.privatize_shared_buffers()
+            return
+        self._shared_registrations.append(registration)
+        if not buffers[0].tensor.is_pinned():
+            logger.warning("Registered shared host buffers do not report as pinned; H2D copies will block")
+        # Write access was only needed to lock the pages. Without it a stray
+        # write faults in this engine instead of changing every engine's weights.
+        writable = [shared for shared in buffers if not shared.read_only]
+        try:
+            for shared in writable:
+                shared.write_protect()
+        except OSError as error:
+            logger.warning("Shared host buffers stay writable in this engine: %s", error)
+        else:
+            if writable:
+                logger.info("Write-protected %d registered shared host buffers", len(writable))
+
+    def _release_shared_registrations(self) -> None:
+        if not self._shared_registrations:
+            return
+        # Copies in flight still read the mappings.
+        current_omni_platform.synchronize()
+        while self._shared_registrations:
+            for message in self._shared_registrations.pop().close():
+                logger.warning("Releasing a shared host buffer registration failed: %s", message)
 
     def enable(self, pipeline: nn.Module) -> None:
         try:
@@ -461,6 +647,7 @@ class LayerWiseOffloadBackend(OffloadBackend):
         )
 
         logger.info("Applying layer-wise offloading on %s", [component.path for component in resolved.dits])
+        shared_store = self._open_shared_store()
 
         # Apply block-wise offloading hook for each of the blocks in DiT model(s)
         # Note that there might exist multiple DiT models in specific pipelines
@@ -477,9 +664,13 @@ class LayerWiseOffloadBackend(OffloadBackend):
                 self.device,
                 self.copy_stream,
                 self.config.pin_cpu_memory,
+                shared_store=shared_store,
+                # Engines of one deployment resolve the same component paths.
+                shared_group=f"{component.path}:{'+'.join(stack.attrs)}",
             )
             self._dit_hooks.extend(block_hooks)
             self._hooked_dit_blocks.extend(blocks)
+            self._register_shared_buffers(block_hooks)
 
             # The last block owns block zero's host backing. Materialize block
             # zero once; later denoising iterations prefetch it from the ring.
@@ -520,6 +711,7 @@ class LayerWiseOffloadBackend(OffloadBackend):
             # Keep every host-master reference so a transient teardown error
             # can be retried without losing weights behind placeholders.
             raise RuntimeError("Failed to fully disable layerwise offload") from cleanup_error
+        self._release_shared_registrations()
         self._blocks.clear()
         self._dit_hooks.clear()
         self._hooked_dit_blocks.clear()

@@ -45,13 +45,27 @@ def register_host_mappings(
     *,
     device: torch.device,
     max_bytes: int | None,
+    allow_writable: bool = False,
 ) -> HostRegistration:
-    """Register immutable ranges with the active platform implementation."""
+    """Register ranges with the active platform implementation.
+
+    The ranges are immutable mappings, unless ``allow_writable`` admits
+    writable ones for devices that cannot register a read-only mapping.
+    """
     if device.type == "cuda":
         from .cuda_host_registration import CudaHostRegistration
 
-        return CudaHostRegistration.create(regions, max_bytes=max_bytes)
+        return CudaHostRegistration.create(regions, max_bytes=max_bytes, allow_writable=allow_writable)
     raise HostRegistrationError(f"host-mapping registration is not supported on {device.type}")
+
+
+def read_only_host_registration_supported(device: torch.device) -> bool:
+    """Whether ``device`` can register a host mapping it may not write to."""
+    if device.type == "cuda":
+        from .cuda_host_registration import read_only_registration_supported
+
+        return read_only_registration_supported()
+    return False
 
 
 __all__ = [
@@ -59,5 +73,6 @@ __all__ = [
     "HostRegistrationBudgetError",
     "HostRegistrationCleanupError",
     "HostRegistrationError",
+    "read_only_host_registration_supported",
     "register_host_mappings",
 ]
