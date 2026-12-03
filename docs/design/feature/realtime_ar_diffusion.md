@@ -17,6 +17,28 @@ same runner capability with two logical CFG branches.
 See the [KV backend and compute-member contract](ar_diffusion_kv_backends.md)
 for the storage-independent interfaces beneath the existing Session layer.
 
+## Hy-Nomas archived history selection
+
+Hy-Nomas keeps history selection in its model adapter. In addition to `full`
+and `recent`, `ar_history_mode` accepts `uniform`, `recent_mix_uniform`, and
+`temporal_context` with an explicitly positive `ar_history_archive_max_bytes`.
+The sampled policies use `ar_history_latent_frames` for video frames only,
+plus one text block for each represented prompt segment. This differs from
+the shared video/text token budget in `recent` mode. Temporal selection uses
+finite positive `ar_history_temporal_gamma`, default `2.0`.
+
+The archive preserves post-RoPE KV rows, masks, text, and action coordinates.
+Byte and frame quotas remain independent of the resident GPU working set;
+quota exhaustion fails explicitly. Replacement staging retains the previously
+committed history until all layers and SP ranks validate the replacement.
+Failed preparation leaves the old committed history and archive intact.
+Total generation limits remain separate from resident and archived capacity.
+
+See the [Hy-Nomas recipe](../../../recipes/Tencent/Hy-Nomas.md#experimental-archived-history-sampling)
+for policy configuration and quota semantics. W6 visual-quality acceptance
+remains outstanding; these experimental policies do not change the `full`
+default or establish quality/performance equivalence.
+
 ## Identities
 
 Four identifiers have distinct lifetimes:
