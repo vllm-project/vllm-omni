@@ -47,14 +47,6 @@ invalid combinations stop within that selected route. Existing label-selected
 PR comparisons still use the comparison path, and ordinary builds preserve
 their original upload command.
 
-For a comparison PR, explicitly adding `npu-test` allows the ordinary NPU
-entry while retaining `backend-comparison-test` (or its legacy name
-`sglang-omni-test`). Without `npu-test`, those comparison labels still skip
-the ordinary NPU entry. Once admitted, normal `ready` / `nightly-test`,
-skip-ci and source-filter rules determine the NPU jobs. This opt-in permits
-the ordinary suite; it does not select SGLang-only NPU workloads or suppress
-the separate CUDA comparison route. The native CUDA schedule is unchanged.
-
 The schedule uses GitHub's upstream `refs/pull/1994/head` ref to fetch the
 fork's PR head. Do not use `ci/separate-image`, which belongs to the fork,
 or the webhook display name `congw729:ci/separate-image` as its branch.
