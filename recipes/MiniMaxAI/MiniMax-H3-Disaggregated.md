@@ -116,6 +116,16 @@ has not been validated** here; these examples are not a tested multi-node
 launch procedure. CPU wiring and payload-contract tests do not establish native
 NIXL, GPU, Turbo-weight, or cross-node execution success.
 
+## Three-stage component residency
+
+In the [three-stage deployment](../../vllm_omni/deploy/minimax_h3_disaggregated_16card_agkv2.yaml),
+Stage 1's legacy layerwise offload policy also applies to the components owned
+by Stage 0 and Stage 2. The eager text encoder keeps weights on device across
+prefill chunks, then returns them to CPU before media encoding. The video and
+audio VAEs load on demand for encoding or decoding. Graph-captured text
+execution keeps device storage stable. The compact offload configuration
+continues to select components explicitly.
+
 ## Optional NIXL configuration
 
 The base deployments above use `SharedMemoryConnector` and require same-host
