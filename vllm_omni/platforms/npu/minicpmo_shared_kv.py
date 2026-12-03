@@ -13,7 +13,17 @@ from functools import wraps
 import torch
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec
+
+try:
+    # vLLM 0.34 (the line Ascend runs on): the layers report upstream's own
+    # class, and the eligibility check below compares exact types, so the
+    # upstream identity must be used whenever it exists.
+    from vllm.v1.kv_cache_interface import FullAttentionSpec
+except ImportError:
+    # Upstream folded the class into ``AttentionSpec`` (#61452); only then
+    # fall back to the vendored spec that omni layers report on that line.
+    from vllm_omni.v1_compat.kv_specs import FullAttentionSpec
 
 logger = init_logger(__name__)
 

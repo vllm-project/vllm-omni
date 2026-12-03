@@ -13,7 +13,7 @@ pytest.importorskip("vllm_ascend")
 import vllm.v1.worker.gpu.spec_decode.speculator  # noqa: F401
 import vllm_ascend.ops  # noqa: F401
 from vllm.config import CacheConfig, ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, KVCacheTensor
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.worker import worker as ascend_worker
 from vllm_ascend.worker.v2 import attn_utils
@@ -21,6 +21,13 @@ from vllm_ascend.worker.v2 import attn_utils
 from tests.helpers.mark import hardware_marks
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import MiniCPMO45DuplexWindowSpec
 from vllm_omni.platforms.npu.minicpmo_shared_kv import can_share_minicpmo_kv, install_minicpmo_shared_kv
+
+try:
+    # vLLM 0.34 (the line Ascend runs on): build the fixtures from upstream's
+    # own classes, the exact types the shared-KV predicate compares against.
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
+except ImportError:
+    from vllm_omni.v1_compat.kv_specs import FullAttentionSpec, KVCacheGroupSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
 

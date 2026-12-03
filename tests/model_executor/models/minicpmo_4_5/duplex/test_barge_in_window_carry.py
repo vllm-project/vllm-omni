@@ -1034,9 +1034,11 @@ def test_the_real_schedule_hands_the_window_and_sends_the_decision_with_the_step
     """Through OmniARScheduler.schedule() with the real KV allocator: the hand happens in the request's first
     scheduled step and the op travels in that step's output."""
     from vllm.config import CacheConfig, SchedulerConfig, VllmConfig
-    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.structured_output import StructuredOutputManager
+
+    from vllm_omni.v1_compat.kv_cache_spec_registry import register_all_kvcache_specs
+    from vllm_omni.v1_compat.kv_specs import FullAttentionSpec, KVCacheGroupSpec
 
     config = VllmConfig()
     config.model_config = SimpleNamespace(

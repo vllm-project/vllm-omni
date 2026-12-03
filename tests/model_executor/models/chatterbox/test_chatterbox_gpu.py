@@ -24,7 +24,6 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.core.kv_cache_planning import get_global_kv_cache_groups, get_kv_cache_configs
 from vllm.v1.core.sched.output import CachedRequestData
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_runner import sort_batch_req_ids
 
@@ -49,6 +48,7 @@ from vllm_omni.model_executor.stage_input_processors.chatterbox import (
 )
 from vllm_omni.request import OmniRequest
 from vllm_omni.transformers_utils.configs.chatterbox import START_SPEECH_TOKEN, STOP_SPEECH_TOKEN, ChatterboxConfig
+from vllm_omni.v1_compat.kv_cache_spec_registry import register_all_kvcache_specs
 from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
 
 pytestmark = [pytest.mark.advanced_model]
