@@ -81,7 +81,7 @@ def fw_shift_na2d(query, key, value, kernel_size, dilation=1, scale=1.0):
     k = key.permute(0, 3, 4, 1, 2).reshape(b * n, d, h, w)
     v = value.permute(0, 3, 4, 1, 2).reshape(b * n, d, h, w)
     acc = torch.zeros(b * n, h, w, d, dtype=query.dtype, device=query.device)
-    l = torch.zeros(b * n, h, w, 1, dtype=query.dtype, device=query.device)
+    denom = torch.zeros(b * n, h, w, 1, dtype=query.dtype, device=query.device)
     m = torch.full((b * n, h, w, 1), neg, dtype=query.dtype, device=query.device)
     for i in range(kh):
         for j in range(kw):
@@ -95,10 +95,10 @@ def fw_shift_na2d(query, key, value, kernel_size, dilation=1, scale=1.0):
             m_new = torch.maximum(m, scores)
             alpha = (m - m_new).exp()
             p = (scores - m_new).exp() * valid
-            l = l * alpha + p
+            denom = denom * alpha + p
             acc = acc * alpha + p * v_s
             m = m_new
-    out = acc / l.clamp_min(torch.finfo(query.dtype).tiny)
+    out = acc / denom.clamp_min(torch.finfo(query.dtype).tiny)
     return out.reshape(b, n, h, w, d).permute(0, 2, 3, 1, 4)
 
 
@@ -159,12 +159,46 @@ def _make(shape, seed=0):
 
 
 def _check_gather_vs_flex():
+    old = os.environ.get("COSMOS3_LIDAR_ROW_FA")
+    os.environ["COSMOS3_LIDAR_ROW_FA"] = "0"
     rows = []
-    for shape, kernel, dilation in CPU_SHAPES:
-        q, k, v = _make(shape)
-        ref = vllm_na2d(q, k, v, kernel_size=kernel, dilation=dilation, scale=0.7)
-        out = vllm_na2d(q.npu(), k.npu(), v.npu(), kernel_size=kernel, dilation=dilation, scale=0.7).cpu()
-        rows.append((shape, kernel, (out - ref).abs().max().item()))
+    try:
+        for shape, kernel, dilation in CPU_SHAPES:
+            q, k, v = _make(shape)
+            ref = vllm_na2d(q, k, v, kernel_size=kernel, dilation=dilation, scale=0.7)
+            out = vllm_na2d(q.npu(), k.npu(), v.npu(), kernel_size=kernel, dilation=dilation, scale=0.7).cpu()
+            rows.append((shape, kernel, (out - ref).abs().max().item()))
+    finally:
+        if old is None:
+            os.environ.pop("COSMOS3_LIDAR_ROW_FA", None)
+        else:
+            os.environ["COSMOS3_LIDAR_ROW_FA"] = old
+    return rows
+
+
+PADDED_CASES = [
+    ((2, 8, 68, 2, 32), (5, 45), 22),
+    ((2, 10, 30, 2, 16), (5, 5), 2),
+]
+
+
+def _check_row_fa_vs_flex():
+    """Row-FA uses a circular band, which is exact on the caller's padded grid."""
+    old = os.environ.get("COSMOS3_LIDAR_ROW_FA")
+    os.environ["COSMOS3_LIDAR_ROW_FA"] = "1"
+    rows = []
+    try:
+        for shape, kernel, band in PADDED_CASES:
+            q, k, v = _make(shape, seed=7)
+            ref = vllm_na2d(q, k, v, kernel_size=kernel, dilation=(1, 1), scale=0.7)
+            out = vllm_na2d(q.npu(), k.npu(), v.npu(), kernel_size=kernel, dilation=(1, 1), scale=0.7).cpu()
+            crop = (slice(None), slice(None), slice(band, shape[2] - band))
+            rows.append((shape, kernel, (out[crop] - ref[crop]).abs().max().item()))
+    finally:
+        if old is None:
+            os.environ.pop("COSMOS3_LIDAR_ROW_FA", None)
+        else:
+            os.environ["COSMOS3_LIDAR_ROW_FA"] = old
     return rows
 
 
@@ -196,6 +230,12 @@ def _check_shift_interior():
 def test_npu_gather_matches_cpu_flex():
     for shape, kernel, err in _check_gather_vs_flex():
         assert err < 5e-5, f"{shape} {kernel}: max|d|={err:.3e}"
+
+
+@pytest.mark.skipif(not _npu_available(), reason="requires Ascend NPU")
+def test_row_fa_matches_flex_on_padded_grid():
+    for shape, kernel, err in _check_row_fa_vs_flex():
+        assert err < 1e-4, f"{shape} {kernel}: max|d|={err:.3e}"
 
 
 @pytest.mark.skipif(not _npu_available(), reason="requires Ascend NPU")
@@ -255,14 +295,25 @@ def run_benchmark():
         q, k, v = _make(shape, seed=2)
         args = (q.npu(), k.npu(), v.npu())
         impls = {
-            "vllm_gather": lambda *t: vllm_na2d(*t, kernel_size=KERNEL, dilation=(1, 1), scale=0.7),
-            "fw_shift": lambda *t: fw_shift_na2d(*t, KERNEL, dilation=(1, 1), scale=0.7),
+            "vllm_gather": ("0", lambda *t: vllm_na2d(*t, kernel_size=KERNEL, dilation=(1, 1), scale=0.7)),
+            "row_fa": ("1", lambda *t: vllm_na2d(*t, kernel_size=KERNEL, dilation=(1, 1), scale=0.7)),
+            "fw_shift": (None, lambda *t: fw_shift_na2d(*t, KERNEL, dilation=(1, 1), scale=0.7)),
         }
         if os.environ.get("NA2D_BENCH_CHUNK"):
-            impls["chunk256"] = lambda *t: chunk_na2d(*t, KERNEL, dilation=(1, 1), scale=0.7, chunk=256)
-        for label, call in impls.items():
-            ms = _bench(call, args, iters=iters)
-            mb = _bench_memory(call, args)
+            impls["chunk256"] = (None, lambda *t: chunk_na2d(*t, KERNEL, dilation=(1, 1), scale=0.7, chunk=256))
+        for label, (env, call) in impls.items():
+            old = os.environ.get("COSMOS3_LIDAR_ROW_FA")
+            if env is not None:
+                os.environ["COSMOS3_LIDAR_ROW_FA"] = env
+            try:
+                ms = _bench(call, args, iters=iters)
+                mb = _bench_memory(call, args)
+            finally:
+                if env is not None:
+                    if old is None:
+                        os.environ.pop("COSMOS3_LIDAR_ROW_FA", None)
+                    else:
+                        os.environ["COSMOS3_LIDAR_ROW_FA"] = old
             rows.append((name, shape, label, ms, mb))
             print(f"{name:<5}{str(shape):<28}{label:<13}{ms:>10.2f}{mb:>10.0f}")
         del args, q, k, v
@@ -300,6 +351,9 @@ def main():
         return
     print("=== correctness: NPU gather vs CPU FlexAttention ===")
     for shape, kernel, err in _check_gather_vs_flex():
+        print(f"  shape={shape} kernel={kernel} max|d|={err:.3e}")
+    print("=== correctness: row-FA vs CPU FlexAttention (padded grid, cropped W) ===")
+    for shape, kernel, err in _check_row_fa_vs_flex():
         print(f"  shape={shape} kernel={kernel} max|d|={err:.3e}")
     print("=== correctness: chunked NPU vs CPU FlexAttention ===")
     for shape, kernel, err in _check_chunk_vs_flex():

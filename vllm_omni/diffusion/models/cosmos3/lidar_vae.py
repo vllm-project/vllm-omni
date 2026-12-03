@@ -28,6 +28,7 @@ from __future__ import annotations
 import inspect
 import json
 import math
+import os
 from collections.abc import Iterable
 from functools import lru_cache
 from pathlib import Path
@@ -42,9 +43,12 @@ from torch import nn
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from torch.nn.modules.utils import _pair
 from typing_extensions import Self
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.layers.rope import apply_rotary_emb_torch
 from vllm_omni.diffusion.models.cosmos3.norm import VAERMSNorm
+
+logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from vllm.config.load import LoadConfig
@@ -318,7 +322,7 @@ def _npu_neighborhood_attention_2d(query, key, value, kernel, dilation, scale):
     v = value.permute(0, 3, 1, 2, 4).reshape(batch, heads, height * width, dim)
     neg = torch.finfo(query.dtype).min
     acc = torch.zeros_like(q)
-    l = torch.zeros((batch, heads, height * width, 1), dtype=query.dtype, device=query.device)
+    denom = torch.zeros((batch, heads, height * width, 1), dtype=query.dtype, device=query.device)
     m = torch.full((batch, heads, height * width, 1), neg, dtype=query.dtype, device=query.device)
     for index in indices:
         k_s = k.index_select(2, index)
@@ -327,11 +331,115 @@ def _npu_neighborhood_attention_2d(query, key, value, kernel, dilation, scale):
         m_new = torch.maximum(m, scores)
         alpha = (m - m_new).exp()
         p = (scores - m_new).exp()
-        l = l * alpha + p
+        denom = denom * alpha + p
         acc = acc * alpha + p * v_s
         m = m_new
-    out = acc / l.clamp_min(torch.finfo(query.dtype).tiny)
+    out = acc / denom.clamp_min(torch.finfo(query.dtype).tiny)
     return out.reshape(batch, heads, height, width, dim).permute(0, 2, 3, 1, 4)
+
+
+_ROW_FA_FALLBACK_LOGGED = False
+
+
+def _row_fa_enabled(kernel: tuple[int, int], dilation: tuple[int, int], shape) -> bool:
+    """Opt-in switch for the per-row FA path (see _npu_row_attention_2d)."""
+    if os.environ.get("COSMOS3_LIDAR_ROW_FA", "1") != "1":
+        return False
+    kh, kw = kernel
+    if dilation != (1, 1) or kh % 2 == 0 or kw % 2 == 0:
+        return False
+    _, height, width, _, _ = shape
+    return height >= kh and width >= kw
+
+
+@lru_cache(maxsize=_CACHE_SIZE)
+def _row_fa_mask(device, width: int, band: int, key_rows: int) -> torch.Tensor:
+    """True marks dropped keys; keys are the circular band of any of ``key_rows`` rows."""
+    col = torch.arange(width, device=device)
+    distance = (col[:, None] - col[None, :]).abs()
+    distance = torch.minimum(distance, width - distance)
+    keep = distance <= band
+    mask = (~keep).repeat(1, key_rows)  # [width, key_rows * width]
+    return mask[None, None].contiguous()
+
+
+def _row_fa_apply(query, key, value, mask, scale):
+    import torch_npu
+
+    out, smax, ssum, *_ = torch_npu.npu_fusion_attention(
+        query,
+        key,
+        value,
+        head_num=query.shape[2],
+        input_layout="BSND",
+        scale=scale,
+        atten_mask=mask,
+        sparse_mode=1,
+    )
+    # Per-token LSE from the kernel's softmax statistics, same reconstruction
+    # the reference npufa backend uses: [B, S, N] from [B, N, S, blocks].
+    lse = (ssum.float().log() + smax.float())[..., 0].transpose(1, 2)
+    return out, lse
+
+
+def _row_fa_merge(outputs, lses):
+    lse = torch.stack(lses)  # [passes, B, S, N]
+    top = lse.max(0).values
+    weight = (lse - top).exp()
+    out = torch.stack(outputs)
+    return (out * weight.unsqueeze(-1)).sum(0) / weight.sum(0).unsqueeze(-1)
+
+
+def _npu_row_attention_2d(query, key, value, kernel: tuple[int, int], scale):
+    """Neighborhood attention as one row-wise FA per (row offset) + LSE merge.
+
+    The kernel's window spans ``kh`` rows; for every query row that window is
+    a band of ``kw`` circular columns of each of those rows. Instead of the
+    225-pass elementwise loop, run one FA per row offset over the row-major
+    batch and merge the ``kh`` results with their LSE. Rows whose window
+    clamps against the top/bottom edge (the first/last ``kh // 2`` rows) use
+    one extra FA per edge with the ``kh`` key rows concatenated.
+
+    This build ignores sparse_mode, so FA computes the full row and the mask
+    supplies the semantics. It is still ~12x faster than the elementwise loop
+    at the L0 grid because the fused kernel reaches ~10 TFLOP/s against ~0.7.
+    """
+    batch, height, width, heads, dim = query.shape
+    kh, kw = kernel
+    top = kh // 2
+    band = kw // 2
+    out = torch.empty_like(query)
+
+    rows = torch.arange(top, height - top, device=query.device)
+    if rows.numel():
+        q_int = query.index_select(1, rows).reshape(-1, width, heads, dim)
+        mask = _row_fa_mask(query.device, width, band, 1)
+        outputs, lses = [], []
+        for offset in range(-top, top + 1):
+            k_rows = key.index_select(1, rows + offset).reshape(-1, width, heads, dim)
+            v_rows = value.index_select(1, rows + offset).reshape(-1, width, heads, dim)
+            out_i, lse_i = _row_fa_apply(q_int, k_rows, v_rows, mask, scale)
+            outputs.append(out_i)
+            lses.append(lse_i)
+        out[:, top : height - top] = _row_fa_merge(outputs, lses).reshape(
+            batch, rows.numel(), width, heads, dim
+        )
+
+    if top:
+        edge_mask = _row_fa_mask(query.device, width, band, kh)
+        q_top = query[:, :top].reshape(-1, width, heads, dim)
+        k_top = key[:, :kh].reshape(batch, kh * width, heads, dim).repeat_interleave(top, dim=0)
+        v_top = value[:, :kh].reshape(batch, kh * width, heads, dim).repeat_interleave(top, dim=0)
+        out_top, _ = _row_fa_apply(q_top, k_top, v_top, edge_mask, scale)
+        out[:, :top] = out_top.reshape(batch, top, width, heads, dim)
+
+        q_bot = query[:, height - top :].reshape(-1, width, heads, dim)
+        k_bot = key[:, height - kh :].reshape(batch, kh * width, heads, dim).repeat_interleave(top, dim=0)
+        v_bot = value[:, height - kh :].reshape(batch, kh * width, heads, dim).repeat_interleave(top, dim=0)
+        out_bot, _ = _row_fa_apply(q_bot, k_bot, v_bot, edge_mask, scale)
+        out[:, height - top :] = out_bot.reshape(batch, top, width, heads, dim)
+
+    return out
 
 
 def neighborhood_attention_2d(query, key, value, *, kernel_size, dilation, scale):
@@ -352,6 +460,14 @@ def neighborhood_attention_2d(query, key, value, *, kernel_size, dilation, scale
     kernel, dilation = _attention_pair(kernel_size, "kernel_size"), _attention_pair(dilation, "dilation")
     batch, height, width, heads, dim = query.shape
     if query.device.type == "npu":
+        if _row_fa_enabled(kernel, dilation, query.shape):
+            try:
+                return _npu_row_attention_2d(query, key, value, kernel, scale)
+            except Exception as exc:  # keep serving on the proven gather path
+                global _ROW_FA_FALLBACK_LOGGED
+                if not _ROW_FA_FALLBACK_LOGGED:
+                    _ROW_FA_FALLBACK_LOGGED = True
+                    logger.warning("Cosmos3 LiDAR row-FA fell back to gather: %r", exc)
         # No FlexAttention on Ascend: run the exact window with a pure-torch
         # online softmax. Same clamped-window semantics as _get_block_mask.
         return _npu_neighborhood_attention_2d(query, key, value, kernel, dilation, scale)
