@@ -75,7 +75,7 @@ def test_duplex_mrv2_profile_keeps_deferred_platforms_on_v1(monkeypatch, platfor
 
 def test_duplex_mrv2_profile_npu_full_mrv2(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "npu")
-    thinker, talker, _ = stages
+    thinker, talker, vocoder = stages
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
     assert [s.yaml_runtime["devices"] for s in stages] == ["0", "0", "0"]
     assert [s.yaml_runtime["num_replicas"] for s in stages] == [1, 1, 1]
@@ -87,7 +87,8 @@ def test_duplex_mrv2_profile_npu_full_mrv2(monkeypatch) -> None:
     }
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["code2wav_encoder_padded_flow_history"] == 416
-    assert extra["minicpmo_code2wav_sync_primary"] is True
+    assert vocoder.yaml_engine_args["async_scheduling"] is False
+    assert "minicpmo_code2wav_sync_primary" not in extra
     assert extra["cfm_max_graphs"] == 32
     assert extra["token2wav_setup_cache_size"] == 4
 
@@ -108,6 +109,7 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
         "minicpmo_talker_wide_graph_capacity": 256,
     }
     assert vocoder.yaml_runtime["num_replicas"] == 2
+    assert "async_scheduling" not in vocoder.yaml_engine_args
     assert vocoder.yaml_runtime["env"] == {
         "MINICPMO_CODE2WAV_SECONDARY_TIGHT_MEMORY": "1",
     }
@@ -133,6 +135,29 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     assert extra.keys().isdisjoint(coalescing)
     vocoder_options = vocoder.yaml_engine_args["additional_config"]
     assert {key: vocoder_options[key] for key in coalescing} == coalescing
+
+
+def test_single_card_code2wav_allows_async_scheduling_override(monkeypatch) -> None:
+    from vllm_omni.config.config_factory import StageConfigFactory
+    from vllm_omni.config.resolver import resolve_omni_config
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    monkeypatch.setattr(StageConfigFactory, "try_infer_model_type", lambda **_: None)
+    monkeypatch.setattr(StageConfigFactory, "get_hf_config", lambda **_: None)
+    path = get_deploy_config_path(_DEPLOY)
+    resolved = resolve_omni_config(
+        "openbmb/MiniCPM-o-4_5",
+        trust_remote_code=False,
+        deploy_config_path=str(path),
+        cli_overrides=None,
+        stage_overrides={"2": {"async_scheduling": True}},
+        strategy_config_path=None,
+    )
+    vocoder = resolved.stage_by_id(2)
+    assert vocoder.scheduler_config.async_scheduling is True
+    transfer = load_omni_transfer_config(config_dict=resolve_deploy_yaml(path))
+    stage_extra = get_stage_connector_spec(transfer, stage_id=2, async_chunk=True)["extra"]
+    assert "minicpmo_code2wav_sync_primary" not in stage_extra
 
 
 @pytest.mark.parametrize("deploy_name", [_DEPLOY, "minicpmo_4_5_2gpu.yaml"])

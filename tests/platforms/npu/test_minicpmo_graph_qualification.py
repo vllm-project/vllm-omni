@@ -170,15 +170,29 @@ def test_thinker_prefill_shapes_share_the_worker_pool(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("deploy_name", "eager_stages", "request_counts"),
+    ("deploy_name", "stage_overrides", "request_counts"),
     [
-        ("minicpmo_4_5.yaml", (1,), (36, 0)),
-        ("minicpmo_4_5.yaml", (0,), (0, 68)),
-        ("minicpmo_4_5.yaml", (0, 1), (0, 0)),
-        ("minicpmo_4_5_2gpu.yaml", (), (36, 68)),
+        ("minicpmo_4_5.yaml", {"1": {"enforce_eager": True}}, (36, 0)),
+        ("minicpmo_4_5.yaml", {"0": {"enforce_eager": True}}, (0, 68)),
+        ("minicpmo_4_5.yaml", {"0": {"enforce_eager": True}, "1": {"enforce_eager": True}}, (0, 0)),
+        ("minicpmo_4_5_2gpu.yaml", {}, (36, 68)),
+        (
+            "minicpmo_4_5.yaml",
+            {"0": {"additional_config": {"minicpmo_prefill_precapture": False}}},
+            (0, 68),
+        ),
+        (
+            "minicpmo_4_5.yaml",
+            {"1": {"additional_config": {"minicpmo_prefill_precapture": False}}},
+            (36, 0),
+        ),
+        ("minicpmo_4_5_turn.yaml", {"0": {"max_model_len": 128}}, (0, 68)),
+        ("minicpmo_4_5_turn.yaml", {"0": {"max_model_len": 129}}, (2, 68)),
     ],
 )
-async def test_startup_prefill_skips_resolved_eager_stages(monkeypatch, deploy_name, eager_stages, request_counts):
+async def test_startup_prefill_honors_resolved_stage_settings(
+    monkeypatch, deploy_name, stage_overrides, request_counts
+):
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setattr(current_omni_platform, "device_name", "npu")
@@ -192,17 +206,23 @@ async def test_startup_prefill_skips_resolved_eager_stages(monkeypatch, deploy_n
         trust_remote_code=False,
         deploy_config_path=str(deploy_path),
         cli_overrides=None,
-        stage_overrides={str(stage_id): {"enforce_eager": True} for stage_id in eager_stages},
+        stage_overrides=stage_overrides,
         strategy_config_path=None,
     )
 
-    async def generate(**_):
+    thinker_context = resolved.stage_by_id(0).scheduler_config.max_model_len or 40960
+
+    async def generate(**kwargs):
+        if kwargs["output_modalities"] == ["text"]:
+            assert len(kwargs["prompt"]["prompt_token_ids"]) + kwargs["sampling_params"].max_tokens <= thinker_context
         yield None
 
     engine = SimpleNamespace(
         stage_configs=resolved.stage_configs,
         model_config=SimpleNamespace(
-            architectures=["MiniCPMO45"], hf_config=SimpleNamespace(tts_config={"llm_dim": 4})
+            architectures=["MiniCPMO45"],
+            max_model_len=thinker_context,
+            hf_config=SimpleNamespace(tts_config={"llm_dim": 4}),
         ),
         get_tokenizer=AsyncMock(return_value=Mock(encode=Mock(return_value=[1, 2, 3]))),
         default_sampling_params_list=[None, None, None],

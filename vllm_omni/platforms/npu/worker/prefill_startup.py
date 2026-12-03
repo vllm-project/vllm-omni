@@ -12,6 +12,7 @@ from filelock import AsyncFileLock
 from vllm import SamplingParams
 from vllm.logger import init_logger
 
+from vllm_omni.model_executor.models.minicpmo_4_5.config import read_bool_flag
 from vllm_omni.model_executor.models.minicpmo_4_5.handoff import pack_handoff_tensor
 from vllm_omni.platforms.npu.worker.prefill_graph import (
     TALKER_STARTUP_LENGTHS,
@@ -41,10 +42,15 @@ async def precapture_prefill(engine, *, shared_dir: str | None = None):
 async def _run_prefill_precapture(engine):
     if "MiniCPMO45" not in str(engine.model_config.architectures):
         raise ValueError("Prefill precapture requires MiniCPM-o 4.5")
-    non_eager_stage_ids = {stage.stage_id for stage in engine.stage_configs if not stage.model_config.enforce_eager}
-    if 0 in non_eager_stage_ids and (marker := os.getenv("MINICPMO_NPU_THINKER_PREFILL_STARTUP")):
+    eligible_stage_ids = {
+        stage.stage_id
+        for stage in engine.stage_configs
+        if not stage.model_config.enforce_eager
+        and read_bool_flag(stage.runtime_config.additional_config or {}, "minicpmo_prefill_precapture", True)
+    }
+    if 0 in eligible_stage_ids and (marker := os.getenv("MINICPMO_NPU_THINKER_PREFILL_STARTUP")):
         await _precapture_thinker_prefill(engine, Path(marker))
-    if 1 in non_eager_stage_ids and (marker := os.getenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP")):
+    if 1 in eligible_stage_ids and (marker := os.getenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP")):
         await _precapture_talker_prefill(engine, Path(marker))
 
 
@@ -56,6 +62,11 @@ async def _drain_prefill(stream):
 
 async def _precapture_thinker_prefill(engine, marker):
     """Capture and verify bounded single-row prompt lengths before HTTP serving."""
+    max_tokens = 1
+    max_prompt_len = engine.model_config.max_model_len - max_tokens
+    lengths = [length for length in (*THINKER_STARTUP_LENGTHS, 128, 144, 160) if length <= max_prompt_len]
+    if not lengths:
+        return
     tokenizer = await engine.get_tokenizer()
     tokens = tokenizer.encode(
         "A harbor pilot watches the wind turn while crews check the channel markers and write their notes.",
@@ -64,13 +75,12 @@ async def _precapture_thinker_prefill(engine, marker):
     randomizer = random.Random(19)
     marker.touch(exist_ok=False)
     try:
-        lengths = list(THINKER_STARTUP_LENGTHS) + [128, 144, 160]
         for index, length in enumerate(lengths):
             prompt = {"prompt_token_ids": randomizer.choices(tokens, k=length)}
             request_id = f"{THINKER_STARTUP_PREFIX}{index}"
             stream = engine.generate(
                 prompt=prompt,
-                sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
+                sampling_params=SamplingParams(max_tokens=max_tokens, temperature=0.0),
                 request_id=request_id,
                 output_modalities=["text"],
             )

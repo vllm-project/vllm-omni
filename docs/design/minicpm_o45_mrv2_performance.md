@@ -33,14 +33,19 @@ options can each be set to `false` in the Talker's `additional_config`.
 Set `MINICPMO_NPU_KSTEP_SKIP_TERMINAL_TAIL=0` to disable skipping the remaining
 K-step slots after every request in an HTTP batch has stopped.
 
-The one-card profile provides the shared Code2Wav scheduling and tail graph
-settings. On the chat-capable frontend, passing the deploy
-profile explicitly also qualifies eligible Thinker and Talker prefill graphs
-at startup for full-pipeline serving. The Thinker admits the default native
-RoPE and requests that use the native table in the per-request YaRN profile.
-The frontend skips the synthetic sweep for any stage with resolved
-`enforce_eager: true`, including CLI stage overrides. Eager stages and shapes
-that fail qualification use the reference path.
+The one-card profile provides the shared Code2Wav tail graph settings. Its
+Code2Wav stage defaults to `async_scheduling: false` and accepts a stage
+override. The two-card profile applies synchronous scheduling to its primary
+Code2Wav replica through the connector policy.
+
+On the chat-capable frontend, passing the deploy profile explicitly also
+qualifies eligible Thinker and Talker prefill graphs at startup for
+full-pipeline serving. The frontend skips a stage's sweep when its resolved
+configuration sets `enforce_eager: true` or `minicpmo_prefill_precapture: false`.
+The Thinker sweep reserves one token for output within the resolved context
+limit. The Thinker admits the default native RoPE and requests that use the
+native table in the per-request YaRN profile. Eager stages and shapes that
+fail qualification use the reference path.
 
 The [two-card Ascend deployment recipe](gh-file:recipes/OpenBMB/MiniCPM-o-4_5-Ascend.md)
 inherits these settings and defines a 40,960-token Thinker, a 4,096-token

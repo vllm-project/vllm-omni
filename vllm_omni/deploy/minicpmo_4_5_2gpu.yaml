@@ -55,6 +55,7 @@ platforms:
         devices: "0,1"
         num_replicas: 2
         max_num_seqs: 32
+        async_scheduling: null
         additional_config:
           code2wav_enable_npu_graph: true
           cfm_graph_batch_buckets: [1, 2, 4, 8]
@@ -82,3 +83,4 @@ platforms:
           token2wav_ref_cpu_prefetch_workers: 4
           cfm_drop_upstream_att_buffer: true
           code2wav_encoder_padded_flow_continuations: true
+          minicpmo_code2wav_sync_primary: true
