@@ -207,10 +207,12 @@ not guarantee pixel-identical copying.
 
 ## Validation
 
-CTRL-01 and CTRL-02 are merged. The current branch is rebased onto main
-`304a7cc01`. The GPU results below retain their historical revisions; final
-integration still needs a dynamic-mask Inpaint run, a plain H3 run with Union
-completely unloaded, and CUDA L2 on the final head.
+CTRL-01 and CTRL-02 are merged. The branch was synchronized with main
+`228db6fd6` on December 3. Dynamic-mask Inpaint and plain H3 with Union omitted
+at startup passed ComfyUI engineering smoke tests on `ed0c85fe0` on December 2,
+including save/reopen, frame timing and audio preservation. The bridge edit
+remained unsuccessful and generated audio was quiet. These and the GPU results
+below retain their tested revisions; CUDA L2 on the updated head remains pending.
 
 From a checkout with matching vLLM/vLLM-Omni test dependencies, run the L1 checks:
 
