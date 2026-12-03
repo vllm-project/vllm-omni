@@ -93,6 +93,24 @@ collective, chunking only pays when each chunk's per-peer slice is large
 enough; on NPU the path is skipped below 3 MiB per peer, which keeps small
 shapes on the standard exchange. CUDA-graph capture also disables it.
 
+`--ulysses-overlap-chunks auto` also works on NPU. On the first call for each
+attention kernel and layout the runner times the equal split and two uneven
+candidates (each with and without the query tail), takes the maximum rank time,
+requires a 2% win over the equal split, and then freezes the choice for the
+layout; everything else keeps the standard exchange. The query tail applies to
+the last group only: the rows that leave this rank are computed first, one
+ordinary reverse all-to-all is submitted with the rank's own block zeroed, the
+local rows are computed while it runs, and the local block is overwritten after
+it completes. HCCL point-to-point is unavailable here, so the tail keeps a
+single collective of the same size.
+
+On Ascend 910B (bf16, SP=2, Wan2.2-TI2V-5B) the measured request-level effect
+is: 832x480x49 with `7+5` is 4.06% faster than the uniform baseline (0.83%
+faster than the equal split), and 832x480x121 with `5+7` is 5.34% faster, or
+6.86% with the query tail. The replicated joint K/V prefix used by
+Qwen-Image-2.1 edit decode is bit-identical but slower on this backend, so it
+stays on the native path.
+
 ## Packed QKV exchanges
 
 Set `VLLM_OMNI_PACKED_QKV=1` before worker startup to opt into a packed

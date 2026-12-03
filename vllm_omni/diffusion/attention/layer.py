@@ -461,6 +461,10 @@ def _strict_ulysses_overlap(layer, strategy, query, use_paged_attention, *, allo
 # HCCS domain, so below this crossover the added fixed cost exceeds what the overlap can hide.
 _NPU_OVERLAP_MIN_CHUNK_BYTES = 3 << 20
 
+# ``ulysses_overlap_chunks="auto"`` picks the actual groups in the runner; the gate needs one concrete
+# chunk count to run its shape/divisibility/byte checks before the first call.
+_NPU_OVERLAP_AUTO_CHUNKS = 2
+
 
 def _stream_capture_active(device_type: str) -> bool:
     """Whether the current stream is being captured on the given device backend."""
@@ -1309,7 +1313,8 @@ class Attention(nn.Module):
     def _ulysses_ce_overlap_chunks(self, strategy, query, key, value, attn_metadata, use_paged_attention) -> int:
         """Chunk count for the overlapped strict-Ulysses path (copy engine on CUDA, chunked HCCL on NPU),
         or 0 when it does not apply."""
-        chunks = int(getattr(strategy, "ce_overlap_chunks", 0))
+        auto = bool(getattr(strategy, "auto_head_overlap", False)) and query.device.type == "npu"
+        chunks = _NPU_OVERLAP_AUTO_CHUNKS if auto else int(getattr(strategy, "ce_overlap_chunks", 0))
         if chunks <= 0 or not _strict_ulysses_overlap(self, strategy, query, use_paged_attention, allow_npu=True):
             return 0
         sp_group = strategy._sp_group
@@ -1403,6 +1408,10 @@ class Attention(nn.Module):
     def _forward_ulysses_ce_overlap(self, strategy, query, key, value, attn_metadata, chunks: int) -> torch.Tensor:
         from vllm_omni.diffusion.attention.parallel.ulysses_ce_overlap import run_ulysses_ce_overlap
 
+        # The gate used a fixed fallback count for ``auto``; the NPU runner actually selects the
+        # groups (and whether to use the query tail) on its first call for each layout.
+        auto = bool(getattr(strategy, "auto_head_overlap", False)) and query.device.type == "npu"
+        extra = {"auto": True} if auto else {}
         attn_metadata = self._with_kv_cache_dtype(attn_metadata)
         output = run_ulysses_ce_overlap(
             strategy._ulysses_pg,
@@ -1411,6 +1420,7 @@ class Attention(nn.Module):
             value,
             lambda q, k, v: self._run_local_attention(q, k, v, attn_metadata),
             chunks=chunks,
+            **extra,
         )
         # The runner reuses its output buffer on the next call, so model code gets its own copy.
         return output.clone()

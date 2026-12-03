@@ -142,7 +142,8 @@ def build_parallel_attention_strategy(
         # On NPU the overlap is a chunked HCCL pipeline that does its own permute, so it does not
         # depend on the copy-engine (symmetric-memory) transport being selected.
         if current_omni_platform.is_npu():
-            overlap_chunks = 0 if ulysses_overlap_chunks == "auto" else ulysses_overlap_chunks
+            # The NPU runner resolves ``auto`` to width/tail candidates on its first call.
+            overlap_chunks = ulysses_overlap_chunks
         else:
             overlap_chunks = ulysses_overlap_chunks if ulysses_a2a_permute else 0
         return UlyssesParallelAttention(
