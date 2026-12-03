@@ -20,7 +20,7 @@ def test_byte_storage_residency_packs_real_nz_and_preserves_output():
     pytest.importorskip("mindiesd.layers._custom_ops")
     if not hasattr(torch.ops.mindiesd, "eagle_quant_batch_matmul_swiglu_vae"):
         pytest.skip("The paired MindIE-SD VAE operator is required")
-    original_format = torch.npu.config.allow_internal_format
+    original_format = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT").decode()
     torch.npu.config.allow_internal_format = True
     try:
         device = torch.device("npu", torch.npu.current_device())
@@ -42,4 +42,4 @@ def test_byte_storage_residency_packs_real_nz_and_preserves_output():
             assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
             stager.offload()
     finally:
-        torch.npu.config.allow_internal_format = original_format
+        torch.npu.set_option({"ALLOW_INTERNAL_FORMAT": original_format})

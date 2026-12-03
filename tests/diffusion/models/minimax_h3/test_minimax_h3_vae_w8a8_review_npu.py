@@ -15,13 +15,17 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res
 
 
 @pytest.fixture
-def npu(monkeypatch):
+def npu():
     if not current_omni_platform.is_npu():
         pytest.skip("The W8A8 review regression requires Ascend NPU")
     torch_npu = pytest.importorskip("torch_npu")
     pytest.importorskip("mindiesd.layers._custom_ops")
-    monkeypatch.setattr(torch.npu.config, "allow_internal_format", True)
-    return torch_npu
+    original_format = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT").decode()
+    torch.npu.config.allow_internal_format = True
+    try:
+        yield torch_npu
+    finally:
+        torch.npu.set_option({"ALLOW_INTERNAL_FORMAT": original_format})
 
 
 @pytest.mark.parametrize("width", [16, 32])
@@ -48,7 +52,7 @@ def test_supported_nz_width_preserves_split_bits(npu, width, rows):
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
-def test_residency_success_restores_disabled_format(npu, monkeypatch):
-    monkeypatch.setattr(torch.npu.config, "allow_internal_format", False)
+def test_residency_success_restores_disabled_format(npu):
+    torch.npu.config.allow_internal_format = False
     residency.test_byte_storage_residency_packs_real_nz_and_preserves_output()
-    assert torch.npu.config.allow_internal_format is False
+    assert npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") == b"disable"
