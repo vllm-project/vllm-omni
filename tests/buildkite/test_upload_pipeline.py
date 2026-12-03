@@ -259,12 +259,31 @@ def test_qwen3_omni_comparison_matches_random_audio_baseline() -> None:
     }
 
 
-def test_backend_comparison_labels_skip_npu_entry_only_for_prs() -> None:
+@pytest.mark.parametrize(
+    ("branch", "labels", "expected"),
+    [
+        ("main", {"backend-comparison-test"}, True),
+        ("ci/separate-image", set(), True),
+        ("ci/separate-image", {"ready", "npu-test"}, True),
+        ("ci/separate-image", {"ready", "backend-comparison-test"}, False),
+        ("ci/separate-image", {"nightly-test", "backend-comparison-test"}, False),
+        ("ci/separate-image", {"ready", "backend-comparison-test", "npu-test"}, True),
+        ("ci/separate-image", {"sglang-omni-test"}, False),
+        ("ci/separate-image", {"sglang-omni-test", "npu-test"}, True),
+        ("ci/separate-image", {"sglang-omni-test", "backend-comparison-test", "npu-test"}, True),
+        ("refs/pull/1994/head", set(), True),
+    ],
+)
+def test_backend_comparison_allows_explicit_npu_entry(branch, labels, expected) -> None:
     entry = yaml.safe_load(Path(".buildkite/npu/pipeline-npu.yml").read_text())["steps"][0]
-    assert entry["if"] == (
-        'build.branch == "main" || !(build.pull_request.labels includes "backend-comparison-test" || '
-        'build.pull_request.labels includes "sglang-omni-test")'
-    )
+    expression = entry["if"].replace("build.branch", repr(branch))
+    for label in ("backend-comparison-test", "sglang-omni-test", "npu-test"):
+        expression = expression.replace(f'build.pull_request.labels includes "{label}"', repr(label in labels))
+    expression = expression.replace("||", "or").replace("!(", "not (")
+    assert eval(expression, {"__builtins__": {}}) is expected
+
+
+def test_comparison_label_gate_stays_outside_npu_bootstrap() -> None:
     rendered = _render_bootstrap_pipeline(
         BOOTSTRAP_STEPS_TEMPLATE,
         decision=resolve_ci_decision(["docker/Dockerfile.other"]),
