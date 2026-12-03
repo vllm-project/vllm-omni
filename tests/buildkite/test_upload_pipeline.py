@@ -683,6 +683,59 @@ _CUDA_READY_MODELS_FOR_NPU_PATCHES = {
 }
 
 
+def test_source_filter_npu_keys_alias_shared_presets() -> None:
+    """NPU keys expand the shared preset via a YAML anchor, not a key-name string."""
+    _load_source_file_dependencies.cache_clear()
+    registry = _load_source_file_dependencies()
+    pairs = (
+        (
+            "omni_minicpmo_4_5_function",
+            "omni_minicpmo_4_5_npu_function",
+            "tests/e2e/online_serving/test_minicpmo_4_5.py",
+            "vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py",
+        ),
+        (
+            "omni_minicpmo_4_5_duplex_function",
+            "omni_minicpmo_4_5_duplex_npu_function",
+            "tests/e2e/online_serving/test_minicpmo_4_5_duplex.py",
+            "vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py",
+        ),
+        (
+            "omni_minicpmo_4_5_perf",
+            "omni_minicpmo_4_5_npu_perf",
+            "tests/dfx/perf/tests/test_minicpmo_4_5_ready.json",
+            "vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py",
+        ),
+        (
+            "tts_qwen3_tts_function",
+            "tts_qwen3_tts_npu_function",
+            "tests/e2e/online_serving/test_qwen3_tts_customvoice.py",
+            "vllm_omni/platforms/npu/models/qwen3_tts.py",
+        ),
+    )
+    for shared_key, npu_key, shared_path, npu_path in pairs:
+        assert shared_path in registry[shared_key]
+        assert npu_path not in registry[shared_key]
+        assert shared_path in registry[npu_key]
+        assert npu_path in registry[npu_key]
+        assert shared_key not in registry[npu_key]
+    assert "vllm_omni/platforms/npu/models/qwen3_tts_tokenizer_v2.py" in registry["tts_qwen3_tts_npu_function"]
+
+    ready = yaml.safe_load(NPU_READY_YAML.read_text(encoding="utf-8"))
+    deps_by_label = {
+        step["label"]: step["source_file_dependencies"]
+        for step in _iter_steps(ready)
+        if isinstance(step.get("source_file_dependencies"), list)
+    }
+    assert deps_by_label["Omni · MiniCPM-o 4.5 Test"] == ["omni_minicpmo_4_5_npu_function", "ci_npu"]
+    assert deps_by_label["Omni · MiniCPM-o 4.5 Duplex Test"] == [
+        "omni_minicpmo_4_5_duplex_npu_function",
+        "ci_npu",
+    ]
+    assert deps_by_label["Omni · MiniCPM-o 4.5 Perf Test"] == ["omni_minicpmo_4_5_npu_perf", "ci_npu"]
+    assert deps_by_label[":sound: TTS · Qwen3-TTS CustomVoice Test"] == ["tts_qwen3_tts_npu_function", "ci_npu"]
+
+
 def _e2e_labels(path: Path, changed_file: str) -> set[str]:
     doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     rendered = _render_test_pipeline(
