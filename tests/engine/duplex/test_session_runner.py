@@ -2299,6 +2299,27 @@ async def test_listen_decision_is_consumed_and_never_forwarded_to_tts() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("create_response", [True, False], ids=["submit", "retain"])
+async def test_idle_manual_commit_promises_processing_only_on_submission(create_response: bool) -> None:
+    h = await open_harness(auto_response=False)
+    try:
+        await h.run(append_audio())
+        events = await h.run(commands.Commit(create_response=create_response))
+        committed = find(events, "input_audio_buffer.committed")
+        assert "duplex.input.processed" not in types(events)
+        if create_response:
+            assert committed.details["processing_required"] is True
+            [submission] = h.port.submissions
+            payload = submission.prompt["model_intermediate_buffer"]["duplex"]["payload"]
+            assert payload["realtime_item_id"] == committed.item_id
+        else:
+            assert "processing_required" not in committed.details
+            assert not h.port.submissions
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
 async def test_committed_input_ack_waits_for_its_actual_model_unit() -> None:
     h = await open_harness()
     try:
