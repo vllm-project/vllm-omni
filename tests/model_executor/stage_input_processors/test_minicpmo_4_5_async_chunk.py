@@ -252,6 +252,30 @@ def test_short_final_flushes_silence_prefix_and_tail() -> None:
     assert final.meta.finished.item() is True
 
 
+def test_the_chunks_of_a_traced_sessions_talker_request_are_stamped_for_the_code2wav_echo() -> None:
+    """Code2Wav copies and echoes a chunk's codec ids (``meta.codec_ids``) only for a stamped chunk. The bridge
+    runs in the Talker's engine process, so it reads the stamp ``llm2tts`` put on the Talker request's hand-off
+    metadata (``meta.trace_tokens``) and carries it onto every chunk, the terminal flush included; a request
+    without the stamp gets chunks without the key."""
+    from vllm_omni.data_entry_keys import to_dict
+
+    manager = _manager()
+    traced_request = _request("traced")
+    traced_request.model_intermediate_buffer = {"meta": {"trace_tokens": True}}
+    plain_request = _request("plain")
+    plain_request.model_intermediate_buffer = {"meta": {}}
+
+    traced = tts2code2wav_async_chunk(manager, _duplex_delta(*range(25)), traced_request, False)
+    final = tts2code2wav_async_chunk(manager, _duplex_delta(turn_end=True), traced_request, True)
+    plain = tts2code2wav_async_chunk(manager, _duplex_delta(*range(25)), plain_request, False)
+
+    assert traced is not None and traced.meta.trace_tokens is True
+    assert to_dict(traced)["meta"]["trace_tokens"] is True
+    assert final is not None and final.meta.last_chunk is True and final.meta.trace_tokens is True
+    assert plain is not None and plain.meta.trace_tokens is None
+    assert "trace_tokens" not in to_dict(plain)["meta"]
+
+
 def test_duplex_turn_end_waits_for_terminal_codec_flush() -> None:
     manager = _manager()
     request = _request("req-duplex")
