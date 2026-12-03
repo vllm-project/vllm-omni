@@ -222,6 +222,59 @@ Chelsie. Shared request counts and chunk sizes do not establish voice
 equivalence. Keep these observations labeled with that difference until the
 workloads are aligned and validated.
 
+## Manual Qwen3-Omni Seed-TTS replica candidate
+
+`test_qwen3_omni_sglang_seed_tts_replica2.json` is a manual candidate on two
+H100s: 1088 pinned English Seed-TTS requests, concurrency 64 and 64 warmups.
+Thinker runs on GPU 0; one Talker and two independent Code2Wav processes share
+GPU 1. The codec windows remain 4/25/25. It uses the default Ethan voice;
+the Seed-TTS reference WAV does not establish voice-cloning support in this
+Qwen chat path. The full candidate also collects the existing WER/SIM checks.
+
+SGLang-Omni's audited `ec55779c82fd19cfb9efa6e767515b8e9216cef7` chat path
+does not propagate `cache_salt`. This candidate disables radix cache and marks
+that difference in result metadata. The existing vLLM async-prefix C64 baseline
+uses prefix caching and one Code2Wav replica; it cannot qualify this candidate
+as a matched comparison. Inter-chunk latency also remains unmeasured.
+No weekly or Buildkite smoke route selects this configuration.
+
+Use an allocated two-H100 host with the comparison image/client environment
+and matching SGLang-Omni source. From the repository root, first prepare a
+temporary single-request smoke configuration; this command uses no GPU:
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+
+source = Path("tests/dfx/perf/tests/test_qwen3_omni_sglang_seed_tts_replica2.json")
+config = json.loads(source.read_text())
+params = config[0]["benchmark_params"][0]
+params.update(num_prompts=[1], max_concurrency=[1], num_warmups=1)
+params["name"] += "-smoke"
+params["result_validation"].update(smoke=True, accuracy=False, accuracy_baseline={})
+params["seed_tts_wer_eval"] = False
+params["benchmark_env"].update(SEED_TTS_WER_EVAL="0", SEED_TTS_SIM_EVAL="0")
+Path("/tmp/qwen3-omni-seed-replica2-smoke.json").write_text(json.dumps(config, indent=2) + "\n")
+PY
+```
+
+When GPU execution is authorized, run only that file. This sends one measured
+request plus one warmup and the runner's readiness request:
+
+```bash
+SGLANG_OMNI_EXECUTABLE=/opt/sglang/bin/sgl-omni \
+BENCHMARK_DIR=tests/dfx/perf/results/qwen3-omni-seed-replica2-smoke \
+pytest -sv tests/dfx/perf/scripts/run_benchmark.py \
+  --test-config-file /tmp/qwen3-omni-seed-replica2-smoke.json \
+  -m 'full_model and cuda and cards_2' --run-level full_model
+```
+
+For the C64 candidate after smoke passes, select the checked-in JSON instead,
+use a separate result directory, and set `SEED_TTS_EVAL_DEVICE=cuda:1` and
+`SEED_TTS_SIM_DEVICE=cuda:1` for scoring after measurement. Results retain
+`comparison_status: candidate` until the documented alignment gaps are resolved.
+
 ## Artifact metadata contract
 
 Results remain in `tests/dfx/perf/results/*.json`, with the existing metrics

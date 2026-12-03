@@ -176,7 +176,11 @@ def test_default_runner_discovery_excludes_sglang():
 
 @pytest.mark.parametrize(
     ("config_name", "model_type"),
-    [("test_qwen3_tts_sglang.json", "tts"), ("test_qwen3_omni_sglang.json", "omni")],
+    [
+        ("test_qwen3_tts_sglang.json", "tts"),
+        ("test_qwen3_omni_sglang.json", "omni"),
+        ("test_qwen3_omni_sglang_seed_tts_replica2.json", "omni"),
+    ],
 )
 def test_explicit_sglang_config_uses_shared_marks(monkeypatch, config_name: str, model_type: str):
     import runpy

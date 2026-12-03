@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tests.dfx.perf.scripts import experiment_metadata, sglang_omni_server
 
@@ -170,6 +171,39 @@ def test_comparison_config_has_explicit_reproducible_workload():
 
 def test_gpu_count_without_hardware_declaration_is_unknown():
     assert experiment_metadata.configured_num_gpus({"mark": ["full_model", "omni"]}) is None
+
+
+def test_seed_tts_replica2_candidate_preserves_source_and_reports_alignment_gaps():
+    root = Path(__file__).parents[4]
+    configs = root / "tests/dfx/perf/tests"
+    candidate = json.loads((configs / "test_qwen3_omni_sglang_seed_tts_replica2.json").read_text())[0]
+    reference = next(
+        item
+        for item in json.loads((configs / "test_qwen3_omni_non_full_duplex.json").read_text())
+        if item["test_name"] == "test_qwen3_omni_datasets_cuda_async_seed"
+    )
+    baseline = next(item for item in reference["benchmark_params"] if item["name"] == "async-prefix-seed-tts-c64")
+    params = candidate["benchmark_params"][0]
+    for field in ("dataset_source", "seed_tts_system_prompt", "num_prompts", "num_warmups", "max_concurrency"):
+        assert params[field] == baseline[field]
+    assert "baseline" not in params
+    assert params["omni_isolate_prefix_cache"] is False
+    workload = experiment_metadata.resolved_workload(
+        params, num_prompts=1088, num_warmups=64, request_rate="inf", max_concurrency=64
+    )
+    assert workload["result_metadata"]["comparison_status"] == "candidate"
+    assert len(workload["result_metadata"]["comparison_gaps"]) == 3
+    # Exercise the real launcher translation without starting a server.
+    ((server, _),) = sglang_omni_server.sglang_server_entries([candidate])
+    config_path = server["serve_args"][server["serve_args"].index("--config") + 1]
+    deploy = yaml.safe_load(Path(config_path).read_text())
+    assert deploy["config_cls"] == "Qwen3OmniSpeechPipelineConfig"
+    assert deploy["processes"] == {"code2wav": {"num_replicas": 2, "replica_devices": [1, 1]}}
+    assert deploy["stages"]["thinker"]["engine"]["disable_radix_cache"] is True
+    assert deploy["stages"]["talker_ar"]["engine"]["disable_radix_cache"] is True
+    # Existing weekly and smoke routes must keep their previously qualified workload.
+    for path in (".buildkite/cuda/test-sglang-omni.yml", ".buildkite/cuda/scripts/comparison_smoke_pipeline.py"):
+        assert "test_qwen3_omni_sglang_seed_tts_replica2.json" not in (root / path).read_text()
 
 
 def test_resolved_sweep_preserves_unknown_seed_and_excludes_baselines():
