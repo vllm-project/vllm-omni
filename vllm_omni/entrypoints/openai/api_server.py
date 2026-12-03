@@ -93,6 +93,8 @@ from vllm.utils.system_utils import decorate_logs, set_process_title
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 from vllm_omni.config.endpoint_policy import (
+    OmniServingCapability,
+    shutdown_full_pipeline_routes,
     shutdown_unsupported_routes,
 )
 from vllm_omni.config.speech_cache import SpeechCacheConfig
@@ -547,6 +549,20 @@ async def omni_run_server_worker(
                 'NOT registered. Use --profiler-config \'{"profiler": "torch", '
                 '"torch_profiler_dir": "..."}\' or add a profiler_config block to a '
                 "stage in your deploy YAML. See docs/contributing/profiling.md."
+            )
+
+        # If we are running a stage by itself with no master, we shutdown all endpoints that may
+        # require the full pipeline, and also all inference should be done through /v1/run calls
+        stage_id = getattr(args, "stage_id", None)
+        has_master = (
+            getattr(args, "omni_master_address", None) is not None
+            and getattr(args, "omni_master_port", None) is not None
+        )
+        if stage_id is not None and not has_master:
+            shutdown_full_pipeline_routes(
+                app,
+                f"This server runs only stage {stage_id}; send each stage's request to "
+                f"{OmniServingCapability.RUN.path} on the server for that stage.",
             )
 
         vllm_config = await openai_app_state._get_vllm_config(engine_client)
@@ -3204,11 +3220,36 @@ async def estimate_video_depth(
     video: UploadFile | None = File(None),
     input_size: int | None = Form(None),
     max_res: int | None = Form(None),
+    frame_stride: int | None = Form(None),
     colormap: str = Form("grayscale"),
     return_depth: bool = Form(False),
     model: str | None = Form(None),
 ) -> Response:
-    """Estimate temporally consistent depth for every frame of a video."""
+    """Estimate depth and, with multi-view models, cameras for the frames of a video.
+
+    The served pipeline validates ``input_size``, ``max_res`` and
+    ``frame_stride``, including whether it takes a frame stride at all, and is
+    told through ``return_confidence`` whether raw maps were requested.
+
+    Args:
+        raw_request: The HTTP request.
+        video: The uploaded video.
+        input_size: Network input size; the model's default when omitted.
+        max_res: Bound on the longer side of the returned maps.
+        frame_stride: Estimate every ``frame_stride``-th frame, for models
+            that sample frames.
+        colormap: Rendering of the depth video.
+        return_depth: Also return the raw maps as a base64 NPZ archive.
+        model: Must match the served model when given.
+
+    Returns:
+        A JSON ``VideoDepthResponse``, or an error response of the engine.
+
+    Raises:
+        HTTPException: 400 for a model mismatch, a model without video depth
+            support, a missing upload, an unknown colormap or a request the
+            pipeline rejects; 500 for other failures.
+    """
     engine_client, model_name, stage_configs = _get_engine_and_model(raw_request)
     if model not in (None, "auto", model_name):
         raise HTTPException(
@@ -3235,9 +3276,9 @@ async def estimate_video_depth(
         path = await _persist_uploaded_reference(
             video, field_name="video", suffix=suffix, max_bytes=VIDEO_DEPTH_MAX_BYTES
         )
-        extra_args = {
-            key: value for key, value in (("input_size", input_size), ("max_res", max_res)) if value is not None
-        }
+        options = (("input_size", input_size), ("max_res", max_res), ("frame_stride", frame_stride))
+        extra_args = {key: value for key, value in options if value is not None}
+        extra_args["return_confidence"] = return_depth
         result = await _generate_with_async_omni(
             engine_client=engine_client,
             gen_params=OmniDiffusionSamplingParams(extra_args=extra_args),
