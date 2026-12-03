@@ -78,10 +78,11 @@ uses the ordinary loader and does not request DLO's direct-checkpoint mmap.
 Keep the compatibility DLO flags for a model-specific full-topology rank-local
 lifecycle; do not add resident layers solely to force backend selection.
 
-The disk-backed encoder path is rank-local and single-rank in this release. With
-a multi-rank AllGather DiT group, a rank-local text encoder stays on the ordinary
-loader rather than joining the checkpoint-mmap plan, because the backend's
-rank-local mmap handles are tied to the DiT transport.
+The disk-backed encoder path is rank-local and single-rank in this release. A
+rank-local text encoder resolves eligibility from its own transport, so it still
+joins the checkpoint-mmap plan and streams beside a multi-rank AllGather DiT. An
+encoder whose own transfer is AllGather on more than one rank is the case that
+keeps the ordinary loader, because it has no rank-local mmap source to stage.
 
 ```python
 from vllm_omni import Omni
