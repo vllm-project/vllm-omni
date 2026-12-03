@@ -13,6 +13,22 @@ vLLM-Omni supports combining:
 
 See the feature compatibility matrix in [Table](diffusion_features.md#feature-compatibility)
 
+## Pika H3 Flex and DMAD H3 limits
+
+The generic combinations below do not establish compatibility for these
+released students. Pika requires six forwards; each DMAD artifact requires its
+trained four/eight-step schedule and T2VA inputs. Both use one released adapter
+at scale 1 without adapter stacking. DMAD rejects ordinary DiT model/layerwise
+offload. Reference numerics additionally requires eager unquantized TP=SP=1,
+TORCH_SDPA, the original FP32 decoder and no approximate cache.
+
+Current-head validation covers CPU sampler, adapter and lifecycle tests,
+including step execution. Historical real-weight CUDA outputs remain linked in
+the recipes; distributed, quantized, cached and step-execution GPU combinations
+need current-head qualification. See the [student model rows and scope](diffusion_features.md#videogen),
+[Pika recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/Pika-H3-Flex.md)
+and [DMAD recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/DMAD-H3.md).
+
 ## Common Combinations
 
 ### 1. Cache + Sequence Parallelism (Recommended)
