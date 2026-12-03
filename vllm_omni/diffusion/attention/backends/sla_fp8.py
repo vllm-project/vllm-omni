@@ -14,6 +14,8 @@ import torch.nn.functional as F
 from torch import nn
 from vllm.logger import init_logger
 
+from .sla_block_map import protected_block_mask
+
 logger = init_logger(__name__)
 
 
@@ -49,7 +51,9 @@ class MindIESDFP8SLA(nn.Module):
         self._block_map = get_block_map
         self._sparse_attention = block_sparse_attention
 
-    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, prefix_tokens: int | None = None
+    ) -> torch.Tensor:
         import torch_npu
 
         if q.shape != k.shape or q.shape != v.shape or q.ndim != 4 or q.shape[0] != 1:
@@ -57,7 +61,12 @@ class MindIESDFP8SLA(nn.Module):
         if q.dtype != torch.bfloat16 or k.dtype != q.dtype or v.dtype != q.dtype or q.device.type != "npu":
             raise ValueError("FP8 SLA requires BF16 Q/K/V on NPU")
         length = q.shape[2]
-        mask, _, _ = self._block_map(q, k, self.topk, self.BLKQ, self.BLKK)
+        if prefix_tokens is None:
+            mask, _, _ = self._block_map(q, k, self.topk, self.BLKQ, self.BLKK)
+        else:
+            mask = protected_block_mask(
+                q, k, topk=self.topk, blkq=self.BLKQ, blkk=self.BLKK, prefix_tokens=prefix_tokens
+            )
 
         def quant(tensor: torch.Tensor, block_size: int) -> tuple[torch.Tensor, torch.Tensor]:
             batch, heads, sequence, dimension = tensor.shape

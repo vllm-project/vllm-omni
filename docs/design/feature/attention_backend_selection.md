@@ -170,8 +170,12 @@ retaining BF16 inputs and the existing linear correction. Missing provider
 FP8 support is an error.
 Both precision modes accept one square request with BF16 Q/K/V and structural
 suffix padding; padding is removed before block selection, quantization and
-linear reduction. Pure Ulysses
-uses the shared dispatcher. Ring, AllGather-KV, reference isolation/reuse,
+linear reduction. Optional `sla.protect_prefix_kv` uses validated H3 layout
+metadata for a single target video tail. The sparse branch retains the prefix
+KV blocks for every query and applies top-k to the remaining video blocks.
+The BF16 protected path uses the existing A5 sparse-attention kernel and
+preserves `sla_module.proj_l` ownership. Pure Ulysses uses the shared dispatcher.
+Ring, AllGather-KV, reference isolation/reuse,
 and attention schedules are rejected. No dense fallback or training-specific
 token routing is introduced. See the [SLA guide](../../user_guide/diffusion/attention_backends/sla_attn.md).
 

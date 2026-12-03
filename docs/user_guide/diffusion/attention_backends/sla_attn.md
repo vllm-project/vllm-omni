@@ -94,6 +94,7 @@ rejected. Keep the backend fixed throughout the denoising schedule.
 | `blkq`, `blkk` | `64` | Query/KV block sizes; each accepts `64` or `128` |
 | `feature_map` | `softmax` | Linear branch feature map: `softmax`, `elu`, or `relu` |
 | `zero_init` | `false` | Permit missing projection tensors and initialize only those tensors to zero for wiring checks |
+| `protect_prefix_kv` | `false` | Keep every KV block that overlaps the packed prefix and apply top-k to the remaining video blocks |
 
 Match the feature map and block sizes to the checkpoint's inference
 configuration. The `precision` option changes sparse-branch arithmetic;
@@ -142,7 +143,7 @@ supported by this backend and are rejected.
 
 ### Block selection
 
-SLA uses a global top-k block map. The number of KV blocks is
+By default, SLA uses a global top-k block map. The number of KV blocks is
 `ceil(valid_tokens / blkk)`; the retained count is
 `floor(topk * kv_blocks)`. A configuration selecting zero blocks fails before
 the provider call. For example, `topk=0.05` requires at least 20 KV blocks,
@@ -151,6 +152,17 @@ or at least 1217 valid tokens when `blkk=64`.
 `topk=0.05` requests nominal 95% sparsity of the sparse block map. Block
 rounding changes the retained fraction, and the linear branch still runs.
 This setting is not a measurement of overall model sparsity.
+
+Set `"protect_prefix_kv": true` in the `sla` block to retain the prefix KV
+blocks for every query. This option requires a packed H3 layout with one
+target video tail. It includes the full KV block at the prefix/video boundary.
+The `topk` fraction then applies to the remaining video KV blocks, with at
+least one video block selected when any remain. Report the total retained
+fraction using both the protected prefix and selected video blocks.
+
+BF16 prefix protection requires Ascend A5 and head dimension 64 or 128.
+FP8 prefix protection uses the same block selection and retains the FP8
+prerequisites listed above.
 
 ## Verify execution
 

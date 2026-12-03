@@ -6,11 +6,72 @@ import pytest
 import torch
 
 from tests.helpers.mark import hardware_marks
-from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata
+from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata, VideoTokenLayout
 from vllm_omni.diffusion.attention.backends.sla_attn import SLAAttentionImpl
 from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"npu": "A5"}, num_cards=1)]
+
+
+def make_prefix_impl(precision, protect):
+    return SLAAttentionImpl(
+        num_heads=2,
+        head_size=64,
+        softmax_scale=0.125,
+        prefix="blocks.0.attn",
+        role="minimax_h3.dit",
+        qkv_layout="BSND",
+        backend_kwargs={"sla": {"precision": precision, "topk": 0.5, "protect_prefix_kv": protect}},
+    )
+
+
+@pytest.mark.parametrize("precision", ["bf16", "fp8"])
+@torch.inference_mode()
+def test_prefix_protection_passes_mask_to_real_kernel(monkeypatch, precision):
+    if not current_omni_platform.is_npu():
+        pytest.skip("Ascend NPU is required")
+    impl = make_prefix_impl(precision, True)
+    provider = impl.sla_module.to("npu")
+    original = provider._sparse_attention
+    masks = []
+
+    def record_sparse(**kwargs):
+        masks.append(kwargs["block_sparse_mask"].cpu())
+        expected_dtype = torch.bfloat16 if precision == "bf16" else torch.float8_e4m3fn
+        assert kwargs["query"].dtype == expected_dtype
+        return original(**kwargs)
+
+    monkeypatch.setattr(provider, "_sparse_attention", record_sparse)
+    rng = torch.Generator().manual_seed(42)
+    q, k, v = (torch.randn(1, 320, 2, 64, generator=rng).to(device="npu", dtype=torch.bfloat16) for _ in range(3))
+    lengths = torch.tensor([0, 259], dtype=torch.int32, device="npu")
+    metadata = AttentionMetadata(
+        packed_padding=PackedPaddingMetadata(259, 259, lengths, lengths),
+        video_layout=VideoTokenLayout(prefix_len=65, latent_grid=(1, 1, 194)),
+    )
+    output = impl.forward(q, k, v, metadata)
+    assert len(masks) == 1 and masks[0].shape == (1, 2, 5, 5)
+    assert torch.all(masks[0][..., :2] == 1)
+    assert torch.all(masks[0][..., 2:].sum(-1) == 1)
+    assert torch.isfinite(output).all()
+    assert torch.count_nonzero(output[:, 259:]) == 0
+
+
+@torch.inference_mode()
+def test_bf16_explicit_mask_parity_with_nonzero_projection():
+    if not current_omni_platform.is_npu():
+        pytest.skip("Ascend NPU is required")
+    ordinary = make_prefix_impl("bf16", False).sla_module.to("npu")
+    explicit_mask = make_prefix_impl("bf16", True).sla_module.to("npu")
+    rng = torch.Generator().manual_seed(42)
+    weight = torch.randn(64, 64, generator=rng) * 0.1
+    bias = torch.linspace(-0.125, 0.125, 64)
+    ordinary.proj_l.weight.copy_(weight.to("npu"))
+    ordinary.proj_l.bias.copy_(bias.to("npu"))
+    explicit_mask.load_state_dict(ordinary.state_dict(), strict=True)
+    assert tuple(explicit_mask.state_dict()) == ("proj_l.weight", "proj_l.bias")
+    q, k, v = (torch.randn(1, 2, 259, 64, generator=rng).to(device="npu", dtype=torch.bfloat16) for _ in range(3))
+    torch.testing.assert_close(explicit_mask(q, k, v), ordinary(q, k, v), atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("dimension,block,length", [(64, 64, 1280), (128, 64, 1313), (128, 128, 2627)])

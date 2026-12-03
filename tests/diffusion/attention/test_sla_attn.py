@@ -6,7 +6,13 @@ import torch
 from torch import nn
 
 from vllm_omni.diffusion.attention.backends import sla_attn
-from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata
+from vllm_omni.diffusion.attention.backends.abstract import (
+    AttentionMetadata,
+    PackedPaddingMetadata,
+    VideoTokenLayout,
+    VideoTokenSpan,
+)
+from vllm_omni.diffusion.attention.backends.sla_block_map import _prefix_block_mask
 from vllm_omni.diffusion.attention.backends.sla_config import SLASpec
 from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec
 
@@ -85,7 +91,15 @@ def test_invalid_topk(topk):
 
 
 @pytest.mark.parametrize(
-    "options", [{"blkq": 32}, {"blkk": True}, {"feature_map": "unknown"}, {"zero_init": "false"}, {"precision": "fp4"}]
+    "options",
+    [
+        {"blkq": 32},
+        {"blkk": True},
+        {"feature_map": "unknown"},
+        {"zero_init": "false"},
+        {"precision": "fp4"},
+        {"protect_prefix_kv": "true"},
+    ],
 )
 def test_invalid_sla_options(options):
     with pytest.raises(ValueError, match="sla."):
@@ -97,6 +111,38 @@ def test_attention_spec():
     assert AttentionSpec("SLA_ATTN", sla={"topk": 0.1, "zero_init": True}).sla.zero_init is True
     with pytest.raises(ValueError, match="SLA_ATTN"):
         AttentionSpec("FLASH_ATTN", sla={"topk": 0.05})
+
+
+@pytest.mark.parametrize("non_video_blocks", [2, 4])
+def test_prefix_block_mask_keeps_prefix_and_selects_from_video(non_video_blocks):
+    scores = torch.tensor([[[[100.0, -20.0, 0.0, 2.0], [60.0, -5.0, 5.0, -1.0]]]])
+    mask, kept = _prefix_block_mask(scores, non_video_blocks, 0.05)
+    expected = [[1, 1, 0, 1], [1, 1, 1, 0]] if non_video_blocks == 2 else [[1] * 4] * 2
+    assert mask.dtype == torch.int8
+    assert mask[0, 0].tolist() == expected
+    assert kept == (1 if non_video_blocks == 2 else 0)
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        VideoTokenLayout(prefix_len=65, latent_grid=(1, 1, 194)),
+        VideoTokenLayout(used_len=259, video_spans=(VideoTokenSpan(65, (1, 1, 194), "target"),)),
+    ],
+)
+def test_prefix_boundary_uses_valid_packed_layout(layout):
+    assert sla_attn._video_tail_start(layout, 259) == 65
+    with pytest.raises(ValueError, match="SLA prefix protection"):
+        sla_attn._video_tail_start(layout, 320)
+
+
+def test_prefix_boundary_rejects_reference_spans():
+    layout = VideoTokenLayout(
+        used_len=259,
+        video_spans=(VideoTokenSpan(32, (1, 1, 16), "reference"), VideoTokenSpan(65, (1, 1, 194), "target")),
+    )
+    with pytest.raises(ValueError, match="one target video tail"):
+        sla_attn._video_tail_start(layout, 259)
 
 
 @pytest.mark.parametrize("config_role", ["self", "minimax_h3.dit"])

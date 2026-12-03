@@ -19,6 +19,7 @@ class SLASpec:
     feature_map: str = "softmax"
     zero_init: bool = False
     precision: str = "bf16"
+    protect_prefix_kv: bool = False
 
     def __post_init__(self) -> None:
         if self.precision not in ("bf16", "fp8"):
@@ -35,3 +36,5 @@ class SLASpec:
             raise ValueError("sla.feature_map must be softmax, elu or relu.")
         if type(self.zero_init) is not bool:
             raise ValueError("sla.zero_init must be a boolean.")
+        if type(self.protect_prefix_kv) is not bool:
+            raise ValueError("sla.protect_prefix_kv must be a boolean.")

@@ -10,10 +10,32 @@ import torch
 from torch import nn
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.attention.backends.abstract import AttentionBackend, AttentionImpl, AttentionMetadata
+from vllm_omni.diffusion.attention.backends.abstract import (
+    AttentionBackend,
+    AttentionImpl,
+    AttentionMetadata,
+    VideoTokenLayout,
+)
 from vllm_omni.diffusion.attention.backends.sla_config import SLASpec
 
 logger = init_logger(__name__)
+
+
+def _video_tail_start(layout: VideoTokenLayout | None, used: int) -> int:
+    if layout is None:
+        raise ValueError("SLA prefix protection requires the packed H3 video layout.")
+    if layout.video_spans:
+        spans = layout.video_spans
+        if len(spans) != 1 or spans[0].role != "target" or layout.used_len != used:
+            raise ValueError("SLA prefix protection requires one target video tail.")
+        start, video_length = spans[0].start, spans[0].length
+    else:
+        if layout.prefix_len is None or layout.latent_grid is None:
+            raise ValueError("SLA prefix protection requires the target video start and grid.")
+        start, video_length = layout.prefix_len, math.prod(layout.latent_grid)
+    if not 0 < start < used or start + video_length != used:
+        raise ValueError("SLA prefix protection found an inconsistent packed video boundary.")
+    return start
 
 
 def _mindiesd_sla_cls() -> type[nn.Module]:
@@ -94,6 +116,10 @@ class SLAAttentionImpl(AttentionImpl):
             from .sla_fp8 import MindIESDFP8SLA
 
             self.sla_module = MindIESDFP8SLA(self.sla_module)
+        elif self.config.protect_prefix_kv:
+            from .sla_bf16 import MindIESDBF16SLA
+
+            self.sla_module = MindIESDBF16SLA(self.sla_module)
 
     def forward_npu(
         self,
@@ -127,13 +153,18 @@ class SLAAttentionImpl(AttentionImpl):
         if not 0 < used <= query.shape[1]:
             raise ValueError("SLA_ATTN valid sequence length is outside the packed tensor.")
         kv_blocks = math.ceil(used / self.config.blkk)
-        if int(self.config.topk * kv_blocks) < 1:
+        if not self.config.protect_prefix_kv and int(self.config.topk * kv_blocks) < 1:
             raise ValueError(
                 f"MindIE-SD SLA topk={self.config.topk} selects zero KV blocks for {used} tokens; "
                 "increase the sequence length or sla.topk."
             )
         q, k, v = (x[:, :used].transpose(1, 2).contiguous() for x in (query, key, value))
-        result = self.sla_module(q, k, v).transpose(1, 2)
+        if self.config.protect_prefix_kv:
+            layout = attn_metadata.video_layout if attn_metadata is not None else None
+            result = self.sla_module(q, k, v, prefix_tokens=_video_tail_start(layout, used))
+        else:
+            result = self.sla_module(q, k, v)
+        result = result.transpose(1, 2)
         logger.info_once(
             "Executed MindIE-SD SparseLinearAttention: topk=%s BLKQ=%d BLKK=%d",
             self.config.topk,
