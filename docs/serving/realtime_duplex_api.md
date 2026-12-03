@@ -2310,7 +2310,9 @@ silence/noise declaration (no runtime append; answered with `response.listen`)
 Queue acceptance does not prove the model has consumed the audio. When
 `capabilities.supports_input_processing_ack` is true and the commit submits a
 distinct model unit, `input_audio_buffer.committed.event.processing_required`
-is true. Wait for `duplex.input.processed.event.item_id` and `.epoch` matching
+is true. This includes an idle manual session whose commit requests a response
+and submits its buffered audio. A commit that only retains audio for a later
+`response.create` omits the flag. Wait for `duplex.input.processed.event.item_id` and `.epoch` matching
 the commit's top-level `item_id` and `event.epoch` before considering that input
 processed. A delayed `response.listen` may belong to earlier queued audio.
 `model_listen: true` means the committed unit chose silence; it is a valid

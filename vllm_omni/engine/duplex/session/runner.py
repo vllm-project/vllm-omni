@@ -525,7 +525,7 @@ class DuplexSessionRunner:
                             "session_id": self.session.session_id,
                             "epoch": self.session.epoch,
                             "item_id": item_id,
-                            "model_listen": decision is not None and decision.metadata.get("model_listen") is True,
+                            "model_listen": self.plugin.data_plane.processed_input_is_listen(output, decision),
                         },
                     )
                 )
@@ -3462,6 +3462,7 @@ class DuplexSessionRunner:
                 committed=committed,
                 realtime_item_id=realtime_item_id,
                 transcript=event.get("transcript"),
+                submitted_payload=flushed if should_create_response else None,
             )
         )
         operation_id = commit_reservation.operation_id if commit_reservation is not None else uuid.uuid4().hex
@@ -3769,9 +3770,7 @@ class DuplexSessionRunner:
                 committed=committed,
                 realtime_item_id=realtime_item_id,
                 transcript=event.get("transcript"),
-                processing_required=(
-                    final_payload is not None and final_payload.get("realtime_item_id") == realtime_item_id
-                ),
+                submitted_payload=final_payload,
             )
         )
         if final_payload is not None:

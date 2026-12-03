@@ -419,6 +419,10 @@ class DuplexUnitOutputs:
 class DuplexDataPlane(ABC):
     """Projects raw stage outputs of one model into internal duplex events."""
 
+    def processed_input_is_listen(self, output: object, decision: DuplexOutputDecision | None) -> bool:
+        """Read the finished Stage0 unit's listen outcome without advancing projection cursors."""
+        return decision is not None and decision.metadata.get("model_listen") is True
+
     @abstractmethod
     def begin_request(self, request_id: str) -> None: ...
 
