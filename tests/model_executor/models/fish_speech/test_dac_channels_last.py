@@ -36,9 +36,6 @@ def _codec(dtype: torch.dtype) -> torch.nn.Module:
 
 @pytest.fixture(scope="module", autouse=True)
 def _shared_dac_codecs():
-    if torch.cuda.is_available():
-        for dtype in (torch.float16, torch.float32):
-            _CODECS[dtype] = _build_codec(dtype)
     yield
     _CODECS.clear()
     if torch.cuda.is_available():
