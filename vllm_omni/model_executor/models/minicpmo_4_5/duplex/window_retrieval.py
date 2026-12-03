@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_left, bisect_right
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from typing import Any
 
 # Separate host storage of reusable input embeddings. It carries no KV blocks.
@@ -19,14 +19,9 @@ _SPEECH_CONTEXT_UNITS = 4
 _MAX_AUDIO_RETRIEVAL_TOKENS = 200
 
 
-def evidence_score(visual: float, audio: float, query_visual: float = 0.0, query_audio: float = 0.0) -> float:
-    # Approximate coarse co-burst by salience in the same append, as in v0.
-    co_burst = min(visual, audio)
-    query_audio *= max(audio, co_burst)
-    visual_evidence = max(visual, query_visual)
-    audio_evidence = max(audio, query_audio)
-    aligned = max(min(query_visual, query_audio), min(visual_evidence, audio_evidence, co_burst))
-    return max(visual_evidence - aligned, audio_evidence - aligned, aligned)
+def evidence_score(visual: float, audio: float) -> float:
+    aligned = max(0.0, min(visual, audio))
+    return max(visual - aligned, audio - aligned, aligned)
 
 
 def _ranks(values: dict[int, float]) -> dict[int, float]:
@@ -37,15 +32,6 @@ def _ranks(values: dict[int, float]) -> dict[int, float]:
         key: (bisect_left(ordered, value) + bisect_right(ordered, value) - 1) / (2 * (len(ordered) - 1))
         for key, value in values.items()
     }
-
-
-def _pack_by_score(units: list[dict[str, Any]], scores: dict[int, float], budget: int) -> list[dict[str, Any]]:
-    chosen = []
-    for unit in sorted(units, key=lambda item: (-scores[item["append_seq"]], -item["append_seq"])):
-        if unit["length"] <= budget:
-            chosen.append(unit)
-            budget -= unit["length"]
-    return sorted(chosen, key=lambda unit: unit["append_seq"])
 
 
 def routed_evidence_scores(
@@ -101,9 +87,8 @@ def pack_opening_event(sources: dict[int, dict[str, Any]], budget: int) -> dict[
 def rerank_routed_history(
     active: list[dict[str, Any]],
     archive: dict[int, dict[str, Any]],
-    relevance: list[tuple[int, float | None, float | None]],
+    relevance: Sequence[tuple[int, float | None, float | None]],
     *,
-    keep_audio_spans: bool = False,
     restore_opening: bool = False,
 ) -> list[dict[str, Any]]:
     old = {unit["append_seq"]: unit for unit in active if unit.get("historical")}
@@ -127,7 +112,7 @@ def rerank_routed_history(
         unit = sources[seq]
         visual_salience, audio_salience = unit["salience"]
         query_audio = audio.get(seq, 0.0)
-        if keep_audio_spans and unit.get("audio_peak", 0.0) < _AUDIBLE_ENERGY:
+        if unit.get("audio_peak", 0.0) < _AUDIBLE_ENERGY:
             audio_salience = query_audio = 0.0
         scores = routed_evidence_scores(
             visual_salience, audio_salience, unit.get("boundary_onset", 0.0), visual.get(seq, 0.0), query_audio
@@ -142,23 +127,20 @@ def rerank_routed_history(
     # Let a complete speech cue compete before visually similar neighboring
     # frames have exhausted the budget. Return unused audio capacity to
     # the common pool. The final pass can fill space without diversification.
-    passes = [(True, False), (False, False)]
-    if keep_audio_spans:
-        passes.insert(0, (False, True))
     audio_budget = min(_MAX_AUDIO_RETRIEVAL_TOKENS, remaining // 3)
-    for spread, audio_first in passes:
+    for spread, audio_first in ((False, True), (True, False), (False, False)):
         for seq in candidates:
             route, score = routes[seq]
             if audio_first and (route == "vision" or seq not in audio):
                 continue
             previous = kept.get(seq)
-            include_vision = keep_audio_spans and previous and previous.get("route") == "audio" and route != "audio"
+            include_vision = previous is not None and previous.get("route") == "audio" and route != "audio"
             if (previous is not None and not include_vision) or score <= 0:
                 continue
             if spread and route != "audio" and any(abs(seq - prior) < 3 for prior in used_visual):
                 continue
             group = [seq]
-            if keep_audio_spans and route in {"audio", "av"}:
+            if route != "vision":
                 # Walk the actual audio around the anchor. Append IDs may
                 # start at any offset after earlier dialogue, clock or video
                 # events and do not identify CLAP's fixed-size chunks.
@@ -172,12 +154,9 @@ def rerank_routed_history(
                         break
                     after += 1
                 group = range(before, after + 1)
-            elif route == "audio" and spread:
-                start = seq - (seq - 1) % 4
-                group = [index for index in range(start, start + 4) if index in reports and index not in kept]
             selection = []
             for index in group:
-                kind = "audio" if keep_audio_spans and index != seq else route
+                kind = route if index == seq else "audio"
                 previous = kept.get(index)
                 if previous is not None and previous.get("route", "av") != kind:
                     kind = "av"
@@ -215,10 +194,26 @@ def update_routed_archive(
     full_active = {unit["append_seq"] for unit in active if not unit.get("route")}
     full_sources = {**{unit["append_seq"]: unit for unit in completed}, **archive}
     candidates = [unit for seq, unit in full_sources.items() if seq not in full_active and not unit.get("route")]
-    scores = {
-        unit["append_seq"]: (math.inf if unit["append_seq"] in keep else unit["evidence_score"]) for unit in candidates
-    }
-    return {unit["append_seq"]: unit for unit in _pack_by_score(candidates, scores, STREAMOV_ARCHIVE_TOKENS)}
+
+    def priority(unit):
+        seq = unit["append_seq"]
+        return math.inf if seq in keep else unit["evidence_score"], seq
+
+    remaining = STREAMOV_ARCHIVE_TOKENS
+    retained = {}
+    for unit in sorted(candidates, key=priority, reverse=True):
+        if unit["length"] <= remaining:
+            retained[unit["append_seq"]] = unit
+            remaining -= unit["length"]
+    return dict(sorted(retained.items()))
+
+
+def _fit_recent_suffix(lengths: list[int], budget: int) -> tuple[int, int]:
+    start = len(lengths)
+    while start and lengths[start - 1] <= budget:
+        start -= 1
+        budget -= lengths[start]
+    return start, budget
 
 
 def select_streamov_units(
@@ -231,11 +226,7 @@ def select_streamov_units(
     A history budget of zero gives the matched full-prefill FIFO control.
     """
     history_tokens = min(content_tokens, history_tokens)
-    remaining = content_tokens - history_tokens
-    recent_start = len(lengths)
-    while recent_start > 0 and lengths[recent_start - 1] <= remaining:
-        recent_start -= 1
-        remaining -= lengths[recent_start]
+    recent_start, remaining = _fit_recent_suffix(lengths, content_tokens - history_tokens)
 
     candidate_indices = (
         sorted(range(recent_start), key=lambda index: (-scores[index], -index)) if history_tokens else []
@@ -260,6 +251,16 @@ def select_streamov_units(
     return sorted(evidence) + list(range(recent_start, len(lengths))), sorted(evidence)
 
 
+def select_retrieval_window(
+    units: list[dict[str, Any]], lengths: list[int], content_tokens: int, history_tokens: int
+) -> tuple[list[int], list[dict[str, Any]]]:
+    keep, historical = select_streamov_units(
+        lengths, [unit.get("evidence_score", 0.0) for unit in units], content_tokens, history_tokens
+    )
+    evidence = set(historical)
+    return keep, [{**units[index], "historical": index in evidence} for index in keep]
+
+
 def plan_retrieval(
     units: list[dict[str, Any]],
     archive: dict[int, dict[str, Any]],
@@ -268,7 +269,7 @@ def plan_retrieval(
     high: int,
     low: int,
     history_budget: int,
-    relevance: list[tuple[int, float | None, float | None]],
+    relevance: Sequence[tuple[int, float | None, float | None]],
     restore_opening: bool,
 ) -> tuple[list[dict[str, Any]], dict[int, dict[str, Any]], dict[str, object] | None]:
     """Plan a new active window and host cache from the same source snapshot."""
@@ -277,16 +278,12 @@ def plan_retrieval(
     content_tokens = max(0, low - (projected_len - original_tokens))
     retained = units
     if projected_len > high:
-        keep, historical = select_streamov_units(
-            lengths, [unit["evidence_score"] for unit in units], content_tokens, history_budget
-        )
-        historical = set(historical)
-        retained = [{**units[index], "historical": index in historical} for index in keep]
+        _, retained = select_retrieval_window(units, lengths, content_tokens, history_budget)
     if relevance:
-        recent, _ = select_streamov_units(lengths, [], max(0, content_tokens - history_budget), 0)
+        recent_start, _ = _fit_recent_suffix(lengths, max(0, content_tokens - history_budget))
         candidates = update_routed_archive(
             units,
-            [units[index] for index in recent],
+            units[recent_start:],
             archive,
             keep={seq for seq, *_ in relevance},
         )
@@ -295,14 +292,13 @@ def plan_retrieval(
                 reserve_routed_history(retained, history_budget),
                 candidates,
                 relevance,
-                keep_audio_spans=True,
                 restore_opening=restore_opening,
             )
 
     def shape(rows):
         return [(row["append_seq"], row["length"], row.get("route", "av")) for row in rows]
 
-    if shape(retained) == shape(units):
+    if retained is units or shape(retained) == shape(units):
         return retained, archive, None
     positions = {unit["append_seq"]: index for index, unit in enumerate(units)}
     next_archive = update_routed_archive(units, retained, archive)

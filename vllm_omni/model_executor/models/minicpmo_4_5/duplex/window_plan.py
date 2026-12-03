@@ -353,7 +353,7 @@ def prepare_stage0_window(
     dropped_len = 0
     selected = None
     retrieval_plan = None
-    retrieved_units = None
+    retained_units = None
 
     if mode == "evidence":
         from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_evidence import (
@@ -365,6 +365,7 @@ def prepare_stage0_window(
         previous = getattr(session, "model_intermediate_buffer", None) or {}
         previous_duplex = previous.get("duplex") or {}
         observation = previous_duplex.get("window_evidence")
+        high = int(window["basic_window_high_tokens"])
         scorer = getattr(session, "_minicpmo45_evidence_scorer", None)
         if scorer is None:
             scorer = session._minicpmo45_evidence_scorer = EvidenceScorer()
@@ -393,7 +394,7 @@ def prepare_stage0_window(
                 modality_costs=costs if unit_len >= 3 + sum(costs) else (0, 0),
             )
             archive = getattr(session, "_minicpmo45_memory_archive", {})
-            relevance = []
+            relevance: tuple[tuple[int, float | None, float | None], ...] = ()
             restore_opening = False
             voice_history = None
             if provider_path := runtime_config.get("duplex_voice_retriever"):
@@ -407,17 +408,18 @@ def prepare_stage0_window(
                 voice_history.note_question_start(duplex, archive, units)
                 if duplex.get("final"):
                     matches = voice_history.finish(duplex, archive, units)
-                    relevance = list(matches.scores)
+                    relevance = matches.scores
                     restore_opening = matches.restore_opening and not offset
                 elif not runtime_config.get("duplex_voice_query_frontend"):
                     voice_history.prepare(archive)
+            low = int(window["basic_window_low_tokens"])
             plan_started = perf_counter()
-            retrieved_units, archive, retrieval_plan = plan_retrieval(
+            retained_units, archive, retrieval_plan = plan_retrieval(
                 units,
                 archive,
                 projected_len=projected_len,
-                high=int(window["basic_window_high_tokens"]),
-                low=int(window["basic_window_low_tokens"]),
+                high=high,
+                low=low,
                 history_budget=int(window["evidence_history_tokens"]),
                 relevance=relevance,
                 restore_opening=restore_opening,
@@ -428,10 +430,9 @@ def prepare_stage0_window(
                 retrieval_plan["retrieval_seq"] = seq
             session._minicpmo45_memory_archive = archive
             if voice_history is not None:
-                high, low = int(window["basic_window_high_tokens"]), int(window["basic_window_low_tokens"])
                 reclaim = high - low
                 prefetch = reclaim if projected_len >= high - reclaim // 2 else 0
-                voice_history.advance_index(archive, retrieved_units, prefetch)
+                voice_history.advance_index(archive, retained_units, prefetch)
             if runtime_config.get("duplex_voice_query_frontend"):
                 # Carry the scheduler's current recoverability state back
                 # with the acknowledged listening unit.
@@ -440,20 +441,21 @@ def prepare_stage0_window(
                     for unit in archive.values()
                     if (entry := unit.get("voice_history")) is not None
                 )
-            dropped_len = sum(unit["length"] for unit in units) - sum(unit["length"] for unit in retrieved_units)
+            if retained_units is not units:
+                dropped_len = sum(unit["length"] for unit in units) - sum(unit["length"] for unit in retained_units)
         elif observation is not None:
             route, units[-1]["evidence_score"] = scorer.score(*observation)
             if (costs := previous_duplex.get("window_modalities")) and route != "av":
                 vision, audio = costs
                 if unit_len >= 3 + vision + audio:
                     units[-1]["remove_media"] = (1 + vision, audio) if route == "vision" else (1, vision)
-        if retrieved_units is None and projected_len > int(window["basic_window_high_tokens"]):
+        if retained_units is None and projected_len > high:
             unit_tokens = sum(unit["length"] for unit in units)
-            fixed = projected_len - unit_tokens
-            budget = max(0, int(window["basic_window_low_tokens"]) - fixed)
+            budget = max(0, int(window["basic_window_low_tokens"]) + unit_tokens - projected_len)
             selected = select_evidence_units(units, budget, int(window["evidence_history_tokens"]))
             drop_count = len(units) - len(selected)
-            dropped_len = unit_tokens - sum(unit["length"] for _, unit in selected)
+            retained_units = [unit for _, unit in selected]
+            dropped_len = unit_tokens - sum(unit["length"] for unit in retained_units)
     elif mode == "basic":
         try:
             high = int(window.get("basic_window_high_tokens", 8000))
@@ -490,9 +492,8 @@ def prepare_stage0_window(
         session._minicpmo45_window_previous_len = len(previous_with_marker)
         projected_len += len(previous_with_marker) - old_previous_len
 
-    retained_units = units[drop_count:] if selected is None else [unit for _, unit in selected]
-    if retrieved_units is not None:
-        retained_units = retrieved_units
+    if retained_units is None:
+        retained_units = units[drop_count:]
     session._minicpmo45_window_units = retained_units
     if dropped_len == 0 and not carried_units and retrieval_plan is None:
         session._minicpmo45_window_open_start = boundary

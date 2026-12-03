@@ -296,7 +296,7 @@ def test_malformed_payloads_raise_command_error_with_code(payload: dict[str, obj
 # ---- payload() rendering ----
 
 
-def test_commit_maps_create_response_to_response_create():
+def test_commit_maps_create_response_and_rejects_client_scoring():
     command = command_from_realtime(
         {"type": "input_audio_buffer.commit", "event_id": "evt-commit", "response_create": True, "final": False}
     )
@@ -318,6 +318,11 @@ def test_commit_maps_create_response_to_response_create():
     assert (
         command_from_realtime({"type": "input_audio_buffer.commit", "create_response": False}).create_response is False
     )
+    raw = {"type": "input_audio_buffer.commit", "final": True, "response_create": True}
+    assert command_from_realtime(raw).payload() == raw
+    for field in ("memory_relevance", "memory_restore_opening"):
+        with pytest.raises(DuplexCommandError, match="server-owned"):
+            command_from_realtime({**raw, field: None})
 
 
 def test_create_response_renders_options_as_response_object():

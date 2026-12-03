@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -95,6 +96,9 @@ def test_evidence_plan_tracks_noncontiguous_units_and_projected_length():
     assert len(update.prompt_token_ids) == 26
 
 
+restore = partial(plan_retrieval, high=8000, low=6000, history_budget=800, restore_opening=False)
+
+
 def test_query_restores_archived_opening_without_expanding_window():
     def unit(seq):
         return {
@@ -107,15 +111,8 @@ def test_query_restores_archived_opening_without_expanding_window():
 
     active = [unit(seq) for seq in range(30, 34)]
     archive = {seq: unit(seq) for seq in (1, 2)}
-    kept, cold, plan = plan_retrieval(
-        active,
-        archive,
-        projected_len=500,
-        high=8000,
-        low=6000,
-        history_budget=800,
-        relevance=[(1, 0.9, None), (2, 0.8, None)],
-        restore_opening=True,
+    kept, cold, plan = restore(
+        active, archive, projected_len=500, relevance=[(1, 0.9, None), (2, 0.8, None)], restore_opening=True
     )
     assert [item["append_seq"] for item in kept] == [1, 2, 33]
     assert plan is not None
@@ -131,14 +128,5 @@ def test_single_archived_match_contributes_its_positive_similarity(score, expect
         {"append_seq": 31, "length": 79, "evidence_score": 0.0, "salience": (0.0, 0.0)},
     ]
     archive = {1: {"append_seq": 1, "length": 79, "evidence_score": 0.0, "salience": (0.0, 0.0)}}
-    kept, _, _ = plan_retrieval(
-        active,
-        archive,
-        projected_len=200,
-        high=8000,
-        low=6000,
-        history_budget=800,
-        relevance=[(1, score, None)],
-        restore_opening=False,
-    )
+    kept, _, _ = restore(active, archive, projected_len=200, relevance=[(1, score, None)])
     assert [unit["append_seq"] for unit in kept] == [expected, 31]

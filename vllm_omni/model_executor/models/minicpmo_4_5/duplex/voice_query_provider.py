@@ -91,12 +91,6 @@ class Features:
     audio: list
 
 
-@dataclass(frozen=True)
-class Prepared:
-    text: str
-    vectors: tuple
-
-
 @lru_cache(maxsize=1)
 def _media_encoder():
     return SemanticEncoder(Path(os.environ["VLLM_OMNI_MINICPM_DUPLEX_SEMANTIC_MODELS"]))
@@ -142,7 +136,7 @@ class OnlineQuery:
         if self.preview is not None and same_text and ids == self.last_candidate_ids:
             return self.preview, True
         self.last_candidate_ids = ids
-        self.preview = self.provider._rank(Prepared(text, self.vectors), candidates)
+        self.preview = self.provider._rank(text, self.vectors, candidates)
         return self.preview, False
 
     def prepare(self, voice, candidates):
@@ -321,10 +315,10 @@ class OnlineVoiceRetriever:
         return features
 
     @staticmethod
-    def _rank(prepared, candidates):
-        if not prepared.vectors:
+    def _rank(text, vectors, candidates):
+        if not vectors:
             return VoiceMatches()
-        visual_query, audio_query = prepared.vectors
+        visual_query, audio_query = vectors
         scores = []
         for candidate in candidates:
             features = candidate.feature
@@ -341,7 +335,7 @@ class OnlineVoiceRetriever:
                     float(audio @ audio_query) if audio is not None else None,
                 )
             )
-        return VoiceMatches(tuple(scores), restore_opening=bool(_OPENING.search(prepared.text)))
+        return VoiceMatches(tuple(scores), restore_opening=bool(_OPENING.search(text)))
 
     def start_query(self):
         return OnlineQuery(self)
@@ -350,7 +344,7 @@ class OnlineVoiceRetriever:
         started = perf_counter()
         text = _query_text(transcript.lower())
         vectors = _text_encoder().text_embeddings(text) if text else ()
-        result = self._rank(Prepared(text, vectors), candidates)
+        result = self._rank(text, vectors, candidates)
         logger.debug(
             "Voice ingress candidate count=%d projection_and_rank_ms=%.3f",
             len(result.scores),

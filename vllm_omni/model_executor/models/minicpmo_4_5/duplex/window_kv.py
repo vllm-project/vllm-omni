@@ -993,17 +993,15 @@ class MiniCPMO45SchedulerWindowPolicy:
             budget = max(0, cap - request.num_prompt_tokens - int(close_before_text or close_on_next_input))
             history_budget = int(config["evidence_history_tokens"])
             if config.get("evidence_query_retrieval"):
-                from .window_retrieval import select_streamov_units
+                from .window_retrieval import select_retrieval_window
 
-                keep, historical = select_streamov_units(
+                keep, retained = select_retrieval_window(
+                    units,
                     [unit["length"] for unit in units],
-                    [unit.get("evidence_score", 0.0) for unit in units],
                     budget,
                     history_budget,
                 )
-                selected = set(historical)
                 replay_keep = [(index, 0, 0) for index in keep]
-                retained = [{**units[index], "historical": index in selected} for index in keep]
             else:
                 from .window_evidence import evidence_keep_plan, select_evidence_units
 

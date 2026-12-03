@@ -216,13 +216,13 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
     def _append_span(self, span: _PcmSpan) -> None:
         if span.byte_count <= 0:
             return
+        previous = self._spans[-1] if self._spans else None
         if (
-            self._spans
-            and self._spans[-1].force_listen == span.force_listen
-            and self._spans[-1].is_speech == span.is_speech
-            and self._spans[-1].shared_media == span.shared_media
+            previous is not None
+            and previous.force_listen == span.force_listen
+            and previous.is_speech == span.is_speech
+            and previous.shared_media == span.shared_media
         ):
-            previous = self._spans[-1]
             self._spans[-1] = replace(span, byte_count=previous.byte_count + span.byte_count)
             return
         self._spans.append(span)
@@ -234,14 +234,11 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
             if not self._spans:
                 raise RuntimeError("MiniCPM-o PCM metadata is shorter than buffered audio")
             span = self._spans.pop(0)
-            take = min(remaining, span.byte_count)
-            consumed.append(replace(span, byte_count=take))
-            if take < span.byte_count:
-                self._spans.insert(
-                    0,
-                    replace(span, byte_count=span.byte_count - take),
-                )
-            remaining -= take
+            if remaining < span.byte_count:
+                self._spans.insert(0, replace(span, byte_count=span.byte_count - remaining))
+                span = replace(span, byte_count=remaining)
+            consumed.append(span)
+            remaining -= span.byte_count
         return consumed
 
     def _prepend_spans(self, spans: list[_PcmSpan]) -> None:

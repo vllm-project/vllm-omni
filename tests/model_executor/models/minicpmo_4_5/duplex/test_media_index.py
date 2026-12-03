@@ -78,5 +78,5 @@ def test_prefetch_indexes_only_recoverable_or_near_eviction_media(monkeypatch):
     assert not b.vision.submitted
     assert sorted((kind, len(payload)) for kind, payload in seen) == [("audio", 64000), ("vision", 10)]
     assert voice.OnlineVoiceRetriever._rank(
-        voice.Prepared("question", (np.array([1.0, 0.0]), np.array([1.0, 0.0]))), snapshot
+        "question", (np.array([1.0, 0.0]), np.array([1.0, 0.0])), snapshot
     ).scores == ((1, 1.0, None),)
