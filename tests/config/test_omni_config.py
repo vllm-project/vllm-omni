@@ -3810,7 +3810,7 @@ def test_native_034_defaults_and_explicit_v1_rejection():
 
 @pytest.mark.parametrize("field,value", [("jit_monitor_verbose", True), ("jit_monitor_mode", "error")])
 @pytest.mark.parametrize("source", ["global", "stage", "deploy"])
-def test_jit_monitor_config_is_owned_and_forwarded(field, value, source):
+def test_jit_monitor_config_is_owned_and_forwarded(field, value, source, tmp_path):
     from vllm_omni.engine.arg_utils import OmniEngineArgs
     from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
     from vllm_omni.entrypoints.utils import filter_dataclass_kwargs
@@ -3824,7 +3824,7 @@ def test_jit_monitor_config_is_owned_and_forwarded(field, value, source):
     )
     config = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy, cli_overrides=cli)
     for stage in config.stage_configs:
-        engine_args = build_engine_args_dict_from_omni_stage_config(stage, model="test-model")
+        engine_args = build_engine_args_dict_from_omni_stage_config(stage, model=str(tmp_path))
         if source == "global" or stage.stage_id == 1:
             assert getattr(stage.observability_config, field) == value
             assert engine_args[field] == value
