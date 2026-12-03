@@ -142,4 +142,23 @@ def test_release_failure_does_not_mask_the_decode_error(monkeypatch):
         pipeline.decode_to_mp4(torch.zeros(1), torch.zeros(1), height=2, width=2)
     assert error.value.__context__ is None
     assert [name for name, _ in events].count("abort") == 1
-    assert any(name == "log" and "allocator" in message for name, message in events)
+    assert any(name == "log" and "stage cache" in message for name, message in events)
+
+
+@pytest.mark.parametrize("exc_type", [RuntimeError, KeyboardInterrupt])
+def test_stage_release_failure_reaches_the_caller_when_decode_succeeds(monkeypatch, exc_type):
+    events = []
+    pipeline, _vae, Session = _stub_pipeline(monkeypatch, events, patch_release=False)
+
+    def decode(video_vae, latent, **kwargs):
+        return [b"mp4"]
+
+    def fail_empty_cache():
+        raise exc_type("cleanup failed")
+
+    monkeypatch.setattr(pipeline_module.current_omni_platform, "empty_cache", fail_empty_cache)
+    monkeypatch.setattr("vllm_omni.diffusion.utils.chunked_video.ChunkedVideoMP4Session", Session)
+    monkeypatch.setattr("vllm_omni.diffusion.utils.chunked_video.decode_to_mp4", decode)
+
+    with pytest.raises(exc_type, match="cleanup failed"):
+        pipeline.decode_to_mp4(torch.zeros(1), torch.zeros(1), height=2, width=2)

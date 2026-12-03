@@ -2929,6 +2929,7 @@ class MiniMaxH3Pipeline(
         )
 
         session = None
+        decode_failed = False
         try:
             with self._component_on_device(self.audio_vae):
                 audio = self.audio_vae.decode_latent(audio_latent)
@@ -2979,11 +2980,18 @@ class MiniMaxH3Pipeline(
                         self.video_vae, video_latent, session=session, frame_counts=frame_counts
                     )
         except BaseException:
+            decode_failed = True
             if session is not None:
                 session.abort()
             raise
         finally:
-            self._release_stage_cache()
+            if not decode_failed:
+                self._release_stage_cache()
+            else:
+                try:
+                    self._release_stage_cache()
+                except BaseException:
+                    logger.exception("Failed to release the stage cache after a failed MP4 decode")
         if not videos:
             return b""
         if len(videos) != 1:
@@ -3008,10 +3016,7 @@ class MiniMaxH3Pipeline(
             except BaseException:
                 logger.exception("Failed to release retained allocator cache at stage boundary")
             return
-        try:
-            current_omni_platform.empty_cache()
-        except BaseException:
-            logger.exception("Failed to release idle allocator pages at stage boundary")
+        current_omni_platform.empty_cache()
 
     def decode(
         self,
