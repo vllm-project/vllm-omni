@@ -80,6 +80,78 @@ The full decoder's persistent feature budget is separate from paged attention
 KV; admission reserves both. Temporary decoder activations and model weights
 are not included in the per-session persistent-state figure.
 
+## Iris FantasyDecoder
+
+The optional `fantasydecoder` backend accepts the same normalized Wan2.2
+latents as the DiT produces. The Wan encoder still handles the input image.
+To use it in the LF stepwise command above, put the Iris weights at
+`FantasyDecoder/model.pt` inside the LF checkpoint directory and pass
+`--model-config '{"abot_vae":"fantasydecoder"}'`. This enables the decoder
+on the supported LF pipeline. Full Iris generation has additional conditioning
+and a different first-frame schedule.
+
+From the Omni source root, use the project's CUDA environment and install the
+checkout containing the adapter. Make the pinned ABot-World decoder source
+available to the Python process. Download only the two decoder checkpoints
+for the standalone comparison.
+
+```bash
+uv pip install -e .
+git clone https://github.com/amap-cvlab/ABot-World.git ../ABot-World
+git -C ../ABot-World checkout --detach d4a4f2d7ed1a67f914f35558d0f98ed2de39e21c
+export PYTHONPATH="$PWD:$PWD/../ABot-World${PYTHONPATH:+:$PYTHONPATH}"
+export IRIS=/path/to/iris-decoder-weights
+hf download acvlab/ABot-World-0-5-5B-Iris FantasyDecoder/model.pt Wan2.2_VAE.pth \
+  --revision d2a58150d2362d36bbbe30093a6120e688707280 --local-dir "$IRIS"
+```
+
+### Replay saved latents
+
+Capture one clip before decoding. For example, in the upstream
+`stream_cli.py` loop collect each `latent` returned by `generate_next_block`.
+Save them once in time order with the following three lines placed as indicated.
+
+```python
+blocks = []  # before the loop
+blocks.append(latent.detach().cpu())  # immediately after generate_next_block
+torch.save(torch.cat(blocks, dim=1).transpose(1, 2).contiguous(), "iris-latents.pt")  # after the loop
+```
+
+The file holds one floating-point tensor of shape `[1,48,T,H,W]`. Include the
+opening image latent exactly once. With image conditioning the pinned Iris
+CLI receives 4 latents on its first call (the prefix and three generated
+latents) and 3 thereafter. The published checkpoint specifies groups of 3
+with noncausal attention within each group. Upstream `decode_stream` carries
+the unmatched latent forward and flushes it at the end. For two generator
+blocks the decoder groups are therefore **3, 3, 1**, producing **9, 12, 4**
+RGB frames. Calling cached `decode_to_pixel` directly on the arrivals 4, 3
+would decode a partial group too early. [Upstream decoder](https://github.com/amap-cvlab/ABot-World/blob/d4a4f2d7ed1a67f914f35558d0f98ed2de39e21c/abot_world/iris/fantasydecoder/inference.py)
+
+```bash
+python -m benchmarks.diffusion.abot_fantasydecoder \
+  --latents iris-latents.pt --fantasy-checkpoint "$IRIS/FantasyDecoder/model.pt" \
+  --wan-checkpoint "$IRIS/Wan2.2_VAE.pth" --dtype bfloat16 --repeats 3 \
+  --upstream --output iris-decoder.json
+```
+
+All paths replay the same GPU-resident latents, split using the checkpoint's
+group size with a final short group when needed. Each pass starts a fresh
+cache. The optional `--upstream` comparison calls the upstream
+`decode_to_pixel(use_cache=True)` on those effective groups. The matched
+Wan reference uses Omni's full Wan2.2 streaming decoder and applies the Wan
+channel mean and standard deviation exactly once.
+
+The JSON records input hashes, group sizes and warm decode FPS (RGB frames
+divided by median synchronized rollout seconds). Timing excludes the warmup,
+model loading, transfers, generation and video encoding. Per-frame MAE,
+maximum absolute error, MSE and PSNR use float RGB in [-1,1] and a PSNR peak
+of 2. Boundary entries compare the RGB change from the preceding frame to
+the first frame of each new group, using a peak of 4. Frame indices start at
+zero, and exact matches have PSNR `"inf"`. The upstream comparison checks
+adapter parity. The Wan comparison measures decoder disagreement on this
+clip. Ground-truth reconstruction quality and end-to-end serving FPS require
+separate measurements.
+
 ## Realtime serving
 
 Serve the stepwise topology with the AR-Diffusion deploy config:
