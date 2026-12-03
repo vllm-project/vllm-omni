@@ -35,6 +35,14 @@ vllm serve FastVideo/Pika-H3-Flex-NVFP4-QAD --omni --trust-remote-code \
   --host 127.0.0.1 --port 8000
 ```
 
+A real one-B200 T2VA request on the FL2VA trunk produced 1344x768, 124 frames
+at 24 fps with stereo 32 kHz audio. The initial complete-MP4 request took
+31.975 seconds; a final-code rerun on another B200 with Diffusers 0.42.1
+took 56.264 seconds, including FP4 autotuning. The two MP4s have the same
+SHA-256. These are functional samples rather than a warmed benchmark;
+Ref2VA and distributed GPU configurations need separate qualification.
+[Artifacts and reproduction records](https://github.com/lishunyang12/vllm-omni/releases/tag/h3-pika-nvfp4-ic-validation-20261203).
+
 Use `--task-type ref2va` for reference-conditioned generation. The original
 native VAEs are resolved at the pinned base revision; an existing download
 can be supplied with `additional_config.pika_base_model_path`. Startup and

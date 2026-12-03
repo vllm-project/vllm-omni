@@ -26,7 +26,7 @@ vllm serve Efficient-Large-Model/Open-H3-Regenerate-2K-IC --omni \
 
 This configuration targets a B200 with enough memory for the native BF16
 Ref2VA DiT, encoder and original FP32 VAE. The higher token budget includes
-both the draft reference and 2K target; it is not a memory guarantee on other
+the draft reference, 2K target and text/vision conditioning; it is not a memory guarantee on other
 hardware. Local text/vision and VAE encoding, eager request execution and
 unquantized IC weights are required. Approximate denoising caches, request
 LoRA overrides, CFG and custom sigma grids are unsupported.
@@ -63,11 +63,21 @@ serving processes.
 
 ## Validation
 
-CPU tests cover release grids, noise order, endpoint conditioning in the
-native model, fused adapter layouts, fixed audio and the complete IC denoise
-input path. GPU qualification is recorded separately from these contract
-tests; commands and hardware configurations alone do not establish output
-quality or speed.
+A real `up3` request on one B200 completed with HTTP 200 using Diffusers
+0.42.1, the original FP32 VAE and a 200,000-token budget. Its Pika NVFP4 input
+is 1344x768; decoding the output confirms 2560x1440, 124 frames at 24 fps and
+stereo 32 kHz audio. The request omitted `num_inference_steps` and selected
+three steps. The first successful complete-MP4 request after the integration
+fixes took 178.28 seconds; this is a functional sample, not a warmed benchmark.
+
+[Video, request, dependency/model pins and reproduction evidence](https://github.com/lishunyang12/vllm-omni/releases/tag/h3-pika-nvfp4-ic-validation-20261203).
+This sample does not establish comparative quality, numerical equivalence to
+another engine, other hardware/shapes, or GPU qualification of `up4`/`hf8`.
+
+CPU tests cover release grids, noise order, native endpoint conditioning,
+fused adapter layouts, fixed audio, the complete denoise input path and
+cross-device refinement/audio handoff. Original Regenerate and keep-steps
+contracts are included in the regression checks.
 
 ## References
 
