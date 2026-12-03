@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_METRICS
+from vllm_omni.errors import OmniClientError
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, VideoTokenLayout
@@ -37,6 +38,16 @@ def reference_isolation_enabled(config: object | None = None) -> bool:
     if type(value) is not bool:
         raise ValueError("kv_isolate must be a boolean")
     return value
+
+
+def validate_reference_isolation_inputs(config: object | None, *, switches_layout: bool, edits_latents: bool) -> bool:
+    if not reference_isolation_enabled(config):
+        return False
+    if switches_layout:
+        raise OmniClientError("--kv-isolate does not support keep_steps reference-layout switching")
+    if edits_latents:
+        raise OmniClientError("--kv-isolate does not support latent editing")
+    return True
 
 
 class MiniMaxH3ReferenceIsolation:

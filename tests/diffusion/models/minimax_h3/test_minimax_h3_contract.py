@@ -3684,6 +3684,7 @@ def test_g4_reference_image_boundaries_and_aspect_ratio():
 def test_g4_reference_image_file_format_and_size_contract(tmp_path):
     from PIL import Image
 
+    from vllm_omni.errors import OmniClientError
     from vllm_omni.model_executor.models.minimax_h3.preprocessing import (
         load_minimax_h3_images,
     )
@@ -3697,6 +3698,16 @@ def test_g4_reference_image_file_format_and_size_contract(tmp_path):
     with pytest.raises(ValueError) as exc_info:
         load_minimax_h3_images(invalid_path)
     assert str(exc_info.value) == "MiniMax H3 reference image must use JPG, JPEG, PNG, or WEBP, got BMP"
+
+    for path in (tmp_path, valid_path / "child"):
+        with pytest.raises(OmniClientError, match="read the reference image"):
+            load_minimax_h3_images(path)
+
+    encoded = valid_path.read_bytes()
+    valid_path.write_bytes(encoded[: len(encoded) // 2])
+    with Image.open(valid_path) as lazy:
+        with pytest.raises(OmniClientError, match="read the reference image"):
+            load_minimax_h3_images(lazy)
 
 
 def test_g4_standalone_audio_duration_and_total_duration_contract():

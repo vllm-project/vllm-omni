@@ -904,6 +904,8 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "GlmImagePipeline": "get_glm_image_pre_process_func",
     "BooguImagePipeline": "get_boogu_image_pre_process_func",
     "BooguImageTurboPipeline": "get_boogu_image_pre_process_func",
+    "MiniMaxH3Pipeline": "get_minimax_h3_pre_process_func",
+    "MiniMaxH3ModularPipeline": "get_minimax_h3_pre_process_func",
     "QwenImageEditPipeline": "get_qwen_image_edit_pre_process_func",
     "QwenImageEditPlusPipeline": "get_qwen_image_edit_plus_pre_process_func",
     "QwenImage21Pipeline": "get_qwen_image_21_pre_process_func",

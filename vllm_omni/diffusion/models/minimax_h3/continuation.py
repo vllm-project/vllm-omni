@@ -9,6 +9,7 @@ https://github.com/ttulttul/ComfyUI-Minimax-H3-Continuation
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -245,6 +246,7 @@ def diffuse_continuation(
     text_conditioning: Sequence[tuple[torch.Tensor, torch.Tensor]] | None = None,
     prefix: LatentPrefix | None = None,
     timeline_guides: bool = False,
+    prepare_stage: Callable[[str], AbstractContextManager[object]] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Denoise fresh windows; retain old latents and append only new suffixes.
 
@@ -264,16 +266,18 @@ def diffuse_continuation(
     conditions belong to its first window and are dropped from the later ones,
     and per-window text keeps each window's own text origin.
     """
-    origin = prefix.start_frame if prefix is not None else 0
-    windows = plan_continuation_windows(
-        kwargs["num_frames"],
-        window_frames,
-        overlap_frames,
-        first_overlap=prefix.overlap_frames if prefix is not None else 0,
-        origin=origin,
-    )
-    if text_conditioning is not None and len(text_conditioning) != len(windows):
-        raise OmniClientError("MiniMax H3 requires one text conditioning per continuation window")
+    stage = prepare_stage if prepare_stage is not None else lambda name: nullcontext()
+    with stage("continuation preparation"):
+        origin = prefix.start_frame if prefix is not None else 0
+        windows = plan_continuation_windows(
+            kwargs["num_frames"],
+            window_frames,
+            overlap_frames,
+            first_overlap=prefix.overlap_frames if prefix is not None else 0,
+            origin=origin,
+        )
+        if text_conditioning is not None and len(text_conditioning) != len(windows):
+            raise OmniClientError("MiniMax H3 requires one text conditioning per continuation window")
     # Different prompts have different prefix lengths. Keep the media clock
     # anchored after the longest prefix so text length cannot shift AV time.
     # Timeline-guide tasks sample their first window in the task's native
@@ -283,20 +287,21 @@ def diffuse_continuation(
     media_time_origin = max(item[0].shape[0] for item in text_conditioning) if shared_origin else None
     video, audio = (prefix.video, prefix.audio) if prefix is not None else (None, None)
     for index, window in enumerate(windows):
-        overlap_v = _video_t(window.overlap) if window.overlap else 0
-        guided = video is not None and audio is not None
-        args = window_args(
-            _without_first_window_conditions(kwargs) if timeline_guides and index > 0 else kwargs,
-            window,
-            video_tail=video[:, :, -overlap_v:] if guided else None,
-            audio_tail=audio[..., -window.overlap_audio_t :] if guided else None,
-            timeline_guide=timeline_guides or (prefix is not None and index == 0),
-            audio_origin=_audio_t(origin),
-        )
-        if text_conditioning is not None:
-            args["text_embeddings"], args["text_tags"] = text_conditioning[index]
-            if media_time_origin is not None:
-                args["media_time_origin"] = media_time_origin
+        with stage("continuation window"):
+            overlap_v = _video_t(window.overlap) if window.overlap else 0
+            guided = video is not None and audio is not None
+            args = window_args(
+                _without_first_window_conditions(kwargs) if timeline_guides and index > 0 else kwargs,
+                window,
+                video_tail=video[:, :, -overlap_v:] if guided else None,
+                audio_tail=audio[..., -window.overlap_audio_t :] if guided else None,
+                timeline_guide=timeline_guides or (prefix is not None and index == 0),
+                audio_origin=_audio_t(origin),
+            )
+            if text_conditioning is not None:
+                args["text_embeddings"], args["text_tags"] = text_conditioning[index]
+                if media_time_origin is not None:
+                    args["media_time_origin"] = media_time_origin
         logger.info(
             "MiniMax H3 continuation window %d/%d: frames [%d, %d), hidden overlap %d, temporal offset %.6f",
             index + 1,
@@ -307,12 +312,15 @@ def diffuse_continuation(
             args["temporal_offset"],
         )
         sampled_video, sampled_audio = diffuse(**args)
-        if video is None or audio is None:
-            video, audio = sampled_video, sampled_audio
-        else:
-            video = torch.cat((video, sampled_video[:, :, overlap_v:].to(video.device)), dim=2)
-            audio = torch.cat((audio, sampled_audio[..., window.overlap_audio_t :].to(audio.device)), dim=-1)
+        with stage("continuation output"):
+            if video is None or audio is None:
+                video, audio = sampled_video, sampled_audio
+            else:
+                video = torch.cat((video, sampled_video[:, :, overlap_v:].to(video.device)), dim=2)
+                audio = torch.cat((audio, sampled_audio[..., window.overlap_audio_t :].to(audio.device)), dim=-1)
+            if index == len(windows) - 1 and (
+                video.shape[2] != kwargs["latent_t"] or audio.shape[-1] != kwargs["audio_t"]
+            ):
+                raise RuntimeError("MiniMax H3 continuation produced inconsistent cumulative AV lengths")
     assert video is not None and audio is not None
-    if video.shape[2] != kwargs["latent_t"] or audio.shape[-1] != kwargs["audio_t"]:
-        raise RuntimeError("MiniMax H3 continuation produced inconsistent cumulative AV lengths")
     return video, audio

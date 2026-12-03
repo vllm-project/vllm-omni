@@ -46,6 +46,7 @@ from vllm.utils.torch_utils import set_torch_threads_for_runtime
 
 from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig, validate_diffusion_sleep
+from vllm_omni.diffusion.distributed.parallel_state import get_world_group
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
@@ -456,7 +457,8 @@ class MiniMaxH3ImagePipeline(
         self.tokenizer = Qwen2TokenizerFast.from_pretrained(str(root), subfolder="tokenizer", local_files_only=True)
         self.processor = Qwen3VLProcessor.from_pretrained(str(root), subfolder="processor", local_files_only=True)
 
-        dit_group, rank, dit_world = _dit_rank_world()
+        self._conditioning_group = get_world_group() if torch.distributed.is_initialized() else None
+        dit_group, rank, dit_world = _dit_rank_world(self._conditioning_group)
         self._dit_rank = rank
         # VAE tiles are spread over every DiT rank; each tile keeps its
         # single-rank kernels, so outputs do not depend on the rank count.
@@ -709,7 +711,9 @@ class MiniMaxH3ImagePipeline(
                 self.text_encoder.load_to_device()
                 hidden = self.text_encoder.encode_ids(ids, **vision)
             hidden = hidden[:text_len]
-        hidden = _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device)
+        hidden = _broadcast_tensor(
+            hidden, dtype=torch.bfloat16, device=self.device, request_group=self._conditioning_group
+        )
         return hidden.cpu(), tags
 
     def _encode_references(
