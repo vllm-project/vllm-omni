@@ -279,9 +279,13 @@ step execution, initialization fails.
 The shared `ChunkedVideoMP4Session` owns crop, quantization, bounded pinned D2H
 leases and encoder queues. `begin_finish()` submits remaining transfers and
 closes each encoder's input; it can wait for copy completion and queue space,
-but does not join mux workers. `finish()` returns complete output only after
-each encoder has joined. Aborting after input closes still releases queued
-leases and joins the active worker.
+but does not join mux workers. The session then rejects further `start()` and
+`push()` calls. `finish()` reuses that close phase and returns complete output
+only after each encoder has joined. Repeated successful closes and finishes
+are idempotent. A failed close aborts the session before propagating the error;
+aborting drops pending chunks and joins encoders even if lease cleanup fails.
+The byte budget applies to an active transfer ring; blocking and fallback
+copies retain only the encoder queue's chunk-count bound.
 
 MiniMax-H3 optionally places that close phase inside the video decoder's
 component-residency scope and the final join outside it. Decoder weights are

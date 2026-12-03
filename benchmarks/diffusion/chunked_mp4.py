@@ -39,7 +39,6 @@ def main() -> None:
         parser.error("input must contain normalized floating BCTHW frames or a prequant tensor")
     device = torch.device(args.device)
     chunks = [part.contiguous().to(device) for part in frames.split(args.chunk_frames, dim=2)]
-    device_module = torch.get_device_module(device) if device.type != "cpu" else None
     results: list[dict[str, object]] = []
     samples: list[float] = []
     for index in range(args.warmup + args.iterations):
@@ -54,14 +53,14 @@ def main() -> None:
             video_codec_options={"threads": "1", "mbtree": "0"},
         )
         try:
-            if device_module is not None:
-                device_module.synchronize()
+            if device.type != "cpu":
+                torch.accelerator.synchronize(device)
             started = time.perf_counter()
             for chunk in chunks:
                 session.push(chunk)
             videos = session.finish()
-            if device_module is not None:
-                device_module.synchronize()
+            if device.type != "cpu":
+                torch.accelerator.synchronize(device)
             elapsed = time.perf_counter() - started
             if index >= args.warmup:
                 samples.append(elapsed)

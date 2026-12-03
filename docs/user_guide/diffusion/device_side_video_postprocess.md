@@ -124,20 +124,25 @@ both the full pipeline and the independent decoder stage:
 | --- | --- | --- |
 | `max_pending` | Existing decode argument, normally `2` | Positive number of chunks allowed in each encoder queue |
 | `transfer_slots` | `2` | Number of pinned D2H slots; `0` selects blocking copies |
-| `max_pending_bytes` | `268435456` | Positive byte budget for in-flight transferred chunks |
+| `max_pending_bytes` | `268435456` | Positive byte budget for chunks held by an active transfer ring |
 | `single_chunk` | `false` | Quantize a single pending tensor directly, avoiding its concatenation copy |
 | `finish_overlap` | `false` | Close encoder input before leaving the decoder scope, then join the mux worker after decoder offload |
 
 The single-chunk path retains the same non-mutating quantization and layout.
-Several pending chunks still concatenate in their original order. The byte
-budget bounds transferred raw frames, not the final MP4 container; one chunk
-larger than the budget is admitted into an empty transfer ring.
+Several pending chunks still concatenate in their original order. With an
+active transfer ring, the byte budget bounds transferred raw frames, not the
+final MP4 container; one chunk larger than the budget is admitted into an
+empty ring. When `transfer_slots=0` or ring initialization falls back to
+blocking copies, only the encoder queue's `max_pending` chunk-count limit
+applies. `max_pending_bytes` does not limit that path's raw-frame bytes.
 
 Two-phase finishing still waits for all D2H leases to reach the encoders before
 decoder offload. Encoding may continue during offload; final output is returned
 only after muxing finishes. A permanently resident VAE has no weight offload
 to hide, so this setting does not imply a speedup for that configuration.
 Larger queues also do not guarantee lower latency and require more memory.
+After the session closes input, `start()` and `push()` reject further work.
+Repeated successful `begin_finish()` and `finish()` calls remain idempotent.
 
 Omit `video_mp4_output` to retain the existing defaults, or set both optimization
 booleans to `false`. Audio-first muxing, crop, continuation trimming, frame

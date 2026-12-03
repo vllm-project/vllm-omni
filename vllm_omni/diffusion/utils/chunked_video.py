@@ -302,7 +302,7 @@ class PinnedChunkRing:
         # The chunk was quantized on the compute stream, so the copy stream has
         # to wait for that work before reading it.
         source_ready = torch.Event()
-        source_ready.record()
+        source_ready.record(torch.accelerator.current_stream(frames.device))
         self._stream.wait_event(source_ready)
         with self._stream:
             host.copy_(frames, non_blocking=True)
@@ -352,8 +352,9 @@ class ChunkedVideoMP4Session:
     for producers that publish finer than a transfer is worth; ``crop`` trims
     the decoder's padding to the requested output size, and ``skip_frames``
     drops leading frames a producer decodes only as context. ``transfer_slots`` sets
-    how many chunks may be in flight to the host at once, while
-    ``max_pending_bytes`` bounds their combined uint8 payload size.
+    how many chunks may be in flight to the host at once. An active transfer
+    ring bounds their combined uint8 payload with ``max_pending_bytes``.
+    Blocking copies use only the encoder queue's chunk-count limit.
     """
 
     def __init__(
@@ -397,9 +398,12 @@ class ChunkedVideoMP4Session:
         self._ring: PinnedChunkRing | None = None
         self._ring_resolved = False
         self._inflight: deque[ChunkLease] = deque()
+        self._input_closed = False
 
     def start(self, *, width: int, height: int, batch_size: int) -> None:
         """Start muxing ready audio before the first video chunk arrives."""
+        if self._input_closed:
+            raise RuntimeError("ChunkedVideoMP4Session input is already closed")
         if min(width, height, batch_size) <= 0:
             raise ValueError("output dimensions and batch_size must be positive")
         if self._encoders:
@@ -420,13 +424,15 @@ class ChunkedVideoMP4Session:
                         video_codec_options=self._video_codec_options,
                     )
                 )
-        except BaseException:
-            self.abort()
+        except BaseException as error:
+            self._abort_after_error(error)
             raise
         self._output_shape = (batch_size, height, width)
 
     def push(self, chunk: torch.Tensor) -> None:
         """Queue one committed ``BCTHW`` chunk."""
+        if self._input_closed:
+            raise RuntimeError("ChunkedVideoMP4Session input is already closed")
         if self._crop is not None:
             height, width = self._crop
             chunk = chunk[..., :height, :width]
@@ -443,26 +449,50 @@ class ChunkedVideoMP4Session:
 
     def begin_finish(self) -> None:
         """Submit remaining transfers and close encoder inputs without joining."""
-        self._flush()
-        while self._inflight:
-            self._feed_lease(self._inflight.popleft())
-        for encoder in self._encoders:
-            encoder.begin_finish()
+        self._close_input()
+        try:
+            for encoder in self._encoders:
+                encoder.begin_finish()
+        except BaseException as error:
+            self._abort_after_error(error)
+            raise
 
     def finish(self) -> list[bytes]:
         """Flush what is pending and return one MP4 per batch entry."""
-        self._flush()
-        while self._inflight:
-            self._feed_lease(self._inflight.popleft())
+        self._close_input()
         return [encoder.finish() for encoder in self._encoders]
 
+    def _close_input(self) -> None:
+        if self._input_closed:
+            return
+        try:
+            self._flush()
+            while self._inflight:
+                self._feed_lease(self._inflight.popleft())
+        except BaseException as error:
+            self._abort_after_error(error)
+            raise
+        finally:
+            self._input_closed = True
+
+    def _abort_after_error(self, error: BaseException) -> None:
+        try:
+            self.abort()
+        except BaseException as cleanup_error:
+            raise error from cleanup_error
+
     def abort(self) -> None:
-        if self._ring is not None:
-            self._ring.abort()
-        while self._inflight:
-            self._inflight.popleft().discard()
-        for encoder in self._encoders:
-            encoder.abort()
+        self._input_closed = True
+        self._pending.clear()
+        self._pending_frames = 0
+        try:
+            if self._ring is not None:
+                self._ring.abort()
+            while self._inflight:
+                self._inflight.popleft().discard()
+        finally:
+            for encoder in self._encoders:
+                encoder.abort()
 
     def transfer_stats(self) -> ChunkTransferStats | None:
         """Per-request transfer accounting, or ``None`` if no ring was used."""
