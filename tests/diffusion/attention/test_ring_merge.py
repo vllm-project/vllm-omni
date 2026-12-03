@@ -4,6 +4,7 @@
 import pytest
 import torch
 import torch.nn.functional as F
+from vllm.platforms.interface import DeviceCapability
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.attention.backends.ring import fused_merge, ring_utils
@@ -41,6 +42,7 @@ def _assert_close(actual, expected):
         (torch.bfloat16, "bsh_padded", (1, 17, 3, 64)),
         (torch.float16, "bhs1", (1, 4, 4, 128)),
         (torch.float32, "strided", (2, 7, 3, 80)),
+        (torch.bfloat16, "bhs_padded", (2, 1025, 9, 128)),
     ],
 )
 @torch.inference_mode()
@@ -79,6 +81,43 @@ def test_ring_merge_layouts_and_input_preservation(dtype, layout, shape):
     fused = try_fused_ring_merge(out, lse, block_out, normalized.unsqueeze(-1))
     assert fused is not None
     _assert_close(fused, expected)
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@requires_cuda
+@pytest.mark.parametrize(
+    "rows,head_dim,capability,warps",
+    [
+        (16_383, 128, (8, 0), 4),
+        (16_384, 128, (8, 0), 1),
+        (16_384, 127, (8, 0), 4),
+        (16_384, 128, (8, 9), 4),
+        (16_384, 128, None, 4),
+    ],
+)
+@torch.inference_mode()
+def test_ring_merge_warp_selection(monkeypatch, rows, head_dim, capability, warps):
+    out = torch.zeros((1, rows, 1, head_dim), device="cuda")
+    lse = torch.zeros((1, rows, 1, 1), device=out.device)
+    monkeypatch.setattr(
+        fused_merge.current_omni_platform,
+        "get_device_capability",
+        lambda _: DeviceCapability(*capability) if capability is not None else None,
+    )
+    launched_warps = []
+    kernel = fused_merge._ring_merge_kernel
+
+    class CaptureLaunch:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launched_warps.append(kwargs["num_warps"])
+                return kernel[grid](*args, **kwargs)
+
+            return launch
+
+    monkeypatch.setattr(fused_merge, "_ring_merge_kernel", CaptureLaunch())
+    assert try_fused_ring_merge(out, lse, out, lse) is not None
+    assert launched_warps == [warps]
 
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
