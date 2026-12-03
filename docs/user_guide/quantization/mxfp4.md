@@ -63,10 +63,10 @@ SLA composition additionally requires the backend from
 [PR #11089](https://github.com/vllm-project/vllm-omni/pull/11089); its implementation
 is not part of this quantization change.
 
-Merge adapters offline before enabling this mode. For the confirmed rank-64
-adapter with merge coefficient 1, the supplied merge script's
-`W'=W+(alpha/r)*B@A` formula uses `--rank 64 --alpha 64`. Merge only the QAT
-adapter when the selected base already includes the four-step adapter. Keep
+Merge adapters offline before enabling this mode, using the adapter's merge
+convention and scaling. For example, with `W'=W+(alpha/r)*B@A`, rank 64 and
+alpha 64 give a unit merge coefficient. Merge only the QAT adapter when the
+selected base already includes the four-step adapter. Keep
 the matching four-step `model_index.json` beside the transformer directory;
 merging does not quantize weights or copy parent release metadata automatically.
 
@@ -87,10 +87,10 @@ restoring the shared scale. The implementation preserves the supplied BF16
 intermediate arithmetic; it does not promote BF16 inputs to FP32. C7 accepts
 BF16/FP32, while FP16 is rejected because it cannot represent the supplied
 epsilon. Row chunking bounds temporary storage without splitting groups.
-The producer confirmed exponent bounds -127/127, BF16 without an outer FP32
-cast, and this function for both weights and activations. The exact layer
-exclusion policy still needs to accompany the checkpoint. Selecting this recipe does not validate the delivered QAT
-checkpoint or trained SLA projection quality.
+The recipe uses exponent bounds -127/127 and applies to both weights and
+activations. The checkpoint must also provide its exact layer exclusion
+policy. Selecting this recipe does not validate the delivered QAT checkpoint
+or trained SLA projection quality.
 
 Validate numerical behavior without model weights in a project test environment:
 
@@ -106,9 +106,9 @@ also covers both explicit fake-quant recipes followed by real SLA:
 python -m pytest -q tests/diffusion/models/minimax_h3/test_minimax_h3_qat_npu.py -k "fake-reference or fake-c7" -m 'core_model and npu and A5 and cards_1' --run-level core_model
 ```
 
-Implementing the supplied C7 formula does not establish full training/runtime
-equivalence, attention F4, trained-weight quality or performance. The existing `mxfp4` methods below remain the native
-low-bit execution paths.
+Implementing the C7 QDQ formula does not establish full training/runtime
+equivalence, trained-weight quality or performance. It does not configure
+attention precision. The `mxfp4` methods below provide native low-bit execution.
 
 ## Hardware Support
 
@@ -212,10 +212,13 @@ quantization overrides confined to the transformer:
 When using SLA, include every block's native `sla_module.proj_l.weight` and
 `.bias` in the checkpoint and shard index. These ordinary linear parameters
 remain floating. Only use `sla.zero_init=true` for synthetic projection tests.
-W4A4 linears do not enable attention F4. See the
-[H3 QAT/SLA design](../../design/feature/minimax_h3_qat_sla.md) for artifact
-composition, test scope and the separate F4 requirement. Real QAT export
-compatibility and generation quality still require the delivered weights.
+For W4A4 with FP8 SLA, select the FP8 sparse branch separately through the
+SLA backend's `sla.precision="fp8"` configuration. Its learned linear
+correction remains BF16. This quantization PR does not include that backend;
+see [PR #11089](https://github.com/vllm-project/vllm-omni/pull/11089).
+The [H3 QAT/SLA design](../../design/feature/minimax_h3_qat_sla.md) describes
+artifact composition and test scope. Real QAT export compatibility and
+generation quality still require the delivered weights.
 
 ### W4A8 fallback at selected layers and denoising steps (Ascend NPU)
 
@@ -599,7 +602,8 @@ omni = Omni(model="/path/to/Wan2.2-T2V-A14B-MXFP4-DualScale")
 | Parameter | Type | Default | Description |
 | ----------- | ------ | --------- | ------------- |
 | `method` | str | — | `"mxfp4"` |
-| `mxfp4_scale_alg` | int | `0` | MXFP4 block scaling: `0` OCP MX, `2` UOS (`Qmax=7.25`, NPU only). Online: W4 and A4; offline: A4 only. A8 remains OCP MXFP8 |
+| `mxfp4_recipe` | str | `"default"` | `"default"` for OCP/UOS, or `"mxfp4_c7"` for native C7 on Ascend with floating merged weights; see [Native C7](#native-c7-on-ascend) |
+| `mxfp4_scale_alg` | int | `0` | Default recipe: `0` OCP MX, `2` UOS (`Qmax=7.25`, NPU only). Online: W4 and A4; offline: A4 only. C7 requires `0`; A8 remains OCP MXFP8 |
 | `is_checkpoint_mxfp4_serialized` | bool | `false` | Load pre-quantized single-scale weights and scales; declared in checkpoint `config.json` |
 | `require_smooth_scale` | bool | `false` | Require calibrated Smooth tensors for offline single-scale weights |
 | `ignored_layers` | list[str] | `[]` | Exact runtime Linear module paths to keep in BF16 |
@@ -631,11 +635,11 @@ unless they appear in `ignored_layers`.
 
 ## Validation and Notes
 
-1. **Online single-scale (`mxfp4`)** quantizes BF16 weights at load time using
-   `npu_dynamic_mx_quant` (single-scale). No calibration `mul_scale` is
-   available — all output partitions receive an identity pre-scale. Offline
-   single-scale checkpoints use the canonical numeric FP4 layout
-   described above.
+1. **Default-recipe online single-scale (`mxfp4`)** quantizes BF16 weights at
+   load time using `npu_dynamic_mx_quant`. No calibration `mul_scale` is
+   available — all output partitions receive an identity pre-scale. Native
+   C7 uses its own encoder, described [below](#native-c7-on-ascend). Offline
+   single-scale checkpoints use the canonical numeric FP4 layout above.
 
 2. **Online dual-scale (`mxfp4_dualscale`, `is_checkpoint_serialized=False`)**
    quantizes BF16 weights using `npu_dynamic_dual_level_mx_quant` (fine + coarse
@@ -825,14 +829,48 @@ For a floating H3 transformer with all adapters already merged, select:
 ```
 
 Set the final `ignored_layers` policy to match the QAT release. Every quantized
-local K shard must be a multiple of 64. C7 accepts BF16/FP32 finite input and
-retains input-dtype intermediate arithmetic. The weights are encoded once;
-activations are encoded per linear call. FP4 data and E8M0 scales feed the
-native NPU quantized matmul. This is distinct from `mxfp4_fake` floating GEMM.
+local K shard must be a multiple of 64. Use BF16 for H3 native execution;
+FP16 weights and activations are rejected. The standalone codec also accepts
+FP32 for numerical reference tests, without establishing FP32 native-GEMM
+support. C7 retains input-dtype intermediate arithmetic. The weights are
+encoded once; activations are encoded per linear call. FP4 data and E8M0
+scales feed the native NPU quantized matmul. This is distinct from `mxfp4_fake` floating GEMM.
 The first implementation uses unfused C7 encoding; benchmark complete requests
 before claiming latency improvements.
 
-Use this recipe with distributed layerwise offload disabled. Packed-byte
-weights with nonzero storage offsets need a separate compatibility change.
+Keep `mxfp4_scale_alg=0` and both W4A8 fallback lists empty for C7; conflicting
+settings and serialized MX weights are rejected. Use this recipe with
+distributed layerwise offload disabled. Packed-byte weights with nonzero
+storage offsets need a separate compatibility change.
 SLA is optional and is provided separately by the SLA backend; this recipe
 does not select or implement an attention backend.
+
+### Checkpoint resolution and adapter loading
+
+Merge every required adapter before loading H3 with native C7, fake MXFP4
+or serialized MXFP4. The restriction applies both at startup and to later
+file-backed or in-memory adapter loads. In combined mode, either DiT can
+reject the load. Rejection occurs before parsing the adapter, evicting a
+cached adapter or changing weights. Ordinary dense H3 LoRA remains supported.
+
+The shared checkpoint resolver preserves an active MXFP4 recipe when it
+rebuilds the configuration, including Wan's expert-loading path. Omitted disk
+recipe metadata inherits the active recipe; an explicitly different disk
+recipe raises an error. With no active config, the resolver can construct the
+recipe from disk metadata. C7 still rejects serialized MX weights after a
+rebuild, rather than silently switching to the default recipe.
+
+For H3, a component map such as the following disables transformer
+quantization for both FL2VA and Ref2VA DiTs:
+
+```json
+{"transformer": null, "default": null}
+```
+
+With that map, a checkpoint-declared MXFP4 policy on either DiT raises an
+error before either model is constructed. Use checkpoints without a conflicting
+runtime quantization policy, or enable their matching quantization method. An omitted runtime config
+continues to allow checkpoint auto-detection; it is different from an explicit
+component disable. Training-only `quant_scheme=mxfp4_c7` or
+`use_torch_fake_quant=true` metadata does not by itself select native C7 or
+change a floating BF16 baseline into a quantized model.

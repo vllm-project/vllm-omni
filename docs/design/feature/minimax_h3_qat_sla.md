@@ -95,11 +95,14 @@ The supplied C7 recipe uses shared exponent
 `clamp(ceil(log2(clamp(amax, min=1.17e-38)/7)), -127, 127)` per 32 K elements,
 private exponent clamped below at zero, and half-away-from-zero rounding of
 the twice-scaled significand. Elements clamp to `[-6, 6]` before rescaling.
-It accepts BF16/FP32 and rejects FP16 epsilon underflow. Row chunking preserves
-group boundaries. The producer confirmed exponent bounds -127/127, BF16 without an outer FP32
-cast, and application to both weights and activations. Exact exclusions and
-checkpoint numerical behavior remain to be validated.
-The default remains `e2m1_rne`, and no metadata silently opts into C7.
+The QDQ reference accepts BF16/FP32 and rejects FP16 epsilon underflow.
+Row chunking preserves group boundaries. The recipe uses exponent bounds
+-127/127 and applies to both weights and activations without an outer
+BF16-to-FP32 cast. Exact exclusions and checkpoint numerical behavior remain
+to be validated.
+Within `mxfp4_fake`, the default remains `e2m1_rne`; training-only metadata
+does not select a recipe. Native `mxfp4` can also be selected from its runtime
+checkpoint contract, which must declare the matching `mxfp4_recipe`.
 
 Stage-two SLA can change backbone weights as well as `proj_l`. There is no
 general rule for combining two independently fine-tuned full backbones.
@@ -152,19 +155,23 @@ checkpoint shards and index. Missing projections fail unless explicit
 `sla.zero_init=true` is used for a synthetic chain test.
 
 H3 main attention uses `SLA_ATTN`, while the text refiner uses dense attention.
-The initial combination uses BF16 attention inputs and outputs, one packed
-request, `ring=1`, and the existing pure-Ulysses dispatcher. The configured
-`topk=0.05` is a block-selection policy, not a measured end-to-end sparsity or
-speedup. W4A4 linear execution does not establish attention F4 execution.
-F4 requires a compatible attention implementation and separate numerical
-validation; it is not enabled by changing a linear quantization flag.
+The attention boundary uses BF16 inputs and outputs, one packed request,
+`ring=1`, and the existing pure-Ulysses dispatcher. To compose W4A4 with FP8
+SLA, select `sla.precision="fp8"` in the backend from PR #11089. Its sparse
+branch uses block-scaled E4M3 FP8 Q/K/V; the learned linear correction remains
+BF16. Linear quantization does not select attention precision or supply the
+SLA backend. The configured `topk=0.05` is a block-selection policy, not a
+measured end-to-end sparsity or speedup.
 
 ## Validation
 
 CPU regression tests cover QKV weight/scale alignment, FFN gate/up scale
 shards, unchanged input Smooth ordering, required tensors, storage-policy
-resolution, method mismatches and rejected artifact combinations. The existing
-SLA tests cover projection loading, zero defaults and dispatch.
+resolution, method mismatches and rejected artifact combinations. They also
+cover disk-detected C7, startup and file/tensor LoRA admission on either DiT,
+rejected updates preserving the active merged adapter, explicit component
+disablement and MXFP4 recipe preservation through Wan's shared resolver.
+The existing SLA tests cover projection loading, zero defaults and dispatch.
 
 The A5 integration test constructs real H3 QKV/output parallel linears,
 loads native weights and scales, and records FP4 kernel dtype arguments. It
@@ -179,19 +186,43 @@ H3 checkpoint loading and MindIE-SD SLA. CPU reference tests use an independent
 scalar codebook oracle and a hand-calculated GEMM with nonrepresentable inputs
 to prove that both weight and activation quantization affect the result.
 
-With project test dependencies installed, run CPU coverage without weights:
+With project test dependencies and vLLM installed, run the weight-free CPU
+regression below. It explicitly selects vLLM's CPU platform and uses only
+repository tests, without supplemental model fixtures:
 
 ```bash
-python -m pytest -q tests/diffusion/models/minimax_h3/test_minimax_h3_qat.py \
-  tests/diffusion/models/minimax_h3/test_minimax_h3_contract.py \
-  tests/diffusion/quantization/test_mxfp4_fake.py \
-  -m 'core_model and cpu' --run-level core_model
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 VLLM_PLUGINS='' python - <<'PY'
+import pytest
+import vllm.platforms as platforms
+from vllm.platforms.cpu import CpuPlatform
+
+platforms.current_platform = CpuPlatform()
+raise SystemExit(pytest.main([
+    "-p", "pytest_mock", "-q",
+    "tests/diffusion/quantization/test_mxfp4_config.py",
+    "tests/diffusion/quantization/test_mxfp4_fake.py",
+    "tests/diffusion/quantization/test_mxfp4_c7_packed.py",
+    "tests/diffusion/quantization/test_component_routing.py",
+    "tests/diffusion/models/minimax_h3/test_minimax_h3_qat.py",
+    "tests/diffusion/models/minimax_h3/test_minimax_h3_quantization.py",
+    "tests/diffusion/models/minimax_h3/test_minimax_h3_contract.py::test_pipeline_loads_task_selected_components_with_encoder_ownership",
+    "tests/diffusion/models/minimax_h3/test_file_backed_offload.py",
+    "tests/diffusion/models/wan2_2/test_create_transformer_quant.py",
+    "tests/diffusion/lora/test_lora_manager.py",
+    "tests/diffusion/lora/test_merged_manager.py",
+    "tests/diffusion/lora/test_merged_capability.py",
+    "-m", "core_model and cpu",
+    "--run-level", "core_model",
+]))
+PY
 ```
 
 On an idle Ascend A5 device with compatible torch-npu and MindIE-SD, run:
 
 ```bash
-python -m pytest -q tests/diffusion/models/minimax_h3/test_minimax_h3_qat_npu.py \
+python -m pytest -q \
+  tests/diffusion/quantization/test_mxfp4_c7_npu.py \
+  tests/diffusion/models/minimax_h3/test_minimax_h3_qat_npu.py \
   -m 'core_model and npu and A5 and cards_1' --run-level core_model
 ```
 
@@ -199,15 +230,18 @@ CPU tests are collected by the existing ready CPU sweep. The current NPU
 Buildkite configuration has no A5 worker pool; this A5 test is run manually
 until such a pool is available.
 
-On Ascend A5, run the real SLA tests first, then HCCL AllReduce/AllToAll and a
-complete four-card zero-projection T2VA request. Record the actual SLA call,
-HTTP response and decoded video/audio. Synthetic projection tests do not
-establish generation quality.
+For SLA composition on Ascend A5, run the real SLA tests and
+HCCL AllReduce/AllToAll checks, then a complete FL2VA request with fixed
+conditioning frames, prompt, seed and sampling configuration. Record the
+actual SLA call, topology, HTTP response and decoded video/audio. Zero
+projections may validate the chain only; quality evaluation requires the
+intended trained weights.
 
 With delivered QAT and SLA weights, compare BF16 four-step, QAT four-step,
 SLA four-step and their combination using the same request and seed. Report
-quality, memory and latency separately. Actual artifact compatibility and
-attention F4 remain unverified until those artifacts and operators are used.
+quality, memory and latency separately. Delivered-checkpoint compatibility,
+FP8 SLA composition and end-to-end speedup need matching device-run evidence;
+CPU configuration tests do not establish these results.
 
 ## Source and tests
 
