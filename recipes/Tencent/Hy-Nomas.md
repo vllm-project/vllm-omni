@@ -284,6 +284,9 @@ when sending protocol messages directly. A camera event uses
 `camera_trajectory` disables camera control. Composite prompt/camera updates
 are validated together. Chunk metadata acknowledges applied and coalesced event IDs.
 
+The [shared Gradio demo](../../examples/online_serving/streaming_video_generation/README.md#hy-nomas-camera-controls)
+also sends these camera events from arrow keys and on-screen directional buttons.
+
 PixelUMM emits stable frames and retains an overlapping tail between chunks.
 Short chunks may emit no frames. Completion flushes the tail; cancellation or
 disconnect releases the session and discards the withheld tail.
