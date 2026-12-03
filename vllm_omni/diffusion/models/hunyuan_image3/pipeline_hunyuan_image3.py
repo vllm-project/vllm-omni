@@ -439,7 +439,7 @@ class HunyuanImage3Pipeline(
                 fall_back_to_pt=True,
             )
         ]
-        quant_config = current_omni_platform.prepare_model_quant_config(od_config.quantization_config)
+        quant_config = od_config.quantization_config
         # MoE routers run in FP32 on both AR and DiT stages, matching the
         # official Hunyuan code (``HunyuanTopKGate.wg`` uses
         # ``dtype=torch.float32``). This also keeps the router representation

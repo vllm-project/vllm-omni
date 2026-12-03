@@ -27,34 +27,20 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 def test_stage_expert_selection(monkeypatch, stage, spec, method):
     from vllm.config.quantization import QuantizationConfigArgs
     from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
-    from vllm_ascend.ops.fused_moe import routed_experts
 
     from vllm_omni.platforms.npu.platform import NPUOmniPlatform
-    from vllm_omni.platforms.npu.quant import online_moe
 
     args = QuantizationConfigArgs(**spec)
     stage_config = None if stage == "ar" else OnlineQuantizationConfig(args)
     model = SimpleNamespace(quantization_config=args, hf_config=None)
-    monkeypatch.setattr(online_moe, "get_current_vllm_config", lambda: SimpleNamespace(model_config=model))
+    monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: SimpleNamespace(model_config=model))
     config = NPUOmniPlatform.prepare_model_quant_config(stage_config, model_config=model)
-    experts = Mock(spec=online_moe.RoutedExperts, moe_config=Mock())
-
-    with (
-        patch.object(online_moe, "AscendOnlineMoEMethod") as quantized,
-        patch.object(routed_experts, "AscendUnquantizedFusedMoEMethod") as unquantized,
-    ):
-        selected = config.get_quant_method(experts, "model.experts")
-        if method is None:
-            assert selected is unquantized.return_value
-            unquantized.assert_called_once_with(experts.moe_config)
-        else:
-            assert selected is quantized.return_value
-            quantized.assert_called_once_with(method, experts.moe_config)
-        assert ("model.experts" in config.quantized_layers) == (method is not None)
-    linear = Mock()
-    with patch.object(OnlineQuantizationConfig, "get_quant_method") as upstream:
-        assert config.get_quant_method(linear, "model.proj") is upstream.return_value
-        upstream.assert_called_once_with(linear, "model.proj")
+    assert type(config) is OnlineQuantizationConfig
+    if stage_config is not None:
+        assert config is stage_config
+    selected = NPUOmniPlatform.resolve_expert_quant_config(config, "model.experts")
+    assert (selected.get_name() if selected is not None else None) == method
+    assert ("model.experts" in config.quantized_layers) == (method is not None)
 
 
 @hardware_test(res={"npu": "A5"})
@@ -90,7 +76,6 @@ def test_online_expert_load(mode, weight_spec, monkeypatch):
 
     from vllm_omni.platforms.npu.layers.moe.online_moe import AscendOnlineMoEMethod
     from vllm_omni.platforms.npu.platform import NPUOmniPlatform
-    from vllm_omni.platforms.npu.quant import online_moe
 
     supported = (AscendDeviceType.A2, AscendDeviceType.A3) if mode == "int8" else (AscendDeviceType.A5,)
     if get_ascend_device_type() not in supported:
@@ -113,9 +98,9 @@ def test_online_expert_load(mode, weight_spec, monkeypatch):
         use_v2_model_runner=False,
         parallel_config=SimpleNamespace(enable_eplb=False),
     )
-    monkeypatch.setattr(online_moe, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: runtime)
     prefix = "model.experts"
-    config = NPUOmniPlatform.prepare_model_quant_config(OnlineQuantizationConfig(args))
+    config = NPUOmniPlatform.resolve_expert_quant_config(OnlineQuantizationConfig(args), prefix)
     experts = Mock(spec=RoutedExperts, moe_config=SimpleNamespace(has_bias=False, w13_num_shards=2))
     layer = torch.nn.Module()
     ascend_config = SimpleNamespace(
