@@ -297,7 +297,7 @@ def test_mirror_hardwares_a2b3_npu_4_expands_agents_image_and_plugins() -> None:
     assert step["commands"] == ["pytest -sv tests/example"]
 
 
-def test_all_cuda_mirror_hardwares_restore_hf_token_at_runtime() -> None:
+def test_cuda_mirror_hardwares_scope_hf_tokens() -> None:
     for name in (
         "l4_1",
         "l4_2",
@@ -1078,3 +1078,23 @@ def test_lingbot_recording_commands_preserve_independent_checks_and_failure_stat
             assert "each test will validate its required inputs" in result.stdout
     else:
         assert len(calls) == 1
+
+
+@pytest.mark.parametrize("cards", [1, 2, 3, 4])
+@pytest.mark.parametrize("chip", ["h100", "l4"])
+def test_isolated_cuda_jobs_use_scoped_hf_token(chip: str, cards: int) -> None:
+    step = _expand_mirror_hardwares({"mirror_hardwares": f"{chip}_{cards}", "commands": ["pytest tests/example"]})
+    assert step is not None
+    pod = step["plugins"][0]["kubernetes"]["podSpec"]
+    assert pod["serviceAccountName"] == f"{chip}-job"
+    assert pod["automountServiceAccountToken"] is False
+    assert pod["hostNetwork"] is False
+    assert pod["nodeSelector"] == {"vllm.ai/ci-pool": f"{chip}-isolated"}
+    assert all("emptyDir" in volume for volume in pod["volumes"])
+    command = pod["containers"][0]
+    assert command["resources"]["limits"]["nvidia.com/gpu"] == cards
+    assert command["securityContext"]["allowPrivilegeEscalation"] is False
+    assert command["securityContext"]["capabilities"]["drop"] == ["ALL"]
+    assert [item for item in command["env"] if "secretKeyRef" in item.get("valueFrom", {})] == [
+        {"name": "VLLM_CI_HF_TOKEN", "valueFrom": {"secretKeyRef": {"name": "hf-readonly-token", "key": "token"}}}
+    ]
