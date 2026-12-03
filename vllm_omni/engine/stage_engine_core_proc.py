@@ -182,6 +182,26 @@ class StageEngineCoreProc(EngineCoreProc):
         _bind_first_audio_sink(self.model_executor, self.output_queue, self.scheduler)
         if _bind_native_data_plane_ready_sink(self.model_executor, self.scheduler, self.input_queue):
             logger.info("Bound native MRv2 connector readiness directly to the scheduler inbox.")
+        elif (
+            getattr(config, "async_chunk", False)
+            and getattr(config, "worker_type", None) != "ar"
+            and getattr(config, "supports_native_mrv2_data_plane", False)
+        ):
+            # Without the sink, delivered chunks stay in the worker's recv
+            # cache: nothing becomes schedulable, execute_model never runs,
+            # and the stage deadlocks until the connector-input timeout.
+            # The in-process sink requires the TP1/PP1 in-process executor;
+            # an explicit pipeline-wide ``distributed_executor_backend: mp``
+            # forces this stage onto the multiproc executor and hits exactly
+            # that deadlock. Let the backend auto-select instead.
+            logger.warning(
+                "Stage %s uses the native MRv2 data plane with async chunks but its "
+                "readiness sink could not bind (executor is not the in-process "
+                "TP1/PP1 executor). Inter-stage chunks will never reach the "
+                "scheduler. Remove an explicit distributed_executor_backend=mp "
+                "so this stage can use the in-process executor.",
+                getattr(config, "stage_id", "?"),
+            )
 
     def add_request(self, request: Any, request_wave: int = 0) -> None:
         """Validate native input before admitting the request to the scheduler."""
