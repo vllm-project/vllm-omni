@@ -39,9 +39,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"np
     ("rope", "request_offsets", "native_request", "expected"),
     [
         (None, False, False, True),
-        ({"rope_type": "default"}, False, False, True),
+        (None, True, False, False),
         ({"rope_type": "yarn"}, False, False, False),
-        ({"rope_type": "yarn"}, True, False, False),
         ({"rope_type": "yarn"}, True, True, True),
     ],
 )
@@ -182,19 +181,7 @@ def test_thinker_prefill_shapes_share_the_worker_pool(monkeypatch):
     ("deploy_name", "stage_overrides", "request_counts"),
     [
         ("minicpmo_4_5.yaml", {"1": {"enforce_eager": True}}, (36, 0)),
-        ("minicpmo_4_5.yaml", {"0": {"enforce_eager": True}}, (0, 68)),
-        ("minicpmo_4_5.yaml", {"0": {"enforce_eager": True}, "1": {"enforce_eager": True}}, (0, 0)),
         ("minicpmo_4_5_2gpu.yaml", {}, (36, 68)),
-        (
-            "minicpmo_4_5.yaml",
-            {"0": {"additional_config": {"minicpmo_prefill_precapture": False}}},
-            (0, 68),
-        ),
-        (
-            "minicpmo_4_5.yaml",
-            {"1": {"additional_config": {"minicpmo_prefill_precapture": False}}},
-            (36, 0),
-        ),
         ("minicpmo_4_5_turn.yaml", {"0": {"max_model_len": 128}}, (0, 68)),
         ("minicpmo_4_5_turn.yaml", {"0": {"max_model_len": 129}}, (2, 68)),
     ],

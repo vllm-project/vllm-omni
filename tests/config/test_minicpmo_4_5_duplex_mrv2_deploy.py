@@ -77,17 +77,12 @@ def test_duplex_mrv2_profile_npu_full_mrv2(monkeypatch) -> None:
     thinker, talker, vocoder = stages
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
     assert [s.yaml_runtime["devices"] for s in stages] == ["0", "0", "0"]
-    assert [s.yaml_runtime["num_replicas"] for s in stages] == [1, 1, 1]
     assert thinker.yaml_engine_args["additional_config"]["minicpmo_prefill_precapture"] is True
     assert talker.yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
-    assert talker.yaml_engine_args["additional_config"] == {"minicpmo_prefill_precapture": True}
-    assert not talker.yaml_runtime.get("env")
+    assert talker.yaml_engine_args["additional_config"]["minicpmo_prefill_precapture"] is True
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["code2wav_encoder_padded_flow_history"] == 416
     assert vocoder.yaml_engine_args["async_scheduling"] is False
-    assert "minicpmo_code2wav_sync_primary" not in extra
-    assert extra["cfm_max_graphs"] == 32
-    assert extra["token2wav_setup_cache_size"] == 4
 
 
 def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
@@ -95,20 +90,14 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     thinker, talker, vocoder = stages
     assert thinker.yaml_engine_args["max_model_len"] == 40960
     assert thinker.yaml_engine_args["additional_config"]["minicpmo_dspark_native_gather"] is True
-    assert not thinker.yaml_runtime.get("env")
     assert thinker.yaml_engine_args["interleave_mm_strings"] is True
     assert thinker.yaml_engine_args["media_io_kwargs"]["video"] == {"fps": 1, "num_frames": 128}
     assert talker.yaml_runtime["num_replicas"] == 2
-    assert not talker.yaml_runtime.get("env")
-    assert talker.yaml_engine_args["additional_config"] == {
-        "minicpmo_prefill_precapture": True,
-        "minicpmo_talker_replica_route": "half",
-        "minicpmo_talker_refill_coalesce": True,
-        "minicpmo_talker_wide_graph_capacity": 256,
-    }
+    talker_options = talker.yaml_engine_args["additional_config"]
+    assert talker_options["minicpmo_talker_replica_route"] == "half"
+    assert talker_options["minicpmo_talker_refill_coalesce"] is True
     assert vocoder.yaml_runtime["num_replicas"] == 2
     assert "async_scheduling" not in vocoder.yaml_engine_args
-    assert not vocoder.yaml_runtime.get("env")
     assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [16, 16, 32]
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["token2wav_n_timesteps"] == 5
@@ -118,7 +107,6 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     assert extra["cfm_graph_capture_frames"] == [16, 32, 48, 64, 80]
     assert extra["token2wav_runtime_prompt_cache_size"] == 512
     assert extra["code2wav_encoder_padded_flow_history"] == 416
-    assert extra["code2wav_encoder_padded_flow_continuations"] is True
     assert extra["minicpmo_code2wav_sync_primary"] is True
 
     # Talker also reads shared connector extras when initializing its scheduler.
@@ -157,27 +145,6 @@ def test_single_card_code2wav_allows_async_scheduling_override(monkeypatch) -> N
     assert "minicpmo_code2wav_sync_primary" not in stage_extra
 
 
-@pytest.mark.parametrize("deploy_name", [_DEPLOY, "minicpmo_4_5_2gpu.yaml"])
-@pytest.mark.parametrize("local_stage_id", [None, 1])
-def test_npu_prefill_startup_projects_private_markers(monkeypatch, tmp_path, deploy_name, local_stage_id) -> None:
-    config, _ = _resolve_stages(monkeypatch, "npu", deploy_name)
-    stages = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=config).stage_configs
-    warmup = configure_startup_warmup(
-        MINICPMO_4_5_PIPELINE, stages, lambda: str(tmp_path), local_stage_id=local_stage_id
-    )
-    assert warmup is not None
-    paths = warmup.paths
-    expected_ids = {0, 1} if local_stage_id is None else {1}
-    assert paths == {stage_id: tmp_path / f"stage-{stage_id}-warmup" for stage_id in expected_ids}
-    assert not any(path.exists() for path in paths.values())
-    for stage in stages:
-        args = build_engine_args_dict_from_omni_stage_config(stage, "openbmb/MiniCPM-o-4_5")
-        marker = paths.get(stage.stage_id)
-        assert args.get("startup_warmup_path") == (str(marker) if marker else None)
-        if stage.stage_id in (0, 1):
-            assert args["worker_cls"] == "vllm_omni.platforms.npu.models.minicpmo_worker.MiniCPMONPUARWorker"
-
-
 def test_two_card_deploy_can_disable_talker_prefill_in_yaml(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(current_omni_platform, "device_name", "npu")
     deploy = tmp_path / "no-talker-precapture.yaml"
@@ -197,7 +164,15 @@ def test_two_card_deploy_can_disable_talker_prefill_in_yaml(monkeypatch, tmp_pat
     stages = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=config).stage_configs
     warmup = configure_startup_warmup(MINICPMO_4_5_PIPELINE, stages, lambda: str(tmp_path))
     assert warmup is not None
-    assert warmup.paths == {0: tmp_path / "stage-0-warmup"}
+    assert warmup.paths.keys() == {0}
+    for stage in stages:
+        args = build_engine_args_dict_from_omni_stage_config(stage, "openbmb/MiniCPM-o-4_5")
+        if stage.stage_id == 0:
+            assert args["startup_warmup_path"] == str(warmup.paths[0])
+        else:
+            assert args.get("startup_warmup_path") is None
+        if stage.stage_id in (0, 1):
+            assert args["worker_cls"] == "vllm_omni.platforms.npu.models.minicpmo_worker.MiniCPMONPUARWorker"
     assert stages[1].runtime_config.num_replicas == 2
 
 

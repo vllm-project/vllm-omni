@@ -654,7 +654,6 @@ def test_build_multi_api_stage_runtime_rejects_sleep_enabled_in_stage_config(
 def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(mocker: MockerFixture) -> None:
     from vllm_omni.entrypoints.cli import serve as serve_module
 
-    mocker.patch.object(platforms, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
     args = TrackingNamespace(
         argparse.Namespace(api_server_count=2, shutdown_timeout=1, deploy_config="minicpmo_4_5_2gpu.yaml"),
         frozenset({"api_server_count", "shutdown_timeout", "deploy_config"}),

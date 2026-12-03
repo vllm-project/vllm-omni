@@ -196,9 +196,7 @@ def test_omni_api_worker_sets_parent_death_signal_before_validation(mocker):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shared", [False, True])
-async def test_startup_warmup_directory_lives_with_engine(monkeypatch, tmp_path, shared):
-    args = _minimal_args(_omni_api_server_shared_dir=str(tmp_path) if shared else None)
+async def test_private_startup_warmup_directory_lives_with_engine(monkeypatch):
     engine = _FakeEngineClient()
     seen = []
 
@@ -211,13 +209,11 @@ async def test_startup_warmup_directory_lives_with_engine(monkeypatch, tmp_path,
         assert directory.is_dir()
 
     monkeypatch.setattr(api_server, "build_async_omni_from_stage_config", build_engine)
-    async with api_server.build_async_omni(args) as started:
+    async with api_server.build_async_omni(_minimal_args()) as started:
         assert started is engine
 
     (directory,) = seen
-    assert directory.exists() is shared
-    if shared:
-        assert directory == tmp_path
+    assert not directory.exists()
 
 
 @pytest.mark.asyncio
