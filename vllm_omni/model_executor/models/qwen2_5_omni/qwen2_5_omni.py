@@ -784,9 +784,7 @@ class Qwen2_5OmniForConditionalGeneration(
         if not isinstance(output_token_ids, (list, torch.Tensor)) or len(output_token_ids) == 0:
             return (
                 input_ids[:0] if input_ids is not None else torch.empty(0, dtype=torch.long),
-                input_embeds[:0]
-                if input_embeds is not None
-                else torch.empty(0, self.talker.config.hidden_size),
+                input_embeds[:0] if input_embeds is not None else torch.empty(0, self.talker.config.hidden_size),
                 {
                     "request_error": (
                         "Thinker produced no output token with a captured "
