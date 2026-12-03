@@ -11,6 +11,7 @@ block has to stay off limits.
 import importlib.util
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -128,6 +129,32 @@ def _repo_with_generator(tmp_path):
         tmp_path / "examples/model_display_names.yml",
     )
     return run
+
+
+def test_a_temp_directory_behind_a_symlink_still_regenerates(tmp_path, monkeypatch):
+    """macOS keeps its temp directory under /var, a symlink to /private/var.
+
+    The generator resolves the link targets it rewrites and then calls relative_to()
+    on the snapshot root. An unresolved root made that raise, so the hook failed on
+    every commit that regenerated a page.
+    """
+    run = _repo_with_generator(tmp_path)
+    example = tmp_path / "examples/offline_inference/text_to_image/README.md"
+    example.parent.mkdir(parents=True)
+    example.write_text("# Text to image\n\n[relative](other.md)\n", encoding="utf-8")
+    run("add", "-A")
+
+    real = tmp_path / "real-temp"
+    real.mkdir()
+    link = tmp_path / "linked-temp"
+    try:
+        link.symlink_to(real, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not available here")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(tempfile, "tempdir", str(link))
+    assert sync.main() == 0
 
 
 def test_removing_an_example_updates_the_generated_navigation(tmp_path, monkeypatch):
