@@ -1544,6 +1544,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             perf_stats = self.perf_metrics.get_step_perf_stats_per_gpu(scheduler_output)
 
         outputs: dict[int, list[EngineCoreOutput]] = defaultdict(list)
+        # Updates dropped on arrival precede outputs of any later update.
+        self._emit_dropped_streaming_update_outputs(outputs)
         spec_decoding_stats: SpecDecodingStats | None = None
 
         failed_kv_load_req_ids: set[str] = set()
@@ -2239,6 +2241,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             outputs,
         )
         self._emit_streaming_context_overflow_outputs(outputs)
+        # Updates dropped at turn end follow the turn's final output.
+        self._emit_dropped_streaming_update_outputs(outputs)
         if self.chunk_transfer_adapter is not None:
             for request in failed_requests:
                 self.chunk_transfer_adapter.cleanup_receiver(request.request_id)
@@ -2323,7 +2327,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         truthy result and parks it (``WAITING_FOR_STREAMING_REQ``) otherwise.
         Every replacement path here ends with the session re-entering
         admission, so it reports True; an overflow reports False and is
-        drained by ``_handle_stopped_request``'s overflow guard.
+        finished by ``_handle_stopped_request``'s overflow guard. An update
+        upstream's own ``max_model_len`` guard drops also reports False, but
+        leaves the session alive (``dropped_streaming_updates``).
         """
         req_id = session.request_id
         set_request_perf_chunk(session, perf_chunk_from_buffer(getattr(update, "model_intermediate_buffer", None)))
@@ -2578,6 +2584,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if overflowed is None:
             overflowed = self._overflowed_streaming_requests = set()
         overflowed.add(session.request_id)
+        # The upstream drain tries subsequent entries after a rejected update.
+        # An Omni context overflow ends the session, discarding pending turns.
+        if session.streaming_queue is not None:
+            session.streaming_queue.clear()
 
     def _minicpmo45_terminal_rows_enabled(self) -> bool:
         """Ordinary-turn MiniCPM-o Thinker on MRv2 with a full-payload handoff."""
@@ -2756,27 +2766,23 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             terminal.row_emitted = True
 
     def _handle_stopped_request(self, request: Request) -> bool:
-        """Keep terminal sessions out of the admission queue after overflow.
-
-        Upstream can report a finished update as resumed."""
+        """Keep terminal sessions out of admission after context overflow."""
+        overflow = getattr(self, "_streaming_context_overflow", None)
+        if overflow and request.request_id in overflow:
+            self._finish_overflowed_streaming_session(request)
+            return True
         if self._resume_native_chunk_receiver(request):
             return False
         finished = super()._handle_stopped_request(request)
-        if finished:
-            return True
         overflow = getattr(self, "_streaming_context_overflow", None)
         if overflow and request.request_id in overflow:
-            # Whether the overflow was recorded by this call's queued update or
-            # earlier makes no difference: a session in the overflow map is
-            # terminal. Baseline upstream enqueued before returning; this pin
-            # does not, but a prior admission must still be taken back out.
             self._finish_overflowed_streaming_session(request)
             return True
-        # Baseline ``Scheduler._handle_stopped_request`` enqueued here. The pin
-        # moved that enqueue into ``update_from_output``, which omni replaces.
-        # Direct callers still need the request in a waiting queue.
-        self._enqueue_waiting_request(request)
-        return False
+        if not finished:
+            # This path admits resumed sessions because Omni overrides the
+            # upstream update_from_output path that normally does so.
+            self._enqueue_waiting_request(request)
+        return finished
 
     def _finish_overflowed_streaming_session(self, request: Request) -> None:
         """Take a terminal session back out of admission.
@@ -2814,6 +2820,36 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 )
             )
         overflow.clear()
+
+    def _emit_dropped_streaming_update_outputs(self, outputs: dict[int, list[EngineCoreOutput]]) -> None:
+        """End the reply to each update upstream dropped with an empty turn.
+
+        Omni's ``update_from_output`` replaces upstream's, which is the only
+        place ``Scheduler._emit_dropped_streaming_updates`` runs. Left
+        undrained, the list keeps ``has_requests()`` true and the client never
+        gets a reply for the dropped update. vLLM builds without the list have
+        nothing to drain.
+        """
+        dropped = getattr(self, "dropped_streaming_updates", None)
+        if not isinstance(dropped, list) or not dropped:
+            return
+        for request in dropped:
+            if request.is_finished():
+                # Ended by an overflow or abort since; that path emits the
+                # session's terminal output.
+                continue
+            # Not ``_append_request_output``: this empty LENGTH turn must not
+            # be parked as an output awaiting its stage payload.
+            outputs.setdefault(request.client_index, []).append(
+                OmniSchedulerMixin._make_omni_engine_output(
+                    self,
+                    request,
+                    new_token_ids=[],
+                    finish_reason=FinishReason.LENGTH,
+                    is_segment_finished=True,
+                )
+            )
+        dropped.clear()
 
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False

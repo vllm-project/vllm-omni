@@ -82,6 +82,7 @@ def _replace_streaming_session(session: Request) -> None:
     sched.num_sampled_tokens_per_step = 1
     sched.max_model_len = 512
     sched.dropped_streaming_updates = []
+    sched.queued_workload_tally = None
     sched.chunk_transfer_adapter = None
     sched.kv_holding_waiting = set()
     sched.deferred_waiting = set()

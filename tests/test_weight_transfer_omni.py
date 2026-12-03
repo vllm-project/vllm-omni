@@ -364,7 +364,10 @@ def test_custom_pipeline_reload_rebinds_weight_transfer(monkeypatch, has_existin
     if has_existing_engine:
         packed_consumer.close.assert_called_once()
     for value in (1.0, 2.0):
-        worker.init_weight_transfer_engine({"packed": True})
+        # Unpacked: the target vLLM creates the packed consumer in
+        # start_weight_update, which needs the local GPU. This CPU test loads
+        # the weights directly and covers only the rebinding.
+        worker.init_weight_transfer_engine({"packed": False})
         worker.start_weight_update()
         assert worker.weight_transfer_engine.model is replacement
         worker.weight_transfer_engine.model.load_weights([("weight", torch.full((2,), value))])

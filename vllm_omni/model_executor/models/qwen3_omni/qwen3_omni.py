@@ -268,6 +268,7 @@ class Qwen3OmniMoeForConditionalGeneration(
                 config = AutoConfig.from_pretrained(
                     name_or_path,
                     trust_remote_code=bool(vllm_config.model_config.trust_remote_code),
+                    revision=vllm_config.model_config.revision,
                 )
         multimodal_config = vllm_config.model_config.multimodal_config
 

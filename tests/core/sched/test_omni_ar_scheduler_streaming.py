@@ -99,6 +99,7 @@ def _make_scheduler(*, stage_id: int = 0, session_mode: str = "turn") -> OmniARS
     # overflow semantics override max_model_len after _make_scheduler.
     sched.max_model_len = 512
     sched.dropped_streaming_updates = []
+    sched.queued_workload_tally = None
     sched.chunk_transfer_adapter = None
     # vLLM 0.34 Scheduler state reached via the inherited upstream requeue /
     # cleanup paths; __new__ bypasses the __init__ that creates them.
@@ -2042,6 +2043,33 @@ def test_queued_streaming_update_that_overflows_does_not_return_to_admission() -
     sched._free_request.assert_not_called()
 
 
+def test_queued_overflow_discards_later_queued_append() -> None:
+    """Upstream's stop loop tries the next queued update whenever one is not
+    applied. An Omni overflow is terminal, so the append queued behind it must
+    be discarded without changing the finished session."""
+    sched = _make_admission_scheduler(max_model_len=5)
+    session = _make_request()
+    sched.requests[session.request_id] = session
+    session.num_computed_tokens = 3
+    later_append = _make_update([30])  # fits on its own: 3 + 1 + 1 sampled <= 5
+    _make_queued_stop(session, _make_update([10, 20]))
+    session.streaming_queue.append(later_append)
+
+    finished = sched._handle_stopped_request(session)
+
+    assert finished is True
+    assert not session.streaming_queue
+    assert session.prompt_token_ids == [1, 2, 3]
+    assert list(session._all_token_ids) == [1, 2, 3]
+    assert session.status == RequestStatus.FINISHED_ERROR
+    assert session.resumable is False
+    assert len(sched.waiting) == 0
+    assert len(sched.kv_holding_waiting) == 0
+    assert "context_length_exceeded: " in sched._streaming_context_overflow[session.request_id][1]
+    assert sched.dropped_streaming_updates == []
+    sched._free_request.assert_not_called()
+
+
 def test_queued_overflow_releases_carry_snapshot(tmp_path: Path) -> None:
     sched = make_engine_duplex_scheduler(tmp_path, max_model_len=64, sliding_window=64)
     policy = MiniCPMO45SchedulerWindowPolicy()
@@ -2645,13 +2673,16 @@ def test_duplex_session_samples_its_last_frame_at_max_model_len_then_fails_clean
         assert set(sampled_at) == {"short"}
 
 
-def test_duplex_session_without_the_sample_reserve_crashes_on_the_exact_fill(tmp_path, monkeypatch) -> None:
-    """Root cause of ``Sampled token IDs exceed the max model length. Total
-    number of tokens: 3001 > max_model_len: 3000`` on builds before the
-    streaming overflow guard: nothing stopped the append whose prompt fills
-    max_model_len exactly, and the token that frame samples is position 3001.
-    The guard therefore has to reserve the sampled token, not only the prompt
-    (the test above)."""
+def test_duplex_session_without_the_sample_reserve_is_dropped_upstream_on_the_exact_fill(
+    tmp_path, monkeypatch
+) -> None:
+    """Without Omni's overflow guard, the append whose prompt fills
+    max_model_len exactly used to be applied, and the token that frame samples
+    was position 3001 (``Sampled token IDs exceed the max model length. Total
+    number of tokens: 3001 > max_model_len: 3000``). The target vLLM now guards
+    the same sample reserve itself: it drops that update, keeps the session,
+    and Omni's ``update_from_output`` ends the dropped update's reply with an
+    empty length turn."""
     monkeypatch.setattr(OmniARScheduler, "_streaming_update_overflows", lambda *_args, **_kwargs: False)
     sched = make_engine_duplex_scheduler(tmp_path)
     join_duplex_sessions(sched, {"long": DUPLEX_MAX_MODEL_LEN - 10})
@@ -2660,9 +2691,14 @@ def test_duplex_session_without_the_sample_reserve_crashes_on_the_exact_fill(tmp
         append_duplex_frame(sched)
     assert sched.requests["long"].num_prompt_tokens == DUPLEX_MAX_MODEL_LEN - 1
 
-    with pytest.raises(AssertionError, match=r"Total number of tokens: 3001 > max_model_len: 3000"):
-        append_duplex_frame(sched)
-    assert sched.requests["long"].num_prompt_tokens == DUPLEX_MAX_MODEL_LEN
+    _, outputs = append_duplex_frame(sched)
+
+    assert sched.requests["long"].num_prompt_tokens == DUPLEX_MAX_MODEL_LEN - 1
+    assert not getattr(sched, "_streaming_context_overflow", {})
+    assert sched.dropped_streaming_updates == []
+    dropped_reply = outputs["long"]
+    assert dropped_reply.finish_reason == FinishReason.LENGTH
+    assert dropped_reply.new_token_ids == []
 
 
 @pytest.mark.parametrize("native", [True, False])
