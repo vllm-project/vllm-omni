@@ -11,7 +11,7 @@ This module contains the code2wav (token-to-waveform) stage which uses:
 
 import os
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any, Literal, TypedDict, cast, overload
 
 import numpy as np
@@ -500,8 +500,6 @@ class CosyVoice3Code2Wav(nn.Module):
                 if row_feat.device.type != "cuda" or not current_omni_platform.is_cuda():
                     results[index] = self._stream_hift_from_feat(row_feat, cache_state=state, finalize=finalize)
                     continue
-                # One HiFT call shares its window length and absolute noise offset.
-                # Keep streams with a different history or phase layout separate.
                 mel = state.get("mel") if state else None
                 phase = state.get("phase_acc") if state else None
                 window_key = (
@@ -513,35 +511,44 @@ class CosyVoice3Code2Wav(nn.Module):
                 hift_groups.setdefault(window_key, []).append((index, row_feat, state))
 
             for rows in hift_groups.values():
-                if len(rows) == 1:
-                    index, row_feat, state = rows[0]
-                    results[index] = self._stream_hift_from_feat(row_feat, cache_state=state, finalize=finalize)
-                    continue
-                states = [state for _, _, state in rows if state]
-                batched_state: StreamingHiFTState | None = None
-                if states:
-                    batched_state = {"mel_offset": int(states[0].get("mel_offset", 0))}
-                    if "mel" in states[0]:
-                        batched_state["mel"] = torch.cat([state["mel"] for state in states])
-                    phases = [phase for state in states if (phase := state.get("phase_acc")) is not None]
-                    if phases:
-                        batched_state["phase_acc"] = torch.cat(phases)
-                speech, updated = self._stream_hift_from_feat(
-                    torch.cat([mel for _, mel, _ in rows]), cache_state=batched_state, finalize=finalize
-                )
-                for row, (index, _, _) in enumerate(rows):
-                    state = None
-                    if updated is not None:
-                        phase = updated.get("phase_acc")
-                        state = {
-                            "mel": updated["mel"][row : row + 1].clone(),
-                            "mel_offset": updated["mel_offset"],
-                            "phase_acc": phase[row : row + 1].clone() if phase is not None else None,
-                        }
-                    results[index] = speech[row : row + 1], state
+                for index, result in self._decode_hift_group(rows, finalize=finalize):
+                    results[index] = result
 
         assert all(result is not None for result in results), "every streaming item must produce exactly one result"
         return cast(list[tuple[torch.Tensor, StreamingHiFTState | None]], results)
+
+    def _decode_hift_group(
+        self,
+        rows: list[tuple[int, torch.Tensor, StreamingHiFTState | None]],
+        *,
+        finalize: bool,
+    ) -> Iterator[tuple[int, tuple[torch.Tensor, StreamingHiFTState | None]]]:
+        if len(rows) == 1:
+            index, row_feat, state = rows[0]
+            yield index, self._stream_hift_from_feat(row_feat, cache_state=state, finalize=finalize)
+            return
+        states = [state for _, _, state in rows if state]
+        batched_state: StreamingHiFTState | None = None
+        if states:
+            batched_state = {"mel_offset": int(states[0].get("mel_offset", 0))}
+            if "mel" in states[0]:
+                batched_state["mel"] = torch.cat([state["mel"] for state in states])
+            phases = [phase for state in states if (phase := state.get("phase_acc")) is not None]
+            if phases:
+                batched_state["phase_acc"] = torch.cat(phases)
+        speech, updated = self._stream_hift_from_feat(
+            torch.cat([mel for _, mel, _ in rows]), cache_state=batched_state, finalize=finalize
+        )
+        for row, (index, _, _) in enumerate(rows):
+            state = None
+            if updated is not None:
+                phase = updated.get("phase_acc")
+                state = {
+                    "mel": updated["mel"][row : row + 1].clone(),
+                    "mel_offset": updated["mel_offset"],
+                    "phase_acc": phase[row : row + 1].clone() if phase is not None else None,
+                }
+            yield index, (speech[row : row + 1], state)
 
     @torch.inference_mode()
     def forward_streaming(
