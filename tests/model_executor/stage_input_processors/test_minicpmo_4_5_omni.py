@@ -571,6 +571,16 @@ def test_native_duplex_ledger_prefers_latest_repeat_of_the_unit(
         torch.as_tensor(unpack_handoff_tensor(info["hidden_states"]["tts"])),
         latent[current_start + 1 : current_start + 3],
     )
+    if previous_terminator_forwarded and current_terminator_forwarded:
+        boundary = current_start + 2
+        source.outputs[0].multimodal_output["latent"] = [latent[:boundary], latent[boundary:]]
+        chunked = _native_handoff(source)
+        torch.testing.assert_close(
+            torch.as_tensor(unpack_handoff_tensor(chunked["hidden_states"]["tts"])),
+            latent[current_start + 1 : current_start + 3],
+            rtol=0,
+            atol=0,
+        )
 
 
 def test_native_duplex_ledger_rejects_non_contiguous_positions() -> None:
@@ -1320,18 +1330,3 @@ def test_venus_first_speech_after_initial_delegation_starts_fresh(muted_units: i
     assert not following["meta"].get("replace_streaming_prompt", False)
     assert _native_duplex_chunk_budget(following["meta"]) == (26, 26)
     assert context.bridge_states["duplex"]["model_turn_id"] == 0
-
-
-def test_native_hidden_row_ledger_resolves_latest_slice_across_chunks():
-    from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import _native_duplex_forwarded_hidden_rows
-
-    latent = torch.arange(10 * 4, dtype=torch.float32).reshape(10, 4)
-    payload = {
-        "latent_input_ids": torch.tensor([11, 12, 13, 14, 90, 11, 12, 13, 14, 90]),
-        "latent_positions": torch.tensor([50, 51, 52, 53, 54, 7, 8, 9, 10, 11]),
-    }
-    kwargs = {"unit_ids": [11, 12, 13, 14], "slice_start": 1, "slice_end": 4, "request_id": "unit"}
-    single = _native_duplex_forwarded_hidden_rows(payload, latent, **kwargs)
-    chunked = _native_duplex_forwarded_hidden_rows(payload, list(latent.split([3, 4, 3])), **kwargs)
-    torch.testing.assert_close(single, latent[6:9], rtol=0, atol=0)
-    torch.testing.assert_close(chunked, single, rtol=0, atol=0)

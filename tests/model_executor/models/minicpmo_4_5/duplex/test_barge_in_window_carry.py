@@ -1114,6 +1114,35 @@ def _first_input(request: Request, mode: str = "basic") -> dict:
     return duplex
 
 
+def test_evidence_replay_assigns_unique_media_ids_to_settled_units():
+    sched = _scheduler()
+    policy = sched._window_policy
+    old = _new_request(_stage0_id("evidence", 0))
+    _first_input(old, "evidence")
+    policy.prepare_admission(old, 4096)
+    _start(sched, old)
+    policy.observe_progress(old)
+    _finish(sched, [old.request_id])
+
+    new = _new_request(_stage0_id("evidence", 1))
+    first = _first_input(new, "evidence")
+    first["runtime_config"]["duplex_window_config"]["evidence_query_retrieval"] = True
+    policy.prepare_admission(new, 4096)
+    _start(sched, new)
+    assert len(new._minicpmo45_window_units) == 1
+
+    for seq in (2, 3):
+        update = _second_append("evidence")
+        duplex = update.model_intermediate_buffer["duplex"]
+        duplex["seq"] = seq
+        duplex["runtime_config"]["duplex_window_config"].update(
+            evidence_query_retrieval=True, evidence_history_tokens=40
+        )
+        new.num_computed_tokens = new.num_tokens
+        sched._update_request_as_session(new, update)
+        assert [unit["append_seq"] for unit in new._minicpmo45_window_units] == list(range(1, seq + 1))
+
+
 @pytest.mark.parametrize("mode", ["basic", "context", "off"])
 @pytest.mark.parametrize("parked", [True, False])
 def test_first_admission_replays_only_the_accepted_open_input(mode, parked):

@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """MiniCPM-o 4.5 Thinker-to-Talker and Talker-to-Code2Wav bridges."""
 
-import os
-import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -214,10 +212,7 @@ def _codec_config(transfer_manager: Any, *, first_duplex_chunk: bool = False) ->
                 f"MiniCPM-o initial_codec_chunk_frames must be between "
                 f"{_MINICPMO45_MIN_STREAM_BODY_FRAMES} and {chunk_frames}"
             )
-        # The isolated benchmark alternates both configurations on one server.
-        flag = os.environ.get("OMNI_BENCH_EARLY_CODEC_FLAG")
-        if not flag or os.path.isfile(flag):
-            chunk_frames = initial_frames
+        chunk_frames = initial_frames
     return chunk_frames, left_context_frames
 
 
@@ -530,19 +525,6 @@ def tts2code2wav_async_chunk(
         record["cache_epoch"] = int(record["cache_epoch"]) + 1
         record["chunk_seq"] = 0
         _drop_codec_state(transfer_manager, request_id)
-    if os.environ.get("OMNI_BENCH_EARLY_CODEC_FLAG") and native_duplex and new_token_count:
-        print(
-            "PHASE_PROBE",
-            time.monotonic_ns(),
-            "codec_emit",
-            request_id,
-            "1",
-            codec_start,
-            new_token_count,
-            int(last_chunk),
-            ",".join(map(str, new_codes)),
-            flush=True,
-        )
     return payload
 
 

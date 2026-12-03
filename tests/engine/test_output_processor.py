@@ -1748,12 +1748,7 @@ def test_native_finished_stats_preserve_watermark_status(watermarked, skipped, s
     assert stats.num_not_watermarked_reqs == int(not watermarked and not skipped)
 
 
-@pytest.mark.parametrize("lazy_duplex_latent", [False, True])
-def test_native_duplex_defers_latent_rows_until_segment_finish(tmp_path, monkeypatch, lazy_duplex_latent):
-    if lazy_duplex_latent:
-        switch = tmp_path / "lazy"
-        switch.touch()
-        monkeypatch.setenv("OMNI_BENCH_LAZY_LATENT_FLAG", str(switch))
+def test_native_duplex_defers_latent_rows_until_segment_finish():
     state = _make_state(RequestOutputKind.CUMULATIVE)
     state.streaming_input = True
     chunks = [torch.tensor([[1.0, 2.0]]), torch.tensor([[3.0, 4.0]])]
@@ -1775,13 +1770,10 @@ def test_native_duplex_defers_latent_rows_until_segment_finish(tmp_path, monkeyp
 
     terminal = state.make_request_output([], None, FinishReason.STOP, None)
     complete = terminal.outputs[0].multimodal_output
-    if lazy_duplex_latent:
-        exposed = complete["latent"]
-        assert isinstance(exposed, list)
-        assert torch.equal(torch.cat(exposed), torch.cat(chunks))
-        state.add_multimodal_tensor({"latent": torch.zeros_like(chunks[0])}, LATENT)
-        assert len(exposed) == 2
-    else:
-        assert torch.equal(complete["latent"], torch.cat(chunks))
+    exposed = complete["latent"]
+    assert isinstance(exposed, list)
+    assert torch.equal(torch.cat(exposed), torch.cat(chunks))
+    state.add_multimodal_tensor({"latent": torch.zeros_like(chunks[0])}, LATENT)
+    assert len(exposed) == 2
     assert torch.equal(complete["latent_input_ids"], torch.tensor([[10], [11]]))
     assert torch.equal(complete["latent_positions"], torch.tensor([[100], [101]]))

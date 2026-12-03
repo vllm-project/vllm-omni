@@ -334,15 +334,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         talker = getattr(self, "talker", None)
         return getattr(talker, "tts_model", None) if talker is not None else None
 
-    def warmup_duplex_kv_relocation(self, runner: Any) -> None:
-        if self.model_stage != "llm" or not callable(getattr(self, "preprocess_batch_mrv2", None)):
-            return
-        from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import (
-            MiniCPMO45DuplexWorkerHelper,
-        )
-
-        MiniCPMO45DuplexWorkerHelper.warmup_local_prefill_relocation(runner)
-
     def apply_duplex_kv_reanchor(self, runner: Any, scheduler_output: Any = None) -> None:
         """Apply in-place Stage-0 KV reanchor and rotation on worker before model forward."""
         from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import (

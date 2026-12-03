@@ -109,6 +109,18 @@ class VoiceHistory:
             unit["voice_history"] = replace(entry, media=media)
             self.media_end_ms = max(self.media_end_ms, media.end_ms)
 
+    def advance_index(self, archive: dict, units: list[dict], prefetch_tokens: int) -> None:
+        advance = getattr(self.provider, "advance_index", None)
+        if not callable(advance):
+            return
+        prefix = []
+        for unit in units:
+            if prefetch_tokens <= 0:
+                break
+            prefetch_tokens -= unit["length"]
+            prefix.append(unit)
+        advance(self._available(archive), prefix)
+
     def _reset_turn(self) -> None:
         if self.preview is not None:
             self.preview.cancel()
@@ -203,14 +215,11 @@ class VoiceHistory:
     def prepare(self, archive: dict) -> None:
         """Speculate on an immutable speech prefix without delaying appends."""
         stream = getattr(self.provider, "start_query", None)
-        online = callable(stream)
-        prepare = getattr(self.provider, "prepare", None)
         samples = self.turn_bytes // 4
-        interval = self.turn_rate if online else 4 * self.turn_rate
         if (
-            (not online and not callable(prepare))
+            not callable(stream)
             or not self.turn_rate
-            or samples - self.preview_samples < interval
+            or samples - self.preview_samples < self.turn_rate
             or (self.preview is not None and not self.preview.done())
         ):
             return
@@ -218,12 +227,10 @@ class VoiceHistory:
         if not candidates or not _PREVIEW_SLOT.acquire(blocking=False):
             return
         try:
-            if online:
-                if self.online_query is None:
-                    self.online_query = stream()
-                prepare = self.online_query.prepare
+            if self.online_query is None:
+                self.online_query = stream()
             prefix = VoiceQuery(self.turn_rate, b"".join(self.turn))
-            preview = _PREVIEW.submit(prepare, prefix, candidates)
+            preview = _PREVIEW.submit(self.online_query.prepare, prefix, candidates)
         except RuntimeError:
             _PREVIEW_SLOT.release()
             logger.exception("Could not schedule MiniCPM-o duplex voice preview")
@@ -256,18 +263,8 @@ class VoiceHistory:
             try:
                 query = VoiceQuery(self.turn_rate, b"".join(self.turn))
                 rank_started = perf_counter()
-                stream = getattr(self.provider, "start_query", None)
-                if self.online_query is None and callable(stream):
-                    self.online_query = stream()
-                confirm = getattr(self.online_query or self.provider, "confirm", None)
-                prepared = (
-                    self.preview.result()
-                    if self.preview is not None
-                    and self.preview.done()
-                    and not self.preview.cancelled()
-                    and self.preview.exception() is None
-                    else None
-                )
+                if callable(settle := getattr(self.provider, "settle_index", None)):
+                    candidates = settle(candidates, duplex.get("session_id"))
                 frontend = payload.get("server_voice_query") if isinstance(payload, dict) else None
                 from_text = getattr(self.provider, "query_transcript", None)
                 prepared_text = frontend.get("text") if isinstance(frontend, dict) else None
@@ -279,12 +276,10 @@ class VoiceHistory:
                 )
                 if exact_frontend and callable(from_text):
                     result = from_text(prepared_text, candidates)
+                elif self.online_query is not None:
+                    result = self.online_query.confirm(query, candidates)
                 else:
-                    result = (
-                        confirm(query, candidates, prepared)
-                        if callable(confirm)
-                        else self.provider.query(query, candidates)
-                    )
+                    result = self.provider.query(query, candidates)
                 rank_ms = (perf_counter() - rank_started) * 1000
                 status = "skipped" if result is None else "miss"
                 if result is not None:

@@ -1837,8 +1837,14 @@ archive recovery and KV reuse. The protocol carries no retrieval decisions.
 Debug records identify the active units, archive candidates, ranked matches
 and the archive spans materialized by Stage-0. They omit PCM and frames.
 
-A provider can build a compact index as original media arrives. During a
-microphone turn, the planner can prepare candidates from a speech prefix on a
+A provider can build a compact index as original media arrives. The built-in
+CLIP/CLAP provider queues feature encoding during window updates for
+recoverable archive entries and the oldest live units near eviction. It batches
+encoding on a bounded CPU worker and ranks with the features available by the
+query deadline. Pending work belongs to the media entry and can be dropped
+with it.
+
+During a microphone turn, the planner can prepare candidates from a speech prefix on a
 bounded background worker. A streaming provider keeps state for that turn only.
 The planner confirms against the full query and current archive when the turn
 commits, including a final audio fragment shorter than one input unit. The base

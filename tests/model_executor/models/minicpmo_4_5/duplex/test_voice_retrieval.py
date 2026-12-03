@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import base64
 from types import SimpleNamespace
 from typing import Any
 
+import pybase64 as base64
 import pytest
 
 from vllm_omni.engine.duplex.commands import Commit, DuplexCommandError
@@ -123,17 +123,14 @@ def test_scheduler_restore_only_after_final_voice_and_uses_host_sources():
     assert plan["retrieval_keep"][:2] == [(-1, 0, 0, 20), (-2, 0, 0, 20)]
 
 
-def test_native_ws_final_commit_builds_standard_payload():
-    command = translate_realtime_command({"type": "input_audio_buffer.commit", "final": True, "response_create": True})
+def test_native_ws_commit_rejects_client_history_decisions():
+    raw = {"type": "input_audio_buffer.commit", "final": True, "response_create": True}
+    command = translate_realtime_command(raw)
     assert isinstance(command, Commit)
-    assert command.payload() == {"type": "input_audio_buffer.commit", "final": True, "response_create": True}
-
-
-@pytest.mark.parametrize("field", ["memory_relevance", "memory_restore_opening"])
-def test_native_ws_commit_rejects_client_history_decisions(field):
-    with pytest.raises(DuplexCommandError, match="server-owned"):
-        translate_realtime_command({"type": "input_audio_buffer.commit", field: None})
-    assert isinstance(translate_realtime_command({"type": "input_audio_buffer.commit"}), Commit)
+    assert command.payload() == raw
+    for field in ("memory_relevance", "memory_restore_opening"):
+        with pytest.raises(DuplexCommandError, match="server-owned"):
+            translate_realtime_command({**raw, field: None})
 
 
 @pytest.mark.asyncio
@@ -172,61 +169,13 @@ async def test_native_vad_releases_listen_hint_on_retrieval_turn_commit(monkeypa
         assert not committed
 
 
-def test_preview_and_final_confirmation_use_distinct_pcm_snapshots():
-    from threading import Event
-
-    complete = Event()
-
-    class AsyncRecorder(RecordingRetriever):
-        def prepare(self, voice, candidates):
-            complete.set()
-            return voice.pcm_f32le
-
-        def confirm(self, voice, candidates, prepared):
-            assert prepared == bytes([2]) * 256000
-            assert voice.pcm_f32le == prepared + bytes([3]) * 492
-            return super().query(voice, candidates)
-
-    history = VoiceHistory(f"{__name__}.RecordingRetriever")
-    history.provider = AsyncRecorder()
-    previous = {
-        **media(16000, frames=["frame"]),
-        "real_audio_samples": 16000,
-        "voice_query_spans": [],
-        "voice_input_generation": 0,
-    }
-    unit = {"append_seq": 1}
-    history.observe({"payload": previous, "seq": 1}, unit)
-    archive = {1: unit}
-    prefix = {
-        **media(64000, 2),
-        "real_audio_samples": 64000,
-        "voice_query_spans": [(0, 64000, True)],
-        "voice_input_generation": 0,
-    }
-    history.observe({"payload": prefix, "seq": 2}, {"append_seq": 2})
-    history.prepare(archive)
-    assert complete.wait(5)
-    assert history.preview.result(timeout=5) == bytes([2]) * 256000
-    assert not history.provider.queries
-    tail = {
-        **media(123, 3),
-        "real_audio_samples": 123,
-        "voice_query_spans": [(0, 123, True)],
-        "voice_input_generation": 0,
-    }
-    result = history.finish({"payload": tail, "seq": 3}, archive, [])
-    assert result.scores == ((1, 1.0, 1.0),)
-    assert history.preview is None
-
-
 def test_streaming_query_ends_with_the_tail_and_cannot_be_reused():
     class Stream:
         def prepare(self, voice, candidates):
             assert len(candidates) == 1
             self.prefix = voice.pcm_f32le
 
-        def confirm(self, voice, candidates, _prepared):
+        def confirm(self, voice, candidates):
             assert voice.pcm_f32le == self.prefix + bytes([3]) * 492
             return VoiceMatches(((1, 0.8, None),))
 

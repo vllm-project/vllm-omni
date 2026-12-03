@@ -368,11 +368,6 @@ def prepare_stage0_window(
                 for index, unit in enumerate(carried_units, 1):
                     unit.update(append_seq=index, evidence_score=0.0, salience=(0.0, 0.0))
             offset = getattr(session, "_minicpmo45_memory_offset", 0)
-            if seq == 2 and not offset and len(units) > 1:
-                # A settled window can be replayed before the first update.
-                offset = session._minicpmo45_memory_offset = max(
-                    (unit.get("append_seq", 0) for unit in units[:-1]), default=0
-                )
             frame, energy, onset = observation if observation is not None else (b"", 0.0, 0.0)
             salience = scorer.observe(frame, energy)
             costs = previous_duplex.get("window_modalities", (0, 0))
@@ -387,6 +382,7 @@ def prepare_stage0_window(
             archive = getattr(session, "_minicpmo45_memory_archive", {})
             relevance = []
             restore_opening = False
+            voice_history = None
             if provider_path := runtime_config.get("duplex_voice_retriever"):
                 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.voice_retrieval import VoiceHistory
 
@@ -418,6 +414,11 @@ def prepare_stage0_window(
                 retrieval_plan["retrieval_session_id"] = duplex.get("session_id")
                 retrieval_plan["retrieval_seq"] = seq
             session._minicpmo45_memory_archive = archive
+            if voice_history is not None:
+                high, low = int(window["basic_window_high_tokens"]), int(window["basic_window_low_tokens"])
+                reclaim = high - low
+                prefetch = reclaim if projected_len >= high - reclaim // 2 else 0
+                voice_history.advance_index(archive, retrieved_units, prefetch)
             if runtime_config.get("duplex_voice_query_frontend"):
                 # Carry the scheduler's current recoverability state back
                 # with the acknowledged listening unit.

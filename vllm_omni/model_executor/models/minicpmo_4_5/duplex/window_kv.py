@@ -1006,6 +1006,13 @@ class MiniCPMO45SchedulerWindowPolicy:
         if close_before_text:
             units[-1] = {**units[-1], "length": units[-1]["length"] + 1}
             carried += 1
+        if config.get("evidence_query_retrieval"):
+            # A replay cut starts a new media sequence, including its settled prefix.
+            units = [
+                {"evidence_score": 0.0, "salience": (0.0, 0.0), **unit, "append_seq": index}
+                for index, unit in enumerate(units, 1)
+            ]
+            request._minicpmo45_memory_offset = len(units)
         request._minicpmo45_window_units = units.copy()
         request._minicpmo45_window_previous_token_ids = list(previous)
         request._minicpmo45_window_previous_len = previous_len
@@ -1453,43 +1460,6 @@ class MiniCPMO45DuplexWorkerHelper:
         return []
 
     @classmethod
-    def warmup_local_prefill_relocation(cls, runner: Any) -> None:
-        import os
-
-        if not os.environ.get("OMNI_BENCH_FUSED_KV_FLAG"):
-            return
-        caches = getattr(runner, "kv_caches", None)
-        if not caches:
-            return
-        from vllm_omni.model_executor.models.minicpmo_4_5.ops.relocate_kv import relocate_packed_kv
-
-        block_size, head_dim, inv_freq = cls.get_reanchor_parameters(runner)
-        if head_dim != 128:
-            return
-        warmed = set()
-        for cache in caches:
-            if (
-                not cache.is_cuda
-                or cache.dtype not in {torch.bfloat16, torch.float16}
-                or cache.ndim != 4
-                or cache.shape[2:] != (block_size, 2 * head_dim)
-                or cache.stride(-1) != 1
-            ):
-                continue
-            signature = (cache.dtype, cache.device, cache.shape[1:], cache.stride())
-            if signature in warmed:
-                continue
-            warmed.add(signature)
-            # Compile against a private two-page buffer with the worker's layout.
-            dummy = torch.empty_strided((2, *cache.shape[1:]), cache.stride(), dtype=cache.dtype, device=cache.device)
-            table = torch.arange(2, dtype=torch.long, device=cache.device)
-            relocate_packed_kv([dummy], table, 1, 0, block_size, head_dim, inv_freq)
-        if warmed:
-            from vllm.logger import init_logger
-
-            init_logger(__name__).info("Warmed MiniCPM-o duplex KV relocation layouts=%d", len(warmed))
-
-    @classmethod
     def _apply_local_prefill(cls, runner: Any, req_id: str, slot: int, plan: list[int]) -> None:
         prefix, old_start, new_start, count = plan
         computed = int(runner.req_states.num_computed_tokens_np[slot])
@@ -1508,53 +1478,26 @@ class MiniCPMO45DuplexWorkerHelper:
         table = torch.as_tensor(ids, dtype=torch.long, device=runner.device)
         if max(old_start, new_start) + count > len(ids) * block_size:
             raise RuntimeError("MiniCPM-o local prefill cannot relocate an unallocated KV span")
-        import os
-
-        # The benchmark switch controls only the relocation implementation.
-        # Mixed or unsupported cache layouts retain the eager path.
-        caches = runner.kv_caches
-        fused = bool(
-            (switch := os.environ.get("OMNI_BENCH_FUSED_KV_FLAG"))
-            and os.path.isfile(switch)
-            and caches
-            and head_dim == 128
-            and all(
-                cache.is_cuda
-                and cache.dtype == caches[0].dtype
-                and cache.dtype in {torch.bfloat16, torch.float16}
-                and cache.ndim == 4
-                and cache.shape[1:] == caches[0].shape[1:]
-                and cache.shape[2:] == (block_size, 2 * head_dim)
-                and cache.stride(-1) == 1
-                for cache in caches
-            )
-        )
-        if fused:
-            from vllm_omni.model_executor.models.minicpmo_4_5.ops.relocate_kv import relocate_packed_kv
-
-            relocate_packed_kv(caches, table, old_start, new_start, count, head_dim, inv_freq)
-        else:
-            old = torch.arange(old_start, old_start + count, device=runner.device)
-            new = torch.arange(new_start, new_start + count, device=runner.device)
-            old_blocks, old_offsets = table[old // block_size], old % block_size
-            new_blocks, new_offsets = table[new // block_size], new % block_size
-            for cache in runner.kv_caches:
-                if cache.ndim != 4 or cache.shape[-1] != 2 * head_dim or cache.shape[2] != block_size:
-                    raise RuntimeError("MiniCPM-o local prefill requires packed Triton KV")
-                # Advanced indexing copies all source rows before any overlapping writes.
-                rows = cache[old_blocks, :, old_offsets, :]
-                if old_start != new_start:
-                    rows[..., :head_dim] = rotate_keys(rows[..., :head_dim], old_start - new_start, inv_freq)
-                cache[new_blocks, :, new_offsets, :] = rows
+        old = torch.arange(old_start, old_start + count, device=runner.device)
+        new = torch.arange(new_start, new_start + count, device=runner.device)
+        old_blocks, old_offsets = table[old // block_size], old % block_size
+        new_blocks, new_offsets = table[new // block_size], new % block_size
+        for cache in runner.kv_caches:
+            if cache.ndim != 4 or cache.shape[-1] != 2 * head_dim or cache.shape[2] != block_size:
+                raise RuntimeError("MiniCPM-o local prefill requires packed Triton KV")
+            # Advanced indexing copies all source rows before any overlapping writes.
+            rows = cache[old_blocks, :, old_offsets, :]
+            if old_start != new_start:
+                rows[..., :head_dim] = rotate_keys(rows[..., :head_dim], old_start - new_start, inv_freq)
+            cache[new_blocks, :, new_offsets, :] = rows
         from vllm.logger import init_logger
 
         init_logger(__name__).debug(
-            "MiniCPM-o local prefill hit prefix=%d gap=%d reused=%d displacement=%d fused_kv=%d",
+            "MiniCPM-o local prefill hit prefix=%d gap=%d reused=%d displacement=%d",
             prefix,
             new_start - prefix,
             count,
             new_start - old_start,
-            fused,
         )
 
     @classmethod

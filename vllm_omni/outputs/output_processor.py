@@ -211,14 +211,6 @@ class OmniRequestState(RequestState):
         except (ValueError, TypeError, RuntimeError):
             logger.exception("Error accumulating multimodal tensor")
 
-    def _keep_native_latent_chunks(self) -> bool:
-        import os
-
-        if not self.streaming_input or "duplex_prompt_token_ids" not in self.mm_accumulated:
-            return False
-        switch = os.environ.get("OMNI_BENCH_LAZY_LATENT_FLAG")
-        return bool(switch and os.path.isfile(switch))
-
     def _deferred_handoff_tensors(self, finish_reason: FinishReason | None) -> frozenset[str]:
         # MiniCPM-o Stage 0 identifies its duplex handoff with this prompt
         # snapshot. The bridge only consumes the hidden rows at a segment
@@ -309,36 +301,12 @@ class OmniRequestState(RequestState):
         if not finished and final_only:
             return None
 
-        # Consolidate accumulated tensors when finishing, or for every
-        # CUMULATIVE step so the consumer always sees a single tensor.
         if finished or not is_delta:
-            import os
-            import time
-
             deferred = self._deferred_handoff_tensors(finish_reason)
-            lazy_latent = self._keep_native_latent_chunks()
-            if lazy_latent:
-                deferred = deferred | {"latent"}
-            timed_boundary = (
-                finished
-                and self.streaming_input
-                and "duplex_prompt_token_ids" in self.mm_accumulated
-                and os.environ.get("OMNI_BENCH_LAZY_LATENT_FLAG")
-            )
-            began_ns = time.monotonic_ns() if timed_boundary else 0
+            if finished and self.streaming_input and "duplex_prompt_token_ids" in self.mm_accumulated:
+                # The Talker bridge only slices the latent rows belonging to this unit.
+                deferred = frozenset({"latent"})
             self._consolidate_multimodal_tensors(exclude=deferred)
-            if timed_boundary:
-                elapsed_ns = time.monotonic_ns() - began_ns
-                latent = self.mm_accumulated.get("latent")
-                rows = sum(map(len, latent)) if isinstance(latent, list) else len(latent) if latent is not None else 0
-                logger.debug(
-                    "PHASE_PROBE %d latent_boundary %s 0 %d %d %d",
-                    began_ns,
-                    self.external_req_id,
-                    rows,
-                    int(lazy_latent),
-                    elapsed_ns,
-                )
 
         if self.stream_interval > 1 and self.detokenizer is not None:
             # Send output request only when
