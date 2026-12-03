@@ -308,7 +308,7 @@ def test_preencode_starts_before_audio_offload_and_cleans_up_on_video_load_failu
             on_chunk(torch.zeros(1, 3, 4, 16, 32))
 
     @contextmanager
-    def component_on_device(self, component):
+    def component_on_device(self, component, *, release_stage_cache_on_failure=True):
         if component is self.video_vae:
             events.append("video_load")
             if fail_video_load:

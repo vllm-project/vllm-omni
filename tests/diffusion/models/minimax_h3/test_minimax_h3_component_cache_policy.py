@@ -54,9 +54,13 @@ def _component(kind, reuse=False):
 def test_manual_offload_keeps_cpu_transition_and_only_changes_cache_release(kind, reuse, mocker):
     empty_cache = mocker.patch.object(torch.accelerator, "empty_cache")
     component = _component(kind, reuse)
+    modules = [component.vision, component.text_model] if kind == "text" else [component.remote]
+    transitions = [mocker.spy(module, "to") for module in modules]
     parameters = list(component.parameters())
     expected_values = [p.detach().clone() for p in parameters]
     component.offload_to_cpu()
+    for transition in transitions:
+        transition.assert_called_once_with("cpu")
     assert all(p.device.type == "cpu" for p in parameters)
     assert all(torch.equal(p, expected) for p, expected in zip(parameters, expected_values))
     assert list(component.parameters()) == parameters

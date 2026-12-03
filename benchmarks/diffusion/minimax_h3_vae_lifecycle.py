@@ -18,6 +18,7 @@ import torch
 import torch.distributed as dist
 
 from vllm_omni.diffusion.models.minimax_h3.component_cache_policy import resolve_component_cache_reuse
+from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import _prepare_minimax_h3_video_output
 from vllm_omni.diffusion.models.minimax_h3.vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE
 from vllm_omni.diffusion.utils.chunked_video import quantize_chunk
 from vllm_omni.platforms import current_omni_platform
@@ -25,12 +26,7 @@ from vllm_omni.platforms import current_omni_platform
 
 def _save_decoded_rgb(decoded: torch.Tensor, path: Path) -> None:
     """Save either decoder output representation as channel-last RGB8."""
-    rgb = (
-        decoded.permute(0, 2, 3, 4, 1).contiguous()
-        if decoded.dtype == torch.uint8
-        else quantize_chunk(decoded, (0.0, 1.0))
-    )
-    torch.save(rgb.cpu(), path)
+    torch.save(_prepare_minimax_h3_video_output(decoded).cpu(), path)
 
 
 def main() -> None:

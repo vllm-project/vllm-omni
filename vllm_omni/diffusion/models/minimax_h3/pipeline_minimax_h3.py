@@ -2175,7 +2175,7 @@ class MiniMaxH3Pipeline(
         self._model_cpu_offload_modules = []
 
     @contextmanager
-    def _component_on_device(self, component: nn.Module):
+    def _component_on_device(self, component: nn.Module, *, release_stage_cache_on_failure: bool = True):
         if getattr(self, "_model_cpu_offload_modules", None):
             # Sequential offload hooks whole modules (enable_omni_model_cpu_offload
             # registers them on the discovered components, e.g. the real
@@ -2200,20 +2200,22 @@ class MiniMaxH3Pipeline(
                     component.offload_to_cpu()
                 except BaseException:
                     logger.exception("Failed to release %s after component failure", component.__class__.__name__)
-                try:
-                    self._release_stage_cache()
-                except BaseException:
-                    logger.exception("Failed to release allocator cache after component failure")
+                if release_stage_cache_on_failure:
+                    try:
+                        self._release_stage_cache()
+                    except BaseException:
+                        logger.exception("Failed to release allocator cache after component failure")
             raise
         else:
             if staged:
                 try:
                     component.offload_to_cpu()
                 except BaseException:
-                    try:
-                        self._release_stage_cache()
-                    except BaseException:
-                        logger.exception("Failed to release allocator cache after offload failure")
+                    if release_stage_cache_on_failure:
+                        try:
+                            self._release_stage_cache()
+                        except BaseException:
+                            logger.exception("Failed to release allocator cache after offload failure")
                     raise
 
     @staticmethod
@@ -2935,7 +2937,7 @@ class MiniMaxH3Pipeline(
         session = None
         decode_failed = False
         try:
-            with self._component_on_device(self.audio_vae):
+            with self._component_on_device(self.audio_vae, release_stage_cache_on_failure=False):
                 audio = self.audio_vae.decode_latent(audio_latent)
                 audio_np = audio.detach().float().cpu().numpy()
                 if audio_np.ndim == 3 and audio_np.shape[0] == 1:
@@ -2974,7 +2976,7 @@ class MiniMaxH3Pipeline(
                 if start_error is not None:
                     raise start_error
 
-            with self._component_on_device(self.video_vae.decoder_component):
+            with self._component_on_device(self.video_vae.decoder_component, release_stage_cache_on_failure=False):
                 with current_omni_platform.create_autocast_context(
                     device_type=self.device.type,
                     dtype=self.video_vae.decode_dtype,

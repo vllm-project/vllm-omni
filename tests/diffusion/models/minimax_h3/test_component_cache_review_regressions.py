@@ -55,7 +55,7 @@ def test_image_text_failure_forces_release_and_preserves_error(monkeypatch, offl
 @pytest.mark.parametrize("dtype", [torch.float32, torch.uint8])
 def test_lifecycle_plain_rgb_file_has_uint8_pixels_and_channel_last_layout(tmp_path, dtype):
     values = [0.0, 0.5, 1.0] if dtype == torch.float32 else [0, 128, 255]
-    decoded = torch.tensor(values, dtype=dtype).reshape(1, 3, 1, 1, 1).expand(1, 3, 2, 1, 2)
+    decoded = torch.tensor(values, dtype=dtype).reshape(1, 3, 1, 1, 1).repeat(1, 1, 2, 1, 2).transpose(2, 4)
     path = tmp_path / "video-plain-rgb.pt"
 
     minimax_h3_vae_lifecycle._save_decoded_rgb(decoded, path)
