@@ -312,7 +312,7 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
     runner = Mock(spec=["model_config", "model_state", "vllm_config"])
     runner.vllm_config = Mock(
         cache_config=Mock(block_size=128),
-        additional_config={"minicpmo_talker_wide_graph_capacity": wide_capacity},
+        additional_config={"wide_decode_graph_max_context": wide_capacity},
     )
     runner.model_config = Mock(max_model_len=512)
     runner.model_state = Mock(attn_metadata={"layer": metadata})

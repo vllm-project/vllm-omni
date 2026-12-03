@@ -261,9 +261,11 @@ def prepare(runner, talker, model_inputs, input_batch, width):
         extra = getattr(runner.vllm_config, "additional_config", None)
         short_capacity = full_capacity
         if isinstance(extra, dict):
-            short_capacity = extra.get("minicpmo_talker_wide_graph_capacity", full_capacity)
+            short_capacity = extra.get(
+                "wide_decode_graph_max_context", extra.get("minicpmo_talker_wide_graph_capacity", full_capacity)
+            )
         if not isinstance(short_capacity, int) or short_capacity not in (256, full_capacity):
-            raise ValueError("minicpmo_talker_wide_graph_capacity must be 256 or 512")
+            raise ValueError("wide_decode_graph_max_context must be 256 or 512")
         if short_capacity != full_capacity:
             if length is None or length > short_capacity:
                 return None

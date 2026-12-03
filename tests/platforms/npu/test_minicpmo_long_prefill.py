@@ -30,7 +30,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 def test_only_active_long_prefill_with_a_decode_peer_uses_eager(lengths, prefilling, enabled, stage, expected):
     config = SimpleNamespace(
         model_config=SimpleNamespace(model_stage=stage, architectures=["MiniCPMO45OmniForConditionalGeneration"]),
-        additional_config={"minicpmo_long_prefill_eager": enabled},
+        additional_config={"eager_for_mixed_long_prefill": enabled},
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
     )
     batch = SimpleNamespace(

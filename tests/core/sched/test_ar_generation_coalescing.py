@@ -146,7 +146,7 @@ def test_talker_refill_is_allowed_when_execution_coalescing_is_disabled(target, 
         extras=knobs(
             generation_min_batch_size=target,
             generation_max_wait_ms=wait_ms,
-            minicpmo_talker_refill_coalesce=True,
+            coalesce_kstep_refill=True,
         )
     )
     assert s._talker_refill_coalesce

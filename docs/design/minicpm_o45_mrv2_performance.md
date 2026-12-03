@@ -41,14 +41,15 @@ Code2Wav replica through the connector policy.
 It also sets `secondary_vocoder_tight_memory` in the connector's `extra`
 configuration, which limits the secondary replica's prompt caches, microbatch
 size, and attention-cache copy chunks. The two-card Thinker sets
-`additional_config.minicpmo_dspark_native_gather` for synchronous DSpark on NPU.
+`additional_config.dspark_native_gather` for synchronous DSpark on NPU.
 
-The MiniCPM-o pipeline registers a startup warmup for chat-capable Ascend
-serving. The resolved deployment qualifies
-eligible local Thinker and Talker prefill graphs at startup. The default and
-two-card profiles both enable `minicpmo_prefill_precapture` for these stages.
-Set `engine_extras.additional_config.minicpmo_prefill_precapture` to `false` in
-a stage's deploy YAML to skip its sweep. Eager execution also skips the sweep.
+The MiniCPM-o pipeline qualifies eligible local Thinker and Talker prefill
+graphs by default at startup on chat-capable Ascend MRv2 deployments.
+Set `engine_extras.additional_config.prefill_graph_warmup` to `false` in a
+stage's deploy YAML to skip its sweep. Eager execution also skips the sweep.
+The legacy `minicpmo_prefill_precapture` key also works in deploy overlays.
+When both spellings are present in the same configuration block, the new key
+takes precedence.
 The Thinker sweep reserves one token for output within the resolved context
 limit. The Thinker admits the default native RoPE and requests that use the
 native table in the per-request YaRN profile. Eager stages and shapes that

@@ -29,8 +29,9 @@ logger = init_logger(__name__)
 
 def _minicpmo_mixed_long_prefill(config: VllmConfig, batch: AscendInputBatch) -> bool:
     model = config.model_config
+    options = config.additional_config or {}
     if (
-        (config.additional_config or {}).get("minicpmo_long_prefill_eager") is not True
+        options.get("eager_for_mixed_long_prefill", options.get("minicpmo_long_prefill_eager")) is not True
         or model.model_stage != "llm"
         or "MiniCPMO45OmniForConditionalGeneration" not in (model.architectures or ())
         or not batch.has_prefill

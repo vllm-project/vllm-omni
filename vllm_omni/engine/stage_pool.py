@@ -303,9 +303,14 @@ class StagePool:
         options = getattr(stage_vllm_config, "additional_config", None)
         if not isinstance(options, Mapping):
             options = {}
-        self._balance_talker_replicas = stage_id == 1 and options.get("minicpmo_talker_replica_route") == "half"
-        self._route_code2wav_by_load = (
-            stage_id == 2 and options.get("minicpmo_vocoder_replica_route") == "adaptive_secondary"
+        routing_policy = options.get("replica_routing_policy")
+        self._balance_talker_replicas = stage_id == 1 and (
+            routing_policy in ("alternate", "half")
+            or (routing_policy is None and options.get("minicpmo_talker_replica_route") == "half")
+        )
+        self._route_code2wav_by_load = stage_id == 2 and (
+            routing_policy == "adaptive_secondary"
+            or (routing_policy is None and options.get("minicpmo_vocoder_replica_route") == "adaptive_secondary")
         )
         self._talker_route_cursor = 0
         self._code2wav_route_cursor = 0

@@ -1092,7 +1092,12 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
                 if self.vllm_config.scheduler_config.async_scheduling:
                     raise ValueError("MiniCPM-o MRv2 duplex DSpark requires synchronous Thinker scheduling")
-                if read_bool_flag(self.vllm_config.additional_config or {}, "minicpmo_dspark_native_gather", False):
+                if read_bool_flag(
+                    self.vllm_config.additional_config or {},
+                    "dspark_native_gather",
+                    False,
+                    legacy_key="minicpmo_dspark_native_gather",
+                ):
                     from vllm.v1.worker.gpu.spec_decode import rejection_sampler as rejection_module
 
                     def gather_draft_sampled(

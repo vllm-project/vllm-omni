@@ -38,7 +38,12 @@ class MiniCPMOPrefillWarmup:
             and stage.model_config.model_arch == "MiniCPMO45OmniForConditionalGeneration"
             and stage.model_config.use_v2_model_runner
             and not stage.model_config.enforce_eager
-            and read_bool_flag(stage.runtime_config.additional_config or {}, "minicpmo_prefill_precapture", False)
+            and read_bool_flag(
+                stage.runtime_config.additional_config or {},
+                "prefill_graph_warmup",
+                True,
+                legacy_key="minicpmo_prefill_precapture",
+            )
         )
 
     @staticmethod

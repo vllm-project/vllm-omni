@@ -37,19 +37,19 @@ platforms:
             original_max_position_embeddings: 10240
         engine_extras:
           additional_config:
-            minicpmo_long_prefill_eager: true
-            minicpmo_request_rope: true
-            minicpmo_resampler_max_frames: 16
-            minicpmo_dspark_native_gather: true
+            eager_for_mixed_long_prefill: true
+            per_request_rope: true
+            vision_resampler_max_frames: 16
+            dspark_native_gather: true
       - stage_id: 1
         devices: "1,0"
         num_replicas: 2
         max_num_seqs: 16
         engine_extras:
           additional_config:
-            minicpmo_talker_replica_route: half
-            minicpmo_talker_refill_coalesce: true
-            minicpmo_talker_wide_graph_capacity: 256
+            replica_routing_policy: alternate
+            coalesce_kstep_refill: true
+            wide_decode_graph_max_context: 256
       - stage_id: 2
         devices: "0,1"
         num_replicas: 2
@@ -59,7 +59,7 @@ platforms:
           code2wav_enable_npu_graph: true
           cfm_graph_batch_buckets: [1, 2, 4, 8]
           code2wav_max_npu_graphs: 96
-          minicpmo_vocoder_replica_route: adaptive_secondary
+          replica_routing_policy: adaptive_secondary
           # Scope generation coalescing to Code2Wav so Talker can use refill coalescing.
           generation_max_regular_batch: 16
           generation_min_batch_size: 4
@@ -81,4 +81,4 @@ platforms:
           token2wav_ref_cpu_prefetch_workers: 4
           cfm_drop_upstream_att_buffer: true
           code2wav_encoder_padded_flow_continuations: true
-          minicpmo_code2wav_sync_primary: true
+          code2wav_primary_sync_scheduling: true

@@ -576,7 +576,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     def _init_prefill_admission_policy(self, extra: Mapping[str, Any]) -> None:
         """Initialize optional prefill admission and Talker refill policies."""
-        self._talker_refill_coalesce = extra.get("minicpmo_talker_refill_coalesce", False) is True
+        self._talker_refill_coalesce = (
+            extra.get("coalesce_kstep_refill", extra.get("minicpmo_talker_refill_coalesce", False)) is True
+        )
         self._last_talker_refill_deferred = False
         self._prefill_admission_min_batch = int(extra.get("ar_prefill_admission_min_batch", 0) or 0)
         self._prefill_admission_max_wait_s = float(extra.get("ar_prefill_admission_max_wait_ms", 0) or 0) / 1000
@@ -601,7 +603,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 raise ValueError("generation coalescing and ar_prefill_admission_* cannot be enabled together")
             if self._talker_refill_coalesce:
                 raise ValueError(
-                    "generation coalescing and minicpmo_talker_refill_coalesce cannot be enabled together; "
+                    "generation coalescing and coalesce_kstep_refill cannot be enabled together; "
                     "disable one of these policies"
                 )
             parallel = self.vllm_config.parallel_config

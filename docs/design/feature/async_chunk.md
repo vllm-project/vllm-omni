@@ -332,7 +332,7 @@ Both AR and generation schedulers accept these keys in stage
 taking precedence for compatibility. Waiting is disabled by default and requires
 a batch target greater than one and a positive wait bound. Enabling it together
 with active prefill admission batching (`ar_prefill_admission_min_batch > 1`)
-or `minicpmo_talker_refill_coalesce: true` raises a configuration error on AR
+or `coalesce_kstep_refill: true` raises a configuration error on AR
 stages. Inactive prefill admission settings do not conflict.
 The legacy admission-only policy retains its existing behavior when execution
 coalescing is disabled.

@@ -12,6 +12,7 @@ from vllm_omni.config.stage_config import (
     _apply_platform_overrides,
     load_deploy_config,
     merge_pipeline_deploy,
+    normalize_pipeline_cli_overrides,
     resolve_deploy_yaml,
 )
 from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
@@ -74,12 +75,10 @@ def test_duplex_mrv2_profile_keeps_deferred_platforms_on_v1(monkeypatch, platfor
 
 def test_duplex_mrv2_profile_npu_full_mrv2(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "npu")
-    thinker, talker, vocoder = stages
+    _, talker, vocoder = stages
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
     assert [s.yaml_runtime["devices"] for s in stages] == ["0", "0", "0"]
-    assert thinker.yaml_engine_args["additional_config"]["minicpmo_prefill_precapture"] is True
     assert talker.yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
-    assert talker.yaml_engine_args["additional_config"]["minicpmo_prefill_precapture"] is True
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["code2wav_encoder_padded_flow_history"] == 416
     assert vocoder.yaml_engine_args["async_scheduling"] is False
@@ -89,13 +88,16 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "npu", "minicpmo_4_5_2gpu.yaml")
     thinker, talker, vocoder = stages
     assert thinker.yaml_engine_args["max_model_len"] == 40960
-    assert thinker.yaml_engine_args["additional_config"]["minicpmo_dspark_native_gather"] is True
+    thinker_options = thinker.yaml_engine_args["additional_config"]
+    assert thinker_options["encoder_enable_npu_graph"] is True
+    assert thinker_options["encoder_max_npu_graphs"] == 4
+    assert thinker_options["dspark_native_gather"] is True
     assert thinker.yaml_engine_args["interleave_mm_strings"] is True
     assert thinker.yaml_engine_args["media_io_kwargs"]["video"] == {"fps": 1, "num_frames": 128}
     assert talker.yaml_runtime["num_replicas"] == 2
     talker_options = talker.yaml_engine_args["additional_config"]
-    assert talker_options["minicpmo_talker_replica_route"] == "half"
-    assert talker_options["minicpmo_talker_refill_coalesce"] is True
+    assert talker_options["replica_routing_policy"] == "alternate"
+    assert talker_options["coalesce_kstep_refill"] is True
     assert vocoder.yaml_runtime["num_replicas"] == 2
     assert "async_scheduling" not in vocoder.yaml_engine_args
     assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [16, 16, 32]
@@ -107,7 +109,7 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     assert extra["cfm_graph_capture_frames"] == [16, 32, 48, 64, 80]
     assert extra["token2wav_runtime_prompt_cache_size"] == 512
     assert extra["code2wav_encoder_padded_flow_history"] == 416
-    assert extra["minicpmo_code2wav_sync_primary"] is True
+    assert extra["code2wav_primary_sync_scheduling"] is True
 
     # Talker also reads shared connector extras when initializing its scheduler.
     coalescing = {
@@ -142,22 +144,24 @@ def test_single_card_code2wav_allows_async_scheduling_override(monkeypatch) -> N
     assert vocoder.scheduler_config.async_scheduling is True
     transfer = load_omni_transfer_config(config_dict=resolve_deploy_yaml(path))
     stage_extra = get_stage_connector_spec(transfer, stage_id=2, async_chunk=True)["extra"]
-    assert "minicpmo_code2wav_sync_primary" not in stage_extra
+    assert "code2wav_primary_sync_scheduling" not in stage_extra
 
 
-def test_two_card_deploy_can_disable_talker_prefill_in_yaml(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize(
+    "additional_config",
+    ["{prefill_graph_warmup: false, minicpmo_prefill_precapture: true}", "{minicpmo_prefill_precapture: false}"],
+    ids=["new-key-takes-precedence", "legacy-key"],
+)
+def test_two_card_deploy_can_disable_talker_prefill_in_yaml(monkeypatch, tmp_path, additional_config) -> None:
     monkeypatch.setattr(current_omni_platform, "device_name", "npu")
     deploy = tmp_path / "no-talker-precapture.yaml"
     base = Path(get_deploy_config_path("minicpmo_4_5_2gpu.yaml"))
     deploy.write_text(
         f"base_config: {base.as_posix()}\n"
-        "platforms:\n"
-        "  npu:\n"
-        "    stages:\n"
-        "      - stage_id: 1\n"
-        "        engine_extras:\n"
-        "          additional_config:\n"
-        "            minicpmo_prefill_precapture: false\n",
+        "stages:\n"
+        "  - stage_id: 1\n"
+        "    engine_extras:\n"
+        f"      additional_config: {additional_config}\n",
         encoding="utf-8",
     )
     config = _apply_platform_overrides(load_deploy_config(deploy), platform="npu")
@@ -174,6 +178,55 @@ def test_two_card_deploy_can_disable_talker_prefill_in_yaml(monkeypatch, tmp_pat
         if stage.stage_id in (0, 1):
             assert args["worker_cls"] == "vllm_omni.platforms.npu.models.minicpmo_worker.MiniCPMONPUARWorker"
     assert stages[1].runtime_config.num_replicas == 2
+
+
+def test_legacy_options_override_inherited_new_names(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    base = Path(get_deploy_config_path("minicpmo_4_5_2gpu.yaml"))
+    deploy = tmp_path / "legacy-options.yaml"
+    deploy.write_text(
+        f"base_config: {base.as_posix()}\n"
+        "platforms:\n"
+        "  npu:\n"
+        "    stages:\n"
+        "      - stage_id: 0\n"
+        "        engine_extras:\n"
+        "          additional_config:\n"
+        "            minicpmo_request_rope: false\n"
+        "      - stage_id: 2\n"
+        "        additional_config:\n"
+        "          minicpmo_talker_replica_route: half\n"
+        "          minicpmo_vocoder_replica_route: default\n"
+        "    connectors:\n"
+        "      connector_of_shared_memory:\n"
+        "        extra:\n"
+        "          minicpmo_code2wav_sync_primary: false\n",
+        encoding="utf-8",
+    )
+    config = _apply_platform_overrides(load_deploy_config(deploy), platform="npu")
+    thinker, _, vocoder = merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)
+    options = thinker.yaml_engine_args["additional_config"]
+    assert options["per_request_rope"] is False
+    assert options["encoder_enable_npu_graph"] is True
+    assert vocoder.yaml_engine_args["additional_config"]["replica_routing_policy"] == "default"
+    extra = config.connectors["connector_of_shared_memory"]["extra"]
+    assert extra["code2wav_primary_sync_scheduling"] is False
+    assert extra["secondary_vocoder_tight_memory"] is True
+
+
+def test_legacy_global_routing_options_keep_stage_ownership() -> None:
+    overrides = normalize_pipeline_cli_overrides(
+        MINICPMO_4_5_PIPELINE,
+        {
+            "additional_config": {
+                "minicpmo_talker_replica_route": "half",
+                "minicpmo_vocoder_replica_route": "adaptive_secondary",
+            },
+            "stage_2_additional_config": {"replica_routing_policy": "default"},
+        },
+    )
+    assert overrides["stage_1_additional_config"]["replica_routing_policy"] == "half"
+    assert overrides["stage_2_additional_config"]["replica_routing_policy"] == "default"
 
 
 @pytest.mark.parametrize(("cards", "code2wav_device"), [(2, "1"), (3, "2")])

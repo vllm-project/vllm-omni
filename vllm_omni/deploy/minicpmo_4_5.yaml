@@ -272,7 +272,6 @@ platforms:
           additional_config:
             encoder_enable_npu_graph: true
             encoder_max_npu_graphs: 4  # Per encoder (vision/audio).
-            minicpmo_prefill_precapture: true
         max_num_batched_tokens: 8192
         # Moved here from the platform-shared block; see the base stage note.
         # Duplex KV window (window_kv.py) requires prefix caching disabled.
@@ -314,9 +313,6 @@ platforms:
         kv_cache_memory_bytes: 4294967296  # 4 GiB
         gpu_memory_utilization: 0.10
         max_num_batched_tokens: 8192
-        engine_extras:
-          additional_config:
-            minicpmo_prefill_precapture: true
         # The NPU Talker reserves sixteen codec positions with synchronous scheduling.
         speculative_config:
           method: ngram
