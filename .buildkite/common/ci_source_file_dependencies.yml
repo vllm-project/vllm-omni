@@ -483,7 +483,7 @@ x-sparse-fa4: &sparse_fa4
   - tests/diffusion/attention/
   - vllm_omni/diffusion/
   - vllm_omni/platforms/
-  - pyproject.toml
+  - requirements/fa4.txt
 
 
 source_file_dependencies:
