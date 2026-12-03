@@ -221,10 +221,12 @@ class SeaCacheRootHook(ModelHook):
 
     @staticmethod
     def _all_reduce_tp_decision(decision: torch.Tensor) -> None:
-        import vllm.distributed.parallel_state as vllm_parallel_state
+        from vllm.distributed.parallel_state import get_tp_group, model_parallel_is_initialized
 
-        tp_group = getattr(vllm_parallel_state, "_TP", None)
-        if tp_group is not None and tp_group.world_size > 1:
+        if not model_parallel_is_initialized():
+            return
+        tp_group = get_tp_group()
+        if tp_group.world_size > 1:
             torch.distributed.all_reduce(
                 decision,
                 op=torch.distributed.ReduceOp.MAX,
