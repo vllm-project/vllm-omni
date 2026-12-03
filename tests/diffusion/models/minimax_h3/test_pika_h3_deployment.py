@@ -125,7 +125,8 @@ def test_pipeline_resolves_shared_loader_config_and_keeps_adapter_fixed(tmp_path
 
 
 @pytest.mark.parametrize("override", [{"lora_path": "/other"}, {"lora_scale": 0.5}])
-def test_pipeline_rejects_startup_adapter_override(override):
+def test_pipeline_rejects_startup_adapter_override(override, monkeypatch):
+    monkeypatch.setattr("vllm_omni.diffusion.data.get_model_path", lambda model, revision: model)
     with pytest.raises(ValueError, match="remove the startup LoRA override"):
         pika_pipeline.PikaH3Pipeline(od_config=OmniDiffusionConfig(model=PIKA_MODEL_ID, **override))
 

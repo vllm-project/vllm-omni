@@ -90,8 +90,6 @@ class PikaH3Pipeline(MiniMaxH3Pipeline):
             revision=od_config.revision,
             base_model_path=additional.get("pika_base_model_path"),
         )
-        # The worker and loader share this config. Resolve before constructing
-        # modules so both base-weight loading and LoRA initialization use it.
         od_config.model = str(base)
         od_config.revision = None
         od_config.task_type = spec.task

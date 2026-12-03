@@ -10,6 +10,13 @@ This recipe covers the official open weights at native 480p / 768p. Pika's
 also provides 1080p, 2K and 4K generation; those API extensions are outside
 the local open-weight integration.
 
+The [FastVideo Pika optimization](https://haoailab.com/blogs/pika-h3-flex/)
+uses a separate runtime and includes NVFP4 checkpoints. This recipe does not
+load those checkpoints or reproduce its reported speedups.
+[Open-H3-Regenerate-2K-IC](https://huggingface.co/Efficient-Large-Model/Open-H3-Regenerate-2K-IC)
+also needs its own Ref2VA adapter, latent upscaler, decoder and sampling recipe;
+it is not covered by this Pika adapter integration.
+
 For official numerical comparison, start with the [reference configuration](#compare-with-official-numerical-results) and [complex people examples](#complex-people-examples-and-numerical-evidence).
 
 ## Download (optional)

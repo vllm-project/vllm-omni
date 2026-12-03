@@ -337,8 +337,6 @@ class SDPAImpl(AttentionImpl):
         if attn_metadata is not None and attn_metadata.packed_padding is not None:
             if self.causal or attn_metadata.attn_mask is not None:
                 raise ValueError("SDPA packed padding requires non-causal attention without an explicit mask")
-            # Producers guarantee one [real, padding] document. Keeping all
-            # query rows preserves the output shape; only real K/V may attend.
             length = attn_metadata.packed_padding.kv_length
             key, value = key[:, :length], value[:, :length]
         attention_mask = None
@@ -390,6 +388,17 @@ class SDPAImpl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
+        return self._forward_impl(query, key, value, attn_metadata, mask_mode="broadcast_k")
+
+    def forward_oot(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AttentionMetadata | None = None,
+    ) -> torch.Tensor:
+        # Out-of-tree platforms share the generic path and mask semantics of
+        # forward_xpu and forward_hip.
         return self._forward_impl(query, key, value, attn_metadata, mask_mode="broadcast_k")
 
     def forward_npu(

@@ -14,7 +14,10 @@ from vllm_omni.diffusion.models.minimax_h3.denoise_loop import minimax_h3_denois
 from vllm_omni.diffusion.models.minimax_h3.dmad import DmadNoise, DmadSpec, dmad_sigmas
 from vllm_omni.diffusion.models.minimax_h3.lora import load_dmad_h3_lora
 from vllm_omni.diffusion.models.minimax_h3.packed_tokens import minimax_h3_patchify_video_latent
+from vllm_omni.diffusion.models.minimax_h3.pika import PikaNoise
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import _STEP_AUDIO_ROWS, MiniMaxH3Pipeline
+from vllm_omni.diffusion.models.minimax_h3.sampling import sample_h3_renoise
+from vllm_omni.diffusion.sampler import SamplingState
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.lora.request import LoRARequest
 
@@ -22,6 +25,11 @@ from .test_minimax_h3_lora import _TINY_TARGET_DIMS, _write_tiny_turbo
 from .test_minimax_h3_step_execution import _make_branch, _make_state, _SegmentMeanModel, _step_pipeline
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
+
+
+@pytest.fixture(autouse=True)
+def _cpu_lora_buffers(monkeypatch):
+    monkeypatch.setattr("vllm.lora.lora_model.PIN_MEMORY", False)
 
 
 @pytest.mark.parametrize("steps", [4, 8])
@@ -205,8 +213,8 @@ def test_dmad_full_and_interleaved_step_execution_match(steps):
         states.append(state)
     for _ in range(steps):
         for state in states:
-            velocity = pipe.denoise_step(None, states=[state])
-            pipe.step_scheduler(state, velocity)
+            results = pipe.denoise_step(None, states=[state])
+            assert results[state.request_id] is None
     for state, pair in zip(states, expected):
         assert state.denoise_completed and state.step_index == steps
         for actual, target in zip((state.latents, state.extra[_STEP_AUDIO_ROWS]), pair):
@@ -259,3 +267,40 @@ def test_dmad_preparation_uses_audio_shift_two_and_release_cpu_noise(steps):
     torch.testing.assert_close(inputs["audio_rows"], audio, rtol=0, atol=0)
     assert inputs["sigmas_video"] == dmad_sigmas(steps, 12)
     assert inputs["sigmas_audio"] == dmad_sigmas(steps, 2)
+
+
+@pytest.mark.parametrize("noise_type", [PikaNoise, DmadNoise])
+def test_renoise_failure_rolls_back_every_request_rng_and_allows_retry(noise_type):
+    noises = {}
+    states = []
+    for seed in (7, 99):
+        noise = noise_type(seed=seed, device=torch.device("cpu"), latent_t=2, latent_h=4, latent_w=4, audio_t=3)
+        state = SamplingState(noise.initial_rows(), ([1.0, 0.5, 0.0], [1.0, 0.5, 0.0]))
+        states.append(state)
+        noises[state] = noise
+    generators = [noise.renoise if isinstance(noise, PikaNoise) else noise.generator for noise in noises.values()]
+    before = [generator.get_state().clone() for generator in generators]
+    latents = [tuple(row.clone() for row in state.latents) for state in states]
+
+    def predict(evaluations):
+        return [tuple(torch.ones_like(row) for row in evaluation.latents) for evaluation in evaluations]
+
+    def invalid(evaluations):
+        predictions = predict(evaluations)
+        predictions[-1][1].fill_(float("nan"))
+        return predictions
+
+    with pytest.raises(ValueError, match="finite"):
+        sample_h3_renoise(invalid, states, noises=noises, num_steps=1)
+    for state, original, generator, snapshot in zip(states, latents, generators, before, strict=True):
+        assert state.step_index == 0
+        assert torch.equal(generator.get_state(), snapshot)
+        for actual, expected in zip(state.latents, original, strict=True):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    sample_h3_renoise(predict, states, noises=noises, num_steps=1)
+    assert all(state.step_index == 1 for state in states)
+    sample_h3_renoise(predict, states, noises=noises)
+    for state in states:
+        assert state.finished
+        for row in state.latents:
+            torch.testing.assert_close(row, torch.ones_like(row), rtol=0, atol=0)

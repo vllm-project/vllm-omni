@@ -48,7 +48,12 @@ class PikaSpec:
         supported = {"ref2va"} if self.task == "ref2va" else {"t2va", "fl2va"}
         if task not in supported:
             raise ValueError(f"Pika {self.task} adapter cannot serve task={task}")
-        if float(sampling.lora_scale) != 1.0:
+        scale = sampling.lora_scale
+        if isinstance(scale, list):
+            if len(scale) != 1:
+                raise ValueError(f"{self.name} requires a single adapter scale")
+            scale = scale[0]
+        if float(scale) != 1.0:
             raise ValueError("Pika H3 Flex requires lora_scale=1 (or 0 to disable the adapter)")
         steps = sampling.num_inference_steps
         if steps is not None and steps != 6:
@@ -153,7 +158,6 @@ class PikaNoise:
         for t, h, w in shapes:
             noise = self.video(self.augmentation, (1, t, 24, h, w))
             count = noise.shape[0]
-            # Match the reference's Python scalar coefficients, including 1-t.
             output.append(0.999 * rows[offset : offset + count] + (1.0 - 0.999) * noise)
             offset += count
         if offset != rows.shape[0]:
@@ -164,7 +168,7 @@ class PikaNoise:
         if not math.isfinite(sigma_next) or not 0 <= sigma_next <= 1:
             raise ValueError("Pika sigma must be finite and in [0, 1]")
         if sigma_next == 0:
-            return denoised  # No generator evaluation or RNG draw at terminal zero.
+            return denoised
         if modality == "video":
             noise = self.video(self.renoise)
         elif modality == "audio":

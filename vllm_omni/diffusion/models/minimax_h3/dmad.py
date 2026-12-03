@@ -32,7 +32,12 @@ class DmadSpec:
     def check_request(self, sampling: OmniDiffusionSamplingParams, task: str, *, step_execution: bool = False) -> None:
         if task != "t2va":
             raise ValueError("DMAD H3 released students support t2va only")
-        if float(sampling.lora_scale) != 1.0:
+        scale = sampling.lora_scale
+        if isinstance(scale, list):
+            if len(scale) != 1:
+                raise ValueError(f"{self.name} requires a single adapter scale")
+            scale = scale[0]
+        if float(scale) != 1.0:
             raise ValueError("DMAD H3 requires lora_scale=1 (or 0 to disable the adapter)")
         steps = sampling.num_inference_steps
         if steps is not None and steps != self.denoise_steps:

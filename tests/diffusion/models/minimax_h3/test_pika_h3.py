@@ -32,6 +32,11 @@ from .test_minimax_h3_step_execution import _make_branch, _make_state, _SegmentM
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 
+@pytest.fixture(autouse=True)
+def _cpu_lora_buffers(monkeypatch):
+    monkeypatch.setattr("vllm.lora.lora_model.PIN_MEMORY", False)
+
+
 def _manifest(task="fl2va", digest="0" * 64):
     return {
         "model": "pika-flex",
@@ -173,7 +178,6 @@ def _noise(seed=42):
 
 
 def _video_rows(external):
-    # Independent explicit packing of [1,T,24,H,W] to [T*H/2*W/2,96].
     _, t, c, h, w = external.shape
     return external.reshape(t, c, h // 2, 2, w // 2, 2).permute(0, 2, 4, 1, 3, 5).reshape(-1, 96)
 
@@ -250,8 +254,8 @@ def test_pika_full_loop_and_interleaved_step_execution_match():
     assert len(model.calls) == 12
     for _ in range(6):
         for state in reversed(states):
-            velocity = pipe.denoise_step(None, states=[state])
-            pipe.step_scheduler(state, velocity)
+            results = pipe.denoise_step(None, states=[state])
+            assert results[state.request_id] is None
     for state, (video, audio) in zip(states, expected, strict=True):
         assert state.denoise_completed and state.step_index == 6
         torch.testing.assert_close(state.latents, video, rtol=0, atol=0)
@@ -285,8 +289,6 @@ def test_pika_request_preparation_uses_release_noise_and_pins_anchors(task):
         keyframe_frame_indices=[0],
         ref_blocks=[{"kind": "image", "latent_h": 4, "latent_w": 6}] if task == "ref2va" else None,
         renoise_spec=spec,
-        # The base runtime can prepare CPU noise ahead of encoding. Pika must
-        # retain its own device/layout/RNG convention even if these are present.
         precomputed_initial_noise=(torch.zeros(12, 96), torch.zeros(6, 32)),
         precomputed_visual_condition_noise=torch.zeros_like(clean),
     )
@@ -340,12 +342,8 @@ def test_pika_cobatching_preserves_independent_random_streams():
         state.extra["renoise_noise"] = _noise(seed)
         states.append(state)
     for _ in range(6):
-        velocity = pipe.denoise_step(None, states=states)
-        offset = 0
-        for state in states:
-            count = state.latents.shape[0]
-            pipe.step_scheduler(state, velocity[offset : offset + count])
-            offset += count
+        results = pipe.denoise_step(None, states=states)
+        assert all(error is None for error in results.values())
     for state, (video, audio) in zip(states, expected, strict=True):
         torch.testing.assert_close(state.latents, video, rtol=0, atol=0)
         torch.testing.assert_close(state.extra[pipeline_module._STEP_AUDIO_ROWS], audio, rtol=0, atol=0)

@@ -81,7 +81,6 @@ def test_reference_mode_rejects_sequence_parallelism(reference_config, degree):
 def test_reference_gate_retains_bf16_product_rounding():
     from vllm_omni.diffusion.models.minimax_h3.numerics import reference_gate
 
-    # The product rounds before cancellation against the residual.
     hidden = torch.tensor([[1.015625]], dtype=torch.bfloat16)
     gate = torch.tensor([[1.015625]], dtype=torch.bfloat16)
     residual = torch.tensor([[-1.0]], dtype=torch.bfloat16)
