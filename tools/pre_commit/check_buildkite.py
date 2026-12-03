@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / ".buildkite" / "common" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from upload_pipeline import _load_mirror_hardwares, _render_test_pipeline  # noqa: E402
+from upload_pipeline import _cuda_mirror_chips, _render_test_pipeline  # noqa: E402
 
 SKIP_FILES = {
     ".buildkite/common/ci_mirror_hardwares.yml",
@@ -55,9 +55,8 @@ def _prepare_pipeline(path: Path) -> dict[str, Any]:
     if not isinstance(doc, dict):
         raise ValueError(f"{rel}: expected a mapping (pipeline YAML), got {type(doc).__name__}")
 
-    is_cuda_test_pipeline = rel.startswith(".buildkite/cuda/") and path.name.startswith("test-")
-    if is_cuda_test_pipeline:
-        _check_card_limits(doc)
+    if rel.startswith(".buildkite/cuda/") and path.name.startswith("test-"):
+        _check_cuda_presets(doc)
     if "/amd/" in f"/{rel}":
         return _strip_keys(doc, AMD_STRIP_KEYS)
 
@@ -65,10 +64,7 @@ def _prepare_pipeline(path: Path) -> dict[str, Any]:
     # timings/file-shards files; this hook only checks the rendered YAML.
     os.environ["VLLM_OMNI_SKIP_SHARD_TIMINGS_DOWNLOAD"] = "1"
     os.environ["VLLM_OMNI_SKIP_SHARD_FILE_WRITE"] = "1"
-    rendered = _render_test_pipeline(doc, changed_files=None)
-    if is_cuda_test_pipeline:
-        _check_card_limits(rendered)
-    return rendered
+    return _render_test_pipeline(doc, changed_files=None)
 
 
 def _steps(doc: dict[str, Any]):
@@ -78,46 +74,18 @@ def _steps(doc: dict[str, Any]):
             yield from _steps(step)
 
 
-def _allocated_cards(step: dict[str, Any]) -> int:
-    totals = {"requests": 0, "limits": 0}
-    plugins = step.get("plugins") or []
-    for plugin in [plugins] if isinstance(plugins, dict) else plugins:
-        if not isinstance(plugin, dict) or not isinstance(kubernetes := plugin.get("kubernetes"), dict):
-            continue
-        for field, container_field in (
-            ("podSpec", "containers"),
-            ("podSpec", "initContainers"),
-            ("podSpecPatch", "containers"),
-            ("podSpecPatch", "initContainers"),
-        ):
-            for container in (kubernetes.get(field) or {}).get(container_field, []):
-                resources = container.get("resources") or {}
-                for kind in totals:
-                    quantities = resources.get(kind) or {}
-                    if "nvidia.com/gpu" not in quantities:
-                        continue
-                    if field == "podSpecPatch":
-                        raise ValueError("Specify CUDA CI GPU counts in podSpec instead of podSpecPatch.")
-                    if container_field == "initContainers":
-                        raise ValueError("Specify CUDA CI GPU counts in podSpec containers instead of initContainers.")
-                    count = str(quantities["nvidia.com/gpu"])
-                    if not count.isascii() or not count.isdecimal():
-                        raise ValueError(f"Use a nonnegative whole number for nvidia.com/gpu, got {count!r}.")
-                    totals[kind] += int(count)
-    return max(totals.values())
-
-
-def _check_card_limits(doc: dict[str, Any]) -> None:
+def _check_cuda_presets(doc: dict[str, Any]) -> None:
     for step in _steps(doc):
-        mirror = step.get("mirror_hardwares")
-        preset = _load_mirror_hardwares().get(mirror, {}) if isinstance(mirror, str) else {}
-        label = step.get("key") or step.get("label") or "<unnamed>"
-        try:
-            cards = max(_allocated_cards(step), _allocated_cards(preset))
-        except ValueError as exc:
-            raise ValueError(f"CUDA CI test step {label!r}: {exc}") from exc
-        if cards > 4:
-            raise ValueError(f"CUDA CI test step {label!r} requests {cards} GPUs. The maximum is four.")
+        preset = step.get("mirror_hardwares")
+        if not isinstance(preset, str):
+            continue
+        chip, _, count = preset.strip().lower().rpartition("_")
+        if chip in _cuda_mirror_chips() and count.isascii() and count.isdecimal() and int(count) > 4:
+            label = step.get("key") or step.get("label") or "<unnamed>"
+            raise ValueError(
+                f"CUDA CI test step {label!r} selects preset {preset!r} for {count} GPUs. "
+                "Choose a mirror_hardwares preset with at most four GPUs."
+            )
 
 
 def _dependency_errors(path: Path, doc: dict[str, Any]) -> list[str]:

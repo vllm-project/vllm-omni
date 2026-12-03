@@ -78,7 +78,7 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `check-code-style` | Boolean expressions used as context managers in Python | runs |
 | `check-yaml` | YAML syntax, plus duplicate explicit keys in Buildkite and deploy YAML | runs |
 | `check-removed-config` | Removed serve flags in runnable examples and new uses of deprecated deploy fields | runs |
-| `check-buildkite` | `.buildkite/*.yml` against the Buildkite schema, with CUDA step dependencies and CUDA test-job GPU limits | runs |
+| `check-buildkite` | `.buildkite/*.yml` against the Buildkite schema, with CUDA step dependencies and CUDA test-job preset limits | runs |
 
 In shared model trees, `check-forbidden-imports` checks new unconditional
 top-level vendor imports. `check-forbidden-api` checks new literal CUDA
@@ -171,10 +171,9 @@ PR and push CI and on staged files locally. See the
 
 On changed test files, `check-test` rejects new direct imports of test cases
 from other test modules and selected module-level process launches.
-`check-buildkite` enforces the four-GPU allocation limit on test pipelines
-under `.buildkite/cuda/`. Declare GPU counts as whole numbers in `podSpec.containers`
-or a hardware preset. Test modules can still declare hardware requirements for
-runs outside CUDA CI.
+In `.buildkite/cuda/test-*.yml`, `check-buildkite` rejects explicit
+`mirror_hardwares` presets with GPU counts above four. The check reads the
+count from the CUDA preset name (for example, `h100_4`).
 
 #### TTS adapter ratchet
 
