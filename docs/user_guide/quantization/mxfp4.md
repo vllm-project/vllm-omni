@@ -860,6 +860,13 @@ recipe raises an error. With no active config, the resolver can construct the
 recipe from disk metadata. C7 still rejects serialized MX weights after a
 rebuild, rather than silently switching to the default recipe.
 
+H3 also validates the disk recipe when explicit native C7 uses floating
+training weights. A declared different `mxfp4_recipe` raises an error; omitting
+the field retains the selected C7 recipe. Without an explicit compatible runtime
+config, training markers combined with `mxfp4_recipe` or a true serialized
+storage flag are rejected instead of silently loading as dense weights.
+Training-only metadata with false serialized flags remains a floating baseline.
+
 For H3, a component map such as the following disables transformer
 quantization for both FL2VA and Ref2VA DiTs:
 

@@ -71,6 +71,13 @@ Training-only metadata leaves an unquantized BF16 baseline dense; requesting
 quantization against that metadata fails with a diagnostic instead of silently
 choosing an algorithm.
 
+Training markers mixed with a declared `mxfp4_recipe` or a true serialized
+storage flag require an explicit compatible runtime config; they cannot fall
+back to dense inference. An explicit native C7 config also rejects a different
+checkpoint `mxfp4_recipe` before loading, while an omitted recipe inherits C7.
+Matched floating training metadata remains supported by explicit native C7
+and fake-quant reference modes.
+
 An explicit `mxfp4_fake` override selects a named floating QDQ recipe even
 when the BF16 checkpoint carries C7 training metadata. This is an opt-in
 mode, not C7 auto-detection. It uses the shared quantization factory,

@@ -152,6 +152,8 @@ def resolve_h3_transformer_quant_config(
                 raise ValueError("native C7 requires floating checkpoint weights")
             if disk_config.get("quant_method") not in (None, "mxfp4", "mxfp4_fake"):
                 raise ValueError("native C7 requires a floating MXFP4 QAT checkpoint")
+            if disk_config.get("mxfp4_recipe", config.mxfp4_recipe) != config.mxfp4_recipe:
+                raise ValueError("native C7 mxfp4_recipe must match the checkpoint policy")
             ignored = disk_config.get("ignored_layers")
             if ignored is not None and ignored != config.ignored_layers:
                 raise ValueError("native C7 ignored_layers must match the checkpoint policy")
@@ -162,6 +164,14 @@ def resolve_h3_transformer_quant_config(
     if isinstance(disk_config, dict) and (
         disk_config.get("quant_scheme") == "mxfp4_c7" or disk_config.get("use_torch_fake_quant")
     ):
+        if (
+            "mxfp4_recipe" in disk_config
+            or disk_config.get("is_checkpoint_mxfp4_serialized")
+            or disk_config.get("is_checkpoint_serialized")
+        ):
+            raise ValueError(
+                "MiniMax-H3 checkpoint mixes training metadata with an explicit runtime quantization policy"
+            )
         if config is None:
             return None
         raise ValueError(

@@ -213,14 +213,57 @@ def test_training_only_metadata_cannot_silently_select_runtime_quantization(meta
 
 @pytest.mark.parametrize("metadata", [{"quant_scheme": "mxfp4_c7"}, {"use_torch_fake_quant": True}])
 @pytest.mark.parametrize("diffusers_weights", [False, True])
-def test_native_c7_accepts_explicit_training_metadata(metadata, diffusers_weights):
+@pytest.mark.parametrize("disk_recipe", [None, "mxfp4_c7"])
+def test_native_c7_accepts_explicit_training_metadata(metadata, diffusers_weights, disk_recipe):
     from vllm_omni.quantization import build_quant_config
 
     config = build_quant_config({"method": "mxfp4", "mxfp4_recipe": "mxfp4_c7"})
+    disk = {"quant_method": "mxfp4", **metadata}
+    if disk_recipe is not None:
+        disk["mxfp4_recipe"] = disk_recipe
     resolved = resolve_h3_transformer_quant_config(
-        config, {"quant_method": "mxfp4", **metadata}, diffusers_weights=diffusers_weights, runtime_lora=False
+        config, disk, diffusers_weights=diffusers_weights, runtime_lora=False
     )
     assert resolved is config
+
+
+@pytest.mark.parametrize("disk_method", [None, "mxfp4", "mxfp4_fake"])
+@pytest.mark.parametrize("diffusers_weights", [False, True])
+def test_native_c7_rejects_conflicting_disk_recipe(disk_method, diffusers_weights):
+    from vllm_omni.quantization import build_quant_config
+
+    config = build_quant_config({"method": "mxfp4", "mxfp4_recipe": "mxfp4_c7"})
+    disk = {"quant_method": disk_method, "mxfp4_recipe": "default"}
+    with pytest.raises(ValueError, match="mxfp4_recipe.*checkpoint policy"):
+        resolve_h3_transformer_quant_config(config, disk, diffusers_weights=diffusers_weights, runtime_lora=False)
+
+
+@pytest.mark.parametrize("training", [{"quant_scheme": "mxfp4_c7"}, {"use_torch_fake_quant": True}])
+@pytest.mark.parametrize(
+    "runtime",
+    [
+        {"is_checkpoint_mxfp4_serialized": True},
+        {"is_checkpoint_serialized": True},
+        {"mxfp4_recipe": "mxfp4_c7"},
+        {"mxfp4_recipe": "default"},
+    ],
+)
+@pytest.mark.parametrize("diffusers_weights", [False, True])
+def test_mixed_training_runtime_metadata_cannot_fall_back_to_dense(training, runtime, diffusers_weights):
+    disk = {"quant_method": "mxfp4", **training, **runtime}
+    with pytest.raises(ValueError, match="mixes training metadata.*runtime quantization policy"):
+        resolve_h3_transformer_quant_config(None, disk, diffusers_weights=diffusers_weights, runtime_lora=False)
+
+
+@pytest.mark.parametrize("training", [{"quant_scheme": "mxfp4_c7"}, {"use_torch_fake_quant": True}])
+def test_training_only_metadata_with_floating_storage_remains_dense(training):
+    disk = {
+        "quant_method": "mxfp4",
+        "is_checkpoint_mxfp4_serialized": False,
+        "is_checkpoint_serialized": False,
+        **training,
+    }
+    assert resolve_h3_transformer_quant_config(None, disk, diffusers_weights=False, runtime_lora=False) is None
 
 
 @pytest.mark.parametrize(
