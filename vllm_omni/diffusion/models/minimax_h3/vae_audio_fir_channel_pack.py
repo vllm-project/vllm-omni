@@ -78,12 +78,16 @@ def _fir_forward(
     *,
     packed_forward: Callable[[torch.nn.Module, torch.Tensor, int], torch.Tensor],
 ) -> torch.Tensor:
-    """Dispatch to packed FP32 inference, counting executions and NPU fallbacks separately."""
+    """Dispatch to packed FP32 inference only for finite activations.
+
+    Dense off-diagonal zero products can spread NaN or Inf to other channels.
+    The native grouped FIR preserves their isolation.
+    """
     if x.device.type != "npu":
         return module._h3_fir_original(x)
     if x.ndim == 3 and x.dtype == module.filter.dtype == torch.float32 and x.numel() and not module.training:
         width = _pack_width(x.shape[0] * x.shape[1])
-        if width > 1:
+        if width > 1 and torch.isfinite(x).all():
             output = packed_forward(module, x, width)
             module._h3_fir_c16_calls = getattr(module, "_h3_fir_c16_calls", 0) + 1
             return output
