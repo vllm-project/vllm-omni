@@ -137,9 +137,9 @@ transfer to be `rank-local`.
 
 ## MiniMax-H3-Image exact AdaLN staging
 
-Native, unquantized MiniMax-H3-Image can combine its existing exact AdaLN
-projection cache with rank-local DLO on CUDA at TP1 or TP2, USP1 and DP1. Enable this
-combination explicitly:
+Native, unquantized MiniMax-H3-Image supports exact CPU AdaLN staging with
+rank-local DiT DLO on CUDA (TP1 or TP2) and Ascend (TP2) with USP1 and DP1.
+Enable this combination explicitly:
 
 ```bash
 --cache-config '{"minimax_h3_adaln_cache":true,"minimax_h3_adaln_offload":true}'

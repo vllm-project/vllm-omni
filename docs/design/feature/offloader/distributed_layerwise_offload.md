@@ -222,16 +222,23 @@ Independent roots must contain materialized CPU weights and must not overlap
 or alias another owner, including through shared storage. Their enclosing DiT
 must have a streamable block stack. A root cannot overlap a stackless
 on-demand component whose lifecycle DLO does not control. Unsupported topology,
-AllGather, HSDP, and loader-owned host plans fail before placement. Startup
+DiT AllGather, HSDP, and loader-owned host plans fail before placement. Startup
 failure still releases any host lease already owned by the backend.
 
-Native MiniMax-H3-Image uses this boundary to compose its existing exact AdaLN
-cache with rank-local CUDA TP1 or TP2 DLO. AdaLN projection masters stay on CPU
-and stage on cache misses. DLO owns the remaining block tensors. The image path
-requires USP1, DP1, unquantized weights, exact caching, and disabled Host
-Weight Runtime. The loader uses ordinary CPU weights for independent roots.
+With independent AdaLN staging enabled, native MiniMax-H3-Image keeps its
+projection weights on CPU and transfers them to the device on cache misses.
+DLO manages the remaining block tensors. Both platforms require USP1, DP1,
+rank-local DiT DLO, unquantized BF16 weights, and exact projection caching,
+with HSDP and Host Weight Runtime disabled. The loader uses ordinary CPU
+weights for independent roots.
 
-At TP1, the image pipeline derives all timestep groups from its denoise
+- **CUDA** supports native MiniMax-H3-Image at TP1 or TP2. All offloaded
+  components must use rank-local weight transfer.
+- **Ascend** supports native MiniMax-H3-Image at TP2. Select `dit` alone to
+  keep the text encoder resident. When offloading the H3 text encoder as well,
+  use `rank-local` for its loader-produced weights.
+
+At CUDA TP1, the image pipeline derives all timestep groups from its denoise
 schedule and prefills the bounded exact cache. A projection stages its weights
 once for the missing groups that fit in the cache and restores CPU bindings
 before storing results. The denoise loop reuses each prepared timestep embedding

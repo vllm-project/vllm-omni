@@ -238,6 +238,7 @@ def offload_model_config(monkeypatch):
     monkeypatch.setattr(blocks, "SiluAndMul", torch.nn.Identity)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(h3.current_omni_platform, "is_npu", lambda: False)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 3)
     monkeypatch.setattr(h3.current_omni_platform, "get_device_capability", lambda device_id: (12, 0))
     config = _small_od_config()
@@ -260,15 +261,14 @@ def image_dlo_adaln_config(offload_model_config, monkeypatch):
     return config
 
 
+@pytest.mark.parametrize(("platform", "tp_size"), [("cuda", 1), ("cuda", 2), ("npu", 2)])
 @pytest.mark.parametrize("explicit", [False, True])
-@pytest.mark.parametrize("tp_size", [1, 2])
 def test_image_dlo_cpu_adaln_requires_explicit_opt_in(
-    image_dlo_adaln_config,
-    explicit,
-    tp_size,
-    monkeypatch,
+    image_dlo_adaln_config, monkeypatch, platform, tp_size, explicit
 ):
     config = image_dlo_adaln_config
+    monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: platform == "cuda")
+    monkeypatch.setattr(h3.current_omni_platform, "is_npu", lambda: platform == "npu")
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: tp_size)
     config.cache_config = {"minimax_h3_adaln_offload": True} if explicit else {}
     with torch.device("meta"):
@@ -282,10 +282,9 @@ def test_image_dlo_cpu_adaln_requires_explicit_opt_in(
         assert all(p.device.type == "cpu" for p in parameters)
 
 
-@pytest.mark.parametrize("setting", ["hwr", "cache_disabled", "video", "tp4", "npu"])
+@pytest.mark.parametrize("setting", ["hwr", "cache_disabled", "zero_budget", "video"])
 def test_image_dlo_cpu_adaln_rejects_unqualified_compositions(
     image_dlo_adaln_config,
-    monkeypatch,
     setting,
 ):
     config = image_dlo_adaln_config
@@ -293,14 +292,50 @@ def test_image_dlo_cpu_adaln_rejects_unqualified_compositions(
         config.host_weight_runtime_mode = "preferred"
     elif setting == "cache_disabled":
         config.cache_config["minimax_h3_adaln_cache"] = False
-    elif setting == "video":
-        config.model_class_name = "MiniMaxH3Pipeline"
-    elif setting == "npu":
-        monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
-        monkeypatch.setattr(h3.current_omni_platform, "is_npu", lambda: True)
+    elif setting == "zero_budget":
+        config.cache_config["minimax_h3_adaln_cache_mb"] = 0
     else:
-        monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 4)
-    with pytest.raises(ValueError):
+        config.model_class_name = "MiniMaxH3Pipeline"
+    with pytest.raises(ValueError, match="cannot be combined"):
+        h3.MiniMaxH3DiTModel(config)
+
+
+@pytest.mark.parametrize(
+    ("platform", "tp", "usp", "dp", "transfer"),
+    [
+        ("cuda", 4, 1, 1, "rank-local"),
+        ("cuda", 2, 1, 1, "allgather"),
+        ("cuda", 2, 2, 1, "rank-local"),
+        ("cuda", 2, 1, 2, "rank-local"),
+        ("npu", 1, 1, 1, "rank-local"),
+        ("npu", 4, 1, 1, "rank-local"),
+        ("npu", 2, 1, 1, "allgather"),
+        ("npu", 2, 2, 1, "rank-local"),
+        ("npu", 2, 1, 2, "rank-local"),
+    ],
+)
+def test_dlo_cpu_adaln_rejects_unsupported_topology(
+    image_dlo_adaln_config, monkeypatch, platform, tp, usp, dp, transfer
+):
+    config = image_dlo_adaln_config
+    config.parallel_config.sequence_parallel_size = usp
+    config.parallel_config.data_parallel_size = dp
+    if transfer == "allgather":
+        config.diffusion_offload_config["layer_options"]["dit"] = {"weight_transfer": transfer}
+    monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: platform == "cuda")
+    monkeypatch.setattr(h3.current_omni_platform, "is_npu", lambda: platform == "npu")
+    monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: tp)
+    with pytest.raises(ValueError, match="AdaLN offload cannot be combined"):
+        h3.MiniMaxH3DiTModel(config)
+
+
+def test_npu_video_dlo_rejects_cpu_adaln(image_dlo_adaln_config, monkeypatch):
+    config = image_dlo_adaln_config
+    config.model_class_name = "MiniMaxH3Pipeline"
+    config.tf_model_config["audio_enabled"] = True
+    monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(h3.current_omni_platform, "is_npu", lambda: True)
+    with pytest.raises(ValueError, match="AdaLN offload cannot be combined"):
         h3.MiniMaxH3DiTModel(config)
 
 
