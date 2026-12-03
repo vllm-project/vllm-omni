@@ -2,10 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Validate the main/PR VAE adapters on identical captured decoder inputs."""
 
-import argparse
 import json
-import os
 import statistics
+import sys
 import time
 from datetime import timedelta
 from pathlib import Path
@@ -14,31 +13,24 @@ import torch
 import torch.distributed as dist
 import torch_npu
 
+# Standalone scripts run with PYTHONSAFEPATH may not have their directory on sys.path.
+sys.path.append(str(Path(__file__).resolve().parent))
+from minimax_h3_vae_decode_cli import (  # noqa: E402
+    all_rank_failure,
+    fia_counts,
+    fia_round_error,
+    parse_args,
+    resolve_ranks,
+)
+
 from vllm_omni.diffusion.models.minimax_h3.vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE
 from vllm_omni.diffusion.utils.chunked_video import quantize_chunk
 from vllm_omni.platforms import current_omni_platform
 
-parser = argparse.ArgumentParser()
-parser.add_argument("--arm", required=True)
-parser.add_argument("--warmups", type=int, default=3)
-parser.add_argument("--formals", type=int, default=3)
-parser.add_argument("--precision", action="store_true")
-parser.add_argument("--model", type=Path, required=True, help="Task partition containing video_vae and audio_vae")
-parser.add_argument("--inputs", type=Path, required=True, help="torch.save((video_latent, audio_latent))")
-parser.add_argument("--output-dir", type=Path, required=True)
-parser.add_argument("--additional-config", type=json.loads, help="JSON object with MiniMax-H3 Video VAE options")
-args = parser.parse_args()
-video_options = {}
-if args.additional_config is not None:
-    if not isinstance(args.additional_config, dict):
-        parser.error("--additional-config must be a JSON object")
-    from vllm_omni.diffusion.models.minimax_h3.vae_npu_fia import resolve_video_vae_fused_infer_attention
-
-    video_options["use_fused_infer_attention"] = resolve_video_vae_fused_infer_attention(args.additional_config)
-rank = int(os.environ.get("RANK", "0"))
-world = int(os.environ.get("WORLD_SIZE", "1"))
-torch_npu.npu.set_device(rank)
-device = torch.device("npu", rank)
+args, video_options = parse_args()
+rank, local_rank, world = resolve_ranks()
+torch_npu.npu.set_device(local_rank)
+device = torch.device("npu", local_rank)
 if world > 1:
     dist.init_process_group("hccl", timeout=timedelta(minutes=10))
 root = args.output_dir
@@ -68,6 +60,8 @@ save(
         "audio_shape": list(audio_input.shape),
         "arm": args.arm,
         "device": str(device),
+        "rank": rank,
+        "local_rank": local_rank,
         "world_size": world,
         "precision": args.precision,
         "additional_config": args.additional_config,
@@ -95,10 +89,12 @@ loaded = {
 }
 save(f"video-loaded-rank{rank}.json", loaded)
 video_input = video_input.to(device)
+expected_fia = bool(video_options.get("use_fused_infer_attention", False))
 times = []
 for i in range(args.warmups + args.formals + int(args.precision)):
     synchronize()
     torch.npu.reset_peak_memory_stats()
+    fia_before = fia_counts(getattr(video.model.decoder, "_h3_npu_fia_stats", None))
     start = time.perf_counter()
     label = "warmup" if i < args.warmups else "formal" if i < args.warmups + args.formals else "precision"
     floats, rgbs = [], []
@@ -118,6 +114,7 @@ for i in range(args.warmups + args.formals + int(args.precision)):
             decoded = video.decode_latent(video_input)
     torch.npu.synchronize()
     elapsed = time.perf_counter() - start
+    fia_after = fia_counts(getattr(video.model.decoder, "_h3_npu_fia_stats", None))
     if world > 1:
         value = torch.tensor([elapsed], device=device)
         dist.all_reduce(value, op=dist.ReduceOp.MAX)
@@ -133,6 +130,10 @@ for i in range(args.warmups + args.formals + int(args.precision)):
         "shape": list(decoded.shape),
         "dtype": str(decoded.dtype),
         "fia": getattr(video.model.decoder, "_h3_npu_fia_stats", None),
+        "fia_before": fia_before,
+        "fia_after": fia_after,
+        "fia_calls": None if fia_before is None or fia_after is None else fia_after[0] - fia_before[0],
+        "fia_fallbacks": None if fia_before is None or fia_after is None else fia_after[1] - fia_before[1],
         "reshape": getattr(video.model, "_h3_vae_reshape_last_stats", None),
     }
     row.update(
@@ -141,6 +142,11 @@ for i in range(args.warmups + args.formals + int(args.precision)):
     save(f"video-{i}-rank{rank}.json", row)
     print(args.arm, rank, label, row, flush=True)
     if label == "formal":
+        local_error = fia_round_error(expected_fia, fia_before, fia_after, args.allowed_fia_fallbacks)
+        if all_rank_failure(local_error is not None, device, world):
+            raise RuntimeError(
+                f"rank {rank}: FIA formal-round validation failed: {local_error or 'a peer rank failed'}"
+            )
         times.append(max_elapsed)
     if label == "precision" and rank == 0:
         torch.save(torch.cat(rgbs, dim=1), root / "video-rgb.pt")
