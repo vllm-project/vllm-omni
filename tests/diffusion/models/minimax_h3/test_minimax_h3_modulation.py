@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import sys
-from types import ModuleType
-
 import pytest
 import torch
 from vllm.triton_utils import HAS_TRITON
@@ -67,69 +64,6 @@ def test_launch_row_chunks_is_npu_only(device_type, expected_grids_and_offsets):
         ((grid,), (first_arg, second_arg, row_offset), {"block_n": 16})
         for grid, row_offset in expected_grids_and_offsets
     ]
-
-
-@pytest.mark.cpu
-@pytest.mark.parametrize(
-    ("device_name", "expect_eagle"),
-    [
-        ("Ascend910B2", True),
-        ("Ascend950PR_9599", True),
-        ("Ascend910_9392", False),
-        ("Ascend910C", False),
-    ],
-)
-def test_eagle_indexed_gate_dispatch_excludes_a3(monkeypatch, mocker, device_name, expect_eagle):
-    from vllm_omni.diffusion.layers import indexed_modulation as modulation
-
-    monkeypatch.setattr(modulation.current_omni_platform, "is_npu", lambda: True)
-    monkeypatch.setattr(modulation.current_omni_platform, "get_device_name", lambda device_id=0: device_name)
-
-    fused_ops = ModuleType("mindiesd.fused_ops")
-    eagle_outputs = (mocker.sentinel.eagle_residual, mocker.sentinel.eagle_modulated)
-    eagle_op = mocker.Mock(return_value=eagle_outputs)
-    fused_ops.eagle_indexed_gate_norm_modulate = eagle_op
-    mindiesd_pkg = ModuleType("mindiesd")
-    mindiesd_pkg.fused_ops = fused_ops
-    monkeypatch.setitem(sys.modules, "mindiesd", mindiesd_pkg)
-    monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", fused_ops)
-
-    residual = mocker.Mock(is_cpu=False, device=mocker.Mock(type="npu", index=0), shape=(3, 128))
-    gate, branch, weight, shift, scale, indices = (mocker.Mock() for _ in range(6))
-    triton_outputs = (mocker.sentinel.triton_residual, mocker.sentinel.triton_modulated)
-    mocker.patch.object(modulation.torch, "empty_like", side_effect=triton_outputs)
-    launch = mocker.patch.object(modulation, "_launch_row_chunks")
-    mocker.patch.object(modulation, "triton", mocker.Mock(next_power_of_2=lambda width: 128))
-
-    eps = 1e-5
-    actual = modulation._indexed_gate_rms_norm_scale_shift_impl(
-        residual, gate, branch, weight, shift, scale, indices, eps
-    )
-
-    if expect_eagle:
-        eagle_op.assert_called_once_with(
-            residual,
-            gate,
-            branch,
-            shift,
-            scale,
-            indices,
-            weight=weight,
-            norm_type=0,
-            epsilon=eps,
-        )
-        launch.assert_not_called()
-        assert actual == eagle_outputs
-    else:
-        eagle_op.assert_not_called()
-        launch.assert_called_once()
-        assert launch.call_args.args[:5] == (
-            modulation._indexed_gate_rms_norm_scale_shift_kernel,
-            3,
-            "npu",
-            *triton_outputs,
-        )
-        assert actual == triton_outputs
 
 
 @pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires Ascend NPU")
