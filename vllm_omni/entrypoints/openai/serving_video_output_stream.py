@@ -66,6 +66,7 @@ from vllm_omni.entrypoints.openai.video_api_utils import (
     create_streaming_video_encoder,
     decode_input_reference,
 )
+from vllm_omni.entrypoints.websocket import WebSocketTransport, receive_text_with_timeout
 from vllm_omni.inputs.data import (
     OmniDiffusionSamplingParams,
     OmniInteractionEvent,
@@ -168,6 +169,7 @@ class OmniStreamingVideoOutputHandler:
     async def handle_session(self, websocket: WebSocket) -> None:
         await websocket.accept()
 
+        transport = WebSocketTransport(websocket)
         request_id: str | None = None
         stop_event = asyncio.Event()
         send_lock = asyncio.Lock()
@@ -186,7 +188,7 @@ class OmniStreamingVideoOutputHandler:
         stop_received_at: list[float] = []
 
         try:
-            start = await self._receive_start(websocket)
+            start = await self._receive_start(transport)
             if start is None:
                 return
             request, output_format = start
@@ -199,14 +201,14 @@ class OmniStreamingVideoOutputHandler:
                     try:
                         validate_pacing()
                     except ValueError as exc:
-                        await self._send_error(websocket, str(exc))
+                        await self._send_error(transport, str(exc))
                         return
 
             request_id = f"video_stream-{uuid.uuid4().hex}"
             progress = _SessionProgress()
             await asyncio.wait_for(
                 self._send_json(
-                    websocket,
+                    transport,
                     {
                         "type": "video.start",
                         "request_id": request_id,
@@ -220,14 +222,14 @@ class OmniStreamingVideoOutputHandler:
             progress.touch()
 
             response_task = asyncio.create_task(
-                self._control_response_loop(websocket, response_queue, send_lock, stop_event, request_id, idle_timeout)
+                self._control_response_loop(transport, response_queue, send_lock, stop_event, request_id, idle_timeout)
             )
             interaction_delivery_task = asyncio.create_task(
                 self._interaction_delivery_loop(
                     interaction_queue,
                     response_queue=response_queue,
                     stop_event=stop_event,
-                    websocket=websocket,
+                    websocket=transport,
                     request_id=request_id,
                     send_lock=send_lock,
                     progress=progress,
@@ -237,7 +239,7 @@ class OmniStreamingVideoOutputHandler:
             )
             control_task = asyncio.create_task(
                 self._control_loop(
-                    websocket,
+                    transport,
                     request_id,
                     stop_event,
                     send_lock,
@@ -257,8 +259,8 @@ class OmniStreamingVideoOutputHandler:
                 async def send_chunk() -> None:
                     async with send_lock:
                         metadata["transport_chunk_index"] = chunks_sent
-                        await websocket.send_json(metadata)
-                        await websocket.send_bytes(chunk)
+                        await transport.send_json(metadata)
+                        await transport.send_bytes(chunk)
 
                 await asyncio.wait_for(send_chunk(), timeout=idle_timeout)
                 chunks_sent += 1
@@ -289,7 +291,7 @@ class OmniStreamingVideoOutputHandler:
             generation_done = True
             await asyncio.wait_for(
                 self._send_json(
-                    websocket,
+                    transport,
                     {
                         "type": "session.done",
                         "request_id": request_id,
@@ -308,7 +310,7 @@ class OmniStreamingVideoOutputHandler:
                 try:
                     await asyncio.wait_for(
                         self._send_json(
-                            websocket,
+                            transport,
                             {
                                 "type": "session.done",
                                 "request_id": request_id,
@@ -328,7 +330,7 @@ class OmniStreamingVideoOutputHandler:
                     logger.debug("Failed to send stopped session.done", exc_info=True)
                 return
             logger.exception("Streaming video output session error: %s", e)
-            await self._send_error(websocket, str(e))
+            await self._send_error(transport, str(e))
         finally:
             # ASGI disconnect cancellation can arrive after session.done, while
             # we await a child. Finish reaping every task and aborting unfinished
@@ -353,10 +355,11 @@ class OmniStreamingVideoOutputHandler:
                 if request_id is not None and not generation_done:
                     await self._abort_request(request_id)
 
-    async def _receive_start(self, websocket: WebSocket) -> tuple[VideoGenerationRequest, StreamingVideoFormat] | None:
-        try:
-            raw = await asyncio.wait_for(websocket.receive_text(), timeout=self._start_timeout)
-        except asyncio.TimeoutError:
+    async def _receive_start(
+        self, websocket: WebSocketTransport
+    ) -> tuple[VideoGenerationRequest, StreamingVideoFormat] | None:
+        raw = await receive_text_with_timeout(websocket, self._start_timeout)
+        if raw is None:
             await self._send_error(websocket, "Timeout waiting for session.start")
             return None
 
@@ -424,7 +427,7 @@ class OmniStreamingVideoOutputHandler:
 
     async def _control_response_loop(
         self,
-        websocket: WebSocket,
+        websocket: WebSocketTransport,
         response_queue: asyncio.Queue[dict[str, Any]],
         send_lock: asyncio.Lock,
         stop_event: asyncio.Event,
@@ -443,7 +446,9 @@ class OmniStreamingVideoOutputHandler:
             await self._abort_request(request_id)
 
     @staticmethod
-    async def _send_json(websocket: WebSocket, payload: dict[str, Any], send_lock: asyncio.Lock | None) -> None:
+    async def _send_json(
+        websocket: WebSocketTransport, payload: dict[str, Any], send_lock: asyncio.Lock | None
+    ) -> None:
         if send_lock is None:
             await websocket.send_json(payload)
         else:
@@ -452,7 +457,7 @@ class OmniStreamingVideoOutputHandler:
 
     async def _control_loop(
         self,
-        websocket: WebSocket,
+        websocket: WebSocketTransport,
         request_id: str,
         stop_event: asyncio.Event,
         send_lock: asyncio.Lock,
@@ -479,16 +484,14 @@ class OmniStreamingVideoOutputHandler:
 
                 poll_timeout = min(_CONTROL_POLL_INTERVAL, self._stall_timeout)
                 try:
-                    raw = await asyncio.wait_for(
-                        websocket.receive_text(),
-                        timeout=poll_timeout,
-                    )
-                except asyncio.TimeoutError:
-                    continue
+                    raw = await receive_text_with_timeout(websocket, poll_timeout)
                 except WebSocketDisconnect:
                     stop_event.set()
                     await self._abort_request(request_id)
                     return
+
+                if raw is None:
+                    continue
 
                 if len(raw) > _MAX_CONTROL_MESSAGE_SIZE:
                     await self._send_error(
@@ -584,7 +587,7 @@ class OmniStreamingVideoOutputHandler:
         self,
         interaction_queue: asyncio.Queue[OmniInteractionPrompt],
         *,
-        websocket: WebSocket,
+        websocket: WebSocketTransport,
         response_queue: asyncio.Queue[dict[str, Any]],
         stop_event: asyncio.Event,
         request_id: str,
@@ -690,7 +693,7 @@ class OmniStreamingVideoOutputHandler:
 
     async def _handle_interaction(
         self,
-        websocket: WebSocket,
+        websocket: WebSocketTransport,
         msg: dict[str, Any],
         *,
         request_id: str,
@@ -1269,7 +1272,7 @@ class OmniStreamingVideoOutputHandler:
 
     @staticmethod
     async def _send_error(
-        websocket: WebSocket,
+        websocket: WebSocketTransport,
         message: str,
         code: int | str | None = None,
         *,
