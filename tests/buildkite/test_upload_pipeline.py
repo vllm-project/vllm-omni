@@ -670,36 +670,42 @@ def test_npu_platform_change_does_not_select_shared_minimax_h3_jobs() -> None:
 
 NPU_READY_YAML = Path(".buildkite/npu/test-npu-ready.yml")
 
-# MiniMax-H3 Image lists vllm_omni/platforms/npu/ and the offloader directory.
-# MiniMax-H3 DLO lists the offloader directory. Those broader prefixes stay
-# allowed; every other Ready model must stay out.
+# MiniMax-H3 Image lists vllm_omni/platforms/npu/, so an NPU model patch also
+# selects that Ready job. Every other Ready model must stay out.
 _MINIMAX_IMAGE_READY = "Diffusion · MiniMax-H3-Image · Generation and Editing · A3"
-_MINIMAX_DLO_READY = "Diffusion · MiniMax-H3 DLO DP2 T2VA Test"
+_CUDA_READY_MODELS_FOR_NPU_PATCHES = {
+    "TTS · Qwen3-TTS CustomVoice Test",
+    "Omni · MiniCPM-o 4.5 Offline Test",
+    "Omni · MiniCPM-o 4.5 Online Test",
+    "Omni · MiniCPM-o 4.5 Duplex Test",
+    "Omni · MiniCPM-o 4.5 Perf Test",
+    "Diffusion · HunyuanVideo-1.5 Test",
+}
 
 
-def _npu_ready_e2e_labels(changed_file: str) -> set[str]:
-    doc = yaml.safe_load(NPU_READY_YAML.read_text(encoding="utf-8"))
+def _e2e_labels(path: Path, changed_file: str) -> set[str]:
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     rendered = _render_test_pipeline(
         doc,
         changed_files=[changed_file],
-        pipeline_path=NPU_READY_YAML,
+        pipeline_path=path,
     )
-    group = next(step for step in rendered["steps"] if "E2E Test" in step.get("group", ""))
+    group = next((step for step in rendered["steps"] if "E2E Test" in step.get("group", "")), None)
+    if group is None:
+        return set()
     return {step["label"] for step in group.get("steps", []) if "label" in step}
 
 
 @pytest.mark.parametrize(
-    ("changed_file", "selected", "also_allowed"),
+    ("changed_file", "selected"),
     [
         (
             "vllm_omni/platforms/npu/models/qwen3_tts.py",
             {":sound: TTS · Qwen3-TTS CustomVoice Test"},
-            {_MINIMAX_IMAGE_READY},
         ),
         (
             "vllm_omni/platforms/npu/models/qwen3_tts_tokenizer_v2.py",
             {":sound: TTS · Qwen3-TTS CustomVoice Test"},
-            {_MINIMAX_IMAGE_READY},
         ),
         (
             "vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py",
@@ -708,24 +714,50 @@ def _npu_ready_e2e_labels(changed_file: str) -> set[str]:
                 "Omni · MiniCPM-o 4.5 Duplex Test",
                 "Omni · MiniCPM-o 4.5 Perf Test",
             },
-            {_MINIMAX_IMAGE_READY},
-        ),
-        (
-            "vllm_omni/diffusion/offloader/sequential_backend.py",
-            {"Diffusion · HunyuanVideo-1.5 Test"},
-            {_MINIMAX_IMAGE_READY, _MINIMAX_DLO_READY},
         ),
     ],
 )
 def test_source_filter_npu_ready_single_file_selects_model_job(
     changed_file: str,
     selected: set[str],
-    also_allowed: set[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """One model file selects its Ready job and leaves unrelated models out."""
-    labels = _npu_ready_e2e_labels(changed_file)
+    """An NPU patch selects its Ready jobs and leaves the other models out."""
+    monkeypatch.setenv("VLLM_OMNI_SKIP_SHARD_TIMINGS_DOWNLOAD", "1")
+    monkeypatch.setenv("VLLM_OMNI_SKIP_SHARD_FILE_WRITE", "1")
+    labels = _e2e_labels(NPU_READY_YAML, changed_file)
     assert selected <= labels
-    assert labels <= selected | also_allowed
+    assert labels <= selected | {_MINIMAX_IMAGE_READY}
+    assert "Diffusion · HunyuanVideo-1.5 Test" not in labels
+
+
+@pytest.mark.parametrize(
+    "changed_file",
+    [
+        "vllm_omni/platforms/npu/models/qwen3_tts.py",
+        "vllm_omni/platforms/npu/models/qwen3_tts_tokenizer_v2.py",
+        "vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py",
+    ],
+)
+def test_source_filter_npu_patches_do_not_select_cuda_ready(
+    changed_file: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NPU-only patch files stay off the shared presets CUDA Ready jobs use."""
+    monkeypatch.setenv("VLLM_OMNI_SKIP_SHARD_TIMINGS_DOWNLOAD", "1")
+    monkeypatch.setenv("VLLM_OMNI_SKIP_SHARD_FILE_WRITE", "1")
+    assert _e2e_labels(CUDA_READY_YAML, changed_file).isdisjoint(_CUDA_READY_MODELS_FOR_NPU_PATCHES)
+
+
+def test_source_filter_sequential_backend_does_not_select_hunyuan_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The removed NPU Ready job and the CUDA Hunyuan job stay unselected."""
+    monkeypatch.setenv("VLLM_OMNI_SKIP_SHARD_TIMINGS_DOWNLOAD", "1")
+    monkeypatch.setenv("VLLM_OMNI_SKIP_SHARD_FILE_WRITE", "1")
+    changed = "vllm_omni/diffusion/offloader/sequential_backend.py"
+    assert "Diffusion · HunyuanVideo-1.5 Test" not in _e2e_labels(NPU_READY_YAML, changed)
+    assert "Diffusion · HunyuanVideo-1.5 Test" not in _e2e_labels(CUDA_READY_YAML, changed)
 
 
 @pytest.mark.parametrize(
