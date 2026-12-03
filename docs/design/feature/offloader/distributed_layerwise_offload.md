@@ -234,9 +234,11 @@ weights for independent roots.
 
 - **CUDA** supports native MiniMax-H3-Image at TP1 or TP2. All offloaded
   components must use rank-local weight transfer.
-- **Ascend** supports native MiniMax-H3-Image at TP2. Select `dit` alone to
-  keep the text encoder resident. When offloading the H3 text encoder as well,
-  use `rank-local` for its loader-produced weights.
+- **Ascend** supports the same staging path at TP2 for MiniMax-H3-Image and
+  MiniMax-H3 video. When a separate reference DiT is loaded, the video pipeline
+  declares the AdaLN projections of both DiTs. Select `dit` alone to keep the
+  text encoder resident. When offloading the H3 text encoder as well, use
+  `rank-local` for its loader-produced weights.
 
 At CUDA TP1, the image pipeline derives all timestep groups from its denoise
 schedule and prefills the bounded exact cache. A projection stages its weights
@@ -259,7 +261,8 @@ without another H2D copy.
 
 Retained backing stays allocated during subsequent encoder and VAE stages.
 The request-time allocations sit outside the sleep allocator's pools, so
-H3-Image rejects retention when sleep mode is enabled. A failed load drains pending transfers, restores placeholders,
+H3 video and image pipelines reject retention when sleep mode is enabled.
+A failed load drains pending transfers, restores placeholders,
 and discards partial backing. TP ranks agree on the load result on their CPU
 group before denoising. If any rank fails, its peers release their loaded
 backing so the next request can retry. If local rollback fails,

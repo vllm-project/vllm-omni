@@ -358,17 +358,20 @@ def test_sleep_waits_for_in_flight_generate_admission():
 
 @pytest.mark.cpu
 @pytest.mark.parametrize(("level", "stage_ids"), [(1, [0]), (2, None)])
-@pytest.mark.parametrize("legacy", [False, True])
-def test_retained_core_sleep_rejected_before_admission(level, stage_ids, legacy):
+@pytest.mark.parametrize(
+    "pipeline",
+    ["MiniMaxH3ImagePipeline", "MiniMaxH3Pipeline", "MiniMaxH3ModularPipeline", "TaoMateH3Pipeline", None],
+)
+def test_retained_core_sleep_rejected_before_admission(level, stage_ids, pipeline):
     from vllm_omni.config.config_factory import StageConfigFactory
 
     async def run() -> None:
         omni = _make_omni(stage_types=["diffusion", "llm"])
         options = {
-            "model_class_name": "MiniMaxH3ImagePipeline",
+            "model_class_name": pipeline,
             "additional_config": {"minimax_h3_retain_resident_cores": True},
         }
-        if legacy:
+        if pipeline is None:
             # Legacy stages can leave the pipeline class for the worker to resolve.
             omni.engine.stage_configs[0].engine_args = {"additional_config": options["additional_config"]}
         else:

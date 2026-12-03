@@ -1021,22 +1021,21 @@ class MiniMaxH3DiTModel(nn.Module):
                 raise ValueError("MiniMax H3 AdaLN offload requires unquantized BF16 weights")
             parallel = od_config.parallel_config
             hwr_mode = getattr(od_config, "host_weight_runtime_mode", "disabled")
-            compatible_dlo = (
+            native_image = (
                 getattr(od_config, "model_class_name", None) == "MiniMaxH3ImagePipeline"
                 and not self._diffusers_weights
                 and not arch.audio_enabled
-                and (
+            )
+            compatible_dlo = (
+                (
                     (
                         current_omni_platform.is_cuda()
-                        and not offload.any_allgather
+                        and native_image
                         and get_tensor_model_parallel_world_size() in (1, 2)
                     )
-                    or (
-                        current_omni_platform.is_npu()
-                        and not offload.uses_allgather(DIT_COMPONENT)
-                        and get_tensor_model_parallel_world_size() == 2
-                    )
+                    or (current_omni_platform.is_npu() and get_tensor_model_parallel_world_size() == 2)
                 )
+                and not offload.any_allgather
                 and cache_active
                 and offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
                 and offload.offloads(DIT_COMPONENT)
@@ -1048,7 +1047,7 @@ class MiniMaxH3DiTModel(nn.Module):
             if conflicting_offload and not compatible_dlo:
                 raise ValueError(
                     "MiniMax H3 AdaLN offload cannot be combined with DiT offload "
-                    "or HSDP outside native H3-Image rank-local DLO (CUDA TP1/TP2 or NPU TP2) "
+                    "or HSDP outside rank-local DLO (native CUDA H3-Image TP1/TP2 or NPU TP2) "
                     "with USP1, DP1, exact caching "
                     "and host_weight_runtime_mode='disabled'"
                 )

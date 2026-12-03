@@ -32,7 +32,8 @@ before starting the worker processes.
 To keep AdaLN weights resident, pass
 `--cache-config '{"minimax_h3_adaln_offload":false}'`. Disabling AdaLN offload
 does not disable the projection cache. Explicitly enabling it with quantization,
-DiT offload or HSDP remains an error.
+HSDP, or DiT offload outside the qualified TP2 rank-local DLO configuration
+remains an error (see [Distributed Layerwise Offload](offloader/distributed_layerwise_offload.md)).
 
 ## VAE options
 

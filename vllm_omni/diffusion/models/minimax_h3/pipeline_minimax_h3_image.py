@@ -78,7 +78,13 @@ from .image_vae import MiniMaxH3ImageVAE
 from .minimax_h3_transformer import MiniMaxH3DiTModel, MiniMaxH3RefinedText
 from .packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from .packed_tokens import minimax_h3_patchify_video_latent, minimax_h3_unpatchify_video_tokens
-from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_cpu_rank_world, _dit_rank_world
+from .pipeline_minimax_h3 import (
+    MiniMaxH3Pipeline,
+    _broadcast_tensor,
+    _dit_cpu_rank_world,
+    _dit_rank_world,
+    _h3_dit_offload_plan,
+)
 from .reference_isolation import reference_isolation_enabled
 
 logger = init_logger(__name__)
@@ -367,9 +373,6 @@ class MiniMaxH3ImagePipeline(
             raise ValueError("MiniMax-H3-Image does not support HSDP")
 
         additional = od_config.additional_config or {}
-        retain = additional.get("minimax_h3_retain_resident_cores", False)
-        if type(retain) is not bool:
-            raise ValueError("minimax_h3_retain_resident_cores must be a bool")
         if od_config.enable_sleep_mode:
             validate_diffusion_sleep("MiniMaxH3ImagePipeline", additional)
 
@@ -444,13 +447,10 @@ class MiniMaxH3ImagePipeline(
                     "Text reuse requires native unquantized CUDA Flash TP1, TP2, or TP4 with USP1/DP1",
                 )
         self._online_adaln = self.transformer.adaln_cache.online_checkpoint
-        independent = self.transformer.independently_managed_offload_paths()
-        self._prefill_adaln = bool(independent) and get_tensor_model_parallel_world_size() == 1
-        if retain:
-            from vllm_omni.diffusion.offloader.config import resolve_offload
-
-            if not independent or resolve_offload(od_config).resident_layers <= 0:
-                raise ValueError("Retained cores need CPU AdaLN and resident DLO")
+        self._prefill_adaln = (
+            bool(self.transformer.independently_managed_offload_paths()) and get_tensor_model_parallel_world_size() == 1
+        )
+        self._offload_plan = _h3_dit_offload_plan(self._offload_plan, od_config, {"transformer": self.transformer})
         pack_bf16 = additional.get("minimax_h3_dlo_pack_bf16", False)
         if type(pack_bf16) is not bool:
             raise ValueError("minimax_h3_dlo_pack_bf16 must be a bool")
@@ -466,9 +466,6 @@ class MiniMaxH3ImagePipeline(
                 "with AdaLN host staging or online AdaLN, and sleep mode disabled"
             )
         plan_updates: dict[str, Any] = {}
-        if independent:
-            plan_updates["independently_managed_submodules"] = frozenset(f"transformer.{path}" for path in independent)
-            plan_updates["retain_resident_storage"] = retain
         if pack_bf16:
             plan_updates["pack_rank_local_bf16"] = True
         if self._online_adaln and (

@@ -263,9 +263,7 @@ def image_dlo_adaln_config(offload_model_config, monkeypatch):
 
 @pytest.mark.parametrize(("platform", "tp_size"), [("cuda", 1), ("cuda", 2), ("npu", 2)])
 @pytest.mark.parametrize("explicit", [False, True])
-def test_image_dlo_cpu_adaln_requires_explicit_opt_in(
-    image_dlo_adaln_config, monkeypatch, platform, tp_size, explicit
-):
+def test_image_dlo_cpu_adaln_requires_explicit_opt_in(image_dlo_adaln_config, monkeypatch, platform, tp_size, explicit):
     config = image_dlo_adaln_config
     monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: platform == "cuda")
     monkeypatch.setattr(h3.current_omni_platform, "is_npu", lambda: platform == "npu")
@@ -301,27 +299,39 @@ def test_image_dlo_cpu_adaln_rejects_unqualified_compositions(
 
 
 @pytest.mark.parametrize(
-    ("platform", "tp", "usp", "dp", "transfer"),
+    ("platform", "pipeline", "tp", "usp", "dp", "transfer"),
     [
-        ("cuda", 4, 1, 1, "rank-local"),
-        ("cuda", 2, 1, 1, "allgather"),
-        ("cuda", 2, 2, 1, "rank-local"),
-        ("cuda", 2, 1, 2, "rank-local"),
-        ("npu", 1, 1, 1, "rank-local"),
-        ("npu", 4, 1, 1, "rank-local"),
-        ("npu", 2, 1, 1, "allgather"),
-        ("npu", 2, 2, 1, "rank-local"),
-        ("npu", 2, 1, 2, "rank-local"),
+        ("cuda", "MiniMaxH3ImagePipeline", 4, 1, 1, "rank-local"),
+        ("cuda", "MiniMaxH3ImagePipeline", 2, 1, 1, "allgather"),
+        ("cuda", "MiniMaxH3ImagePipeline", 2, 2, 1, "rank-local"),
+        ("cuda", "MiniMaxH3ImagePipeline", 2, 1, 2, "rank-local"),
+        ("npu", "MiniMaxH3ImagePipeline", 1, 1, 1, "rank-local"),
+        ("npu", "MiniMaxH3ImagePipeline", 4, 1, 1, "rank-local"),
+        ("npu", "MiniMaxH3ImagePipeline", 2, 1, 1, "allgather"),
+        ("npu", "MiniMaxH3ImagePipeline", 2, 2, 1, "rank-local"),
+        ("npu", "MiniMaxH3ImagePipeline", 2, 1, 2, "rank-local"),
+        ("npu", "MiniMaxH3Pipeline", 1, 1, 1, "rank-local"),
+        ("npu", "MiniMaxH3Pipeline", 4, 1, 1, "rank-local"),
+        ("npu", "MiniMaxH3Pipeline", 2, 1, 1, "allgather"),
+        ("npu", "MiniMaxH3Pipeline", 2, 2, 1, "rank-local"),
+        ("npu", "MiniMaxH3Pipeline", 2, 1, 2, "rank-local"),
+        ("npu", "MiniMaxH3ImagePipeline", 2, 1, 1, "text_encoder_allgather"),
+        ("npu", "MiniMaxH3Pipeline", 2, 1, 1, "text_encoder_allgather"),
     ],
 )
 def test_dlo_cpu_adaln_rejects_unsupported_topology(
-    image_dlo_adaln_config, monkeypatch, platform, tp, usp, dp, transfer
+    image_dlo_adaln_config, monkeypatch, platform, pipeline, tp, usp, dp, transfer
 ):
     config = image_dlo_adaln_config
+    config.model_class_name = pipeline
+    config.tf_model_config["audio_enabled"] = pipeline == "MiniMaxH3Pipeline"
     config.parallel_config.sequence_parallel_size = usp
     config.parallel_config.data_parallel_size = dp
     if transfer == "allgather":
         config.diffusion_offload_config["layer_options"]["dit"] = {"weight_transfer": transfer}
+    elif transfer == "text_encoder_allgather":
+        config.diffusion_offload_config["components"] = ["dit", "text_encoder"]
+        config.diffusion_offload_config["layer_options"]["text_encoder"] = {"weight_transfer": "allgather"}
     monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: platform == "cuda")
     monkeypatch.setattr(h3.current_omni_platform, "is_npu", lambda: platform == "npu")
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: tp)
@@ -329,14 +339,79 @@ def test_dlo_cpu_adaln_rejects_unsupported_topology(
         h3.MiniMaxH3DiTModel(config)
 
 
-def test_npu_video_dlo_rejects_cpu_adaln(image_dlo_adaln_config, monkeypatch):
-    config = image_dlo_adaln_config
+@pytest.mark.parametrize("dit_names", [("transformer",), ("transformer", "transformers_ref")])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_npu_video_dlo_declares_cpu_adaln_on_opt_in(offload_model_config, monkeypatch, dit_names, explicit):
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import _h3_dit_offload_plan
+
+    config = offload_model_config
     config.model_class_name = "MiniMaxH3Pipeline"
-    config.tf_model_config["audio_enabled"] = True
+    config.diffusion_offload_config = {
+        "mode": "layer",
+        "components": ["dit"],
+        "layer_options": {"dit": {"resident_layers": 1}},
+    }
+    config.cache_config = {"minimax_h3_adaln_offload": True} if explicit else {}
+    config.additional_config = {"minimax_h3_retain_resident_cores": True} if explicit else {}
     monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
     monkeypatch.setattr(h3.current_omni_platform, "is_npu", lambda: True)
-    with pytest.raises(ValueError, match="AdaLN offload cannot be combined"):
-        h3.MiniMaxH3DiTModel(config)
+    monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 2)
+    with torch.device("meta"):
+        dits = {name: h3.MiniMaxH3DiTModel(config) for name in dit_names}
+    plan = _h3_dit_offload_plan(MiniMaxH3Pipeline._offload_plan, config, dits)
+    expected = {f"{name}.{path}.adaln_proj" for name in dit_names for path in ("blocks.0", "final_layer")}
+    assert plan.independently_managed_submodules == (expected if explicit else set())
+    assert plan.retain_resident_storage is explicit
+
+
+@pytest.mark.parametrize(
+    ("retain", "resident_layers", "offload_adaln", "match"),
+    [
+        ("yes", 1, True, "must be a bool"),
+        (True, 0, True, "Retained cores need CPU AdaLN and resident DLO"),
+        (True, 1, False, "Retained cores need CPU AdaLN and resident DLO"),
+    ],
+)
+def test_h3_dit_offload_plan_validates_retained_cores(
+    offload_model_config, monkeypatch, retain, resident_layers, offload_adaln, match
+):
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import _h3_dit_offload_plan
+
+    config = offload_model_config
+    config.model_class_name = "MiniMaxH3Pipeline"
+    config.diffusion_offload_config = {
+        "mode": "layer",
+        "components": ["dit"],
+        "layer_options": {"dit": {"resident_layers": 1}},
+    }
+    config.cache_config = {"minimax_h3_adaln_offload": True} if offload_adaln else {}
+    config.additional_config = {"minimax_h3_retain_resident_cores": retain}
+    monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(h3.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 2)
+    with torch.device("meta"):
+        dits = {"transformer": h3.MiniMaxH3DiTModel(config)}
+    if resident_layers == 0:
+        config.diffusion_offload_config = None
+        config.enable_distributed_layerwise_offload = True
+        config.dlo_use_allgather = False
+        config.dlo_resident_layers = 0
+        config._resolved_diffusion_offload = None
+        assert dits["transformer"].independently_managed_offload_paths()
+    with pytest.raises(ValueError, match=match):
+        _h3_dit_offload_plan(MiniMaxH3Pipeline._offload_plan, config, dits)
+
+
+def test_video_pipeline_retained_cores_rejects_sleep_before_loading_weights(tmp_path):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
+    config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        enable_sleep_mode=True,
+        additional_config={"minimax_h3_retain_resident_cores": True},
+    )
+    with pytest.raises(ValueError, match="minimax_h3_retain_resident_cores.*sleep"):
+        MiniMaxH3Pipeline(od_config=config)
 
 
 def test_image_adaln_prefill_stages_only_missing_projections_once(mocker):

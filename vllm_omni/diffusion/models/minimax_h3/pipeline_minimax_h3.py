@@ -42,7 +42,7 @@ from vllm_omni.diffusion.cache.cachedit import (
 from vllm_omni.diffusion.cache.prompt_embed_cache import PromptEmbedCache
 from vllm_omni.diffusion.cache.teacache.hook import TeaCacheHook
 from vllm_omni.diffusion.cancellation import check_request_cancellation
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig, validate_diffusion_sleep
 from vllm_omni.diffusion.distributed.parallel_state import get_world_group, init_world_group
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
@@ -625,6 +625,27 @@ def _resolve_pad_seq_len(value: object) -> int | None:
 
 def _minimax_h3_output_seeds(seed: int, num_outputs: int) -> list[int]:
     return [int(seed) + output_index for output_index in range(int(num_outputs))]
+
+
+def _h3_dit_offload_plan(
+    plan: OffloadPlan, config: OmniDiffusionConfig, dits: Mapping[str, MiniMaxH3DiTModel]
+) -> OffloadPlan:
+    additional = config.additional_config or {}
+    retain = additional.get("minimax_h3_retain_resident_cores", False)
+    if type(retain) is not bool:
+        raise ValueError("minimax_h3_retain_resident_cores must be a bool")
+    offload = resolve_offload(config)
+    independent = set(plan.independently_managed_submodules)
+    if offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE and offload.offloads(DIT_COMPONENT):
+        for name, dit in dits.items():
+            independent.update(f"{name}.{path}" for path in dit.independently_managed_offload_paths())
+    if retain and (not independent or offload.resident_layers <= 0):
+        raise ValueError("Retained cores need CPU AdaLN and resident DLO")
+    return replace(
+        plan,
+        independently_managed_submodules=frozenset(independent),
+        retain_resident_storage=retain,
+    )
 
 
 def _dit_rank_world() -> tuple[Any, int, int]:
@@ -1262,6 +1283,8 @@ class MiniMaxH3Pipeline(
         # rejects; fail here instead of on every such request.
         service_schedule = od_config.diffusion_attention_schedule
         additional_config = od_config.additional_config or {}
+        if getattr(od_config, "enable_sleep_mode", False):
+            validate_diffusion_sleep(type(self).__name__, additional_config)
         file_backed = additional_config.get("minimax_h3_file_backed_offload", False)
         if not isinstance(file_backed, bool):
             raise ValueError("minimax_h3_file_backed_offload must be a boolean")
@@ -1603,6 +1626,8 @@ class MiniMaxH3Pipeline(
             )
             self.transformers_ref._quantization_lora_error = h3_quantization_lora_error(ref_quant_config)
 
+        dits = {name: dit for name in self._dit_modules if (dit := getattr(self, name, None)) is not None}
+        self._offload_plan = _h3_dit_offload_plan(self._offload_plan, od_config, dits)
         self._vdn = VDNCheckpoint.from_od_config(od_config, self.transformer)
         if self._vdn is not None:
             self._vdn.check_serving_contract(partition=self.partition, od_config=od_config)
