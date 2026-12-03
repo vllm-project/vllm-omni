@@ -47,6 +47,18 @@ this backend.
 
 ## Invariants and limitations
 
+- NPU workers can opt into CPU binding with
+  `additional_config.enable_cpu_binding`. The default follows the optional
+  `default_npu_cpu_binding` policy when provided by the runtime configuration,
+  otherwise workers inherit their CPU allowance. An explicit false preserves
+  incoming affinity. Explicit true
+  requires successful binding. The local multiprocessing executor narrows its
+  launching thread while starting each worker, so the fresh interpreter inherits
+  local CPUs before importing Torch. The parent thread is restored after every
+  start, including failed starts. Binding also runs before device initialization and
+  again before loading, covering existing worker thread pools without
+  widening their individual CPU limits. This changes worker CPU placement only;
+  cache ownership, tensor layout, restoration and the hook ring are unchanged.
 - Each offloaded tensor has one pinned host backing store.
 - Parameter identity is preserved when storage is rebound.
 - Blocks with heterogeneous shapes and dtypes use their recorded metadata;
