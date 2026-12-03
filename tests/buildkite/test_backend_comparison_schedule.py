@@ -283,6 +283,9 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
         {"WEEKLY": "1"},
         {"NON_CRITICAL": "1"},
         {"MIRROR_HW": "B200"},
+        {"BACKEND_COMPARISON_PLATFORM": "npu"},
+        {"BACKEND_COMPARISON_PLATFORM": "unknown"},
+        {"BACKEND_COMPARISON_PLATFORM": "cuda", "BACKEND_COMPARISON_ONLY": ""},
     ],
 )
 def test_invalid_comparison_stops_without_uploading_any_pipeline(comparison_runner, overrides):
@@ -368,6 +371,8 @@ def test_only_one_entry_route_is_selected(branch: str, flag: str | None, compari
         # Evaluate the boolean subset used by these actual YAML expressions;
         # values are fixed test inputs, and no builtins are available.
         expression = step["if"].replace('build.env("BACKEND_COMPARISON_ONLY")', repr(flag))
+        expression = expression.replace('build.env("BACKEND_COMPARISON_PLATFORM")', "None")
+        expression = expression.replace('build.pull_request.labels includes "npu-test"', "False")
         expression = expression.replace(
             'build.pull_request.labels includes "backend-comparison-test"', repr(comparison_label)
         )

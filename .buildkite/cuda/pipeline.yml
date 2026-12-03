@@ -4,6 +4,7 @@ steps:
   - label: ":github: Resolve skip-ci & upload pipeline"
     key: upload-ci-pipeline
     if: >-
+      (build.env("BACKEND_COMPARISON_PLATFORM") == null || build.env("BACKEND_COMPARISON_PLATFORM") == "") &&
       (build.env("BACKEND_COMPARISON_ONLY") == null || build.env("BACKEND_COMPARISON_ONLY") == "") &&
       build.branch != "refs/pull/1994/head" &&
       (build.branch == "main" || !(build.pull_request.labels includes "backend-comparison-test"))
@@ -17,12 +18,21 @@ steps:
   - label: ":left_right_arrow: Upload Backend Comparison"
     key: upload-backend-comparison
     if: >-
+      build.env("BACKEND_COMPARISON_PLATFORM") != "npu" &&
+      !(build.pull_request.labels includes "backend-comparison-test" && build.pull_request.labels includes "npu-test") &&
+      ((build.env("BACKEND_COMPARISON_PLATFORM") != null && build.env("BACKEND_COMPARISON_PLATFORM") != "") ||
       (build.env("BACKEND_COMPARISON_ONLY") != null && build.env("BACKEND_COMPARISON_ONLY") != "") ||
       build.branch == "refs/pull/1994/head" ||
-      (build.branch != "main" && build.pull_request.labels includes "backend-comparison-test")
+      (build.branch != "main" && build.pull_request.labels includes "backend-comparison-test"))
     commands:
       - |
         set -euo pipefail
+        if [[ -n "$${BACKEND_COMPARISON_PLATFORM:-}" && "$${BACKEND_COMPARISON_PLATFORM}" != "cuda" ]]; then
+          echo "Invalid CUDA backend comparison platform." >&2; exit 1
+        fi
+        if [[ -n "$${BACKEND_COMPARISON_PLATFORM:-}" && -z "$${BACKEND_COMPARISON_ONLY:-}" ]]; then
+          echo "An explicit comparison platform requires an explicit mode." >&2; exit 1
+        fi
         if [[ -n "$${BACKEND_COMPARISON_ONLY:-}" || "$${BUILDKITE_BRANCH}" == "refs/pull/1994/head" ]]; then
           case "$${BACKEND_COMPARISON_ONLY:-}/$${BUILDKITE_SOURCE}" in
             1/schedule|smoke/api|refresh/api) ;;

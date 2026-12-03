@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+WORKDIR /
+RUN --mount=from=comparison-evidence,target=/run/comparison \
+    python -I /run/comparison/comparison_image.py --installed

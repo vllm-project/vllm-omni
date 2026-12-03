@@ -118,14 +118,18 @@ def test_backend_comparison_entry_excludes_regular_cuda_pipeline() -> None:
     # Both routes exclude/include explicit schedule requests symmetrically;
     # the execution/condition matrix is in test_backend_comparison_schedule.py.
     assert regular["if"] == (
+        '(build.env("BACKEND_COMPARISON_PLATFORM") == null || build.env("BACKEND_COMPARISON_PLATFORM") == "") && '
         '(build.env("BACKEND_COMPARISON_ONLY") == null || build.env("BACKEND_COMPARISON_ONLY") == "") && '
         'build.branch != "refs/pull/1994/head" && '
         '(build.branch == "main" || !(build.pull_request.labels includes "backend-comparison-test"))'
     )
     assert comparison["if"] == (
+        'build.env("BACKEND_COMPARISON_PLATFORM") != "npu" && '
+        '!(build.pull_request.labels includes "backend-comparison-test" && build.pull_request.labels includes "npu-test") && '
+        '((build.env("BACKEND_COMPARISON_PLATFORM") != null && build.env("BACKEND_COMPARISON_PLATFORM") != "") || '
         '(build.env("BACKEND_COMPARISON_ONLY") != null && build.env("BACKEND_COMPARISON_ONLY") != "") || '
         'build.branch == "refs/pull/1994/head" || '
-        '(build.branch != "main" && build.pull_request.labels includes "backend-comparison-test")'
+        '(build.branch != "main" && build.pull_request.labels includes "backend-comparison-test"))'
     )
     assert regular["commands"] == [
         "python3 .buildkite/common/scripts/upload_pipeline.py --upload .buildkite/cuda/bootstrap-upload-steps.yml"
@@ -262,8 +266,11 @@ def test_qwen3_omni_comparison_matches_random_audio_baseline() -> None:
 def test_backend_comparison_labels_skip_npu_entry_only_for_prs() -> None:
     entry = yaml.safe_load(Path(".buildkite/npu/pipeline-npu.yml").read_text())["steps"][0]
     assert entry["if"] == (
-        'build.branch == "main" || !(build.pull_request.labels includes "backend-comparison-test" || '
-        'build.pull_request.labels includes "sglang-omni-test")'
+        '(build.env("BACKEND_COMPARISON_PLATFORM") == null || build.env("BACKEND_COMPARISON_PLATFORM") == "") && '
+        '(build.env("BACKEND_COMPARISON_ONLY") == null || build.env("BACKEND_COMPARISON_ONLY") == "") && '
+        'build.branch != "refs/pull/1994/head" && '
+        '(build.branch == "main" || !(build.pull_request.labels includes "backend-comparison-test" || '
+        'build.pull_request.labels includes "sglang-omni-test"))'
     )
     rendered = _render_bootstrap_pipeline(
         BOOTSTRAP_STEPS_TEMPLATE,

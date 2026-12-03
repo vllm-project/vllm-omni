@@ -111,6 +111,13 @@ the source, adapter, deployment (including parent YAMLs) and effective configura
 baselines belonging to the source backend are not inherited. This explicit
 preparation does not expand ordinary test discovery or weekly job selection.
 
+The opt-in [Ascend comparison smoke](../../contributing/ci/backend_comparison_npu.md)
+uses the same Seed-TTS manifest parser without loading the vLLM runtime. It
+records its single-request overrides and executed Ascend deployment separately
+from the shared CUDA workload. A smoke WAV establishes response validity;
+formal quality, streaming metrics and cross-backend matching require their own
+acceptance evidence. Its dedicated pipeline never uploads ordinary NPU tests.
+
 Qwen3-Omni's dataset scenarios use the shared DFX JSON runner. An explicit
 accuracy flag selects scoring independently of concurrency. Accuracy scenarios
 share their measured inference requests with performance collection and use the
