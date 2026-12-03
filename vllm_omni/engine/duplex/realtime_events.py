@@ -1663,13 +1663,11 @@ def resolve_create_item(state: RealtimeProjectionState, command: CreateItem) -> 
                 speech_hints, audio=append.audio, fmt=append.format, overlap_silence_rms=state.overlap_silence_rms
             ):
                 continue
-            state.input_speech_started = True
             payload = append.payload()
             copy_realtime_input_hints(part, payload)
             copy_realtime_input_hints(item, payload)
             audio_payloads.append(payload)
     if audio_payloads:
-        state.input_audio_buffer_has_audio = True
         transcript = input_transcript_from_item(item)
         commit_payload: dict[str, object] = {
             "type": "input_audio_buffer.commit",

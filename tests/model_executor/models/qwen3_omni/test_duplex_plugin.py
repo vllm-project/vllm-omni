@@ -1673,8 +1673,9 @@ async def test_a_truncated_image_is_refused_instead_of_poisoning_every_later_tur
 
 
 @pytest.mark.parametrize("with_audio", [False, True])
+@pytest.mark.parametrize("buffered_audio", [False, True])
 @pytest.mark.asyncio
-async def test_a_rejected_item_is_withdrawn_from_the_client_that_was_already_told_about_it(with_audio):
+async def test_a_rejected_item_is_withdrawn_from_the_client_that_was_already_told_about_it(with_audio, buffered_audio):
     """The acks are emitted before this validation, so a refusal has to undo them."""
     from vllm_omni.engine.duplex.commands import CreateItem
     from vllm_omni.engine.duplex.realtime_commands import translate_realtime_command
@@ -1683,6 +1684,10 @@ async def test_a_rejected_item_is_withdrawn_from_the_client_that_was_already_tol
     try:
         for i in range(8):
             await h.run(CreateItem(item=image_item(f"camera_{i}")))
+        if buffered_audio:
+            await h.run(append_audio())
+        projector = h.runner.out.require_projector()
+        before = projector.input_speech_started, projector.input_audio_buffer_has_audio
         item = image_item("overflow")
         if with_audio:
             item["content"].append(
@@ -1701,7 +1706,13 @@ async def test_a_rejected_item_is_withdrawn_from_the_client_that_was_already_tol
             if event["type"] == "conversation.item.created" and event["item"]["id"] == "overflow"
         )
         assert acknowledged < wire.index(deleted[0])
-        assert "overflow" not in h.runner.out.projector.conversation_items
+        assert "overflow" not in projector.conversation_items
+        assert (projector.input_speech_started, projector.input_audio_buffer_has_audio) == before
+        commit = await h.run(Commit(final=True, create_response=False))
+        if buffered_audio:
+            assert any(event.type == "input_audio_buffer.committed" for event in commit)
+        else:
+            assert [event.code for event in commit if event.type == "error"] == ["input_audio_buffer_empty"]
     finally:
         await h.manager.shutdown()
 

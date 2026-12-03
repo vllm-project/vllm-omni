@@ -1333,6 +1333,9 @@ class DuplexSessionRunner:
             item_id = str(command.item["id"])
             acknowledged = item_id in projector.conversation_items
             for payload in control.payloads:
+                if payload["type"] == "input_audio_buffer.append":
+                    projector.input_speech_started = True
+                    projector.input_audio_buffer_has_audio = True
                 await self._run_internal_payload(payload)
                 if acknowledged and item_id not in projector.conversation_items:
                     return
