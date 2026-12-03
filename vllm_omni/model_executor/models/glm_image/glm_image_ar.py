@@ -1536,7 +1536,6 @@ class GlmImageTextAttention(nn.Module):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
-        # Q and K are adjacent in the projection and use the same rotation on every head.
         qk, v = qkv.split([self.q_size + self.kv_size, self.kv_size], dim=-1)
         qk = _apply_rotary(qk.unflatten(-1, (-1, self.head_dim)), *position_embeddings).flatten(1)
         q, k = qk.split([self.q_size, self.kv_size], dim=-1)

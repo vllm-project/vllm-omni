@@ -460,7 +460,6 @@ class TestGlmImageRotaryEmbedding:
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("multimodal", [False, True])
 def test_text_layers_share_position_embeddings(dtype, multimodal):
-    # Unequal Q/K head counts and a partially rotated head, as in GLM-Image.
     positions = torch.arange(15).reshape(3, 5) if multimodal else torch.arange(5)
     rope = GlmImageRotaryEmbedding(head_dim=128, partial_rotary_factor=0.5, mrope_section=[8, 12, 12])
     layers = [MagicMock() for _ in range(3)]
