@@ -24,6 +24,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import (
     _att_keep_ranges,
     _build_capture_mask,
     _capture_query_width,
+    _copy_att_cache_range,
     _copy_attention_cache,
     _format_memory_delta,
     _matches_frame_segments,
@@ -1208,3 +1209,90 @@ def test_memory_reporting_is_inert_off_cuda() -> None:
     assert _format_memory_delta(None, (1, 2)) == ""
     assert _format_memory_delta((1, 2), None) == ""
     assert "allocated" in _format_memory_delta((0, 0), (1 << 20, 2 << 20))
+
+
+def test_copy_att_cache_range_preserves_solver_step_copy_split() -> None:
+    """Per-row arena copies must keep the solver-step byte bound for tensor and shared rows."""
+    raw = torch.arange(5 * 2 * 2 * 2 * 1 * 8 * 4, dtype=torch.float32).reshape(5, 2, 2, 2, 1, 8, 4)
+    strided_tensor = raw[..., ::2, :]  # 4 frames, strided
+    arena = torch.full((5, 2, 2, 2, 1, 7, 4), -1.0)
+    target = arena[..., 1:5, :]
+    step_bytes = strided_tensor[0].numel() * strided_tensor.element_size()
+    copied_steps: list[int] = []
+
+    class RecordCopies(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func == torch.ops.aten.copy_.default:
+                copied_steps.append(args[1].shape[0])
+            return func(*args, **(kwargs or {}))
+
+    with RecordCopies():
+        _copy_att_cache_range(target, strided_tensor, 0, 4, max_copy_bytes=2 * step_bytes)
+
+    assert copied_steps == [2, 2, 1]
+    assert torch.equal(target, strided_tensor)
+    assert torch.all(arena[..., :1, :] == -1) and torch.all(arena[..., 5:, :] == -1)
+
+    prefix = (torch.arange(5 * 2 * 2 * 2 * 1 * 4 * 4, dtype=torch.float32).reshape(5, 2, 2, 2, 1, 4, 4) + 100)[
+        ..., ::2, :
+    ]  # 2 frames, strided
+    prompt = (torch.arange(5 * 2 * 2 * 2 * 1 * 6 * 4, dtype=torch.float32).reshape(5, 2, 2, 2, 1, 6, 4) + 500)[
+        ..., ::2, :
+    ]  # 3 frames, strided
+    shared = SharedPromptAttCache(prefix, prompt)
+    shared_arena = torch.full((5, 2, 2, 2, 1, 5, 4), -2.0)
+    prefix_step_bytes = prefix[0].numel() * prefix.element_size()
+    copied_steps.clear()
+
+    with RecordCopies():
+        _copy_att_cache_range(shared_arena, shared, 0, 5, max_copy_bytes=2 * prefix_step_bytes)
+
+    # Prefix (2 frames) splits into [2, 2, 1]; prompt (3 frames, 1.5x larger per step) splits into [1, 1, 1, 1, 1].
+    assert copied_steps == [2, 2, 1, 1, 1, 1, 1]
+    assert torch.equal(shared_arena, shared.materialize())
+
+
+def test_prompt_att_cache_respects_setup_cache_size_lru_bound(monkeypatch) -> None:
+    """Accelerator-resident prompt attention suffixes obey setup_cache_size LRU eviction."""
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import token2wav as btw_mod
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
+
+    monkeypatch.setattr(btw_mod, "_CACHE_TRIM_SUFFIX", 6)
+
+    disabled = BatchedToken2Wav(
+        _make_history_preserving_token2wav(prompt_len=10),
+        setup_cache_size=0,
+        cfm_graph_config={"prompt_att_sharing": True},
+    )
+    feat0 = disabled.prepare_prompt("voice-0", "/fake/0.wav")
+    disabled.setup_batch(feat0, 1)
+    assert len(disabled._prompt_att_caches) == 0
+
+    bounded = BatchedToken2Wav(
+        _make_history_preserving_token2wav(prompt_len=10),
+        setup_cache_size=2,
+        cfm_graph_config={"prompt_att_sharing": True},
+    )
+    f1 = bounded.prepare_prompt("voice-1", "/fake/1.wav")
+    f2 = bounded.prepare_prompt("voice-2", "/fake/2.wav")
+    f3 = bounded.prepare_prompt("voice-3", "/fake/3.wav")
+
+    bounded.setup_batch(f1, 1)
+    s2 = bounded.setup_batch(f2, 1)
+    assert list(bounded._prompt_att_caches.keys()) == [f1.cache_key, f2.cache_key]
+
+    # Decode one chunk for voice-2 so s2 holds an active SharedPromptAttCache row.
+    _, s2 = bounded.decode_batch(torch.full((1, 5), 11, dtype=torch.long), f2, s2, last_chunk=False)
+    assert isinstance(s2[0].flow_cache["estimator_att_cache"], SharedPromptAttCache)
+
+    # Touch voice-1 (moves it to MRU), then insert voice-3 -> voice-2 is evicted by LRU.
+    bounded.setup_batch(f1, 1)
+    bounded.setup_batch(f3, 1)
+    assert list(bounded._prompt_att_caches.keys()) == [f1.cache_key, f3.cache_key]
+    assert f2.cache_key not in bounded._prompt_att_generations
+    assert f2.cache_key not in bounded._prompt_att_verified
+
+    # Active voice-2 stream still decodes cleanly after cache eviction without rejecting voice-2.
+    _, s2_next = bounded.decode_batch(torch.full((1, 5), 14, dtype=torch.long), f2, s2, last_chunk=True)
+    assert isinstance(s2_next[0].flow_cache["estimator_att_cache"], torch.Tensor)
+    assert f2.cache_key not in bounded._prompt_att_rejected

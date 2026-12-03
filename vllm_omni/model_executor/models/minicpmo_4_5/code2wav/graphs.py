@@ -1356,7 +1356,7 @@ class SharedPromptAttCache:
         """Expose a stable pointer for cache-owner accounting without a full materialization."""
         return self.prefix.data_ptr() if self.prefix.numel() > 0 else id(self)
 
-    def copy_range_to(self, dst: torch.Tensor, start: int, length: int) -> None:
+    def copy_range_to(self, dst: torch.Tensor, start: int, length: int, *, max_copy_bytes: int | None = None) -> None:
         """Copy a logical frame range into ``dst`` without joining prefix and prompt."""
         start, length = int(start), int(length)
         if start < 0 or length < 0 or start + length > int(self.shape[5]):
@@ -1365,27 +1365,45 @@ class SharedPromptAttCache:
         position = 0
         if start < prefix_len:
             count = min(length, prefix_len - start)
-            dst[..., position : position + count, :].copy_(self.prefix[..., start : start + count, :])
+            _copy_attention_cache(
+                dst[..., position : position + count, :],
+                self.prefix[..., start : start + count, :],
+                max_copy_bytes=max_copy_bytes,
+            )
             position += count
             start += count
             length -= count
         if length:
             prompt_start = start - prefix_len
-            dst[..., position : position + length, :].copy_(self.prompt[..., prompt_start : prompt_start + length, :])
+            _copy_attention_cache(
+                dst[..., position : position + length, :],
+                self.prompt[..., prompt_start : prompt_start + length, :],
+                max_copy_bytes=max_copy_bytes,
+            )
 
     def materialize(self) -> torch.Tensor:
         """Materialize the logical cache for eager or unsupported graph paths."""
         return torch.cat((self.prefix, self.prompt), dim=5)
 
 
-def _copy_att_cache_range(dst: torch.Tensor, src, start: int, length: int) -> None:
+def _copy_att_cache_range(
+    dst: torch.Tensor, src, start: int, length: int, *, max_copy_bytes: int | None = None
+) -> None:
     if isinstance(src, SharedPromptAttCache):
-        src.copy_range_to(dst, start, length)
+        src.copy_range_to(dst, start, length, max_copy_bytes=max_copy_bytes)
     elif isinstance(src, ResidentAttCache):
         materialized = src.materialize()
-        dst.copy_(materialized[..., int(start) : int(start) + int(length), :])
+        _copy_attention_cache(
+            dst,
+            materialized[..., int(start) : int(start) + int(length), :],
+            max_copy_bytes=max_copy_bytes,
+        )
     else:
-        dst.copy_(src[..., int(start) : int(start) + int(length), :])
+        _copy_attention_cache(
+            dst,
+            src[..., int(start) : int(start) + int(length), :],
+            max_copy_bytes=max_copy_bytes,
+        )
 
 
 def _materialize_att_rows(rows: list) -> list[torch.Tensor]:

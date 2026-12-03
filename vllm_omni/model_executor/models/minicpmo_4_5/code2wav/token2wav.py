@@ -529,7 +529,7 @@ class BatchedToken2Wav(nn.Module):
         self._cfm_tf32 = bool(cfm_tf32)
         cfm_graph_cfg = dict(cfm_graph_config or {})
         self._prompt_att_sharing = bool(cfm_graph_cfg.get("prompt_att_sharing", False))
-        self._prompt_att_caches: dict[tuple[str, str], torch.Tensor] = {}
+        self._prompt_att_caches: OrderedDict[tuple[str, str], torch.Tensor] = OrderedDict()
         self._prompt_att_generations: dict[tuple[str, str], int] = {}
         self._prompt_att_generation_counter = itertools.count(1)
         self._prompt_att_verified: dict[tuple[str, str], int] = {}
@@ -2294,9 +2294,17 @@ class BatchedToken2Wav(nn.Module):
                 row["estimator_att_cache"] = shared
         return result
 
+    def _get_prompt_att_cache(self, cache_key: tuple[str, str]) -> torch.Tensor | None:
+        prompt = self._prompt_att_caches.get(cache_key)
+        if prompt is not None:
+            self._prompt_att_caches.move_to_end(cache_key)
+        return prompt
+
     def _record_prompt_att_cache(self, cache_key: tuple[str, str], att: Any) -> int | None:
+        limit = int(getattr(self, "_setup_cache_size", 0))
         if (
             self._prompt_att_sharing
+            and limit > 0
             and cache_key != ("", "")
             and isinstance(att, torch.Tensor)
             and att.ndim == 7
@@ -2304,9 +2312,14 @@ class BatchedToken2Wav(nn.Module):
         ):
             shared_len = min(_CACHE_TRIM_SUFFIX, int(att.shape[5]))
             self._prompt_att_caches[cache_key] = att[..., -shared_len:, :].detach().contiguous()
+            self._prompt_att_caches.move_to_end(cache_key)
             generation = next(self._prompt_att_generation_counter)
             self._prompt_att_generations[cache_key] = generation
             self._prompt_att_verified.pop(cache_key, None)
+            while len(self._prompt_att_caches) > limit:
+                evicted_key, _ = self._prompt_att_caches.popitem(last=False)
+                self._prompt_att_generations.pop(evicted_key, None)
+                self._prompt_att_verified.pop(evicted_key, None)
             return generation
         return None
 
@@ -2331,6 +2344,7 @@ class BatchedToken2Wav(nn.Module):
             and current_gen is not None
             and state.prompt_att_generation == current_gen
         ):
+            self._prompt_att_caches.move_to_end(cache_key)
             return state
         generation = self._record_prompt_att_cache(cache_key, att)
         return replace(state, prompt_att_generation=generation)
@@ -2528,13 +2542,13 @@ class BatchedToken2Wav(nn.Module):
             cache_key = features.cache_key
             if cache_key in self._prompt_att_rejected:
                 return None
-            prompt = self._prompt_att_caches.get(cache_key)
+            prompt = self._get_prompt_att_cache(cache_key)
             return [prompt] * batch_size if prompt is not None else None
         segments: list[torch.Tensor | None] = []
         any_present = False
         for feature in features:
             cache_key = feature.cache_key
-            prompt = None if cache_key in self._prompt_att_rejected else self._prompt_att_caches.get(cache_key)
+            prompt = None if cache_key in self._prompt_att_rejected else self._get_prompt_att_cache(cache_key)
             if prompt is not None:
                 any_present = True
             segments.append(prompt)
@@ -2580,7 +2594,7 @@ class BatchedToken2Wav(nn.Module):
         if row_generations is not None and len(row_generations) != len(rows):
             raise ValueError(f"row generation count {len(row_generations)} != attention row count {len(rows)}")
         if not isinstance(features, list):
-            prompt_att = self._prompt_att_caches.get(features.cache_key)
+            prompt_att = self._get_prompt_att_cache(features.cache_key)
             if prompt_att is None:
                 return rows
             return self._share_prompt_att_rows(
@@ -2596,7 +2610,7 @@ class BatchedToken2Wav(nn.Module):
             grouped_indices.setdefault(feature.cache_key, []).append(row_idx)
         updated = list(rows)
         for cache_key, indices in grouped_indices.items():
-            prompt_att = self._prompt_att_caches.get(cache_key)
+            prompt_att = self._get_prompt_att_cache(cache_key)
             if prompt_att is None:
                 continue
             shared_group = self._share_prompt_att_rows(
@@ -3004,7 +3018,7 @@ class BatchedToken2Wav(nn.Module):
         prompt_lengths, projected_speakers = self._batch_conditioning(features, batch_size)
         prompt_len = max(prompt_lengths)
         att_keep = (prompt_len, _CACHE_TRIM_SUFFIX)
-        prompt_att_cache = self._prompt_att_caches.get(features.cache_key) if not isinstance(features, list) else None
+        prompt_att_cache = self._get_prompt_att_cache(features.cache_key) if not isinstance(features, list) else None
         prompt_cache_key = features.cache_key if not isinstance(features, list) else None
         row_generations = [state.prompt_att_generation for state in states]
         prompt_att_segments = self._prompt_att_segments_for_batch(features, batch_size)
@@ -3288,7 +3302,7 @@ class BatchedToken2Wav(nn.Module):
 
         flow_cache = self._stack_flow_cache(states, include_conformer=False)
         prompt_lengths, projected_speakers = self._batch_conditioning(features, batch_size)
-        prompt_att_cache = self._prompt_att_caches.get(features.cache_key) if not isinstance(features, list) else None
+        prompt_att_cache = self._get_prompt_att_cache(features.cache_key) if not isinstance(features, list) else None
         prompt_cache_key = features.cache_key if not isinstance(features, list) else None
         row_generations = [state.prompt_att_generation for state in states]
         prompt_att_segments = self._prompt_att_segments_for_batch(features, batch_size)
