@@ -9,6 +9,7 @@ import json
 from collections.abc import Callable
 from typing import Any
 
+import anyio
 from fastapi import WebSocket, WebSocketDisconnect
 
 from vllm_omni.diffusion.models.hy_nomas.configuration_hy_nomas import HyNomasARConfig
@@ -70,10 +71,36 @@ class TimelineSession:
 
     async def run(self, config: dict[str, Any]) -> None:
         await self.send("video.start", format="m4s", fps=24, config=config)
+
+        packets: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1)
+        reader = asyncio.create_task(self.receive_packets(packets))
+        commands = asyncio.create_task(self.run_commands(packets))
+        try:
+            done, _ = await asyncio.wait({reader, commands}, return_when=asyncio.FIRST_COMPLETED)
+            if reader in done:
+                await reader
+            else:
+                await commands
+        finally:
+            with anyio.CancelScope(shield=True):
+                for task in (reader, commands):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(reader, commands, return_exceptions=True)
+
+    async def receive_packets(self, packets: asyncio.Queue[dict[str, Any]]) -> None:
         while True:
-            packet = await asyncio.wait_for(self.websocket.receive(), timeout=self.timeout)
+            packet = await self.websocket.receive()
             if packet["type"] == "websocket.disconnect":
                 raise WebSocketDisconnect(packet["code"])
+            try:
+                packets.put_nowait(packet)
+            except asyncio.QueueFull as exc:
+                raise ValueError("Wait for the current timeline reply before sending another command.") from exc
+
+    async def run_commands(self, packets: asyncio.Queue[dict[str, Any]]) -> None:
+        while True:
+            packet = await asyncio.wait_for(packets.get(), timeout=self.timeout)
             raw = packet.get("text")
             if raw is None or len(raw) > self.max_command_size:
                 await self.send("error", code="invalid_command", message="Expected a bounded text command.")

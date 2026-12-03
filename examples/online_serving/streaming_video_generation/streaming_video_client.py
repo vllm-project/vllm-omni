@@ -594,59 +594,67 @@ async def receive_timeline(websocket: Any, payload: dict, commands: list[dict], 
     with tempfile.TemporaryDirectory(dir=output_path.parent) as scratch:
         directory = Path(scratch)
         segments: list[tuple[int, int, Path]] = []
-        for command in commands:
-            command_type = command["type"]
-            sent = dict(command)
-            if command_type == "session.undo":
-                sent.setdefault("timeline_revision", revision)
-            await websocket.send(json.dumps(sent))
-            reply = json.loads(await websocket.recv())
-            if reply.get("type") == "error":
-                if reply.get("code") in {"undo_unavailable", "stale_revision", "invalid_command"}:
-                    if reply.get("timeline_revision") != revision:
-                        raise ValueError(f"Server and client timelines diverged: {reply}")
-                    print(f"[timeline] {reply['code']}: {reply['message']}")
-                    continue
-                raise ValueError(f"Timeline command failed: {reply}")
-            if reply.get("timeline_revision") != revision + 1:
-                raise ValueError(f"Unexpected timeline revision: {reply}")
-            revision += 1
-            if command_type == "session.undo" and reply.get("type") == "video.timeline_replace":
-                if not segments or reply["frame_start"] != segments[-1][0]:
-                    raise ValueError("Server requested replacement outside the last segment.")
-                frame_end, _, removed = segments.pop()
-                removed.unlink()
-            elif command_type == "session.next" and reply.get("type") == "video.chunk_metadata":
-                media = await websocket.recv()
-                if (
-                    not isinstance(media, bytes)
-                    or len(media) != reply["byte_length"]
-                    or reply["frame_start"] != frame_end
-                ):
-                    raise ValueError("Timeline segment does not match its metadata.")
-                frames = reply["num_frames"]
-                if type(frames) is not int or frames < 0 or bool(media) != bool(frames):
-                    raise ValueError("Invalid timeline frame count.")
-                path = directory / f"{revision}.mp4"
-                path.write_bytes(media)
-                segments.append((frame_end, frames, path))
-                frame_end += frames
-            else:
-                raise ValueError(f"Unexpected timeline reply: {reply}")
-        await websocket.send(json.dumps({"type": "session.stop"}))
-        done = json.loads(await websocket.recv())
-        if done.get("type") != "session.done" or (done.get("timeline_revision"), done.get("num_frames")) != (
-            revision,
-            frame_end,
-        ):
-            raise ValueError(f"Timeline completion did not match delivered media: {done}")
-        if frame_end:
-            staged = directory / "timeline.mp4"
-            await asyncio.to_thread(_remux_timeline, segments, staged, start["fps"])
-            os.replace(staged, output_path)
-            print(f"[timeline] Saved {frame_end} frames to {output_path}")
-        else:
-            print("[timeline] No stable frames to save.")
+        target = None
+        try:
+            for command in commands:
+                command_type = command["type"]
+                sent = dict(command)
+                if command_type == "session.undo":
+                    sent.setdefault("timeline_revision", revision)
+                await websocket.send(json.dumps(sent))
+                reply = json.loads(await websocket.recv())
+                if reply.get("type") == "error":
+                    if reply.get("code") in {"undo_unavailable", "stale_revision", "invalid_command"}:
+                        if reply.get("timeline_revision") != revision:
+                            raise ValueError(f"Server and client timelines diverged: {reply}")
+                        print(f"[timeline] {reply['code']}: {reply['message']}")
+                        continue
+                    raise ValueError(f"Timeline command failed: {reply}")
+                if reply.get("timeline_revision") != revision + 1:
+                    raise ValueError(f"Unexpected timeline revision: {reply}")
+                revision += 1
+                if command_type == "session.undo" and reply.get("type") == "video.timeline_replace":
+                    if not segments or reply["frame_start"] != segments[-1][0]:
+                        raise ValueError("Server requested replacement outside the last segment.")
+                    frame_end, _, removed = segments.pop()
+                    removed.unlink()
+                elif command_type == "session.next" and reply.get("type") == "video.chunk_metadata":
+                    media = await websocket.recv()
+                    if (
+                        not isinstance(media, bytes)
+                        or len(media) != reply["byte_length"]
+                        or reply["frame_start"] != frame_end
+                    ):
+                        raise ValueError("Timeline segment does not match its metadata.")
+                    frames = reply["num_frames"]
+                    if type(frames) is not int or frames < 0 or bool(media) != bool(frames):
+                        raise ValueError("Invalid timeline frame count.")
+                    path = directory / f"{revision}.mp4"
+                    path.write_bytes(media)
+                    segments.append((frame_end, frames, path))
+                    frame_end += frames
+                else:
+                    raise ValueError(f"Unexpected timeline reply: {reply}")
+            await websocket.send(json.dumps({"type": "session.stop"}))
+            done = json.loads(await websocket.recv())
+            if done.get("type") != "session.done" or (done.get("timeline_revision"), done.get("num_frames")) != (
+                revision,
+                frame_end,
+            ):
+                raise ValueError(f"Timeline completion did not match delivered media: {done}")
+            target = output_path
+        except ConnectionClosed:
+            target = output_path.with_name(f"{output_path.stem}.partial.mp4")
+            print("[timeline] Connection closed before session.done.")
+            raise
+        finally:
+            if frame_end and target is not None:
+                staged = directory / "timeline.mp4"
+                await asyncio.to_thread(_remux_timeline, segments, staged, start["fps"])
+                os.replace(staged, target)
+                print(f"[timeline] Saved {frame_end} frames to {target}")
+            elif target == output_path:
+                print("[timeline] No stable frames to save.")
 
 
 async def stream_video(args: argparse.Namespace) -> None:

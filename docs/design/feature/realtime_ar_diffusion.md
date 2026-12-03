@@ -126,8 +126,9 @@ ACTIVE or FAILED
 
 `CLEANUP_FAILED` is a local tombstone. The session manager retains it, rejects
 creation of the same `session_id`, and rejects reset. Only an idempotent close
-retry that succeeds removes the session. Transport disconnect uses the same
-path.
+retry that succeeds removes the session. Timeline WebSocket disconnect cancels
+an in-flight generation request through the engine abort path, then closes the
+worker session.
 
 ## KV ownership and capacity
 

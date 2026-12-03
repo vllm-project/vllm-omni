@@ -3,6 +3,7 @@
 
 import asyncio
 import importlib
+import json
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +13,8 @@ import numpy as np
 import pytest
 from fastapi import FastAPI, WebSocket
 from starlette.testclient import TestClient
+from starlette.types import Message
+from websockets.exceptions import ConnectionClosedError
 
 from vllm_omni.entrypoints.openai.serving_video_output_stream import OmniStreamingVideoOutputHandler
 from vllm_omni.entrypoints.openai.video.generation.timeline import TimelineSession
@@ -102,15 +105,15 @@ def app_for(engine):
 
 @pytest.mark.asyncio
 async def test_timeline_bounds_an_invalid_command_reply():
-    async def receive():
-        return {"type": "websocket.receive", "text": "["}
+    inbox: asyncio.Queue[Message] = asyncio.Queue()
+    inbox.put_nowait({"type": "websocket.receive", "text": "["})
 
     async def send_json(payload):
         if payload.get("code") == "invalid_command":
             await asyncio.Event().wait()
 
     timeline = TimelineSession(
-        SimpleNamespace(receive=receive, send_json=send_json),
+        SimpleNamespace(receive=inbox.get, send_json=send_json),
         SimpleNamespace(session_id="timeline"),
         lambda _: (0, 0, b""),
         max_command_size=128,
@@ -126,6 +129,62 @@ async def test_timeline_bounds_an_invalid_command_reply():
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_disconnect_aborts_inflight_timeline_tick_before_closing_session():
+    tick_started = asyncio.Event()
+    release_tick = asyncio.Event()
+    cleanup = []
+
+    class BlockedEngine(Engine):
+        async def generate(self, prompt, *, request_id, **kwargs):
+            tick_started.set()
+            try:
+                await release_tick.wait()
+            except asyncio.CancelledError:
+                cleanup.append(("abort", request_id))
+                raise
+            async for output in super().generate(prompt, request_id=request_id, **kwargs):
+                yield output
+
+        async def collective_rpc(self, method, *, args, stage_ids, **kwargs):
+            cleanup.append(("close", args[0]))
+            return await super().collective_rpc(method, args=args, stage_ids=stage_ids, **kwargs)
+
+    inbox: asyncio.Queue[Message] = asyncio.Queue()
+    outbox: asyncio.Queue[Message] = asyncio.Queue()
+    scope = {
+        "type": "websocket",
+        "scheme": "ws",
+        "path": "/v1/realtime/video",
+        "query_string": b"",
+        "headers": [],
+        "subprotocols": [_PROTOCOL],
+    }
+    app = app_for(BlockedEngine())
+    task = asyncio.create_task(app(scope, inbox.get, outbox.put))
+    try:
+        inbox.put_nowait({"type": "websocket.connect"})
+        inbox.put_nowait({"type": "websocket.receive", "text": json.dumps(_START)})
+        assert (await asyncio.wait_for(outbox.get(), timeout=2))["subprotocol"] == _PROTOCOL
+        start = json.loads((await asyncio.wait_for(outbox.get(), timeout=2))["text"])
+        inbox.put_nowait({"type": "websocket.receive", "text": '{"type":"session.next"}'})
+        await asyncio.wait_for(tick_started.wait(), timeout=2)
+        inbox.put_nowait({"type": "websocket.disconnect", "code": 1001})
+        done, _ = await asyncio.wait({task}, timeout=2)
+        assert task in done, "The handler waited for generation after its client disconnected"
+        task.result()
+        (abort, request_id), *closes = cleanup
+        assert abort == "abort"
+        assert request_id.startswith(f"ar-{start['request_id']}-0-")
+        assert closes and all(item == ("close", start["request_id"]) for item in closes)
+        assert outbox.empty()
+    finally:
+        release_tick.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.parametrize("model_class", ["HyNomasPipeline", "HyNomasModularPipeline"])
@@ -168,6 +227,43 @@ def test_timeline_client_replaces_received_segment_and_preserves_every_pts(monke
     assert [f.pts * f.time_base for f in frames] == [Fraction(i, 24) for i in range(7)]
     grays = [float(f.to_ndarray(format="rgb24").mean()) for f in frames]
     assert grays == pytest.approx([30] * 3 + [195] * 4, abs=4)
+
+
+def test_timeline_client_saves_only_complete_segments_after_disconnect(monkeypatch, tmp_path):
+    examples = Path(__file__).resolve().parents[3] / "examples/online_serving/streaming_video_generation"
+    monkeypatch.syspath_prepend(str(examples))
+    client = importlib.import_module("streaming_video_client")
+    target = tmp_path / "timeline.mp4"
+    target.write_bytes(b"previous output")
+    engine = Engine()
+    commands = [{"type": "session.next"}, {"type": "session.next", "prompt": "B"}]
+    with TestClient(app_for(engine)).websocket_connect("/v1/realtime/video", subprotocols=[_PROTOCOL]) as ws:
+
+        class ClientSocket:
+            subprotocol = ws.accepted_subprotocol
+            received_second_metadata = False
+
+            async def send(self, text):
+                ws.send_text(text)
+
+            async def recv(self):
+                if self.received_second_metadata:
+                    raise ConnectionClosedError(None, None)
+                frame = ws.receive()
+                if text := frame.get("text"):
+                    reply = json.loads(text)
+                    self.received_second_metadata = (
+                        reply["type"] == "video.chunk_metadata" and reply["timeline_revision"] == 2
+                    )
+                return frame.get("text", frame.get("bytes"))
+
+        with pytest.raises(ConnectionClosedError):
+            asyncio.run(client.receive_timeline(ClientSocket(), _START, commands, target))
+
+    assert target.read_bytes() == b"previous output"
+    with av.open(str(tmp_path / "timeline.partial.mp4")) as media:
+        frames = list(media.decode(video=0))
+    assert [frame.pts * frame.time_base for frame in frames] == [Fraction(i, 24) for i in range(3)]
 
 
 def test_expired_undo_keeps_media_and_accepts_new_ticks():

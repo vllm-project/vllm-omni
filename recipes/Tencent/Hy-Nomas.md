@@ -293,7 +293,9 @@ the metadata/binary message pair when the decoder has no stable frames yet.
 Timeline sessions use a fixed H.264 profile for reliable client remuxing.
 Send the next command only after the current reply and its media arrive.
 `session.stop` keeps delivered stable frames and releases the session,
-including any decoder tail that has not been delivered.
+including any decoder tail that has not been delivered. A disconnect cancels
+an in-flight segment and releases the session. The example Python client saves
+any complete segments it has received to a separate `.partial.mp4` file.
 
 ### PixelUMM window decoding
 
