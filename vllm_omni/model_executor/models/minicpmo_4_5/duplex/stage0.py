@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import logging
 import os
 import time
 from collections.abc import Callable, Generator
@@ -1298,10 +1299,12 @@ class MiniCPMO45Stage0DuplexRuntime:
                 return state.window_units[source]
             raise _UnrecoverableWindowError("Missing MiniCPM-o retrieval source")
 
-        started = time.perf_counter()
+        log_retrieval = plan.get("retrieval_query") and logger.isEnabledFor(logging.DEBUG)
+        started = time.perf_counter() if log_retrieval else 0.0
         retained = []
         device = self._model_device()
-        for source, start, count, length in plan["retrieval_keep"]:
+        keep = plan["retrieval_keep"]
+        for source, start, count, length in keep:
             unit = source_unit(source)
             if count:
                 unit = self._project_evidence_unit(unit, start, count)
@@ -1311,7 +1314,8 @@ class MiniCPMO45Stage0DuplexRuntime:
                 unit = _MiniCPMO45WindowUnit([part.to(device) for part in unit.embeds], unit.token_ids)
             retained.append(unit)
         sources = {key: (source, source_unit(source)) for key, source in plan["retrieval_archive"]}
-        if sum(len(unit.token_ids) for _, unit in sources.values()) > STREAMOV_ARCHIVE_TOKENS:
+        archive_tokens = sum(len(unit.token_ids) for _, unit in sources.values())
+        if archive_tokens > STREAMOV_ARCHIVE_TOKENS:
             raise _UnrecoverableWindowError("MiniCPM-o evidence archive exceeds budget")
         archive = {}
         for key, (source, unit) in sources.items():
@@ -1321,19 +1325,15 @@ class MiniCPMO45Stage0DuplexRuntime:
             archive[key] = unit
         state.window_units = retained
         state.window_archive = archive
-        if plan.get("retrieval_query"):
+        if log_retrieval:
             logger.debug(
                 "MiniCPM-o retrieval session=%s seq=%s history=%s archive_tokens=%d "
                 "restored=%s plan_ms=%.3f materialize_ms=%.3f",
                 plan.get("retrieval_session_id"),
                 plan.get("retrieval_seq"),
                 plan["retrieval_history"],
-                sum(len(unit.token_ids) for unit in archive.values()),
-                [
-                    (-source, start, count, length)
-                    for source, start, count, length in plan["retrieval_keep"]
-                    if source < 0
-                ],
+                archive_tokens,
+                [(-source, start, count, length) for source, start, count, length in keep if source < 0],
                 plan.get("retrieval_plan_ms", 0.0),
                 (time.perf_counter() - started) * 1000,
             )

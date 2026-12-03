@@ -1176,16 +1176,9 @@ def test_evidence_replay_keeps_ranked_history_within_the_admission_budget(query_
 
     helper = _worker()
     helper._replay_windows = {
-        request.request_id: _MiniCPMO45CarriedWindow.pack(
-            [_unit_of(list(range(start, start + 6))) for start in (10, 20, 30)]
-        )
+        request.request_id: _MiniCPMO45CarriedWindow.pack([_unit(start, 6) for start in (10, 20, 30)])
     }
-    header = _unit_of([1, 2, 3])
-    state = _state(
-        context_token_ids=header.token_ids,
-        context_embeds=header.embeds,
-        pending_window_unit=_unit_of(list(range(40, 46))),
-    )
+    state = _state(pending_window_unit=_unit(40, 6))
     _, ids = helper._window_replacement_parts(state, plan)
     assert ids == [1, 2, 3, *first_tokens, *range(30, 36), *range(40, 46)]
 
