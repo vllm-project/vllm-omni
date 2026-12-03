@@ -351,6 +351,7 @@ class MiniMaxH3ImagePipeline(
     # An offloaded text encoder is staged for the encode and released after it.
     _uses_manual_component_offload = MiniMaxH3Pipeline._uses_manual_component_offload
     _component_on_device = MiniMaxH3Pipeline._component_on_device
+    _release_stage_cache = MiniMaxH3Pipeline._release_stage_cache
 
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
         del prefix

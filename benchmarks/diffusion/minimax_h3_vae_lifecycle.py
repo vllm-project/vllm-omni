@@ -16,7 +16,6 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-import torch_npu  # noqa: F401 -- register the NPU device backend
 
 from vllm_omni.diffusion.models.minimax_h3.component_cache_policy import resolve_component_cache_reuse
 from vllm_omni.diffusion.models.minimax_h3.vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE
@@ -24,8 +23,20 @@ from vllm_omni.diffusion.utils.chunked_video import quantize_chunk
 from vllm_omni.platforms import current_omni_platform
 
 
+def _save_decoded_rgb(decoded: torch.Tensor, path: Path) -> None:
+    """Save either decoder output representation as channel-last RGB8."""
+    rgb = (
+        decoded.permute(0, 2, 3, 4, 1).contiguous()
+        if decoded.dtype == torch.uint8
+        else quantize_chunk(decoded, (0.0, 1.0))
+    )
+    torch.save(rgb.cpu(), path)
+
+
 def main() -> None:
     """Benchmark fixed latents without starting an inference server."""
+    import torch_npu  # noqa: F401 -- register the NPU device backend
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--arm", choices=("off", "on", "aba"), default="aba")
     parser.add_argument("--warmups", type=int, default=3)
@@ -185,7 +196,7 @@ def main() -> None:
                 ):
                     decoded = video.decode_latent(video_z)
                     if rank == 0:
-                        torch.save(decoded.permute(0, 2, 3, 4, 1).contiguous().cpu(), out / "video-plain-rgb.pt")
+                        _save_decoded_rgb(decoded, out / "video-plain-rgb.pt")
                     del decoded
                     floats, rgbs = [], []
 
