@@ -10,7 +10,7 @@ from torch import nn
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
-from vllm_omni.worker_v2.model_states.eager_mtp import EagerMTPState
+from vllm_omni.worker_v2.model_states.mtp_model_state import MTPState
 
 pytestmark = pytest.mark.core_model
 
@@ -30,9 +30,11 @@ def test_qwen_eager_kernels_match_native_indexing(dtype, hidden_size, first_audi
     model._codec_codebook_size = 8
     embedding = nn.Embedding(12, hidden_size, device=device, dtype=dtype)
     model.talker = SimpleNamespace(language_model=SimpleNamespace(model=SimpleNamespace(codec_embedding=embedding)))
-    state = EagerMTPState(
+    state = MTPState(
         SimpleNamespace(
             model=model,
+            device=device,
+            _embed_dim=0,
             vllm_config=SimpleNamespace(cache_config=SimpleNamespace(enable_prefix_caching=False)),
         )
     )

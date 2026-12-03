@@ -10,7 +10,7 @@ import torch
 from torch import nn
 
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
-from vllm_omni.worker_v2.model_states.eager_mtp import EagerMTPState, FrameBatch
+from vllm_omni.worker_v2.model_states.mtp_model_state import FrameBatch, MTPState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -19,19 +19,21 @@ def make_state():
     model = object.__new__(Qwen3OmniMoeForConditionalGeneration)
     nn.Module.__init__(model)
     model.model_stage = "talker"
+    model.has_talker_mtp = True
     model._codec_codebook_size = 8
     embed = nn.Embedding(12, 4)
     model.talker = SimpleNamespace(language_model=SimpleNamespace(model=SimpleNamespace(codec_embedding=embed)))
     owner = SimpleNamespace(
         model=model,
-        vllm_config=SimpleNamespace(cache_config=SimpleNamespace(enable_prefix_caching=False)),
-        _mtp_input_ids=torch.zeros(3, dtype=torch.long),
-        _mtp_input_embeds=torch.zeros(3, 4),
-        _mtp_hidden=torch.zeros(3, 4),
-        _mtp_text_step=torch.zeros(3, 4),
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        _embed_dim=4,
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        vllm_config=SimpleNamespace(
+            cache_config=SimpleNamespace(enable_prefix_caching=False), compilation_config=SimpleNamespace()
+        ),
     )
-    state = EagerMTPState(owner)
-    state.embeds = torch.zeros(4, 4)
+    state = MTPState(owner)
     return state, embed
 
 
@@ -74,7 +76,6 @@ def test_fused_orchestration_preserves_slots_eos_and_first_audio(monkeypatch, pr
     from vllm_omni.worker_v2.model_states import eager_mtp_kernels as kernels
 
     state, embed = make_state()
-    owner = state.owner
     state._stage_meta = lambda values, device: torch.as_tensor(values.copy())
     state._stage_scheduled = lambda values, device: torch.as_tensor(values.copy())
     state._first_audio_valid = torch.tensor([False, True, False, True])
@@ -124,13 +125,13 @@ def test_fused_orchestration_preserves_slots_eos_and_first_audio(monkeypatch, pr
         assert not step.any()
         return embs + 10, torch.stack([ids, ids + 1], dim=1)
 
-    owner._mtp_forward = mtp
+    state._mtp_forward = mtp
 
     def publish(*args):
         state.first_audio_requests.add("fresh")
 
     state._publish_first_audio = Mock(side_effect=publish)
-    state._run_eager_mtp_fused(input_batch, hidden, sampled, outputs, batch, inputs, codes_out, valid_out, None)
+    state._run_mtp_fused(input_batch, hidden, sampled, outputs, batch, inputs, codes_out, valid_out, None)
     assert valid_out.tolist() == [0, int(prefill), 0, 0]
     assert codes_out.tolist() == [[-1, -1], [3, 4], [8, 9], [4, 5]]
     assert torch.equal(state.embeds[[3, 1, 0]], embed.weight[[4, 3, 8]] + 10)
