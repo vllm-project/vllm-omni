@@ -84,7 +84,6 @@ def _optimized_attention(
     qkv = self.to_qkv(hidden_states).reshape(batch, seq, -1, 3 * self.dim_head)
     prepared = self._omni_prepare_qkv(qkv, rotary_pos_emb)
     if prepared is None:
-        # Reuse this projection and the checkpoint's Norm/RoPE semantics.
         native = self._omni_attention_fallback.__func__.__globals__
         norm_input, rotary = native["_vit_norm_input"], native["apply_rotary_pos_emb"]
         q, k, v = qkv.chunk(3, dim=-1)
@@ -102,7 +101,6 @@ def _install_attention(attn: nn.Module, prepare_qkv: Callable) -> None:
     if getattr(attn, "spatial_parallel", True) or not callable(namespace.get("apply_rotary_pos_emb")):
         return
     attn._omni_attention_fallback = attn.forward
-    # RMSNorm uses the FP32 input dtype's epsilon when the checkpoint omits eps.
     eps = attn.norm_q.eps
     attn._omni_prepare_qkv = partial(prepare_qkv, eps=torch.finfo(torch.float32).eps if eps is None else eps)
     attn.forward = MethodType(_optimized_attention, attn)

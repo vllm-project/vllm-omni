@@ -283,7 +283,6 @@ def try_prepare_eagle_qkv(
     ):
         return None
 
-    # Eagle groups all Q heads, then all K heads, then all V heads.
     packed = qkv.unflatten(-1, (3, 64)).transpose(2, 3).reshape(batch, seq, 3 * heads, 64).contiguous()
     return op(
         packed,
