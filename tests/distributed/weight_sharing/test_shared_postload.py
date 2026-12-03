@@ -284,6 +284,7 @@ def test_pipeline_router_dtype_is_fp32_regardless_of_sharing_or_meta(monkeypatch
         revision="revision",
         quantization_config=None,
         weight_sharing=SimpleNamespace(role="consumer") if shared else None,
+        additional_config={},
     )
     with pytest.raises(RuntimeError, match="backbone constructor reached"):
         cls(od_config, backbone_meta=meta)
