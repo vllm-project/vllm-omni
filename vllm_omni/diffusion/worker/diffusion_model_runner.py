@@ -1151,7 +1151,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         )
         attach_stage_durations(state, output)
         if self._execution_summary_enabled():
-            output.num_completed_steps = state.step_index
+            output.num_completed_steps = state.num_completed_steps
             output.execution_runtime = self._request_execution_runtime(
                 state.attention_schedule_trace, state.prompt_embed_cache_stats
             )
@@ -1775,6 +1775,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                     )
                                 with track_prompt_embed_cache_stats(req.prompt_embed_cache_stats):
                                     pipeline.step_scheduler(req, req_noise_pred)
+                            req.num_completed_steps += 1
                             if self.od_config.streaming_output:
                                 should_decode = req.chunk_denoise_completed or req.request_denoise_completed
                             else:

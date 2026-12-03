@@ -111,6 +111,7 @@ class StepRequestState:
     # ── Timestep schedule (set once by prepare_encode) ──
     timesteps: torch.Tensor | list[torch.Tensor] | None = None
     step_index: int = 0
+    num_completed_steps: int = 0
 
     # ── Optional chunked streaming progress ──
     chunk_index: int = 0

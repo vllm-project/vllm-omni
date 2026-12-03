@@ -990,7 +990,8 @@ def test_compile_transformer_falls_back_after_synchronous_setup_failure(monkeypa
 
 @pytest.mark.core_model
 @pytest.mark.cpu
-def test_execute_stepwise_streaming_returns_chunks_at_boundaries(monkeypatch):
+@pytest.mark.parametrize("summary_enabled", [False, True])
+def test_execute_stepwise_streaming_returns_chunks_at_boundaries(monkeypatch, summary_enabled):
     """Step streaming returns empty step results until a chunk decode boundary."""
     chunks = [
         DiffusionOutput(output="chunk-0", finished=False, chunk_index=0, total_chunks=2),
@@ -1000,6 +1001,7 @@ def test_execute_stepwise_streaming_returns_chunks_at_boundaries(monkeypatch):
     runner.pipeline = _ChunkStepPipeline(chunks)
     runner.od_config.streaming_output = True
     runner.od_config.step_execution = True
+    runner.od_config.enable_execution_summary = summary_enabled
     req = _make_request()
     req.request_id = "req"
     req.external_req_id = "external-req"
@@ -1034,12 +1036,14 @@ def test_execute_stepwise_streaming_returns_chunks_at_boundaries(monkeypatch):
     second = DiffusionModelRunner.execute_stepwise(runner, scheduler_output)
     assert second.get_request_output("req").result == chunks[0]
     assert second.get_request_output("req").finished is False
+    assert chunks[0].num_completed_steps == (2 if summary_enabled else None)
     assert sent == []
 
     DiffusionModelRunner.execute_stepwise(runner, scheduler_output)
     fourth = DiffusionModelRunner.execute_stepwise(runner, scheduler_output)
     assert fourth.get_request_output("req").result == chunks[1]
     assert fourth.get_request_output("req").finished is True
+    assert chunks[1].num_completed_steps == (4 if summary_enabled else None)
     assert sent == [("external-req", [chunks[1]])]
 
 
