@@ -19,18 +19,18 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 @pytest.mark.parametrize(
     ("lengths", "prefilling", "enabled", "stage", "expected"),
     [
-        ([39958], [True], True, "llm", False),
-        ([39958, 39925], [True, True], True, "llm", False),
-        ([39958, 39925], [True, False], True, "llm", True),
-        ([8192, 39925], [True, False], True, "llm", False),
+        ([39958], [True], None, "llm", False),
+        ([39958, 39925], [True, True], None, "llm", False),
+        ([39958, 39925], [True, False], None, "llm", True),
+        ([8192, 39925], [True, False], None, "llm", False),
         ([39958, 39925], [True, False], False, "llm", False),
-        ([39958, 39925], [True, False], True, "tts", False),
+        ([39958, 39925], [True, False], None, "tts", False),
     ],
 )
 def test_only_active_long_prefill_with_a_decode_peer_uses_eager(lengths, prefilling, enabled, stage, expected):
     config = SimpleNamespace(
         model_config=SimpleNamespace(model_stage=stage, architectures=["MiniCPMO45OmniForConditionalGeneration"]),
-        additional_config={"eager_for_mixed_long_prefill": enabled},
+        additional_config={} if enabled is None else {"eager_for_mixed_long_prefill": enabled},
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
     )
     batch = SimpleNamespace(

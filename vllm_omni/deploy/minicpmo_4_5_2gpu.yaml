@@ -37,18 +37,14 @@ platforms:
             original_max_position_embeddings: 10240
         engine_extras:
           additional_config:
-            eager_for_mixed_long_prefill: true
             per_request_rope: true
             vision_resampler_max_frames: 16
-            dspark_native_gather: true
       - stage_id: 1
         devices: "1,0"
         num_replicas: 2
         max_num_seqs: 16
         engine_extras:
           additional_config:
-            replica_routing_policy: alternate
-            coalesce_kstep_refill: true
             wide_decode_graph_max_context: 256
       - stage_id: 2
         devices: "0,1"

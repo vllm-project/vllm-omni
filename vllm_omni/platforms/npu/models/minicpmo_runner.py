@@ -31,7 +31,7 @@ def _minicpmo_mixed_long_prefill(config: VllmConfig, batch: AscendInputBatch) ->
     model = config.model_config
     options = config.additional_config or {}
     if (
-        options.get("eager_for_mixed_long_prefill", options.get("minicpmo_long_prefill_eager")) is not True
+        options.get("eager_for_mixed_long_prefill", options.get("minicpmo_long_prefill_eager", True)) is not True
         or model.model_stage != "llm"
         or "MiniCPMO45OmniForConditionalGeneration" not in (model.architectures or ())
         or not batch.has_prefill
@@ -218,6 +218,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
         if _minicpmo_mixed_long_prefill(self.vllm_config, input_batch):
             # Pure prefill stays compiled. The mixed shape can change the point
             # at which a near-limit request emits its stop token.
+            logger.info_once("MiniCPM-o Thinker uses eager execution for mixed long prefill")
             context = get_forward_context()
             previous = context.skip_compiled
             context.skip_compiled = True

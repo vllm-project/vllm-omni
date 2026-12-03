@@ -160,6 +160,7 @@ x-minicpmo-4-5-functional-runtime: &minicpmo_4_5_functional_runtime
   - vllm_omni/model_executor/models/common/
 
 x-minicpmo-4-5-ascend: &minicpmo_4_5_ascend
+  - vllm_omni/platforms/npu/models/minicpmo_dspark_sampler.py
   - vllm_omni/platforms/npu/models/minicpmo_worker.py
   - vllm_omni/platforms/npu/models/minicpmo_runner.py
   - vllm_omni/platforms/npu/models/minicpmo_prefill_graph.py

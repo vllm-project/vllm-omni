@@ -667,6 +667,7 @@ def test_minicpmo_ascend_changes_select_npu_nightly_jobs() -> None:
         ":full_moon: Omni · MiniCPM-o 4.5 · Perf Test (A3, 2 cards)",
     }
     for module in (
+        "minicpmo_dspark_sampler",
         "minicpmo_worker",
         "minicpmo_runner",
         "minicpmo_prefill_graph",

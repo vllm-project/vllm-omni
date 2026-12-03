@@ -1087,6 +1087,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             if spec is None:
                 return duplex_sampler, None
 
+            from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+
+            verifier_cls = RejectionSampler
             if current_omni_platform.is_npu() and spec.method == "dspark":
                 from vllm_omni.model_executor.models.minicpmo_4_5.config import read_bool_flag
 
@@ -1095,26 +1098,17 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 if read_bool_flag(
                     self.vllm_config.additional_config or {},
                     "dspark_native_gather",
-                    False,
+                    True,
                     legacy_key="minicpmo_dspark_native_gather",
                 ):
-                    from vllm.v1.worker.gpu.spec_decode import rejection_sampler as rejection_module
+                    from vllm_omni.platforms.npu.models.minicpmo_dspark_sampler import (
+                        MiniCPMONPUDSparkRejectionSampler,
+                    )
 
-                    def gather_draft_sampled(
-                        input_ids, positions, logits_indices, expanded_idx_mapping, expanded_local_pos, prefill_len
-                    ):
-                        rows = logits_indices.long()
-                        ids = input_ids.index_select(0, rows)
-                        pos = positions.index_select(0, rows)
-                        prefill = prefill_len.index_select(0, expanded_idx_mapping.long())
-                        placeholders = (expanded_local_pos > 0) & (pos - expanded_local_pos < prefill)
-                        return ids.masked_fill(placeholders, -1), pos
-
-                    rejection_module.gather_draft_sampled = gather_draft_sampled
+                    verifier_cls = MiniCPMONPUDSparkRejectionSampler
                     logger.info("MiniCPM-o MRv2 DSpark uses the native NPU draft gather")
-            from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
-            return duplex_sampler, RejectionSampler(sampler, spec, sampler.req_states.draft_tokens.device)
+            return duplex_sampler, verifier_cls(sampler, spec, sampler.req_states.draft_tokens.device)
         # Keep the runner's defaults, including the rejection sampler that
         # verifies draft tokens.
         return None

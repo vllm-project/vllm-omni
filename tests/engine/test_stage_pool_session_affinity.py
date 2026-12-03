@@ -53,8 +53,8 @@ def test_code2wav_adaptive_route_uses_live_and_reserved_turns(mocker, primary, s
 
 @pytest.mark.parametrize(
     "options",
-    [{"replica_routing_policy": "alternate"}, {"minicpmo_talker_replica_route": "half"}],
-    ids=["current", "legacy"],
+    [{}, {"replica_routing_policy": "alternate"}, {"minicpmo_talker_replica_route": "half"}],
+    ids=["default", "explicit", "legacy"],
 )
 def test_talker_even_split_preserves_request_affinity(mocker, options):
     pool = StagePool(

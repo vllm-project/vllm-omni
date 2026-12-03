@@ -91,13 +91,12 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     thinker_options = thinker.yaml_engine_args["additional_config"]
     assert thinker_options["encoder_enable_npu_graph"] is True
     assert thinker_options["encoder_max_npu_graphs"] == 4
-    assert thinker_options["dspark_native_gather"] is True
+    assert thinker_options["per_request_rope"] is True
+    assert thinker_options["vision_resampler_max_frames"] == 16
     assert thinker.yaml_engine_args["interleave_mm_strings"] is True
     assert thinker.yaml_engine_args["media_io_kwargs"]["video"] == {"fps": 1, "num_frames": 128}
     assert talker.yaml_runtime["num_replicas"] == 2
-    talker_options = talker.yaml_engine_args["additional_config"]
-    assert talker_options["replica_routing_policy"] == "alternate"
-    assert talker_options["coalesce_kstep_refill"] is True
+    assert talker.yaml_engine_args["additional_config"]["wide_decode_graph_max_context"] == 256
     assert vocoder.yaml_runtime["num_replicas"] == 2
     assert "async_scheduling" not in vocoder.yaml_engine_args
     assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [16, 16, 32]
@@ -121,6 +120,7 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     }
     assert extra.keys().isdisjoint(coalescing)
     vocoder_options = vocoder.yaml_engine_args["additional_config"]
+    assert vocoder_options["replica_routing_policy"] == "adaptive_secondary"
     assert {key: vocoder_options[key] for key in coalescing} == coalescing
 
 

@@ -337,6 +337,12 @@ stages. Inactive prefill admission settings do not conflict.
 The legacy admission-only policy retains its existing behavior when execution
 coalescing is disabled.
 
+Ascend Talker K-step refill can defer admission for one decode step when a batch
+is nearly full. It is selected by default where the stage has room to reach
+that batch shape and neither execution coalescing nor prefill admission
+batching is configured. Set `coalesce_kstep_refill: false` to disable this
+default.
+
 For both AR and generation schedulers, `generation_min_batch_size` must be in
 `[1, max_num_seqs]`, including when batch waiting is disabled.
 

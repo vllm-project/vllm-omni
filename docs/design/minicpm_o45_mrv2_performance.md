@@ -40,8 +40,10 @@ override. The two-card profile applies synchronous scheduling to its primary
 Code2Wav replica through the connector policy.
 It also sets `secondary_vocoder_tight_memory` in the connector's `extra`
 configuration, which limits the secondary replica's prompt caches, microbatch
-size, and attention-cache copy chunks. The two-card Thinker sets
-`additional_config.dspark_native_gather` for synchronous DSpark on NPU.
+size, and attention-cache copy chunks. On Ascend, the duplex MRv2 Thinker uses
+the native draft gather by default for synchronous DSpark. Set
+`engine_extras.additional_config.dspark_native_gather` to `false` on the
+Thinker stage to select the upstream gather.
 
 The MiniCPM-o pipeline qualifies eligible local Thinker and Talker prefill
 graphs by default at startup on chat-capable Ascend MRv2 deployments.
@@ -54,10 +56,14 @@ The Thinker sweep reserves one token for output within the resolved context
 limit. The Thinker admits the default native RoPE and requests that use the
 native table in the per-request YaRN profile. Eager stages and shapes that
 fail qualification use the reference path.
+Thinker batches with both decode rows and a prefill exceeding the batch token
+budget use eager execution. Set `eager_for_mixed_long_prefill: false` in the
+Thinker's `additional_config` to disable this fallback.
 
 The [two-card Ascend deployment recipe](gh-file:recipes/OpenBMB/MiniCPM-o-4_5-Ascend.md)
 inherits these settings and defines a 40,960-token Thinker, a 4,096-token
 Talker, two Talker and two Code2Wav replicas, and five-step CFM.
+Local Talker replicas use the stage pool's default round-robin routing.
 
 ## Turn prefix-cache memory
 

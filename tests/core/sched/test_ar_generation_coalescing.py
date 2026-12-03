@@ -152,6 +152,48 @@ def test_talker_refill_is_allowed_when_execution_coalescing_is_disabled(target, 
     assert s._talker_refill_coalesce
 
 
+@pytest.mark.parametrize(
+    "device, method, capacity, extras, expected",
+    [
+        ("npu", "ngram", 16, {}, True),
+        ("npu", "ngram", 8, {}, False),
+        ("cuda", "ngram", 16, {}, False),
+        ("npu", "dspark", 16, {}, False),
+        ("npu", "ngram", 16, {"coalesce_kstep_refill": False}, False),
+        ("npu", "ngram", 16, knobs(), False),
+        ("npu", "ngram", 16, {"ar_prefill_admission_min_batch": 2, "ar_prefill_admission_max_wait_ms": 5}, False),
+    ],
+)
+def test_ascend_kstep_refill_defaults_to_one_near_full_step(monkeypatch, device, method, capacity, extras, expected):
+    s = scheduler(native=True, extras=extras)
+    s.vllm_config.device_config = SimpleNamespace(device_type=device)
+    s.vllm_config.model_config.model_stage = "tts"
+    s.vllm_config.speculative_config = SimpleNamespace(method=method, num_speculative_tokens=15)
+    s.max_num_running_reqs = capacity
+    s.num_spec_tokens = 15
+    _init_policies(s)
+    assert s._talker_refill_coalesce is expected
+
+    waiting = s.requests["0"]
+    waiting.arrival_time = 10.0
+    s.waiting.add_request(waiting)
+    s.running = [
+        SimpleNamespace(
+            resumable=False,
+            num_in_flight_tokens=0,
+            num_computed_tokens=8,
+            prompt_token_ids=[1] * 8,
+            spec_token_ids=[0] * 15,
+        )
+        for _ in range(capacity - 2)
+    ]
+    s.num_waiting_for_streaming_input = 0
+    monkeypatch.setattr("vllm_omni.core.sched.omni_ar_scheduler.time.time", lambda: 10.2)
+    assert s._should_coalesce_talker_refill() is expected
+    s._last_talker_refill_deferred = True
+    assert not s._should_coalesce_talker_refill()
+
+
 def test_deadline_does_not_restart_on_partial_arrivals(monkeypatch):
     clock = [10.0]
     monkeypatch.setattr("vllm_omni.core.sched.omni_ar_scheduler.time.monotonic", lambda: clock[0])
