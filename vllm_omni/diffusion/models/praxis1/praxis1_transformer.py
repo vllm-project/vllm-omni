@@ -215,18 +215,18 @@ class Praxis1Transformer(nn.Module):
         actions_uncond = float(settings.cfg_scale) != 1.0
         for step in range(settings.num_steps):
             t_cur, t_next = ts[step], ts[step + 1]
-            video = not (skip_last_video and step == settings.num_steps - 1)
-            v, a = velocity(text_c, xv, xa, t_cur, video)
+            should_decode_video = not (skip_last_video and step == settings.num_steps - 1)
+            v, a = velocity(text_c, xv, xa, t_cur, should_decode_video)
             assert a is not None
-            if guided and (video or actions_uncond):
+            if guided and (should_decode_video or actions_uncond):
                 assert text_u is not None
-                v_u, a_u = velocity(text_u, xv, xa, t_cur, video and decode_uncond, actions_uncond)
+                v_u, a_u = velocity(text_u, xv, xa, t_cur, should_decode_video and decode_uncond, actions_uncond)
                 if v is not None and v_u is not None:
                     v = guidance_combine(v, v_u, settings.cfg_video_scale)
                 if a_u is not None:
                     a = guidance_combine(a, a_u, settings.cfg_scale)
             dt = t_next - t_cur
-            if video:
+            if should_decode_video:
                 assert v is not None
                 xv = xv + dt * v
             xa = xa + dt * a
