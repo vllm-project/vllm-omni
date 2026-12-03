@@ -2442,10 +2442,10 @@ class MiniMaxH3Pipeline(
         """
         video_latent, audio_latent = init_latents
         video_prior = minimax_h3_patchify_video_latent(
-            video_latent.detach().to(device="cpu", dtype=torch.float32),
+            video_latent.detach().to(device=noise_video.device, dtype=torch.float32),
             patch_size=(1, 2, 2),
         )
-        audio_prior = minimax_h3_pack_audio_latent(audio_latent.detach().to(device="cpu", dtype=torch.float32))
+        audio_prior = minimax_h3_pack_audio_latent(audio_latent.detach().to(device=noise_audio.device, dtype=torch.float32))
         if video_prior.shape != noise_video.shape:
             raise ValueError(
                 f"refine video rows {tuple(video_prior.shape)} do not match the "

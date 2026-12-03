@@ -47,6 +47,21 @@ def test_ic_noise_matches_released_reference_then_target_order():
     assert torch.equal(target, expected_target)
 
 
+def test_refinement_places_prior_rows_on_each_noise_device():
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+
+    video, audio = MiniMaxH3Pipeline._renoise_rows(
+        (torch.zeros(1, 24, 2, 8, 12), torch.zeros(2, 32, 3)),
+        noise_video=torch.empty(48, 96, device="meta"),
+        noise_audio=torch.zeros(6, 32),
+        sigma_video=0.8,
+        sigma_audio=0.3,
+    )
+    assert video.device.type == "meta"
+    assert audio.device.type == "cpu"
+    assert torch.equal(audio, torch.zeros_like(audio))
+
+
 def _bundle(root):
     original = _write_bundle(root)
     lora = {

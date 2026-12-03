@@ -20,7 +20,7 @@ vllm serve Efficient-Large-Model/Open-H3-Regenerate-2K-IC --omni \
   --trust-remote-code --task-type ref2va --num-gpus 1 \
   --tensor-parallel-size 1 --text-encoder-tp-size 1 --usp 1 --ring 1 \
   --vae-use-tiling --enforce-eager --diffusion-attention-backend CUDNN_ATTN \
-  --additional-config '{"latent_refine_max_tokens_per_rank":160000}' \
+  --additional-config '{"latent_refine_max_tokens_per_rank":200000}' \
   --host 127.0.0.1 --port 8001
 ```
 
