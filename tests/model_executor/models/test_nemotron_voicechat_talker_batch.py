@@ -86,12 +86,17 @@ def test_batch_matches_scalar_feedback_and_eos(decode, order, gated, mocker):
     expected = torch.cat([scalar.preprocess(ids[i : i + 1], None, **info)[1] for i, info in enumerate(infos)])
     embeds = torch.full((len(order), HIDDEN), -1.0)
     build = mocker.spy(talker_native, "build_decode_embeds")
+    preprocess = mocker.spy(model, "preprocess")
     if decode:
         new_ids, result, updates = model.preprocess_decode_batch_mrv2(
             input_ids=ids, input_embeds=embeds, req_infos=infos
         )
         assert new_ids is ids and result is not embeds
         assert torch.all(embeds == -1)
+        if len(order) == 1:
+            preprocess.assert_called_once()
+            assert result is preprocess.spy_return[1]
+            assert updates[0] is preprocess.spy_return[2]
     else:
         updates = model.preprocess_prefill_rows_mrv2(
             entries=[(i, 1, info) for i, info in enumerate(infos)], input_ids=ids, input_embeds=embeds
@@ -110,12 +115,16 @@ def test_batch_matches_scalar_feedback_and_eos(decode, order, gated, mocker):
 
 
 @pytest.mark.parametrize("prompt_span", [1, INIT_LEN])
-def test_mrv2_mixed_prompt_and_decode_writes_back_gathered_rows(prompt_span, mocker):
+@pytest.mark.parametrize("resumable", [False, True])
+def test_mrv2_mixed_prompt_and_live_rows_write_back(prompt_span, resumable, mocker):
     model = make_talker(gated=True)
     model._sessions["prompt"] = copy.deepcopy(model._sessions["r0"])
     scalar = copy.deepcopy(model)
     order = ("r1", "r0", "prompt")
     computed = np.array([INIT_LEN + 2, INIT_LEN, 0], dtype=np.int32)
+    prompt_len = np.array([INIT_LEN + 2, INIT_LEN, INIT_LEN], dtype=np.int32)
+    if resumable:
+        prompt_len[:2] = computed[:2] + 1
     state = object.__new__(OmniModelState)
     state.model = model
     state.has_preprocess = True
@@ -132,7 +141,7 @@ def test_mrv2_mixed_prompt_and_decode_writes_back_gathered_rows(prompt_span, moc
     )
     request_state = mocker.Mock(
         spec=RequestState,
-        prompt_len=np.array([INIT_LEN + 2, INIT_LEN, INIT_LEN], dtype=np.int32),
+        prompt_len=prompt_len,
         num_computed_tokens_np=computed,
     )
     ids = torch.zeros(prompt_span + 2, dtype=torch.long)

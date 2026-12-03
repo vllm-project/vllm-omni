@@ -650,6 +650,9 @@ class NemotronVoiceChatTalkerForConditionalGeneration(nn.Module):
         req_infos: list[dict[str, Any]],
     ) -> tuple[torch.Tensor, torch.Tensor, list[dict[str, Any]]]:
         """Return fresh embeddings so MRv2 scatters gathered decode rows."""
+        if len(req_infos) == 1:
+            ids, embeds, update = self.preprocess(input_ids, input_embeds, **req_infos[0])
+            return ids, embeds, [update]
         entries = [(row, 1, info) for row, info in enumerate(req_infos)]
         output_embeds = torch.empty_like(input_embeds)
         results = self._native_preprocess_rows(entries, output_embeds)
