@@ -100,9 +100,13 @@ def _install_attention(attn: nn.Module, prepare_qkv: Callable) -> None:
     namespace = attn.forward.__func__.__globals__
     if getattr(attn, "spatial_parallel", True) or not callable(namespace.get("apply_rotary_pos_emb")):
         return
+    default_eps = torch.finfo(torch.float32).eps
+    q_eps = default_eps if attn.norm_q.eps is None else attn.norm_q.eps
+    k_eps = default_eps if attn.norm_k.eps is None else attn.norm_k.eps
+    if q_eps != k_eps:
+        return
     attn._omni_attention_fallback = attn.forward
-    eps = attn.norm_q.eps
-    attn._omni_prepare_qkv = partial(prepare_qkv, eps=torch.finfo(torch.float32).eps if eps is None else eps)
+    attn._omni_prepare_qkv = partial(prepare_qkv, eps=q_eps)
     attn.forward = MethodType(_optimized_attention, attn)
 
 

@@ -265,22 +265,25 @@ def test_h3_vae_install_precasts_only_block_linears(monkeypatch):
     )
 
 
-def test_shared_attention_reuses_projection_on_fallback():
+@pytest.mark.parametrize("k_eps", [None, torch.finfo(torch.float32).eps])
+def test_shared_attention_reuses_projection_on_fallback(k_eps):
     from vllm_omni.diffusion.models.minimax_h3.ops import vae as vae_ops
 
     attn = _make_decoder().transformer_blocks[0].attn.eval()
+    attn.norm_k.eps = k_eps
     hidden = torch.randn(2, 5, 8)
     rotary = (torch.randn(1, 5, 1, 8), torch.randn(1, 5, 1, 8))
     metadata = {"tile": 1}
     prepare = Mock(return_value=None)
+    attention = Mock(wraps=attn.perform_attention)
+    attn.perform_attention = attention
     with torch.inference_mode():
         expected = attn(hidden, rotary, metadata)
+        expected_qkv = attention.call_args.args[:3]
         vae_ops._install_attention(attn, prepare)
         projected = Mock(return_value=None)
         handle = attn.to_qkv.register_forward_hook(projected)
         try:
-            attention = Mock(wraps=attn.perform_attention)
-            attn.perform_attention = attention
             actual = attn(hidden, rotary, metadata)
         finally:
             handle.remove()
@@ -288,7 +291,20 @@ def test_shared_attention_reuses_projection_on_fallback():
     assert prepare.call_args.kwargs["eps"] == torch.finfo(torch.float32).eps
     projected.assert_called_once()
     assert attention.call_args.args[-1] is metadata
+    torch.testing.assert_close(attention.call_args.args[:3], expected_qkv, atol=0, rtol=0)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("q_eps,k_eps", [(1e-6, 1e-5), (0.0, None)])
+def test_mismatched_norm_eps_keeps_checkpoint_attention(q_eps, k_eps):
+    from vllm_omni.diffusion.models.minimax_h3.ops import vae as vae_ops
+
+    attn = _make_decoder().transformer_blocks[0].attn
+    attn.norm_q.eps = q_eps
+    attn.norm_k.eps = k_eps
+    original = attn.forward
+    vae_ops._install_attention(attn, Mock())
+    assert attn.forward == original
 
 
 def test_spatial_parallel_keeps_checkpoint_attention():
