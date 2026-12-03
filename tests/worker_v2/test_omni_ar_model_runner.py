@@ -469,7 +469,9 @@ def test_last_pp_rank_orchestration_and_kv_resolver(
     assert runner._resolve_global_request_id("unknown") == "unknown"  # fallback to the local id
 
 
-@pytest.mark.parametrize("sampling_mode", ["grid", "grid_draft", "grid_adaptive_trimmed", "grid_adaptive_redistributed"])
+@pytest.mark.parametrize(
+    "sampling_mode", ["grid", "grid_draft", "grid_adaptive_trimmed", "grid_adaptive_redistributed"]
+)
 @pytest.mark.cpu
 def test_last_pp_rank_grid_sampling_metadata(monkeypatch, mocker, sampling_mode) -> None:
     from vllm.v1.worker.gpu.input_batch import InputBatch
