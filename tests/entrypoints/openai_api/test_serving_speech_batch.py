@@ -224,20 +224,19 @@ class TestSpeechBatchE2E:
         audio_bytes = base64.b64decode(data["results"][0]["audio_data"])
         assert verify_wav_bytes(audio_bytes)
 
-        if run_level in ["advanced_model", "full_model"]:
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-                f.write(audio_bytes)
-                wav_path = f.name
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+            f.write(audio_bytes)
+            wav_path = f.name
 
-            try:
-                transcript = convert_audio_file_to_text(wav_path)
-                print(f"Whisper transcript: {transcript}")
-                assert len(transcript.strip()) > 0, "Empty transcript — likely silence"
-                similarity = cosine_similarity_text(transcript.lower(), input_text.lower())
-                print(f"Cosine similarity: {similarity:.3f}")
-                assert similarity > 0.7, f"Transcript mismatch: similarity={similarity:.2f}, transcript='{transcript}'"
-            finally:
-                os.unlink(wav_path)
+        try:
+            transcript = convert_audio_file_to_text(wav_path)
+            print(f"Whisper transcript: {transcript}")
+            assert len(transcript.strip()) > 0, "Empty transcript — likely silence"
+            similarity = cosine_similarity_text(transcript.lower(), input_text.lower())
+            print(f"Cosine similarity: {similarity:.3f}")
+            assert similarity > 0.7, f"Transcript mismatch: similarity={similarity:.2f}, transcript='{transcript}'"
+        finally:
+            os.unlink(wav_path)
 
     @pytest.mark.advanced_model
     @pytest.mark.tts
