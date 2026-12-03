@@ -91,6 +91,7 @@ def comparison_runner(tmp_path: Path):
     ("source", "models", "success"),
     [
         ("api", "wan22-i2v", True),
+        ("api", "qwen3-tts", True),
         ("schedule", "wan22-i2v", False),
         ("webhook", "wan22-i2v", False),
         ("api", "", False),
@@ -113,7 +114,7 @@ def test_targeted_refresh_builds_image_only_for_explicit_valid_selection(
         (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
         assert job["key"] == "image-build-sglang-omni"
         assert job["agents"] == {"queue": "medium_cpu_queue_premerge"}
-        assert job["commands"][-1].endswith("build_weekly_comparison.py --only-models wan22-i2v")
+        assert job["commands"][-1].endswith(f"build_weekly_comparison.py --only-models {models}")
 
 
 def test_targeted_refresh_uploads_only_wan_with_built_image(comparison_runner, tmp_path):
@@ -136,6 +137,32 @@ def test_targeted_refresh_uploads_only_wan_with_built_image(comparison_runner, t
     assert '.server_revision == "0.5.23"' in job["command"]
     assert "git -C /tmp apply" not in job["command"]
     assert ".completed == 10" in job["command"]
+
+
+def test_targeted_refresh_uploads_only_tts_without_schedule_condition(comparison_runner, tmp_path):
+    digest = "sha256:" + "c" * 64
+    environment = {
+        "image_digest": digest,
+        "sglang_omni_revision": "b" * 40,
+        "installed_packages": {"sglang": {"sglang": "0.5.23"}},
+    }
+    result, calls = comparison_runner(
+        {"BACKEND_COMPARISON_ONLY": "refresh", "BUILDKITE_SOURCE": "api"},
+        environment,
+        only_models="qwen3-tts",
+    )
+    assert result.returncode == 0, result.stderr
+    assert calls == ["buildkite-agent pipeline upload"]
+    (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
+    assert job["key"] == "nightly-sglang-omni-qwen3-tts"
+    assert "if" not in job  # The explicit API selection must survive Buildkite's condition evaluation.
+    assert job["depends_on"] == "image-build-sglang-omni"
+    assert job["agents"] == {"queue": "mithril-h100-pool"}
+    assert job["env"]["COMPARISON_CONFIG"] == "tests/dfx/perf/tests/test_qwen3_tts_sglang.json"
+    container = next(iter(job["plugins"][0].values()))["podSpec"]["containers"][0]
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == 2
+    assert container["image"].endswith("@" + digest)
+    assert "artifact download" in job["command"]
 
 
 def test_schedule_first_uploads_only_cpu_image_builder(comparison_runner, tmp_path):
@@ -320,6 +347,9 @@ def test_existing_label_selected_comparison_still_uploads(comparison_runner):
     )
     assert result.returncode == 0, result.stderr
     assert calls == ["buildkite-agent pipeline upload .buildkite/cuda/test-sglang-omni.yml"]
+    template = yaml.safe_load((ROOT / ".buildkite/cuda/test-sglang-omni.yml").read_text())
+    tts = next(step for step in template["steps"] if step["key"] == "nightly-sglang-omni-qwen3-tts")
+    assert tts["if"] == 'build.source == "schedule"'
 
 
 def test_shared_bootstrap_reaches_the_pr_owned_cuda_entry():

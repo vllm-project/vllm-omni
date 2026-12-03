@@ -328,10 +328,14 @@ def smoke_pipeline(
     pinned_diagnostics = not weekly and set(cases) <= {"hunyuanvideo15", "minimax-h3"}
     pipeline["steps"] = [] if pinned_diagnostics or weekly else [image]
     if weekly:
+        tts_benchmark = weekly_steps["nightly-sglang-omni-qwen3-tts"]
+        # This route also handles explicit API refreshes. Keep the template's
+        # schedule restriction only for the separate label-triggered upload.
+        tts_benchmark.pop("if", None)
         pipeline["steps"].extend(
             [
                 benchmark,
-                weekly_steps["nightly-sglang-omni-qwen3-tts"],
+                tts_benchmark,
                 qwen_image_performance_job(benchmark),
                 video_performance_job(benchmark, "minimax-h3", weekly=True),
                 video_performance_job(benchmark, "wan22-i2v", weekly=True),
