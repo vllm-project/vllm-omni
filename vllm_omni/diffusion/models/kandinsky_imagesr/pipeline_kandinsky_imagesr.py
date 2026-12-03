@@ -59,8 +59,9 @@ class KandinskyImageSRPipeline(nn.Module):
         extra_args = req.sampling_params.extra_args
         upscale_factor = extra_args.get("upscale_factor", DEFAULT_UPSCALE_FACTOR)
         creativity = extra_args.get("creativity")
+        num_inference_steps = None if req.is_dummy_run() else req.sampling_params.num_inference_steps
         try:
-            validate_imagesr_options(upscale_factor, creativity)
+            validate_imagesr_options(upscale_factor, creativity, num_inference_steps=num_inference_steps)
         except ValueError as exc:
             raise OmniClientError(str(exc)) from exc
         result = self.pipeline(image=image, upscale_factor=upscale_factor, creativity=creativity, output_type="pil")

@@ -2822,6 +2822,7 @@ async def edit_images(
         gen_params = resolve_diffusion_sampling_params(get_default_sampling_params_list(engine_client))
         app_state_args = getattr(raw_request.app.state, "args", None)
         _update_if_not_none(gen_params, "num_outputs_per_prompt", n)
+        _update_if_not_none(gen_params, "num_inference_steps", num_inference_steps)
         # 3.1 Parse per-request LoRA (compatible with chat's extra_body.lora shape).
         lora_dict = _get_lora_from_json_str(lora)
         lora_requests, lora_scales = _parse_lora_requests(lora_dict)
@@ -2866,7 +2867,9 @@ async def edit_images(
             except ValueError as exc:
                 raise ValueError("upscale_factor and creativity must be integers") from exc
             factor = extra_args.get("upscale_factor", DEFAULT_UPSCALE_FACTOR)
-            validate_imagesr_options(factor, extra_args.get("creativity"))
+            validate_imagesr_options(
+                factor, extra_args.get("creativity"), num_inference_steps=gen_params.num_inference_steps
+            )
             input_width, input_height = pil_images[0].size
             width, height = input_width * factor, input_height * factor
             if not size_was_auto and parse_size(size) != (width, height):
@@ -2900,7 +2903,6 @@ async def edit_images(
         gen_params.height_not_provided = size_was_auto
 
         # 3.4 Add optional parameters ONLY if provided
-        _update_if_not_none(gen_params, "num_inference_steps", num_inference_steps)
         _update_if_not_none(gen_params, "guidance_scale", guidance_scale)
         _update_if_not_none(gen_params, "guidance_scale_2", guidance_scale_2)
         _update_if_not_none(gen_params, "strength", strength)

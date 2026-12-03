@@ -13,9 +13,10 @@ from PIL import Image
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.io_support import supports_multimodal_input
 from vllm_omni.diffusion.models.kandinsky_imagesr import pipeline_kandinsky_imagesr
-from vllm_omni.diffusion.registry import DiffusionModelRegistry
-from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.registry import _NO_CACHE_ACCELERATION, DiffusionModelRegistry
+from vllm_omni.diffusion.request import DUMMY_DIFFUSION_REQUEST_ID, OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
@@ -68,6 +69,7 @@ def test_model_index_routes_to_image_input_pipeline(model_config):
         is pipeline_kandinsky_imagesr.KandinskyImageSRPipeline
     )
     assert supports_multimodal_input(model_config) == (True, False)
+    assert model_config.model_class_name in _NO_CACHE_ACCELERATION
 
 
 def test_loads_original_vendor_pipeline(pipeline_and_vendor, model_config):
@@ -131,3 +133,26 @@ def test_rejects_invalid_scaling_options_before_calling_vendor(pipeline_and_vend
         pipeline(request)
 
     vendor.assert_not_called()
+
+
+def test_rejects_unsupported_step_count_before_calling_vendor(pipeline_and_vendor):
+    pipeline, vendor, _ = pipeline_and_vendor
+    request = _request({"prompt": "", "multi_modal_data": {"image": Image.new("RGB", (13, 9))}})
+    request.sampling_params.num_inference_steps = 2
+
+    with pytest.raises(OmniClientError, match="num_inference_steps=1"):
+        pipeline(request)
+
+    vendor.assert_not_called()
+
+
+@pytest.mark.parametrize(("request_id", "num_inference_steps"), [("imagesr-test", 1), (DUMMY_DIFFUSION_REQUEST_ID, 2)])
+def test_accepts_single_step_and_startup_warmup(pipeline_and_vendor, request_id, num_inference_steps):
+    pipeline, vendor, _ = pipeline_and_vendor
+    request = _request({"prompt": "", "multi_modal_data": {"image": Image.new("RGB", (13, 9))}})
+    request.requests[0].request_id = request_id
+    request.sampling_params.num_inference_steps = num_inference_steps
+
+    pipeline(request)
+
+    vendor.assert_called_once()

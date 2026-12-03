@@ -18,6 +18,7 @@ by 2× or 4× in one flow step.
 | Images | One input image and one output image per request |
 | `upscale_factor` | `1`, `2`, or `4`. Default `4`. |
 | `creativity` | Integer `0` to `8`. Default `4`. Lower values preserve fine details and text more closely. |
+| `num_inference_steps` | Omit or set to `1`. The model runs one flow step per tile. |
 | Output dimensions | Input width and height after EXIF orientation, multiplied by the scale factor |
 | Entrypoints | Offline `Omni.generate` and multipart `/v1/images/edits` |
 
@@ -186,4 +187,5 @@ idle usage measured before loading each runtime.
 | --- | --- |
 | Execution | Full-request BF16 eager execution on one GPU |
 | Parallelism and quantization | The pipeline requires one device and unquantized BF16 weights. |
+| Diffusion caching | TeaCache and Cache-DiT are disabled for this pipeline. |
 | Acceleration | See the [diffusion feature matrix](../../docs/user_guide/diffusion_features.md#imagegen). |

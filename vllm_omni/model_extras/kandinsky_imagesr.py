@@ -11,11 +11,13 @@ MODEL_CLASS_NAME = "KandinskyImageSRPipeline"
 DEFAULT_UPSCALE_FACTOR = 4
 
 
-def validate_imagesr_options(upscale_factor: int, creativity: int | None) -> None:
+def validate_imagesr_options(upscale_factor: int, creativity: int | None, *, num_inference_steps: int | None) -> None:
     if type(upscale_factor) is not int or upscale_factor not in (1, 2, 4):
         raise ValueError("upscale_factor must be one of 1, 2, or 4")
     if creativity is not None and (type(creativity) is not int or not 0 <= creativity <= 8):
         raise ValueError("creativity must be an integer between 0 and 8")
+    if num_inference_steps is not None and (type(num_inference_steps) is not int or num_inference_steps != 1):
+        raise ValueError("Kandinsky ImageSR 2.0 requires num_inference_steps=1 when specified")
 
 
 def normalize_imagesr_input(image: Image.Image) -> Image.Image:

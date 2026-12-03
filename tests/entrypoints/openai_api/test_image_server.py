@@ -1788,6 +1788,7 @@ def make_test_image_bytes(size=(64, 64)) -> bytes:
 @pytest.fixture
 def kandinsky_imagesr_client(test_client, mock_async_diffusion):
     mock_async_diffusion.od_config = SimpleNamespace(model_class_name="KandinskyImageSRPipeline")
+    mock_async_diffusion.default_sampling_params_list[0].num_inference_steps = None
     return test_client
 
 
@@ -1795,7 +1796,12 @@ def kandinsky_imagesr_client(test_client, mock_async_diffusion):
     ("form", "stage_defaults", "size", "expected_extra_args"),
     [
         ({}, {}, (64, 32), {}),
-        ({"upscale_factor": "1", "creativity": "0"}, {}, (16, 8), {"upscale_factor": 1, "creativity": 0}),
+        (
+            {"upscale_factor": "1", "creativity": "0", "num_inference_steps": "1"},
+            {},
+            (16, 8),
+            {"upscale_factor": 1, "creativity": 0},
+        ),
         ({"upscale_factor": "2", "size": "32x16"}, {}, (32, 16), {"upscale_factor": 2}),
         ({}, {"upscale_factor": 2, "creativity": 8}, (32, 16), {"upscale_factor": 2, "creativity": 8}),
         ({"upscale_factor": "2"}, {"upscale_factor": 4}, (32, 16), {"upscale_factor": 2}),
@@ -1815,6 +1821,7 @@ def test_image_edits_kandinsky_imagesr_routes_options(
     sampling = mock_async_diffusion.captured_sampling_params_list[0]
     assert (sampling.width, sampling.height) == size
     assert sampling.extra_args == expected_extra_args
+    assert sampling.num_inference_steps == (1 if "num_inference_steps" in form else None)
     assert mock_async_diffusion.captured_prompt["multi_modal_data"]["image"][0].size == (16, 8)
     assert response.json()["data"][0]["b64_json"]
 
@@ -1825,6 +1832,7 @@ def test_image_edits_kandinsky_imagesr_routes_options(
         ({"upscale_factor": "3"}, "upscale_factor must be one of"),
         ({"creativity": "9"}, "creativity must be an integer between"),
         ({"creativity": "1.5"}, "must be integers"),
+        ({"num_inference_steps": "25"}, "num_inference_steps=1"),
         ({"upscale_factor": "2", "size": "16x8"}, "size must match the scaled input size (32x16)"),
         ({"resolution": "640"}, "uses upscale_factor instead of resolution"),
         ({"n": "2"}, "ImageSR requires n=1"),
