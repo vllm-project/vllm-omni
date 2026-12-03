@@ -4,6 +4,22 @@ Serve the SandAI Preview checkpoint on four RTX PRO 6000 Blackwell Server Editio
 with vLLM-Omni and the FlashInfer BF16 routed MoE. This profile covers
 one text-to-audio-video request at a time. Maintainer: Community.
 
+## Measured latency
+
+After a 540p warm-up, the fastest 100-step request on four GPUs took **601.52 s** end to end,
+using FlashInfer BF16 MoE with NCCL exchange.
+The two timed requests took 601.57 s / 601.52 s (mean **601.55 s**).
+During the faster of those two requests, device memory reached **73,667 MiB** on one GPU (200 ms sampling interval).
+[Fastest output MP4](https://github.com/lishunyang12/vllm-omni/blob/30fd6503480a3a5efff8335304bb3820285dcfda/rtx-pro-6000/warmed/W2.mp4) · [Both timings and memory traces](https://github.com/lishunyang12/vllm-omni/tree/30fd6503480a3a5efff8335304bb3820285dcfda/rtx-pro-6000/warmed)
+
+An earlier run logged a faster **562.69 s** for one 100-step 540p request after a 272p, one-step warm-up.
+That run retained the client timing and ffprobe metadata only. Its MP4 and peak GPU memory are unavailable.
+[Client timing and media probe](https://github.com/lishunyang12/vllm-omni/tree/30fd6503480a3a5efff8335304bb3820285dcfda/rtx-pro-6000/earlier/flashinfer-272p-warmup).
+
+To reproduce the warm measurement, start a fresh server, run the generation request below once
+with `num_inference_steps=1` at the same resolution, then run it twice with
+`num_inference_steps=100`. Give each output a separate filename and keep the server running.
+
 ## Model and deployment
 
 | Item | Qualified configuration |
@@ -106,7 +122,7 @@ and NCCL MoE exchange, the first 100-step request after service startup took
 The highest device memory usage sampled during this request was **74,541 MiB**
 on one GPU (device-wide NVML samples every 200 ms). Both streams started at
 zero and ran for 10 seconds.
-[Output MP4](https://github.com/lishunyang12/vllm-omni/blob/cd133a247f9d105c032d5bfd759404de4a4754ac/rtx-pro-6000/cold/cold.mp4) · [Request timing, memory samples, and media metadata](https://github.com/lishunyang12/vllm-omni/tree/cd133a247f9d105c032d5bfd759404de4a4754ac/rtx-pro-6000/cold)
+[Output MP4](https://github.com/lishunyang12/vllm-omni/blob/30fd6503480a3a5efff8335304bb3820285dcfda/rtx-pro-6000/cold/cold.mp4) · [Request timing, memory samples, and media metadata](https://github.com/lishunyang12/vllm-omni/tree/30fd6503480a3a5efff8335304bb3820285dcfda/rtx-pro-6000/cold)
 
 The 100-step result above qualifies #10199 with NCCL MoE exchange on SM120.
 End-to-end qualification of [FlashInfer #10267](https://github.com/flashinfer-ai/flashinfer/pull/10267)

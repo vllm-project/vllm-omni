@@ -1,22 +1,36 @@
 # MAGI-2 Preview on NVIDIA H200 (SM90)
 
-Configure the SandAI Preview checkpoint for four H200 GPUs
+Serve the SandAI Preview checkpoint on four H200 GPUs
 with vLLM-Omni and the FlashInfer BF16 routed MoE. This profile covers
 one text-to-audio-video request at a time. Maintainer: Community.
 
-This is a configuration-only profile pending an archived H200 run.
+## Measured latency
+
+The fastest warmed 540p, 100-step request on four GPUs took **247.15 s** end to end,
+using FlashInfer BF16 MoE with NCCL exchange.
+The two timed requests took 247.15 s / 247.17 s (mean **247.16 s**).
+During the faster of those two requests, device memory reached **81,081 MiB** on one GPU (200 ms sampling interval).
+[Fastest output MP4](https://github.com/lishunyang12/vllm-omni/blob/30fd6503480a3a5efff8335304bb3820285dcfda/h200/warmed/W1.mp4) · [Both timings and memory traces](https://github.com/lishunyang12/vllm-omni/tree/30fd6503480a3a5efff8335304bb3820285dcfda/h200/warmed)
+
+To reproduce the warm measurement, start a fresh server, run the generation request below once
+with `num_inference_steps=1` at the same resolution, then run it twice with
+`num_inference_steps=100`. Give each output a separate filename and keep the server running.
+
+An earlier run logged **295.53 s** for the first 540p request on four GPUs.
+That run retained the client timing and ffprobe metadata only. Its MP4 and peak GPU memory are unavailable.
+[Earlier timing and ffprobe output](https://github.com/lishunyang12/vllm-omni/tree/30fd6503480a3a5efff8335304bb3820285dcfda/h200/earlier/flashinfer-first-request).
 
 ## Model and deployment
 
-| Item | Target configuration |
+| Item | Qualified configuration |
 | --- | --- |
 | Model | [sand-ai/MAGI-2-preview](https://huggingface.co/sand-ai/MAGI-2-preview/tree/2dea51b64db47ee5b4402d36fd90829a0c58913b), Preview stage |
 | Input | One text prompt, 540p preset, 100 denoising steps |
-| Expected output | 10 seconds, 125 frames at 896 × 512 and 12.5 fps, stereo 44.1 kHz audio |
+| Output | 10 seconds, 125 frames at 896 × 512 and 12.5 fps, stereo 44.1 kHz audio |
 | Hardware | One node, 4 × NVIDIA H200 (143,771 MiB per GPU), fully connected NVLink |
 | Host memory | 512 GiB allocated to the job, with the text encoder staged from host memory |
 | Parallelism | BF16, TP1, [Ulysses SP4](../../docs/user_guide/diffusion/parallelism/sequence_parallel.md), three MoE heads per rank |
-| Attention and MoE | On a fully connected group, the adapter selects the copy engine for attention and NCCL for MoE head exchange. |
+| Attention and MoE | Auto selected copy-engine for attention. Local FlashInfer MoE used NCCL for head dispatch and return. |
 
 ## Prepare the model and runtime
 
@@ -24,7 +38,7 @@ The commands fetch the [tested vLLM-Omni adapter](https://github.com/lishunyang1
 and FlashInfer sources into a separate directory. The adapter is based on upstream
 `c82879c8`. It provides the experimental `MAGI2_MOE_BACKEND=flashinfer` setting.
 The pinned Docker image supplies vLLM 0.34.0 and Python 3.12 on Linux.
-Check that the host NVIDIA driver supports the pinned image before launch.
+The first-request qualification used NVIDIA driver 620.70.10.
 
 Set `MAGI2_WORK` to an absolute directory on a volume with room for the
 approximately 274 GiB checkpoint. Install the Hugging Face CLI (`hf`),
@@ -79,7 +93,7 @@ docker run --rm --gpus '"device=0,1,2,3"' --ipc=host \
 
 From a second terminal, wait for `/health` to return HTTP 200. A one-step
 request at the same resolution is sufficient for a startup check. Use the
-following request to generate the clip and record client-side elapsed time.
+following request for the qualified output and client-side elapsed time.
 
 ```bash
 curl --fail --silent --show-error http://127.0.0.1:8091/health
@@ -98,16 +112,27 @@ ffprobe -v error \
 Expect a video stream with `nb_frames=125` and `avg_frame_rate=25/2`,
 and a two-channel audio stream with `sample_rate=44100`.
 
-## Validation status
+## Qualification
 
-The launch above targets the local BF16 operator from
-[FlashInfer #10199](https://github.com/flashinfer-ai/flashinfer/pull/10199)
-with NCCL MoE exchange. A repeat run to archive the H200 MP4, audio/video
-checks, client timing, and sampled device memory is pending. Direct head EP
-from [FlashInfer #10267](https://github.com/flashinfer-ai/flashinfer/pull/10267)
-also awaits H200 end-to-end validation.
+With [FlashInfer #10199](https://github.com/flashinfer-ai/flashinfer/pull/10199)
+and NCCL MoE exchange, the first 100-step request after service startup took
+**295.61 s** from the client, including first-use compilation.
+The highest device memory usage sampled during this request was **80,543 MiB**
+on one GPU (device-wide NVML samples every 200 ms). Both streams started at
+zero and ran for 10 seconds.
+[Output MP4](https://github.com/lishunyang12/vllm-omni/blob/30fd6503480a3a5efff8335304bb3820285dcfda/h200/cold/cold.mp4) · [Request timing, memory samples, and media metadata](https://github.com/lishunyang12/vllm-omni/tree/30fd6503480a3a5efff8335304bb3820285dcfda/h200/cold)
 
-For the pipeline's other tasks
+The 100-step result above qualifies #10199 with NCCL MoE exchange on SM90.
+End-to-end qualification of [FlashInfer #10267](https://github.com/flashinfer-ai/flashinfer/pull/10267)
+on this GPU is pending.
+
+For comparison, SGLang reported **309.4 / 309.4 / 312.4 s** with its default
+lossless path on four H200s at 896 × 512, 100 steps, seed 42, refiner off.
+That benchmark used three prompts after a warm-up on a separate node.
+On that same node and prompts, vLLM-Omni 0.34.0 with resident SP4 took
+333.4 / 328.9 / 330.5 s. [SGLang benchmark and methodology](https://github.com/sgl-project/sglang/pull/53949)
+
+Host peak memory was not measured. For the pipeline's other tasks
 and feature combinations, see the [supported models](../../docs/models/supported_models.md),
 [diffusion feature matrix](../../docs/user_guide/diffusion_features.md), and
 [shared text-to-video example](../../examples/offline_inference/text_to_video/text_to_video.py).

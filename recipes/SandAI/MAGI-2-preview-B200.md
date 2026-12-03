@@ -4,6 +4,16 @@ Serve the SandAI Preview checkpoint on four B200 GPUs
 with vLLM-Omni and the FlashInfer BF16 routed MoE. This profile covers
 one text-to-audio-video request at a time. Maintainer: Community.
 
+## Measured latency
+
+The fastest warmed 540p, 100-step request on four GPUs took **140.09 s** end to end,
+using the local FlashInfer BF16 MoE and direct head EP (one chunk).
+The two timed requests took 140.14 s / 140.09 s (mean **140.12 s**).
+During the faster of those two requests, device memory reached **82,306 MiB** on one GPU (200 ms sampling interval).
+[Fastest output MP4](https://github.com/lishunyang12/vllm-omni/blob/30fd6503480a3a5efff8335304bb3820285dcfda/b200/paired/B2.mp4) · [Both timings and memory traces](https://github.com/lishunyang12/vllm-omni/tree/30fd6503480a3a5efff8335304bb3820285dcfda/b200/paired)
+
+The [paired replay](#replay-the-paired-requests) runs one warm-up and two timed requests per path.
+
 ## Model and deployment
 
 | Item | Qualified configuration |
@@ -111,7 +121,7 @@ and NCCL MoE exchange, the first 100-step request after service startup took
 The highest device memory usage sampled during this request was **82,212 MiB**
 on one GPU (device-wide NVML samples every 200 ms). Both streams started at
 zero and ran for 10 seconds.
-[Output MP4](https://github.com/lishunyang12/vllm-omni/blob/cd133a247f9d105c032d5bfd759404de4a4754ac/b200/cold/cold.mp4) · [Request timing, memory samples, and media metadata](https://github.com/lishunyang12/vllm-omni/tree/cd133a247f9d105c032d5bfd759404de4a4754ac/b200/cold)
+[Output MP4](https://github.com/lishunyang12/vllm-omni/blob/30fd6503480a3a5efff8335304bb3820285dcfda/b200/cold/cold.mp4) · [Request timing, memory samples, and media metadata](https://github.com/lishunyang12/vllm-omni/tree/30fd6503480a3a5efff8335304bb3820285dcfda/b200/cold)
 
 ### Incremental effect of FlashInfer head expert parallelism
 
@@ -135,7 +145,7 @@ The mean client latency with direct exchange was **1.87 s (1.32%) lower**
 across these two requests per path. All four ranks matched bitwise at the first
 MoE layer in the verified warm-up and recorded 3,600 MoE calls per timed request.
 The four timed MP4s were byte-identical.
-[Paired MP4s, timings, memory samples, and rank logs](https://github.com/lishunyang12/vllm-omni/tree/cd133a247f9d105c032d5bfd759404de4a4754ac/b200/paired).
+[Paired MP4s, timings, memory samples, and rank logs](https://github.com/lishunyang12/vllm-omni/tree/30fd6503480a3a5efff8335304bb3820285dcfda/b200/paired).
 
 ### Replay the paired requests
 
