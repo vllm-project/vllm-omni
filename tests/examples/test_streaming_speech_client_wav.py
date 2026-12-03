@@ -102,13 +102,25 @@ def test_binary_pcm_wav_uses_format_from_each_audio_start(mocker, tmp_path: Path
     _assert_pcm_files(tmp_path / "utterance_000_sentence_001", 24000, 1, pcm)
 
 
-@pytest.mark.parametrize("format_on_start", [True, False], ids=["format-on-start-and-chunk", "format-on-chunk-only"])
-def test_timestamped_pcm_wav_preserves_stereo_in_chunk_and_sentence(mocker, tmp_path: Path, format_on_start: bool):
+@pytest.mark.parametrize(
+    ("format_on_start", "format_on_chunk"),
+    [(True, True), (False, True), (True, False)],
+    ids=["format-on-start-and-chunk", "format-on-chunk-only", "format-on-start-only"],
+)
+def test_timestamped_pcm_wav_preserves_stereo_in_chunk_and_sentence(
+    mocker, tmp_path: Path, format_on_start: bool, format_on_chunk: bool
+):
     sentence = {"utterance_index": 0, "sentence_index": 0}
     audio_format = {"sample_rate": 48000, "channels": 2}
     frames = [
         {"type": "audio.start", **sentence, **(audio_format if format_on_start else {})},
-        {"type": "audio.chunk", **sentence, **audio_format, "audio_b64": "AQACAA==", "chunk_id": 0},
+        {
+            "type": "audio.chunk",
+            **sentence,
+            **(audio_format if format_on_chunk else {}),
+            "audio_b64": "AQACAA==",
+            "chunk_id": 0,
+        },
         {"type": "audio.done", **sentence},
         {"type": "session.done", "utterance_index": 0, "total_sentences": 1},
     ]
