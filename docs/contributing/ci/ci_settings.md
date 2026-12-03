@@ -153,7 +153,7 @@ Canonical layout (prefer these paths for new changes):
     - A5: `a5_npu_2`, `a5_npu_4`, `a5_npu_8`, `a5_npu_16`
     - 310P: `310p_npu_1`, `310p_npu_2`, `310p_npu_4`
 
-    **Path filter in YAML:** same `source_file_dependencies` presets as CUDA, on **L4** leaf jobs in `test-npu-nightly.yml`. Filtering applies on the PR `nightly-test` label; a release line (`main` or `release/vX.Y.Z`) + `NIGHTLY=1` keeps every job. If no job-key prefix matches, a change to the pipeline YAML being uploaded, or to any path under `source_filter_fallback`, keeps every job in that upload. See [Step filtering](#step-filtering).
+    **Path filter in YAML:** NPU uses the same `source_file_dependencies` presets as CUDA. Filtering applies to **L2 E2E Test** jobs in `test-npu-ready.yml` on PRs labeled `ready` and `npu-test`, and to **L4** leaf jobs in `test-npu-nightly.yml` on PRs labeled `nightly-test`. A release line (`main` or `release/vX.Y.Z`) with `NIGHTLY=1` keeps every nightly job. If no job-key prefix matches, a change to the pipeline YAML being uploaded or to any path under `source_filter_fallback` keeps every job in that upload. See [Step filtering](#step-filtering).
 
     **Conventions**
 
@@ -164,7 +164,7 @@ Canonical layout (prefer these paths for new changes):
 
     1. Edit `test-npu-ready.yml` (L2) or `test-npu-nightly.yml` (L4).
     2. Add a step with `mirror_hardwares` (add a new preset in `ci_mirror_hardwares.yml` first if needed).
-    3. Set `commands` to your pytest file and markers. For L4, set `source_file_dependencies` to a job key from `ci_source_file_dependencies.yml` that aliases the model anchor and lists that pytest file.
+    3. Set `commands` to your pytest file and markers. For L2 E2E Test and L4 jobs, set `source_file_dependencies` to a job key from `ci_source_file_dependencies.yml` that aliases the model anchor and lists that pytest file.
     4. Dry-run:
 
     ```bash
