@@ -477,6 +477,13 @@ x-lingbot-video: &lingbot_video
 x-lingbot-world: &lingbot_world
   - vllm_omni/diffusion/models/lingbot_world/
 
+x-sparse-fa4: &sparse_fa4
+  - tests/conftest.py
+  - tests/helpers/
+  - tests/diffusion/attention/
+  - vllm_omni/diffusion/
+  - vllm_omni/platforms/
+
 
 source_file_dependencies:
   lingbot_world_perf:
@@ -597,6 +604,14 @@ source_file_dependencies:
     - vllm_omni/diffusion/data.py
     - vllm_omni/diffusion/forward_context.py
     - vllm_omni/platforms/
+
+  diffusion_sparse_fa4:
+    - *sparse_fa4
+
+  diffusion_sparse_models:
+    - *sparse_fa4
+    - tests/diffusion/models/cosmos3/
+    - tests/diffusion/models/minimax_h3/
 
   custom_pipeline:
     - tests/e2e/features/custom_pipeline/
