@@ -30,6 +30,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from vllm.config import VllmConfig
+from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import SupportsEagle3, SupportsMRoPE, SupportsMultiModal, SupportsPP
 from vllm.model_executor.models.utils import init_vllm_registered_model, maybe_prefix
@@ -717,7 +718,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if prompt_rows == 0:
             req_embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
             return input_ids, req_embeds, {"duplex": update_result}
-        if state.token_log is not None:
+        if state.token_log is not None and get_tensor_model_parallel_rank() == 0:
             from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _optional_int
 
             input_turn = _optional_int(duplex.get("turn_id"))

@@ -49,6 +49,14 @@ SPECIAL_TOKEN_IDS = {
 REQUEST_ID = "duplex-s.c2Vzc2lvbg==.e.0.r.stage0"
 
 
+@pytest.fixture(autouse=True)
+def tensor_parallel_rank(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni.get_tensor_model_parallel_rank",
+        lambda: 0,
+    )
+
+
 class _Decoder:
     """Counts calls, and spells ids the way ``skip_special_tokens=False`` does."""
 
@@ -382,7 +390,47 @@ def test_stale_open_unit_preserves_producing_turn_when_closed(records: list[str]
     assert "turn=1 " in records[1] and "offset=4 " in records[1]
 
 
-def test_first_prefill_logs_effective_scheduled_prompt_rows(records: list[str]) -> None:
+@pytest.mark.parametrize("finished", [False, True])
+def test_stale_unterminated_stop_projects_identically_with_logging_on_and_off(
+    records: list[str], finished: bool
+) -> None:
+    ctx = {"active_response_id": "response", "active_response_turn_id": 1, "turn_id": 1}
+    traces = []
+    for config in (None, TokenLogConfig(max_ids=0)):
+        plane = _plane(thinker_only=True, config=config, decoder=_Decoder())
+        old = _snapshot([SPEAK, TEXT, TURN_EOS])
+        old.multimodal_output["meta.duplex_turn_id"] = 0
+        assert _project(plane, old, **ctx) == []
+
+        stopped = _snapshot([SPEAK, TEXT, TURN_EOS, TEXT], finished=finished)
+        stopped.outputs[0].finish_reason = "length"
+        stopped.multimodal_output["meta.duplex_turn_id"] = 0
+        assert _project(plane, stopped, **ctx) == []
+        state = plane._requests[REQUEST_ID]
+        assert state.stage0_skip_open_unit
+        assert state.stage0_skip_open_unit_turn == 0
+
+        # A scheduler stop can resume the same request. Discard the old tail
+        # through its terminator, then project the current turn's complete unit.
+        resumed = _snapshot([SPEAK, TEXT, TURN_EOS, TEXT, TEXT, LISTEN, SPEAK, TEXT + 1, CHUNK_EOS])
+        resumed.multimodal_output["meta.duplex_turn_id"] = 1
+        events = _project(plane, resumed, **ctx)
+        text = "".join(event.get("text", "") for event in events)
+        assert f"t{TEXT + 1}" in text
+        assert f"t{TEXT}" not in text
+        assert not state.stage0_skip_open_unit
+        traces.append(events)
+    assert traces[0] == traces[1]
+    assert "kind=unterminated" in records[0]
+    assert "turn=0 " in records[0]
+
+
+@pytest.mark.parametrize("rank", [0, 1, 2, 3])
+def test_first_prefill_logs_effective_scheduled_prompt_rows(records: list[str], monkeypatch, rank: int) -> None:
+    monkeypatch.setattr(
+        "vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni.get_tensor_model_parallel_rank",
+        lambda: rank,
+    )
     decoder = _Decoder()
 
     def _make_model(token_ids: list[int], *, seq: int = 1):
@@ -418,8 +466,9 @@ def test_first_prefill_logs_effective_scheduled_prompt_rows(records: list[str]) 
         duplex=duplex_info,
     )
     assert req_ids.tolist() == [10, 11]
-    assert len(records) == 1
-    assert _token_ids(records[0]) == req_ids.tolist()
+    assert len(records) == (1 if rank == 0 else 0)
+    if rank == 0:
+        assert _token_ids(records[0]) == req_ids.tolist()
 
     # Surplus reservation at offset 0 puts real pad rows into KV; chunked prefill still logs once.
     surplus_model = _make_model([10, 11, 12])
@@ -438,8 +487,11 @@ def test_first_prefill_logs_effective_scheduled_prompt_rows(records: list[str]) 
         duplex=duplex_info,
     )
     assert chunk1.tolist() + chunk2.tolist() == [99, 99, 10, 11, 12]
-    assert len(records) == 2
-    assert "token_ids=[99×2, 10, 11, 12]" in records[1]
+    assert len(records) == (2 if rank == 0 else 0)
+    if rank == 0:
+        assert "token_ids=[99×2, 10, 11, 12]" in records[1]
+    else:
+        assert decoder.calls == 0
 
 
 def test_input_append_logs_envelope_turn_across_multiple_turns(records: list[str]) -> None:

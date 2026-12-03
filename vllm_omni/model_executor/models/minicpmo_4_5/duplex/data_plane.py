@@ -742,8 +742,8 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                             start=request_state.token_log_offset,
                         )
                         request_state.token_log_offset = stale_end
-                    request_state.stage0_skip_open_unit = False
-                    request_state.stage0_skip_open_unit_turn = None
+                    # A resumable stop does not close the stale unit. Logging
+                    # its tail must not change how later snapshots are projected.
                 request_state.stage0_consumed_tokens = start + len(new_token_ids)
                 return
             stale_turn = request_state.stage0_skip_open_unit_turn
