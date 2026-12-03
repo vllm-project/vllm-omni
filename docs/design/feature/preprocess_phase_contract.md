@@ -33,9 +33,9 @@ documentation and regression coverage; no hot-path allocation is added.
 
 ```text
 Scheduler / current input batch
-  prompt_token_ids + num_computed_tokens_cpu (before this step)
+  prompt length + computed-token count (before this step)
                          |
-            OmniGPUModelRunner._preprocess
+            OmniModelState.run_preprocess
                          |
             per-request phase metadata
                   /                 \
@@ -48,12 +48,11 @@ Scheduler / current input batch
                     model forward
 ```
 
-The producer is `OmniGPUModelRunner._preprocess` in
-`vllm_omni/worker/gpu_model_runner.py`. `GPUARModelRunner` and
-`GPUGenerationModelRunner` inherit it. The current `OmniNPUModelRunner` also
-inherits this method; device-specific execution still needs its own hardware
-validation. A plugin runner that overrides preprocessing is responsible for
-preserving this interface.
+The producer is `OmniModelState.run_preprocess` in
+`vllm_omni/worker_v2/model_states/omni_model_state.py`, called by the V2 runner.
+The model state gathers current prompt lengths and computed-token counts from
+native request state and the input batch. Platform-specific model states must
+preserve this interface; device-specific execution needs its own validation.
 
 ### Stable model-facing fields
 
@@ -135,20 +134,6 @@ still implement their own model-specific work inside `preprocess`.
 | 5 | 6 | 1 | Decode | Yes |
 | 1 | 0 | 1 | Prefill | No |
 | 5 | 5 | 2 | Decode | No (not a single-token span) |
-
-### Streamed text hand-over
-
-Both runners call `deliver_streamed_text(model, scheduler_output)`
-(`vllm_omni/core/sched/text_stream.py`) once per step, before the model's
-`preprocess`: the v1 runner in `OmniGPUModelRunner._preprocess`, after the
-stage payload sync, and MRV2 in `OmniModelRunner.update_requests`, after the
-upstream update. A step without deliveries does nothing. Otherwise the call
-passes `OmniSchedulerOutput.text_stream_deliveries` to the model's
-`append_streamed_text(deliveries)`; a model without that method raises rather
-than drop the text. A delivery holds the ids that arrived since the request's
-last step, the stream index of the first one, the end flag and the prompt's id
-count, so the model can place each text row (`models/qwen3_tts/streamed_text.py`
-for Qwen3-TTS).
 
 ### Compatibility
 

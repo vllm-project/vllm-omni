@@ -83,8 +83,8 @@ class InteractionMessage(EngineQueueMessage, kw_only=True):
     interaction: OmniInteractionPrompt
 
 
-class AppendTextMessage(EngineQueueMessage, kw_only=True):
-    """Streamed text token ids for a running request that declared a text stream."""
+class TextInputUpdate(EngineQueueMessage, kw_only=True):
+    """Committed conditioning tokens, not an extension of the AR prompt."""
 
     type: Literal["append_text"] = "append_text"
     request_id: str
