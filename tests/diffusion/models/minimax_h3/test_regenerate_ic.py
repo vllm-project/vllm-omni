@@ -174,6 +174,14 @@ def test_direct_ic_routing_and_default_refinement_are_up3():
     assert (defaults.width, defaults.height, defaults.num_inference_steps) == (1344, 768, 3)
 
 
+def test_regenerate_preserved_audio_is_ready_for_the_decoder_device(tmp_path):
+    pipeline, _ = _regenerate_pipeline(_bundle(tmp_path))
+    pipeline.device = torch.device("meta")
+    pipeline._regenerate_silence_rows = lambda *_args, **_kwargs: torch.zeros(6, 32)
+    context = pipeline._prepare_regenerate_inputs(replace(_draft_conditioning(), task="ref2va"), _sampling())
+    assert context["regenerate_output_audio"].device == pipeline.device
+
+
 def test_ic_registry_formats_native_video_audio_and_metadata(tmp_path):
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.registry import get_diffusion_post_process_func
