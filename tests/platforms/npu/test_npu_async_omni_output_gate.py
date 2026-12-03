@@ -4,11 +4,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.helpers.mark import hardware_marks
+
 pytest.importorskip("vllm_ascend")
 
 from vllm_omni.platforms.npu.worker.npu_ar_model_runner import NPUARModelRunner  # noqa: E402
 
-pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
 
 
 def _make_runner(monkeypatch, *, include_hidden: bool, **model_flags):

@@ -49,6 +49,7 @@ from vllm_omni.utils.device_copy import HostCopyBatch, index_to_device
 from vllm_omni.worker.async_omni_output import (
     AsyncOmniOutputRunnerMixin,
     OmniAsyncGPUModelRunnerOutput,
+    _clone_accel_tensor_payload,
 )
 from vllm_omni.worker.gpu_model_runner import OmniGPUModelRunner
 from vllm_omni.worker.lmcache_model_runner_mixin import LMCacheHiddenStateMixin
@@ -63,6 +64,8 @@ from vllm_omni.worker.sampling_utils import (
     clamp_prompt_ids_to_penalty_padding,
     sanitize_min_tokens_stop_ids,
 )
+
+_clone_cuda_tensor_payload = _clone_accel_tensor_payload
 
 logger = init_logger(__name__)
 
