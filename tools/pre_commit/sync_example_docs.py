@@ -208,7 +208,11 @@ def regenerate(root: Path) -> tuple[list[str], list[str]]:
     letting a bare ModuleNotFoundError surface.
     """
     with tempfile.TemporaryDirectory(prefix="sync-example-docs-") as temporary:
-        snapshot = Path(temporary)
+        # Resolved: on macOS the temp directory is under /var/folders, and /var is a
+        # symlink to /private/var. The generator resolves the link targets it rewrites
+        # and then calls relative_to() on this root, so an unresolved root makes every
+        # relative link fail with a ValueError.
+        snapshot = Path(temporary).resolve()
         export_index(root, snapshot)
         try:
             with generator_importable(root):
