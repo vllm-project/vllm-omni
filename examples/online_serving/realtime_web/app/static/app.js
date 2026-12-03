@@ -106,11 +106,14 @@
   // AURA vision clock only. Other profiles leave this empty and never read it.
   let visionFollowQueue = [];
   let visionTurnLocked = false;
+  let userVadActive = false;
   let suppressedPlaybackId = null;
   let pttHeld = false;
   let pttUploadedInput = false;
   const cameraCanvas = document.createElement('canvas');
   let playbackRate = OUTPUT_RATE;
+  let playbackPlaying = false;
+  let lastMeterPeak = 0;
   let pendingCapture = [];
   let currentResponseId = null;
   let responseHasAudio = false;
@@ -267,6 +270,7 @@
   }
 
   function setPlayback(label) {
+    playbackPlaying = label === 'Playing';
     playbackState.textContent = label;
   }
 
@@ -296,6 +300,7 @@
   }
 
   function appendEventLog(event) {
+    if (event.type === 'overlap.decision') return;
     const detail = compactEvent(event);
     appendLog(`${event.type || 'unknown'}${detail ? `  ${detail}` : ''}`, event.type === 'error');
   }
@@ -490,12 +495,17 @@
   function updateMeter(pcm) {
     let peak = 0;
     for (let index = 0; index < pcm.length; index += 8) peak = Math.max(peak, Math.abs(pcm[index]));
+    lastMeterPeak = peak;
     meterFill.style.width = `${Math.min(100, (peak / 32768) * 150).toFixed(0)}%`;
   }
 
   function microphoneUploadEnabled() {
     if (!running || !connectionReady || muted) return false;
     if (profile.pushToTalk) return pttHeld;
+    // Keep barge-in, but do not stream TTS loopback. Qwen3's appends are
+    // audio-only; AURA must send frames and would otherwise commit seconds of
+    // speaker echo as the next user turn.
+    if (playbackPlaying && lastMeterPeak < 6000) return false;
     return !profile.halfDuplex || !assistantActive;
   }
 
@@ -509,10 +519,14 @@
     // the server packs them as a single <|video_pad|>, same as Native.
     const frames = visionFollowQueue.slice();
     visionFollowQueue = [];
-    const silent = new Int16Array(SILENT_PCM_SAMPLES);
-    const event = profile.append(int16ToBase64(silent), frames, { isSpeech: false });
+    if (!frames.length || !socket || socket.readyState !== WebSocket.OPEN) return;
+    const event = profile.visionFollowAppend
+      ? profile.visionFollowAppend(frames)
+      : profile.append(int16ToBase64(new Int16Array(SILENT_PCM_SAMPLES)), frames, { isSpeech: false });
     socket.send(JSON.stringify(event));
-    for (const message of profile.commitMessages()) socket.send(JSON.stringify(message));
+    for (const message of profile.commitMessages({ visionFollow: true })) {
+      socket.send(JSON.stringify(message));
+    }
   }
 
   function releaseVisionTurn(responseId) {
@@ -560,6 +574,17 @@
       return;
     }
 
+    // VAD idle watch: video-only commits, never mic silence + JPEG (that was
+    // dropped as echo). Locked while the user is speaking or a reply is in flight.
+    if (!profile.pushToTalk && profile.visionFollowWhileSpeaking) {
+      const idleWatch = !userVadActive && !visionTurnLocked && !playbackPlaying;
+      if (idleWatch && cameraPendingFrame) {
+        queueVisionFrame(cameraPendingFrame);
+        cameraPendingFrame = null;
+      }
+      if (idleWatch && visionFollowQueue.length >= 2) commitVisionFollow();
+    }
+
     // MiniCPM VISION units advance on fresh camera frames even with a muted mic.
     // Never reuse a sticky frame at the faster audio flush cadence.
     if (profile.videoOnlyMessages && muted) {
@@ -576,6 +601,10 @@
     if (pendingCapture.length === 0) return;
     if (!microphoneUploadEnabled()) {
       pendingCapture = [];
+      return;
+    }
+    if (profile.requireVideoFrames && !(cameraPendingFrame || cameraLastFrame)) {
+      if (pendingCapture.length > 20) pendingCapture = pendingCapture.slice(-20);
       return;
     }
     sendCapturedAudio();
@@ -598,8 +627,12 @@
       pcm = padded;
     }
     if (!pcm.length) return;
-    const frame = cameraPendingFrame || (profile.stickyCamera ? cameraLastFrame : null);
-    cameraPendingFrame = null;
+    // While TTS plays, send audio-only so Silero can barge-in. A sticky JPEG
+    // on those chunks was treated as vision-follow and buffered speaker echo.
+    const frame = playbackPlaying
+      ? null
+      : (cameraPendingFrame || (profile.stickyCamera ? cameraLastFrame : null));
+    if (!playbackPlaying) cameraPendingFrame = null;
     const appendEvent = profile.pushToTalk
       ? profile.append(int16ToBase64(pcm), frame, { isSpeech: true })
       : profile.append(int16ToBase64(pcm), frame);
@@ -819,6 +852,10 @@
         if (!assistantActive) setModel(profile.waiting);
         break;
       case 'interrupt': {
+        if (action.userSpeech) {
+          userVadActive = true;
+          visionFollowQueue = [];
+        }
         if (responseId) interruptedResponses.add(responseId);
         // A late cancellation belongs to its own response, not the newer one
         // currently playing. Speech-start events interrupt the local playback.
@@ -848,12 +885,16 @@
         setModel(profile.waiting);
         break;
       }
+      case 'vadIdle':
+        userVadActive = false;
+        break;
       case 'listen':
         assistantActive = false;
         releaseVisionTurn(responseId);
         setModel(profile.waiting);
         break;
       case 'begin':
+        userVadActive = false;
         if (profile.halfDuplex) armTurnTimeout();
         if (echoTimer !== null) { clearTimeout(echoTimer); echoTimer = null; }
         beginAssistant(responseId);
@@ -1090,6 +1131,13 @@
       interruptedResponses.clear();
       pendingEvents.clear();
       await openPlayback();
+      if (profile.autoCamera) {
+        runtimeDetail.textContent = 'Requesting camera access';
+        await startCamera();
+        if (profile.requireVideoFrames && !cameraLastFrame && !cameraPendingFrame) {
+          throw new Error('This profile needs a camera frame before audio can be sent.');
+        }
+      }
       if (!profile.videoOnly) await openCapture();
       await openSocket();
       running = true;
@@ -1099,6 +1147,7 @@
       assistantActive = false;
       visionFollowQueue = [];
       visionTurnLocked = false;
+      userVadActive = false;
       suppressedPlaybackId = null;
       sendTimer = window.setInterval(flushCapture, profile.sendIntervalMs || SEND_INTERVAL_MS);
       startClock();
@@ -1150,6 +1199,10 @@
     };
     // Do not make the first spoken turn race a one-second timer.
     captureCameraFrame();
+    for (let i = 0; i < 30 && !cameraLastFrame && !cameraPendingFrame; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      captureCameraFrame();
+    }
     cameraTimer = window.setInterval(captureCameraFrame, cameraIntervalMs);
     cameraButton.textContent = 'Camera off';
     cameraButton.classList.add('is-active');
