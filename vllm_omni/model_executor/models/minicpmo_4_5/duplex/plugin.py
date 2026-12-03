@@ -1081,9 +1081,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         window_config = self._pop_window_config(extra_body)
         if window_config is None:
             window_config = (
-                MiniCPMO45DuplexWindowConfig(
-                    sliding_window_mode="evidence", evidence_query_retrieval=True, evidence_local_prefill=True
-                )
+                MiniCPMO45DuplexWindowConfig(sliding_window_mode="evidence", evidence_query_retrieval=True)
                 if retriever
                 else MiniCPMO45DuplexWindowConfig()
             )

@@ -358,6 +358,7 @@ def prepare_stage0_window(
     if mode == "evidence":
         from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_evidence import (
             EvidenceScorer,
+            evidence_keep_plan,
             select_evidence_units,
         )
 
@@ -529,10 +530,7 @@ def prepare_stage0_window(
         "replacement_prompt_len": replacement_len,
     }
     if selected is not None:
-        duplex["stage0_window"]["evidence_keep"] = [
-            (index, *(units[index]["remove_media"] if unit["length"] != units[index]["length"] else (0, 0)))
-            for index, unit in selected
-        ]
+        duplex["stage0_window"]["evidence_keep"] = evidence_keep_plan(units, selected)
     if retrieval_plan is not None:
         duplex["stage0_window"].update(retrieval_plan)
         if retrieval_plan["retrieval_query"] and window.get("evidence_local_prefill") and not carried_units:

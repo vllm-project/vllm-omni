@@ -30,9 +30,9 @@ def evidence_score(visual: float, audio: float, query_visual: float = 0.0, query
 
 
 def _ranks(values: dict[int, float]) -> dict[int, float]:
+    if len(values) <= 1:
+        return {key: min(1.0, max(0.0, score)) for key, score in values.items()}
     ordered = sorted(values.values())
-    if len(ordered) < 2:
-        return dict.fromkeys(values, 0.0)
     return {
         key: (bisect_left(ordered, value) + bisect_right(ordered, value) - 1) / (2 * (len(ordered) - 1))
         for key, value in values.items()

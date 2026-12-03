@@ -982,12 +982,39 @@ class MiniCPMO45SchedulerWindowPolicy:
         # If the next prefill crosses the same window watermark as an ordinary
         # append, evict whole oldest units before admission.
         cap = max_prompt_len
-        if mode == "basic":
+        if mode in {"basic", "evidence"}:
             high = int(config.get("basic_window_high_tokens", cap))
             if length > high:
                 cap = min(cap, int(config.get("basic_window_low_tokens", high)))
         max_units = int(config.get("context_max_units", len(units))) if mode == "context" else len(units)
         skipped = 0
+        replay_keep = None
+        if mode == "evidence" and length > cap:
+            budget = max(0, cap - request.num_prompt_tokens - int(close_before_text or close_on_next_input))
+            history_budget = int(config["evidence_history_tokens"])
+            if config.get("evidence_query_retrieval"):
+                from .window_retrieval import select_streamov_units
+
+                keep, historical = select_streamov_units(
+                    [unit["length"] for unit in units],
+                    [unit.get("evidence_score", 0.0) for unit in units],
+                    budget,
+                    history_budget,
+                )
+                selected = set(historical)
+                replay_keep = [(index, 0, 0) for index in keep]
+                retained = [{**units[index], "historical": index in selected} for index in keep]
+            else:
+                from .window_evidence import evidence_keep_plan, select_evidence_units
+
+                picked = select_evidence_units(units, budget, history_budget)
+                replay_keep = evidence_keep_plan(units, picked)
+                retained = [unit for _, unit in picked]
+            skipped = len(units) - len(retained)
+            units = retained
+            carried = sum(unit["length"] for unit in units)
+            close_before_text = close_before_text and bool(units)
+            length = request.num_prompt_tokens + carried + int(close_before_text or close_on_next_input)
         while mode != "off" and units and (length > cap or len(units) > max_units):
             unit = units.pop(0)
             skipped += 1
@@ -1038,6 +1065,8 @@ class MiniCPMO45SchedulerWindowPolicy:
             "close_on_next_input": close_on_next_input,
             "close_before_text": close_before_text,
         }
+        if replay_keep is not None:
+            duplex["stage0_window"]["replay_keep"] = replay_keep
         if close_on_next_input:
             duplex["payload"] = {**duplex["payload"], "force_listen": True}
         return None

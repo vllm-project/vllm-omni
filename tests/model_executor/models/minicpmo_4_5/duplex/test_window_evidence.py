@@ -23,6 +23,20 @@ def test_evidence_scorer_sees_silent_visual_and_audio_only_events():
     assert scorer.score(b"\x02", 2.0, 1.0)[0] == "av"
 
 
+def test_missing_camera_frames_do_not_affect_visual_salience():
+    direct, intermittent = EvidenceScorer(), EvidenceScorer()
+    for scorer in (direct, intermittent):
+        scorer.observe(b"\x00", 0.0)
+        scorer.observe(b"\x04", 0.0)
+    assert intermittent.observe(b"", 1.0) == (0.0, 1.0)
+    assert intermittent.observe(b"\x06", 0.0)[0] == direct.observe(b"\x06", 0.0)[0] == 0.5
+
+
+def test_unused_evidence_budget_expands_the_recent_suffix():
+    units = [{"length": 100, "evidence_score": 0.0} for _ in range(8)]
+    assert select_evidence_units(units, 800, 400) == list(enumerate(units))
+
+
 def test_keep_evidence_and_recent_units_in_source_order():
     units = [{"length": 8, "evidence_score": score} for score in (0.8, 0.1, 0.9, 0.0, 0.0)]
     selected = select_evidence_units(units, 26, 10)
@@ -108,3 +122,23 @@ def test_query_restores_archived_opening_without_expanding_window():
     assert plan["retrieval_keep"] == [(-1, 0, 0, 79), (-2, 0, 0, 79), (3, 0, 0, 79)]
     assert set(cold) == {30, 31, 32}
     assert sum(item["length"] for item in kept) <= sum(item["length"] for item in active)
+
+
+@pytest.mark.parametrize("score,expected", [(0.9, 1), (-0.9, 30)])
+def test_single_archived_match_contributes_its_positive_similarity(score, expected):
+    active = [
+        {"append_seq": 30, "length": 79, "historical": True, "evidence_score": 0.5, "salience": (0.5, 0.0)},
+        {"append_seq": 31, "length": 79, "evidence_score": 0.0, "salience": (0.0, 0.0)},
+    ]
+    archive = {1: {"append_seq": 1, "length": 79, "evidence_score": 0.0, "salience": (0.0, 0.0)}}
+    kept, _, _ = plan_retrieval(
+        active,
+        archive,
+        projected_len=200,
+        high=8000,
+        low=6000,
+        history_budget=800,
+        relevance=[(1, score, None)],
+        restore_opening=False,
+    )
+    assert [unit["append_seq"] for unit in kept] == [expected, 31]

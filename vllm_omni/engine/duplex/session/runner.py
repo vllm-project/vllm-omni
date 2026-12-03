@@ -3738,7 +3738,11 @@ class DuplexSessionRunner:
             else:
                 final_payload = prior_committed
         commit_reservation.commit()
-        if final_payload is None and model_state.speech_since_commit and self._server_controls_voice_boundary():
+        if (
+            final_payload is None
+            and model_state.speech_since_commit
+            and (self._server_controls_voice_boundary() or self._server_voice_retrieval())
+        ):
             # An exact-second utterance has no buffered tail. Submit a final
             # model unit to apply the window plan without adding to the query.
             final_payload = {**self.model.silence_unit_payload(), "real_audio_samples": 0}

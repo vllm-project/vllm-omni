@@ -23,11 +23,14 @@ class EvidenceScorer:
         return result
 
     def observe(self, frame: bytes, energy: float) -> tuple[float, float]:
-        difference = 0.0
-        if frame and len(frame) == len(self.previous_frame):
-            difference = sum(abs(a - b) for a, b in zip(frame, self.previous_frame, strict=True)) / len(frame)
-        self.previous_frame = frame
-        return self._rank(difference, self.visual_history), self._rank(energy, self.audio_history)
+        visual = 0.0
+        if frame:
+            difference = 0.0
+            if len(frame) == len(self.previous_frame):
+                difference = sum(abs(a - b) for a, b in zip(frame, self.previous_frame, strict=True)) / len(frame)
+            self.previous_frame = frame
+            visual = self._rank(difference, self.visual_history)
+        return visual, self._rank(energy, self.audio_history)
 
     def score(self, frame: bytes, energy: float, onset: float) -> tuple[str, float]:
         visual, audio = self.observe(frame, energy)
@@ -52,7 +55,7 @@ def select_evidence_units(
         split -= 1
 
     available = min(history_budget, unit_budget)
-    selected = []
+    selected = {}
     ranking = sorted(range(split), key=lambda index: (units[index].get("evidence_score", 0.0), index), reverse=True)
     for index in ranking:
         unit = units[index]
@@ -63,6 +66,25 @@ def select_evidence_units(
         if length <= available:
             retained = {**unit, "length": length, "historical": True}
             retained.pop("remove_media", None)
-            selected.append((index, retained))
+            selected[index] = retained
             available -= length
-    return sorted(selected) + [(index, units[index]) for index in range(split, len(units))]
+
+    recent_budget += available
+    for index in range(split - 1, -1, -1):
+        if index in selected:
+            continue
+        unit = units[index]
+        if unit.get("historical") or unit["length"] > recent_budget:
+            break
+        recent_budget -= unit["length"]
+        selected[index] = unit
+    return sorted(selected.items()) + [(index, units[index]) for index in range(split, len(units))]
+
+
+def evidence_keep_plan(
+    units: list[dict[str, Any]], selected: list[tuple[int, dict[str, Any]]]
+) -> list[tuple[int, int, int]]:
+    return [
+        (index, *(units[index]["remove_media"] if unit["length"] != units[index]["length"] else (0, 0)))
+        for index, unit in selected
+    ]

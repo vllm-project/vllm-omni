@@ -1942,6 +1942,9 @@ session media clock. Indexed units share the window and archive lifetimes.
 The query receives the current microphone PCM and the recoverable archive
 candidates. It may return no match. The existing planner owns token packing,
 archive recovery and KV reuse. The protocol carries no retrieval decisions.
+When an interruption opens a new Stage-0 request, replay applies the same
+evidence budget before rebuilding the retained window. Replay ranks settled
+units already available in the worker's cut.
 Debug records identify the active units, archive candidates, ranked matches
 and the archive spans materialized by Stage-0. They omit PCM and frames.
 

@@ -1147,10 +1147,14 @@ class MiniCPMO45Stage0DuplexRuntime:
             carried_units = max(0, int(stage0_window.get("carried_units", 0) or 0))
         except (TypeError, ValueError):
             return None
-        # The scheduler places the newest units: an older one it dropped is never more recent than these.
-        placed = carried[len(carried) - carried_units :] if carried_units else []
+        replay_keep = stage0_window.get("replay_keep")
+        if replay_keep is not None:
+            placed = self._select_evidence_window_units(carried, replay_keep)
+        else:
+            # FIFO replay keeps the newest units.
+            placed = carried[len(carried) - carried_units :] if carried_units else []
         lengths = stage0_window.get("carried_unit_lengths")
-        if carried_units and (
+        if (carried_units or replay_keep is not None) and (
             len(placed) != carried_units
             or (isinstance(lengths, list) and [len(unit.token_ids) for unit in placed] != [int(n) for n in lengths])
         ):
@@ -1190,17 +1194,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         else:
             if len(evidence_keep) != len(state.window_units) - drop_units:
                 raise _UnrecoverableWindowError("Inconsistent MiniCPM-o evidence window selection")
-            retained = []
-            previous_index = -1
-            for index, start, count in evidence_keep:
-                if not previous_index < index < len(state.window_units):
-                    raise _UnrecoverableWindowError("Inconsistent MiniCPM-o evidence window selection")
-                unit = state.window_units[index]
-                if count:
-                    unit = self._project_evidence_unit(unit, start, count)
-                retained.append(unit)
-                previous_index = index
-            state.window_units = retained
+            state.window_units = self._select_evidence_window_units(state.window_units, evidence_keep)
 
         mode = stage0_window.get("mode")
         embeds: list[Any] = []
@@ -1268,6 +1262,19 @@ class MiniCPMO45Stage0DuplexRuntime:
                 f"units={unit_lengths}, pending={pending_len}, drop={drop_units}"
             )
         return embeds, token_ids
+
+    def _select_evidence_window_units(
+        self, units: list[_MiniCPMO45WindowUnit], selection: list[tuple[int, int, int]]
+    ) -> list[_MiniCPMO45WindowUnit]:
+        retained = []
+        previous_index = -1
+        for index, start, count in selection:
+            if not previous_index < index < len(units):
+                raise _UnrecoverableWindowError("Inconsistent MiniCPM-o evidence window selection")
+            unit = units[index]
+            retained.append(self._project_evidence_unit(unit, start, count) if count else unit)
+            previous_index = index
+        return retained
 
     def _project_evidence_unit(self, unit: _MiniCPMO45WindowUnit, start: int, count: int) -> _MiniCPMO45WindowUnit:
         stop = start + count

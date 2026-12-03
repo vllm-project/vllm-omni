@@ -1143,6 +1143,53 @@ def test_evidence_replay_assigns_unique_media_ids_to_settled_units():
         assert [unit["append_seq"] for unit in new._minicpmo45_window_units] == list(range(1, seq + 1))
 
 
+@pytest.mark.parametrize("query_retrieval,max_prompt_len", [(False, 22), (True, 4096)])
+def test_evidence_replay_keeps_ranked_history_within_the_admission_budget(query_retrieval, max_prompt_len):
+    sched = _scheduler()
+    request = _new_request(_stage0_id("evidence-cut", 1))
+    duplex = _first_input(request, "evidence")
+    duplex["runtime_config"]["duplex_window_config"].update(
+        basic_window_high_tokens=26,
+        basic_window_low_tokens=21,
+        evidence_history_tokens=6,
+        evidence_query_retrieval=query_retrieval,
+    )
+    source: list[dict[str, float | tuple[int, int]]] = [
+        {"length": 6, "evidence_score": score} for score in (0.9, 0.1, 0.0)
+    ]
+    if not query_retrieval:
+        source[0]["remove_media"] = (1, 2)
+    _kept(sched)["evidence-cut"] = {
+        "source": _stage0_id("evidence-cut", 0),
+        "seq": 4,
+        "units": source,
+        "previous": [],
+        "close_on_next_input": False,
+    }
+    assert sched._window_policy.prepare_admission(request, max_prompt_len) is None
+
+    plan = duplex["stage0_window"]
+    first_tokens = list(range(10, 16)) if query_retrieval else [10, 13, 14, 15]
+    assert plan["replay_keep"] == [(0, 0 if query_retrieval else 1, 0 if query_retrieval else 2), (2, 0, 0)]
+    assert plan["carried_unit_lengths"] == [len(first_tokens), 6]
+    assert request.num_prompt_tokens == plan["replacement_prompt_len"] == len(first_tokens) + 15
+
+    helper = _worker()
+    helper._replay_windows = {
+        request.request_id: _MiniCPMO45CarriedWindow.pack(
+            [_unit_of(list(range(start, start + 6))) for start in (10, 20, 30)]
+        )
+    }
+    header = _unit_of([1, 2, 3])
+    state = _state(
+        context_token_ids=header.token_ids,
+        context_embeds=header.embeds,
+        pending_window_unit=_unit_of(list(range(40, 46))),
+    )
+    _, ids = helper._window_replacement_parts(state, plan)
+    assert ids == [1, 2, 3, *first_tokens, *range(30, 36), *range(40, 46)]
+
+
 @pytest.mark.parametrize("mode", ["basic", "context", "off"])
 @pytest.mark.parametrize("parked", [True, False])
 def test_first_admission_replays_only_the_accepted_open_input(mode, parked):
