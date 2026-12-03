@@ -290,6 +290,50 @@ def _get_compiled_runner(device, shape, kernel, dilation, scale):
     return torch.compile(runner, fullgraph=True, dynamic=False)
 
 
+@lru_cache(maxsize=_CACHE_SIZE)
+def _get_npu_window_indices(device, height: int, width: int, kernel: tuple[int, int], dilation: tuple[int, int]):
+    """Flattened key index per query for every (kh, kw) offset, clamped to the axis."""
+    qh = torch.arange(height, device=device).view(height, 1).expand(height, width).reshape(-1)
+    qw = torch.arange(width, device=device).view(1, width).expand(height, width).reshape(-1)
+    sh = _axis_start(qh, height, kernel[0], dilation[0])
+    sw = _axis_start(qw, width, kernel[1], dilation[1])
+    groups = []
+    for i in range(kernel[0]):
+        ph = (sh + i) * dilation[0] + (qh % dilation[0])
+        for j in range(kernel[1]):
+            pw = (sw + j) * dilation[1] + (qw % dilation[1])
+            groups.append(ph * width + pw)
+    return torch.stack(groups, dim=0)
+
+
+def _npu_neighborhood_attention_2d(query, key, value, kernel, dilation, scale):
+    """Exact 2D neighborhood attention on NPU via online softmax (O(query) memory)."""
+    batch, height, width, heads, dim = query.shape
+    for length, k, d in zip((height, width), kernel, dilation):
+        if length < k * d:
+            raise ValueError(f"LiDAR attention axis length {length} is smaller than kernel {k} * dilation {d}.")
+    indices = _get_npu_window_indices(query.device, height, width, kernel, dilation)
+    q = query.permute(0, 3, 1, 2, 4).reshape(batch, heads, height * width, dim)
+    k = key.permute(0, 3, 1, 2, 4).reshape(batch, heads, height * width, dim)
+    v = value.permute(0, 3, 1, 2, 4).reshape(batch, heads, height * width, dim)
+    neg = torch.finfo(query.dtype).min
+    acc = torch.zeros_like(q)
+    l = torch.zeros((batch, heads, height * width, 1), dtype=query.dtype, device=query.device)
+    m = torch.full((batch, heads, height * width, 1), neg, dtype=query.dtype, device=query.device)
+    for index in indices:
+        k_s = k.index_select(2, index)
+        v_s = v.index_select(2, index)
+        scores = (q * k_s).sum(-1, keepdim=True) * scale
+        m_new = torch.maximum(m, scores)
+        alpha = (m - m_new).exp()
+        p = (scores - m_new).exp()
+        l = l * alpha + p
+        acc = acc * alpha + p * v_s
+        m = m_new
+    out = acc / l.clamp_min(torch.finfo(query.dtype).tiny)
+    return out.reshape(batch, heads, height, width, dim).permute(0, 2, 3, 1, 4)
+
+
 def neighborhood_attention_2d(query, key, value, *, kernel_size, dilation, scale):
     """Attend to a fixed 2D window on FP32 [B,H,W,heads,head_dim] tensors.
 
@@ -301,10 +345,16 @@ def neighborhood_attention_2d(query, key, value, *, kernel_size, dilation, scale
         raise ValueError("LiDAR attention requires matching nonempty [B,H,W,heads,head_dim] tensors.")
     if any(t.dtype != torch.float32 or t.device != query.device for t in (query, key, value)):
         raise ValueError("LiDAR attention requires FP32 query, key, and value on the same device.")
-    if query.device.type not in {"cpu", "cuda"}:
-        raise RuntimeError(f"LiDAR FlexAttention requires CUDA (or CPU correctness fixtures), got {query.device}.")
+    if query.device.type not in {"cpu", "cuda", "npu"}:
+        raise RuntimeError(
+            f"LiDAR attention requires CUDA, NPU, or CPU correctness fixtures, got {query.device}."
+        )
     kernel, dilation = _attention_pair(kernel_size, "kernel_size"), _attention_pair(dilation, "dilation")
     batch, height, width, heads, dim = query.shape
+    if query.device.type == "npu":
+        # No FlexAttention on Ascend: run the exact window with a pure-torch
+        # online softmax. Same clamped-window semantics as _get_block_mask.
+        return _npu_neighborhood_attention_2d(query, key, value, kernel, dilation, scale)
     if query.device.type == "cpu" and height * width > 4096:
         raise RuntimeError("Eager CPU LiDAR FlexAttention is limited to 4096 tokens; use CUDA for production grids.")
     # Tensor.device resolves an unindexed 'cuda' to the actual device, so an
