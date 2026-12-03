@@ -234,6 +234,30 @@ def test_window_iterator_preserves_head_tail_and_odd_clip(num_chunks, head_tail)
         assert torch.equal(output, expected)
 
 
+@pytest.mark.parametrize("window", [1, 2])
+def test_window_plan_marks_only_w1_as_native_fallback(window):
+    """A W1 plan is native execution and must request the native stacked path."""
+
+    class Decoder:
+        tokens_chunk_size = 2
+        token_overlap = 1
+
+        def _adaptive_decode(self, z):
+            return z.clone()
+
+    calls = []
+
+    def decode(clips, *, contexts, native_fallback):
+        calls.append((len(clips), native_fallback))
+        return [clip.clone() for clip in clips]
+
+    z = torch.arange(15).reshape(1, 1, 15, 1, 1).float()
+    list(_iter_decoded_clips(Decoder(), z, None, None, 7, decode, window_plan=lambda *args: window))
+
+    assert [native for _, native in calls] == [window == 1] * len(calls)
+    assert [size for size, _ in calls] == ([1] * 7 if window == 1 else [2, 2, 2, 1])
+
+
 def test_explicit_opt_in_rejects_missing_checkpoint_contract(monkeypatch):
     assert "unsupported_checkpoint" in temporal_scheduling_unavailable_reason(object())
     monkeypatch.setenv("VLLM_OMNI_VAE_LEGACY_TEMPORAL", "1")

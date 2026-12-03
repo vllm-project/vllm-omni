@@ -1297,7 +1297,16 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         clips: list[torch.Tensor],
         *,
         contexts: list[tuple[int, int, int, int]] | None = None,
+        native_fallback: bool = False,
     ) -> list[torch.Tensor]:
+        if native_fallback and len(clips) == 1:
+            # The planner selected its native W1 fallback. Decode each clip under
+            # the same tiling/stacking context as ``decode_latent``'s native path,
+            # so scheduling-on W1 stays bit-identical to scheduling-off instead of
+            # silently decoding one tile at a time.
+            with self._decode_tiling_context(clips[0]):
+                return [self.model._adaptive_decode(clips[0])]
+
         from .vae_window import decode_temporal_window
 
         state = self._native_parallel_state()

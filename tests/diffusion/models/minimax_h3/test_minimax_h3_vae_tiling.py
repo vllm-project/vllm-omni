@@ -214,6 +214,45 @@ def test_decode_latent_leaves_the_group_state_alone_when_the_grid_is_large_enoug
     assert seen["parallel_tiling"] is True
 
 
+class _StackRecordingModel(_FakeCheckpointModel):
+    """Records the tiling state a native decode observes."""
+
+    def __init__(self):
+        super().__init__()
+        self.stack_tiling = False
+        self.seen = []
+
+    def _run_tile_tasks(self, tiles, indices, forward, stack_tiling, cls_agg=None):
+        self.seen.append(("run", stack_tiling))
+        return [forward(tile) for tile in tiles]
+
+    def _adaptive_decode(self, clip):
+        self.seen.append(("decode", self.stack_tiling, self._run_tile_tasks.__name__))
+        decoded = self._run_tile_tasks([clip], [0], lambda tile: tile, self.stack_tiling)
+        return decoded[0]
+
+
+@pytest.mark.parametrize("stack_decode_tiles", [False, True])
+def test_native_window_fallback_keeps_the_native_tiling_context(stack_decode_tiles):
+    """A W1 fallback must decode exactly like scheduling-off, stacked batching included."""
+    model = _StackRecordingModel()
+    vae = object.__new__(MiniMaxH3VideoVAE)
+    vae.model = model
+    vae.parallel_size = 1
+    vae.stack_decode_tiles = stack_decode_tiles
+    vae.max_stacked_decode_tiles = 7
+    clip = _latent(2, 2)
+
+    decoded = vae._decode_temporal_window([clip], contexts=[(0, 2, 0, 0)], native_fallback=True)
+
+    assert len(decoded) == 1 and torch.equal(decoded[0], clip)
+    runner = "run_bounded" if stack_decode_tiles else "_run_tile_tasks"
+    assert model.seen == [("decode", stack_decode_tiles, runner), ("run", stack_decode_tiles)]
+    # the temporary stacking state is restored after the fallback returns
+    assert model.stack_tiling is False
+    assert model.parallel_tiling is True
+
+
 def _control_vae(parallel_size):
     vae, state, seen = _dispatch_vae(parallel_size)
     vae.parameters = lambda: iter([torch.zeros(1)])

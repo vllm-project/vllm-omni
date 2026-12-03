@@ -289,9 +289,12 @@ def _iter_decoded_clips(
                         z_tail.shape[2] if i == num_chunks - 1 and z_tail is not None else 0,
                     )
                 )
-        decoded = (
-            [model._adaptive_decode(clips[0])] if window_decode is None else window_decode(clips, contexts=contexts)
-        )
+        if window_decode is None:
+            decoded = [model._adaptive_decode(clips[0])]
+        else:
+            # A W1 plan is the native fallback, so the window decoder must keep
+            # the native per-clip arithmetic (including stacked tile batching).
+            decoded = window_decode(clips, contexts=contexts, native_fallback=window_size == 1)
         if len(decoded) != len(clips):
             raise RuntimeError("VAE temporal window returned the wrong number of clips")
         del clips, clip
