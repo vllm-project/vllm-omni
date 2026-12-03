@@ -70,7 +70,7 @@ stereo 32 kHz audio. The request omitted `num_inference_steps` and selected
 three steps. The first successful complete-MP4 request after the integration
 fixes took 178.28 seconds; this is a functional sample, not a warmed benchmark.
 
-[Video, request, dependency/model pins and reproduction evidence](https://github.com/lishunyang12/vllm-omni/releases/tag/h3-pika-nvfp4-ic-validation-20261203).
+[Validation record and artifact publication status](https://github.com/vllm-project/vllm-omni/pull/9777).
 This sample does not establish comparative quality, numerical equivalence to
 another engine, other hardware/shapes, or GPU qualification of `up4`/`hf8`.
 

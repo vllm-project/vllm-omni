@@ -41,7 +41,7 @@ at 24 fps with stereo 32 kHz audio. The initial complete-MP4 request took
 took 56.264 seconds, including FP4 autotuning. The two MP4s have the same
 SHA-256. These are functional samples rather than a warmed benchmark;
 Ref2VA and distributed GPU configurations need separate qualification.
-[Artifacts and reproduction records](https://github.com/lishunyang12/vllm-omni/releases/tag/h3-pika-nvfp4-ic-validation-20261203).
+[Validation record and artifact publication status](https://github.com/vllm-project/vllm-omni/pull/9777).
 
 Use `--task-type ref2va` for reference-conditioned generation. The original
 native VAEs are resolved at the pinned base revision; an existing download
