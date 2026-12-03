@@ -792,10 +792,12 @@ def _plain_tp_worker(
         timeout=datetime.timedelta(seconds=10),
     )
     previous_tp = getattr(vllm_parallel_state, "_TP", None)
+    previous_pp = getattr(vllm_parallel_state, "_PP", None)
     try:
         tp_group = torch.distributed.new_group([0, 1], timeout=datetime.timedelta(seconds=10))
         parallel_state._SP = SimpleNamespace(world_size=1, device_group=None)
         vllm_parallel_state._TP = SimpleNamespace(world_size=2, device_group=tp_group)
+        vllm_parallel_state._PP = SimpleNamespace(world_size=1, device_group=None)
 
         hook = SeaCacheRootHook(SeaCacheConfig())
         synced_compute = hook._synchronize_decision(1 if rank == 1 else 0, torch.device("cpu"))
@@ -843,6 +845,7 @@ def _plain_tp_worker(
         )
     finally:
         vllm_parallel_state._TP = previous_tp
+        vllm_parallel_state._PP = previous_pp
         parallel_state._SP = None
         torch.distributed.destroy_process_group()
 
