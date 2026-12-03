@@ -234,6 +234,9 @@ class OmniRequestOutput(RequestOutput):
     error_status_code: int | None = None
     error_type: str | None = None
 
+    # Peak allocated device memory in MiB, sampled alongside peak_memory_mb.
+    peak_memory_allocated_mb: float = 0.0
+
     def _copy_content_from(self, source: object) -> None:
         """Copy generation content from a stage output into this object.
 
@@ -346,6 +349,7 @@ class OmniRequestOutput(RequestOutput):
         stage_durations: dict[str, float] | None = None,
         peak_memory_mb: float = 0.0,
         finished: bool = True,
+        peak_memory_allocated_mb: float = 0.0,
     ) -> "OmniRequestOutput":
         """Create output from diffusion model.
 
@@ -362,7 +366,8 @@ class OmniRequestOutput(RequestOutput):
             multimodal_output: Optional multimodal output dict
             custom_output: Optional custom output dict (e.g. prompt embeds)
             stage_durations: Optional stage durations (execution time of each stage) dict
-            peak_memory_mb: Peak memory usage in MB
+            peak_memory_mb: Peak reserved device memory in MiB
+            peak_memory_allocated_mb: Peak allocated device memory in MiB
 
         Returns:
             OmniRequestOutput configured for diffusion mode
@@ -382,6 +387,7 @@ class OmniRequestOutput(RequestOutput):
             _custom_output=custom_output or {},
             stage_durations=stage_durations or {},
             peak_memory_mb=peak_memory_mb,
+            peak_memory_allocated_mb=peak_memory_allocated_mb,
             finished=finished,
         )
 
@@ -469,7 +475,7 @@ class OmniRequestOutput(RequestOutput):
             f"multimodal_output={self._multimodal_output}",
             f"custom_output={self._custom_output}",
             f"stage_durations={self.stage_durations}",
-            f"peak_memory_mb={self.peak_memory_mb}",
+            f"peak_memory_mb={self.peak_memory_mb}, peak_memory_allocated_mb={self.peak_memory_allocated_mb}",
         ]
 
         return f"OmniRequestOutput({', '.join(parts)})"
