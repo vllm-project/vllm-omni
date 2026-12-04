@@ -749,6 +749,64 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
         self._duplex_stable_frames(entries, device)
         self._sessions.update(sessions)
 
+    @torch.inference_mode()
+    def preprocess_batch_mrv2(
+        self,
+        *,
+        req_infos: list[dict[str, Any]],
+        device: torch.device,
+    ) -> None:
+        """Batch duplex perception for MRv2 prefill rows.
+
+        Each appended duplex frame is a one-token prefill row, so MRv2 routes
+        it through this hook rather than the decode hook. Commit the step's
+        stable frames in one batched call; the per-row scalar fusion then
+        reuses them.
+        """
+        if not req_infos:
+            return
+
+        buffers = {require_request_id(info, "thinker"): info for info in req_infos}
+        self.preprocess_batch(
+            req_ids=list(buffers),
+            model_intermediate_buffer=buffers,
+            device=device,
+        )
+
+    @torch.inference_mode()
+    def preprocess_decode_batch_mrv2(
+        self,
+        *,
+        input_ids: torch.Tensor,
+        input_embeds: torch.Tensor,
+        req_infos: list[dict[str, Any]],
+    ) -> tuple[torch.Tensor, torch.Tensor, list[dict[str, Any]]]:
+        """Batch duplex perception for MRv2 decode rows.
+
+        MRv2 does not call the V1 ``preprocess_batch`` hook, so without this
+        adapter every session runs the cache-aware perception encoder with a
+        batch of one and the thinker step grows linearly with the session
+        count. Commit the step's stable frames in one batched call, then reuse
+        them from the per-row scalar fusion.
+        """
+        if not req_infos:
+            return input_ids, input_embeds, []
+
+        buffers = {require_request_id(info, "thinker"): info for info in req_infos}
+        self.preprocess_batch(
+            req_ids=list(buffers),
+            model_intermediate_buffer=buffers,
+            device=input_ids.device,
+        )
+
+        fused_rows: list[torch.Tensor] = []
+        updates: list[dict[str, Any]] = []
+        for row, info in enumerate(req_infos):
+            _, fused, update = self.preprocess(input_ids[row : row + 1], None, **info)
+            fused_rows.append(fused.reshape(1, -1))
+            updates.append(update)
+        return input_ids, torch.cat(fused_rows, dim=0), updates
+
     def _duplex_stable_frame(
         self,
         session: dict[str, Any],
