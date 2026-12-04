@@ -241,7 +241,7 @@ Every audited model-specific name has a migration disposition in the
 | --- | ---: | --- |
 | Promote | 73 | Move a stable setting into typed stage or model configuration. |
 | Request scope | 5 | Move request-varying behavior into a declared request-option schema. |
-| External | 0 | Retain only when a supported third-party library owns the contract. |
+| External | 1 | Retain only when a supported third-party library owns the contract. |
 | Internalize | 17 | Keep a debug or diagnostic switch out of public documentation and configuration. |
 | Deprecate/remove | 10 | Remove a compatibility escape hatch that has no continuing contract. |
 
