@@ -94,8 +94,27 @@ def _get_acl():
     return _ACL_INFO
 
 
+# fused encode 开关：npu_dynamic_quant(dst_type=290, dst_type_max=15) 首次失败后粘性回退
+_FUSED_ENCODE_OK = True
+
+
 def _hif8_encode_per_tensor(x: torch.Tensor, anchor: float = HIF8_ANCHOR) -> Tuple[torch.Tensor, torch.Tensor]:
-    """per-tensor×15 hif8 encode（device 端，无 host sync）。返回 (hif8_uint8, scale)。"""
+    """per-tensor×15 hif8 encode（device 端，无 host sync）。返回 (hif8_uint8, scale)。
+
+    优先走 torch_npu.npu_dynamic_quant fused 算子（dst_type=290=hifloat8,
+    dst_type_max=anchor），2026-11-14 A5 probe 实证与三趟参考逐位一致
+    （code match 1.0000），37888x3072 bf16 上 ~6.5x；首次失败后粘性回退。
+    """
+    global _FUSED_ENCODE_OK
+    if _FUSED_ENCODE_OK and x.dim() >= 2:
+        try:
+            import torch_npu
+            y, scale = torch_npu.npu_dynamic_quant(
+                x, smooth_scales=None, group_index=None,
+                dst_type=290, quant_mode="pertensor", dst_type_max=float(anchor))
+            return y.view(torch.uint8), scale
+        except Exception:
+            _FUSED_ENCODE_OK = False
     import torch_npu
     from torch_npu._C import _cd as _cd
     amax = x.float().abs().amax()
