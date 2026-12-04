@@ -505,8 +505,9 @@ class MiniMaxH3ImageVAE(nn.Module):
 
     def _decode_eager_tiles(self, tiles: list[torch.Tensor]) -> list[torch.Tensor]:
         outputs = []
-        for start in range(0, len(tiles), 4):
-            group = tiles[start : start + 4]
+        max_tiles = 16
+        for start in range(0, len(tiles), max_tiles):
+            group = tiles[start : start + max_tiles]
             if len(group) == 1:
                 outputs.append(self._decode_tile(group[0]))
                 continue
