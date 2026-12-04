@@ -1,6 +1,6 @@
 # Music serving benchmark
 
-`bench_music` is a convenience wrapper around `vllm bench serve --omni`. The shared `wildsongbench` dataset and `openai-audio-speech` backend are also available directly through `vllm bench serve`. The dataset maps lyrics to `input` and style tags to `instructions`, and the request uses the non-streaming WAV mode currently exposed for music generation models. YuE2 is supported through its existing serving API.
+`bench_music` is a convenience wrapper around `vllm bench serve --omni`. The `wildsongbench` dataset and `music` backend are also available directly through `vllm bench serve`. The dataset maps lyrics to `input` and style tags to `instructions`. The backend requests a complete WAV through the non-streaming mode supported by YuE2.
 
 Start a YuE2 server, then run from the repository root in the project environment.
 
@@ -15,7 +15,7 @@ The equivalent direct command is:
 
 ```sh
 vllm bench serve --omni \
-  --backend openai-audio-speech --endpoint /v1/audio/speech \
+  --backend music --endpoint /v1/audio/speech \
   --host localhost --port 8000 --model m-a-p/YuE2-3B \
   --dataset-name wildsongbench --dataset-path /path/to/wildsong.json \
   --num-prompts 32 --num-warmups 2 --max-concurrency 2 \
