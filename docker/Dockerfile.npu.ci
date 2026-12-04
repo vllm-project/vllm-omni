@@ -31,7 +31,6 @@ ENV LD_PRELOAD=libjemalloc.so.2
 
 RUN python3 -m pip install -U pip && \
     python3 -m pip install -v \
-      "mindiesd==3.3.1" \
       "pytest>=7.0.0" \
       "pytest-asyncio>=0.21.0" \
       "pytest-cov>=4.0.0" \
@@ -42,23 +41,17 @@ RUN python3 -m pip install -U pip && \
       "soundfile>=0.13.1" \
       "pyttsx3>=2.99" \
       "opencc==1.4.1" \
-      "opencv-python-headless>=4.12.0.88" \
-      "imageio[ffmpeg]>=0.6.0" \
       "jiwer>=3.0.0" \
       "zhon>=2.0.0" \
       "zhconv>=1.4.2" \
       "funasr>=1.0.0" \
-      "hyperpyyaml>=1.2.0" \
-      "onnx>=1.16.0" \
-      "librosa>=0.10.0" \
       "datasets>=3.0.0" \
       "torchmetrics==1.9.0" \
       --default-timeout=60
 
-# The first pip install already resolved the extra NPU packages with the CI tools.
-# Use the base requirements here and for the cached editable install.
-COPY requirements/common.txt requirements/
-COPY requirements/npu-base.txt requirements/npu.txt
+# Install the same NPU dependencies that setup.py declares before copying
+# the source tree so source-only changes can reuse this layer.
+COPY requirements/npu.txt requirements/common.txt requirements/
 
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh && \
@@ -67,12 +60,8 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
       --extra-index-url https://ascend.devcloud.huaweicloud.com/cann/pypi/simple \
       --default-timeout=60
 
-# MiniCPM-o 4.5 Stage-2 vocoder assets: s3tokenizer plus flashcosyvoice, which
-# is shipped by step-audio2, and silero-vad for CPU VAD when the ONNX cache is
-# empty. --no-deps keeps pip from replacing the Ascend torch build; the deps
-# these packages actually need are installed above.
+# Install the MiniCPM-o 4.5 vocoder and VAD fallback without replacing Ascend torch.
 RUN python3 -m pip install -v --no-deps \
-      "s3tokenizer>=0.3.0" \
       "step-audio2>=1.0.0" \
       "silero-vad==6.2.3" \
       --default-timeout=60
