@@ -109,3 +109,5 @@ stages:
     connector_config:
       type: SharedMemoryConnector
   env:
+    VLLM_HOST_IP: 127.0.0.1
+    HCCL_NPU_SOCKET_PORT_RANGE: 16630,16639

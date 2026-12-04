@@ -237,7 +237,29 @@ class PDDisaggregationMixin:
             # Only allow that when omni_kv_config is actually present, so a
             # misconfigured stage (nothing to fall back to) still surfaces the
             # validation error instead of being silently skipped.
-            if any(getattr(stg, "omni_kv_config", None) for stg in getattr(self, "stage_configs", []) or []):
+            # Legacy PD plane carried by per-edge connectors: the resolver moved
+            # omni_kv_config into engine_extras, so accept either location.
+            # Legacy PD plane carried by per-edge connectors: the resolver moved
+            # omni_kv_config into engine_extras / connector_config, so accept
+            # any of the historical locations before falling back to the native
+            # kv_transfer_config validation error.
+            def _has_legacy_plane(stg: Any) -> bool:
+                if getattr(stg, "omni_kv_config", None):
+                    return True
+                if (getattr(stg, "engine_extras", None) or {}).get("omni_kv_config"):
+                    return True
+                cc = getattr(stg, "connector_config", None)
+                if cc is not None and (getattr(cc, "omni_kv_config", None) or (getattr(cc, "omni_kv_config", None) or (cc.get("omni_kv_config") if isinstance(cc, dict) else None))):
+                    return True
+                ea = getattr(stg, "engine_args", None)
+                if ea is not None:
+                    val = ea.get("omni_kv_config") if isinstance(ea, dict) else getattr(ea, "omni_kv_config", None)
+                    if val:
+                        return True
+                return False
+
+            logger.debug("PD validation fallback: stage types=%s", [type(stg).__name__ for stg in (getattr(self, "stage_configs", []) or [])])
+            if any(_has_legacy_plane(stg) for stg in getattr(self, "stage_configs", []) or []):
                 return
             raise
 
