@@ -20,7 +20,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -1488,19 +1488,19 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         decision, using a batched softmax without a multinomial per row.
 
         ``probs_out`` (capture only) receives, per row position, that Bernoulli
-        parameter on the raw softmax; ``None`` computes no probability a greedy
-        decision does not need.
+        parameter recomputed in fp32; the draw keeps the logits' dtype, so a
+        BF16 row whose probability rounds to 1.0 still records ``log p0 < 0``.
+        ``None`` computes no probability a greedy decision does not need.
         """
         rows_logits = logits[index_to_device(rows, logits.device)]
         all_greedy = bool(getattr(sampling_metadata, "all_greedy", False))
-        if all_greedy and probs_out is None:
-            return torch.argmax(rows_logits, dim=-1) == chunk_eos_id
-        probs = self._duplex_boundary_chunk_eos_probs(rows_logits, chunk_eos_id)
         if probs_out is not None:
+            capture_probs = self._duplex_boundary_chunk_eos_probs(rows_logits.float(), chunk_eos_id)
             for local_idx in range(len(rows)):
-                probs_out[local_idx] = probs[local_idx : local_idx + 1]
+                probs_out[local_idx] = capture_probs[local_idx : local_idx + 1]
         if all_greedy:
             return torch.argmax(rows_logits, dim=-1) == chunk_eos_id
+        probs = self._duplex_boundary_chunk_eos_probs(rows_logits, chunk_eos_id)
         generators = self._minicpmo45_duplex_effective_generators(sampling_metadata)
         draws = [torch.rand((), generator=generators.get(row_idx), device=logits.device) for row_idx in rows]
         return torch.stack(draws) < probs
@@ -2002,6 +2002,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             raise KeyError(f"row {row_idx} is not a capture row of this step")
         kind, action_reason, logprob = ACTION_SAMPLED, None, None
         extension: dict[str, Any] = {"repetition_penalty": _REPETITION_PENALTY}
+        model_actions: list[Mapping[str, Any] | None] | None = None
         payload = self._minicpmo45_duplex_payload_for_row(row_idx)
         for name in ("listen_prob_scale", "listen_top_k"):
             if isinstance(payload, dict) and name in payload:
@@ -2018,7 +2019,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             logprob = stage2_logprob if boundary_prob is None else capture_log1m(boundary_prob) + stage2_logprob
             if rewritten or early:
                 kind, action_reason = ACTION_FORCED, "mid_turn_listen_rewrite" if rewritten else "listen_top_k_early"
-                extension["sampled_token"] = int(raw_sampled)
+                model_actions = [{"minicpmo_duplex": {"sampled_token": int(raw_sampled)}}]
         terminators: list[dict[str, Any]] = []
         if token in self._minicpmo45_chunk_terminator_token_ids(token_ids):
             terminators.append({"token_id": int(token), "kind": self._minicpmo45_terminator_kind(token, token_ids)})
@@ -2042,6 +2043,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 effective_seed=producer.effective_seed(row_idx),
                 response_index=producer.response_index(row_idx),
                 model={"minicpmo_duplex": extension},
+                model_actions=model_actions,
             ),
         )
 

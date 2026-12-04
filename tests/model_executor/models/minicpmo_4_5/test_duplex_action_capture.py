@@ -9,7 +9,9 @@ tokens and on the raw draw of every forced emission; a second test pins that
 truncation and the repetition penalty steer the draw but not the record.
 Taxonomy, seeded replay, cap-without-draw, the two mask-pinned classes, the
 listen early return, same-step publication, the generator device, the per-unit
-capture seq and the unit counter stamp are pinned beside it.
+capture seq and the unit counter stamp are pinned beside it; two forced
+draws in one scope keep their own provenance, and a BF16 boundary hit records
+the fp32 probability without touching the draw.
 """
 
 from __future__ import annotations
@@ -29,6 +31,8 @@ from tests.model_executor.models.minicpmo_4_5.test_native_duplex_sampling import
     TTS_PAD,
     _setup,
 )
+from vllm_omni.engine.duplex.session.action_ledger import SessionActionLedger
+from vllm_omni.model_executor.duplex_action_capture import capture_seed
 from vllm_omni.model_executor.duplex_sampling import DuplexSamplingRow
 from vllm_omni.model_executor.models.minicpmo_4_5 import minicpmo_4_5_omni
 from vllm_omni.protocol.duplex.action_records import decode_unit_payload
@@ -114,6 +118,7 @@ def test_capture_logprobs_match_independent_recomputation(seed: int) -> None:
         extension = payload["model"]["minicpmo_duplex"]
         temperature = float(row_params[row][0])
         p0 = float(torch.softmax(steps[0][row], dim=-1)[CHUNK_EOS])
+        assert "sampled_token" not in extension
         if reason in CAP_REASONS:
             # A budget cap resolved before any draw: forced, no logprob.
             assert kind == "forced" and logprob is None
@@ -122,10 +127,11 @@ def test_capture_logprobs_match_independent_recomputation(seed: int) -> None:
             # Sampled listen rewritten to tts_bos mid-turn: forced emission of
             # the policy's own draw, recorded as that draw.
             assert kind == "forced" and reason == "mid_turn_listen_rewrite"
-            assert extension["sampled_token"] == LISTEN
+            assert payload["model_actions"] == [{"minicpmo_duplex": {"sampled_token": LISTEN}}]
             token = LISTEN
         else:
             assert kind == "sampled", (row, kind, reason)
+            assert "model_actions" not in payload
         assert extension["repetition_penalty"] == 1.05
         if token == CHUNK_EOS:
             # Boundary hit: the exact Bernoulli parameter on the raw softmax.
@@ -504,10 +510,10 @@ def test_capture_records_interrupt_reply_frame_as_forced_without_logprob() -> No
 def test_capture_records_listen_top_k_early_as_forced_with_the_raw_draw() -> None:
     """The listen early return replaces the policy's draw with listen and rewinds its uniform.
 
-    The record is ``forced``/``listen_top_k_early``: ``sampled_token`` is the
-    replaced draw and ``logprob`` its two-stage joint (never the forced
-    listen's), with the listen knobs in the model extension. The greedy row's
-    draw is its argmax, so its replaced token is known.
+    The record is ``forced``/``listen_top_k_early``: the action's ``model_actions`` entry carries
+    the replaced draw as ``sampled_token`` and ``logprob`` is its two-stage joint (never the forced
+    listen's), with the listen knobs in the scope's model extension. The greedy row's draw is its
+    argmax, so its replaced token is known.
     """
     knobs: dict[int, dict[str, Any]] = {0: {"listen_prob_scale": 1.5, "listen_top_k": 2}, 4: {"listen_top_k": 2}}
     model, _, md, steps = _setup(0, max_chars=10**6, turns_open=False, payloads=knobs)
@@ -523,24 +529,26 @@ def test_capture_records_listen_top_k_early_as_forced_with_the_raw_draw() -> Non
     for row in (0, 4):
         record = entries[f"req-{row}"]
         extension = record["model"]["minicpmo_duplex"]
-        raw = extension["sampled_token"]
+        raw = record["model_actions"][0]["minicpmo_duplex"]["sampled_token"]
         assert tokens[row] == LISTEN and record["token_ids"] == [LISTEN]
         assert record["action_kinds"] == ["forced"] and record["reason_codes"] == ["listen_top_k_early"]
-        assert extension == {"repetition_penalty": 1.05, "listen_top_k_early": True, "sampled_token": raw, **knobs[row]}
+        assert record["model_actions"] == [{"minicpmo_duplex": {"sampled_token": raw}}]
+        assert extension == {"repetition_penalty": 1.05, "listen_top_k_early": True, **knobs[row]}
         assert record["terminators"] == [{"token_id": LISTEN, "kind": "listen"}]
         assert math.isclose(
             record["logprobs"][0], _joint(logits[row], row_params[row][0], raw), rel_tol=1e-3, abs_tol=1e-4
         )
     # The greedy row's draw is its unscaled argmax, so its replaced token is known.
-    assert entries["req-4"]["model"]["minicpmo_duplex"]["sampled_token"] == 17
+    assert entries["req-4"]["model_actions"][0]["minicpmo_duplex"]["sampled_token"] == 17
     for row in (1, 2, 3, 5):
         record = entries[f"req-{row}"]
         assert record["model"]["minicpmo_duplex"] == {"repetition_penalty": 1.05}
         assert "listen_top_k_early" not in record["model"]["minicpmo_duplex"]
+        assert "model_actions" not in record
 
 
 def test_capture_early_listen_rewritten_to_tts_bos_records_the_rewrite() -> None:
-    """Stacked overrides: the mid-turn rewrite owns the reason; the extension keeps the early return and the draw."""
+    """Stacked overrides: the mid-turn rewrite owns the reason; the scope extension keeps the early return, the action's entry the draw."""
     knobs = {"listen_top_k": 1}
     model, states, md, steps = _setup(0, max_chars=10**6, payloads={1: knobs})  # row 1's turn is open
     _enable_capture(model, payloads={1: knobs})
@@ -552,7 +560,74 @@ def test_capture_early_listen_rewritten_to_tts_bos_records_the_rewrite() -> None
     assert record["token_ids"] == [TTS_BOS]
     assert record["action_kinds"] == ["forced"] and record["reason_codes"] == ["mid_turn_listen_rewrite"]
     assert extension["listen_top_k_early"] is True and extension["listen_top_k"] == 1
-    assert math.isclose(
-        record["logprobs"][0], _joint(logits[1], temperature, extension["sampled_token"]), rel_tol=1e-3, abs_tol=1e-4
-    )
+    raw = record["model_actions"][0]["minicpmo_duplex"]["sampled_token"]
+    assert math.isclose(record["logprobs"][0], _joint(logits[1], temperature, raw), rel_tol=1e-3, abs_tol=1e-4)
     assert record["terminators"] == [] and record["stream_names"] == ["content"]
+
+
+def test_two_early_listens_in_one_scope_keep_their_own_sampled_token() -> None:
+    """A scope's forced emissions each carry their own replaced draw through the ledger.
+
+    The scope-level extension merges across the scope, so a per-scope ``sampled_token`` would pair
+    every action with the last draw. The draw rides the per-action column instead: two units of one
+    listening scope, each an early listen forced over a different draw (row 0 samples 18, greedy row 4
+    takes 17; listen ranks second in both), drain with their own entry.
+    """
+    knobs = {0: {"listen_top_k": 2}, 4: {"listen_top_k": 2}}
+    model, states, md, steps = _setup(0, max_chars=10**6, turns_open=False, payloads=knobs)
+    _enable_capture(model, payloads=knobs)
+    states[4].audio_chunk_idx = 1
+    logits = steps[0].clone()
+    logits[0, 18], logits[0, LISTEN], logits[0, 17] = 60.0, 11.0, 10.0
+    logits[4, 17], logits[4, LISTEN] = 10.0, 8.0
+    model._sample_minicpmo45_native_duplex_stage0(logits, md, duplex_rows=list(range(6)))
+    entries = {k: decode_unit_payload(v) for k, v in _published(model).items()}
+    ledger = SessionActionLedger(session_id="sess-capture")
+    for row in (0, 4):
+        ledger.ingest(entries[f"req-{row}"], epoch=0, turn_id=1, response_id=None, stage_id=0)
+    ledger.seal_for_close()
+    [record_set] = ledger.take_terminal_sets()
+    assert record_set.response_id is None and record_set.num_units() == 2
+    scope_extension = {"minicpmo_duplex": {"repetition_penalty": 1.05, "listen_top_k": 2, "listen_top_k_early": True}}
+    assert record_set.model == scope_extension
+    assert record_set.model_actions == (
+        ({"minicpmo_duplex": {"sampled_token": 18}},),
+        ({"minicpmo_duplex": {"sampled_token": 17}},),
+    )
+    first, second = (record.actions[0] for record in record_set.records())
+    assert [record.model for record in record_set.records()] == [scope_extension] * 2
+    for action, raw in ((first, 18), (second, 17)):
+        assert action.action_kind == "forced" and action.reason == "listen_top_k_early" and action.token_id == LISTEN
+        assert action.model == {"minicpmo_duplex": {"sampled_token": raw}}
+
+
+def test_capture_boundary_logprob_is_fp32_on_bf16_logits_and_the_draw_is_unchanged() -> None:
+    """BF16 logits with ``chunk_eos`` seven nats above the only other finite logit round ``p0`` to 1.0.
+
+    The draw keeps that probability, so the hit is certain either way; the record carries the fp32
+    ``log p0``, neither ``0.0`` nor outside the parity tolerance. With one generator seeded as the
+    capture path derives it, capture off samples the same tokens.
+    """
+    logits = _setup(0)[3][0].to(torch.bfloat16)
+    logits[3] = float("-inf")
+    logits[3, CHUNK_EOS] = 0.0
+    logits[3, 20] = -7.0
+    tokens = {}
+    entries: dict[str, Any] = {}
+    for capture in (False, True):
+        model, _, md, _ = _setup(0)
+        if capture:
+            _enable_capture(model)
+        generator = torch.Generator().manual_seed(capture_seed(11, 0, 0))
+        md.generators = dict.fromkeys(range(6), generator)
+        out = model._sample_minicpmo45_native_duplex_stage0(logits.clone(), md, duplex_rows=list(range(6)))
+        tokens[capture] = out.sampled_token_ids.squeeze(-1).tolist()
+        if capture:
+            entries = {k: decode_unit_payload(v) for k, v in _published(model).items()}
+    assert tokens[False] == tokens[True] and tokens[True][3] == CHUNK_EOS
+    record = entries["req-3"]
+    assert record["action_kinds"] == ["sampled"] and record["token_ids"] == [CHUNK_EOS]
+    reference = math.log(float(torch.softmax(logits[3].float(), dim=-1)[CHUNK_EOS]))
+    assert reference == pytest.approx(-0.00091, abs=1e-5)
+    assert record["logprobs"][0] != 0.0
+    assert math.isclose(record["logprobs"][0], reference, rel_tol=1e-4, abs_tol=1e-5)

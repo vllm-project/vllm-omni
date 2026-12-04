@@ -100,7 +100,9 @@ strict validation happen at ledger ingest: `decode_unit_payload` in
 `vllm_omni/protocol/duplex/action_records.py` rejects unknown schema versions,
 unknown universal keys, parallel-column length mismatches, invalid action
 kinds and non-finite log-probabilities. Unknown keys inside the namespaced
-`model` extension pass through untouched.
+`model` extension pass through untouched. `model_actions` is an optional
+column parallel to `token_ids`: one namespaced mapping per action, `null` for
+an action without per-action provenance, absent when the producer sends none.
 
 Payloads are unit-keyed, not row-keyed: deferred sampling rows and skipped
 partial-prefill rows break row-to-unit identity, so the model stamps each
@@ -129,11 +131,15 @@ scope's last unit, with or without a seed.
 Each record set carries flat token-level arrays (`token_ids`, `logprobs`,
 `action_kinds`, `reason_codes`, `stream_names`), per-unit columns
 (`unit_offsets`, `stage_ids`, input modality, origin and commit time, emission
-time, effective sampling parameters, terminators), response-level fields
-(`response_id`, `epoch`, `turn_id`, `effective_seed`, stream metadata) and the
-namespaced `model` extension, merged across a scope's steps so that a step
-which resends a namespace with an empty body never erases an earlier entry.
-`DuplexActionRecord` is the derived per-unit view.
+time, effective sampling parameters, terminators, and `model_actions`: one
+namespaced mapping per action of the unit, empty where the step carried none),
+response-level fields (`response_id`, `epoch`, `turn_id`, `effective_seed`,
+stream metadata) and the namespaced `model` extension, merged across a scope's
+steps so that a step which resends a namespace with an empty body never erases
+an earlier entry. `model` is the scope's: scalars overwrite, so a per-action
+value (the draw a forced emission replaced) rides `model_actions`, which is
+never merged. `DuplexActionRecord` is the derived per-unit view; each of its
+`DuplexAction` carries its own `model_actions` entry as `model`.
 
 Every action carries a kind: `sampled` (drawn from the policy, including after
 an interruption), `forced` with a reason (resolved by the engine or the
@@ -255,7 +261,9 @@ nothing else; the model's own `include_hidden_states` and `finalize_multimodal`
 decisions stay in its sampler. The payload's universal `sampling_params` are
 the truncation set `{temperature, top_k, top_p}`; every other distribution
 input rides the namespaced `model` extension (MiniCPM-o: `repetition_penalty`,
-and `listen_prob_scale` / `listen_top_k` when set).
+and `listen_prob_scale` / `listen_top_k` when set). Scope constants ride `model`;
+per-action provenance rides `model_actions` (MiniCPM-o: the draw a forced
+emission replaced, as `sampled_token`).
 
 MiniCPM-o 4.5 records these classes on stage 0 (stream `boundary` when the
 token is a chunk terminator, else `content`; greedy rows consume no RNG):
@@ -271,9 +279,13 @@ token is a chunk terminator, else `content`; greedy rows consume no RNG):
 | Listen rewritten to `tts_bos` mid-turn | `forced` | `mid_turn_listen_rewrite` | joint of the replaced draw | both draws |
 | Terminator lookahead | `reemit` | `terminator_reemit` | none | none |
 
-A forced emission carries the replaced draw as `sampled_token` in the
-`minicpmo_duplex` extension; the early return also sets `listen_top_k_early`,
-and when the mid-turn rewrite stacks on it the rewrite owns the reason. A unit
+A forced emission carries the replaced draw as `sampled_token` in its action's
+`minicpmo_duplex` entry of `model_actions`; the early return also marks the
+scope's `minicpmo_duplex` extension with `listen_top_k_early`, and when the
+mid-turn rewrite stacks on it the rewrite owns the reason. The recorded
+boundary probability `p0` is an fp32 softmax of the raw logits; the draw
+compares against the probability in the logits' dtype, so a BF16 row whose
+gap rounds `p0` to 1.0 still records `log p0 < 0`. A unit
 marked `is_speech` keeps a sampled listen (the policy yields) and ends the turn;
 silence during the model's own turn still rewrites listen to `tts_bos`.
 
@@ -284,12 +296,13 @@ generator map is the sampling metadata's own.
 
 - `tests/engine/duplex/test_action_ledger.py`: schema strictness and the
   universal/namespaced split, ordering and stale-seq rejection, unit folding,
-  the four seal statuses, retention overflow without a sink, the wire
-  roundtrip.
+  per-action provenance kept per action, the four seal statuses, retention
+  overflow without a sink, the wire roundtrip.
 - `tests/engine/duplex/test_action_capture_session.py`: the real manager,
   runner and model channel against scripted stage outputs — capture off
   stamps nothing, records reach the post-close drain with forced kinds and
-  engine-origin units, validation failure closes the session, close
+  engine-origin units, each forced action's own provenance, validation
+  failure closes the session, close
   mid-response returns the partial set, a multi-turn episode spills and drains
   every set in order, the cancel and interruption funnels own their statuses,
   admission rejection, `session.update` immutability.
@@ -300,8 +313,9 @@ generator map is the sampling metadata's own.
 - Routing parity over the control vocabulary:
   `tests/engine/duplex/test_session_manager.py`.
 - The producer module: `tests/model_executor/test_duplex_action_capture.py`.
-- The MiniCPM-o producer against an independent fp32 recompute, its forcing
-  taxonomy and the capture-off path:
+- The MiniCPM-o producer against an independent fp32 recompute (BF16 logits
+  included), its forcing taxonomy, two forced draws kept apart in one scope,
+  and the capture-off path:
   `tests/model_executor/models/minicpmo_4_5/test_duplex_action_capture.py`;
   the publish on the dedicated field in
   `tests/model_executor/models/minicpmo_4_5/test_duplex_mrv2_sampling.py`.
