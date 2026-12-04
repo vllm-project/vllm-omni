@@ -191,7 +191,7 @@ def install_into_ascend_aclgraph() -> None:
                 _fc = get_forward_context()
                 entry = self.concrete_aclgraph_entries.get(_fc.batch_descriptor)
                 if (
-                    not getattr(monitor, "cudagraph_capturing_enabled", False)
+                    getattr(monitor, "cudagraph_capturing_enabled", None) is False
                     and _fc.cudagraph_runtime_mode == self.runtime_mode
                     and (entry is None or entry.aclgraph is None)
                 ):
