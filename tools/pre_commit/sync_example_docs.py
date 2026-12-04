@@ -13,9 +13,10 @@ mkdocs.yml loads.
 
 Behaviour:
 
-* docs/user_guide/examples/ staged without examples/: the edit is rejected,
-  because those pages are machine-written and any manual change is lost on the
-  next generation;
+* a page that the generator writes, staged under docs/user_guide/examples/
+  without examples/: the edit is rejected, because the next generation
+  overwrites it. The hand-written pages in that same directory (the
+  model-specific examples the generator leaves alone) are not blocked;
 * docs/.nav.yml staged without examples/: rejected only when the edit reaches
   the User Guide -> Examples block, the one block the generator owns. A
   navigation entry for a hand-written page is kept by the generator and is
@@ -194,6 +195,23 @@ def generator_importable(root: Path):
         sys.path.pop(0)
 
 
+def generator_slugs(root: Path) -> frozenset[str] | None:
+    """Slugs of the pages the generator writes, or None when it cannot load.
+
+    Only pages whose stem is in ``GENERAL_EXAMPLE_SLUGS`` are machine-written;
+    the rest of docs/user_guide/examples/ is hand-written model documentation
+    that contributors are expected to edit. The caller treats every staged page
+    as generated when this returns None, so the reject path keeps working in a
+    tree where the generator's dependencies are missing.
+    """
+    try:
+        with generator_importable(root):
+            import generate_examples
+    except Exception:  # noqa: BLE001 - no generator, no way to tell pages apart
+        return None
+    return generate_examples.GENERAL_EXAMPLE_SLUGS
+
+
 def regenerate(root: Path) -> tuple[list[str], list[str]]:
     """Regenerate the pages from the index and report what moved.
 
@@ -250,10 +268,12 @@ def main() -> int:
     pages_staged = [f for f in staged if f.startswith(GENERATED_PAGE_PREFIX)]
     nav_staged = NAV_FILE in staged
 
-    # The generated pages are always off-limits without an examples/ change.
-    # docs/.nav.yml is only off-limits when the staged edit touches the block
-    # the generator owns; a navigation entry for a hand-written page is fine.
-    blocked = list(pages_staged)
+    # The pages the generator writes are always off-limits without an examples/
+    # change; the hand-written pages next to them are not. docs/.nav.yml is only
+    # off-limits when the staged edit touches the block the generator owns; a
+    # navigation entry for a hand-written page is fine.
+    slugs = generator_slugs(root)
+    blocked = [path for path in pages_staged if slugs is None or Path(path).stem in slugs]
     if nav_staged and not examples_staged and nav_generated_block_changed(root):
         blocked.append(NAV_FILE)
 
