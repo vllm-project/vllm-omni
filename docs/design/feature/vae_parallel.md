@@ -457,6 +457,14 @@ fallback. Only a uniform grid enters the equal-shape cross-chunk collective;
 all ranks decide from the same grid. Omit `video_vae_decode` to use the native
 checkpoint geometry and legacy scheduling configuration.
 
+Packing is limited to NPU and retains `decode_latent(latent=...)` and
+`decode_with_chunks(z=..., on_chunk=...)`. The scheduler shares the native
+denormalized latent and its temporal padding. Native fallbacks do not create
+another full latent copy. A nonaligned temporal loop that does not expose its
+prepared latent keeps native execution. The file-backed encoder stage clears
+decoder-only geometry settings; the subsequent decoder retains them. With a
+synchronization per wave, scheduling cost sums each wave's maximum rank load.
+
 ## Testing
 
 Verify numerical consistency between:

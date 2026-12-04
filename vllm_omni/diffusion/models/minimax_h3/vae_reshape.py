@@ -13,8 +13,8 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Mapping
-from contextlib import contextmanager
-from functools import wraps
+from contextlib import ExitStack, contextmanager
+from functools import cached_property, wraps
 
 import torch
 import torch.distributed as dist
@@ -230,13 +230,16 @@ def _reference_ffn_projection_outputs(model, reference_groups):
 
 class _TilePool:
     def __init__(self, adapter, latent, *, all_outputs):
+        """Plan tile work over the native latent without materializing temporal padding."""
         self.adapter, self.model = adapter, adapter.model
         self.raw, self.all_outputs = latent, all_outputs
-        self._latent = None
         model = self.model
         self.step = int(model.tokens_chunk_size)
+        self.pad_tokens = -(int(latent.shape[2]) + int(model.token_drop)) % self.step
         self.length = self.step + int(model.token_overlap)
-        self.chunks = (int(latent.shape[2]) + int(model.token_drop)) // self.step - int(model.token_drop > 0)
+        self.chunks = (int(latent.shape[2]) + self.pad_tokens + int(model.token_drop)) // self.step - int(
+            model.token_drop > 0
+        )
         self.y = model.split_tiles(int(latent.shape[-2]) * model.vae_ratio, True)
         self.x = model.split_tiles(int(latent.shape[-1]) * model.vae_ratio, True)
         self.tiles = len(self.y[0]) * len(self.x[0])
@@ -270,12 +273,12 @@ class _TilePool:
             "local_batch_sizes": [],
         }
 
-    @property
+    @cached_property
     def latent(self):
-        """Denormalize once, only when a packed tile needs values."""
-        if self._latent is None:
-            self._latent = self.adapter._denormalize_latent(self.raw)
-        return self._latent
+        """Use native padded storage, or prepare padding for a direct pool call."""
+        if self.pad_tokens:
+            return torch.cat((self.raw, self.raw[:, :, -1:].repeat(1, 1, self.pad_tokens, 1, 1)), dim=2)
+        return self.raw
 
     def _tile(self, item):
         chunk, tile = divmod(item, self.tiles)
@@ -340,9 +343,18 @@ class _TilePool:
         return [gathered[item % self.size][item // self.size] for item in range(count)]
 
     def decode_chunk(self, clip):
+        """Replay a native clip, retaining native execution if prepared storage is unavailable."""
         chunk = self.next_chunk
         if chunk >= self.chunks or int(clip.shape[2]) != self.length:
             raise RuntimeError("H3 cross-chunk scheduler disagrees with the native temporal plan")
+        if self.pad_tokens and "latent" not in self.__dict__:
+            self.next_chunk += 1
+            self.next_item += self.tiles
+            self.native_fallback = True
+            self.stats.update(
+                active=False, status="native-temporal-fallback", reason="Native padded latent was not exposed"
+            )
+            return self.original_tiled(clip)
         target = (chunk + 1) * self.tiles
         while self.next_item < target:
             self._wave()
@@ -474,10 +486,9 @@ class _BalancedNativeStackTilePool(_NativeStackTilePool):
         self._check_schedule_benefit()
 
     def _check_schedule_benefit(self):
+        """Retain native scheduling unless wave count or synchronized tile load improves."""
         native_max_load = max(map(len, self.native_indices)) * self.chunks
-        planned_max_load = max(
-            sum(len(group) for wave in self.wave_plans for group in wave[rank]) for rank in range(self.size)
-        )
+        planned_max_load = sum(max(sum(map(len, groups)) for groups in wave) for wave in self.wave_plans)
         if len(self.wave_plans) >= self.chunks and planned_max_load >= native_max_load:
             self.native_fallback = True
             self.stats.update(
@@ -516,7 +527,8 @@ class _BalancedNativeStackTilePool(_NativeStackTilePool):
         self.stats["native_groups_per_wave"].append(len(groups_by_rank[self.rank]))
 
 
-def _supported(model, latent, *, stack_tiling: bool | None = None):
+def _supported(model, latent, *, stack_tiling: bool | None = None, pad_tokens: int = 0):
+    """Check native capabilities against the planned, unmaterialized temporal shape."""
     if stack_tiling is None:
         stack_tiling = getattr(model, "stack_tiling", False)
     return (
@@ -530,8 +542,8 @@ def _supported(model, latent, *, stack_tiling: bool | None = None):
         and not getattr(model, "isolated_first_frame", False)
         and not getattr(model, "isolated_last_frame", False)
         and int(getattr(model, "tokens_chunk_size", 0)) > 0
-        and (int(latent.shape[2]) + int(model.token_drop)) % int(model.tokens_chunk_size) == 0
-        and int(latent.shape[2]) >= int(model.tokens_chunk_size) + int(model.token_overlap)
+        and (int(latent.shape[2]) + pad_tokens + int(model.token_drop)) % int(model.tokens_chunk_size) == 0
+        and int(latent.shape[2]) + pad_tokens >= int(model.tokens_chunk_size) + int(model.token_overlap)
         and all(
             callable(getattr(model, name, None))
             for name in ("split_tiles", "decode", "tiled_decode", "_run_tile_tasks")
@@ -541,6 +553,7 @@ def _supported(model, latent, *, stack_tiling: bool | None = None):
 
 @contextmanager
 def _cross_chunk_tiling(adapter, latent, *, all_outputs):
+    """Share native storage and projection groups, restoring request-local bindings on exit."""
     model = adapter.model
     original_tokens = int(latent.shape[2]) if latent.ndim == 5 else None
     pad_tokens = 0
@@ -553,10 +566,8 @@ def _cross_chunk_tiling(adapter, latent, *, all_outputs):
         and int(getattr(model, "tokens_chunk_size", 0)) > 0
     ):
         pad_tokens = -(int(latent.shape[2]) + int(model.token_drop)) % int(model.tokens_chunk_size)
-        if pad_tokens:
-            latent = torch.cat([latent, latent[:, :, -1:].repeat(1, 1, pad_tokens, 1, 1)], dim=2)
     stack_tiling = _native_stacking_enabled(adapter)
-    if not _supported(model, latent, stack_tiling=stack_tiling):
+    if not _supported(model, latent, stack_tiling=stack_tiling, pad_tokens=pad_tokens):
         reason = "unsupported native boundary/parallel mode"
     elif _replaced_reference_projection(model):
         reason = "replaced reference projection"
@@ -571,6 +582,16 @@ def _cross_chunk_tiling(adapter, latent, *, all_outputs):
     pool = pool_class(adapter, latent, all_outputs=all_outputs)
     pool.stats.update(original_latent_tokens=original_tokens, native_pad_tokens=pad_tokens)
     previous = model.__dict__.get("tiled_decode", _MISSING)
+    frame_plan = getattr(model, "_decode_temporal_output_frame_plan", None)
+    previous_frame_plan = model.__dict__.get("_decode_temporal_output_frame_plan", _MISSING)
+
+    def capture_native_latent(prepared, *args, **kwargs):
+        """Share the exact padded latent consumed by the native temporal loop."""
+        pool.latent = prepared
+        return frame_plan(prepared, *args, **kwargs)
+
+    if callable(frame_plan):
+        model._decode_temporal_output_frame_plan = capture_native_latent
     model.tiled_decode = pool.decode_chunk
     try:
         reference = (lambda: pool.reference_groups) if isinstance(pool, _NativeStackTilePool) else int(latent.shape[0])
@@ -611,7 +632,7 @@ def _cross_chunk_tiling(adapter, latent, *, all_outputs):
             if isinstance(pool, _NativeStackTilePool):
                 pool.stats["projection_out"] = model._h3_projection_out_activity
             yield
-            if isinstance(pool, _NativeStackTilePool) and pool.native_fallback:
+            if getattr(pool, "native_fallback", False):
                 return
             if pool.next_chunk == 0:
                 pool.stats.update(active=False, status="native-rank-skip")
@@ -621,6 +642,11 @@ def _cross_chunk_tiling(adapter, latent, *, all_outputs):
             pool.stats["status"] = "complete"
             pool.stats["idle_item_slots"] = (-pool.total) % pool.size
     finally:
+        if callable(frame_plan):
+            if previous_frame_plan is _MISSING:
+                del model._decode_temporal_output_frame_plan
+            else:
+                model._decode_temporal_output_frame_plan = previous_frame_plan
         if previous is _MISSING:
             del model.tiled_decode
         else:
@@ -653,17 +679,43 @@ def install_cross_chunk_tiling(adapter, *, tile_batch_size: int | None = None) -
             continue
 
         def wrap(function, all_outputs):
-            @wraps(function)
-            @torch.inference_mode()
-            def decode(latent, *args, **kwargs):
+            def run(latent, *args, **kwargs):
+                """Enter scheduling when the native entry point prepares its latent."""
                 if latent.ndim == 5 and grid_is_uniform is not None and not grid_is_uniform(latent):
                     adapter.model._h3_vae_reshape_last_stats = {"active": False, "reason": "nonuniform tile grid"}
                     logger.info("H3_VAE_RESHAPE inactive: nonuniform tile grid")
                     return function(latent, *args, **kwargs)
-                with _cross_chunk_tiling(adapter, latent, all_outputs=all_outputs):
-                    return function(latent, *args, **kwargs)
+                original_denormalize = adapter._denormalize_latent
+                saved_denormalize = adapter.__dict__.get("_denormalize_latent", _MISSING)
+                with ExitStack() as scope:
 
-            return decode
+                    def denormalize(value):
+                        """Reuse the native conversion instead of computing a scheduler copy."""
+                        prepared = original_denormalize(value)
+                        scope.enter_context(_cross_chunk_tiling(adapter, prepared, all_outputs=all_outputs))
+                        return prepared
+
+                    adapter._denormalize_latent = denormalize
+                    try:
+                        return function(latent, *args, **kwargs)
+                    finally:
+                        if saved_denormalize is _MISSING:
+                            del adapter._denormalize_latent
+                        else:
+                            adapter._denormalize_latent = saved_denormalize
+
+            if all_outputs:
+
+                def decode(z, *args, **kwargs):
+                    """Retain the streaming protocol's z keyword."""
+                    return run(z, *args, **kwargs)
+            else:
+
+                def decode(latent, *args, **kwargs):
+                    """Retain the full decoder's latent keyword."""
+                    return run(latent, *args, **kwargs)
+
+            return wraps(function)(torch.inference_mode()(decode))
 
         setattr(adapter, name, wrap(original, name == "decode_with_chunks"))
     adapter._h3_vae_reshape_installed = True

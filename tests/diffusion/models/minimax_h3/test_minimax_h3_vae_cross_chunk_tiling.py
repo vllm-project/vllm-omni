@@ -289,6 +289,7 @@ def test_unstacked_path_consults_the_projection_check():
 
 
 def test_active_packing_denormalizes_once(monkeypatch):
+    """Keep one native conversion for both packed public entry points."""
     monkeypatch.setenv("H3_VIDEO_DECODER_CROSS_CHUNK", "1")
     monkeypatch.setenv("H3_VIDEO_DECODER_TILE_BATCHING", "1")
     monkeypatch.setenv("H3_VIDEO_DECODER_TILE_BATCH_SIZE", "4")
@@ -298,8 +299,19 @@ def test_active_packing_denormalizes_once(monkeypatch):
     latent = torch.arange(1, 65, dtype=torch.float32).reshape(1, 1, 4, 4, 4)
     adapter.decode_latent(latent)
     native_calls = len(calls)
-    calls.clear()
+    assert native_calls == 1
     reshape_module.install_cross_chunk_tiling(adapter)
-    adapter.decode_latent(latent)
-    assert adapter.model._h3_vae_reshape_last_stats["status"] == "complete"
-    assert len(calls) == native_calls + 1
+    for entry in ("decode_latent", "decode_with_chunks"):
+        calls.clear()
+        if entry == "decode_latent":
+            actual = adapter.decode_latent(latent=latent)
+        else:
+            output = []
+            adapter.decode_with_chunks(z=latent, on_chunk=output.append)
+            assert len(output) == 1
+            actual = output[0]
+        expected = torch.tensor(_expected_tile_sums(latent))
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+        assert adapter.model._h3_vae_reshape_last_stats["active"] is True
+        assert adapter.model._h3_vae_reshape_last_stats["status"] == "complete"
+        assert len(calls) == 1

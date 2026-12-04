@@ -98,6 +98,8 @@ class _NativeAdapter:
         return latent
 
     def decode_latent(self, latent):
+        """Follow the native conversion before dispatching temporal tiles."""
+        latent = self._denormalize_latent(latent)
         return torch.cat(
             [self.model.tiled_decode(latent[:, :, i : i + 2]) for i in range(0, latent.shape[2], 2)], dim=1
         )
@@ -377,9 +379,10 @@ def test_replaced_reference_projection_keeps_native_path(monkeypatch, owner, nam
 
 @pytest.mark.parametrize("fallback", ["native-group-fallback", "native-group-no-gain", "unsupported"])
 def test_native_fallback_does_not_denormalize(monkeypatch, fallback):
+    """Perform the native conversion once and never add a scheduler copy."""
     monkeypatch.setenv("H3_VIDEO_DECODER_CROSS_CHUNK", "1")
-    if fallback == "native-group-fallback":
-        monkeypatch.setenv("H3_VIDEO_DECODER_TILE_BATCH_SIZE", "1")
+    monkeypatch.setenv("H3_VIDEO_DECODER_TILE_BATCHING", "1")
+    monkeypatch.setenv("H3_VIDEO_DECODER_TILE_BATCH_SIZE", "1" if fallback == "native-group-fallback" else "4")
     adapter = _NativeAdapter()
     if fallback == "unsupported":
         adapter.model.isolated_first_frame = True
@@ -387,15 +390,21 @@ def test_native_fallback_does_not_denormalize(monkeypatch, fallback):
     adapter._denormalize_latent = lambda latent: calls.append(1) or latent
     value = torch.arange(30, dtype=torch.float32).reshape(1, 1, 10, 3, 1)
     reference = adapter.decode_latent(value)
+    assert calls == [1]
     calls.clear()
     module.install_cross_chunk_tiling(adapter)
     actual = adapter.decode_latent(value)
     assert torch.equal(actual.view(torch.uint8), reference.view(torch.uint8))
-    assert calls == []
+    assert calls == [1]
     assert adapter.model._h3_vae_reshape_last_stats["active"] is False
+    if fallback == "unsupported":
+        assert adapter.model._h3_vae_reshape_last_stats["reason"] == "unsupported native boundary/parallel mode"
+    else:
+        assert adapter.model._h3_vae_reshape_last_stats["status"] == fallback
 
 
 def test_padding_precedes_denormalization_bitwise():
+    """Retain every affine-transformed input byte and repeated native tail."""
     adapter = _NativeAdapter()
     adapter.model.tokens_chunk_size = 5
     adapter.model.token_drop = 3
@@ -404,7 +413,8 @@ def test_padding_precedes_denormalization_bitwise():
     shift = torch.tensor([0.1, -0.3]).view(1, 2, 1, 1, 1)
     adapter._denormalize_latent = lambda latent: latent * scale + shift
     value = torch.randn(1, 2, 18, 3, 1)
-    with module._cross_chunk_tiling(adapter, value, all_outputs=True):
+    denormalized = adapter._denormalize_latent(value)
+    with module._cross_chunk_tiling(adapter, denormalized, all_outputs=True):
         pool = getattr(adapter.model.tiled_decode, "__self__")
         assert pool.latent.shape[2] == 22
         assert torch.equal(pool.latent[:, :, :18].view(torch.uint8), (value * scale + shift).view(torch.uint8))

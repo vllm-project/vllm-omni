@@ -1680,6 +1680,7 @@ class MiniMaxH3Pipeline(
                     encode_only=True,
                     decode_only=False,
                     decoder_source=None,
+                    decode_tiling=None,
                     pin_memory=False,
                 )
                 if encode_audio:
