@@ -12,8 +12,9 @@ pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 
 
 @hardware_test(res={"rocm": "MI350"}, num_cards=1)
+@pytest.mark.parametrize("cut", sorted(native.GROUPED_CUTS))
 @torch.inference_mode()
-def test_grouped_fmha_on_strided_receive():
+def test_grouped_fmha_on_strided_receive(cut):
     if torch.version.hip is None or not torch.accelerator.is_available():
         pytest.skip("ROCm is required")
     device = torch.device("cuda", torch.accelerator.current_device_index())
@@ -23,7 +24,7 @@ def test_grouped_fmha_on_strided_receive():
         pytest.skip("installed AITER has no qualified gfx950 grouped kernel")
     from aiter import flash_attn_varlen_func
 
-    cut, rows, heads, dim = 37749, 37760, 14, 128
+    rows, heads, dim = 37760, 14, 128
     generator = torch.Generator(device=device).manual_seed(17)
     packet = torch.randn((1, rows, 3, heads, dim), generator=generator, dtype=torch.bfloat16, device=device)
     q, k, v = packet.unbind(2)
