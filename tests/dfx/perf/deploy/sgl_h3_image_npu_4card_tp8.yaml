@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+# Issue 192 H3-image, four 910C cards counted as eight A3 dies. DiT TP8, SP1,
+# text-encoder TP8, weights resident. C16 is not this file.
+model_path: MiniMaxAI/MiniMax-H3-Image
+serve_args:
+  backend: sglang
+  num-gpus: 8
+  tp-size: 8
+  ulysses-degree: 1
+  text-encoder-tp-size: 8
+  enforce-eager: true
+  warmup-mode: "off"

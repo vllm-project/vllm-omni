@@ -1,0 +1,105 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json",
+    "test_name": "test_qwen3_omni_datasets_cuda_async_seed",
+    "benchmark_name": "async-prefix-seed-tts-c64",
+    "model": "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+    "hardware": {
+      "resource": "H100",
+      "num_cards": 2
+    },
+    "backend": "openai-chat-omni",
+    "endpoint": "/v1/chat/completions"
+  },
+  "test_name": "test_sglang_qwen3_omni_seed_tts_npu_c64",
+  "server_type": "sglang-omni",
+  "server_params": {
+    "env": {
+      "SGLANG_OMNI_STARTUP_TIMEOUT": "1800",
+      "SGLANG_OMNI_WARMUP_TIMEOUT": "1800"
+    },
+    "serve_args": {
+      "config": "tests/dfx/perf/deploy/sgl_qwen3_omni_seed_tts_npu.yaml"
+    }
+  },
+  "hardware_override": {
+    "expected": {
+      "platform": "cuda",
+      "resource": "H100",
+      "num_cards": 2
+    },
+    "value": {
+      "platform": "npu",
+      "resource": "A3",
+      "num_cards": 2
+    },
+    "reason": "Issue 192 runs this Seed-TTS C64 workload on 910C with the same two-card stage split. A3 is the in-repo NPU resource name."
+  },
+  "benchmark_overrides": {
+    "name": {
+      "expected": "async-prefix-seed-tts-c64",
+      "value": "seed-tts-c64-npu-two-card-candidate",
+      "reason": "The NPU candidate disables radix cache and does not use the H100 code2wav replica pair."
+    },
+    "omni_isolate_prefix_cache": {
+      "expected": true,
+      "value": false,
+      "reason": "The audited SGLang-Omni chat path does not propagate cache_salt; this candidate disables radix cache."
+    }
+  },
+  "extra_body_additions": {
+    "audio": {
+      "format": "wav"
+    }
+  },
+  "source_deploy": {
+    "file": "vllm_omni/deploy/qwen3_omni_moe.yaml",
+    "profile": "qwen3-omni-speech-npu",
+    "expected": {
+      "model_runner": "v2",
+      "async_chunk": true,
+      "stage_devices": [
+        "0",
+        "1",
+        "1"
+      ],
+      "stage_replicas": [
+        1,
+        1,
+        1
+      ],
+      "stage_tp": [
+        1,
+        1,
+        1
+      ],
+      "prefix_cache": [
+        true,
+        false,
+        false
+      ],
+      "codec_windows": [
+        4,
+        25,
+        25
+      ]
+    }
+  },
+  "result_metadata": {
+    "benchmark_suite": "qwen3-omni-datasets",
+    "configuration": "sglang-npu-two-card-no-prefix-candidate",
+    "comparison_status": "candidate",
+    "comparison_gaps": [
+      "Issue 192 uses one card for stage 0 and one card for stages 1 and 2. The NPU vLLM overlay that puts Thinker TP2 on devices 0,1 is not this scenario.",
+      "sgl_qwen3_omni_seed_tts_npu_replica2.yaml is a different three-device replica candidate and is not selected.",
+      "SGLang chat does not propagate cache_salt, so radix cache is disabled unlike the vLLM async-prefix baseline.",
+      "One code2wav replica matches the CUDA source. The H100 SGLang candidate's two replicas are not reused.",
+      "Inter-chunk latency is not measured by this benchmark. Device execution is not validated."
+    ],
+    "thinker_prefix_caching": false,
+    "prefix_cache_isolation": false,
+    "stage2_replicas": 1,
+    "inference_devices": 2,
+    "speaker_source": "model_default"
+  }
+}

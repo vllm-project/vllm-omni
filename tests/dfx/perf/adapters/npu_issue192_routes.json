@@ -1,0 +1,214 @@
+{
+  "routes": {
+    "minicpm-seed-tts-c64": "tests/dfx/perf/adapters/minicpmo_seed_tts_npu.json",
+    "qwen3-omni-seed-tts-c64": "tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json",
+    "qwen3-tts-base-2card-c64": "tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json",
+    "hunyuan-image-ar-dit-custom": "tests/dfx/perf/adapters/hunyuan_image3_ar_dit_npu.json",
+    "hunyuan-image-dit-random": "tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_npu.json",
+    "h3-image-1card-random-c1": "tests/dfx/perf/adapters/h3_image_npu_1card_random_c1.json",
+    "h3-image-1card-random-mm-c1": "tests/dfx/perf/adapters/h3_image_npu_1card_edit_c1.json",
+    "h3-image-4card-random-c1": "tests/dfx/perf/adapters/h3_image_npu_4card_random_c1.json",
+    "h3-image-4card-random-mm-c1": "tests/dfx/perf/adapters/h3_image_npu_4card_edit_c1.json"
+  },
+  "skipped": [
+    {
+      "id": "minicpm-duplex-c1",
+      "model": "minicpm",
+      "deploy": "1GPU 3stage, stage2 -> 2 replicas",
+      "dataset": "duplexEval",
+      "traffic": "chunk + prefix, concurrency 1",
+      "searched": [
+        "tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json",
+        "tests/dfx/perf/tests/test_minicpmo_4_5_omniinteract.json"
+      ],
+      "reason": "The only MiniCPM duplexEval case is omni-duplex-eval at concurrency 8 and 120 prompts. OmniInteract is a different dataset, also concurrency 8. Neither is concurrency 1."
+    },
+    {
+      "id": "qwen3-omni-duplex-c1",
+      "model": "qwen3-omni",
+      "deploy": "3stage (stage 0 on 1 card, stages 1 and 2 on 1 card)",
+      "dataset": "duplexEval",
+      "traffic": "chunk + prefix, concurrency 1",
+      "searched": [
+        "tests/dfx/perf/tests/test_qwen3_omni_duplex_omni_duplex_eval.json",
+        "tests/dfx/perf/tests/test_qwen3_omni_duplex_omniinteract.json"
+      ],
+      "reason": "CUDA and NPU Qwen3-Omni duplexEval cases are both concurrency 8 with 120 prompts. OmniInteract is concurrency 8. No concurrency 1 duplex workload exists."
+    },
+    {
+      "id": "qwen3-tts-base-1card-c1",
+      "model": "qwen3-tts-base",
+      "deploy": "1 card, 2 stages",
+      "dataset": "seed-tts",
+      "traffic": "concurrency 1",
+      "searched": [
+        "tests/dfx/perf/tests/test_tts.json",
+        "tests/dfx/perf/tests/test_qwen3_tts_sglang.json"
+      ],
+      "reason": "test_qwen3_tts_base puts stage 1 on device 1 and is marked num_cards 2 for every workload, including the concurrency 1 latency row. The existing SGLang JSON is also 2 cards. There is no 1-card 2-stage source."
+    },
+    {
+      "id": "qwen-image-21-turbo-random-c1",
+      "model": "qwen-image 2.1-turbo",
+      "deploy": "single card, default weights, 1024x1024, 8 steps",
+      "dataset": "random",
+      "traffic": "concurrency 1",
+      "searched": [
+        "tests/dfx/perf/tests/test_qwen_image_21_vllm_omni.json",
+        "tests/dfx/perf/tests/test_qwen_image_21_sglang.json"
+      ],
+      "reason": "In-repo Qwen-Image-2.1 cases are 512x512 at 20 steps or 1536x1536 at 35 steps. None are 1024x1024 at 8 steps. The model id is Qwen/Qwen-Image-2.1, not a separate turbo checkpoint."
+    },
+    {
+      "id": "qwen-image-21-turbo-random-c8",
+      "model": "qwen-image 2.1-turbo",
+      "deploy": "single card, default weights, 1024x1024, 8 steps",
+      "dataset": "random",
+      "traffic": "concurrency 8",
+      "searched": [
+        "tests/dfx/perf/tests/test_qwen_image_21_vllm_omni.json"
+      ],
+      "reason": "The only concurrency sweep that includes 8 is 512x512 at 20 steps. It does not match 1024x1024 and 8 steps."
+    },
+    {
+      "id": "qwen-image-21-turbo-random-mm-c1",
+      "model": "qwen-image 2.1-turbo",
+      "deploy": "single card, default weights, 1024x1024, 8 steps",
+      "dataset": "random-mm",
+      "traffic": "concurrency 1",
+      "searched": [
+        "tests/dfx/perf/tests/test_qwen_image_21_vllm_omni.json",
+        "tests/dfx/perf/tests/test_qwen_image_edit_2511_vllm_omni.json",
+        "tests/dfx/perf/tests/test_qwen_image_layered_vllm_omni.json"
+      ],
+      "reason": "Qwen-Image-2.1 has no random-mm workload. Edit-2511 and Layered are different models, and their sizes are 512, 640, 1024, or 1536 at 20 or 35 steps, not 1024 at 8 steps."
+    },
+    {
+      "id": "qwen-image-21-turbo-random-mm-c8",
+      "model": "qwen-image 2.1-turbo",
+      "deploy": "single card, default weights, 1024x1024, 8 steps",
+      "dataset": "random-mm",
+      "traffic": "concurrency 8",
+      "searched": [
+        "tests/dfx/perf/tests/test_qwen_image_21_vllm_omni.json",
+        "tests/dfx/perf/tests/test_qwen_image_edit_2511_vllm_omni.json"
+      ],
+      "reason": "No Qwen-Image random-mm concurrency 8 case exists, and no 1024x1024 8-step case exists."
+    },
+    {
+      "id": "minimax-h3-t2va-c1",
+      "model": "minimax h3",
+      "deploy": "T2VA, 4 cards, default weights, --model-variant fl2va, USP4, 1344x768, 50 steps, 5s",
+      "dataset": "custom: At night, while their owner sleeps in a bedroom, three cats march in loudly playing tiny brass instruments, then abruptly file out",
+      "traffic": "concurrency 1, warmup 1, measure 3",
+      "searched": [
+        "tests/dfx/perf/tests/test_minimax_h3_vllm_omni.json",
+        "tests/dfx/perf/tests/test_minimax_h3_sglang.json"
+      ],
+      "reason": "FL2VA cases use dataset random, 8 denoise steps, 209 frames, and duration 8.7s. The custom sentence and the 50-step 5-second setting are not in those files. This row is not H3-image."
+    },
+    {
+      "id": "wan22-ti2v-5b-1npu-c1",
+      "model": "Wan2.2 TI2V-5B",
+      "deploy": "1 NPU, merged pipeline, VAE tiling",
+      "dataset": "VBench, output 1280x720, 81 frames, 16 FPS, 50 steps",
+      "traffic": "concurrency 1",
+      "searched": [
+        "tests/dfx/perf/tests/test_wan22_i2v_vllm_omni.json",
+        "vllm_omni/deploy/wan2_2_ti2v.yaml"
+      ],
+      "reason": "The perf JSON is Wan2.2-I2V-A14B, random-mm, 4 steps, and concurrency 1 only. Resolutions are 832x480/81 or 1280x720/121. The TI2V deploy YAML has no dataset or concurrency workload."
+    },
+    {
+      "id": "wan22-ti2v-5b-1npu-c4",
+      "model": "Wan2.2 TI2V-5B",
+      "deploy": "1 NPU, merged pipeline, VAE tiling",
+      "dataset": "VBench, output 1280x720, 81 frames, 16 FPS, 50 steps",
+      "traffic": "concurrency 4",
+      "searched": [
+        "tests/dfx/perf/tests/test_wan22_i2v_vllm_omni.json"
+      ],
+      "reason": "No Wan2.2 perf workload uses concurrency 4, VBench, 81 frames at 1280x720, or 50 steps."
+    },
+    {
+      "id": "wan22-ti2v-5b-2npu-c1",
+      "model": "Wan2.2 TI2V-5B",
+      "deploy": "2 NPU, encoder on device 0, DiT+VAE on device 1, VAE tiling",
+      "dataset": "VBench, output 1280x720, 81 frames, 16 FPS, 50 steps",
+      "traffic": "concurrency 1",
+      "searched": [
+        "tests/dfx/perf/tests/test_wan22_i2v_vllm_omni.json"
+      ],
+      "reason": "The 2-card Wan case is I2V-A14B USP, not TI2V-5B, and its 1280x720 workload is 121 frames at 4 steps."
+    },
+    {
+      "id": "wan22-ti2v-5b-2npu-c4",
+      "model": "Wan2.2 TI2V-5B",
+      "deploy": "2 NPU, encoder on device 0, DiT+VAE on device 1, VAE tiling",
+      "dataset": "VBench, output 1280x720, 81 frames, 16 FPS, 50 steps",
+      "traffic": "concurrency 4",
+      "searched": [
+        "tests/dfx/perf/tests/test_wan22_i2v_vllm_omni.json"
+      ],
+      "reason": "No 2-card Wan workload combines TI2V-5B, VBench, 50 steps, and concurrency 4."
+    },
+    {
+      "id": "h3-image-1card-random-c16",
+      "model": "H3-image",
+      "deploy": "1 card (2 dies), DiT TP1 Ulysses SP2, text encoder TP2, DiT layer offload + AllGather",
+      "dataset": "random, text-to-image, 2048x2048, 6 steps",
+      "traffic": "concurrency 16",
+      "searched": [
+        "tests/dfx/perf/tests/test_minimax_h3_image_vllm_omni.json"
+      ],
+      "reason": "test_minimax_h3_image_a3_1card_sp2_dlo has this deploy and random 2048x2048 at 6 steps, but only concurrency 1. No C16 workload exists for H3-image."
+    },
+    {
+      "id": "h3-image-1card-random-mm-c16",
+      "model": "H3-image",
+      "deploy": "1 card (2 dies), DiT TP1 Ulysses SP2, text encoder TP2, DiT layer offload + AllGather",
+      "dataset": "random-mm, one 1024x1024 reference, output 2048x2048, 6 steps",
+      "traffic": "concurrency 16",
+      "searched": [
+        "tests/dfx/perf/tests/test_minimax_h3_image_vllm_omni.json"
+      ],
+      "reason": "The matching edit workload is concurrency 1 only."
+    },
+    {
+      "id": "h3-image-4card-random-c16",
+      "model": "H3-image",
+      "deploy": "4 cards (8 dies), DiT TP8 SP1, text encoder TP8, weights resident",
+      "dataset": "random, text-to-image, 2048x2048, 6 steps",
+      "traffic": "concurrency 16",
+      "searched": [
+        "tests/dfx/perf/tests/test_minimax_h3_image_vllm_omni.json"
+      ],
+      "reason": "test_minimax_h3_image_a3_4card_tp8 matches the resident TP8 deploy at concurrency 1 only."
+    },
+    {
+      "id": "h3-image-4card-random-mm-c16",
+      "model": "H3-image",
+      "deploy": "4 cards (8 dies), DiT TP8 SP1, text encoder TP8, weights resident",
+      "dataset": "random-mm, one 1024x1024 reference, output 2048x2048, 6 steps",
+      "traffic": "concurrency 16",
+      "searched": [
+        "tests/dfx/perf/tests/test_minimax_h3_image_vllm_omni.json"
+      ],
+      "reason": "The TP8 edit workload is concurrency 1 only."
+    },
+    {
+      "id": "lingbot-world-8card-c1",
+      "model": "lingbot world",
+      "deploy": "8 cards, default weights, USP 8, 480x832",
+      "dataset": "test_lingbot_world_realtime.json",
+      "traffic": "concurrency 1",
+      "searched": [
+        "tests/dfx/perf/tests/test_lingbot_world_realtime.json",
+        "tests/e2e/accuracy/lingbot_world/configs/npu.json",
+        "tests/e2e/accuracy/lingbot_world/configs/npu_usp4_offload.yaml",
+        "tests/e2e/accuracy/lingbot_world/README.md"
+      ],
+      "reason": "The named JSON has concurrency 1 and 832x480, but CUDA is 2-card USP2 on H100 and NPU is 4-card USP4 on A2. Repo docs do not contain an 8-card USP8 910C deploy. USP4 is not treated as USP8."
+    }
+  ]
+}

@@ -1,0 +1,101 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_minicpmo_4_5.json",
+    "test_name": "test_minicpmo_4_5_async_prefix",
+    "benchmark_match": {
+      "dataset_name": "seed-tts",
+      "max_concurrency": [
+        64
+      ]
+    },
+    "model": "openbmb/MiniCPM-o-4_5",
+    "hardware": {
+      "resource": "H100",
+      "num_cards": 2
+    },
+    "backend": "openai-chat-omni",
+    "endpoint": "/v1/chat/completions"
+  },
+  "test_name": "test_sglang_minicpmo_seed_tts_npu_c64",
+  "server_type": "sglang-omni",
+  "server_params": {
+    "serve_args": {
+      "config": "tests/dfx/perf/deploy/sgl_minicpmo_seed_tts_npu_c64.yaml"
+    },
+    "env": {
+      "SGLANG_OMNI_STARTUP_TIMEOUT": "1800",
+      "SGLANG_OMNI_WARMUP_TIMEOUT": "1800"
+    }
+  },
+  "hardware_override": {
+    "expected": {
+      "platform": "cuda",
+      "resource": "H100",
+      "num_cards": 2
+    },
+    "value": {
+      "platform": "npu",
+      "resource": "A3",
+      "num_cards": 2
+    },
+    "reason": "Issue 192 runs this Seed-TTS C64 workload on 910C. A3 is the in-repo NPU resource name. Card count stays 2."
+  },
+  "source_deploy": {
+    "file": "vllm_omni/deploy/minicpmo_4_5_turn.yaml",
+    "profile": "minicpm-o-speech-npu",
+    "expected": {
+      "update": {
+        "async_chunk": true,
+        "session_mode": "turn",
+        "stages": {
+          "0": {
+            "enable_prefix_caching": true,
+            "max_num_seqs": 64
+          },
+          "1": {
+            "max_num_seqs": 64
+          },
+          "2": {
+            "max_num_seqs": 64
+          }
+        },
+        "platforms.cuda.stages.0.enable_prefix_caching": true,
+        "platforms.cuda.stages.2.max_num_seqs": 64
+      },
+      "delete": {
+        "stages": {
+          "0": [
+            "speculative_config"
+          ]
+        },
+        "platforms.cuda.stages.0.speculative_config": null
+      }
+    }
+  },
+  "benchmark_additions": {
+    "seed_tts_revision": {
+      "value": "8f5e1aa2a35d42f42e940074c1983358b9491f89",
+      "reason": "Pin the dataset revision observed in the vLLM-Omni build 21408 loader log."
+    },
+    "seed_tts_chat_ref_audio_field": {
+      "value": "audio.ref_audio",
+      "reason": "SGLang-Omni's chat API reads per-utterance reference audio from the audio object."
+    }
+  },
+  "result_metadata": {
+    "benchmark_suite": "minicpmo-seed-tts",
+    "configuration": "sglang-npu-two-card-code2wav-card1",
+    "comparison_status": "candidate",
+    "comparison_gaps": [
+      "Issue 192 places stages 0 and 1 on card 0 and stage 2 on card 1. This is not the H100 two-replica Code2Wav layout.",
+      "The inherited workload stays P1088 / C64 / warmup 0 with async chunk and Thinker prefix caching.",
+      "Thinker radix cache stays requested. SGLang speculative decoding stays disabled; the CUDA Talker uses ngram speculation.",
+      "WER and SIM gates are inherited. No scorer device is reserved because card 1 hosts Code2Wav.",
+      "Talker max_running_requests is 64. The smoke YAML's limit of 32 is a different run.",
+      "Physical 910C card/die mapping and audio quality are not validated by this config."
+    ],
+    "speaker_source": "dataset_reference_audio",
+    "inference_devices": 2,
+    "stage2_replicas": 1
+  }
+}

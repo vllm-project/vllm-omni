@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+# Issue 192 NPU Qwen3-Omni: stage 0 on card 0, stages 1 and 2 on card 1.
+# One code2wav, matching the CUDA async-prefix source. The TP2 replica2
+# candidate in sgl_qwen3_omni_seed_tts_npu_replica2.yaml is a different topology.
+# Radix cache stays off because the audited chat path does not propagate cache_salt.
+config_cls: Qwen3OmniSpeechPipelineConfig
+model_path: Qwen/Qwen3-Omni-30B-A3B-Instruct
+stages:
+  image_encoder:
+    gpu: 0
+    gpu_memory_fraction: 0.02
+  audio_encoder:
+    gpu: 0
+    gpu_memory_fraction: 0.02
+  thinker:
+    gpu: 0
+    gpu_memory_fraction: 0.90
+    engine:
+      attention_backend: ascend
+      sampling_backend: pytorch
+      enable_torch_compile: false
+      disable_radix_cache: true
+  talker_ar:
+    gpu: 1
+    gpu_memory_fraction: 0.60
+    engine:
+      attention_backend: ascend
+      sampling_backend: pytorch
+      enable_torch_compile: false
+      disable_radix_cache: true
+      max_running_requests: 64
+    factory:
+      codec_coalesce_first_frames: 4
+      codec_coalesce_early_frames: 0
+      codec_coalesce_frames: 25
+  code2wav:
+    gpu: 1
+    gpu_memory_fraction: 0.30
+    factory:
+      initial_codec_chunk_frames: 4
+      stream_chunk_size: 25
+      left_context_size: 25

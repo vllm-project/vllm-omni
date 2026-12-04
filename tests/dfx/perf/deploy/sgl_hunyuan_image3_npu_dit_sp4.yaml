@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# Issue 192 NPU HunyuanImage Distil DiT TP1/SP4. Quantization is omitted.
+# VAE patch and tiling flag names are carried from the vLLM source and are
+# not a claim that the SGLang CLI accepts them.
+model_path: tencent/HunyuanImage-3.0-Instruct-Distil
+serve_args:
+  backend: sglang
+  num-gpus: 4
+  tp-size: 1
+  ulysses-degree: 4
+  ring-degree: 1
+  vae-patch-parallel-size: 4
+  vae-use-tiling: true
+  warmup-mode: "off"

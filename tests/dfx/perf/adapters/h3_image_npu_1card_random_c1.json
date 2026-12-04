@@ -1,0 +1,72 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_minimax_h3_image_vllm_omni.json",
+    "test_name": "test_minimax_h3_image_a3_1card_sp2_dlo",
+    "benchmark_name": "t2i_2048x2048_steps6",
+    "model": "MiniMaxAI/MiniMax-H3-Image",
+    "hardware": {
+      "platform": "npu",
+      "resource": "A3",
+      "num_cards": 2
+    },
+    "backend": null,
+    "endpoint": "/v1/images/generations"
+  },
+  "test_name": "test_sglang_h3_image_npu_1card_random_c1",
+  "server_type": "sglang-diffusion",
+  "server_params": {
+    "serve_args": {
+      "config": "tests/dfx/perf/deploy/sgl_h3_image_npu_1card_sp2.yaml"
+    }
+  },
+  "source_deploy": {
+    "profile": "h3-image-npu",
+    "expected": {
+      "serve_args": {
+        "num-gpus": 2,
+        "enforce-eager": true,
+        "usp": 2,
+        "text-encoder-tp-size": 2,
+        "diffusion-offload-config": {
+          "mode": "layer",
+          "components": [
+            "dit"
+          ],
+          "layer_options": {
+            "dit": {
+              "weight_transfer": "allgather"
+            }
+          }
+        }
+      }
+    },
+    "target_serve_args": {
+      "backend": "sglang",
+      "num-gpus": 2,
+      "tp-size": 1,
+      "ulysses-degree": 2,
+      "text-encoder-tp-size": 2,
+      "enforce-eager": true,
+      "diffusion-offload-config": {
+        "mode": "layer",
+        "components": [
+          "dit"
+        ],
+        "layer_options": {
+          "dit": {
+            "weight_transfer": "allgather"
+          }
+        }
+      },
+      "warmup-mode": "off"
+    }
+  },
+  "result_metadata": {
+    "comparison_status": "candidate",
+    "comparison_gaps": [
+      "Source concurrency is 1 with 10 prompts and 2 warmups at 2048x2048 and 6 steps. C16 is not in this case and is not selected.",
+      "hardware_marks.num_cards is 2 because the in-repo A3 case counts two dies on one physical card. The 2-card SP4 case is a different row and is not selected.",
+      "vLLM usp 2 is expressed as SGLang ulysses-degree 2 with tp-size 1. The DiT layer offload and AllGather transfer are copied. Those SGLang flag names are not device-validated."
+    ]
+  }
+}

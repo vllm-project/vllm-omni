@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+# Issue 192 H3-image, one 910C card counted as two A3 dies. DiT TP1, Ulysses
+# SP2, text-encoder TP2, DiT layer offload with AllGather. C16 is not this file.
+model_path: MiniMaxAI/MiniMax-H3-Image
+serve_args:
+  backend: sglang
+  num-gpus: 2
+  tp-size: 1
+  ulysses-degree: 2
+  text-encoder-tp-size: 2
+  enforce-eager: true
+  diffusion-offload-config:
+    mode: layer
+    components: ["dit"]
+    layer_options:
+      dit:
+        weight_transfer: allgather
+  warmup-mode: "off"
