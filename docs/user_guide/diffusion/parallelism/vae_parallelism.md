@@ -134,6 +134,10 @@ Enable with `--enable-vae-temporal-scheduling`, or
 `enable_vae_temporal_scheduling=True` in Python / diffusion stage engine arguments.
 The default is **off**: native per-clip decoding runs without the planner,
 extra device memory queries, or planning collectives. Omit the flag to roll back.
+Temporal scheduling is eligible only when native stacked tile decoding is
+disabled (`--no-vae-stack-tiles`). With the default `vae_stack_tiles=True`,
+native decode keeps its bounded stacked batches and no window is selected;
+enabling the temporal flag alone does not change that path.
 The previous candidate-only `--vae-temporal-window-size` option is removed;
 it was not present in the checked published releases through v0.32.0rc1.
 Window size is now an internal, per-request decision.
@@ -142,7 +146,7 @@ Window size is now an internal, per-request decision.
 vllm serve "$MODEL" --omni --trust-remote-code --task-type fl2va \
   --num-gpus 4 --usp 4 --ring 1 --text-encoder-tp-size 4 \
   --vae-parallel-mode tile --vae-use-tiling --vae-patch-parallel-size 4 \
-  --enable-vae-temporal-scheduling
+  --no-vae-stack-tiles --enable-vae-temporal-scheduling
 ```
 
 Keep the deployment's precision, attention, and offload options unchanged.
@@ -150,13 +154,17 @@ The scheduler uses the actual video tile process group, including non-power-of-t
 sizes. It does not create workers or relax existing model parallelism constraints.
 Only NPU full-video streaming uint8 decode is optimized. Other backends keep the
 native path and log `unsupported_backend` when explicitly enabled. Incremental
-output, audio decode, Encoder/DiT, and offload are unchanged.
+output, audio decode, Encoder/DiT, and offload are unchanged. Support covers the
+diffusion stage served by `MiniMaxH3Pipeline`; the decoder-only stage of a
+disaggregated deployment (`MiniMaxH3DecoderPipeline`, `vae_decode`) keeps native
+decode and does not enable temporal scheduling.
 
 The scheduler groups context-complete tiles across temporal clips, preserving
 original batch size, precision, temporal context and spatial/temporal stitch
 order. Equal-shaped tasks share a collective; a bucket smaller than the group
-runs replicated to avoid empty-rank gathers. Stacked tiling and unsupported
-checkpoint contracts retain the native path.
+runs replicated to avoid empty-rank gathers. Native stacked tiling (the default
+`vae_stack_tiles=True`) and unsupported checkpoint contracts retain the native
+path; the planner is not installed for them.
 
 Window selection considers W=1 through min(16, clip count), including short
 tails. If the fixed2GiB cap already selects W1, the native path skips the

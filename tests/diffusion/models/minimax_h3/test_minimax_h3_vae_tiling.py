@@ -5,6 +5,8 @@
 
 import sys
 import types
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -326,3 +328,37 @@ def test_opt_in_preserves_real_group_for_request_local_planning(enabled):
         assert seen["sp_size"] == (1 if not enabled and h == w == 16 else 4)
         assert state == original_state
         assert vae.model.parallel_tiling is True
+
+
+def test_native_stacked_decode_active_matches_the_stacked_path():
+    """Eligibility must follow the same conditions as ``_stacked_decode_tiles``."""
+    vae = object.__new__(MiniMaxH3VideoVAE)
+    vae.model = SimpleNamespace(stack_tiling=False)
+    vae.stack_decode_tiles = True
+    assert vae._native_stacked_decode_active() is True
+
+    vae.stack_decode_tiles = False
+    assert vae._native_stacked_decode_active() is False
+
+    vae.stack_decode_tiles = True
+    del vae.model.stack_tiling
+    assert vae._native_stacked_decode_active() is False
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_temporal_flag_off_keeps_native_tiling_context(enabled):
+    """Scheduling-off is the native-decode control; enabling it installs hooks."""
+    vae, _, _ = _dispatch_vae(4)
+    vae.enable_temporal_scheduling = enabled
+    vae._temporal_scheduling_available = True
+    vae.stack_decode_tiles = True
+    contexts = []
+
+    def context(latent):
+        contexts.append(latent)
+        return nullcontext()
+
+    vae._decode_tiling_context = context
+    MiniMaxH3VideoVAE.decode_latent(vae, _latent(48, 84))
+
+    assert (len(contexts) == 1) is (not enabled)

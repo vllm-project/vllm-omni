@@ -385,6 +385,86 @@ def test_planner_uses_group_minimum_budget_and_real_tile_shapes(monkeypatch, bud
     assert (windows[0] > 1) is (budget > 0)
 
 
+def test_default_native_stacking_declines_w2_without_device_access(monkeypatch):
+    """The default ``vae_stack_tiles`` path keeps native stacked decode."""
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.minimax_h3 import vae_window
+    from vllm_omni.diffusion.models.minimax_h3.vae_window import select_temporal_window
+
+    model = _TileModel(False)
+    model.tokens_chunk_size, model.token_overlap, model.vae_ratio_t = 2, 1, 1
+    model.use_vit_decoder = True
+    monkeypatch.setattr(
+        torch, "get_device_module", lambda *args: pytest.fail("native stacking must not query memory")
+    )
+    monkeypatch.setattr(
+        vae_window.dist, "get_backend", lambda *args: pytest.fail("native stacking must not touch dist")
+    )
+    monkeypatch.setattr(
+        vae_window.dist, "all_reduce", lambda *args, **kwargs: pytest.fail("native stacking must not reduce")
+    )
+
+    # This shape selects a W>=2 plan when stack_tiles=False (next test).
+    assert (
+        select_temporal_window(
+            model,
+            torch.zeros(2, 3, 17, 6, 8),
+            None,
+            None,
+            8,
+            rank=0,
+            world_size=8,
+            process_group=SimpleNamespace(),
+            stack_tiles=True,
+        )
+        == 1
+    )
+
+
+def test_explicit_stack_off_still_selects_w2(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.minimax_h3 import vae_window
+    from vllm_omni.diffusion.models.minimax_h3.vae_window import select_temporal_window
+
+    model = _TileModel(False)
+    model.tokens_chunk_size, model.token_overlap, model.vae_ratio_t = 2, 1, 1
+    model.use_vit_decoder = True
+    monkeypatch.setattr(
+        torch, "get_device_module", lambda device: SimpleNamespace(mem_get_info=lambda d: (2**40, 2**41))
+    )
+    monkeypatch.setattr(vae_window.dist, "get_backend", lambda group: "gloo")
+    monkeypatch.setattr(vae_window.dist, "all_reduce", lambda value, **kwargs: None)
+
+    assert (
+        select_temporal_window(
+            model,
+            torch.zeros(2, 3, 17, 6, 8),
+            None,
+            None,
+            8,
+            rank=0,
+            world_size=8,
+            process_group=object(),
+            stack_tiles=False,
+        )
+        > 1
+    )
+
+
+def test_native_stacking_reason_is_explicit():
+    from types import SimpleNamespace
+
+    model = _TileModel(False)
+    model.use_vit_decoder = True
+    model.processor = SimpleNamespace(transform_rev=SimpleNamespace(mean=[0, 0, 0], std=[1, 1, 1]))
+    model._decode_temporal_streaming = lambda *args: None
+
+    assert temporal_scheduling_unavailable_reason(model, stack_tiles=True) == "native_stacked_batch_contract"
+    assert temporal_scheduling_unavailable_reason(model, stack_tiles=False) is None
+
+
 @pytest.mark.parametrize(
     "attribute,value", [("stack_tiling", True), ("parallel_tiling", False), ("use_vit_decoder", False)]
 )

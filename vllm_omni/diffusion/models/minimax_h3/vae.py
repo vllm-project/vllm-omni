@@ -502,7 +502,10 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if enable_temporal_scheduling and device.type == "npu" and not encode_only:
             from .vae_window import temporal_scheduling_unavailable_reason
 
-            reason = temporal_scheduling_unavailable_reason(self.model)
+            reason = temporal_scheduling_unavailable_reason(
+                self.model,
+                stack_tiles=self._native_stacked_decode_active(),
+            )
             if reason is None:
                 self._temporal_scheduling_available = True
                 window_decode = self._decode_temporal_window
@@ -1290,7 +1293,12 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             rank=state["sp_rank"],
             world_size=state["sp_size"],
             process_group=state["sp_process_group"],
+            stack_tiles=self._native_stacked_decode_active(),
         )
+
+    def _native_stacked_decode_active(self) -> bool:
+        """Whether native decode would batch this rank's tiles."""
+        return bool(self.stack_decode_tiles) and hasattr(self.model, "stack_tiling")
 
     def _decode_temporal_window(
         self,

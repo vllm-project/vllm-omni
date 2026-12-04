@@ -44,8 +44,20 @@ class TiledVideoDecoder(Protocol):
     def _all_gather_tiled_results(self, tasks: list[torch.Tensor], count: int) -> list[torch.Tensor]: ...
 
 
-def temporal_scheduling_unavailable_reason(model: object) -> str | None:
-    """Unsupported checkpoints keep their original decode implementation."""
+def temporal_scheduling_unavailable_reason(
+    model: object,
+    *,
+    stack_tiles: bool = False,
+) -> str | None:
+    """Unsupported checkpoints keep their original decode implementation.
+
+    ``stack_tiles`` is the effective native stacking decision (the wrapper's
+    ``stack_decode_tiles`` plus the checkpoint capability). Native stacked
+    decode retains its bounded tile batches, so window scheduling must not
+    replace it.
+    """
+    if stack_tiles:
+        return "native_stacked_batch_contract"
     methods = ("split_tiles", "_run_tile_tasks", "_all_gather_tiled_results", "decode", "blend")
     missing = [name for name in methods if not callable(getattr(model, name, None))]
     if missing:
@@ -96,13 +108,16 @@ def select_temporal_window(
     rank: int,
     world_size: int,
     process_group: dist.ProcessGroup | None,
+    stack_tiles: bool = False,
 ) -> int:
     """Choose from task geometry and safe storage; never execute a trial decode."""
     _validate_decode_state(model, rank, world_size)
     if z.ndim != 5 or type(num_chunks) is not int or num_chunks < 1:
         raise ValueError("VAE scheduling requires a 5D latent and positive temporal clip count")
     reason = None
-    if not model.decoder_tiling or not model.parallel_tiling or world_size == 1:
+    if stack_tiles:
+        reason = "native_stacked_batch_contract"
+    elif not model.decoder_tiling or not model.parallel_tiling or world_size == 1:
         reason = "tiling_disabled_or_single_rank"
     elif model.stack_tiling:
         reason = "native_stacked_batch_contract"
