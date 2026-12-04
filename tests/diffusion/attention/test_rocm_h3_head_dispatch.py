@@ -10,7 +10,10 @@ from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNAttentionImpl
 from vllm_omni.diffusion.attention.parallel.ulysses import UlyssesParallelAttention
 from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.models.minimax_h3 import head_overlap
+from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as h3
+from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3Attention
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import _allow_rocm_head_overlap
+from vllm_omni.diffusion.models.taomate_h3.attention import TaoMateH3StreamingAttention
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model, pytest.mark.diffusion]
 
@@ -49,6 +52,25 @@ def test_overlap_respects_explicit_transport_and_chunking(monkeypatch, backend, 
     monkeypatch.setattr(torch.version, "hip", "rocm")
     parallel = DiffusionParallelConfig(ulysses_degree=4, ulysses_a2a_backend=backend, ulysses_overlap_chunks=chunks)
     assert _allow_rocm_head_overlap(_config(parallel)) is expected
+
+
+@pytest.mark.parametrize("attention_cls", [MiniMaxH3Attention, TaoMateH3StreamingAttention])
+def test_constructor_excludes_streaming_attention_from_automatic_overlap(monkeypatch, attention_cls):
+    class SelectionComplete(Exception):
+        pass
+
+    def stop_before_weights(**kwargs):
+        raise SelectionComplete
+
+    monkeypatch.setattr(torch.version, "hip", "rocm")
+    monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(h3.MiniMaxH3DiTModel, "_validate_tp_config", staticmethod(stop_before_weights))
+    config = _config(DiffusionParallelConfig(ulysses_degree=4, data_parallel_size=1))
+    config.tf_model_config = {}
+    model = object.__new__(h3.MiniMaxH3DiTModel)
+    with pytest.raises(SelectionComplete):
+        h3.MiniMaxH3DiTModel.__init__(model, config, attention_cls=attention_cls)
+    assert model._rocm_head_overlap is (attention_cls is MiniMaxH3Attention)
 
 
 @pytest.fixture

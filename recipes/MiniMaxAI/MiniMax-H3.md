@@ -704,7 +704,8 @@ Automatic selection requires eager BF16 AITER FlashAttention, strict SP4/Ring1
 and a single packed request with 37,760 rows in one of the nine validated
 partitions. All ranks must agree on the partition and have both the supported
 gfx950 AITER kernel and native HIP transport. Single-GPU runs, other layouts,
-reference-KV modes and graph capture use the existing attention path. To turn
+reference-KV modes, TaoMate streaming attention and graph capture use the existing
+attention path. To turn
 overlap off explicitly, pass `--additional-config '{"rocm_h3_head_overlap":false}'`.
 
 ### Validated ROCm evidence

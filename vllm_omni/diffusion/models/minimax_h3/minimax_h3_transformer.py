@@ -955,7 +955,7 @@ class MiniMaxH3DiTModel(nn.Module):
             max_bytes=256 * 1024**2 if enabled else 0, offload_weights=offload_adaln
         )
         self.od_config = od_config
-        self._rocm_head_overlap = _allow_rocm_head_overlap(od_config)
+        self._rocm_head_overlap = _allow_rocm_head_overlap(od_config) and attention_cls is MiniMaxH3Attention
         if reference_isolation_enabled(od_config) or getattr(od_config, "kv_offload_config", None) is not None:
             from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache_dit import MiniMaxH3CachedAdapter
 
