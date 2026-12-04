@@ -1288,3 +1288,135 @@ async def test_delayed_fast_audio_preserves_response_completion_and_prior_speech
         state = h.runner.plugin.data_plane._requests[h.stage0_request_id()]
         assert state.audio_frames == state.text_frames
         assert state.pending_speech_end_frames == []
+
+
+async def deliver_injected_frame(h: Harness, *, more_queued: bool):
+    """A Stage-0 frame that consumed one forced tool-result token.
+
+    The thinker publishes the forced token on the function channel, the
+    generation it took ownership of, and the fast-path flag while more result
+    tokens remain queued after this frame.
+    """
+    metadata: dict[str, object] = {
+        "nvc_function_token": [42],
+        "nvc_function_response_consumed_generation": generation(h),
+    }
+    if more_queued:
+        metadata["nvc_function_fast_path"] = [1]
+    return await deliver(h, **metadata)
+
+
+@pytest.mark.asyncio
+async def test_an_admitted_result_is_injected_back_to_back(harness, monkeypatch):
+    h = harness
+    paced: list[dict[str, object]] = []
+    real = runner_module.compute_silence_continuation_deadline
+
+    def spy(**kwargs):
+        paced.append(kwargs)
+        return real(**kwargs)
+
+    monkeypatch.setattr(runner_module, "compute_silence_continuation_deadline", spy)
+    call_id = await prepare(h)
+    events = await answer(h, call_id)
+    assert error_codes(events) == []
+    submissions = len(h.port.submissions)
+
+    paced.clear()
+    events = await deliver_injected_frame(h, more_queued=True)
+    assert error_codes(events) == []
+    assert paced == []
+    assert len(h.port.submissions) == submissions + 1
+    assert submitted_payloads(h)[-1]["fast_path"] is True
+    assert h.runner.run.fast_path_active is True
+    assert batches(h) == []
+
+    events = await h.run(append_audio(samples=1280))
+    assert error_codes(events) == []
+    assert len(h.port.submissions) == submissions + 1
+    assert h.runner.run.fast_path_dropped_frames == 1
+
+    events = await deliver_injected_frame(h, more_queued=True)
+    assert error_codes(events) == []
+    assert len(h.port.submissions) == submissions + 2
+    assert submitted_payloads(h)[-1]["fast_path"] is True
+
+    await deliver_injected_frame(h, more_queued=False)
+    assert h.runner.run.fast_path_active is False
+    before = len(h.port.submissions)
+    client_frame = append_audio(samples=1280, value=0.25)
+    events = await h.run(client_frame)
+    assert error_codes(events) == []
+    assert len(h.port.submissions) == before + 1
+    assert submitted_payloads(h)[-1].get("fast_path") is not True
+    assert decode_pcm_f32le(submitted_payloads(h)[-1]) == client_frame.audio
+    assert [event.type for event in h.events].count("response.function_call_arguments.done") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_result_for_a_completed_turn_is_still_injected_back_to_back(harness):
+    """The model can finish the call's turn while the client runs the tool."""
+    h = harness
+    call_id = await prepare(h)
+    origin_turn = h.runner.tool_calls.record(call_id).origin.turn_id
+    h.session.complete_model_turn(origin_turn)
+    events = await answer(h, call_id)
+    assert error_codes(events) == []
+    submissions = len(h.port.submissions)
+
+    await deliver_injected_frame(h, more_queued=True)
+    assert h.runner.run.fast_path_active is True
+    assert len(h.port.submissions) == submissions + 1
+    payload = submitted_payloads(h)[-1]
+    assert payload["fast_path"] is True
+    assert payload["duplex_turn_id"] == origin_turn + 1
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_during_injection_stops_dropping_client_frames(harness):
+    h = harness
+    call_id = await prepare(h)
+    await answer(h, call_id)
+    await deliver_injected_frame(h, more_queued=True)
+    assert h.runner.run.fast_path_active is True
+
+    await h.run(commands.CancelInput())
+    assert h.runner.run.fast_path_active is False
+    before = len(h.port.submissions)
+    client_frame = append_audio(samples=1280, value=0.25)
+    events = await h.run(client_frame)
+    assert error_codes(events) == []
+    assert len(h.port.submissions) == before + 1
+    assert submitted_payloads(h)[-1].get("fast_path") is not True
+
+
+@pytest.mark.asyncio
+async def test_a_second_result_admitted_mid_injection_pauses_then_resumes_the_fast_path(harness):
+    """Admission is a runtime-config update: the stretch yields one client frame, then resumes."""
+    h = harness
+    first = await prepare(h)
+    decode_a_different_call(h)
+    second, _ = await expose_function_call(h)
+    assert first != second
+    await answer(h, first)
+    await deliver_injected_frame(h, more_queued=True)
+    assert h.runner.run.fast_path_active is True
+
+    events = await answer(h, second)
+    assert error_codes(events) == []
+    assert generation(h) == 2
+    before = len(h.port.submissions)
+    client_frame = append_audio(samples=1280, value=0.25)
+    events = await h.run(client_frame)
+    assert error_codes(events) == []
+    assert h.runner.run.fast_path_active is False
+    assert len(h.port.submissions) == before + 1
+    assert decode_pcm_f32le(submitted_payloads(h)[-1]) == client_frame.audio
+    submissions = len(h.port.submissions)
+
+    events = await deliver_injected_frame(h, more_queued=True)
+    assert error_codes(events) == []
+    assert h.runner.run.fast_path_active is True
+    assert len(h.port.submissions) == submissions + 1
+    assert submitted_payloads(h)[-1]["fast_path"] is True
+    assert batches(h) == []
