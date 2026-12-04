@@ -318,7 +318,10 @@ def vdn_window():
 
 @pytest.mark.parametrize("refiner", [False, True], ids=["teacher", "refiner"])
 @pytest.mark.parametrize("with_vdn", [False, True])
-def test_attention_preserves_upstream_vdn_argument_on_base_path(monkeypatch, vdn_window, refiner, with_vdn):
+@pytest.mark.parametrize("rocm_head_overlap", [False, True])
+def test_attention_preserves_upstream_vdn_argument_on_base_path(
+    monkeypatch, vdn_window, refiner, with_vdn, rocm_head_overlap
+):
     from contextlib import nullcontext
     from unittest.mock import Mock
 
@@ -346,9 +349,34 @@ def test_attention_preserves_upstream_vdn_argument_on_base_path(monkeypatch, vdn
             cu_seqlens=torch.tensor([0, 2]),
             max_seqlen=2,
             vdn_window=window,
+            rocm_head_overlap=rocm_head_overlap,
         )
     assert output is hidden
     assert base_forward.call_args.kwargs["vdn_window"] is window
+    assert base_forward.call_args.kwargs["rocm_head_overlap"] is rocm_head_overlap
+
+
+def test_streaming_attention_rejects_head_overlap_before_running_kernels(mocker):
+    from vllm_omni.diffusion.models.taomate_h3.attention import (
+        StreamContext,
+        TaoMateH3StreamingAttention,
+        stream_context,
+    )
+
+    attention = object.__new__(TaoMateH3StreamingAttention)
+    nn.Module.__init__(attention)
+    attention.layer_name = "blocks.0.attn"
+    with (
+        stream_context(mocker.Mock(spec=StreamContext)),
+        pytest.raises(ValueError, match="does not support head-group overlap"),
+    ):
+        attention(
+            torch.zeros(2, 4),
+            rope_table=None,
+            cu_seqlens=torch.tensor([0, 2]),
+            max_seqlen=2,
+            rocm_head_overlap=True,
+        )
 
 
 def test_streaming_attention_rejects_vdn_before_running_kernels(vdn_window):

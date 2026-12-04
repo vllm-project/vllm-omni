@@ -51,8 +51,8 @@ def _restore_torch(first: torch.Tensor, second: torch.Tensor) -> torch.Tensor:
 
 
 @cache
-def _comm_stream(device: torch.device) -> torch.cuda.Stream:
-    return torch.cuda.Stream(device=device)
+def _comm_stream(device: torch.device) -> torch.Stream:
+    return torch.get_device_module(device).Stream(device=device)
 
 
 def _exchange(packet: torch.Tensor, group: dist.ProcessGroup):
@@ -75,7 +75,8 @@ def run_head_overlap(
     The callback receives all sequence rows for a head group and writes its
     contiguous attention output on the calling stream.
     """
-    stream = torch.cuda.current_stream(q.device)
+    device_module = torch.get_device_module(q.device)
+    stream = device_module.current_stream(q.device)
     # Q/K/V and the cached bounds can originate on a different stream.
     for tensor in (q, k, v, bounds):
         tensor.record_stream(stream)
@@ -83,7 +84,7 @@ def run_head_overlap(
     first, second = ops.pack(q, k, v) if ops is not None else _pack_torch(q, k, v)
     comm = _comm_stream(q.device)
     comm.wait_stream(stream)
-    with torch.cuda.stream(comm):
+    with device_module.stream(comm):
         recv_first, forward_first = _exchange(first, group)
         recv_second, forward_second = _exchange(second, group)
 
@@ -93,7 +94,7 @@ def run_head_overlap(
     out_first = q.new_empty((4, q.shape[0], 4, 128))
     compute(recv_first, bounds, out_first)
     comm.wait_stream(stream)
-    with torch.cuda.stream(comm):
+    with device_module.stream(comm):
         back_first, reverse_first = _exchange(out_first, group)
 
     # The first return exchange can run during the second FMHA.
@@ -102,7 +103,7 @@ def run_head_overlap(
     out_second = q.new_empty((4, q.shape[0], 10, 128))
     compute(recv_second, bounds, out_second)
     comm.wait_stream(stream)
-    with torch.cuda.stream(comm):
+    with device_module.stream(comm):
         back_second, reverse_second = _exchange(out_second, group)
 
     # All four sends remain live until their Work.wait() has inserted a

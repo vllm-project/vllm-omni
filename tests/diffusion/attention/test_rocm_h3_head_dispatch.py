@@ -8,11 +8,18 @@ import torch
 
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNAttentionImpl
 from vllm_omni.diffusion.attention.parallel.ulysses import UlyssesParallelAttention
-from vllm_omni.diffusion.data import DiffusionParallelConfig
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.models.minimax_h3 import head_overlap
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import _allow_rocm_head_overlap
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model, pytest.mark.diffusion]
+
+
+def _config(parallel: DiffusionParallelConfig, extra: dict[str, bool] | None = None) -> OmniDiffusionConfig:
+    config = object.__new__(OmniDiffusionConfig)
+    config.parallel_config = parallel
+    config.additional_config = {} if extra is None else extra
+    return config
 
 
 @pytest.mark.parametrize(
@@ -32,8 +39,7 @@ def test_auto_selection_depends_on_backend_and_topology(monkeypatch, hip, degree
     monkeypatch.setattr(torch.version, "hip", hip)
     usp, ring, gather = degrees
     parallel = DiffusionParallelConfig(ulysses_degree=usp, ring_degree=ring, allgather_degree=gather)
-    config = SimpleNamespace(parallel_config=parallel, additional_config=extra)
-    assert _allow_rocm_head_overlap(config) is expected
+    assert _allow_rocm_head_overlap(_config(parallel, extra)) is expected
 
 
 @pytest.mark.parametrize(
@@ -42,7 +48,7 @@ def test_auto_selection_depends_on_backend_and_topology(monkeypatch, hip, degree
 def test_overlap_respects_explicit_transport_and_chunking(monkeypatch, backend, chunks, expected):
     monkeypatch.setattr(torch.version, "hip", "rocm")
     parallel = DiffusionParallelConfig(ulysses_degree=4, ulysses_a2a_backend=backend, ulysses_overlap_chunks=chunks)
-    assert _allow_rocm_head_overlap(SimpleNamespace(parallel_config=parallel)) is expected
+    assert _allow_rocm_head_overlap(_config(parallel)) is expected
 
 
 @pytest.fixture
