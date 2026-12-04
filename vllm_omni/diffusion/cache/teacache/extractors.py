@@ -1797,6 +1797,44 @@ def extract_cosmos3_context(
     )
 
 
+def extract_cosmos3_multiview_context(
+    module: nn.Module,
+    *args: torch.Tensor,
+    noisy_frame_mask: torch.Tensor | None = None,
+    **kwargs: object,
+) -> CacheContext:
+    """Build the cache context for Cosmos3 multiview's packed camera/LiDAR pathway.
+
+    Arguments are those of ``Cosmos3MultiviewVFMTransformer.forward``.
+    """
+    prep = module._packed_preprocess(*args, noisy_frame_mask=noisy_frame_mask, **kwargs)
+    hidden, freqs_gen = module._packed_gen_inputs(prep)
+
+    def run_transformer_blocks() -> tuple[torch.Tensor, ...]:
+        return (module._run_packed_gen_layers(prep, (hidden, freqs_gen), gather_output=False),)
+
+    def postprocess(output: torch.Tensor) -> torch.Tensor:
+        return module._packed_postprocess(output, prep, gather=True)
+
+    camera_target = [
+        latent
+        for item, latent in zip(prep.items, prep.streams, strict=True)
+        if not item.is_lidar and not item.is_control
+    ]
+    return CacheContext(
+        modulated_input=hidden,
+        hidden_states=hidden,
+        encoder_hidden_states=None,
+        temb=hidden,
+        run_transformer_blocks=run_transformer_blocks,
+        postprocess=postprocess,
+        extra_states={
+            "sea_cache_latents": camera_target,
+            "sea_cache_noisy_frame_mask": noisy_frame_mask,
+        },
+    )
+
+
 # Registry for model-specific extractors
 # Key: Transformer class name
 # Value: extractor function with signature (module, *args, **kwargs) -> CacheContext
@@ -1808,6 +1846,7 @@ EXTRACTOR_REGISTRY: dict[str, Callable] = {
     "Bagel": extract_bagel_context,
     "Cosmos3EdgeVFMTransformer": extract_cosmos3_context,
     "Cosmos3VFMTransformer": extract_cosmos3_context,
+    "Cosmos3MultiviewVFMTransformer": extract_cosmos3_multiview_context,
     "ZImageTransformer2DModel": extract_zimage_context,
     "MingImageTransformer2DModel": extract_ming_image_context,
     "Flux2Klein": extract_flux2_klein_context,

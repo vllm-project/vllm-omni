@@ -588,8 +588,6 @@ _NO_CACHE_ACCELERATION = {
     "Sam3Model",
     "Sam3VideoModel",
     "LingBotWorldCausalDMDPipeline",
-    # Cache-DiT has not been validated with the model-local FlexAttention mask.
-    "Cosmos3MultiviewPipeline",
     "Cosmos3NanoSimBimanualPipeline",
     "TaoMateH3Pipeline",
     # PDD release: one fused output head per step, nothing to cache or skip.
