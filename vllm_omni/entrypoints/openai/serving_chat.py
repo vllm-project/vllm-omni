@@ -127,6 +127,7 @@ from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin
 from vllm_omni.entrypoints.openai.image_api_utils import (
+    encode_image_base64,
     encode_image_base64_with_compression,
     validate_layered_layers,
 )
@@ -3250,10 +3251,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         # Convert images to base64
         image_contents = []
         for img in images:
-            with BytesIO() as buffer:
-                img.save(buffer, format="PNG")
-                img_bytes = buffer.getvalue()
-            img_base64 = base64.b64encode(img_bytes).decode("utf-8")
+            img_base64 = encode_image_base64(img)
             image_contents.append(
                 {
                     "type": "image_url",
@@ -3582,12 +3580,42 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
         return engine_prompt, sampling_params_list
 
+    @staticmethod
+    def _snapshot_edit_reference(image: Image.Image) -> Image.Image:
+        """Detach the current frame with the same pixels and metadata as the edit PNG."""
+        image.load()
+        # Saving a single PNG drops JPEG density and WebP animation metadata.
+        # Pillow also populates the animation fields for single-frame WebP.
+        if image.mode in ("L", "LA", "RGB", "RGBA") and image.info.keys() <= {
+            "jfif",
+            "jfif_version",
+            "jfif_unit",
+            "jfif_density",
+            "dpi",
+            "loop",
+            "background",
+            "timestamp",
+            "duration",
+        }:
+            frame = image.copy()
+            frame.info.clear()
+            frame.format = "PNG"
+            return frame
+
+        # Let Pillow handle palette depths, transparency, profiles and uncommon modes.
+        with BytesIO() as buffer:
+            image.save(buffer, format="PNG", compress_level=0)
+            buffer.seek(0)
+            frame = open_image(buffer)
+            frame.load()
+            return frame
+
     def _prepare_diffusion_image_request(
         self,
         *,
         prompt: str,
         extra_body: dict[str, Any] | None = None,
-        reference_images: list[str] | None = None,
+        reference_images: Sequence[str | Image.Image] | None = None,
     ) -> tuple[Any, OmniTextPrompt, OmniDiffusionSamplingParams, list[Image.Image]] | ErrorResponse:
         if extra_body is None:
             extra_body = {}
@@ -3604,9 +3632,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         lora_body = extra_body.get("lora")
 
         pil_images: list[Image.Image] = []
-        for img_b64 in reference_images:
+        for reference in reference_images:
+            if isinstance(reference, Image.Image):
+                pil_images.append(self._snapshot_edit_reference(reference))
+                continue
             try:
-                img_bytes = base64.b64decode(img_b64)
+                img_bytes = base64.b64decode(reference)
                 pil_images.append(open_image(BytesIO(img_bytes)))
             except Exception as e:
                 logger.warning("Failed to decode reference image: %s", e)
@@ -3676,7 +3707,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         *,
         prompt: str,
         extra_body: dict[str, Any] | None = None,
-        reference_images: list[str] | None = None,
+        reference_images: Sequence[str | Image.Image] | None = None,
         request_id: str | None = None,
         arrival_time: float | None = None,
         stream: bool = False,
@@ -4212,9 +4243,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         flat_images.append(item)
 
                 for img in flat_images:
-                    with BytesIO() as buffer:
-                        img.save(buffer, format="PNG")
-                        img_base64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
+                    img_base64 = encode_image_base64(img)
                     image_contents.append(
                         {
                             "type": "image_url",

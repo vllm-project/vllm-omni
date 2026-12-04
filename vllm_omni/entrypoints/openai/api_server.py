@@ -2926,16 +2926,6 @@ async def edit_images(
                     detail="openai_serving_chat is not initialized for multi-stage image editing.",
                 )
 
-            # Encode input images to base64 for generate_diffusion_images.
-            import base64
-            import io as _io
-
-            ref_b64_list: list[str] = []
-            for _img in pil_images:
-                buf = _io.BytesIO()
-                _img.save(buf, format="PNG")
-                ref_b64_list.append(base64.b64encode(buf.getvalue()).decode())
-
             extra_body: dict[str, Any] = {
                 **({"seed": seed} if seed is not None else {}),
                 **({"num_outputs_per_prompt": n} if n is not None else {}),
@@ -2981,7 +2971,7 @@ async def edit_images(
             generation_result = await chat_handler.generate_diffusion_images(
                 prompt=prompt_text,
                 extra_body=extra_body,
-                reference_images=ref_b64_list,
+                reference_images=pil_images,
                 request_id=request_id,
                 arrival_time=request_timestamp,
                 stream=stream,
