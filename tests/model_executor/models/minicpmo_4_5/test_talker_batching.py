@@ -566,6 +566,53 @@ def test_turn_chunk_single_frame_blocks_carry_the_codes_the_scheduler_confirmed(
     assert not getattr(talker, "_request_codec_history", {})
 
 
+def test_turn_chunk_single_frame_split_prefill_builds_the_window_once() -> None:
+    """A block's prefill split over two steps keeps the window its first chunk built.
+
+    The second chunk sees the same handed-over codes and the state the first
+    chunk saved; adding the codes again would push older ones out of the
+    window when the previous block had fewer than 16.
+    """
+    from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import _update_native_talker_prompt
+
+    talker = _condition_talker()
+
+    def payload(seq: int) -> dict:
+        return {
+            "meta": {"turn_chunk": True, "turn_chunk_close": False, "streaming_condition_seq": seq},
+            "tts_token_ids": torch.tensor([2, 3]),
+            "tts_hidden_states": torch.ones(2, 2),
+        }
+
+    def prefill(info: dict, prompt_len: int, computed: int, length: int) -> dict:
+        _, _, updates = talker.preprocess(
+            torch.zeros(length, dtype=torch.long),
+            None,
+            _omni_is_prefill=True,
+            _omni_prompt_len=prompt_len,
+            _omni_num_computed_tokens=computed,
+            request_id="req-chunk",
+            **info,
+        )
+        return updates["audio_state"]
+
+    prefill(payload(0), 3, 0, 3)
+    first = [1, 2, 3, 4, 5, 6] * 3 + [1, 2]
+    info = payload(1)
+    assert _update_native_talker_prompt(None, _finished_block(3, first), info) is None
+    prefill(info, 3 + len(first) + 3, 3 + len(first), 3)
+    second = [6, 5, 4, 3, 2]
+    session = _finished_block(26, second)
+    info = payload(2)
+    assert _update_native_talker_prompt(None, session, info) is None
+    prompt_len = 26 + len(second) + 3
+    computed = session.num_computed_tokens
+    split = prefill(info, prompt_len, computed, 2)
+    assert split["recent_codes"] == (first + second)[-16:]
+    state = prefill(info, prompt_len, computed + 2, 1)
+    assert state["recent_codes"] == (first + second)[-16:]
+
+
 def test_turn_chunk_replay_from_zero_cannot_rebuild_earlier_blocks() -> None:
     """Why the turn-chunked Talker declares ``recompute_preemption="fail"``.
 

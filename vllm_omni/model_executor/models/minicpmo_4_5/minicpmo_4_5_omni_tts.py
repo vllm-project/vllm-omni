@@ -1523,7 +1523,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         # the last chunk of TTSStreamingGenerator.generate_with_buffer does.
         return torch.cat([condition, self._boundary_embeddings()], dim=0)
 
-    def _turn_chunk_recent_codes(self, request_id: str, info_dict: Mapping[str, Any]) -> list[int]:
+    def _turn_chunk_recent_codes(self, request_id: str, info_dict: Mapping[str, Any], condition_seq: int) -> list[int]:
         """The last penalty window of codes the request confirmed before its next turn-chunk condition."""
         if self._k_step_frames > 0:
             # K-step confirms 0/1 control rows in the token stream; the model
@@ -1533,9 +1533,13 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         # Single-frame decoding keeps the sampled codes in the runner. The
         # scheduler hands over the previous block's (_update_native_talker_prompt);
         # they follow the window that block started from.
+        previous = getattr(self, "_request_audio_states", {}).get(request_id)
+        if isinstance(previous, dict) and previous.get("host_condition_seq") == condition_seq:
+            # A later chunk of this condition's split prefill: the window was
+            # built on the first chunk and already holds the handed-over codes.
+            return [int(code_id) for code_id in previous.get("recent_codes") or ()]
         ids = info_dict.get("ids")
         confirmed = ids.get("streaming_prompt_previous_codes") if isinstance(ids, Mapping) else None
-        previous = getattr(self, "_request_audio_states", {}).get(request_id)
         seed = previous.get("recent_codes") if isinstance(previous, dict) else None
         window = [int(code_id) for code_id in (*(seed or ()), *(confirmed or ()))]
         return [code_id for code_id in window if 0 <= code_id < self._codec_eos_id][-_CODEC_PENALTY_WINDOW:]
@@ -1780,7 +1784,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             elif turn_chunk and condition_seq:
                 # generate_with_buffer keeps the repetition-penalty window
                 # across blocks: seed it with the codes confirmed so far.
-                retained_codes = self._turn_chunk_recent_codes(request_id, info_dict)
+                retained_codes = self._turn_chunk_recent_codes(request_id, info_dict, condition_seq)
             offset = max(0, int(info_dict.get("_omni_num_computed_tokens", 0) or 0))
             # The handoff rebuilds only the tail-aligned Talker condition.
             # Materialize zero-token embeddings for any scheduler prompt
