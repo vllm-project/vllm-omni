@@ -8,7 +8,9 @@ resolved at forward time so the existing online INT8 adapter remains in use.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
+from functools import partial
 from types import MethodType
 
 import torch
@@ -105,17 +107,10 @@ def _replace_rms_norm(parent: nn.Module, name: str) -> bool:
     return True
 
 
-def _apply_h3_omni_rope(
-    tensor: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-) -> torch.Tensor:
-    """Apply complete NeoX coefficients to the rotary prefix, retaining batch.
-
-    H3 normally rotates 48 of 64 head dimensions. Neither width is hardcoded.
-    Use the NPU fused half-mode operator with shared or per-batch coefficients,
-    retaining the H3 formula for other devices and unsupported dtypes.
-    """
+def _prepare_h3_rope_coefficients(
+    tensor: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Validate the rotary layout and prepare one coefficient pair for Q and K."""
     if tensor.ndim != 4:
         raise ValueError("H3 RoPE input must be [B, S, H, D]")
     if cos.shape != sin.shape:
@@ -135,10 +130,24 @@ def _apply_h3_omni_rope(
         raise ValueError("H3 RoPE input and cos/sin must be on the same device")
     if cos.ndim == 3:
         cos, sin = cos.unsqueeze(2), sin.unsqueeze(2)
-    cos, sin = cos.to(dtype=tensor.dtype), sin.to(dtype=tensor.dtype)
+    return cos.to(dtype=tensor.dtype), sin.to(dtype=tensor.dtype)
+
+
+def _apply_h3_omni_rope(
+    tensor: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    use_fused: bool = True,
+) -> torch.Tensor:
+    """Rotate the validated prefix, retaining native arithmetic outside the NPU contract."""
+    cos, sin = _prepare_h3_rope_coefficients(tensor, cos, sin)
+    rotary_dim = cos.shape[-1]
     rotary, suffix = tensor[..., :rotary_dim], tensor[..., rotary_dim:]
 
-    if tensor.device.type != "npu":
+    if not use_fused:
+        reason = "a2_jit_layout"
+    elif tensor.device.type != "npu":
         reason = "non_npu_tensor"
     elif not current_omni_platform.is_npu():
         reason = "non_npu_platform"
@@ -190,9 +199,23 @@ def _patched_attention_forward(
     if self.norm_k is not None:
         key = self.norm_k(self._minimax_h3_omni_norm_input(self.norm_k, key)).to(key.dtype)
     if rotary_pos_emb is not None:
-        cos, sin = rotary_pos_emb
-        query = _apply_h3_omni_rope(query, cos, sin)
-        key = _apply_h3_omni_rope(key, cos, sin)
+        cos, sin = _prepare_h3_rope_coefficients(query, *rotary_pos_emb)
+        rotate = _apply_h3_omni_rope
+        if (
+            query.device.type == "npu"
+            and query.numel() != 0
+            and current_omni_platform.is_npu()
+            and not torch.npu.is_jit_compile_false()
+            and torch.npu.get_device_name(query.device).startswith("Ascend910B")
+            and (
+                cos.shape[-1] != 128
+                or max(query.shape[0], query.shape[2]) > 1000
+                or query.shape[0] // cos.shape[0] * query.shape[2] > 1024
+            )
+        ):
+            rotate = partial(_apply_h3_omni_rope, use_fused=False)
+        query = rotate(query, cos, sin)
+        key = rotate(key, cos, sin)
     hidden_states = self.perform_attention(query, key, value, pack_info)
     if self.spatial_parallel:
         hidden_states = self._minimax_h3_omni_all_to_all_4d(hidden_states, 1, 2, group=group)
@@ -231,6 +254,8 @@ def patch_minimax_h3_video_vae(model: nn.Module) -> None:
         raise ValueError("H3 VAE Omni ops require a nonempty decoder.transformer_blocks ModuleList")
     _check_uncompiled(model, "video_vae")
     _check_uncompiled(decoder, "video_vae.decoder")
+    rope_compile = os.environ.get("MINIMAX_H3_VAE_DECODER_VIT_ROPE_TORCH_COMPILE", "0").strip().lower()
+    preserve_native_rope = rope_compile in ("1", "true", "yes", "on")
     for index, block in enumerate(blocks):
         path = f"video_vae.decoder.transformer_blocks.{index}"
         _check_uncompiled(block, path)
@@ -257,7 +282,7 @@ def patch_minimax_h3_video_vae(model: nn.Module) -> None:
                         raise ValueError(f"{path}.{name}: expected a norm module or None")
                     _check_uncompiled(norm, f"{path}.{name}")
                     _check_rms_norm(norm, f"{path}.{name}")
-        if not getattr(attn, "_minimax_h3_omni_ops_patched", False):
+        if not preserve_native_rope and not getattr(attn, "_minimax_h3_omni_ops_patched", False):
             _attention_helpers(attn, f"{path}.attn")
 
     replaced = retained = patched = 0
@@ -269,7 +294,7 @@ def patch_minimax_h3_video_vae(model: nn.Module) -> None:
                     replaced += 1
                 else:
                     retained += 1
-        if not getattr(attn, "_minimax_h3_omni_ops_patched", False):
+        if not preserve_native_rope and not getattr(attn, "_minimax_h3_omni_ops_patched", False):
             _patch_attention(attn)
             patched += 1
     logger.info(

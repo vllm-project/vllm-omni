@@ -1,17 +1,19 @@
 # MiniMax H3 Video VAE Omni operators (experimental)
 
-Set `MINIMAX_H3_VAE_USE_OMNI_OPS=1` before starting the process to enable
-the native H3 decoder's Omni RMSNorm and RoPE adapters:
+Set the boolean `minimax_h3_vae_use_omni_ops` in `--additional-config` to
+enable the native H3 decoder's Omni RMSNorm and RoPE adapters:
 
 ```bash
-MINIMAX_H3_VAE_USE_OMNI_OPS=1 \
-vllm serve /path/to/MiniMax-H3/FL2VA --omni --trust-remote-code
+vllm serve /path/to/MiniMax-H3/FL2VA --omni --trust-remote-code \
+  --additional-config '{"minimax_h3_vae_use_omni_ops":true}'
 ```
 
-The switch defaults to off. Values `1`, `true`, `yes`, and `on` enable it;
-matching ignores case and surrounding whitespace. Recreate the VAE or restart
-the serving process after changing it. It can also be enabled without INT8
-for separate operator validation and performance comparisons.
+The option defaults to `false` and accepts only JSON `true` or `false`, not
+strings or integers. Both regular and decoder-only pipelines pass it to the
+VAE's `use_omni_ops` constructor argument. Recreate the VAE or restart the
+service after changing it. The former `MINIMAX_H3_VAE_USE_OMNI_OPS` environment
+variable is no longer read. The option can also be enabled without INT8 for
+separate operator validation and performance comparisons.
 
 Installation requires a native decoder, an NPU target, and the Ascend NPU
 platform. CPU-stored weights during initialization or offload do not prevent
@@ -34,6 +36,20 @@ dtypes use the H3 native calculation. RMSNorm and RoPE remain separate kernels.
 A selected kernel's runtime failure is
 reported rather than silently switching implementations.
 
+Q and K share the coefficient dtype conversion within one Attention call.
+On Ascend 910B (A2) with `jit_compile=True`, inputs outside the published
+JIT layout contract use the native calculation: the rotary width must be
+128, batch and head counts must not exceed 1,000, and the product of the
+broadcast axes must not exceed 1,024. The usual H3 rotary width of 48
+therefore retains native arithmetic in this mode. Non-JIT execution keeps
+the supported fused path. This selection does not change the process JIT mode.
+
+`MINIMAX_H3_VAE_DECODER_VIT_ROPE_TORCH_COMPILE=1` retains the checkpoint
+Attention forward and its selected RoPE implementation. Omni RMSNorm
+replacement remains active. This checkpoint-owned environment flag accepts
+`1`, `true`, `yes`, and `on`; set it before VAE construction. It is independent
+of the JSON boolean Omni ops option.
+
 Norm and Attention replacements occur after FP32 weight loading and before
 online INT8 conversion, device-only placement, temporal patching, and residency
 snapshots. Startup logs report adapter installation counts; RoPE dispatch logs
@@ -45,7 +61,7 @@ validation; CPU test results do not establish those gains.
 When the separate online VAE INT8 feature is also installed, both can be enabled:
 
 ```bash
-MINIMAX_H3_VAE_USE_OMNI_OPS=1 \
 vllm serve /path/to/MiniMax-H3/FL2VA --omni --trust-remote-code \
+  --additional-config '{"minimax_h3_vae_use_omni_ops":true}' \
   --diffusion-quantization-config '{"transformer":null,"video_vae":{"method":"int8","activation_scheme":"dynamic","is_checkpoint_int8_serialized":false},"text_encoder":null,"audio_vae":null,"default":null}'
 ```

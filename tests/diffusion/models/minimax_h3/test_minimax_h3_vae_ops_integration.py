@@ -81,7 +81,7 @@ def omni_vae_factory(monkeypatch, mocker):
     install_omni_ops = vae_ops.patch_minimax_h3_video_vae
 
     def create(
-        env,
+        enabled,
         *,
         target_type="npu",
         platform_npu=True,
@@ -91,10 +91,6 @@ def omni_vae_factory(monkeypatch, mocker):
         quantized=False,
         break_first_parameter=False,
     ):
-        if env is None:
-            monkeypatch.delenv("MINIMAX_H3_VAE_USE_OMNI_OPS", raising=False)
-        else:
-            monkeypatch.setenv("MINIMAX_H3_VAE_USE_OMNI_OPS", env)
         # torch.device("npu") need not be registered on this CPU test host.
         # Only the target is fake; every parameter and placement is real CPU.
         target = SimpleNamespace(type=target_type)
@@ -179,6 +175,7 @@ def omni_vae_factory(monkeypatch, mocker):
             load_device=torch.device("cpu"),
             encode_only=encode_only,
             decoder_source="replacement" if replacement_decoder else None,
+            **({"use_omni_ops": enabled} if enabled is not None else {}),
             **({"quant_config": config} if HAS_VAE_INT8 else {}),
         )
         return SimpleNamespace(
@@ -194,9 +191,9 @@ def omni_vae_factory(monkeypatch, mocker):
 
 
 @pytest.mark.parametrize("quantized", INT8_CASES)
-@pytest.mark.parametrize("env", [None, "0", "false", " OFF ", "", "unknown"])
-def test_omni_ops_disabled_by_default_and_false_values(omni_vae_factory, env, quantized):
-    result = omni_vae_factory(env, quantized=quantized)
+@pytest.mark.parametrize("enabled", [None, False])
+def test_omni_ops_disabled_by_default_and_false_values(omni_vae_factory, enabled, quantized):
+    result = omni_vae_factory(enabled, quantized=quantized)
     result.patch.assert_not_called()
     assert result.quantize.call_count == int(quantized)
     if quantized:
@@ -208,11 +205,11 @@ def test_omni_ops_disabled_by_default_and_false_values(omni_vae_factory, env, qu
 
 
 @pytest.mark.parametrize("quantized", INT8_CASES)
-@pytest.mark.parametrize("env", ["1", "true", "TRUE", " yes ", "On"])
-def test_omni_ops_enabled_for_npu_target_with_cpu_stored_weights(omni_vae_factory, env, quantized):
+@pytest.mark.parametrize("enabled", [True])
+def test_omni_ops_enabled_for_npu_target_with_cpu_stored_weights(omni_vae_factory, enabled, quantized):
     from vllm_omni.diffusion.layers.norm import RMSNorm
 
-    result = omni_vae_factory(env, quantized=quantized)
+    result = omni_vae_factory(enabled, quantized=quantized)
     result.patch.assert_called_once_with(result.remote.model)
     assert result.quantize.call_count == int(quantized)
     assert result.optimization.call_count == int(not quantized)
@@ -229,7 +226,7 @@ def test_omni_ops_enabled_for_npu_target_with_cpu_stored_weights(omni_vae_factor
 def test_omni_ops_can_be_enabled_without_int8(omni_vae_factory):
     from vllm_omni.diffusion.layers.norm import RMSNorm
 
-    result = omni_vae_factory("1", quantized=False)
+    result = omni_vae_factory(True, quantized=False)
     result.patch.assert_called_once_with(result.remote.model)
     result.quantize.assert_not_called()
     block = result.remote.model.decoder.transformer_blocks[0]
@@ -251,14 +248,14 @@ def test_omni_ops_can_be_enabled_without_int8(omni_vae_factory):
     ids=["cpu-target", "cuda-target", "non-npu-platform", "encode-only", "no-decoder", "nvfp4-decoder"],
 )
 def test_omni_ops_skips_unsupported_targets_and_decoders(omni_vae_factory, options):
-    result = omni_vae_factory("1", quantized=False, **options)
+    result = omni_vae_factory(True, quantized=False, **options)
     result.patch.assert_not_called()
     result.quantize.assert_not_called()
 
 
 @pytest.mark.skipif(not HAS_VAE_INT8, reason="Requires VAE INT8")
 def test_omni_ops_precedes_int8_and_residency_snapshots(omni_vae_factory):
-    result = omni_vae_factory("1", quantized=True)
+    result = omni_vae_factory(True, quantized=True)
     assert [name for name, _ in result.events] == [
         "place",
         "omni_patch",
@@ -279,7 +276,7 @@ def test_omni_ops_precedes_int8_and_residency_snapshots(omni_vae_factory):
 @pytest.mark.skipif(not HAS_VAE_INT8, reason="Requires VAE INT8")
 def test_omni_ops_does_not_bypass_int8_first_parameter_guard(omni_vae_factory):
     with pytest.raises(ValueError, match="FP32 encoder/boundary first parameter"):
-        omni_vae_factory("1", quantized=True, break_first_parameter=True)
+        omni_vae_factory(True, quantized=True, break_first_parameter=True)
 
 
 def test_omni_norm_and_int8_parameters_survive_residency_cycle(mocker):
@@ -319,3 +316,10 @@ def test_omni_norm_and_int8_parameters_survive_residency_cycle(mocker):
             assert id(parameter) == parameter_ids[name]
             assert parameter.dtype == masters[name].dtype
             torch.testing.assert_close(parameter, masters[name])
+
+
+@pytest.mark.parametrize("enabled", [None, False])
+def test_legacy_omni_ops_environment_cannot_enable_vae(omni_vae_factory, monkeypatch, enabled):
+    monkeypatch.setenv("MINIMAX_H3_VAE_USE_OMNI_OPS", "1")
+    result = omni_vae_factory(enabled, quantized=False)
+    result.patch.assert_not_called()

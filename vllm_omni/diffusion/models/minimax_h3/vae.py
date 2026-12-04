@@ -246,6 +246,13 @@ def _load_audio_vae_encoder(
     return component_cls(model)
 
 
+def vae_omni_ops_enabled(additional_config: Mapping[str, object] | None) -> bool:
+    value = (additional_config or {}).get("minimax_h3_vae_use_omni_ops", False)
+    if not isinstance(value, bool):
+        raise ValueError("minimax_h3_vae_use_omni_ops must be a boolean")
+    return value
+
+
 def vae_compile_allowed(enforce_eager: bool, platform) -> bool:
     """Whether the pipeline may ask for the VAE decoder torch.compile wrap.
 
@@ -376,6 +383,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         lightvae_decoder_path: str | None = None,
         quantization_config: QuantizationConfig | None = None,
         allow_decoder_compile: bool = False,
+        use_omni_ops: bool = False,
         stack_decode_tiles: bool = True,
     ) -> None:
         super().__init__()
@@ -433,12 +441,6 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             self.decode_dtype = torch.bfloat16
             self.remote.to(device=initial_device)
         decoder = getattr(self.remote.model, "decoder", None)
-        use_omni_ops = os.environ.get("MINIMAX_H3_VAE_USE_OMNI_OPS", "0").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-            "on",
-        )
         if use_omni_ops:
             # Check the execution target, not CPU checkpoint/offload storage.
             if (
