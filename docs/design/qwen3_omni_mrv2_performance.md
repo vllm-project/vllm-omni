@@ -34,6 +34,8 @@ Model quality and end-to-end speed still require workload measurements.
 Talker text-projection caching and fused seeded residual-codebook draws. It
 uses one replica on two GPUs: Thinker on GPU 0, Talker and Code2Wav on GPU 1
 with MPS. Audio starts with four codec frames and continues in 25-frame chunks.
+The profile explicitly disables the chunk ramp and direct first audio from the
+Talker so that it keeps this schedule when the base deployment changes.
 Thinker uses 16-token KV cache blocks so prefix caching can reuse more
 complete blocks from short shared prompts.
 The standard deployment remains unchanged.
