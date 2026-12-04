@@ -1340,7 +1340,20 @@ def _add_image_edit_input_to_form(form: aiohttp.FormData, image_input: Any) -> N
             return
 
     if isinstance(image_input, str):
-        if image_input.startswith(("data:image", "http://", "https://")):
+        if image_input.startswith("data:image"):
+            header, separator, payload = image_input.partition(",")
+            if not separator or not header.endswith(";base64"):
+                raise ValueError("Image edit data URL must be base64 encoded")
+            mime = header.removeprefix("data:").split(";", 1)[0]
+            suffix = mimetypes.guess_extension(mime) or ".bin"
+            form.add_field(
+                "image",
+                base64.b64decode(payload, validate=True),
+                filename=f"benchmark{suffix}",
+                content_type=mime,
+            )
+            return
+        if image_input.startswith(("http://", "https://")):
             form.add_field("url", image_input)
             return
         local_path = image_input.removeprefix("file://")

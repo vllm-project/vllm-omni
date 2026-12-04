@@ -68,7 +68,9 @@ VAE tiling is enabled.
 The A3 image-edit case enables `custom_ensure_client_side_data` so the shared
 dataset loader fetches the input image and encodes it as a PNG data URL before
 warmup and measurement. Requests reuse that payload instead of asking the
-server to download the remote image for every request. Initial dataset
+server to download the remote image for every request. The image-edit backend
+decodes inline data URLs into multipart image file uploads, avoiding the
+server's size limit for ordinary text fields. Initial dataset
 preparation still requires access to the image source.
 Two excluded warmups precede the fixed eight-step, guidance-2.5, seed-42
 workloads. The cases collect new hardware-specific baselines, independently

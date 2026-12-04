@@ -7,6 +7,7 @@ Unit tests for patch.py
 
 import asyncio
 import base64
+import io
 import json
 import time
 from argparse import Namespace
@@ -1710,6 +1711,40 @@ def test_video_rtf_falls_back_to_e2e_latency_without_generation_time():
 
 # 1x1 PNG used as a valid b64_json image payload in edit-client tests.
 _MIN_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [64, 1024 * 1024 + 1])
+async def test_image_edit_data_url_is_a_file_part(size: int) -> None:
+    """Inline images must survive the server's 1 MiB multipart text limit."""
+    import aiohttp
+    from starlette.datastructures import Headers, UploadFile
+    from starlette.formparsers import MultiPartParser
+
+    image_bytes = b"x" * size
+    form = aiohttp.FormData()
+    patch._add_image_edit_input_to_form(form, "data:image/png;base64," + base64.b64encode(image_bytes).decode())
+    payload = form()
+    buffer = io.BytesIO()
+
+    class Writer:
+        async def write(self, chunk: bytes) -> None:
+            buffer.write(chunk)
+
+    await payload.write(Writer())
+
+    async def stream():
+        yield buffer.getvalue()
+
+    parsed = await MultiPartParser(Headers({"content-type": payload.content_type}), stream()).parse()
+    try:
+        assert "url" not in parsed
+        image = parsed["image"]
+        assert isinstance(image, UploadFile)
+        assert image.content_type == "image/png"
+        assert await image.read() == image_bytes
+    finally:
+        await parsed.close()
 
 
 @pytest.mark.asyncio
