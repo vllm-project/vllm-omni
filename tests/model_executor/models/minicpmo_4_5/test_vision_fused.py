@@ -127,10 +127,17 @@ def test_packed_vision_adapter_protocol() -> None:
     assert cfg.buffer_keys == ["pixels"]
     assert cfg.out_hidden_size == 8
     inputs = adapter.prepare_encoder_cudagraph_capture_inputs(4, 1, 0, torch.device("cpu"), torch.float32)
-    assert "pixels" in inputs.values
+    assert adapter.select_encoder_cudagraph_items(inputs.values, [])["pixels"] is inputs.values["pixels"]
+    pixels = inputs.values["pixels"].fill_(9)
+    cfg.padding_logics["pixels"](pixels, torch.ones(1, 3, 8))
+    torch.testing.assert_close(pixels[..., :8], torch.ones(1, 3, 8))
+    torch.testing.assert_close(pixels[..., 8:], torch.zeros(1, 3, 8))
+
+    output = torch.ones(out_shape)
     dest: list[torch.Tensor | None] = [None]
-    adapter.postprocess_encoder_output({"default": torch.ones(1, 4, 8)}, [0], [4], dest, clone=True)
-    assert dest[0] is not None and dest[0].shape == (1, 4, 8)
+    adapter.postprocess_encoder_output({"default": output}, [0], [4], dest, clone=False)
+    output.zero_()
+    torch.testing.assert_close(dest[0], torch.ones(out_shape))
 
 
 @pytest.mark.parametrize(
@@ -164,7 +171,7 @@ def test_vision_graph_capture_pauses_gc(monkeypatch, mocker, fail: bool) -> None
     monkeypatch.setattr(torch.cuda, "current_stream", mocker.Mock())
     monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
     monkeypatch.setattr(vision_fused.current_platform, "get_global_graph_pool", lambda: "pool")
-    monkeypatch.setattr(vision_fused, "EncoderCudaGraphManager", _FakeManager)
+    monkeypatch.setattr(vision_fused, "make_single_item_encoder_manager", _FakeManager)
 
     encoder = vision_fused.VisionGraphEncoder(mocker.Mock(), mocker.Mock())
     monkeypatch.setattr(encoder, "_run", lambda pixels, runs: torch.zeros(1, 4, 8))
