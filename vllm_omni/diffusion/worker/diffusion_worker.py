@@ -671,7 +671,7 @@ class DiffusionWorker:
                 )
             init_workspace_manager(self.device)
             if (
-                parallel_config.ulysses_a2a_permute
+                parallel_config.ulysses_a2a_backend == "copy_engine"
                 and parallel_config.ulysses_degree > 1
                 and parallel_config.ulysses_mode == "strict"
             ):
@@ -1139,6 +1139,15 @@ class DiffusionWorker:
     def close_ar_diffusion_session(self, session_id: str) -> bool:
         """Close runner-owned AR state through the collective RPC boundary."""
         return self._run_ar_diffusion_session_lifecycle("close_session", session_id)
+
+    def undo_last_ar_diffusion_segment(self, session_id: str, expected_chunk_index: int) -> dict[str, int | None]:
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError("session_id must be a non-empty string.")
+        if type(expected_chunk_index) is not int or expected_chunk_index < 0:
+            raise ValueError("expected_chunk_index must be a non-negative integer.")
+        assert self.model_runner is not None, "Model runner not initialized"
+        undo = getattr(self.model_runner, "undo_last_segment", None)
+        return {"frame_start": undo(session_id, expected_chunk_index) if callable(undo) else None}
 
     def _get_weight_transfer_engine(self) -> WeightTransferEngine:
         """Return the initialized weight transfer engine, or raise if unset."""
@@ -1966,7 +1975,13 @@ class WorkerProc:
         Uses a side stream so the D2H transfer does not block the default
         stream where the next forward runs.
         """
-        device = torch.device(torch.accelerator.current_accelerator().type, self.gpu_id)
+        # init_device() already selected the worker's device. gpu_id is the
+        # worker rank, which need not be the device index on every platform.
+        # Platforms whose get_torch_device() omits the index (e.g. TPU) use
+        # the index that set_device() selected.
+        device = self.worker.device
+        if device.index is None and device.type != "cpu":
+            device = torch.device(device.type, torch.accelerator.current_device_index())
         d2h_stream = torch.Stream(device=device)
         transport_options = {}
         if self.od_config.video_output_transport.enable_registered_shm is True:
