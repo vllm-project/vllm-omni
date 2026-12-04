@@ -15,7 +15,7 @@ from fastapi import FastAPI
 from fastapi.routing import APIRoute, APIWebSocketRoute
 from vllm.logger import init_logger
 
-from vllm_omni.config.endpoint_policy import EndpointRestriction
+from vllm_omni.config.endpoint_policy import EndpointRestriction, route_requires_full_pipeline
 from vllm_omni.entrypoints.openai.protocol.capabilities import (
     CapabilityExecution,
     CapabilityInputProfile,
@@ -242,6 +242,7 @@ class OmniServingCapabilities:
         *,
         restrictions: tuple[EndpointRestriction, ...] = (),
         single_api_dependencies: tuple[Callable[..., object], ...] = (),
+        standalone_stage: bool = False,
     ) -> None:
         state = app.state
         serving_models = getattr(state, "openai_serving_models", None)
@@ -324,7 +325,7 @@ class OmniServingCapabilities:
                     worker_exposure = single_api_exposure(state)
                     if exposure != "disabled" and worker_exposure != "enabled":
                         exposure = worker_exposure
-                if key in disabled:
+                if key in disabled or (standalone_stage and route_requires_full_pipeline(path)):
                     exposure = "disabled"
                 routes[key] = CapabilityRoute(
                     transport=cast(Literal["http", "websocket"], transport), method=method, path=path, exposure=exposure

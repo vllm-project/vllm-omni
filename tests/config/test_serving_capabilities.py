@@ -64,6 +64,45 @@ def test_all_diffusion_registry_aliases_reach_a_declaration(architecture):
 
 
 @pytest.mark.parametrize(
+    "architecture",
+    ["VideoDepthAnythingPipeline", "DepthAnything3Pipeline", "Sam3DBodyPipeline", "Motubrain2Pipeline"],
+)
+def test_estimation_and_robot_outputs_do_not_declare_standard_generation(architecture):
+    declaration = get_diffusion_model_metadata(architecture).serving_capabilities
+    _assert_owned_declaration(declaration)
+    for operation in OPERATIONS:
+        assert declaration.get(operation).support == "unsupported"
+        assert declaration.get(operation).reason_code == "outside_standard_operations"
+    if architecture == "Motubrain2Pipeline":
+        assert resolve_pipeline_config("motubrain2").serving_capabilities is declaration
+
+
+def test_confucius_aliases_share_speech_without_assuming_chat_inputs():
+    declaration = resolve_pipeline_config("confucius4_tts").serving_capabilities
+    assert resolve_pipeline_config("confucius4").serving_capabilities is declaration
+    assert _profile(declaration, "speech", "text_to_speech").support == "supported"
+    assert _profile(declaration, "chat", "audio_response").support == "unknown"
+    assert declaration.get("audio_generation").support == "unsupported"
+
+
+def test_kimi_audio_keeps_chat_and_read_aloud_contracts_separate():
+    declaration = resolve_pipeline_config("kimi_audio").serving_capabilities
+    for operation, profile in (("chat", "text_response"), ("chat", "audio_response"), ("speech", "text_to_speech")):
+        assert _profile(declaration, operation, profile).support == "supported"
+    assert _profile(declaration, "speech", "lyrics_to_music").support == "unsupported"
+    assert declaration.get("audio_generation").support == "unsupported"
+
+
+def test_minicpmo_thinker_only_does_not_inherit_audio_decoder_capabilities():
+    thinker = resolve_pipeline_config("minicpmo_4_5_thinker_only").serving_capabilities
+    complete = resolve_pipeline_config("minicpmo_4_5").serving_capabilities
+    assert _profile(thinker, "chat", "text_response").support == "supported"
+    assert _profile(thinker, "chat", "audio_response").support == "unsupported"
+    assert _profile(complete, "chat", "audio_response").support == "supported"
+    assert thinker.get("speech").support == "unsupported"
+
+
+@pytest.mark.parametrize(
     ("architecture", "operation", "profile_id", "expected"),
     [
         ("Cosmos3OmniDiffusersPipeline", "image_generation", "text_to_image", "supported"),

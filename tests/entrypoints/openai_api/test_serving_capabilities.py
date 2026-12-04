@@ -23,7 +23,12 @@ from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 from vllm_omni.config.config_factory import StageConfigFactory
-from vllm_omni.config.endpoint_policy import EndpointRestriction, OmniServingCapability, shutdown_unsupported_routes
+from vllm_omni.config.endpoint_policy import (
+    EndpointRestriction,
+    OmniServingCapability,
+    shutdown_full_pipeline_routes,
+    shutdown_unsupported_routes,
+)
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig, StageConfig, StageType
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.engine.duplex.config import DuplexCapabilities
@@ -598,6 +603,33 @@ async def build_initialized_test_app(
         app, engine, single_api_dependencies=(api_server._require_single_api_video_store,)
     )
     return app, engine
+
+
+@pytest.mark.asyncio
+async def test_standalone_discovery_preserves_support_authentication_and_no_generation(monkeypatch, tmp_path):
+    app, engine = await build_initialized_test_app(monkeypatch, tmp_path, api_key="discovery-test-key")
+    shutdown_full_pipeline_routes(app, "Use /v1/run for this standalone stage")
+    app.state.omni_serving_capabilities = OmniServingCapabilities(app, engine, standalone_stage=True)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+        assert (await client.get("/v1/omni/capabilities")).status_code == 401
+        headers = {"Authorization": "Bearer discovery-test-key"}
+        response = await client.get("/v1/omni/capabilities", headers=headers)
+        assert response.status_code == 200
+        body = response.json()
+        assert {model["id"] for model in body["models"]} == {"public-primary", "public-alias"}
+        for model in body["models"]:
+            generation = model["operations"]["image_generation"]
+            assert generation["support"] == "supported"
+            assert generation["exposure"] == "disabled"
+            assert all(
+                route["exposure"] == "disabled" for profile in generation["profiles"] for route in profile["routes"]
+            )
+        rejected = await client.post("/v1/images/generations", json={"prompt": "draw a tree"}, headers=headers)
+        assert rejected.status_code == 400
+        assert "/v1/run" in rejected.json()["error"]["message"]
+    engine.generate.assert_not_called()
+    engine.wake_up.assert_not_called()
+    engine.check_health.assert_not_called()
 
 
 async def build_video_capability_test_app(monkeypatch, tmp_path, architecture, task_type=None, multistage=False):

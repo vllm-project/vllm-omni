@@ -74,6 +74,7 @@ class DiffusionModelMetadata:
     # Whether ``/v1/videos/depth`` may serve this model: it takes one video path
     # and returns a ``video_depth`` payload of per-frame depth maps.
     supports_video_depth: bool = False
+    supports_video_bodies: bool = False
     # Frame rate at which the worker muxes a pre-encoded MP4. When set, the video
     # API's complete-MP4 requests pre-encode on the worker unless they opt out,
     # ask for another frame rate, or enable frame interpolation.
@@ -83,6 +84,8 @@ class DiffusionModelMetadata:
 
     def default_attention_backend(self, capability_major: int | None) -> str | None:
         """This model's default attention backend on a CUDA device of ``capability_major``, if it has one."""
+        if capability_major is None:
+            return None
         return dict(self.default_attention_backends).get(capability_major)
 
 
@@ -249,6 +252,20 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         serving_capabilities=declare_capabilities(
             unsupported_reason="outside_standard_operations",
             sources=("vllm_omni/diffusion/models/video_depth_anything/pipeline_video_depth_anything.py",),
+        ),
+    ),
+    "DepthAnything3Pipeline": DiffusionModelMetadata(
+        supports_video_depth=True,
+        serving_capabilities=declare_capabilities(
+            unsupported_reason="outside_standard_operations",
+            sources=("vllm_omni/diffusion/models/depth_anything_3/pipeline_depth_anything_3.py",),
+        ),
+    ),
+    "Sam3DBodyPipeline": DiffusionModelMetadata(
+        supports_video_bodies=True,
+        serving_capabilities=declare_capabilities(
+            unsupported_reason="outside_standard_operations",
+            sources=("vllm_omni/diffusion/models/sam3d_body/pipeline_sam3d_body.py",),
         ),
     ),
     "Flux2KleinPipeline": DiffusionModelMetadata(
@@ -898,6 +915,12 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         serving_capabilities=declare_capabilities(
             TEXT_TO_VIDEO,
             sources=("vllm_omni/diffusion/models/physis/wan/pipeline_physis_wan.py",),
+        ),
+    ),
+    "Motubrain2Pipeline": DiffusionModelMetadata(
+        serving_capabilities=declare_capabilities(
+            unsupported_reason="outside_standard_operations",
+            sources=("vllm_omni/diffusion/models/motubrain2/pipeline_motubrain2.py",),
         ),
     ),
     "Pi05Pipeline": DiffusionModelMetadata(

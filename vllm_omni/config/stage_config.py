@@ -653,6 +653,9 @@ class StageDeployConfig:
     async_scheduling: bool | None = None
     disable_hybrid_kv_cache_manager: bool | None = None
     mm_processor_cache_gb: float | None = None
+    # AR-stage DiT-load-aware scheduling: when True, the AR scheduler
+    # reorders its waiting queue by task type + downstream DiT load.
+    dit_load_aware: bool | None = None
     # Hybrid-mamba stages (e.g. the NemotronVoiceChat thinker's NemotronH
     # backbone) pin the SSM state dtype; projected onto vLLM CacheConfig.
     mamba_ssm_cache_dtype: str | None = None
@@ -709,6 +712,10 @@ class StageDeployConfig:
     # today). Independent of compilation_config.cudagraph_mode;
     # enforce_eager=True also disables it.
     enable_cuda_graph_decode: bool | None = None
+    # Opt-in retention of captured decode-graph entries across requests
+    # (Qwen-Image-2.1). None defers to the transformer default (disabled);
+    # enabling trades VRAM for recapture latency.
+    cuda_graph_persistent_decode: bool | None = None
     diffusion_use_graph: bool | None = None
     diffusion_graph_release_after_denoise: bool | None = None
     fa_deterministic: bool | None = None
@@ -723,6 +730,7 @@ class StageDeployConfig:
     vae_stack_tiles: bool | None = None
     vae_fast_path: str | None = None
     vae_encode_fast_path: str | None = None
+    vae_spatial_temporal_chunk_size: int | None = None
     boundary_ratio: float | None = None
     flow_shift: float | None = None
     diffusion_kv_cache_dtype: str | None = None
@@ -831,12 +839,17 @@ class DuplexSessionRuntimeConfig:
     # ``session.stats.get`` (RFC #8325). Off: nothing is recorded or attached.
     # Single-host only: stage and API timestamps share one CLOCK_MONOTONIC.
     collect_stats: bool = False
+    # Deployment veto on per-session action capture; the opt-in is the
+    # per-session knob, so the gate defaults to true.
+    allow_action_capture: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.model_custom_options, dict):
             raise ValueError("duplex_session.model_custom_options must be a mapping")
         if not isinstance(self.collect_stats, bool):
             raise ValueError("duplex_session.collect_stats must be a boolean")
+        if not isinstance(self.allow_action_capture, bool):
+            raise ValueError("duplex_session.allow_action_capture must be a boolean")
         if self.replica_policy not in ("legacy", "least_sessions"):
             raise ValueError("duplex_session.replica_policy must be 'legacy' or 'least_sessions'")
         if self.max_sessions_per_replica is not None and (
@@ -994,6 +1007,7 @@ _STAGE_RESERVED_KEYS = frozenset(
         "engine_extras",
         "engine_args",
         "runtime",
+        "dit_load_aware",
     }
 )
 
@@ -1078,6 +1092,7 @@ def _parse_stage_deploy(stage_data: dict[str, Any]) -> StageDeployConfig:
 
     kwargs["async_chunk"] = stage_data.get("async_chunk")
     kwargs["model_runner"] = stage_runner
+    kwargs["dit_load_aware"] = stage_data.get("dit_load_aware")
     kwargs["output_connectors"] = stage_data.get("output_connectors")
     kwargs["input_connectors"] = stage_data.get("input_connectors")
     kwargs["default_sampling_params"] = stage_data.get("default_sampling_params")
@@ -1703,6 +1718,49 @@ def _resolve_pipeline_async_chunk_enabled(
     return supports_async_chunk and not has_kv_transfer_cfg
 
 
+def derive_dtps_config(
+    pipeline: PipelineConfig,
+    deploy_by_id: dict[int, StageDeployConfig],
+    ar_stage_id: int,
+    stage_deploy: StageDeployConfig | None,
+) -> dict[str, Any] | None:
+    """Derive DTPS config for an AR stage.
+
+    DTPS is only supported for a single AR→DiT topology (one AR stage
+    feeding exactly one downstream DIFFUSION stage). Returns ``None`` if
+    DTPS is disabled, or a dict carrying the AR↔DiT pairing and DTPS
+    parameters if enabled.
+    """
+    dit_load_aware = bool(stage_deploy.dit_load_aware) if stage_deploy is not None else False
+    if not dit_load_aware:
+        return None
+    dit_stages = [
+        s
+        for s in pipeline.stages
+        if s.execution_type == StageExecutionType.DIFFUSION and ar_stage_id in (s.input_sources or ())
+    ]
+    if not dit_stages:
+        logger.warning(
+            "[OmniDTPS] dit_load_aware on AR stage %d has no downstream DIFFUSION; ignoring.",
+            ar_stage_id,
+        )
+        return None
+    if len(dit_stages) > 1:
+        logger.warning(
+            "[OmniDTPS] dit_load_aware on AR stage %d has multiple downstream DIFFUSION stages; "
+            "DTPS only supports single AR→DiT topology. ignoring.",
+            ar_stage_id,
+        )
+        return None
+    dit_ds = deploy_by_id.get(dit_stages[0].stage_id)
+    threshold = (getattr(dit_ds, "max_num_seqs", None) or 1) + 1
+    return {
+        "ar_stage_id": ar_stage_id,
+        "dit_stage_id": dit_stages[0].stage_id,
+        "threshold": threshold,
+    }
+
+
 def validate_stage_async_chunk_edges(pipeline: PipelineConfig, deploy: DeployConfig) -> None:
     stages = {stage.stage_id: stage for stage in pipeline.stages}
     deploy_by_id = {stage.stage_id: stage for stage in deploy.stages}
@@ -1752,6 +1810,9 @@ def merge_pipeline_deploy(
         )
         if ps.execution_type == StageExecutionType.LLM_AR:
             engine_args["async_scheduling"] = sched_cls is OmniARAsyncScheduler
+            _dtps_config = derive_dtps_config(pipeline, deploy_by_id, ps.stage_id, ds)
+            if _dtps_config is not None:
+                engine_args["dit_load_aware_config"] = _dtps_config
         extras = _build_extras(ps, ds)
         runtime: dict[str, Any] = {"process": True}
         if ds is not None:

@@ -135,6 +135,10 @@ MINICPMO_4_5_PIPELINE = PipelineConfig(
 )
 
 MINICPMO_4_5_THINKER_ONLY_PIPELINE = PipelineConfig(
+    serving_capabilities=declare_capabilities(
+        TEXT_RESPONSE,
+        sources=("vllm_omni/model_executor/models/minicpmo_4_5/pipeline.py",),
+    ),
     model_type="minicpmo_4_5_thinker_only",
     default_deploy_config_name="minicpmo_4_5_duplex_thinker_only.yaml",
     model_arch="MiniCPMO45OmniForConditionalGeneration",
