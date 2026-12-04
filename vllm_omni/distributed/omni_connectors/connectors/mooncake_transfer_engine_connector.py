@@ -428,6 +428,11 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
             # _local_buffers writes atomic (single write, no override needed).
             if not isinstance(data, (ManagedBuffer, torch.Tensor, bytes)):
                 size = self._serde.serialize_into(data, self._encode_buffer)
+                if size > self.allocator.total_size:
+                    # This payload cannot fit even when the pool is empty.
+                    self._encode_buffer = bytearray()
+                    logger.error(f"Pool too small to put data size {size}")
+                    return False, 0, None
                 data = memoryview(self._encode_buffer)[:size]
                 is_fast_path = False  # Receiver must deserialize
 

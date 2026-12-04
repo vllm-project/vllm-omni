@@ -351,6 +351,12 @@ def test_put_non_raw_payload_copies_reusable_encode_buffer(monkeypatch):
     connector.cleanup("key-1", "0", "1")
     connector.cleanup("key-2", "0", "1")
 
+    oversized = {"data": bytes(2 * connector.allocator.total_size)}
+    assert connector.put("0", "1", "oversized", oversized) == (False, 0, None)
+    assert connector._encode_buffer == bytearray()
+    assert not connector._local_buffers
+    assert connector.allocator.free_blocks == [(0, connector.allocator.total_size)]
+
     for index, value in enumerate((bytearray(b"raw"), memoryview(b"raw"), bytearray(), memoryview(b""))):
         key = f"buffer-{index}"
         ok, size, metadata = connector.put("0", "1", key, value)
