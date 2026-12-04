@@ -500,6 +500,9 @@ def _real_partial_orchestrator(script, monkeypatch):
         output_async_queue=janus.Queue().async_q,
         rpc_async_queue=janus.Queue().async_q,
         stage_pools=stage_pools,
+        stage_metadata=[
+            stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(stage_pools)
+        ],
         async_chunk=False,
     )
     req_state = OrchestratorRequestState(

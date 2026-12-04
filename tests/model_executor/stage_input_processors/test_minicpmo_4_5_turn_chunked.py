@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.helpers.stage_metadata import make_stage_metadata
 from vllm_omni.model_executor.models.minicpmo_4_5.handoff import unpack_handoff_tensor
 from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import (
     MINICPMO45_TURN_CHUNK_TOKENS,
@@ -291,14 +292,13 @@ def _talker(max_model_len: int = 4096):
 
 def _talker_stage_bridge(max_model_len: int):
     """Call the bridge the way the Talker's stage client does, with the Talker's model config."""
-    from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClient
+    from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClientBase
 
-    client = object.__new__(StageEngineCoreClient)
-    client.custom_process_input_func = llm2tts_chunked
-    client.requires_multimodal_data = False
-    client._stage_hf_config = None
-    client.vllm_config = SimpleNamespace(model_config=_talker(max_model_len))
-    return lambda outputs, context: client._call_custom_process_input(outputs, None, context)
+    metadata = make_stage_metadata(custom_process_input_func=llm2tts_chunked, requires_multimodal_data=False)
+    vllm_config = SimpleNamespace(model_config=_talker(max_model_len))
+    return lambda outputs, context: StageEngineCoreClientBase._call_custom_process_input(
+        metadata, vllm_config, outputs, None, context
+    )
 
 
 @pytest.mark.parametrize("max_model_len", [4096, 768])
