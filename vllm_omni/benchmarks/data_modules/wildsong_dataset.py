@@ -59,23 +59,23 @@ class WildSongBenchDataset(BenchmarkDataset):
         candidates_per_prompt: int = 1,
         asr_repeats: int = 1,
         per_eval: bool = False,
-        extra_params: dict[str, Any] | None = None,
         workload_metadata: dict[str, Any] | None = None,
         output_dir: str | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(dataset_path=dataset_path, disable_shuffle=True, **kwargs)
         if candidates_per_prompt < 1:
-            raise ValueError("--wildsong-candidates-per-prompt must be at least 1")
+            raise ValueError("--candidates-per-prompt must be at least 1")
         if asr_repeats < 1:
-            raise ValueError("--wildsong-asr-repeats must be at least 1")
+            raise ValueError("--asr-repeats must be at least 1")
+        if asr_repeats != 1 and not per_eval:
+            raise ValueError("--asr-repeats requires --per-eval")
         if per_eval and output_dir is None:
-            raise ValueError("--wildsong-per-eval requires --wildsong-output-dir")
+            raise ValueError("--per-eval requires --result-dir")
         self.dataset_revision = dataset_revision
         self.candidates_per_prompt = candidates_per_prompt
         self.asr_repeats = asr_repeats
         self.per_eval = per_eval
-        self.extra_params = dict(extra_params or {})
         self.workload_metadata = dict(workload_metadata or {})
         self.output_dir = Path(output_dir) if output_dir else None
         self.rows = [_parse_row(index, row) for index, row in enumerate(_load_rows(dataset_path, dataset_revision))]
@@ -104,7 +104,6 @@ class WildSongBenchDataset(BenchmarkDataset):
                         request_id=f"{request_id_prefix}{request_id}",
                         request_overrides={
                             "instructions": row["instructions"],
-                            "extra_params": self.extra_params,
                             "stream": False,
                             "response_format": "wav",
                         },
@@ -137,5 +136,4 @@ def _parse_row(index: int, row: dict[str, Any]) -> dict[str, Any]:
         "input": lyrics,
         "instructions": style.strip(),
         "language": "zh" if HAN.search(clean_lyrics) else "en",
-        "extra_params": {},
     }

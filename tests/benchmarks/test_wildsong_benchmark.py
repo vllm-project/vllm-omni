@@ -41,8 +41,6 @@ def test_wildsong_dataset_parses_and_expands_candidates(tmp_path: Path) -> None:
     dataset = WildSongBenchDataset(
         dataset_path=str(source),
         candidates_per_prompt=2,
-        asr_repeats=4,
-        extra_params={"cot": "full"},
         output_dir=str(tmp_path / "audio"),
     )
 
@@ -56,7 +54,6 @@ def test_wildsong_dataset_parses_and_expands_candidates(tmp_path: Path) -> None:
     assert overrides is not None
     assert overrides == {
         "instructions": "warm pop",
-        "extra_params": {"cot": "full"},
         "stream": False,
         "response_format": "wav",
     }
@@ -184,4 +181,4 @@ def test_wildsong_per_uses_lowest_asr_pass_and_candidate(tmp_path: Path, monkeyp
     assert cast(float, results[1]["per"]) > 0.0
     assert results[0]["selected"] is True
     assert "selected" not in results[1]
-    assert summarize(results, elapsed=2.0)["micro_per_en"] == 0.0
+    assert summarize(results)["micro_per_en"] == 0.0
