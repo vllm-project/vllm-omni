@@ -18,7 +18,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import (
     talker_kstep_frames,
 )
 from vllm_omni.platforms.npu.minicpmo_shared_kv import install_minicpmo_shared_kv
-from vllm_omni.platforms.npu.models.minicpmo_talker_context import is_minicpmo_talker, talker_optimization_enabled
+from vllm_omni.platforms.npu.models.minicpmo_talker_context import is_minicpmo_talker
 from vllm_omni.platforms.npu.worker.npu_omni_v2_model_runner import NPUOmniARModelRunner
 
 if TYPE_CHECKING:
@@ -30,10 +30,8 @@ logger = init_logger(__name__)
 
 def _minicpmo_mixed_long_prefill(config: VllmConfig, batch: AscendInputBatch) -> bool:
     model = config.model_config
-    options = config.additional_config or {}
     if (
-        options.get("eager_for_mixed_long_prefill", options.get("minicpmo_long_prefill_eager", True)) is not True
-        or model.model_stage != "llm"
+        model.model_stage != "llm"
         or "MiniCPMO45OmniForConditionalGeneration" not in (model.architectures or ())
         or not batch.has_prefill
         or batch.is_dummy
@@ -232,7 +230,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
     def _call_talker_prefill(self, model_inputs, input_batch, batch_desc):
         use_eager = False
         if (
-            talker_optimization_enabled(self.vllm_config, "minicpmo_talker_short_prefill_eager")
+            is_minicpmo_talker(self.vllm_config)
             and not input_batch.is_dummy
             and input_batch.num_reqs == 1
             and 2 <= input_batch.num_tokens <= 32
@@ -301,7 +299,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             hidden, _aux = self._split_fullgraph_output(replayed)
             return hidden
 
-        if static_replay and talker_optimization_enabled(self.vllm_config, "minicpmo_talker_fused_decode"):
+        if static_replay and is_minicpmo_talker(self.vllm_config):
             from vllm_omni.platforms.npu.models.minicpmo_talker_fused_decode import run_fused_step
 
             return run_fused_step(self, batch_desc, model_inputs, input_batch, run_model)
@@ -415,7 +413,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
         # live on the inner talker, which the wrapper only partially forwards.
         codec_model = getattr(self.model, "talker", self.model)
         frame_forward = None
-        if using_full_graph and talker_optimization_enabled(self.vllm_config, "minicpmo_talker_compact_decode"):
+        if using_full_graph and is_minicpmo_talker(self.vllm_config):
             from vllm_omni.platforms.npu.models.minicpmo_talker_batched_decode import prepare
 
             frame_forward = prepare(self, codec_model, model_inputs, input_batch, width)

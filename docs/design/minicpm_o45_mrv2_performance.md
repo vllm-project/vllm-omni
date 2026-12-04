@@ -27,9 +27,6 @@ channels-last and merged-CFM implementations are removed.
 
 On Ascend MRv2, the MiniCPM-o Talker selects fused or compact decode graphs,
 short-context replay, and short eager prefill using runtime eligibility.
-The existing `minicpmo_talker_fused_decode`, `minicpmo_talker_compact_decode`,
-`minicpmo_talker_hybrid_context`, and `minicpmo_talker_short_prefill_eager`
-options can each be set to `false` in the Talker's `additional_config`.
 The NPU K-step fallback skips the remaining slots after every request in an
 HTTP batch has stopped.
 The MiniCPM-o Talker excludes `ScatterPaKvCache` from the static attention backend.
@@ -66,8 +63,7 @@ size, resampling remains unbounded by default. Set
 `vision_resampler_max_frames` to override the limit or set it to `0` to
 resample the entire padded batch together.
 Thinker batches with both decode rows and a prefill exceeding the batch token
-budget use eager execution. Set `eager_for_mixed_long_prefill: false` in the
-Thinker's `additional_config` to disable this fallback.
+budget use eager execution.
 
 The [two-card Ascend deployment recipe](gh-file:recipes/OpenBMB/MiniCPM-o-4_5-Ascend.md)
 inherits these settings and defines a 40,960-token Thinker, a 4,096-token

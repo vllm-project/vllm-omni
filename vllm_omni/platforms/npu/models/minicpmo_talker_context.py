@@ -18,17 +18,10 @@ def is_minicpmo_talker(config: "VllmConfig") -> bool:
     )
 
 
-def talker_optimization_enabled(config: "VllmConfig", key: str) -> bool:
-    options = config.additional_config or {}
-    if key in options:
-        return options[key] is True
-    return is_minicpmo_talker(config)
-
-
 def hybrid_enabled(runner):
     if runner.model_config.max_model_len != MODEL_CONTEXT:
         return False
-    return talker_optimization_enabled(runner.vllm_config, "minicpmo_talker_hybrid_context")
+    return is_minicpmo_talker(runner.vllm_config)
 
 
 def scheduled_length(batch, rows, width):
