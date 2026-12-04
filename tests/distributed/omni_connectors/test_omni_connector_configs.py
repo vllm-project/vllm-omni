@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -166,7 +166,7 @@ def test_receiver_auto_uses_producer_route_address(monkeypatch):
     from vllm_omni.distributed.omni_connectors.utils import initialization
     from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec
 
-    monkeypatch.setattr(initialization, "_resolve_local_host", lambda: "10.0.0.7")
+    monkeypatch.setattr(initialization, "resolve_local_host", lambda: "10.0.0.7")
     spec = ConnectorSpec(
         name="NixlConnector",
         extra={"host": "auto", "zmq_port": 50061, "from_stage": 1},
@@ -174,3 +174,31 @@ def test_receiver_auto_uses_producer_route_address(monkeypatch):
     resolved = initialization.resolve_connector_spec(spec, stage_id=2, role="receiver")
 
     assert resolved.extra["sender_host"] == "10.0.0.7"
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["MooncakeTransferEngineConnector", "MoriTransferEngineConnector", "YuanrongTransferEngineConnector"],
+)
+@pytest.mark.parametrize(
+    ("hosts", "expected"),
+    [
+        ({}, "127.0.0.1"),
+        ({"host": "auto"}, "auto"),
+        ({"host": "auto", "sender_host": "192.0.2.19"}, "192.0.2.19"),
+        ({"host": "192.0.2.19", "sender_host": "auto"}, "auto"),
+    ],
+)
+def test_receiver_non_nixl_retains_configured_sender_host(monkeypatch, name, hosts, expected):
+    from vllm_omni.distributed.omni_connectors.utils import initialization
+    from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec
+
+    def unexpected_route_lookup():
+        pytest.fail("Non-NIXL receiver attempted to infer a local sender address")
+
+    monkeypatch.setattr(initialization, "resolve_local_host", unexpected_route_lookup)
+    spec = ConnectorSpec(name=name, extra={**hosts, "zmq_port": 50061, "from_stage": 1})
+    resolved = initialization.resolve_connector_spec(spec, stage_id=2, role="receiver")
+
+    assert resolved.extra["sender_host"] == expected
+    assert resolved.extra["sender_zmq_port"] == 50062

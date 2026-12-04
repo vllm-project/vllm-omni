@@ -94,6 +94,9 @@ Parameters:
   without one config entry per rank.
 - `sender_host` / `sender_zmq_port`: consumer-side override naming the producer's
   handshake endpoint. Only needed when the consumer cannot learn it from metadata.
+  With no concrete sender or host address, a same-host receiver uses its routed
+  local address. Multi-host receivers without endpoint metadata require an
+  explicit producer address.
   In replicated deployments, the producer endpoint is carried with each request and
   selected at `get()` time; it is not mutable connector-wide state.
   Explicit sender ports are preserved, not recomputed using the receiver replica.
