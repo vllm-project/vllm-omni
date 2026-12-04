@@ -235,6 +235,14 @@ def _cpu_manager(model):
     return manager
 
 
+def test_single_replay_model_without_chunk_support_falls_back_to_eager():
+    model = _thinker()
+    manager = _cpu_manager(model)
+    manager.model = SimpleNamespace(get_encoder_cudagraph_item_specs=model.get_encoder_cudagraph_item_specs)
+    assert manager.execute(_images([[1, 8, 8]])) is None
+    assert manager.graph_misses == 1
+
+
 def test_chunked_video_replay_preserves_pixels_for_each_video():
     model = _thinker()
     manager = _cpu_manager(model)
@@ -242,8 +250,8 @@ def test_chunked_video_replay_preserves_pixels_for_each_video():
     grids = [[6, 2, 2], [1, 2, 2]]
     pixels = torch.arange(28 * 4).reshape(28, 4)
     inputs = {"video_grid_thw": grids, "pixel_values_videos": pixels}
-    chunks, owners, count = manager._chunked_video_kwargs(inputs, manager._get_item_specs(inputs))
-    assert count == 2 and owners == [0, 0, 0, 1]
+    chunks, owners = model.get_encoder_cudagraph_replay_chunks(inputs, manager._get_item_specs(inputs), 4, 2)
+    assert owners == [0, 0, 0, 1]
     for index, expected in enumerate(pixels.split([24, 4])):
         parts = [chunk["pixel_values_videos"] for chunk, owner in zip(chunks, owners) if owner == index]
         torch.testing.assert_close(torch.cat(parts), expected)
