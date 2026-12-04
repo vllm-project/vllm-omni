@@ -247,6 +247,10 @@ def _load_audio_vae_encoder(
 
 
 def vae_omni_ops_enabled(additional_config: Mapping[str, object] | None) -> bool:
+    """Return the Omni ops bool from a mapping or None, defaulting to False.
+
+    Raise ValueError for an explicitly supplied non-boolean option.
+    """
     value = (additional_config or {}).get("minimax_h3_vae_use_omni_ops", False)
     if not isinstance(value, bool):
         raise ValueError("minimax_h3_vae_use_omni_ops must be a boolean")
