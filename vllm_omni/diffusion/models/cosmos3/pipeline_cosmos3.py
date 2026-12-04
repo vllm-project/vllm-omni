@@ -127,8 +127,8 @@ from .transfer import (
     uint8_cthw_to_normalized_5d,
 )
 from .transformer_cosmos3 import (
-    Cosmos3NPUFusedGatedMLP,
     COSMOS3_MULTIVIEW_BACKBONE_TYPE,
+    Cosmos3NPUFusedGatedMLP,
     Cosmos3VFMTransformer,
     _tf_config_get,
     resolve_sound_gen,
@@ -1607,9 +1607,7 @@ class Cosmos3OmniDiffusersPipeline(
         for prefix, module in self.named_modules():
             if isinstance(module, Cosmos3NPUFusedGatedMLP):
                 for shard, part in enumerate(("gate_proj", "up_proj")):
-                    packed[f"{prefix}.{part}.weight"] = (
-                        f"{prefix}.gate_up_proj.weight", module.gate_up_proj, shard
-                    )
+                    packed[f"{prefix}.{part}.weight"] = (f"{prefix}.gate_up_proj.weight", module.gate_up_proj, shard)
         seen = set()
 
         def _remapped_weights() -> Iterable[tuple[str, torch.Tensor]]:
