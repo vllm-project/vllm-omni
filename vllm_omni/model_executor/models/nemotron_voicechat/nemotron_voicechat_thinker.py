@@ -62,6 +62,8 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput as MRv2SamplerOutput
 from vllm_omni.model_executor.duplex_sampling import DuplexSamplingRow
 from vllm_omni.model_executor.models.nemotron_voicechat.duplex.input import decode_pcm_f32le
 from vllm_omni.model_executor.models.nemotron_voicechat.runtime_info import (
+    FAST_PATH_CALL,
+    FAST_PATH_RESPONSE,
     merge_runtime_info,
     require_request_id,
 )
@@ -551,19 +553,17 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 session = self._sessions.get(info.get("request_id"), {}) if isinstance(info, dict) else {}
                 active = bool(session.get("function_call_active", False))
                 if token is None:
-                    active = False
+                    flag = 0
                 elif isinstance(session.get("forced_function_token"), int):
-                    # A frame that injects a tool-response token is also a fast
-                    # step: the rest of the response is already known, so it is
-                    # decoded back to back instead of one token per client frame.
-                    active = True
+                    flag = FAST_PATH_RESPONSE
                 else:
                     decision = int(token.item())
                     if decision == session.get("nvc_function_sotc_id"):
                         active = True
                     elif decision == session.get("nvc_function_eotc_id"):
                         active = False
-                fast_path.append(torch.tensor([int(active)], dtype=torch.int64))
+                    flag = FAST_PATH_CALL if active else 0
+                fast_path.append(torch.tensor([flag], dtype=torch.int64))
             if any(bool(flag.item()) for flag in fast_path):
                 multimodal_outputs["nvc_function_fast_path"] = fast_path
             if len(info_dicts) == 1:

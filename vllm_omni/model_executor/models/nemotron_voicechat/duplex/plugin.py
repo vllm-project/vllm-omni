@@ -56,6 +56,7 @@ from vllm_omni.model_executor.models.nemotron_voicechat.duplex.input import (
     NemotronVoiceChatPcmAppendBuffer,
     decode_pcm_f32le,
 )
+from vllm_omni.model_executor.models.nemotron_voicechat.runtime_info import FAST_PATH_CALL, FAST_PATH_RESPONSE
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -382,13 +383,14 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
 
         The thinker publishes ``nvc_function_fast_path`` as the call state the
         frame was decoded in, so the first frame inside the call opens the
-        stretch and the frame that decodes ``EOTC`` closes it. A frame that
-        injects a forced tool-response token is flagged too, so the response
-        is also injected back to back. One stretch may
+        stretch and the frame that decodes ``EOTC`` closes it. One call may
         issue at most ``_FAST_PATH_MAX_STEPS`` such frames: a model that never
         leaves the call degrades to one token per client frame again instead of
         spinning unbounded. The count is per request and resets when the flag
-        drops, which is also the frame that ends the stretch.
+        drops, which is also the frame that ends the stretch. Frames that inject
+        a forced tool-response token carry ``FAST_PATH_RESPONSE`` instead: the
+        queued response already bounds them, so they decode back to back
+        without counting toward the budget.
         """
         flag = output_metadata.get("nvc_function_fast_path")
         if isinstance(flag, list | tuple):
@@ -397,10 +399,12 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         if callable(item):
             flag = item()
         try:
-            active = int(flag) == 1
+            value = int(flag)
         except (TypeError, ValueError):
-            active = False
-        if not active:
+            value = 0
+        if value == FAST_PATH_RESPONSE:
+            return True
+        if value != FAST_PATH_CALL:
             self._fast_path_steps.pop(request_id, None)
             return False
         steps = self._fast_path_steps.get(request_id, 0)

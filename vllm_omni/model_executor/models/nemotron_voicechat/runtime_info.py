@@ -8,6 +8,12 @@ from typing import Any
 
 import torch
 
+#: Values of the thinker's per-frame ``nvc_function_fast_path`` flag. Frames
+#: inside a tool call count toward the plugin's fast-path step budget; frames
+#: that inject a forced tool-response token are bounded by the queued response.
+FAST_PATH_CALL = 1
+FAST_PATH_RESPONSE = 2
+
 
 def scalar_bool(value: object) -> bool:
     """Normalize a Python or tensor scalar to bool.
