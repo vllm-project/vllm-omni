@@ -1130,20 +1130,19 @@ def get_samples(args, tokenizer, **kwargs):
         dataset = WildSongBenchDataset(
             dataset_path=getattr(args, "dataset_path", None),
             dataset_revision=getattr(args, "wildsong_dataset_revision", None),
-            candidates_per_prompt=getattr(args, "wildsong_candidates_per_prompt", 1),
-            asr_repeats=getattr(args, "wildsong_asr_repeats", 1),
-            per_eval=getattr(args, "wildsong_per_eval", False),
-            extra_params=getattr(args, "wildsong_extra_params", {}),
+            candidates_per_prompt=getattr(args, "candidates_per_prompt", 1),
+            asr_repeats=getattr(args, "asr_repeats", 1),
+            per_eval=getattr(args, "per_eval", False),
             workload_metadata={
                 "model": args.model,
                 "dataset": str(getattr(args, "dataset_path", None) or "m-a-p/WildSongBench"),
                 "dataset_revision": getattr(args, "wildsong_dataset_revision", None),
                 "request_seed": (getattr(args, "extra_body", None) or {}).get("seed"),
-                "extra_params": getattr(args, "wildsong_extra_params", {}),
+                "extra_params": (getattr(args, "extra_body", None) or {}).get("extra_params", {}),
                 "max_concurrency": args.max_concurrency,
                 "num_warmups": args.num_warmups,
             },
-            output_dir=getattr(args, "wildsong_output_dir", None),
+            output_dir=getattr(args, "result_dir", None),
             random_seed=args.seed,
         )
         if "num_prompts" not in getattr(args, "explicit_keys", ()) or args.num_prompts == 0:
@@ -4139,7 +4138,6 @@ def _cancelled_after_timeout_output(request: RequestFuncInput) -> MixRequestFunc
 def _finalize_wildsong(
     input_requests: list[SampleRequest],
     outputs: list[MixRequestFuncOutput],
-    elapsed: float,
 ) -> dict[str, Any] | None:
     samples = [request for request in input_requests if isinstance(request, WildSongSampleRequest)]
     if not samples:
@@ -4172,9 +4170,9 @@ def _finalize_wildsong(
     scoring_start = time.perf_counter()
     if samples[0].per_eval:
         if output_dir is None:
-            raise ValueError("--wildsong-per-eval requires --wildsong-output-dir")
+            raise ValueError("--per-eval requires --result-dir")
         score_wildsong(rows, output_dir, samples[0].asr_repeats)
-    summary = summarize_wildsong(rows, elapsed)
+    summary = summarize_wildsong(rows)
     summary.update(
         **(samples[0].workload_metadata or {}),
         candidates_per_prompt=samples[0].candidates_per_prompt,
@@ -4190,7 +4188,7 @@ def _finalize_wildsong(
                     "candidate_index": sample.candidate_index,
                     "input": sample.prompt,
                     "instructions": (sample.request_overrides or {}).get("instructions", ""),
-                    "extra_params": (sample.request_overrides or {}).get("extra_params", {}),
+                    "extra_params": (sample.workload_metadata or {}).get("extra_params", {}),
                 }
                 for sample in samples
             ],
@@ -4983,7 +4981,7 @@ async def benchmark(
         result_percentile_metrics.append("e2el")
         process_one_metric("e2el")
 
-    if wildsong_summary := _finalize_wildsong(input_requests, outputs, benchmark_duration):
+    if wildsong_summary := _finalize_wildsong(input_requests, outputs):
         result["wildsongbench"] = wildsong_summary
 
     return result

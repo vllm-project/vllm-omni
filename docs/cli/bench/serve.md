@@ -69,9 +69,10 @@ vllm bench serve --omni \
   --backend music --endpoint /v1/audio/speech \
   --model m-a-p/YuE2-3B --dataset-name wildsongbench \
   --dataset-path /path/to/wildsong.json \
-  --wildsong-output-dir runs/yue2 \
-  --wildsong-candidates-per-prompt 2 \
-  --wildsong-per-eval --wildsong-asr-repeats 4
+  --save-result --result-dir runs/yue2 --result-filename benchmark.json \
+  --percentile-metrics e2el,audio_duration,audio_rtf --metric-percentiles 50,95 \
+  --candidates-per-prompt 2 \
+  --per-eval --asr-repeats 4
 ```
 
 WildSongBench requests use `input` for lyrics, `instructions` for the style caption, and the current music-generation non-streaming WAV response mode. Candidate expansion and YuE2's lowest-PER ASR selection are performed by the shared benchmark finalize step. RTF is end-to-end response latency divided by WAV duration. For YuE2, when `cot` is set to `melody` or `full`, ABC planning can add latency without increasing the WAV duration, and the same seed can produce different ABC token lengths. Keep ABC settings and workload fixed when comparing YuE2 RTF.

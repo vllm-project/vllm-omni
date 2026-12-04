@@ -9,7 +9,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import regex
 
 SECTION_TAG = regex.compile(r"\[[^\]\n]+\]")
@@ -73,7 +72,7 @@ def score(results: list[dict[str, Any]], directory: Path, asr_repeats: int) -> N
             min(candidates, key=lambda row: row["per"])["selected"] = True
 
 
-def summarize(results: list[dict[str, Any]], elapsed: float) -> dict[str, Any]:
+def summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
     generated = [row for row in results if row.get("generated", "audio" in row)]
     scored = [row for row in generated if "per" in row]
     selected = [row for row in scored if row.get("selected")]
@@ -83,15 +82,7 @@ def summarize(results: list[dict[str, Any]], elapsed: float) -> dict[str, Any]:
         "scored": len(scored),
         "selected_prompts": len(selected),
         "truncated": sum(row["truncated"] for row in generated),
-        "generation_wall_s": elapsed,
-        "audio_seconds_per_wall_second": sum(row["audio_s"] for row in generated) / elapsed if elapsed else 0.0,
-        "songs_per_second": len(generated) / elapsed if elapsed else 0.0,
     }
-    for metric in ("e2el_s", "audio_s", "rtf"):
-        for percentile in (50, 95):
-            summary[f"{metric}_p{percentile}"] = (
-                float(np.percentile([row[metric] for row in generated], percentile)) if generated else None
-            )
     for language in ("en", "zh"):
         rows = [row for row in selected if row["language"] == language]
         summary[f"micro_per_{language}"] = (

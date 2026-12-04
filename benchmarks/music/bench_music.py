@@ -29,6 +29,7 @@ def main() -> int:
     parser.add_argument("--request-timeout", type=float, default=600)
     parser.add_argument("--request-seed", type=int)
     parser.add_argument("--extra-params", type=json.loads, default={})
+    parser.add_argument("--extra-body", type=json.loads, default={})
     parser.add_argument("--per-eval", action="store_true")
     args, passthrough = parser.parse_known_args()
 
@@ -42,6 +43,8 @@ def main() -> int:
         parser.error("invalid ASR repeat count or request timeout")
     if not isinstance(args.extra_params, dict):
         parser.error("--extra-params must be a JSON object")
+    if not isinstance(args.extra_body, dict):
+        parser.error("--extra-body must be a JSON object")
     if args.asr_repeats != 1 and not args.per_eval:
         parser.error("--asr-repeats requires --per-eval")
 
@@ -72,14 +75,19 @@ def main() -> int:
         str(args.num_warmups),
         "--max-concurrency",
         str(args.max_concurrency),
-        "--wildsong-candidates-per-prompt",
+        "--candidates-per-prompt",
         str(args.candidates_per_prompt),
-        "--wildsong-asr-repeats",
+        "--asr-repeats",
         str(args.asr_repeats),
-        "--wildsong-output-dir",
+        "--save-result",
+        "--result-dir",
         str(args.output_dir),
-        "--wildsong-extra-params",
-        json.dumps(args.extra_params, separators=(",", ":")),
+        "--result-filename",
+        "benchmark.json",
+        "--percentile-metrics",
+        "e2el,audio_duration,audio_rtf",
+        "--metric-percentiles",
+        "50,95",
         "--omni-request-timeout-s",
         str(args.request_timeout),
     ]
@@ -89,10 +97,13 @@ def main() -> int:
         command += ["--dataset-path", str(args.dataset_path)]
     if args.dataset_revision:
         command += ["--wildsong-dataset-revision", args.dataset_revision]
+    extra_body = {"extra_params": args.extra_params}
     if args.request_seed is not None:
-        command += ["--extra-body", json.dumps({"seed": args.request_seed})]
+        extra_body["seed"] = args.request_seed
+    extra_body.update(args.extra_body)
+    command += ["--extra-body", json.dumps(extra_body)]
     if args.per_eval:
-        command.append("--wildsong-per-eval")
+        command.append("--per-eval")
     if passthrough:
         command += passthrough
 
