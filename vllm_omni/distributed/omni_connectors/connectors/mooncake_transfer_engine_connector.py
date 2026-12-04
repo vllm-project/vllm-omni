@@ -427,7 +427,12 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
             # This avoids the previous recursive put() pattern and keeps
             # _local_buffers writes atomic (single write, no override needed).
             if not isinstance(data, (ManagedBuffer, torch.Tensor, bytes)):
-                size = self._serde.serialize_into(data, self._encode_buffer)
+                try:
+                    size = self._serde.serialize_into(data, self._encode_buffer)
+                except Exception:
+                    # The encoder can grow the buffer before rejecting a later field.
+                    self._encode_buffer = bytearray()
+                    raise
                 if size > self.allocator.total_size:
                     # This payload cannot fit even when the pool is empty.
                     self._encode_buffer = bytearray()
