@@ -477,6 +477,16 @@ x-lingbot-video: &lingbot_video
 x-lingbot-world: &lingbot_world
   - vllm_omni/diffusion/models/lingbot_world/
 
+# Sparse FA4 Ready jobs. pyproject.toml stays here because the fa4 extra
+# pins flash-attn-4[cu13].
+x-sparse-fa4: &sparse_fa4
+  - tests/conftest.py
+  - tests/helpers/
+  - tests/diffusion/attention/
+  - vllm_omni/diffusion/
+  - vllm_omni/platforms/
+  - pyproject.toml
+
 
 source_file_dependencies:
   lingbot_world_perf:
@@ -644,6 +654,14 @@ source_file_dependencies:
   diffusion_quantization:
     - tests/diffusion/quantization/
     - vllm_omni/diffusion/quantization/
+
+  diffusion_sparse_fa4:
+    - *sparse_fa4
+
+  diffusion_sparse_models:
+    - *sparse_fa4
+    - tests/diffusion/models/cosmos3/
+    - tests/diffusion/models/minimax_h3/
 
   # --- models ---
   # --- omni / tts jobs ---
@@ -845,7 +863,6 @@ source_file_dependencies:
     - requirements/cudnn-runtime.txt
     - tools/prepare_ci_telemetry.py
     - .buildkite/cuda/scripts/build-ci-image.sh
-    - .buildkite/cuda/test-nightly.yml
 
   ci_npu:
     - vllm_omni/platforms/npu/__init__.py
@@ -861,7 +878,6 @@ source_file_dependencies:
     - docker/Dockerfile.npu.ci
     - requirements/npu.txt
     - .buildkite/npu/scripts/build-npu-image.sh
-    - .buildkite/npu/test-npu-nightly.yml
 
   ci_rocm:
     - *gpu_v1_workers
@@ -872,7 +888,6 @@ source_file_dependencies:
     - requirements/rocm.txt
     - tools/install_torchcodec_rocm.sh
     - .buildkite/amd/scripts/build-ci-image.sh
-    - .buildkite/amd/test-amd-nightly.yml
     - .buildkite/amd/test-template-amd-omni.j2
 
   omni_qwen3_omni_reliability:
@@ -965,7 +980,7 @@ source_file_dependencies:
     - *personaplex
     - tests/model_executor/models/personaplex/test_temporal_streaming_hoist.py
 
-  omni_minicpmo_4_5_function:
+  omni_minicpmo_4_5_function: &omni_minicpmo_4_5_function
     - .buildkite/amd/scripts/run-rocm-full-model-nightly.sh
     - .buildkite/amd/scripts/assert-pytest-collection.sh
     - *minicpmo_4_5
@@ -973,6 +988,11 @@ source_file_dependencies:
     - tests/e2e/offline_inference/test_minicpmo_4_5.py
     - tests/e2e/online_serving/test_minicpmo_4_5.py
     - tests/e2e/online_serving/test_minicpmo_4_5_expansion.py
+
+  # Alias the shared list. A bare key name here would be a path prefix.
+  omni_minicpmo_4_5_npu_function:
+    - *omni_minicpmo_4_5_function
+    - vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py
 
   omni_minicpmo_4_5_reliability:
     - *minicpmo_4_5
@@ -1015,7 +1035,7 @@ source_file_dependencies:
     - vllm_omni/benchmarks/patch/**
     - vllm_omni/entrypoints/cli/benchmark/**
 
-  omni_minicpmo_4_5_perf:
+  omni_minicpmo_4_5_perf: &omni_minicpmo_4_5_perf
     - *minicpmo_4_5
     - tests/dfx/perf/scripts/run_benchmark.py
     - tests/dfx/conftest.py
@@ -1027,6 +1047,10 @@ source_file_dependencies:
     - vllm_omni/benchmarks/data_modules/seed_tts_dataset.py
     - vllm_omni/benchmarks/data_modules/seed_tts_eval.py
     - vllm_omni/deploy/minicpmo_4_5_turn.yaml
+
+  omni_minicpmo_4_5_npu_perf:
+    - *omni_minicpmo_4_5_perf
+    - vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py
 
   omni_minicpmo_4_5_a3_2card_perf:
     - *minicpmo_4_5
@@ -1047,7 +1071,7 @@ source_file_dependencies:
     - tests/examples/test_minicpmo_realtime_web_static.py
     - tests/examples/test_minicpmo_realtime_duplex_simple_demo.py
 
-  omni_minicpmo_4_5_duplex_function:
+  omni_minicpmo_4_5_duplex_function: &omni_minicpmo_4_5_duplex_function
     - *minicpmo_4_5
     - *minicpmo_4_5_duplex
     - tests/e2e/online_serving/test_minicpmo_4_5_duplex.py
@@ -1076,6 +1100,10 @@ source_file_dependencies:
     - tests/model_executor/models/minicpmo_4_5/duplex/
     - tests/protocol/
 
+  omni_minicpmo_4_5_duplex_npu_function:
+    - *omni_minicpmo_4_5_duplex_function
+    - vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py
+
   # Runner-specific paths supplement the shared duplex dependencies in CUDA
   # ready without widening the V1 jobs that consume the shared key.
   omni_minicpmo_4_5_duplex_mrv2_function:
@@ -1096,7 +1124,7 @@ source_file_dependencies:
     - tests/e2e/online_serving/test_chatterbox_expansion.py
     - tests/model_executor/models/chatterbox/test_chatterbox_gpu.py
 
-  tts_qwen3_tts_function:
+  tts_qwen3_tts_function: &tts_qwen3_tts_function
     - tests/helpers/assertions.py
     - .buildkite/amd/scripts/run-rocm-full-model-nightly.sh
     - .buildkite/amd/scripts/assert-pytest-collection.sh
@@ -1113,6 +1141,12 @@ source_file_dependencies:
     - vllm_omni/model_executor/stage_input_processors/forced_aligner.py
     - vllm_omni/outputs/
     - vllm_omni/utils/forced_aligner.py
+
+  # Alias the shared list. A bare key name here would be a path prefix.
+  tts_qwen3_tts_npu_function:
+    - *tts_qwen3_tts_function
+    - vllm_omni/platforms/npu/models/qwen3_tts.py
+    - vllm_omni/platforms/npu/models/qwen3_tts_tokenizer_v2.py
 
   tts_audex_weekly:
     - .buildkite/amd/scripts/run-rocm-full-model-nightly.sh
@@ -1774,6 +1808,17 @@ source_file_dependencies:
     - tests/helpers/
     - tests/conftest.py
 
+  diffusion_sana_video_sp_numeric:
+    - *sana_video
+    - tests/diffusion/distributed/test_sana_video_sp_numeric.py
+    - tests/helpers/mark.py
+    - tests/conftest.py
+    - vllm_omni/diffusion/config.py
+    - vllm_omni/diffusion/data.py
+    - vllm_omni/diffusion/distributed/
+    - vllm_omni/diffusion/attention/
+    - vllm_omni/platforms/
+
   diffusion_sana_video_weekly:
     - *sana_video
     - vllm_omni/config/
@@ -1972,6 +2017,10 @@ source_file_dependencies:
     - *hunyuan_image3
     - tests/e2e/offline_inference/test_hunyuanimage3_i2t_expansion.py
 
+  diffusion_hunyuan_image3_online_function:
+    - *hunyuan_image3
+    - tests/e2e/online_serving/test_hunyuan_image.py
+
   diffusion_hunyuan_image3_accuracy:
     - *hunyuan_image3
     - tests/e2e/accuracy/test_hunyuan_image3.py
@@ -2089,6 +2138,19 @@ source_file_dependencies:
   diffusion_hunyuan_video_function:
     - *hunyuan_video
     - tests/e2e/online_serving/test_hunyuan_video_15_expansion.py
+
+  diffusion_hunyuan_video_cachedit:
+    - *hunyuan_video
+    - tests/e2e/online_serving/test_hunyuan_video_15_expansion.py
+    - tests/helpers/client.py
+    - tests/helpers/fixtures/runtime.py
+    - tests/helpers/mark.py
+    - tests/helpers/runtime.py
+    - tests/helpers/stage_config.py
+    - vllm_omni/deploy/hunyuan_video_15.yaml
+    - vllm_omni/diffusion/cache/
+    - vllm_omni/diffusion/distributed/
+    - vllm_omni/distributed/
 
   diffusion_hunyuan_video_accuracy:
     - *hunyuan_video

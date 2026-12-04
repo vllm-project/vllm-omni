@@ -229,6 +229,7 @@ def test_build_runner_stays_eager_when_unsafe(platform, overrides, refusal):
     [
         {"diffusion_kv_cache_dtype": "fp8", "diffusion_kv_cache_skip_step_indices": ()},
         {"diffusion_kv_cache_skip_step_indices": (1,)},
+        {"diffusion_attention_config": AttentionConfig(per_role={"self": {"name": "block_sparse"}})},
         {"diffusion_kv_cache_dtype": "auto", "diffusion_kv_cache_skip_step_indices": (1,)},
         {
             "diffusion_attention_config": AttentionConfig(
@@ -236,7 +237,13 @@ def test_build_runner_stays_eager_when_unsafe(platform, overrides, refusal):
             )
         },
     ],
-    ids=["no-skip-steps", "skip-steps-without-kv-quant", "skip-steps-with-auto-kv", "ungated-skip-softmax"],
+    ids=[
+        "no-skip-steps",
+        "skip-steps-without-kv-quant",
+        "fixed-block-sparse",
+        "skip-steps-with-auto-kv",
+        "ungated-skip-softmax",
+    ],
 )
 def test_build_runner_allows_step_independent_attention(platform, overrides):
     assert build_denoise_graph_runner(_od_config(**overrides), _affine, "T") is not None
