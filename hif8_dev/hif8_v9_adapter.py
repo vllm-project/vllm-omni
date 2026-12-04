@@ -102,7 +102,9 @@ def _hif8_encode_per_tensor(x: torch.Tensor, anchor: float = HIF8_ANCHOR) -> Tup
     amax = torch.where(torch.isfinite(amax) & (amax > 0), amax,
                        torch.ones_like(amax))
     scale = (amax / anchor).float()
-    h = _cd.cast_to_fp8(x, _cd.DType.hifloat8)
+    # encode x/(amax/anchor) so the code spans the +-anchor range; the v9
+    # kernel decodes with the implicit anchor (15). Encoding raw x is wrong.
+    h = _cd.cast_to_fp8(x.float() / scale, _cd.DType.hifloat8)
     return h.view(torch.uint8), scale
 
 
@@ -156,7 +158,9 @@ class Hif8V9Adapter:
         info = _get_acl()
         import torch_npu
 
-        # official test.cpp semantics: (q, k, v, B=heads, MQ=seq, N=kv_seq, D=head_dim, out)
+        # official test.cpp semantics: (q, k, v, B=heads, MQ=seq, N=kv_seq,
+        # D=head_dim, out); q/k/v are flat 2D (B*MQ, D) device tensors and the
+        # kernel takes B (heads) explicitly. q: (nb, mq, d) -> (nb*mq, d).
         nb = q.shape[0]
         mq = q.shape[1]
         kv = k.shape[1]
@@ -172,8 +176,8 @@ class Hif8V9Adapter:
 
         aclc = info["aclCreateTensor"]
         tq = _make_acl_tensor(aclc, q_h.reshape(nb * mq, d))
-        tk = _make_acl_tensor(aclc, k_h.reshape(nb * mq, d))
-        tv = _make_acl_tensor(aclc, v_h.reshape(nb * mq, d))
+        tk = _make_acl_tensor(aclc, k_h.reshape(nb * kv, d))
+        tv = _make_acl_tensor(aclc, v_h.reshape(nb * kv, d))
         to = _make_acl_tensor(aclc, out_t)
 
         dev = q.device.index if q.device.index is not None else 0
