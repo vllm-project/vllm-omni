@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Resolve the Qwen3-Omni duplex Model Runner V2 deployment contract."""
+"""Resolve the Qwen3-Omni duplex deployment contract."""
 
 import pytest
 
@@ -16,7 +16,7 @@ from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
-_DEPLOY = "qwen3_omni_duplex_mrv2.yaml"
+_DEPLOY = "qwen3_omni_duplex.yaml"
 
 
 def _resolve_stages(monkeypatch, platform: str):
@@ -33,8 +33,13 @@ def test_duplex_mrv2_cuda_profile(monkeypatch) -> None:
     assert [stage.yaml_engine_args["session_mode"] for stage in stages] == ["duplex", "duplex", "duplex"]
     assert all(stage.yaml_engine_args["async_chunk"] for stage in stages)
     assert "limit_mm_per_prompt" not in stages[0].yaml_engine_args
+    assert stages[0].yaml_engine_args["enable_prefix_caching"] is True
     connector = config.connectors["connector_of_shared_memory"]["extra"]
+    assert connector["initial_codec_chunk_frames"] == 4
     assert connector["talker_first_audio"] is True
+    assert connector["codec_chunk_ramp"] == [1, 2, 4, 8, 16, 25]
+    assert connector["codec_graph_batch_sizes"] == [2, 3, 4, 6, 8, 12, 16]
+    assert connector["codec_fused_snake"] is True
 
 
 def test_duplex_mrv2_rocm_profile_runs_v2(monkeypatch) -> None:

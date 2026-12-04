@@ -1776,9 +1776,15 @@ stages:
             load_deploy_config(Path(get_deploy_config_path("qwen3_omni_duplex.yaml"))),
             platform=platform,
         )
-        assert duplex.model_runner == "v1"
-        with pytest.raises(ValueError, match="Model Runner V1 is not supported"):
-            merge_pipeline_deploy(pipeline, duplex)
+        if platform in {"cuda", "rocm", "xpu"}:
+            assert duplex.model_runner == "v2"
+            assert all(
+                stage.yaml_engine_args["use_v2_model_runner"] for stage in merge_pipeline_deploy(pipeline, duplex)
+            )
+        else:
+            assert duplex.model_runner == "v1"
+            with pytest.raises(ValueError, match="Model Runner V1 is not supported"):
+                merge_pipeline_deploy(pipeline, duplex)
 
     @pytest.mark.parametrize(
         ("hf_config", "model"),
@@ -2220,8 +2226,8 @@ stages:
             *(("qwen3_omni_moe.yaml", platform, False) for platform in ("npu", "rocm", "xpu", "musa")),
             ("qwen3_omni_moe_codec.yaml", "cuda", False),
             ("qwen3_omni_moe_mrv2.yaml", "cuda", False),
-            ("qwen3_omni_duplex.yaml", "cuda", False),
-            ("qwen3_omni_duplex_mrv2.yaml", "cuda", False),
+            ("qwen3_omni_duplex.yaml", "cuda", True),
+            ("qwen3_omni_duplex_mrv2.yaml", "cuda", True),
             ("minicpmo_4_5_turn.yaml", "cuda", False),
             *(("minicpmo_4_5_turn.yaml", platform, False) for platform in ("npu", "rocm", "xpu", "musa")),
             ("minicpmo_4_5.yaml", "cuda", False),
@@ -2229,7 +2235,7 @@ stages:
         ],
     )
     def test_thinker_prefix_cache_defaults(self, monkeypatch, yaml_name: str, platform: str, enabled: bool):
-        """Stage-0 prefix caching ships on only for the validated CUDA turn profiles.
+        """Stage-0 prefix caching is enabled only in selected CUDA profiles.
 
         Checked on the final engine args: the stage value rides in
         ``engine_extras`` and must keep winning over the pipeline-wide flag.
@@ -2257,8 +2263,11 @@ stages:
             with pytest.raises(ValueError, match="Model Runner V1 is not supported"):
                 merge_pipeline_deploy(pipeline, deploy)
             return
-        stage0 = next(stage for stage in merge_pipeline_deploy(pipeline, deploy) if stage.stage_id == 0)
+        stages = merge_pipeline_deploy(pipeline, deploy)
+        stage0 = next(stage for stage in stages if stage.stage_id == 0)
         assert stage0.yaml_engine_args["enable_prefix_caching"] is enabled
+        if yaml_name == "qwen3_omni_duplex.yaml":
+            assert all(not stage.yaml_engine_args["enable_prefix_caching"] for stage in stages if stage.stage_id > 0)
 
     @pytest.mark.parametrize("runner", ["v1", "v2"])
     @pytest.mark.parametrize("disable_prefix_cache", [False, True])
