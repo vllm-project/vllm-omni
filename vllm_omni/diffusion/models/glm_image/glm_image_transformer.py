@@ -36,6 +36,7 @@ from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelOutput,
 )
 from vllm_omni.diffusion.forward_context import get_forward_context
+from vllm_omni.diffusion.layers.adalayernorm import AdaLayerNorm
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -236,8 +237,8 @@ class GlmImageAdaLayerNormZero(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        self.norm = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-5)
-        self.norm_context = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-5)
+        self.norm = AdaLayerNorm(dim, elementwise_affine=False, eps=1e-5)
+        self.norm_context = AdaLayerNorm(dim, elementwise_affine=False, eps=1e-5)
         self.linear = ReplicatedLinear(
             embedding_dim,
             12 * dim,
@@ -251,9 +252,6 @@ class GlmImageAdaLayerNormZero(nn.Module):
         self, hidden_states: torch.Tensor, encoder_hidden_states: torch.Tensor, temb: torch.Tensor
     ) -> tuple[torch.Tensor, ...]:
         dtype = hidden_states.dtype
-        norm_hidden_states = self.norm(hidden_states).to(dtype=dtype)
-        norm_encoder_hidden_states = self.norm_context(encoder_hidden_states).to(dtype=dtype)
-
         emb = self.linear(temb)
         if isinstance(emb, tuple):
             emb = emb[0]
@@ -272,8 +270,14 @@ class GlmImageAdaLayerNormZero(nn.Module):
             c_gate_mlp,
         ) = emb.chunk(12, dim=1)
 
-        hidden_states = norm_hidden_states * (1 + scale_msa.unsqueeze(1)) + shift_msa.unsqueeze(1)
-        encoder_hidden_states = norm_encoder_hidden_states * (1 + c_scale_msa.unsqueeze(1)) + c_shift_msa.unsqueeze(1)
+        hidden_states = self.norm(hidden_states, scale_msa.unsqueeze(1), shift_msa.unsqueeze(1))
+        if encoder_hidden_states.dtype != dtype:
+            norm_encoder = self.norm_context.layernorm(encoder_hidden_states).to(dtype=dtype)
+            encoder_hidden_states = norm_encoder * (1 + c_scale_msa.unsqueeze(1)) + c_shift_msa.unsqueeze(1)
+        else:
+            encoder_hidden_states = self.norm_context(
+                encoder_hidden_states, c_scale_msa.unsqueeze(1), c_shift_msa.unsqueeze(1)
+            )
 
         return (
             hidden_states,
@@ -311,7 +315,11 @@ class GlmImageAdaLayerNormContinuous(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.linear",
         )
-        self.norm = nn.LayerNorm(embedding_dim, eps=eps, elementwise_affine=elementwise_affine)
+        self.elementwise_affine = elementwise_affine
+        if elementwise_affine:
+            self.norm: nn.Module = nn.LayerNorm(embedding_dim, eps=eps, elementwise_affine=True)
+        else:
+            self.norm = AdaLayerNorm(embedding_dim, elementwise_affine=False, eps=eps)
 
     def forward(self, x: torch.Tensor, conditioning_embedding: torch.Tensor) -> torch.Tensor:
         # NO SiLU here
@@ -319,7 +327,10 @@ class GlmImageAdaLayerNormContinuous(nn.Module):
         if isinstance(emb, tuple):
             emb = emb[0]
         scale, shift = torch.chunk(emb, 2, dim=1)
-        x = self.norm(x) * (1 + scale)[:, None, :] + shift[:, None, :]
+        if self.elementwise_affine:
+            x = self.norm(x) * (1 + scale)[:, None, :] + shift[:, None, :]
+        else:
+            x = self.norm(x, scale[:, None, :], shift[:, None, :])
         return x
 
 
@@ -836,8 +847,8 @@ class GlmImageTransformerBlock(nn.Module):
         )
 
         # 2. Feedforward
-        self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-5)
-        self.norm2_context = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-5)
+        self.norm2 = AdaLayerNorm(dim, elementwise_affine=False, eps=1e-5)
+        self.norm2_context = AdaLayerNorm(dim, elementwise_affine=False, eps=1e-5)
         self.ff = GlmImageFeedForward(
             dim=dim,
             dim_out=dim,
@@ -904,10 +915,10 @@ class GlmImageTransformerBlock(nn.Module):
         encoder_hidden_states = encoder_hidden_states + attn_encoder_hidden_states * c_gate_msa.unsqueeze(1)
 
         # 3. Feedforward
-        norm_hidden_states = self.norm2(hidden_states) * (1 + scale_mlp.unsqueeze(1)) + shift_mlp.unsqueeze(1)
-        norm_encoder_hidden_states = self.norm2_context(encoder_hidden_states) * (
-            1 + c_scale_mlp.unsqueeze(1)
-        ) + c_shift_mlp.unsqueeze(1)
+        norm_hidden_states = self.norm2(hidden_states, scale_mlp.unsqueeze(1), shift_mlp.unsqueeze(1))
+        norm_encoder_hidden_states = self.norm2_context(
+            encoder_hidden_states, c_scale_mlp.unsqueeze(1), c_shift_mlp.unsqueeze(1)
+        )
 
         ff_output = self.ff(norm_hidden_states)
         ff_output_context = self.ff(norm_encoder_hidden_states)
