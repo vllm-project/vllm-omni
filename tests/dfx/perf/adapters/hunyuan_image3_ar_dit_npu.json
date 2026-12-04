@@ -76,37 +76,19 @@
     "target_serve_args": {
       "backend": "sglang",
       "num-gpus": 4,
-      "warmup-mode": "off",
-      "stages": [
-        {
-          "stage_id": 0,
-          "devices": "0,1",
-          "tensor_parallel_size": 2,
-          "max_num_seqs": 16,
-          "enable_prefix_caching": false
-        },
-        {
-          "stage_id": 1,
-          "devices": "2,3",
-          "tensor_parallel_size": 1,
-          "sequence_parallel_size": 2,
-          "ulysses_degree": 2,
-          "ring_degree": 1,
-          "enable_expert_parallel": true,
-          "vae_patch_parallel_size": 2,
-          "vae_use_tiling": true
-        }
-      ]
+      "vae-tiling": true,
+      "warmup-mode": "off"
     },
     "expected_pipeline": "hunyuan_image_3_moe"
   },
   "result_metadata": {
     "comparison_status": "candidate",
     "comparison_gaps": [
-      "The source workload is custom_image concurrency 1 and 16 with 16 and 96 prompts. Both issue rows are this one case.",
-      "NPU quantization is omitted. H100 fp8 is not a 910C format and is not copied.",
-      "The stages flag records AR TP2 on devices 0,1 and DiT TP1/SP2 on devices 2,3. sglang serve has no audited flag for that two-stage placement; this is a placement contract, not a passed device run.",
-      "Instruct TP4 and the older NPU Instruct recipes are different checkpoints and are not selected."
+      "The comparison source stays the GPU case test_hunyuan_image3_distil_fp8_ar_tp2_dit_sp2 in this branch. PR 11661's A3 case test_hunyuan_image3_distil_int8_ar_tp2_dit_sp2_a3 is not in this checkout.",
+      "Inherited workload: custom image edits, concurrency 1 and 16, prompts 16 and 96, eight steps, extra_body seed 42. Added num_warmups 2 and top-level seed 42 to match the 11661 A3 case.",
+      "Issue 192 asks for distilled quantized weights. PR 11661 uses vLLM INT8 (AR moe int8_per_channel_static, DiT method int8 with quantize_experts). sglang 0.5.23 --quantization online methods are fp8, mxfp4, and convrot_int8, so neither INT8 spec nor H100 fp8 is passed.",
+      "AR TP2 on devices 0,1 and DiT TP1/SP2/EP2/VAE patch 2 on devices 2,3 are not passed. --stages was rejected, and there is no expert-parallel or vae-patch-parallel-size flag. --vae-tiling is set; --vae-use-tiling was rejected. --vae-sp is not used as a substitute for patch degree 2.",
+      "custom_ensure_client_side_data, return_stage_metrics, and the DiT-only cfg_parallel_size 1 stay on the vLLM side of PR 11661 and are not added to this single HunyuanImage3Pipeline launch."
     ]
   },
   "hardware_override": {
@@ -120,6 +102,16 @@
       "resource": "A3",
       "num_cards": 4
     },
-    "reason": "Issue 192 runs this Distil workload on 910C. A3 is the in-repo NPU resource name. Card count stays the same, and H100 fp8 is not copied."
+    "reason": "PR 11661 runs this four-device layout on A3. Card count stays 4. H100 fp8 and the A3 INT8 config are not copied onto SGLang."
+  },
+  "benchmark_additions": {
+    "num_warmups": {
+      "value": 2,
+      "reason": "PR 11661's A3 cases exclude two warmups. The GPU source case on this branch does not set num_warmups."
+    },
+    "seed": {
+      "value": 42,
+      "reason": "PR 11661's A3 cases set seed 42. The GPU source case does not set a top-level seed."
+    }
   }
 }

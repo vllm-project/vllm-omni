@@ -54,8 +54,8 @@
       "tp-size": 1,
       "ulysses-degree": 4,
       "ring-degree": 1,
-      "vae-patch-parallel-size": 4,
-      "vae-use-tiling": true,
+      "cfg-parallel-size": 1,
+      "vae-tiling": true,
       "warmup-mode": "off"
     },
     "expected_pipeline": "hunyuan_image3_dit"
@@ -63,10 +63,10 @@
   "result_metadata": {
     "comparison_status": "candidate",
     "comparison_gaps": [
-      "The source workload is random 1024x1024, 8 steps, concurrency 1 and 4. Both issue rows are this one case.",
-      "NPU quantization is omitted. H100 fp8 is not copied.",
-      "tp-size 1 and ulysses-degree 4 keep the source TP1/SP4 shape. VAE patch 4 and tiling are carried under unverified SGLang flag names.",
-      "Instruct TP4 does not represent this Distil SP4 scenario."
+      "The comparison source stays the GPU case test_hunyuan_image3_distil_fp8_dit_sp4. PR 11661's A3 case test_hunyuan_image3_distil_int8_dit_sp4_a3 is not in this checkout.",
+      "Inherited workload: random 1024x1024 generation, eight steps, concurrency 1 and 4, prompts 16 and 32. Added num_warmups 2, top-level seed 42, and extra_body seed 42 to match the 11661 A3 case.",
+      "Issue 192's distilled quantization and PR 11661's INT8 quantization_config are omitted. sglang 0.5.23 does not accept that INT8 spec, and H100 fp8 is not copied.",
+      "Single-stage TP1/SP4 is tp-size 1, ulysses-degree 4, ring-degree 1, and cfg-parallel-size 1. EP4 and vae_patch_parallel_size 4 have no flag. VAE tiling is --vae-tiling."
     ]
   },
   "hardware_override": {
@@ -80,6 +80,19 @@
       "resource": "A3",
       "num_cards": 4
     },
-    "reason": "Issue 192 runs this Distil workload on 910C. A3 is the in-repo NPU resource name. Card count stays the same, and H100 fp8 is not copied."
+    "reason": "PR 11661 runs this four-device DiT layout on A3. Card count stays 4. H100 fp8 and the A3 INT8 config are not copied onto SGLang."
+  },
+  "benchmark_additions": {
+    "num_warmups": {
+      "value": 2,
+      "reason": "PR 11661's A3 cases exclude two warmups. The GPU source case on this branch does not set num_warmups."
+    },
+    "seed": {
+      "value": 42,
+      "reason": "PR 11661's A3 cases set seed 42. The GPU source case does not set a top-level seed."
+    }
+  },
+  "extra_body_additions": {
+    "seed": 42
   }
 }

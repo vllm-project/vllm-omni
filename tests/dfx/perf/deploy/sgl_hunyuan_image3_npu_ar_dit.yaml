@@ -1,24 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-# Issue 192 NPU HunyuanImage Distil AR TP2 + DiT TP1/SP2. Quantization is
-# omitted: H100 fp8 is not a 910C format. The stages list is a placement
-# contract; sglang serve has no audited flag for this two-stage topology.
+# SGLang adaptation of vllm-project/vllm-omni#11661's A3 AR TP2 + DiT SP2 case.
+# HunyuanImage3Pipeline is one pipeline. sglang 0.5.23 has no --stages flag, so
+# AR TP2 on devices 0,1 and DiT SP2/EP2 on devices 2,3 are not passed.
+# VAE tiling uses --vae-tiling. VAE patch parallelism, expert parallel, and the
+# vLLM INT8 quantization_config have no equivalent flag here.
 model_path: tencent/HunyuanImage-3.0-Instruct-Distil
 serve_args:
   backend: sglang
   num-gpus: 4
+  vae-tiling: true
   warmup-mode: "off"
-  stages:
-    - stage_id: 0
-      devices: "0,1"
-      tensor_parallel_size: 2
-      max_num_seqs: 16
-      enable_prefix_caching: false
-    - stage_id: 1
-      devices: "2,3"
-      tensor_parallel_size: 1
-      sequence_parallel_size: 2
-      ulysses_degree: 2
-      ring_degree: 1
-      enable_expert_parallel: true
-      vae_patch_parallel_size: 2
-      vae_use_tiling: true

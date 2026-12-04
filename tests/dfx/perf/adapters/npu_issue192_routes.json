@@ -4,11 +4,7 @@
     "qwen3-omni-seed-tts-c64": "tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json",
     "qwen3-tts-base-2card-c64": "tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json",
     "hunyuan-image-ar-dit-custom": "tests/dfx/perf/adapters/hunyuan_image3_ar_dit_npu.json",
-    "hunyuan-image-dit-random": "tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_npu.json",
-    "h3-image-1card-random-c1": "tests/dfx/perf/adapters/h3_image_npu_1card_random_c1.json",
-    "h3-image-1card-random-mm-c1": "tests/dfx/perf/adapters/h3_image_npu_1card_edit_c1.json",
-    "h3-image-4card-random-c1": "tests/dfx/perf/adapters/h3_image_npu_4card_random_c1.json",
-    "h3-image-4card-random-mm-c1": "tests/dfx/perf/adapters/h3_image_npu_4card_edit_c1.json"
+    "hunyuan-image-dit-random": "tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_npu.json"
   },
   "skipped": [
     {
@@ -151,50 +147,6 @@
         "tests/dfx/perf/tests/test_wan22_i2v_vllm_omni.json"
       ],
       "reason": "No 2-card Wan workload combines TI2V-5B, VBench, 50 steps, and concurrency 4."
-    },
-    {
-      "id": "h3-image-1card-random-c16",
-      "model": "H3-image",
-      "deploy": "1 card (2 dies), DiT TP1 Ulysses SP2, text encoder TP2, DiT layer offload + AllGather",
-      "dataset": "random, text-to-image, 2048x2048, 6 steps",
-      "traffic": "concurrency 16",
-      "searched": [
-        "tests/dfx/perf/tests/test_minimax_h3_image_vllm_omni.json"
-      ],
-      "reason": "test_minimax_h3_image_a3_1card_sp2_dlo has this deploy and random 2048x2048 at 6 steps, but only concurrency 1. No C16 workload exists for H3-image."
-    },
-    {
-      "id": "h3-image-1card-random-mm-c16",
-      "model": "H3-image",
-      "deploy": "1 card (2 dies), DiT TP1 Ulysses SP2, text encoder TP2, DiT layer offload + AllGather",
-      "dataset": "random-mm, one 1024x1024 reference, output 2048x2048, 6 steps",
-      "traffic": "concurrency 16",
-      "searched": [
-        "tests/dfx/perf/tests/test_minimax_h3_image_vllm_omni.json"
-      ],
-      "reason": "The matching edit workload is concurrency 1 only."
-    },
-    {
-      "id": "h3-image-4card-random-c16",
-      "model": "H3-image",
-      "deploy": "4 cards (8 dies), DiT TP8 SP1, text encoder TP8, weights resident",
-      "dataset": "random, text-to-image, 2048x2048, 6 steps",
-      "traffic": "concurrency 16",
-      "searched": [
-        "tests/dfx/perf/tests/test_minimax_h3_image_vllm_omni.json"
-      ],
-      "reason": "test_minimax_h3_image_a3_4card_tp8 matches the resident TP8 deploy at concurrency 1 only."
-    },
-    {
-      "id": "h3-image-4card-random-mm-c16",
-      "model": "H3-image",
-      "deploy": "4 cards (8 dies), DiT TP8 SP1, text encoder TP8, weights resident",
-      "dataset": "random-mm, one 1024x1024 reference, output 2048x2048, 6 steps",
-      "traffic": "concurrency 16",
-      "searched": [
-        "tests/dfx/perf/tests/test_minimax_h3_image_vllm_omni.json"
-      ],
-      "reason": "The TP8 edit workload is concurrency 1 only."
     },
     {
       "id": "lingbot-world-8card-c1",

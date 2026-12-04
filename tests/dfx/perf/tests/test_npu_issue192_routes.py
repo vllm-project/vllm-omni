@@ -55,35 +55,38 @@ def test_issue_route_keeps_source_workload(scenario):
             [1, 16],
             [16, 96],
         )
-        assert case["server_params"]["serve_args"]["stages"][0]["tensor_parallel_size"] == 2
-        assert case["server_params"]["serve_args"]["stages"][1]["ulysses_degree"] == 2
+        assert (params["num_warmups"], params["seed"], params["extra_body"]["seed"]) == (2, 42, 42)
+        assert params["extra_body"]["num_inference_steps"] == 8
+        serve = case["server_params"]["serve_args"]
+        assert serve == {"backend": "sglang", "num-gpus": 4, "vae-tiling": True, "warmup-mode": "off"}
         assert mark["num_cards"] == 4
     elif scenario == "hunyuan-image-dit-random":
-        assert (params["dataset_name"], params["max_concurrency"]) == ("random", [1, 4])
-        assert params["extra_body"]["num_inference_steps"] == 8
-        assert case["server_params"]["serve_args"]["ulysses-degree"] == 4
-        assert mark["num_cards"] == 4
-    elif scenario.startswith("h3-image-") and scenario.endswith("c1"):
-        assert params["max_concurrency"] == 1
-        assert params["extra_body"]["num_inference_steps"] == 6
-        assert params["extra_body"]["size"] == "2048x2048"
+        assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == (
+            "random",
+            [1, 4],
+            [16, 32],
+        )
+        assert (params["num_warmups"], params["seed"]) == (2, 42)
+        assert (params["extra_body"]["width"], params["extra_body"]["height"]) == (1024, 1024)
+        assert (params["extra_body"]["num_inference_steps"], params["extra_body"]["seed"]) == (8, 42)
         serve = case["server_params"]["serve_args"]
-        rejected = {"text-encoder-tp-size", "enforce-eager", "diffusion-offload-config"}
-        assert rejected.isdisjoint(serve)
-        assert serve["encoder-parallel"] == "fold"
-        assert serve["warmup-mode"] == "off"
-        assert mark["num_cards"] == (8 if "4card" in scenario else 2)
-        if "4card" in scenario:
-            assert (serve["num-gpus"], serve["tp-size"], serve["ulysses-degree"]) == (8, 8, 1)
-            assert "dit-layerwise-offload" not in serve
-        else:
-            assert (serve["num-gpus"], serve["tp-size"], serve["ulysses-degree"]) == (2, 1, 2)
-            assert serve["dit-layerwise-offload"] is True
-        if "random-mm" in scenario:
-            assert params["dataset_name"] == "random-mm"
-            assert params["random_mm_bucket_config"] == {"(1024, 1024, 1)": 1.0}
-        else:
-            assert params["dataset_name"] == "random"
+        assert (
+            serve["num-gpus"],
+            serve["tp-size"],
+            serve["ulysses-degree"],
+            serve["ring-degree"],
+            serve["cfg-parallel-size"],
+            serve["vae-tiling"],
+        ) == (4, 1, 4, 1, 1, True)
+        for rejected in ("stages", "vae-use-tiling", "vae-patch-parallel-size", "quantization"):
+            assert rejected not in serve
+        assert mark["num_cards"] == 4
+
+
+def test_h3_image_is_removed():
+    data = catalog()
+    assert not any("h3" in name for name in data["routes"])
+    assert not any(item["id"].startswith("h3-image") for item in data["skipped"])
 
 
 def test_skipped_rows_are_not_routed_and_name_real_files():

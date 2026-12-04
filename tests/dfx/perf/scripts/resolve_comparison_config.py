@@ -345,7 +345,7 @@ def _qwen3_tts_projection(source: dict, target: dict, expected: dict) -> dict:
     return {}
 
 
-DIFFUSION_PROFILES = {"hunyuan-image-ar-dit-npu", "hunyuan-image-dit-npu", "h3-image-npu"}
+DIFFUSION_PROFILES = {"hunyuan-image-ar-dit-npu", "hunyuan-image-dit-npu"}
 
 
 def _diffusion_projection(source: dict, target: dict, spec: dict, root: Path) -> tuple[dict, list[dict[str, str]]]:
