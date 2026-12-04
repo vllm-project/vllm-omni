@@ -58,6 +58,7 @@ from vllm_omni.config.stage_config import (
     _scheduler_path,
     _select_processor_funcs,
     build_stage_runtime_overrides,
+    derive_dtps_config,
     load_deploy_config,
     merge_pipeline_deploy,
     merge_sampling_constraints,
@@ -112,6 +113,14 @@ _NON_STAGE_ENGINE_CLI_FIELDS = frozenset(
         "video_output_warmup",
         "video_output_warmup_timeout",
         SERVE_CLI_SCOPE_KEY,
+        # Subcommand selected by omni's `vllm bench` parser
+        "bench_type",
+        # `vllm bench startup --omni` flags
+        # Ref: https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/benchmarks/startup.py#L192
+        "num_iters_cold",
+        "num_iters_warm",
+        "num_iters_warmup",
+        "output_json",
     }
 )
 
@@ -241,6 +250,7 @@ class _ModelEngineOverrides(TypedDict, total=False):
     generation_config: str
     override_generation_config: dict[str, Any]
     enable_prompt_embeds: bool
+    dit_load_aware_config: dict[str, Any] | None
 
 
 class _PoolingEngineOverrides(TypedDict, total=False):
@@ -700,6 +710,7 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     generation_config: str | None = None
     override_generation_config: dict[str, Any] | None = None
     enable_prompt_embeds: bool | None = None
+    dit_load_aware_config: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         kernels = KernelConfig(moe_backend=self.moe_backend, linear_backend=self.linear_backend)
@@ -1097,6 +1108,9 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     # model (Qwen-Image-2.1) together with enforce_eager, which lives in the
     # shared engine config.
     enable_cuda_graph_decode: bool = True
+    # Mirrors OmniDiffusionConfig.cuda_graph_persistent_decode; None defers to
+    # the transformer constructor / checkpoint default (opt-in retention off).
+    cuda_graph_persistent_decode: bool | None = None
     diffusion_use_graph: bool = False
     diffusion_graph_release_after_denoise: bool = False
     fa_deterministic: bool = False
@@ -1107,6 +1121,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     vae_stack_tiles: bool = True
     vae_fast_path: Literal["off", "lossless", "channels_last"] = "lossless"
     vae_encode_fast_path: Literal["off", "lossless", "channels_last"] = "lossless"
+    vae_spatial_temporal_chunk_size: int | None = Field(default=None, ge=1, strict=True)
     mask_strategy_file_path: str | None = None
     skip_time_steps: int = 15
     VSA_sparsity: float = 0.0
@@ -2216,6 +2231,10 @@ def _build_ar_stage_config(
     *,
     model: str | None,
 ) -> VllmOmniARStageConfig:
+    deploy_by_id = {s.stage_id: s for s in deploy.stages}
+    _dtps_config = derive_dtps_config(pipeline, deploy_by_id, topology.stage_id, stage_deploy)
+    if _dtps_config is not None:
+        engine.model["dit_load_aware_config"] = _dtps_config
     common_kwargs, input_proc, next_stage_proc = _build_common_stage_config_kwargs(
         pipeline,
         deploy,
@@ -2243,6 +2262,10 @@ def _build_generation_stage_config(
     *,
     model: str | None,
 ) -> VllmOmniGenerationStageConfig:
+    deploy_by_id = {s.stage_id: s for s in deploy.stages}
+    _dtps_config = derive_dtps_config(pipeline, deploy_by_id, topology.stage_id, stage_deploy)
+    if _dtps_config is not None:
+        engine.model["dit_load_aware_config"] = _dtps_config
     common_kwargs, input_proc, next_stage_proc = _build_common_stage_config_kwargs(
         pipeline,
         deploy,
@@ -2270,6 +2293,10 @@ def _build_diffusion_stage_config(
     *,
     model: str | None,
 ) -> VllmOmniDiffusionStageConfig:
+    deploy_by_id = {s.stage_id: s for s in deploy.stages}
+    _dtps_config = derive_dtps_config(pipeline, deploy_by_id, topology.stage_id, stage_deploy)
+    if _dtps_config is not None:
+        engine.model["dit_load_aware_config"] = _dtps_config
     common_kwargs, input_proc, next_stage_proc = _build_common_stage_config_kwargs(
         pipeline,
         deploy,
