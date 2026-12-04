@@ -23,19 +23,22 @@ class _Graph:
 
 @pytest.mark.parametrize("owner", [FlowGraphRunner, FlowPrefixCache])
 def test_flow_graph_caches_retire_a_whole_generation(monkeypatch, owner):
-    """A flush resets every graph after one sync, so no graph outlives the
-    pool blocks of a peer from its generation."""
+    """A flush resets every graph after one sync and drops the cache's private
+    pool, so no graph outlives the pool blocks of a peer from its generation."""
     events = []
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: events.append("sync"))
     cache = object.__new__(owner)
     cache.graphs = {key: SimpleNamespace(graph=_Graph(events)) for key in ("a", "b", "c")}
     graphs = [state.graph for state in cache.graphs.values()]
     cache.max_graphs, cache.flushes = 3, 0
+    cache.graph_pool = object()
 
     (cache.flush if owner is FlowGraphRunner else cache.flush_graphs)()
 
     assert events == ["sync", *graphs]
     assert cache.graphs == {}
+    # The next generation records into a fresh private pool.
+    assert cache.graph_pool is None
     assert cache.flushes == 1
 
 

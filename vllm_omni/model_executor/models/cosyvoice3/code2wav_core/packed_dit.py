@@ -21,7 +21,6 @@ import torch
 import torch._dynamo as dynamo
 import torch.nn.functional as F
 from vllm.logger import init_logger
-from vllm.platforms import current_platform
 
 from ..runtime import cosyvoice3_flow_graph_max, cosyvoice3_packed_attention_backend
 from .packed_conv import pack_conv_weight, packed_causal_conv_mish
@@ -947,11 +946,13 @@ class _FlowGraph:
 def retire_graph_generation(graphs: dict) -> None:
     """Retire every graph of one cache at once.
 
-    Flow graphs record into the process-wide graph pool, so a graph retired
-    alone would return blocks that its live peers still address in their
-    recorded kernels. Retiring the whole generation never leaves a live graph
-    behind a freed one, as MiniCPM-o 4.5's CFMGraphWrapper does. The sync keeps
-    a replay from being in flight; the pool itself stays with the process.
+    Each Flow graph cache records into its own private pool, so a graph
+    retired alone would return blocks that its live peers still address in
+    their recorded kernels. Retiring the whole generation never leaves a live
+    graph behind a freed one, as MiniCPM-o 4.5's CFMGraphWrapper does; the
+    owner then drops its pool, so the next generation starts a fresh one and
+    another cache's graphs never share these blocks. The sync keeps a replay
+    from being in flight.
     """
     torch.accelerator.synchronize()
     for state in graphs.values():
@@ -976,6 +977,8 @@ class FlowGraphRunner:
     def __init__(self, estimator: PackedDiT) -> None:
         self.estimator = estimator
         self.graphs: dict[tuple, _FlowGraph] = {}
+        # Private graph pool of the current generation (see retire_graph_generation).
+        self.graph_pool = None
         self.max_graphs = cosyvoice3_flow_graph_max()
         self.flushes = 0
         attn = estimator.dit.transformer_blocks[0].attn
@@ -983,6 +986,7 @@ class FlowGraphRunner:
 
     def flush(self) -> None:
         retire_graph_generation(self.graphs)
+        self.graph_pool = None
         self.flushes += 1
         logger.info("CosyVoice3 Flow graphs retired: flush %d at %d graphs", self.flushes, self.max_graphs)
 
@@ -1169,14 +1173,16 @@ class FlowGraphRunner:
         self._load(state, twin, seg_rows, seg_ends, offsets, noise, mu, cond, spks, time_span)
         if fresh:
             # Warm up (and compile new dynamic shapes) off the capture, then
-            # record the solve into the process-wide graph pool.
+            # record the solve into this generation's private graph pool.
             stream = torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
                 self._solve(state, cfg_rate, graph_key)
             torch.cuda.current_stream().wait_stream(stream)
-            with torch.cuda.graph(state.graph, pool=current_platform.get_global_graph_pool()):
+            with torch.cuda.graph(state.graph, pool=self.graph_pool):
                 state.output = self._solve(state, cfg_rate, graph_key)
+            if self.graph_pool is None:
+                self.graph_pool = state.graph.pool()
             self.graphs[graph_key] = state
         state.graph.replay()
         return state.output[:, : noise.shape[1]].float()

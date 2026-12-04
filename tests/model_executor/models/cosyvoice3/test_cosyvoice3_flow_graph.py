@@ -182,6 +182,9 @@ def test_captured_flow_graphs_serve_a_stream_without_recording(monkeypatch, back
     runner = model._packed_estimator.graph_runner
     prefix = model._flow_prefix_cache
     assert len(runner.graphs) == len(prefix.graphs) == 1 + 2 + 4 + 8
+    # Each cache records into its own pool, so neither flush frees the other's blocks.
+    assert runner.graph_pool is not None and prefix.graph_pool is not None
+    assert runner.graph_pool != prefix.graph_pool
     torch.manual_seed(5)
     requests = _items(_REQUESTS)
     graphs = (runner, prefix.graphs)
@@ -242,6 +245,26 @@ def test_flow_graph_runner_retires_a_generation_at_its_limit(monkeypatch, backen
         for output, reference in zip(actual, expected):
             torch.testing.assert_close(output, reference, rtol=1e-2, atol=1e-2)
     assert runner.flushes >= 2
+
+
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@pytest.mark.parametrize("backend", PREFIX_BACKENDS)
+@torch.inference_mode()
+def test_flow_graph_caches_retire_generations_independently(monkeypatch, backend):
+    """With both graph caches on and a small limit, each cache retires its own
+    generations while the other keeps replaying; outputs still match eager Flow."""
+    monkeypatch.setenv("COSYVOICE3_FLOW_GRAPH_MAX", "2")
+    torch.manual_seed(5)
+    requests = _items(_REQUESTS)
+    expected = _stream(_tiny_packed_streaming(monkeypatch, backend=backend, prefix_gib="0.25", graphs="0"), requests)
+    model = _tiny_packed_streaming(monkeypatch, backend=backend, prefix_gib="0.25", graphs="1")
+    for _ in range(3):
+        actual = _stream(model, requests)
+        for output, reference in zip(actual, expected):
+            torch.testing.assert_close(output, reference, rtol=1e-2, atol=1e-2)
+    runner, prefix = model._packed_estimator.graph_runner, model._flow_prefix_cache
+    assert runner.flushes + prefix.flushes >= 1
+    assert runner.graph_pool is None or runner.graph_pool != prefix.graph_pool
 
 
 @hardware_test(res={"cuda": "H100"}, num_cards=1)

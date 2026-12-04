@@ -28,7 +28,6 @@ from dataclasses import dataclass, field
 import torch
 import torch.nn.functional as F
 from vllm.logger import init_logger
-from vllm.platforms import current_platform
 
 from ..runtime import cosyvoice3_flow_graph_max
 from .packed_dit import (
@@ -407,6 +406,8 @@ class FlowPrefixCache:
                 options={"emulate_precision_casts": True},
             )
         self.graphs: dict[tuple, _PrefixGraph] | None = {} if graphs else None
+        # Private graph pool of the current generation (see retire_graph_generation).
+        self.graph_pool = None
         self.max_graphs = cosyvoice3_flow_graph_max()
         self.flushes = 0
         _ACTIVE_CACHE = self
@@ -436,6 +437,7 @@ class FlowPrefixCache:
     def flush_graphs(self) -> None:
         """Retire every recorded graph at once (see ``retire_graph_generation``)."""
         retire_graph_generation(self.graphs)
+        self.graph_pool = None
         self.flushes += 1
         logger.info("CosyVoice3 Flow prefix graphs retired: flush %d at %d graphs", self.flushes, self.max_graphs)
 
@@ -729,8 +731,10 @@ class FlowPrefixCache:
             with torch.cuda.stream(stream):
                 self._euler(*arguments, modulations)
             torch.cuda.current_stream().wait_stream(stream)
-            with torch.cuda.graph(state.graph, pool=current_platform.get_global_graph_pool()):
+            with torch.cuda.graph(state.graph, pool=self.graph_pool):
                 state.output = self._euler(*arguments, modulations)
+            if self.graph_pool is None:
+                self.graph_pool = state.graph.pool()
             self.graphs[key] = state
         state.graph.replay()
         return state.output
