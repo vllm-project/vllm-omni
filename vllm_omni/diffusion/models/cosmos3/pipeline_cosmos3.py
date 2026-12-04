@@ -129,6 +129,7 @@ from .transfer import (
     uint8_cthw_to_normalized_5d,
 )
 from .transformer_cosmos3 import (
+    Cosmos3NPUFusedGatedMLP,
     COSMOS3_MULTIVIEW_BACKBONE_TYPE,
     Cosmos3VFMTransformer,
     _tf_config_get,
@@ -1604,11 +1605,30 @@ class Cosmos3OmniDiffusersPipeline(
         state = self.state_dict()
         allowed = set(state.keys())
         tp_aware = {n for n, p in self.named_parameters() if hasattr(p, "weight_loader")}
+        packed = {}
+        for prefix, module in self.named_modules():
+            if isinstance(module, Cosmos3NPUFusedGatedMLP):
+                for shard, part in enumerate(("gate_proj", "up_proj")):
+                    packed[f"{prefix}.{part}.weight"] = (
+                        f"{prefix}.gate_up_proj.weight", module.gate_up_proj, shard
+                    )
+        seen = set()
 
         def _remapped_weights() -> Iterable[tuple[str, torch.Tensor]]:
             total = kept = 0
             for name, tensor in weights:
                 total += 1
+                if packed:
+                    source = name if name in packed else self._remap_ckpt_key(name)
+                    if source in packed:
+                        if source in seen:
+                            raise ValueError(f"Duplicate FFN shard: {source}")
+                        _, linear, shard = packed[source]
+                        param = linear.weight
+                        param.weight_loader(param, tensor, shard)
+                        seen.add(source)
+                        kept += 1
+                        continue
                 if name in allowed or name in tp_aware:
                     kept += 1
                     yield name, tensor
@@ -1630,6 +1650,9 @@ class Cosmos3OmniDiffusersPipeline(
 
         loader = AutoWeightsLoader(self)
         loaded = loader.load_weights(_remapped_weights())
+        if missing := packed.keys() - seen:
+            raise ValueError(f"Missing FFN shards: {sorted(missing)}")
+        loaded.update(packed[key][0] for key in seen)
         self.transformer.post_load_weights()
         self.transformer.eval()
         self.transformer.validate_loaded_weights(loaded)
