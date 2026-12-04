@@ -56,7 +56,7 @@ def main():
             for trial in range(6):
                 for name in ("stock", "perm210") if trial % 2 == 0 else ("perm210", "stock"):
                     dist.barrier()
-                    start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+                    start, end = (torch.Event(device=device, enable_timing=True) for _ in range(2))
                     start.record()
                     for _ in range(7):
                         run(name)

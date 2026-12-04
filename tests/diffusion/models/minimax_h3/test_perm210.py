@@ -105,15 +105,13 @@ def test_packed_dispatch_and_fallback(monkeypatch, mode):
     ],
 )
 def test_model_registers_only_the_qualified_ulysses_override(monkeypatch, degree, ring, skip, rocm, enabled):
-    from types import SimpleNamespace
-
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
 
-    parallel = SimpleNamespace(ulysses_degree=degree, ring_degree=ring, allgather_degree=1, ulysses_mode="strict")
-    monkeypatch.setattr(
-        blocks, "get_current_diffusion_config_or_none", lambda: SimpleNamespace(parallel_config=parallel)
-    )
-    monkeypatch.setattr(blocks, "current_omni_platform", SimpleNamespace(is_rocm=lambda: rocm))
+    config = object.__new__(OmniDiffusionConfig)
+    config.parallel_config = DiffusionParallelConfig(ulysses_degree=degree, ring_degree=ring)
+    monkeypatch.setattr(blocks, "get_current_diffusion_config_or_none", lambda: config)
+    monkeypatch.setattr(blocks.current_omni_platform, "is_rocm", lambda: rocm)
     qkv = torch.nn.Identity()
     qkv.num_heads = qkv.num_kv_heads = 56
     monkeypatch.setattr(blocks, "QKVParallelLinear", lambda **kwargs: qkv)
@@ -138,7 +136,8 @@ def test_perm210_matches_stock_packed_attention(monkeypatch):
     if not torch.version.hip or not torch.accelerator.is_available():
         pytest.skip("Requires an AMD GPU")
     device = torch.device("cuda", torch.accelerator.current_device_index())
-    if torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx950":
+    device_module = torch.get_device_module(device)
+    if device_module.get_device_properties(device).gcnArchName.split(":")[0] != "gfx950":
         pytest.skip("Requires gfx950")
     pytest.importorskip("aiter_meta")
     co = resources.files("aiter_meta").joinpath("hsa/gfx950/fmha_v3_fwd/fwd_hd128_bf16_group.co")
@@ -166,9 +165,8 @@ def test_perm210_matches_stock_packed_attention(monkeypatch):
                 actual = fast.forward_hip(q, k, v, meta)
             assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
-    # A captured plan must read the live boundaries and inputs on every replay.
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    graph = device_module.CUDAGraph()
+    with device_module.graph(graph):
         captured = perm210.try_grouped_attention(q, k, v, bounds, cut)
     assert captured is not None
     bounds.copy_(torch.tensor([0, cut, 37760], dtype=torch.int32, device=device))

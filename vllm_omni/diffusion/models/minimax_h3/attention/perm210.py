@@ -20,15 +20,17 @@ CUTS = (37746, 37747, 37748, 37749, 37750, 37751, 37753, 37755, 37757)
 # https://github.com/ROCm/aiter/blob/50bfa78d/hsa/gfx950/fmha_v3_fwd/fwd_hd128_bf16_group.co
 _STOCK_SHA = "c64e27c2a14a22eac8d841dc16ea67d29a7bedfd674e4cfc81a67c5c892294c1"
 _SCHEDULED_SHA = "c04afb7b5e38f0933fad59b797df3d3ea6cdbb85663938442e974b390b011880"
-_PLANS = {}
+_Plan = tuple[ctypes.CDLL, ctypes.c_void_p, ctypes.c_void_p]
+_PLANS: dict[tuple[int, torch.device], _Plan | None] = {}
 _LOAD_LOCK = Lock()
 
 
 def _with_tile_first_grid(original: bytes) -> bytes | None:
-    # The released grouped kernel uses s2/s3/s4 as (head, sequence, tile).
-    # There are three self moves in the prologue before the first use of those
-    # IDs. Swap X and Z there, and launch (tile, sequence, head). The file
-    # digest also identifies the symbol, ISA, free temporary s40 and kernarg ABI.
+    """Swap head/tile workgroup IDs in the uniquely hashed released kernel.
+
+    The hash identifies the symbol, ISA, free s40 temporary and kernarg ABI.
+    Its three prologue self-moves precede every use of s2/s3/s4.
+    """
     if hashlib.sha256(original).hexdigest() != _STOCK_SHA:
         return None
 
@@ -43,8 +45,7 @@ def _with_tile_first_grid(original: bytes) -> bytes | None:
 
 @lru_cache(maxsize=1)
 def _code_object() -> bytes | None:
-    # Wheels put the public code objects in aiter_meta. Source installs may
-    # expose a different catalog; allow the regular AITER dispatcher there.
+    """Read the wheel catalog, declining source installs without that resource."""
     try:
         image = resources.files("aiter_meta").joinpath("hsa/gfx950/fmha_v3_fwd/fwd_hd128_bf16_group.co")
         return _with_tile_first_grid(image.read_bytes())
@@ -53,7 +54,8 @@ def _code_object() -> bytes | None:
 
 
 class _Slot(ctypes.Union):
-    # AITER fmha_fwd_v3_args in csrc/include/mha_fwd.h pads each argument to 16 bytes.
+    """One 16-byte argument slot in AITER fmha_fwd_v3_args."""
+
     _fields_ = [
         ("pointer", ctypes.c_void_p),
         ("u32", ctypes.c_uint32),
@@ -78,6 +80,7 @@ class _Args(ctypes.Structure):
 
 @lru_cache(maxsize=1)
 def _layout_args() -> _Args:
+    """Build grouped-attention arguments without masking or dropout."""
     args = _Args()
     args.scale.f32 = 128**-0.5
     args.seq_len.u32 = args.kv_seq_len.u32 = SHAPE[1]
@@ -88,12 +91,12 @@ def _layout_args() -> _Args:
     args.tile_stride.u32 = 256 * (7 * 128 * 2)
     args.o_seq_stride.u32, args.o_head_stride.u32 = 7 * 128 * 2, 128 * 2
     args.gqa.u32 = 1
-    args.options.u32 = 5  # grouped, no mask, no dropout
+    args.options.u32 = 5
     return args
 
 
 @lru_cache(maxsize=1)
-def _hip():
+def _hip() -> ctypes.CDLL | None:
     ptr = ctypes.c_void_p
     u = ctypes.c_uint
     try:
@@ -107,7 +110,8 @@ def _hip():
     return lib
 
 
-def _load():
+def _load() -> _Plan | None:
+    """Load a module retained by the device plan cache through graph replays."""
     image = _code_object()
     lib = _hip()
     if image is None or lib is None:
@@ -119,7 +123,6 @@ def _load():
     if lib.hipModuleGetFunction(ctypes.byref(fn), mod, b"_ZN5aiter25fmha_fwd_hd128_bf16_groupE"):
         lib.hipModuleUnload(mod)
         return None
-    # Keep one module per device/context for the lifetime of graph replays.
     return lib, mod, fn
 
 
@@ -160,19 +163,20 @@ def try_grouped_attention(
     ):
         return None
     with torch.accelerator.device_index(q.device.index):
+        device_module = torch.get_device_module(q.device)
         device_key = os.getpid(), q.device
         if device_key not in _PLANS:
-            if torch.cuda.is_current_stream_capturing():
+            if device_module.is_current_stream_capturing():
                 return None
             with _LOAD_LOCK:
                 if device_key not in _PLANS:
-                    arch = torch.cuda.get_device_properties(q.device).gcnArchName.split(":")[0]
+                    arch = device_module.get_device_properties(q.device).gcnArchName.split(":")[0]
                     _PLANS[device_key] = _load() if arch == "gfx950" else None
         plan = _PLANS[device_key]
         if plan is None:
             return None
         lib, _, fn = plan
-        stream = torch.cuda.current_stream(q.device)
+        stream = device_module.current_stream(q.device)
         out = torch.empty_like(q)
         args = _Args.from_buffer_copy(_layout_args())
         args.o.pointer = out.data_ptr()
@@ -180,7 +184,6 @@ def try_grouped_attention(
         args.q_bounds.pointer = args.padded_q_bounds.pointer = bounds.data_ptr()
         args.k_bounds.pointer = args.padded_k_bounds.pointer = bounds.data_ptr()
         size = ctypes.c_size_t(ctypes.sizeof(args))
-        # HIP_LAUNCH_PARAM_BUFFER_POINTER, BUFFER_SIZE, END.
         extra = (ctypes.c_void_p * 5)(1, ctypes.addressof(args), 2, ctypes.addressof(size), 3)
         rc = lib.hipModuleLaunchKernel(fn, 148, 2, 7, 512, 1, 1, 0, stream.cuda_stream, None, extra)
         if rc:
