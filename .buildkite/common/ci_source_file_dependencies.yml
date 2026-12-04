@@ -2030,6 +2030,7 @@ source_file_dependencies:
 
   diffusion_hunyuan_image3_perf:
     - *hunyuan_image3
+    - vllm_omni/benchmarks/patch/patch.py
     - tests/platforms/npu/test_v2_kv_transfer.py
     - vllm_omni/worker_v2/omni_ar_model_runner.py
     - vllm_omni/platforms/npu/worker/npu_omni_v2_model_runner.py
