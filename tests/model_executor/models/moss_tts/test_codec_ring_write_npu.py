@@ -16,26 +16,32 @@ from vllm_omni.model_executor.models.moss_tts.audio_tokenizer_v2 import _npu_rin
 def test_ring_write_preserves_history(dtype, use_graph):
     pytest.importorskip("torch_npu")
     assert torch.npu.is_available()
-    cache = torch.randn(4, 2, 17, 8, device="npu", dtype=dtype)
-    source = torch.randn(4, 2, 23, 8, device="npu", dtype=dtype)
+    cache = torch.randn(2, 4, 2, 17, 8, device="npu", dtype=dtype)
+    expected = cache.cpu()
+    source = torch.randn(2, 4, 2, 23, 8, device="npu", dtype=dtype)
     positions = torch.arange(11, device="npu").expand(4, -1).clone()
-    values = source[:, :, -11:]
-    _npu_ring_write(cache, positions, values)
+    k, v = source[0, :, :, -11:], source[1, :, :, -11:]
+
+    def check_history():
+        host_pos = positions.cpu()
+        host_values = source[:, :, :, -11:].cpu()
+        for row in range(4):
+            expected[:, row].index_copy_(2, host_pos[row], host_values[:, row])
+        torch.testing.assert_close(cache.cpu(), expected, rtol=0, atol=0)
+
+    _npu_ring_write(cache, positions, k, v)
+    check_history()
     if use_graph:
         torch.npu.synchronize()
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph):
-            _npu_ring_write(cache, positions, values)
+            _npu_ring_write(cache, positions, k, v)
+        check_history()
     for step in range(5):
         source.uniform_(-1, 1)
         positions.copy_((torch.arange(4, device="npu")[:, None] * 5 + torch.arange(11, device="npu") + 7 * step) % 17)
-        expected = cache.cpu()
-        host_pos = positions.cpu()
-        host_values = values.cpu()
-        for row in range(4):
-            expected[row, :, host_pos[row], :] = host_values[row]
         if use_graph:
             graph.replay()
         else:
-            _npu_ring_write(cache, positions, values)
-        torch.testing.assert_close(cache.cpu(), expected, rtol=0, atol=0)
+            _npu_ring_write(cache, positions, k, v)
+        check_history()
