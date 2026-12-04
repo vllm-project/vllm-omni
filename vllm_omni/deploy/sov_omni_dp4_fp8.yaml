@@ -1,0 +1,50 @@
+# SOV-Omni-1-Mini 4-GPU DP=4 (num_replicas=4) FP8 + FP8 KV maximum-concurrency deployment profile.
+#
+# Scales concurrency and throughput linearly across 4 independent FP8+FP8KV replicas with zero
+# cross-GPU AllReduce overhead (~808k total KV cache tokens, engine TTFT 100-128ms up to C=128).
+#
+# Recommended launch command:
+#   OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+#   vllm serve <model_path> --omni --deploy-config vllm_omni/deploy/sov_omni_dp4_fp8.yaml \
+#     --trust-remote-code --enable-auto-tool-choice \
+#     --tool-call-parser gemma4 --reasoning-parser gemma4 \
+#     --disable-uvicorn-access-log --api-server-count 16
+pipeline: ultravox
+async_chunk: false
+
+trust_remote_code: true
+dtype: bfloat16
+quantization: fp8_per_channel
+enable_prefix_caching: true
+enable_chunked_prefill: true
+
+stages:
+  - stage_id: 0
+    devices: "0,1,2,3"
+    tensor_parallel_size: 1
+    num_replicas: 4
+    kv_cache_dtype: fp8
+    mm_processor_cache_type: shm
+    media_io_kwargs:
+      audio:
+        audio_backend: soundfile
+    gpu_memory_utilization: 0.94
+    max_num_seqs: 160
+    max_model_len: 32768
+    max_num_batched_tokens: 16384
+    enforce_eager: false
+    # Disabled due to verified C>=8 GPU hang under Gemma 4 hybrid FlashInfer + async scheduling on SM120.
+    async_scheduling: false
+    compilation_config:
+      max_decode_cudagraph_capture_requests: 160
+      max_prefill_cudagraph_capture_tokens: 256
+      pass_config:
+        fuse_norm_quant: true
+        fuse_act_quant: true
+        enable_qk_norm_rope_fusion: true
+    kernel_config:
+      enable_flashinfer_autotune: false
+    default_sampling_params:
+      temperature: 0.0
+      max_tokens: 1024
+      detokenize: true

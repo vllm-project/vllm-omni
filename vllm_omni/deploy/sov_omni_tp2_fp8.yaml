@@ -1,0 +1,54 @@
+# SOV-Omni-1-Mini 2-GPU TP=2 FP8 + FP8 KV ultra-low-latency deployment profile.
+#
+# Keep devices within a single NUMA/PCIe root complex (e.g., "0,1" or "4,5" on 8x Pro6000).
+# Verified on Seed-TTS-Eval EN (2x RTX PRO 6000):
+#   - WER: 0.71% (identical to BF16)
+#   - C=1 Cached TTFT: 54.3ms | TPOT: 17.00ms (58.9 tok/s — 2.70x faster than BF16 baseline)
+#   - Interactive sweet spot (C=8-16): 98-145ms TTFT p50, 19.2-21.0ms TPOT (47-52 tok/s/user)
+#   - Peak throughput (C=96): 969.4 out_tok/s, 55.35 req/s, 249.9xRT
+#
+# Recommended launch command:
+#   OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+#   vllm serve <model_path> --omni --deploy-config vllm_omni/deploy/sov_omni_tp2_fp8.yaml \
+#     --trust-remote-code --enable-auto-tool-choice \
+#     --tool-call-parser gemma4 --reasoning-parser gemma4 \
+#     --disable-uvicorn-access-log --api-server-count 8
+pipeline: ultravox
+async_chunk: false
+
+trust_remote_code: true
+dtype: bfloat16
+quantization: fp8_per_channel
+enable_prefix_caching: true
+enable_chunked_prefill: true
+
+stages:
+  - stage_id: 0
+    devices: "0,1"
+    tensor_parallel_size: 2
+    kv_cache_dtype: fp8
+    mm_processor_cache_type: shm
+    media_io_kwargs:
+      audio:
+        audio_backend: soundfile
+    gpu_memory_utilization: 0.92
+    max_num_seqs: 192
+    max_model_len: 32768
+    max_num_batched_tokens: 16384
+    enforce_eager: false
+    # Disabled due to verified C>=8 GPU hang under Gemma 4 hybrid FlashInfer + async scheduling on SM120.
+    async_scheduling: false
+    compilation_config:
+      max_decode_cudagraph_capture_requests: 192
+      max_prefill_cudagraph_capture_tokens: 256
+      pass_config:
+        fuse_norm_quant: true
+        fuse_act_quant: true
+        fuse_allreduce_rms: true
+        enable_qk_norm_rope_fusion: true
+    kernel_config:
+      enable_flashinfer_autotune: false
+    default_sampling_params:
+      temperature: 0.0
+      max_tokens: 1024
+      detokenize: true

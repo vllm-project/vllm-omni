@@ -1802,34 +1802,44 @@ class OrchestratorBase:
             )
 
             while not self._shutdown_event.is_set():
+                item = None
                 if pending_get is None:
-                    pending_get = asyncio.create_task(ready_q.get(), name="orch-dispatch-get")
-                done, _ = await asyncio.wait(
-                    {pending_get, shutdown_task, reconcile_task},
-                    timeout=max(0.0, next_reconcile - _time.monotonic()),
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if shutdown_task in done:
-                    return
-                # Reconcile on a wall-clock schedule, not only when the queue
-                # goes idle: under continuous traffic `asyncio.wait` returns on
-                # every output and a timeout-only reconcile would never fire,
-                # so a replica that registers at runtime would never get a
-                # reader and its outputs would never drain.
-                if reconcile_task in done:
-                    reconcile_event.clear()
-                    reconcile_task = asyncio.create_task(reconcile_event.wait(), name="orch-reconcile-wait")
-                    next_reconcile = _time.monotonic() + _ORCH_READER_RECONCILE_INTERVAL_S
-                    _reconcile_readers()
+                    try:
+                        item = ready_q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pending_get = asyncio.create_task(ready_q.get(), name="orch-dispatch-get")
+                if item is None:
+                    assert pending_get is not None
+                    done, _ = await asyncio.wait(
+                        {pending_get, shutdown_task, reconcile_task},
+                        timeout=max(0.0, next_reconcile - _time.monotonic()),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if shutdown_task in done:
+                        return
+                    # Reconcile on a wall-clock schedule, not only when the queue
+                    # goes idle: under continuous traffic `asyncio.wait` returns on
+                    # every output and a timeout-only reconcile would never fire,
+                    # so a replica that registers at runtime would never get a
+                    # reader and its outputs would never drain.
+                    if reconcile_task in done:
+                        reconcile_event.clear()
+                        reconcile_task = asyncio.create_task(reconcile_event.wait(), name="orch-reconcile-wait")
+                        next_reconcile = _time.monotonic() + _ORCH_READER_RECONCILE_INTERVAL_S
+                        _reconcile_readers()
+                    elif _time.monotonic() >= next_reconcile:
+                        next_reconcile = _time.monotonic() + _ORCH_READER_RECONCILE_INTERVAL_S
+                        _reconcile_readers()
+                    if pending_get not in done:
+                        if not done:
+                            self._orch_monitor.note_loop(idle=True)
+                        continue
+                    item = pending_get.result()
+                    pending_get = None
                 elif _time.monotonic() >= next_reconcile:
                     next_reconcile = _time.monotonic() + _ORCH_READER_RECONCILE_INTERVAL_S
                     _reconcile_readers()
-                if pending_get not in done:
-                    if not done:
-                        self._orch_monitor.note_loop(idle=True)
-                    continue
-                enqueued_at, kind, stage_id, replica_id, payload = pending_get.result()
-                pending_get = None
+                enqueued_at, kind, stage_id, replica_id, payload = item
                 dispatch_wait_ms = max((_time.perf_counter() - enqueued_at) * 1000.0, 0.0)
                 # Record the queue after dequeue so the gauge reflects work
                 # still waiting for dispatch rather than producer-side depth.
