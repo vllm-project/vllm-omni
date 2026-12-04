@@ -5596,26 +5596,43 @@ def test_pipeline_parallel_rejects_cache_backends(pp_size, cache_backend, should
         _validate_cosmos3_pp_cache_backend(od_config)
 
 
-@pytest.mark.parametrize(
-    ("cache_backend", "should_raise"),
-    [
-        ("cache_dit", True),
-        ("Cache_DiT", True),
-        ("sea_cache", False),
-        ("tea_cache", False),
-        ("none", False),
-        (None, False),
-    ],
-)
-def test_multiview_rejects_cache_dit(cache_backend, should_raise) -> None:
+@pytest.mark.parametrize("cache_backend", ["cache_dit", "Cache_DiT", "tea_cache", "mag_cache", "step_cache"])
+def test_multiview_rejects_cache_backends_other_than_seacache(cache_backend) -> None:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import _validate_multiview_cache_backend
 
-    od_config = SimpleNamespace(cache_backend=cache_backend)
-    if should_raise:
-        with pytest.raises(ValueError, match="cache_backend='cache_dit'"):
-            _validate_multiview_cache_backend(od_config)
-    else:
-        _validate_multiview_cache_backend(od_config)
+    with pytest.raises(ValueError, match=f"cache_backend='{cache_backend.lower()}'"):
+        _validate_multiview_cache_backend(OmniDiffusionConfig(cache_backend=cache_backend))
+
+
+@pytest.mark.parametrize("cache_backend", ["sea_cache", "Sea_Cache", "none", "", None])
+def test_multiview_accepts_seacache_and_no_cache(cache_backend) -> None:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import _validate_multiview_cache_backend
+
+    _validate_multiview_cache_backend(OmniDiffusionConfig(cache_backend=cache_backend))
+
+
+@pytest.mark.parametrize(("cache_backend", "loads"), [("cache_dit", False), ("sea_cache", True)])
+def test_multiview_pipeline_validates_cache_backend_before_loading(monkeypatch, cache_backend, loads) -> None:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3_multiview as multiview
+
+    class LoadedError(Exception):
+        pass
+
+    def load(self, *, od_config, prefix=""):
+        raise LoadedError
+
+    monkeypatch.setattr(multiview, "_validated_multiview_deployment_config", lambda config: {})
+    monkeypatch.setattr(multiview, "validate_multiview_parallel_config", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        multiview.Cosmos3MultiviewPipeline, "_resolve_attention_backend", staticmethod(lambda: "triton")
+    )
+    monkeypatch.setattr(multiview.Cosmos3OmniDiffusersPipeline, "__init__", load)
+
+    with pytest.raises(LoadedError if loads else ValueError):
+        multiview.Cosmos3MultiviewPipeline(od_config=OmniDiffusionConfig(cache_backend=cache_backend))
 
 
 @pytest.mark.parametrize(

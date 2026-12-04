@@ -368,24 +368,15 @@ class Cosmos3MultiviewVFMTransformer(Cosmos3VFMTransformer):
     def _run_packed_gen_layers(
         self,
         prep: _PackedPrepared,
-        gen_inputs: tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]] | None = None,
+        hidden_gen: torch.Tensor | None = None,
+        freqs_gen: tuple[torch.Tensor, torch.Tensor] | None = None,
         *,
         gather_output: bool = True,
     ) -> torch.Tensor:
-        """Run the GEN layers, on ``gen_inputs`` from ``_packed_gen_inputs`` when given."""
+        """Run the GEN layers, on the output of ``_packed_gen_inputs`` when given."""
         with self._offload_context("generator"):
-            if gen_inputs is None:
-                # Pass a temporary: retaining the packed embedding in this frame
-                # would keep it alive after SP sharding and throughout every layer.
-                return self._run_gen_layers(
-                    prep.embed(),
-                    gather_output=gather_output,
-                    multiview_layout=prep.context,
-                    final_multiview_layout=prep.final_context,
-                )
-            hidden_gen, freqs_gen = gen_inputs
             return self._run_gen_layers(
-                hidden_gen,
+                prep.embed() if hidden_gen is None else hidden_gen,
                 freqs_gen=freqs_gen,
                 gather_output=gather_output,
                 multiview_layout=prep.context,

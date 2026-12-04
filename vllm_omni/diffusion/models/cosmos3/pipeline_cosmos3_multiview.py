@@ -396,10 +396,11 @@ def get_cosmos3_multiview_post_process_func(od_config: OmniDiffusionConfig):
 
 
 def _validate_multiview_cache_backend(od_config: OmniDiffusionConfig) -> None:
-    """Cache-DiT has not been validated with the model-local sparse multiview attention."""
-    if str(od_config.cache_backend).lower() == "cache_dit":
+    """SeaCache is the only cache backend validated with the model-local sparse multiview attention."""
+    cache_backend = str(od_config.cache_backend or "none").lower()
+    if cache_backend not in ("none", "sea_cache"):
         raise ValueError(
-            "Cosmos3-Nano-Transfer-Auto does not support cache_backend='cache_dit'. "
+            f"Cosmos3-Nano-Transfer-Auto does not support cache_backend={cache_backend!r}. "
             "Use --cache-backend sea_cache or remove --cache-backend."
         )
 

@@ -742,9 +742,9 @@ def test_multiview_seacache_keeps_residuals_rank_local_under_sp(monkeypatch, ran
     layer_inputs: list[tuple[int, ...]] = []
 
     class AddOne(nn.Module):
-        def forward(self, hidden, **kwargs):
+        def forward(self, hidden, *, freqs_cos, freqs_sin, **_):
             layer_inputs.append(tuple(hidden.shape))
-            assert kwargs["freqs_cos"].shape[1] == kwargs["freqs_sin"].shape[1] == hidden.shape[1]
+            assert freqs_cos.shape[1] == freqs_sin.shape[1] == hidden.shape[1]
             return hidden + 1
 
     model.gen_layers = nn.ModuleList([AddOne(), AddOne()])

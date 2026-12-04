@@ -16,7 +16,7 @@ transformer execution, and postprocessing logic.
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -25,6 +25,9 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.platforms import current_omni_platform
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.models.cosmos3.multiview_flex_attention import MultiviewLayout
 
 logger = init_logger(__name__)
 
@@ -1799,19 +1802,36 @@ def extract_cosmos3_context(
 
 def extract_cosmos3_multiview_context(
     module: nn.Module,
-    *args: torch.Tensor,
+    hidden_states: torch.Tensor,
+    timestep: torch.Tensor,
+    text_ids: torch.Tensor,
+    multiview_layout: "MultiviewLayout",
+    packed_shapes: tuple[tuple[int, ...], ...],
+    caption_lengths: tuple[int, ...],
+    control_latents: list[torch.Tensor] | None = None,
+    lidar_control_latents: torch.Tensor | None = None,
     noisy_frame_mask: torch.Tensor | None = None,
-    **kwargs: object,
+    rig_view_ids: torch.Tensor | None = None,
+    lidar_condition_frames: int = 0,
 ) -> CacheContext:
-    """Build the cache context for Cosmos3 multiview's packed camera/LiDAR pathway.
-
-    Arguments are those of ``Cosmos3MultiviewVFMTransformer.forward``.
-    """
-    prep = module._packed_preprocess(*args, noisy_frame_mask=noisy_frame_mask, **kwargs)
+    """Build the cache context for Cosmos3 multiview's packed camera/LiDAR pathway."""
+    prep = module._packed_preprocess(
+        hidden_states,
+        timestep,
+        text_ids,
+        multiview_layout,
+        packed_shapes,
+        caption_lengths,
+        control_latents=control_latents,
+        lidar_control_latents=lidar_control_latents,
+        noisy_frame_mask=noisy_frame_mask,
+        rig_view_ids=rig_view_ids,
+        lidar_condition_frames=lidar_condition_frames,
+    )
     hidden, freqs_gen = module._packed_gen_inputs(prep)
 
     def run_transformer_blocks() -> tuple[torch.Tensor, ...]:
-        return (module._run_packed_gen_layers(prep, (hidden, freqs_gen), gather_output=False),)
+        return (module._run_packed_gen_layers(prep, hidden, freqs_gen, gather_output=False),)
 
     def postprocess(output: torch.Tensor) -> torch.Tensor:
         return module._packed_postprocess(output, prep, gather=True)
