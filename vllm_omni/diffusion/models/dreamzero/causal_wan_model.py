@@ -311,7 +311,15 @@ class WanT2VCrossAttention(nn.Module):
     Uses vllm-omni Attention for FlashAttn backend.
     """
 
-    def __init__(self, dim: int, num_heads: int, window_size=(-1, -1), qk_norm: bool = True, eps: float = 1e-6) -> None:
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        window_size=(-1, -1),
+        qk_norm: bool = True,
+        eps: float = 1e-6,
+        prefix: str = "",
+    ) -> None:
         super().__init__()
         if dim % num_heads != 0:
             raise ValueError(f"dim={dim} must be divisible by num_heads={num_heads}.")
@@ -335,6 +343,7 @@ class WanT2VCrossAttention(nn.Module):
             causal=False,
             softmax_scale=self.head_dim**-0.5,
             skip_sequence_parallel=True,
+            prefix=prefix,
         )
 
     def forward(
@@ -371,7 +380,15 @@ class WanI2VCrossAttention(nn.Module):
     Uses vllm-omni Attention for FlashAttn backend.
     """
 
-    def __init__(self, dim: int, num_heads: int, window_size=(-1, -1), qk_norm: bool = True, eps: float = 1e-6) -> None:
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        window_size=(-1, -1),
+        qk_norm: bool = True,
+        eps: float = 1e-6,
+        prefix: str = "",
+    ) -> None:
         super().__init__()
         if dim % num_heads != 0:
             raise ValueError(f"dim={dim} must be divisible by num_heads={num_heads}.")
@@ -398,6 +415,7 @@ class WanI2VCrossAttention(nn.Module):
             causal=False,
             softmax_scale=self.head_dim**-0.5,
             skip_sequence_parallel=True,
+            prefix=prefix,
         )
 
     def forward(
@@ -473,6 +491,7 @@ class CausalWanSelfAttention(nn.Module):
         eps: float = 1e-6,
         num_action_per_block: int = 32,
         num_state_per_block: int = 1,
+        prefix: str = "",
     ) -> None:
         super().__init__()
         if dim % num_heads != 0:
@@ -515,6 +534,7 @@ class CausalWanSelfAttention(nn.Module):
             causal=False,
             softmax_scale=self.head_dim**-0.5,
             skip_sequence_parallel=True,
+            prefix=prefix,
         )
 
     def forward(
@@ -646,6 +666,7 @@ class CausalWanAttentionBlock(nn.Module):
         eps: float = 1e-6,
         num_action_per_block: int = 32,
         num_state_per_block: int = 1,
+        prefix: str = "",
     ) -> None:
         super().__init__()
         self.norm1 = WanLayerNorm(dim, eps)
@@ -660,9 +681,17 @@ class CausalWanAttentionBlock(nn.Module):
             eps=eps,
             num_action_per_block=num_action_per_block,
             num_state_per_block=num_state_per_block,
+            prefix=f"{prefix}.self_attn" if prefix else "self_attn",
         )
         self.norm3 = WanLayerNorm(dim, eps, elementwise_affine=True) if cross_attn_norm else nn.Identity()
-        self.cross_attn = WAN_CROSSATTENTION_CLASSES[cross_attn_type](dim, num_heads, (-1, -1), qk_norm, eps)
+        self.cross_attn = WAN_CROSSATTENTION_CLASSES[cross_attn_type](
+            dim,
+            num_heads,
+            (-1, -1),
+            qk_norm,
+            eps,
+            prefix=f"{prefix}.cross_attn" if prefix else "cross_attn",
+        )
         self.norm2 = WanLayerNorm(dim, eps)
         self.ffn = nn.Sequential(
             ColumnParallelLinear(dim, ffn_dim, bias=True, gather_output=False, return_bias=False),
@@ -851,8 +880,9 @@ class CausalWanModel(nn.Module):
                     eps,
                     num_action_per_block,
                     num_state_per_block,
+                    prefix=f"blocks.{i}",
                 )
-                for _ in range(num_layers)
+                for i in range(num_layers)
             ]
         )
 

@@ -158,6 +158,7 @@ class Cosmos3EdgeCausalAttention(nn.Module):
             softmax_scale=1.0 / (self.head_dim**0.5),
             num_kv_heads=self.num_kv_heads,
             skip_sequence_parallel=True,
+            prefix=prefix,
         )
 
     def forward(

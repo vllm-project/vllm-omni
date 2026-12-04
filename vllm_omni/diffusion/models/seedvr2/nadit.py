@@ -1652,6 +1652,7 @@ class NaSwinAttention(nn.Module):
         rope_dim: int,
         shared_weights: bool,
         use_varlen_kernel: bool = True,
+        prefix: str = "",
     ) -> None:
         super().__init__()
         inner_dim = heads * head_dim
@@ -1684,6 +1685,7 @@ class NaSwinAttention(nn.Module):
             softmax_scale=self.softmax_scale,
             role="self",
             skip_sequence_parallel=True,
+            prefix=f"{prefix}.attention" if prefix else "attention",
         )
         # ``use_varlen_kernel`` is a request, not a capability proof: a backend
         # that ignores ``cu_seqlens`` would attend across every local window
@@ -1801,6 +1803,7 @@ class NaMMSRTransformerBlock(nn.Module):
         rope_dim: int,
         is_last_layer: bool,
         use_varlen_kernel: bool = True,
+        prefix: str = "",
     ) -> None:
         super().__init__()
         if mlp_type != "swiglu":
@@ -1819,6 +1822,7 @@ class NaMMSRTransformerBlock(nn.Module):
             rope_dim=rope_dim,
             shared_weights=shared_weights,
             use_varlen_kernel=use_varlen_kernel,
+            prefix=f"{prefix}.attn" if prefix else "attn",
         )
         self.mlp_norm = MMModule(
             lambda d: RMSNorm(int(d), eps=norm_eps, elementwise_affine=False),
@@ -1941,6 +1945,7 @@ class SeedVR2NaDiT(nn.Module):
                     rope_dim=rope_dim,
                     is_last_layer=(index == num_layers - 1),
                     use_varlen_kernel=use_varlen_kernel,
+                    prefix=f"blocks.{index}",
                 )
                 for index in range(num_layers)
             ]

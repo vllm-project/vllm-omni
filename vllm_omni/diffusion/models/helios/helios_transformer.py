@@ -299,6 +299,7 @@ class HeliosSelfAttention(nn.Module):
         is_amplify_history: bool = False,
         history_scale_mode: str = "per_head",
         quant_config: "QuantizationConfig | None" = None,
+        prefix: str = "",
     ):
         super().__init__()
 
@@ -338,6 +339,7 @@ class HeliosSelfAttention(nn.Module):
             num_kv_heads=self.num_kv_heads,
             softmax_scale=1.0 / (head_dim**0.5),
             causal=False,
+            prefix=prefix,
         )
 
         self.is_amplify_history = is_amplify_history
@@ -408,6 +410,7 @@ class HeliosCrossAttention(nn.Module):
         eps: float = 1e-5,
         dropout: float = 0.0,
         quant_config: "QuantizationConfig | None" = None,
+        prefix: str = "",
     ):
         super().__init__()
 
@@ -473,6 +476,7 @@ class HeliosCrossAttention(nn.Module):
             # full replicated K/V is correct locally and needs no
             # communication (same as Wan2.2 cross-attn).
             skip_sequence_parallel=True,
+            prefix=prefix,
         )
 
     def project_kv(self, encoder_hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -526,6 +530,7 @@ class HeliosTransformerBlock(nn.Module):
         is_amplify_history: bool = False,
         history_scale_mode: str = "per_head",
         quant_config: "QuantizationConfig | None" = None,
+        prefix: str = "",
     ):
         super().__init__()
 
@@ -541,11 +546,17 @@ class HeliosTransformerBlock(nn.Module):
             is_amplify_history=is_amplify_history,
             history_scale_mode=history_scale_mode,
             quant_config=quant_config,
+            prefix=f"{prefix}.attn1" if prefix else "attn1",
         )
 
         # 2. Cross-attention
         self.attn2 = HeliosCrossAttention(
-            dim=dim, num_heads=num_heads, head_dim=head_dim, eps=eps, quant_config=quant_config
+            dim=dim,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            eps=eps,
+            quant_config=quant_config,
+            prefix=f"{prefix}.attn2" if prefix else "attn2",
         )
         self.norm2 = FP32LayerNorm(dim, eps, elementwise_affine=True) if cross_attn_norm else nn.Identity()
 
@@ -841,8 +852,9 @@ class HeliosTransformer3DModel(nn.Module):
                     is_amplify_history=is_amplify_history,
                     history_scale_mode=history_scale_mode,
                     quant_config=quant_config,
+                    prefix=f"blocks.{i}",
                 )
-                for _ in range(num_layers)
+                for i in range(num_layers)
             ]
         )
 

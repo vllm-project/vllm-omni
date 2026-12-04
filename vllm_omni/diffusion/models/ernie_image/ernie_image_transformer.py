@@ -272,6 +272,7 @@ class ErnieImageAttention(nn.Module):
         out_dim: int = None,
         elementwise_affine: bool = True,
         quant_config: "QuantizationConfig | None" = None,
+        prefix: str = "",
     ):
         super().__init__()
         self.parallel_config = parallel_config
@@ -339,6 +340,7 @@ class ErnieImageAttention(nn.Module):
             softmax_scale=1.0 / (self.head_dim**0.5),
             causal=False,
             num_kv_heads=self.kv_num_heads,
+            prefix=prefix,
         )
 
     def forward(
@@ -428,6 +430,7 @@ class ErnieImageSharedAdaLNBlock(nn.Module):
         eps: float = 1e-6,
         qk_layernorm: bool = True,
         quant_config: "QuantizationConfig | None" = None,
+        prefix: str = "",
     ):
         super().__init__()
         self.adaLN_sa_ln = RMSNorm(hidden_size, eps=eps)
@@ -441,6 +444,7 @@ class ErnieImageSharedAdaLNBlock(nn.Module):
             bias=False,
             out_bias=False,
             quant_config=quant_config,
+            prefix=f"{prefix}.self_attention" if prefix else "self_attention",
         )
         self.adaLN_mlp_ln = RMSNorm(hidden_size, eps=eps)
         self.mlp = ErnieImageFeedForward(hidden_size, ffn_hidden_size, quant_config=quant_config)
@@ -590,8 +594,9 @@ class ErnieImageTransformer2DModel(nn.Module):
                     eps=eps,
                     qk_layernorm=qk_layernorm,
                     quant_config=quant_config,
+                    prefix=f"layers.{i}",
                 )
-                for _ in range(num_layers)
+                for i in range(num_layers)
             ]
         )
         self.final_norm = ErnieImageAdaLNContinuous(hidden_size, eps)

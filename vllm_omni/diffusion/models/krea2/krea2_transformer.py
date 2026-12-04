@@ -127,6 +127,7 @@ class Krea2Attention(nn.Module):
             causal=False,
             num_kv_heads=self.num_kv_heads,
             role=role,
+            prefix=prefix,
         )
 
     def forward(

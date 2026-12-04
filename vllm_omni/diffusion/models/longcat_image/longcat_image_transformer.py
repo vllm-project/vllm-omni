@@ -209,6 +209,7 @@ class LongCatImageAttention(nn.Module):
         context_pre_only: bool | None = None,
         pre_only: bool = False,
         gather_output: bool = True,
+        prefix: str = "",
     ):
         super().__init__()
         self.parallel_config = parallel_config
@@ -258,6 +259,7 @@ class LongCatImageAttention(nn.Module):
             head_size=self.head_dim,
             softmax_scale=1.0 / (self.head_dim**0.5),
             causal=False,
+            prefix=prefix,
         )
 
     def _sp_attention_with_rope(
@@ -474,6 +476,7 @@ class LongCatImageTransformerBlock(nn.Module):
         attention_head_dim: int,
         qk_norm: str = "rms_norm",
         eps: float = 1e-6,
+        prefix: str = "",
     ):
         super().__init__()
 
@@ -491,6 +494,7 @@ class LongCatImageTransformerBlock(nn.Module):
             context_pre_only=False,
             bias=True,
             eps=eps,
+            prefix=f"{prefix}.attn" if prefix else "attn",
         )
 
         self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
@@ -669,6 +673,7 @@ class LongCatImageSingleTransformerBlock(nn.Module):
         num_attention_heads: int,
         attention_head_dim: int,
         mlp_ratio: float = 4.0,
+        prefix: str = "",
     ):
         super().__init__()
         self.mlp_hidden_dim = int(dim * mlp_ratio)
@@ -710,6 +715,7 @@ class LongCatImageSingleTransformerBlock(nn.Module):
             eps=1e-6,
             pre_only=True,
             gather_output=not shard_proj,
+            prefix=f"{prefix}.attn" if prefix else "attn",
         )
 
     def forward(
@@ -830,6 +836,7 @@ class LongCatImageTransformer2DModel(nn.Module):
                     dim=self.inner_dim,
                     num_attention_heads=num_attention_heads,
                     attention_head_dim=attention_head_dim,
+                    prefix=f"transformer_blocks.{i}",
                 )
                 for i in range(num_layers)
             ]
@@ -853,6 +860,7 @@ class LongCatImageTransformer2DModel(nn.Module):
                     dim=self.inner_dim,
                     num_attention_heads=num_attention_heads,
                     attention_head_dim=attention_head_dim,
+                    prefix=f"single_transformer_blocks.{i}",
                 )
                 for i in range(num_single_layers)
             ]

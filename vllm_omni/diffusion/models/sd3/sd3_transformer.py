@@ -119,6 +119,7 @@ class SD3CrossAttention(nn.Module):
         context_pre_only: bool = False,
         parallel_attention=False,
         out_dim: int = 0,
+        prefix: str = "",
     ) -> None:
         assert dim % num_heads == 0
         super().__init__()
@@ -170,6 +171,7 @@ class SD3CrossAttention(nn.Module):
             head_size=self.head_dim,
             softmax_scale=1.0 / (self.head_dim**0.5),
             causal=False,
+            prefix=prefix,
         )
 
     def forward(
@@ -265,6 +267,7 @@ class SD3TransformerBlock(nn.Module):
         context_pre_only: bool = False,
         qk_norm: str | None = None,
         use_dual_attention: bool = False,
+        prefix: str = "",
     ):
         super().__init__()
 
@@ -298,6 +301,7 @@ class SD3TransformerBlock(nn.Module):
             out_dim=dim,
             qk_norm=True if qk_norm == "rms_norm" else False,
             eps=1e-6,
+            prefix=f"{prefix}.attn" if prefix else "attn",
         )
 
         if use_dual_attention:
@@ -310,6 +314,7 @@ class SD3TransformerBlock(nn.Module):
                 out_dim=dim,
                 qk_norm=True if qk_norm == "rms_norm" else False,
                 eps=1e-6,
+                prefix=f"{prefix}.attn2" if prefix else "attn2",
             )
         else:
             self.attn2 = None
@@ -444,6 +449,7 @@ class SD3Transformer2DModel(nn.Module):
                     context_pre_only=i == self.num_layers - 1,
                     qk_norm=self.qk_norm,
                     use_dual_attention=True if i in self.dual_attention_layers else False,
+                    prefix=f"transformer_blocks.{i}",
                 )
                 for i in range(self.num_layers)
             ]
