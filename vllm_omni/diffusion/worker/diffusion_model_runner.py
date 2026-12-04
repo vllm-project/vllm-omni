@@ -769,8 +769,21 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
     def _sample_peak_memory_mb(self) -> tuple[float, float]:
         """Return peak reserved and allocated device memory in MiB.
 
-        Reset the peak counters before the measured work and sample immediately after it.
-        Both peaks are sampled from the same allocator reset window.
+        Must be called immediately after the measured forward/step work, with
+        reset_peak_memory_stats() called just before it, so the measurement
+        reflects the current execution slice and not the global historical
+        maximum.
+
+        Reserved peak (``peak_memory_mb``)
+
+        Uses max_memory_reserved (CUDA memory pool high-water mark) rather than
+        max_memory_allocated so that allocator fragmentation is also visible.
+        See: https://docs.pytorch.org/docs/stable/generated/torch.cuda.memory.max_memory_reserved.html
+
+        Named ``_mb`` to match the public ``peak_memory_mb`` field.
+
+        The additional ``peak_memory_allocated_mb`` field reports the
+        ``max_memory_allocated()`` peak in MiB from the same allocator reset window.
         """
         peak_reserved_bytes = current_omni_platform.max_memory_reserved()
         peak_allocated_bytes = current_omni_platform.max_memory_allocated()
