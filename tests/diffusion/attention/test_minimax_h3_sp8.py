@@ -3,9 +3,9 @@
 """CPU contract checks for the optional, source-built MiniMax-H3 kernel."""
 
 import ctypes
+import shutil
 import struct
 from dataclasses import dataclass, replace
-from pathlib import Path
 
 import pytest
 import torch
@@ -104,13 +104,14 @@ def test_uncached_graph_capture_does_not_load(monkeypatch):
 
 
 def test_source_build_and_reject_changed_instruction_or_metadata(tmp_path, monkeypatch):
-    clang = Path("/opt/rocm/llvm/bin/clang")
-    if not clang.is_file():
+    try:
+        clang = shutil.which("amdclang") or builder.find_clang()
+    except FileNotFoundError:
         pytest.skip("ROCm LLVM with gfx950 assembler support is not installed")
-    output = builder.build(tmp_path / "attention.co", clang=str(clang))
+    output = builder.build(tmp_path / "attention.co", clang=clang)
     assert builder.validate_code_object(output) == builder.SECTION_HASHES
     monkeypatch.setattr(builder.subprocess, "run", lambda *a, **k: pytest.fail("recompiled valid cache"))
-    assert builder.build(output, clang=str(clang)) == output
+    assert builder.build(output, clang=clang) == output
     data = bytearray(output.read_bytes())
     table = struct.unpack_from("<Q", data, 40)[0]
     count, names_index = struct.unpack_from("<HH", data, 60)
