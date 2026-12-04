@@ -180,32 +180,40 @@ class Hif8V9AttentionImpl(FlashAttentionImpl):
     # -- 结构性回退判定（不含 packed，packed 在 forward_npu 里解析） --------
     def _should_use_v9(self, attn_metadata) -> bool:
         if os.environ.get("HIF8_V9_DISABLE"):
+            _log_fallback_once("v9 guard: HIF8_V9_DISABLE")
             return False
 
         # D 必须为 128（v9 kernel 约束）
         if self.head_size is not None and int(self.head_size) != V9_HEAD_DIM:
+            _log_fallback_once("v9 guard: head_size!=128 head_size=%s" % self.head_size)
             return False
         # GQA：num_kv_heads != num_heads 回退
         if self.num_kv_heads is not None and self.num_heads is not None and \
                 int(self.num_kv_heads) != int(self.num_heads):
+            _log_fallback_once("v9 guard: GQA num_kv_heads=%s num_heads=%s" %
+                               (self.num_kv_heads, self.num_heads))
             return False
         # v9 kernel 无 causal 语义（full attention）：causal=True 一律回退。
         # H3 主 attn 与 token_refiner 均为 causal=False；此条显式化原本的
         # 隐性假设，防未来接 causal 调用方时静默算错。
         if getattr(self, "causal", False):
+            _log_fallback_once("v9 guard: causal=True")
             return False
         if attn_metadata is None:
             return True
         # packed_padding = 上游已声明"无法自行解析的多文档打包"（语义见
         # vllm-omni abstract.py）：上游显式说不行的，不能抢
         if getattr(attn_metadata, "packed_padding", None):
+            _log_fallback_once("v9 guard: packed_padding")
             return False
         # 显式多请求
         extra = getattr(attn_metadata, "extra", None) or {}
         if extra.get("num_requests", 1) and extra.get("num_requests", 1) > 1:
+            _log_fallback_once("v9 guard: num_requests>1")
             return False
         # full_attn_spans（piecewise 分段注意力）回退
         if getattr(attn_metadata, "full_attn_spans", None):
+            _log_fallback_once("v9 guard: full_attn_spans")
             return False
         return True
 
