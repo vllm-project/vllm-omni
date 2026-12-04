@@ -27,6 +27,11 @@ from functools import partial
 from fastapi import WebSocket, WebSocketDisconnect
 from vllm.logger import init_logger
 
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
 from vllm_omni.engine.duplex.commands import DuplexCommand, DuplexCommandError, UpdateSession
 from vllm_omni.engine.duplex.events import (
     DuplexEvent,
@@ -714,12 +719,12 @@ class OmniDuplexSessionHandler:
                 # lease decides whether the session itself expires.
                 await self._on_disconnect(attachment)
                 return
-            if len(raw.encode("utf-8")) > MAX_EVENT_BYTES:
+            if len(raw) > MAX_EVENT_BYTES or (len(raw) * 4 > MAX_EVENT_BYTES and len(raw.encode("utf-8")) > MAX_EVENT_BYTES):
                 await send_json(envelope.error_payload("event_too_large", "Duplex event too large"))
                 continue
             try:
-                payload = json.loads(raw)
-            except json.JSONDecodeError:
+                payload = _orjson.loads(raw) if _orjson is not None else json.loads(raw)
+            except (json.JSONDecodeError, ValueError):
                 await send_json(envelope.error_payload("invalid_json", "Invalid JSON event"))
                 continue
             if not isinstance(payload, dict) or not isinstance(payload.get("type"), str):

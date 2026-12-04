@@ -186,7 +186,7 @@ if _HAS_TRITON:
             pen = multiplier * exp_val
             pen = tl.minimum(pen, max_penalty)
             cur_logit = tl.load(logits_row + best_cand).to(tl.float32)
-            tl.store(logits_row + best_cand, cur_logit - pen)
+            tl.store(logits_row + best_cand, (cur_logit - pen).to(logits_ptr.dtype.element_ty))
             lens = tl.where(cands == best_cand, 0, lens)
             max_l, best_d = tl.max(lens, axis=0, return_indices=True)
 
@@ -250,7 +250,7 @@ class GpuDryPool:
         k = int(slot_ids.shape[0])
         if k == 0:
             return
-        if _HAS_TRITON and self.device.type == "cuda":
+        if _HAS_TRITON and self.device.type == "cuda" and logits.stride(-1) == 1:
             block_j = triton.next_power_of_2(self.config.lookback)
             _dry_apply_kernel[(k,)](
                 logits,

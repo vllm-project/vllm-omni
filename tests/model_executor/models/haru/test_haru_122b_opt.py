@@ -1,0 +1,216 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Haru-122B-A10B config, router, audio/DRY optimizations, and duplex ingress tests."""
+
+from __future__ import annotations
+
+import base64
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from tests.model_executor.models.haru.conftest import CHECKPOINT_CONFIG, TINY_SPEC
+from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_deploy
+from vllm_omni.entrypoints.duplex.audio_encoding import encode_audio as encode_duplex_audio
+from vllm_omni.model_executor.common.audio.pcm import decode_pcm_f32le_base64, decode_pcm_f32le_bytes
+from vllm_omni.model_executor.common.duplex.pcm_buffer import FixedFramePcmAppendBuffer
+from vllm_omni.model_executor.models.haru.configuration_haru import (
+    HaruConfig,
+    HaruHeadConfig,
+    expert_quantization,
+)
+from vllm_omni.model_executor.models.haru.meanflow_head import MeanFlowHead
+from vllm_omni.model_executor.models.haru.pipeline import HARU_PIPELINE
+from vllm_omni.model_executor.models.haru.prompt import build_prompt
+from vllm_omni.model_executor.models.haru.router import add_expert_bias, fused_biased_logits_topk_softmax
+from vllm_omni.model_executor.models.haru.sampling import DryConfig, DryState
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+DEPLOY_DIR = Path(__file__).parents[4] / "vllm_omni" / "deploy"
+
+MOE_CHECKPOINT_CONFIG = {
+    **CHECKPOINT_CONFIG,
+    "router_bias": True,
+    "lm": {
+        "model_type": "qwen3_5_moe_text",
+        "hidden_size": 3072,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "vocab_size": 248320,
+        "num_experts": 16,
+        "num_experts_per_tok": 4,
+        "moe_intermediate_size": 1024,
+        "shared_expert_intermediate_size": 1024,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 64,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+        "tie_word_embeddings": False,
+    },
+    "head": {
+        **CHECKPOINT_CONFIG["head"],
+        "hidden_size": 3072,
+        "num_layers": 4,
+    },
+}
+
+
+def test_haru_122b_moe_config_and_expert_quantization() -> None:
+    cfg = HaruConfig(**MOE_CHECKPOINT_CONFIG)
+    text = cfg.get_text_config()
+    assert text.model_type == "qwen3_5_moe_text"
+    assert (text.hidden_size, text.num_experts, text.num_experts_per_tok) == (3072, 16, 4)
+    assert cfg.spec.router_bias is True
+    assert text.tie_word_embeddings is False
+
+    raw_q = {"quant_algo": "NVFP4", "quantized_modules": ["lm.layers.0.mlp.experts.0.gate_proj"]}
+    mixed = expert_quantization(raw_q, num_layers=4)
+    assert mixed is not None
+    assert mixed["quant_method"] == "modelopt"
+    assert mixed["quant_algo"] == "MIXED_PRECISION"
+    assert "model.layers.0.mlp.experts.0.gate_proj" in mixed["quantized_layers"]
+
+
+def test_haru_122b_deploy_configs_merge_cleanly() -> None:
+    for fname, expected_tp in (("haru_122b_nvfp4.yaml", 1), ("haru_122b.yaml", 4)):
+        deploy = load_deploy_config(DEPLOY_DIR / fname)
+        (stage,) = merge_pipeline_deploy(HARU_PIPELINE, deploy)
+        assert deploy.session_mode == "duplex"
+        assert stage.yaml_engine_args["tensor_parallel_size"] == expected_tp
+        assert stage.yaml_engine_args["enable_prefix_caching"] is False
+        assert stage.yaml_engine_args["skip_tokenizer_init"] is True
+
+
+@pytest.mark.parametrize("top_k", [6, 8, 12])
+def test_biased_logits_topk_softmax_matches_reference(top_k: int) -> None:
+    torch.manual_seed(0)
+    experts = 32
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    logits = torch.randn(5, experts, device=device, dtype=torch.float32)
+    bias = torch.randn(experts, device=device, dtype=torch.float32) * 0.5
+    weights, ids = fused_biased_logits_topk_softmax(logits, bias, top_k=top_k)
+
+    ref_ids = torch.topk(logits + bias, top_k, dim=-1).indices
+    ref_w = torch.softmax(logits.gather(-1, ref_ids), dim=-1)
+    # Compare sorted by expert id (Triton top-k order may differ on ties)
+    assert torch.equal(ids.sort(dim=-1).values, ref_ids.sort(dim=-1).values)
+    got_sorted = weights.gather(-1, ids.argsort(dim=-1))
+    ref_sorted = ref_w.gather(-1, ref_ids.argsort(dim=-1))
+    assert torch.allclose(got_sorted, ref_sorted, atol=1e-5)
+
+
+def test_add_expert_bias_rejects_gate_without_out_dtype() -> None:
+    layer = torch.nn.Module()
+    layer.mlp = torch.nn.Module()
+    layer.mlp.gate = torch.nn.Linear(16, 8, bias=False)
+    layer.mlp.experts = SimpleNamespace(is_monolithic=False, global_num_experts=8)
+    with pytest.raises(RuntimeError, match="out_dtype"):
+        add_expert_bias(torch.nn.ModuleList([layer]), top_k=2)
+
+
+def test_meanflow_head_fused_weights_match_eager() -> None:
+    torch.manual_seed(1)
+    cfg = HaruHeadConfig(hidden_size=64, latent_dim=16, num_layers=2, ffn_ratio=2.0, num_steps=1)
+    head = MeanFlowHead(cfg).eval()
+    hid = torch.randn(4, 64)
+    noise = torch.randn(4, 16)
+    guid = torch.tensor([1.0, 1.25, 1.5, 2.0])
+
+    ref = head.sample(hid, noise, guid)
+    head.optimize_for_inference(max_batch_size=8)
+    opt = head.sample(hid, noise, guid)
+    assert torch.allclose(ref, opt, atol=1e-5, rtol=1e-4)
+
+
+def test_build_prompt_encoded_reference_matches_direct(tiny_codec) -> None:
+    class _Tok:
+        def encode(self, text: str, add_special_tokens: bool = False):
+            return SimpleNamespace(ids=[ord(c) % 64 for c in text])
+
+    ref = torch.randn(3 * TINY_SPEC.frame_samples)
+    g1 = torch.Generator(device=tiny_codec.device).manual_seed(42)
+    g2 = torch.Generator(device=tiny_codec.device).manual_seed(42)
+
+    p_direct = build_prompt(TINY_SPEC, tiny_codec, _Tok(), "hello", ref, True, g1)
+
+    mean = tiny_codec.encode(ref)
+    whole = len(ref) // TINY_SPEC.frame_samples
+    quietest_idx = int(ref[: whole * TINY_SPEC.frame_samples].reshape(whole, -1).square().mean(dim=1).argmin())
+    p_cached = build_prompt(TINY_SPEC, tiny_codec, _Tok(), "hello", ref, True, g2, encoded_reference=(mean, quietest_idx))
+
+    assert torch.equal(p_direct.tokens, p_cached.tokens)
+    assert torch.allclose(p_direct.model_latents, p_cached.model_latents, atol=1e-6)
+    assert torch.allclose(p_direct.user_latents, p_cached.user_latents, atol=1e-6)
+    assert torch.equal(p_direct.model_mask, p_cached.model_mask)
+    assert torch.equal(p_direct.user_mask, p_cached.user_mask)
+
+
+def test_raw_bytes_pcm_buffer_and_fast_audio_encoding() -> None:
+    samples = np.linspace(-0.5, 0.5, 6400, dtype="<f4")
+    b64_in = base64.b64encode(samples.tobytes()).decode("ascii")
+    src_payload = {"type": "audio", "format": "pcm_f32le", "sample_rate_hz": 24000, "audio": b64_in}
+
+    buf_b64 = FixedFramePcmAppendBuffer(sample_rate_hz=24000, frame_samples=3200, chunk_period_ms=133, raw_bytes=False)
+    buf_raw = FixedFramePcmAppendBuffer(sample_rate_hz=24000, frame_samples=3200, chunk_period_ms=133, raw_bytes=True)
+
+    r_b64 = buf_b64.prepare_append(src_payload, operation_id="op1", chunk_period_ms=133, allow_emit=True)
+    r_raw = buf_raw.prepare_append(src_payload, operation_id="op1", chunk_period_ms=133, allow_emit=True)
+    assert r_b64.payload is not None and r_raw.payload is not None
+    assert isinstance(r_b64.payload["audio"], str)
+    assert isinstance(r_raw.payload["audio"], bytes)
+    assert np.allclose(
+        np.frombuffer(decode_pcm_f32le_base64(r_b64.payload["audio"]), dtype="<f4"),
+        np.frombuffer(decode_pcm_f32le_bytes(r_raw.payload["audio"]), dtype="<f4"),
+    )
+    # Strict str-only contract preserved for decode_pcm_f32le_base64
+    with pytest.raises(ValueError, match="must be base64 pcm_f32le"):
+        decode_pcm_f32le_base64(b"bytes")
+
+    int16_arr = np.array([-32768, -100, 0, 100, 32767], dtype=np.int16)
+    enc = encode_duplex_audio(int16_arr, 24000, "pcm16", 1.0)
+    assert base64.b64decode(enc) == int16_arr.astype("<i2").tobytes()
+    # Verify bfloat16 tensor fast path does not drop audio
+    bf16_tensor = torch.tensor([0.0, 0.5, -0.5], dtype=torch.bfloat16)
+    enc_bf16 = encode_duplex_audio(bf16_tensor, 24000, "pcm16", 1.0)
+    assert enc_bf16 is not None and len(base64.b64decode(enc_bf16)) == 6
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gpu_dry_pool_matches_cpu_reference() -> None:
+    from vllm_omni.model_executor.models.haru.dry_triton import GpuDryPool
+
+    device = torch.device("cuda")
+    cfg = DryConfig()
+    banned = [1, 2, 3]
+    pool = GpuDryPool(max_slots=4, config=cfg, exempt_ids=banned, device=device)
+    cpu_states = [DryState(cfg, set(banned)) for _ in range(4)]
+    for s in range(4):
+        pool.reset_slot(s, enabled=True)
+
+    rng = np.random.default_rng(123)
+    vocab = 512
+    for step in range(40):
+        # Strided [4, 2] sampled_token_ids (mirrors vLLM SamplerOutput)
+        toks = rng.integers(0, vocab, size=(4, 2), dtype=np.int64)
+        toks_gpu = torch.from_numpy(toks).to(device)
+        slots = torch.arange(4, device=device, dtype=torch.int64)
+        pool.update(slots, toks_gpu[:, 0])
+        for s in range(4):
+            cpu_states[s].update(int(toks[s, 0]))
+
+        logits_base = torch.randn(4, vocab, device=device, dtype=torch.float32)
+        logits_gpu = logits_base.clone()
+        pool.apply(logits_gpu, slots, slots)
+
+        logits_cpu = logits_base.clone()
+        for s in range(4):
+            cpu_states[s].apply(logits_cpu[s])
+        assert torch.allclose(logits_gpu, logits_cpu, atol=1e-4), f"DRY mismatch at step {step}"

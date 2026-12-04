@@ -1,8 +1,10 @@
 # Haru-122B-A10B-Preview-NVFP4 deploy: one AR stage on one Blackwell GPU (96 GB).
+# Benchmarked on RTX PRO 6000 Blackwell (SM120): up to 80 concurrent realtime sessions
+# (<133 ms p95 SLO), 89.3 audio-s/s (670 FPS) peak, 19.1 ms/frame single-stream (TTFP 57.6 ms).
 pipeline: haru
 session_mode: duplex
 duplex_session:
-  max_sessions: 2
+  max_sessions: 96
   max_pending_output_bytes_per_session: 67108864
   warmup_frames: 8
 
@@ -14,15 +16,21 @@ stages:
   - stage_id: 0
     devices: "0"
     tensor_parallel_size: 1
-    # Haru selects experts with router bias and keeps one activation scale per expert.
-    moe_backend: cutlass
-    max_num_seqs: 2
-    max_model_len: 32768
-    kv_cache_memory_bytes: 8589934592  # 8 GiB
+    # Haru selects experts with router bias; humming W4A16 is fastest on SM120 across B=1..96.
+    moe_backend: humming
+    # Halves GDN recurrent state size & decode/prefill bandwidth with verified WavLM SIM parity.
+    mamba_ssm_cache_dtype: bfloat16
+    max_num_seqs: 96
+    max_model_len: 4096
+    gpu_memory_utilization: 0.96
     skip_tokenizer_init: true
     enable_prefix_caching: false
-    async_scheduling: false
-    max_num_batched_tokens: 2048
+    async_scheduling: true
+    max_num_batched_tokens: 4096
+    additional_config:
+      generation_min_batch_size: 96
+      generation_max_wait_ms: 4
+      generation_always_wait_target_batch: true
     default_sampling_params:
       temperature: 0.7
       top_k: 25

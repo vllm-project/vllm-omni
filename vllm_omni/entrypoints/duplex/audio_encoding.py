@@ -31,10 +31,11 @@ def encode_audio(
         eff_speed = float(speed) if isinstance(speed, int | float) and speed > 0 else 1.0
         fmt_lower = response_format.lower() if isinstance(response_format, str) else ""
 
-        # Zero-overhead fast path for realtime PCM16 streaming (covers both int16 and float32).
+        # Zero-overhead fast path for realtime PCM16 streaming (covers int16, float32, and bfloat16/float16).
         if fmt_lower in ("pcm", "pcm16") and eff_speed == 1.0:
             if isinstance(audio_data, torch.Tensor):
-                arr = audio_data.detach().cpu().numpy()
+                t = audio_data.detach().cpu()
+                arr = t.numpy() if t.dtype == torch.int16 else t.float().numpy()
             else:
                 arr = np.asarray(audio_data)
             if arr.ndim > 1:

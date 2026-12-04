@@ -21,7 +21,9 @@ with zero forced GPU->CPU synchronizations:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
+import hashlib
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -208,13 +210,25 @@ class HaruRuntime:
         self._eop_bias_gpu: torch.Tensor | None = None
         self._stream_ids_gpu: torch.Tensor | None = None
         self._banned_ids_gpu: torch.Tensor | None = None
-        self._pinned_audio_in: torch.Tensor | None = None  # [2, max_slots, frame_samples] double-buffered
+        # Event-guarded pinned ring buffers: each step issues up to 3 metadata H2D copies
+        # (preprocess, adjust_logits, finish_step) and 1 audio H2D copy. 32 metadata slots
+        # + 8 audio slots + per-slot CUDA events guarantee zero CPU/GPU staging races even
+        # when async_scheduling overlaps multiple queued steps behind the 48L backbone.
+        self._audio_ring_depth: int = 8
+        self._meta_ring_depth: int = 32
+        self._pinned_audio_in: torch.Tensor | None = None  # [8, max_slots, frame_samples]
         self._gpu_audio_in: torch.Tensor | None = None
-        self._pinned_meta: torch.Tensor | None = None  # [2, 4, max_slots] int64 staging (slots, rows, steps, offsets)
+        self._pinned_meta: torch.Tensor | None = None  # [32, 4, max_slots] int64 staging
         self._gpu_meta: torch.Tensor | None = None
-        self._step_parity: int = 0
+        self._audio_ring_idx: int = 0
+        self._meta_ring_idx: int = 0
+        self._audio_events: list[torch.cuda.Event] = []
+        self._meta_events: list[torch.cuda.Event] = []
         self._seeds_gpu: torch.Tensor | None = None
         self._rng_steps_gpu: torch.Tensor | None = None
+        # Bounded GPU LRU cache for encoded reference-audio latent means (reused speaker prompts).
+        self._ref_mean_cache: OrderedDict[tuple[int, bytes], tuple[torch.Tensor, int]] = OrderedDict()
+        self._ref_mean_cache_max: int = 256
         self.begin_step()
 
     @property
@@ -243,11 +257,13 @@ class HaruRuntime:
         self._stream_ids_gpu = torch.tensor(self._stream_ids, dtype=torch.long, device=device)
         self._banned_ids_gpu = torch.tensor(self._banned, dtype=torch.long, device=device)
         self._pinned_audio_in = torch.empty(
-            (2, self._max_slots, self._frame_samples), dtype=torch.float32, pin_memory=True
+            (self._audio_ring_depth, self._max_slots, self._frame_samples), dtype=torch.float32, pin_memory=True
         )
         self._gpu_audio_in = torch.empty((self._max_slots, self._frame_samples), dtype=torch.float32, device=device)
-        self._pinned_meta = torch.empty((2, 4, self._max_slots), dtype=torch.int64, pin_memory=True)
+        self._pinned_meta = torch.empty((self._meta_ring_depth, 4, self._max_slots), dtype=torch.int64, pin_memory=True)
         self._gpu_meta = torch.empty((4, self._max_slots), dtype=torch.int64, device=device)
+        self._audio_events = [torch.cuda.Event() for _ in range(self._audio_ring_depth)]
+        self._meta_events = [torch.cuda.Event() for _ in range(self._meta_ring_depth)]
         self._seeds_gpu = torch.zeros(self._max_slots, dtype=torch.int64, device=device)
         self._rng_steps_gpu = torch.zeros(self._max_slots, dtype=torch.int64, device=device)
         model.head.optimize_for_inference(max_batch_size=self._max_slots)
@@ -264,6 +280,38 @@ class HaruRuntime:
             frame = torch.zeros(1, self._frame_samples)
             for _ in range(2):
                 stream.decode(model.codec.sample(stream.encode(frame)).float())
+        else:
+            # Pre-compile Triton kernels and cuBLASLt heuristics across all batch buckets so
+            # the first live multi-session step never hits a cold JIT stall (~220 ms).
+            device = model.codec.device
+            head_dtype = model.head.cond_proj.weight.dtype
+            buckets = sorted(
+                {b for b in (1, 2, 4, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128) if b <= self._max_slots}
+                | {self._max_slots}
+            )
+            assert self._dry_pool is not None and self._codec_pool is not None
+            for b in buckets:
+                slots = torch.arange(b, device=device, dtype=torch.int64)
+                steps = torch.ones(b, device=device, dtype=torch.int64)
+                means = torch.zeros((b, self._latent_dim), device=device, dtype=model.codec.dtype)
+                user_lat = self._batched_codec_sample(means, slots, steps)
+                toks = torch.zeros(b, device=device, dtype=torch.long)
+                model_lat = torch.zeros((b, self._latent_dim), device=device, dtype=torch.float32)
+                _ = model.embed_streams(toks, model_lat, user_lat)
+                _ = self._batched_head_noise(slots, steps, head_dtype)
+                dummy_logits = torch.zeros((b, 256), device=device, dtype=torch.float32)
+                self._dry_pool.apply(dummy_logits, slots, slots)
+                self._dry_pool.update(slots, toks)
+                if _HAS_TRITON:
+                    dummy_audio = torch.zeros((b, self._frame_samples), device=device, dtype=torch.bfloat16)
+                    dummy_pcm = torch.empty((b, self._frame_samples), device=device, dtype=torch.int16)
+                    n_el = dummy_audio.numel()
+                    _bf16_to_pcm16_kernel[(triton.cdiv(n_el, 1024),)](
+                        dummy_audio, dummy_pcm, n_el, BLOCK=1024, num_warps=4
+                    )
+            for s in range(self._max_slots):
+                self._dry_pool.reset_slot(s, enabled=False)
+                self._codec_pool.reset_slot(s)
         silence_latent(model.codec)
         model.codec.encode(torch.zeros(30 * model.haru_config.sample_rate))
 
@@ -329,7 +377,7 @@ class HaruRuntime:
             if conversation is None:
                 if computed != 0:
                     raise RuntimeError(f"conversation {req_id!r} lost its state; it cannot be recomputed")
-                conversation = self._open(duplex)
+                conversation = self._open(duplex, req_id)
                 self._conversations[req_id] = conversation
             if computed != conversation.progress:
                 raise RuntimeError(f"conversation {req_id!r} was rescheduled out of order")
@@ -356,6 +404,22 @@ class HaruRuntime:
         if live_rows:
             self._fill_live_embeds_batched(live_rows, embeds)
 
+    def _acquire_audio_slot(self) -> tuple[int, torch.cuda.Event]:
+        idx = self._audio_ring_idx
+        self._audio_ring_idx = (idx + 1) % self._audio_ring_depth
+        ev = self._audio_events[idx]
+        if not ev.query():
+            ev.synchronize()
+        return idx, ev
+
+    def _acquire_meta_slot(self) -> tuple[int, torch.cuda.Event]:
+        idx = self._meta_ring_idx
+        self._meta_ring_idx = (idx + 1) % self._meta_ring_depth
+        ev = self._meta_events[idx]
+        if not ev.query():
+            ev.synchronize()
+        return idx, ev
+
     def _fill_live_embeds_batched(
         self, live_rows: list[tuple[int, _Conversation, np.ndarray]], embeds: torch.Tensor
     ) -> None:
@@ -366,12 +430,11 @@ class HaruRuntime:
         assert self._seeds_gpu is not None and self._rng_steps_gpu is not None
 
         k = len(live_rows)
-        parity = self._step_parity
-        self._step_parity ^= 1
-        # Double-buffered pinned staging: safe even if async_scheduling overlaps step N+1 CPU prep.
-        pinned_buf = self._pinned_audio_in[parity, :k]
+        audio_slot, audio_ev = self._acquire_audio_slot()
+        meta_slot, meta_ev = self._acquire_meta_slot()
+        pinned_buf = self._pinned_audio_in[audio_slot, :k]
         pinned_np = pinned_buf.numpy()
-        meta_pin = self._pinned_meta[parity]
+        meta_pin = self._pinned_meta[meta_slot]
         meta_np = meta_pin.numpy()
         contiguous_offsets = True
         for idx, (tok_offset, conv, audio_np) in enumerate(live_rows):
@@ -385,9 +448,11 @@ class HaruRuntime:
 
         gpu_audio = self._gpu_audio_in[:k]
         gpu_audio.copy_(pinned_buf, non_blocking=True)
+        audio_ev.record()
         # Single batched H2D for slots, rng_steps, and token offsets.
         n_meta = 2 if contiguous_offsets else 3
         self._gpu_meta[:n_meta, :k].copy_(meta_pin[:n_meta, :k], non_blocking=True)
+        meta_ev.record()
         slot_ids_gpu = self._gpu_meta[0, :k]
         steps_gpu = self._gpu_meta[1, :k]
 
@@ -470,7 +535,7 @@ class HaruRuntime:
         if conversation is None:
             if computed != 0:
                 raise RuntimeError(f"conversation {request_id!r} lost its state; it cannot be recomputed")
-            conversation = self._open(duplex)
+            conversation = self._open(duplex, request_id)
             self._conversations[request_id] = conversation
         if computed != conversation.progress:
             raise RuntimeError(f"conversation {request_id!r} was rescheduled out of order")
@@ -489,30 +554,64 @@ class HaruRuntime:
         audio_np = _decode_frame_f32_np(duplex["payload"]["audio"], self._frame_samples)
         return self._frame_embeds_single(conversation, audio_np)
 
-    def _open(self, duplex: dict[str, Any]) -> _Conversation:
+    def _encode_reference_cached(self, reference: torch.Tensor | None) -> tuple[torch.Tensor, int] | None:
+        if reference is None or len(reference) == 0:
+            return None
+        ref_cpu = reference.detach().cpu().contiguous()
+        key = (int(ref_cpu.numel()), hashlib.blake2b(memoryview(ref_cpu.numpy()).cast("B"), digest_size=16).digest())
+        cached = self._ref_mean_cache.get(key)
+        if cached is not None:
+            self._ref_mean_cache.move_to_end(key)
+            return cached
+        mean = self._model.codec.encode(ref_cpu).detach()
+        frame = self._frame_samples
+        whole = len(ref_cpu) // frame
+        if whole > 0:
+            energy = ref_cpu[: whole * frame].reshape(whole, -1).square().mean(dim=1)
+            quietest_idx = int(energy.argmin())
+        else:
+            quietest_idx = -1
+        entry = (mean, quietest_idx)
+        self._ref_mean_cache[key] = entry
+        if len(self._ref_mean_cache) > self._ref_mean_cache_max:
+            self._ref_mean_cache.popitem(last=False)
+        return entry
+
+    def _open(self, duplex: dict[str, Any], request_id: str = "") -> _Conversation:
         model = self._model
         if self._tokenizer is None:
             self._tokenizer = load_tokenizer(self._model_path)
         options = SessionOptions.from_runtime_config(duplex.get("runtime_config") or {})
         generator = torch.Generator(device=model.codec.device)
         if options.seed is None:
-            seed_i64 = int(generator.seed()) & ((1 << 63) - 1)
+            if request_id:
+                # Derive a per-session seed deterministically from request_id so TP > 1
+                # workers produce bit-identical ref/user/head noise and inputs_embeds.
+                digest = hashlib.blake2b(request_id.encode("utf-8"), digest_size=8).digest()
+                seed_i64 = int.from_bytes(digest, "little") & ((1 << 63) - 1)
+                generator.manual_seed(seed_i64)
+            else:
+                seed_i64 = int(generator.seed()) & ((1 << 63) - 1)
         else:
             seed_i64 = int(options.seed) & ((1 << 63) - 1)
             generator.manual_seed(seed_i64)
-        slot_id = self._alloc_slot()
+        reference = options.reference()
+        encoded_ref = self._encode_reference_cached(reference)
         prompt = build_prompt(
             model.haru_config,
             model.codec,
             self._tokenizer,
             options.system_prompt,
-            options.reference(),
+            reference,
             options.speak_first,
             generator,
+            encoded_reference=encoded_ref,
         )
         embeds = model.embed_streams(
             prompt.tokens, prompt.model_latents, prompt.user_latents, prompt.model_mask, prompt.user_mask
         )
+        # Allocate the conversation slot only after prompt encoding succeeds (no slot leak on error).
+        slot_id = self._alloc_slot()
         if self._use_gpu_fast_path:
             assert self._codec_pool is not None and self._dry_pool is not None
             assert self._guidance_gpu is not None and self._eop_bias_gpu is not None and self._seeds_gpu is not None
@@ -575,12 +674,13 @@ class HaruRuntime:
 
             assert self._pinned_meta is not None and self._gpu_meta is not None
             k_act = len(active_rows)
-            parity = self._step_parity
-            meta_pin = self._pinned_meta[parity]
+            meta_slot, meta_ev = self._acquire_meta_slot()
+            meta_pin = self._pinned_meta[meta_slot]
             meta_np = meta_pin.numpy()
             meta_np[0, :k_act] = active_rows
             meta_np[1, :k_act] = active_slots
             self._gpu_meta[:2, :k_act].copy_(meta_pin[:2, :k_act], non_blocking=True)
+            meta_ev.record()
             rows_gpu = self._gpu_meta[0, :k_act]
             slots_gpu = self._gpu_meta[1, :k_act]
             device = logits.device
@@ -590,9 +690,13 @@ class HaruRuntime:
 
             # 2. Single batched FP32 matmul for PAD/EOP stream logits + eop_bias.
             stream_weight_f32 = (
-                stream_weight.float()
-                if stream_weight is not None
-                else self._model.lm_head.weight.index_select(0, self._stream_ids_gpu).float()
+                stream_weight
+                if stream_weight is not None and stream_weight.dtype == torch.float32
+                else (
+                    stream_weight.float()
+                    if stream_weight is not None
+                    else self._model.lm_head.weight.index_select(0, self._stream_ids_gpu).float()
+                )
             )
             active_hidden = hidden if len(active_rows) == hidden.shape[0] else hidden.index_select(0, rows_gpu)
             stream_vals = active_hidden.float() @ stream_weight_f32.T  # [K, 2]
@@ -669,14 +773,14 @@ class HaruRuntime:
 
         model = self._model
         k_act = len(active_rows)
-        parity = self._step_parity
-        self._step_parity ^= 1
-        meta_pin = self._pinned_meta[parity]
+        meta_slot, meta_ev = self._acquire_meta_slot()
+        meta_pin = self._pinned_meta[meta_slot]
         meta_np = meta_pin.numpy()
         meta_np[0, :k_act] = active_rows
         meta_np[1, :k_act] = active_slots
         meta_np[2, :k_act] = steps
         self._gpu_meta[:3, :k_act].copy_(meta_pin[:3, :k_act], non_blocking=True)
+        meta_ev.record()
         rows_gpu = self._gpu_meta[0, :k_act]
         slots_gpu = self._gpu_meta[1, :k_act]
         steps_gpu = self._gpu_meta[2, :k_act]
@@ -686,7 +790,13 @@ class HaruRuntime:
         if num_sampled is not None:
             tok_col = torch.where(num_sampled > 0, tok_col, -1)
         active_tokens = tok_col if k_act == tok_col.shape[0] else tok_col.index_select(0, rows_gpu)
-        self._last_tokens.index_copy_(0, slots_gpu, active_tokens.to(torch.long))
+        # Guard against num_sampled == 0 (-1): preserve prior token so embed_input_ids never sees -1.
+        safe_tokens = torch.where(
+            active_tokens >= 0,
+            active_tokens.to(torch.long),
+            self._last_tokens.index_select(0, slots_gpu),
+        )
+        self._last_tokens.index_copy_(0, slots_gpu, safe_tokens)
         self._dry_pool.update(slots_gpu, active_tokens)
 
         active_hidden = hidden if k_act == hidden.shape[0] else hidden.index_select(0, rows_gpu)

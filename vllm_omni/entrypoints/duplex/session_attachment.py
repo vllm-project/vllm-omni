@@ -15,6 +15,11 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from types import MappingProxyType
 
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
 
 class InvalidResumeTokenError(RuntimeError):
     pass
@@ -116,13 +121,20 @@ class DuplexEventJournal:
         sequence = self._next_sequence
         sequenced_payload = dict(payload)
         sequenced_payload["server_event_seq"] = sequence
-        encoded_bytes = len(
-            json.dumps(
-                sequenced_payload,
-                separators=(",", ":"),
-                ensure_ascii=False,
-            ).encode("utf-8")
-        )
+        encoded_bytes: int | None = None
+        if _orjson is not None:
+            try:
+                encoded_bytes = len(_orjson.dumps(sequenced_payload))
+            except TypeError:
+                encoded_bytes = None
+        if encoded_bytes is None:
+            encoded_bytes = len(
+                json.dumps(
+                    sequenced_payload,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode("utf-8")
+            )
         if self._retained_bytes + encoded_bytes > self._max_bytes:
             self._overflowed = True
             raise DuplexJournalOverflowError(

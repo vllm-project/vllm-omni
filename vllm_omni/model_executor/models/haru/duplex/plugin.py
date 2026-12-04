@@ -210,7 +210,13 @@ class HaruDuplexPlugin(DuplexModelPlugin):
         final: bool,
         sampling_params: object,
     ) -> DuplexAppendPlan:
-        raw = decode_pcm_f32le_payload(payload, sample_rate_hz=SAMPLE_RATE, exact_samples=FRAME_SAMPLES, model="Haru")
+        raw = decode_pcm_f32le_payload(
+            payload,
+            sample_rate_hz=SAMPLE_RATE,
+            exact_samples=FRAME_SAMPLES,
+            model="Haru",
+            allow_raw_bytes=True,
+        )
         first = seq <= 1
         # Carry raw PCM bytes directly to the worker (avoids redundant base64 decode on GPU worker thread).
         wire_payload = dict(payload)  # type: ignore[call-overload]

@@ -109,7 +109,11 @@ class MeanFlowHead(nn.Module):
         self._graph_buckets: list[int] = []
 
     @torch.no_grad()
-    def optimize_for_inference(self, max_batch_size: int = 64, buckets: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128)) -> None:
+    def optimize_for_inference(
+        self,
+        max_batch_size: int = 64,
+        buckets: tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128),
+    ) -> None:
         """Fuse FFN weights, precompute constant 1-step time/interval embeddings, and capture CUDA graphs."""
         for layer in self.layers:
             layer.ffn.prepare_fused_weights()
@@ -185,5 +189,5 @@ class MeanFlowHead(nn.Module):
                     sz[:batch].copy_(noise)
                     sg[:batch].copy_(guidance)
                     g.replay()
-                    return so[:batch]
+                    return so[:batch].clone()
         return self._sample_eager(hidden, noise, guidance, steps)

@@ -320,7 +320,7 @@ class TritonCodecPool:
         self,
         codec: VibeVoiceCodec,
         max_slots: int,
-        buckets: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128),
+        buckets: tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128),
     ):
         if codec.device.type != "cuda":
             raise ValueError("TritonCodecPool needs the codec on a CUDA device")

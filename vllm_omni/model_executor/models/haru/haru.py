@@ -27,6 +27,7 @@ from vllm.config import VllmConfig
 from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLM
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 
+from vllm_omni.model_executor.models.haru import codec_triton
 from vllm_omni.model_executor.models.haru.meanflow_head import MeanFlowHead
 from vllm_omni.model_executor.models.haru.router import add_expert_bias
 from vllm_omni.model_executor.models.haru.runtime import HaruRuntime
@@ -160,8 +161,16 @@ class HaruForConditionalGeneration(Qwen3_5ForCausalLM):
 def _check_supported(vllm_config: VllmConfig) -> None:
     """Fail at startup on engine options the per-step audio hooks do not support."""
     parallel = vllm_config.parallel_config
+    gpu_fast_path_eligible = (
+        torch.cuda.is_available()
+        and vllm_config.model_config.dtype == torch.bfloat16
+        and codec_triton.is_available()
+    )
     unsupported = {
-        "async_scheduling": vllm_config.scheduler_config.async_scheduling,
+        # GPU fast path keeps per-step audio/DRY/token state GPU-resident with event-guarded
+        # pinned ring staging and async copy_stream D2H, supporting async_scheduling on CUDA bf16.
+        "async_scheduling (requires CUDA bf16 + Triton codec)": vllm_config.scheduler_config.async_scheduling
+        and not gpu_fast_path_eligible,
         "enable_prefix_caching": vllm_config.cache_config.enable_prefix_caching,
         "speculative decoding": vllm_config.speculative_config is not None,
         "pipeline/data parallelism": parallel.pipeline_parallel_size != 1 or parallel.data_parallel_size != 1,
