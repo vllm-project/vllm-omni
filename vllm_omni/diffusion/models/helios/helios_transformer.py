@@ -278,10 +278,10 @@ class HeliosOutputNorm(nn.Module):
         self.norm = FP32LayerNorm(dim, eps, elementwise_affine=False)
 
     def forward(self, hidden_states: torch.Tensor, temb: torch.Tensor, original_context_length: int):
-        temb = temb[:, -original_context_length:, :]
         shift, scale = (self.scale_shift_table.unsqueeze(0).to(temb.device) + temb.unsqueeze(2)).chunk(2, dim=2)
         shift, scale = shift.squeeze(2).to(hidden_states.device), scale.squeeze(2).to(hidden_states.device)
-        hidden_states = hidden_states[:, -original_context_length:, :]
+        if original_context_length:
+            hidden_states = hidden_states[:, -original_context_length:, :]
         hidden_states = (self.norm(hidden_states.float()) * (1 + scale) + shift).type_as(hidden_states)
         return hidden_states
 
@@ -566,6 +566,7 @@ class HeliosTransformerBlock(nn.Module):
         rotary_emb: torch.Tensor,
         original_context_length: int | None = None,
         cross_attn_key_value: tuple[torch.Tensor, torch.Tensor] | None = None,
+        modulation_history_length: int | None = None,
     ) -> torch.Tensor:
         if temb.ndim == 4:
             shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
@@ -582,10 +583,36 @@ class HeliosTransformerBlock(nn.Module):
                 self.scale_shift_table + temb.float()
             ).chunk(6, dim=1)
 
+        def apply_modulation(x_f32: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
+            if modulation_history_length is None:
+                return x_f32 * (1 + scale) + shift
+            history = modulation_history_length
+            return torch.cat(
+                (
+                    x_f32[:, :history] * (1 + scale[:, 0:1]) + shift[:, 0:1],
+                    x_f32[:, history:] * (1 + scale[:, 1:2]) + shift[:, 1:2],
+                ),
+                dim=1,
+            )
+
+        def apply_gate(x_f32: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+            if modulation_history_length is None:
+                return x_f32 * gate
+            history = modulation_history_length
+            return torch.cat(
+                (
+                    x_f32[:, :history] * gate[:, 0:1],
+                    x_f32[:, history:] * gate[:, 1:2],
+                ),
+                dim=1,
+            )
+
         # 1. Self-attention
-        norm_hidden_states = (self.norm1(hidden_states.float()) * (1 + scale_msa) + shift_msa).type_as(hidden_states)
+        norm_hidden_states = apply_modulation(self.norm1(hidden_states.float()), scale_msa, shift_msa).type_as(
+            hidden_states
+        )
         attn_output = self.attn1(norm_hidden_states, rotary_emb, original_context_length)
-        hidden_states = (hidden_states.float() + attn_output * gate_msa).type_as(hidden_states)
+        hidden_states = (hidden_states.float() + apply_gate(attn_output, gate_msa)).type_as(hidden_states)
 
         # 2. Cross-attention (with optional guidance: only current chunk attends to text)
         if self.guidance_cross_attn and original_context_length is not None:
@@ -613,11 +640,11 @@ class HeliosTransformerBlock(nn.Module):
             hidden_states = hidden_states + attn_output
 
         # 3. Feed-forward
-        norm_hidden_states = (self.norm3(hidden_states.float()) * (1 + c_scale_msa) + c_shift_msa).type_as(
+        norm_hidden_states = apply_modulation(self.norm3(hidden_states.float()), c_scale_msa, c_shift_msa).type_as(
             hidden_states
         )
         ff_output = self.ffn(norm_hidden_states)
-        hidden_states = (hidden_states.float() + ff_output.float() * c_gate_msa).type_as(hidden_states)
+        hidden_states = (hidden_states.float() + apply_gate(ff_output.float(), c_gate_msa)).type_as(hidden_states)
 
         return hidden_states
 
@@ -984,12 +1011,7 @@ class HeliosTransformer3DModel(nn.Module):
             temb_t0, timestep_proj_t0, _ = self.condition_embedder(
                 timestep_t0, encoder_hidden_states, is_return_encoder_hidden_states=False
             )
-            temb_t0 = temb_t0.unsqueeze(1).expand(batch_size, history_context_length, -1)
-            timestep_proj_t0 = (
-                timestep_proj_t0.unflatten(-1, (6, -1))
-                .view(1, 6, 1, -1)
-                .expand(batch_size, -1, history_context_length, -1)
-            )
+            timestep_proj_t0 = timestep_proj_t0.unflatten(-1, (6, -1))
 
         temb, timestep_proj, _ = self.condition_embedder(
             timestep,
@@ -1003,19 +1025,15 @@ class HeliosTransformer3DModel(nn.Module):
         )
         timestep_proj = timestep_proj.unflatten(-1, (6, -1))
 
-        if indices_hidden_states is not None and not self.zero_history_timestep:
-            main_repeat_size = hidden_states.shape[1]
-        else:
-            main_repeat_size = original_context_length
-        temb = temb.view(batch_size, 1, -1).expand(batch_size, main_repeat_size, -1)
-        timestep_proj = timestep_proj.view(batch_size, 6, 1, -1).expand(batch_size, 6, main_repeat_size, -1)
-
+        temb = temb.view(batch_size, 1, -1)
+        modulation_history_length: int | None = None
         if indices_hidden_states is not None and self.zero_history_timestep:
-            temb = torch.cat([temb_t0, temb], dim=1)
-            timestep_proj = torch.cat([timestep_proj_t0, timestep_proj], dim=2)
-
-        if timestep_proj.ndim == 4:
-            timestep_proj = timestep_proj.permute(0, 2, 1, 3)
+            if original_context_length == 0:
+                timestep_proj = timestep_proj_t0.unsqueeze(1)
+                temb = temb_t0.view(batch_size, 1, -1)
+            else:
+                modulation_history_length = history_context_length
+                timestep_proj = torch.stack((timestep_proj_t0, timestep_proj), dim=1)
 
         # 6. Transformer blocks
         # Manually increment _sp_shard_depth so that attention layers
@@ -1043,6 +1061,7 @@ class HeliosTransformer3DModel(nn.Module):
                 rotary_emb,
                 original_context_length,
                 cross_attn_key_value,
+                modulation_history_length,
             )
 
         # 7. Output normalization
