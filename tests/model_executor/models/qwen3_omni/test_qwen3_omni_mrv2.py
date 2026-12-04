@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -17,7 +16,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from tests.helpers.stage_config import get_deploy_config_path
-from vllm_omni.config.stage_config import load_deploy_config
+from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
 from vllm_omni.data_entry_keys import OmniPayload, to_dict
 from vllm_omni.model_executor.models.qwen3_omni import qwen3_omni as model_module
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
@@ -84,7 +83,7 @@ def test_projection_cache_follows_merged_rows_across_requests(capacity):
     assert model._queued_text_ids({"decode": rows, "decode_text_ids": [8]}) == [None] * 3
 
 
-def _code2wav_with_connector(monkeypatch, connector):
+def _code2wav_with_connector(monkeypatch, connector, *, async_chunk=True, enforce_eager=False):
     monkeypatch.setattr(model_module, "init_vllm_registered_model", lambda **_: nn.Identity())
     monkeypatch.setattr(model_module.current_omni_platform, "is_cuda", lambda: True)
     config = SimpleNamespace(
@@ -92,8 +91,8 @@ def _code2wav_with_connector(monkeypatch, connector):
             model_stage="code2wav",
             hf_config=Qwen3OmniMoeConfig(),
             multimodal_config=SimpleNamespace(),
-            async_chunk=True,
-            enforce_eager=False,
+            async_chunk=async_chunk,
+            enforce_eager=enforce_eager,
             stage_connector_config=connector,
         ),
         with_hf_config=lambda *args, **kwargs: None,
@@ -116,24 +115,21 @@ def test_code2wav_state_slots_require_fixed_chunk_sizes(monkeypatch, ramp):
     assert model._get_codec_ramp_windows() == ([4, 10, 20] if ramp else [])
 
 
-def test_throughput_profile_keeps_fixed_codec_stream_when_base_enables_ramp(tmp_path, monkeypatch):
-    profile = Path(get_deploy_config_path("qwen3_omni_moe_mrv2_throughput.yaml"))
-    overlay = tmp_path / profile.name
-    overlay.write_bytes(profile.read_bytes())
-    (tmp_path / "qwen3_omni_moe.yaml").write_text(
-        "connectors:\n"
-        "  connector_of_shared_memory:\n"
-        "    extra:\n"
-        "      codec_chunk_ramp: [1, 2, 4, 8, 16, 25]\n"
-        "      talker_first_audio: true\n"
-    )
-    connector = load_deploy_config(overlay).connectors["connector_of_shared_memory"]
-    model = _code2wav_with_connector(monkeypatch, connector)
+@pytest.mark.parametrize(
+    ("async_chunk", "enforce_eager"), [(True, False), (True, True), (False, False)], ids=["stream", "eager", "sync"]
+)
+def test_default_cuda_code2wav_selects_supported_decoder(monkeypatch, async_chunk, enforce_eager):
+    deploy = _apply_platform_overrides(load_deploy_config(get_deploy_config_path("qwen3_omni_moe.yaml")), "cuda")
+    connector = deploy.connectors["connector_of_shared_memory"]
+    model = _code2wav_with_connector(monkeypatch, connector, async_chunk=async_chunk, enforce_eager=enforce_eager)
 
-    assert model._get_codec_ramp_windows() == []
-    stream = model.codec_stream
-    assert (stream.first, stream.steady, stream.capacity) == (4, 25, 32)
     assert connector["extra"]["talker_first_audio"] is False
+    assert model._get_codec_ramp_windows() == []
+    if async_chunk and not enforce_eager:
+        stream = model.codec_stream
+        assert (stream.first, stream.steady, stream.capacity) == (4, 25, 32)
+    else:
+        assert not hasattr(model, "codec_stream")
 
 
 def _mtp_state() -> MTPState:

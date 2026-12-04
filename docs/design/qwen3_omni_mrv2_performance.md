@@ -28,30 +28,23 @@ opt-in CUDA path tied to ATen's 2048-element uniform draw mapping; changing that
 mapping requires rerunning the GPU value/state parity tests before enabling it.
 Model quality and end-to-end speed still require workload measurements.
 
-## CUDA throughput profile
+## Default CUDA turn serving
 
-`qwen3_omni_moe_mrv2_throughput.yaml` combines request-owned Code2Wav state,
-Talker text-projection caching and fused seeded residual-codebook draws. It
-uses one replica on two GPUs: Thinker on GPU 0, Talker and Code2Wav on GPU 1
-with MPS. Audio starts with four codec frames and continues in 25-frame chunks.
-The profile explicitly disables the chunk ramp and direct first audio from the
-Talker so that it keeps this schedule when the base deployment changes.
-Thinker uses 16-token KV cache blocks so prefix caching can reuse more
-complete blocks from short shared prompts.
-The standard deployment remains unchanged.
-
-```bash
-vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
-  --deploy-config vllm_omni/deploy/qwen3_omni_moe_mrv2_throughput.yaml
-```
+`vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni` selects
+`qwen3_omni_moe.yaml`. On CUDA, the Thinker runs on GPU 0 with 16-token KV
+blocks for shared prompts. The Talker and Code2Wav share GPU 1 through MPS.
+The Talker caches static text projections and fuses seeded residual-codebook
+draws. Audio starts with four codec frames and continues in 25-frame chunks.
+The CUDA Thinker has a GPU memory utilization target of 0.78. Deployments with
+a different GPU layout can override this value in `platforms.cuda.stages`.
 
 Code2Wav retains transformer and convolution history in 32 request-owned slots.
 A request that misses slot admission uses the windowed decoder throughout
 its stream. A sequence gap also switches the request to that decoder, which
 reconstructs history from the transmitted left-context frames. Deployments
 that enable `codec_chunk_ramp` use the windowed decoder from the first chunk.
-The projection
-cache accepts only explicitly tagged static text embeddings and is disabled
+Eager and synchronous deployments also bypass the stateful decoder.
+The projection cache accepts only explicitly tagged static text embeddings and is disabled
 for LoRA and resumable requests. The retained projection storage is capped at
 300 MiB per Talker worker by default. Set
 `talker_text_projection_cache_max_mib` in the connector's `extra` to set a

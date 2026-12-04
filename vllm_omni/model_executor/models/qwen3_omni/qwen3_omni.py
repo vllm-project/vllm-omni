@@ -489,13 +489,13 @@ class Qwen3OmniMoeForConditionalGeneration(
                 raise ValueError("codec_state_slots must be a nonnegative integer")
             # Incremental graphs carry state across fixed-width chunks. A
             # ramp stays on the windowed decoder for the entire request.
-            if slots and parse_chunk_ramp(dict(extra)) is None:
-                if (
-                    not current_omni_platform.is_cuda()
-                    or not vllm_config.model_config.async_chunk
-                    or vllm_config.model_config.enforce_eager
-                ):
-                    raise ValueError("codec_state_slots requires CUDA streaming with graph capture")
+            if (
+                slots
+                and current_omni_platform.is_cuda()
+                and vllm_config.model_config.async_chunk
+                and not vllm_config.model_config.enforce_eager
+                and parse_chunk_ramp(dict(extra)) is None
+            ):
                 from vllm_omni.model_executor.models.qwen3_omni.codec_stream import CodecStream
 
                 self.codec_stream = CodecStream(

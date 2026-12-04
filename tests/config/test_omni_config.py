@@ -1601,10 +1601,12 @@ def _qwen3_omni_pipeline() -> PipelineConfig:
     return replace(pipeline, stages=tuple(replace(s, supports_native_mrv2_data_plane=True) for s in pipeline.stages))
 
 
-def test_qwen3_omni_throughput_profile_projects_one_replica_per_stage():
+def test_qwen3_omni_default_cuda_projects_one_replica_per_stage(monkeypatch):
     from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
+    from vllm_omni.platforms import current_omni_platform
 
-    path = _DEPLOY_DIR / "qwen3_omni_moe_mrv2_throughput.yaml"
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    path = _DEPLOY_DIR / "qwen3_omni_moe.yaml"
     deploy = load_deploy_config(path)
     pipeline = _qwen3_omni_pipeline()
     legacy = merge_pipeline_deploy(pipeline, deploy)
@@ -1621,9 +1623,25 @@ def test_qwen3_omni_throughput_profile_projects_one_replica_per_stage():
     assert extra["codec_state_slots"] == 32
     assert extra["talker_text_projection_cache"] is True
     assert extra["code_predictor_fused_seeded_uniforms"] is True
-    default = load_deploy_config(_DEPLOY_DIR / "qwen3_omni_moe.yaml")
-    assert default.cuda_mps is False
-    assert default.connectors["connector_of_shared_memory"]["extra"]["codec_chunk_frames"] == 25
+    assert thinker_args["gpu_memory_utilization"] == 0.78
+
+
+@pytest.mark.parametrize("platform", ["rocm", "npu", "xpu", "musa"])
+def test_qwen3_omni_default_keeps_throughput_settings_cuda_only(platform):
+    deploy = _apply_platform_overrides(load_deploy_config(_DEPLOY_DIR / "qwen3_omni_moe.yaml"), platform)
+    extra = deploy.connectors["connector_of_shared_memory"]["extra"]
+    assert not deploy.cuda_mps
+    assert "codec_state_slots" not in extra
+    assert "code_predictor_fused_seeded_uniforms" not in extra
+    assert "talker_text_projection_cache" not in extra
+
+
+def test_qwen3_omni_single_h200_keeps_shared_card_budget_and_codec_ramp():
+    deploy = _apply_platform_overrides(load_deploy_config(_DEPLOY_DIR / "qwen3_omni_moe_mrv2_h200.yaml"), "cuda")
+    assert [s.gpu_memory_utilization for s in deploy.stages] == [0.60, 0.22, 0.10]
+    extra = deploy.connectors["connector_of_shared_memory"]["extra"]
+    assert extra["codec_chunk_ramp"] == [1, 2, 4, 8, 16, 25]
+    assert extra["talker_first_audio"] is True
 
 
 def test_stage_model_runner_overrides_deploy_runner(tmp_path: Path):
