@@ -14,6 +14,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Event
 from typing import TYPE_CHECKING, Any, cast
 
@@ -33,6 +34,7 @@ from vllm_omni.diffusion.data import (
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
 from vllm_omni.diffusion.executor.async_output_cache import AsyncOutputFutureMixin
 from vllm_omni.diffusion.ipc import DIFFUSION_RPC_RESULT_ENVELOPE, unpack_diffusion_output_shm
+from vllm_omni.diffusion.offloader.npu_cpu_affinity import npu_worker_start_affinity
 from vllm_omni.diffusion.sched.request_scheduler import (
     build_rank_local_dp_extra_args_signature,
     build_request_batch_sampling_params_key,
@@ -66,7 +68,8 @@ class _ExecutorShutdownCleaner:
 
     broadcast_mq: MessageQueue | None = None
     num_workers: int = 0
-    processes: list[mp.Process] | None = None
+    processes: list[BaseProcess] | None = None
+    wait_for_shutdown: bool = True
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def __call__(self) -> None:
@@ -97,7 +100,7 @@ class _ExecutorShutdownCleaner:
                 _NPU_WORKER_SHUTDOWN_GRACE_S if current_omni_platform.is_npu() else _WORKER_SHUTDOWN_GRACE_S
             )
             for action, grace in (
-                (None, shutdown_grace),
+                (None, shutdown_grace if self.wait_for_shutdown else 0),
                 ("terminate", _WORKER_TERMINATE_GRACE_S),
                 ("kill", _WORKER_KILL_GRACE_S),
             ):
@@ -136,7 +139,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
     _rpc_wave_id: int = 0
 
     def _init_executor(self) -> None:
-        self._processes: list[mp.Process] = []
+        self._processes: list[BaseProcess] = []
         self._closed = False
         self._is_failed = False
         self._failure_callbacks: list[Callable[[], None]] = []
@@ -344,7 +347,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         self,
         broadcast_handle: Handle,
         wake_events: list[Event],
-    ) -> tuple[list[mp.Process], list[Handle]]:
+    ) -> tuple[list[BaseProcess], list[Handle]]:
         od_config = self.od_config
         # The shared registry is only valid as a spawn argument. Request RPCs
         # serialize od_config with ordinary pickle, which cannot carry it.
@@ -359,7 +362,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         set_multiprocessing_worker_envs(local_world_size=num_gpus)
         mp.set_start_method("spawn", force=True)
         mp_context = getattr(self, "_mp_context", mp.get_context("spawn"))
-        processes = []
+        processes: list[BaseProcess] = []
 
         # Extract worker_extension_cls and custom_pipeline_args from od_config
         worker_extension_cls = od_config.worker_extension_cls
@@ -369,51 +372,56 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         scheduler_pipe_readers = []
         scheduler_pipe_writers = []
 
-        for i in range(num_gpus):
-            reader, writer = mp_context.Pipe(duplex=False)
-            scheduler_pipe_writers.append(writer)
-            process = mp_context.Process(
-                target=WorkerProc.worker_main,
-                args=(
-                    i,  # rank
-                    od_config,
-                    writer,
-                    broadcast_handle,
-                    wake_events[i],
-                    worker_extension_cls,
-                    custom_pipeline_args,
-                ),
-                kwargs={"sharing_registry": sharing_registry, "parent_pid": os.getpid()},
-                name=f"DiffusionWorker-{i}",
-                daemon=True,
-            )
-            scheduler_pipe_readers.append(reader)
-            process.start()
-            processes.append(process)
+        try:
+            for i in range(num_gpus):
+                reader, writer = mp_context.Pipe(duplex=False)
+                scheduler_pipe_writers.append(writer)
+                scheduler_pipe_readers.append(reader)
+                process = mp_context.Process(
+                    target=WorkerProc.worker_main,
+                    args=(
+                        i,
+                        od_config,
+                        writer,
+                        broadcast_handle,
+                        wake_events[i],
+                        worker_extension_cls,
+                        custom_pipeline_args,
+                    ),
+                    kwargs={"sharing_registry": sharing_registry, "parent_pid": os.getpid()},
+                    name=f"DiffusionWorker-{i}",
+                    daemon=True,
+                )
 
-        # Wait for all workers to be ready
-        result_handles: list[Handle] = []
-        for writer in scheduler_pipe_writers:
-            writer.close()
+                with npu_worker_start_affinity(od_config, i, is_npu=current_omni_platform.is_npu()):
+                    process.start()
+                    processes.append(process)
 
-        for i, reader in enumerate(scheduler_pipe_readers):
-            try:
-                data = reader.recv()
-            except EOFError:
-                logger.error(f"Rank {i} scheduler is dead. Please check if there are relevant logs.")
-                processes[i].join()
-                logger.error(f"Exit code: {processes[i].exitcode}")
-                raise
+            result_handles: list[Handle] = []
+            for writer in scheduler_pipe_writers:
+                writer.close()
 
-            if data["status"] != "ready":
-                raise RuntimeError("Initialization failed. Please see the error messages above.")
+            for i, reader in enumerate(scheduler_pipe_readers):
+                try:
+                    data = reader.recv()
+                except EOFError:
+                    logger.error(f"Rank {i} scheduler is dead. Please check if there are relevant logs.")
+                    raise
 
-            result_handle = data.get("result_handle")
-            if result_handle is None:
-                raise RuntimeError(f"Rank {i} did not provide a result queue handle")
-            result_handles.append(result_handle)
+                if data["status"] != "ready":
+                    raise RuntimeError("Initialization failed. Please see the error messages above.")
 
-            reader.close()
+                result_handle = data.get("result_handle")
+                if result_handle is None:
+                    raise RuntimeError(f"Rank {i} did not provide a result queue handle")
+                result_handles.append(result_handle)
+
+        except BaseException:
+            _ExecutorShutdownCleaner(processes=processes, wait_for_shutdown=False)()
+            raise
+        finally:
+            for pipe in (*scheduler_pipe_readers, *scheduler_pipe_writers):
+                pipe.close()
 
         logger.debug("All workers are ready")
 
