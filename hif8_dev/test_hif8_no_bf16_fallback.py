@@ -60,10 +60,10 @@ def phase_decision(args):
     print("=" * 72)
     print("PHASE 1  decision routing (impl=%s): forward_npu 走 v9/qfa 还是 BF16 父类?" % args.impl)
     print("=" * 72)
-    import hif8_dev.hif8_v9_attn as M
+    import hif8_dev.hif8_attn as M
 
     M._FALLBACK_LOGGED.clear()
-    impl = M.Hif8V9AttentionImpl(
+    impl = M.Hif8AttnImpl(
         num_heads=args.global_heads, head_size=args.head,
         softmax_scale=0.08838834764831845, causal=False,
         num_kv_heads=args.global_heads,   # MHA: kv==q 头数
@@ -126,11 +126,11 @@ def phase_npu(args):
     print("PHASE 2  NPU real execution (impl=%s): 真跑 forward，看是否走 hiF8 kernel" % args.impl)
     print("=" * 72)
     import io, contextlib
-    import hif8_dev.hif8_v9_attn as M
+    import hif8_dev.hif8_attn as M
 
     dev = "npu:0"
     M._FALLBACK_LOGGED.clear()
-    impl = M.Hif8V9AttentionImpl(
+    impl = M.Hif8AttnImpl(
         num_heads=args.global_heads, head_size=args.head,
         softmax_scale=0.08838834764831845, causal=False,
         num_kv_heads=args.global_heads,

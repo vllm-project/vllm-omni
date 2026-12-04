@@ -6,7 +6,7 @@ serve 启动时通过 PYTHONPATH 或 `python -m hif8_dev.hif8_entry` 触发，
 在 vllm 加载模型前完成两件事：
   1. 把 DiffusionHif8Config 注册为 vllm quantization method "hif8"
      （使 --quantization hif8 生效，H3 DiT 的 qkv/fc1/fc2/out 走 HiF8 linear）
-  2. 覆盖 DiffusionAttentionBackendEnum.FLASH_ATTN -> Hif8V9AttentionImpl
+  2. 覆盖 DiffusionAttentionBackendEnum.FLASH_ATTN -> Hif8AttnImpl
      （使 FA 走 v9 all-hiF8 kernel）
 
 用法：serve 命令前 `import hif8_dev.hif8_entry`（或设 PYTHONSTARTUP），
@@ -35,18 +35,18 @@ def _register_quant():
 
 
 def _register_attn():
-    """覆盖 FLASH_ATTN -> Hif8V9AttentionImpl。"""
+    """覆盖 FLASH_ATTN -> Hif8AttnImpl。"""
     try:
-        from hif8_dev import hif8_v9_attn  # noqa: F401 触发注册
-        from hif8_dev.hif8_v9_attn import Hif8V9AttentionBackend
+        from hif8_dev import hif8_attn  # noqa: F401 触发注册
+        from hif8_dev.hif8_attn import Hif8AttnBackend
         from vllm_omni.diffusion.attention.backends.registry import (
             DiffusionAttentionBackendEnum, register_diffusion_backend,
         )
         register_diffusion_backend(
             DiffusionAttentionBackendEnum.FLASH_ATTN,
-            "hif8_dev.hif8_v9_attn.Hif8V9AttentionBackend",
+            "hif8_dev.hif8_attn.Hif8AttnBackend",
         )
-        print(f"[hif8_entry] FLASH_ATTN override -> {Hif8V9AttentionBackend}")
+        print(f"[hif8_entry] FLASH_ATTN override -> {Hif8AttnBackend}")
     except Exception as e:
         import traceback
         traceback.print_exc()

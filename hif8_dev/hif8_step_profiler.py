@@ -2,9 +2,9 @@
 import os
 
 try:
-    from hif8_dev import hif8_v9_attn as _attn_mod
+    from hif8_dev import hif8_attn as _attn_mod
 except Exception:
-    import hif8_v9_attn as _attn_mod
+    import hif8_attn as _attn_mod
 
 _state = {"calls": 0, "prof": None}
 WARMUP_CALLS = int(os.environ.get("HIF8_PROF_WARMUP", "200"))
@@ -49,7 +49,7 @@ def _forward_wrapper(orig):
 def install():
     if not os.environ.get("HIF8_PROF"):
         return
-    impl = _attn_mod.Hif8V9AttentionImpl
+    impl = _attn_mod.Hif8AttnImpl
     if getattr(impl, "_prof_wrapped", False):
         return
     impl.forward_npu = _forward_wrapper(impl.forward_npu)

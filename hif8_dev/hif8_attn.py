@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""hif8_v9_attn — HIF8_V9 diffusion attention backend（覆盖 FLASH_ATTN）。
+"""hif8_attn — HIF8_V9 diffusion attention backend（覆盖 FLASH_ATTN）。
+
+QFA 与 V9 是同级的两种 HiF8 FA 实现（HIF8_ATTN_IMPL 二选一），本模块是
+attention 侧总入口：backend 注册 + 守卫判定 + 单文档契约 + 实现分发。
 
 容器 vllm-omni v0.30.0-a5 的真实框架是：
   - backend 类提供 get_impl_cls() 返回 AttentionImpl
   - AttentionImpl.forward_npu(query, key, value, attn_metadata) 实现 NPU 前向
 
 本适配层：
-  - Hif8V9AttentionBackend(FlashAttentionBackend)：覆盖 FLASH_ATTN 的 impl，
+  - Hif8AttnBackend(FlashAttentionBackend)：覆盖 FLASH_ATTN 的 impl，
     通过 register_diffusion_backend(DiffusionAttentionBackendEnum.FLASH_ATTN, ...) 注入；
     serve 配置 --diffusion-attention-backend FLASH_ATTN 即走 v9。
-  - Hif8V9AttentionImpl(FlashAttentionImpl)：重写 forward_npu——
+  - Hif8AttnImpl(FlashAttentionImpl)：重写 forward_npu——
     满足 v9 约束（D=128, 非 GQA, 非 ring, 单请求）时走 V9 adapter，
     否则回退 super().forward_npu（bf16 mindiesd/laser）。
 
@@ -185,7 +188,7 @@ def _is_single_doc_real_pad(pp) -> bool:
 _V9_SHAPE_SEEN = set()
 
 
-class Hif8V9AttentionImpl(FlashAttentionImpl):
+class Hif8AttnImpl(FlashAttentionImpl):
     """V9 all-hiF8 PFA 的 AttentionImpl。
 
     结构性约束（D=128、非 GQA、非 causal）不满足 → 回退父类；
@@ -343,7 +346,7 @@ class Hif8V9AttentionImpl(FlashAttentionImpl):
         return out.to(query.dtype)
 
 
-class Hif8V9AttentionBackend(FlashAttentionBackend):
+class Hif8AttnBackend(FlashAttentionBackend):
     """覆盖 FLASH_ATTN 的 diffusion backend：V9 all-hiF8 impl。"""
 
     @staticmethod
@@ -352,7 +355,7 @@ class Hif8V9AttentionBackend(FlashAttentionBackend):
 
     @staticmethod
     def get_impl_cls() -> type:
-        return Hif8V9AttentionImpl
+        return Hif8AttnImpl
 
 
 def _register():
@@ -360,19 +363,19 @@ def _register():
     if not HAS_VLLM_OMNI:
         return
     # Let the upstream interface layer dispatch to our impl.
-    FlashAttentionBackend.get_impl_cls = staticmethod(lambda: Hif8V9AttentionImpl)
+    FlashAttentionBackend.get_impl_cls = staticmethod(lambda: Hif8AttnImpl)
     ok = False
     try:
         ok = bool(register_diffusion_backend(
             DiffusionAttentionBackendEnum.FLASH_ATTN,
-            "hif8_dev.hif8_v9_attn.Hif8V9AttentionBackend",
+            "hif8_dev.hif8_attn.Hif8AttnBackend",
         ))
     except Exception as e:  # pragma: no cover
         _get_logger().warning("[HIF8_V9] register_diffusion_backend failed: %s", e)
     # C4：注册结果必须可见——裸吞会让"backend 没接上"与"kernel 回退"两种
     # 失败混淆成同一种静默
     if ok:
-        _get_logger().info("[HIF8_V9] backend registered: FLASH_ATTN -> Hif8V9AttentionBackend")
+        _get_logger().info("[HIF8_V9] backend registered: FLASH_ATTN -> Hif8AttnBackend")
     elif HAS_VLLM_OMNI:
         _get_logger().warning("[HIF8_V9] backend registration returned falsy")
 
@@ -438,7 +441,7 @@ def _selftest():
     print("CONTRACT CASES: 7/7 PASS")
 
     # ---- 结构性判定（v1.1：packed 不再在 _should_use_v9 里否决） -----------
-    impl = Hif8V9AttentionImpl(num_heads=14, head_size=128, softmax_scale=0.1,
+    impl = Hif8AttnImpl(num_heads=14, head_size=128, softmax_scale=0.1,
                                causal=False, num_kv_heads=14)
     assert impl.head_size == 128
     class M:
@@ -449,13 +452,13 @@ def _selftest():
     m = M(); m.extra = {"cu_seqlens_q": [0, 5]}
     assert impl._should_use_v9(m) is True
     # causal=True 仍拒绝（v9 无 causal 语义，显式化）
-    impl_c = Hif8V9AttentionImpl(num_heads=14, head_size=128, softmax_scale=0.1,
+    impl_c = Hif8AttnImpl(num_heads=14, head_size=128, softmax_scale=0.1,
                                  causal=True, num_kv_heads=14)
     assert impl_c._should_use_v9(M()) is False
-    impl2 = Hif8V9AttentionImpl(num_heads=14, head_size=64, softmax_scale=0.1,
+    impl2 = Hif8AttnImpl(num_heads=14, head_size=64, softmax_scale=0.1,
                                 causal=False, num_kv_heads=14)
     assert impl2._should_use_v9(M()) is False  # D != 128
-    impl3 = Hif8V9AttentionImpl(num_heads=14, head_size=128, softmax_scale=0.1,
+    impl3 = Hif8AttnImpl(num_heads=14, head_size=128, softmax_scale=0.1,
                                 causal=False, num_kv_heads=7)
     assert impl3._should_use_v9(M()) is False  # GQA
     m = M()
@@ -502,7 +505,7 @@ def _selftest():
                  "npu_attn_varlen": True}
     torch.manual_seed(0)
     q, k, v = _mk_qkv(1, 10, 10, n=2, d=8)
-    impl_m = Hif8V9AttentionImpl(num_heads=2, head_size=128, softmax_scale=0.1,
+    impl_m = Hif8AttnImpl(num_heads=2, head_size=128, softmax_scale=0.1,
                                  causal=False, num_kv_heads=2)
     impl_m.v9_adapter = Hif8V9Adapter(mock=True)   # 强制 MOCK，不占卡
     out = impl_m.forward_npu(q, k, v, M2())
