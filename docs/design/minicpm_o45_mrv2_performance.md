@@ -4,10 +4,12 @@ The default `minicpmo_4_5.yaml` selects MRv2 for all three stages on CUDA,
 ROCm and NPU. CUDA additionally selects FlashAttention for the Talker. All
 three duplex stages keep `async_chunk: true`. CUDA turn serving sends the
 completed Thinker payload to the Talker. Turn profiles inherit Thinker ngram
-speculation and disabled prefix caching. XPU and MUSA retain the deferred V1
+speculation; the CUDA turn profile keeps the Thinker prefix cache on, which
+next to the drafts reuses native KV only (see "Thinker prefix cache with
+drafts" below). XPU and MUSA retain the deferred V1
 default and are rejected by vLLM 0.34 rather than being implicitly qualified
-for V2. MRv2 can restore cached Thinker outputs when an
-overlay disables speculation and enables caching. MRv2 restores `latent`,
+for V2. MRv2 restores cached Thinker outputs when caching is on and an
+overlay removes Thinker speculation. MRv2 restores `latent`,
 `latent_input_ids` and `latent_positions` together. Duplex profiles keep
 caching disabled for their mutable KV window.
 
@@ -210,7 +212,7 @@ row. A request resumed after preemption can hit on its earlier reply tokens,
 whose rows are already in the ledger. A template that opens the reply earlier
 in the prompt has no rows for the cached part of it: on a hit the request logs
 the "Thinker rows stop" warning and produces no audio, so with such a template
-a draft overlay also sets stage 0 `enable_prefix_caching: false`.
+set stage 0 `enable_prefix_caching: false` under `platforms.cuda`.
 
 A hit changes which tokens share a prefill step, so greedy text on a hit can
 differ from a miss at near-tied tokens in BF16, as it does without drafts.

@@ -155,6 +155,15 @@ def test_venus_deploy_inherits_minicpm_settings(mode, suffix, platform):
     )
     assert config.session_mode == mode
     expected.pipeline = "realtime_venus_omni"
+    if mode == "turn" and platform == "cuda":
+        venus_stage0 = next(stage for stage in config.stages if stage.stage_id == 0)
+        minicpm_stage0 = next(stage for stage in expected.stages if stage.stage_id == 0)
+        prefix_caching = (
+            venus_stage0.engine_extras.get("enable_prefix_caching"),
+            minicpm_stage0.engine_extras.get("enable_prefix_caching"),
+        )
+        assert prefix_caching == (False, True)
+        minicpm_stage0.engine_extras["enable_prefix_caching"] = False
     # Compare the applied settings; inheritance can add empty platform stage lists.
     config.platforms = expected.platforms = None
     assert config == expected

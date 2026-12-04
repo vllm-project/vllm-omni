@@ -2,3 +2,9 @@
 base_config: minicpmo_4_5_turn.yaml
 pipeline: sage_interaction
 session_mode: turn
+
+platforms:
+  cuda:
+    stages:
+      - stage_id: 0
+        enable_prefix_caching: false
