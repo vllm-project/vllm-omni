@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# ruff: noqa: N803
 """General GPU-resident batched DRY (Don't Repeat Yourself) repetition penalty in Triton.
 
 Eliminates CPU-side token history scans, ``sampled_token_ids.tolist()`` GPU->CPU syncs,
@@ -26,7 +27,7 @@ try:
     from vllm.triton_utils import tl, triton
 
     _HAS_TRITON = True
-except Exception:
+except ImportError:
     _HAS_TRITON = False
 
 

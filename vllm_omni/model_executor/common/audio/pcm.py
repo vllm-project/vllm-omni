@@ -17,7 +17,9 @@ import pybase64 as base64
 PCM_F32LE_BYTES_PER_SAMPLE = 4
 
 
-def decode_pcm_f32le_bytes(raw: bytes | bytearray | memoryview, *, model: str = "audio", check_finite: bool = True) -> bytes:
+def decode_pcm_f32le_bytes(
+    raw: bytes | bytearray | memoryview, *, model: str = "audio", check_finite: bool = True
+) -> bytes:
     """Validate raw ``pcm_f32le`` bytes, refusing partial or non-finite samples."""
     data = bytes(raw) if not isinstance(raw, bytes) else raw
     if len(data) % PCM_F32LE_BYTES_PER_SAMPLE:

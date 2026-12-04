@@ -164,9 +164,7 @@ def _check_supported(vllm_config: VllmConfig) -> None:
     """Fail at startup on engine options the per-step audio hooks do not support."""
     parallel = vllm_config.parallel_config
     gpu_fast_path_eligible = (
-        torch.cuda.is_available()
-        and vllm_config.model_config.dtype == torch.bfloat16
-        and codec_triton.is_available()
+        torch.cuda.is_available() and vllm_config.model_config.dtype == torch.bfloat16 and codec_triton.is_available()
     )
     unsupported = {
         # GPU fast path keeps per-step audio/DRY/token state GPU-resident with event-guarded

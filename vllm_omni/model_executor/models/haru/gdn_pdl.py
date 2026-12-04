@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# ruff: noqa: N803
 """Programmatic Dependent Launch (PDL) chain optimizations for Haru / Qwen3.5 on SM90+/SM120.
 
-Applies aggressive PDL chain tuning across the 36 Gated DeltaNet layers and 97 GemmaRMSNorm
-sites per decode step:
+Applies aggressive PDL chain tuning across the 36 Gated DeltaNet layers per decode step:
   1. ``causal_conv1d_update_pdl``: pre-loads ``conv_state_indices``, conv history taps
      (``col0..col2``), weights (``w0..w3``), and bias — and shifts history slots — *before*
      ``gdc_wait()``. At small batches (``B <= 4``), signals ``gdc_launch_dependents()`` before
@@ -15,11 +15,12 @@ sites per decode step:
      storing ``o`` and before writing back the large ``ht`` state tile.
   3. ``fused_gdn_gated_rms_norm_pdl``: pre-loads ``w`` and strided ``z`` and computes
      ``act(z)`` *before* ``gdc_wait()``, waiting only for ``x`` from the recurrent kernel.
-  4. FlashInfer ``gemma_rmsnorm`` / ``gemma_fused_add_rmsnorm`` with ``enable_pdl=True``.
 """
 
 from __future__ import annotations
 
+import inspect
+from collections.abc import Callable
 from functools import lru_cache
 from types import MethodType
 from typing import Any
@@ -31,8 +32,24 @@ try:
     from vllm.triton_utils import tl, triton
 
     _HAS_TRITON = True
-except Exception:
+except ImportError:
     _HAS_TRITON = False
+
+
+def _detect_vllm_pad_slot_id() -> int:
+    """Match vLLM's ``causal_conv1d_update`` null/pad block ID (0 in vLLM 0.34+, -1 in older builds)."""
+    try:
+        from vllm.model_executor.layers.mamba.ops import causal_conv1d as cc
+
+        param = inspect.signature(cc.causal_conv1d_update).parameters.get("null_block_id")
+        if param is not None and isinstance(param.default, int):
+            return int(param.default)
+        return int(getattr(cc, "PAD_SLOT_ID", -1))
+    except (ImportError, AttributeError, TypeError, ValueError):
+        return -1
+
+
+_VLLM_PAD_SLOT_ID = _detect_vllm_pad_slot_id()
 
 # Empirically tuned on RTX PRO 6000 Blackwell (SM120):
 # - B <= 4: low CTA count leaves plenty of free SMs for 3-kernel residency (signal before wait).
@@ -52,7 +69,7 @@ def is_pdl_supported() -> bool:
             return False
         cuda_extra = getattr(getattr(tl, "extra", None), "cuda", None)
         return hasattr(cuda_extra, "gdc_wait") and hasattr(cuda_extra, "gdc_launch_dependents")
-    except Exception:
+    except (ImportError, AttributeError, RuntimeError):
         return False
 
 
@@ -77,6 +94,7 @@ if _HAS_TRITON:
         stride_w_w: tl.constexpr,
         HAS_BIAS: tl.constexpr,
         BLOCK_N: tl.constexpr,
+        PAD_SLOT_ID: tl.constexpr,
         USE_PDL: tl.constexpr,
         EARLY_SIGNAL: tl.constexpr,
     ):
@@ -92,7 +110,7 @@ if _HAS_TRITON:
         mask = idx_feats < dim
 
         cs_idx = tl.load(state_idx_ptr + idx_seq).to(tl.int64)
-        if cs_idx <= 0:
+        if cs_idx == PAD_SLOT_ID or cs_idx < 0:
             if USE_PDL:
                 tl.extra.cuda.gdc_wait()
                 tl.extra.cuda.gdc_launch_dependents()
@@ -157,6 +175,7 @@ if _HAS_TRITON:
         BV: tl.constexpr,
         SOFTPLUS_THRESHOLD: tl.constexpr,
         USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+        PAD_SLOT_ID: tl.constexpr,
         PDL_MODE: tl.constexpr,
     ):
         """Packed single-token GDN decode with state/gate prefetch before gdc_wait."""
@@ -173,7 +192,7 @@ if _HAS_TRITON:
         # All loads below are independent of causal_conv1d_update's mixed_qkv output.
         state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq).to(tl.int64)
         p_o = o + (i_n * HV + i_hv) * V + o_v
-        if state_idx <= 0:
+        if state_idx == PAD_SLOT_ID or state_idx < 0:
             if PDL_MODE >= 1:
                 tl.extra.cuda.gdc_wait()
                 tl.extra.cuda.gdc_launch_dependents()
@@ -289,13 +308,16 @@ def fused_gdn_gated_rms_norm_pdl(
     head_v_dim: int = 0,
     norm_before_gate: bool = True,
     activation: str = "silu",
-    **kwargs: Any,
+    scale: torch.Tensor | None = None,
+    _fallback: Callable[..., torch.Tensor] | None = None,
+    **kwargs: object,
 ) -> torch.Tensor:
-    """Drop-in PDL replacement for ``_fused_gdn_gated_rms_norm_quant`` on unquantized out_proj."""
-    if not _HAS_TRITON or not x.is_cuda or kwargs.get("scale") is not None:
-        from vllm.models.qwen3_5.nvidia.model import _fused_gdn_gated_rms_norm_quant
+    """Drop-in PDL replacement for ``_fused_gdn_gated_rms_norm`` on unquantized out_proj."""
 
-        return _fused_gdn_gated_rms_norm_quant(
+    def _delegate() -> torch.Tensor:
+        if _fallback is None:
+            raise RuntimeError("fused_gdn_gated_rms_norm_pdl fallback requested without an original implementation")
+        return _fallback(
             x=x,
             z=z,
             weight=weight,
@@ -306,31 +328,21 @@ def fused_gdn_gated_rms_norm_pdl(
             head_v_dim=head_v_dim,
             norm_before_gate=norm_before_gate,
             activation=activation,
+            scale=scale,
             **kwargs,
         )
-    # Delegate to vLLM's FP8 quantized path if out_proj expects static FP8 activations.
+
+    if not _HAS_TRITON or not x.is_cuda or scale is not None:
+        return _delegate()
+    # Delegate to the layer's original quantized path if out_proj expects static FP8 activations.
     if out_proj is not None:
         try:
             from vllm.model_executor.layers.fusion.quant_activation import get_input_quant_key
             from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8StaticTensorSym
 
             if get_input_quant_key(out_proj) == kFp8StaticTensorSym:
-                from vllm.models.qwen3_5.nvidia.model import _fused_gdn_gated_rms_norm_quant
-
-                return _fused_gdn_gated_rms_norm_quant(
-                    x=x,
-                    z=z,
-                    weight=weight,
-                    out=out,
-                    out_proj=out_proj,
-                    eps=eps,
-                    num_v_heads=num_v_heads,
-                    head_v_dim=head_v_dim,
-                    norm_before_gate=norm_before_gate,
-                    activation=activation,
-                    **kwargs,
-                )
-        except Exception:
+                return _delegate()
+        except ImportError:
             pass
 
     num_tokens = int(x.shape[0])
@@ -362,7 +374,7 @@ def fused_gdn_gated_rms_norm_pdl(
     return out
 
 
-def _make_pdl_decode_non_spec(orig_fn: Any):
+def _make_pdl_decode_non_spec(orig_fn: Callable[..., None]) -> Callable[..., None]:
     """Wrap ``QwenGatedDeltaNetAttention._forward_core_decode_non_spec`` with tuned SM90+/SM120 PDL."""
 
     def _forward_core_decode_non_spec_pdl(
@@ -424,6 +436,7 @@ def _make_pdl_decode_non_spec(orig_fn: Any):
             stride_w_w=conv_weights.stride(1),
             HAS_BIAS=has_bias,
             BLOCK_N=256,
+            PAD_SLOT_ID=_VLLM_PAD_SLOT_ID,
             USE_PDL=True,
             EARLY_SIGNAL=early_signal,
             num_warps=4,
@@ -462,6 +475,7 @@ def _make_pdl_decode_non_spec(orig_fn: Any):
             BV=bv,
             SOFTPLUS_THRESHOLD=20.0,
             USE_QK_L2NORM_IN_KERNEL=True,
+            PAD_SLOT_ID=_VLLM_PAD_SLOT_ID,
             PDL_MODE=pdl_mode,
             num_warps=4,
             launch_pdl=True,
@@ -470,37 +484,21 @@ def _make_pdl_decode_non_spec(orig_fn: Any):
     return _forward_core_decode_non_spec_pdl
 
 
-def _enable_flashinfer_norm_pdl(norm_mod: nn.Module | None) -> None:
-    """Enable ``enable_pdl=True`` on NVIDIA's FlashInfer-backed ``Qwen3_5RMSNorm``."""
-    if norm_mod is None or type(norm_mod).__name__ != "Qwen3_5RMSNorm":
-        return
-    try:
-        from flashinfer.norm import gemma_fused_add_rmsnorm, gemma_rmsnorm
-    except Exception:
-        return
+def _make_pdl_gated_rms_norm(orig_fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
+    """Wrap a layer's ``_fused_gdn_gated_rms_norm`` so unsupported cases delegate to ``orig_fn``."""
 
-    def _forward_pdl(
-        self: Any,
-        x: torch.Tensor,
-        residual: torch.Tensor | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        if residual is None:
-            return gemma_rmsnorm(x, self.weight, self.variance_epsilon, enable_pdl=True)
-        gemma_fused_add_rmsnorm(x, residual, self.weight, self.variance_epsilon, enable_pdl=True)
-        return x, residual
+    def _wrapped(**kwargs: Any) -> torch.Tensor:
+        return fused_gdn_gated_rms_norm_pdl(_fallback=orig_fn, **kwargs)
 
-    norm_mod.forward = MethodType(_forward_pdl, norm_mod)
+    return _wrapped
 
 
 def enable_haru_pdl_chains(lm_model: nn.Module) -> None:
-    """Attach SM90+/SM120 PDL chain optimizations to Haru's Qwen3.5 backbone layers."""
+    """Attach SM90+/SM120 PDL chain optimizations to Haru's Qwen3.5 GDN layers."""
     if not is_pdl_supported():
         return
 
-    _enable_flashinfer_norm_pdl(getattr(lm_model, "norm", None))
     for layer in getattr(lm_model, "layers", ()):
-        _enable_flashinfer_norm_pdl(getattr(layer, "input_layernorm", None))
-        _enable_flashinfer_norm_pdl(getattr(layer, "post_attention_layernorm", None))
         linear_attn = getattr(layer, "linear_attn", None)
         if linear_attn is not None:
             if hasattr(linear_attn, "_forward_core_decode_non_spec"):
@@ -508,5 +506,6 @@ def enable_haru_pdl_chains(lm_model: nn.Module) -> None:
                     _make_pdl_decode_non_spec(linear_attn._forward_core_decode_non_spec),
                     linear_attn,
                 )
-            if getattr(linear_attn, "_fused_gdn_gated_rms_norm", None) is not None:
-                linear_attn._fused_gdn_gated_rms_norm = fused_gdn_gated_rms_norm_pdl
+            orig_gated_norm = getattr(linear_attn, "_fused_gdn_gated_rms_norm", None)
+            if callable(orig_gated_norm):
+                linear_attn._fused_gdn_gated_rms_norm = _make_pdl_gated_rms_norm(orig_gated_norm)

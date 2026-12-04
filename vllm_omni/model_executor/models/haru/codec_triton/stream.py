@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Adapted from https://github.com/higurashi-ai/Haru (Apache-2.0), haru/haru/codec_triton/stream.py @ d3612b0.
 # The codec implements the VibeVoice acoustic tokenizer architecture (Copyright (c) 2025 Microsoft, MIT License).
+# ruff: noqa: N803
 """Frame-by-frame VibeVoice codec on Triton kernels, one CUDA graph replay per frame.
 
 ``TritonCodecStream`` mirrors ``vllm_omni.model_executor.models.haru.vibevoice_codec.CodecStream``. Each
@@ -18,6 +19,7 @@ the other, and one graph is captured per direction of that swap.
 
 from __future__ import annotations
 
+import gc
 from collections.abc import Callable
 from weakref import WeakKeyDictionary
 
@@ -152,13 +154,14 @@ def _packed_state_gather_kernel(
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
     slot = tl.load(slot_ids_ptr + row).to(tl.int64)
-    src_base = slot * total_elems + off
-    dst_base = off * batch + row * sz
-    for i in range(0, sz, BLOCK):
-        offs = i + tl.arange(0, BLOCK)
-        mask = offs < sz
-        val = tl.load(pool_slab_ptr + src_base + offs, mask=mask)
-        tl.store(buf_flat_ptr + dst_base + offs, val, mask=mask)
+    if slot >= 0:
+        src_base = slot * total_elems + off
+        dst_base = off * batch + row * sz
+        for i in range(0, sz, BLOCK):
+            offs = i + tl.arange(0, BLOCK)
+            mask = offs < sz
+            val = tl.load(pool_slab_ptr + src_base + offs, mask=mask)
+            tl.store(buf_flat_ptr + dst_base + offs, val, mask=mask)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -181,17 +184,21 @@ def _packed_state_scatter_kernel(
     slot = tl.load(slot_ids_ptr + row).to(tl.int64)
     off = tl.load(layer_offsets_ptr + layer_idx).to(tl.int64)
     sz = tl.load(layer_sizes_ptr + layer_idx).to(tl.int64)
-    src_base = off * batch + row * sz
-    dst_base = slot * total_elems + off
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
-    for i in range(0, sz, BLOCK):
-        offs = i + tl.arange(0, BLOCK)
-        mask = offs < sz
-        val = tl.load(buf_flat_ptr + src_base + offs, mask=mask)
-        tl.store(pool_slab_ptr + dst_base + offs, val, mask=mask)
+    if slot >= 0:
+        src_base = off * batch + row * sz
+        dst_base = slot * total_elems + off
+        for i in range(0, sz, BLOCK):
+            offs = i + tl.arange(0, BLOCK)
+            mask = offs < sz
+            val = tl.load(buf_flat_ptr + src_base + offs, mask=mask)
+            tl.store(pool_slab_ptr + dst_base + offs, val, mask=mask)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
+
+
+DEFAULT_GRAPH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128)
 
 
 class _PoolGraph:
@@ -234,7 +241,7 @@ class _PoolGraph:
         self.out_shape = out_shape
         self.pool = pool
         self.input = torch.zeros(batch, *in_shape, device=device, dtype=torch.bfloat16)
-        self.dummy_slots = torch.arange(max_slots, max_slots + batch, device=device, dtype=torch.long)
+        self.dummy_slots = torch.full((batch,), -1, device=device, dtype=torch.long)
         self.slot_ids = self.dummy_slots.clone()
         # Contiguous [batch, context, C_in] views carved out of the shared 128B-aligned flat scratch slab.
         self.buf_in = [
@@ -287,6 +294,8 @@ class _PoolGraph:
             return
         # Eager warmup settles Triton compilation and launch_deepest num_stages before capture.
         self._run_step_ops()
+        # Collect any unreferenced CUDAGraphs before capture so __del__ cannot fire mid-capture.
+        gc.collect()
 
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, pool=self.pool, capture_error_mode="thread_local"):
@@ -303,10 +312,13 @@ class _PoolGraph:
             self.slot_ids[count:].copy_(self.dummy_slots[count:])
         assert self.graph is not None and self.output is not None
         self.graph.replay()
-        return self.output.view(self.out_shape)[:count]
+        # Clone static CUDA graph output buffer so the next replay cannot overwrite caller state.
+        return self.output.view(self.out_shape)[:count].clone()
 
 
-def _pack_layout(layers: list[Layer], device: torch.device) -> tuple[list[int], list[int], torch.Tensor, torch.Tensor, int]:
+def _pack_layout(
+    layers: list[Layer], device: torch.device
+) -> tuple[list[int], list[int], torch.Tensor, torch.Tensor, int]:
     offsets: list[int] = []
     sizes: list[int] = []
     cur = 0
@@ -337,7 +349,7 @@ class TritonCodecPool:
         self,
         codec: VibeVoiceCodec,
         max_slots: int,
-        buckets: tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128),
+        buckets: tuple[int, ...] = DEFAULT_GRAPH_BUCKETS,
     ):
         if codec.device.type != "cuda":
             raise ValueError("TritonCodecPool needs the codec on a CUDA device")
@@ -347,13 +359,12 @@ class TritonCodecPool:
         self.latent_dim = codec.config.latent_dim
         self._buckets = sorted({b for b in buckets if b <= self.max_slots} | {self.max_slots})
         max_bucket = self._buckets[-1]
-        total_slots = self.max_slots + max_bucket
         encoder, decoder = _codec_layers(codec)
 
         enc_off, enc_sz, enc_off_g, enc_sz_g, enc_total = _pack_layout(encoder, codec.device)
         dec_off, dec_sz, dec_off_g, dec_sz_g, dec_total = _pack_layout(decoder, codec.device)
-        self._enc_slab = torch.zeros(total_slots, enc_total, device=codec.device, dtype=torch.bfloat16)
-        self._dec_slab = torch.zeros(total_slots, dec_total, device=codec.device, dtype=torch.bfloat16)
+        self._enc_slab = torch.zeros(self.max_slots, enc_total, device=codec.device, dtype=torch.bfloat16)
+        self._dec_slab = torch.zeros(self.max_slots, dec_total, device=codec.device, dtype=torch.bfloat16)
         # Share one scratch slab pair across all bucket graphs per direction (buckets never execute concurrently).
         enc_buf_in = torch.zeros(max_bucket * enc_total, device=codec.device, dtype=torch.bfloat16)
         enc_buf_out = torch.zeros(max_bucket * enc_total, device=codec.device, dtype=torch.bfloat16)
@@ -419,14 +430,24 @@ class TritonCodecPool:
         raise ValueError(f"batch count {count} exceeds TritonCodecPool max_slots={self.max_slots}")
 
     def encode_batch(self, audio: torch.Tensor, slot_ids: torch.Tensor) -> torch.Tensor:
-        """``audio [K, 3200]`` on GPU + ``slot_ids [K]`` int64 -> latent means ``[K, 1, D]`` (bfloat16 view)."""
-        graph = self._enc_graphs[self._pick_bucket(int(audio.shape[0]))]
+        """``audio [K, 3200]`` on GPU + ``slot_ids [K]`` int64 -> latent means ``[K, 1, D]`` (bfloat16)."""
+        count = int(audio.shape[0])
+        if count == 0:
+            return torch.empty((0, 1, self.latent_dim), device=audio.device, dtype=torch.bfloat16)
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("TritonCodecPool cannot run inside another CUDA graph capture")
+        graph = self._enc_graphs[self._pick_bucket(count)]
         graph.build()
         return graph.step(audio, slot_ids)
 
     def decode_batch(self, latents: torch.Tensor, slot_ids: torch.Tensor) -> torch.Tensor:
-        """``latents [K, 1, D]`` on GPU + ``slot_ids [K]`` int64 -> audio ``[K, 3200]`` (bfloat16 view)."""
-        graph = self._dec_graphs[self._pick_bucket(int(latents.shape[0]))]
+        """``latents [K, 1, D]`` on GPU + ``slot_ids [K]`` int64 -> audio ``[K, 3200]`` (bfloat16)."""
+        count = int(latents.shape[0])
+        if count == 0:
+            return torch.empty((0, self.frame_samples), device=latents.device, dtype=torch.bfloat16)
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("TritonCodecPool cannot run inside another CUDA graph capture")
+        graph = self._dec_graphs[self._pick_bucket(count)]
         graph.build()
         return graph.step(latents, slot_ids)
 

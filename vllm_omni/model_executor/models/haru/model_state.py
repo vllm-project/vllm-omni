@@ -32,6 +32,7 @@ class HaruStreamingAudioSnapshot:
     active_rows: list[int]
     num_reqs: int
     sample_rate: torch.Tensor
+    has_discarded: torch.Tensor | None = None
 
     def to_cpu(
         self,
@@ -40,14 +41,18 @@ class HaruStreamingAudioSnapshot:
     ) -> HaruStreamingAudioSnapshot:
         del copy_stream
         audio_cpu = copy_tensor(self.audio) if self.audio is not None else None
+        discarded_cpu = copy_tensor(self.has_discarded) if self.has_discarded is not None else None
         return HaruStreamingAudioSnapshot(
             audio=audio_cpu,
             active_rows=self.active_rows,
             num_reqs=self.num_reqs,
             sample_rate=self.sample_rate,
+            has_discarded=discarded_cpu,
         )
 
     def get_output(self) -> list[dict[str, torch.Tensor] | None]:
+        if self.has_discarded is not None and bool(self.has_discarded.item()):
+            raise RuntimeError("the engine discarded a sampled Haru frame")
         out: list[dict[str, torch.Tensor] | None] = [None] * self.num_reqs
         if self.audio is None:
             return out
@@ -70,6 +75,7 @@ class HaruModelState(OmniMambaHybridModelState):
         mtp_batch_descriptor_dispatcher: Callable[[int], Any] | None = None,
     ) -> None:
         del mtp_batch_descriptor_dispatcher
+        self._preprocess_error = None
         if not self.model.runtime.use_gpu_fast_path:
             self.model.runtime.begin_step()
             super().run_preprocess(input_batch, model_inputs, req_states, None)
@@ -142,6 +148,17 @@ class HaruModelState(OmniMambaHybridModelState):
         super().on_request_preempted(req_id, req_index)
         self.model.runtime.release({req_id})
 
+    def remove_request(self, req_index_or_id: int | str) -> None:
+        req_index = self._resolve_req_index(req_index_or_id)
+        req_id = (
+            self.intermediate_buffer.buffers[req_index].get("req_id")
+            if req_index is not None
+            else (req_index_or_id if isinstance(req_index_or_id, str) else None)
+        )
+        super().remove_request(req_index_or_id)
+        if req_id is not None:
+            self.model.runtime.release({str(req_id)})
+
     def prepare_streaming_audio_output(
         self,
         input_batch: InputBatch,
@@ -156,6 +173,7 @@ class HaruModelState(OmniMambaHybridModelState):
             active_rows=outputs["_haru_active_rows"],
             num_reqs=int(outputs["_haru_num_reqs"]),
             sample_rate=outputs["_haru_sr"],
+            has_discarded=outputs.get("_haru_has_discarded"),
         )
 
 
@@ -178,7 +196,7 @@ class HaruSampler(OmniSampler):
 
         if self.runtime.use_gpu_fast_path:
             # Zero GPU->CPU sync: sampled_token_ids stays on GPU, audio copied asynchronously via copy_stream.
-            audio_gpu, active_rows = self.runtime.finish_step_gpu(
+            audio_gpu, active_rows, has_discarded = self.runtime.finish_step_gpu(
                 input_batch.req_ids,
                 result.sampler_output.sampled_token_ids,
                 result.num_sampled,
@@ -188,6 +206,7 @@ class HaruSampler(OmniSampler):
                 "_haru_active_rows": active_rows,
                 "_haru_num_reqs": len(input_batch.req_ids),
                 "_haru_sr": self.runtime._sr_cpu,
+                "_haru_has_discarded": has_discarded,
             }
             result.include_hidden_states = False
             result.owns_multimodal_outputs = True

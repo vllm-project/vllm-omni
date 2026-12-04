@@ -1,6 +1,4 @@
 # Haru-122B-A10B-Preview (bfloat16) deploy: one AR stage, TP=4 across 4x 80/96 GB GPUs.
-# Benchmarked on 4x RTX PRO 6000 Blackwell: 14.9-15.2 ms/frame single-stream (RTF 0.112-0.115),
-# 80 concurrent realtime sessions (<133 ms p95 SLO), 97.3 audio-s/s (730 FPS) peak at C=128.
 pipeline: haru
 session_mode: duplex
 duplex_session:
@@ -16,12 +14,12 @@ stages:
   - stage_id: 0
     devices: "0,1,2,3"
     tensor_parallel_size: 4
-    # Haru selects experts with router bias; triton is fastest unquantized BF16 MoE on SM120.
+    # Haru selects experts with router bias; triton is non-monolithic for unquantized bfloat16 MoE.
     moe_backend: triton
     mamba_ssm_cache_dtype: bfloat16
     max_num_seqs: 128
     max_model_len: 8192
-    gpu_memory_utilization: 0.92
+    gpu_memory_utilization: 0.90
     skip_tokenizer_init: true
     enable_prefix_caching: false
     async_scheduling: true

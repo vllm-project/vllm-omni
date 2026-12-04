@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Adapted from https://github.com/higurashi-ai/Haru (Apache-2.0), haru_vllm/haru_vllm/runtime.py @ d3612b0.
+# ruff: noqa: N803
 """Per-conversation state and batched, zero-sync per-step audio work of the engine worker.
 
 Each conversation is one resumable engine request. Its first append schedules
@@ -21,9 +22,9 @@ with zero forced GPU->CPU synchronizations:
 
 from __future__ import annotations
 
+import hashlib
 from collections import OrderedDict
 from dataclasses import dataclass
-import hashlib
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -31,7 +32,7 @@ import pybase64 as base64
 import torch
 
 from vllm_omni.model_executor.models.haru import codec_triton
-from vllm_omni.model_executor.models.haru.codec_triton.stream import TritonCodecPool
+from vllm_omni.model_executor.models.haru.codec_triton.stream import DEFAULT_GRAPH_BUCKETS, TritonCodecPool
 from vllm_omni.model_executor.models.haru.dry_triton import GpuDryPool
 from vllm_omni.model_executor.models.haru.gdn_pdl import is_pdl_supported
 from vllm_omni.model_executor.models.haru.loaders import load_tokenizer
@@ -41,13 +42,15 @@ from vllm_omni.model_executor.models.haru.vibevoice_codec import open_stream
 from vllm_omni.utils.device_copy import index_to_device
 
 if TYPE_CHECKING:
+    from vllm_omni.model_executor.models.haru.codec_triton.stream import TritonCodecStream
     from vllm_omni.model_executor.models.haru.haru import HaruForConditionalGeneration
+    from vllm_omni.model_executor.models.haru.vibevoice_codec import CodecStream
 
 try:
     from vllm.triton_utils import tl, triton
 
     _HAS_TRITON = True
-except Exception:
+except ImportError:
     _HAS_TRITON = False
 
 
@@ -165,7 +168,7 @@ class SessionOptions:
 class _Conversation:
     options: SessionOptions
     slot_id: int
-    codec: Any  # frame-by-frame codec stream (CPU fallback only; None when GPU pool active)
+    codec: CodecStream | TritonCodecStream | None  # frame-by-frame codec stream (CPU fallback only; None on GPU pool)
     generator: torch.Generator
     prompt_embeds: torch.Tensor | None  # dropped once the prompt has run
     prompt_length: int
@@ -185,7 +188,7 @@ class _Row:
     samples: bool  # this step reaches the end of the request's prompt
 
 
-def _decode_frame_f32_np(audio_field: Any, frame_samples: int) -> np.ndarray:
+def _decode_frame_f32_np(audio_field: bytes | bytearray | memoryview | str, frame_samples: int) -> np.ndarray:
     """Accept either raw ``bytes``/``memoryview`` (zero base64 overhead) or legacy base64 ``str``."""
     if isinstance(audio_field, (bytes, bytearray, memoryview)):
         raw = audio_field
@@ -255,6 +258,7 @@ class HaruRuntime:
         device = model.codec.device
         if (
             self._use_gpu_fast_path
+            or not _HAS_TRITON
             or device.type != "cuda"
             or not codec_triton.is_available()
             or model.codec.dtype != torch.bfloat16
@@ -300,10 +304,7 @@ class HaruRuntime:
             # the first live multi-session step never hits a cold JIT stall (~220 ms).
             device = model.codec.device
             head_dtype = model.head.cond_proj.weight.dtype
-            buckets = sorted(
-                {b for b in (1, 2, 4, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128) if b <= self._max_slots}
-                | {self._max_slots}
-            )
+            buckets = sorted({b for b in DEFAULT_GRAPH_BUCKETS if b <= self._max_slots} | {self._max_slots})
             assert self._dry_pool is not None and self._codec_pool is not None
             for b in buckets:
                 slots = torch.arange(b, device=device, dtype=torch.int64)
@@ -344,6 +345,10 @@ class HaruRuntime:
             self._codec_pool.reset_slot(slot_id)
         if self._dry_pool is not None:
             self._dry_pool.reset_slot(slot_id, enabled=False)
+        if self._last_tokens is not None:
+            self._last_tokens[slot_id] = 0
+        if self._last_latents is not None:
+            self._last_latents[slot_id].zero_()
         self._free_slots.append(slot_id)
 
     # --------------------------------------------------------------- step
@@ -375,51 +380,78 @@ class HaruRuntime:
         Live 1-token duplex frames run through one pinned H2D transfer, one batched
         ``TritonCodecPool.encode_batch`` graph replay, one fused Philox codec sample,
         and one batched ``embed_streams`` call. Prompt/warmup rows run cleanly inline.
+        Validation and new-conversation allocation are staged before mutating live
+        runtime state so a malformed row never leaves earlier rows partially advanced.
         """
-        self.begin_step()
+        staged_rows: list[_Row] = []
+        opened: list[tuple[str, _Conversation]] = []
+        opened_by_id: dict[str, _Conversation] = {}
+        progress_updates: list[tuple[_Conversation, int, bool]] = []
+        plain_slices: list[tuple[int, int]] = []
+        prompt_copies: list[tuple[int, int, torch.Tensor]] = []
         live_rows: list[tuple[int, _Conversation, np.ndarray]] = []  # (token_offset, conv, audio_np)
 
-        for req_id, start, span, computed, prompt_len, info in zip(
-            req_ids, starts, spans, computed_list, prompt_lens, infos, strict=True
-        ):
-            samples = computed + span >= prompt_len
-            duplex = info.get("duplex")
-            if not isinstance(duplex, dict):
-                self._rows.append(_Row(req_id, None, samples))
-                tok_embeds = self._model.model.embed_input_ids(input_ids[start : start + span])
-                embeds[start : start + span].copy_(tok_embeds)
-                continue
+        try:
+            for req_id, start, span, computed, prompt_len, info in zip(
+                req_ids, starts, spans, computed_list, prompt_lens, infos, strict=True
+            ):
+                samples = computed + span >= prompt_len
+                duplex = info.get("duplex")
+                if not isinstance(duplex, dict):
+                    staged_rows.append(_Row(req_id, None, samples))
+                    plain_slices.append((start, span))
+                    continue
 
-            conversation = self._conversations.get(req_id)
-            if conversation is None:
-                if computed != 0:
-                    raise RuntimeError(f"conversation {req_id!r} lost its state; it cannot be recomputed")
-                conversation = self._open(duplex, req_id)
-                self._conversations[req_id] = conversation
-            if computed != conversation.progress:
-                raise RuntimeError(f"conversation {req_id!r} was rescheduled out of order")
-            conversation.progress = computed + span
-            self._rows.append(_Row(req_id, conversation, samples))
+                conversation = self._conversations.get(req_id) or opened_by_id.get(req_id)
+                if conversation is None:
+                    if computed != 0:
+                        raise RuntimeError(f"conversation {req_id!r} lost its state; it cannot be recomputed")
+                    conversation = self._open(duplex, req_id)
+                    opened.append((req_id, conversation))
+                    opened_by_id[req_id] = conversation
+                if computed != conversation.progress:
+                    raise RuntimeError(f"conversation {req_id!r} was rescheduled out of order")
+                new_progress = computed + span
 
-            if computed < conversation.prompt_length:
-                prompt_slice = conversation.prompt_embeds[computed : computed + span]
-                if prompt_slice.shape[0] != span:
-                    raise RuntimeError("the scheduled prompt span does not match the prepared prompt")
-                embeds[start : start + span].copy_(prompt_slice)
-                if conversation.progress >= conversation.prompt_length:
-                    conversation.prompt_embeds = None
-                continue
+                if computed < conversation.prompt_length:
+                    assert conversation.prompt_embeds is not None
+                    prompt_slice = conversation.prompt_embeds[computed : computed + span]
+                    if prompt_slice.shape[0] != span:
+                        raise RuntimeError("the scheduled prompt span does not match the prepared prompt")
+                    prompt_copies.append((start, span, prompt_slice))
+                    progress_updates.append((conversation, new_progress, new_progress >= conversation.prompt_length))
+                else:
+                    if span != 1:
+                        raise RuntimeError("a live frame is exactly one position")
+                    audio_np = _decode_frame_f32_np(duplex["payload"]["audio"], self._frame_samples)
+                    live_rows.append((start, conversation, audio_np))
+                    progress_updates.append((conversation, new_progress, False))
+                staged_rows.append(_Row(req_id, conversation, samples))
+        except BaseException:
+            for _, conv in opened:
+                self._free_slot(conv.slot_id)
+            raise
 
-            if span != 1:
-                raise RuntimeError("a live frame is exactly one position")
-            audio_np = _decode_frame_f32_np(duplex["payload"]["audio"], self._frame_samples)
-            if self._use_gpu_fast_path:
-                live_rows.append((start, conversation, audio_np))
-            else:
-                embeds[start : start + 1].copy_(self._frame_embeds_single(conversation, audio_np))
+        self.begin_step()
+        for req_id, conv in opened:
+            self._conversations[req_id] = conv
+        for conv, new_progress, drop_prompt in progress_updates:
+            conv.progress = new_progress
+            if drop_prompt:
+                conv.prompt_embeds = None
+        self._rows = staged_rows
 
+        for start, span in plain_slices:
+            tok_embeds = self._model.model.embed_input_ids(input_ids[start : start + span])
+            embeds[start : start + span].copy_(tok_embeds)
+        for start, span, prompt_slice in prompt_copies:
+            embeds[start : start + span].copy_(prompt_slice)
         if live_rows:
-            self._fill_live_embeds_batched(live_rows, embeds)
+            if self._use_gpu_fast_path:
+                self._fill_live_embeds_batched(live_rows, embeds)
+            else:
+                for start, conv, audio_np in live_rows:
+                    embeds[start : start + 1].copy_(self._frame_embeds_single(conv, audio_np))
 
     def _acquire_audio_slot(self) -> tuple[int, torch.cuda.Event]:
         idx = self._audio_ring_idx
@@ -494,27 +526,26 @@ class HaruRuntime:
         device = means_2d.device
         seeds_active = self._seeds_gpu.index_select(0, slot_ids_gpu)
         scale_factor = float(self._model.codec.config.latent_std) / 0.8
-        if _HAS_TRITON and device.type == "cuda":
-            out = torch.empty((k, d), device=device, dtype=torch.float32)
-            use_pdl = is_pdl_supported()
-            launch_kw = {"launch_pdl": True} if use_pdl else {}
-            _batched_codec_sample_kernel[(k,)](
-                means_2d,
-                seeds_active,
-                steps_gpu,
-                out,
-                means_2d.stride(0),
-                out.stride(0),
-                scale_factor,
-                k,
-                D=d,
-                BLOCK_D=triton.next_power_of_2(d),
-                USE_PDL=use_pdl,
-                num_warps=2,
-                **launch_kw,
-            )
-            return out
-        return self._model.codec.sample(means_2d[:, None, :]).float()[:, 0, :]
+        assert _HAS_TRITON and device.type == "cuda", "GPU fast path requires Triton on CUDA for deterministic RNG"
+        out = torch.empty((k, d), device=device, dtype=torch.float32)
+        use_pdl = is_pdl_supported()
+        launch_kw = {"launch_pdl": True} if use_pdl else {}
+        _batched_codec_sample_kernel[(k,)](
+            means_2d,
+            seeds_active,
+            steps_gpu,
+            out,
+            means_2d.stride(0),
+            out.stride(0),
+            scale_factor,
+            k,
+            D=d,
+            BLOCK_D=triton.next_power_of_2(d),
+            USE_PDL=use_pdl,
+            num_warps=2,
+            **launch_kw,
+        )
+        return out
 
     def _batched_head_noise(
         self, slot_ids_gpu: torch.Tensor, steps_gpu: torch.Tensor, dtype: torch.dtype
@@ -524,21 +555,20 @@ class HaruRuntime:
         d = self._latent_dim
         device = slot_ids_gpu.device
         seeds_active = self._seeds_gpu.index_select(0, slot_ids_gpu)
-        if _HAS_TRITON and device.type == "cuda":
-            out = torch.empty((k, d), device=device, dtype=dtype)
-            _batched_philox_randn_kernel[(k,)](
-                seeds_active,
-                steps_gpu,
-                out,
-                out.stride(0),
-                k,
-                D=d,
-                BLOCK_D=triton.next_power_of_2(d),
-                STREAM_SALT=0x6A09E667,
-                num_warps=2,
-            )
-            return out
-        return torch.randn((k, d), device=device, dtype=dtype)
+        assert _HAS_TRITON and device.type == "cuda", "GPU fast path requires Triton on CUDA for deterministic RNG"
+        out = torch.empty((k, d), device=device, dtype=dtype)
+        _batched_philox_randn_kernel[(k,)](
+            seeds_active,
+            steps_gpu,
+            out,
+            out.stride(0),
+            k,
+            D=d,
+            BLOCK_D=triton.next_power_of_2(d),
+            STREAM_SALT=0x6A09E667,
+            num_warps=2,
+        )
+        return out
 
     @torch.no_grad()
     def add_row(self, input_ids: torch.Tensor, input_embeds: torch.Tensor | None, info: dict[str, Any]) -> torch.Tensor:
@@ -635,9 +665,12 @@ class HaruRuntime:
         slot_id = self._alloc_slot()
         if self._use_gpu_fast_path:
             assert self._codec_pool is not None and self._dry_pool is not None
+            assert self._last_tokens is not None and self._last_latents is not None
             assert self._guidance_gpu is not None and self._eop_bias_gpu is not None and self._seeds_gpu is not None
             self._codec_pool.reset_slot(slot_id)
             self._dry_pool.reset_slot(slot_id, enabled=bool(options.dry))
+            self._last_tokens[slot_id] = 0
+            self._last_latents[slot_id].zero_()
             self._guidance_gpu[slot_id] = float(options.guidance_scale)
             self._eop_bias_gpu[slot_id] = float(options.eop_bias)
             self._seeds_gpu[slot_id] = seed_i64
@@ -761,12 +794,15 @@ class HaruRuntime:
         request_ids: list[str],
         sampled_token_ids: torch.Tensor,
         num_sampled: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor | None, list[int]]:
+    ) -> tuple[torch.Tensor | None, list[int], torch.Tensor | None]:
         """Zero-sync GPU post-sample audio generation.
 
         Keeps sampled tokens and latents GPU-resident, updates GPU DRY ring buffers,
-        replays MeanFlowHead and TritonCodecPool CUDA graphs, and returns a single
-        contiguous ``[K, 3200]`` int16 tensor on GPU for asynchronous pinned D2H.
+        replays MeanFlowHead and TritonCodecPool CUDA graphs, and returns
+        ``(audio_pcm16 [K, 3200] int16 | None, active_rows, has_discarded_gpu)``.
+        ``has_discarded_gpu`` is copied asynchronously with ``audio_pcm16`` and checked
+        on CPU in ``HaruStreamingAudioSnapshot.get_output()`` so a discarded sampled
+        frame fails loudly without adding a per-step sync.
         """
         rows, hidden = self._rows, self._hidden
         self.begin_step()
@@ -785,7 +821,7 @@ class HaruRuntime:
                 steps.append(conv.rng_step)
 
         if not active_rows:
-            return None, []
+            return None, [], None
 
         assert self._codec_pool is not None and self._dry_pool is not None
         assert self._last_tokens is not None and self._last_latents is not None
@@ -811,7 +847,9 @@ class HaruRuntime:
         if num_sampled is not None:
             tok_col = torch.where(num_sampled > 0, tok_col, -1)
         active_tokens = tok_col if k_act == tok_col.shape[0] else tok_col.index_select(0, rows_gpu)
-        # Guard against num_sampled == 0 (-1): preserve prior token so embed_input_ids never sees -1.
+        has_discarded = (active_tokens < 0).any()
+        # Keep _last_tokens valid during this GPU pass; HaruStreamingAudioSnapshot.get_output()
+        # raises RuntimeError on CPU once async D2H completes if has_discarded is True.
         safe_tokens = torch.where(
             active_tokens >= 0,
             active_tokens.to(torch.long),
@@ -840,7 +878,7 @@ class HaruRuntime:
             )
         else:
             audio_pcm16 = (audio_bf16.float().clamp(-1.0, 1.0) * 32767.0).round().to(torch.int16)
-        return audio_pcm16, active_rows
+        return audio_pcm16, active_rows, has_discarded
 
     @torch.no_grad()
     def finish_step(self, request_ids: list[str], invalid_req_indices: list[int]) -> dict[str, Any]:

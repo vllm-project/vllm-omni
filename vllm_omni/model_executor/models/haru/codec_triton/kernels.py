@@ -36,7 +36,6 @@ from collections.abc import Callable
 
 import torch
 import torch.nn.functional as F
-from triton.runtime.errors import OutOfResources
 from vllm.triton_utils import tl, triton
 
 from vllm_omni.model_executor.models.haru.gdn_pdl import is_pdl_supported
@@ -577,7 +576,7 @@ def launch_deepest(key: tuple, launch: Callable[[int], None]) -> int:
     for stages in candidates:
         try:
             launch(stages)
-        except OutOfResources:
+        except triton.runtime.errors.OutOfResources:
             if stages == candidates[-1]:
                 raise
             continue

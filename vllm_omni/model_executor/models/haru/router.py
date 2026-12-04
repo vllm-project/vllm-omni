@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# ruff: noqa: N803
 """General logit-biased top-k softmax MoE routing with fused Triton kernel.
 
 Unlike ``ops.topk_softmax(..., e_score_correction_bias=...)`` which adds the bias
@@ -27,7 +28,7 @@ try:
     from vllm.triton_utils import tl, triton
 
     _HAS_TRITON = True
-except Exception:
+except ImportError:
     _HAS_TRITON = False
 
 # On SM120, CuteDSL's PDL dot-product GEMM beats cuBLAS up to M=4 (3.2x faster at M=2);
@@ -213,8 +214,8 @@ def add_expert_bias(layers: nn.ModuleList, top_k: int) -> None:
             gate.set_out_dtype(torch.float32)
         else:
             gate.out_dtype = torch.float32
-        # Enable CuteDSL PDL dot-product router GEMM on SM120 for small decode batches (M <= 4),
-        # where GateLinear's default SM100-only check leaves SM120 on slower generic GEMM.
+        # Enable CuteDSL PDL dot-product router GEMM strictly on SM120 for small decode batches
+        # (M <= 4), where GateLinear's default SM100-only check leaves SM120 on slower generic GEMM.
         if (
             is_pdl_supported()
             and getattr(gate, "is_unquantized", False)
@@ -228,11 +229,18 @@ def add_expert_bias(layers: nn.ModuleList, top_k: int) -> None:
                 from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
                     is_available as is_ll_bf16_gemm_available,
                 )
+                from vllm.platforms import current_platform
 
-                if not vllm_envs.VLLM_BATCH_INVARIANT and is_ll_bf16_gemm_available():
+                cap = current_platform.get_device_capability()
+                if (
+                    cap is not None
+                    and (cap.major, cap.minor) == (12, 0)
+                    and not vllm_envs.VLLM_BATCH_INVARIANT
+                    and is_ll_bf16_gemm_available()
+                ):
                     gate.allow_ll_bf16_gemm = True
                     gate.LL_BF16_MAX_TOKENS = _SM120_LL_BF16_MAX_TOKENS
-            except Exception:
+            except (ImportError, AttributeError, RuntimeError):
                 pass
         experts.router = BiasedLogitsTopKRouter(
             top_k=top_k,

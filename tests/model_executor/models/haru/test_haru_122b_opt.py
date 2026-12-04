@@ -1,34 +1,47 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Haru-122B-A10B config, router, audio/DRY optimizations, and duplex ingress tests."""
+"""Haru-122B-A10B config, router, audio/DRY/codec pool, lifecycle, and duplex ingress tests."""
 
 from __future__ import annotations
 
 import base64
 from pathlib import Path
-from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
 import torch
+from torch import nn
 
-from tests.model_executor.models.haru.conftest import CHECKPOINT_CONFIG, TINY_SPEC
+from tests.helpers.mark import hardware_test
+from tests.model_executor.models.haru.conftest import CHECKPOINT_CONFIG, EOS, PAD, TINY_SPEC, build_tiny_codec
 from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_deploy
+from vllm_omni.engine.duplex.json_utils import json_byte_len, json_dumps_text, json_loads
 from vllm_omni.entrypoints.duplex.audio_encoding import encode_audio as encode_duplex_audio
+from vllm_omni.entrypoints.openai.audio_utils_mixin import _float32_to_pcm16_bytes
 from vllm_omni.model_executor.common.audio.pcm import decode_pcm_f32le_base64, decode_pcm_f32le_bytes
 from vllm_omni.model_executor.common.duplex.pcm_buffer import FixedFramePcmAppendBuffer
+from vllm_omni.model_executor.models.haru import codec_triton
+from vllm_omni.model_executor.models.haru import runtime as runtime_module
 from vllm_omni.model_executor.models.haru.configuration_haru import (
+    HaruCodecConfig,
     HaruConfig,
     HaruHeadConfig,
+    HaruSpec,
     expert_quantization,
 )
+from vllm_omni.model_executor.models.haru.haru import AudioProjector, HaruForConditionalGeneration, _check_supported
 from vllm_omni.model_executor.models.haru.meanflow_head import MeanFlowHead
+from vllm_omni.model_executor.models.haru.model_state import HaruModelState, HaruStreamingAudioSnapshot
 from vllm_omni.model_executor.models.haru.pipeline import HARU_PIPELINE
-from vllm_omni.model_executor.models.haru.prompt import build_prompt
+from vllm_omni.model_executor.models.haru.prompt import build_prompt, prompt_length
 from vllm_omni.model_executor.models.haru.router import add_expert_bias, fused_biased_logits_topk_softmax
+from vllm_omni.model_executor.models.haru.runtime import HaruRuntime
 from vllm_omni.model_executor.models.haru.sampling import DryConfig, DryState
+from vllm_omni.model_executor.models.haru.vibevoice_codec import CodecStream, VibeVoiceCodec
+from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
 
-pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+pytestmark = pytest.mark.core_model
 
 DEPLOY_DIR = Path(__file__).parents[4] / "vllm_omni" / "deploy"
 
@@ -63,6 +76,57 @@ MOE_CHECKPOINT_CONFIG = {
 }
 
 
+class _Backbone(nn.Module):
+    def __init__(self, embedding: nn.Embedding):
+        super().__init__()
+        self.embedding = embedding
+
+    def embed_input_ids(self, ids: torch.Tensor) -> torch.Tensor:
+        return self.embedding(ids)
+
+
+class _TinyHaru(HaruForConditionalGeneration):
+    def __init__(self, spec: HaruSpec = TINY_SPEC, codec: VibeVoiceCodec | None = None, vocab: int = 16):
+        nn.Module.__init__(self)
+        torch.manual_seed(0)
+        hidden = spec.hidden_size
+        self.haru_config = spec
+        self.embedding = nn.Embedding(vocab, hidden)
+        self.model = _Backbone(self.embedding)
+        self.lm_head = nn.Linear(hidden, vocab, bias=False)
+        self.logits_processor = lambda lm_head, h: lm_head(h)
+        self.model_audio_proj = AudioProjector(spec.latent_dim, hidden)
+        self.user_audio_proj = AudioProjector(spec.latent_dim, hidden)
+        self.head = MeanFlowHead(spec.head)
+        self.codec = codec if codec is not None else build_tiny_codec()
+        self.register_buffer("latent_scale", torch.ones(()))
+        self.register_buffer("latent_bias", torch.zeros(()))
+
+
+class _Encoded:
+    def __init__(self, ids: list[int]) -> None:
+        self.ids = ids
+
+
+class _Tok:
+    def encode(self, text: str, add_special_tokens: bool = False) -> _Encoded:
+        return _Encoded(ids=[1] * len(text.split()))
+
+
+def _make_duplex_info(frame_samples: int, first: bool = False) -> dict[str, Any]:
+    raw = np.zeros(frame_samples, dtype="<f4").tobytes()
+    duplex: dict[str, Any] = {"payload": {"audio": raw}}
+    if first:
+        duplex["runtime_config"] = {"haru": {"system_prompt": "be brief", "speak_first": False, "seed": 7}}
+    return {"duplex": duplex}
+
+
+def _snr_db(reference: torch.Tensor, signal: torch.Tensor) -> float:
+    ref_f, sig_f = reference.float(), signal.float()
+    return float(10 * torch.log10(ref_f.pow(2).sum() / (ref_f - sig_f).pow(2).sum().clamp(min=1e-12)))
+
+
+@pytest.mark.cpu
 def test_haru_122b_moe_config_and_expert_quantization() -> None:
     cfg = HaruConfig(**MOE_CHECKPOINT_CONFIG)
     text = cfg.get_text_config()
@@ -79,6 +143,7 @@ def test_haru_122b_moe_config_and_expert_quantization() -> None:
     assert "model.layers.0.mlp.experts.0.gate_proj" in mixed["quantized_layers"]
 
 
+@pytest.mark.cpu
 def test_haru_122b_deploy_configs_merge_cleanly() -> None:
     for fname, expected_tp in (("haru_122b_nvfp4.yaml", 1), ("haru_122b.yaml", 4)):
         deploy = load_deploy_config(DEPLOY_DIR / fname)
@@ -89,6 +154,7 @@ def test_haru_122b_deploy_configs_merge_cleanly() -> None:
         assert stage.yaml_engine_args["skip_tokenizer_init"] is True
 
 
+@pytest.mark.cpu
 @pytest.mark.parametrize("top_k", [6, 8, 12])
 def test_biased_logits_topk_softmax_matches_reference(top_k: int) -> None:
     torch.manual_seed(0)
@@ -107,16 +173,22 @@ def test_biased_logits_topk_softmax_matches_reference(top_k: int) -> None:
     assert torch.allclose(got_sorted, ref_sorted, atol=1e-5)
 
 
+@pytest.mark.cpu
 def test_add_expert_bias_rejects_gate_without_out_dtype() -> None:
+    class _DummyExperts:
+        is_monolithic = False
+        global_num_experts = 8
+
     layer = torch.nn.Module()
     layer.mlp = torch.nn.Module()
     layer.mlp.gate = torch.nn.Linear(16, 8, bias=False)
-    layer.mlp.experts = SimpleNamespace(is_monolithic=False, global_num_experts=8)
+    layer.mlp.experts = _DummyExperts()
     with pytest.raises(RuntimeError, match="out_dtype"):
         add_expert_bias(torch.nn.ModuleList([layer]), top_k=2)
 
 
-def test_meanflow_head_fused_weights_match_eager() -> None:
+@pytest.mark.cpu
+def test_meanflow_head_fused_weights_and_empty_batch() -> None:
     torch.manual_seed(1)
     cfg = HaruHeadConfig(hidden_size=64, latent_dim=16, num_layers=2, ffn_ratio=2.0, num_steps=1)
     head = MeanFlowHead(cfg).eval()
@@ -129,22 +201,28 @@ def test_meanflow_head_fused_weights_match_eager() -> None:
     opt = head.sample(hid, noise, guid)
     assert torch.allclose(ref, opt, atol=1e-5, rtol=1e-4)
 
+    empty = head.sample(torch.empty(0, 64), torch.empty(0, 16))
+    assert empty.shape == (0, 16)
 
+
+@pytest.mark.cpu
 def test_build_prompt_encoded_reference_matches_direct(tiny_codec) -> None:
-    class _Tok:
-        def encode(self, text: str, add_special_tokens: bool = False):
-            return SimpleNamespace(ids=[ord(c) % 64 for c in text])
+    class _CharTok:
+        def encode(self, text: str, add_special_tokens: bool = False) -> _Encoded:
+            return _Encoded(ids=[ord(c) % 64 for c in text])
 
     ref = torch.randn(3 * TINY_SPEC.frame_samples)
     g1 = torch.Generator(device=tiny_codec.device).manual_seed(42)
     g2 = torch.Generator(device=tiny_codec.device).manual_seed(42)
 
-    p_direct = build_prompt(TINY_SPEC, tiny_codec, _Tok(), "hello", ref, True, g1)
+    p_direct = build_prompt(TINY_SPEC, tiny_codec, _CharTok(), "hello", ref, True, g1)
 
     mean = tiny_codec.encode(ref)
     whole = len(ref) // TINY_SPEC.frame_samples
     quietest_idx = int(ref[: whole * TINY_SPEC.frame_samples].reshape(whole, -1).square().mean(dim=1).argmin())
-    p_cached = build_prompt(TINY_SPEC, tiny_codec, _Tok(), "hello", ref, True, g2, encoded_reference=(mean, quietest_idx))
+    p_cached = build_prompt(
+        TINY_SPEC, tiny_codec, _CharTok(), "hello", ref, True, g2, encoded_reference=(mean, quietest_idx)
+    )
 
     assert torch.equal(p_direct.tokens, p_cached.tokens)
     assert torch.allclose(p_direct.model_latents, p_cached.model_latents, atol=1e-6)
@@ -153,6 +231,7 @@ def test_build_prompt_encoded_reference_matches_direct(tiny_codec) -> None:
     assert torch.equal(p_direct.user_mask, p_cached.user_mask)
 
 
+@pytest.mark.cpu
 def test_raw_bytes_pcm_buffer_and_fast_audio_encoding() -> None:
     samples = np.linspace(-0.5, 0.5, 6400, dtype="<f4")
     b64_in = base64.b64encode(samples.tobytes()).decode("ascii")
@@ -174,15 +253,176 @@ def test_raw_bytes_pcm_buffer_and_fast_audio_encoding() -> None:
     with pytest.raises(ValueError, match="must be base64 pcm_f32le"):
         decode_pcm_f32le_base64(b"bytes")
 
+    # Fast path for "pcm" matches AudioMixin._float32_to_pcm16_bytes bit-for-bit (incl. NaN & boundaries).
+    edge_f32 = np.array([-1.5, -1.0, -0.5, 0.0, float("nan"), 0.5, 1.0 - 2**-24, 1.0, 1.5], dtype=np.float32)
+    enc_f32 = encode_duplex_audio(edge_f32, 24000, "pcm", 1.0)
+    assert enc_f32 is not None
+    assert base64.b64decode(enc_f32) == _float32_to_pcm16_bytes(edge_f32)
+
     int16_arr = np.array([-32768, -100, 0, 100, 32767], dtype=np.int16)
-    enc = encode_duplex_audio(int16_arr, 24000, "pcm16", 1.0)
-    assert base64.b64decode(enc) == int16_arr.astype("<i2").tobytes()
-    # Verify bfloat16 tensor fast path does not drop audio
+    enc_i16 = encode_duplex_audio(int16_arr, 24000, "pcm", 1.0)
+    assert enc_i16 is not None
+    assert base64.b64decode(enc_i16) == int16_arr.astype("<i2").tobytes()
+
     bf16_tensor = torch.tensor([0.0, 0.5, -0.5], dtype=torch.bfloat16)
-    enc_bf16 = encode_duplex_audio(bf16_tensor, 24000, "pcm16", 1.0)
-    assert enc_bf16 is not None and len(base64.b64decode(enc_bf16)) == 6
+    enc_bf16 = encode_duplex_audio(bf16_tensor, 24000, "pcm", 1.0)
+    assert enc_bf16 is not None
+    assert base64.b64decode(enc_bf16) == _float32_to_pcm16_bytes(bf16_tensor.float().numpy())
 
 
+@pytest.mark.cpu
+def test_duplex_json_utils_and_typeerror_fallback() -> None:
+    payload = {"type": "response.audio.delta", "delta": "AAAA", "seq": 42}
+    text = json_dumps_text(payload)
+    assert json_loads(text) == payload
+    assert json_byte_len(payload) == len(text.encode("utf-8"))
+
+    # Non-str dict keys cause orjson.dumps to raise TypeError and must fall back cleanly to stdlib json.
+    non_str_key_payload: dict[object, object] = {1: "a", "b": 2}
+    fallback_text = json_dumps_text(non_str_key_payload)
+    assert json_loads(fallback_text) == {"1": "a", "b": 2}
+    assert json_byte_len(non_str_key_payload) == len(fallback_text.encode("utf-8"))
+
+    with pytest.raises(ValueError):
+        json_loads("{bad json")
+
+
+@pytest.mark.cpu
+def test_haru_check_supported_async_scheduling_gate(monkeypatch) -> None:
+    class _ParallelCfg:
+        pipeline_parallel_size = 1
+        data_parallel_size = 1
+        enable_expert_parallel = False
+
+    class _CacheCfg:
+        enable_prefix_caching = False
+
+    class _SchedCfg:
+        async_scheduling = True
+
+    class _ModelCfg:
+        dtype = torch.bfloat16
+
+    class _VllmCfg:
+        parallel_config = _ParallelCfg()
+        cache_config = _CacheCfg()
+        scheduler_config = _SchedCfg()
+        model_config = _ModelCfg()
+        speculative_config = None
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(codec_triton, "is_available", lambda: True)
+    _check_supported(_VllmCfg())  # type: ignore[arg-type]
+
+    monkeypatch.setattr(codec_triton, "is_available", lambda: False)
+    with pytest.raises(ValueError, match="async_scheduling"):
+        _check_supported(_VllmCfg())  # type: ignore[arg-type]
+
+
+@pytest.mark.cpu
+def test_haru_streaming_audio_snapshot_discarded_frame_raises() -> None:
+    sr = torch.tensor(24000, dtype=torch.int64)
+    audio = torch.zeros((1, 4), dtype=torch.int16)
+
+    ok_snap = HaruStreamingAudioSnapshot(
+        audio=audio, active_rows=[0], num_reqs=2, sample_rate=sr, has_discarded=torch.tensor(False)
+    )
+    out = ok_snap.get_output()
+    assert out[0] is not None and out[1] is None
+
+    bad_snap = HaruStreamingAudioSnapshot(
+        audio=audio, active_rows=[0], num_reqs=2, sample_rate=sr, has_discarded=torch.tensor(True)
+    )
+    with pytest.raises(RuntimeError, match="discarded a sampled Haru frame"):
+        bad_snap.get_output()
+
+
+@pytest.mark.cpu
+def test_haru_runtime_preprocess_batch_rows_atomic_rollback(monkeypatch) -> None:
+    monkeypatch.setattr(runtime_module, "load_tokenizer", lambda _path: _Tok())
+    model = _TinyHaru()
+    rt = HaruRuntime(model, model_path="unused", max_slots=4)
+    plen = prompt_length(_Tok(), "be brief", 0, False, TINY_SPEC.frame_samples)
+
+    # Row 0 is a valid new conversation; row 1 fails (non-zero computed for missing conversation).
+    embeds = torch.zeros((plen + 1, TINY_SPEC.hidden_size))
+    ids = torch.zeros((plen + 1,), dtype=torch.long)
+    free_before = len(rt._free_slots)
+    with pytest.raises(RuntimeError, match="lost its state"):
+        rt.preprocess_batch_rows(
+            req_ids=["r0", "r_bad"],
+            starts=[0, plen],
+            spans=[plen, 1],
+            computed_list=[0, 5],
+            prompt_lens=[plen, plen],
+            infos=[_make_duplex_info(TINY_SPEC.frame_samples, first=True), _make_duplex_info(TINY_SPEC.frame_samples)],
+            input_ids=ids,
+            embeds=embeds,
+        )
+    assert rt._conversations == {}
+    assert len(rt._free_slots) == free_before
+
+
+@pytest.mark.cpu
+def test_haru_model_state_remove_request_releases_slot(monkeypatch) -> None:
+    monkeypatch.setattr(runtime_module, "load_tokenizer", lambda _path: _Tok())
+    model = _TinyHaru()
+    rt = HaruRuntime(model, model_path="unused", max_slots=4)
+    model.runtime = rt
+
+    plen = prompt_length(_Tok(), "be brief", 0, False, TINY_SPEC.frame_samples)
+    rt.add_row(
+        torch.zeros(plen, dtype=torch.long),
+        None,
+        {
+            "request_id": "req-1",
+            "_omni_num_computed_tokens": 0,
+            "_omni_prompt_len": plen,
+            **_make_duplex_info(TINY_SPEC.frame_samples, first=True),
+        },
+    )
+    assert "req-1" in rt._conversations
+
+    class _FakeIntermediateBuf:
+        def __init__(self) -> None:
+            self.buffers: list[dict[str, Any]] = [{"req_id": "req-1"}]
+            self.req_id_to_index = {"req-1": 0}
+
+        def remove_request(self, idx: int) -> None:
+            self.buffers[idx] = {}
+            self.req_id_to_index.clear()
+
+    class _FakeMtp:
+        def release_request(self, req_id: str, req_index: int) -> None:
+            del req_id, req_index
+
+    state = object.__new__(HaruModelState)
+    state.model = model
+    state.intermediate_buffer = _FakeIntermediateBuf()  # type: ignore[assignment]
+    state._mtp_state = _FakeMtp()  # type: ignore[assignment]
+    state.remove_request(0)
+    assert "req-1" not in rt._conversations
+
+
+@pytest.mark.cpu
+def test_omni_model_runner_decode_graph_eligible_preserves_max_query_len() -> None:
+    class _FakeBatchReqState:
+        def __init__(self, has_prefill: bool, decode_graph_eligible: bool) -> None:
+            self.num_tokens = 4
+            self.has_prefill = has_prefill
+            self.decode_graph_eligible = decode_graph_eligible
+
+    runner = object.__new__(OmniGPUModelRunner)
+    runner.pcp_manager = None
+
+    _, mql_prefill = runner._adjust_dispatch_token_count(_FakeBatchReqState(True, False), 4, 1)
+    assert mql_prefill is None
+
+    _, mql_eligible = runner._adjust_dispatch_token_count(_FakeBatchReqState(True, True), 4, 1)
+    assert mql_eligible == 1
+
+
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_gpu_dry_pool_matches_cpu_reference() -> None:
     from vllm_omni.model_executor.models.haru.dry_triton import GpuDryPool
@@ -198,7 +438,6 @@ def test_gpu_dry_pool_matches_cpu_reference() -> None:
     rng = np.random.default_rng(123)
     vocab = 512
     for step in range(40):
-        # Strided [4, 2] sampled_token_ids (mirrors vLLM SamplerOutput)
         toks = rng.integers(0, vocab, size=(4, 2), dtype=np.int64)
         toks_gpu = torch.from_numpy(toks).to(device)
         slots = torch.arange(4, device=device, dtype=torch.int64)
@@ -216,6 +455,145 @@ def test_gpu_dry_pool_matches_cpu_reference() -> None:
         assert torch.allclose(logits_gpu, logits_cpu, atol=1e-4), f"DRY mismatch at step {step}"
 
 
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@pytest.mark.skipif(not (torch.cuda.is_available() and codec_triton.is_available()), reason="CUDA + Triton required")
+def test_triton_codec_pool_matches_codec_stream_and_isolates_slots() -> None:
+    from vllm_omni.model_executor.models.haru.codec_triton.stream import TritonCodecPool
+
+    cfg = HaruCodecConfig(
+        latent_dim=64, base_channels=32, ratios=(4, 4), encoder_depths=(1, 1, 1), decoder_depths=(1, 1, 1)
+    )
+    torch.manual_seed(0)
+    codec = VibeVoiceCodec(cfg)
+    with torch.no_grad():
+        for name, param in codec.named_parameters():
+            if param.dim() > 1:
+                param.normal_(0.0, 0.1)
+            elif name.endswith("bias"):
+                param.zero_()
+    codec = codec.to(device="cuda", dtype=torch.bfloat16).eval()
+
+    pool = TritonCodecPool(codec, max_slots=4, buckets=(1, 2, 4))
+    pool.warmup()
+    # Slab size equals max_slots (padding uses slot=-1 without doubling slab memory).
+    assert pool._enc_slab.shape[0] == 4
+    assert pool._dec_slab.shape[0] == 4
+
+    # Empty batch returns cleanly without launching a graph.
+    empty_enc = pool.encode_batch(
+        torch.empty((0, cfg.frame_samples), device="cuda", dtype=torch.bfloat16),
+        torch.empty((0,), device="cuda", dtype=torch.long),
+    )
+    empty_dec = pool.decode_batch(
+        torch.empty((0, 1, cfg.latent_dim), device="cuda", dtype=torch.bfloat16),
+        torch.empty((0,), device="cuda", dtype=torch.long),
+    )
+    assert empty_enc.shape == (0, 1, cfg.latent_dim)
+    assert empty_dec.shape == (0, cfg.frame_samples)
+
+    # Compare 3 active slots inside padded bucket=4 against reference PyTorch CodecStream.
+    ref_streams = [CodecStream(codec, batch=1) for _ in range(3)]
+    slots = torch.tensor([0, 2, 3], device="cuda", dtype=torch.long)
+    prev_out: torch.Tensor | None = None
+    prev_out_copy: torch.Tensor | None = None
+    for step in range(6):
+        torch.manual_seed(100 + step)
+        audio = torch.randn((3, cfg.frame_samples), device="cuda", dtype=torch.bfloat16) * 0.2
+        means_pool = pool.encode_batch(audio, slots)
+        means_ref = torch.cat([ref_streams[i].encode(audio[i : i + 1]) for i in range(3)], dim=0)
+        assert _snr_db(means_ref, means_pool) > 30.0
+
+        wav_pool = pool.decode_batch(means_pool, slots)
+        wav_ref = torch.cat([ref_streams[i].decode(means_ref[i : i + 1]) for i in range(3)], dim=0)
+        assert _snr_db(wav_ref, wav_pool) > 30.0
+
+        # Verify previous replay's output tensor was cloned and not overwritten by the new replay.
+        if prev_out is not None and prev_out_copy is not None:
+            assert torch.equal(prev_out, prev_out_copy)
+        prev_out = wav_pool
+        prev_out_copy = wav_pool.clone()
+
+
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@pytest.mark.skipif(not (torch.cuda.is_available() and codec_triton.is_available()), reason="CUDA + Triton required")
+def test_haru_runtime_gpu_fast_path_ring_wraparound_and_slot_reuse(monkeypatch) -> None:
+    monkeypatch.setattr(runtime_module, "load_tokenizer", lambda _path: _Tok())
+    codec_cfg = HaruCodecConfig(
+        latent_dim=64, base_channels=32, ratios=(4, 4), encoder_depths=(1, 1, 1), decoder_depths=(1, 1, 1)
+    )
+    spec = HaruSpec(
+        sample_rate=64,
+        frame_samples=codec_cfg.frame_samples,
+        latent_dim=64,
+        pad_token_id=PAD,
+        eop_token_id=6,
+        dtype="bfloat16",
+        lm={"hidden_size": 32, "eos_token_id": EOS},
+        codec=codec_cfg,
+        head=HaruHeadConfig(hidden_size=32, latent_dim=64, num_layers=1, ffn_ratio=1.0),
+    )
+    torch.manual_seed(0)
+    codec = VibeVoiceCodec(codec_cfg)
+    with torch.no_grad():
+        for name, param in codec.named_parameters():
+            if param.dim() > 1:
+                param.normal_(0.0, 0.1)
+            elif name.endswith("bias"):
+                param.zero_()
+    model = _TinyHaru(spec=spec, codec=codec, vocab=32).to(device="cuda", dtype=torch.bfloat16).eval()
+    rt = HaruRuntime(model, model_path="unused", max_slots=4)
+    rt._init_gpu_pools()
+    assert rt.use_gpu_fast_path is True
+
+    plen = prompt_length(_Tok(), "be brief", 0, False, spec.frame_samples)
+    # Run 36 steps (> 8-slot audio ring AND > 32-slot meta ring) without corruption.
+    embeds = torch.empty((plen, spec.hidden_size), device="cuda", dtype=torch.bfloat16)
+    rt.preprocess_batch_rows(
+        req_ids=["s1"],
+        starts=[0],
+        spans=[plen],
+        computed_list=[0],
+        prompt_lens=[plen],
+        infos=[_make_duplex_info(spec.frame_samples, first=True)],
+        input_ids=torch.zeros((plen,), device="cuda", dtype=torch.long),
+        embeds=embeds,
+    )
+    hidden = torch.randn((1, spec.hidden_size), device="cuda", dtype=torch.bfloat16)
+    rt.adjust_logits(hidden, torch.randn((1, 32), device="cuda", dtype=torch.float32))
+    audio_gpu, active_rows, has_discarded = rt.finish_step_gpu(
+        ["s1"], torch.tensor([[11]], device="cuda", dtype=torch.int64), torch.tensor([1], device="cuda")
+    )
+    assert audio_gpu is not None and audio_gpu.shape == (1, spec.frame_samples)
+    assert active_rows == [0]
+    assert has_discarded is not None and not bool(has_discarded.item())
+
+    for step in range(36):
+        live_embeds = torch.empty((1, spec.hidden_size), device="cuda", dtype=torch.bfloat16)
+        rt.preprocess_batch_rows(
+            req_ids=["s1"],
+            starts=[0],
+            spans=[1],
+            computed_list=[plen + step],
+            prompt_lens=[plen + step + 1],
+            infos=[_make_duplex_info(spec.frame_samples)],
+            input_ids=torch.zeros((1,), device="cuda", dtype=torch.long),
+            embeds=live_embeds,
+        )
+        rt.adjust_logits(hidden, torch.randn((1, 32), device="cuda", dtype=torch.float32))
+        tok = torch.tensor([[12]], device="cuda", dtype=torch.int64)
+        num_s = torch.tensor([0 if step == 35 else 1], device="cuda")
+        _, _, discarded = rt.finish_step_gpu(["s1"], tok, num_s)
+        assert discarded is not None
+        assert bool(discarded.item()) is (step == 35)
+
+    # Release slot and verify _last_tokens / _last_latents are zeroed (no cross-session leakage).
+    slot_id = rt._conversations["s1"].slot_id
+    rt.release({"s1"})
+    assert rt._last_tokens is not None and int(rt._last_tokens[slot_id].item()) == 0
+    assert rt._last_latents is not None and float(rt._last_latents[slot_id].abs().max().item()) == 0.0
+
+
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_gdn_pdl_chain_matches_reference() -> None:
     from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_update
@@ -225,6 +603,7 @@ def test_gdn_pdl_chain_matches_reference() -> None:
     from vllm.triton_utils import triton
 
     from vllm_omni.model_executor.models.haru.gdn_pdl import (
+        _VLLM_PAD_SLOT_ID,
         _causal_conv1d_update_pdl_kernel,
         _fused_recurrent_gdn_pdl_kernel,
         fused_gdn_gated_rms_norm_pdl,
@@ -233,6 +612,24 @@ def test_gdn_pdl_chain_matches_reference() -> None:
 
     if not is_pdl_supported():
         pytest.skip("SM90+ PDL not supported on this GPU")
+
+    # Verify fallback delegation works without importing private non-upstream modules.
+    called: list[bool] = []
+
+    def _dummy_fallback(**kw: Any) -> torch.Tensor:
+        called.append(True)
+        return kw["out"]
+
+    dummy = torch.zeros((1, 16), device="cuda", dtype=torch.bfloat16)
+    fused_gdn_gated_rms_norm_pdl(
+        x=dummy,
+        z=dummy,
+        weight=torch.ones(16, device="cuda", dtype=torch.bfloat16),
+        out=dummy,
+        scale=torch.ones(1, device="cuda", dtype=torch.float32),
+        _fallback=_dummy_fallback,
+    )
+    assert called == [True]
 
     h_k, h_v, k_dim, v_dim = 4, 16, 128, 128
     qkv_dim = 2 * h_k * k_dim + h_v * v_dim
@@ -249,7 +646,11 @@ def test_gdn_pdl_chain_matches_reference() -> None:
         conv_b = torch.randn(qkv_dim, device="cuda", dtype=torch.bfloat16) * 0.1
         cs_ref = torch.randn(32, qkv_dim, 3, device="cuda", dtype=torch.bfloat16) * 0.1
         cs_pdl = cs_ref.clone()
-        cs_idx = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
+        # Test active slots starting right after _VLLM_PAD_SLOT_ID (0 on older vLLM, 1 on vLLM 0.34+ null_block_id=0).
+        first_slot = 1 if _VLLM_PAD_SLOT_ID == 0 else 0
+        cs_idx = torch.arange(first_slot, first_slot + batch, device="cuda", dtype=torch.int32)
+        if batch > 1:
+            cs_idx[-1] = _VLLM_PAD_SLOT_ID
         a = torch.randn(batch, h_v, device="cuda", dtype=torch.bfloat16) * 0.1
         b_t = torch.randn(batch, h_v, device="cuda", dtype=torch.bfloat16) * 0.1
         a_log = torch.randn(h_v, device="cuda", dtype=torch.float32) * 0.1
@@ -258,20 +659,26 @@ def test_gdn_pdl_chain_matches_reference() -> None:
         ssm_pdl = ssm_ref.clone()
         norm_w = torch.randn(v_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
 
-        out_rec_ref = torch.empty(batch, 1, h_v, v_dim, device="cuda", dtype=torch.bfloat16)
+        out_rec_ref = torch.zeros(batch, 1, h_v, v_dim, device="cuda", dtype=torch.bfloat16)
         qkv_conv_ref = causal_conv1d_update(x_ref, cs_ref, conv_w, conv_b, activation="silu", conv_state_indices=cs_idx)
         fused_recurrent_gated_delta_rule_packed_decode(
             qkv_conv_ref, a, b_t, a_log, dt_bias, scale, ssm_ref, out_rec_ref, cs_idx, use_qk_l2norm_in_kernel=True
         )
-        # Reference gated RMSNorm
         x_f = out_rec_ref.view(batch, h_v, v_dim).float()
         z_f = z_view.view(batch, h_v, v_dim).float()
         out_ref = (
-            x_f * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * norm_w.float() * torch.nn.functional.silu(z_f)
-        ).to(torch.bfloat16).view(batch, z_dim)
+            (
+                x_f
+                * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+                * norm_w.float()
+                * torch.nn.functional.silu(z_f)
+            )
+            .to(torch.bfloat16)
+            .view(batch, z_dim)
+        )
 
         qkv_conv_pdl = torch.empty_like(x_pdl)
-        out_rec_pdl = torch.empty(batch, 1, h_v, v_dim, device="cuda", dtype=torch.bfloat16)
+        out_rec_pdl = torch.zeros(batch, 1, h_v, v_dim, device="cuda", dtype=torch.bfloat16)
         out_pdl = torch.empty(batch, z_dim, device="cuda", dtype=torch.bfloat16)
         early = batch <= 4
         _causal_conv1d_update_pdl_kernel[(batch, triton.cdiv(qkv_dim, 256))](
@@ -292,6 +699,7 @@ def test_gdn_pdl_chain_matches_reference() -> None:
             stride_w_w=conv_w.stride(1),
             HAS_BIAS=True,
             BLOCK_N=256,
+            PAD_SLOT_ID=_VLLM_PAD_SLOT_ID,
             USE_PDL=True,
             EARLY_SIGNAL=early,
             num_warps=4,
@@ -322,6 +730,7 @@ def test_gdn_pdl_chain_matches_reference() -> None:
             BV=32,
             SOFTPLUS_THRESHOLD=20.0,
             USE_QK_L2NORM_IN_KERNEL=True,
+            PAD_SLOT_ID=_VLLM_PAD_SLOT_ID,
             PDL_MODE=2 if early else 1,
             num_warps=4,
             launch_pdl=True,
@@ -337,7 +746,14 @@ def test_gdn_pdl_chain_matches_reference() -> None:
             norm_before_gate=True,
             activation="silu",
         )
-        torch.cuda.synchronize()
-        assert torch.allclose(cs_pdl[1 : batch + 1], cs_ref[1 : batch + 1], atol=1e-3)
-        assert torch.allclose(ssm_pdl[1 : batch + 1], ssm_ref[1 : batch + 1], atol=2e-3)
-        assert torch.allclose(out_pdl, out_ref, atol=1e-2)
+        torch.accelerator.synchronize()
+        active_n = batch - 1 if batch > 1 else batch
+        assert torch.allclose(
+            cs_pdl[first_slot : first_slot + active_n], cs_ref[first_slot : first_slot + active_n], atol=1e-3
+        )
+        assert torch.allclose(
+            ssm_pdl[first_slot : first_slot + active_n], ssm_ref[first_slot : first_slot + active_n], atol=2e-3
+        )
+        assert torch.allclose(out_pdl[:active_n], out_ref[:active_n], atol=1e-2)
+        if batch > 1:
+            assert torch.equal(out_rec_pdl[-1], torch.zeros_like(out_rec_pdl[-1]))

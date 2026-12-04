@@ -104,7 +104,9 @@ def build_prompt(
         model_latents[n_card : n_card + n_ref] = ref_latents
     if n_grid:
         if quietest_idx is not None:
-            room_tone = ref_latents[quietest_idx] if quietest_idx >= 0 and ref_latents is not None else silence_latent(codec)
+            room_tone = (
+                ref_latents[quietest_idx] if quietest_idx >= 0 and ref_latents is not None else silence_latent(codec)
+            )
         else:
             room_tone = _room_tone(codec, reference, ref_latents)
         model_latents[n - n_grid :] = room_tone

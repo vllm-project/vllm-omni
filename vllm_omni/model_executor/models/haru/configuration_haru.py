@@ -17,8 +17,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
-from transformers import PretrainedConfig, Qwen3_5MoeTextConfig, Qwen3_5TextConfig
-
+from transformers import AutoConfig, PretrainedConfig, Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 
 _BACKBONES: dict[str, type[PretrainedConfig]] = {
     "qwen3_5_text": Qwen3_5TextConfig,
@@ -109,7 +108,7 @@ class HaruSpec:
     lm: dict[str, Any] = field(default_factory=dict)
     codec: HaruCodecConfig = field(default_factory=HaruCodecConfig)
     head: HaruHeadConfig = field(default_factory=HaruHeadConfig)
-    router_bias: dict[str, Any] | None = None
+    router_bias: bool | dict[str, Any] | None = None
 
     @property
     def frame_rate(self) -> float:
@@ -150,7 +149,7 @@ class HaruConfig(PretrainedConfig):
     """Hugging Face config of a Haru checkpoint (``model_type="haru"``)."""
 
     model_type = "haru"
-    sub_configs = {"text_config": Qwen3_5TextConfig}
+    sub_configs = {"text_config": AutoConfig}
 
     def __init__(self, lm: dict[str, Any] | None = None, text_config=None, **kwargs):
         if isinstance(text_config, PretrainedConfig):
