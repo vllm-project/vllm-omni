@@ -310,30 +310,33 @@ class TestMooncakePackedPayloadSmoke:
 
 
 @pytest.mark.cpu
-def test_put_non_raw_payload_copies_reusable_encode_buffer():
+def test_put_non_raw_payload_copies_reusable_encode_buffer(monkeypatch):
     connector = object.__new__(MooncakeTransferEngineConnector)
     connector._closed = False
     connector.can_put = True
     connector._put_lock = threading.Lock()
-    connector._encode_buffer = threading.local()
+    connector._encode_buffer = bytearray()
     connector._serde = OmniSerde()
     connector.allocator = BufferAllocator(total_size=4096, alignment=64)
     connector.pool = torch.zeros(4096, dtype=torch.uint8)
     connector.base_ptr = connector.pool.data_ptr()
     connector._local_buffers = {}
     connector._local_buffers_lock = threading.Lock()
+    connector._in_flight_buffers = set()
     connector._metrics = {"puts": 0, "bytes_transferred": 0, "errors": 0}
     connector.host = "127.0.0.1"
     connector.zmq_port = 1
 
     payload = {"text": "hello" * 100}
-    ok, size, metadata = connector._put_impl("key-1", payload)
+    ok, size, metadata = connector.put("0", "1", "key-1", payload)
     assert ok
     assert size > 0
     assert metadata is not None
     assert metadata["is_fast_path"] is False
 
-    src_addrs, lengths, holder, _should_release, _is_fast_path, _created = connector._local_buffers["key-1"]
+    src_addrs, lengths, holder, _should_release, _is_fast_path, _created = connector._local_buffers[
+        connector._make_key("key-1", "0", "1")
+    ]
     assert src_addrs[0] == connector.base_ptr
     assert lengths[0] == size
     assert isinstance(holder, ManagedBuffer)
@@ -341,8 +344,40 @@ def test_put_non_raw_payload_copies_reusable_encode_buffer():
     copied = bytes(holder.tensor.cpu().numpy())
     assert OmniSerde().deserialize(copied) == payload
 
-    ok, _size, _metadata = connector._put_impl("key-2", {"text": "world" * 200})
+    ok, _size, _metadata = connector.put("0", "1", "key-2", {"text": "world" * 200})
     assert ok
     copied_after = bytes(holder.tensor.cpu().numpy())
     assert OmniSerde().deserialize(copied_after) == payload
-    connector._closed = True
+    connector.cleanup("key-1", "0", "1")
+    connector.cleanup("key-2", "0", "1")
+
+    for index, value in enumerate((bytearray(b"raw"), memoryview(b"raw"), bytearray(), memoryview(b""))):
+        key = f"buffer-{index}"
+        ok, size, metadata = connector.put("0", "1", key, value)
+        assert ok
+        assert metadata is not None
+        assert metadata["is_fast_path"] is False
+        holder = connector._local_buffers[connector._make_key(key, "0", "1")][2]
+        wire = holder.to_bytes()
+        assert size == len(wire)
+        assert wire == OmniSerde().serialize(value)
+        assert OmniSerde().deserialize(wire) == bytes(value)
+        connector.cleanup(key, "0", "1")
+
+    connector._stop_event = threading.Event()
+    connector._listener_thread = None
+    connector._sender_executor = None
+    connector._req_local = threading.local()
+    assert connector._encode_buffer
+    make_key = connector._make_key
+
+    def close_before_put_lock(*args):
+        key = make_key(*args)
+        connector.close()
+        return key
+
+    monkeypatch.setattr(connector, "_make_key", close_before_put_lock)
+    with pytest.raises(RuntimeError, match="closed"):
+        connector.put("0", "1", "interrupted-by-close", payload)
+    connector.close()
+    assert not connector._encode_buffer
