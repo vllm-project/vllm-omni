@@ -249,6 +249,11 @@ _DIFFUSION_MODELS = {
         "pipeline",
         "MingImageDiffusionPipeline",
     ),
+    "Motubrain2Pipeline": (
+        "motubrain2",
+        "pipeline_motubrain2",
+        "Motubrain2Pipeline",
+    ),
     "SanaWmPipeline": (
         "sana_wm",
         "pipeline_sana_wm",
@@ -297,6 +302,16 @@ _DIFFUSION_MODELS = {
         "video_depth_anything",
         "pipeline_video_depth_anything",
         "VideoDepthAnythingPipeline",
+    ),
+    "DepthAnything3Pipeline": (
+        "depth_anything_3",
+        "pipeline_depth_anything_3",
+        "DepthAnything3Pipeline",
+    ),
+    "Sam3DBodyPipeline": (
+        "sam3d_body",
+        "pipeline_sam3d_body",
+        "Sam3DBodyPipeline",
     ),
     "LongCatImageEditPipeline": (
         "longcat_image",
@@ -552,6 +567,8 @@ def supports_mixfusion(od_config: OmniDiffusionConfig) -> bool:
 
 
 _NO_CACHE_ACCELERATION = {
+    # Motubrain owns checkpoint-specific cache decisions inside its native denoising loop.
+    "Motubrain2Pipeline",
     # Praxis-1 jointly denoises video and actions in its own Euler window loop.
     "Praxis1Pipeline",
     # Pipelines that do not support cache acceleration (cache_dit / tea_cache).
@@ -658,6 +675,11 @@ def initialize_model(
             model.vae.use_slicing = od_config.vae_use_slicing
         if hasattr(model, "vae") and hasattr(model.vae, "use_tiling"):
             model.vae.use_tiling = od_config.vae_use_tiling
+
+        from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
+
+        if isinstance(getattr(model, "vae", None), DistributedAutoencoderKLWan):
+            model.vae.spatial_temporal_chunk_size = od_config.vae_spatial_temporal_chunk_size
 
         if is_distributed_vae:
             model.vae.set_parallel_size(vae_pp_size, mode=vae_mode)
