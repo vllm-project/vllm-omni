@@ -28,17 +28,13 @@ platforms:
         devices: "1"
         max_num_seqs: 16
         max_model_len: 40960
-        kv_cache_memory_bytes: 17179869184  # 16 GiB
+        kv_cache_memory_bytes: 15032385536  # 14 GiB
         hf_overrides:
           rope_parameters:
             rope_type: yarn
             rope_theta: 1000000.0
             factor: 4.0
             original_max_position_embeddings: 10240
-        engine_extras:
-          additional_config:
-            per_request_rope: true
-            vision_resampler_max_frames: 16
       - stage_id: 1
         devices: "1,0"
         num_replicas: 2

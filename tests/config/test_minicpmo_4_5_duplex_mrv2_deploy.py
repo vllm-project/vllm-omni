@@ -3,6 +3,7 @@
 """Resolve the MiniCPM-o default duplex deployment's CUDA and non-CUDA runners."""
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,6 +19,11 @@ from vllm_omni.config.stage_config import (
 from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
 from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config, get_stage_connector_spec
 from vllm_omni.engine.startup_warmup import configure_startup_warmup
+from vllm_omni.model_executor.models.minicpmo_4_5.config import (
+    MINICPMO_NATIVE_ROPE_CONTEXT,
+    MINICPMO_NPU_AR_WORKER,
+    resolve_vision_resampler_max_frames,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
 from vllm_omni.platforms import current_omni_platform
 
@@ -88,11 +94,12 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "npu", "minicpmo_4_5_2gpu.yaml")
     thinker, talker, vocoder = stages
     assert thinker.yaml_engine_args["max_model_len"] == 40960
+    assert thinker.yaml_engine_args["kv_cache_memory_bytes"] == 14 * 2**30
     thinker_options = thinker.yaml_engine_args["additional_config"]
     assert thinker_options["encoder_enable_npu_graph"] is True
     assert thinker_options["encoder_max_npu_graphs"] == 4
-    assert thinker_options["per_request_rope"] is True
-    assert thinker_options["vision_resampler_max_frames"] == 16
+    assert thinker.yaml_engine_args["hf_overrides"]["rope_parameters"]["rope_type"] == "yarn"
+    assert {"per_request_rope", "vision_resampler_max_frames"}.isdisjoint(thinker_options)
     assert thinker.yaml_engine_args["interleave_mm_strings"] is True
     assert thinker.yaml_engine_args["media_io_kwargs"]["video"] == {"fps": 1, "num_frames": 128}
     assert talker.yaml_runtime["num_replicas"] == 2
@@ -122,6 +129,55 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     vocoder_options = vocoder.yaml_engine_args["additional_config"]
     assert vocoder_options["replica_routing_policy"] == "adaptive_secondary"
     assert {key: vocoder_options[key] for key in coalescing} == coalescing
+
+
+@pytest.mark.parametrize(
+    "rope, cache, worker, shared, options, expected",
+    [
+        ("yarn", False, MINICPMO_NPU_AR_WORKER, True, {}, True),
+        ("default", False, MINICPMO_NPU_AR_WORKER, True, {}, False),
+        ("yarn", True, MINICPMO_NPU_AR_WORKER, True, {}, False),
+        ("yarn", False, "custom_worker", True, {}, False),
+        ("yarn", False, MINICPMO_NPU_AR_WORKER, False, {}, False),
+        ("yarn", False, MINICPMO_NPU_AR_WORKER, True, {"per_request_rope": False}, False),
+    ],
+)
+def test_request_rope_automatic_selection(rope, cache, worker, shared, options, expected) -> None:
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
+        MiniCPMO45OmniLLMForConditionalGeneration,
+    )
+
+    model = MiniCPMO45OmniLLMForConditionalGeneration.__new__(MiniCPMO45OmniLLMForConditionalGeneration)
+    rotary = object()
+    layers = [
+        SimpleNamespace(self_attn=SimpleNamespace(rotary_emb=rotary)),
+        SimpleNamespace(self_attn=SimpleNamespace(rotary_emb=rotary if shared else object())),
+    ]
+    model.llm = SimpleNamespace(
+        model=SimpleNamespace(layers=layers),
+        config=SimpleNamespace(
+            rope_parameters={"rope_type": rope, "original_max_position_embeddings": MINICPMO_NATIVE_ROPE_CONTEXT}
+        ),
+    )
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=cache),
+        parallel_config=SimpleNamespace(worker_cls=worker),
+    )
+    assert model._use_request_rope(config, options) is expected
+
+
+@pytest.mark.parametrize(
+    "is_npu, vision_batch_size, options, expected",
+    [
+        (True, 16, {}, 16),
+        (True, 8, {}, 0),
+        (False, 16, {}, 0),
+        (True, 16, {"vision_resampler_max_frames": 0}, 0),
+        (True, 8, {"minicpmo_resampler_max_frames": 8}, 8),
+    ],
+)
+def test_vision_resampler_automatic_limit(is_npu, vision_batch_size, options, expected) -> None:
+    assert resolve_vision_resampler_max_frames(options, vision_batch_size, is_npu=is_npu) == expected
 
 
 def test_single_card_code2wav_allows_async_scheduling_override(monkeypatch) -> None:

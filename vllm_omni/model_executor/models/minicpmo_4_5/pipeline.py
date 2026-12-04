@@ -18,9 +18,9 @@ from vllm_omni.config.stage_config import (
     StageExecutionType,
     StagePipelineConfig,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.config import MINICPMO_NPU_AR_WORKER
 
 _PROC = "vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni"
-_NPU_AR_WORKER = "vllm_omni.platforms.npu.models.minicpmo_worker.MiniCPMONPUARWorker"
 _PREFILL_WARMUP = "vllm_omni.model_executor.models.minicpmo_4_5.prefill_startup.MiniCPMOPrefillWarmup"
 _DEPLOY_CONFIG_KEY_ALIASES = {
     "minicpmo_prefill_precapture": "prefill_graph_warmup",
@@ -83,7 +83,7 @@ MINICPMO_4_5_PIPELINE = PipelineConfig(
         StagePipelineConfig(
             stage_id=0,
             model_stage="llm",
-            worker_cls_by_platform={"npu": _NPU_AR_WORKER},
+            worker_cls_by_platform={"npu": MINICPMO_NPU_AR_WORKER},
             execution_type=StageExecutionType.LLM_AR,
             input_sources=(),
             final_output=True,
@@ -105,7 +105,7 @@ MINICPMO_4_5_PIPELINE = PipelineConfig(
         StagePipelineConfig(
             stage_id=1,
             model_stage="tts",
-            worker_cls_by_platform={"npu": _NPU_AR_WORKER},
+            worker_cls_by_platform={"npu": MINICPMO_NPU_AR_WORKER},
             execution_type=StageExecutionType.LLM_AR,
             input_sources=(0,),
             hf_config_name="tts_config",
@@ -156,7 +156,7 @@ MINICPMO_4_5_THINKER_ONLY_PIPELINE = PipelineConfig(
         StagePipelineConfig(
             stage_id=0,
             model_stage="llm",
-            worker_cls_by_platform={"npu": _NPU_AR_WORKER},
+            worker_cls_by_platform={"npu": MINICPMO_NPU_AR_WORKER},
             execution_type=StageExecutionType.LLM_AR,
             input_sources=(),
             final_output=True,

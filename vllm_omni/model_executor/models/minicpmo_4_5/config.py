@@ -17,6 +17,14 @@ THINKER_STARTUP_PREFIX = "minicpmo-thinker-startup-"
 TALKER_STARTUP_PREFIX = "minicpmo-talker-startup-"
 THINKER_STARTUP_LENGTHS = range(128, 161)
 TALKER_STARTUP_LENGTHS = range(7, 24)
+MINICPMO_NPU_AR_WORKER = "vllm_omni.platforms.npu.models.minicpmo_worker.MiniCPMONPUARWorker"
+MINICPMO_NATIVE_ROPE_CONTEXT = 10240
+DEFAULT_VISION_BATCH_SIZE = 16
+
+
+def resolve_vision_resampler_max_frames(extra: Mapping[str, Any], vision_batch_size: int, *, is_npu: bool) -> int:
+    default = vision_batch_size if is_npu and vision_batch_size == DEFAULT_VISION_BATCH_SIZE else 0
+    return int(extra.get("vision_resampler_max_frames", extra.get("minicpmo_resampler_max_frames", default)))
 
 
 def stage_connector_extra(vllm_config: object) -> dict[str, Any]:

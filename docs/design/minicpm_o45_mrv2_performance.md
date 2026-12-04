@@ -56,6 +56,15 @@ The Thinker sweep reserves one token for output within the resolved context
 limit. The Thinker admits the default native RoPE and requests that use the
 native table in the per-request YaRN profile. Eager stages and shapes that
 fail qualification use the reference path.
+The Ascend MiniCPM-o MRv2 Thinker automatically selects per-request RoPE
+for compatible YaRN configurations with a 10,240-token native context and
+prefix caching disabled. Set `per_request_rope: false` in the Thinker's
+`additional_config` to use only the configured YaRN table.
+The padded vision path on Ascend resamples in batches of 16 by default when
+the vision encoder uses its default batch size. With a custom vision batch
+size, resampling remains unbounded by default. Set
+`vision_resampler_max_frames` to override the limit or set it to `0` to
+resample the entire padded batch together.
 Thinker batches with both decode rows and a prefill exceeding the batch token
 budget use eager execution. Set `eager_for_mixed_long_prefill: false` in the
 Thinker's `additional_config` to disable this fallback.
@@ -63,6 +72,8 @@ Thinker's `additional_config` to disable this fallback.
 The [two-card Ascend deployment recipe](gh-file:recipes/OpenBMB/MiniCPM-o-4_5-Ascend.md)
 inherits these settings and defines a 40,960-token Thinker, a 4,096-token
 Talker, two Talker and two Code2Wav replicas, and five-step CFM.
+Its fixed 14 GiB Thinker KV budget leaves room for eager long-prefill
+activations on the NPU that also hosts a Talker and a Code2Wav replica.
 Local Talker replicas use the stage pool's default round-robin routing.
 
 ## Turn prefix-cache memory

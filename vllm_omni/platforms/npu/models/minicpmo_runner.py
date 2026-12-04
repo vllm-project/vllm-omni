@@ -12,6 +12,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import async_tensor_h2d
 
+from vllm_omni.model_executor.models.minicpmo_4_5.config import MINICPMO_NATIVE_ROPE_CONTEXT
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import (
     MINICPMO_TALKER_FRAMES_MAX,
     talker_kstep_frames,
@@ -117,7 +118,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
                     and params is not None
                     and params.max_tokens is not None
                     and prompt is not None
-                    and len(prompt) + params.max_tokens <= 10240
+                    and len(prompt) + params.max_tokens <= MINICPMO_NATIVE_ROPE_CONTEXT
                 ):
                     self._minicpmo_native_rope_reqs.add(data.req_id)
         super().add_requests(scheduler_output)
