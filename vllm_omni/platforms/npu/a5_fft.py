@@ -111,19 +111,33 @@ def _stft_on_cpu(
     align_to_window: bool | None = None,
 ) -> torch.Tensor:
     device = input.device
-    result = _TORCH_STFT(
-        input.cpu(),
-        n_fft,
-        hop_length=hop_length,
-        win_length=win_length,
-        window=window.cpu() if window is not None else None,
-        center=center,
-        pad_mode=pad_mode,
-        normalized=normalized,
-        onesided=onesided,
-        return_complex=return_complex,
-        align_to_window=align_to_window,
-    )
+    if align_to_window is None:
+        result = _TORCH_STFT(
+            input.cpu(),
+            n_fft,
+            hop_length=hop_length,
+            win_length=win_length,
+            window=window.cpu() if window is not None else None,
+            center=center,
+            pad_mode=pad_mode,
+            normalized=normalized,
+            onesided=onesided,
+            return_complex=return_complex,
+        )
+    else:
+        result = _TORCH_STFT(
+            input.cpu(),
+            n_fft,
+            hop_length=hop_length,
+            win_length=win_length,
+            window=window.cpu() if window is not None else None,
+            center=center,
+            pad_mode=pad_mode,
+            normalized=normalized,
+            onesided=onesided,
+            return_complex=return_complex,
+            align_to_window=align_to_window,
+        )
     return result.to(device)
 
 

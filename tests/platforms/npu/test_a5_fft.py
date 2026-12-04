@@ -8,6 +8,7 @@ import inspect
 import sys
 import types
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -214,6 +215,19 @@ def test_stft_fft_falls_back_for_align_to_window() -> None:
             True,
             True,
         )
+
+
+def test_stft_on_cpu_omits_align_to_window_when_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_module()
+    audio = torch.randn(1, 8)
+    fake_stft = Mock(return_value=audio)
+    monkeypatch.setattr(module, "_TORCH_STFT", fake_stft)
+
+    module._stft_on_cpu(audio, 16, 4, 16, None, True, "reflect", False, None, True)
+    assert "align_to_window" not in fake_stft.call_args.kwargs
+
+    module._stft_on_cpu(audio, 16, 4, 16, None, True, "reflect", False, None, True, True)
+    assert fake_stft.call_args.kwargs["align_to_window"] is True
 
 
 def test_stft_fft_falls_back_for_complex_window() -> None:
