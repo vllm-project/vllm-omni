@@ -62,3 +62,31 @@ def test_decoder_pipeline_passes_omni_ops_bool_to_vae(additional, expected, mock
     value = video.call_args.kwargs["use_omni_ops"]
     assert type(value) is bool
     assert value is expected
+
+
+@pytest.mark.parametrize(
+    "additional,expected", [(None, False), ({}, False), ({KEY: False}, False), ({KEY: True}, True)]
+)
+def test_regular_pipeline_passes_omni_ops_bool_to_vae(additional, expected, mocker, tmp_path):
+    module = pipeline_minimax_h3
+    partition = tmp_path / "FL2VA"
+    partition.mkdir()
+    (partition / "model_index.json").write_text(
+        json.dumps({"_minimax_h3": {"partition": "fl2va", "tasks": ["t2va", "fl2va"]}})
+    )
+    for name in ("transformer", "video_vae", "audio_vae"):
+        (partition / name).mkdir()
+    mocker.patch.object(module, "get_local_device", return_value=torch.device("cpu"))
+    mocker.patch.object(module, "MiniMaxH3DiTModel", return_value=nn.Identity())
+    video = mocker.patch.object(module, "MiniMaxH3VideoVAE", return_value=nn.Identity())
+    mocker.patch.object(module, "MiniMaxH3AudioVAE", return_value=nn.Identity())
+    mocker.patch.object(module, "_dit_rank_world", return_value=(None, 0, 1))
+    mocker.patch.object(module.MiniMaxH3Pipeline, "setup_diffusion_pipeline_profiler")
+    config = OmniDiffusionConfig(
+        model=str(tmp_path), task_type="fl2va", additional_config=json.loads(json.dumps(additional))
+    )
+    config.model_loaded.update(text_encoder=False, vae_encoder=False)
+    module.MiniMaxH3Pipeline(od_config=config)
+    value = video.call_args.kwargs["use_omni_ops"]
+    assert type(value) is bool
+    assert value is expected
