@@ -319,6 +319,32 @@ def test_scheduler_prefetches_one_waiting_request_and_reuses_allocation(monkeypa
     assert connector.commits.count("B/0") == connector.commits.count("B/1") == 1
 
 
+def test_scheduler_reports_in_flight_receives_for_native_pre_forward(monkeypatch):
+    scheduler, _ = _scheduler(monkeypatch)
+    for rid in ("A", "B"):
+        scheduler.add_request(_request(rid))
+    # A is required and B is prefetched in the same cycle: both are in flight.
+    assert scheduler.schedule().has_pending_kv_transfers
+    scheduler.update_kv_connector_output(_completed("A/0", "A/1", "B/0"))
+    # One CFG row of B is still outstanding on some rank.
+    assert scheduler.native_kv_poll_output().has_pending_kv_transfers
+    scheduler.update_kv_connector_output(_completed("B/1"))
+    assert scheduler.native_kv_poll_output() is None
+    scheduler.finish_requests("A", DiffusionRequestStatus.FINISHED_COMPLETED)
+    output = scheduler.schedule()
+    assert output.scheduled_request_ids == ["B"]
+    assert output.kv_connector_metadata is not None
+    assert not output.has_pending_kv_transfers
+
+
+def test_scheduler_without_connector_never_reports_pending_transfers():
+    scheduler = RequestScheduler()
+    output = scheduler.schedule()
+    assert output.kv_connector_metadata is None
+    assert not output.has_pending_kv_transfers
+    assert not _output().has_pending_kv_transfers
+
+
 def test_prefetch_capacity_failure_rolls_back_all_cfg_rows(monkeypatch):
     # One sentinel + A's four pages + only one of B's two CFG rows.
     scheduler, connector = _scheduler(monkeypatch, num_blocks=7)
