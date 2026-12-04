@@ -67,7 +67,18 @@ def test_issue_route_keeps_source_workload(scenario):
         assert params["max_concurrency"] == 1
         assert params["extra_body"]["num_inference_steps"] == 6
         assert params["extra_body"]["size"] == "2048x2048"
+        serve = case["server_params"]["serve_args"]
+        rejected = {"text-encoder-tp-size", "enforce-eager", "diffusion-offload-config"}
+        assert rejected.isdisjoint(serve)
+        assert serve["encoder-parallel"] == "fold"
+        assert serve["warmup-mode"] == "off"
         assert mark["num_cards"] == (8 if "4card" in scenario else 2)
+        if "4card" in scenario:
+            assert (serve["num-gpus"], serve["tp-size"], serve["ulysses-degree"]) == (8, 8, 1)
+            assert "dit-layerwise-offload" not in serve
+        else:
+            assert (serve["num-gpus"], serve["tp-size"], serve["ulysses-degree"]) == (2, 1, 2)
+            assert serve["dit-layerwise-offload"] is True
         if "random-mm" in scenario:
             assert params["dataset_name"] == "random-mm"
             assert params["random_mm_bucket_config"] == {"(1024, 1024, 1)": 1.0}

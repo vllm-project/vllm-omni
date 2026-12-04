@@ -45,19 +45,8 @@
       "num-gpus": 2,
       "tp-size": 1,
       "ulysses-degree": 2,
-      "text-encoder-tp-size": 2,
-      "enforce-eager": true,
-      "diffusion-offload-config": {
-        "mode": "layer",
-        "components": [
-          "dit"
-        ],
-        "layer_options": {
-          "dit": {
-            "weight_transfer": "allgather"
-          }
-        }
-      },
+      "encoder-parallel": "fold",
+      "dit-layerwise-offload": true,
       "warmup-mode": "off"
     }
   },
@@ -66,7 +55,7 @@
     "comparison_gaps": [
       "Source concurrency is 1 with 10 prompts and 2 warmups at 2048x2048 and 6 steps. C16 is not in this case and is not selected.",
       "hardware_marks.num_cards is 2 because the in-repo A3 case counts two dies on one physical card. The 2-card SP4 case is a different row and is not selected.",
-      "vLLM usp 2 is expressed as SGLang ulysses-degree 2 with tp-size 1. The DiT layer offload and AllGather transfer are copied. Those SGLang flag names are not device-validated."
+      "vLLM usp 2 is SGLang ulysses-degree 2 with tp-size 1. diffusion-offload-config mode=layer components=[dit] is dit-layerwise-offload true. The source weight_transfer allgather has no SGLang flag. text-encoder-tp-size 2 is encoder-parallel fold, not numeric TP 2. vLLM enforce-eager is omitted."
     ]
   }
 }
