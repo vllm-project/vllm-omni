@@ -1218,6 +1218,32 @@ against the WebSocket protocol works unchanged on the typed stream.
 If opening fails, the abandoned handle is closed. Late engine events do not
 reopen a locally closed handle.
 
+### Record a session's actions
+
+A session opened with `action_capture: true` (and optionally `seed`, an
+integer) records every action the model samples: token ids, the log-probability
+under the policy's pre-truncation distribution, the forcing provenance, the
+input unit each action answered, and the sampling parameters and derived seed in
+effect. Both fields are fixed when the session opens; a `session.update` that
+changes either is rejected with `action_capture_update_unsupported`, and the
+model must advertise `capabilities.supports_action_capture` (the deployment
+gate `duplex_session.allow_action_capture` can veto it) or the open is rejected
+with `action_capture_unsupported`. With capture off the session behaves exactly
+as before.
+
+Records are retrieved in process after the session has closed: once
+`session.events()` has yielded `session.closed`, call
+`omni.collect_action_records(session_id)` repeatedly until it raises
+`DuplexSessionError` with code `action_capture_not_retained`; each call returns
+one sealed `DuplexActionRecordSet` (one per response or listening period,
+most recent first); a collect on a session that is still open is rejected with
+`action_capture_session_open`. A session that ended mid-response returns its partial set
+with status `truncated_close`, `truncated_interruption` or `truncated_cancel`.
+A capture failure (an invalid or lost payload) closes the session with the
+`action_capture_invalid` error; the engine never silently degrades to off. The
+contract is specified in
+[Duplex Action Capture](../design/feature/duplex_action_capture.md).
+
 `vllm_omni.clients.inline_duplex.InlineDuplexClient` wraps a `DuplexOmni`
 behind the `DuplexClient` API, so the same application code runs in-process
 (no server) or over the network:

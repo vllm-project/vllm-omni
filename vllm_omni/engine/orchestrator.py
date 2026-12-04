@@ -1292,6 +1292,14 @@ class OrchestratorBase:
                     None,
                 )
 
+            # A capture step is delivered on its own, ahead of any ordinary output
+            # of the same poll: output kinds that withhold nonfinal outputs
+            # (FINAL_ONLY) must not withhold the step's actions.
+            if getattr(eco, "action_capture_payload", None) is not None or getattr(
+                eco, "action_capture_expected", False
+            ):
+                await self._route_capture_step(stage_id, eco, req_state, segment_finished)
+
             if await self._apply_raw_terminal_stage_finish(
                 stage_id,
                 eco,
@@ -1486,7 +1494,8 @@ class OrchestratorBase:
     async def _collect_pair_dit_load(self, stage_id: int, pool: StagePool) -> bool:
         """Poll one pair's live DiT replicas; return True when any entry changed."""
         state = self._dit_load_state
-        if state is None:
+        fail_counts = self._dit_load_fail_count
+        if state is None or fail_counts is None:
             return False
         changed = False
         for replica_id in pool.available_replica_ids():
@@ -1502,8 +1511,8 @@ class OrchestratorBase:
             load = await pool.poll_dit_load(replica_id)
             key = (stage_id, replica_id)
             if load is None:
-                self._dit_load_fail_count[key] = self._dit_load_fail_count.get(key, 0) + 1
-                if self._dit_load_fail_count[key] >= self._DIT_LOAD_EVICT_THRESHOLD:
+                fail_counts[key] = fail_counts.get(key, 0) + 1
+                if fail_counts[key] >= self._DIT_LOAD_EVICT_THRESHOLD:
                     logger.warning(
                         "[OmniDTPS] DiT load poll returned None %d times for stage-%s rep-%s; evicting its load entry",
                         self._DIT_LOAD_EVICT_THRESHOLD,
@@ -1511,10 +1520,10 @@ class OrchestratorBase:
                         replica_id,
                     )
                     self._remove_dit_load_entry(stage_id, replica_id)
-                    self._dit_load_fail_count[key] = 0
+                    fail_counts[key] = 0
                     changed = True
                 continue
-            self._dit_load_fail_count[key] = 0
+            fail_counts[key] = 0
             waiting, running, waiting_ids, running_ids = load
             try:
                 replica_changed = state.update(
@@ -1936,6 +1945,14 @@ class OrchestratorBase:
             if pending_get is not None:
                 cleanup.append(pending_get)
             await asyncio.gather(*cleanup, return_exceptions=True)
+
+    async def _route_capture_step(self, stage_id: int, eco: Any, req_state: Any, segment_finished: bool) -> None:
+        """Hand one step's action-capture payload to the request's session.
+
+        The base orchestrator has no session to deliver to; the duplex
+        orchestrator queues a capture step on the owning session's mailbox.
+        """
+        del stage_id, eco, req_state, segment_finished
 
     async def _handle_processed_outputs(self, stage_id: int, replica_id: int, outputs: list[Any]) -> None:
         """Route processed stage outputs produced by one stage poll."""
