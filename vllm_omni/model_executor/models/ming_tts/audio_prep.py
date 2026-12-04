@@ -24,14 +24,29 @@ def pad_prompt_waveform(
     *,
     patch_size: int = PATCH_SIZE,
     sample_rate: int = SAMPLE_RATE,
+    pad_side: str = "right",
 ) -> torch.Tensor:
+    """Pad a reference waveform up to the patch alignment.
+
+    ``pad_side="left"`` prepends the zeros so the last reference sample
+    stays last: the reference tail seeds the latent history for the first
+    decode step, matching the official Ming-3.0-tts implementation
+    (``ming_tts.py::_pad_prompt_waveform``). The default keeps the
+    historical right padding used by Ming-3.0-TTS Tiny, whose upstream
+    reference implementation right-pads.
+    """
+    if pad_side not in ("left", "right"):
+        raise ValueError(f"pad_side must be 'left' or 'right', got {pad_side!r}")
     tensor = coerce_prompt_waveform(waveform)
     pad_align = int((float(sample_rate) / 12.5) * int(patch_size))
     new_len = ((int(tensor.shape[-1]) + pad_align - 1) // pad_align) * pad_align
     if new_len == int(tensor.shape[-1]):
         return tensor
     padded = torch.zeros((1, new_len), dtype=tensor.dtype, device=tensor.device)
-    padded[:, : tensor.shape[-1]] = tensor
+    if pad_side == "left":
+        padded[:, new_len - tensor.shape[-1] :] = tensor
+    else:
+        padded[:, : tensor.shape[-1]] = tensor
     return padded
 
 

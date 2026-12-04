@@ -302,7 +302,10 @@ def build_ming_dense_prompt(
     prompt_waveform_tensor = None
     prompt_patch_count = 0
     if prompt_waveform is not None:
-        prompt_waveform_tensor = pad_prompt_waveform(prompt_waveform, patch_size=patch_size)
+        # Prepend the alignment zeros: the reference tail seeds the latent
+        # history for the first decode step, matching the official
+        # Ming-3.0-tts implementation. See #11647.
+        prompt_waveform_tensor = pad_prompt_waveform(prompt_waveform, patch_size=patch_size, pad_side="left")
         prompt_patch_count = count_prompt_waveform_patches(prompt_waveform_tensor, patch_size=patch_size)
     if prompt_waveform_tensor is not None and prompt_latents is not None:
         raise ValueError(

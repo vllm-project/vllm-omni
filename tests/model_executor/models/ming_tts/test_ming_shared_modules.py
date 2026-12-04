@@ -19,6 +19,7 @@ from vllm_omni.model_executor.models.common.ming.cfm_head import FlowLoss
 from vllm_omni.model_executor.models.common.ming.cfm_solver import Solver, get_epss_timesteps
 from vllm_omni.model_executor.models.common.ming.speaker_extractor import SpeakerEmbeddingExtractor
 from vllm_omni.model_executor.models.common.ming.spk_embedding import SpkembExtractor
+from vllm_omni.model_executor.models.ming_tts.audio_prep import pad_prompt_waveform
 from vllm_omni.model_executor.models.ming_tts.config_ming_tts import KEY_LATENT_HISTORY, KEY_REQUEST_ID, MingTTSConfig
 from vllm_omni.model_executor.models.ming_tts.constants import (
     AGGREGATOR_HIDDEN_SIZE,
@@ -274,6 +275,43 @@ def test_dense_reference_prompt_matches_checkpoint(patch_size, instruction_end, 
         patch_size=patch_size,
     )
     assert prompt["prompt_token_ids"][-(3 + reference_patches) :] == [1, 2, 1] + [100] * reference_patches
+
+
+def test_pad_prompt_waveform_prepends_zeros_for_dense():
+    waveform = pad_prompt_waveform(torch.ones(3527), patch_size=1, pad_side="left")
+    assert waveform.shape == (1, 3528)
+    assert waveform[0, [0, -1]].tolist() == [0.0, 1.0]
+
+
+def test_pad_prompt_waveform_keeps_right_padding_by_default():
+    waveform = pad_prompt_waveform(torch.ones(3527), patch_size=1)
+    assert waveform.shape == (1, 3528)
+    assert waveform[0, [0, -1]].tolist() == [1.0, 0.0]
+
+
+def test_pad_prompt_waveform_rejects_unknown_side():
+    with pytest.raises(ValueError, match="pad_side"):
+        pad_prompt_waveform(torch.ones(3527), patch_size=1, pad_side="middle")
+
+
+def test_dense_prompt_waveform_keeps_reference_tail_last(mocker):
+    # Regression test for #11647: the dense 0.5B prompt must prepend the
+    # alignment zeros so the last reference sample stays last.
+    tokenizer = mocker.Mock(unk_token_id=None)
+    tokenizer.convert_tokens_to_ids.return_value = 100
+    tokenizer.encode.return_value = [1]
+    prompt = build_ming_dense_prompt(
+        tokenizer,
+        model_variant="dense",
+        patch_size=1,
+        prompt="Read aloud.",
+        text="Hello.",
+        prompt_text="Good morning.",
+        prompt_waveform=torch.ones(3527),
+    )
+    wave = prompt["additional_information"]["prompt_waveform"]
+    assert wave.shape == (1, 3528)
+    assert wave[0, [0, -1]].tolist() == [0.0, 1.0]
 
 
 @pytest.mark.parametrize(("single_frame", "expected"), [(False, 0.0), (True, 0.5)])
