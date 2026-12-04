@@ -33,15 +33,6 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
     return config, merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)
 
 
-def test_cuda_c8_keeps_encoder_and_codec_graphs(monkeypatch):
-    _, stages = _resolve_stages(monkeypatch, "cuda", "minicpmo_4_5_duplex_cuda_c8.yaml")
-    vision = stages[0].yaml_engine_args["hf_overrides"]
-    # The C8 overlay replaces each stage's hf_overrides mapping as a whole.
-    assert vision["vision_cuda_graph"] is True
-    assert vision["vision_config"]["_attn_implementation"] == "sdpa"
-    assert stages[1].yaml_engine_args["hf_overrides"]["duplex_talker_nonterminal_graph"] is True
-
-
 def test_h200_cuda_keeps_stage_hf_overrides(monkeypatch):
     _, stages = _resolve_stages(monkeypatch, "cuda", "minicpmo_4_5_duplex_h200.yaml")
     flags = stages[0].yaml_engine_args["hf_overrides"]
@@ -59,7 +50,26 @@ def test_h200_cuda_keeps_stage_hf_overrides(monkeypatch):
 def test_duplex_cuda_profile(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "cuda")
     assert config.session_mode == "duplex"
-    assert stages[0].yaml_engine_args["hf_overrides"]["vision_cuda_graph"] is True
+    assert config.duplex_session.max_sessions == 8
+    thinker = stages[0].yaml_engine_args
+    assert thinker["hf_overrides"] == {
+        "vision_config": {"_attn_implementation": "sdpa"},
+        "vision_fused_layers": False,
+        "vision_cuda_graph": True,
+        "duplex_overlap_encoders": True,
+        "duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions": True,
+    }
+    assert thinker["speculative_config"]["prompt_lookup_min"] == 2
+    assert thinker["compilation_config"]["cudagraph_mode"] == "FULL"
+    assert thinker["additional_config"] == {
+        "generation_min_batch_size": 4,
+        "generation_max_wait_ms": 8,
+        "generation_always_wait_target_batch": True,
+    }
+    assert stages[1].yaml_engine_args["hf_overrides"] == {
+        "duplex_talker_nonterminal_graph": True,
+        "duplex_talker_backbone_graph": True,
+    }
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
     assert stages[1].yaml_engine_args["attention_backend"] == "FLASH_ATTN"
     assert [s.yaml_engine_args["async_chunk"] for s in stages] == [True, True, True]

@@ -3,11 +3,9 @@ pipeline: minicpmo_4_5
 async_chunk: true
 # Use minicpmo_4_5_turn.yaml to select the ordinary turn-based serving engine.
 session_mode: duplex
-# Keep the active window aligned with the session and stage capacities below.
-# A smaller window serializes first-packet generation for concurrent chat turns.
+# Admit up to eight live sessions on the single-card deployment.
 duplex_session:
-  # Matches Stage 0/1 max_num_seqs below.
-  max_sessions: 16
+  max_sessions: 8
 
 trust_remote_code: true
 enable_prefix_caching: false
@@ -197,20 +195,33 @@ platforms:
       - stage_id: 0
         kv_cache_memory_bytes: 8589934592
         hf_overrides:
-          # Replay recurring camera patch grids through SigLIP and the resampler together.
+          vision_config:
+            _attn_implementation: sdpa
+          vision_fused_layers: false
           vision_cuda_graph: true
+          duplex_overlap_encoders: true
+          duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions: true
         enable_prefix_caching: false
         speculative_config:
           method: ngram
           num_speculative_tokens: 7
-          prompt_lookup_min: 1
+          prompt_lookup_min: 2
           prompt_lookup_max: 4
         kernel_config: {}
-        compilation_config: {}
+        # Wait for four only when the resolved scheduler capacity and topology support it.
+        additional_config:
+          ar_default_generation_min_batch_size: 4
+          generation_max_wait_ms: 8
+          generation_always_wait_target_batch: true
+        compilation_config:
+          cudagraph_mode: FULL
         # Match the CUDA Thinker backend used for Transformers accuracy validation.
         # Keep this scoped to stage 0; Talker retains its own backend selection.
         attention_backend: TRITON_ATTN
       - stage_id: 1
+        hf_overrides:
+          duplex_talker_nonterminal_graph: true
+          duplex_talker_backbone_graph: true
         # K-step advances one codec frame per FlashAttention query.
         attention_backend: FLASH_ATTN
         # K-step exposes two control logits, not codec prompt logprobs.
@@ -229,8 +240,6 @@ platforms:
         default_sampling_params:
           stop_token_ids: [1]
       - stage_id: 2
-        num_replicas: 2
-        devices: "0,0"
         gpu_memory_utilization: 0.15
         max_num_seqs: 8
 
