@@ -174,6 +174,7 @@ class FakeStageClient:
         self.custom_process_input_func = custom_process_input_func
         self._kv_sender_info = dict(kv_sender_info) if kv_sender_info is not None else None
         self.add_request_calls: list[tuple] = []
+        self.add_request_kwargs: list[dict[str, Any]] = []
         self.abort_calls: list[list[str]] = []
         self.collective_rpc_calls: list[tuple[str, float | None, tuple[Any, ...], dict[str, Any]]] = []
         self.shutdown_calls = 0
@@ -183,6 +184,7 @@ class FakeStageClient:
     # Orchestrator-facing interface.
     async def add_request_async(self, *args, **kwargs) -> None:
         self.add_request_calls.append(args)
+        self.add_request_kwargs.append(dict(kwargs))
 
     async def get_output_async(self):
         try:
@@ -476,6 +478,7 @@ def _build_harness(
     stage_metadata: list[StageMetadata] | None = None,
     weight_sharing: SharingRuntime | None = None,
     dit_load_aware_config: list[dict[str, Any]] | None = None,
+    pd_config: dict[str, Any] | None = None,
 ) -> OrchestratorFixture:
     """Build an Orchestrator test harness.
 
@@ -515,6 +518,7 @@ def _build_harness(
                     stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(stage_pools)
                 ],
                 async_chunk=async_chunk,
+                pd_config=pd_config,
                 log_stats=log_stats,
                 dit_load_aware_config=dit_load_aware_config,
             )
@@ -724,7 +728,10 @@ async def test_run_two_stage_llm(orchestrator_factory) -> None:
             request_id="req-llm",
             prompt=request,
             original_prompt={"prompt": "hello"},
-            sampling_params_list=[_sampling_params(), _sampling_params()],
+            sampling_params_list=[
+                _sampling_params(),
+                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
+            ],
             final_stage_id=1,
         )
 
@@ -1171,7 +1178,10 @@ async def test_add_request_bypassing_stage0_enters_at_stage1(orchestrator_factor
             request_id="req-bypass",
             prompt=raw_prompt,
             original_prompt=raw_prompt,
-            sampling_params_list=[_sampling_params(), _sampling_params()],
+            sampling_params_list=[
+                _sampling_params(),
+                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
+            ],
             final_stage_id=1,
             entry_stage_id=1,
             lora_request=lora,
@@ -1179,7 +1189,7 @@ async def test_add_request_bypassing_stage0_enters_at_stage1(orchestrator_factor
 
         await _wait_for(lambda: len(stage1.add_request_calls) == 1)
         assert processed_prompts == [(raw_prompt, lora)]
-        assert stage1.add_request_calls[0][0].prompt_token_ids == [4, 5, 6]
+        assert list(stage1.add_request_calls[0][0].prompt_token_ids) == [4, 5, 6]
         stage1.push_engine_core_outputs(_engine_core_outputs("stage1-raw", 1.0))
 
         output_msg = await _get_output_message(orchestrator_fixture)
@@ -1213,7 +1223,7 @@ async def test_async_chunk_prewarms_after_the_entry_stage(orchestrator_factory) 
         )
 
         await _wait_for(lambda: len(stage2.add_request_calls) == 1)
-        assert stage1.add_request_calls[0][0].prompt_token_ids == [4, 5, 6]
+        assert list(stage1.add_request_calls[0][0].prompt_token_ids) == [4, 5, 6]
         assert all(token_id == 0 for token_id in stage2.add_request_calls[0][0].prompt_token_ids)
         assert stage0.add_request_calls == []
     finally:
@@ -1275,6 +1285,235 @@ async def test_replicated_stage1_keys_mm_cache_per_receiving_replica() -> None:
         orchestrator._preselect_stage_mm_cache_replica("req-unbound", 1, forwarded_prompt)
     mm_config.mm_processor_cache_gb = 0
     assert orchestrator._preselect_stage_mm_cache_replica("req-unbound", 1, forwarded_prompt) is None
+
+
+@pytest.mark.asyncio
+async def test_pd_decode_replays_processed_prefill_prompt(orchestrator_factory) -> None:
+    """PD Decode must replay stage-0 processing, not the raw client prompt."""
+    stage0 = FakeStageClient(stage_type="llm", final_output=False)
+    stage1 = FakeStageClient(stage_type="llm", final_output=True)
+    orchestrator_fixture = orchestrator_factory([stage0, stage1])
+    orchestrator = orchestrator_fixture.orchestrator
+    orchestrator._pd_pair = (0, 1)
+    orchestrator._pd_bootstrap_addr = "127.0.0.1:25201"
+    orchestrator._pd_prefill_engine_id = "prefill-engine-0"
+
+    processed_info = {"meta": {"height": 512, "width": 512}}
+    processed_prompt = SimpleNamespace(
+        request_id="req-pd-replay",
+        prompt_token_ids=[101, 102, 103],
+        prompt_embeds=None,
+        prompt_is_token_ids=True,
+        mm_features=["processed-image-features"],
+        additional_information=processed_info,
+        model_intermediate_buffer={"image_span": [4, 8]},
+        cache_salt="processed-cache-salt",
+        lora_request=None,
+        data_parallel_rank=0,
+        resumable=False,
+    )
+    original_prompt = {
+        "prompt": "draw a lantern in the rain",
+        "multi_modal_data": {"image": "raw-reference-image"},
+    }
+
+    try:
+        await _enqueue_add_request(
+            orchestrator_fixture,
+            request_id="req-pd-replay",
+            prompt=processed_prompt,
+            original_prompt=original_prompt,
+            sampling_params_list=[
+                _sampling_params(),
+                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
+            ],
+            final_stage_id=1,
+        )
+        await _wait_for(lambda: len(stage0.add_request_calls) == 1)
+
+        req_state = orchestrator.request_states["req-pd-replay"]
+        assert req_state.prompt is original_prompt
+        assert req_state.pd_prefill_prompt is processed_prompt
+
+        await orchestrator._forward_to_next_stage_unguarded(
+            "req-pd-replay",
+            0,
+            _build_request_output("req-pd-replay", token_ids=[1], finished=True, finish_reason="length"),
+            req_state,
+        )
+
+        assert len(stage1.add_request_calls) == 1
+        decode_request = stage1.add_request_calls[0][0]
+        assert decode_request.pd_continuation is not None, "PD resume contract must be established"
+        assert decode_request.pd_continuation.token_ids == [1]
+        assert decode_request.pd_continuation.prompt_len == 3
+        assert list(decode_request.prompt_token_ids) == [101, 102, 103]
+        assert decode_request.mm_features == ["processed-image-features"]
+        assert decode_request.cache_salt == "processed-cache-salt"
+        assert decode_request.data_parallel_rank is None
+        assert decode_request.model_intermediate_buffer == {"image_span": [4, 8]}
+        assert decode_request.additional_information is not None
+        assert decode_request.additional_information.entries["meta.height"].scalar_data == 512
+        assert decode_request.sampling_params.extra_args["kv_transfer_params"] == {
+            "transfer_id": "xfer-req-pd-replay",
+            "remote_bootstrap_addr": "127.0.0.1:25201",
+            "remote_engine_id": "prefill-engine-0",
+            "do_remote_prefill": True,
+            "do_remote_decode": False,
+        }
+        assert req_state.prompt is original_prompt
+    finally:
+        await _shutdown_orchestrator(orchestrator_fixture)
+
+
+@pytest.mark.asyncio
+async def test_run_hunyuan_image3_pd_prefill_decode_to_diffusion(orchestrator_factory) -> None:
+    """Exercise the complete 1P1D orchestrator route through the DiT submit."""
+    prefill_sender_info = {"engine_id": "prefill-omni-sender"}
+    decode_sender_info = {
+        "engine_id": "decode-omni-sender",
+        "host": "127.0.0.1",
+        "port": 50051,
+    }
+    stage0 = FakeStageClient(
+        stage_type="llm",
+        final_output=False,
+        kv_sender_info=prefill_sender_info,
+    )
+    stage1 = FakeStageClient(
+        stage_type="llm",
+        final_output=True,
+        kv_sender_info=decode_sender_info,
+    )
+    stage2 = FakeStageClient(
+        stage_type="diffusion",
+        final_output=True,
+        final_output_type="image",
+        engine_input_source=[1],
+    )
+    stage2.requires_multimodal_data = True
+
+    bridge_calls: list[tuple[list[Any], Any, bool]] = []
+
+    def ar2diffusion_bridge(source_outputs, prompt, requires_multimodal_data):
+        bridge_calls.append((source_outputs, prompt, requires_multimodal_data))
+        return {
+            "prompt": prompt["prompt"],
+            "height": 512,
+            "width": 512,
+            "extra": {"ar_generated_text": "decoded recaption"},
+        }
+
+    stage2.custom_process_input_func = ar2diffusion_bridge
+    processors = [
+        # The PD producer must finish by length so PDContinuation.from_output
+        # accepts the handoff (end-to-end resume contract).
+        FakeOutputProcessor(
+            request_outputs=[_build_request_output("req-hy-pd", token_ids=[1], finished=True, finish_reason="length")]
+        ),
+        FakeOutputProcessor(request_outputs=[_build_request_output("req-hy-pd", token_ids=[201, 202], finished=True)]),
+        FakeOutputProcessor(),
+    ]
+    orchestrator_fixture = orchestrator_factory(
+        [stage0, stage1, stage2],
+        output_processors=processors,
+        pd_config={
+            "pd_pair": (0, 1),
+            "bootstrap_addr": "127.0.0.1:25201",
+            "prefill_engine_id": "prefill-engine-0",
+        },
+    )
+
+    processed_prompt = SimpleNamespace(
+        request_id="req-hy-pd",
+        prompt_token_ids=[101, 102, 103],
+        prompt_embeds=None,
+        prompt_is_token_ids=True,
+        mm_features=["processed-image-features"],
+        additional_information={"image_span": [4, 8]},
+        model_intermediate_buffer={"mrope_position_delta": 7},
+        cache_salt="processed-cache-salt",
+        lora_request=None,
+        data_parallel_rank=0,
+        resumable=False,
+    )
+    original_prompt = {
+        "prompt": "draw a lantern in the rain",
+        "multi_modal_data": {"image": "raw-reference-image"},
+    }
+    diffusion_params = OmniDiffusionSamplingParams()
+
+    try:
+        await _enqueue_add_request(
+            orchestrator_fixture,
+            request_id="req-hy-pd",
+            prompt=processed_prompt,
+            original_prompt=original_prompt,
+            sampling_params_list=[
+                _sampling_params(1),
+                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
+                diffusion_params,
+            ],
+            final_stage_id=2,
+        )
+        await _wait_for(lambda: len(stage0.add_request_calls) == 1)
+
+        stage0.push_engine_core_outputs(_engine_core_outputs("prefill-finished", 1.0))
+        await _wait_for(lambda: len(stage1.add_request_calls) == 1)
+
+        decode_request = stage1.add_request_calls[0][0]
+        assert decode_request.pd_continuation is not None, "PD resume contract must be established"
+        assert decode_request.pd_continuation.token_ids == [1]
+        assert decode_request.pd_continuation.prompt_len == 3
+        assert list(decode_request.prompt_token_ids) == [101, 102, 103]
+        assert decode_request.mm_features == ["processed-image-features"]
+        assert decode_request.model_intermediate_buffer == {"mrope_position_delta": 7}
+        assert decode_request.sampling_params.extra_args["kv_transfer_params"] == {
+            "transfer_id": "xfer-req-hy-pd",
+            "remote_bootstrap_addr": "127.0.0.1:25201",
+            "remote_engine_id": "prefill-engine-0",
+            "do_remote_prefill": True,
+            "do_remote_decode": False,
+        }
+
+        stage1.push_engine_core_outputs(_engine_core_outputs("decode-finished", 2.0))
+        await _wait_for(lambda: len(stage2.add_request_calls) == 1)
+
+        assert len(bridge_calls) == 1
+        bridge_outputs, bridge_prompt, bridge_requires_mm = bridge_calls[0]
+        assert bridge_outputs[0].outputs[0].token_ids == [201, 202]
+        assert bridge_prompt is original_prompt
+        assert bridge_requires_mm is True
+
+        assert stage2.add_request_calls[0] == (
+            "req-hy-pd",
+            {
+                "prompt": "draw a lantern in the rain",
+                "height": 512,
+                "width": 512,
+                "extra": {"ar_generated_text": "decoded recaption"},
+            },
+            diffusion_params,
+        )
+        assert stage2.add_request_kwargs[0] == {
+            "kv_sender_info": {1: decode_sender_info},
+        }
+
+        stage2.push_diffusion_output(
+            OmniRequestOutput.from_diffusion(
+                request_id="req-hy-pd",
+                images=[],
+                final_output_type="image",
+            )
+        )
+
+        decode_output = await _get_output_message(orchestrator_fixture)
+        image_output = await _get_output_message(orchestrator_fixture)
+        assert (decode_output.stage_id, decode_output.finished) == (1, False)
+        assert (image_output.stage_id, image_output.finished) == (2, True)
+        await _wait_for(lambda: "req-hy-pd" not in orchestrator_fixture.orchestrator.request_states)
+    finally:
+        await _shutdown_orchestrator(orchestrator_fixture)
 
 
 @pytest.mark.asyncio
@@ -1598,7 +1837,10 @@ async def test_run_async_chunk(orchestrator_factory) -> None:
             request_id="req-async",
             prompt=request,
             original_prompt={"prompt": "hello async"},
-            sampling_params_list=[_sampling_params(), _sampling_params()],
+            sampling_params_list=[
+                _sampling_params(),
+                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
+            ],
             final_stage_id=1,
         )
 
@@ -1645,7 +1887,10 @@ async def test_async_chunk_raw_terminal_without_processed_output_finishes_reques
             request_id=request.request_id,
             prompt=request,
             original_prompt={"prompt": "stream audio"},
-            sampling_params_list=[_sampling_params(), _sampling_params()],
+            sampling_params_list=[
+                _sampling_params(),
+                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
+            ],
             final_stage_id=1,
         )
 
@@ -1703,7 +1948,10 @@ async def test_async_chunk_data_then_raw_terminal_finishes_once(orchestrator_fac
             request_id=request_id,
             prompt=request,
             original_prompt={"prompt": "stream audio"},
-            sampling_params_list=[_sampling_params(), _sampling_params()],
+            sampling_params_list=[
+                _sampling_params(),
+                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
+            ],
             final_stage_id=1,
         )
 
@@ -1757,7 +2005,10 @@ async def test_async_chunk_processed_terminal_and_raw_terminal_finishes_once(orc
             request_id=request_id,
             prompt=request,
             original_prompt={"prompt": "stream audio"},
-            sampling_params_list=[_sampling_params(), _sampling_params()],
+            sampling_params_list=[
+                _sampling_params(),
+                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
+            ],
             final_stage_id=1,
         )
 
@@ -1804,7 +2055,10 @@ async def test_async_chunk_raw_terminal_error_preserved_and_finishes_once(orches
             request_id=request_id,
             prompt=request,
             original_prompt={"prompt": "stream audio"},
-            sampling_params_list=[_sampling_params(), _sampling_params()],
+            sampling_params_list=[
+                _sampling_params(),
+                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
+            ],
             final_stage_id=1,
         )
 
@@ -1908,7 +2162,10 @@ async def test_async_chunk_raw_terminal_length_keeps_empty_fallback(orchestrator
             request_id=request_id,
             prompt=request,
             original_prompt={"prompt": "stream audio"},
-            sampling_params_list=[_sampling_params(), _sampling_params()],
+            sampling_params_list=[
+                _sampling_params(),
+                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
+            ],
             final_stage_id=1,
         )
 
@@ -1952,7 +2209,10 @@ async def test_async_chunk_non_final_stage_error_fails_request(orchestrator_fact
             request_id=request_id,
             prompt=request,
             original_prompt={"prompt": "stream audio"},
-            sampling_params_list=[_sampling_params(), _sampling_params()],
+            sampling_params_list=[
+                _sampling_params(),
+                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
+            ],
             final_stage_id=1,
         )
 
@@ -2009,7 +2269,10 @@ async def test_run_abort(orchestrator_factory) -> None:
             request_id="req-abort",
             prompt=request,
             original_prompt={"prompt": "cancel me"},
-            sampling_params_list=[_sampling_params(), _sampling_params()],
+            sampling_params_list=[
+                _sampling_params(),
+                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
+            ],
             final_stage_id=1,
         )
         await _wait_for(lambda: len(stages[0].add_request_calls) == 1)
@@ -2049,7 +2312,10 @@ async def test_run_abort_emits_result_when_rpc_id_set(orchestrator_factory) -> N
             request_id="req-ack",
             prompt=request,
             original_prompt={"prompt": "cancel with ack"},
-            sampling_params_list=[_sampling_params(), _sampling_params()],
+            sampling_params_list=[
+                _sampling_params(),
+                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
+            ],
             final_stage_id=1,
         )
         await _wait_for(lambda: len(stages[0].add_request_calls) == 1)
@@ -2180,7 +2446,10 @@ async def test_multi_replica_round_robin_distribution(orchestrator_factory) -> N
             request_id="req-0",
             prompt=SimpleNamespace(request_id="req-0", prompt_token_ids=[1, 2]),
             original_prompt={"prompt": "hello 0"},
-            sampling_params_list=[_sampling_params(), _sampling_params()],
+            sampling_params_list=[
+                _sampling_params(),
+                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
+            ],
             final_stage_id=1,
         )
         await _wait_for(lambda: len(stage0_r0.add_request_calls) == 1)
@@ -2192,7 +2461,10 @@ async def test_multi_replica_round_robin_distribution(orchestrator_factory) -> N
             request_id="req-1",
             prompt=SimpleNamespace(request_id="req-1", prompt_token_ids=[5, 6]),
             original_prompt={"prompt": "hello 1"},
-            sampling_params_list=[_sampling_params(), _sampling_params()],
+            sampling_params_list=[
+                _sampling_params(),
+                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
+            ],
             final_stage_id=1,
         )
         await _wait_for(lambda: len(stage0_r1.add_request_calls) == 1)
@@ -2240,7 +2512,10 @@ async def test_multi_replica_abort_broadcasts_to_all_replicas(orchestrator_facto
             request_id="req-abort-mr",
             prompt=SimpleNamespace(request_id="req-abort-mr", prompt_token_ids=[1]),
             original_prompt={"prompt": "cancel"},
-            sampling_params_list=[_sampling_params(), _sampling_params()],
+            sampling_params_list=[
+                _sampling_params(),
+                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
+            ],
             final_stage_id=1,
         )
         await _wait_for(lambda: len(stage0_r0.add_request_calls) == 1)
