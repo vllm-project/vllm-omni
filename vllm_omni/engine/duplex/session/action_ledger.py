@@ -16,6 +16,7 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
+from itertools import pairwise
 from typing import Any
 
 from vllm_omni.protocol.duplex.action_records import (
@@ -89,6 +90,7 @@ class _OpenScope:
     action_kinds: list[str] = field(default_factory=list)
     reason_codes: list[str] = field(default_factory=list)
     stream_names: list[str] = field(default_factory=list)
+    model_actions: list[Mapping[str, Any]] = field(default_factory=list)
     # Unit-level rows, one per model unit, in open order.
     units: list[_UnitRow] = field(default_factory=list)
     streams: dict[tuple[str, int, str], DuplexActionStream] = field(default_factory=dict)
@@ -281,6 +283,9 @@ class SessionActionLedger:
         names += [""] * (count - len(names))
         scope.reason_codes.extend(reasons)
         scope.stream_names.extend(names)
+        model_actions = [{} if entry is None else dict(entry) for entry in record.get("model_actions") or ()]
+        model_actions += [{} for _ in range(count - len(model_actions))]
+        scope.model_actions.extend(model_actions)
         for stream in record.get("streams") or ():
             key = (str(stream["name"]), int(stream["stage"]), str(stream["modality"]))
             scope.streams.setdefault(key, DuplexActionStream(name=key[0], stage=key[1], modality=key[2]))
@@ -396,6 +401,8 @@ class SessionActionLedger:
         action_kinds = sealed.action_kinds + tuple(str(value) for value in record["action_kinds"])
         reason_codes = sealed.reason_codes + tuple(reasons)
         stream_names = sealed.stream_names + tuple(names)
+        model_actions = tuple({} if entry is None else dict(entry) for entry in record.get("model_actions") or ())
+        model_actions += tuple({} for _ in range(count - len(model_actions)))
         terminators = tuple(dict(term) for term in record.get("terminators") or ())
         streams = {(stream.name, stream.stage, stream.modality): stream for stream in sealed.streams}
         for stream in record.get("streams") or ():
@@ -407,6 +414,7 @@ class SessionActionLedger:
         if unit_index == last_unit:
             offsets = sealed.unit_offsets[:-1] + (sealed.unit_offsets[-1] + count,)
             unit_terminators = sealed.terminators[:-1] + (sealed.terminators[-1] + terminators,)
+            unit_model_actions = sealed.model_actions[:-1] + (sealed.model_actions[-1] + model_actions,)
             return replace(
                 sealed,
                 token_ids=token_ids,
@@ -416,6 +424,7 @@ class SessionActionLedger:
                 stream_names=stream_names,
                 unit_offsets=offsets,
                 terminators=unit_terminators,
+                model_actions=unit_model_actions,
                 streams=stream_values,
                 model=model,
                 effective_seed=effective_seed,
@@ -436,6 +445,7 @@ class SessionActionLedger:
             emission_ns=sealed.emission_ns + (self._clock(),),
             sampling_params=sealed.sampling_params + (dict(record.get("sampling_params") or {}),),
             terminators=sealed.terminators + (terminators,),
+            model_actions=sealed.model_actions + (model_actions,),
             streams=stream_values,
             model=model,
             effective_seed=effective_seed,
@@ -485,6 +495,7 @@ class SessionActionLedger:
         self._sealed_keys.add(key)
 
     def _freeze(self, scope: _OpenScope, status: str) -> DuplexActionRecordSet:
+        offsets = tuple([unit.offset for unit in scope.units] + [len(scope.token_ids)])
         return DuplexActionRecordSet(
             session_id=self._session_id,
             response_id=scope.response_id,
@@ -497,7 +508,7 @@ class SessionActionLedger:
             action_kinds=tuple(scope.action_kinds),
             reason_codes=tuple(scope.reason_codes),
             stream_names=tuple(scope.stream_names),
-            unit_offsets=tuple([unit.offset for unit in scope.units] + [len(scope.token_ids)]),
+            unit_offsets=offsets,
             stage_ids=tuple(unit.stage_id for unit in scope.units),
             input_modalities=tuple(unit.input_modality for unit in scope.units),
             input_origins=tuple(unit.input_origin for unit in scope.units),
@@ -505,6 +516,7 @@ class SessionActionLedger:
             emission_ns=tuple(unit.emission_ns for unit in scope.units),
             sampling_params=tuple(dict(unit.sampling) for unit in scope.units),
             terminators=tuple(unit.terminators for unit in scope.units),
+            model_actions=tuple(tuple(scope.model_actions[start:end]) for start, end in pairwise(offsets)),
             effective_seed=scope.effective_seed,
             streams=tuple(scope.streams.values()),
             model=dict(scope.model),

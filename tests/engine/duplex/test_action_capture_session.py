@@ -8,7 +8,8 @@ declared by the test subclass; only the stage port is fake and stage outputs
 are scripted, exactly like the session-stats suite beside it. Nothing here
 exercises a model sampler. Pinned: complete, ordered, schema-valid records
 including forced kinds; a unit's per-step deliveries fold into one record;
-capture off stamps nothing; validation failure closes the session; retention
+each forced action drains with its own per-action provenance; capture off
+stamps nothing; validation failure closes the session; retention
 spills into the terminal cache so a multi-turn episode never overflows; the
 terminating funnel owns the seal status; close mid-response returns the partial
 set sealed.
@@ -70,6 +71,8 @@ def _unit_payload(
     kinds: tuple[str, ...] | None = None,
     reasons: tuple[str | None, ...] | None = None,
     seed: int | None = 7,
+    model: dict | None = None,
+    model_actions: tuple[dict | None, ...] | None = None,
 ) -> bytes:
     return encode_unit_payload(
         build_unit_payload(
@@ -85,7 +88,8 @@ def _unit_payload(
             streams=[{"name": "content", "stage": 0, "modality": "audio"}],
             sampling_params={"temperature": 0.7},
             effective_seed=seed,
-            model={"rep_penalty": 1.05},
+            model={"rep_penalty": 1.05} if model is None else model,
+            model_actions=model_actions,
         )
     )
 
@@ -296,6 +300,52 @@ async def test_a_spoken_units_decode_steps_fold_into_one_record() -> None:
         assert record_set.unit_offsets == (0, 3, 4)
         records = list(record_set.records())
         assert [len(record.actions) for record in records] == [3, 1]
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_each_forced_action_drains_with_its_own_sampled_token() -> None:
+    """Two units of one listening scope, each a ``listen_top_k_early`` emission over a different raw draw.
+
+    The scope-level ``minicpmo_duplex`` extension merges across the scope, so the per-action column is
+    what keeps each action's draw: both units carry the same scope constants, and each drained action
+    reads its own ``sampled_token``.
+    """
+    h = await open_capture_harness()
+    try:
+        await h.run(append_audio())
+        request_id = h.stage0_request_id()
+        scope_extension = {"minicpmo_duplex": {"repetition_penalty": 1.05, "listen_top_k_early": True}}
+        for seq, unit_index, raw in ((1, 1, 17), (2, 2, 23)):
+            unit = SimpleNamespace(
+                request_id=request_id,
+                finished=False,
+                outputs=[SimpleNamespace(text="", token_ids=[LISTEN_TOKEN_ID], multimodal_output={})],
+                multimodal_output={},
+            )
+            events = await h.deliver_and_settle(
+                unit,
+                stage_id=0,
+                segment_finished=False,
+                capture_payload=_unit_payload(
+                    seq=seq,
+                    unit_index=unit_index,
+                    token_ids=(LISTEN_TOKEN_ID,),
+                    logprobs=(-0.5,),
+                    kinds=("forced",),
+                    reasons=("listen_top_k_early",),
+                    model=scope_extension,
+                    model_actions=({"minicpmo_duplex": {"sampled_token": raw}},),
+                ),
+            )
+            assert "error" not in types(events), events
+        [record_set] = await drain_after_close(h)
+        assert record_set.response_id is None and record_set.unit_offsets == (0, 1, 2)
+        assert record_set.model == scope_extension
+        actions = [action for record in record_set.records() for action in record.actions]
+        assert [action.action_kind for action in actions] == ["forced", "forced"]
+        assert [action.model["minicpmo_duplex"]["sampled_token"] for action in actions] == [17, 23]
     finally:
         await close_harness(h)
 
