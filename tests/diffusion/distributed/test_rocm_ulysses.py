@@ -37,7 +37,7 @@ def _worker(rank, rendezvous):
         strategy = UlyssesParallelAttention(group, 2, 1, False)
         torch.manual_seed(10 + rank)
         with torch.inference_mode():
-            for rows in (17, 33):
+            for rows in (17, 33, 9440):
                 q, k, v = torch.randn((1, rows, 3, 56, 128), device=device, dtype=torch.bfloat16).unbind(2)
                 if rank == 1:
                     storage = q.new_empty(q.numel() + 1)
