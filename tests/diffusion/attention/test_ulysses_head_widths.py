@@ -81,7 +81,7 @@ def test_auto_path_configures_the_selected_plan(monkeypatch):
 
     pg = type("PG", (), {"group_name": "g"})()
     fake = _FakeRunner()
-    npu_overlap._RUNNERS[(pg.group_name, torch.device("cpu"))] = fake
+    monkeypatch.setitem(npu_overlap._RUNNERS, (pg.group_name, torch.device("cpu")), fake)
     q = torch.empty(1, 64, 8, 64, dtype=torch.bfloat16)
     assert npu_overlap.run_ulysses_overlap_npu(pg, q, q, q, lambda a, b, c: a, chunks=2, auto=True) is q
     assert calls["shape"] == (64, 8, 64, selected[0], torch.bfloat16)

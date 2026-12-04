@@ -178,11 +178,25 @@ class NPUOverlapUlysses:
         attn_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
     ) -> tuple[tuple[int, ...], bool]:
         """Time the candidate plans on the first call for a layout, then freeze the winner."""
-        cache_key = (seq_local, heads, head_dim, dtype, groups)
+        joint = getattr(self, "_joint_kv", None)
+        prefix_rows = 0 if joint is None else int(joint[0].shape[1])
+        cache_key = (
+            seq_local,
+            heads,
+            head_dim,
+            dtype,
+            groups,
+            prefix_rows,
+            bool(getattr(self, "_joint_front", True)),
+        )
         if self.auto_key == cache_key and self.auto_plan is not None:
             return self.auto_plan
         heads_per_rank = heads // self.n
         plans = auto_candidates(seq_local, heads_per_rank, head_dim, query.element_size(), groups)
+        if joint is not None:
+            # The replicated prefix path keeps the query-tail output ownership untested;
+            # only time no-tail splits for it.
+            plans = [plan for plan in plans if not plan[1]]
         if not plans:
             equal = (heads_per_rank // groups,) * groups if groups > 0 else (heads_per_rank,)
             self.auto_key, self.auto_plan = cache_key, (equal, False)
@@ -220,9 +234,20 @@ class NPUOverlapUlysses:
         key: torch.Tensor,
         value: torch.Tensor,
         attn_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+        *,
+        joint_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        joint_front: bool | None = None,
     ) -> torch.Tensor:
-        """(1, s, H, D) local Q/K/V -> (1, s, H, D) attention output (a view into the workspace)."""
+        """(1, s, H, D) local Q/K/V -> (1, s, H, D) attention output (a view into the workspace).
+
+        ``joint_kv`` carries the replicated prefix K/V ``(1, P, H, D)``: each head group
+        concatenates its own prefix head slice to the exchanged image K/V, so every rank
+        runs the same attention math as the standard joint exchange without exchanging
+        the prefix.
+        """
         s, h, d, k = self.s, self.h, self.d, self.k
+        joint_kv = joint_kv if joint_kv is not None else getattr(self, "_joint_kv", None)
+        joint_front = joint_front if joint_front is not None else getattr(self, "_joint_front", True)
         n, hpr, widths, offsets = self.n, self.hpr, self.widths, self.offsets
         rank = self.rank
         expected = (1, s, h, d)
@@ -270,6 +295,19 @@ class NPUOverlapUlysses:
             q_full = self.fwd_out[c][0].view(1, n * s, width, d)
             k_full = self.fwd_out[c][1].view(1, n * s, width, d)
             v_full = self.fwd_out[c][2].view(1, n * s, width, d)
+            k_att, v_att = k_full, v_full
+            if joint_kv is not None:
+                prefix_k, prefix_v = joint_kv
+                start, width_c = offsets[c], width
+                p = prefix_k.shape[1]
+                prefix_k_c = prefix_k.reshape(1, p, n, hpr, d)[:, :, rank, start : start + width_c, :]
+                prefix_v_c = prefix_v.reshape(1, p, n, hpr, d)[:, :, rank, start : start + width_c, :]
+                if joint_front:
+                    k_att = torch.cat([prefix_k_c, k_full], dim=1)
+                    v_att = torch.cat([prefix_v_c, v_full], dim=1)
+                else:
+                    k_att = torch.cat([k_full, prefix_k_c], dim=1)
+                    v_att = torch.cat([v_full, prefix_v_c], dim=1)
             if self.tail and c == k - 1:
                 # Query tail: compute the rows that leave this rank first, submit the reverse
                 # exchange with this rank's own block zeroed, then compute the local rows while
@@ -278,7 +316,7 @@ class NPUOverlapUlysses:
                 for dest in range(n):
                     if dest == rank:
                         continue
-                    block = attn_fn(q_full[:, dest * s : (dest + 1) * s], k_full, v_full)
+                    block = attn_fn(q_full[:, dest * s : (dest + 1) * s], k_att, v_att)
                     full[:, dest * s : (dest + 1) * s].copy_(block.reshape(1, s, width, d))
                 full[:, rank * s : (rank + 1) * s].zero_()
                 self.ev_attn[c].record(compute)
@@ -289,12 +327,12 @@ class NPUOverlapUlysses:
                             self.rev_staging[c], full.view(n, s, 1, width, d), group=self.group, async_op=True
                         )
                     )
-                local = attn_fn(q_full[:, rank * s : (rank + 1) * s], k_full, v_full)
+                local = attn_fn(q_full[:, rank * s : (rank + 1) * s], k_att, v_att)
                 if local.stride(-1) != 1 or local.stride(-2) != d or local.stride(1) != width * d:
                     local = local.contiguous()
                 tail_local = local
                 continue
-            out = attn_fn(q_full, k_full, v_full)
+            out = attn_fn(q_full, k_att, v_att)
             if out.stride(-1) != 1 or out.stride(-2) != d or out.stride(1) != width * d:
                 out = out.contiguous()
             self.ev_attn[c].record(compute)
@@ -334,12 +372,18 @@ def run_ulysses_overlap_npu(
     chunks: HeadGroups,
     auto: bool = False,
     tail: bool = False,
+    joint_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+    joint_front: bool = True,
 ) -> torch.Tensor:
     _, s, h, d = query.shape
     cache_key = (pg.group_name, query.device)
     runner = _RUNNERS.get(cache_key)
     if runner is None:
         runner = _RUNNERS[cache_key] = NPUOverlapUlysses(pg, device=query.device)
+    # ``run`` and the auto plan resolve the prefix from the runner so every probe
+    # uses the same joint math as the final call.
+    runner._joint_kv = joint_kv
+    runner._joint_front = joint_front
     if auto and isinstance(chunks, int):
         widths, tail = runner._auto_plan(s, h, d, chunks, query.dtype, query, key, value, attn_fn)
         runner._configure(s, h, d, widths, query.dtype, tail=tail)

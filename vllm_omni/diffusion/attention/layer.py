@@ -1334,18 +1334,46 @@ class Attention(nn.Module):
             return 0
         if any(x.dtype != query.dtype or x.stride(-1) != 1 or x.stride(-2) != x.shape[-1] for x in (query, key, value)):
             return 0
-        if attn_metadata is not None and (
-            attn_metadata.attn_mask is not None
-            or attn_metadata.joint_query is not None
-            or attn_metadata.joint_key is not None
-            or attn_metadata.joint_attn_mask is not None
-            or attn_metadata.cross_query_mask is not None
-            or attn_metadata.full_attn_spans is not None
-            or "gate_compress" in attn_metadata.extra
-            or "minimax_h3_reference_kv_post_parallel" in attn_metadata.extra
-            or REFERENCE_ISOLATION in attn_metadata.extra
-        ):
-            return 0
+        if attn_metadata is not None:
+            joint_q = attn_metadata.joint_query
+            joint_k = attn_metadata.joint_key
+            joint_v = attn_metadata.joint_value
+            joint_supplied = joint_q is not None or joint_k is not None or joint_v is not None
+            if (
+                attn_metadata.attn_mask is not None
+                or attn_metadata.joint_attn_mask is not None
+                or attn_metadata.cross_query_mask is not None
+                or "gate_compress" in attn_metadata.extra
+                or "minimax_h3_reference_kv_post_parallel" in attn_metadata.extra
+                or REFERENCE_ISOLATION in attn_metadata.extra
+            ):
+                return 0
+            if joint_supplied:
+                # Qwen-style replicated front prefix: image queries attend to prefix+image, prefix
+                # queries attend causally to the prefix only. The runner exchanges the image shard,
+                # so only accept one image span that exactly covers it.
+                if joint_q is None or joint_k is None or joint_v is None:
+                    return 0
+                if attn_metadata.joint_strategy != "front" or attn_metadata.full_attn_spans is None:
+                    return 0
+                prefix_rows = joint_q.shape[1]
+                world = sp_group.ulysses_world_size
+                if prefix_rows <= 0 or joint_q.shape[0] != 1:
+                    return 0
+                if (
+                    joint_q.shape[2] != query.shape[2]
+                    or joint_k.shape[2] != query.shape[2]
+                    or joint_v.shape[2] != query.shape[2]
+                ):
+                    return 0
+                spans = attn_metadata.full_attn_spans
+                if len(spans) != 1 or len(spans[0]) != 1:
+                    return 0
+                start, end = spans[0][0]
+                if start != prefix_rows or end != prefix_rows + query.shape[1] * world:
+                    return 0
+            elif attn_metadata.full_attn_spans is not None:
+                return 0
         return chunks
 
     @torch.compiler.disable
@@ -1370,6 +1398,7 @@ class Attention(nn.Module):
             tuple(query.shape),
             query.dtype,
             chunks,
+            0 if attn_metadata is None or attn_metadata.joint_query is None else attn_metadata.joint_query.shape[1],
         )
         exact = VERDICTS.get(verdict_key)
         if exact is not None:
@@ -1413,6 +1442,11 @@ class Attention(nn.Module):
         auto = bool(getattr(strategy, "auto_head_overlap", False)) and query.device.type == "npu"
         extra = {"auto": True} if auto else {}
         attn_metadata = self._with_kv_cache_dtype(attn_metadata)
+        joint_q = attn_metadata.joint_query if attn_metadata is not None else None
+        joint_k = attn_metadata.joint_key if attn_metadata is not None else None
+        joint_v = attn_metadata.joint_value if attn_metadata is not None else None
+        if joint_q is not None and joint_k is not None and joint_v is not None:
+            extra.update(joint_kv=(joint_k, joint_v), joint_front=True)
         output = run_ulysses_ce_overlap(
             strategy._ulysses_pg,
             query,
@@ -1422,6 +1456,14 @@ class Attention(nn.Module):
             chunks=chunks,
             **extra,
         )
+        if joint_q is not None and joint_k is not None and joint_v is not None:
+            # The runner overlaps only the image shard; the replicated prefix queries attend
+            # causally to the replicated prefix K/V.
+            prefix_rows = joint_q.shape[1]
+            causal = torch.ones(prefix_rows, prefix_rows, dtype=torch.bool, device=joint_q.device).tril()
+            prefix_meta = AttentionMetadata(attn_mask=causal.view(1, 1, prefix_rows, prefix_rows))
+            prefix_out = self._run_local_attention(joint_q, joint_k, joint_v, prefix_meta)
+            return torch.cat([prefix_out, output], dim=1)
         # The runner reuses its output buffer on the next call, so model code gets its own copy.
         return output.clone()
 

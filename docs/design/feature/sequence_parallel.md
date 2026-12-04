@@ -107,9 +107,16 @@ single collective of the same size.
 On Ascend 910B (bf16, SP=2, Wan2.2-TI2V-5B) the measured request-level effect
 is: 832x480x49 with `7+5` is 4.06% faster than the uniform baseline (0.83%
 faster than the equal split), and 832x480x121 with `5+7` is 5.34% faster, or
-6.86% with the query tail. The replicated joint K/V prefix used by
-Qwen-Image-2.1 edit decode is bit-identical but slower on this backend, so it
-stays on the native path.
+6.86% with the query tail.
+
+A replicated front prefix is also supported when the attention has exactly one
+image span (Qwen-Image-2.1 text-to-image): the image shard is chunked and the
+replicated prefix queries run causally on the replicated prefix, so the prefix
+rows are not exchanged. On Ascend 910B (bf16, SP=2, Qwen-Image-2.1-Turbo
+1024², 8 steps) auto `6+10` is 1.9% faster end to end than no chunk and 0.2%
+faster than the equal 2-chunk split; 4 chunks stay below the 3 MiB per-peer
+floor. The large condition-image prefix used by Qwen-Image-2.1 edit decode is
+still slower on this backend, so edit requests stay on the native path.
 
 ## Packed QKV exchanges
 

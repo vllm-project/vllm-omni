@@ -123,6 +123,97 @@ def test_eligible_layer_runs_local_attention_per_chunk(monkeypatch):
     assert torch.equal(output, query) and output is not query and calls == [metadata]
 
 
+def _joint_metadata(prefix, spans, *, heads=8, strategy="front"):
+    return AttentionMetadata(
+        joint_query=torch.empty(1, prefix, heads, 16),
+        joint_key=torch.empty(1, prefix, heads, 16),
+        joint_value=torch.empty(1, prefix, heads, 16),
+        joint_strategy=strategy,
+        full_attn_spans=spans,
+    )
+
+
+def test_joint_single_image_span_is_eligible(monkeypatch):
+    monkeypatch.setattr(layer, "get_ulysses_mode", lambda default: "strict")
+    attention, strategy, args = _case()
+    prefix = 2
+    image_local = int(args["query"].shape[1])
+    world = int(strategy._sp_group.ulysses_world_size)
+    args["attn_metadata"] = _joint_metadata(prefix, [[(prefix, prefix + image_local * world)]])
+    assert layer.Attention._ulysses_ce_overlap_chunks(attention, strategy, **args) == 2
+
+
+@pytest.mark.parametrize(
+    "spans",
+    [
+        [[(0, 18)]],
+        [[(2, 10)]],
+        [[(2, 18), (18, 20)]],
+        [[(2, 18)], [(2, 18)]],
+        None,
+    ],
+)
+def test_joint_prefix_needs_one_exact_image_span(monkeypatch, spans):
+    monkeypatch.setattr(layer, "get_ulysses_mode", lambda default: "strict")
+    attention, strategy, args = _case()
+    args["attn_metadata"] = _joint_metadata(2, spans)
+    assert layer.Attention._ulysses_ce_overlap_chunks(attention, strategy, **args) == 0
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        _joint_metadata(2, [[(2, 18)]], strategy="rear"),
+        _joint_metadata(2, [[(2, 18)]], heads=4),
+    ],
+)
+def test_joint_prefix_rear_or_head_mismatch_is_ineligible(monkeypatch, metadata):
+    monkeypatch.setattr(layer, "get_ulysses_mode", lambda default: "strict")
+    attention, strategy, args = _case()
+    args["attn_metadata"] = metadata
+    assert layer.Attention._ulysses_ce_overlap_chunks(attention, strategy, **args) == 0
+
+
+def test_forward_joint_prefix_concatenates_prefix_and_image(monkeypatch):
+    prefix, seq, heads, dim = 2, 8, 8, 16
+    joint_q = torch.randn(1, prefix, heads, dim)
+    joint_k = torch.randn(1, prefix, heads, dim)
+    joint_v = torch.randn(1, prefix, heads, dim)
+    image = torch.randn(1, seq, heads, dim)
+    metadata = AttentionMetadata(
+        joint_query=joint_q,
+        joint_key=joint_k,
+        joint_value=joint_v,
+        joint_strategy="front",
+    )
+    attention = SimpleNamespace()
+    strategy = SimpleNamespace(_ulysses_pg="pg")
+    seen = {}
+
+    attention._with_kv_cache_dtype = lambda m: m
+
+    def local_attention(q, k, v, m):
+        seen["prefix"] = (q, k, v, m)
+        return torch.ones_like(q)
+
+    attention._run_local_attention = local_attention
+
+    def runner(pg, query, key, value, attn_fn, *, chunks, joint_kv=None, joint_front=True):
+        seen["runner"] = (pg, chunks, joint_kv, joint_front)
+        return image
+
+    from vllm_omni.diffusion.attention.parallel import ulysses_ce_overlap
+
+    monkeypatch.setattr(ulysses_ce_overlap, "run_ulysses_ce_overlap", runner)
+    output = layer.Attention._forward_ulysses_ce_overlap(attention, strategy, image, image, image, metadata, 2)
+
+    assert seen["runner"] == ("pg", 2, (joint_k, joint_v), True)
+    assert torch.equal(output, torch.cat([torch.ones_like(joint_q), image], dim=1))
+    mask = seen["prefix"][3].attn_mask
+    assert mask.dtype == torch.bool and mask.shape == (1, 1, prefix, prefix)
+    assert torch.equal(mask[0, 0], torch.ones(prefix, prefix, dtype=torch.bool).tril())
+
+
 def test_no_overlap_while_capturing_a_cuda_graph(monkeypatch):
     attention, strategy, args = _case()
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
