@@ -16,7 +16,7 @@ same runner capability with two logical CFG branches.
 
 Cosmos3-Nano-Sim-Bimanual uses the same session state and attention op with
 an exact frame page size, fixed deployment geometry, and framewise clean commits.
-See its [paged KV recipe](../../../recipes/cosmos3/Cosmos3-Nano-Sim-Bimanual.md#paged-kv-attention).
+See its [paged KV recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/cosmos3/Cosmos3-Nano-Sim-Bimanual.md#paged-kv-attention).
 
 See the [KV backend and compute-member contract](ar_diffusion_kv_backends.md)
 for the storage-independent interfaces beneath the existing Session layer.
