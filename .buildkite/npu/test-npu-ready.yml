@@ -128,6 +128,8 @@ steps:
         mirror_hardwares: a5_npu_2
         commands:
           - >-
+            source /usr/local/Ascend/ascend-toolkit/set_env.sh &&
+            python3 -c 'import torch; import torch_npu' &&
             pytest -s -v
             tests/diffusion/quantization/test_ascend_online_moe.py
             -m 'core_model and npu and A5'
