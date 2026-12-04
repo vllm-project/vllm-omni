@@ -24,7 +24,7 @@ import torch
 
 from vllm_omni.diffusion.cuda_graph import GraphedForward
 from vllm_omni.platforms import current_omni_platform
-from vllm_omni.platforms.xpu.utils import supports_xpu_graph
+from vllm_omni.platforms.interface import supports_xpu_graph
 
 
 class XPUGraphedForward(GraphedForward):

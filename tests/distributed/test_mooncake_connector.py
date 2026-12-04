@@ -1300,6 +1300,7 @@ def lookup_scheduler(vllm_config, kv_cache_config):
     scheduler._block_size = next(iter(kv_cache_config.kv_cache_groups[0].kv_cache_specs.values())).block_size
     scheduler._hash_block_size = scheduler._block_size
     scheduler.client = LookupKeyClient(vllm_config)
+    scheduler._load_failed_req_ids = set()
     scheduler.load_specs = {}
     return scheduler
 

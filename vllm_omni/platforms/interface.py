@@ -13,6 +13,7 @@ from vllm.forward_context import BatchDescriptor
 from vllm.logger import init_logger
 from vllm.platforms import Platform
 from vllm.platforms.interface import PlatformEnum
+from vllm.utils.torch_utils import is_torch_equal_or_newer
 
 logger = init_logger(__name__)
 
@@ -20,6 +21,17 @@ logger = init_logger(__name__)
 if TYPE_CHECKING:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+
+
+def supports_xpu_graph() -> bool:
+    """Whether the installed torch ships ``torch.xpu`` graph capture.
+
+    Local copy of the retired ``vllm.utils.torch_utils.supports_xpu_graph``
+    (@ 62d4bc3c7e, vLLM v0.34.0; removed upstream after eff4de9be3). Same
+    gate, built on ``is_torch_equal_or_newer`` which every supported vLLM
+    ships, so XPU installs on vLLM 0.34 and on the 0.35 line share one path.
+    """
+    return is_torch_equal_or_newer("2.11.0.dev")
 
 
 class OmniPlatformEnum(Enum):

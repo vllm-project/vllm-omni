@@ -1715,6 +1715,8 @@ def test_stream_history_allocates_only_for_scheduled_requests():
         pytest.param("ngram", False, True, True, False, "turn", False, id="ngram"),
         pytest.param("draft_model", False, True, True, False, "turn", False, id="draft_model"),
         pytest.param(None, False, True, True, False, "turn", False, id="no-speculation"),
+        pytest.param(None, True, True, True, False, "turn", False, id="shared-aux-without-speculation"),
+        pytest.param("dspark", True, True, True, False, "turn", False, id="dspark-with-shared-aux"),
     ],
 )
 @pytest.mark.cpu
@@ -1722,9 +1724,7 @@ def test_scheduler_speculative_payload_gate(
     method, aux, async_chunk, payload_model, data_plane, session_mode, expected
 ):
     runner = object.__new__(OmniARModelRunner)
-    runner.speculative_config = (
-        None if method is None else SimpleNamespace(method=method, use_dflash=lambda: method == "dflash")
-    )
+    runner.speculative_config = None if method is None else SimpleNamespace(method=method)
     runner.use_aux_hidden_state_outputs = aux
     runner.model = SimpleNamespace(extract_aux_hidden_states=lambda output: None)
     if payload_model:

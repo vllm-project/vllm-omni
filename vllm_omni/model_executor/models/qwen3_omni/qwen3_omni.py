@@ -324,7 +324,7 @@ class Qwen3OmniMoeForConditionalGeneration(
                 if self.is_staged_run and getattr(vllm_config.model_config, "async_chunk", False):
                     # Other methods would reach the Talker as multi-row decode
                     # chunks, which the async-chunk processor drops.
-                    if not (spec_config.use_dflash() or spec_config.method == "ngram_gpu"):
+                    if spec_config.method not in ("dflash", "ngram_gpu"):
                         raise ValueError(
                             "Qwen3-Omni async_chunk speech supports only DFlash and ngram_gpu speculation, "
                             f"got method={spec_config.method!r}; disable async_chunk or use a supported method"
@@ -337,7 +337,7 @@ class Qwen3OmniMoeForConditionalGeneration(
                             "Qwen3-Omni ngram_gpu with async_chunk does not support session_mode=duplex; "
                             "use session_mode=turn or disable speculation"
                         )
-                if spec_config.use_dflash():
+                if spec_config.method == "dflash":
                     if getattr(vllm_config.model_config, "session_mode", "turn") == "duplex":
                         raise ValueError(
                             "Qwen3-Omni DFlash does not support session_mode=duplex; "
