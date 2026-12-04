@@ -208,6 +208,9 @@ reported during asynchronous job execution. Startup reads application state
 directly without synthesizing a request. Optional execution-observer failures
 or invalid observations produce unknown execution while retaining the deployment
 facts; cancellation propagates. No model-computation behavior changes.
+Standalone-stage serving keeps discovery available. Its full-pipeline route
+restrictions and discovery exposure share `endpoint_policy.py`; model support
+does not override a disabled route.
 See [the public discovery contract](../../serving/capabilities.md).
 
 ## Candidate invariants

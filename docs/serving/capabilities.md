@@ -52,6 +52,12 @@ clients should also check the particular route they intend to call. For
 example, multiple API workers disable the process-local asynchronous video
 store while the synchronous video endpoint can remain enabled.
 
+With `--stage-id` and no configured master, discovery remains available even
+though full-pipeline HTTP requests are rejected and their WebSocket routes are
+removed. It reports those routes as `disabled` using the same policy as request
+dispatch. Model support remains separate from this deployment restriction;
+`/v1/run` retains its existing access policy.
+
 Each profile has its own support state, `required_inputs`, `outputs`, and route
 references. It can include additional `constraints`. Required inputs describe
 media and semantic inputs in addition to normal protocol fields; they do not
