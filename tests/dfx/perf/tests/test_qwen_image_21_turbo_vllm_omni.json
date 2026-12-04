@@ -130,7 +130,7 @@
       "full_model",
       "diffusion"
     ],
-    "description": "Single-A3 NPU single-image editing at concurrency 1 and 8 with the native Turbo schedule. An eight-slot edit server OOMed during warmup, so the server batches four edits at a time; the client still sends eight concurrent requests.",
+    "description": "Single-A3 NPU single-image editing at concurrency 1 and 8 with the native Turbo schedule. On the locally available 910B1 (64 GB), an eight-slot server OOMed during warmup, so the server batches four edits at a time while the client still sends eight concurrent requests; A3 remains to be measured.",
     "server_params": {
       "model": "Qwen/Qwen-Image-2.1-Turbo",
       "serve_args": {
