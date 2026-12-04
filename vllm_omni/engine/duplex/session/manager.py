@@ -23,7 +23,7 @@ import concurrent.futures
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 from opentelemetry import trace
 from vllm.logger import init_logger
@@ -31,6 +31,7 @@ from vllm.logger import init_logger
 from vllm_omni.engine.duplex.commands import AppendAudio, AppendText, Commit, DuplexCommand
 from vllm_omni.engine.duplex.config import (
     DuplexConfigError,
+    apply_action_capture_capability,
     apply_input_clock_capabilities,
     apply_session_stats_capability,
 )
@@ -54,6 +55,7 @@ from vllm_omni.engine.duplex.events import (
 )
 from vllm_omni.engine.duplex.messages import (
     CloseDuplexSessionMessage,
+    CollectActionRecordsMessage,
     DuplexControlResultMessage,
     DuplexSessionCommandMessage,
     DuplexSessionError,
@@ -68,6 +70,7 @@ from vllm_omni.engine.duplex.plugin import (
     validate_duplex_plugin_sampling,
     validate_session_tools,
 )
+from vllm_omni.engine.duplex.session.action_ledger import SessionActionLedger
 from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession, DuplexFenceMismatchError
 from vllm_omni.engine.duplex.session.input_clock import check_input_clock_supported
 from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity, DuplexLeaseConfig, DuplexLeaseState
@@ -75,6 +78,7 @@ from vllm_omni.engine.duplex.session.perf_ledger import SessionPerfLedger
 from vllm_omni.engine.duplex.turn_detection import SileroVADBackendProvider, SmartTurnBackendProvider
 from vllm_omni.engine.duplex.vad_batcher import TurnDetectionBatcher
 from vllm_omni.inputs.data import disable_watermarking
+from vllm_omni.protocol.duplex.action_records import DuplexActionRecordSet
 from vllm_omni.tracing import SessionTrace
 
 if TYPE_CHECKING:
@@ -94,6 +98,22 @@ _CLOSING_ADMISSION_WAIT_S = 15.0
 @dataclass(eq=False)
 class _QueuedOpen:
     abandoned: bool = False
+
+
+# How long sealed action records of a closed session stay collectable.
+# The training driver drains within seconds of close; this is the bound for a client that never does.
+TERMINAL_ACTION_RECORDS_TTL_S = 300.0
+
+#: Every correlated control RPC the manager routes; ``accepts`` and the handler
+#: table in ``__init__`` share it so a handled message can never be unroutable.
+_ControlMessage = (
+    OpenDuplexSessionMessage
+    | CloseDuplexSessionMessage
+    | ResumeDuplexSessionMessage
+    | TouchDuplexSessionMessage
+    | CollectActionRecordsMessage
+)
+_ControlHandler = Callable[[Any], Awaitable[None]]
 
 
 @dataclass(frozen=True)
@@ -118,14 +138,6 @@ class _PendingSessionCleanup:
 
 
 class DuplexSessionManager:
-    _CONTROL_TYPES = (
-        OpenDuplexSessionMessage,
-        CloseDuplexSessionMessage,
-        ResumeDuplexSessionMessage,
-        TouchDuplexSessionMessage,
-    )
-    _MESSAGE_TYPES = (*_CONTROL_TYPES, DuplexSessionCommandMessage)
-
     def __init__(
         self,
         *,
@@ -150,6 +162,13 @@ class DuplexSessionManager:
         self.model_config = model_config
         self.log_stats = bool(log_stats)
         self.runtime_config = runtime_config
+        self._control_handlers: dict[type[_ControlMessage], _ControlHandler] = {
+            OpenDuplexSessionMessage: self.open,
+            CloseDuplexSessionMessage: self.close,
+            ResumeDuplexSessionMessage: self.resume,
+            TouchDuplexSessionMessage: self.touch,
+            CollectActionRecordsMessage: self.collect_terminal_records,
+        }
         if admission_limit is not None and (type(admission_limit) is not int or admission_limit < 0):
             raise ValueError("admission_limit must be a non-negative integer")
         self._admission_limit = admission_limit
@@ -199,6 +218,9 @@ class DuplexSessionManager:
         self._request_cleanups_in_progress: set[tuple[str, int]] = set()
         #: Sessions retained for cleanup retry after their runner is gone.
         self._session_snapshots: dict[str, DuplexEngineSession] = {}
+        # Sealed record sets of closed sessions for post-close retrieval; touched
+        # only on the orchestrator loop, like the rest of the manager's state.
+        self._terminal_action_records: dict[str, tuple[float, list[DuplexActionRecordSet]]] = {}
 
     # ------------------------------------------------------------------ #
     # Views                                                              #
@@ -239,15 +261,18 @@ class DuplexSessionManager:
     # Message routing                                                    #
     # ------------------------------------------------------------------ #
 
+    def _is_control(self, message: object) -> TypeGuard[_ControlMessage]:
+        return type(message) in self._control_handlers
+
     def accepts(self, message: object) -> bool:
-        return isinstance(message, self._MESSAGE_TYPES)
+        return isinstance(message, DuplexSessionCommandMessage) or self._is_control(message)
 
     def dispatch(self, message: object) -> None:
         """Route one engine request-queue message without blocking the request handler."""
         if isinstance(message, DuplexSessionCommandMessage):
             self._dispatch_command(message)
             return
-        if not isinstance(message, self._CONTROL_TYPES):
+        if not self._is_control(message):
             raise TypeError(f"Unsupported duplex control message: {type(message).__name__}")
         if isinstance(message, OpenDuplexSessionMessage):
             self._dispatch_open(message)
@@ -323,14 +348,8 @@ class DuplexSessionManager:
         task.add_done_callback(done)
 
     async def handle(self, message: object) -> None:
-        if isinstance(message, OpenDuplexSessionMessage):
-            await self.open(message)
-        elif isinstance(message, CloseDuplexSessionMessage):
-            await self.close(message)
-        elif isinstance(message, ResumeDuplexSessionMessage):
-            await self.resume(message)
-        elif isinstance(message, TouchDuplexSessionMessage):
-            await self.touch(message)
+        if self._is_control(message):
+            await self._control_handlers[type(message)](message)
         elif isinstance(message, DuplexSessionCommandMessage):
             self._dispatch_command(message)
         else:
@@ -734,12 +753,22 @@ class DuplexSessionManager:
             collect_stats = bool(getattr(self.runtime_config, "collect_stats", False))
             capabilities = apply_input_clock_capabilities(
                 apply_session_stats_capability(
-                    self.plugin.deployment_capabilities(max_sessions=max_sessions), collect_stats
+                    apply_action_capture_capability(
+                        self.plugin.deployment_capabilities(max_sessions=max_sessions),
+                        self.runtime_config.allow_action_capture,
+                    ),
+                    collect_stats,
                 ),
                 message.session_config.extra_body,
                 input_modalities=self.plugin.input_clock_input_modalities,
             )
             config = message.session_config.with_output_capabilities(capabilities)
+            if config.action_capture and not capabilities.supports_action_capture:
+                raise DuplexRuntimeConfigError(
+                    "This duplex model/deployment does not support action capture "
+                    "(duplex_session.allow_action_capture / supports_action_capture)",
+                    code="action_capture_unsupported",
+                )
             if self._admission_count() >= max_sessions:
                 self.stage_port.check_session_availability(session_id)
                 await self._wait_for_closing_slot(session_id, max_sessions)
@@ -779,6 +808,9 @@ class DuplexSessionManager:
                 num_stages=self.stage_port.stage_count,
                 log_stats=self.log_stats,
                 perf=self._session_perf_ledger() if collect_stats else None,
+                actions=SessionActionLedger(session_id=session_id) if config.action_capture else None,
+                # Spill target for the retention window.
+                capture_retention_sink=self._capture_retention_sink(session_id),
             )
             # Validates the plugin's sampling policy for this runtime config before admission.
             self.sampling_params_for(session)
@@ -996,6 +1028,8 @@ class DuplexSessionManager:
         except Exception:
             logger.exception("duplex runner %s failed for session %s", kind, session.session_id)
         session.close()
+        # Stash sealed sets before the session becomes unreachable.
+        self._stash_terminal_action_records(session)
         try:
             await self._finalize_pending_cleanup(pending, session)
         finally:
@@ -1007,6 +1041,102 @@ class DuplexSessionManager:
                     SessionExpired(reason=reason) if kind == "expired" else SessionClosed(reason=reason)
                 )
                 self.emit(session, [terminal])
+
+    def _capture_retention_sink(self, session_id: str) -> Callable[[DuplexActionRecordSet], None]:
+        """A live session's spill target: the manager's terminal cache.
+
+        The ledger retains one sealed set; before the next seal the session
+        spills older ones here, so a multi-turn episode never overflows. The
+        entry's deadline is refreshed on every spill and the close-time stash,
+        and eviction never touches a session that is still open.
+        """
+
+        def spill(set_: DuplexActionRecordSet) -> None:
+            entry = self._terminal_action_records.get(session_id)
+            sets = [*entry[1], set_] if entry is not None else [set_]
+            self._terminal_action_records[session_id] = (self._clock() + TERMINAL_ACTION_RECORDS_TTL_S, sets)
+
+        return spill
+
+    def _stash_terminal_action_records(self, session: DuplexEngineSession) -> None:
+        actions = session.actions
+        if actions is None:
+            return
+        sets = actions.take_terminal_sets()
+        if not sets:
+            return
+        # Merge with mid-session spills; a replace would drop sets the
+        # retention window already moved here before the close.
+        entry = self._terminal_action_records.get(session.session_id)
+        merged = [*entry[1], *sets] if entry is not None else sets
+        self._terminal_action_records[session.session_id] = (
+            self._clock() + TERMINAL_ACTION_RECORDS_TTL_S,
+            merged,
+        )
+
+    def take_terminal_action_records(
+        self, session_id: str, response_id: str | None = None
+    ) -> DuplexActionRecordSet | None:
+        """Post-close retrieval from the terminal cache; None when absent/expired.
+
+        The cache holds mid-session retention spills merged with the terminal
+        stash. ``response_id=None`` takes the most recently sealed set. The
+        caller (the engine surface) reports absence loudly instead of silently.
+        A session that is still open raises: an in-flight read would take sets
+        the live session spilled and the post-close drain could not return.
+        """
+        if self._session_is_live(session_id):
+            raise DuplexSessionError(
+                f"action records for session {session_id} are collectable only after it closes",
+                code="action_capture_session_open",
+                session_id=session_id,
+            )
+        entry = self._terminal_action_records.get(session_id)
+        if entry is None:
+            return None
+        deadline, sets = entry
+        if self._clock() > deadline:
+            self._terminal_action_records.pop(session_id, None)
+            self._log_expired_terminal_records(session_id, sets)
+            return None
+        if not sets:
+            self._terminal_action_records.pop(session_id, None)
+            return None
+        if response_id is None:
+            set_ = sets.pop()
+        else:
+            match = next((s for s in sets if s.response_id == response_id), None)
+            if match is None:
+                return None
+            sets.remove(match)
+            set_ = match
+        if not sets:
+            self._terminal_action_records.pop(session_id, None)
+        return set_
+
+    def _session_is_live(self, session_id: str) -> bool:
+        return session_id in self.runners or session_id in self._closing or session_id in self._admitting
+
+    def _evict_expired_terminal_action_records(self) -> None:
+        """Drop past-deadline terminal records of closed sessions loudly (called by the reaper)."""
+        now = self._clock()
+        expired = [
+            (sid, sets)
+            for sid, (deadline, sets) in self._terminal_action_records.items()
+            if now > deadline and not self._session_is_live(sid)
+        ]
+        for sid, _sets in expired:
+            self._terminal_action_records.pop(sid, None)
+        for sid, sets in expired:
+            self._log_expired_terminal_records(sid, sets)
+
+    def _log_expired_terminal_records(self, session_id: str, sets: list[DuplexActionRecordSet]) -> None:
+        """One ERROR for an abandoned terminal cache entry, with the dropped count."""
+        logger.error(
+            "duplex terminal action records for session %s expired with %d uncollected sets",
+            session_id,
+            len(sets),
+        )
 
     async def _finalize_pending_cleanup(
         self,
@@ -1090,6 +1220,35 @@ class DuplexSessionManager:
     # Lease expiry / reaper                                              #
     # ------------------------------------------------------------------ #
 
+    async def collect_terminal_records(self, message: CollectActionRecordsMessage) -> None:
+        """Answer post-close ``collect_action_records`` from the terminal cache."""
+        try:
+            set_ = self.take_terminal_action_records(message.session_id, message.response_id)
+            if set_ is None:
+                raise DuplexSessionError(
+                    "no retained action records for session "
+                    f"{message.session_id}" + (f" response {message.response_id}" if message.response_id else ""),
+                    code="action_capture_not_retained",
+                    session_id=message.session_id,
+                )
+            error_code, error_message, error_retryable = None, None, False
+        except DuplexSessionError as exc:
+            set_, error_code, error_message, error_retryable = None, *self._control_error(exc)
+        except Exception as exc:
+            logger.exception("collect_action_records failed: %s", exc)
+            set_, (error_code, error_message, error_retryable) = None, self._control_error(exc)
+        result = DuplexControlResultMessage(
+            control_id=message.control_id,
+            operation="collect_action_records",
+            session_id=message.session_id,
+            ok=set_ is not None,
+            error_code=error_code,
+            error_message=error_message,
+            error_retryable=error_retryable,
+            action_records=set_.to_wire() if set_ is not None else None,
+        )
+        await self._result_sink.put(result)
+
     async def reaper_loop(self, shutdown_event: asyncio.Event) -> None:
         interval = float(self.runtime_config.reaper_interval_s)
         while not shutdown_event.is_set():
@@ -1106,6 +1265,8 @@ class DuplexSessionManager:
     async def reap_expired(self, now: float | None = None) -> int:
         completed = 0
         effective_now = self._clock() if now is None else now
+        # past-deadline terminal action records are dropped loudly.
+        self._evict_expired_terminal_action_records()
         # Retry request cleanups recorded by the orchestrator error paths.
         for key, request_cleanup in list(self._pending_request_cleanups.items()):
             if key in self._request_cleanups_in_progress:
@@ -1228,6 +1389,7 @@ class DuplexSessionManager:
             if session is not None and session.lease.terminal_reason is not None:
                 session.release_all_requests()
                 session.close()
+                self._stash_terminal_action_records(session)
             if closing is not None:
                 self._release_session_admission(session_id)
             self._unregister_session_requests(session_id)
