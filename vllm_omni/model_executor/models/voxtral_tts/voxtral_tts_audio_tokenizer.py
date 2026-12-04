@@ -568,7 +568,7 @@ class Attention(nn.Module):
 
         output = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias.unsqueeze(0))
         # (B, H, S, D) -> (B, S, H, D)
-        return output.transpose(1, 2)
+        return output.transpose(1, 2).contiguous()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.dim() == 2:
