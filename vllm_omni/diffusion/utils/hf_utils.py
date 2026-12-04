@@ -86,18 +86,24 @@ def _looks_like_stable_audio_3(model_name: str) -> bool:
     """Detect an official SA3 Hub ID or a local copy of its native checkpoint.
 
     Hub IDs match case-insensitively, as the Hub resolves them. A local
-    directory is matched by its ``model_config.json`` declaring a T5Gemma text
-    conditioner, which Stable Audio Open (``t5``) does not use.
+    directory must have SA3's native ``model_config.json`` layout (diffusion,
+    pretransform and a T5Gemma text conditioner, which Stable Audio Open's
+    ``t5`` lacks) and no Diffusers index, which stays authoritative.
     """
     if str(model_name).lower() in _STABLE_AUDIO_3_MODEL_IDS:
         return True
-    config_path = os.path.join(str(model_name), "model_config.json")
+    model_dir = str(model_name)
+    config_path = os.path.join(model_dir, "model_config.json")
     if not os.path.isfile(config_path):
+        return False
+    if any(os.path.isfile(os.path.join(model_dir, index)) for index in DIFFUSION_MODEL_INDEX_FILES):
         return False
     try:
         with open(config_path, encoding="utf-8") as f:
-            conditioning = json.load(f)["model"]["conditioning"]["configs"]
-        return any(cond.get("type") == "t5gemma" for cond in conditioning)
+            model = json.load(f)["model"]
+        if "diffusion" not in model or "pretransform" not in model:
+            return False
+        return any(cond.get("type") == "t5gemma" for cond in model["conditioning"]["configs"])
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
 

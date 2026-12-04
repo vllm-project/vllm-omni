@@ -53,9 +53,11 @@ def test_decode_noise_follows_the_request_seed_and_leaves_the_global_rng():
     assert torch.equal(torch.random.get_rng_state(), state)
 
 
-def _write_model_config(directory, conditioner_type):
-    config = {"model": {"conditioning": {"configs": [{"id": "prompt", "type": conditioner_type, "config": {}}]}}}
-    (directory / "model_config.json").write_text(json.dumps(config))
+def _write_model_config(directory, conditioner_type, *, native_layout=True):
+    model = {"conditioning": {"configs": [{"id": "prompt", "type": conditioner_type, "config": {}}]}}
+    if native_layout:
+        model.update(diffusion={}, pretransform={})
+    (directory / "model_config.json").write_text(json.dumps({"model": model}))
 
 
 _ACCEPTED_HUB_IDS = [
@@ -92,6 +94,19 @@ def test_bare_hub_id_resolves_and_loads_without_index_files(model, snapshot_call
 def test_local_native_checkpoint_is_detected_by_its_t5gemma_conditioner(tmp_path):
     _write_model_config(tmp_path, "t5gemma")
     assert resolve_native_diffusion_model_class(str(tmp_path)) == "StableAudio3Pipeline"
+
+
+def test_t5gemma_sidecar_without_native_sa3_layout_is_not_claimed(tmp_path):
+    _write_model_config(tmp_path, "t5gemma", native_layout=False)
+    assert resolve_native_diffusion_model_class(str(tmp_path)) is None
+
+
+def test_diffusers_index_wins_over_a_local_sa3_signature(tmp_path):
+    # A Diffusers manifest is authoritative even next to an SA3-shaped model_config.json.
+    _write_model_config(tmp_path, "t5gemma")
+    (tmp_path / "model_index.json").write_text(json.dumps({"_class_name": "StableAudioPipeline"}))
+    assert resolve_native_diffusion_model_class(str(tmp_path)) is None
+    assert resolve_model_class_name(str(tmp_path)) == "StableAudioPipeline"
 
 
 def test_other_native_stability_checkpoints_are_not_claimed(tmp_path):
