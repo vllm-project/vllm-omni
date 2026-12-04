@@ -14,6 +14,7 @@ from typing import Any, cast
 
 import pytest
 from vllm.benchmarks.lib.endpoint_request_func import RequestFuncInput
+from vllm.benchmarks.serve import TaskType
 
 from vllm_omni.benchmarks.data_modules.wildsong_dataset import WildSongBenchDataset, WildSongSampleRequest
 from vllm_omni.benchmarks.data_modules.wildsong_eval import score, summarize
@@ -122,6 +123,67 @@ def test_wildsong_backend_requests_non_streaming_wav_and_saves_audio(tmp_path: P
     assert payload["response_format"] == "wav"
     assert payload["instructions"] == "style"
     assert audio_path.read_bytes() == _wav_bytes(frames=4800)
+
+
+def test_music_benchmark_counts_complete_wav_and_saves_only_measured_audio(tmp_path: Path, mocker) -> None:
+    warmup_audio = _wav_bytes(frames=2400)
+    measured_audio = _wav_bytes(frames=4800)
+    audio_path = tmp_path / "0000.wav"
+    session = mocker.Mock()
+    session.close = mocker.AsyncMock()
+
+    def post(url, *, json, headers):
+        assert json["input"] == "lyrics"
+        assert json["instructions"] == "style"
+        assert json["stream"] is False
+        assert json["response_format"] == "wav"
+        if session.post.call_count == 1:
+            return _Response(warmup_audio)
+        assert not audio_path.exists()
+        return _Response(measured_audio)
+
+    session.post.side_effect = post
+    mocker.patch.object(patch, "_build_benchmark_session", return_value=session)
+    result = asyncio.run(
+        patch.benchmark(
+            task_type=TaskType.GENERATION,
+            endpoint_type="music",
+            api_url="http://unused/v1/audio/speech",
+            base_url="http://unused",
+            model_id="test-model",
+            model_name="test-model",
+            tokenizer=None,
+            input_requests=[
+                WildSongSampleRequest(
+                    prompt="lyrics",
+                    prompt_len=0,
+                    request_overrides={"instructions": "style"},
+                    audio_path=str(audio_path),
+                    output_dir=str(tmp_path),
+                )
+            ],
+            logprobs=None,
+            request_rate=float("inf"),
+            burstiness=1.0,
+            disable_tqdm=True,
+            num_warmups=1,
+            profile=False,
+            selected_percentile_metrics=[],
+            selected_percentiles=[50.0],
+            ignore_eos=False,
+            goodput_config_dict={},
+            max_concurrency=1,
+            lora_modules=None,
+            extra_headers=None,
+            extra_body=None,
+            ready_check_timeout_sec=0,
+        )
+    )
+
+    assert session.post.call_count == 2
+    assert result["completed"] == result["successful_audio_requests"] == 1
+    assert result["num_audio_ttfp_samples"] == 0
+    assert audio_path.read_bytes() == measured_audio
 
 
 def test_wildsong_per_uses_lowest_asr_pass_and_candidate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
