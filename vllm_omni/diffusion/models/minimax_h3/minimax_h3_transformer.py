@@ -765,6 +765,14 @@ class MiniMaxH3DiTModel(nn.Module):
         parts = name.split(".")
         return len(parts) == 2 and parts[0] == "blocks" and parts[1].isdigit()
 
+    def _is_sharded_block(self, name: str, module: nn.Module) -> bool:
+        """Shard only the leading blocks selected by ``hsdp_shard_layers``."""
+        del module
+        parts = name.split(".")
+        if not (len(parts) == 2 and parts[0] == "blocks" and parts[1].isdigit()):
+            return False
+        return int(parts[1]) < self._shard_layer_limit
+
     _hsdp_shard_conditions = [_is_transformer_block]
     _hsdp_ignored_modules = [
         "video_patch_proj",
@@ -1022,6 +1030,31 @@ class MiniMaxH3DiTModel(nn.Module):
         self.local_sp_prepare = MiniMaxH3SPPrepare()
         self.sp_gather = MiniMaxH3SPGather()
         self.vsa_gates_enabled = False
+        parallel_config = od_config.parallel_config
+        shard_layers = parallel_config.hsdp_shard_layers
+        if shard_layers < -1:
+            raise ValueError(f"hsdp_shard_layers={shard_layers} is not a layer count; use -1 or a positive value")
+        if shard_layers == 0:
+            raise ValueError("hsdp_shard_layers=0 would shard no blocks; use -1 to shard every block")
+        if shard_layers > 0 and not parallel_config.use_hsdp:
+            raise ValueError("hsdp_shard_layers requires use_hsdp")
+        if parallel_config.use_hsdp and 0 < shard_layers < len(self.blocks):
+            self._shard_layer_limit = shard_layers
+            self._hsdp_shard_conditions = [self._is_sharded_block]
+            self._hsdp_ignored_modules = [
+                *type(self)._hsdp_ignored_modules,
+                *(f"blocks.{i}" for i in range(shard_layers, len(self.blocks))),
+            ]
+            logger.info(
+                "MiniMax-H3 partial HSDP: sharding the first %d of %d blocks, keeping %d resident",
+                shard_layers,
+                len(self.blocks),
+                len(self.blocks) - shard_layers,
+            )
+        elif shard_layers > len(self.blocks):
+            raise ValueError(
+                f"hsdp_shard_layers={shard_layers} exceeds the {len(self.blocks)} DiT blocks in this checkpoint"
+            )
         self.final_layer = MiniMaxH3FinalLayer(
             arch,
             quant_config,

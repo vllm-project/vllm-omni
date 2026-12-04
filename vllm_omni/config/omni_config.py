@@ -323,6 +323,7 @@ class _ParallelConfigEngineOverrides(TypedDict, total=False):
     mask_sp_padding: bool
     hsdp_shard_size: int
     hsdp_replicate_size: int
+    hsdp_shard_layers: int
     enable_expert_parallel: bool
 
 
@@ -928,6 +929,7 @@ class OmniStageDiffusionParallelConfig(OmniStageParallelConfig):
     mask_sp_padding: bool = False
     hsdp_shard_size: int = -1
     hsdp_replicate_size: int = Field(default=1, ge=1)
+    hsdp_shard_layers: int = Field(default=-1, ge=-1)
 
     def __post_init__(self) -> None:
         self.data_parallel_index = self.data_parallel_rank
