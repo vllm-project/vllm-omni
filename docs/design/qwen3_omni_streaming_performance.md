@@ -43,7 +43,10 @@ explicit download directory or commit hash, because offline loading reads the
 cached repository. Before starting workers, the launcher compares the actual
 model paths from vLLM. Both stages must load the same local checkpoint directory
 or the same resolved Hugging Face commit. For a matching remote commit, both
-loaders receive its full hash. If the snapshots differ or a remote commit cannot
+loaders receive its full hash. Before pinning a branch or tag, the launcher
+checks that each worker uses its Hub endpoint, cache and offline settings.
+Workers with a different resolution context keep the requested revision and
+use Code2Wav for the entire stream. If the snapshots differ or a remote commit cannot
 be verified, Code2Wav decodes the entire stream. Each API frontend uses the
 weight-update dependency established by the process that launched the workers.
 Externally placed Code2Wav workers, deployments with dynamic replica membership

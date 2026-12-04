@@ -1873,6 +1873,10 @@ async def test_first_frame_stage_plans_require_static_membership(
     [
         ("hub", False, True),
         ("hub", True, False),
+        ("worker_cache", False, False),
+        ("codec_cache", False, False),
+        ("expanded_launcher_cache", False, False),
+        ("worker_offline", False, False),
         ("path", False, True),
         ("path", True, False),
         ("unresolved", False, False),
@@ -1898,6 +1902,26 @@ async def test_first_audio_uses_resolved_worker_checkpoints(
     for commit in (old, new):
         (hub / "snapshots" / commit).mkdir(parents=True)
     ref.write_text(old)
+    overrides: dict[str, object] = {"model": model}
+    worker_cache = tmp_path / "worker"
+    if source in ("worker_cache", "codec_cache", "expanded_launcher_cache"):
+        worker_repo = worker_cache / hub.name
+        (worker_repo / "snapshots" / new).mkdir(parents=True)
+        (worker_repo / "refs").mkdir()
+        (worker_repo / "refs" / "main").write_text(new)
+        overrides["stage_2_env"] = {"HF_HUB_CACHE": str(worker_cache)}
+        if source != "codec_cache":
+            overrides["stage_1_env"] = overrides["stage_2_env"]
+        else:
+            # The explicit weight download directory is shared, but the
+            # launcher's revision resolver still uses its own Hub cache.
+            overrides["download_dir"] = str(tmp_path / "weights")
+    if source == "worker_offline":
+        monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+        monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+        overrides["stage_2_env"] = {"HF_HUB_OFFLINE": False}
+    monkeypatch.setenv("LAUNCHER_CACHE", str(tmp_path))
+    monkeypatch.setenv("HF_HUB_CACHE", "$LAUNCHER_CACHE" if source == "expanded_launcher_cache" else str(tmp_path))
     monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
     monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
     monkeypatch.setenv("VLLM_USE_MODELSCOPE", "0")
@@ -1909,7 +1933,7 @@ async def test_first_audio_uses_resolved_worker_checkpoints(
         config, executor = _first_audio_test_config(stage, model, **kwargs)
         if source == "path":
             config.model_config.model = get_model_path(model, None)
-        elif source == "hub":
+        elif source != "unresolved":
             config.model_config.revision = resolve_revision(model, None)
             assert config.model_config.revision.resolved == ref.read_text()
         return config, executor
@@ -1917,7 +1941,7 @@ async def test_first_audio_uses_resolved_worker_checkpoints(
     monkeypatch.setattr(stage_runtime, "build_vllm_config", build)
     deploy = str(_DEPLOY_DIR / "qwen3_omni_moe.yaml")
     stages = VllmOmniConfig.from_pipeline_config(
-        _qwen3_omni_pipeline(), deploy_config_path=deploy, cli_overrides={"model": model}
+        _qwen3_omni_pipeline(), deploy_config_path=deploy, cli_overrides=overrides
     ).stage_configs
     runtime = stage_runtime.StageRuntime(stages, model, deploy, stage_init_timeout=1, async_chunk=True)
     transfer = load_omni_transfer_config_for_model(model, deploy)
@@ -1926,6 +1950,12 @@ async def test_first_audio_uses_resolved_worker_checkpoints(
     assert talker_first_audio_enabled(talker.stage_vllm_config) is enabled
     codec_id = talker.stage_connector_spec.get("first_frame_codec_stage_id")
     assert codec_id == (2 if enabled else None)
+    if source in ("worker_cache", "codec_cache", "expanded_launcher_cache"):
+        monkeypatch.setattr(constants, "HF_HUB_CACHE", str(worker_cache))
+        for replica in (codec,) if source == "codec_cache" else (talker, codec):
+            loaded = replica.stage_vllm_config.model_config
+            assert loaded.revision == "main"
+            assert Path(get_model_path(loaded.model, loaded.revision)).name == new
     if enabled:
         ref.write_text(new)
         for replica in (talker, codec):

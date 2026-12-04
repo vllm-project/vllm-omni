@@ -58,9 +58,10 @@ def talker_first_audio_enabled(vllm_config: VllmConfig) -> bool:
     )
 
 
-def _remote_weight_source(stage: BaseVllmOmniStageConfig) -> tuple[tuple[str, ...], Path | None] | None:
-    """Identify the worker's download backend, endpoint settings and snapshot cache."""
-    env = ChainMap(stage.runtime_config.env or {}, os.environ)
+def _remote_weight_source(
+    env: Mapping[str, str], *, use_hub_cache: bool = True
+) -> tuple[tuple[str, ...], Path | None] | None:
+    """Identify a download backend, endpoint settings and snapshot cache."""
     if str(env.get("VLLM_USE_MODELSCOPE", "")).strip().lower() in ("1", "true"):
         hub = ("modelscope", str(env.get("MODELSCOPE_DOMAIN", "")), str(env.get("MODELSCOPE_PREFER_AI_SITE", "")))
         # vLLM resolves the ModelScope repo before applying download_dir. Offline
@@ -69,7 +70,7 @@ def _remote_weight_source(stage: BaseVllmOmniStageConfig) -> tuple[tuple[str, ..
         home_suffix = ".cache/modelscope/hub"
     else:
         hub = ("huggingface", str(env.get("HF_ENDPOINT", "")), str(env.get("HUGGINGFACE_CO_STAGING", "")))
-        if stage.load_config.download_dir is not None or REGEX_COMMIT_HASH.fullmatch(stage.model_config.revision or ""):
+        if not use_hub_cache:
             return hub, None
         cache_settings = [
             ("HF_HUB_CACHE", ""),
@@ -97,8 +98,13 @@ def _same_weight_source(talker: BaseVllmOmniStageConfig, codec: BaseVllmOmniStag
     model = talker.model_config.model
     if model and Path(model).is_dir():
         return True
-    source = _remote_weight_source(talker)
-    return source is not None and source == _remote_weight_source(codec)
+    use_hub_cache = talker.load_config.download_dir is None and not REGEX_COMMIT_HASH.fullmatch(
+        talker.model_config.revision or ""
+    )
+    source = _remote_weight_source(ChainMap(talker.runtime_config.env or {}, os.environ), use_hub_cache=use_hub_cache)
+    return source is not None and source == _remote_weight_source(
+        ChainMap(codec.runtime_config.env or {}, os.environ), use_hub_cache=use_hub_cache
+    )
 
 
 def first_frame_decoders_match(
@@ -196,7 +202,9 @@ def finalize_first_frame_decoder(talker: ReplicaInitPlan, codec: ReplicaInitPlan
         codec is not None
         and codec.stage_vllm_config is not None
         and talker_first_audio_enabled(config)
-        and _pin_matching_checkpoints(config.model_config, codec.stage_vllm_config.model_config, talker.stage_cfg)
+        and _pin_matching_checkpoints(
+            config.model_config, codec.stage_vllm_config.model_config, talker.stage_cfg, codec.stage_cfg
+        )
     ):
         return
 
@@ -209,15 +217,40 @@ def finalize_first_frame_decoder(talker: ReplicaInitPlan, codec: ReplicaInitPlan
     talker.engine_args_dict["stage_connector_spec"] = spec
 
 
-def _pin_matching_checkpoints(first: OmniModelConfig, second: OmniModelConfig, stage: BaseVllmOmniStageConfig) -> bool:
+def _hub_offline(env: Mapping[str, Any]) -> bool:
+    # StageRuntime converts YAML scalars to strings before worker launch.
+    value = str(env.get("HF_HUB_OFFLINE", "")) or str(env.get("TRANSFORMERS_OFFLINE", ""))
+    return value.upper() in {"1", "ON", "YES", "TRUE"}
+
+
+def _pin_matching_checkpoints(
+    first: OmniModelConfig, second: OmniModelConfig, talker: BaseVllmOmniStageConfig, codec: BaseVllmOmniStageConfig
+) -> bool:
     if first.model != second.model or first.model_weights or second.model_weights:
         return False
     # Offline vLLM replaces Hub IDs with the resolved snapshot directory.
     # This also covers explicitly shared local checkpoints and model subdirs.
     if Path(first.model).is_dir():
         return True
-    source = _remote_weight_source(stage)
-    if source is None or source[0][0] != "huggingface":
+    pinned = REGEX_COMMIT_HASH.fullmatch(talker.model_config.revision or "") is not None
+    launcher = _remote_weight_source(os.environ, use_hub_cache=not pinned)
+    # ModelConfig resolves mutable refs in the launcher, before stage env is
+    # applied. Even with a shared download_dir, that lookup uses the Hub cache.
+    same_context = True
+    for stage, model in ((talker, first), (codec, second)):
+        env = ChainMap(stage.runtime_config.env or {}, os.environ)
+        if (
+            launcher is None
+            or launcher[0][0] != "huggingface"
+            or _remote_weight_source(env, use_hub_cache=not pinned) != launcher
+            or (not pinned and _hub_offline(env) != _hub_offline(os.environ))
+        ):
+            # Hub loaders also use the commit attached to a ResolvedRevision.
+            # Keep the requested branch string for this worker's own lookup.
+            if getattr(model.revision, "resolved", None) is not None:
+                model.revision = str(model.revision)
+            same_context = False
+    if not same_context:
         return False
     # Online vLLM keeps the requested branch as the revision's string value.
     # Pin the actual weight loaders to the commit resolved for the model repo.
