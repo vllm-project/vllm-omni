@@ -477,6 +477,16 @@ x-lingbot-video: &lingbot_video
 x-lingbot-world: &lingbot_world
   - vllm_omni/diffusion/models/lingbot_world/
 
+# Sparse FA4 Ready jobs. pyproject.toml stays here because the fa4 extra
+# pins flash-attn-4[cu13].
+x-sparse-fa4: &sparse_fa4
+  - tests/conftest.py
+  - tests/helpers/
+  - tests/diffusion/attention/
+  - vllm_omni/diffusion/
+  - vllm_omni/platforms/
+  - pyproject.toml
+
 
 source_file_dependencies:
   lingbot_world_perf:
@@ -644,6 +654,14 @@ source_file_dependencies:
   diffusion_quantization:
     - tests/diffusion/quantization/
     - vllm_omni/diffusion/quantization/
+
+  diffusion_sparse_fa4:
+    - *sparse_fa4
+
+  diffusion_sparse_models:
+    - *sparse_fa4
+    - tests/diffusion/models/cosmos3/
+    - tests/diffusion/models/minimax_h3/
 
   # --- models ---
   # --- omni / tts jobs ---
