@@ -769,6 +769,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
     def _sample_peak_memory_mb(self) -> tuple[float, float]:
         """Return peak reserved and allocated device memory in MiB.
 
+        Reset the peak counters before the measured work and sample immediately after it.
         Both peaks are sampled from the same allocator reset window.
         """
         peak_reserved_bytes = current_omni_platform.max_memory_reserved()
