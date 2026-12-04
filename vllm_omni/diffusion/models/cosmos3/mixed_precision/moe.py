@@ -12,6 +12,8 @@ import torch
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
 from vllm.model_executor.layers.quantization.modelopt import ModelOptFp8MoEMethod
 
+from .strategy import _validate_positive_finite_scale
+
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 
@@ -68,8 +70,6 @@ def _expert_scale(layer: torch.nn.Module, name: str, num_experts: int, device: t
             f"Cosmos3 mixed precision needs one {name} per expert ({num_experts}), got shape {tuple(scale.shape)}"
         )
     values = scale.detach().to(device=device, dtype=torch.float32)
-    if not torch.isfinite(values).all() or not (values > 0).all():
-        raise ValueError(f"Cosmos3 mixed precision found a non-finite or non-positive {name}")
     return values.reshape(num_experts, 1, 1)
 
 
@@ -147,4 +147,11 @@ def install_moe_dispatch(
             return type(method).apply(method, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input)
         return apply_high_moe(layer, x, topk_weights, topk_ids, method.fp8_backend)
 
+    def process_weights_after_loading(layer: torch.nn.Module) -> None:
+        """Raise ValueError for invalid expert scales after ModelOpt finalizes them."""
+        type(method).process_weights_after_loading(method, layer)
+        for name in ("w13_weight_scale", "w2_weight_scale"):
+            _validate_positive_finite_scale(getattr(layer, name), f"{module_name}.{name}")
+
+    method.process_weights_after_loading = process_weights_after_loading
     method.apply = apply
