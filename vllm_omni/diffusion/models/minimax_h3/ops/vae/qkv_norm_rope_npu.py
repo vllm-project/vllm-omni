@@ -14,10 +14,13 @@ import math
 
 import torch
 
+from vllm_omni.platforms.npu import is_a5
+
 _HEADS = 32
 _HEAD_DIM = 64
 _ROTARY_DIM = 48
 _QKV_WIDTH = 3 * _HEAD_DIM
+_MAX_TOKENS = 262144
 
 _operator = None
 _load_attempted = False
@@ -31,7 +34,7 @@ def _load_operator():
     if not _load_attempted:
         _load_attempted = True
         try:
-            from mindiesd.layers.h3_vae_qkv_norm_rope import h3_vae_qkv_norm_rope
+            from mindiesd.layers.h3_vae_qkv_norm_rope import _execute_h3_vae_qkv_norm_rope as h3_vae_qkv_norm_rope
         except (ImportError, OSError, RuntimeError, AttributeError) as exc:
             _load_error = f"{type(exc).__name__}: {exc}"
             h3_vae_qkv_norm_rope = None
@@ -44,6 +47,8 @@ def h3_vae_npu_qkv_unavailable_reason(device: torch.device) -> str | None:
 
     if device.type != "npu":
         return f"device {device.type} is not NPU"
+    if is_a5(device):
+        return "AscendC QKV operator is not registered for A5"
     if _load_operator() is not None:
         return None
     if _load_error is not None:
@@ -67,25 +72,32 @@ def _supported_inputs(
     cos, sin = rotary_pos_emb
     if not (isinstance(qkv, torch.Tensor) and isinstance(cos, torch.Tensor) and isinstance(sin, torch.Tensor)):
         return False
-    if qkv.device.type != "npu" or cos.device != qkv.device or sin.device != qkv.device:
+    device = qkv.device
+    dtype = qkv.dtype
+    shape, cos_shape, sin_shape = qkv.shape, cos.shape, sin.shape
+    if device.type != "npu" or cos.device != device or sin.device != device:
         return False
-    if qkv.dtype != torch.float16 or cos.dtype != torch.float16 or sin.dtype != torch.float16:
+    if dtype != torch.float16 or cos.dtype != dtype or sin.dtype != dtype:
         return False
-    if qkv.ndim != 4 or qkv.shape[2] != _HEADS or qkv.shape[3] != _QKV_WIDTH or 0 in qkv.shape:
+    if len(shape) != 4 or shape[2:] != (_HEADS, _QKV_WIDTH) or 0 in shape:
         return False
-    if not qkv.is_contiguous():
+    batch, sequence = shape[:2]
+    if batch * sequence > _MAX_TOKENS or not qkv.is_contiguous():
         return False
-    if cos.shape != sin.shape or cos.ndim != 4:
+    if cos_shape != sin_shape or len(cos_shape) != 4:
         return False
-    if cos.shape[0] not in (1, qkv.shape[0]) or cos.shape[1] != qkv.shape[1]:
-        return False
-    if cos.shape[2] != 1 or cos.shape[3] != _ROTARY_DIM:
+    if cos_shape[0] not in (1, batch) or cos_shape[1:] != (sequence, 1, _ROTARY_DIM):
         return False
     if not cos.is_contiguous() or not sin.is_contiguous():
         return False
     if torch.is_grad_enabled() or torch.compiler.is_compiling():
         return False
-    if isinstance(eps, bool) or not isinstance(eps, (int, float)) or not math.isfinite(eps) or eps <= 0:
+    if (
+        isinstance(eps, bool)
+        or not isinstance(eps, (int, float))
+        or not math.isfinite(eps)
+        or not 2**-149 <= eps <= torch.finfo(torch.float32).max
+    ):
         return False
     return True
 
@@ -123,11 +135,10 @@ def try_fused_qkv_norm_rope_npu(
     qkv: torch.Tensor,
     rotary_pos_emb: tuple[torch.Tensor, torch.Tensor],
     eps: float,
-) -> tuple[torch.Tensor, ...] | None:
-    """Prefer the deep fusion; fall back to Q/K only before the native path."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Return deep Q/K/V fusion, or ``None`` outside the shared input contract."""
 
-    fused = try_qkv_norm_rope_npu(qkv, rotary_pos_emb, eps)
-    return fused if fused is not None else try_qk_norm_rope_npu(qkv, rotary_pos_emb, eps)
+    return try_qkv_norm_rope_npu(qkv, rotary_pos_emb, eps)
 
 
 __all__ = [

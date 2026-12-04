@@ -7,6 +7,7 @@ import ast
 import importlib
 from pathlib import Path
 from types import MethodType
+from typing import cast
 from unittest.mock import Mock
 
 import pytest
@@ -115,7 +116,7 @@ def test_structural_gate_rejects_missing_attention_and_patched_forward():
     assert "no attention module" in qkv_module._unsupported_reason([_BareBlock()])
 
     attention = _FakeAttention()
-    attention.forward = MethodType(_optimized_attention, attention)
+    setattr(attention, "forward", MethodType(_optimized_attention, attention))
     assert "already patched" in qkv_module._unsupported_reason([_FakeBlock(attention)])
 
 
@@ -206,12 +207,14 @@ def test_optimized_attention_falls_back_to_native():
     assert attention.forward_calls
 
 
-def test_fused_entry_prefers_deep_then_qk_only(monkeypatch):
-    calls = []
-    monkeypatch.setattr(op_module, "try_qkv_norm_rope_npu", lambda *args: calls.append("deep") or None)
-    monkeypatch.setattr(op_module, "try_qk_norm_rope_npu", lambda *args: calls.append("qk") or ("q", "k"))
-    assert op_module.try_fused_qkv_norm_rope_npu(None, None, 1e-5) == ("q", "k")
-    assert calls == ["deep", "qk"]
+def test_fused_entry_propagates_operator_failure(monkeypatch):
+    operator = Mock(side_effect=RuntimeError("operator failure"))
+    monkeypatch.setattr(op_module, "_operator", operator)
+    monkeypatch.setattr(op_module, "_load_attempted", True)
+    with torch.no_grad(), pytest.raises(RuntimeError, match="operator failure"):
+        op_module.try_fused_qkv_norm_rope_npu(_make_qkv(), (_make_rope(), _make_rope()), 1e-5)
+    operator.assert_called_once()
+    assert operator.call_args.args[-1] is True
 
 
 def test_operator_wrapper_returns_bnsd_backed_views(monkeypatch):
@@ -245,7 +248,7 @@ def test_operator_dispatch_requires_npu_and_operator(monkeypatch):
 @pytest.mark.parametrize("module_name", ["pipeline_minimax_h3", "pipeline_minimax_h3_decoder"])
 def test_pipeline_passes_qkv_config_to_video_vae(module_name):
     module = importlib.import_module(f"vllm_omni.diffusion.models.minimax_h3.{module_name}")
-    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+    tree = ast.parse(Path(cast(str, module.__file__)).read_text(encoding="utf-8"))
     calls = [
         node
         for node in ast.walk(tree)
@@ -262,7 +265,7 @@ def test_pipeline_passes_qkv_config_to_video_vae(module_name):
 
 def test_qkv_install_precedes_a5_fused_ops_install():
     module = importlib.import_module("vllm_omni.diffusion.models.minimax_h3.vae")
-    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+    tree = ast.parse(Path(cast(str, module.__file__)).read_text(encoding="utf-8"))
     calls = {
         ast.unparse(node.func).rsplit(".", 1)[-1]: node.lineno for node in ast.walk(tree) if isinstance(node, ast.Call)
     }
@@ -403,7 +406,7 @@ def test_install_logs_decoder_without_blocks(npu_device, monkeypatch):
 
 def test_qkv_install_disabled_for_lightvae():
     module = importlib.import_module("vllm_omni.diffusion.models.minimax_h3.vae")
-    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+    tree = ast.parse(Path(cast(str, module.__file__)).read_text(encoding="utf-8"))
     calls = [
         node
         for node in ast.walk(tree)

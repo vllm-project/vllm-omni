@@ -719,9 +719,9 @@ The option is a JSON boolean, defaults to `false`, and raises `ValueError` at st
 
 Use separate Python environments containing editable installs of the baseline and candidate sources on the same vLLM and CANN stack. Run the arms serially on the same cards with the same checkpoint, input latents and unrelated optimization settings.
 
+`MAIN_PYTHON` and `CANDIDATE_PYTHON` select the two editable installs. `MODEL` is the Ref2VA partition, and `LATENTS` contains `torch.save((video_z, audio_z))`.
+
 ```bash
-# MAIN_PYTHON and CANDIDATE_PYTHON select the two editable installs.
-# MODEL is the Ref2VA partition; LATENTS contains torch.save((video_z, audio_z)).
 BENCHMARK="$CANDIDATE/benchmarks/diffusion/minimax_h3_vae_decode.py"
 "$MAIN_PYTHON" -m torch.distributed.run --nproc_per_node=8 \
   "$BENCHMARK" --arm main --model "$MODEL" --inputs "$LATENTS" \

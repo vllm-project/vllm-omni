@@ -12,11 +12,17 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-import torch_npu
 
-from vllm_omni.diffusion.models.minimax_h3.vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE
-from vllm_omni.diffusion.utils.chunked_video import quantize_chunk
-from vllm_omni.platforms import current_omni_platform
+
+def _load_npu_runtime():
+    import torch_npu
+
+    from vllm_omni.diffusion.models.minimax_h3.vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE
+    from vllm_omni.diffusion.utils.chunked_video import quantize_chunk
+    from vllm_omni.platforms import current_omni_platform
+
+    return torch_npu, MiniMaxH3AudioVAE, MiniMaxH3VideoVAE, quantize_chunk, current_omni_platform
+
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--arm", required=True)
@@ -28,6 +34,11 @@ parser.add_argument("--inputs", type=Path, required=True, help="torch.save((vide
 parser.add_argument("--output-dir", type=Path, required=True)
 parser.add_argument("--additional-config", type=json.loads, help="JSON object with MiniMax-H3 Video VAE options")
 args = parser.parse_args()
+if args.formals < 1 or args.warmups < 0:
+    parser.error("--formals must be >= 1 and --warmups must be >= 0")
+
+torch_npu, MiniMaxH3AudioVAE, MiniMaxH3VideoVAE, quantize_chunk, current_omni_platform = _load_npu_runtime()
+
 video_options = {}
 if args.additional_config is not None:
     if not isinstance(args.additional_config, dict):
@@ -38,9 +49,10 @@ if args.additional_config is not None:
     video_options["use_fused_infer_attention"] = resolve_video_vae_fused_infer_attention(args.additional_config)
     video_options["use_qkv_fusion"] = resolve_video_vae_qkv_fusion(args.additional_config)
 rank = int(os.environ.get("RANK", "0"))
+local_rank = int(os.environ.get("LOCAL_RANK", "0"))
 world = int(os.environ.get("WORLD_SIZE", "1"))
-torch_npu.npu.set_device(rank)
-device = torch.device("npu", rank)
+torch_npu.npu.set_device(local_rank)
+device = torch.device("npu", local_rank)
 if world > 1:
     dist.init_process_group("hccl", timeout=timedelta(minutes=10))
 root = args.output_dir
@@ -60,6 +72,12 @@ def synchronize():
     torch.npu.synchronize()
     if world > 1:
         dist.barrier()
+
+
+def _qkv_sample_valid(requested, installed, counts):
+    return not requested or (
+        installed and counts is not None and counts["deep"] > 0 and counts["qk"] == 0 and counts["fallbacks"] == 0
+    )
 
 
 video_input, audio_input = torch.load(args.inputs, map_location="cpu", weights_only=True)
@@ -95,30 +113,35 @@ loaded = {
     "reshape_installed": getattr(video, "_h3_vae_reshape_installed", False),
     "fia_installed": hasattr(video.model.decoder, "_h3_npu_fia_stats"),
     "qkv_fusion_installed": hasattr(video.model.decoder, "_h3_npu_qkv_installed"),
+    "qkv_fusion_requested": video_options.get("use_qkv_fusion", False),
 }
+stats = {"calls": 0, "deep": 0, "qk": 0, "fallbacks": 0}
 if loaded["qkv_fusion_installed"]:
     from vllm_omni.diffusion.models.minimax_h3.ops.vae import qkv_norm_rope_npu
 
     operator = qkv_norm_rope_npu._load_operator()
     loaded["qkv_operator"] = None if operator is None else f"{operator.__module__}.{operator.__name__}"
-    stats = {"calls": 0, "deep": 0, "qk": 0}
-    for block in video.model.decoder.transformer_blocks:
-        fused = block.attn._omni_qkv_norm_rope
+    for attn in {id(block.attn): block.attn for block in video.model.decoder.transformer_blocks}.values():
+        fused = attn._omni_qkv_norm_rope
 
         def counted(*args, _fused=fused, _stats=stats, **kwargs):
             result = _fused(*args, **kwargs)
             if result is not None:
                 _stats["calls"] += 1
                 _stats["deep" if len(result) == 3 else "qk"] += 1
+            else:
+                _stats["fallbacks"] += 1
             return result
 
-        block.attn._omni_qkv_norm_rope = counted
+        attn._omni_qkv_norm_rope = counted
     video.model.decoder._h3_npu_qkv_bench_stats = stats
 save(f"video-loaded-rank{rank}.json", loaded)
 video_input = video_input.to(device)
 times = []
+fusion_valid = not loaded["qkv_fusion_requested"] or loaded["qkv_fusion_installed"]
 for i in range(args.warmups + args.formals + int(args.precision)):
     synchronize()
+    qkv_before = dict(stats)
     torch.npu.reset_peak_memory_stats()
     start = time.perf_counter()
     label = "warmup" if i < args.warmups else "formal" if i < args.warmups + args.formals else "precision"
@@ -155,6 +178,7 @@ for i in range(args.warmups + args.formals + int(args.precision)):
         "dtype": str(decoded.dtype),
         "fia": getattr(video.model.decoder, "_h3_npu_fia_stats", None),
         "qkv": getattr(video.model.decoder, "_h3_npu_qkv_bench_stats", None),
+        "qkv_delta": {key: stats[key] - qkv_before[key] for key in stats},
         "reshape": getattr(video.model, "_h3_vae_reshape_last_stats", None),
     }
     row.update(
@@ -164,6 +188,9 @@ for i in range(args.warmups + args.formals + int(args.precision)):
     print(args.arm, rank, label, row, flush=True)
     if label == "formal":
         times.append(max_elapsed)
+        fusion_valid = fusion_valid and _qkv_sample_valid(
+            loaded["qkv_fusion_requested"], loaded["qkv_fusion_installed"], row["qkv_delta"]
+        )
     if label == "precision" and rank == 0:
         torch.save(torch.cat(rgbs, dim=1), root / "video-rgb.pt")
         torch.save(decoded, root / "video-float.pt")
@@ -232,21 +259,29 @@ if rank == 0:
     audio.offload_to_cpu()
     del audio
 synchronize()
+validity = torch.tensor(int(fusion_valid), device=device, dtype=torch.int32)
+if world > 1:
+    dist.all_reduce(validity, op=dist.ReduceOp.MIN)
+fusion_valid = bool(validity.item())
 if rank == 0:
     save(
         "summary.json",
         {
             "arm": args.arm,
             "video_max_rank_s": times,
-            "video_mean_s": statistics.mean(times) if times else None,
+            "video_mean_s": statistics.mean(times) if fusion_valid else None,
             "audio_rank0_s": audio_times,
-            "audio_mean_s": statistics.mean(audio_times) if audio_times else None,
+            "audio_mean_s": statistics.mean(audio_times) if fusion_valid else None,
             "full_checkpoint": True,
             "inputs": str(args.inputs),
             "model": str(args.model),
             "scope": "resident decoder compute; excludes staging, DiT and media encoding",
-            "status": "complete",
+            "qkv_fusion_requested": loaded["qkv_fusion_requested"],
+            "qkv_fusion_effective": loaded["qkv_fusion_requested"] and fusion_valid,
+            "status": "complete" if fusion_valid else "invalid_qkv_fusion",
         },
     )
 if world > 1:
     dist.destroy_process_group()
+if not fusion_valid:
+    raise SystemExit("requested QKV fusion was not installed or a formal sample did not fully use deep fusion")
