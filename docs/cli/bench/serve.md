@@ -1402,6 +1402,7 @@ vllm bench serve --omni \
     --backend openai-audio-speech \
     --endpoint /v1/audio/speech \
     --dataset-name seed-tts-text \
+    --dataset-path zhaochenyang20/seed-tts-eval \
     --percentile-metrics e2el,audio_ttfp,audio_rtf,audio_duration \
     --print-stage
 ```

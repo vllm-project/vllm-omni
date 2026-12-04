@@ -1681,6 +1681,65 @@ def test_print_stage_reports_duplex_response_snapshots(capsys):
     assert "thinker" in shown
 
 
+@pytest.mark.asyncio
+async def test_benchmark_print_stage_reports_duplex_response_snapshots(monkeypatch, capsys):
+    """--print-stage must still print when only stage_metrics_by_response is set."""
+
+    async def request_func(request_func_input, session, pbar=None):
+        output = MixRequestFuncOutput(
+            success=True,
+            prompt_len=4,
+            output_tokens=8,
+            ttft=0.01,
+            text_latency=0.1,
+            latency=1.0,
+        )
+        output.stage_metrics_by_response = {
+            "resp-1": {
+                "0": {
+                    "stage_name": "thinker",
+                    "final_output_type": "text",
+                    "output_unit_type": "token",
+                    "num_tokens_out": 8,
+                }
+            }
+        }
+        return output
+
+    monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, "test-duplex-print-stage", request_func)
+    monkeypatch.setattr(patch, "_PRINT_STAGE", True)
+
+    await patch.benchmark(
+        task_type=patch.TaskType.GENERATION,
+        endpoint_type="test-duplex-print-stage",
+        api_url="http://unused/v1/chat/completions",
+        base_url="http://unused",
+        model_id="test-model",
+        model_name="test-model",
+        tokenizer=None,
+        input_requests=[patch.SampleRequest(prompt="hello", prompt_len=4, expected_output_len=8, request_id="0")],
+        logprobs=None,
+        request_rate=float("inf"),
+        burstiness=1.0,
+        disable_tqdm=True,
+        num_warmups=0,
+        profile=False,
+        selected_percentile_metrics=["e2el"],
+        selected_percentiles=[50.0],
+        ignore_eos=True,
+        goodput_config_dict={},
+        max_concurrency=1,
+        lora_modules=None,
+        extra_headers=None,
+        extra_body=None,
+        ready_check_timeout_sec=0,
+    )
+
+    shown = capsys.readouterr().out
+    assert "Stage Benchmark Result" in shown
+    assert "thinker" in shown
+
+
 def test_should_print_diffusion_stage_omitted_only_for_audio_body_fallback():
     omitted = MixRequestFuncOutput()
     omitted.audio_body_without_stage_metrics = True
