@@ -58,14 +58,16 @@ def test_multiproc_worker_threads_are_divided_between_ranks(monkeypatch: pytest.
 
     readers = []
 
-    def fake_pipe():
+    def fake_pipe(duplex: bool = True):
         reader = MagicMock()
         reader.recv.return_value = {"status": "ready", "result_handle": MagicMock()}
         readers.append(reader)
         return reader, MagicMock()
 
-    monkeypatch.setattr("vllm_omni.diffusion.executor.multiproc_executor.mp.Pipe", fake_pipe)
-    monkeypatch.setattr("vllm_omni.diffusion.executor.multiproc_executor.mp.Process", MagicMock)
+    mp_context = MagicMock()
+    mp_context.Pipe.side_effect = fake_pipe
+    mp_context.Process.side_effect = lambda *args, **kwargs: MagicMock()
+    executor._mp_context = mp_context
 
     processes, result_handles = executor._launch_workers(MagicMock(), [MagicMock() for _ in range(4)])
 
