@@ -12,7 +12,6 @@ constexpr int ranks = 4;
 constexpr int heads = 56;
 constexpr int width = 128;
 constexpr int local_heads = heads / ranks;
-// One uint4 contains eight BF16 values.
 constexpr int vectors = local_heads * width / 8;
 constexpr int threads = 256;
 
@@ -58,7 +57,6 @@ at::Tensor pack_qkv(const at::Tensor& q, const at::Tensor& k, const at::Tensor& 
     int rows = q.size(1), blocks = (rows * ranks * vectors + threads - 1) / threads;
     auto out = at::empty({ranks, rows, 3, local_heads, width}, q.options());
     if (!aligned) {
-        // Rank-local packing must preserve the packet order used by its peers.
         int slot = 0;
         for (auto t : {&q, &k, &v}) {
             out.select(2, slot++).copy_(t->reshape({rows, ranks, local_heads, width}).transpose(0, 1));
@@ -91,7 +89,7 @@ at::Tensor restore_heads(const at::Tensor& wire) {
     TORCH_CHECK(err == hipSuccess, hipGetErrorString(err));
     return out;
 }
-}  // namespace
+}
 
 TORCH_LIBRARY_FRAGMENT(vllm_omni_rocm, m) {
     m.def("ulysses_pack(Tensor q, Tensor k, Tensor v) -> Tensor");

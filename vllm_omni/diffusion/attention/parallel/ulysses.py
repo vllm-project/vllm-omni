@@ -275,6 +275,10 @@ class UlyssesParallelAttention:
             and sp_group.ulysses_world_size == 4
             and sp_group.ring_world_size == sp_group.allgather_world_size == 1
         )
+        if self._rocm_h3_packed:
+            from vllm_omni.diffusion.distributed.rocm_ulysses import prepare
+
+            prepare()
         if ulysses_a2a_permute:
             from vllm_omni.diffusion.distributed.a2a_permute import (
                 ensure_a2a_permute_available,
@@ -573,7 +577,6 @@ class UlyssesParallelAttention:
 
                 rocm_h3_packed = rocm_ulysses.eligible(query, key, value, ulysses_world_size)
             if rocm_h3_packed:
-                rocm_ulysses.prepare()
                 strided = attn_metadata is not None and attn_metadata.extra.get("accepts_strided_ulysses_qkv") is True
                 query, key, value = rocm_ulysses.exchange_qkv(self._ulysses_pg, query, key, value, strided)
                 if self._use_sync:

@@ -14,13 +14,13 @@ import json
 import os
 import statistics
 import time
-from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.parallel.ulysses import UlyssesParallelAttention
+from vllm_omni.diffusion.distributed.group_coordinator import SequenceParallelGroupCoordinator
 
 
 def make_inputs(rows, device):
@@ -39,22 +39,23 @@ def run(rows, rounds):
         raise ValueError("Run with four ROCm ranks")
     torch.manual_seed(42 + rank)
     q, k, v, out = make_inputs(rows, torch.device("cuda", int(os.environ["LOCAL_RANK"])))
-    group = SimpleNamespace(
-        ulysses_group=dist.group.WORLD,
-        ulysses_world_size=4,
-        ulysses_rank=rank,
-        ring_world_size=1,
-        allgather_world_size=1,
-    )
+    group = object.__new__(SequenceParallelGroupCoordinator)
+    group.ulysses_group = dist.group.WORLD
+    group.ulysses_world_size = 4
+    group.ulysses_rank = rank
+    group.ring_world_size = group.allgather_world_size = 1
+    os.environ["VLLM_OMNI_PACKED_QKV"] = "0"
     ordinary = UlyssesParallelAttention(group, 2, 1, False)
-    packed = UlyssesParallelAttention(group, 2, 1, False, ulysses_a2a_permute=True)
+    os.environ["VLLM_OMNI_PACKED_QKV"] = "1"
+    os.environ["VLLM_OMNI_ROCM_H3_PACKED_QKV"] = "1"
+    packed = UlyssesParallelAttention(group, 2, 1, False)
     strided = AttentionMetadata(extra={"accepts_strided_ulysses_qkv": True})
     arms = {"separate": (ordinary, None), "packed_dense": (packed, None), "packed_strided": (packed, strided)}
 
     def exchange(arm):
         strategy, metadata = arms[arm]
         q_recv, k_recv, v_recv, _, ctx = strategy.pre_attention(q, k, v, metadata)
-        assert ctx.rocm_packed == (strategy is packed)
+        assert ctx.rocm_h3_packed == (strategy is packed)
         return q_recv, k_recv, v_recv, strategy.post_attention(out, ctx)
 
     reference = exchange("separate")
@@ -64,8 +65,6 @@ def run(rows, rounds):
     del reference, actual, expected
     orders = list(itertools.permutations(arms))
     timings = {arm: [] for arm in arms}
-    # Alternate all six orders to distribute fabric/clock drift between arms.
-    # One cycle warms up allocations and RCCL before collecting samples.
     for iteration in range(6 + rounds):
         for arm in orders[iteration % len(orders)]:
             dist.barrier()

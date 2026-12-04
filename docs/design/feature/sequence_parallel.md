@@ -48,6 +48,11 @@ from vllm_omni.diffusion.distributed.sp_sharding import sp_shard, sp_gather
 
 ### ROCm packed Ulysses
 
+Set both `VLLM_OMNI_PACKED_QKV=1` and
+`VLLM_OMNI_ROCM_H3_PACKED_QKV=1` before starting every worker. The native
+staging specialization retains the accepted packed-QKV transport precedence;
+explicit copy-engine transport and head-chunk overlap keep their own exchanges.
+
 For four strict Ulysses ranks with BF16 Q/K/V of shape `[1, S, 56, 128]`,
 a HIP kernel packs each destination's 14 heads into `[4, S, 3, 14, 128]`.
 One RCCL all-to-all delivers all three slots. Consumers normally receive

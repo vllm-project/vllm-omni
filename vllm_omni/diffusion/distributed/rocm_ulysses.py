@@ -23,17 +23,15 @@ def prepare() -> None:
     )
 
     @torch.library.register_fake("vllm_omni_rocm::ulysses_pack")
-    def _pack_fake(q, k, v):
+    def _pack_fake(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         return q.new_empty((4, q.shape[1], 3, 14, 128))
 
     @torch.library.register_fake("vllm_omni_rocm::ulysses_restore")
-    def _restore_fake(wire):
+    def _restore_fake(wire: torch.Tensor) -> torch.Tensor:
         return wire.new_empty((1, wire.shape[1], 56, 128))
 
 
 def eligible(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, world_size: int) -> bool:
-    # These logical dimensions agree across a strict fixed-split group. Never
-    # use local pointer alignment, row strides or segmentation to select a collective.
     return (
         world_size == 4
         and not torch.is_grad_enabled()
@@ -58,7 +56,6 @@ def exchange_qkv(
     planes = receive.view(1, 4 * rows, 3, 14, 128)
     if strided:
         return planes[:, :, 0], planes[:, :, 1], planes[:, :, 2]
-    # A backend without a strided-receive contract gets normal contiguous BSND.
     dense = planes.movedim(2, 0).contiguous()
     return dense[0], dense[1], dense[2]
 
