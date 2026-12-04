@@ -245,9 +245,9 @@ class KimiAudioInputEncoder(torch.nn.Module):
 class KimiAudioARStage(torch.nn.Module, SupportsPP):
     """Own both output branches and load all three input/model checkpoints.
 
-    Decoder layers use vLLM's Qwen2 implementation and follow Kimi's shared
-    trunk and text/audio branches. Model Runner V2 samples both streams
-    through ``mrv2_custom_sampler``.
+    Decoder layers use Omni's vendored native Qwen2 implementation
+    (``qwen2_native``) and follow Kimi's shared trunk and text/audio branches.
+    Model Runner V2 samples both streams through ``mrv2_custom_sampler``.
 
     ``additional_config["kimi_audio"]["glm_tokenizer_path"]`` can point to an
     existing local GLM snapshot; otherwise loading resolves the pinned source.
@@ -275,9 +275,10 @@ class KimiAudioARStage(torch.nn.Module, SupportsPP):
         from vllm.model_executor.layers.layernorm import RMSNorm
         from vllm.model_executor.layers.logits_processor import LogitsProcessor
         from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
-        from vllm.model_executor.models.qwen2 import Qwen2DecoderLayer
         from vllm.model_executor.models.utils import PPMissingLayer, make_layers, maybe_prefix
         from vllm.model_executor.offloader import get_offloader
+
+        from vllm_omni.model_executor.models.qwen2_native import Qwen2DecoderLayer
 
         pp = get_pp_group()
         if pp.world_size > 1:
@@ -626,8 +627,9 @@ class KimiAudioARStage(torch.nn.Module, SupportsPP):
         return torch.tensor(scheduler_tokens, device=logits.device, dtype=torch.long).reshape(-1, 1)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        from vllm.model_executor.models.qwen2 import Qwen2Model
         from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
+
+        from vllm_omni.model_executor.models.qwen2_native import Qwen2Model
 
         mapper = Qwen2Model.hf_to_vllm_mapper | WeightsMapper(
             orig_to_new_prefix={"model.vq_adaptor.layers.": "vq_adaptor.", "model.": ""},
