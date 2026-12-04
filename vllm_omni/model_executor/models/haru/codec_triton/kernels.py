@@ -38,7 +38,7 @@ import torch
 import torch.nn.functional as F
 from vllm.triton_utils import tl, triton
 
-from vllm_omni.model_executor.models.haru.gdn_pdl import is_pdl_supported
+from vllm_omni.model_executor.models.haru.pdl import is_pdl_supported
 
 FUSED_MAX_CHANNELS = 128  # widest block whose MLP runs inside the fused kernel
 CUBLAS_MIN_CHANNELS = 1024  # convs with at least this many input channels run as cuBLAS GEMMs

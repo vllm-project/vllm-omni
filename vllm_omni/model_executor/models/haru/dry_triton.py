@@ -20,7 +20,7 @@ import math
 
 import torch
 
-from vllm_omni.model_executor.models.haru.gdn_pdl import is_pdl_supported
+from vllm_omni.model_executor.models.haru.pdl import is_pdl_supported
 from vllm_omni.model_executor.models.haru.sampling import DryConfig
 
 try:

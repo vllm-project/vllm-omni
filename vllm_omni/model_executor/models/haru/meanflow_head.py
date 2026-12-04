@@ -17,8 +17,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from vllm_omni.model_executor.models.haru.codec_triton.stream import DEFAULT_GRAPH_BUCKETS
-from vllm_omni.model_executor.models.haru.configuration_haru import HaruHeadConfig
+from vllm_omni.model_executor.models.haru.configuration_haru import DEFAULT_GRAPH_BUCKETS, HaruHeadConfig
 
 _FREQUENCY_DIM = 256
 

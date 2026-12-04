@@ -405,6 +405,27 @@ def test_haru_model_state_remove_request_releases_slot(monkeypatch) -> None:
 
 
 @pytest.mark.cpu
+def test_codec_triton_stream_and_gdn_pdl_import_isolation() -> None:
+    import ast
+
+    haru_dir = Path(__file__).parents[4] / "vllm_omni" / "model_executor" / "models" / "haru"
+    for fname in ("meanflow_head.py", "runtime.py"):
+        tree = ast.parse((haru_dir / fname).read_text())
+        # No top-level runtime import of codec_triton.stream (must stay lazy for non-Triton hosts).
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom) and node.module and "codec_triton.stream" in node.module:
+                raise AssertionError(f"{fname} eagerly imports {node.module} at module top level")
+
+    # gdn_pdl must only be referenced by haru.py in production code.
+    importers = [
+        p.relative_to(haru_dir).as_posix()
+        for p in haru_dir.rglob("*.py")
+        if p.name != "gdn_pdl.py" and "gdn_pdl" in p.read_text()
+    ]
+    assert importers == ["haru.py"]
+
+
+@pytest.mark.cpu
 def test_omni_model_runner_decode_graph_eligible_preserves_max_query_len() -> None:
     class _FakeBatchReqState:
         def __init__(self, has_prefill: bool, decode_graph_eligible: bool) -> None:
@@ -607,8 +628,8 @@ def test_gdn_pdl_chain_matches_reference() -> None:
         _causal_conv1d_update_pdl_kernel,
         _fused_recurrent_gdn_pdl_kernel,
         fused_gdn_gated_rms_norm_pdl,
-        is_pdl_supported,
     )
+    from vllm_omni.model_executor.models.haru.pdl import is_pdl_supported
 
     if not is_pdl_supported():
         pytest.skip("SM90+ PDL not supported on this GPU")

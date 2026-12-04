@@ -21,12 +21,13 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable
-from functools import lru_cache
 from types import MethodType
 from typing import Any
 
 import torch
 from torch import nn
+
+from vllm_omni.model_executor.models.haru.pdl import is_pdl_supported
 
 try:
     from vllm.triton_utils import tl, triton
@@ -55,22 +56,6 @@ _VLLM_PAD_SLOT_ID = _detect_vllm_pad_slot_id()
 # - B <= 4: low CTA count leaves plenty of free SMs for 3-kernel residency (signal before wait).
 # - 5 <= B <= 96: standard PDL overlap (signal after output stores) avoids SM contention.
 _EARLY_SIGNAL_MAX_BATCH = 4
-
-
-@lru_cache(maxsize=1)
-def is_pdl_supported() -> bool:
-    """Return True iff the active CUDA device and Triton build support SM90+ PDL intrinsics."""
-    if not _HAS_TRITON or not torch.cuda.is_available():
-        return False
-    try:
-        from vllm.platforms import current_platform
-
-        if not current_platform.is_cuda() or not current_platform.is_arch_support_pdl():
-            return False
-        cuda_extra = getattr(getattr(tl, "extra", None), "cuda", None)
-        return hasattr(cuda_extra, "gdc_wait") and hasattr(cuda_extra, "gdc_launch_dependents")
-    except (ImportError, AttributeError, RuntimeError):
-        return False
 
 
 if _HAS_TRITON:

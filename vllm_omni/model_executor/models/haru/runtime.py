@@ -32,17 +32,17 @@ import pybase64 as base64
 import torch
 
 from vllm_omni.model_executor.models.haru import codec_triton
-from vllm_omni.model_executor.models.haru.codec_triton.stream import DEFAULT_GRAPH_BUCKETS, TritonCodecPool
+from vllm_omni.model_executor.models.haru.configuration_haru import DEFAULT_GRAPH_BUCKETS
 from vllm_omni.model_executor.models.haru.dry_triton import GpuDryPool
-from vllm_omni.model_executor.models.haru.gdn_pdl import is_pdl_supported
 from vllm_omni.model_executor.models.haru.loaders import load_tokenizer
+from vllm_omni.model_executor.models.haru.pdl import is_pdl_supported
 from vllm_omni.model_executor.models.haru.prompt import build_prompt, silence_latent
 from vllm_omni.model_executor.models.haru.sampling import DryConfig, DryState
 from vllm_omni.model_executor.models.haru.vibevoice_codec import open_stream
 from vllm_omni.utils.device_copy import index_to_device
 
 if TYPE_CHECKING:
-    from vllm_omni.model_executor.models.haru.codec_triton.stream import TritonCodecStream
+    from vllm_omni.model_executor.models.haru.codec_triton.stream import TritonCodecPool, TritonCodecStream
     from vllm_omni.model_executor.models.haru.haru import HaruForConditionalGeneration
     from vllm_omni.model_executor.models.haru.vibevoice_codec import CodecStream
 
@@ -264,6 +264,8 @@ class HaruRuntime:
             or model.codec.dtype != torch.bfloat16
         ):
             return
+        from vllm_omni.model_executor.models.haru.codec_triton.stream import TritonCodecPool
+
         self._codec_pool = TritonCodecPool(model.codec, max_slots=self._max_slots)
         self._codec_pool.warmup()
         self._dry_pool = GpuDryPool(self._max_slots, DryConfig(), self._banned, device)

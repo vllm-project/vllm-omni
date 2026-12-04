@@ -24,6 +24,9 @@ _BACKBONES: dict[str, type[PretrainedConfig]] = {
     "qwen3_5_moe_text": Qwen3_5MoeTextConfig,
 }
 
+# Shared CUDA-graph batch buckets for MeanFlowHead, TritonCodecPool, and HaruRuntime warmup.
+DEFAULT_GRAPH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128)
+
 
 def _build_lm_config(params: dict[str, Any]) -> PretrainedConfig:
     model_type = params.get("model_type", "qwen3_5_text")

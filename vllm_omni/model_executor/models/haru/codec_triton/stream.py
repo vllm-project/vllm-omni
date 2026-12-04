@@ -28,7 +28,8 @@ from torch import nn
 from vllm.triton_utils import tl, triton
 
 from vllm_omni.model_executor.models.haru.codec_triton import kernels
-from vllm_omni.model_executor.models.haru.gdn_pdl import is_pdl_supported
+from vllm_omni.model_executor.models.haru.configuration_haru import DEFAULT_GRAPH_BUCKETS
+from vllm_omni.model_executor.models.haru.pdl import is_pdl_supported
 from vllm_omni.model_executor.models.haru.vibevoice_codec import (
     Block,
     CausalConv1d,
@@ -196,9 +197,6 @@ def _packed_state_scatter_kernel(
             tl.store(pool_slab_ptr + dst_base + offs, val, mask=mask)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
-
-
-DEFAULT_GRAPH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128)
 
 
 class _PoolGraph:
