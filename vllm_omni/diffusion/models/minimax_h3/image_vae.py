@@ -201,8 +201,6 @@ def _fp32_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
 
 
 def _decoder_linear(linear: nn.Linear, x: torch.Tensor, per_tile: bool) -> torch.Tensor:
-    # On Ascend, folding independent tiles into linear's row dimension can
-    # select different accumulation tiling. Keep each original GEMM shape.
     if per_tile:
         return torch.cat([linear(tile) for tile in x.split(1)], dim=0)
     return linear(x)
@@ -476,8 +474,8 @@ class MiniMaxH3ImageVAE(nn.Module):
         """Run ``fn`` over the released tile grid and blend the results.
 
         With a process group of several ranks, tiles are assigned round-robin
-        and gathered. The default runs each tile with the same kernels as the
-        single-rank path.
+        and gathered in raster order before blending. A tile mapper may group
+        independent tiles from the same rank.
         """
         ratio = MINIMAX_H3_IMAGE_VAE_RATIO
         scale = ratio if latent_in else 1
@@ -540,8 +538,6 @@ class MiniMaxH3ImageVAE(nn.Module):
 
     def _decode_eager_tiles(self, tiles: list[torch.Tensor]) -> list[torch.Tensor]:
         outputs = []
-        # Bound temporary activations independently of image size and keep
-        # convolutions and linear projections at the single-tile batch shape.
         for start in range(0, len(tiles), 4):
             group = tiles[start : start + 4]
             if len(group) == 1:
