@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import gc
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.distributed as dist
@@ -14,7 +14,6 @@ from vllm.logger import init_logger
 from vllm_omni import platforms
 from vllm_omni.diffusion.forward_context import get_ulysses_mode
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION
-from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from mindiesd.parallel import ParallelState
@@ -140,8 +139,6 @@ def supports_mindiesd_ulysses(strategy) -> bool:
 
 
 def _validate_mindiesd_parameters(attention, query, key, value, metadata, resolved) -> _MindIECall | None:
-    if not current_omni_platform.is_npu():
-        return None
     impl, backend, _ = resolved
     if backend is None or backend.get_name() != "RAINFUSION_ATTN" or impl.rainfusion.parallel is None:
         return None
@@ -160,6 +157,12 @@ def _validate_mindiesd_parameters(attention, query, key, value, metadata, resolv
         or metadata.attn_mask is not None
     ):
         return None
+    valid = metadata.extra.get("valid_kv_length")
+    boundaries = 3 if isinstance(valid, int) and valid == metadata.extra.get("max_seqlen_q") else 2
+    for name in ("cu_seqlens_q", "cu_seqlens_k"):
+        offsets = metadata.extra.get(name)
+        if offsets is not None and len(offsets) > boundaries:
+            return None
     joint = (metadata.joint_query, metadata.joint_key, metadata.joint_value, metadata.joint_attn_mask)
     if any(t is not None for t in joint) or any(
         metadata.extra.get(name) is not None
@@ -214,13 +217,18 @@ def try_distributed_sparse_attention(
     if prepared is None:
         impl, backend, _ = resolved_attention
         if getattr(metadata.video_layout, "pre_rearranged", False) and (
-            backend is None or backend.get_name() != "RAINFUSION_ATTN" or impl._resolve_plan(metadata) is not None
+            backend is None
+            or backend.get_name() != "RAINFUSION_ATTN"
+            or cast("RFImpl", impl)._resolve_plan(metadata) is not None
         ):
             raise ValueError("RF-reordered sparse rows require the admitted MindIE parallel executor")
         return None
     impl, coordinator, group, cp_group, plan, pre_rearranged = prepared
     rf = impl.rainfusion
-    spans = plan.video_spans or [{"start": plan.prefix_len, "latent_shape": list(plan.latent_shape)}]
+    spans = plan.video_spans
+    if not spans:
+        assert plan.latent_shape is not None
+        spans = [{"start": plan.prefix_len, "latent_shape": list(plan.latent_shape)}]
     resource = coordinator.resources.get_or_create(
         ("mindiesd", group, cp_group, query.device, rf.sparse_type, rf.precision, rf.bsa_backend),
         lambda: MindIEParallelResource(group, query.device, rf, cp_group),

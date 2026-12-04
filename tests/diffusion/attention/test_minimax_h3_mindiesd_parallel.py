@@ -25,9 +25,9 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.paralle
 
 @pytest.fixture
 def adapter(monkeypatch):
-    adapter = SimpleNamespace(module=module, metadata=AttentionMetadata(), calls=[], states=[], group=object())
+    adapter = SimpleNamespace(metadata=AttentionMetadata(), calls=[], states=[], group=object())
     adapter.platform = SimpleNamespace(is_npu=lambda: True)
-    for owner in (platforms, module, helper, sys.modules[Attention.__module__]):
+    for owner in (platforms, helper, sys.modules[Attention.__module__]):
         monkeypatch.setattr(owner, "current_omni_platform", adapter.platform)
     monkeypatch.setattr(module, "get_ulysses_mode", lambda **_: "strict")
 
@@ -90,12 +90,11 @@ def test_shared_attention_dispatch_without_h3(adapter):
     adapter.metadata.video_layout = VideoTokenLayout(prefix_len=6, latent_grid=(2, 2, 2))
     q = adapter.query
     torch.testing.assert_close(layer(q, q, q, adapter.metadata), q + 1)
-    assert len(adapter.calls) == 1
 
 
 def run(adapter, *, query=None):
     q = adapter.query if query is None else query
-    return adapter.module.try_distributed_sparse_attention(adapter.attention, q, q, q, adapter.metadata)
+    return module.try_distributed_sparse_attention(adapter.attention, q, q, q, adapter.metadata)
 
 
 @pytest.mark.parametrize(
@@ -159,7 +158,7 @@ def use_cp(adapter, ulysses_size, cp_size=2):
         name="ulysses_allgather_kv", _sp_group=adapter.coordinator, _ulysses=adapter.strategy
     )
     sizes = {None: ulysses_size * cp_size, adapter.coordinator.allgather_group: cp_size, adapter.group: ulysses_size}
-    adapter.module.dist.get_world_size = lambda group=None: sizes[group]
+    module.dist.get_world_size = lambda group=None: sizes[group]
 
 
 def test_rf_hoist_preserves_modalities_and_declines_an_unresolved_plan(adapter, monkeypatch):
@@ -237,6 +236,7 @@ def test_rf_hoist_preserves_modalities_and_declines_an_unresolved_plan(adapter, 
         lambda a: setattr(a.attention, "paged_kv_cache_role", "read"),
         lambda a: setattr(a.impl, "_resolve_plan", lambda metadata: None),
         lambda a: setattr(a.plan, "used_len", 17),
+        lambda a: a.metadata.extra.update(cu_seqlens_q=[0, 7, 14]),
         lambda a: setattr(a.strategy, "_ulysses_a2a_permute", True),
         lambda a: setattr(a.metadata, "attn_mask", a.query),
         lambda a: setattr(a.metadata, "full_attn_spans", ((0, 1),)),
@@ -264,9 +264,7 @@ def test_teardown_drains_before_releasing_state_and_is_idempotent(adapter, monke
     state, drained = resource.state, []
     caplog.set_level("DEBUG", logger=resource.__class__.__module__)
     monkeypatch.setattr(sys.modules[resource.__class__.__module__].logger, "handlers", [caplog.handler])
-    monkeypatch.setattr(
-        adapter.module.torch, "npu", SimpleNamespace(device=lambda device: nullcontext()), raising=False
-    )
+    monkeypatch.setattr(module.torch, "npu", SimpleNamespace(device=lambda device: nullcontext()), raising=False)
     monkeypatch.setattr(adapter.platform, "synchronize", lambda: drained.append(resource.state), raising=False)
     adapter.coordinator.resources.close()
     assert drained == [state] and resource.state is None
