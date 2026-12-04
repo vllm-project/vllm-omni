@@ -39,6 +39,8 @@ import torch.nn.functional as F
 from triton.runtime.errors import OutOfResources
 from vllm.triton_utils import tl, triton
 
+from vllm_omni.model_executor.models.haru.gdn_pdl import is_pdl_supported
+
 FUSED_MAX_CHANNELS = 128  # widest block whose MLP runs inside the fused kernel
 CUBLAS_MIN_CHANNELS = 1024  # convs with at least this many input channels run as cuBLAS GEMMs
 NORM_MAX_CHANNELS = 256  # widest output a conv kernel holds in one tile, as the fused RMSNorm needs
@@ -72,16 +74,31 @@ def _gelu(x):
 
 
 @triton.jit
-def _rmsnorm_kernel(x_ptr, w_ptr, out_ptr, R, eps, C: tl.constexpr, BC: tl.constexpr, BR: tl.constexpr):
+def _rmsnorm_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    R,
+    eps,
+    C: tl.constexpr,
+    BC: tl.constexpr,
+    BR: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
     """RMSNorm of the rows of x [R, C]; when BC < C in two passes over BC-channel slices."""
     r = tl.program_id(0).to(tl.int64) * BR + tl.arange(0, BR)
     m = (r < R)[:, None]
     if BC == C:
         c = tl.arange(0, C)
+        w = tl.load(w_ptr + c).to(tl.float32)
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         x = tl.load(x_ptr + r[:, None] * C + c[None, :], mask=m, other=0.0).to(tl.float32)
-        h = _rmsnorm_rows(x, tl.load(w_ptr + c).to(tl.float32), eps, C)
+        h = _rmsnorm_rows(x, w, eps, C)
         tl.store(out_ptr + r[:, None] * C + c[None, :], h.to(tl.bfloat16), mask=m)
     else:
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         ss = tl.zeros([BR], tl.float32)
         for c0 in range(0, C, BC):
             c = c0 + tl.arange(0, BC)
@@ -93,6 +110,8 @@ def _rmsnorm_kernel(x_ptr, w_ptr, out_ptr, R, eps, C: tl.constexpr, BC: tl.const
             x = tl.load(x_ptr + r[:, None] * C + c[None, :], mask=m, other=0.0).to(tl.float32)
             h = _rnd(_rnd(x * inv[:, None]) * tl.load(w_ptr + c).to(tl.float32)[None, :])
             tl.store(out_ptr + r[:, None] * C + c[None, :], h.to(tl.bfloat16), mask=m)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -102,7 +121,11 @@ def rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     out = torch.empty_like(x)
     bc = C if C <= 256 else 128
     br = min(128, max(8, 4096 // bc))
-    _rmsnorm_kernel[(triton.cdiv(R, br),)](x, weight, out, R, eps, C=C, BC=bc, BR=br, num_warps=4)
+    use_pdl = is_pdl_supported()
+    launch_kw = {"launch_pdl": True} if use_pdl else {}
+    _rmsnorm_kernel[(triton.cdiv(R, br),)](
+        x, weight, out, R, eps, C=C, BC=bc, BR=br, USE_PDL=use_pdl, num_warps=4, **launch_kw
+    )
     return out
 
 
@@ -175,6 +198,7 @@ def _block_fused_kernel(
     NEXT_NORM: tl.constexpr,
     BT: tl.constexpr,
     BH: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
     """A block after its first RMSNorm (hn): taps, residual, RMSNorm, MLP in BH-wide hidden slices, residual.
 
@@ -183,25 +207,35 @@ def _block_fused_kernel(
     t0 = tl.program_id(0) * BT
     t = t0 + tl.arange(0, BT)
     c = tl.arange(0, C)
+    # Prefetch 1D parameter vectors before waiting on predecessor activation x/hn.
+    dw_bias = tl.load(dw_b + c).to(tl.float32)
+    gamma_v = tl.load(gamma + c).to(tl.float32)
+    ffn_nw = tl.load(ffn_norm_w + c).to(tl.float32)
+    b2_v = tl.load(b2 + c).to(tl.float32)
+    ffn_gv = tl.load(ffn_gamma + c).to(tl.float32)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     acc = _depthwise_taps(hn_ptr, state_ptr, dw_w, b, t, c, t0, T, C, K, BT)
     _store_new_state(hn_ptr, new_state_ptr, b, t, c, t0, T, C, K, BT)
     offs = b * T * C + t[:, None] * C + c[None, :]
     m = (t < T)[:, None]
     x0 = tl.load(x_ptr + offs, mask=m, other=0.0).to(tl.float32)
-    conv = _rnd(acc + tl.load(dw_b + c).to(tl.float32)[None, :])
-    x1 = (x0 + _rnd(conv * tl.load(gamma + c).to(tl.float32)[None, :])).to(tl.bfloat16)
-    a = _rmsnorm_rows(x1.to(tl.float32), tl.load(ffn_norm_w + c).to(tl.float32), eps, C).to(tl.bfloat16)
+    conv = _rnd(acc + dw_bias[None, :])
+    x1 = (x0 + _rnd(conv * gamma_v[None, :])).to(tl.bfloat16)
+    a = _rmsnorm_rows(x1.to(tl.float32), ffn_nw, eps, C).to(tl.bfloat16)
     y = tl.zeros([BT, C], tl.float32)
     for h0 in range(0, H, BH):
         n = h0 + tl.arange(0, BH)
         hid = tl.dot(a, tl.load(w1t + c[:, None] * H + n[None, :])) + tl.load(b1 + n).to(tl.float32)[None, :]
         y += tl.dot(_gelu(hid).to(tl.bfloat16), tl.load(w2t + n[:, None] * C + c[None, :]))
-    y = _rnd(y + tl.load(b2 + c).to(tl.float32)[None, :])
-    out = (x1.to(tl.float32) + _rnd(y * tl.load(ffn_gamma + c).to(tl.float32)[None, :])).to(tl.bfloat16)
+    y = _rnd(y + b2_v[None, :])
+    out = (x1.to(tl.float32) + _rnd(y * ffn_gv[None, :])).to(tl.bfloat16)
     tl.store(out_ptr + offs, out, mask=m)
     if NEXT_NORM:
         hn2 = _rmsnorm_rows(out.to(tl.float32), tl.load(next_norm_w + c).to(tl.float32), eps, C)
         tl.store(hn_next_ptr + offs, hn2.to(tl.bfloat16), mask=m)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 # ---------------------------------------------------------------- wide block: kernels around cuBLAS linears
@@ -224,22 +258,30 @@ def _mixer_kernel(
     C: tl.constexpr,
     K: tl.constexpr,
     BT: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
     """Mixer half of a block on full-width rows: out = x + gamma * depthwise(hn), and xn = RMSNorm(out)."""
     b = tl.program_id(1).to(tl.int64)
     c = tl.arange(0, C)
     t0 = tl.program_id(0) * BT
     t = t0 + tl.arange(0, BT)
+    dw_bias = tl.load(dw_b + c).to(tl.float32)
+    gamma_v = tl.load(gamma + c).to(tl.float32)
+    ffn_nw = tl.load(ffn_norm_w + c).to(tl.float32)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     acc = _depthwise_taps(hn_ptr, state_ptr, dw_w, b, t, c, t0, T, C, K, BT)
     _store_new_state(hn_ptr, new_state_ptr, b, t, c, t0, T, C, K, BT)
     offs = b * T * C + t[:, None] * C + c[None, :]
     m = (t < T)[:, None]
     x0 = tl.load(x_ptr + offs, mask=m, other=0.0).to(tl.float32)
-    conv = _rnd(acc + tl.load(dw_b + c).to(tl.float32)[None, :])
-    x1 = _rnd(x0 + _rnd(conv * tl.load(gamma + c).to(tl.float32)[None, :]))
+    conv = _rnd(acc + dw_bias[None, :])
+    x1 = _rnd(x0 + _rnd(conv * gamma_v[None, :]))
     tl.store(out_ptr + offs, x1.to(tl.bfloat16), mask=m)
-    xn = _rmsnorm_rows(x1, tl.load(ffn_norm_w + c).to(tl.float32), eps, C)
+    xn = _rmsnorm_rows(x1, ffn_nw, eps, C)
     tl.store(xn_ptr + offs, xn.to(tl.bfloat16), mask=m)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
@@ -255,19 +297,26 @@ def _residual_kernel(
     C: tl.constexpr,
     BR: tl.constexpr,
     NEXT_NORM: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
     """End of a wide block on [BR, C] rows: out = x1 + gamma * y; NEXT_NORM: also the next block's RMSNorm."""
     r = tl.program_id(0).to(tl.int64) * BR + tl.arange(0, BR)
     c = tl.arange(0, C)
     offs = r[:, None] * C + c[None, :]
     m = (r < R)[:, None]
-    y = tl.load(y_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    # x1 and gamma are already ready before fc2 finishes producing y.
+    gamma_v = tl.load(gamma + c).to(tl.float32)
     x1 = tl.load(x1_ptr + offs, mask=m, other=0.0).to(tl.float32)
-    out = (x1 + _rnd(y * tl.load(gamma + c).to(tl.float32)[None, :])).to(tl.bfloat16)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+    y = tl.load(y_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    out = (x1 + _rnd(y * gamma_v[None, :])).to(tl.bfloat16)
     tl.store(out_ptr + offs, out, mask=m)
     if NEXT_NORM:
         hn2 = _rmsnorm_rows(out.to(tl.float32), tl.load(next_norm_w + c).to(tl.float32), eps, C)
         tl.store(hn_next_ptr + offs, hn2.to(tl.bfloat16), mask=m)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 # ---------------------------------------------------------------- block
@@ -319,6 +368,8 @@ def block(
     out = torch.empty_like(x)
     normed_next = torch.empty_like(x) if fuse else out
     norm_w = next_norm if fuse else p["norm_w"]
+    use_pdl = is_pdl_supported()
+    launch_kw = {"launch_pdl": True} if use_pdl else {}
     if C <= FUSED_MAX_CHANNELS:
         _block_fused_kernel[(triton.cdiv(T, 16), B)](
             x,
@@ -345,8 +396,10 @@ def block(
             NEXT_NORM=fuse,
             BT=16,
             BH=128,
+            USE_PDL=use_pdl,
             num_warps=8,
             num_stages=2,
+            **launch_kw,
         )
         return out, (normed_next if fuse else None)
     bt = max(2, 4096 // C)
@@ -368,11 +421,26 @@ def block(
         C=C,
         K=K,
         BT=bt,
+        USE_PDL=use_pdl,
         num_warps=warps,
+        **launch_kw,
     )
     y = F.linear(F.gelu(F.linear(xn.view(B * T, C), p["w1"], p["b1"])), p["w2"], p["b2"])
     _residual_kernel[(triton.cdiv(B * T, bt),)](
-        y, x1, p["ffn_gamma"], out, norm_w, normed_next, B * T, p["eps"], C=C, BR=bt, NEXT_NORM=fuse, num_warps=warps
+        y,
+        x1,
+        p["ffn_gamma"],
+        out,
+        norm_w,
+        normed_next,
+        B * T,
+        p["eps"],
+        C=C,
+        BR=bt,
+        NEXT_NORM=fuse,
+        USE_PDL=use_pdl,
+        num_warps=warps,
+        **launch_kw,
     )
     return out, (normed_next if fuse else None)
 
@@ -395,6 +463,7 @@ def _stem_kernel(
     K: tl.constexpr,
     NEXT_NORM: tl.constexpr,
     BT: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
     """Stride-1 causal conv of one input channel: x [B, T] -> out [B, T, C_OUT]; state [B, K-1]; w [K, C_OUT].
 
@@ -404,6 +473,9 @@ def _stem_kernel(
     o = tl.arange(0, C_OUT)
     t = tl.program_id(0) * BT + tl.arange(0, BT)
     tmask = t < T
+    bias_v = tl.load(b_ptr + o).to(tl.float32)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     acc = tl.zeros([BT, C_OUT], tl.float32)
     for k in tl.static_range(K):
         p = t + (k - PAD)
@@ -412,12 +484,14 @@ def _stem_kernel(
         xs = tl.load(state_ptr + b * PAD + p + PAD, mask=tmask & before, other=0.0)
         xv = tl.where(before, xs, xv).to(tl.float32)
         acc += xv[:, None] * tl.load(w_ptr + k * C_OUT + o).to(tl.float32)[None, :]
-    out = (acc + tl.load(b_ptr + o).to(tl.float32)[None, :]).to(tl.bfloat16)
+    out = (acc + bias_v[None, :]).to(tl.bfloat16)
     offs = b * T * C_OUT + t[:, None] * C_OUT + o[None, :]
     tl.store(out_ptr + offs, out, mask=tmask[:, None])
     if NEXT_NORM:
         hn = _rmsnorm_rows(out.to(tl.float32), tl.load(next_norm_w + o).to(tl.float32), eps, C_OUT)
         tl.store(hn_ptr + offs, hn.to(tl.bfloat16), mask=tmask[:, None])
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
@@ -442,6 +516,7 @@ def _window_kernel(
     BT: tl.constexpr,
     BO: tl.constexpr,
     BK: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
     """Strided causal conv as one GEMM with reduction K * C_IN: the window of output frame t, input frames
     [t*S - PAD, t*S - PAD + K), is contiguous in x [B, T_IN, C_IN], so operand rows have stride S * C_IN.
@@ -458,6 +533,9 @@ def _window_kernel(
     start = t * S - PAD
     xb = x_ptr + b * T_IN * C_IN
     sb = state_ptr + b * PAD * C_IN
+    bias_v = tl.load(b_ptr + o).to(tl.float32)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     acc = tl.zeros([BT, BO], tl.float32)
     # The fast / masked choice is made once per tile, so that the pipelined reduction loops stay branch-free.
     if (t0 * S >= PAD) & (t0 + BT <= T_OUT):
@@ -475,7 +553,7 @@ def _window_kernel(
             a = tl.where(f < 0, a_state, a)
             acc += tl.dot(a, tl.load(w_ptr + kk[:, None] * C_OUT + o[None, :]))
     m = tmask[:, None]
-    out = (acc + tl.load(b_ptr + o).to(tl.float32)[None, :]).to(tl.bfloat16)
+    out = (acc + bias_v[None, :]).to(tl.bfloat16)
     offs = b * T_OUT * C_OUT + t[:, None] * C_OUT + o[None, :]
     tl.store(out_ptr + offs, out, mask=m)
     if NEXT_NORM:
@@ -485,6 +563,8 @@ def _window_kernel(
             v = tl.reshape(out.to(tl.float32), [BT * (BO // NC), NC])
             hn = tl.reshape(_rmsnorm_rows(v, tl.load(next_norm_w + tl.arange(0, NC)).to(tl.float32), eps, NC), [BT, BO])
         tl.store(hn_ptr + offs, hn.to(tl.bfloat16), mask=m)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 _WINDOW_STAGES: dict[tuple, int] = {}
@@ -526,6 +606,9 @@ def _window(
     bo = max(NC, 64) if NEXT_NORM else 64  # a fused RMSNorm needs whole groups of NC channels in a tile
     bk = next(n for n in (128, 64, 32) if (K * c_in) % n == 0 and n * bo <= 16384)  # operand tiles fit shared memory
 
+    use_pdl = is_pdl_supported()
+    launch_kw = {"launch_pdl": True} if use_pdl else {}
+
     def launch(stages: int) -> None:
         _window_kernel[(triton.cdiv(t_out, 64), triton.cdiv(c_out, bo), B)](
             x,
@@ -548,8 +631,10 @@ def _window(
             BT=64,
             BO=bo,
             BK=bk,
+            USE_PDL=use_pdl,
             num_warps=8,
             num_stages=stages,
+            **launch_kw,
         )
 
     if num_stages is None:
@@ -559,7 +644,18 @@ def _window(
 
 
 @triton.jit
-def _head_kernel(x_ptr, state_ptr, w_ptr, b_ptr, out_ptr, T, C: tl.constexpr, K: tl.constexpr, BT: tl.constexpr):
+def _head_kernel(
+    x_ptr,
+    state_ptr,
+    w_ptr,
+    b_ptr,
+    out_ptr,
+    T,
+    C: tl.constexpr,
+    K: tl.constexpr,
+    BT: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
     """Stride-1 causal conv to one output channel: out[t] = sum_{k, c} w[k, c] x[t - K + 1 + k, c] + b.
 
     The taps are shifted whole rows as in the depthwise conv, followed by a sum over channels.
@@ -567,9 +663,14 @@ def _head_kernel(x_ptr, state_ptr, w_ptr, b_ptr, out_ptr, T, C: tl.constexpr, K:
     b = tl.program_id(1).to(tl.int64)
     t0 = tl.program_id(0) * BT
     t = t0 + tl.arange(0, BT)
+    bias_v = tl.load(b_ptr).to(tl.float32)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     acc = _depthwise_taps(x_ptr, state_ptr, w_ptr, b, t, tl.arange(0, C), t0, T, C, K, BT)
-    out = tl.sum(acc, axis=1) + tl.load(b_ptr).to(tl.float32)
+    out = tl.sum(acc, axis=1) + bias_v
     tl.store(out_ptr + b * T + t, out.to(tl.bfloat16), mask=t < T)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def conv_params(module: torch.nn.Module) -> Params:
@@ -611,9 +712,13 @@ def conv(
         xp = torch.cat([state, x], dim=1)
         windows = xp.as_strided((B, t_out, K * c_in), (xp.shape[1] * c_in, S * c_in, 1))
         return F.linear(windows, p["w"], p["b"]), None
+    use_pdl = is_pdl_supported()
+    launch_kw = {"launch_pdl": True} if use_pdl else {}
     if c_out == 1:
         out = torch.empty(B, t_out, 1, device=x.device, dtype=x.dtype)
-        _head_kernel[(triton.cdiv(t_out, 64), B)](x, state, p["w"], p["b"], out, t_out, C=c_in, K=K, BT=64, num_warps=8)
+        _head_kernel[(triton.cdiv(t_out, 64), B)](
+            x, state, p["w"], p["b"], out, t_out, C=c_in, K=K, BT=64, USE_PDL=use_pdl, num_warps=8, **launch_kw
+        )
         return out, None
     fuse = next_norm is not None and c_out <= NORM_MAX_CHANNELS
     out = torch.empty(B, t_out, c_out, device=x.device, dtype=x.dtype)
@@ -634,7 +739,9 @@ def conv(
             K=K,
             NEXT_NORM=fuse,
             BT=256,
+            USE_PDL=use_pdl,
             num_warps=4,
+            **launch_kw,
         )
     else:
         _window(x, state, p, out, norm_w, normed, eps, K=K, S=S, NEXT_NORM=fuse, NC=c_out)

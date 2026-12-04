@@ -214,3 +214,130 @@ def test_gpu_dry_pool_matches_cpu_reference() -> None:
         for s in range(4):
             cpu_states[s].apply(logits_cpu[s])
         assert torch.allclose(logits_gpu, logits_cpu, atol=1e-4), f"DRY mismatch at step {step}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gdn_pdl_chain_matches_reference() -> None:
+    from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_update
+    from vllm.third_party.flash_linear_attention.ops.fused_recurrent import (
+        fused_recurrent_gated_delta_rule_packed_decode,
+    )
+    from vllm.triton_utils import triton
+
+    from vllm_omni.model_executor.models.haru.gdn_pdl import (
+        _causal_conv1d_update_pdl_kernel,
+        _fused_recurrent_gdn_pdl_kernel,
+        fused_gdn_gated_rms_norm_pdl,
+        is_pdl_supported,
+    )
+
+    if not is_pdl_supported():
+        pytest.skip("SM90+ PDL not supported on this GPU")
+
+    h_k, h_v, k_dim, v_dim = 4, 16, 128, 128
+    qkv_dim = 2 * h_k * k_dim + h_v * v_dim
+    z_dim = h_v * v_dim
+    scale = k_dim**-0.5
+
+    for batch in (1, 4, 8):
+        torch.manual_seed(7 + batch)
+        qkvz = torch.randn(batch, qkv_dim + z_dim, device="cuda", dtype=torch.bfloat16) * 0.2
+        x_ref = qkvz[:, :qkv_dim].clone()
+        x_pdl = qkvz[:, :qkv_dim].clone()
+        z_view = qkvz[:, qkv_dim:]
+        conv_w = torch.randn(qkv_dim, 4, device="cuda", dtype=torch.bfloat16) * 0.1
+        conv_b = torch.randn(qkv_dim, device="cuda", dtype=torch.bfloat16) * 0.1
+        cs_ref = torch.randn(32, qkv_dim, 3, device="cuda", dtype=torch.bfloat16) * 0.1
+        cs_pdl = cs_ref.clone()
+        cs_idx = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
+        a = torch.randn(batch, h_v, device="cuda", dtype=torch.bfloat16) * 0.1
+        b_t = torch.randn(batch, h_v, device="cuda", dtype=torch.bfloat16) * 0.1
+        a_log = torch.randn(h_v, device="cuda", dtype=torch.float32) * 0.1
+        dt_bias = torch.randn(h_v, device="cuda", dtype=torch.float32) * 0.1
+        ssm_ref = torch.randn(32, h_v, v_dim, k_dim, device="cuda", dtype=torch.bfloat16) * 0.1
+        ssm_pdl = ssm_ref.clone()
+        norm_w = torch.randn(v_dim, device="cuda", dtype=torch.bfloat16) * 0.1 + 1.0
+
+        out_rec_ref = torch.empty(batch, 1, h_v, v_dim, device="cuda", dtype=torch.bfloat16)
+        qkv_conv_ref = causal_conv1d_update(x_ref, cs_ref, conv_w, conv_b, activation="silu", conv_state_indices=cs_idx)
+        fused_recurrent_gated_delta_rule_packed_decode(
+            qkv_conv_ref, a, b_t, a_log, dt_bias, scale, ssm_ref, out_rec_ref, cs_idx, use_qk_l2norm_in_kernel=True
+        )
+        # Reference gated RMSNorm
+        x_f = out_rec_ref.view(batch, h_v, v_dim).float()
+        z_f = z_view.view(batch, h_v, v_dim).float()
+        out_ref = (
+            x_f * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * norm_w.float() * torch.nn.functional.silu(z_f)
+        ).to(torch.bfloat16).view(batch, z_dim)
+
+        qkv_conv_pdl = torch.empty_like(x_pdl)
+        out_rec_pdl = torch.empty(batch, 1, h_v, v_dim, device="cuda", dtype=torch.bfloat16)
+        out_pdl = torch.empty(batch, z_dim, device="cuda", dtype=torch.bfloat16)
+        early = batch <= 4
+        _causal_conv1d_update_pdl_kernel[(batch, triton.cdiv(qkv_dim, 256))](
+            x_pdl,
+            conv_w,
+            conv_b,
+            cs_pdl,
+            cs_idx,
+            qkv_conv_pdl,
+            batch,
+            dim=qkv_dim,
+            stride_x_b=x_pdl.stride(0),
+            stride_o_b=qkv_conv_pdl.stride(0),
+            stride_cs_seq=cs_pdl.stride(0),
+            stride_cs_dim=cs_pdl.stride(1),
+            stride_cs_tok=cs_pdl.stride(2),
+            stride_w_dim=conv_w.stride(0),
+            stride_w_w=conv_w.stride(1),
+            HAS_BIAS=True,
+            BLOCK_N=256,
+            USE_PDL=True,
+            EARLY_SIGNAL=early,
+            num_warps=4,
+            launch_pdl=True,
+        )
+        _fused_recurrent_gdn_pdl_kernel[(v_dim // 32, batch * h_v)](
+            qkv_conv_pdl,
+            a,
+            b_t,
+            a_log,
+            dt_bias,
+            out_rec_pdl,
+            ssm_pdl,
+            ssm_pdl,
+            cs_idx,
+            scale,
+            stride_mixed_qkv_tok=qkv_conv_pdl.stride(0),
+            stride_a_tok=a.stride(0),
+            stride_b_tok=b_t.stride(0),
+            stride_init_state_token=ssm_pdl.stride(0),
+            stride_final_state_token=ssm_pdl.stride(0),
+            stride_indices_seq=cs_idx.stride(0),
+            H=h_k,
+            HV=h_v,
+            K=k_dim,
+            V=v_dim,
+            BK=128,
+            BV=32,
+            SOFTPLUS_THRESHOLD=20.0,
+            USE_QK_L2NORM_IN_KERNEL=True,
+            PDL_MODE=2 if early else 1,
+            num_warps=4,
+            launch_pdl=True,
+        )
+        fused_gdn_gated_rms_norm_pdl(
+            x=out_rec_pdl.view(batch, z_dim),
+            z=z_view,
+            weight=norm_w,
+            out=out_pdl,
+            eps=1e-6,
+            num_v_heads=h_v,
+            head_v_dim=v_dim,
+            norm_before_gate=True,
+            activation="silu",
+        )
+        torch.cuda.synchronize()
+        assert torch.allclose(cs_pdl[1 : batch + 1], cs_ref[1 : batch + 1], atol=1e-3)
+        assert torch.allclose(ssm_pdl[1 : batch + 1], ssm_ref[1 : batch + 1], atol=2e-3)
+        assert torch.allclose(out_pdl, out_ref, atol=1e-2)

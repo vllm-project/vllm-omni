@@ -26,6 +26,7 @@ from torch import nn
 from vllm.triton_utils import tl, triton
 
 from vllm_omni.model_executor.models.haru.codec_triton import kernels
+from vllm_omni.model_executor.models.haru.gdn_pdl import is_pdl_supported
 from vllm_omni.model_executor.models.haru.vibevoice_codec import (
     Block,
     CausalConv1d,
@@ -141,13 +142,16 @@ def _packed_state_gather_kernel(
     total_elems,
     batch,
     BLOCK: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
     """Gather all codec layer states for ``batch`` slots into contiguous per-layer buffers in 1 kernel."""
     layer_idx = tl.program_id(0)
     row = tl.program_id(1).to(tl.int64)
-    slot = tl.load(slot_ids_ptr + row).to(tl.int64)
     off = tl.load(layer_offsets_ptr + layer_idx).to(tl.int64)
     sz = tl.load(layer_sizes_ptr + layer_idx).to(tl.int64)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+    slot = tl.load(slot_ids_ptr + row).to(tl.int64)
     src_base = slot * total_elems + off
     dst_base = off * batch + row * sz
     for i in range(0, sz, BLOCK):
@@ -155,6 +159,8 @@ def _packed_state_gather_kernel(
         mask = offs < sz
         val = tl.load(pool_slab_ptr + src_base + offs, mask=mask)
         tl.store(buf_flat_ptr + dst_base + offs, val, mask=mask)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
@@ -167,6 +173,7 @@ def _packed_state_scatter_kernel(
     total_elems,
     batch,
     BLOCK: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
     """Scatter updated per-layer codec states back into ``pool_slab[slot_ids[row]]`` in 1 kernel."""
     layer_idx = tl.program_id(0)
@@ -176,11 +183,15 @@ def _packed_state_scatter_kernel(
     sz = tl.load(layer_sizes_ptr + layer_idx).to(tl.int64)
     src_base = off * batch + row * sz
     dst_base = slot * total_elems + off
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     for i in range(0, sz, BLOCK):
         offs = i + tl.arange(0, BLOCK)
         mask = offs < sz
         val = tl.load(buf_flat_ptr + src_base + offs, mask=mask)
         tl.store(pool_slab_ptr + dst_base + offs, val, mask=mask)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 class _PoolGraph:
@@ -239,6 +250,8 @@ class _PoolGraph:
 
     def _run_step_ops(self) -> torch.Tensor:
         grid = (self.num_layers, self.batch)
+        use_pdl = is_pdl_supported()
+        launch_kw = {"launch_pdl": True} if use_pdl else {}
         _packed_state_gather_kernel[grid](
             self.pool_slab,
             self.buf_in_flat,
@@ -248,7 +261,9 @@ class _PoolGraph:
             self.total_elems,
             self.batch,
             BLOCK=512,
+            USE_PDL=use_pdl,
             num_warps=4,
+            **launch_kw,
         )
         out = _run(self.layers, self.input, self.buf_in, self.buf_out)
         _packed_state_scatter_kernel[grid](
@@ -260,7 +275,9 @@ class _PoolGraph:
             self.total_elems,
             self.batch,
             BLOCK=512,
+            USE_PDL=use_pdl,
             num_warps=4,
+            **launch_kw,
         )
         return out
 

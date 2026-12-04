@@ -28,6 +28,7 @@ from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLM
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 
 from vllm_omni.model_executor.models.haru import codec_triton
+from vllm_omni.model_executor.models.haru.gdn_pdl import enable_haru_pdl_chains
 from vllm_omni.model_executor.models.haru.meanflow_head import MeanFlowHead
 from vllm_omni.model_executor.models.haru.router import add_expert_bias
 from vllm_omni.model_executor.models.haru.runtime import HaruRuntime
@@ -68,6 +69,7 @@ class HaruForConditionalGeneration(Qwen3_5ForCausalLM):
         self.haru_config = spec = vllm_config.model_config.hf_config.spec
         if spec.router_bias:
             add_expert_bias(self.model.layers, int(spec.lm["num_experts_per_tok"]))
+        enable_haru_pdl_chains(self.model)
         self.model_audio_proj = AudioProjector(spec.latent_dim, spec.hidden_size)
         self.user_audio_proj = AudioProjector(spec.latent_dim, spec.hidden_size)
         self.head = MeanFlowHead(spec.head)

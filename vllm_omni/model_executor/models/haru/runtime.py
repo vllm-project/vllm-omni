@@ -33,6 +33,7 @@ import torch
 from vllm_omni.model_executor.models.haru import codec_triton
 from vllm_omni.model_executor.models.haru.codec_triton.stream import TritonCodecPool
 from vllm_omni.model_executor.models.haru.dry_triton import GpuDryPool
+from vllm_omni.model_executor.models.haru.gdn_pdl import is_pdl_supported
 from vllm_omni.model_executor.models.haru.loaders import load_tokenizer
 from vllm_omni.model_executor.models.haru.prompt import build_prompt, silence_latent
 from vllm_omni.model_executor.models.haru.sampling import DryConfig, DryState
@@ -88,22 +89,31 @@ if _HAS_TRITON:
         K,
         D: tl.constexpr,
         BLOCK_D: tl.constexpr,
+        USE_PDL: tl.constexpr,
     ):
         """Fused ``mean + randn(K, 1) * (latent_std / 0.8) * randn(K, D)`` in one kernel."""
         row = tl.program_id(0)
         if row >= K:
+            if USE_PDL:
+                tl.extra.cuda.gdc_wait()
+                tl.extra.cuda.gdc_launch_dependents()
             return
+        # Generate Philox RNG before waiting on TritonCodecPool.encode_batch output.
         seed = tl.load(seeds_ptr + row).to(tl.uint64)
         step = tl.load(steps_ptr + row).to(tl.uint32)
         s32 = (seed ^ (seed >> 32)).to(tl.uint32)
         mixed = (s32 ^ ((step + 1) * 2654435761) ^ 0x517CC1B7).to(tl.int32)
         d = tl.arange(0, BLOCK_D)
         mask = d < D
-        mean = tl.load(mean_ptr + row * stride_mm + d, mask=mask, other=0.0).to(tl.float32)
         noise = tl.randn(mixed, d.to(tl.int32))
         row_scale = tl.randn(mixed + 17, tl.zeros((), tl.int32))
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
+        mean = tl.load(mean_ptr + row * stride_mm + d, mask=mask, other=0.0).to(tl.float32)
         out = mean + row_scale * scale_factor * noise
         tl.store(out_ptr + row * stride_om + d, out.to(out_ptr.dtype.element_ty), mask=mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit
     def _bf16_to_pcm16_kernel(
@@ -111,15 +121,20 @@ if _HAS_TRITON:
         dst_ptr,
         n_elements,
         BLOCK: tl.constexpr,
+        USE_PDL: tl.constexpr,
     ):
         """Fused clamp(-1, 1) -> scale 32767 -> round-to-nearest-even -> int16 in one pass."""
         offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         mask = offs < n_elements
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         x = tl.load(src_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         x = tl.minimum(tl.maximum(x, -1.0), 1.0) * 32767.0
         # Round half to nearest integer (matches torch.round on symmetric range).
         rounded = tl.extra.cuda.libdevice.rint(x)
         tl.store(dst_ptr + offs, rounded.to(tl.int16), mask=mask)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
 
 @dataclass
@@ -306,8 +321,10 @@ class HaruRuntime:
                     dummy_audio = torch.zeros((b, self._frame_samples), device=device, dtype=torch.bfloat16)
                     dummy_pcm = torch.empty((b, self._frame_samples), device=device, dtype=torch.int16)
                     n_el = dummy_audio.numel()
+                    use_pdl = is_pdl_supported()
+                    launch_kw = {"launch_pdl": True} if use_pdl else {}
                     _bf16_to_pcm16_kernel[(triton.cdiv(n_el, 1024),)](
-                        dummy_audio, dummy_pcm, n_el, BLOCK=1024, num_warps=4
+                        dummy_audio, dummy_pcm, n_el, BLOCK=1024, USE_PDL=use_pdl, num_warps=4, **launch_kw
                     )
             for s in range(self._max_slots):
                 self._dry_pool.reset_slot(s, enabled=False)
@@ -479,6 +496,8 @@ class HaruRuntime:
         scale_factor = float(self._model.codec.config.latent_std) / 0.8
         if _HAS_TRITON and device.type == "cuda":
             out = torch.empty((k, d), device=device, dtype=torch.float32)
+            use_pdl = is_pdl_supported()
+            launch_kw = {"launch_pdl": True} if use_pdl else {}
             _batched_codec_sample_kernel[(k,)](
                 means_2d,
                 seeds_active,
@@ -490,7 +509,9 @@ class HaruRuntime:
                 k,
                 D=d,
                 BLOCK_D=triton.next_power_of_2(d),
+                USE_PDL=use_pdl,
                 num_warps=2,
+                **launch_kw,
             )
             return out
         return self._model.codec.sample(means_2d[:, None, :]).float()[:, 0, :]
@@ -812,7 +833,11 @@ class HaruRuntime:
             audio_pcm16 = torch.empty(audio_bf16.shape, device=audio_bf16.device, dtype=torch.int16)
             n_el = audio_bf16.numel()
             block = 1024
-            _bf16_to_pcm16_kernel[(triton.cdiv(n_el, block),)](audio_bf16, audio_pcm16, n_el, BLOCK=block, num_warps=4)
+            use_pdl = is_pdl_supported()
+            launch_kw = {"launch_pdl": True} if use_pdl else {}
+            _bf16_to_pcm16_kernel[(triton.cdiv(n_el, block),)](
+                audio_bf16, audio_pcm16, n_el, BLOCK=block, USE_PDL=use_pdl, num_warps=4, **launch_kw
+            )
         else:
             audio_pcm16 = (audio_bf16.float().clamp(-1.0, 1.0) * 32767.0).round().to(torch.int16)
         return audio_pcm16, active_rows

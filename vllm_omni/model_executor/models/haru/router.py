@@ -21,12 +21,18 @@ from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
 
+from vllm_omni.model_executor.models.haru.gdn_pdl import is_pdl_supported
+
 try:
     from vllm.triton_utils import tl, triton
 
     _HAS_TRITON = True
 except Exception:
     _HAS_TRITON = False
+
+# On SM120, CuteDSL's PDL dot-product GEMM beats cuBLAS up to M=4 (3.2x faster at M=2);
+# above M=4 cuBLAS out_dtype=fp32 wins.
+_SM120_LL_BF16_MAX_TOKENS = 4
 
 
 if _HAS_TRITON:
@@ -45,15 +51,25 @@ if _HAS_TRITON:
         K: tl.constexpr,
         BLOCK_E: tl.constexpr,
         BLOCK_K: tl.constexpr,
+        USE_PDL: tl.constexpr,
+        EARLY_SIGNAL: tl.constexpr,
     ):
         """Select top-K experts by ``logits + bias`` and write ``softmax(logits[topk])``."""
         m = tl.program_id(0)
         if m >= M:
+            if USE_PDL:
+                tl.extra.cuda.gdc_wait()
+                tl.extra.cuda.gdc_launch_dependents()
             return
         offs = tl.arange(0, BLOCK_E)
         mask = offs < E
-        logits = tl.load(logits_ptr + m * stride_lm + offs, mask=mask, other=-float("inf")).to(tl.float32)
+        # Prefetch expert_bias before waiting on the router GEMM output.
         bias = tl.load(bias_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        if USE_PDL and EARLY_SIGNAL:
+            tl.extra.cuda.gdc_launch_dependents()
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
+        logits = tl.load(logits_ptr + m * stride_lm + offs, mask=mask, other=-float("inf")).to(tl.float32)
         scores = tl.where(mask, logits + bias, -float("inf"))
 
         neg_inf = -float("inf")
@@ -72,6 +88,8 @@ if _HAS_TRITON:
         exps = tl.where(k_mask, tl.exp(sel_logits - max_val), 0.0)
         w = exps / tl.sum(exps, axis=0)
         tl.store(weights_ptr + m * stride_wm + k_offs, w, mask=k_mask)
+        if USE_PDL and not EARLY_SIGNAL:
+            tl.extra.cuda.gdc_launch_dependents()
 
 
 def fused_biased_logits_topk_softmax(
@@ -100,6 +118,9 @@ def fused_biased_logits_topk_softmax(
         block_e = triton.next_power_of_2(E)
         block_k = triton.next_power_of_2(top_k)
         num_warps = 2 if block_e <= 256 else 4
+        use_pdl = is_pdl_supported()
+        early_signal = use_pdl and M <= _SM120_LL_BF16_MAX_TOKENS
+        launch_kw = {"launch_pdl": True} if use_pdl else {}
         _biased_logits_topk_softmax_kernel[(M,)](
             gating_output,
             expert_bias,
@@ -113,7 +134,10 @@ def fused_biased_logits_topk_softmax(
             K=top_k,
             BLOCK_E=block_e,
             BLOCK_K=block_k,
+            USE_PDL=use_pdl,
+            EARLY_SIGNAL=early_signal,
             num_warps=num_warps,
+            **launch_kw,
         )
         if out_id_dtype != torch.int32:
             ids = ids.to(out_id_dtype)
@@ -179,12 +203,37 @@ def add_expert_bias(layers: nn.ModuleList, top_k: int) -> None:
             )
         count = int(gate.weight.shape[0])
         mlp.register_buffer("expert_bias", torch.zeros(count, dtype=torch.float32, device=gate.weight.device))
-        # Request exact float32 router logits directly from GateLinear (avoids redundant FP32 GEMM).
+        # Request exact float32 router logits directly from GateLinear via set_out_dtype
+        # so cuBLAS fused bf16->fp32 epilogue (and CuteDSL ll_bf16_gemm on SM90+/SM120) activate.
         if not hasattr(gate, "out_dtype"):
             raise RuntimeError(
                 f"MoE gate {type(gate).__name__} does not expose out_dtype; cannot guarantee float32 router logits"
             )
-        gate.out_dtype = torch.float32
+        if hasattr(gate, "set_out_dtype") and gate.out_dtype is None:
+            gate.set_out_dtype(torch.float32)
+        else:
+            gate.out_dtype = torch.float32
+        # Enable CuteDSL PDL dot-product router GEMM on SM120 for small decode batches (M <= 4),
+        # where GateLinear's default SM100-only check leaves SM120 on slower generic GEMM.
+        if (
+            is_pdl_supported()
+            and getattr(gate, "is_unquantized", False)
+            and getattr(gate, "bias", None) is None
+            and gate.weight.dtype == torch.bfloat16
+            and gate.weight.shape[1] % 8 == 0
+            and not getattr(gate, "allow_ll_bf16_gemm", False)
+        ):
+            try:
+                import vllm.envs as vllm_envs
+                from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+                    is_available as is_ll_bf16_gemm_available,
+                )
+
+                if not vllm_envs.VLLM_BATCH_INVARIANT and is_ll_bf16_gemm_available():
+                    gate.allow_ll_bf16_gemm = True
+                    gate.LL_BF16_MAX_TOKENS = _SM120_LL_BF16_MAX_TOKENS
+            except Exception:
+                pass
         experts.router = BiasedLogitsTopKRouter(
             top_k=top_k,
             global_num_experts=count,

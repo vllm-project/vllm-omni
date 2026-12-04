@@ -19,6 +19,7 @@ import math
 
 import torch
 
+from vllm_omni.model_executor.models.haru.gdn_pdl import is_pdl_supported
 from vllm_omni.model_executor.models.haru.sampling import DryConfig
 
 try:
@@ -44,18 +45,34 @@ if _HAS_TRITON:
         num_active,
         history_size: tl.constexpr,
         num_exempt: tl.constexpr,
+        USE_PDL: tl.constexpr,
     ):
         """Append one newly sampled token per active slot into its GPU ring buffer."""
         idx = tl.program_id(0)
         if idx >= num_active:
+            if USE_PDL:
+                tl.extra.cuda.gdc_wait()
+                tl.extra.cuda.gdc_launch_dependents()
             return
         slot = tl.load(slot_ids_ptr + idx).to(tl.int64)
         if slot < 0:
+            if USE_PDL:
+                tl.extra.cuda.gdc_wait()
+                tl.extra.cuda.gdc_launch_dependents()
             return
         if tl.load(enabled_ptr + slot) == 0:
+            if USE_PDL:
+                tl.extra.cuda.gdc_wait()
+                tl.extra.cuda.gdc_launch_dependents()
             return
+        cur = tl.load(cursor_ptr + slot)
+        length = tl.load(length_ptr + slot)
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         tok = tl.load(tokens_ptr + idx * stride_t).to(tl.int32)
         if tok < 0:
+            if USE_PDL:
+                tl.extra.cuda.gdc_launch_dependents()
             return
         # Skip exempt tokens (typically 2-3 IDs: PAD, EOP, EOS).
         is_exempt = 0
@@ -63,9 +80,9 @@ if _HAS_TRITON:
             if tok == tl.load(exempt_ptr + e):
                 is_exempt = 1
         if is_exempt != 0:
+            if USE_PDL:
+                tl.extra.cuda.gdc_launch_dependents()
             return
-        cur = tl.load(cursor_ptr + slot)
-        length = tl.load(length_ptr + slot)
         tl.store(history_ptr + slot * history_size + cur, tok)
         cur = cur + 1
         if cur >= history_size:
@@ -74,6 +91,8 @@ if _HAS_TRITON:
             length = length + 1
         tl.store(cursor_ptr + slot, cur)
         tl.store(length_ptr + slot, length)
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit
     def _dry_apply_kernel(
@@ -97,24 +116,39 @@ if _HAS_TRITON:
         history_size: tl.constexpr,
         num_exempt: tl.constexpr,
         BLOCK_J: tl.constexpr,
+        USE_PDL: tl.constexpr,
     ):
-        """Apply exact DRY penalties in-place to ``logits[row_ids[i]]`` from GPU ring buffer."""
+        """Apply exact DRY penalties in-place to ``logits[row_ids[i]]`` from GPU ring buffer.
+
+        The entire history suffix-matching scan is independent of ``logits`` (lm_head output),
+        so under PDL it runs completely overlapped with lm_head before ``gdc_wait()``.
+        """
         idx = tl.program_id(0)
         if idx >= num_active:
+            if USE_PDL:
+                tl.extra.cuda.gdc_wait()
+                tl.extra.cuda.gdc_launch_dependents()
             return
         slot = tl.load(slot_ids_ptr + idx).to(tl.int64)
         if slot < 0:
+            if USE_PDL:
+                tl.extra.cuda.gdc_wait()
+                tl.extra.cuda.gdc_launch_dependents()
             return
         if tl.load(enabled_ptr + slot) == 0:
+            if USE_PDL:
+                tl.extra.cuda.gdc_wait()
+                tl.extra.cuda.gdc_launch_dependents()
             return
         n = tl.load(length_ptr + slot)
         min_n = 1 if allowed_length < 1 else allowed_length
         if n < min_n or n < 2:
+            if USE_PDL:
+                tl.extra.cuda.gdc_wait()
+                tl.extra.cuda.gdc_launch_dependents()
             return
 
         cur = tl.load(cursor_ptr + slot)
-        # Logical index p in [0, n) maps to ring position:
-        # start_pos = (cur - n + history_size) % history_size  (when n == history_size, start_pos == cur)
         start_pos = cur - n
         if start_pos < 0:
             start_pos += history_size
@@ -125,7 +159,6 @@ if _HAS_TRITON:
             last_pos += history_size
         last_tok = tl.load(row_base + last_pos)
 
-        # Lookback window j in [j_lo, n - 2], offset by d in [0, BLOCK_J) where j = n - 2 - d.
         j_lo = n - 1 - lookback
         if j_lo < 0:
             j_lo = 0
@@ -138,11 +171,12 @@ if _HAS_TRITON:
         tok_j = tl.load(row_base + ring_j, mask=in_range, other=-1)
         active = in_range & (tok_j == last_tok)
 
-        # Fast exit if the last token never occurred in the lookback window.
         if tl.max(active.to(tl.int32), axis=0) == 0:
+            if USE_PDL:
+                tl.extra.cuda.gdc_wait()
+                tl.extra.cuda.gdc_launch_dependents()
             return
 
-        # Extend backwards up to max_match_length for every matching j in parallel.
         match_len = tl.where(active, 1, 0)
         still_matching = active
         for step in range(1, max_match_length):
@@ -160,13 +194,11 @@ if _HAS_TRITON:
                 still_matching = valid_step & (t_jp == t_np)
                 match_len = tl.where(still_matching, match_len + 1, match_len)
 
-        # Candidate extension token is history[j + 1].
         qual = active & (match_len >= allowed_length)
         ring_cand = start_pos + (j + 1)
         ring_cand = tl.where(ring_cand >= history_size, ring_cand - history_size, ring_cand)
         cands = tl.load(row_base + ring_cand, mask=qual, other=-1)
 
-        # Filter out exempt tokens and out-of-vocab IDs.
         valid_cand = qual & (cands >= 0) & (cands < vocab_size)
         for e in tl.static_range(num_exempt):
             ex_tok = tl.load(exempt_ptr + e)
@@ -175,11 +207,12 @@ if _HAS_TRITON:
 
         row_id = tl.load(row_ids_ptr + idx).to(tl.int64)
         logits_row = logits_ptr + row_id * stride_lm
-
-        # Deduplicate in registers: each iteration picks the global maximum match_len,
-        # subtracts its penalty from logits[row_id, best_cand] ONCE, and zeroes all
-        # occurrences of best_cand. Runs only once per distinct matching candidate.
         max_l, best_d = tl.max(lens, axis=0, return_indices=True)
+
+        # Wait for lm_head / predecessor logits only right before reading/updating logits.
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
+
         while max_l > 0:
             best_cand = tl.sum(tl.where(d == best_d, cands, 0), axis=0)
             exp_val = tl.exp((max_l - allowed_length).to(tl.float32) * log_base)
@@ -189,6 +222,9 @@ if _HAS_TRITON:
             tl.store(logits_row + best_cand, (cur_logit - pen).to(logits_ptr.dtype.element_ty))
             lens = tl.where(cands == best_cand, 0, lens)
             max_l, best_d = tl.max(lens, axis=0, return_indices=True)
+
+        if USE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
 
 
 class GpuDryPool:
@@ -219,6 +255,8 @@ class GpuDryPool:
         if k == 0:
             return
         if _HAS_TRITON and self.device.type == "cuda":
+            use_pdl = is_pdl_supported()
+            launch_kw = {"launch_pdl": True} if use_pdl else {}
             _dry_update_kernel[(k,)](
                 self.history,
                 self.length,
@@ -231,7 +269,9 @@ class GpuDryPool:
                 k,
                 history_size=self.history_size,
                 num_exempt=self.num_exempt,
+                USE_PDL=use_pdl,
                 num_warps=1,
+                **launch_kw,
             )
             return
         # CPU fallback
@@ -252,6 +292,8 @@ class GpuDryPool:
             return
         if _HAS_TRITON and self.device.type == "cuda" and logits.stride(-1) == 1:
             block_j = triton.next_power_of_2(self.config.lookback)
+            use_pdl = is_pdl_supported()
+            launch_kw = {"launch_pdl": True} if use_pdl else {}
             _dry_apply_kernel[(k,)](
                 logits,
                 logits.stride(0),
@@ -273,7 +315,9 @@ class GpuDryPool:
                 history_size=self.history_size,
                 num_exempt=self.num_exempt,
                 BLOCK_J=block_j,
+                USE_PDL=use_pdl,
                 num_warps=4,
+                **launch_kw,
             )
             return
         # CPU fallback using exact Python reference

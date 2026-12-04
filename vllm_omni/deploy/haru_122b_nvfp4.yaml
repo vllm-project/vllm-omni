@@ -1,6 +1,6 @@
 # Haru-122B-A10B-Preview-NVFP4 deploy: one AR stage on one Blackwell GPU (96 GB).
 # Benchmarked on RTX PRO 6000 Blackwell (SM120): up to 80 concurrent realtime sessions
-# (<133 ms p95 SLO), 89.3 audio-s/s (670 FPS) peak, 19.1 ms/frame single-stream (TTFP 57.6 ms).
+# (<133 ms p95 SLO), 90.1 audio-s/s (676 FPS) peak, 18.6-18.7 ms/frame single-stream (TTFP 57.4 ms).
 pipeline: haru
 session_mode: duplex
 duplex_session:
