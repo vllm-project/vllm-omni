@@ -2073,6 +2073,33 @@ def test_queued_overflow_discards_later_queued_append() -> None:
     sched._free_request.assert_not_called()
 
 
+def test_upstream_rejected_append_preserves_live_turn_and_reply_generation(monkeypatch) -> None:
+    sched = _make_admission_scheduler(max_model_len=5)
+    monkeypatch.setattr(sched, "_streaming_update_overflows", lambda *args, **kwargs: False)
+    sched.collect_stats = True
+    session = _make_request()
+    session.num_computed_tokens = 3
+    session.model_intermediate_buffer = {"turn": "live"}
+    rejected = _make_update([10, 20, 30])
+    rejected.model_intermediate_buffer = {"turn": "rejected"}
+
+    assert sched._update_request_as_session(session, rejected) is False
+    assert list(session._all_token_ids) == [1, 2, 3]
+    assert session.num_computed_tokens == 3
+    assert session.model_intermediate_buffer == {"turn": "live"}
+
+    assert sched._update_request_as_session(session, _make_update([40])) is True
+    outputs = {}
+    sched._emit_dropped_streaming_update_outputs(outputs)
+    (reply,) = outputs[session.client_index]
+    assert reply.finish_reason == FinishReason.LENGTH
+    assert reply.new_token_ids == []
+    assert reply.segment_generation + 1 == session._omni_segment_generation
+    assert not reply.events
+    assert session.take_events()
+    assert not sched.dropped_streaming_updates
+
+
 def test_queued_overflow_releases_carry_snapshot(tmp_path: Path) -> None:
     sched = make_engine_duplex_scheduler(tmp_path, max_model_len=64, sliding_window=64)
     policy = MiniCPMO45SchedulerWindowPolicy()
