@@ -950,6 +950,7 @@ class MiniMaxH3DiTModel(nn.Module):
         from .qat import is_serialized_mxfp4
 
         self._serialized_mxfp4 = is_serialized_mxfp4(quant_config)
+        self._strict_offline_loading = False
         self._rope_theta = float(config_mapping.get("rope_theta", 10000.0))
         arch = MiniMaxH3DiTArchConfig.from_mapping(config_mapping)
         self.arch = arch
@@ -1351,6 +1352,7 @@ class MiniMaxH3DiTModel(nn.Module):
             if adaln_cache is not None and adaln_cache.online_checkpoint
             else frozenset()
         )
+        strict_offline = getattr(self, "_strict_offline_loading", False)
         for name, loaded_weight in weights:
             if startup_lora is not None and name.endswith(
                 (".weight_scale", ".weight_scale_inv", ".input_scale", ".qweight", ".wscales", ".wcscales", ".proj_up")
@@ -1365,6 +1367,8 @@ class MiniMaxH3DiTModel(nn.Module):
                 default_weight_loader(params[name], loaded_weight)
                 loaded.add(name)
                 continue
+            if strict_offline and name in source_names:
+                raise ValueError(f"duplicate offline H3 weight: {name}")
             if diffusers_weights:
                 if name in source_names:
                     raise ValueError(f"duplicate Diffusers H3 weight: {name}")
@@ -1386,12 +1390,16 @@ class MiniMaxH3DiTModel(nn.Module):
                     # channel-scale parameter and TP loaders consume [N].
                     loaded_weight = loaded_weight.squeeze(-1)
                 name, layout = f"{target[0]}.{kind}", target[1]
+            elif strict_offline:
+                source_names.add(name)
             param = params.get(name)
             if param is None:
                 if diffusers_weights:
                     raise ValueError(f"Diffusers H3 weight has no model parameter: {name}")
                 if name in skipped_adaln:
                     continue
+                if strict_offline:
+                    raise ValueError(f"H3 checkpoint weight has no model parameter: {name}")
                 logger.warning("Skipping MiniMax H3 weight not present in model: %s", name)
                 continue
             weight_loader = getattr(param, "weight_loader", default_weight_loader)
@@ -1485,6 +1493,7 @@ class MiniMaxH3DiTModel(nn.Module):
             )
             default_weight_loader(params["rope.inv_freq"], rope)
             loaded.add("rope.inv_freq")
+<<<<<<< HEAD
         required_sla = {
             name
             for name, param in params.items()
@@ -1495,6 +1504,10 @@ class MiniMaxH3DiTModel(nn.Module):
         for name, param in params.items():
             if ".attn.sla_module." in name and name not in loaded and getattr(param, "is_checkpoint_optional", False):
                 nn.init.zeros_(param)
+=======
+        if strict_offline and (missing := params.keys() - loaded):
+            raise ValueError(f"offline H3 checkpoint is incomplete: {sorted(missing)[:8]}")
+>>>>>>> 7559ea3af ([Hardware][Ascend] Support MiniMax-H3 ModelSlim offline MXFP4/MXFP8 DiT quantization)
         return loaded
 
     @staticmethod
