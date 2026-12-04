@@ -214,8 +214,9 @@ def visible_window_blocks(*, chunk_size: int, block_size: int, sink_tokens: int,
 class ChunkWindowManager(SlidingWindowManager):
     """``SlidingWindowManager`` that evicts at chunk boundaries.
 
-    ``self.sliding_window`` is set by the base ``__init__``; the chunk fields are
-    read from ``self.kv_cache_spec`` (a :class:`ChunkWindowSpec`).
+    The window size (``self.sliding_window``) and the chunk geometry both come
+    from the selected cache spec, ``self.kv_cache_spec`` (a
+    :class:`ChunkWindowSpec`).
     """
 
     def __init__(self, kv_cache_group, **kwargs) -> None:
@@ -226,11 +227,9 @@ class ChunkWindowManager(SlidingWindowManager):
         specs = getattr(kv_cache_group, "kv_cache_specs", None) or {}
         flat = getattr(kv_cache_group, "kv_cache_spec", None)
         self.kv_cache_spec = flat if flat is not None else next(iter(specs.values()))
-        # The pin's SlidingWindowManager stopped materializing
-        # ``self.sliding_window`` (reach now lives in the manager params);
-        # the chunk-window policy reads the reach directly.
-        if not hasattr(self, "sliding_window"):
-            self.sliding_window = getattr(self.kv_cache_spec, "sliding_window", None)
+        # The chunk-window policy's window size, in tokens, taken from the
+        # selected cache spec alongside the chunk geometry.
+        self.sliding_window: int = self.kv_cache_spec.sliding_window
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         spec = self.kv_cache_spec

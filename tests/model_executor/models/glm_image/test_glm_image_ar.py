@@ -64,7 +64,7 @@ def _build_mock_modules() -> dict[str, object]:
             raise AssertionError("Qwen2MLP stub must not be constructed in GLM-Image AR unit tests")
 
     vllm_omni_qwen2_native = types.ModuleType("vllm_omni.model_executor.models.qwen2_native")
-    vllm_omni_qwen2_native.Qwen2MLP = Qwen2MLP
+    setattr(vllm_omni_qwen2_native, "Qwen2MLP", Qwen2MLP)
 
     return {
         "transformers.models.glm_image": glm_image_mod,

@@ -31,7 +31,7 @@ from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler as VLLMScheduler
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
-from vllm.v1.engine import EngineCoreRequestType, FinishReason
+from vllm.v1.engine import EngineCoreOutput, EngineCoreRequestType, FinishReason
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -2089,7 +2089,7 @@ def test_upstream_rejected_append_preserves_live_turn_and_reply_generation(monke
     assert session.model_intermediate_buffer == {"turn": "live"}
 
     assert sched._update_request_as_session(session, _make_update([40])) is True
-    outputs = {}
+    outputs: dict[int, list[EngineCoreOutput]] = {}
     sched._emit_dropped_streaming_update_outputs(outputs)
     (reply,) = outputs[session.client_index]
     assert reply.finish_reason == FinishReason.LENGTH
