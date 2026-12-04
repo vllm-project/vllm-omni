@@ -1,6 +1,6 @@
 # Duplex Action Capture
 
-Status: engine contract landed; the first model implementation follows.
+Status: engine contract landed; MiniCPM-o 4.5 is the first producer.
 Tracking: [RFC #10536](https://github.com/vllm-project/vllm-omni/issues/10536).
 
 ## Goal and ownership
@@ -23,9 +23,10 @@ process after the session closes.
 This page owns `vllm_omni/protocol/duplex/action_records.py`,
 `vllm_omni/engine/duplex/session/action_ledger.py`, the capture fields on
 `OmniSamplingOutput`, `OmniModelRunnerOutput` and `OmniEngineCoreOutput`, the
-`action_capture_stage_ids` plugin hook, and the terminal cache in
-`vllm_omni/engine/duplex/session/manager.py`. The session lifecycle they hang
-off is specified in [Full-Duplex Runtime](../fullduplex.md); the wire codec
+`action_capture_stage_ids` plugin hook, the terminal cache in
+`vllm_omni/engine/duplex/session/manager.py`, and the model-side producer
+module `vllm_omni/model_executor/duplex_action_capture.py`. The session
+lifecycle they hang off is specified in [Full-Duplex Runtime](../fullduplex.md); the wire codec
 lives in `vllm_omni/protocol/duplex/` and is not changed by capture.
 
 ## Capability and opt-in
@@ -223,6 +224,62 @@ Populating vLLM's `SamplerOutput.logprobs_tensors` alongside is recommended
 where a single categorical draw defines the action, but the capture payload is
 authoritative.
 
+## Model-side adoption
+
+A model that sets `supports_action_capture` provides four things of its own:
+
+- **Stage ids**: `action_capture_stage_ids()` names the stages whose sampler
+  emits one payload per decode step.
+- **Unit counter**: the per-session `unit_index` each payload is stamped with
+  (MiniCPM-o: the session's `audio_chunk_idx`), constant across a unit's steps.
+- **Policy measure**: the pre-truncation log-probability of each action under
+  the rule above, computed only for capture rows.
+- **Forcing taxonomy**: the reason code of every engine-resolved action.
+
+`vllm_omni/model_executor/duplex_action_capture.py` is the recipe for everything
+else. `DuplexActionCaptureProducer` (one per model instance, created lazily)
+resolves the step's capture rows from their `DuplexSamplingRow` envelopes
+(`begin_step`), derives and caches one generator per
+`(session_id, epoch, response_index)` on the logits device (`capture_seed` is
+the recorded `effective_seed`; `effective_generators` overrides the metadata's
+generators for capture rows and returns the metadata's own map otherwise),
+advances the strictly monotone per-scope `seq` from the envelope seq
+(`next_seq`), queues payloads keyed by request id (`stash`, `take_step`) and
+frees an ended session's state (`forget_sessions`). `masked_log_softmax` is the
+stage measure: fp32 `log_softmax(mask(z) / T)` over the raw logits, before the
+repetition penalty and any logit scaling, with greedy rows (`T <= 0`) at
+`T = 1`. `capture_log` and `capture_log1m` floor a saturated boundary
+probability at the fp32 `tiny` and its complement at `1e-7`, the consumer's
+clamps. `publish_action_capture` sets `OmniSamplingOutput.action_capture` and
+nothing else; the model's own `include_hidden_states` and `finalize_multimodal`
+decisions stay in its sampler. The payload's universal `sampling_params` are
+the truncation set `{temperature, top_k, top_p}`; every other distribution
+input rides the namespaced `model` extension (MiniCPM-o: `repetition_penalty`,
+and `listen_prob_scale` / `listen_top_k` when set).
+
+MiniCPM-o 4.5 records these classes on stage 0 (stream `boundary` when the
+token is a chunk terminator, else `content`; greedy rows consume no RNG):
+
+| Class | Kind | Reason | Logprob | RNG |
+| --- | --- | --- | --- | --- |
+| Sampled content | `sampled` | | `log(1 - p0) + stage-2 measure` | both draws |
+| Boundary hit (`chunk_eos`) | `sampled` | | `log p0` on the raw softmax | boundary draw |
+| Speak-length, character or request cap | `forced` | `chunk_token_cap`, `chunk_char_cap`, `request_token_cap` | none | none |
+| Force-listen mask (payload flag or turn-ended latch) | `forced` | `force_listen` | none | draws run |
+| Post-interruption text framing (`tts_bos` pin) | `forced` | `interrupt_reply_frame` | none | draws run |
+| Listen early return (`listen_top_k`) | `forced` | `listen_top_k_early` | joint of the replaced draw | stage-2 draw rewound |
+| Listen rewritten to `tts_bos` mid-turn | `forced` | `mid_turn_listen_rewrite` | joint of the replaced draw | both draws |
+| Terminator lookahead | `reemit` | `terminator_reemit` | none | none |
+
+A forced emission carries the replaced draw as `sampled_token` in the
+`minicpmo_duplex` extension; the early return also sets `listen_top_k_early`,
+and when the mid-turn rewrite stacks on it the rewrite owns the reason. A unit
+marked `is_speech` keeps a sampled listen (the policy yields) and ends the turn;
+silence during the model's own turn still rewrites listen to `tts_bos`.
+
+With capture off no payload is built, no stage measure is computed and the
+generator map is the sampling metadata's own.
+
 ## Testing
 
 - `tests/engine/duplex/test_action_ledger.py`: schema strictness and the
@@ -242,3 +299,9 @@ authoritative.
 - Carrier roundtrip: `tests/engine/test_wire_multimodal_output.py`.
 - Routing parity over the control vocabulary:
   `tests/engine/duplex/test_session_manager.py`.
+- The producer module: `tests/model_executor/test_duplex_action_capture.py`.
+- The MiniCPM-o producer against an independent fp32 recompute, its forcing
+  taxonomy and the capture-off path:
+  `tests/model_executor/models/minicpmo_4_5/test_duplex_action_capture.py`;
+  the publish on the dedicated field in
+  `tests/model_executor/models/minicpmo_4_5/test_duplex_mrv2_sampling.py`.
