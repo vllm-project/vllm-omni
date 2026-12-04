@@ -17,7 +17,43 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
-from transformers import PretrainedConfig, Qwen3_5TextConfig
+from transformers import PretrainedConfig, Qwen3_5MoeTextConfig, Qwen3_5TextConfig
+
+
+_BACKBONES: dict[str, type[PretrainedConfig]] = {
+    "qwen3_5_text": Qwen3_5TextConfig,
+    "qwen3_5_moe_text": Qwen3_5MoeTextConfig,
+}
+
+
+def _build_lm_config(params: dict[str, Any]) -> PretrainedConfig:
+    model_type = params.get("model_type", "qwen3_5_text")
+    config_cls = _BACKBONES.get(model_type)
+    if config_cls is None:
+        raise ValueError(f"unsupported Haru LM backbone model_type={model_type!r}")
+    accepted = inspect.signature(config_cls.__init__).parameters
+    return config_cls(**{k: v for k, v in params.items() if k in accepted})
+
+
+def expert_quantization(quantization: dict[str, Any], num_layers: int) -> dict[str, Any]:
+    """Translate Haru's ``quantized_modules`` NVFP4 config into vLLM's ModelOpt MIXED_PRECISION format.
+
+    vLLM ignores ``quantized_modules`` and would treat every linear layer as NVFP4;
+    mapping only the routed MoE experts to ``quantized_layers`` keeps attention,
+    linear attention, shared experts, embeddings, lm_head, and audio modules in bfloat16.
+    """
+    modules = quantization.get("quantized_modules")
+    if not modules:
+        return quantization
+    if quantization.get("quant_algo") != "NVFP4" or not all(".mlp.experts." in name for name in modules):
+        raise ValueError(f"unsupported Haru quantization: {quantization.get('quant_algo')} of {modules}")
+    recipe = {"quant_algo": "NVFP4", "group_size": int(quantization.get("group_size", 16))}
+    return {
+        "quant_method": "modelopt",
+        **recipe,
+        "quant_algo": "MIXED_PRECISION",
+        "quantized_layers": {f"model.layers.{i}.mlp.experts.0.gate_proj": recipe for i in range(num_layers)},
+    }
 
 
 def _pick(cls, params: dict[str, Any]):
@@ -73,6 +109,7 @@ class HaruSpec:
     lm: dict[str, Any] = field(default_factory=dict)
     codec: HaruCodecConfig = field(default_factory=HaruCodecConfig)
     head: HaruHeadConfig = field(default_factory=HaruHeadConfig)
+    router_bias: dict[str, Any] | None = None
 
     @property
     def frame_rate(self) -> float:
@@ -116,16 +153,22 @@ class HaruConfig(PretrainedConfig):
     sub_configs = {"text_config": Qwen3_5TextConfig}
 
     def __init__(self, lm: dict[str, Any] | None = None, text_config=None, **kwargs):
-        if isinstance(text_config, Qwen3_5TextConfig):
+        if isinstance(text_config, PretrainedConfig):
             self.text_config = text_config
         else:
-            params = dict(text_config or lm or {})
-            accepted = inspect.signature(Qwen3_5TextConfig.__init__).parameters
-            self.text_config = Qwen3_5TextConfig(**{k: v for k, v in params.items() if k in accepted})
+            self.text_config = _build_lm_config(dict(text_config or lm or {}))
         self.lm = dict(lm or {})
         super().__init__(**kwargs)
 
-    def get_text_config(self, *args, **kwargs) -> Qwen3_5TextConfig:
+    def __setattr__(self, name: str, value: Any) -> None:
+        # vLLM re-applies quantization_config from config.json after construction.
+        if name == "quantization_config" and isinstance(value, dict) and value:
+            num_layers = getattr(getattr(self, "text_config", None), "num_hidden_layers", None)
+            if num_layers is not None:
+                value = expert_quantization(value, int(num_layers))
+        super().__setattr__(name, value)
+
+    def get_text_config(self, *args, **kwargs) -> PretrainedConfig:
         return self.text_config
 
     @property
@@ -134,4 +177,4 @@ class HaruConfig(PretrainedConfig):
         return HaruSpec.from_dict(params)
 
 
-__all__ = ["HaruCodecConfig", "HaruConfig", "HaruHeadConfig", "HaruSpec"]
+__all__ = ["HaruCodecConfig", "HaruConfig", "HaruHeadConfig", "HaruSpec", "expert_quantization"]

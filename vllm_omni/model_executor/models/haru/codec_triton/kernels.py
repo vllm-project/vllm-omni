@@ -32,13 +32,17 @@ kernel, else ``None``.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 import torch.nn.functional as F
+from triton.runtime.errors import OutOfResources
 from vllm.triton_utils import tl, triton
 
 FUSED_MAX_CHANNELS = 128  # widest block whose MLP runs inside the fused kernel
 CUBLAS_MIN_CHANNELS = 1024  # convs with at least this many input channels run as cuBLAS GEMMs
 NORM_MAX_CHANNELS = 256  # widest output a conv kernel holds in one tile, as the fused RMSNorm needs
+WINDOW_STAGES = (3, 2, 1)  # deepest software-pipeline depth that fits the device's shared memory first
 
 Params = dict[str, torch.Tensor | int | float]
 
@@ -483,6 +487,26 @@ def _window_kernel(
         tl.store(hn_ptr + offs, hn.to(tl.bfloat16), mask=m)
 
 
+_WINDOW_STAGES: dict[tuple, int] = {}
+
+
+def launch_deepest(key: tuple, launch: Callable[[int], None]) -> int:
+    """Launch with the deepest pipeline in ``WINDOW_STAGES`` that fits the device's shared memory."""
+    if key in _WINDOW_STAGES:
+        launch(_WINDOW_STAGES[key])
+        return _WINDOW_STAGES[key]
+    for stages in WINDOW_STAGES:
+        try:
+            launch(stages)
+        except OutOfResources:
+            if stages == WINDOW_STAGES[-1]:
+                raise
+            continue
+        _WINDOW_STAGES[key] = stages
+        return stages
+    raise AssertionError("unreachable")
+
+
 def _window(
     x: torch.Tensor,
     state: torch.Tensor,
@@ -496,35 +520,43 @@ def _window(
     S: int,
     NEXT_NORM: bool,
     NC: int,
+    num_stages: int | None = None,
 ) -> None:
     """Launch ``_window_kernel`` for x ``[B, T_in, C_in]`` -> out ``[B, T_out, C_out]`` with its tile sizes."""
     (B, t_in, c_in), (_, t_out, c_out) = x.shape, out.shape
     bo = max(NC, 64) if NEXT_NORM else 64  # a fused RMSNorm needs whole groups of NC channels in a tile
     bk = next(n for n in (128, 64, 32) if (K * c_in) % n == 0 and n * bo <= 16384)  # operand tiles fit shared memory
-    _window_kernel[(triton.cdiv(t_out, 64), triton.cdiv(c_out, bo), B)](
-        x,
-        state,
-        p["w"],
-        p["b"],
-        out,
-        norm_w,
-        normed,
-        t_in,
-        t_out,
-        eps,
-        C_IN=c_in,
-        C_OUT=c_out,
-        K=K,
-        S=S,
-        PAD=K - S,
-        NEXT_NORM=NEXT_NORM,
-        NC=NC,
-        BT=64,
-        BO=bo,
-        BK=bk,
-        num_warps=8,
-        num_stages=3,
-    )
+
+    def launch(stages: int) -> None:
+        _window_kernel[(triton.cdiv(t_out, 64), triton.cdiv(c_out, bo), B)](
+            x,
+            state,
+            p["w"],
+            p["b"],
+            out,
+            norm_w,
+            normed,
+            t_in,
+            t_out,
+            eps,
+            C_IN=c_in,
+            C_OUT=c_out,
+            K=K,
+            S=S,
+            PAD=K - S,
+            NEXT_NORM=NEXT_NORM,
+            NC=NC,
+            BT=64,
+            BO=bo,
+            BK=bk,
+            num_warps=8,
+            num_stages=stages,
+        )
+
+    if num_stages is None:
+        launch_deepest((x.device.index, c_in, c_out, K, S, NEXT_NORM, NC, bo, bk), launch)
+    else:
+        launch(num_stages)
 
 
 @triton.jit
