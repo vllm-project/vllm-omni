@@ -11,6 +11,7 @@ registry key follows the HF name rather than the human-readable "fish_speech".
 """
 
 from vllm_omni.config.stage_config import (
+    LazyCfgValue,
     PipelineConfig,
     StageExecutionType,
     StagePipelineConfig,
@@ -34,8 +35,10 @@ FISH_SPEECH_PIPELINE = PipelineConfig(
             async_chunk_process_next_stage_input_func=(f"{_PROC}.slow_ar_to_dac_decoder_async_chunk"),
             sampling_constraints={
                 "detokenize": False,
-                # <|im_end|> — stop when the model emits end-of-turn.
-                "stop_token_ids": [151645],
+                # End of turn (<|im_end|>, 151645 on s2-pro). Declared by the
+                # checkpoint's top-level ``eos_token_id`` so variants that
+                # change it (e.g. Drama 3 uses 248046) keep working.
+                "stop_token_ids": [LazyCfgValue("eos_token_id")],
             },
             # talker_mtp adds the sampled codebook embeddings to this step's
             # inputs_embeds; a replay pads the unbuilt rows (vllm-project/vllm-omni#6179).
