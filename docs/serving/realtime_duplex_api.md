@@ -679,6 +679,13 @@ with an ingress recognizer can set `VLLM_OMNI_MINICPM_DUPLEX_VOICE_QUERY_FRONTEN
 to prepare the query while the user is speaking. The service reuses that
 result only after matching it to the complete turn audio.
 
+Set `audio_source: "microphone"` on audio appends that also carry live camera
+frames. The audio drives VAD and can become part of the retrieval query.
+Set `audio_source: "playback"` for shared-media audio, with or without video.
+Playback enters the model and history index without driving VAD or becoming
+query audio. When the source is omitted, retrieval sessions treat combined
+audio and video as playback and standalone audio as microphone input.
+
 The bundled `voice_query_provider.OnlineVoiceRetriever` and
 `voice_asr.IngressVoiceQuery` are optional. Use their fully qualified paths
 under `vllm_omni.model_executor.models.minicpmo_4_5.duplex` for these two
@@ -686,7 +693,10 @@ settings. Install `sherpa-onnx` in the serving environment. Point
 `VLLM_OMNI_MINICPM_DUPLEX_ASR_DIR` to the English streaming Zipformer2
 transducer directory with the INT8 encoder, decoder, joiner and `tokens.txt`.
 Point `VLLM_OMNI_MINICPM_DUPLEX_SEMANTIC_MODELS` to a local directory
-containing the `clip` and `clap` model directories. Set
+containing the `clip` and `clap` model directories. The bundled retriever
+indexes audio with CLAP even when no camera frames are available. At commit it
+uses the features available at that time. In-progress indexing can finish in
+the background and supply later turns. Set
 `VLLM_OMNI_MINICPM_DUPLEX_QUERY_DEVICE` to a serving-worker device such as
 `cuda:0` for query projection. It defaults to `cpu`.
 

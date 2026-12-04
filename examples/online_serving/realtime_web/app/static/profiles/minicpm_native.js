@@ -36,7 +36,10 @@
     },
     append(audio, frame) {
       const event = { type: 'input_audio_buffer.append', audio, format: 'pcm16', sample_rate_hz: 16000 };
-      if (frame) event.video_frames = [frame];
+      if (frame) {
+        event.video_frames = [frame];
+        if (audio) event.audio_source = 'microphone';
+      }
       return event;
     },
     videoOnlyMessages(frame) {

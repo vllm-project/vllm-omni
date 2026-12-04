@@ -305,7 +305,7 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
                 len(raw),
                 bool(payload.get("force_listen", False)),
                 bool(payload.get("is_speech", False)),
-                bool(payload.get("video_frames")),
+                bool(payload.get("shared_media", bool(payload.get("video_frames")))),
             )
         )
         frames_in = payload.get("video_frames")

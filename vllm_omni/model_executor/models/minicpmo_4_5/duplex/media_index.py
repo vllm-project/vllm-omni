@@ -43,32 +43,17 @@ class MediaIndexWorker:
         self._thread = Thread(target=self._run, name="duplex-media-index", daemon=True)
         self._thread.start()
 
-    def push(self, item: IndexItem, *, urgent: bool = False) -> bool:
+    def push(self, item: IndexItem) -> bool:
         with self._wake:
-            if item.result.done():
-                return True
-            if item.submitted:
-                if urgent:
-                    for pos, (entry, _) in enumerate(self._pending):
-                        if entry() is item:
-                            self._pending.insert(0, self._pending.pop(pos))
-                            break
+            if item.result.done() or item.submitted:
                 return True
             if len(self._pending) >= self._max_pending or self._queued_bytes + item.size > self._max_bytes:
                 return False
             item.submitted = True
-            entry = (ref(item), item.size)
-            if urgent:
-                self._pending.insert(0, entry)
-            else:
-                self._pending.append(entry)
+            self._pending.append((ref(item), item.size))
             self._queued_bytes += item.size
             self._wake.notify()
             return True
-
-    def wait_for_slot(self, timeout: float) -> None:
-        with self._wake:
-            self._wake.wait(timeout)
 
     def _run(self) -> None:
         while True:
@@ -91,7 +76,6 @@ class MediaIndexWorker:
                             group.append(item)
                     else:
                         i += 1
-                self._wake.notify_all()
             self._execute(group)
             # The idle thread does not own the last completed media batch.
             group.clear()

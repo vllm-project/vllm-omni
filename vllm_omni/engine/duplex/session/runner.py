@@ -1920,9 +1920,10 @@ class DuplexSessionRunner:
                     ack, samples=helpers.pcm_sample_count(audio, fmt), sample_rate_hz=int(sample_rate_hz)
                 )
             try:
-                if has_video and self._server_controls_voice_boundary():
-                    # Joint shared-media audio and frames are indexed as
-                    # history. The independently streamed mic drives VAD.
+                source = event.get("audio_source")
+                legacy_playback = source is None and has_video and self._server_controls_voice_boundary()
+                if source == "playback" or legacy_playback:
+                    # Playback is still sent to the model and indexed as history.
                     event["is_speech"] = False
                     detected = [(event, None)]
                 else:
@@ -2038,6 +2039,8 @@ class DuplexSessionRunner:
             payload["sample_rate_hz"] = sample_rate_hz
         if video_frames:
             payload["video_frames"] = video_frames
+        if (source := event.get("audio_source")) is not None:
+            payload["shared_media"] = source == "playback"
         payload["is_speech"] = (
             False if video_only else overlap_policy.input_looks_like_speech(self.session, event, payload)
         )
@@ -2206,7 +2209,10 @@ class DuplexSessionRunner:
         audio = payload.get("audio")
         if not isinstance(frontend_path, str) or not isinstance(audio, str):
             return
-        if payload.get("video_frames") or payload.get("format") != "pcm_f32le":
+        if payload.get("shared_media", bool(payload.get("video_frames"))):
+            self._voice_query_frontend = None
+            return
+        if payload.get("format") != "pcm_f32le":
             return
         frontend = getattr(self, "_voice_query_frontend", None)
         if frontend is None and not payload.get("is_speech"):

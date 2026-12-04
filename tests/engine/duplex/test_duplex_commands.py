@@ -195,6 +195,7 @@ def test_append_audio_carries_wire_hints_and_video_frames():
             "duration_ms": 1000,
             "audio_end_ms": 3000,
             "video_frames": [_JPEG_FRAME],
+            "audio_source": "microphone",
             "unknown_key": "dropped",
         }
     )
@@ -203,7 +204,12 @@ def test_append_audio_carries_wire_hints_and_video_frames():
     assert command.duration_ms == 1000
     assert command.audio_end_ms == 3000
     assert command.video_frames == (_JPEG_FRAME,)
-    assert dict(command.hints) == {"transcript": "hi there", "duration_ms": 1000, "audio_end_ms": 3000}
+    assert command.hints == {
+        "transcript": "hi there",
+        "duration_ms": 1000,
+        "audio_end_ms": 3000,
+        "audio_source": "microphone",
+    }
 
     payload = command.payload()
     assert payload["type"] == "input_audio_buffer.append"
@@ -216,6 +222,7 @@ def test_append_audio_carries_wire_hints_and_video_frames():
     assert payload["duration_ms"] == 1000
     assert payload["audio_end_ms"] == 3000
     assert payload["video_frames"] == [_JPEG_FRAME]
+    assert payload["audio_source"] == "microphone"
     assert "hints" not in payload
     assert "unknown_key" not in payload
 

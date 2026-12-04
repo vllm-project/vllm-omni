@@ -44,7 +44,7 @@ from bisect import bisect_left, bisect_right, insort
 from collections.abc import AsyncIterator, Awaitable, Callable, Container, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TypedDict
+from typing import Literal, TypedDict
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -796,6 +796,7 @@ class DuplexClientBase(ABC):
         *,
         is_speech: bool | None = None,
         video_frames: Sequence[str] | None = None,
+        audio_source: Literal["microphone", "playback"] | None = None,
     ) -> None:
         """Append one chunk of input audio in the session's input format.
 
@@ -804,6 +805,8 @@ class DuplexClientBase(ABC):
         ``video_frames`` takes base64 JPEG/PNG strings (one per ~1 s unit for
         omni models). Data URLs (:func:`image_data_url`) are accepted too;
         their prefix is stripped, since the wire contract carries bare base64.
+        Use ``audio_source="microphone"`` for live audio with camera frames
+        and ``"playback"`` for shared media audio.
         """
         input_format = self.config.input_audio
         duration_ms = input_format.duration_ms(len(pcm))
@@ -818,6 +821,8 @@ class DuplexClientBase(ABC):
         }
         if is_speech is not None:
             event["is_speech"] = is_speech
+        if audio_source is not None:
+            event["audio_source"] = audio_source
         if video_frames:
             event["video_frames"] = [_bare_base64(frame) for frame in video_frames]
         await self.send(event)

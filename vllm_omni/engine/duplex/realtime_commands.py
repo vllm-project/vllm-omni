@@ -127,6 +127,12 @@ def build_append_audio(
         decoded = decode_audio_append(event, defaults=defaults, hints_source=hints_source)
     except RealtimeProtocolError as exc:
         raise DuplexCommandError(str(exc), code=exc.code, event_id=exc.event_id) from exc
+    if "audio_source" in decoded.hints and decoded.hints["audio_source"] not in ("microphone", "playback"):
+        raise DuplexCommandError(
+            "input_audio_buffer.append audio_source must be microphone or playback",
+            code="bad_event",
+            event_id=decoded.event_id,
+        )
     return AppendAudio(
         event_id=decoded.event_id,
         audio=decoded.audio,

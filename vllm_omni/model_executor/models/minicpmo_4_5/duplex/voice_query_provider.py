@@ -4,7 +4,6 @@
 
 import io
 import os
-from concurrent.futures import FIRST_COMPLETED, wait
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from hashlib import sha256
@@ -154,7 +153,6 @@ class OnlineQuery:
         )
 
     def confirm(self, voice, candidates):
-        self.provider._flush()
         started = perf_counter()
         with self.lock:
             waited_ms = (perf_counter() - started) * 1000
@@ -229,6 +227,7 @@ class OnlineVoiceRetriever:
     def __init__(self):
         self._audio = []
         self._block = []
+        self._audio_has_video = False
         self._items: WeakValueDictionary[tuple[str, bytes], IndexItem] = WeakValueDictionary()
 
     def _defer(self, kind: Literal["vision", "audio"], payload: str | bytes) -> IndexItem:
@@ -256,32 +255,10 @@ class OnlineVoiceRetriever:
                 if not worker.push(item):
                     break
 
-    def settle_index(self, candidates, session_id):
-        items = dict.fromkeys(item for entry in candidates for item in self._tasks(entry.feature))
-        pending = [item for item in items if not item.result.done()]
-        started = perf_counter()
-        deadline = started + 1.0
-        if pending:
-            worker = _index_worker()
-            for item in reversed(pending):
-                worker.push(item, urgent=True)
-            while pending and (remaining := deadline - perf_counter()) > 0:
-                waiting = [item.result for item in pending if worker.push(item)]
-                interval = min(remaining, 0.010)
-                if waiting:
-                    wait(waiting, timeout=interval, return_when=FIRST_COMPLETED)
-                else:
-                    worker.wait_for_slot(interval)
-                pending = [item for item in pending if not item.result.done()]
-        logger.debug(
-            "Duplex index wait session=%s candidates=%d jobs=%d pending=%d failed=%d wait_ms=%.3f",
-            session_id,
-            len(candidates),
-            len(items),
-            len(pending),
-            sum(item.result.done() and item.result.exception() is not None for item in items),
-            (perf_counter() - started) * 1000,
-        )
+    def settle_index(self, candidates, _session_id):
+        """Take the features ready for this turn without waiting in Stage 0."""
+        self._flush()
+        self.advance_index(candidates, [])
         return tuple(
             replace(
                 entry,
@@ -302,10 +279,14 @@ class OnlineVoiceRetriever:
         self._block = []
 
     def index(self, media, pcm_f32le, frames):
-        if not frames:
+        has_video = bool(frames)
+        if self._audio and has_video != self._audio_has_video:
             self._flush()
-            return None
-        features = Features(self._defer("vision", frames[0]), self._block)
+        vision = self._defer("vision", frames[0]) if has_video else None
+        if not pcm_f32le:
+            return Features(vision, [])
+        self._audio_has_video = has_video
+        features = Features(vision, self._block)
         seconds = np.frombuffer(pcm_f32le, dtype="<f4")
         pcm16 = np.rint(np.clip(seconds, -1.0, 32767.0 / 32768.0) * 32768).astype("<i2")
         unit = pcm16[:16000].tobytes().ljust(32000, b"\0")
