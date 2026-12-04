@@ -38,7 +38,7 @@ from tests.e2e.accuracy.minimax_h3.h3_recipe import (
     model_name,
     server_args,
 )
-from tests.e2e.accuracy.minimax_h3.test_minimax_h3_i2va_ref2va_similarity import (
+from tests.e2e.accuracy.minimax_h3.h3_reference_cases import (
     AUDIO_FLOW_SHIFT,
     DETERMINISTIC_INDUCTOR_ENV,
     FLOW_SHIFT,
@@ -60,6 +60,7 @@ from tests.e2e.accuracy.minimax_h3.test_minimax_h3_i2va_ref2va_similarity import
     REQUEST_TIMEOUT_SECONDS,
     SEED,
     WIDTH,
+    probe_audio,
 )
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniServer
@@ -82,6 +83,10 @@ def _assert_reference_parity(generated_path: Path, reference_path: Path) -> None
         fps=FPS,
         frame_count=REF2VA_NUM_FRAMES,
     )
+
+    expected_audio = {"codec_name": "aac", "sample_rate": 32000, "channels": 2}
+    assert probe_audio(reference_path) == expected_audio
+    assert probe_audio(generated_path) == expected_audio
 
     ssim, psnr = measure_video_similarity_metrics(
         label=label,
@@ -111,7 +116,9 @@ def _assert_reference_parity(generated_path: Path, reference_path: Path) -> None
     )
 
 
-@hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=4)
+# CUDA only: the shared recipe does not enable HSDP on ROCm, so a shard count has
+# no meaning there.
+@hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=4)
 def test_minimax_h3_ref2va_partial_hsdp(
     accuracy_artifact_root: Path,
 ) -> None:
