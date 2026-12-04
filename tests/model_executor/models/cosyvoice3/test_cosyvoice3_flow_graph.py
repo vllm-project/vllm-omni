@@ -251,20 +251,24 @@ def test_flow_graph_runner_retires_a_generation_at_its_limit(monkeypatch, backen
 @pytest.mark.parametrize("backend", PREFIX_BACKENDS)
 @torch.inference_mode()
 def test_flow_graph_caches_retire_generations_independently(monkeypatch, backend):
-    """With both graph caches on and a small limit, each cache retires its own
-    generations while the other keeps replaying; outputs still match eager Flow."""
-    monkeypatch.setenv("COSYVOICE3_FLOW_GRAPH_MAX", "2")
+    """With both graph caches on and one graph per cache, alternating batch
+    sizes makes each cache retire a generation on every switch; replays still
+    match eager Flow and the caches never share a pool."""
+    monkeypatch.setenv("COSYVOICE3_FLOW_GRAPH_MAX", "1")
     torch.manual_seed(5)
-    requests = _items(_REQUESTS)
-    expected = _stream(_tiny_packed_streaming(monkeypatch, backend=backend, prefix_gib="0.25", graphs="0"), requests)
+    batches = [_items(_REQUESTS), _items(_REQUESTS[:1])]
+    eager = _tiny_packed_streaming(monkeypatch, backend=backend, prefix_gib="0.25", graphs="0")
+    expected = [_stream(eager, requests) for requests in batches]
     model = _tiny_packed_streaming(monkeypatch, backend=backend, prefix_gib="0.25", graphs="1")
-    for _ in range(3):
-        actual = _stream(model, requests)
-        for output, reference in zip(actual, expected):
-            torch.testing.assert_close(output, reference, rtol=1e-2, atol=1e-2)
-    runner, prefix = model._packed_estimator.graph_runner, model._flow_prefix_cache
-    assert runner.flushes + prefix.flushes >= 1
-    assert runner.graph_pool is None or runner.graph_pool != prefix.graph_pool
+    for _ in range(2):
+        for requests, references in zip(batches, expected):
+            actual = _stream(model, requests)
+            for output, reference in zip(actual, references):
+                torch.testing.assert_close(output, reference, rtol=1e-2, atol=1e-2)
+            runner, prefix = model._packed_estimator.graph_runner, model._flow_prefix_cache
+            assert runner.graph_pool != prefix.graph_pool
+    assert runner.flushes == 3
+    assert prefix.flushes == 3
 
 
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
