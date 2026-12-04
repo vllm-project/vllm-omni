@@ -6,7 +6,7 @@ along H. The input is channels-last bf16 or fp16; the output element type (bf16 
 follows the destination tensor. Launches on the caller's torch stream.
 
 Per output tile of 2 px along W, the 4 Winograd coordinates j give 4 GEMMs
-  M_j[tile, cout] = sum_{r in 0..2, c} V_j[input row h+r-1, tile, c] * U_j[r][cout, c]
+  `M_j[tile, cout] = sum_{r in 0..2, c} V_j[input row h+r-1, tile, c] * U_j[r][cout, c]`
 with V = B^T d (input transform along W, fp16) and U = G g (filter transform, fp16), and
   y[2t] = M0 + M1 + M2,   y[2t+1] = M1 - M2 - M3.
 

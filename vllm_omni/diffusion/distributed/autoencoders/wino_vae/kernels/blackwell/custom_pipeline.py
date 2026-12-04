@@ -170,7 +170,7 @@ class PipelineTmaUmma(PipelineAsync):
         barrier_storage: cute.Pointer = None,
         cta_layout_vmnk: cute.Layout | None = None,
         mcast_mode_mn: tuple[int, int] = (1, 1),
-    ):
+    ) -> "PipelineTmaUmma":
         """
         This helper function computes any necessary attributes and returns an instance of PipelineTmaUmma.
 
@@ -228,7 +228,7 @@ class PipelineTmaUmma(PipelineAsync):
             cta_group,
         )
 
-    def consumer_release(self, state: PipelineState, *, loc=None, ip=None):
+    def consumer_release(self, state: PipelineState, *, loc=None, ip=None) -> None:
         """
         UMMA consumer release buffer empty, cta_group needs to be provided.
 
@@ -241,7 +241,9 @@ class PipelineTmaUmma(PipelineAsync):
         """
         self.sync_object_empty.arrive(state.index, self.consumer_mask, self.cta_group, loc=loc, ip=ip)
 
-    def producer_acquire(self, state: PipelineState, try_acquire_token: Boolean | None = None, *, loc=None, ip=None):
+    def producer_acquire(
+        self, state: PipelineState, try_acquire_token: Boolean | None = None, *, loc=None, ip=None
+    ) -> None:
         """
         Conditionally waits on buffer empty and sets the transaction barrier for leader threadblocks.
 
@@ -269,7 +271,7 @@ class PipelineTmaUmma(PipelineAsync):
             ip=ip,
         )
 
-    def producer_commit(self, state: PipelineState, *, loc=None, ip=None):
+    def producer_commit(self, state: PipelineState, *, loc=None, ip=None) -> None:
         """
         TMA producer commit is a noop since TMA instruction itself updates the transaction count.
 
@@ -307,7 +309,7 @@ class PipelineUmmaAsync(PipelineAsync):
         consumer_group: CooperativeGroup,
         barrier_storage: cute.Pointer = None,
         cta_layout_vmnk: cute.Layout | None = None,
-    ):
+    ) -> "PipelineUmmaAsync":
         """
         This helper function computes any necessary attributes and returns an instance of PipelineUmmaAsync.
 
