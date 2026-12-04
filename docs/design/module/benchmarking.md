@@ -53,6 +53,23 @@ when an enabled workload requires `server_vad`. This CPU preflight uses the
 effective deploy configuration, including inherited VAD model paths. It does
 not create the model engine or a duplex session.
 
+HunyuanImage distilled performance cases on A3 share the GPU workload
+JSONs and DFX Omni runner. The four-device layouts are AR TP2 plus DiT SP2
+(EP2, VAE patch2, image edits, concurrency 1/16), and standalone DiT SP4
+(EP4, VAE patch4, image generation, concurrency 1/4).
+DiT uses `quantization_config: {method: int8, quantize_experts: true}` for
+online INT8 routed experts and supported dense linears. Unsupported wide
+linear shards retain the existing BF16 fallback. AR uses the structured
+`quantization_config: {moe: {weight: int8_per_channel_static}}` spec for
+routed experts; its dense linears remain BF16 because the AR online registry
+has no INT8 linear method. The diffusion shorthand must not be passed as
+the AR engine's `quantization` method on Ascend.
+VAE tiling is enabled.
+Two excluded warmups precede the fixed eight-step, guidance-2.5, seed-42
+workloads. The cases collect new hardware-specific baselines, independently
+of the GPU FP8 and legacy chat-client baselines. The legacy diffusion runner
+remains available for other models.
+
 The Realtime benchmark probe lives in `vllm_omni.clients.realtime` and reuses
 the public duplex event collector. Benchmark modules import client libraries
 only when executing a workload, keeping the server CLI import graph free of
