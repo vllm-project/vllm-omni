@@ -751,6 +751,94 @@ async def test_run_two_stage_llm(orchestrator_factory) -> None:
         await _shutdown_orchestrator(orchestrator_fixture)
 
 
+def _qwen2_5_omni_stages() -> tuple[list[FakeStageClient], list[FakeOutputProcessor]]:
+    from vllm_omni.model_executor.stage_input_processors import qwen2_5_omni
+
+    stages = [
+        FakeStageClient(final_output=True),
+        FakeStageClient(custom_process_input_func=qwen2_5_omni.thinker2talker_token_only),
+        FakeStageClient(
+            final_output=True,
+            final_output_type="audio",
+            custom_process_input_func=qwen2_5_omni.talker2code2wav_token_only,
+        ),
+    ]
+    return stages, [FakeOutputProcessor() for _ in stages]
+
+
+def _finish_stage(
+    stage: FakeStageClient,
+    processor: FakeOutputProcessor,
+    request_id: str,
+    token_ids: list[int],
+    *,
+    text: str = "test",
+    stop_reason: str | None = None,
+) -> None:
+    output = _build_request_output(request_id, token_ids=token_ids, text=text)
+    output.outputs[0].cumulative_token_ids = token_ids
+    output.outputs[0].stop_reason = stop_reason
+    processor.request_outputs = [output]
+    stage.push_engine_core_outputs(_engine_core_outputs(f"{request_id}-raw", 1.0))
+
+
+@pytest.mark.asyncio
+async def test_qwen2_5_omni_stop_string_reply_keeps_text_without_talker(orchestrator_factory) -> None:
+    """A stop-string reply keeps the Thinker text, skips the Talker, and the worker still speaks."""
+    stages, processors = _qwen2_5_omni_stages()
+    thinker, talker, code2wav = stages
+    orchestrator_fixture = orchestrator_factory(stages, output_processors=processors)
+    request_states = orchestrator_fixture.orchestrator.request_states
+
+    async def start_request(request_id: str) -> None:
+        await _enqueue_add_request(
+            orchestrator_fixture,
+            request_id=request_id,
+            prompt=FakePromptRequest(request_id=request_id, prompt_token_ids=[1, 2, 3], resumable=False),
+            original_prompt={"prompt": "hello"},
+            sampling_params_list=[_sampling_params() for _ in stages],
+            final_stage_id=2,
+        )
+        await _wait_for(lambda: any(call[0].request_id == request_id for call in thinker.add_request_calls))
+
+    async def messages_until_finished() -> list[OutputMessage]:
+        messages = [await _get_output_message(orchestrator_fixture)]
+        while not messages[-1].finished:
+            messages.append(await _get_output_message(orchestrator_fixture))
+        return messages
+
+    try:
+        await start_request("req-stop")
+        _finish_stage(thinker, processors[0], "req-stop", [42, 43, 44], text="Hello! How can I ", stop_reason="assist")
+        messages = await messages_until_finished()
+        assert [(m.request_id, m.stage_id, m.finished) for m in messages] == [
+            ("req-stop", 0, False),
+            ("req-stop", 2, True),
+        ]
+        assert messages[0].engine_outputs.outputs[0].text == "Hello! How can I "
+        assert messages[-1].engine_outputs.outputs[0].multimodal_output["audio"].numel() == 0
+        assert talker.add_request_calls == []
+        await _wait_for(lambda: "req-stop" not in request_states)
+
+        await start_request("req-speech")
+        _finish_stage(thinker, processors[0], "req-speech", [42, 43, 44])
+        await _wait_for(lambda: len(talker.add_request_calls) == 1)
+        assert talker.add_request_calls[0][0].prompt_token_ids.tolist() == [8293, 8292, 8292, 8294]
+        _finish_stage(talker, processors[1], "req-speech", [5, 6, 8294])
+        await _wait_for(lambda: len(code2wav.add_request_calls) == 1)
+        assert code2wav.add_request_calls[0][0].prompt_token_ids.tolist() == [0, 0]
+        _finish_stage(code2wav, processors[2], "req-speech", [5, 6])
+        messages = await messages_until_finished()
+        assert [(m.request_id, m.stage_id, m.finished) for m in messages] == [
+            ("req-speech", 0, False),
+            ("req-speech", 2, True),
+        ]
+        assert messages[-1].engine_outputs.outputs[0].token_ids == [5, 6]
+        assert orchestrator_fixture.output_sync_q.empty()
+    finally:
+        await _shutdown_orchestrator(orchestrator_fixture)
+
+
 def _finished_outputs(*request_ids: str, token_ids: tuple[int, ...] = (1, 2)) -> list[RequestOutput]:
     """One finished output per request id, for a fake output processor to return."""
     return [_build_request_output(request_id, token_ids=list(token_ids), finished=True) for request_id in request_ids]
