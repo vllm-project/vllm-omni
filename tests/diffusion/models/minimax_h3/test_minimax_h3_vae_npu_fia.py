@@ -8,6 +8,7 @@ import importlib
 import sys
 import types
 from pathlib import Path
+from typing import cast
 from unittest.mock import Mock
 
 import pytest
@@ -116,7 +117,7 @@ def test_config_rejects_non_boolean(value):
 @pytest.mark.parametrize("module_name", ["pipeline_minimax_h3", "pipeline_minimax_h3_decoder"])
 def test_pipeline_passes_fia_config_to_video_vae(module_name):
     module = importlib.import_module(f"vllm_omni.diffusion.models.minimax_h3.{module_name}")
-    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+    tree = ast.parse(Path(cast(str, module.__file__)).read_text(encoding="utf-8"))
     calls = [
         node
         for node in ast.walk(tree)

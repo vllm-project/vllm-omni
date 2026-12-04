@@ -7,6 +7,7 @@ requires ``video_vae_fused_infer_attention``: the operator returns BNSD-backed
 Q/K/V buffers, and the FIA wrapper consumes them without a transpose copy.
 """
 
+import math
 from collections.abc import Mapping
 from logging import Logger
 from types import MethodType
@@ -55,6 +56,11 @@ def _unsupported_reason(blocks: list[nn.Module]) -> str | None:
             or norm_q.weight is not None
             or norm_k.weight is not None
             or norm_q.eps != norm_k.eps
+            or norm_q.normalized_shape != (_HEAD_DIM,)
+            or norm_k.normalized_shape != (_HEAD_DIM,)
+            or norm_q.eps is None
+            or not math.isfinite(norm_q.eps)
+            or not 2**-149 <= norm_q.eps <= torch.finfo(torch.float32).max
             or not _uses_fp32_attention_norm(attn)
         ):
             return f"block {index} Q/K normalization is not the supported FP32 RMSNorm"

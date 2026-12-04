@@ -134,10 +134,12 @@ def install_vae_npu_fia(
         return perform
 
     installed = 0
+    seen_attentions = set()
     for block in blocks:
         attn = getattr(block, "attn", None)
-        if attn is None or not hasattr(attn, "perform_attention"):
+        if attn is None or not hasattr(attn, "perform_attention") or id(attn) in seen_attentions:
             continue
+        seen_attentions.add(id(attn))
         attn.perform_attention = MethodType(wrap(attn.perform_attention), attn)
         attn._h3_decoder_fused_infer_attention = True
         installed += 1
