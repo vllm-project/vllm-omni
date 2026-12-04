@@ -230,6 +230,7 @@ from .vae import (
     _VideoVAEPartProxy,
     vae_compile_allowed,
 )
+from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
 from .variant import BASE_H3, FASTH3_PREVIEW, H3Variant, control_task
 from .vdnh3 import VDNCheckpoint
 
@@ -758,6 +759,7 @@ class MiniMaxH3Pipeline(
     _transformer_cls: ClassVar[type[MiniMaxH3DiTModel] | None] = None
     load_vae_decoder: bool = True
     supports_request_cancellation: ClassVar[bool] = True
+    supports_cpu_load_with_online_quantization = staticmethod(supports_h3_vae_mxfp8_cpu_load)
 
     _dit_modules: ClassVar[list[str]] = ["transformer", "transformers_ref"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
@@ -1545,6 +1547,7 @@ class MiniMaxH3Pipeline(
                 ),
                 lightvae_decoder_path=lightvae_decoder_path,
                 stack_decode_tiles=od_config.vae_stack_tiles,
+                quantization_config=od_config.quantization_config,
                 allow_decoder_compile=vae_compile_allowed(
                     bool(od_config.enforce_eager),
                     current_omni_platform,
@@ -2929,6 +2932,7 @@ class MiniMaxH3Pipeline(
         )
 
         session = None
+        decode_failed = False
         try:
             with self._component_on_device(self.audio_vae):
                 audio = self.audio_vae.decode_latent(audio_latent)
@@ -2979,9 +2983,18 @@ class MiniMaxH3Pipeline(
                         self.video_vae, video_latent, session=session, frame_counts=frame_counts
                     )
         except BaseException:
+            decode_failed = True
             if session is not None:
                 session.abort()
             raise
+        finally:
+            if not decode_failed:
+                self._release_stage_cache()
+            else:
+                try:
+                    self._release_stage_cache()
+                except BaseException:
+                    logger.exception("Failed to release the stage cache after a failed MP4 decode")
         if not videos:
             return b""
         if len(videos) != 1:
