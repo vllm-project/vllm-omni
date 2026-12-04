@@ -121,7 +121,7 @@ def test_c7_matches_independent_codebook_with_away_from_zero_ties_and_scale_boun
     x[:, :9] = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5, 7, 0.7])
     x[1] *= -8
     x[:, 32:] = x[:, :32] / 16
-    x[2, 7] = 7.5  # C7 chooses scale 2 here; the RNE reference chooses 1.
+    x[2, 7] = 7.5
     expected = [_c7_scalar_reference(row[:32]) + _c7_scalar_reference(row[32:]) for row in x.tolist()]
     output = fake_quantize_mxfp4(x, "mxfp4_c7")
     torch.testing.assert_close(output, torch.tensor(expected), atol=0, rtol=0)

@@ -78,6 +78,14 @@ checkpoint `mxfp4_recipe` before loading, while an omitted recipe inherits C7.
 Matched floating training metadata remains supported by explicit native C7
 and fake-quant reference modes.
 
+Both explicit modes validate a declared checkpoint exclusion list before
+loading. A nonempty `ignored_layers` takes precedence over
+`modules_to_not_convert`; otherwise the alias supplies the list, matching the
+shared MXFP4 parser. When either field is present and neither supplies a
+nonempty list, the checkpoint declares no excluded layers.
+Method-only metadata without either field leaves runtime exclusions
+unchanged. A declared policy must match the active config.
+
 An explicit `mxfp4_fake` override selects a named floating QDQ recipe even
 when the BF16 checkpoint carries C7 training metadata. This is an opt-in
 mode, not C7 auto-detection. It uses the shared quantization factory,

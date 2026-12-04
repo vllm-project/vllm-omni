@@ -132,6 +132,10 @@ def resolve_h3_transformer_quant_config(
     if runtime_lora and lora_error is not None:
         raise ValueError(lora_error)
 
+    ignored_layers = None
+    if isinstance(disk_config, dict) and ("ignored_layers" in disk_config or "modules_to_not_convert" in disk_config):
+        ignored_layers = disk_config.get("ignored_layers") or disk_config.get("modules_to_not_convert") or []
+
     if config is not None and config.get_name() == "mxfp4_fake":
         if isinstance(disk_config, str) and disk_config not in {"mxfp4", "mxfp4_fake"}:
             raise ValueError("MiniMax-H3 fake quantization requires a floating MXFP4 QAT checkpoint")
@@ -141,8 +145,7 @@ def resolve_h3_transformer_quant_config(
             method = disk_config.get("quant_method")
             if method not in (None, "mxfp4", "mxfp4_fake"):
                 raise ValueError("MiniMax-H3 fake quantization requires a floating MXFP4 QAT checkpoint")
-            ignored = disk_config.get("ignored_layers")
-            if ignored is not None and ignored != config.ignored_layers:
+            if ignored_layers is not None and ignored_layers != config.ignored_layers:
                 raise ValueError("mxfp4_fake ignored_layers must explicitly match the checkpoint policy")
         return config
 
@@ -154,8 +157,7 @@ def resolve_h3_transformer_quant_config(
                 raise ValueError("native C7 requires a floating MXFP4 QAT checkpoint")
             if disk_config.get("mxfp4_recipe", config.mxfp4_recipe) != config.mxfp4_recipe:
                 raise ValueError("native C7 mxfp4_recipe must match the checkpoint policy")
-            ignored = disk_config.get("ignored_layers")
-            if ignored is not None and ignored != config.ignored_layers:
+            if ignored_layers is not None and ignored_layers != config.ignored_layers:
                 raise ValueError("native C7 ignored_layers must match the checkpoint policy")
         elif disk_config not in (None, "mxfp4", "mxfp4_fake"):
             raise ValueError("native C7 requires a floating MXFP4 QAT checkpoint")

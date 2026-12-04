@@ -285,6 +285,63 @@ def test_native_c7_rejects_incompatible_checkpoint_metadata(disk, lora, message)
         resolve_h3_transformer_quant_config(config, disk, diffusers_weights=False, runtime_lora=lora)
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"method": "mxfp4", "mxfp4_recipe": "mxfp4_c7"},
+        {"method": "mxfp4_fake", "recipe": "mxfp4_c7"},
+        {"method": "mxfp4_fake", "recipe": "e2m1_rne"},
+    ],
+)
+@pytest.mark.parametrize(
+    "policy",
+    [
+        {"modules_to_not_convert": ["blocks.0.attn.out_proj"]},
+        {"ignored_layers": [], "modules_to_not_convert": ["blocks.0.attn.out_proj"]},
+        {"ignored_layers": None, "modules_to_not_convert": ["blocks.0.attn.out_proj"]},
+        {"ignored_layers": ["blocks.0.attn.out_proj"], "modules_to_not_convert": ["blocks.0.mlp.fc2"]},
+        {"ignored_layers": ["blocks.0.attn.out_proj"]},
+        {"ignored_layers": []},
+        {"modules_to_not_convert": []},
+        {"ignored_layers": None},
+    ],
+)
+@pytest.mark.parametrize("matching", [False, True])
+def test_explicit_quantization_checks_checkpoint_exclusion_aliases(options, policy, matching):
+    from vllm_omni.quantization import build_quant_config
+    from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config
+
+    disk = {"quant_method": "mxfp4", **policy}
+    expected = DiffusionMXFP4Config.from_config(disk).ignored_layers
+    active_layers = expected if matching else ["blocks.1.mlp.fc2"]
+    config = build_quant_config({**options, "ignored_layers": active_layers})
+    if matching:
+        assert resolve_h3_transformer_quant_config(config, disk, diffusers_weights=False, runtime_lora=False) is config
+    else:
+        with pytest.raises(ValueError, match="ignored_layers.*match.*checkpoint policy"):
+            resolve_h3_transformer_quant_config(config, disk, diffusers_weights=False, runtime_lora=False)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"method": "mxfp4", "mxfp4_recipe": "mxfp4_c7"},
+        {"method": "mxfp4_fake", "recipe": "mxfp4_c7"},
+        {"method": "mxfp4_fake", "recipe": "e2m1_rne"},
+    ],
+)
+def test_method_only_metadata_preserves_explicit_quantization_exclusions(options):
+    from vllm_omni.quantization import build_quant_config
+
+    config = build_quant_config({**options, "ignored_layers": ["blocks.0.attn.out_proj"]})
+    assert (
+        resolve_h3_transformer_quant_config(
+            config, {"quant_method": "mxfp4"}, diffusers_weights=False, runtime_lora=False
+        )
+        is config
+    )
+
+
 @pytest.mark.parametrize("recipe", ["e2m1_rne", "mxfp4_c7"])
 def test_explicit_fake_recipe_accepts_c7_training_metadata(recipe):
     from vllm_omni.quantization import build_quant_config
@@ -453,7 +510,6 @@ def test_h3_rejects_adapter_before_file_or_tensor_load(mocker, partition, tensor
     prune = mocker.patch.object(pipeline, "_prune_lora_specs")
     file_path = mocker.patch("vllm_omni.lora.manager.get_adapter_absolute_path")
     tensor_loader = mocker.patch("vllm_omni.lora.manager.LoRAModel.from_lora_tensors")
-    # Use the actual common ingest boundary; a rejected request needs no parsing state.
     manager = LoRAManager.__new__(LoRAManager)
     manager.pipeline = pipeline
     manager._expected_lora_modules = {"qkv_proj"}
@@ -487,7 +543,6 @@ def test_dense_and_default_recipe_keep_h3_dynamic_lora(method, mocker):
     pipeline.partition = "fl2va"
     mocker.patch.object(pipeline, "_clear_adaln_caches")
     mocker.patch.object(pipeline, "_prune_lora_specs")
-    # A supported loader result must still reach the caller unchanged.
     result = (mocker.Mock(), mocker.Mock(), mocker.Mock())
     loader = mocker.patch.object(pipeline_module, "load_minimax_h3_turbo_lora", return_value=result)
     loaded = pipeline._load_diffusion_lora_adapter(

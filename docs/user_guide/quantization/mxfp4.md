@@ -867,6 +867,13 @@ config, training markers combined with `mxfp4_recipe` or a true serialized
 storage flag are rejected instead of silently loading as dense weights.
 Training-only metadata with false serialized flags remains a floating baseline.
 
+For explicit H3 native C7 and fake-quant reference modes, checkpoint
+`ignored_layers` or its `modules_to_not_convert` alias must match the active
+exclusion list. A nonempty `ignored_layers` takes precedence; otherwise the
+alias is used. If either field is present but both are empty or null, the
+checkpoint declares no excluded layers. Omitting both fields preserves the
+runtime exclusion list. Mismatches fail before loading weights.
+
 For H3, a component map such as the following disables transformer
 quantization for both FL2VA and Ref2VA DiTs:
 
