@@ -307,3 +307,32 @@ def test_explicit_duplex_flag_cannot_enable_single_stage_preparation(monkeypatch
     worker_config = engine_args["additional_config"]
     assert worker_config[COLOCATED_NPU_DUPLEX_KEY] is True
     assert not has_colocated_npu_duplex_placement(worker_config)
+
+
+@pytest.mark.parametrize(
+    ("profile", "platform", "mode", "capacity", "micro", "graph_batch", "talker_gib"),
+    [
+        (_DEPLOY, "cuda", "duplex", 64, 4, 32, 4),
+        (_DEPLOY, "npu", "duplex", 8, 4, 32, 4),
+        ("minicpmo_4_5_duplex_cuda_c32.yaml", "cuda", "duplex", 32, 32, 32, 8),
+        ("minicpmo_4_5_duplex_npu_c16.yaml", "npu", "duplex", 16, 16, 16, 4),
+        ("minicpmo_4_5_turn_mrv2_c64.yaml", "cuda", "turn", 64, 16, 64, 16),
+    ],
+)
+def test_whole_euler_capacity_profiles(monkeypatch, profile, platform, mode, capacity, micro, graph_batch, talker_gib):
+    config, stages = _resolve_stages(monkeypatch, platform, profile)
+    assert config.session_mode == mode
+    default_cuda = profile == _DEPLOY and platform == "cuda"
+    assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [capacity] * 3
+    assert stages[2].yaml_runtime["num_replicas"] == (2 if default_cuda else 1)
+    assert stages[1].yaml_engine_args["kv_cache_memory_bytes"] == talker_gib << 30
+    extra = config.connectors["connector_of_shared_memory"]["extra"]
+    assert (extra["micro_batch_size"], extra["max_graph_batch"]) == (micro, graph_batch)
+    assert extra["code2wav_encoder_capture_after"] == 8
+    if mode == "duplex" and profile != _DEPLOY:
+        assert config.duplex_session.max_sessions == config.duplex_session.worker_max_sessions == capacity
+    if platform == "npu":
+        stage2 = stages[2].yaml_engine_args["additional_config"]
+        assert stage2["code2wav_enable_npu_graph"]
+        assert stage2["cfm_graph_batch_buckets"][-1] == capacity
+        assert stage2["code2wav_max_npu_graphs"] == 32

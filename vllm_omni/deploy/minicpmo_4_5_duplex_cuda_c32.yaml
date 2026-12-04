@@ -1,0 +1,24 @@
+base_config: minicpmo_4_5.yaml
+duplex_session:
+  max_sessions: 32
+
+platforms:
+  cuda:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          max_graph_batch: 32
+          micro_batch_size: 32
+          cfm_max_graphs: 36
+          hift_graph_capture_batch_sizes: [1, 2, 4, 8, 16, 32]
+    stages:
+      - stage_id: 0
+        max_num_seqs: 32
+      - stage_id: 1
+        max_num_seqs: 32
+        kv_cache_memory_bytes: 8589934592
+      - stage_id: 2
+        num_replicas: 1
+        devices: "0"
+        gpu_memory_utilization: 0.18
+        max_num_seqs: 32

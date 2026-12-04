@@ -752,3 +752,24 @@ The rebased whole-PR comparison and its measured revisions are recorded in
 Those results include code and deployment changes; they do not attribute gains
 to each component. Formal quality non-inferiority and independent-engine
 acceptance remain unestablished.
+
+## Explicit Code2Wav concurrency profiles
+
+Use `--deploy-config` to select one of these files under `vllm_omni/deploy/`.
+The standard duplex deployment uses four Whole-Euler workspace rows. Larger
+workspaces reserve more device memory and may increase first-audio latency.
+
+| Profile | Engine and device | Stage capacities | Whole-Euler rows | Talker KV |
+| --- | --- | ---: | ---: | ---: |
+| `minicpmo_4_5_duplex_cuda_c32.yaml` | Duplex, CUDA | 32 | 32 | 8 GiB |
+| `minicpmo_4_5_duplex_npu_c16.yaml` | Duplex, Ascend | 16 | 16 | 4 GiB |
+| `minicpmo_4_5_turn_mrv2_c64.yaml` | Turn, CUDA | 64 | 16 | 16 GiB |
+
+On revision `00977b75c`, the default and opt-in CUDA turn profiles ran
+three waves of 64 simultaneous short synthetic requests on the same NVIDIA
+L20X with vLLM 0.34.0. Median throughput was 25.830 requests/s for the
+default and 20.206 for the opt-in profile. Peak device memory was 46.28 and
+66.03 GiB, respectively. The profiles differed in stage admission, Code2Wav
+replicas and workspace rows, and Talker KV reservation. These figures
+measure the complete profiles on that revision. Full-context capacity and
+speech quality were not measured.
