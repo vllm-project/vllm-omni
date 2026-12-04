@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
 from vllm.model_executor.layers.quantization.modelopt import ModelOptFp8MoEMethod
+from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from .strategy import _validate_positive_finite_scale
 
@@ -20,6 +21,45 @@ if TYPE_CHECKING:
     from .runtime import Cosmos3MixedPrecisionRuntime, PrecisionPath
 
 SUPPORTED_BACKENDS: frozenset[Fp8MoeBackend] = frozenset({Fp8MoeBackend.TRITON, Fp8MoeBackend.FLASHINFER_CUTLASS})
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _dequant_experts_kernel(
+        weight,
+        scale,
+        output,
+        expert_elems: tl.constexpr,
+        scale_stride: tl.constexpr,
+        swap_halves: tl.constexpr,
+        block: tl.constexpr,
+    ):
+        expert = tl.program_id(1).to(tl.int64)
+        offset = tl.program_id(0).to(tl.int64) * block + tl.arange(0, block)
+        source = offset
+        if swap_halves:
+            half = expert_elems // 2
+            source = tl.where(offset < half, offset + half, offset - half)
+        value = tl.load(weight + expert * expert_elems + source, offset < expert_elems, other=0).to(tl.float32)
+        factor = tl.load(scale + expert * scale_stride)
+        # Match PyTorch BF16 rounding (same as linear materialize).
+        result = (value * factor).to(tl.bfloat16, fp_downcast_rounding="rtne")
+        tl.store(output + expert * expert_elems + offset, result, offset < expert_elems)
+
+
+def _dequant_expert_weight(weight: torch.Tensor, scale: torch.Tensor, *, swap_halves: bool = False) -> torch.Tensor:
+    if HAS_TRITON and weight.is_cuda and weight.is_contiguous():
+        output = torch.empty_like(weight, dtype=torch.bfloat16)
+        expert_elems = weight.shape[1] * weight.shape[2]
+        _dequant_experts_kernel[(triton.cdiv(expert_elems, 1024), weight.shape[0])](
+            weight, scale, output, expert_elems, scale.stride(0), swap_halves, 1024, num_warps=4
+        )
+        return output
+    if swap_halves:
+        up, gate = weight.chunk(2, dim=1)
+        weight = torch.cat([gate, up], dim=1)
+    return weight.to(torch.float32, copy=True).mul_(scale).to(torch.bfloat16)
 
 
 @dataclass(frozen=True)
@@ -81,14 +121,10 @@ def dequantize_fp8_experts(layer: torch.nn.Module, backend: Fp8MoeBackend) -> tu
     num_experts = w13.shape[0]
     w13_scale = _expert_scale(layer, "w13_weight_scale", num_experts, w13.device)
     w2_scale = _expert_scale(layer, "w2_weight_scale", num_experts, w2.device)
-    if backend == Fp8MoeBackend.FLASHINFER_CUTLASS:
-        # vLLM stores FlashInfer's w13 as [up; gate] (swap_w13_to_w31).
-        up, gate = w13.chunk(2, dim=1)
-        w13 = torch.cat([gate, up], dim=1)
-    # Same rounding as the linear materialize; in-place to save memory.
+    # vLLM stores FlashInfer's w13 as [up; gate] (swap_w13_to_w31).
     return (
-        w13.to(torch.float32, copy=True).mul_(w13_scale).to(torch.bfloat16),
-        w2.to(torch.float32, copy=True).mul_(w2_scale).to(torch.bfloat16),
+        _dequant_expert_weight(w13, w13_scale, swap_halves=backend == Fp8MoeBackend.FLASHINFER_CUTLASS),
+        _dequant_expert_weight(w2, w2_scale),
     )
 
 
