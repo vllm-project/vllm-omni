@@ -724,6 +724,11 @@ class Qwen3TTSPromptEmbedsBuilder:
         """
         if isinstance(ref_audio, str):
             return self.load_audio_to_np(ref_audio)
+        return self.decode_inline_ref_audio(ref_audio)
+
+    @staticmethod
+    def decode_inline_ref_audio(ref_audio: object) -> tuple[np.ndarray, int]:
+        """The non-path part of :meth:`normalize_ref_audio`: no I/O or model state, so stage 0 runs it too."""
 
         def _is_sr(x: object) -> bool:
             try:
