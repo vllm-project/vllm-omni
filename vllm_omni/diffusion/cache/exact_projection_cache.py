@@ -136,8 +136,6 @@ class ExactProjectionCache:
         if world_size > 1:
             group = get_tp_group()
             if embedding.device.type == "npu":
-                # The hit bit is host metadata. Reading a device vote back here
-                # would drain all previously enqueued DiT work at every block.
                 vote = torch.tensor([int(hit)], device="cpu", dtype=torch.int32)
                 torch.distributed.all_reduce(vote, group=group.cpu_group)
             else:

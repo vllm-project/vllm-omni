@@ -336,33 +336,42 @@ def test_vae_round_trip_shapes_and_fp32_statistics(tmp_path):
     assert pixels.dtype == torch.float32 and 0.0 <= pixels.min() and pixels.max() <= 1.0
 
 
-def test_eager_decoder_groups_keep_each_projection_at_single_tile_shape():
-    decoder = image_vae._ViT2dDecoder(_tiny_vae_config()["vit_decoder_kwargs"], in_channels=24)
-    # Nonzero residual scales exercise both attention and feedforward outputs.
-    for block in decoder.transformer_blocks:
-        block.scale1.data.fill_(1)
-        block.scale2.data.fill_(1)
+def test_eager_decoder_groups_preserve_tile_order_and_single_tile_projections():
+    vae = image_vae.MiniMaxH3ImageVAE.__new__(image_vae.MiniMaxH3ImageVAE)
+    torch.nn.Module.__init__(vae)
+    vae.post_quant_conv = torch.nn.Identity()
+    vae.decoder = image_vae._ViT2dDecoder(_tiny_vae_config()["vit_decoder_kwargs"], in_channels=24)
     generator = torch.Generator().manual_seed(17)
-    tiles = torch.randn(3, 24, 2, 3, generator=generator)
-    batches = []
+    tile_count = 5
+    tiles = list(torch.randn(tile_count, 24, 1, 2, 3, generator=generator).split(1))
+    linear_batches = []
+    decoder_batches = []
 
-    def record_batch(module, args):
-        batches.append(args[0].shape[0])
+    def record_linear_batch(module, args):
+        linear_batches.append(args[0].shape[0])
 
     with torch.no_grad():
-        expected = torch.cat([decoder(tile) for tile in tiles.split(1)])
+        for block in vae.decoder.transformer_blocks:
+            block.scale1.fill_(1)
+            block.scale2.fill_(1)
+        expected = [vae._decode_tile(tile) for tile in tiles]
         hooks = [
-            layer.register_forward_pre_hook(record_batch)
-            for layer in decoder.modules()
+            layer.register_forward_pre_hook(record_linear_batch)
+            for layer in vae.decoder.modules()
             if isinstance(layer, torch.nn.Linear)
         ]
+        hooks.append(
+            vae.decoder.register_forward_pre_hook(lambda module, args: decoder_batches.append(args[0].shape[0]))
+        )
         try:
-            actual = decoder(tiles, per_tile=True)
+            actual = vae._decode_eager_tiles(tiles)
         finally:
             for hook in hooks:
                 hook.remove()
-    assert batches and set(batches) == {1}
-    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+    assert linear_batches and set(linear_batches) == {1}
+    assert decoder_batches == [tile_count - 1, 1]
+    for output, ref in zip(actual, expected, strict=True):
+        torch.testing.assert_close(output, ref, atol=1e-6, rtol=1e-5)
 
 
 def test_prepare_decoder_weights_keeps_fp32_rope_bases():
