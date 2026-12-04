@@ -1420,12 +1420,15 @@ class Attention(nn.Module):
             VERDICTS.pop(verdict_key, None)
             raise
         if not VERDICTS[verdict_key]:
+            diff = (overlapped - reference).abs()
             logger.info_once(
                 "Ulysses chunked overlap skipped for %s with %d chunks on %s: chunked attention is not "
-                "bit-identical at this shape",
+                "bit-identical at this shape (max_abs_diff=%.3e, mean_abs_diff=%.3e)",
                 tuple(query.shape),
                 chunks,
                 type(impl).__name__,
+                diff.max().item(),
+                diff.float().mean().item(),
             )
         else:
             logger.info_once(
