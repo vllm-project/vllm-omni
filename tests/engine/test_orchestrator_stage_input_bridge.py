@@ -464,23 +464,18 @@ async def test_unfinished_output_is_not_forwarded_without_the_opt_in() -> None:
     assert orchestrator._forward_to_next_stage.await_args.kwargs["is_streaming_session"] is False
 
 
-def _chunk_bridge(*_args, **_kwargs):
-    return []
-
-
-_chunk_bridge.accepts_partial_source_outputs = True
-
-
 class ScriptedBridgeStageClient(FakeStageClient):
     """Stage-1 client double whose opted-in bridge returns one scripted input list per call."""
 
     def __init__(self, script: list[list[dict[str, Any]]]) -> None:
         super().__init__()
-        self.custom_process_input_func = _chunk_bridge
         self.script = list(script)
 
-    def process_engine_inputs(self, _source_outputs, prompt=None, streaming_context=None):
-        return self.script.pop(0)
+        def bridge(*_args, **_kwargs):
+            return self.script.pop(0)
+
+        bridge.accepts_partial_source_outputs = True
+        self.custom_process_input_func = bridge
 
 
 def _real_partial_orchestrator(script, monkeypatch):
