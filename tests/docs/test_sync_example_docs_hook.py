@@ -242,3 +242,25 @@ def test_a_page_that_already_matches_on_disk_is_still_staged(tmp_path):
     staged_blob = _git(repo, "rev-parse", f":{other_page}", check=False)
     assert staged_blob.returncode == 0, "the generated page is missing from the index"
     assert staged_blob.stdout.strip() == _git(repo, "hash-object", other_page).stdout.strip()
+
+
+def test_a_hand_written_page_is_not_treated_as_generated(tmp_path):
+    """Only the pages listed in GENERAL_EXAMPLE_SLUGS are machine-written.
+
+    online_serving/bagel.md has no examples tree behind it, so the generator
+    neither writes nor sweeps it. Editing it is an ordinary docs change and
+    the hook has to let the commit through with nothing under examples/.
+    """
+    repo = _repo(tmp_path)
+    page = repo / "docs/user_guide/examples/online_serving/bagel.md"
+    page.parent.mkdir(parents=True, exist_ok=True)
+    page.write_text("# Bagel\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "the hand-written page")
+
+    page.write_text("# Bagel\n\nRuns on a single GPU.\n", encoding="utf-8")
+    _git(repo, "add", "docs/user_guide/examples/online_serving/bagel.md")
+
+    done = _pre_commit(repo, tmp_path)
+
+    assert done.returncode == 0, done.stdout + done.stderr

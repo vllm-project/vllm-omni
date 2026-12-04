@@ -79,7 +79,7 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `check-forbidden-imports` | pickle, stdlib `re`/`base64`, Triton, TileLang, Hugging Face Hub download/API | runs |
 | `check-torch-cuda-call` | Direct `torch.cuda.*` helpers outside platform adapters | runs |
 | `check-buildkite` | `.buildkite/*.yml` against the Buildkite schema | runs |
-| `sync-example-docs` | Regenerates `docs/user_guide/examples/` and the `User Guide -> Examples` nav block from `examples/`, stages the pages it wrote, and removes a page whose example is gone. Needs `examples/` staged to do anything | runs |
+| `sync-example-docs` | Regenerates `docs/user_guide/examples/` and the `User Guide -> Examples` nav block from `examples/`, stages the pages it wrote, and removes a page whose example is gone. With nothing staged under `examples/`, it rejects a staged edit of a generated page or of that nav block | runs |
 
 Related config (not a new hook id): Ruff `TID251` also bans `librosa` and several
 `torch.cuda.*` names; typos is pinned and ignores git-describe hashes (`+g` +
