@@ -802,6 +802,86 @@ def test_multiview_seacache_keeps_residuals_rank_local_under_sp(monkeypatch, ran
     assert sea_hook.full_count == sea_hook.skip_count == 2
 
 
+@pytest.mark.usefixtures("_cpu_sdpa_attention")
+@torch.no_grad()
+def test_multiview_seacache_runs_real_preprocess_and_matches_forward() -> None:
+    from vllm_omni.diffusion.cache.seacache import SeaCacheConfig, apply_sea_cache_hook
+    from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
+    from vllm_omni.diffusion.models.cosmos3.multiview_flex_attention import MaskItem, MultiviewLayout
+    from vllm_omni.diffusion.models.cosmos3.multiview_packing import pack_state
+    from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3_multiview import Cosmos3MultiviewVFMTransformer
+
+    torch.manual_seed(0)
+    config = _tiny_cosmos3_config(
+        num_hidden_layers=2,
+        latent_patch_size=2,
+        backbone_type="cosmos3_multiview",
+        multiview=_tiny_multiview_deployment(),
+    )
+    od_config = OmniDiffusionConfig(
+        model=None, tf_model_config=TransformerConfig.from_dict(config), dtype=torch.float32
+    )
+    model = Cosmos3MultiviewVFMTransformer(od_config).eval()
+    for param in model.parameters():
+        param.normal_(0, 0.5)
+    camera, lidar = torch.randn(1, 2, 4, 4, 4), torch.randn(1, 4, 2, 1, 4)
+    layout = MultiviewLayout(
+        items=(
+            MaskItem((4, 2, 2), 2, is_control=True, seconds_per_frame=0.2),
+            MaskItem((4, 2, 2), 2, seconds_per_frame=0.2),
+            MaskItem((2, 1, 4), 1, view_offset=2, is_control=True, is_lidar=True, seconds_per_frame=0.1),
+            MaskItem((2, 1, 4), 1, view_offset=2, is_lidar=True, seconds_per_frame=0.1),
+        ),
+        cross_view_past_window_seconds=0.4,
+        max_und_tokens=64,
+    )
+    packed = pack_state([camera, lidar])
+    forward_kwargs = dict(
+        hidden_states=packed,
+        timestep=torch.tensor([500.0]),
+        text_ids=torch.tensor([[1, 2, 3, 4, 5]]),
+        multiview_layout=layout,
+        packed_shapes=(tuple(camera.shape[1:]), tuple(lidar.shape[1:])),
+        caption_lengths=(2, 3),
+        control_latents=[torch.randn_like(camera)],
+        lidar_control_latents=torch.randn_like(lidar),
+        noisy_frame_mask=torch.tensor([0.0, 1.0, 0.0, 1.0]).reshape(1, 1, 4, 1, 1),
+        rig_view_ids=torch.tensor([0, 1]),
+    )
+    layer_calls: list[int] = []
+    for index, layer in enumerate(model.gen_layers):
+        layer.register_forward_hook(lambda module, args, output, index=index: layer_calls.append(index))
+
+    expected = model(**forward_kwargs)
+    assert layer_calls == [0, 1]
+    assert expected.shape == packed.shape
+
+    num_steps = 6
+    step = [0]
+    hook = apply_sea_cache_hook(
+        model,
+        SeaCacheConfig(threshold=1e9, max_consecutive_cached=2),
+        current_step_callback=lambda: step[0],
+        current_sigma_callback=lambda: 1.0 - step[0] / num_steps,
+        num_inference_steps_callback=lambda: num_steps,
+    )
+    model.reset_cache()
+    layer_calls.clear()
+    for index in range(num_steps):
+        step[0] = index
+        skipped = hook.skip_count
+        hook.begin_step(("cond",))
+        with hook.cache_context("cond"):
+            output = model(**forward_kwargs)
+        if hook.skip_count == skipped:
+            assert torch.equal(output, expected)
+        else:
+            torch.testing.assert_close(output, expected, rtol=1e-6, atol=1e-6)
+    assert hook.skip_count > 0
+    assert hook.full_count + hook.skip_count == num_steps
+    assert layer_calls == [0, 1] * hook.full_count
+
+
 @pytest.mark.parametrize(
     ("key", "value"),
     [
