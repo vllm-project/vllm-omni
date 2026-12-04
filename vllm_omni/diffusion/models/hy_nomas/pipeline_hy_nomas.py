@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from glob import escape as escape_glob
 from itertools import groupby
 from pathlib import Path
@@ -44,6 +44,13 @@ from vllm_omni.diffusion.models.hy_nomas.configuration_hy_nomas import (
 from vllm_omni.diffusion.models.hy_nomas.decoder import PixelUMMDecoder
 from vllm_omni.diffusion.models.hy_nomas.history import HyNomasHistoryFrame, action_tails, recent_history
 from vllm_omni.diffusion.models.hy_nomas.history_archive import HyNomasHistoryArchive
+from vllm_omni.diffusion.models.hy_nomas.history_sampling import (
+    ARCHIVED_HISTORY_MODES,
+    history_frame_indices,
+    select_history,
+    selected_layers,
+    selected_mask,
+)
 from vllm_omni.diffusion.models.hy_nomas.hy_nomas_transformer import (
     build_transformer,
     load_component_weights,
@@ -59,6 +66,7 @@ from vllm_omni.diffusion.models.hy_nomas.processing_hy_nomas import (
 )
 from vllm_omni.diffusion.models.hy_nomas.scheduler import EulerSolver
 from vllm_omni.diffusion.models.hy_nomas.text_encoder import TextEncoder
+from vllm_omni.diffusion.models.hy_nomas.undo import HyNomasUndoCheckpoint, archived_layers, archived_rows
 from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
 from vllm_omni.diffusion.offloader.config import (
     DIT_COMPONENT,
@@ -221,6 +229,7 @@ class HyNomasSession:
     noise_generator: torch.Generator | None = None
     history_frames: list[HyNomasHistoryFrame] = field(default_factory=list)
     history_archive: HyNomasHistoryArchive | None = None
+    undo: HyNomasUndoCheckpoint | None = None
 
 
 class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
@@ -482,25 +491,34 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
             config.width // self.s_ratio // self.patch_size[2]
         )
         text_tokens = int(self.args.text_len)
-        recent = config.history_mode == "recent"
+        recent = config.history_mode != "full"
+        sampled = config.history_mode in ARCHIVED_HISTORY_MODES
         retained = (
             config.history_latent_frames * frame_tokens
             if recent
             else config.max_latent_frames * frame_tokens + config.max_segments * text_tokens
         )
+        if sampled:
+            # One text block per represented segment, at most one per selected frame.
+            retained += min(config.history_latent_frames, config.max_total_segments) * text_tokens
         pending_frames = min(
             config.max_chunk_latent_frames,
             config.max_total_latent_frames if recent else config.max_latent_frames,
         )
         pending = pending_frames * frame_tokens + text_tokens
+        retained_segments = config.history_latent_frames if recent else config.max_latent_frames
+        pending_segments = pending_frames if recent else 1
+        if sampled or config.enable_undo:
+            pending = max(pending, retained)
+            pending_segments = max(pending_segments, retained_segments)
         window = int(self.vae.temporal_window_latents)
         decoder_frames = 3 * window + pending_frames
         spatial = (config.height // self.s_ratio) * (config.width // self.s_ratio)
         noise_frames = pending_frames if recent else config.max_latent_frames
-        model_bytes = (
-            spatial * (noise_frames * self.in_channels + decoder_frames * self.transformer.config.out_channels) * 2
-        )
-        model_bytes += config.height * config.width * 3 * 4 * (4 * decoder_frames)
+        decoder_bytes = spatial * decoder_frames * self.transformer.config.out_channels * 2
+        decoder_bytes += config.height * config.width * 3 * 4 * (4 * decoder_frames)
+        model_bytes = spatial * noise_frames * self.in_channels * 2
+        model_bytes += decoder_bytes * (2 if config.enable_undo else 1)
         if self.decoder_parallel_mode == "window":
             # Reserve space for gathered tensors and tiles awaiting merging.
             ys, xs, tile_h, tile_w = self.vae._tile_grid(config.height // self.s_ratio, config.width // self.s_ratio)
@@ -521,9 +539,9 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
             segmented=ARDiffusionSegmentedKVSpec(
                 block_size=256,
                 max_retained_tokens=retained,
-                max_retained_segments=config.history_latent_frames if recent else config.max_latent_frames,
+                max_retained_segments=retained_segments,
                 max_pending_tokens=pending,
-                max_pending_segments=pending_frames if recent else 1,
+                max_pending_segments=pending_segments,
                 initial_staging_tokens=retained + pending,
             ),
             model_owned_state_bytes_per_session=model_bytes,
@@ -546,6 +564,96 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
 
     def close_ar_diffusion_session(self, session_id: str) -> None:
         self.reset_ar_diffusion_session(session_id)
+
+    @torch.no_grad()
+    def undo_last_ar_diffusion_segment(
+        self, session_id: str, expected_chunk_index: int, state: ARDiffusionKVState | None
+    ) -> int | None:
+        if not self.ar_config.enable_undo:
+            return None
+        session = self._ar_sessions.get(session_id)
+        checkpoint = session.undo if session is not None else None
+        cache = None
+        error = None
+        try:
+            if (
+                state is None
+                or session is None
+                or checkpoint is None
+                or checkpoint.chunk_index != expected_chunk_index
+                or session.tick_index != expected_chunk_index + 1
+            ):
+                raise ValueError("No Hy-Nomas checkpoint for the requested segment.")
+            archive = session.history_archive
+            if (
+                archive is None
+                or archive.frames != session.latent_frames
+                or len(archive.records) < len(checkpoint.records)
+                or any(current is not previous for current, previous in zip(archive.records, checkpoint.records))
+            ):
+                raise ValueError("Hy-Nomas undo history is no longer available.")
+            cache = state.segmented("cond")
+            current = set(cache.handles)
+            missing = [frame for frame in checkpoint.history_frames if frame.handle not in current]
+            restored = (
+                cache.stage_replacement(
+                    [frame.handle.num_tokens for frame in missing],
+                    archived_layers(archived_rows(checkpoint.records, missing), self.num_double_blocks),
+                )
+                if missing
+                else ()
+            )
+            remap = dict(zip((frame.handle for frame in missing), restored, strict=True))
+            frames = [
+                replace(frame, handle=remap.get(frame.handle, frame.handle)) for frame in checkpoint.history_frames
+            ]
+            retained = tuple(frame.handle for frame in frames)
+            if restored:
+                cache.validate_commit(retain=retained)
+            tails = action_tails(frames)
+            generator = torch.Generator(device="cpu").set_state(checkpoint.generator_state)
+            noise_generator = torch.Generator(device="cpu").set_state(checkpoint.noise_state)
+            boundary = None
+            if self.sp_size > 1:
+                boundary = torch.tensor(
+                    [checkpoint.emitted_frames, -checkpoint.emitted_frames],
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+        except Exception as exc:
+            error = exc
+        try:
+            self._check_sp_error(error, "undo preparation")
+        except Exception as exc:
+            if cache is not None:
+                cache.rollback()
+            logger.debug("Hy-Nomas undo was rejected during preparation: %s", exc)
+            return None
+        assert cache is not None and checkpoint is not None and session is not None and archive is not None
+        if boundary is not None:
+            dist.all_reduce(boundary, op=dist.ReduceOp.MIN, group=get_sp_group().device_group)
+            if boundary[0].item() != -boundary[1].item():
+                cache.rollback()
+                return None
+        if restored:
+            cache.commit(retain=retained)
+        else:
+            cache.retain(retained)
+        archive.records = checkpoint.records
+        archive.payload_bytes = checkpoint.archive_bytes
+        archive.frames = checkpoint.latent_frames
+        session.history_frames = frames
+        session.history_mask = checkpoint.history_mask
+        session.action_tails = tails
+        session.generator = generator
+        session.noise_generator = noise_generator
+        session.decoder = checkpoint.decoder
+        session.latent_frames = checkpoint.latent_frames
+        session.segments = checkpoint.segments
+        session.emitted_frames = checkpoint.emitted_frames
+        session.tick_index = checkpoint.chunk_index
+        session.undo = None
+        return session.emitted_frames
 
     def _bound(self) -> ARDiffusionKVState:
         if self._ar_state is None:
@@ -577,7 +685,7 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
         if frame_tokens % self.sp_size:
             raise OmniClientError("Hy-Nomas spatial tokens per frame must be divisible by ulysses_degree.")
         frames = (request.num_frames - 1) // 4 + 1
-        recent = bound is not None and config.history_mode == "recent"
+        recent = bound is not None and config.history_mode != "full"
         total_limit = config.max_total_latent_frames if recent else config.max_latent_frames
         if bound is not None and frames > total_limit:
             raise OmniClientError("Hy-Nomas request exceeds the deployed total latent-frame limit.")
@@ -680,13 +788,35 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
         session = self._session()
         request = state.extra["hy_nomas_request"]
         chunk = state.extra["hy_nomas_chunks"][state.chunk_index]
+        tick = state.extra["hy_nomas_tick"]
+        if self.ar_config.enable_undo and tick is not None and not tick.close_session:
+            error = None
+            try:
+                archive = session.history_archive
+                assert archive is not None and session.noise_generator is not None
+                state.extra["hy_nomas_undo"] = HyNomasUndoCheckpoint(
+                    chunk_index=session.tick_index,
+                    latent_frames=session.latent_frames,
+                    segments=session.segments,
+                    emitted_frames=session.emitted_frames,
+                    decoder=session.decoder.fork(),
+                    generator_state=session.generator.get_state(),
+                    noise_state=session.noise_generator.get_state(),
+                    history_mask=session.history_mask,
+                    history_frames=tuple(session.history_frames),
+                    records=archive.records,
+                    archive_bytes=archive.payload_bytes,
+                )
+            except Exception as exc:
+                error = exc
+            self._check_sp_error(error, "undo checkpoint")
         text = state.extra.get("hy_nomas_prompt_override", request.prompts[chunk.segment])
         segment_key = (chunk.segment, state.extra.get("hy_nomas_prompt_version", 0))
         first = segment_key != state.extra["hy_nomas_segment_key"]
         if first:
             segment_limit = (
                 self.ar_config.max_total_segments
-                if self.ar_config.history_mode == "recent"
+                if self.ar_config.history_mode != "full"
                 else self.ar_config.max_segments
             )
             if self._ar_state is not None and session.segments >= segment_limit:
@@ -720,7 +850,8 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
         state.extra["hy_nomas_intra_offsets"] = [offsets] if offsets is not None and windows is not None else None
         state.extra["hy_nomas_intra_windows"] = windows
         state.extra["hy_nomas_cache_text"] = first or (
-            session.noise_generator is not None
+            self.ar_config.history_mode == "recent"
+            and session.noise_generator is not None
             and not any(frame.text_tokens and frame.segment == session.segments for frame in session.history_frames)
         )
         start = state.extra["hy_nomas_request_latent_start"] + chunk.start
@@ -835,6 +966,7 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
         pending = ()
         error = None
         recent = cache is not None and self.ar_config.history_mode == "recent"
+        sampled = cache is not None and self.ar_config.history_mode in ARCHIVED_HISTORY_MODES
         if commit and cache is not None:
             lengths = (
                 [image_tokens // latents.shape[2]] * (latents.shape[2] - 1)
@@ -907,7 +1039,8 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
                             retained = tuple(frame.handle for frame in frames)
                         for layer in range(self.num_double_blocks):
                             cache.stage(layer)
-                        cache.validate_commit(retain=retained)
+                        if not sampled:
+                            cache.validate_commit(retain=retained)
                         if session.history_archive is not None:
                             session.history_archive.stage(
                                 cache.pending_layer_views(),
@@ -919,27 +1052,57 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
                                 text_tokens=state.prompt_embeds.shape[1] if first else 0,
                                 action_start=state.extra["hy_nomas_action_start"] if first else -1,
                             )
+                        if sampled:
+                            assert session.history_archive is not None
+                            positions = history_frame_indices(
+                                session.latent_frames + latents.shape[2],
+                                self.ar_config.history_latent_frames,
+                                self.ar_config.history_mode,
+                                gamma=self.ar_config.history_temporal_gamma,
+                            )
+                            selected = select_history(session.history_archive.staged_records, positions)
+                            rebuilt_mask = selected_mask(selected).to(self.device)
+                            # The archive owns the clean chunk now. Reuse its unpublished
+                            # pages for the replacement, without releasing committed history.
+                            cache.rollback()
+                            retained = cache.stage_replacement(
+                                [frame.num_tokens for frame in selected],
+                                selected_layers(selected, self.num_double_blocks),
+                            )
+                            frames = [
+                                HyNomasHistoryFrame(
+                                    handle,
+                                    frame.position,
+                                    frame.video.segment,
+                                    frame.text_tokens,
+                                    frame.text.action_start if frame.text else -1,
+                                )
+                                for handle, frame in zip(retained, selected)
+                            ]
                     except Exception as exc:
                         error = exc
                     self._check_sp_error(error, "KV staging")
                     cache.commit(retain=retained)
                     if session.history_archive is not None:
                         session.history_archive.publish()
-                    if recent:
+                    if recent or sampled:
                         session.history_frames = frames
                         session.history_mask = _as_versioned_tensor(
-                            torch.cat((session.history_mask, mask[:, history:]), 1)[:, cut:].clone()
+                            rebuilt_mask
+                            if sampled
+                            else torch.cat((session.history_mask, mask[:, history:]), 1)[:, cut:].clone()
                         )
                         session.action_tails = action_tails(frames)
                 elif written != current_tokens:
                     raise RuntimeError("Hy-Nomas clean forward wrote an unexpected KV token count.")
-                if not recent:
+                if not recent and not sampled:
                     session.history_mask = _as_versioned_tensor(
                         torch.cat((session.history_mask, mask[:, history:].clone()), 1)
                     )
                 action_start = state.extra["hy_nomas_action_start"]
                 if (
                     not recent
+                    and not sampled
                     and first
                     and action_start is not None
                     and 0 <= action_start < state.prompt_embeds.shape[1]
@@ -1122,6 +1285,7 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
         )
         if state.request_denoise_completed:
             session.tick_index += 1
+            session.undo = state.extra.get("hy_nomas_undo")
         return DiffusionOutput(
             output={
                 "payload": {"video": video},
