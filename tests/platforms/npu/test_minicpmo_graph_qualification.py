@@ -208,18 +208,20 @@ def test_compact_projection_uses_wide_frame_positions(rows, frame):
 
 
 @pytest.mark.parametrize(
-    ("rows", "wide_capacity", "mismatch"),
+    ("rows", "wide_capacity", "near_full_enabled", "mismatch"),
     [
-        (2, 512, None),
-        (8, 256, None),
-        (12, 256, None),
-        (14, 256, None),
-        (16, 512, None),
-        (8, 256, "hidden"),
-        (16, 256, "kv"),
+        (2, 512, False, None),
+        (8, 256, False, None),
+        (12, 256, True, None),
+        (13, 256, True, None),
+        (14, 256, False, None),
+        (14, 256, True, None),
+        (16, 512, False, None),
+        (8, 256, False, "hidden"),
+        (16, 256, False, "kv"),
     ],
 )
-def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity, mismatch):
+def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity, near_full_enabled, mismatch):
     monkeypatch.setattr(torch.npu, "Stream", lambda: None)
     monkeypatch.setattr(torch.npu, "graph_pool_handle", lambda: None)
     tokens = rows * 16
@@ -231,7 +233,10 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
     runner = Mock(spec=["model_config", "model_state", "vllm_config"])
     runner.vllm_config = Mock(
         cache_config=Mock(block_size=128),
-        additional_config={"minicpmo_talker_wide_graph_capacity": wide_capacity},
+        additional_config={
+            "minicpmo_talker_wide_graph_capacity": wide_capacity,
+            "minicpmo_talker_compact_near_full": near_full_enabled,
+        },
     )
     runner.model_config = Mock(max_model_len=512)
     runner.model_state = Mock(attn_metadata={"layer": metadata})
@@ -243,10 +248,10 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
         "positions": torch.arange(tokens),
     }
 
-    if 8 < rows < 16:
+    if rows == 12 or (13 <= rows <= 14 and not near_full_enabled):
         assert talker_batched_decode.prepare(runner, None, inputs, batch, 16) is None
         return
-    if rows == 16 and wide_capacity == 256:
+    if rows > 8 and wide_capacity == 256:
         batch.seq_lens_np.fill(wide_capacity + 1)
         assert talker_batched_decode.prepare(runner, None, inputs, batch, 16) is None
         batch.seq_lens_np.fill(32)

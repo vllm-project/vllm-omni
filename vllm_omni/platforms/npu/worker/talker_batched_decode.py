@@ -205,9 +205,10 @@ def prepare(runner, talker, model_inputs, input_batch, width):
     rows = input_batch.num_reqs
     if width != 16 or input_batch.has_prefill or not 2 <= rows <= 16:
         return None
-    # Near-full batches need their own wide projection M to qualify. Keep one
-    # large capture per worker so those variants do not displace the vocoder.
-    if 8 < rows < 16:
+    extra = getattr(runner.vllm_config, "additional_config", None)
+    # Each enabled near-full batch needs a separate capture with its own projection geometry.
+    near_full_enabled = isinstance(extra, dict) and extra.get("minicpmo_talker_compact_near_full") is True
+    if 8 < rows < 16 and not (near_full_enabled and rows in (13, 14)):
         return None
     if model_inputs.get("intermediate_tensors") is not None:
         return None
@@ -270,9 +271,8 @@ def prepare(runner, talker, model_inputs, input_batch, width):
     rejected = runner._talker_compact_rejected
     # The host length includes all slots reserved by this K-step.
     preferred = full_capacity
-    # Keep one 16-row capture and let longer contexts use the reference path.
-    if rows == 16:
-        extra = getattr(runner.vllm_config, "additional_config", None)
+    # Keep one capture per enabled large batch and let longer contexts use the reference path.
+    if rows > 8:
         short_capacity = full_capacity
         if isinstance(extra, dict):
             short_capacity = extra.get("minicpmo_talker_wide_graph_capacity", full_capacity)
