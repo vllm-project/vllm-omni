@@ -150,6 +150,22 @@ steps:
           - pytest -sv tests/diffusion/models/ --ignore=tests/diffusion/models/cosmos3/test_cosmos3_sparse_ulysses.py --ignore=tests/diffusion/models/minimax_h3/test_minimax_h3_sparse_ulysses.py -m 'core_model and cuda' --run-level "core_model"
         mirror_hardwares: l4_1
 
+      - label: "Diffusion · Hy-Nomas PixelUMM FP8"
+        timeout_in_minutes: 15
+        source_file_dependencies:
+          - requirements/
+          - docker/Dockerfile.ci
+          - tests/diffusion/models/hy_nomas/
+          - vllm_omni/diffusion/model_loader/
+          - vllm_omni/diffusion/models/hy_nomas/
+          - vllm_omni/diffusion/vllm_config.py
+          - vllm_omni/platforms/cuda/
+          - vllm_omni/quantization/
+        commands:
+          - "python -c \"import torch; assert torch.cuda.get_device_capability() == (9, 0)\""
+          - pytest -sv tests/diffusion/models/hy_nomas/test_decoder_fp8_cuda.py -m 'core_model and cuda and H100 and cards_1' --run-level core_model
+        mirror_hardwares: h100_1
+
       - label: "Diffusion · Other Test"
         timeout_in_minutes: 15
         commands:
