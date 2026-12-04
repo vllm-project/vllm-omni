@@ -153,6 +153,9 @@ def _resolve_single_doc_packed(query: torch.Tensor, key: torch.Tensor,
     return None
 
 
+_V9_SHAPE_SEEN = set()
+
+
 class Hif8V9AttentionImpl(FlashAttentionImpl):
     """V9 all-hiF8 PFA 的 AttentionImpl。
 
@@ -165,6 +168,14 @@ class Hif8V9AttentionImpl(FlashAttentionImpl):
         self.num_kv_heads = kwargs.get("num_kv_heads", kwargs.get("num_heads"))
         super().__init__(*args, **kwargs)
         self.v9_adapter = Hif8V9Adapter(mock=HIF8_V9_MOCK)
+
+    def _quant_fa_fallback(self, q, k, v):
+        """quant_flash_attn (CANN 9.2 cann_ops_transformer) all-hiF8 前向。
+        BSND bf16 in/out，与 v9 路径同一契约。"""
+        from hif8_dev.hif8_qfa import quant_fa_forward
+        return quant_fa_forward(q, k, v,
+                                softmax_scale=getattr(self, "softmax_scale", 1.0),
+                                causal=False)
 
     # -- 结构性回退判定（不含 packed，packed 在 forward_npu 里解析） --------
     def _should_use_v9(self, attn_metadata) -> bool:
@@ -207,6 +218,16 @@ class Hif8V9AttentionImpl(FlashAttentionImpl):
         切片后 q/k/v 仍是 [1, used, N, D] BSND，adapter 内部 BSND->(B*N,used,D)
         平移对 MQ != SKV 天然支持（_call_v9_kernel 独立读 mq/kv 传 GetWs）。
         """
+        if os.environ.get("HIF8_DEBUG_SHAPES"):
+            _sk = (tuple(query.shape), tuple(key.shape))
+            if _sk not in _V9_SHAPE_SEEN:
+                _V9_SHAPE_SEEN.add(_sk)
+                print(f"[hif8_shapes] q={tuple(query.shape)} k={tuple(key.shape)} "
+                      f"v={tuple(value.shape)} "
+                      f"softmax_scale={getattr(self, 'softmax_scale', None)} "
+                      f"num_heads={getattr(self, 'num_heads', None)} "
+                      f"head_size={getattr(self, 'head_size', None)}", flush=True)
+
         if not self._should_use_v9(attn_metadata):
             return super().forward_npu(query, key, value, attn_metadata)
 
@@ -217,6 +238,12 @@ class Hif8V9AttentionImpl(FlashAttentionImpl):
             _log_fallback_once("packed contract rejected")
             return super().forward_npu(query, key, value, attn_metadata)
         used_q, used_k = resolved
+        if os.environ.get("HIF8_DEBUG_SHAPES"):
+            _uk = ("used", used_q, used_k)
+            if _uk not in _V9_SHAPE_SEEN:
+                _V9_SHAPE_SEEN.add(_uk)
+                print(f"[hif8_shapes] used_q={used_q} used_k={used_k}", flush=True)
+
 
         # 非默认注意力模式守卫：v9 只实现稠密 full，VSA 稀疏/VDN/reference-KV
         # 语义不同 → 回退，而不是悄悄算出另一个结果
@@ -235,6 +262,19 @@ class Hif8V9AttentionImpl(FlashAttentionImpl):
         qv = query[:, :used_q]
         kv = key[:, :used_k]
         vv = value[:, :used_k]
+
+        if os.environ.get("HIF8_ATTN_IMPL", "").lower() == "qfa":
+            # quant_flash_attn 路径（CANN 9.2），与 v9 同一守卫集（D=128/非GQA/非causal）
+            try:
+                out = self._quant_fa_fallback(qv, kv, vv)
+            except Exception as e:
+                _log_fallback_once(f"qfa path failed: {type(e).__name__}")
+                return super().forward_npu(query, key, value, attn_metadata)
+            if used_q != query.shape[1]:
+                full = torch.zeros_like(query)
+                full[:, :used_q] = out.to(query.dtype)
+                return full
+            return out.to(query.dtype)
 
         try:
             out = self.v9_adapter.forward(qv, kv, vv, valid_kv_length=None, scale=1.0)

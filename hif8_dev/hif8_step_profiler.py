@@ -13,7 +13,9 @@ STOP_CALLS = int(os.environ.get("HIF8_PROF_STOP", "300"))
 
 def _dump(p):
     try:
-        fn = "/tmp/hif8_trace_%d.json" % os.getpid()
+        d = "/home/h00638954/hif8_infer/prof"
+        os.makedirs(d, exist_ok=True)
+        fn = os.path.join(d, "hif8_trace_%d.json" % os.getpid())
         p.export_chrome_trace(fn)
         print("[hif8_prof] trace exported: %s" % fn, flush=True)
     except Exception as e:
