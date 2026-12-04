@@ -39,9 +39,9 @@ class MiniMaxH3SingleFileSpec:
             shapes = {}
             for name in source.keys():
                 tensor = source.get_slice(name)
-                if tensor.get_dtype() not in {"BF16", "F32"}:
+                if tensor.get_dtype() not in {"BF16", "F16", "F32"}:
                     raise ValueError(
-                        "MiniMax-H3 single-file loading supports only BF16/FP32 tensors; "
+                        "MiniMax-H3 single-file loading supports only BF16/FP16/FP32 tensors; "
                         f"got {tensor.get_dtype()} for {name}"
                     )
                 shapes[name] = tuple(tensor.get_shape())

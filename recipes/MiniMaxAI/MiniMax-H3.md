@@ -650,7 +650,8 @@ vllm-omni serve /models/10eros-max/10Eros_Max_h3_TURBO-hybrid_beta5.safetensors 
 - Turbo files already contain the merged distillation deltas: do not add a
   LightX2V adapter. Use 8 steps for Turbo files and 50 for the others, with
   the same video/audio flow shifts as the official release.
-- Supported tensor dtypes are BF16 and FP32. INT8 and W4A8 single files are
+- Supported tensor dtypes are BF16, FP16 and FP32 (Comfy-Org's pruned files
+  store the AdaLN projections in FP16). INT8 and W4A8 single files are
   rejected at load time. The exact AdaLN sidecar cache (below) is disabled for
   single files; the runtime AdaLN cache still applies.
 - All parallelism and offload profiles of this recipe apply unchanged

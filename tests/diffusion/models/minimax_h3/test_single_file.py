@@ -96,12 +96,22 @@ def test_inspect_compressed_checkpoint_derives_native_architecture(tmp_path, che
     assert config["ffn_hidden_size"] == 16
 
 
+def test_inspect_accepts_fp16_adaln_projections(tmp_path, checkpoint_tensors):
+    # Comfy-Org's pruned H3 files store the AdaLN projections in FP16.
+    for name in checkpoint_tensors:
+        if ".adaln_proj." in name:
+            checkpoint_tensors[name] = checkpoint_tensors[name].half()
+    path = tmp_path / "comfy_org_pruned.safetensors"
+    save_file(checkpoint_tensors, path)
+    assert MiniMaxH3SingleFileSpec.from_file(path).transformer_config["num_layers"] == 1
+
+
 @pytest.mark.parametrize(
     "change, message",
     [
         ("missing_projection", "missing"),
         ("bad_projection_shape", "shape"),
-        ("quantized", "only BF16/FP32"),
+        ("quantized", "only BF16/FP16/FP32"),
         ("unknown_tensor", "unsupported"),
         ("missing_block", "contiguous"),
         ("invalid_grid", "curve"),
