@@ -1549,7 +1549,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         outputs: dict[int, list[EngineCoreOutput]] = defaultdict(list)
         # Updates dropped on arrival precede outputs of any later update.
-        dropped_reply_ids = self._emit_dropped_streaming_update_outputs(outputs)
+        dropped_reply_ids = OmniARScheduler._emit_dropped_streaming_update_outputs(self, outputs)
         spec_decoding_stats: SpecDecodingStats | None = None
 
         failed_kv_load_req_ids: set[str] = set()
@@ -1706,6 +1706,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     )
                 if request.num_in_flight_tokens <= 0:
                     request.num_output_placeholders = 0
+                    request.num_output_placeholder_steps = 0
 
             stale_async_tokens = int(getattr(request, "async_tokens_to_discard", 0) or 0)
             async_output_is_stale = bool(generated_token_ids and stale_async_tokens > 0)
@@ -1732,6 +1733,14 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 # recompute, so its row is published here instead.
                 if async_output_is_stale or terminal_row is None or not self._minicpmo45_output_cache_trims():
                     continue
+
+            scheduled_spec_token_ids = spec_decode_tokens.get(req_id) if spec_decode_tokens else None
+            if (
+                not output_is_stale
+                and (generated_token_ids or scheduled_spec_token_ids)
+                and getattr(request, "num_output_placeholder_steps", 0) > 0
+            ):
+                request.num_output_placeholder_steps -= 1
 
             status_before_stop = request.status
             sampling_validation_failed = False
@@ -1803,7 +1812,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     generated_token_ids = []
                     sampling_validation_failed = True
 
-            scheduled_spec_token_ids = spec_decode_tokens.get(req_id) if spec_decode_tokens else None
             # Accepted drafts of this step's own output: each was an input with its own row.
             accepted_inputs = 0
             if scheduled_spec_token_ids and generated_token_ids:
@@ -2074,6 +2082,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                         # roll back their optimistic computed-token accounting.
                         request.num_computed_tokens -= outstanding_async_tokens
                         request.num_output_placeholders = 0
+                        request.num_output_placeholder_steps = 0
                     request.spec_token_ids = []
                     request._output_token_ids.clear()
                 if finished:
@@ -2246,7 +2255,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         )
         self._emit_streaming_context_overflow_outputs(outputs)
         # Updates dropped at turn end follow the turn's final output.
-        dropped_reply_ids.update(self._emit_dropped_streaming_update_outputs(outputs))
+        dropped_reply_ids.update(OmniARScheduler._emit_dropped_streaming_update_outputs(self, outputs))
         if self.chunk_transfer_adapter is not None:
             for request in failed_requests:
                 self.chunk_transfer_adapter.cleanup_receiver(request.request_id)
@@ -2375,6 +2384,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             session.async_tokens_to_discard = 1
             session.num_computed_tokens -= session.num_output_placeholders
             session.num_output_placeholders = 0
+            session.num_output_placeholder_steps = 0
         # Clear stale drafts unconditionally, not only under
         # async scheduling. With async off -- which the K-step vehicle
         # requires -- a draft proposed before the segment boundary survived

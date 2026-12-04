@@ -2682,16 +2682,13 @@ def test_duplex_session_samples_its_last_frame_at_max_model_len_then_fails_clean
         assert set(sampled_at) == {"short"}
 
 
-def test_duplex_session_without_the_sample_reserve_is_dropped_upstream_on_the_exact_fill(
-    tmp_path, monkeypatch
-) -> None:
-    """Without Omni's overflow guard, the append whose prompt fills
-    max_model_len exactly used to be applied, and the token that frame samples
-    was position 3001 (``Sampled token IDs exceed the max model length. Total
-    number of tokens: 3001 > max_model_len: 3000``). The target vLLM now guards
-    the same sample reserve itself: it drops that update, keeps the session,
-    and Omni's ``update_from_output`` ends the dropped update's reply with an
-    empty length turn."""
+def test_duplex_session_without_the_sample_reserve_crashes_on_the_exact_fill(tmp_path, monkeypatch) -> None:
+    """Root cause of ``Sampled token IDs exceed the max model length. Total
+    number of tokens: 3001 > max_model_len: 3000`` on builds before the
+    streaming overflow guard: nothing stopped the append whose prompt fills
+    max_model_len exactly, and the token that frame samples is position 3001.
+    The guard therefore has to reserve the sampled token, not only the prompt
+    (the test above)."""
     monkeypatch.setattr(OmniARScheduler, "_streaming_update_overflows", lambda *_args, **_kwargs: False)
     sched = make_engine_duplex_scheduler(tmp_path)
     join_duplex_sessions(sched, {"long": DUPLEX_MAX_MODEL_LEN - 10})
@@ -2700,14 +2697,9 @@ def test_duplex_session_without_the_sample_reserve_is_dropped_upstream_on_the_ex
         append_duplex_frame(sched)
     assert sched.requests["long"].num_prompt_tokens == DUPLEX_MAX_MODEL_LEN - 1
 
-    _, outputs = append_duplex_frame(sched)
-
-    assert sched.requests["long"].num_prompt_tokens == DUPLEX_MAX_MODEL_LEN - 1
-    assert not getattr(sched, "_streaming_context_overflow", {})
-    assert sched.dropped_streaming_updates == []
-    dropped_reply = outputs["long"]
-    assert dropped_reply.finish_reason == FinishReason.LENGTH
-    assert dropped_reply.new_token_ids == []
+    with pytest.raises(AssertionError, match=r"Total number of tokens: 3001 > max_model_len: 3000"):
+        append_duplex_frame(sched)
+    assert sched.requests["long"].num_prompt_tokens == DUPLEX_MAX_MODEL_LEN
 
 
 @pytest.mark.parametrize("native", [True, False])

@@ -1038,6 +1038,10 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             generated_token_ids = sampled_token_ids[req_index] if sampled_token_ids else []
 
             scheduled_spec_token_ids = scheduler_output.scheduled_spec_decode_tokens.get(req_id)
+            if (generated_token_ids or scheduled_spec_token_ids) and getattr(
+                request, "num_output_placeholder_steps", 0
+            ) > 0:
+                request.num_output_placeholder_steps -= 1
             if scheduled_spec_token_ids and generated_token_ids:
                 num_draft_tokens = len(scheduled_spec_token_ids)
                 num_accepted = len(generated_token_ids) - 1

@@ -22,7 +22,7 @@ from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.engine import FinishReason
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -49,6 +49,7 @@ _HASHER = get_request_block_hasher(BLOCK, sha256)
 def _speculative_config():
     spec = SimpleNamespace(
         method="dspark",
+        prefill_context_kv_only=False,
         custom_method=None,
         num_speculative_tokens=NUM_SPEC,
         num_speculative_tokens_per_batch_size=None,
@@ -148,7 +149,7 @@ def _deliver(scheduler, scheduler_output, spans, sampled):
                 "latent_positions": torch.arange(start, start + len(ids)).reshape(-1, 1),
             }
         )
-    output = ModelRunnerOutput(
+    output = OmniModelRunnerOutput(
         req_ids=rids,
         sampled_token_ids=[sampled[rid] for rid in rids],
         logprobs=None,
@@ -362,7 +363,7 @@ def _publish(scheduler, scheduler_output, spans, sampled, hidden):
                 "latent_positions": positions.reshape(-1, 1),
             }
         )
-    output = ModelRunnerOutput(
+    output = OmniModelRunnerOutput(
         req_ids=rids,
         sampled_token_ids=[sampled[rid] for rid in rids],
         logprobs=None,
