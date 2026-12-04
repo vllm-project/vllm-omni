@@ -512,24 +512,12 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
     ]
 
 
-def scenario_adapter(scenario: str, *, repo_root: Path = ROOT) -> Path:
-    catalog = json.loads((repo_root / "tests/dfx/perf/adapters/npu_issue192_routes.json").read_text(encoding="utf-8"))
-    try:
-        return Path(catalog["routes"][scenario])
-    except KeyError:
-        known = ", ".join(sorted(catalog["routes"]))
-        raise ValueError(f"Unknown NPU scenario {scenario!r}. Known routes: {known}") from None
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--adapter", type=Path)
-    group.add_argument("--scenario", help="Issue 192 NPU route from tests/dfx/perf/adapters/npu_issue192_routes.json")
+    parser.add_argument("--adapter", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
-    adapter = args.adapter or scenario_adapter(args.scenario)
-    configs = resolve_comparison_config(adapter, repo_root=ROOT)
+    configs = resolve_comparison_config(args.adapter, repo_root=ROOT)
     evidence = configs[0]["benchmark_params"][0]["result_metadata"]["comparison_config"]
     args.output_dir.mkdir(parents=True, exist_ok=False)
     snapshots = [("source", "source.json"), ("adapter", "adapter.json")]

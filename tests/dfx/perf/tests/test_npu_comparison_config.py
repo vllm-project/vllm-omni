@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Issue 192 NPU routes resolve shared workloads without rewriting the source cases."""
+"""NPU adapters resolve shared workloads when invoked with --adapter."""
 
 import json
 import shutil
@@ -11,28 +11,30 @@ import pytest
 from tests.dfx.perf.scripts import resolve_comparison_config as resolver
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
-CATALOG = Path("tests/dfx/perf/adapters/npu_issue192_routes.json")
 SMOKE_ADAPTER = "tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json"
 SMOKE_DEPLOY = "tests/dfx/perf/deploy/sgl_minicpmo_seed_tts_ascend.yaml"
+ADAPTERS = {
+    "minicpm": Path("tests/dfx/perf/adapters/minicpmo_seed_tts_npu.json"),
+    "qwen3-omni": Path("tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json"),
+    "qwen3-tts": Path("tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json"),
+    "hunyuan-ar-dit": Path("tests/dfx/perf/adapters/hunyuan_image3_ar_dit_npu.json"),
+    "hunyuan-dit": Path("tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_npu.json"),
+}
 
 
-def catalog():
-    return json.loads((resolver.ROOT / CATALOG).read_text(encoding="utf-8"))
+def resolve(adapter: Path):
+    return resolver.resolve_comparison_config(adapter, repo_root=resolver.ROOT)[0]
 
 
-def resolve(scenario: str):
-    return resolver.resolve_comparison_config(resolver.scenario_adapter(scenario), repo_root=resolver.ROOT)[0]
-
-
-@pytest.mark.parametrize("scenario", sorted(json.loads((resolver.ROOT / CATALOG).read_text())["routes"]))
-def test_issue_route_keeps_source_workload(scenario):
-    case = resolve(scenario)
+@pytest.mark.parametrize("name", sorted(ADAPTERS))
+def test_adapter_keeps_source_workload(name):
+    case = resolve(ADAPTERS[name])
     params = case["benchmark_params"][0]
     mark = case["mark"][0]["hardware_marks"]
     assert mark["res"] == {"npu": "A3"}
     assert case["server_type"] in {"sglang-omni", "sglang-diffusion"}
     assert "quantization" not in case["server_params"].get("serve_args", {})
-    if scenario == "minicpm-seed-tts-c64":
+    if name == "minicpm":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"], params["num_warmups"]) == (
             "seed-tts",
             [64],
@@ -41,15 +43,15 @@ def test_issue_route_keeps_source_workload(scenario):
         )
         assert params["extra_body"]["talker_max_new_tokens"]
         assert mark["num_cards"] == 2
-    elif scenario == "qwen3-omni-seed-tts-c64":
+    elif name == "qwen3-omni":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [1088])
         assert params["omni_isolate_prefix_cache"] is False
         assert mark["num_cards"] == 2
-    elif scenario == "qwen3-tts-base-2card-c64":
+    elif name == "qwen3-tts":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [128])
         assert params["dataset_path"] == "linyueqian/seed-tts-eval-subset"
         assert mark["num_cards"] == 2
-    elif scenario == "hunyuan-image-ar-dit-custom":
+    elif name == "hunyuan-ar-dit":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == (
             "custom_image",
             [1, 16],
@@ -60,7 +62,7 @@ def test_issue_route_keeps_source_workload(scenario):
         serve = case["server_params"]["serve_args"]
         assert serve == {"backend": "sglang", "num-gpus": 4, "vae-tiling": True, "warmup-mode": "off"}
         assert mark["num_cards"] == 4
-    elif scenario == "hunyuan-image-dit-random":
+    elif name == "hunyuan-dit":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == (
             "random",
             [1, 4],
@@ -83,27 +85,11 @@ def test_issue_route_keeps_source_workload(scenario):
         assert mark["num_cards"] == 4
 
 
-def test_h3_image_is_removed():
-    data = catalog()
-    assert not any("h3" in name for name in data["routes"])
-    assert not any(item["id"].startswith("h3-image") for item in data["skipped"])
-
-
-def test_skipped_rows_are_not_routed_and_name_real_files():
-    data = catalog()
-    skipped = {item["id"] for item in data["skipped"]}
-    assert skipped and not skipped & set(data["routes"])
-    for item in data["skipped"]:
-        assert item["model"] and item["deploy"] and item["dataset"] and item["traffic"] and item["reason"]
-        for relative in item["searched"]:
-            assert (resolver.ROOT / relative).is_file(), relative
-
-
 def test_formal_minicpm_stays_distinct_from_the_smoke():
     smoke = (resolver.ROOT / "tests/dfx/perf/scripts/run_sglang_npu_smoke.py").read_text(encoding="utf-8")
     assert f'ADAPTER = Path("{SMOKE_ADAPTER}")' in smoke
     assert SMOKE_DEPLOY in smoke
-    formal = resolve("minicpm-seed-tts-c64")
+    formal = resolve(ADAPTERS["minicpm"])
     params = formal["benchmark_params"][0]
     assert formal["server_params"]["model"] == "openbmb/MiniCPM-o-4_5"
     target = params["result_metadata"]["comparison_config"]["target_deploy"]["path"]
@@ -112,14 +98,13 @@ def test_formal_minicpm_stays_distinct_from_the_smoke():
 
 
 def test_card_count_override_and_source_drift_fail(tmp_path):
-    adapter_path = resolver.scenario_adapter("qwen3-tts-base-2card-c64")
+    adapter_path = ADAPTERS["qwen3-tts"]
     adapter = json.loads((resolver.ROOT / adapter_path).read_text(encoding="utf-8"))
     files = [adapter_path, Path(adapter["source"]["file"]), Path(adapter["server_params"]["serve_args"]["config"])]
     for path in files:
         destination = tmp_path / path
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(resolver.ROOT / path, destination)
-    shutil.copyfile(resolver.ROOT / CATALOG, tmp_path / CATALOG)
     copied = tmp_path / adapter_path
     payload = json.loads(copied.read_text(encoding="utf-8"))
     payload["hardware_override"]["value"]["num_cards"] = 1
@@ -136,8 +121,3 @@ def test_card_count_override_and_source_drift_fail(tmp_path):
     source.write_text(json.dumps(cases), encoding="utf-8")
     with pytest.raises(ValueError, match="max_concurrency"):
         resolver.resolve_comparison_config(adapter_path, repo_root=tmp_path)
-
-
-def test_scenario_cli_rejects_unknown_names():
-    with pytest.raises(ValueError, match="Unknown NPU scenario"):
-        resolver.scenario_adapter("qwen-image-21-turbo-random-c8")
