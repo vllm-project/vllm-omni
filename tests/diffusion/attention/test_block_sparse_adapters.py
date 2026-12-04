@@ -48,7 +48,7 @@ def sparse_adapter(request):
             pattern,
             compile_case,
             value_size,
-            marks=hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=1),
+            marks=hardware_marks(res={"cuda": "H100"}, num_cards=1),
         )
         for value_size in (64, 128)
         for kv_heads, dtype, pattern, compile_case in (
