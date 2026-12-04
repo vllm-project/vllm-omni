@@ -39,6 +39,7 @@ from vllm_omni.model_executor.models.ming_tts.constants import (
 from vllm_omni.model_executor.models.ming_tts.ming_tts import MingTTSForConditionalGeneration
 from vllm_omni.model_executor.models.ming_tts.ming_tts_llm import MingLLMModel
 from vllm_omni.model_executor.models.ming_tts.prompt_assembly import build_ming_dense_prompt
+from vllm_omni.model_executor.models.ming_tts.prompt_encoder import _encode_prompt_waveform_to_latents
 from vllm_omni.model_executor.models.ming_tts.speaker_extractor import _resolve_speaker_embeddings
 from vllm_omni.model_executor.models.ming_tts.validation import validate_ming_tts_config
 from vllm_omni.model_executor.models.output_templates import OmniOutput
@@ -294,15 +295,17 @@ def test_pad_prompt_waveform_rejects_unknown_side():
         pad_prompt_waveform(torch.ones(3527), patch_size=1, pad_side="middle")
 
 
-def test_dense_prompt_waveform_keeps_reference_tail_last(mocker):
-    # Regression test for #11647: the dense 0.5B prompt must prepend the
-    # alignment zeros so the last reference sample stays last.
+@pytest.mark.parametrize(
+    ("model_variant", "expected"),
+    [("dense", [0.0, 1.0]), ("moe", [1.0, 0.0])],
+)
+def test_ming_prompt_waveform_pad_side_follows_model_variant(mocker, model_variant, expected):
     tokenizer = mocker.Mock(unk_token_id=None)
     tokenizer.convert_tokens_to_ids.return_value = 100
     tokenizer.encode.return_value = [1]
     prompt = build_ming_dense_prompt(
         tokenizer,
-        model_variant="dense",
+        model_variant=model_variant,
         patch_size=1,
         prompt="Read aloud.",
         text="Hello.",
@@ -311,7 +314,35 @@ def test_dense_prompt_waveform_keeps_reference_tail_last(mocker):
     )
     wave = prompt["additional_information"]["prompt_waveform"]
     assert wave.shape == (1, 3528)
-    assert wave[0, [0, -1]].tolist() == [0.0, 1.0]
+    assert wave[0, [0, -1]].tolist() == expected
+
+
+@pytest.mark.parametrize(
+    ("model_variant", "expected"),
+    [("dense", [0.0, 1.0]), ("moe", [1.0, 0.0])],
+)
+def test_prompt_encoder_pad_side_follows_model_variant(mocker, model_variant, expected):
+    captured = {}
+
+    def _fake_forward(encoder, waveform):
+        captured["waveform"] = waveform
+        return torch.zeros(1)
+
+    wrapper = SimpleNamespace(
+        ming_config=SimpleNamespace(
+            model_variant=model_variant,
+            patch_size=1,
+            sample_rate=SAMPLE_RATE,
+            latent_dim=LATENT_DIM,
+        ),
+        _prompt_encoder=mocker.Mock(),
+        _prompt_encoder_forward=_fake_forward,
+    )
+    wrapper._prompt_encoder.encode_latent.return_value = (torch.zeros(4, LATENT_DIM), None)
+    _encode_prompt_waveform_to_latents(wrapper, torch.ones(3527))
+    wave = captured["waveform"]
+    assert wave.shape == (1, 3528)
+    assert wave[0, [0, -1]].tolist() == expected
 
 
 @pytest.mark.parametrize(("single_frame", "expected"), [(False, 0.0), (True, 0.5)])

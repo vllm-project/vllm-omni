@@ -33,7 +33,8 @@ def pad_prompt_waveform(
     decode step, matching the official Ming-3.0-tts implementation
     (``ming_tts.py::_pad_prompt_waveform``). The default keeps the
     historical right padding used by Ming-3.0-TTS Tiny, whose upstream
-    reference implementation right-pads.
+    reference implementation right-pads, and by the Ming MoE (bailing)
+    variant, whose upstream also right-pads.
     """
     if pad_side not in ("left", "right"):
         raise ValueError(f"pad_side must be 'left' or 'right', got {pad_side!r}")

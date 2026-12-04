@@ -131,14 +131,12 @@ def _encode_prompt_waveform_to_latents(
 ) -> torch.Tensor:
     encoder = _load_prompt_encoder(wrapper)
     waveform = _normalize_prompt_waveform(waveform, target_sr=wrapper.ming_config.sample_rate)
-    # Prepend the alignment zeros, matching the official Ming-3.0-tts
-    # implementation: the reference tail seeds the latent history for the
-    # first decode step. See #11647.
+    pad_side = "left" if getattr(wrapper.ming_config, "model_variant", None) == "dense" else "right"
     waveform = pad_prompt_waveform(
         waveform,
         patch_size=wrapper.ming_config.patch_size,
         sample_rate=wrapper.ming_config.sample_rate,
-        pad_side="left",
+        pad_side=pad_side,
     )
     # Lengths stay on the host: the encoder only validates them and derives
     # frame counts, so a device copy would add a sync per prompt.
