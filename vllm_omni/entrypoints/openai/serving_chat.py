@@ -3469,8 +3469,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             mm_processor_kwargs["target_w"] = width
         if seed is not None and engine_prompt_data is not None:
             mm_processor_kwargs["vae_generator_seed"] = int(seed)
-        if mm_processor_kwargs:
-            engine_prompt["mm_processor_kwargs"] = mm_processor_kwargs
+        # Always pass the output modalities to the MM processor, as the chat
+        # image-generation path does, so model-specific processors (e.g.
+        # Ming-Image) can detect image-generation requests and apply their
+        # image-generation template. This must not depend on size or seed:
+        # /v1/images/generations without ``size`` and /v1/images/edits with
+        # ``size=auto`` carry neither.
+        mm_processor_kwargs["modalities"] = list(modalities)
+        engine_prompt["mm_processor_kwargs"] = mm_processor_kwargs
         if engine_prompt_data is not None:
             engine_prompt["multi_modal_data"] = engine_prompt_data
 

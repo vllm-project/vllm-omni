@@ -66,6 +66,15 @@ def _output_modalities(payload: Mapping[str, object]) -> tuple[str, ...] | None:
     return resolved
 
 
+def _session_action_capture(value: object) -> bool:
+    """A JSON boolean; an explicit null is rejected like any other non-boolean."""
+    if not isinstance(value, bool):
+        raise DuplexConfigError(
+            "action_capture must be a boolean", code="invalid_action_capture", param="action_capture"
+        )
+    return value
+
+
 class DuplexOverlapPolicy(str, Enum):
     LISTEN_ONLY = "listen_only"
     BARGE_IN_ON_SPEECH = "barge_in_on_speech"
@@ -185,6 +194,9 @@ class DuplexCapabilities:
     #: (RFC #8325). Set by the engine from ``duplex_session.collect_stats``, never by
     #: a plugin; see :func:`apply_session_stats_capability`.
     supports_session_stats: bool = False
+    #: Plugin-declared: the sampler can emit per-action records with
+    #: pre-truncation joint logprobs (compose via :func:`apply_action_capture_capability`).
+    supports_action_capture: bool = False
 
     @property
     def emits_audio(self) -> bool:
@@ -242,6 +254,7 @@ class DuplexCapabilities:
             "chunk_period_ms": self.chunk_period_ms,
             "target_barge_in_latency_ms": self.target_barge_in_latency_ms,
             "supports_session_stats": self.supports_session_stats,
+            "supports_action_capture": self.supports_action_capture,
         }
 
     def accepts_input_modality(self, modality: str) -> bool:
@@ -310,6 +323,14 @@ def apply_session_stats_capability(capabilities: DuplexCapabilities, collect_sta
     if capabilities.supports_session_stats == bool(collect_stats):
         return capabilities
     return replace(capabilities, supports_session_stats=bool(collect_stats))
+
+
+def apply_action_capture_capability(capabilities: DuplexCapabilities, allow_action_capture: bool) -> DuplexCapabilities:
+    """Advertise ``supports_action_capture`` only when plugin AND deployment allow
+    it; the gate is a veto (default true) — the opt-in is the session knob."""
+    if capabilities.supports_action_capture and not allow_action_capture:
+        return replace(capabilities, supports_action_capture=False)
+    return capabilities
 
 
 @dataclass
@@ -492,6 +513,11 @@ class DuplexSessionConfig:
     response_format: str = "wav"
     temperature: float | None = None
     max_tokens: int | None = None
+    #: Record per-step policy payloads with pre-truncation joint logprobs;
+    #: set when the session opens and immutable afterwards.
+    action_capture: bool = False
+    #: Seeds the per-request generators; the derived effective seed rides each record.
+    seed: int | None = None
     speed: float | None = None
     use_tts_template: bool = True
     idle_timeout_s: float = 300.0
@@ -521,6 +547,8 @@ class DuplexSessionConfig:
             "response_format": self.response_format,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
+            "action_capture": self.action_capture,
+            "seed": self.seed,
             "speed": self.speed,
             "use_tts_template": self.use_tts_template,
             "idle_timeout_s": self.idle_timeout_s,
@@ -582,6 +610,13 @@ class DuplexSessionConfig:
             config.temperature = float(source["temperature"])
         if isinstance(source.get("max_tokens"), int):
             config.max_tokens = int(source["max_tokens"])
+        if "action_capture" in source:
+            config.action_capture = _session_action_capture(source["action_capture"])
+        seed = source.get("seed")
+        if isinstance(seed, bool) or (seed is not None and not isinstance(seed, int)):
+            raise DuplexConfigError("session seed must be an integer or null", code="invalid_seed", param="seed")
+        if "seed" in source:
+            config.seed = seed
         if isinstance(source.get("speed"), int | float):
             config.speed = float(source["speed"])
         if isinstance(source.get("idle_timeout_s"), int | float):
@@ -729,6 +764,8 @@ class DuplexSessionConfig:
                 or payload.get("max_output_tokens")
                 or payload.get("max_tokens")
             ),
+            **({"action_capture": payload["action_capture"]} if "action_capture" in payload else {}),
+            **({"seed": payload["seed"]} if "seed" in payload else {}),
             "speed": speed,
             "idle_timeout_s": payload.get("idle_timeout_s") or 300.0,
             "watermarking": payload.get("watermarking"),
@@ -748,7 +785,7 @@ class DuplexSessionConfig:
 
         Raises :class:`DuplexConfigError` (``code`` in ``model_update_unsupported``,
         ``voice_update_after_audio_unsupported``, ``ref_audio_update_unsupported``,
-        ``watermarking_update_unsupported``)
+        ``watermarking_update_unsupported``, ``action_capture_update_unsupported``)
         when the patch changes something a live session cannot change.
         ``audio_started`` is ``playback.generated_ms > 0 or playback.sent_ms > 0``.
         """
@@ -835,6 +872,24 @@ class DuplexSessionConfig:
             self.response_format = duplex_response_format(response_format)
         if isinstance(payload.get("temperature"), int | float):
             self.temperature = float(payload["temperature"])
+        if "action_capture" in payload:
+            action_capture_patch = _session_action_capture(payload["action_capture"])
+            if action_capture_patch != self.action_capture:
+                raise DuplexConfigError(
+                    "session.update cannot change action_capture after the session is open",
+                    code="action_capture_update_unsupported",
+                    param="action_capture",
+                )
+        if "seed" in payload:
+            seed_patch = payload["seed"]
+            if isinstance(seed_patch, bool) or (seed_patch is not None and not isinstance(seed_patch, int)):
+                raise DuplexConfigError("session seed must be an integer or null", code="invalid_seed", param="seed")
+            if seed_patch != self.seed:
+                raise DuplexConfigError(
+                    "session.update cannot change seed after the session is open",
+                    code="action_capture_update_unsupported",
+                    param="seed",
+                )
         speed = payload.get("speed")
         if not isinstance(speed, int | float) and isinstance(audio_output, dict):
             speed = audio_output.get("speed")
