@@ -31,20 +31,21 @@ def test_static_shape_wrapper_capture_dispatch(monkeypatch, flag, cached, expect
         monkeypatch.setattr(monitor, "cudagraph_capturing_enabled", flag, raising=False)
 
     class ACLGraphWrapper:
+        def __init__(self) -> None:
+            self.runtime_mode = "piecewise"
+            self.runnable = Mock(return_value="eager")
+            self.concrete_aclgraph_entries = {"batch": Mock(aclgraph=object())} if cached else {}
+
         def __call__(self):
             return "stock"
 
     acl_graph = ModuleType("vllm_ascend.compilation.acl_graph")
-    acl_graph.ACLGraphWrapper = ACLGraphWrapper
+    acl_graph.__dict__["ACLGraphWrapper"] = ACLGraphWrapper
     compilation = ModuleType("vllm_ascend.compilation")
-    compilation.acl_graph = acl_graph
+    compilation.__dict__["acl_graph"] = acl_graph
     monkeypatch.setitem(sys.modules, "vllm_ascend.compilation", compilation)
 
     wrapper = ACLGraphWrapper()
-    wrapper.runtime_mode = "piecewise"
-    wrapper.runnable = Mock(return_value="eager")
-    entry = Mock(aclgraph=object())
-    wrapper.concrete_aclgraph_entries = {"batch": entry} if cached else {}
 
     context = Mock(spec=ForwardContext, batch_descriptor="batch", cudagraph_runtime_mode="piecewise")
     monkeypatch.setattr("vllm.forward_context.get_forward_context", lambda: context)
