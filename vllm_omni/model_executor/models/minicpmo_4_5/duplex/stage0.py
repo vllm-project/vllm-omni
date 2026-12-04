@@ -183,6 +183,8 @@ class _MiniCPMO45Stage0SessionState(MiniCPMO45TurnState):
     max_delegate_query_tokens: int | None = None
     in_delegate_unit: bool = False
     keep_listen_on_speech: bool = False
+    #: Whether a listen returned by the current step is kept as a speech yield; rewritten every step.
+    keep_listen_this_step: bool = False
     # Per-append raw draws and their returned IDs. A sampled listen can be
     # converted to tts_bos, and forced controls do not enter the penalty history.
     replay_samples: dict[int, tuple[list[int], list[tuple[int, int | None]]]] = field(default_factory=dict)
