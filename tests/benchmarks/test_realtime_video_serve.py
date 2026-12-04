@@ -488,7 +488,6 @@ def test_shared_insecure_changes_certificate_verification_without_disabling_wss(
 
 def test_video_binding_and_short_warmup_preserve_dynamic_request_and_sample_attributes():
     from vllm_omni.benchmarks.patch.patch import MixRequestFuncInput
-
     from vllm_omni.benchmarks.realtime_video.serving import (
         bind_realtime_video,
         get_realtime_video_samples,

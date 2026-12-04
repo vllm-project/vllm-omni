@@ -71,8 +71,8 @@ from vllm_omni.benchmarks.data_modules.omniinteract_dataset import (
 from vllm_omni.benchmarks.data_modules.random_multi_modal_dataset import OmniRandomMultiModalDataset
 from vllm_omni.benchmarks.data_modules.seed_tts_dataset import (
     SEED_TTS_DEFAULT_OMNI_SYSTEM_PROMPT,
-    SeedTTSDesignDataset,
     SeedTTSDataset,
+    SeedTTSDesignDataset,
     SeedTTSSampleRequest,
     SeedTTSTextDataset,
     SeedTTSTurn,
