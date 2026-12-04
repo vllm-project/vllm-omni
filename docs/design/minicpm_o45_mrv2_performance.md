@@ -38,9 +38,7 @@ Code2Wav replica through the connector policy.
 It also sets `secondary_vocoder_tight_memory` in the connector's `extra`
 configuration, which limits the secondary replica's prompt caches, microbatch
 size, and attention-cache copy chunks. On Ascend, the duplex MRv2 Thinker uses
-the native draft gather by default for synchronous DSpark. Set
-`engine_extras.additional_config.dspark_native_gather` to `false` on the
-Thinker stage to select the upstream gather.
+the native draft gather for synchronous DSpark.
 
 The MiniCPM-o pipeline qualifies eligible local Thinker and Talker prefill
 graphs by default at startup on chat-capable Ascend MRv2 deployments.

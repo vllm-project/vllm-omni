@@ -26,7 +26,6 @@ _DEPLOY_CONFIG_KEY_ALIASES = {
     "minicpmo_prefill_precapture": "prefill_graph_warmup",
     "minicpmo_request_rope": "per_request_rope",
     "minicpmo_resampler_max_frames": "vision_resampler_max_frames",
-    "minicpmo_dspark_native_gather": "dspark_native_gather",
     "minicpmo_talker_refill_coalesce": "coalesce_kstep_refill",
     "minicpmo_talker_wide_graph_capacity": "wide_decode_graph_max_context",
     "minicpmo_code2wav_sync_primary": "code2wav_primary_sync_scheduling",

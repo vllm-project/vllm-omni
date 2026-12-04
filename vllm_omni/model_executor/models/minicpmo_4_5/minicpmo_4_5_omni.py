@@ -1091,22 +1091,12 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
             verifier_cls = RejectionSampler
             if current_omni_platform.is_npu() and spec.method == "dspark":
-                from vllm_omni.model_executor.models.minicpmo_4_5.config import read_bool_flag
-
                 if self.vllm_config.scheduler_config.async_scheduling:
                     raise ValueError("MiniCPM-o MRv2 duplex DSpark requires synchronous Thinker scheduling")
-                if read_bool_flag(
-                    self.vllm_config.additional_config or {},
-                    "dspark_native_gather",
-                    True,
-                    legacy_key="minicpmo_dspark_native_gather",
-                ):
-                    from vllm_omni.platforms.npu.models.minicpmo_dspark_sampler import (
-                        MiniCPMONPUDSparkRejectionSampler,
-                    )
+                from vllm_omni.platforms.npu.models.minicpmo_dspark_sampler import MiniCPMONPUDSparkRejectionSampler
 
-                    verifier_cls = MiniCPMONPUDSparkRejectionSampler
-                    logger.info("MiniCPM-o MRv2 DSpark uses the native NPU draft gather")
+                verifier_cls = MiniCPMONPUDSparkRejectionSampler
+                logger.info("MiniCPM-o MRv2 DSpark uses the native NPU draft gather")
 
             return duplex_sampler, verifier_cls(sampler, spec, sampler.req_states.draft_tokens.device)
         # Keep the runner's defaults, including the rejection sampler that

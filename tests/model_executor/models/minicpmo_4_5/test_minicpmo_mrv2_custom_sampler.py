@@ -44,18 +44,17 @@ def test_duplex_kstep_returns_no_speculator(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("device_type", "spec_method", "options", "expected"),
+    ("device_type", "spec_method", "expected"),
     [
-        ("cuda", None, {}, None),
-        ("npu", None, {}, None),
-        ("cuda", "ngram", {}, "stock"),
-        ("npu", "ngram", {}, "stock"),
-        ("cuda", "dspark", {}, "stock"),
-        ("npu", "dspark", {}, "native"),
-        ("npu", "dspark", {"dspark_native_gather": False}, "stock"),
+        ("cuda", None, None),
+        ("npu", None, None),
+        ("cuda", "ngram", "stock"),
+        ("npu", "ngram", "stock"),
+        ("cuda", "dspark", "stock"),
+        ("npu", "dspark", "native"),
     ],
 )
-def test_thinker_selects_verifier_for_underlying_sampler(monkeypatch, device_type, spec_method, options, expected):
+def test_thinker_selects_verifier_for_underlying_sampler(monkeypatch, device_type, spec_method, expected):
     from vllm.v1.worker.gpu.spec_decode import rejection_sampler
 
     from vllm_omni.model_executor.models.minicpmo_4_5 import minicpmo_4_5_omni as omni_mod
@@ -72,7 +71,6 @@ def test_thinker_selects_verifier_for_underlying_sampler(monkeypatch, device_typ
                 architecture="MiniCPMO45OmniForConditionalGeneration",
                 use_v2_model_runner=True,
             ),
-            additional_config=options,
             speculative_config=spec,
             scheduler_config=SimpleNamespace(async_scheduling=False),
             parallel_config=SimpleNamespace(
