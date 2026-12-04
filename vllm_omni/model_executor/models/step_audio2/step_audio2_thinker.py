@@ -29,6 +29,8 @@ from vllm.config import VllmConfig
 from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.models.interfaces import SupportsMultiModal, SupportsPP
 from vllm.model_executor.models.utils import (
+    AutoWeightsLoader,
+    WeightsMapper,
     _merge_multimodal_embeddings,
     flatten_bn,
     init_vllm_registered_model,
@@ -830,26 +832,13 @@ class StepAudio2ThinkerForConditionalGeneration(nn.Module, SupportsMultiModal, S
         return self.language_model.compute_logits(hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        """Load weights with name mapping from HuggingFace to vLLM structure"""
-        from vllm.model_executor.models.utils import AutoWeightsLoader
-
-        # Map HuggingFace weight names to our model structure
-        # HF: model.*, lm_head.* → Our: language_model.model.*, language_model.lm_head.*
-        # HF: encoder.*, adapter.* → Our: encoder.*, adapter.* (no change)
-        def weight_mapper(name: str) -> str:
-            if name.startswith("lm_head."):
-                return name.replace("lm_head.", "language_model.lm_head.")
-            elif name.startswith("model."):
-                return name.replace("model.", "language_model.model.")
-            else:
-                # encoder.* and adapter.* remain unchanged
-                return name
-
-        # Apply mapping to weights
-        mapped_weights = [(weight_mapper(name), tensor) for name, tensor in weights]
-
-        loader = AutoWeightsLoader(self)
-        return loader.load_weights(mapped_weights)
+        mapper = WeightsMapper(
+            orig_to_new_prefix={
+                "model.": "language_model.model.",
+                "lm_head.": "language_model.lm_head.",
+            },
+        )
+        return AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
 
     @staticmethod
     def separate_tokens(
