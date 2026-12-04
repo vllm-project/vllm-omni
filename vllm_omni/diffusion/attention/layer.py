@@ -1349,6 +1349,8 @@ class Attention(nn.Module):
             ):
                 return 0
             if joint_supplied:
+                if query.device.type != "npu":
+                    return 0
                 # Qwen-style replicated front prefix: image queries attend to prefix+image, prefix
                 # queries attend causally to the prefix only. The runner exchanges the image shard,
                 # so only accept one image span that exactly covers it.
@@ -1440,13 +1442,11 @@ class Attention(nn.Module):
         # The gate used a fixed fallback count for ``auto``; the NPU runner actually selects the
         # groups (and whether to use the query tail) on its first call for each layout.
         auto = bool(getattr(strategy, "auto_head_overlap", False)) and query.device.type == "npu"
-        extra = {"auto": True} if auto else {}
         attn_metadata = self._with_kv_cache_dtype(attn_metadata)
         joint_q = attn_metadata.joint_query if attn_metadata is not None else None
         joint_k = attn_metadata.joint_key if attn_metadata is not None else None
         joint_v = attn_metadata.joint_value if attn_metadata is not None else None
-        if joint_q is not None and joint_k is not None and joint_v is not None:
-            extra.update(joint_kv=(joint_k, joint_v), joint_front=True)
+        joint_kv = (joint_k, joint_v) if joint_q is not None and joint_k is not None and joint_v is not None else None
         output = run_ulysses_ce_overlap(
             strategy._ulysses_pg,
             query,
@@ -1454,7 +1454,8 @@ class Attention(nn.Module):
             value,
             lambda q, k, v: self._run_local_attention(q, k, v, attn_metadata),
             chunks=chunks,
-            **extra,
+            auto=auto,
+            joint_kv=joint_kv,
         )
         if joint_q is not None and joint_k is not None and joint_v is not None:
             # The runner overlaps only the image shard; the replicated prefix queries attend

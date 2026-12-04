@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Run independent replicated prefix queries while image inputs are in flight."""
 
+from functools import partial
+
 import torch
 
 from ...backends.utils.piecewise_attn import build_segments
@@ -52,6 +54,14 @@ class PrefixAttention:
         )
         self.image_lengths = lengths(image, prefix + image)
 
+    def outputs(self, widths: tuple[int, ...]) -> tuple[torch.Tensor, ...]:
+        first = 0
+        result: list[torch.Tensor] = []
+        for width in widths:
+            result.append(self.output[:, :, first : first + width])
+            first += width
+        return tuple(result)
+
     def stage(self, query, key, value, first_head):
         """Preserve the native head count and split-K choice for short segments."""
         heads = self.output.shape[2]
@@ -71,10 +81,11 @@ class PrefixAttention:
                 **self.version,
             )
 
-    def run(self, query, key, value, output):
+    def bind(self, query, key, value, output):
         # Small head counts otherwise trigger split-K and a different reduction
         # order. Keep the unsplit arithmetic of the full-head image call.
-        self.function(
+        return partial(
+            self.function,
             q=query[:, self.prefix :].flatten(0, 1),
             k=key.flatten(0, 1),
             v=value.flatten(0, 1),
@@ -88,4 +99,3 @@ class PrefixAttention:
             out=output[:, self.prefix :].flatten(0, 1),
             **self.version,
         )
-        return output

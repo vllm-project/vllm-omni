@@ -59,7 +59,7 @@ def _packed_padding_eligible(metadata, rows):
 
 def eligible(kernel, metadata, distributed_rows):
     owner = getattr(kernel, "__self__", None)
-    if getattr(owner, "causal", None) is not False or not hasattr(owner, "effective_attention"):
+    if owner is None or getattr(owner, "causal", None) is not False or not hasattr(owner, "effective_attention"):
         return False
     _, backend, _ = owner.effective_attention()
     if backend is None or backend.get_name() != "FLASH_ATTN":
@@ -133,18 +133,50 @@ def eligible(kernel, metadata, distributed_rows):
 
 
 def estimated_waves(widths, rows, sms):
-    """SM90 candidate-ordering estimate, not an observed kernel launch grid."""
+    """SM90 candidate-generation estimate, not an observed kernel launch grid."""
     tiles = math.ceil(rows / 128)
     return sum(math.ceil(tiles * width / sms) for width in widths)
 
 
 def candidates(heads, rows, sms):
-    """Rank all small-first pairs by estimated waves; measurements decide.
+    """Rank two efficient head pairs and two bounded three-group partitions.
 
-    Bound the experiment to at most sixteen pairs. Larger head counts retain
-    native attention until a separately validated search budget is available.
+    Three groups reduce the exposed final return. Keep just two wave-efficient
+    edge sizes alongside the least and most balanced minimum-wave pairs.
+    This bounds exploration without depending on particular model shapes.
+    The wave estimate generates candidates; real complete-core costs decide.
     """
     if heads < 2 or heads > 32 or estimated_waves((heads,), rows, sms) < 2:
         return ()
     pairs = [(small, heads - small) for small in range(1, heads // 2 + 1)]
-    return tuple(sorted(pairs, key=lambda parts: (estimated_waves(parts, rows, sms), parts[0])))
+    waves = min(estimated_waves(parts, rows, sms) for parts in pairs)
+    pairs = [parts for parts in pairs if estimated_waves(parts, rows, sms) == waves]
+    pairs = list(dict.fromkeys((pairs[0], pairs[-1])))
+    triples = [(edge, heads - 2 * edge, edge) for edge in range(1, heads // 3 + 1)]
+    triples.sort(key=lambda parts: (estimated_waves(parts, rows, sms), parts[0]))
+    if len(triples) > 1:
+        first, last = max(triples[0][0], triples[1][0]), min(triples[0][0], triples[1][0])
+        asymmetric = (first, heads - first - last, last)
+        # A longer leading calculation can cover the next Q/K/V input while
+        # a shorter final group exposes less return traffic. Keep a symmetric
+        # control and replace only one candidate, without adding wave cost.
+        if estimated_waves(asymmetric, rows, sms) <= estimated_waves(triples[1], rows, sms):
+            triples[1] = asymmetric
+    # Equal-shape Q/K/V input traffic is three times the output traffic.
+    # This estimates exposed endpoints only, not measured CE bandwidth or
+    # whether the leading group's computation can cover the following input.
+    ordered: list[tuple[int, ...]] = sorted(
+        [*pairs, *triples[:2]],
+        key=lambda parts: (estimated_waves(parts, rows, sms), 3 * parts[0] + parts[-1], len(parts)),
+    )
+    # A two-candidate layer budget must not spend both slots on one pipeline
+    # depth when another depth has the same estimated compute cost. Real core
+    # measurements, rather than the endpoint estimate, resolve that tie.
+    waves = estimated_waves(ordered[0], rows, sms)
+    alternative = next(
+        (p for p in ordered[1:] if len(p) != len(ordered[0]) and estimated_waves(p, rows, sms) == waves), None
+    )
+    if alternative is not None:
+        ordered.remove(alternative)
+        ordered.insert(1, alternative)
+    return tuple(ordered)

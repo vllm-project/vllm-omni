@@ -76,11 +76,18 @@ def _check_uneven(group, device, rank):
         policy.begin_component(None, (), {})
         assert policy.try_run(strategy, layer, *inputs, None) is None
         policy.finish_component(None, (), None)
-    assert not policy.pending and not next(iter(policy.layouts.values())).selected
+    assert not policy.active and not policy.pending and not policy.layouts and policy.workspace is None
+    with patch.object(head_policy, "candidates", return_value=((1, 7), (3, 5))):
+        policy.begin_request()
+        policy.begin_component(None, (), {})
+        assert policy.try_run(strategy, layer, *inputs, None) is None
+        policy.finish_component(None, (), None)
+    assert policy.workspace is not None
     # Other callers may retain views across any number of later calls.
     trial = next(iter(policy.layouts.values()))
     plan._configure(s, h, d, (3, 5), packed.dtype)
     trial.plan, trial.selected = plan, True
+    policy.pending.clear()
     policy.begin_component(None, (), {})
     retained = policy.try_run(strategy, layer, *inputs, None)[:, :3]
     copy = retained.clone()
@@ -98,7 +105,10 @@ def _check_uneven(group, device, rank):
         joint_spec = tuple(head_policy.tensor_spec(x) for x in (q[:, :0], *prefix))
         key = (2, qkv_spec, joint_spec, "front" if front else "rear")
         prepared, _, reconnect = policy._prepare(
-            key, head_policy.Trial((1, 7), alternatives=((2, 6), (3, 5), (4, 4))), device, group.ulysses_group
+            key,
+            head_policy.Trial((1, 7), alternatives=((1, 6, 1), (2, 6), (2, 4, 2), (3, 5), (4, 4))),
+            device,
+            group.ulysses_group,
         )
         if reconnect:
             policy.workspace.connect()
@@ -129,7 +139,13 @@ def _check_uneven(group, device, rank):
         torch.testing.assert_close(captured, expected, rtol=1e-2, atol=5e-3)
         # An eager epoch exchange between replays must not consume or publish
         # the graph's independent immediate/reset flags.
-        eager = plan.run(*static.unbind(2), _attention, joint_kv=prefix)
+        if rank == 0:
+            with torch.cuda.stream(plan.t_in[1]):
+                torch.cuda._sleep(1000000)
+        eager = plan.run(*static.unbind(2), _attention, joint_kv=prefix).clone()
+        # Do not synchronize before reusing the source. Peer OUT must imply
+        # its consumption even without an eager input-completion event join.
+        static.fill_(0)
         torch.testing.assert_close(eager, expected, rtol=1e-2, atol=5e-3)
 
     # Exercise the driver's signed cyclic GEQ comparison across uint32 wrap.
@@ -146,6 +162,85 @@ def _check_uneven(group, device, rank):
         actual = plan.run(*(packed * scale).unbind(2), _attention, joint_kv=prefix)
         torch.testing.assert_close(actual, expected, rtol=1e-2, atol=5e-3)
     assert plan.epoch[0] == 4
+
+
+def _check_failed_growth_recovery(group, device, rank):
+    from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
+    from vllm_omni.diffusion.attention.parallel.head_overlap import head_policy as hp
+    from vllm_omni.diffusion.attention.parallel.ulysses_ce_overlap import CEOverlapUlysses, symm_mem
+
+    policy = hp.HeadPolicy(group.cpu_group, 120)
+    strategy = SimpleNamespace(_sp_group=group, _ulysses_pg=group.ulysses_group, head_layer_name="self")
+    layer = SimpleNamespace(
+        causal=False,
+        softmax_scale=64**-0.5,
+        borrow_ulysses_output=False,
+        effective_attention=lambda: (None, FlashAttentionBackend, None),
+        _with_kv_cache_dtype=lambda md: md,
+    )
+    layer._run_local_attention = MethodType(lambda self, q, k, v, md: _attention(q, k, v), layer)
+    native = UlyssesParallelAttention(group, 2, 1, False, ulysses_a2a_permute=True)
+    connections: list[int] = []
+    connect = CEOverlapUlysses.connect
+    allocate = symm_mem._SymmetricMemory.empty_strided_p2p
+
+    def connected(pool):
+        connections.append(pool.capacity)
+        return connect(pool)
+
+    def inputs(rows):
+        torch.manual_seed(rows + rank)
+        return torch.randn(1, rows, 3, 16, 64, device=device, dtype=torch.bfloat16).unbind(2)
+
+    def discover(values):
+        policy.begin_component(None, (values[0],), {})
+        assert policy.try_run(strategy, layer, *values, None) is None
+        policy.finish_component(None, (values[0],), None)
+
+    def verify(values):
+        signature = next(key for key in policy.layouts if key[1][0][0][1] == values[0].shape[1])
+        trial = policy.layouts[signature]
+        trial.plan, trial.selected = trial.plans[0], True
+        trial.plans, trial.timers = (), []
+        policy.pending.discard(signature)
+        policy.begin_component(None, (values[0],), {})
+        actual = policy.try_run(strategy, layer, *values, None)
+        assert actual is not None
+        policy.finish_component(None, (values[0],), None)
+        q, k, v, _, context = native.pre_attention(*values, None)
+        expected = native.post_attention(_attention(q, k, v), context)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    with (
+        patch.object(hp, "candidates", return_value=((1, 7), (3, 5))),
+        patch.object(CEOverlapUlysses, "connect", connected),
+    ):
+        policy.begin_request()
+        original = inputs(512)
+        discover(original)
+        verify(original)
+        failed = False
+
+        def fail_one_rank(*args, **kwargs):
+            nonlocal failed
+            if rank == 1 and not failed:
+                failed = True
+                raise torch.OutOfMemoryError("injected during growth after an earlier connected layout")
+            return allocate(*args, **kwargs)
+
+        with patch.object(symm_mem._SymmetricMemory, "empty_strided_p2p", fail_one_rank):
+            discover(inputs(2048))
+        assert not policy.active and not policy.layouts and policy.workspace is None
+        policy.begin_request()
+        discover(original)
+        verify(original)
+        smaller = inputs(384)
+        discover(smaller)
+        verify(smaller)
+        peers = [None, None]
+        dist.all_gather_object(peers, len(connections), group=group.cpu_group)
+        assert peers == [2, 2], peers
+        policy.end_request()
 
 
 def _worker(rank, init_method, world_size=2):
@@ -178,6 +273,7 @@ def _worker(rank, init_method, world_size=2):
                     )
                     checks += 1
             _check_uneven(group, device, rank)
+            _check_failed_growth_recovery(group, device, rank)
             _check_joint_query(group, device, rank)
             _check_prepared_prefix(group, device, rank)
             assert len(ulysses_ce_overlap._RUNNERS) == 1

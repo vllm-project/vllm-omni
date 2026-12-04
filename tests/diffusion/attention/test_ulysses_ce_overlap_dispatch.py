@@ -111,7 +111,7 @@ def test_eligible_layer_runs_local_attention_per_chunk(monkeypatch):
     attention._with_kv_cache_dtype = lambda m: m
     attention._run_local_attention = lambda q, k, v, m: calls.append(m) or q
 
-    def runner(pg, query, key, value, attn_fn, *, chunks):
+    def runner(pg, query, key, value, attn_fn, *, chunks, auto=False, joint_kv=None):
         assert pg == "pg" and chunks == 2
         return attn_fn(query, key, value)
 
@@ -133,14 +133,14 @@ def _joint_metadata(prefix, spans, *, heads=8, strategy="front"):
     )
 
 
-def test_joint_single_image_span_is_eligible(monkeypatch):
+def test_cuda_joint_single_image_span_keeps_the_standard_path(monkeypatch):
     monkeypatch.setattr(layer, "get_ulysses_mode", lambda default: "strict")
     attention, strategy, args = _case()
     prefix = 2
     image_local = int(args["query"].shape[1])
     world = int(strategy._sp_group.ulysses_world_size)
     args["attn_metadata"] = _joint_metadata(prefix, [[(prefix, prefix + image_local * world)]])
-    assert layer.Attention._ulysses_ce_overlap_chunks(attention, strategy, **args) == 2
+    assert layer.Attention._ulysses_ce_overlap_chunks(attention, strategy, **args) == 0
 
 
 @pytest.mark.parametrize(
@@ -198,7 +198,7 @@ def test_forward_joint_prefix_concatenates_prefix_and_image(monkeypatch):
 
     attention._run_local_attention = local_attention
 
-    def runner(pg, query, key, value, attn_fn, *, chunks, joint_kv=None, joint_front=True):
+    def runner(pg, query, key, value, attn_fn, *, chunks, auto=False, joint_kv=None, joint_front=True):
         seen["runner"] = (pg, chunks, joint_kv, joint_front)
         return image
 

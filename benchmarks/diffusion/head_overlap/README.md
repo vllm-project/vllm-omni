@@ -13,12 +13,22 @@ The ranks agree on a choice at a component boundary and keep native attention wh
 
 Completed, agreed decisions persist across requests with the same execution signature. Workspace growth
 invalidates views of the old allocation. Frozen layouts retain no sampling events; unseen layouts can
-still require preparation and exploration. All small-first two-way partitions (up to 32
-rank-local heads) are tried in three rotations. The query-wave estimate only orders those candidates;
+still require preparation and exploration. Up to two minimum-wave head pairs and two wave-efficient
+three-group partitions (up to 32 rank-local heads) are tried in six paired rounds.
+One three-group candidate retains equal edges; the other can give the leading
+calculation more heads and shorten the final return, within the same wave budget.
+At equal estimated wave cost, a limited pool keeps both two- and three-group pipelines.
+Each candidate has its own adjacent native control of the same signature; pair order reverses.
+Whole rotations stay inside a component when its layer count permits it; exhausted
+low-confidence retries freeze native fallback across requests. The query-wave estimate generates candidates;
 it is not an asserted kernel grid. There is no query-tail split. Spare real layers remain native before
 sampling so the host can build launch lead after preparation. Sampling still commits at the next
 component boundary, which may wait for device events and one asynchronous rank-MAX reduction.
 No probe forward is added, but first-use preparation and slow trial choices have real costs.
+One mostly-positive candidate that fails the noise guard may use a single later
+confirmation batch with the native/candidate order reversed for each round.
+The corresponding round means must pass the original guards;
+timing events are reused and a failed confirmation freezes native fallback.
 
 For a supported front prefix whose queries read only replicated prefix KV, the original full-head
 prefix attention runs while image inputs are in flight. Only the image-query span is split into head
@@ -30,7 +40,10 @@ Producer-validated `[real, pad]` FlashAttention layouts retain their original cu
 packed-varlen kernel when heads are partitioned. Masks, multi-document batches, sparse gates,
 reference-cache hooks and quantized KV remain outside this experiment. Numerical coverage includes
 `tests/diffusion/distributed/test_ulysses_packed_head_overlap.py` on two and four ranks. This is not a
-claim that every packed model has an end-to-end speedup. New layouts during capture, compiled attention,
+claim that every packed model has an end-to-end speedup. Packed exploratory calls use one KV reduction
+per head: a smaller head group must not independently enable split-K during trials. Full-size H3 cases
+also check exact native equivalence; other layouts still require numerical validation.
+New layouts during capture, compiled attention,
 incompatible metadata, and unsupported GPUs use native attention.
 
 ## Run

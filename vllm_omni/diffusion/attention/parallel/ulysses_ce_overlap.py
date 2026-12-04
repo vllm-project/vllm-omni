@@ -8,10 +8,10 @@ memory), ordered across GPUs with CUDA stream memory operations (cuStreamWriteVa
 of kernels. Nothing in the exchange occupies an SM, so it hides behind attention, which runs on the compute stream:
 chunk c+1's inputs arrive and chunk c-1's outputs leave while chunk c is computing.
 
-Copies that stay on one GPU (a rank's own rows) are SM work: the driver runs device-to-device memcpy as kernels, which
-cannot start while attention holds every SM, so they run on the compute stream (inputs once up front as one strided
-copy per tensor, each output chunk right after its attention). Only peer transfers go to copy engines, one stream per
-peer so the engines' per-operation latency overlaps across peers.
+Copies that stay on one GPU may consume SMs and memory bandwidth. Inputs are staged on the compute stream.
+Earlier output groups join the existing first-peer return stream so the next attention can run concurrently;
+the final group's local copy stays on the compute stream, parallel to its peer return. Only peer transfers are
+assumed to use copy engines. One stream per peer allows the engines' per-operation latency to overlap across peers.
 
 Each rank keeps the standard Ulysses head assignment (rank r owns heads [r*H/N, (r+1)*H/N)) and computes every head
 with the same attention kernel over the same K/V, so the result is bit-identical to plain Ulysses whenever the kernel's
@@ -32,6 +32,7 @@ from collections.abc import Callable
 from copy import copy
 from functools import cache
 from itertools import accumulate
+from typing import cast
 
 import torch
 import torch.distributed as dist
@@ -92,7 +93,7 @@ def prepare_local(fn, control):
     except Exception as exc:
         recoverable = isinstance(exc, (PreparationError, torch.OutOfMemoryError, MemoryError, OSError))
         failure = (recoverable, f"{type(exc).__name__}: {exc}")
-    peers = [None] * dist.get_world_size(control)
+    peers: list[tuple[bool, str] | None] = [None] * dist.get_world_size(control)
     dist.all_gather_object(peers, failure, group=control)
     errors = [(rank, item[1]) for rank, item in enumerate(peers) if item is not None]
     if errors:
@@ -113,6 +114,7 @@ class CEOverlapUlysses:
         self.n, self.rank = dist.get_world_size(group), dist.get_rank(group)
         self.device = device
         self.alloc: torch.Tensor | None = None
+        self.packed_output: torch.Tensor | None = None
         self.capacity = 0
         self.max_chunks = 0
         self.layout: tuple | None = None
@@ -125,7 +127,7 @@ class CEOverlapUlysses:
         self.ev_out_done = {p: torch.cuda.Event() for p in self.peers}
         self.driver = _driver()
         self.epoch = [0]  # Shared by every serial partition view of this allocation.
-        self.active_epoch = None
+        self.active_epoch: int | None = None
         _ce_runtime()
 
     def _epoch_offset(self, chunks):
@@ -148,6 +150,7 @@ class CEOverlapUlysses:
         query_prefix=0,
         front=True,
         tail=0,
+        direct_output=False,
         defer_rendezvous=False,
     ) -> None:
         n, rank = self.n, self.rank
@@ -161,7 +164,9 @@ class CEOverlapUlysses:
             raise ValueError("Head widths must cover each rank's heads and the tail must fit its local query")
         if min(prefix, query_prefix) < 0 or (tail and query_prefix):
             raise ValueError("Replicated query rows cannot be combined with query-tail permutation")
-        layout = (seq_local, heads, head_dim, widths, dtype, prefix, front, tail, query_prefix)
+        if direct_output and (n != 2 or prefix or query_prefix or tail):
+            raise ValueError("Direct packed outputs require two ranks without replicated prefixes or query tails")
+        layout = (seq_local, heads, head_dim, widths, dtype, prefix, front, tail, query_prefix, direct_output)
         if layout == self.layout:
             return
         es = dtype.itemsize
@@ -170,24 +175,29 @@ class CEOverlapUlysses:
         input_rows = tuple(rows + length for length in prefix_rows)
         input_bytes = sum(input_rows) * sum(widths) * head_dim * es
         max_chunks = max(len(widths), self.max_chunks)
-        output_rows = seq_local + query_prefix
+        output_rows = rows if direct_output else seq_local + query_prefix
         required = self._flag_bytes(max_chunks) + input_bytes + output_rows * heads * head_dim * es
         if self.alloc is None or required > self.capacity or max_chunks > self.max_chunks:
             self._grow(max(required, self.capacity), max_chunks, defer_rendezvous)
+        allocation = self.alloc
+        assert allocation is not None
         self.s, self.h, self.d, self.k, self.es, self.dtype = seq_local, heads, head_dim, len(widths), es, dtype
         self.widths, self.offsets = widths, tuple(accumulate((0, *widths[:-1])))
         self.tail, self.prefix, self.query_prefix = tail, prefix, query_prefix
+        self.front = front
+        self.direct_output = direct_output
+        self.peer_output_rows = tuple(peer * seq_local if direct_output else 0 for peer in range(n))
         self.data_off = offset = self._flag_bytes(self.max_chunks)
         self.inputs, self.peer_inputs, self.local_inputs, self.prefix_inputs = [], [], [], []
         # Store offsets relative to a peer's mapped base. Q may place the owner's
         # rows last for the final FA tail. K/V retain native sequence order.
         for c, hc in enumerate(widths):
             parts, local, replicated = [], [], []
-            destinations = {peer: [] for peer in self.peers}
+            destinations: dict[int, list[int]] = {peer: [] for peer in self.peers}
             pitch = hc * head_dim * es
             for t, length in enumerate(input_rows):
                 end = offset + length * pitch
-                part = self.alloc[offset:end].view(dtype).view(1, length, hc, head_dim)
+                part = allocation[offset:end].view(dtype).view(1, length, hc, head_dim)
                 parts.append(part)
                 length_prefix = prefix_rows[t]
                 start = length_prefix if front else 0
@@ -206,10 +216,13 @@ class CEOverlapUlysses:
             self.peer_inputs.append(destinations)
             self.prefix_inputs.append(replicated)
         self.out_off = offset
-        self.output = (
-            self.alloc[offset : offset + output_rows * heads * head_dim * es]
+        self.output_table = (
+            allocation[offset : offset + output_rows * heads * head_dim * es]
             .view(dtype)
             .view(1, output_rows, heads, head_dim)
+        )
+        self.output = (
+            self.output_table[:, rank * seq_local : (rank + 1) * seq_local] if direct_output else self.output_table
         )
         self.image_row = query_prefix if front else 0
         self.joint_row = 0 if front else seq_local
@@ -217,7 +230,8 @@ class CEOverlapUlysses:
         self.output_joint = self.output[:, self.joint_row : self.joint_row + query_prefix]
         self.staging = ()
         self.prepared_attention = None
-        self.attention_outputs = ()
+        self.attention_outputs: tuple[torch.Tensor, ...] = ()
+        self.attention_calls: tuple[Callable[[], object], ...] = ()
         self.self_inputs = []
         if not prefix and not query_prefix and not tail and len(set(widths)) == 1:
             # Uniform groups can stage all chunks in one strided copy per field.
@@ -261,6 +275,10 @@ class CEOverlapUlysses:
                 "ulysses_ce_overlap: cannot grow the symmetric-memory workspace during CUDA graph capture; "
                 "warm up the maximum request shape before capture"
             )
+        # Nearby prompt lengths must not repeatedly drain the device and
+        # reconnect peer buffers. Bound spare storage to 6.25% and 16 MiB.
+        if capacity > self.capacity:
+            capacity += min(capacity // 16, 16 * 1024**2)
         # Like a2a_permute's grow-only workspace: nothing may still use the previous allocation when it is released.
         torch.accelerator.synchronize(self.device)
         alloc = symm_mem._SymmetricMemory.empty_strided_p2p((capacity,), (1,), torch.uint8, self.device)
@@ -297,8 +315,9 @@ class CEOverlapUlysses:
             self.dtype,
             prefix=self.prefix,
             query_prefix=self.query_prefix,
-            front=self.layout[6],
+            front=self.front,
             tail=self.tail,
+            direct_output=self.direct_output,
         )
         return plan
 
@@ -381,6 +400,8 @@ class CEOverlapUlysses:
                     f"expected {expected} {self.dtype} with dense heads, got {tuple(x.shape)} {x.stride()}"
                 )
         compute = torch.cuda.current_stream(self.device)
+        peer_base = cast(tuple[int, ...], self.peer_base)  # Connected before the first run; shared by partition views.
+        local_return = self.t_out[self.peers[0]] if self.peers else compute
         hpr = h // self.n
         self.active_epoch = None
         if not torch.cuda.is_current_stream_capturing():
@@ -402,12 +423,14 @@ class CEOverlapUlysses:
                 width = hc * d * es
                 head0 = p * hpr + self.offsets[c]
                 for offset, (ptr, pitch) in zip(self.peer_inputs[c][p], sources):
-                    self._copy(stream, self.peer_base[p] + offset, width, ptr + head0 * d * es, pitch, width, s)
+                    self._copy(stream, peer_base[p] + offset, width, ptr + head0 * d * es, pitch, width, s)
                 self._signal(stream, p, "in", c)
-            self.ev_in_done[p].record(stream)
+            if self.active_epoch is None:
+                # Capture needs an explicit local edge joining this fork.
+                self.ev_in_done[p].record(stream)
 
         local_head = rank * hpr
-        if self.prepared_attention is not None:
+        if self.prepared_attention is not None and self.query_prefix:
             self.prepared_attention.stage(joint_query, *joint_kv, local_head)
         if self.self_inputs:
             hc = self.widths[0]
@@ -418,7 +441,7 @@ class CEOverlapUlysses:
             pointers += tuple(x.data_ptr() for x in joint_kv) if joint_kv else (0, 0)
             for stage in self.staging:
                 stage(pointers)
-        pending = []
+        pending: list[torch.Tensor] = []
         for c, hc in enumerate(self.widths):
             head = local_head + self.offsets[c]
             columns = slice(head, head + hc)
@@ -433,24 +456,25 @@ class CEOverlapUlysses:
             q, kk, v = self.inputs[c]
             tail = self.tail if c == self.k - 1 else 0
             if self.prepared_attention is not None:
-                out = self.prepared_attention.run(q, kk, v, self.attention_outputs[c])
+                self.attention_calls[c]()
+                out = self.attention_outputs[c]
             else:
                 out = attn_fn(q[:, :-tail] if tail else q, kk, v)
             if out.stride(-1) != 1 or out.stride(-2) != d:
                 out = out.contiguous()
             pending.append(out)
             self.ev_attn[c].record(compute)
+            pitch = out.stride(1) * es
             # Receiving IN implies the peer has published READY. OUT needs no
             # second wait on READY, which has a single consumer on the input stream.
             for p in self.peers:
                 stream = self.t_out[p]
                 stream.wait_event(self.ev_attn[c])
                 row = self._query_row(p, rank) if tail else p
-                pitch = out.stride(1) * es
-                image_start = self.query_prefix if self.layout[6] else 0
+                image_start = self.query_prefix if self.front else 0
                 self._copy(
                     stream,
-                    self.peer_base[p] + self.out_off + (self.image_row * h + head) * d * es,
+                    peer_base[p] + self.out_off + ((self.peer_output_rows[p] + self.image_row) * h + head) * d * es,
                     h * d * es,
                     out.data_ptr() + (image_start + row * s) * pitch,
                     pitch,
@@ -458,33 +482,62 @@ class CEOverlapUlysses:
                     s,
                 )
                 if self.query_prefix:
-                    joint_start = 0 if self.layout[6] else self.n * s
+                    joint_start = 0 if self.front else self.n * s
                     self._copy(
                         stream,
-                        self.peer_base[p] + self.out_off + (self.joint_row * h + head) * d * es,
+                        peer_base[p] + self.out_off + (self.joint_row * h + head) * d * es,
                         h * d * es,
                         out.data_ptr() + joint_start * pitch,
                         pitch,
                         hc * d * es,
                         self.query_prefix,
                     )
-            own = self.output_image[:, :, columns]
-            row = (self.query_prefix if self.layout[6] else 0) + (self.n - 1 if tail else rank) * s
-            if s > tail:
-                own[:, : s - tail].copy_(out[:, row : row + s - tail])
+            row = (self.query_prefix if self.front else 0) + (self.n - 1 if tail else rank) * s
+            if s > tail and not self.direct_output:
+                if c == self.k - 1:
+                    # No later attention remains to hide this copy. Keep it
+                    # parallel to the final peer return, rather than appending
+                    # a local DMA to that return's critical path.
+                    self.output_image[:, : s - tail, columns].copy_(out[:, row : row + s - tail])
+                else:
+                    # The existing OUT join protects this copy too. Let the
+                    # next head group run while this output reaches its slot.
+                    self._copy(
+                        local_return,
+                        self.output_image.data_ptr() + head * d * es,
+                        h * d * es,
+                        out.data_ptr() + row * pitch,
+                        pitch,
+                        hc * d * es,
+                        s - tail,
+                    )
             if tail:
-                own[:, -tail:].copy_(attn_fn(q[:, -tail:], kk, v))
+                self.output_image[:, -tail:, columns].copy_(attn_fn(q[:, -tail:], kk, v))
             if self.query_prefix:
-                joint_start = 0 if self.layout[6] else self.n * s
-                self.output_joint[:, :, columns].copy_(out[:, joint_start : joint_start + self.query_prefix])
+                joint_start = 0 if self.front else self.n * s
+                if c == self.k - 1:
+                    self.output_joint[:, :, columns].copy_(out[:, joint_start : joint_start + self.query_prefix])
+                else:
+                    self._copy(
+                        local_return,
+                        self.output_joint.data_ptr() + head * d * es,
+                        h * d * es,
+                        out.data_ptr() + joint_start * pitch,
+                        pitch,
+                        hc * d * es,
+                        self.query_prefix,
+                    )
         for p in self.peers:
             self._signal(self.t_out[p], p, "out")
             self.ev_out_done[p].record(self.t_out[p])
 
         # Every peer's output rows have landed; sources and chunk outputs may be released afterwards.
         for p in self.peers:
-            compute.wait_event(self.ev_in_done[p])
+            if self.active_epoch is None:
+                compute.wait_event(self.ev_in_done[p])
             compute.wait_event(self.ev_out_done[p])
+            # Peer OUT follows every attention, hence every IN from us. In
+            # eager execution it also proves our outgoing inputs completed.
             self._wait(compute, p, "out")
         del pending
         return self.output
