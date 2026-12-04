@@ -75,10 +75,12 @@ def test_wait_for_metadata_stops_at_deadline(monkeypatch):
 def test_three_stage_incoming_and_outgoing_endpoints(nixl_connector_cls, monkeypatch, async_chunk, host):
     from vllm_omni.distributed.omni_connectors.utils import initialization
     from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec, OmniTransferConfig
+    from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClient
     from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
 
     monkeypatch.setattr(nixl_connector_cls, "_get_local_ip", staticmethod(lambda: "127.0.0.1"))
     monkeypatch.setattr(initialization, "resolve_local_host", lambda: "127.0.0.1")
+    monkeypatch.setattr(StageEngineCoreClient, "_resolve_contact_host", lambda self: "127.0.0.1")
     config = OmniTransferConfig(
         connectors={
             ("0", "1"): ConnectorSpec(name="NixlConnector", extra={"host": host, "zmq_port": PORT}),
@@ -86,6 +88,7 @@ def test_three_stage_incoming_and_outgoing_endpoints(nixl_connector_cls, monkeyp
         }
     )
     connectors = []
+    endpoints = []
     try:
         for stage in range(3):
             spec = get_stage_connector_spec(config, stage, async_chunk)
@@ -93,16 +96,26 @@ def test_three_stage_incoming_and_outgoing_endpoints(nixl_connector_cls, monkeyp
                 ConnectorSpec(**spec), stage_id=stage, role=spec["extra"]["role"]
             )
             connectors.append(nixl_connector_cls(resolved.extra))
+            if stage < 2:
+                client = object.__new__(StageEngineCoreClient)
+                client.stage_id = stage
+                client.replica_id = 0
+                client.vllm_config = types.SimpleNamespace(
+                    model_config=types.SimpleNamespace(stage_connector_config=spec)
+                )
+                sender = client._build_payload_sender_info()
+                assert sender is not None
+                endpoints.append({"source_host": sender["host"], "source_port": sender["zmq_port"]})
         first, middle, last = connectors
         assert middle._sender_zmq_port == PORT
         assert middle._serving_handshake
         assert middle._zmq_port == PORT + 11
         first.put("0", "1", "incoming", torch.ones(1))
-        incoming = _wait_for_metadata(middle, "incoming")
+        incoming = _wait_for_metadata(middle, "incoming", endpoints[0])
         assert incoming["sender_zmq_port"] == PORT
         assert incoming["generation"] == first._published["incoming"]["generation"]
         middle.put("1", "2", "outgoing", torch.ones(1))
-        outgoing = _wait_for_metadata(last, "outgoing")
+        outgoing = _wait_for_metadata(last, "outgoing", endpoints[1])
         assert outgoing["sender_zmq_port"] == PORT + 11
         assert outgoing["generation"] == middle._published["outgoing"]["generation"]
     finally:
