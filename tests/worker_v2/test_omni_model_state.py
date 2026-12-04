@@ -89,6 +89,9 @@ def _make_state(max_num_reqs=4, has_preprocess=False, has_postprocess=False, hav
     state.has_preprocess = has_preprocess
     state.has_postprocess = has_postprocess
     state.have_multimodal_outputs = have_multimodal_outputs
+    # __init__ is bypassed; upstream DefaultModelState reads mm_prefix_ranges
+    # (None: disabled, the fake has no prefix-LM config).
+    state.mm_prefix_ranges = None
 
     from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
 

@@ -861,6 +861,9 @@ def test_encoder_only_state_constructs_and_cleans_request_state(remove_by_id):
             max_model_len=32,
             enable_prompt_embeds=False,
             uses_mrope=False,
+            # The pin's DefaultModelState probes multimodal admission here
+            # (upstream #65996); disabled keeps mm_prefix_ranges unset.
+            supports_multimodal_inputs=False,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=16),
         cache_config=SimpleNamespace(cache_dtype="auto", block_size=16),

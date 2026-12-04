@@ -41,7 +41,10 @@ def cache_pipeline():
     prompt = {"prompt": "describe", "multi_modal_data": {"image": ["frame"]}}
     downstream = FakeStageClient(final_output=True, next_inputs=[prompt])
     orch, queues = _build_bare_orchestrator(_build_stage_pools([[FakeStageClient()], [downstream]]))
-    model = SimpleNamespace(get_multimodal_config=lambda: SimpleNamespace(mm_processor_cache_gb=0.001))
+    # The pin's receiver cache also reads allow_missing_mm_embeddings, so use
+    # one real config (upstream defaults) shared by the sender and receiver.
+    mm_config = MultiModalConfig(mm_processor_cache_gb=0.001)
+    model = SimpleNamespace(get_multimodal_config=lambda: mm_config)
     sender = LruKeyReplicatedSenderCache(model)
     receiver = LruKeyReplicatedReceiverCache(model)
     media = {"frame-hash": {"pixel_values": [1, 2, 3]}}
