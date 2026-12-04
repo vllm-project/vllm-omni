@@ -7836,10 +7836,13 @@ class TestLengthTruncationSignal:
     """A ``length`` finish of stage 0 is reported to clients by opted-in adapters."""
 
     OPTED_IN = [
+        "audio8_tts_slow_ar",
         "audio_generation",
         "breeze_tts_2",
         "cosyvoice3_talker",
         "fish_omni",
+        "glm_tts",
+        "higgs_audio_v3",
         "qwen3_tts",
     ]
 
@@ -7999,7 +8002,7 @@ class TestLengthTruncationSignal:
 
     @pytest.mark.asyncio
     async def test_adapters_that_do_not_opt_in_are_unchanged(self, make_server, mocker: MockerFixture):
-        server = make_server("glm_tts")
+        server = make_server("step_audio2_thinker")
         assert server._get_tts_adapter().reports_length_truncation is False
 
         response = await self._create_speech(server, mocker, self._output("req-no-opt-in", "length"))
