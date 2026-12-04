@@ -46,6 +46,8 @@ from vllm_omni.core.sched.utils import streaming_update_replaces_prompt
 from vllm_omni.utils.audio import mel_filter_bank
 from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
 
+from .text_lead import TextLeadError, lead_layout, non_streaming_mode, text_lead, text_lead_error
+
 if TYPE_CHECKING:
     from .configuration_qwen3_tts import Qwen3TTSConfig, Qwen3TTSTalkerConfig
 
@@ -74,6 +76,19 @@ PRECOMPUTED_REF_IDS_KEY = "_qwen3_tts_ref_ids"
 
 def build_assistant_text(text: str) -> str:
     return f"<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n"
+
+
+def assistant_text_ids(ids: Any) -> Any:
+    """The text's own ids in tokenized :func:`build_assistant_text` output (3 role ids, the text, 5 closing ids).
+
+    ``ids`` is a sequence or ``[batch, n]`` ids; the slice reads the last axis.
+    """
+    return ids[..., 3:-5] if getattr(ids, "ndim", 1) > 1 else ids[3:-5]
+
+
+def num_assistant_text_ids(num_assistant_ids: int) -> int:
+    """How many text ids a tokenized :func:`build_assistant_text` output of this length holds."""
+    return max(0, num_assistant_ids - 8)
 
 
 def build_ref_text(text: str) -> str:
@@ -569,7 +584,7 @@ class Qwen3TTSPromptEmbedsBuilder:
         """Where the rows of a cached non-streaming CustomVoice prompt come from, or ``None`` for the full path.
 
         For the requests :meth:`_cached_custom_voice_prompt` serves, the prompt
-        is ``prefix + (table[ids[3:-5]] + pad_row) + eos_row + tail``. Returns
+        is ``prefix + (table[assistant_text_ids(ids)] + pad_row) + eos_row + tail``. Returns
         the rows of those constant pieces in :meth:`prompt_row_table`
         (``prefix_start, prefix_len, pad_row, eos_row, tail``) and the request's
         full template ids, so a batch of prompts can be assembled by row
@@ -1028,17 +1043,7 @@ class Qwen3TTSPromptEmbedsBuilder:
 
     @staticmethod
     def _non_streaming_mode(info_dict: dict[str, Any], task_type: str) -> bool:
-        if "input_stream" in info_dict:
-            return False
-        value = info_dict.get("non_streaming_mode")
-        if isinstance(value, list):
-            value = value[0] if value else None
-        if isinstance(value, bool):
-            return value
-        # Match official inference defaults:
-        # - CustomVoice/VoiceDesign: non_streaming_mode=True
-        # - Base: non_streaming_mode=False
-        return task_type in ("CustomVoice", "VoiceDesign")
+        return non_streaming_mode(info_dict, task_type)
 
     @staticmethod
     def _needs_initial_prompt_preprocess(info_dict: dict[str, Any]) -> bool:
@@ -1243,7 +1248,7 @@ class Qwen3TTSPromptEmbedsBuilder:
         if not items:
             return {}
         full_ids = [ids for _info, _req_id, ids in items]
-        text_ids = [ids[3:-5] for ids in full_ids]
+        text_ids = [assistant_text_ids(ids) for ids in full_ids]
         num_full = sum(ids.size for ids in full_ids)
         packed = to_device_nonblocking(torch.from_numpy(np.concatenate(full_ids + text_ids)), self._device())
         projected = self._project_text_ids(packed[num_full:].view(1, -1))
@@ -1716,7 +1721,7 @@ class Qwen3TTSPromptEmbedsBuilder:
                         in_context_mode = False
             if in_context_mode:
                 icl_input_embed, trailing_text_hidden = self._generate_icl_prompt(
-                    text_id=input_ids[:, 3:-5],
+                    text_id=assistant_text_ids(input_ids),
                     ref_id=ref_ids[:, 3:-2],
                     ref_code=ref_code_t,  # type: ignore[arg-type]
                     tts_pad_embed=tts_pad_embed,
@@ -1729,7 +1734,7 @@ class Qwen3TTSPromptEmbedsBuilder:
                 if non_streaming_mode:
                     # Official non-streaming mode: put the full text into the
                     # prefill prompt and use PAD for decode steps.
-                    text_all = text_projection(text_embedding(input_ids[:, 3:-5]))
+                    text_all = text_projection(text_embedding(assistant_text_ids(input_ids)))
                     text_all = torch.cat([text_all, tts_eos_embed], dim=1)
                     pad_ids = torch.full(
                         (1, int(text_all.shape[1])),
@@ -1752,7 +1757,7 @@ class Qwen3TTSPromptEmbedsBuilder:
                     talker_prompt = torch.cat([talker_prompt, first_text], dim=1)
                     trailing_text_hidden = torch.cat(
                         (
-                            text_projection(text_embedding(input_ids[:, 4:-5])),
+                            text_projection(text_embedding(assistant_text_ids(input_ids)[:, 1:])),
                             tts_eos_embed,
                         ),
                         dim=1,
@@ -1815,17 +1820,29 @@ class Qwen3TTSPromptEmbedsBuilder:
             if non_streaming_mode:
                 text_all = self._batched_text_embeds.pop(str(info_dict.get("req_id")), None)
                 if text_all is None:
-                    text_all = text_projection(text_embedding(input_ids[:, 3:-5]))
+                    text_all = text_projection(text_embedding(assistant_text_ids(input_ids)))
                 # (text + eos) + pad row, with the constant eos row added once per speaker.
                 talker_prompt = torch.cat([talker_prompt, text_all + pad_row, eos_row, tail], dim=1)
                 trailing_text_hidden = tts_pad_embed
+            elif (lead := text_lead(info_dict)) > 0:
+                talker_prompt, trailing_text_hidden = lead_layout(
+                    talker_prompt,
+                    assistant_text_ids(input_ids),
+                    project=self._project_text_ids,
+                    ended=text_input_is_complete(info_dict),
+                    lead=lead,
+                    pad_row=pad_row,
+                    bos_row=codec_input[:, -1:],
+                    tts_eos_embed=tts_eos_embed,
+                    tts_pad_embed=tts_pad_embed,
+                )
             else:
                 if isinstance(stream, dict):
                     first_text = self._project_text_ids(input_ids[:, 3:4])
-                    trailing_text_hidden = self._project_text_ids(input_ids[:, 4:-5])
+                    trailing_text_hidden = self._project_text_ids(assistant_text_ids(input_ids)[:, 1:])
                 else:
                     first_text = text_projection(text_embedding(input_ids[:, 3:4]))
-                    trailing_text_hidden = text_projection(text_embedding(input_ids[:, 4:-5]))
+                    trailing_text_hidden = text_projection(text_embedding(assistant_text_ids(input_ids)[:, 1:]))
                 first_text = first_text + codec_input[:, -1:]
                 talker_prompt = torch.cat([talker_prompt, first_text], dim=1)
                 if text_input_is_complete(info_dict):
@@ -1843,7 +1860,7 @@ class Qwen3TTSPromptEmbedsBuilder:
             if non_streaming_mode:
                 text_all = self._batched_text_embeds.pop(str(info_dict.get("req_id")), None)
                 if text_all is None:
-                    text_all = text_projection(text_embedding(input_ids[:, 3:-5]))
+                    text_all = text_projection(text_embedding(assistant_text_ids(input_ids)))
                 text_all = torch.cat([text_all, tts_eos_embed], dim=1)
                 pad_ids = torch.full(
                     (1, int(text_all.shape[1])),
@@ -1865,7 +1882,7 @@ class Qwen3TTSPromptEmbedsBuilder:
                 talker_prompt = torch.cat([talker_prompt, first_text], dim=1)
                 trailing_text_hidden = torch.cat(
                     (
-                        text_projection(text_embedding(input_ids[:, 4:-5])),
+                        text_projection(text_embedding(assistant_text_ids(input_ids)[:, 1:])),
                         tts_eos_embed,
                     ),
                     dim=1,
@@ -1961,11 +1978,19 @@ class Qwen3TTSPromptEmbedsBuilder:
         assistant_len = len(tokenize_prompt(build_assistant_text(text)))
         if assistant_len < 8:
             raise ValueError(f"Unexpected assistant prompt length: {assistant_len}")
+        # A lead the prompt cannot lay out is a client error, raised here before the request runs. An input
+        # stream's text has no length yet: its scheduler text input refuses a final text too short for the lead.
+        num_text_ids = None if "input_stream" in info else num_assistant_text_ids(assistant_len)
+        if (lead_error := text_lead_error(info, num_text_ids, task_type=task_type)) is not None:
+            raise TextLeadError(lead_error)
 
         if task_type in ("CustomVoice", "VoiceDesign"):
-            if non_streaming_mode:
-                # model: full text ids (input_ids[:, 3:-5]) + eos + codec_bos step
-                prompt_len += assistant_len - 6
+            if lead := text_lead(info):
+                # model: the lead's text ids + codec pad, then the next text token + codec_bos
+                prompt_len += lead + 1
+            elif non_streaming_mode:
+                # model: full text ids (assistant_text_ids(input_ids)) + eos + codec_bos step
+                prompt_len += num_assistant_text_ids(assistant_len) + 2
             else:
                 # model: only first text token in prefill
                 prompt_len += 1
@@ -2049,9 +2074,9 @@ class Qwen3TTSPromptEmbedsBuilder:
                     else:
                         ref_ids_len = 0
 
-                    # model uses ref_ids[:, 3:-2] (strip 5 tokens) and text_id=input_ids[:, 3:-5] (strip 8).
+                    # model uses ref_ids[:, 3:-2] (strip 5 tokens) and text_id=assistant_text_ids(input_ids).
                     ref_id_len = max(0, int(ref_ids_len) - 5)
-                    text_id_len = max(0, int(assistant_len) - 8)
+                    text_id_len = num_assistant_text_ids(int(assistant_len))
                     text_embed_len = ref_id_len + text_id_len + 1  # + eos
                     prompt_len += text_embed_len + codec_lens
                 else:
@@ -2061,7 +2086,7 @@ class Qwen3TTSPromptEmbedsBuilder:
             else:
                 # Base without ICL behaves like CustomVoice.
                 if non_streaming_mode:
-                    prompt_len += assistant_len - 6
+                    prompt_len += num_assistant_text_ids(assistant_len) + 2
                 else:
                     prompt_len += 1
 
