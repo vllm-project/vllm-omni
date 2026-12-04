@@ -111,7 +111,8 @@ def test_wildsong_backend_requests_non_streaming_wav_and_saves_audio(tmp_path: P
     patch._attach_wildsong_to_request_func_input(sample, request)
     session = _Session(_Response(_wav_bytes(frames=4800)))
 
-    output = asyncio.run(patch.async_request_openai_audio_speech(request, session))
+    backend = patch.ASYNC_REQUEST_FUNCS["music"]
+    output = asyncio.run(backend(request, session))
 
     payload = session.payload
     assert payload is not None

@@ -57,7 +57,7 @@ def main() -> int:
         "serve",
         "--omni",
         "--backend",
-        "openai-audio-speech",
+        "music",
         "--endpoint",
         "/v1/audio/speech",
         "--host",
