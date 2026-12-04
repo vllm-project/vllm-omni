@@ -9,6 +9,7 @@ Stage 1: dac_decoder — frames → 44.1 kHz audio; the same Fish DAC codec as S
 
 from vllm_omni.config.endpoint_policy import speech_only_endpoint_restrictions
 from vllm_omni.config.stage_config import (
+    LazyCfgValue,
     PipelineConfig,
     StageExecutionType,
     StagePipelineConfig,
@@ -33,8 +34,9 @@ FISH_OMNI_PIPELINE = PipelineConfig(
             async_chunk_process_next_stage_input_func=f"{_PROC}.fish_omni_to_dac_decoder_async_chunk",
             sampling_constraints={
                 "detokenize": False,
-                # Drama 3 end of speech (config eos_token_id).
-                "stop_token_ids": [248046],
+                # End of speech, declared by the checkpoint's ``eos_token_id``
+                # (248046 on Drama 3; FishOmniConfig defaults to the same).
+                "stop_token_ids": [LazyCfgValue("eos_token_id")],
             },
             # MRv2 saves generated codebooks on preemption and restores the full
             # frame rows on resume, so retain the default recompute policy.

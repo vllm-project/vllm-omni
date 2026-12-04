@@ -115,6 +115,12 @@ MOSS_TTS_LOCAL_PIPELINE = PipelineConfig(
             async_chunk_process_next_stage_input_func=(f"{_PROC}.talker2codec_raw_async_chunk"),
             sampling_constraints={
                 "detokenize": False,
+                # <|im_end|> (151645). INFERENG-12000: kept literal — although
+                # MossTTSLocalConfig declares ``im_end_token_id``, AutoConfig
+                # cannot load a moss_tts_local checkpoint at selection time
+                # (transformers does not recognize the model type; the config
+                # class is only constructed engine-side), so there is no HF
+                # config to resolve a marker against.
                 "stop_token_ids": [151645],
                 # The worker connector streams codes directly to the codec.
                 # This internal stage only needs to publish its terminal
