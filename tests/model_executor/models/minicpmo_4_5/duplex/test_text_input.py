@@ -263,3 +263,44 @@ def test_prefill_keeps_client_text_and_server_result_tokens_in_order(input_ids, 
     assert state.pending_window_unit.token_ids == expected
     assert output["text_input"] is bool(input_ids)
     assert state.audio_encoder_chunk_idx == int(not input_ids)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_overlapped_audio_append_joins_before_first_consumer(fail):
+    from contextlib import nullcontext
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
+
+    events = []
+    side = nullcontext()
+    owner = SimpleNamespace(wait_stream=lambda stream: events.append(("join", stream)))
+    embed = SimpleNamespace(record_stream=lambda stream: events.append(("record", stream)))
+    chunk = SimpleNamespace(features=torch.zeros(1))
+
+    def encode(requests):
+        events.append(("encode", requests[0]))
+        if fail:
+            raise RuntimeError("audio encoder failed")
+        return [embed]
+
+    def steps():
+        assert (yield "first") is embed
+        events.append(("consume", "first"))
+        assert (yield "second") is embed
+        return {"units": 2}
+
+    runtime = SimpleNamespace(_batched_audio_chunk=lambda req: chunk, _stage_audio_embeddings_batch=encode)
+    if fail:
+        with pytest.raises(RuntimeError, match="audio encoder failed"):
+            MiniCPMO45Stage0DuplexRuntime._run_prefill_steps(runtime, [steps()], streams=(side, owner))
+        assert events == [("encode", "first"), ("join", side)]
+    else:
+        result = MiniCPMO45Stage0DuplexRuntime._run_prefill_steps(runtime, [steps()], streams=(side, owner))
+        assert result == [{"units": 2}]
+        assert events == [
+            ("encode", "first"),
+            ("join", side),
+            ("record", owner),
+            ("consume", "first"),
+            ("encode", "second"),
+        ]

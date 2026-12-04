@@ -570,7 +570,26 @@ class MiniCPMO45Stage0DuplexRuntime:
 
     def _stage_prefill_embeddings_only(self, state, audio_waveform, **kwargs: Any) -> dict[str, object]:
         """Run :meth:`_stage_prefill_steps` for one append, encoding its units one at a time."""
-        return self._run_prefill_steps([self._stage_prefill_steps(state, audio_waveform, **kwargs)])[0]
+        steps = [self._stage_prefill_steps(state, audio_waveform, **kwargs)]
+        graphs = getattr(getattr(self, "thinker", None), "_duplex_audio_cuda_graph_encoder", None)
+        if (
+            getattr(graphs, "isolated_pool", False) is True
+            and kwargs.get("video_frames")
+            and kwargs.get("encoded_frames") is None
+            and audio_waveform is not None
+            and len(audio_waveform)
+        ):
+            import torch
+
+            stream = getattr(self, "_audio_side_stream", None)
+            if stream is None:
+                self._audio_side_stream = stream = torch.Stream(device=graphs.device)
+            # At this point no camera work for this append has been launched.
+            # Prior audio caches or weights used by the singleton can come from the main stream.
+            owner = torch.accelerator.current_stream(graphs.device)
+            stream.wait_stream(owner)
+            return self._run_prefill_steps(steps, streams=(stream, owner))[0]
+        return self._run_prefill_steps(steps)[0]
 
     @staticmethod
     def take_staged_prefill(
@@ -610,7 +629,9 @@ class MiniCPMO45Stage0DuplexRuntime:
         for (state, _, kwargs), result in zip(appends, self._run_prefill_steps(steps), strict=True):
             state.staged_prefill = ((kwargs.get("epoch"), kwargs["seq"]), result)
 
-    def _run_prefill_steps(self, steps: list[_PrefillSteps]) -> list[dict[str, object]]:
+    def _run_prefill_steps(
+        self, steps: list[_PrefillSteps], *, streams: tuple[torch.Stream, torch.Stream] | None = None
+    ) -> list[dict[str, object]]:
         """Drive prefills to completion, encoding each round's pending units together."""
         results: list[dict[str, object] | None] = [None] * len(steps)
         pending: list[tuple[int, _MiniCPMO45AudioEncodeRequest]] = []
@@ -627,7 +648,24 @@ class MiniCPMO45Stage0DuplexRuntime:
             advance(index, None, first=True)
         while pending:
             round_, pending = pending, []
-            embeds = self._stage_audio_embeddings_batch([request for _, request in round_])
+            requests = [request for _, request in round_]
+            chunk = self._batched_audio_chunk(requests[0]) if streams is not None else None
+            if streams is not None and chunk is not None and chunk.features.device.type == "cpu":
+                # The first native audio unit needs only the pre-append cache
+                # and host features. Its vision blocks are read after this yield.
+                audio_stream, owner = streams
+                try:
+                    with audio_stream:
+                        embeds = self._stage_audio_embeddings_batch(requests)
+                finally:
+                    owner.wait_stream(audio_stream)
+                for embed in embeds:
+                    if embed is not None:
+                        embed.record_stream(owner)
+            else:
+                embeds = self._stage_audio_embeddings_batch(requests)
+            # Only the first unit in an append carries the camera frames.
+            streams = None
             for (index, _), embed in zip(round_, embeds, strict=True):
                 advance(index, embed)
         return cast("list[dict[str, object]]", results)
