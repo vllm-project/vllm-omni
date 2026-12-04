@@ -161,7 +161,10 @@ class ChunkedMP4Encoder:
             assert isinstance(entry, _QueuedChunk)
             try:
                 for frame_data in entry.frames:
-                    yield av.VideoFrame.from_ndarray(frame_data, format="rgb24")
+                    if frame_data.strides[0] > 0 and frame_data.strides[1:] == (3, 1):
+                        yield av.VideoFrame.from_numpy_buffer(frame_data, format="rgb24")
+                    else:
+                        yield av.VideoFrame.from_ndarray(frame_data, format="rgb24")
                     self.frame_count += 1
             finally:
                 # Also runs when the muxer raises part-way through this chunk

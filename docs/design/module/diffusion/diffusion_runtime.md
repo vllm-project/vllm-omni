@@ -287,6 +287,11 @@ aborting drops pending chunks and joins encoders even if lease cleanup fails.
 The byte budget applies to an active transfer ring; blocking and fallback
 copies retain only the encoder queue's chunk-count bound.
 
+The encoder borrows packed RGB frame storage with a positive row stride and
+pixel/channel strides `(3, 1)`. Other layouts use the copying constructor.
+The chunk's consumption callback retains the existing lease lifetime, including
+delayed encoding and cancellation; RGB-to-YUV conversion remains unchanged.
+
 MiniMax-H3 optionally places that close phase inside the video decoder's
 component-residency scope and the final join outside it. Decoder weights are
 not used once the last chunk has been published, while pending host frames

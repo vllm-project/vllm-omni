@@ -149,6 +149,11 @@ booleans to `false`. Audio-first muxing, crop, continuation trimming, frame
 counts and output-rank ownership keep their existing contracts. These options
 do not select FFmpeg or segmented encoding backends.
 
+The shared encoder borrows packed RGB buffers when their row stride is positive
+and their pixel/channel strides are `(3, 1)`; other layouts keep the copying
+constructor. The chunk remains owned until the encoder's consumption callback.
+RGB-to-YUV conversion and codec settings are unchanged.
+
 The recorded-frame consumer benchmark runs without loading a VAE:
 
 ```bash
