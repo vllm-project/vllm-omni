@@ -41,7 +41,7 @@ if HAS_TRITON:
         if swap_halves:
             half = expert_elems // 2
             source = tl.where(offset < half, offset + half, offset - half)
-        value = tl.load(weight + expert * expert_elems + source, offset < expert_elems, other=0).to(tl.float32)
+        value = tl.load(weight + expert * expert_elems + source, offset < expert_elems, other=0.0).to(tl.float32)
         factor = tl.load(scale + expert * scale_stride)
         # Match PyTorch BF16 rounding (same as linear materialize).
         result = (value * factor).to(tl.bfloat16, fp_downcast_rounding="rtne")
