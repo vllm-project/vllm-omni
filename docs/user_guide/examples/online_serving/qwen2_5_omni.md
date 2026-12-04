@@ -80,6 +80,8 @@ You can control output modalities to specify which types of output the model sho
 | `["text", "audio"]` | Text + Audio |
 | Not specified | Text + Audio (default) |
 
+If a `stop` string matches, the request skips speech: text, when requested, ends before the stop string, and audio, when requested, is empty (with `["audio"]` the response has no text). The match usually ends the Thinker request before its hidden states reach the Talker.
+
 ### Using curl
 
 #### Text only
