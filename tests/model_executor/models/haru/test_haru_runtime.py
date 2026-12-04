@@ -205,8 +205,9 @@ def test_mrv2_sampling_emits_audio_and_preserves_conversations(tiny_haru: _TinyH
             uses_mrope=False,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=2 * PROMPT_LEN),
-        cache_config=SimpleNamespace(mamba_cache_mode="none", use_kda_recoverssm=False),
+        cache_config=SimpleNamespace(mamba_cache_mode="none", use_kda_recoverssm=False, enable_prefix_caching=False),
         use_flashinfer_replayssm=False,
+        use_replayssm_trackers=False,
     )
     state = init_omni_model_state(config, tiny_haru, None, torch.device("cpu"))
     runner = SimpleNamespace(model_state=state, batch_sharder=None, masked_token_ids=None)
