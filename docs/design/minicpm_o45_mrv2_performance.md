@@ -683,3 +683,21 @@ The rebased whole-PR comparison and its measured revisions are recorded in
 Those results include code and deployment changes; they do not attribute gains
 to each component. Formal quality non-inferiority and independent-engine
 acceptance remain unestablished.
+
+## Explicit Code2Wav concurrency profiles
+
+Use `--deploy-config` to select one of these files under `vllm_omni/deploy/`.
+The standard duplex deployment uses four Whole-Euler workspace rows. Larger
+workspaces reserve more device memory and may increase first-audio latency.
+
+| Profile | Engine and device | Stage capacities | Whole-Euler rows | Talker KV |
+| --- | --- | ---: | ---: | ---: |
+| `minicpmo_4_5_duplex_cuda_c32.yaml` | Duplex, CUDA | 32 | 32 | 8 GiB |
+| `minicpmo_4_5_duplex_npu_c16.yaml` | Duplex, Ascend | 16 | 16 | 4 GiB |
+| `minicpmo_4_5_turn_mrv2_c64.yaml` | Turn, CUDA | 64 | 16 | 16 GiB |
+
+An earlier single-GPU C32 measurement reached 13.102 requests/s with four
+workspace rows and 12.048 with 32 rows at matched admission. Peak memory
+increased from 103.71 to 112.67 GiB. These historical measurements apply to
+that workload. The current C64 profile needs a capacity and quality check
+with its 16 GiB Talker reservation on the intended hardware.
