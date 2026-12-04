@@ -1528,13 +1528,19 @@ async def omni_init_app_state(
         else None
     )
 
-    state.openai_streaming_speech = (
-        OmniStreamingSpeechHandler(
-            speech_service=state.openai_serving_speech,
-        )
-        if state.openai_serving_speech is not None
-        else None
-    )
+    if state.openai_serving_speech is not None:
+        idle_timeout = getattr(engine_client, "tts_streaming_idle_timeout", None)
+        if idle_timeout is not None:
+            state.openai_streaming_speech = OmniStreamingSpeechHandler(
+                speech_service=state.openai_serving_speech, idle_timeout=idle_timeout
+            )
+        else:
+            state.openai_streaming_speech = OmniStreamingSpeechHandler(
+                speech_service=state.openai_serving_speech,
+            )
+    else:
+        state.openai_streaming_speech = None
+
     state.openai_streaming_video = (
         create_streaming_video_handler(
             chat_service=state.openai_serving_chat,

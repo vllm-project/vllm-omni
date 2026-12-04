@@ -207,7 +207,7 @@ class TestSpeechBatchE2E:
     @pytest.mark.tts
     @hardware_test(res={"cuda": "L4"}, num_cards=1)
     @pytest.mark.parametrize("omni_server", default_server_params, indirect=True)
-    def test_batch_whisper_transcription(self, omni_server) -> None:
+    def test_batch_whisper_transcription(self, omni_server, run_level) -> None:
         """Whisper transcription of batch output matches input text."""
         input_text = "Good morning, welcome to the speech synthesis test."
         items = [{"input": input_text}]

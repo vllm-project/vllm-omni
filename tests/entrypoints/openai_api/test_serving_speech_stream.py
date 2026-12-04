@@ -4,6 +4,7 @@
 import asyncio
 import base64
 import json
+import logging
 import math
 import threading
 import time
@@ -17,6 +18,7 @@ from pydantic import ValidationError
 from pytest_mock import MockerFixture
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
+from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 
 from vllm_omni.entrypoints.openai import serving_speech_stream as streaming_speech_module
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest, StreamingSpeechSessionConfig
@@ -56,6 +58,7 @@ def _build_test_app(
     idle_timeout=30.0,
     config_timeout=10.0,
     commitment_supported=False,
+    request_logger: RequestLogger | None = None,
     mocker: MockerFixture | None = None,
 ):
     if speech_service is None:
@@ -91,6 +94,8 @@ def _build_test_app(
         adapter = mocker.MagicMock(spec=TTSModelAdapter)
         adapter.text_commitment = Qwen3TTSAdapter.text_commitment
         speech_service._get_tts_adapter.return_value = adapter
+
+    speech_service.request_logger = request_logger
 
     handler = OmniStreamingSpeechHandler(
         speech_service=speech_service,
@@ -1130,6 +1135,7 @@ class TestStreamingSpeechWebSocket:
                     ws.receive_json()
 
     def test_idle_timeout_closes_reused_connection(self, mocker: MockerFixture):
+        idle_timeout = 0.05
         app, _ = _build_test_app(idle_timeout=0.05, mocker=mocker)
 
         with TestClient(app) as client:
@@ -1147,7 +1153,31 @@ class TestStreamingSpeechWebSocket:
                 # gets timed out after the flush.
                 assert ws.receive_json() == {
                     "type": "error",
-                    "message": "Idle timeout: no message received",
+                    "message": f"Idle timeout: no message received for the last {idle_timeout} seconds",
+                }
+
+    def test_idle_timeout_default(self, mocker):
+        mock_speech_service = mocker.MagicMock(spec=OmniOpenAIServingSpeech)
+        handler = OmniStreamingSpeechHandler(speech_service=mock_speech_service)
+
+        # Default value is 30.0 seconds (from _DEFAULT_IDLE_TIMEOUT)
+        assert handler._idle_timeout == 30.0
+
+    @pytest.mark.parametrize("idle_timeout", (0.05, 1, 10))
+    def test_idle_timeout_override(self, mocker: MockerFixture, idle_timeout):
+        """Assert that the idle_timeout for the streaming handler is overwritten and the timeout matches the value supplied"""
+        app, speech_service = _build_test_app(idle_timeout=idle_timeout, mocker=mocker)
+        print(speech_service)
+
+        with TestClient(app) as client:
+            with client.websocket_connect("/v1/audio/speech/stream") as ws:
+                ws.send_json({"type": "session.config", "voice": "Vivian"})
+
+                time.sleep(idle_timeout + 1)
+
+                assert ws.receive_json() == {
+                    "type": "error",
+                    "message": f"Idle timeout: no message received for the last {idle_timeout} seconds",
                 }
 
     def test_commitment_active_generation_pauses_idle_timeout(self, mocker: MockerFixture):
@@ -1159,8 +1189,9 @@ class TestStreamingSpeechWebSocket:
             await asyncio.to_thread(release_generation.wait)
             return b"RIFF", "audio/wav"
 
+        idle_timeout = 0.02
         app, speech_service = _build_test_app(
-            idle_timeout=0.02,
+            idle_timeout=idle_timeout,
             commitment_supported=True,
             mocker=mocker,
         )
@@ -1212,14 +1243,15 @@ class TestStreamingSpeechWebSocket:
                 # is genuinely idle and the receive timeout starts again.
                 assert ws.receive_json() == {
                     "type": "error",
-                    "message": "Idle timeout: no message received",
+                    "message": f"Idle timeout: no message received for the last {idle_timeout} seconds",
                 }
 
         speech_service.engine_client.abort.assert_not_awaited()
 
     def test_commitment_unresolved_suffix_still_times_out(self, mocker: MockerFixture):
+        idle_timeout = 0.02
         app, speech_service = _build_test_app(
-            idle_timeout=0.02,
+            idle_timeout=idle_timeout,
             commitment_supported=True,
             mocker=mocker,
         )
@@ -1238,7 +1270,7 @@ class TestStreamingSpeechWebSocket:
                 ws.send_json({"type": "input.text", "text": "unresolved"})
                 assert ws.receive_json() == {
                     "type": "error",
-                    "message": "Idle timeout: no message received",
+                    "message": f"Idle timeout: no message received for the last {idle_timeout} seconds",
                 }
 
         speech_service._generate_audio_bytes.assert_not_awaited()
@@ -1977,7 +2009,7 @@ class TestStreamingSpeechWebSocket:
         [
             (0.2, {"type": "session.pong"}, True),
             (0.75, {"type": "session.pong"}, True),
-            (1.5, {"type": "error", "message": "Idle timeout: no message received"}, False),
+            (1.5, {"type": "error", "message": "Idle timeout: no message received for the last 1.0 seconds"}, False),
         ],
     )
     def test_session_ping_extends_idle_timeout(self, mocker: MockerFixture, delay, expected_response, extends_timeout):
@@ -2050,6 +2082,93 @@ class TestStreamingSpeechWebSocket:
                 assert session_done == {"type": "session.done", "utterance_index": 0, "total_sentences": 1}
 
         assert speech_service._generate_audio_bytes.await_count == 1
+
+
+class TestSessionConfigLogging:
+    def test_info_logging_without_request_logger_shows_safe_fields_only(self, mocker: MockerFixture, caplog):
+        app, speech_service = _build_test_app(mocker=mocker)
+
+        with caplog.at_level("INFO", logger="vllm_omni.entrypoints.openai.serving_speech_stream"):
+            with TestClient(app) as client:
+                with client.websocket_connect("/v1/audio/speech/stream") as ws:
+                    ws.send_json(
+                        {
+                            "type": "session.config",
+                            "voice": "vivian",
+                            "instructions": "Be happy and energetic",
+                            "speed": 1.0,
+                            "watermarking": True,
+                        }
+                    )
+                    ws.send_json({"type": "session.close"})
+
+        assert "Streaming speech session configured:" in caplog.text
+        # Assert safe fields present in the logs
+        assert "model" in caplog.text
+        assert "speed" in caplog.text
+        # Assert sensitive fields are not in the logs
+        assert "voice" not in caplog.text
+        assert "instructions" not in caplog.text
+        assert "watermarking" not in caplog.text
+
+    def test_debug_logging_with_request_logger_shows_all_fields_with_truncation(
+        self, mocker: MockerFixture, monkeypatch, caplog
+    ):
+        monkeypatch.setenv("VLLM_LOGGING_LEVEL", "DEBUG")
+        logging.getLogger("vllm_omni.entrypoints.openai.serving_speech_stream").setLevel(logging.DEBUG)
+        logging.getLogger("vllm").setLevel(logging.DEBUG)
+        app, _ = _build_test_app(mocker=mocker, request_logger=RequestLogger(max_log_len=1000))
+
+        long_instructions = "A" * 150  # Over 100 chars to trigger truncation
+        long_ref_text = "B" * 150
+
+        with caplog.at_level(logging.DEBUG, logger="vllm_omni.entrypoints.openai.serving_speech_stream"):
+            with TestClient(app) as client:
+                with client.websocket_connect("/v1/audio/speech/stream") as ws:
+                    ws.send_json(
+                        {
+                            "type": "session.config",
+                            "voice": "vivian",
+                            "instructions": long_instructions,
+                            "ref_text": long_ref_text,
+                            "speaker_embedding": [0.1, 0.2, 0.3],
+                            "speed": 1.0,
+                        }
+                    )
+                    ws.send_json({"type": "session.close"})
+
+        assert "voice" in caplog.text
+        assert "sample_rate" in caplog.text
+        assert "speed" in caplog.text
+        assert "speaker_embedding" in caplog.text
+        # Long text fields should be truncated to 100 chars
+        assert "A" * 100 + "..." in caplog.text  # instructions truncated
+        assert "B" * 100 + "..." in caplog.text  # ref_text truncated
+
+    @pytest.mark.parametrize(("max_log_len"), [0, 50])
+    def test_debug_logging_respects_max_log_len(self, mocker: MockerFixture, monkeypatch, caplog, max_log_len):
+        monkeypatch.setenv("VLLM_LOGGING_LEVEL", "DEBUG")
+        logging.getLogger("vllm_omni.entrypoints.openai.serving_speech_stream").setLevel(logging.DEBUG)
+        logging.getLogger("vllm").setLevel(logging.DEBUG)
+        app, _ = _build_test_app(mocker=mocker, request_logger=RequestLogger(max_log_len=max_log_len))
+
+        base_message = "Streaming speech session configured: "
+
+        with caplog.at_level(logging.DEBUG, logger="vllm_omni.entrypoints.openai.serving_speech_stream"):
+            with TestClient(app) as client:
+                with client.websocket_connect("/v1/audio/speech/stream") as ws:
+                    ws.send_json(
+                        {
+                            "type": "session.config",
+                            "voice": "vivian",
+                            "speed": 1.0,
+                            "watermarking": True,
+                        }
+                    )
+
+                    message = caplog.record_tuples[0][2]
+                    assert message.startswith(base_message)
+                    assert len(message) == max(max_log_len, len(base_message))
 
 
 class TestWebSocketSentenceSplitting:
