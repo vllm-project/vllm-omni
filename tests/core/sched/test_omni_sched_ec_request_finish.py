@@ -54,6 +54,8 @@ def _make_free_request_sched(*, ec_connector) -> tuple[OmniARScheduler, MagicMoc
     sched.finished_req_ids_dict = None
     sched._should_transfer_kv_for_request = lambda req_id: False
     sched._free_blocks = MagicMock()
+    # Scheduler.__init__ starts this empty; a connector-delayed free adds to it.
+    sched._kv_transfer_req_ids = set()
     sched._free_input_coordinator_request = MagicMock()
     sched.chunk_transfer_adapter = None
     return sched, order
@@ -92,6 +94,8 @@ def test_free_request_honors_ec_delayed_free() -> None:
 
     assert ec_params == EC_PARAMS
     sched._free_blocks.assert_not_called()
+    # Held blocks keep the request among the transfers workers poll for.
+    assert sched._kv_transfer_req_ids == {"req-ec-delay"}
 
 
 def test_free_request_without_ec_connector_returns_none() -> None:

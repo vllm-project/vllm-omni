@@ -34,10 +34,10 @@ from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.engine import EngineCoreRequestType, FinishReason
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.structured_output import StructuredOutputManager
-from vllm_omni.v1_compat.kv_cache_spec_registry import register_all_kvcache_specs
-from vllm_omni.v1_compat.kv_specs import FullAttentionSpec, KVCacheGroupSpec
+from vllm_omni.v1_compat.kv_specs import FullAttentionSpec
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler, OmniARScheduler
 from vllm_omni.core.sched.output import OmniNewRequestData
 from vllm_omni.engine.serialization import deserialize_additional_information, serialize_additional_information
@@ -110,6 +110,9 @@ def _make_scheduler(*, stage_id: int = 0, session_mode: str = "turn") -> OmniARS
     sched._free_request_blocks = MagicMock()
     sched.encoder_cache_manager = MagicMock()
     sched._inflight_prefills = set()
+    # Upstream _free_blocks discards the freed id from this set; it starts
+    # empty and stays so without a KV connector.
+    sched._kv_transfer_req_ids = set()
     sched._outputs_awaiting_stage_payload = {}
     return sched
 
@@ -2162,14 +2165,20 @@ def route_scheduler_factory(tmp_path, monkeypatch):
         config.model_config.engine_output_type = "audio"
         config.model_config.model_arch = "Qwen3TTSTalkerForConditionalGeneration"
         config.model_config.hf_config.talker_config = SimpleNamespace(text_vocab_size=256)
-        register_all_kvcache_specs(config)
+        # The native Scheduler reads the release group shape (manager config,
+        # prefix_replay_tokens), so the group carries its manager explicitly.
+        layer = FullAttentionManager.layer_config(
+            FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=16, dtype=torch.float32)
+        )
         cache = KVCacheConfig(
             num_blocks=num_blocks,
             kv_cache_tensors=[],
             kv_cache_groups=[
-                KVCacheGroupSpec(
-                    ["layer"],
-                    FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=16, dtype=torch.float32),
+                KVCacheGroup(
+                    dict.fromkeys(["layer"], layer.spec),
+                    layer.manager_config,
+                    layer.spec.block_size,
+                    layer.spec.dcp_sharded,
                 )
             ],
         )

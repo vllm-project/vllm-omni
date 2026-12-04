@@ -8,6 +8,7 @@ import math
 import time
 from collections import Counter
 from collections.abc import Mapping
+from copy import copy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -18,7 +19,7 @@ from vllm.distributed.kv_transfer.kv_transfer_state import ensure_kv_transfer_in
 from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput
 
 from vllm_omni.diffusion.diffusion_kv.layout import adopt_kv_cache_layout
 
@@ -68,6 +69,35 @@ def native_prefetch_enabled(od_config: OmniDiffusionConfig) -> bool:
     return True
 
 
+def _post_forward(active_connector: ActiveKVConnector, finished_req_ids: set[str]) -> KVConnectorOutput:
+    """Run ``post_forward`` and collect the transfer results it produced.
+
+    With ``supports_transfer_polling`` connectors, vLLM 0.35 holds completions
+    inside ``ActiveKVConnector`` and returns a virtually empty output; the
+    step's ``ModelRunnerOutput`` takes them later. Omni's synchronous callers
+    have no such output, so take the held results here through the public
+    ``transfer_results_taker()`` API.
+    """
+    output = active_connector.post_forward(finished_req_ids)
+    if output is None:  # disabled connector
+        output = KVConnectorOutput()
+    make_taker = getattr(active_connector, "transfer_results_taker", None)
+    take = make_taker() if callable(make_taker) else None
+    if take is None:  # not polling, or a pre-0.35 connector
+        return output
+    # Never hand the shared empty singleton to the taker: it writes to it.
+    holder = copy(EMPTY_MODEL_RUNNER_OUTPUT)
+    holder.kv_connector_output = output
+    take(holder)
+    return output if holder.kv_connector_output is None else holder.kv_connector_output
+
+
+def _failed_receives(output: KVConnectorOutput) -> set[str]:
+    # Absent on connector outputs older than vLLM 0.35 and on loose fakes.
+    failed = getattr(output, "failed_recving", None)
+    return set(failed) if isinstance(failed, (set, frozenset, list, tuple)) else set()
+
+
 @dataclass
 class KVReceiveProgress:
     """Rank-local state survives consumption of Mooncake completion events."""
@@ -96,7 +126,11 @@ class KVReceiveProgress:
         while True:
             # post_forward also consumes get_finished(); always retain its
             # events, including completions for a request not required yet.
-            result = active_connector.post_forward(output.kv_finished_request_ids)
+            result = _post_forward(active_connector, output.kv_finished_request_ids)
+            # A failed receive is also reported as finished; never credit it.
+            failed = self.submitted & _failed_receives(result)
+            if failed:
+                raise RuntimeError(f"Diffusion KV connector failed to receive remote pages for {sorted(failed)}")
             # Cancelling a request before admission can send a zero-page
             # notification to release its producer. Its late acknowledgement
             # has no receive reservation and must not become a leaked record.
@@ -418,7 +452,9 @@ def wait_for_kv_load(
     pending = set(scheduler_output.kv_transfer_request_ids)
     finished_ids = scheduler_output.kv_finished_request_ids
     if not pending:
-        output = active_connector.post_forward(finished_ids)
+        output = _post_forward(active_connector, finished_ids)
+        if failed := _failed_receives(output):
+            raise RuntimeError(f"Diffusion KV connector failed to receive remote pages for {sorted(failed)}")
         if output.invalid_block_ids:
             raise RuntimeError("Diffusion KV connector reported invalid remote pages")
         return output
@@ -440,7 +476,11 @@ def wait_for_kv_load(
             # completion; Scheduler quarantines the remaining destination pages.
             break
         time.sleep(0.001)
-    output = active_connector.post_forward(finished_ids)
+    output = _post_forward(active_connector, finished_ids)
+    # get_finished() above reports a failed receive as finished; the failure
+    # itself only arrives with the transfer results collected here.
+    if failed := _failed_receives(output):
+        raise RuntimeError(f"Diffusion KV connector failed to receive remote pages for {sorted(failed)}")
     output.finished_sending = sent | (output.finished_sending or set())
     output.finished_recving = received | (output.finished_recving or set())
     if output.invalid_block_ids:

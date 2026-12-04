@@ -600,3 +600,77 @@ def test_real_active_connector_starts_required_load_before_polling(prefetch, mon
     assert result.finished_sending == set()
     connector.get_transfer_results.assert_called_once_with(set())
     connector.start_load_kv.assert_called_once_with(context)
+
+
+def test_polling_active_connector_held_completions_are_drained(monkeypatch):
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
+    from vllm.v1.worker.gpu import kv_connector as native_kv_connector
+
+    from vllm_omni.diffusion.diffusion_kv.kv_connector import wait_for_kv_load
+
+    connector = Mock(spec=KVConnectorBase_V1)
+    connector.supports_transfer_polling = True
+    connector.get_block_ids_with_load_errors.return_value = set()
+    connector.build_connector_worker_meta.return_value = None
+    connector.get_kv_connector_stats.return_value = None
+    connector.get_kv_connector_kv_cache_events.return_value = None
+    monkeypatch.setattr(native_kv_connector, "get_kv_transfer_group", lambda: connector)
+    monkeypatch.setattr(native_kv_connector, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(native_kv_connector, "get_forward_context", lambda: object())
+    vllm_config = SimpleNamespace(
+        kv_transfer_config=None,
+        model_config=None,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+    )
+    active = native_kv_connector.ActiveKVConnector(vllm_config, {})
+    assert active._polls
+
+    # Results in arrival order; the taker may add polls of its own, so any
+    # extra call simply finds nothing.
+    arrivals: list[dict[str, set[str]]] = []
+
+    def transfer_results(_):
+        event = arrivals.pop(0) if arrivals else {}
+        return SimpleNamespace(
+            finished_sending=event.get("sent", set()),
+            finished_recving=event.get("received", set()),
+            failed_recving=event.get("failed", set()),
+        )
+
+    connector.get_transfer_results.side_effect = transfer_results
+
+    # post_forward alone holds the completion back: this is the rc0 drift.
+    arrivals.append({"received": {"held"}})
+    active.pre_forward(_output(metadata=object()))
+    assert not active.post_forward(set()).finished_recving
+    assert active._held_results
+
+    progress = KVReceiveProgress()
+    arrivals.extend([{}, {"received": {"A0"}}])
+    result = progress.prepare(active, _output(submit=["A0"], required=["A0"], metadata=object()), 5)
+    assert result.finished_recving == {"A0"}
+    assert not active._held_results
+
+    # A failed receive is reported as finished too, but must not be credited.
+    arrivals.append({"received": {"B0"}, "failed": {"B0"}})
+    with pytest.raises(RuntimeError, match="failed to receive.*B0"):
+        progress.prepare(active, _output(submit=["B0"], required=["B0"], metadata=object()), 5)
+    assert "B0" not in progress.received
+    assert not active._held_results
+
+    # The non-prefetch caller drains the same held results.
+    connector.get_finished.return_value = (set(), {"C0"})
+    arrivals.append({"sent": {"S0"}})
+    output = _output(submit=["C0"], metadata=object())
+    output.kv_required_request_ids = None
+    result = wait_for_kv_load(active, output, 5)
+    assert result.finished_recving == {"C0"}
+    assert result.finished_sending == {"S0"}
+    assert not active._held_results
+
+    connector.get_finished.return_value = (set(), {"D0"})
+    arrivals.append({"failed": {"D0"}})
+    output = _output(submit=["D0"], metadata=object())
+    output.kv_required_request_ids = None
+    with pytest.raises(RuntimeError, match="failed to receive.*D0"):
+        wait_for_kv_load(active, output, 5)

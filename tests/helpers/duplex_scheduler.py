@@ -100,7 +100,7 @@ def make_engine_duplex_scheduler(
         kv_cache_config=kv_cache_config,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=DUPLEX_BLOCK_SIZE,
-        log_stats=False,
+        collect_stats=False,
     )
 
 

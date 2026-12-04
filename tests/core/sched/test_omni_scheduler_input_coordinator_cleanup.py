@@ -198,6 +198,8 @@ def test_native_oversized_chunk_uses_real_finish_cleanup_and_emits_one_error(
     scheduler._kv_fetch_stages = None
     # Scheduler.__init__ creates this map; finish pops it. Empty is the real default.
     scheduler._pending_encoder_input_ids = {}
+    # Likewise this set: upstream _free_blocks discards the freed id from it.
+    scheduler._kv_transfer_req_ids = set()
     scheduler.perf_metrics = None
     scheduler._last_stats_time = time.monotonic()
 
