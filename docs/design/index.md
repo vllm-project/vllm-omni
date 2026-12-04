@@ -32,6 +32,7 @@ implementation contract; it is not, by itself, a general support claim.
 - [Hunyuan AR VAE Request RNG](feature/mm_request_rng.md)
 - [Realtime AR-Diffusion Sessions](feature/realtime_ar_diffusion.md)
 - [Automatic Idle Sleep](feature/consumer_idle_sleep.md)
+- [Duplex Action Capture](feature/duplex_action_capture.md)
 
 ### Communication
 
