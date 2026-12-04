@@ -290,13 +290,29 @@ class VibeVoiceForConditionalGeneration(nn.Module, SupportsMultiModal):
         self, input_ids: torch.Tensor, input_embeds: torch.Tensor, **info: Any
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
         embeds = self.inference.add_row(
-            info["request_id"],
-            num_computed=info["_omni_num_computed_tokens"],
+            self._req_id_of(info),
+            num_computed=info.get("_omni_num_computed_tokens", 0),
             num_scheduled=input_ids.shape[0],
-            prompt_len=info["_omni_prompt_len"],
+            prompt_len=info.get("_omni_prompt_len", input_ids.shape[0]),
             input_embeds=input_embeds,
         )
         return input_ids, embeds, {}
+
+    # -------------------- Model Runner V2 hooks --------------------
+
+    def create_omni_model_state(self, vllm_config, encoder_cache, device):
+        from .model_state import VibeVoiceModelState
+
+        return VibeVoiceModelState(vllm_config, self, encoder_cache, device)
+
+    @staticmethod
+    def _req_id_of(info: dict[str, Any]) -> str:
+        # MRv2's intermediate buffer keys the per-request id as ``req_id``;
+        # the V1 path used ``request_id``.
+        req_id = info.get("request_id", info.get("req_id"))
+        if not isinstance(req_id, str):
+            raise RuntimeError(f"VibeVoice preprocess info has no request id: {sorted(info)}")
+        return req_id
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         if self.inference.has_rows:
@@ -337,8 +353,6 @@ def _check_supported_config(vllm_config: VllmConfig) -> None:
     parallel = vllm_config.parallel_config
     unsupported = {
         "enforce_eager=False": not vllm_config.model_config.enforce_eager,
-        # The step loop relies on V1 runner sampling hooks; the negative pool is BF16.
-        "model runner V2": vllm_config.use_v2_model_runner,
         "a quantized KV cache": vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16"),
         "async_scheduling": vllm_config.scheduler_config.async_scheduling,
         "enable_prefix_caching": vllm_config.cache_config.enable_prefix_caching,
