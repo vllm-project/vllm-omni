@@ -3808,6 +3808,7 @@ def test_native_034_defaults_and_explicit_v1_rejection():
     with pytest.raises(ValueError, match="Model Runner V1 is not supported"):
         OmniEngineArgs(model="unused", use_v2_model_runner=False)
 
+
 @pytest.mark.parametrize("field,value", [("jit_monitor_verbose", True), ("jit_monitor_mode", "error")])
 @pytest.mark.parametrize("source", ["global", "stage", "deploy"])
 def test_jit_monitor_config_is_owned_and_forwarded(field, value, source, tmp_path):
