@@ -27,6 +27,7 @@ from vllm_omni.diffusion.models.cosmos3.mixed_precision import (
     Cosmos3MixedPrecisionConfig,
     Cosmos3MixedPrecisionRuntime,
 )
+from vllm_omni.diffusion.models.cosmos3.mixed_precision import moe
 from vllm_omni.diffusion.models.cosmos3.mixed_precision.moe import dequantize_fp8_experts
 from vllm_omni.diffusion.models.cosmos3.mixed_precision.runtime import (
     Cosmos3MixedPrecisionLinearMethod,
@@ -48,14 +49,20 @@ HUNYUAN_FP8 = os.environ.get("HUNYUAN_IMAGE3_FP8_MODEL", "feizhai123/hunyuan-ima
 @hardware_test(res={"cuda": ["H100", "B200"]})
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="Requires CUDA")
 @pytest.mark.parametrize("backend", [Fp8MoeBackend.TRITON, Fp8MoeBackend.FLASHINFER_CUTLASS])
-def test_fused_expert_dequantization(backend: Fp8MoeBackend) -> None:
+def test_fused_expert_dequantization(monkeypatch, backend: Fp8MoeBackend) -> None:
+    kernel, grids = moe._dequant_experts_kernel, []
+
+    class KernelSpy:
+        def __getitem__(self, grid):
+            grids.append(grid)
+            return kernel[grid]
+
+    monkeypatch.setattr(moe, "_dequant_experts_kernel", KernelSpy())
     device = torch.device("cuda:0")
     generator = torch.Generator(device).manual_seed(0)
     layer = torch.nn.Module()
-    # Non-contiguous slice exercises non-unit scale_stride in the kernel.
     layer.w13_weight_scale = torch.tensor([0.013, 0, 0.071, 0, 0.33, 0, 1.1, 0], device=device)[::2]
     layer.w2_weight_scale = layer.w13_weight_scale.flip(0)
-    # Re-run with fresh weights to confirm outputs are not cached across calls.
     for _ in range(2):
         layer.w13_weight = torch.randn(4, 130, 129, generator=generator, device=device).to(torch.float8_e4m3fn)
         layer.w2_weight = torch.randn(4, 129, 65, generator=generator, device=device).to(torch.float8_e4m3fn)
@@ -72,6 +79,7 @@ def test_fused_expert_dequantization(backend: Fp8MoeBackend) -> None:
 
         for result, reference in zip(actual, expected, strict=True):
             torch.testing.assert_close(result, reference, rtol=0, atol=0)
+    assert len(grids) == 4
 
 
 @pytest.fixture
