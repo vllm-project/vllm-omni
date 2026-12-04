@@ -490,8 +490,12 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             )
         self.model = self.remote.model
         tile_batch_size = configure_video_decode_tiles(self.model, decode_tiling)
-        if not self.encode_only:
-            install_cross_chunk_tiling(self, tile_batch_size=tile_batch_size)
+        if not self.encode_only and decoder_path is None and lightvae_decoder_path is None:
+            install_cross_chunk_tiling(
+                self,
+                tile_batch_size=tile_batch_size,
+                cross_chunk=decode_tiling.get("cross_chunk") if decode_tiling else None,
+            )
         self._stager = None
         self._encoder_stager = None
         self._decoder_stager = None

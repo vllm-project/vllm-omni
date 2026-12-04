@@ -85,7 +85,7 @@ def test_native_keywords_share_one_denormalization(monkeypatch, entry, tokens):
     if entry == "decode_latent":
         actual = adapter.decode_latent(latent=value)
     else:
-        outputs = []
+        outputs: list[torch.Tensor] = []
         adapter.decode_with_chunks(z=value, on_chunk=outputs.append)
         actual = outputs[0]
     assert torch.equal(actual.view(torch.uint8), reference.view(torch.uint8))

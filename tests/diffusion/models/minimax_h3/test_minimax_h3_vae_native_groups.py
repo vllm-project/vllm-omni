@@ -153,12 +153,6 @@ def test_plan_preserves_every_native_group_and_member_order(tiles, chunks, limit
     assert sorted(actual) == sorted(expected)
     assert sorted(item for group in actual for item in group) == list(range(chunks * tiles))
     assert all(sum(map(len, rank)) <= limit for wave in pool.wave_plans for rank in wave)
-    for batch in (1, 2, 3, 4):
-        assert all(
-            sum(len(group) * batch for group in rank) == sum(map(len, rank)) * batch
-            for wave in pool.wave_plans
-            for rank in wave
-        )
 
 
 @pytest.mark.parametrize("batch", [1, 2, 3, 4])
@@ -387,7 +381,9 @@ def test_native_fallback_does_not_denormalize(monkeypatch, fallback):
     if fallback == "unsupported":
         adapter.model.isolated_first_frame = True
     calls = []
-    adapter._denormalize_latent = lambda latent: calls.append(1) or latent
+    adapter._denormalize_latent = (  # type: ignore[method-assign]
+        lambda latent: calls.append(1) or latent  # type: ignore[func-returns-value]
+    )
     value = torch.arange(30, dtype=torch.float32).reshape(1, 1, 10, 3, 1)
     reference = adapter.decode_latent(value)
     assert calls == [1]
@@ -411,7 +407,7 @@ def test_padding_precedes_denormalization_bitwise():
     adapter.model.token_overlap = 2
     scale = torch.tensor([3.0, 7.0]).view(1, 2, 1, 1, 1)
     shift = torch.tensor([0.1, -0.3]).view(1, 2, 1, 1, 1)
-    adapter._denormalize_latent = lambda latent: latent * scale + shift
+    adapter._denormalize_latent = lambda latent: latent * scale + shift  # type: ignore[method-assign]
     value = torch.randn(1, 2, 18, 3, 1)
     denormalized = adapter._denormalize_latent(value)
     with module._cross_chunk_tiling(adapter, denormalized, all_outputs=True):

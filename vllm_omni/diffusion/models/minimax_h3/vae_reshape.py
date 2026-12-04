@@ -37,6 +37,10 @@ def configure_video_decode_tiles(model: torch.nn.Module, config: Mapping[str, ob
 
     values: dict[str, int] = {}
     for key, value in config.items():
+        if key == "cross_chunk":
+            if type(value) is not bool:
+                raise ValueError("video_vae_decode.cross_chunk must be a boolean")
+            continue
         if key not in ("tile_batch_size", "tile_size", "tile_min_overlap"):
             raise ValueError(f"Unknown video_vae_decode option: {key}")
         if type(value) is not int or value <= 0:
@@ -576,17 +580,32 @@ def _cross_chunk_tiling(adapter, latent, *, all_outputs):
     if reason:
         model._h3_vae_reshape_last_stats = {"active": False, "reason": reason}
         logger.info("H3_VAE_RESHAPE inactive: %s", reason)
+        del latent
         yield
         return
     pool_class = _BalancedNativeStackTilePool if stack_tiling else _TilePool
     pool = pool_class(adapter, latent, all_outputs=all_outputs)
     pool.stats.update(original_latent_tokens=original_tokens, native_pad_tokens=pad_tokens)
+    if not stack_tiling and pool.batch == 1:
+        size = int(adapter._native_parallel_state()["sp_size"]) if model.parallel_tiling else 1
+        waves = (pool.total + size - 1) // size
+        native_load = ((pool.tiles + size - 1) // size) * pool.chunks
+        if waves >= pool.chunks and waves >= native_load:
+            pool.stats.update(
+                active=False, status="native-unstacked-no-gain", reason="K1 has no wave or tile-load gain"
+            )
+            model._h3_vae_reshape_last_stats = pool.stats
+            del pool, latent
+            yield
+            return
+    del latent
     previous = model.__dict__.get("tiled_decode", _MISSING)
     frame_plan = getattr(model, "_decode_temporal_output_frame_plan", None)
     previous_frame_plan = model.__dict__.get("_decode_temporal_output_frame_plan", _MISSING)
 
     def capture_native_latent(prepared, *args, **kwargs):
         """Share the exact padded latent consumed by the native temporal loop."""
+        pool.raw = prepared
         pool.latent = prepared
         return frame_plan(prepared, *args, **kwargs)
 
@@ -594,7 +613,9 @@ def _cross_chunk_tiling(adapter, latent, *, all_outputs):
         model._decode_temporal_output_frame_plan = capture_native_latent
     model.tiled_decode = pool.decode_chunk
     try:
-        reference = (lambda: pool.reference_groups) if isinstance(pool, _NativeStackTilePool) else int(latent.shape[0])
+        reference = (
+            (lambda: pool.reference_groups) if isinstance(pool, _NativeStackTilePool) else int(pool.raw.shape[0])
+        )
         context = (
             _reference_ffn_projection_outputs
             if isinstance(pool, _NativeStackTilePool)
@@ -655,13 +676,14 @@ def _cross_chunk_tiling(adapter, latent, *, all_outputs):
         logger.info("H3_VAE_RESHAPE %s", json.dumps(pool.stats, sort_keys=True))
 
 
-def install_cross_chunk_tiling(adapter, *, tile_batch_size: int | None = None) -> None:
+def install_cross_chunk_tiling(adapter, *, tile_batch_size: int | None = None, cross_chunk: bool | None = None) -> None:
     """Enable cross-chunk decode with an optional instance-local packing limit.
 
-    An explicit limit takes precedence over legacy batch environment variables.
+    Explicit JSON options take precedence over their legacy environment variables.
     Packing is installed on npu only; other devices keep the checkpoint gather.
     """
-    if os.environ.get("H3_VIDEO_DECODER_CROSS_CHUNK", "0") != "1":
+    enabled = os.environ.get("H3_VIDEO_DECODER_CROSS_CHUNK", "0") == "1" if cross_chunk is None else cross_chunk
+    if not enabled:
         return
     target = getattr(adapter, "_device_target", None)
     if target is None or target.type != "npu":

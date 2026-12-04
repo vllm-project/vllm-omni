@@ -84,8 +84,8 @@ class _FakeAdapter:
     def decode_latent(self, latent):
         return self._native_decode(latent)
 
-    def decode_with_chunks(self, latent, *, on_chunk):
-        result = self._native_decode(latent)
+    def decode_with_chunks(self, z, *, on_chunk):
+        result = self._native_decode(z)
         on_chunk(result)
 
 
@@ -295,7 +295,9 @@ def test_active_packing_denormalizes_once(monkeypatch):
     monkeypatch.setenv("H3_VIDEO_DECODER_TILE_BATCH_SIZE", "4")
     adapter = _FakeAdapter()
     calls = []
-    adapter._denormalize_latent = lambda latent: calls.append(1) or latent
+    adapter._denormalize_latent = (  # type: ignore[method-assign]
+        lambda latent: calls.append(1) or latent  # type: ignore[func-returns-value]
+    )
     latent = torch.arange(1, 65, dtype=torch.float32).reshape(1, 1, 4, 4, 4)
     adapter.decode_latent(latent)
     native_calls = len(calls)
@@ -306,7 +308,7 @@ def test_active_packing_denormalizes_once(monkeypatch):
         if entry == "decode_latent":
             actual = adapter.decode_latent(latent=latent)
         else:
-            output = []
+            output: list[torch.Tensor] = []
             adapter.decode_with_chunks(z=latent, on_chunk=output.append)
             assert len(output) == 1
             actual = output[0]

@@ -27,10 +27,13 @@ parser.add_argument("--model", type=Path, required=True, help="Task partition co
 parser.add_argument("--inputs", type=Path, required=True, help="torch.save((video_latent, audio_latent))")
 parser.add_argument("--output-dir", type=Path, required=True)
 args = parser.parse_args()
+if args.formals < 1 or args.warmups < 0:
+    parser.error("--formals must be at least 1 and --warmups must be nonnegative")
 rank = int(os.environ.get("RANK", "0"))
+local_rank = int(os.environ.get("LOCAL_RANK", "0"))
 world = int(os.environ.get("WORLD_SIZE", "1"))
-torch.npu.set_device(rank)
-device = torch.device("npu", rank)
+torch.npu.set_device(local_rank)
+device = torch.device("npu", local_rank)
 if world > 1:
     dist.init_process_group("hccl", timeout=timedelta(minutes=10))
 root = args.output_dir
@@ -142,6 +145,7 @@ for i in range(args.warmups + args.formals + int(args.precision)):
             else quantize_chunk(decoded, (0.0, 1.0))
         )
         torch.save(rgb.cpu(), root / "video-plain-rgb.pt")
+        del rgb
     del decoded
 video.offload_to_cpu()
 del video, video_input
@@ -206,9 +210,9 @@ if rank == 0:
         {
             "arm": args.arm,
             "video_max_rank_s": times,
-            "video_mean_s": statistics.mean(times) if times else None,
+            "video_mean_s": statistics.mean(times),
             "audio_rank0_s": audio_times,
-            "audio_mean_s": statistics.mean(audio_times) if audio_times else None,
+            "audio_mean_s": statistics.mean(audio_times),
             "full_checkpoint": True,
             "inputs": str(args.inputs),
             "model": str(args.model),

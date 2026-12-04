@@ -450,7 +450,9 @@ decoder grid only. The resolved pair must be aligned to the checkpoint's
 spatial ratio, with `0 < tile_min_overlap < tile_size`. This configuration does
 not change encoder tiling or enable tiling on a checkpoint that disables it.
 
-With `H3_VIDEO_DECODER_CROSS_CHUNK=1`, `tile_batch_size` sets the cross-chunk
+`cross_chunk` enables cross-chunk scheduling and defaults to off. An explicit
+JSON boolean overrides `H3_VIDEO_DECODER_CROSS_CHUNK`; an omitted field retains
+that environment fallback. With scheduling enabled, `tile_batch_size` sets the
 packing limit for each rank. It overrides the legacy batch environment
 settings when present and does not change the original groups used by native
 fallback. Only a uniform grid enters the equal-shape cross-chunk collective;
@@ -464,6 +466,9 @@ another full latent copy. A nonaligned temporal loop that does not expose its
 prepared latent keeps native execution. The file-backed encoder stage clears
 decoder-only geometry settings; the subsequent decoder retains them. With a
 synchronization per wave, scheduling cost sums each wave's maximum rank load.
+An unstacked K1 plan retains native execution when neither wave count nor
+maximum rank tile load improves. LiteVAE and replacement decoders do not
+install this native-only scheduler, including with the environment opt-in.
 
 ## Testing
 

@@ -702,16 +702,19 @@ attention to_out and the final decoder proj_out retain their native groups.
 With native stacking disabled, QKV and FFN w2 also retain the original sample
 batch. A tile limit of four is a tile packing limit, independent of latent
 sample batch. Unsupported modes and plans that reduce neither wave count nor
-maximum rank tile load retain native execution. To enable the scheduler, set
-`H3_VIDEO_DECODER_CROSS_CHUNK=1` before starting the server. Merge the decoder
-settings into the existing `--additional-config` JSON; for example:
+maximum rank tile load retain native execution. Enable it with `cross_chunk`
+in the existing `--additional-config` JSON; for example:
 
 ```bash
---additional-config '{"video_vae_decode":{"tile_batch_size":4,"tile_size":288,"tile_min_overlap":16}}'
+--additional-config '{"video_vae_decode":{"cross_chunk":true,"tile_batch_size":4,"tile_size":288,"tile_min_overlap":16}}'
 ```
 
-`tile_batch_size` is a positive integer and caps the scheduler's packed tiles
-per forward, subject to the native stacking limit. `1` disables packing. When
+`cross_chunk` is a boolean. Explicit `true` or `false` overrides
+`H3_VIDEO_DECODER_CROSS_CHUNK`; omission retains that environment fallback,
+which defaults to off. `tile_batch_size` is a positive integer and caps the
+scheduler's packed tiles per forward, subject to the native stacking limit.
+`1` disables per-forward batching; an unstacked K1 plan retains native execution
+unless it reduces wave count or maximum rank tile load. When the batch limit is
 omitted, the existing batch-size and batching environment controls still apply.
 The two geometry settings are in output pixels and apply to native Video VAE
 decode independently of cross-chunk scheduling. Omitted geometry uses the
