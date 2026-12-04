@@ -198,11 +198,8 @@ class TestDeployTopology:
             return
         stages = merge_pipeline_deploy(pipeline, deploy)
 
-        cuda_replicas = platform == "cuda" and filename == "minicpmo_4_5.yaml"
         npu_replicas = platform == "npu" and filename == "minicpmo_4_5_2gpu.yaml"
-        expected_devices = ["0", "0", "0,0"] if cuda_replicas else devices
-        if npu_replicas:
-            expected_devices = ["1", "1,0", "0,1"]
+        expected_devices = ["1", "1,0", "0,1"] if npu_replicas else devices
         assert deploy.pipeline == _PIPELINE_KEY
         assert deploy.async_chunk is True
         assert [stage.stage_id for stage in stages] == [0, 1, 2]
@@ -224,13 +221,15 @@ class TestDeployTopology:
         assert connector["extra"]["connector_get_max_wait"] == 300
         expected_processor = "tts2code2wav_async_chunk" if deploy.async_chunk else "tts2code2wav_full_payload"
         assert stages[1].yaml_engine_args["custom_process_next_stage_input_func"].endswith(expected_processor)
-        assert "hf_overrides" not in stages[1].yaml_engine_args
+        if platform == "cuda" and filename != "minicpmo_4_5_8x4090.yaml":
+            assert stages[1].yaml_engine_args["hf_overrides"]["duplex_talker_backbone_graph"] is True
+        else:
+            assert "hf_overrides" not in stages[1].yaml_engine_args
         if filename == "minicpmo_4_5.yaml":
-            # CUDA uses two Code2Wav replicas with eight sequences each;
-            # NPU caps all stages at eight and CPU retains the base layout.
+            # CUDA caps Code2Wav at eight sequences. NPU caps all three stages at eight.
             expected_seqs = {"cuda": [16, 16, 8], "npu": [8, 8, 8], "cpu": [16, 16, 16]}[platform]
             assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == expected_seqs
-            assert stages[2].yaml_runtime["num_replicas"] == (2 if platform == "cuda" else 1)
+            assert stages[2].yaml_runtime["num_replicas"] == 1
             memory_utilizations = [stage.yaml_engine_args["gpu_memory_utilization"] for stage in stages]
             expected_utils = {
                 "cuda": [0.55, 0.15, 0.15],

@@ -12,11 +12,12 @@ managers and does not consult `encoder_cuda_graph_max_graphs` or
 `encoder_cuda_graph_min_free_bytes`. Set `vision_cuda_graph: false` in the
 stage 0 HF overrides to disable packed capture.
 
-To serve the native CUDA eight-session profile used for the packed-path replay:
+The default MiniCPM-o deployment admits eight live sessions. On CUDA it uses
+one Code2Wav replica. Start it with:
 
 ```bash
 vllm-omni serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
-  --deploy-config vllm_omni/deploy/minicpmo_4_5_duplex_cuda_c8.yaml
+  --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml
 ```
 
 This profile uses a two-token minimum for n-gram proposals. On a step with a

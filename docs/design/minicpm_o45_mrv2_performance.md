@@ -634,11 +634,11 @@ and the CFM setup-cache capacity are unchanged.
 
 ## Seed-TTS experimental optimization bundle
 
-`vllm_omni/deploy/minicpmo_4_5.yaml` reproduces the latest
-CUDA development configuration: Thinker ngram speculation, 16-frame Talker
-K-step, two Code2Wav replicas on one GPU, grouped reference setup of four,
-HiFT continuation shapes 3/43, speaker/S3 graph replay, and Flow FP16.
-The existing turn deployment inherits these defaults. Connector tuning is scoped
+The measured CUDA Seed-TTS configuration used Thinker ngram speculation, 16-frame
+Talker K-step, two Code2Wav replicas on one GPU, grouped reference setup of
+four, HiFT continuation shapes 3/43, speaker/S3 graph replay, and Flow FP16.
+The turn deployment retains the two replicas. The default duplex deployment
+now uses one Code2Wav replica for eight live sessions. Connector tuning is scoped
 to `platforms.cuda.connectors` in the existing YAML; other platforms retain their
 shared defaults, including FP32 Flow for NPU cross-reference CFM batching.
 Speaker replay also checks the selected backend, so CPU ONNX Runtime and
