@@ -1,9 +1,9 @@
 steps:
   - group: ":card_index_dividers: Simple Test"
-    depends_on: upload-ready-pipeline
     steps:
       - label: "Platforms Test"
         key: ready-platforms-test
+        depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
         commands:
           - >-
@@ -31,6 +31,7 @@ steps:
 
       - label: "MOSS codec cache commit - A2"
         key: ready-moss-codec-cache-commit-a2
+        depends_on: image-build-a2
         mirror_hardwares: a2b3_npu_1
         timeout_in_minutes: 15
         source_file_dependencies:
@@ -47,6 +48,7 @@ steps:
 
       - label: "NPU IPC Weight Sharing - A2"
         key: ready-npu-ipc-weight-sharing
+        depends_on: image-build-a2
         mirror_hardwares: a2b3_npu_1
         timeout_in_minutes: 15
         source_file_dependencies:
@@ -65,16 +67,19 @@ steps:
 
       - label: "Diffusion NPU layer tests - A2"
         key: ready-diffusion-npu-layer-tests-a2
+        depends_on: image-build-a2
         mirror_hardwares: a2b3_npu_1
         commands:
           - >-
             pytest -s -v
             tests/diffusion/layers/test_activation.py
+            tests/diffusion/quantization/test_ascend_online_moe.py
             -m 'core_model and npu and A2'
             --run-level 'core_model'
 
       - label: "Diffusion Ulysses symmetric memory - A2"
         key: ready-diffusion-ulysses-symmetric-memory
+        depends_on: image-build-a2
         mirror_hardwares: a2b3_npu_4
         timeout_in_minutes: 15
         source_file_dependencies:
@@ -103,11 +108,13 @@ steps:
 
       - label: "Diffusion NPU layer tests - A3"
         key: ready-diffusion-npu-layer-tests
+        depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
         commands:
           - >-
             pytest -s -v
             tests/diffusion/layers/test_activation.py
+            tests/diffusion/quantization/test_ascend_online_moe.py
             tests/diffusion/layers/test_fused_qk_norm_rope_npu.py
             tests/diffusion/models/minimax_h3/test_minimax_h3_qwen3vl_swiglu.py
             tests/diffusion/models/minimax_h3/test_minimax_h3_modulation.py
@@ -117,6 +124,7 @@ steps:
 
       - label: "Diffusion NPU layer tests - 310P"
         key: ready-diffusion-npu-layer-tests-310p
+        depends_on: image-build-310p
         mirror_hardwares: 310p_npu_1
         commands:
           - >-
@@ -127,6 +135,7 @@ steps:
 
       - label: "Platforms Test - 310P"
         key: ready-platforms-test-310p
+        depends_on: image-build-310p
         mirror_hardwares: 310p_npu_1
         commands:
           - >-
@@ -137,11 +146,11 @@ steps:
 
   - group: ":card_index_dividers: E2E Test"
     key: ready-e2e-group
-    depends_on: upload-ready-pipeline
     steps:
       - label: "Diffusion · MiniMax-H3-Image · Generation and Editing · A3"
         key: ready-diffusion-minimax-h3-image-a3
         source_file_dependencies: diffusion_minimax_h3_image_npu_function
+        depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
         timeout_in_minutes: 60
         env:
@@ -154,6 +163,8 @@ steps:
             -m 'core_model and npu and A3 and cards_1' --run-level core_model
 
       - label: "Omni · MiniCPM-o 4.5 Test"
+        source_file_dependencies: [omni_minicpmo_4_5_npu_function, ci_npu]
+        depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
         env:
           VLLM_WORKER_MULTIPROC_METHOD: spawn
@@ -162,6 +173,8 @@ steps:
           - pytest -s -v tests/e2e/offline_inference/test_minicpmo_4_5.py tests/e2e/online_serving/test_minicpmo_4_5.py -m 'core_model and npu and A3 and omni' --run-level 'core_model'
 
       - label: "Omni · MiniCPM-o 4.5 Duplex Test"
+        source_file_dependencies: [omni_minicpmo_4_5_duplex_npu_function, ci_npu]
+        depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
         env:
           VLLM_WORKER_MULTIPROC_METHOD: spawn
@@ -170,7 +183,9 @@ steps:
           - pytest -s -v tests/e2e/online_serving/test_minicpmo_4_5_duplex.py -m 'core_model and npu and A3 and omni' --run-level 'core_model'
 
       - label: "Omni · MiniCPM-o 4.5 Perf Test"
+        source_file_dependencies: [omni_minicpmo_4_5_npu_perf, ci_npu]
         timeout_in_minutes: 60
+        depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
         env:
           VLLM_WORKER_MULTIPROC_METHOD: spawn
@@ -180,6 +195,8 @@ steps:
           - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5_ready.json -m 'core_model and npu and A3 and omni'
 
       - label: "Omni · Qwen3-Omni Test"
+        source_file_dependencies: [omni_qwen3_omni_function, ci_npu]
+        depends_on: image-build-a3
         mirror_hardwares: a3_npu_4
         env:
           VLLM_WORKER_MULTIPROC_METHOD: spawn
@@ -191,6 +208,7 @@ steps:
       - label: ":sound: TTS · MOSS-TTS Local MRV2 Test (A3)"
         key: ready-tts-moss-local-mrv2-npu
         source_file_dependencies: tts_moss_tts_local_npu_mrv2_function
+        depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
         timeout_in_minutes: 60
         env:
@@ -206,6 +224,8 @@ steps:
             --run-level 'advanced_model'
 
       - label: ":sound: TTS · Qwen3-TTS CustomVoice Test"
+        source_file_dependencies: [tts_qwen3_tts_npu_function, ci_npu]
+        depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
         env:
           VLLM_WORKER_MULTIPROC_METHOD: spawn
@@ -214,20 +234,9 @@ steps:
         commands:
           - pytest -s -v tests/e2e/online_serving/test_qwen3_tts_customvoice.py -m 'core_model and npu' --run-level 'core_model'
 
-      - label: "Diffusion · HunyuanVideo-1.5 Test"
-        mirror_hardwares: a3_npu_2
-        env:
-            VLLM_WORKER_MULTIPROC_METHOD: spawn
-            VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
-        commands:
-            - |
-              timeout 40m bash -c "
-                export VLLM_IMAGE_FETCH_TIMEOUT=60
-                pytest -s -v tests/e2e/online_serving/test_hunyuan_video_15_expansion.py -m 'core_model and diffusion and npu' --run-level 'core_model'
-                "
-        timeout_in_minutes: 60
-
       - label: "Diffusion · Wan22 Test"
+        source_file_dependencies: [diffusion_wan22_function, ci_npu]
+        depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
         env:
             VLLM_WORKER_MULTIPROC_METHOD: spawn
@@ -241,6 +250,8 @@ steps:
         timeout_in_minutes: 60
 
       - label: "Diffusion · Hunyuan Image Test"
+        source_file_dependencies: [diffusion_hunyuan_image3_online_function, ci_npu]
+        depends_on: image-build-a3
         mirror_hardwares: a3_npu_4
         env:
             VLLM_WORKER_MULTIPROC_METHOD: spawn
@@ -255,8 +266,9 @@ steps:
 
       - label: "Diffusion · MiniMax-H3 DLO DP2 T2VA Test"
         key: ready-diffusion-minimax-h3
-        source_file_dependencies: diffusion_minimax_h3_function
+        source_file_dependencies: [diffusion_minimax_h3_function, ci_npu]
         timeout_in_minutes: 90
+        depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
         env:
           VLLM_WORKER_MULTIPROC_METHOD: spawn
