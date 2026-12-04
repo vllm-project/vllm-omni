@@ -71,22 +71,27 @@ def test_wait_for_metadata_stops_at_deadline(monkeypatch):
 
 
 @pytest.mark.parametrize("async_chunk", [False, True])
-def test_three_stage_incoming_and_outgoing_endpoints(nixl_connector_cls, async_chunk):
+@pytest.mark.parametrize("host", ["127.0.0.1", None, " AUTO "])
+def test_three_stage_incoming_and_outgoing_endpoints(nixl_connector_cls, monkeypatch, async_chunk, host):
+    from vllm_omni.distributed.omni_connectors.utils import initialization
     from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec, OmniTransferConfig
-    from vllm_omni.distributed.omni_connectors.utils.initialization import resolve_connector_spec
     from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
 
+    monkeypatch.setattr(nixl_connector_cls, "_get_local_ip", staticmethod(lambda: "127.0.0.1"))
+    monkeypatch.setattr(initialization, "resolve_local_host", lambda: "127.0.0.1")
     config = OmniTransferConfig(
         connectors={
-            ("0", "1"): ConnectorSpec(name="NixlConnector", extra={"host": "127.0.0.1", "zmq_port": PORT}),
-            ("1", "2"): ConnectorSpec(name="NixlConnector", extra={"host": "127.0.0.1", "zmq_port": PORT + 10}),
+            ("0", "1"): ConnectorSpec(name="NixlConnector", extra={"host": host, "zmq_port": PORT}),
+            ("1", "2"): ConnectorSpec(name="NixlConnector", extra={"host": host, "zmq_port": PORT + 10}),
         }
     )
     connectors = []
     try:
         for stage in range(3):
             spec = get_stage_connector_spec(config, stage, async_chunk)
-            resolved = resolve_connector_spec(ConnectorSpec(**spec), stage_id=stage, role=spec["extra"]["role"])
+            resolved = initialization.resolve_connector_spec(
+                ConnectorSpec(**spec), stage_id=stage, role=spec["extra"]["role"]
+            )
             connectors.append(nixl_connector_cls(resolved.extra))
         first, middle, last = connectors
         assert middle._sender_zmq_port == PORT

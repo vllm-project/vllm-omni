@@ -12,10 +12,10 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ..factory import OmniConnectorFactory
 from .config import TRANSFER_ENGINE_CONNECTOR_NAMES, ConnectorSpec, OmniTransferConfig
-from .env import AUTO_HOST_VALUES, expand_env_int
+from .env import expand_env_int
 from .local_rank import get_connector_local_rank
 from .logging import get_connector_logger
-from .network import resolve_local_host
+from .network import is_auto_host, resolve_local_host
 
 if TYPE_CHECKING:
     from ..connectors.base import OmniConnectorBase
@@ -45,10 +45,6 @@ REQUEST_FORWARDING_PORT_OFFSET = 0
 ORCHESTRATOR_PORT_OFFSET = 200
 
 ConnectorPurpose = Literal["request_forwarding", "kv_transfer", "orchestrator"]
-
-
-def _is_auto_host(value: object) -> bool:
-    return value is None or str(value).strip().lower() in AUTO_HOST_VALUES
 
 
 def compute_connector_zmq_port(
@@ -115,9 +111,9 @@ def resolve_connector_spec(
     if role == "receiver":
         if spec.name == "NixlConnector":
             sender_host = extra.get("sender_host")
-            if _is_auto_host(sender_host):
+            if is_auto_host(sender_host):
                 host = extra.get("host")
-                sender_host = resolve_local_host() if _is_auto_host(host) else host
+                sender_host = resolve_local_host() if is_auto_host(host) else host
             extra["sender_host"] = sender_host
         else:
             extra.setdefault("sender_host", extra.get("host", "127.0.0.1"))

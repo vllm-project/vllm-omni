@@ -91,7 +91,9 @@ stages:
 
 Parameters:
 
-- `host`: address the producer binds its handshake socket to (`"auto"` to detect).
+- `host`: address the producer binds its handshake socket to. An omitted or
+  null value and automatic placeholders such as `"auto"` use route detection
+  on both the producer and the same-host receiver fallback.
 - `zmq_port`: handshake port. If a producer omits it, an ephemeral port is opened
   for ownership claims and returned in `put()` metadata. The value in the deploy YAML is a
   base port. Purpose, replica, rank, and producer-stage offsets are added centrally,

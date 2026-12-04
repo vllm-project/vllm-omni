@@ -3,9 +3,15 @@
 
 import socket
 
+from .env import AUTO_HOST_VALUES
 from .logging import get_connector_logger
 
 logger = get_connector_logger(__name__)
+
+
+def is_auto_host(value: object) -> bool:
+    """Recognize an unset or automatic host for NIXL bind and dial."""
+    return value is None or str(value).strip().lower() in AUTO_HOST_VALUES
 
 
 def resolve_local_host() -> str:

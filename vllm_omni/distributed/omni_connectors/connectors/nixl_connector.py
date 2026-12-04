@@ -19,7 +19,7 @@ import torch
 import zmq
 
 from ..utils.logging import get_connector_logger
-from ..utils.network import resolve_local_host
+from ..utils.network import is_auto_host, resolve_local_host
 from .base import OmniConnectorBase, PermanentTransferError
 
 logger = get_connector_logger(__name__)
@@ -229,12 +229,8 @@ class NixlConnector(OmniConnectorBase):
         if self._zmq_port is None:
             return
 
-        host_value = str(self.config.get("host", "auto"))
-        self.host = (
-            self._get_local_ip()
-            if host_value.lower() == "auto" or host_value in {"", "*", "0.0.0.0", "::"}
-            else host_value
-        )
+        host_value = self.config.get("host")
+        self.host = self._get_local_ip() if is_auto_host(host_value) else str(host_value)
         self._zmq_port = int(self._zmq_port)
         self._listener_thread = threading.Thread(
             target=self._handshake_listener_loop, name="nixl-handshake", daemon=True
