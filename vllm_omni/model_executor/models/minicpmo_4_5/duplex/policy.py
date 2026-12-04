@@ -49,7 +49,10 @@ def record_turn_sample(
     if terminator:
         opening = getattr(state, "explicit_response_awaiting_content", False)
         if sampled == token_ids.get("listen_token_id") and (
-            payload.get("force_listen") is True or opening or getattr(state, "allow_speech_interruption", False)
+            payload.get("force_listen") is True
+            or opening
+            or getattr(state, "allow_speech_interruption", False)
+            or getattr(state, "keep_listen_on_speech", False)
         ):
             state.current_turn_ended = True
             state.explicit_response_awaiting_content = False

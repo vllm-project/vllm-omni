@@ -1793,11 +1793,17 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         state = self._minicpmo45_duplex_state_for_row(row_idx)
         payload = self._minicpmo45_duplex_payload_for_row(row_idx)
         force_listen = isinstance(payload, dict) and payload.get("force_listen") is True
+        keep_listen = (
+            getattr(state, "keep_listen_on_speech", False)
+            and isinstance(payload, dict)
+            and payload.get("is_speech") is True
+        )
         if (
             sampled == listen_id
             and 0 <= tts_bos_id
             and state is not None
             and not force_listen
+            and not keep_listen
             and not getattr(state, "explicit_response_awaiting_content", False)
             and (
                 (
