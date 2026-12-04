@@ -580,7 +580,12 @@ def extend_omni_choices(parser: argparse.ArgumentParser) -> None:
             if action.dest == "backend" and action.choices is not None:
                 extra = [
                     choice
-                    for choice in ("openai-image-edits-omni", "openai-realtime-chat", "realtime-video")
+                    for choice in (
+                        "music",
+                        "openai-image-edits-omni",
+                        "openai-realtime-chat",
+                        "realtime-video",
+                    )
                     if choice not in action.choices
                 ]
                 if extra:
@@ -767,6 +772,8 @@ def add_omni_args(parser: argparse.ArgumentParser) -> None:
 
 def preprocess_serve_args(args: argparse.Namespace) -> None:
     """Apply serving benchmark CLI transformations after parsing."""
+    if getattr(args, "dataset_name", None) == "wildsongbench":
+        args.skip_tokenizer_init = True
     if (
         getattr(args, "backend", None) == "realtime-video"
         or getattr(args, "dataset_name", None) == "realtime-video"

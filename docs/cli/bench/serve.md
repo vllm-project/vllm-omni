@@ -66,7 +66,7 @@ Use the shared serving benchmark directly for YuE2 or another model accepting th
 
 ```sh
 vllm bench serve --omni \
-  --backend openai-audio-speech --endpoint /v1/audio/speech \
+  --backend music --endpoint /v1/audio/speech \
   --model m-a-p/YuE2-3B --dataset-name wildsongbench \
   --dataset-path /path/to/wildsong.json \
   --wildsong-output-dir runs/yue2 \

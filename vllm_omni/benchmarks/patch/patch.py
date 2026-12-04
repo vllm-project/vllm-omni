@@ -792,6 +792,7 @@ def get_samples(args, tokenizer, **kwargs):
     is_omni_backend = args.backend in [
         "openai-chat-omni",
         "openai-audio-speech",
+        "music",
         "openai-realtime-duplex",
         "daily-omni",
     ]
@@ -1124,9 +1125,8 @@ def get_samples(args, tokenizer, **kwargs):
         )
 
     if is_wildsong:
-        if args.backend != "openai-audio-speech":
-            raise ValueError("WildSongBench requires --backend openai-audio-speech")
-        args.skip_tokenizer_init = True
+        if args.backend != "music":
+            raise ValueError("WildSongBench requires --backend music")
         dataset = WildSongBenchDataset(
             dataset_path=getattr(args, "dataset_path", None),
             dataset_revision=getattr(args, "wildsong_dataset_revision", None),
@@ -3035,9 +3035,6 @@ async def async_request_openai_image_edits_omni(
 async def async_request_openai_audio_speech(
     request_func_input: RequestFuncInput, session: aiohttp.ClientSession, pbar: tqdm | None = None
 ) -> MixRequestFuncOutput:
-    if isinstance(getattr(request_func_input, "wildsong_sample", None), WildSongSampleRequest):
-        return await _async_request_wildsong_audio(request_func_input, session, pbar)
-
     """Streaming request to /v1/audio/speech endpoint.
 
     Sends ``stream=true`` with ``stream_format=audio`` and ``response_format=pcm``
@@ -3174,10 +3171,10 @@ async def async_request_openai_audio_speech(
     return output
 
 
-async def _async_request_wildsong_audio(
+async def async_request_music(
     request_func_input: RequestFuncInput, session: aiohttp.ClientSession, pbar: tqdm | None = None
 ) -> MixRequestFuncOutput:
-    """Request one complete WildSongBench WAV through the shared speech backend."""
+    """Request one complete, non-streaming WAV from /v1/audio/speech."""
     api_url = request_func_input.api_url
     _validate_api_url(api_url, "OpenAI Audio Speech API", "audio/speech")
     payload = {
@@ -3187,6 +3184,8 @@ async def _async_request_wildsong_audio(
         "response_format": "wav",
     }
     _update_payload_common(payload, request_func_input)
+    payload.update(stream=False, response_format="wav")
+    payload.pop("stream_format", None)
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}"}
     _update_headers_common(headers, request_func_input)
     output = MixRequestFuncOutput(prompt_len=request_func_input.prompt_len)
@@ -3212,13 +3211,13 @@ async def _async_request_wildsong_audio(
         output.audio_duration = frames / sample_rate
         output.audio_rtf = defs.compute_audio_rtf(elapsed, output.audio_duration)
         setattr(output, "wildsong_truncated", truncated)
-        sample: WildSongSampleRequest = getattr(request_func_input, "wildsong_sample")
-        if sample.audio_path:
+        sample: WildSongSampleRequest | None = getattr(request_func_input, "wildsong_sample", None)
+        if sample is not None and sample.audio_path:
             path = Path(sample.audio_path)
             path.parent.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(path.write_bytes, audio)
         output.success = True
-    except (aiohttp.ClientError, OSError, ValueError, RuntimeError):
+    except (aiohttp.ClientError, OSError, ValueError, RuntimeError, wave.Error, EOFError):
         output.success = False
         output.error = traceback.format_exc()
     finally:
@@ -4035,6 +4034,9 @@ if "/v1/videos" not in OPENAI_COMPATIBLE_BACKENDS:
     OPENAI_COMPATIBLE_BACKENDS.append("/v1/videos")
 
 ASYNC_REQUEST_FUNCS["openai-audio-speech"] = async_request_openai_audio_speech
+ASYNC_REQUEST_FUNCS["music"] = async_request_music
+if "music" not in OPENAI_COMPATIBLE_BACKENDS:
+    OPENAI_COMPATIBLE_BACKENDS.append("music")
 if "openai-audio-speech" not in OPENAI_COMPATIBLE_BACKENDS:
     OPENAI_COMPATIBLE_BACKENDS.append("openai-audio-speech")
 
