@@ -395,12 +395,14 @@ class StageEngineCoreClientBase(StageClientBase):
     def _resolve_sender_host_from_config(
         self, connector_config: dict[str, Any], connector_type: str | None
     ) -> str | None:
-        host = connector_config.get("sender_host") or connector_config.get("host")
-        automatic = (
-            is_auto_host(host)
-            if connector_type == "NixlConnector"
-            else host in {None, "", "auto", "*", "0.0.0.0", "::"}
-        )
+        host = connector_config.get("sender_host")
+        if connector_type == "NixlConnector":
+            if is_auto_host(host):
+                host = connector_config.get("host")
+            automatic = is_auto_host(host)
+        else:
+            host = host or connector_config.get("host")
+            automatic = host in {None, "", "auto", "*", "0.0.0.0", "::"}
         return self._resolve_contact_host() if automatic else str(host)
 
     def _initialize_kv_sender_endpoint(self) -> None:

@@ -71,8 +71,11 @@ def test_wait_for_metadata_stops_at_deadline(monkeypatch):
 
 
 @pytest.mark.parametrize("async_chunk", [False, True])
-@pytest.mark.parametrize("host", ["127.0.0.1", None, " AUTO "])
-def test_three_stage_incoming_and_outgoing_endpoints(nixl_connector_cls, monkeypatch, async_chunk, host):
+@pytest.mark.parametrize(
+    ("host", "sender_host"),
+    [("127.0.0.1", None), (None, None), (" AUTO ", None), ("127.0.0.1", " AUTO ")],
+)
+def test_three_stage_incoming_and_outgoing_endpoints(nixl_connector_cls, monkeypatch, async_chunk, host, sender_host):
     from vllm_omni.distributed.omni_connectors.utils import initialization
     from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec, OmniTransferConfig
     from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClient
@@ -80,11 +83,16 @@ def test_three_stage_incoming_and_outgoing_endpoints(nixl_connector_cls, monkeyp
 
     monkeypatch.setattr(nixl_connector_cls, "_get_local_ip", staticmethod(lambda: "127.0.0.1"))
     monkeypatch.setattr(initialization, "resolve_local_host", lambda: "127.0.0.1")
-    monkeypatch.setattr(StageEngineCoreClient, "_resolve_contact_host", lambda self: "127.0.0.1")
+    contact_host = "127.0.0.2" if sender_host else "127.0.0.1"
+    monkeypatch.setattr(StageEngineCoreClient, "_resolve_contact_host", lambda self: contact_host)
     config = OmniTransferConfig(
         connectors={
-            ("0", "1"): ConnectorSpec(name="NixlConnector", extra={"host": host, "zmq_port": PORT}),
-            ("1", "2"): ConnectorSpec(name="NixlConnector", extra={"host": host, "zmq_port": PORT + 10}),
+            ("0", "1"): ConnectorSpec(
+                name="NixlConnector", extra={"host": host, "sender_host": sender_host, "zmq_port": PORT}
+            ),
+            ("1", "2"): ConnectorSpec(
+                name="NixlConnector", extra={"host": host, "sender_host": sender_host, "zmq_port": PORT + 10}
+            ),
         }
     )
     connectors = []
@@ -224,9 +232,14 @@ def test_manager_receiver_preserves_explicit_standalone_sender(producer, need_re
             receiver.close()
 
 
-def test_middle_stage_advertises_its_outgoing_replica_endpoint():
+@pytest.mark.parametrize(
+    ("sender_host", "expected_host"),
+    [(None, "10.0.0.2"), (" AUTO ", "10.0.0.2"), ("10.0.0.3", "10.0.0.3")],
+)
+def test_middle_stage_advertises_its_outgoing_replica_endpoint(monkeypatch, sender_host, expected_host):
     from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClient
 
+    monkeypatch.setattr(StageEngineCoreClient, "_resolve_contact_host", lambda self: "192.0.2.20")
     client = object.__new__(StageEngineCoreClient)
     client.stage_id = 1
     client.replica_id = 3
@@ -239,12 +252,17 @@ def test_middle_stage_advertises_its_outgoing_replica_endpoint():
                     "host": "10.0.0.1",
                     "zmq_port": 47000,
                     "from_stage": 0,
-                    "outgoing": {"host": "10.0.0.2", "zmq_port": 48000, "from_stage": 1},
+                    "outgoing": {
+                        "host": "10.0.0.2",
+                        "sender_host": sender_host,
+                        "zmq_port": 48000,
+                        "from_stage": 1,
+                    },
                 },
             }
         )
     )
-    assert client._build_payload_sender_info() == {"host": "10.0.0.2", "zmq_port": 51073}
+    assert client._build_payload_sender_info() == {"host": expected_host, "zmq_port": 51073}
 
 
 @pytest.mark.parametrize("direct", [False, True])
