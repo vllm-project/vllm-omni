@@ -79,6 +79,8 @@ MINICPMO_4_5_PIPELINE = PipelineConfig(
                 # The llm2tts bridge discards this boundary and every row
                 # after it, so stop Stage 0 as soon as either valid
                 # MiniCPM-o 4.5 turn terminator is sampled.
+                # INFERENG-12000: kept literal — tokenizer turn terminators;
+                # 151704 is not declared by the checkpoint config.
                 "stop_token_ids": [151704, 151645],
             },
         ),

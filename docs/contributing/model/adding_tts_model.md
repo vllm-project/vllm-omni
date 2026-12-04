@@ -453,6 +453,7 @@ For example, a two-stage TTS topology can be defined as:
 
 ```python
 from vllm_omni.config.stage_config import (
+    LazyCfgValue,
     PipelineConfig,
     StageExecutionType,
     StagePipelineConfig,
@@ -474,6 +475,13 @@ YOUR_TTS_PIPELINE = PipelineConfig(
             engine_output_type="latent",
             custom_process_next_stage_input_func=f"{_PROC}.ar2decoder",
             async_chunk_process_next_stage_input_func=f"{_PROC}.ar2decoder_async_chunk",
+            sampling_constraints={
+                "detokenize": False,
+                # Read the end-of-speech token from the checkpoint's config
+                # instead of hard-coding it, so variants that change it keep
+                # working (see docs/configuration/stage_configs.md).
+                "stop_token_ids": [LazyCfgValue("eos_token_id")],
+            },
         ),
         StagePipelineConfig(
             stage_id=1,
@@ -491,6 +499,16 @@ YOUR_TTS_PIPELINE = PipelineConfig(
 
 Register the pipeline in `vllm_omni/config/pipeline_registry.py`. Runtime
 placement and sizing belong in `vllm_omni/deploy/your_model_name.yaml`:
+
+!!! note
+    Do not hard-code a stop token (or any other value) that the checkpoint's
+    config declares — wrap it in `LazyCfgValue` as shown above, and resolution
+    fills it in per checkpoint with a clear error if the field is missing. If
+    the value is not config-declared (tokenizer-resolved or an internal
+    control token), keep the literal and note why in a comment. The decision
+    table in [Pipeline and deploy configurations](../../configuration/stage_configs.md#sourcing-pipeline-values-from-the-hf-config)
+    covers when to use `LazyCfgValue` versus a `pipeline_cfg_resolver` or
+    `hf_config_predicate`.
 
 ```yaml
 async_chunk: true

@@ -50,6 +50,9 @@ QWEN3_TTS_PIPELINE = PipelineConfig(
             custom_process_next_stage_input_func=f"{_PROC}.talker2code2wav_full_payload",
             sampling_constraints={
                 "detokenize": False,
+                # INFERENG-12000: kept literal — 2150 is the Qwen audio-BPE
+                # end-of-speech id, not the config's tts_eos_token_id
+                # (151673); no config field declares it.
                 "stop_token_ids": [2150],
             },
             # talker_mtp sums the residual codebook embeddings and adds
@@ -107,6 +110,9 @@ QWEN3_TTS_FUSED_PIPELINE = PipelineConfig(
             supports_native_mrv2_data_plane=True,
             sampling_constraints={
                 "detokenize": False,
+                # INFERENG-12000: kept literal — 2150 is the Qwen audio-BPE
+                # end-of-speech id, not the config's tts_eos_token_id
+                # (151673); no config field declares it.
                 "stop_token_ids": [2150],
             },
             # talker_mtp sums the residual codebook embeddings and adds
