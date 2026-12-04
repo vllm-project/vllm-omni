@@ -217,6 +217,25 @@ def test_stft_fft_falls_back_for_align_to_window() -> None:
         )
 
 
+def test_stft_dispatch_falls_back_for_align_false_with_center(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_module()
+    monkeypatch.setattr(module, "_FALLBACK_COUNTS", {})
+    monkeypatch.setattr(module, "_WARNED", set())
+    monkeypatch.setattr(module, "_stft_on_cpu", lambda *_args, **_kwargs: torch.empty(0))
+
+    result = module.stft(
+        torch.empty(0, device="meta"),
+        8,
+        2,
+        8,
+        center=True,
+        align_to_window=False,
+        return_complex=True,
+    )
+    assert result.numel() == 0
+    assert module.fallback_counts() == {"STFT": 1}
+
+
 def test_stft_on_cpu_omits_align_to_window_when_none(monkeypatch: pytest.MonkeyPatch) -> None:
     module = _load_module()
     audio = torch.randn(1, 8)

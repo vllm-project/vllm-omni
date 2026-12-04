@@ -156,7 +156,9 @@ def _stft_fft(
 ) -> torch.Tensor:
     if input.dim() not in (1, 2) or torch.is_complex(input) or n_fft <= 0:
         raise _FallbackError
-    if return_complex is None or align_to_window:
+    if return_complex is None:
+        raise _FallbackError
+    if align_to_window is not None and (align_to_window or center):
         raise _FallbackError
 
     hop_length = n_fft // 4 if hop_length is None else int(hop_length)
