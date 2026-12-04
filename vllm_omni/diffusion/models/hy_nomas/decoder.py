@@ -18,25 +18,32 @@ import math
 import struct
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
+from copy import copy
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
 from diffusers.models.autoencoders.vae import DecoderOutput
 from torch import nn
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.model_executor.kernels.linear.scaled_mm import Fp8BlockScaledMMLinearKernel
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
     MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
 )
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.platforms import current_platform
 
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.layers.activation import SiluAndMul
 from vllm_omni.diffusion.models.hy_nomas.decoder_attention import packed_local_attention
+from vllm_omni.diffusion.models.hy_nomas.decoder_fp8 import BLOCK_SIZE, validate_fp8_checkpoint
 from vllm_omni.diffusion.models.hy_nomas.decoder_kernels import apply_mrope, split_norm_rope
 
 # Ported from jiaxiangc/diffusers at 12722ef11acf8e335f96cfd4faea17de78cd8909.
@@ -222,18 +229,28 @@ def prepare_qk(tensor, cos, sin, norm_t, norm_hw, sections, dtype):
 
 
 class PixelUMMAttention(nn.Module):
-    def __init__(self, arch: PixelUMMArchitecture, prefix: str = ""):
+    def __init__(self, arch: PixelUMMArchitecture, prefix: str = "", fp8: Fp8Config | None = None):
         super().__init__()
         self.arch = arch
         hidden, dim = arch.hidden_size, arch.head_dim
-        # Qwen3 layout: one stacked QKV projection, heads sharded over tensor-parallel ranks.
         tp_size = get_tensor_model_parallel_world_size()
         self.num_heads = arch.num_heads // tp_size
         self.num_kv_heads = max(1, arch.num_kv_heads // tp_size)
-        self.qkv_proj = QKVParallelLinear(
-            hidden, dim, arch.num_heads, arch.num_kv_heads, bias=False, prefix=f"{prefix}.qkv_proj"
+        self.q_proj = None
+        if fp8 is None:
+            self.qkv_proj = QKVParallelLinear(
+                hidden, dim, arch.num_heads, arch.num_kv_heads, bias=False, prefix=f"{prefix}.qkv_proj"
+            )
+        else:
+            self.q_proj = ColumnParallelLinear(
+                hidden, arch.num_heads * dim, bias=False, quant_config=fp8, prefix=f"{prefix}.q_proj"
+            )
+            self.kv_proj = MergedColumnParallelLinear(
+                hidden, [arch.num_kv_heads * dim] * 2, bias=False, prefix=f"{prefix}.kv_proj"
+            )
+        self.o_proj = RowParallelLinear(
+            arch.num_heads * dim, hidden, bias=False, quant_config=fp8, prefix=f"{prefix}.o_proj"
         )
-        self.o_proj = RowParallelLinear(arch.num_heads * dim, hidden, bias=False, prefix=f"{prefix}.o_proj")
         self.q_norm_t = PixelUMMRMSNorm(dim // 2, arch.rms_norm_eps)
         self.q_norm_hw = PixelUMMRMSNorm(dim // 2, arch.rms_norm_eps)
         self.k_norm_t = PixelUMMRMSNorm(dim // 2, arch.rms_norm_eps)
@@ -252,11 +269,14 @@ class PixelUMMAttention(nn.Module):
     def forward(self, hidden_states, cos, sin, neighborhoods=None, packed=None) -> torch.Tensor:
         batch, count, _ = hidden_states.shape
         dim = self.arch.head_dim
-        qkv, _ = self.qkv_proj(hidden_states)
-        # Q/K/V are strided views of the stacked projection.
-        query_size = self.num_heads * dim
-        kv_size = self.num_kv_heads * dim
-        query, key, value = qkv.split((query_size, kv_size, kv_size), dim=-1)
+        if self.q_proj is None:
+            qkv, _ = self.qkv_proj(hidden_states)
+            kv_size = self.num_kv_heads * dim
+            query, key, value = qkv.split((self.num_heads * dim, kv_size, kv_size), dim=-1)
+        else:
+            query, _ = self.q_proj(hidden_states)
+            kv, _ = self.kv_proj(hidden_states)
+            key, value = kv.chunk(2, dim=-1)
         query = query.view(batch, count, self.num_heads, dim)
         key = key.view(batch, count, self.num_kv_heads, dim)
         value = value.view(batch, count, self.num_kv_heads, dim)
@@ -284,13 +304,17 @@ class PixelUMMAttention(nn.Module):
 class PixelUMMMLP(nn.Module):
     """Qwen3 MLP: one stacked gate/up projection, then the shared SiLU*mul kernel."""
 
-    def __init__(self, arch: PixelUMMArchitecture, prefix: str = ""):
+    def __init__(self, arch: PixelUMMArchitecture, prefix: str = "", fp8: Fp8Config | None = None):
         super().__init__()
         self.gate_up_proj = MergedColumnParallelLinear(
-            arch.hidden_size, [arch.intermediate_size] * 2, bias=False, prefix=f"{prefix}.gate_up_proj"
+            arch.hidden_size,
+            [arch.intermediate_size] * 2,
+            bias=False,
+            quant_config=fp8,
+            prefix=f"{prefix}.gate_up_proj",
         )
         self.down_proj = RowParallelLinear(
-            arch.intermediate_size, arch.hidden_size, bias=False, prefix=f"{prefix}.down_proj"
+            arch.intermediate_size, arch.hidden_size, bias=False, quant_config=fp8, prefix=f"{prefix}.down_proj"
         )
         self.act_fn = SiluAndMul()
 
@@ -301,12 +325,12 @@ class PixelUMMMLP(nn.Module):
 
 
 class PixelUMMBlock(nn.Module):
-    def __init__(self, arch: PixelUMMArchitecture, prefix: str = ""):
+    def __init__(self, arch: PixelUMMArchitecture, prefix: str = "", fp8: Fp8Config | None = None):
         super().__init__()
         self.input_norm = RMSNorm(arch.hidden_size, eps=arch.rms_norm_eps)
-        self.attn = PixelUMMAttention(arch, prefix=f"{prefix}.attn")
+        self.attn = PixelUMMAttention(arch, prefix=f"{prefix}.attn", fp8=fp8)
         self.post_attn_norm = RMSNorm(arch.hidden_size, eps=arch.rms_norm_eps)
-        self.mlp = PixelUMMMLP(arch, prefix=f"{prefix}.mlp")
+        self.mlp = PixelUMMMLP(arch, prefix=f"{prefix}.mlp", fp8=fp8)
 
     def forward(
         self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, neighborhoods=None, packed=None
@@ -331,7 +355,14 @@ class PixelUMMHead(nn.Module):
 class PixelUMMDecoderModel(nn.Module):
     """`forward(latent [B,32,L,h,w], xt [B,3,4L,32h,32w]) -> x0 prediction`."""
 
-    def __init__(self, arch: PixelUMMArchitecture, *, local_attention_tile: int = 0, prefix: str = "decoder"):
+    def __init__(
+        self,
+        arch: PixelUMMArchitecture,
+        *,
+        local_attention_tile: int = 0,
+        prefix: str = "decoder",
+        fp8: Fp8Config | None = None,
+    ):
         super().__init__()
         if local_attention_tile < 0:
             raise ValueError(f"local_attention_tile must be >= 0 tokens, got {local_attention_tile}")
@@ -343,7 +374,7 @@ class PixelUMMDecoderModel(nn.Module):
             LATENT_CHANNELS, LATENT_TOKEN_GRID**2 * hidden, bias=True, prefix=f"{prefix}.cond_proj"
         )
         self.layers = nn.ModuleList(
-            PixelUMMBlock(arch, prefix=f"{prefix}.layers.{index}") for index in range(arch.num_layers)
+            PixelUMMBlock(arch, prefix=f"{prefix}.layers.{index}", fp8=fp8) for index in range(arch.num_layers)
         )
         self.final_norm = RMSNorm(hidden, eps=arch.rms_norm_eps)
         self.head = PixelUMMHead(hidden, prefix=f"{prefix}.head")
@@ -571,6 +602,7 @@ class PixelUMMDecoder(nn.Module):
         decoder_tile_pixels: int = 0,
         decoder_tile_overlap_pixels: int = 64,
         tail_hold_latents: int = 1,
+        fp8_checkpoint: Path | None = None,
     ):
         super().__init__()
         if local_attention_tile_pixels < 0 or local_attention_tile_pixels % 16:
@@ -606,7 +638,22 @@ class PixelUMMDecoder(nn.Module):
             rope_theta_t,
             rope_theta_hw,
         )
-        self.decoder = PixelUMMDecoderModel(arch, local_attention_tile=local_attention_tile_pixels // 16)
+        self.serialized_fp8 = fp8_checkpoint is not None
+        fp8 = None
+        if fp8_checkpoint is not None:
+            if not current_platform.supports_fp8():
+                raise ValueError("PixelUMM FP8 requires native FP8 hardware")
+            validate_fp8_checkpoint(fp8_checkpoint, arch)
+            fp8 = Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[BLOCK_SIZE, BLOCK_SIZE])
+        self.decoder = PixelUMMDecoderModel(arch, local_attention_tile=local_attention_tile_pixels // 16, fp8=fp8)
+        if self.serialized_fp8:
+            for module in self.decoder.modules():
+                method = getattr(module, "quant_method", None)
+                if not isinstance(method, Fp8LinearMethod):
+                    continue
+                if not isinstance(method.fp8_linear, Fp8BlockScaledMMLinearKernel):
+                    raise ValueError(f"PixelUMM requires block-FP8 compute, got {type(method.fp8_linear).__name__}")
+                module._quant_weight_postprocess_device = self.device
         self.temporal_window_latents = temporal_window_latents
         self.temporal_overlap_latents = temporal_overlap_latents
         self.tail_hold_latents = tail_hold_latents
@@ -706,15 +753,18 @@ class PixelUMMDecoder(nn.Module):
             raise ValueError("PixelUMM distributed decode requires identical latent values")
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        """Load checkpoint tensors, stacking q/k/v and gate/up projections like vLLM's Qwen3."""
-        stacked_params_mapping = [
+        """Load the checkpoint shards for BF16 or mixed FP8/BF16 projections."""
+        stacked_params_mapping: list[tuple[str, str, str | int]] = [
             # (parameter, checkpoint, shard id)
-            (".qkv_proj", ".q_proj", "q"),
-            (".qkv_proj", ".k_proj", "k"),
-            (".qkv_proj", ".v_proj", "v"),
             (".gate_up_proj", ".gate_proj", 0),
             (".gate_up_proj", ".up_proj", 1),
         ]
+        if self.serialized_fp8:
+            stacked_params_mapping.extend([(".kv_proj", ".k_proj", 0), (".kv_proj", ".v_proj", 1)])
+        else:
+            stacked_params_mapping.extend(
+                [(".qkv_proj", ".q_proj", "q"), (".qkv_proj", ".k_proj", "k"), (".qkv_proj", ".v_proj", "v")]
+            )
         parameters = dict(self.named_parameters())
         # A stacked parameter is complete only once every checkpoint shard has loaded,
         # so completeness is checked by checkpoint name.
@@ -730,6 +780,15 @@ class PixelUMMDecoder(nn.Module):
         loaded = set()
         loaded_checkpoint = set()
         for checkpoint_key, tensor in weights:
+            if self.serialized_fp8:
+                if checkpoint_key.endswith(".fp8_weight"):
+                    checkpoint_key = checkpoint_key.removesuffix(".fp8_weight") + ".weight"
+                elif checkpoint_key.endswith(".fp8_scale"):
+                    if not (torch.isfinite(tensor) & (tensor > 0)).all():
+                        raise ValueError(f"PixelUMM FP8 scale must be finite and positive: {checkpoint_key}")
+                    checkpoint_key = checkpoint_key.removesuffix(".fp8_scale") + ".weight_scale_inv"
+                if checkpoint_key not in expected or checkpoint_key in loaded_checkpoint:
+                    raise ValueError(f"Unexpected or repeated PixelUMM decoder tensor: {checkpoint_key}")
             name = checkpoint_key
             for parameter_name, checkpoint_name, shard_id in stacked_params_mapping:
                 if checkpoint_name not in name:
@@ -1096,6 +1155,20 @@ class PixelUMMStreamingDecodeSession:
         self.finished = False
         self.seed = seed
         self.final_segment = True
+
+    def fork(self) -> "PixelUMMStreamingDecodeSession":
+        """Keep a restorable rolling window at a generation boundary.
+
+        Push and finish replace the latent and pixel tensors. Each branch owns
+        its mutable frame mappings, while the tensors are shared until replaced.
+        """
+        if not self.rolling or self.finished:
+            raise RuntimeError("Only open rolling PixelUMM sessions can be checkpointed.")
+        snapshot = copy(self)
+        snapshot.push_latent_frames = self.push_latent_frames.copy()
+        snapshot.push_pixel_frames = self.push_pixel_frames.copy()
+        snapshot.committed = []
+        return snapshot
 
     def _validate_parallel_state(self, operation: int, pixel_frames: int) -> None:
         if self.model._decode_group is None:
