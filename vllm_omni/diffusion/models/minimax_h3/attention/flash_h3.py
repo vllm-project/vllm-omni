@@ -56,8 +56,6 @@ class MiniMaxH3FlashAttentionImpl(FlashAttentionImpl):
         extra = attn_metadata.extra
         if (
             self.causal
-            # Keep the short text refiners on their original varlen kernels.
-            or query.shape[1] < 4096
             or attn_metadata.attn_mask is not None
             or attn_metadata.full_attn_spans is not None
             or attn_metadata.query_ranges is not None
@@ -75,4 +73,11 @@ class MiniMaxH3FlashAttentionImpl(FlashAttentionImpl):
         if resolved is None:
             return super().forward_fa_npu(query, key, value, attn_metadata)
         used_k = resolved[1][0]
+        # The threshold is the real document length, not the padded batch length:
+        # a large padded batch can still hold a short text refiner.
+        if used_k < 4096:
+            return super().forward_fa_npu(query, key, value, attn_metadata)
+        # The parent's laser_input_scale pre/post-scaling exists because the laser
+        # kernel keeps unscaled S=QK^T in an fp16 workspace. fused_attn_score does
+        # not, so that scaling must not be transplanted into this path.
         return _prefix_bnsd(query, key[:, :used_k], value[:, :used_k], self.softmax_scale)
