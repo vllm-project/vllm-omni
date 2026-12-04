@@ -43,7 +43,6 @@ if HAS_TRITON:
             source = tl.where(offset < half, offset + half, offset - half)
         value = tl.load(weight + expert * expert_elems + source, offset < expert_elems, other=0.0).to(tl.float32)
         factor = tl.load(scale + expert * scale_stride)
-        # Match PyTorch BF16 rounding (same as linear materialize).
         result = (value * factor).to(tl.bfloat16, fp_downcast_rounding="rtne")
         tl.store(output + expert * expert_elems + offset, result, offset < expert_elems)
 
@@ -121,7 +120,6 @@ def dequantize_fp8_experts(layer: torch.nn.Module, backend: Fp8MoeBackend) -> tu
     num_experts = w13.shape[0]
     w13_scale = _expert_scale(layer, "w13_weight_scale", num_experts, w13.device)
     w2_scale = _expert_scale(layer, "w2_weight_scale", num_experts, w2.device)
-    # vLLM stores FlashInfer's w13 as [up; gate] (swap_w13_to_w31).
     return (
         _dequant_expert_weight(w13, w13_scale, swap_halves=backend == Fp8MoeBackend.FLASHINFER_CUTLASS),
         _dequant_expert_weight(w2, w2_scale),
@@ -184,7 +182,6 @@ def install_moe_dispatch(
         return apply_high_moe(layer, x, topk_weights, topk_ids, method.fp8_backend)
 
     def process_weights_after_loading(layer: torch.nn.Module) -> None:
-        """Raise ValueError for invalid expert scales after ModelOpt finalizes them."""
         type(method).process_weights_after_loading(method, layer)
         for name in ("w13_weight_scale", "w2_weight_scale"):
             _validate_positive_finite_scale(getattr(layer, name), f"{module_name}.{name}")
