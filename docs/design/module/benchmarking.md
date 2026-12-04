@@ -65,6 +65,11 @@ routed experts; its dense linears remain BF16 because the AR online registry
 has no INT8 linear method. The diffusion shorthand must not be passed as
 the AR engine's `quantization` method on Ascend.
 VAE tiling is enabled.
+The A3 image-edit case enables `custom_ensure_client_side_data` so the shared
+dataset loader fetches the input image and encodes it as a PNG data URL before
+warmup and measurement. Requests reuse that payload instead of asking the
+server to download the remote image for every request. Initial dataset
+preparation still requires access to the image source.
 Two excluded warmups precede the fixed eight-step, guidance-2.5, seed-42
 workloads. The cases collect new hardware-specific baselines, independently
 of the GPU FP8 and legacy chat-client baselines. The legacy diffusion runner

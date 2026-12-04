@@ -212,6 +212,7 @@
           "return_stage_metrics": true
         },
         "num_warmups": 2,
+        "custom_ensure_client_side_data": true,
         "seed": 42
       }
     ]
