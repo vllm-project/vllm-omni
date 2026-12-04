@@ -342,7 +342,7 @@ def test_eager_decoder_groups_preserve_tile_order_and_single_tile_projections():
     vae.post_quant_conv = torch.nn.Identity()
     vae.decoder = image_vae._ViT2dDecoder(_tiny_vae_config()["vit_decoder_kwargs"], in_channels=24)
     generator = torch.Generator().manual_seed(17)
-    tile_count = 5
+    tile_count = 17
     tiles = list(torch.randn(tile_count, 24, 1, 2, 3, generator=generator).split(1))
     linear_batches = []
     decoder_batches = []
