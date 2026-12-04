@@ -1,0 +1,161 @@
+{
+  "head_sha": "2d0c9acdbe26ce16f88612fa0a94011bac7fd621",
+  "scope": "Same-head Improved Model synchronous vs streaming; CPU physics/rendering; metrics exclude simulation rendering. No Baseline-vs-Improved Model claim.",
+  "groups": {
+    "libero_spatial/synchronous": {
+      "successes": 10,
+      "episodes": 10,
+      "actions_per_s": 4.008957340402549,
+      "rendering_excluded_execution_window_ms": {
+        "n": 62,
+        "mean": 1605.3023955168862,
+        "std": 77.97147275650613,
+        "p50": 1598.3791195321828,
+        "p95": 1706.4260739367455
+      }
+    },
+    "libero_object/synchronous": {
+      "successes": 10,
+      "episodes": 10,
+      "actions_per_s": 5.170823596813262,
+      "rendering_excluded_execution_window_ms": {
+        "n": 73,
+        "mean": 1352.9979980180728,
+        "std": 70.92355900022397,
+        "p50": 1336.3500041887164,
+        "p95": 1489.3137628212571
+      }
+    },
+    "libero_goal/synchronous": {
+      "successes": 10,
+      "episodes": 10,
+      "actions_per_s": 4.514119955080808,
+      "rendering_excluded_execution_window_ms": {
+        "n": 62,
+        "mean": 1366.7781898421385,
+        "std": 64.38567871485876,
+        "p50": 1340.4642625246197,
+        "p95": 1495.499739004299
+      }
+    },
+    "libero_10/synchronous": {
+      "successes": 9,
+      "episodes": 10,
+      "actions_per_s": 7.498411178268123,
+      "rendering_excluded_execution_window_ms": {
+        "n": 162,
+        "mean": 1292.939211762177,
+        "std": 88.87788168092838,
+        "p50": 1269.3148399703205,
+        "p95": 1468.740673922002
+      }
+    },
+    "libero_spatial/streaming": {
+      "successes": 10,
+      "episodes": 10,
+      "actions_per_s": 4.526450934455474,
+      "rendering_excluded_execution_window_ms": {
+        "n": 62,
+        "mean": 1218.9225502867973,
+        "std": 69.7156086088115,
+        "p50": 1222.9467353317887,
+        "p95": 1308.2747265929356
+      }
+    },
+    "libero_object/streaming": {
+      "successes": 10,
+      "episodes": 10,
+      "actions_per_s": 5.808750088124079,
+      "rendering_excluded_execution_window_ms": {
+        "n": 73,
+        "mean": 979.2189826385105,
+        "std": 48.921227911069906,
+        "p50": 973.7088913097978,
+        "p95": 1069.6878913789985
+      }
+    },
+    "libero_goal/streaming": {
+      "successes": 10,
+      "episodes": 10,
+      "actions_per_s": 5.197050050753455,
+      "rendering_excluded_execution_window_ms": {
+        "n": 62,
+        "mean": 988.85846267935,
+        "std": 51.91214774049056,
+        "p50": 971.4046961162239,
+        "p95": 1111.3648215308783
+      }
+    },
+    "libero_10/streaming": {
+      "successes": 9,
+      "episodes": 10,
+      "actions_per_s": 9.004463548764122,
+      "rendering_excluded_execution_window_ms": {
+        "n": 162,
+        "mean": 940.9581662592605,
+        "std": 63.093489096777276,
+        "p50": 919.8108694981784,
+        "p95": 1056.6250453004614
+      }
+    }
+  },
+  "modes": {
+    "synchronous": {
+      "successes": 39,
+      "episodes": 40,
+      "executed_actions": 6081,
+      "effective_s": 1102.073573575355,
+      "actions_per_s": 5.517780432999564,
+      "rendering_excluded_execution_window_ms": {
+        "n": 359,
+        "mean": 1371.8495890057145,
+        "std": 136.57304079615483,
+        "p50": 1339.7312611341476,
+        "p95": 1653.9202510379255
+      }
+    },
+    "streaming": {
+      "successes": 39,
+      "episodes": 40,
+      "executed_actions": 6081,
+      "effective_s": 954.0862197410315,
+      "actions_per_s": 6.373637805659295,
+      "rendering_excluded_execution_window_ms": {
+        "n": 359,
+        "mean": 1005.0156865473889,
+        "std": 116.28424565407198,
+        "p50": 973.8657050766051,
+        "p95": 1257.5486861169338
+      }
+    }
+  },
+  "environment": {
+    "head_sha": "2d0c9acdbe26ce16f88612fa0a94011bac7fd621",
+    "physical_npu": 5,
+    "runtime_ordinal": 0,
+    "platform": "NPUOmniPlatform",
+    "vllm_version": "0.34.0",
+    "torch": "2.10.0+cpu",
+    "python": "3.12.13",
+    "versions": {
+      "torch-npu": "2.10.0.post7",
+      "diffusers": "0.42.0",
+      "transformers": "5.19.0",
+      "vllm-ascend": "0.19.1rc2.dev3635+g19c063b54"
+    }
+  },
+  "cann": "9.3.0",
+  "warmup": "2 synthetic requests per suite/mode; 10 dummy stabilization actions per episode",
+  "early_stop_actions": null,
+  "sampling_steps": 10,
+  "action_horizon": 16,
+  "initial_states_per_task": 1,
+  "seed": 0,
+  "controller_exit_code": 0,
+  "external_dependencies": "Legacy LIBERO runtime supplied separately; clean-checkout packaging remains incomplete.",
+  "checkpoint_provenance": "Both arms use the same read-only Improved Model checkpoint. A public immutable checkpoint identifier/hash is not yet established in this evidence bundle.",
+  "deltas_pct": {
+    "rendering_excluded_window_p95_reduction": 23.965579033949602,
+    "executed_throughput_increase": 15.510899410589118
+  }
+}

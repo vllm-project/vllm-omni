@@ -1,0 +1,1172 @@
+{
+  "description": "Minimal runtime files for the four documented LIBERO suites; original meshes and textures unchanged.",
+  "suites": [
+    "libero_spatial",
+    "libero_object",
+    "libero_goal",
+    "libero_10"
+  ],
+  "total_bytes": 211038741,
+  "files": {
+    "__init__.py": {
+      "bytes": 66,
+      "sha256": "b6dd79035b02abc5b74867b4059663fd3462e0c231edf5121b30d3dfd6b8fd28"
+    },
+    "libero/LICENSE": {
+      "bytes": 1080,
+      "sha256": "e2885fd30a08381b799c4a33385522b23d637b4051b8f9a7f9f2519944b68ff6"
+    },
+    "libero/__init__.py": {
+      "bytes": 654,
+      "sha256": "14d524f36085a5a5b07f6e6396818584abc3fbe2c7c0b148b43e2e180fd96b1c"
+    },
+    "libero/assets/articulated_objects/flat_stove/metal.png": {
+      "bytes": 196878,
+      "sha256": "93784216a66b52be9c8ccc3732e50f511815291e32f34f97bd139ed7229061fa"
+    },
+    "libero/assets/articulated_objects/flat_stove/stove_burner/burnerplate.stl": {
+      "bytes": 35284,
+      "sha256": "93526fc3f2585e828c115f0f20d5ff43129ce7dc46c9fcc8216c4015c717bd00"
+    },
+    "libero/assets/articulated_objects/flat_stove/stove_knob_base/visual/stove_knob_base_vis.msh": {
+      "bytes": 13408,
+      "sha256": "d65ed847f007e5f3e1a01edb45c63ccb9f881f92479ec516028fb654f4077ddc"
+    },
+    "libero/assets/articulated_objects/flat_stove/stove_knob_button/visual/stove_knob_button_vis.msh": {
+      "bytes": 34792,
+      "sha256": "b7cff7b5899505d5abcfed347a86fe7ef837203560838b9d9453196a91f8a743"
+    },
+    "libero/assets/articulated_objects/flat_stove.xml": {
+      "bytes": 7180,
+      "sha256": "046748f5543cdfc1500d74f8ca60a992ad6633717396a2d4f505eb79aa102cb1"
+    },
+    "libero/assets/articulated_objects/meshes/microwave/micro.stl": {
+      "bytes": 14484,
+      "sha256": "0825383a47b711561328d1db63ee9aa15c2c182f362298c315ee2cb2cd0fba1d"
+    },
+    "libero/assets/articulated_objects/meshes/microwave/microbutton.stl": {
+      "bytes": 5484,
+      "sha256": "d932505444c465f2a73aebbb4f2bf220f4b0978ebafd1e49f2e1c0a23f9f27b7"
+    },
+    "libero/assets/articulated_objects/meshes/microwave/microdoor.stl": {
+      "bytes": 6484,
+      "sha256": "e65499c915972f081c969636022ffe8a31a884ea9f0fa8aa9252993644575976"
+    },
+    "libero/assets/articulated_objects/meshes/microwave/microfeet.stl": {
+      "bytes": 7284,
+      "sha256": "07dc873d4e1f9a2fc5dc6e376729e5b4f5b8ed11a54e10d0bc7a22c6c7bd6bec"
+    },
+    "libero/assets/articulated_objects/meshes/microwave/microhandle.stl": {
+      "bytes": 8284,
+      "sha256": "b0610f828666b21e38d63c78b1e561ad28bb0914633f8af46a1dc64396b9aeab"
+    },
+    "libero/assets/articulated_objects/meshes/microwave/microwindow.stl": {
+      "bytes": 684,
+      "sha256": "9f9638d4dbded50ee3ee25e6b77aa8f8abda3b17ce801528fb5c8e85d1adc7ae"
+    },
+    "libero/assets/articulated_objects/microwave.xml": {
+      "bytes": 4442,
+      "sha256": "d06c1e44acb830c529a843e566deedfc5693a6e11f68a3d1d59d49021890fbdf"
+    },
+    "libero/assets/articulated_objects/textures/metal1.png": {
+      "bytes": 289552,
+      "sha256": "0d25fa8affbb0f579220f0cdad6ee74f875495822ee79bb5afd23d73671f6363"
+    },
+    "libero/assets/articulated_objects/white_cabinet/metal.png": {
+      "bytes": 196878,
+      "sha256": "93784216a66b52be9c8ccc3732e50f511815291e32f34f97bd139ed7229061fa"
+    },
+    "libero/assets/articulated_objects/white_cabinet/white_cabinet_base/visual/white_cabinet_base_vis.msh": {
+      "bytes": 21400,
+      "sha256": "8bcf371361562de9ac8ac2fe06db6b6b695dde3cbe50e86de5a6e272d21e1f9c"
+    },
+    "libero/assets/articulated_objects/white_cabinet/white_cabinet_bottom/visual/white_cabinet_bottom_vis.msh": {
+      "bytes": 9088,
+      "sha256": "23181bdeb6ce44e3634318e6c946fa00f568eb25256b8546558775eda691700c"
+    },
+    "libero/assets/articulated_objects/white_cabinet/white_cabinet_bottom_handle/visual/white_cabinet_bottom_handle_vis.msh": {
+      "bytes": 40192,
+      "sha256": "a61587cbcebb8a8ad5dc0d8c60e6db4747a5a118397485a0a5eb5e171c2d397e"
+    },
+    "libero/assets/articulated_objects/white_cabinet/white_cabinet_middle/visual/white_cabinet_middle_vis.msh": {
+      "bytes": 9088,
+      "sha256": "580eead06792affbd91c1b5c17e3d1c94082fcb247eb4812d1a8ac4c120253c5"
+    },
+    "libero/assets/articulated_objects/white_cabinet/white_cabinet_middle_handle/visual/white_cabinet_middle_handle_vis.msh": {
+      "bytes": 40192,
+      "sha256": "1688f375dde79450d9e5cfcb5dc17a16c27018c9dbf74513577588d54e62e0a8"
+    },
+    "libero/assets/articulated_objects/white_cabinet/white_cabinet_top/visual/white_cabinet_top_vis.msh": {
+      "bytes": 9088,
+      "sha256": "2b7c08ad3740ad45965eaedd9cf07f64ea12dd4044cac7e71fa5b601b4cbb481"
+    },
+    "libero/assets/articulated_objects/white_cabinet/white_cabinet_top_handle/visual/white_cabinet_top_handle_vis.msh": {
+      "bytes": 40192,
+      "sha256": "58924271007a30a14eda7111e7eefd7be3f8b04a1d31bbf4964d7da419282df6"
+    },
+    "libero/assets/articulated_objects/white_cabinet/white_wood.png": {
+      "bytes": 2209978,
+      "sha256": "43524d6bca8df5042d5b45d0b0e458f34ea7f2d6445d026c5b204ee32acd8bea"
+    },
+    "libero/assets/articulated_objects/white_cabinet.xml": {
+      "bytes": 14365,
+      "sha256": "b8ebf670ad0d5533d9fedbfdd7909d263792fc6725d4ca5d4df987660cee264a"
+    },
+    "libero/assets/articulated_objects/wooden_cabinet/dark_fine_wood.png": {
+      "bytes": 42358,
+      "sha256": "9aaa94ef4cd61592b566569bba3569276a38ea5ff22ed4b978b77b038b38a11f"
+    },
+    "libero/assets/articulated_objects/wooden_cabinet/metal.png": {
+      "bytes": 196878,
+      "sha256": "93784216a66b52be9c8ccc3732e50f511815291e32f34f97bd139ed7229061fa"
+    },
+    "libero/assets/articulated_objects/wooden_cabinet/wooden_cabinet_base/visual/wooden_cabinet_base_vis.msh": {
+      "bytes": 21400,
+      "sha256": "8bcf371361562de9ac8ac2fe06db6b6b695dde3cbe50e86de5a6e272d21e1f9c"
+    },
+    "libero/assets/articulated_objects/wooden_cabinet/wooden_cabinet_bottom/visual/wooden_cabinet_bottom_vis.msh": {
+      "bytes": 9088,
+      "sha256": "23181bdeb6ce44e3634318e6c946fa00f568eb25256b8546558775eda691700c"
+    },
+    "libero/assets/articulated_objects/wooden_cabinet/wooden_cabinet_bottom_handle/visual/wooden_cabinet_bottom_handle_vis.msh": {
+      "bytes": 40192,
+      "sha256": "a61587cbcebb8a8ad5dc0d8c60e6db4747a5a118397485a0a5eb5e171c2d397e"
+    },
+    "libero/assets/articulated_objects/wooden_cabinet/wooden_cabinet_middle/visual/wooden_cabinet_middle_vis.msh": {
+      "bytes": 9088,
+      "sha256": "580eead06792affbd91c1b5c17e3d1c94082fcb247eb4812d1a8ac4c120253c5"
+    },
+    "libero/assets/articulated_objects/wooden_cabinet/wooden_cabinet_middle_handle/visual/wooden_cabinet_middle_handle_vis.msh": {
+      "bytes": 40192,
+      "sha256": "1688f375dde79450d9e5cfcb5dc17a16c27018c9dbf74513577588d54e62e0a8"
+    },
+    "libero/assets/articulated_objects/wooden_cabinet/wooden_cabinet_top/visual/wooden_cabinet_top_vis.msh": {
+      "bytes": 9088,
+      "sha256": "2b7c08ad3740ad45965eaedd9cf07f64ea12dd4044cac7e71fa5b601b4cbb481"
+    },
+    "libero/assets/articulated_objects/wooden_cabinet/wooden_cabinet_top_handle/visual/wooden_cabinet_top_handle_vis.msh": {
+      "bytes": 40192,
+      "sha256": "58924271007a30a14eda7111e7eefd7be3f8b04a1d31bbf4964d7da419282df6"
+    },
+    "libero/assets/articulated_objects/wooden_cabinet.xml": {
+      "bytes": 14435,
+      "sha256": "eca251258c7ff6a05fa181a316c767508801812f4ea870921f3ce28fd82ea7af"
+    },
+    "libero/assets/scenes/black_book/black_book_texture.png": {
+      "bytes": 186624,
+      "sha256": "b743b0e878a10e579371707f3d135c6e7a80a8c307fffabfe1fea6a784830ec2"
+    },
+    "libero/assets/scenes/black_book/visual/black_book_vis.msh": {
+      "bytes": 773296,
+      "sha256": "ca4a7f95bad5dee37a99c0374df132eadf5f8304770e5830f3286d730c844049"
+    },
+    "libero/assets/scenes/desk/desk_texture.png": {
+      "bytes": 489350,
+      "sha256": "f1f228aca1dab2c88833d00d10983d3df62e64569bb61ad66865490cbd08a5c3"
+    },
+    "libero/assets/scenes/desk/visual/desk_vis.msh": {
+      "bytes": 742624,
+      "sha256": "b883c91335372a5f7be2af0b83b95d2db429a5010110c8ca9739aef03d15f8f3"
+    },
+    "libero/assets/scenes/floor_lamp/lamp_texture.png": {
+      "bytes": 24160,
+      "sha256": "a9735321ebc866113449bc4debb0c078752389d2b50541313ae7788f0fcde80d"
+    },
+    "libero/assets/scenes/floor_lamp/visual/floor_lamp_vis.msh": {
+      "bytes": 7983160,
+      "sha256": "6de4776381809fdc2f7a6eae997a8269fb40fe09ef977e05a3e4fa1949a4e949"
+    },
+    "libero/assets/scenes/fridge/metal.png": {
+      "bytes": 196878,
+      "sha256": "93784216a66b52be9c8ccc3732e50f511815291e32f34f97bd139ed7229061fa"
+    },
+    "libero/assets/scenes/fridge/visual/fridge_vis.msh": {
+      "bytes": 1395808,
+      "sha256": "41edbedd182c3c27ffe8bc2c2808f61bc575c80bc37d717a17af71d10a04a208"
+    },
+    "libero/assets/scenes/kitchen_background/kitchen_background.png": {
+      "bytes": 172490,
+      "sha256": "cb9379766b531eb8e6f44a1fa3df92430e0c73c6c3856a88521510e689bca15a"
+    },
+    "libero/assets/scenes/kitchen_background/visual/kitchen_background_vis.msh": {
+      "bytes": 7534528,
+      "sha256": "6b2487166e07650ba787129919fb3c4f77bfd912fdd4e265f5bf68992175417a"
+    },
+    "libero/assets/scenes/kitchen_background_hot_pot/visual/kitchen_background_hot_pot_vis.msh": {
+      "bytes": 845440,
+      "sha256": "05c173fb9ae96f7ed2fdccbeb14abb38e8db601f7802e9b78db04d9a5e2b0ce2"
+    },
+    "libero/assets/scenes/kitchen_background_pot/kitchen_background_pot.png": {
+      "bytes": 19103,
+      "sha256": "d953b50c28c2e7c42e5a31bee757984ea398ce464917edb4d02cb188dfc9b44f"
+    },
+    "libero/assets/scenes/kitchen_background_pot/visual/kitchen_background_pot_vis.msh": {
+      "bytes": 4344316,
+      "sha256": "f3348ee8738bcaf84b6f9df6cae65d764bbc159410aea32d5d40c09dc58b69ec"
+    },
+    "libero/assets/scenes/kitchen_background_stove/kitchen_background_stove.png": {
+      "bytes": 38611,
+      "sha256": "05be4ff65b6f9f4e89332b97628e9b9f1a176562afca6e14f5d325bd41f36e72"
+    },
+    "libero/assets/scenes/kitchen_background_stove/visual/kitchen_background_stove_vis.msh": {
+      "bytes": 6212608,
+      "sha256": "0efe7517df5bb76730dd0b951dcf40644e7c494005a89421229b422217998702"
+    },
+    "libero/assets/scenes/libero_floor_base_style.xml": {
+      "bytes": 4216,
+      "sha256": "df092a7d8ac7a5c4d1ce48e9a6dacf2f7ebaa362580e20de46d9644f3d5d1039"
+    },
+    "libero/assets/scenes/libero_kitchen_tabletop_base_style.xml": {
+      "bytes": 7214,
+      "sha256": "f867e7cb59e8ef27aea10edb7c341eca5d3230da8c354aff2a072cc557fd2977"
+    },
+    "libero/assets/scenes/libero_living_room_tabletop_base_style.xml": {
+      "bytes": 6745,
+      "sha256": "e22de70abac444dc7602546c46931580a3f06753ce941d0921f4f145e8eec70c"
+    },
+    "libero/assets/scenes/libero_study_base_style.xml": {
+      "bytes": 9420,
+      "sha256": "dbc88d0ada642f99762ddd25b778981721fd1c010ad9c0cd114dade7c5b8f909"
+    },
+    "libero/assets/scenes/libero_tabletop_base_style.xml": {
+      "bytes": 4857,
+      "sha256": "bb118118e3e02a0f23295c072d77c5a7c6b44cc773032dc79c17070b4e133f86"
+    },
+    "libero/assets/scenes/living_room/living_room_wall_unit.png": {
+      "bytes": 65012,
+      "sha256": "7e6f264015ca84d29a2850a7854517d0017ed53902ae3d851ae76441f5644730"
+    },
+    "libero/assets/scenes/living_room/visual/living_room_vis.msh": {
+      "bytes": 6514576,
+      "sha256": "326c50b18dfce7d338473ab8d99edce64c752cfef0203495faa2471dcafd4f8b"
+    },
+    "libero/assets/scenes/living_room_table/living_room_table_texture.png": {
+      "bytes": 1331834,
+      "sha256": "38f401fdbbdeae06bf4c674f2488ab4bda8b89519a1d58976c7265b1f7c8c1e7"
+    },
+    "libero/assets/scenes/living_room_table/visual/living_room_table_vis.msh": {
+      "bytes": 1699504,
+      "sha256": "9877f90c22971b98840ca6f8611fec6e0a8bec85f0e5f0a78e9e08bb57a8e2ec"
+    },
+    "libero/assets/scenes/office_book_shelf/ceramic.png": {
+      "bytes": 1442030,
+      "sha256": "beef464a2aa9143ba6a25a44adcbfd1f1aff16c5969edbf08019b61025388402"
+    },
+    "libero/assets/scenes/office_book_shelf/visual/office_book_shelf_vis.msh": {
+      "bytes": 45160,
+      "sha256": "6386615fc43e41bd8df6544cdf95acf18fc0becf6e36266bfb5c66b7410472a5"
+    },
+    "libero/assets/scenes/plant/plant_texture.png": {
+      "bytes": 1583401,
+      "sha256": "216886be0ecd4a765b5f00fe664dd27f25d7af19caef1c2012c4cca429d66349"
+    },
+    "libero/assets/scenes/plant/visual/plant_vis.msh": {
+      "bytes": 732472,
+      "sha256": "648fed3592f88784f1dfde93387ca744b1b428ffed5d6a3a7317108b3cae45c5"
+    },
+    "libero/assets/scenes/study_wall_painting/study_wall_painting.png": {
+      "bytes": 432815,
+      "sha256": "fa1bf8b6658d03b9b20ff6ea0276fed8b68d50894579d43caca2a94fd246063a"
+    },
+    "libero/assets/scenes/study_wall_painting/visual/study_wall_painting_vis.msh": {
+      "bytes": 98080,
+      "sha256": "ba42ab1796e320228178614b43b837531620c91503ba12b3b4b59f062e431821"
+    },
+    "libero/assets/scenes/wall_decoration/visual/wall_decoration_vis.msh": {
+      "bytes": 1312,
+      "sha256": "30c873f6e13e19a721672219d0b964a3de9ddacc6b44906888c9bf366254e1bb"
+    },
+    "libero/assets/scenes/wall_decoration/wall_decoration_texture.png": {
+      "bytes": 4492846,
+      "sha256": "b30b2b6f7499d05a4c502e3699027e14e9646023f4035b14b56f1fb55703bc3e"
+    },
+    "libero/assets/stable_hope_objects/alphabet_soup/alphabet_soup.xml": {
+      "bytes": 5812,
+      "sha256": "09a230f3cc5cbb437190adb9d2212ad20edfb5904bda8094a5db7acb2595afc3"
+    },
+    "libero/assets/stable_hope_objects/alphabet_soup/texture_map.png": {
+      "bytes": 1138366,
+      "sha256": "cd47556b3b2916ae138e8fd370d4f5192a2fe100369eec254c3c173409f48674"
+    },
+    "libero/assets/stable_hope_objects/alphabet_soup/visual/textured_vis.msh": {
+      "bytes": 1496788,
+      "sha256": "a9f36a95f4ad97cb141f134251114d46cc4f3950229d76ac815e751cc0cf121e"
+    },
+    "libero/assets/stable_hope_objects/bbq_sauce/bbq_sauce.xml": {
+      "bytes": 1680,
+      "sha256": "2ec3d7d89ce3dbbe600dd5714a568efcd326104a8f786fdf0a6d1def19ae56e0"
+    },
+    "libero/assets/stable_hope_objects/bbq_sauce/texture_map.png": {
+      "bytes": 2089204,
+      "sha256": "be21c2549bc0da64ec29665e3d064fcdb1d42a9f93f89eb38eecc4b08b4a3d39"
+    },
+    "libero/assets/stable_hope_objects/bbq_sauce/visual/bbq_sauce_vis.msh": {
+      "bytes": 1737736,
+      "sha256": "8c2c8c6238e5b78c50fa7986a6de52f3c437a0e85cc1048760ed1f5fa868480c"
+    },
+    "libero/assets/stable_hope_objects/butter/butter.xml": {
+      "bytes": 1053,
+      "sha256": "2d0d3ffd627243007e8bd8106140f9b5abbf6115a30a59c21405e8c26ffb8aa9"
+    },
+    "libero/assets/stable_hope_objects/butter/texture_map.png": {
+      "bytes": 3158511,
+      "sha256": "e344d473644d71b919484f6b93d52707ea4821fe05c14514d7cd6cc24f2486c2"
+    },
+    "libero/assets/stable_hope_objects/butter/visual/butter_vis.msh": {
+      "bytes": 1554676,
+      "sha256": "88b3916e53c813c7e06c856d7e0563e636c07247d95982c2cd05abc0ebd0cc68"
+    },
+    "libero/assets/stable_hope_objects/chocolate_pudding/chocolate_pudding.xml": {
+      "bytes": 1065,
+      "sha256": "f2ec3318aeed8feb6b16d234149ce52127050e81c65f7d43aaa6384cdd26ecf2"
+    },
+    "libero/assets/stable_hope_objects/chocolate_pudding/texture_map.png": {
+      "bytes": 3334239,
+      "sha256": "4d2db3872437523fd5fc5611728c154d475d05642c0d2a64ce60065e3c6ffc48"
+    },
+    "libero/assets/stable_hope_objects/chocolate_pudding/visual/textured_vis.msh": {
+      "bytes": 1949848,
+      "sha256": "34c7f14b29daa9f99daafe962866e0b4ea59d38863d04e3da1d4a7ed4e6244fd"
+    },
+    "libero/assets/stable_hope_objects/cookies/cookies.xml": {
+      "bytes": 1063,
+      "sha256": "f79f4e6274a286b10ea8f8799690c56c7ddbb2ca2c63703c06c92febb966bf70"
+    },
+    "libero/assets/stable_hope_objects/cookies/texture_map.png": {
+      "bytes": 3248302,
+      "sha256": "e1c4be04c8a9d60ba33ef100354c451a4b02f1bdc2fc7607708b2ff4ff82d783"
+    },
+    "libero/assets/stable_hope_objects/cookies/visual/cookies_vis.msh": {
+      "bytes": 1928248,
+      "sha256": "bd2f87872eb6ac780525ec5bd710d690d520f7d6725b10625f8ee403115308df"
+    },
+    "libero/assets/stable_hope_objects/cream_cheese/cream_cheese.xml": {
+      "bytes": 1550,
+      "sha256": "a1bbeb0321d9d20d723aca62baa54f6012bf74c0af5d4f767a58ca0cdde50d95"
+    },
+    "libero/assets/stable_hope_objects/cream_cheese/texture_map.png": {
+      "bytes": 3071899,
+      "sha256": "6ef390c92c83f6f27da79df09130e48bda6785f98181942d2ec2548ab2afa814"
+    },
+    "libero/assets/stable_hope_objects/cream_cheese/visual/cream_cheese_vis.msh": {
+      "bytes": 1753612,
+      "sha256": "0110fcd0351384174e70956ae83c4b30a677bc5673aa8107213b73334efbdf3b"
+    },
+    "libero/assets/stable_hope_objects/ketchup/ketchup.xml": {
+      "bytes": 3656,
+      "sha256": "9007c9658863067a55dcea588d2000c9779e9edb1ba9d816312a840cb190064b"
+    },
+    "libero/assets/stable_hope_objects/ketchup/texture_map.png": {
+      "bytes": 1898296,
+      "sha256": "01edda2f924589b0a23aac084c1270a4a39afde79131a1bec73f7a23ad592bfe"
+    },
+    "libero/assets/stable_hope_objects/ketchup/visual/textured_vis.msh": {
+      "bytes": 1677796,
+      "sha256": "52a6903d11261ef819b707241f058de28dced28746f9bbb142649a18f1d48321"
+    },
+    "libero/assets/stable_hope_objects/milk/milk.xml": {
+      "bytes": 1778,
+      "sha256": "41febcc4121fae47a42f2e667a6b18f722b3feb863241b4533613672c36ad160"
+    },
+    "libero/assets/stable_hope_objects/milk/texture_map.png": {
+      "bytes": 3384036,
+      "sha256": "0e6130ec7a6a611a2574bba4f3d77bfaecd8ff6ed0fd449e34fe8479f4585ec3"
+    },
+    "libero/assets/stable_hope_objects/milk/visual/textured_vis.msh": {
+      "bytes": 1578328,
+      "sha256": "540a0eedb3d483e96dda195f06ce531f9991c9f07fece482f569131ab69a8036"
+    },
+    "libero/assets/stable_hope_objects/orange_juice/orange_juice.xml": {
+      "bytes": 1786,
+      "sha256": "c0c9ac0596d8978fe3aceec05dde0fab3e9f5eda4fedbda6ceb5d5276806618e"
+    },
+    "libero/assets/stable_hope_objects/orange_juice/texture_map.png": {
+      "bytes": 3637784,
+      "sha256": "2488e5d72c7848db195be1d5a08d45a00b04122fff7ddcc107014d177d6d08c9"
+    },
+    "libero/assets/stable_hope_objects/orange_juice/visual/textured_vis.msh": {
+      "bytes": 2152672,
+      "sha256": "9ebfebfe88f469abd9015bea348f242ee36a93829f75975535dcb44a5c3d876d"
+    },
+    "libero/assets/stable_hope_objects/salad_dressing/salad_dressing.xml": {
+      "bytes": 4379,
+      "sha256": "dfc46d9f59fce1f814a80d1bd476d93216e8b16489e1761e8f5506e5f30980c8"
+    },
+    "libero/assets/stable_hope_objects/salad_dressing/texture_map.png": {
+      "bytes": 2721594,
+      "sha256": "17ac6d99eebf065eaa2243ebc578da65e7d5f112bbff75f083e451578efaae22"
+    },
+    "libero/assets/stable_hope_objects/salad_dressing/visual/textured_vis.msh": {
+      "bytes": 2117896,
+      "sha256": "11e210c93786626e66c832f1d5a0178eddf88e79775cc8e59cc060b52fc0abab"
+    },
+    "libero/assets/stable_hope_objects/tomato_sauce/texture_map.png": {
+      "bytes": 2451651,
+      "sha256": "9372cff38688004b69e7a1fc60ffa2576d6cf31a884de279d0d67bdd4a35c631"
+    },
+    "libero/assets/stable_hope_objects/tomato_sauce/tomato_sauce.xml": {
+      "bytes": 6520,
+      "sha256": "b13d88bc065d04481150832581812bd0cbc9e4c0efcabccda2dc8d58654ee32b"
+    },
+    "libero/assets/stable_hope_objects/tomato_sauce/visual/textured_vis.msh": {
+      "bytes": 3087520,
+      "sha256": "eeb9ee401b204db5ca5b98cf8d52274695b5562ee31f0affaca58a25a07cc2e4"
+    },
+    "libero/assets/stable_scanned_objects/akita_black_bowl/akita_black_bowl.xml": {
+      "bytes": 10343,
+      "sha256": "18c1074cfa09baea739bb75928f9bd2bd80e22ac18655f6a27f005dbf77ccfda"
+    },
+    "libero/assets/stable_scanned_objects/akita_black_bowl/texture.png": {
+      "bytes": 12751242,
+      "sha256": "8a646d98b084b7400dd91beed9c83e10b4a4dca572896b3974356b7937a4bd85"
+    },
+    "libero/assets/stable_scanned_objects/akita_black_bowl/visual/akita_black_bowl_vis.msh": {
+      "bytes": 4592392,
+      "sha256": "6474d536a740e995c3a2eaeb74c61e14da94131b0b222c250b61b30b13d11229"
+    },
+    "libero/assets/stable_scanned_objects/basket/basket.xml": {
+      "bytes": 2167,
+      "sha256": "9c1a8263944d17f5265de9cb5aec3cee934979dee19361d21f15e2128f22d253"
+    },
+    "libero/assets/stable_scanned_objects/basket/texture.png": {
+      "bytes": 11112400,
+      "sha256": "89c2107a39ce27d7dffc383153153e021958408cd6fffd8bf8f318a0bb2c302b"
+    },
+    "libero/assets/stable_scanned_objects/basket/visual/basket_vis.msh": {
+      "bytes": 7170136,
+      "sha256": "51ca04e71fbca8a4fdd5fa86362867d414e401923e1cb9b0daed488513b46734"
+    },
+    "libero/assets/stable_scanned_objects/chefmate_8_frypan/chefmate_8_frypan.xml": {
+      "bytes": 6791,
+      "sha256": "8ba227a630dfb2f25f4b4285659460f5eddb59d8b7c90013a0c5ea0812da2376"
+    },
+    "libero/assets/stable_scanned_objects/chefmate_8_frypan/texture.png": {
+      "bytes": 752681,
+      "sha256": "7b6adc65fc2f18030a1aa0c3dde2c1719e7b74431e0e5279bea9b6416af7deb6"
+    },
+    "libero/assets/stable_scanned_objects/chefmate_8_frypan/visual/chefmate_8_frypan_vis.msh": {
+      "bytes": 1006576,
+      "sha256": "65e0483c19250107aef692fa80a8d597ef89bcf7ea28e6e9c2a4adcfa775acd2"
+    },
+    "libero/assets/stable_scanned_objects/glazed_rim_porcelain_ramekin/glazed_rim_porcelain_ramekin.xml": {
+      "bytes": 6886,
+      "sha256": "61cf1b665e52faf68a98b044da3fc2b42f2303485b6445743741fbf99d3f9bcf"
+    },
+    "libero/assets/stable_scanned_objects/glazed_rim_porcelain_ramekin/texture.png": {
+      "bytes": 311263,
+      "sha256": "7323b1d08b6242dd9127f853e23bb5b2651c8665dcb3c78ed00a632aef567750"
+    },
+    "libero/assets/stable_scanned_objects/glazed_rim_porcelain_ramekin/visual/glazed_rim_porcelain_ramekin_vis.msh": {
+      "bytes": 1757608,
+      "sha256": "9ef1877c027112d27fca3e8b16e7c226fb02f52345750b8d8c8217ad0c41c5eb"
+    },
+    "libero/assets/stable_scanned_objects/plate/plate.xml": {
+      "bytes": 3158,
+      "sha256": "72b4de23b2daa3169843b784998c0c3c30a6559c6c85917c6b86e3d39fa241e6"
+    },
+    "libero/assets/stable_scanned_objects/plate/texture.png": {
+      "bytes": 8660937,
+      "sha256": "6b742142bf0e29a90d76c4b0254a4481e9eff4807eff3ac6c4ac67a5888fb005"
+    },
+    "libero/assets/stable_scanned_objects/plate/visual/model_vis.msh": {
+      "bytes": 374128,
+      "sha256": "7d3278b1cefb2ed496094cad18f0c66004ee65ab933122ec8d5efdc78daa96b4"
+    },
+    "libero/assets/textures/ceramic.png": {
+      "bytes": 1442030,
+      "sha256": "beef464a2aa9143ba6a25a44adcbfd1f1aff16c5969edbf08019b61025388402"
+    },
+    "libero/assets/textures/gray_ceramic_tile.png": {
+      "bytes": 435890,
+      "sha256": "93a1c2b647f31aded62b4125439e17aa1a55c8f4e77820909d9a1c235f6c7315"
+    },
+    "libero/assets/textures/light-gray-floor-tile.png": {
+      "bytes": 73373,
+      "sha256": "a2aae4ba3b38c3ab9851eca9ad6e76cef9357ef75b3e9a4b280f694ca30acbc5"
+    },
+    "libero/assets/textures/light-gray-plaster.png": {
+      "bytes": 516639,
+      "sha256": "d0bdaf13b44ab6ef3122451f6b3853e40bdf20bb9be7662649683ba525dfe191"
+    },
+    "libero/assets/textures/martin_novak_wood_table.png": {
+      "bytes": 940180,
+      "sha256": "9d714fbf44d4d44f279761c0ddd0b2fd7271446cdbb85fcbef8677fe5f929850"
+    },
+    "libero/assets/textures/seamless_wood_planks_floor.png": {
+      "bytes": 3174441,
+      "sha256": "c7a70ef3fad0cafc1d196e49f9ff1b483d0a5e62ed457b108a9c9b2c9ed1dd13"
+    },
+    "libero/assets/textures/yellow_linen_wall_texture.png": {
+      "bytes": 607573,
+      "sha256": "292d1bb3a8536b2faf73c91b9d6b11ac90c58136cbaade2af0d7b941f70904aa"
+    },
+    "libero/assets/turbosquid_objects/black_book/black_book.xml": {
+      "bytes": 1086,
+      "sha256": "dd50260bf3fe93abd3d4694403082b4025409ab0ee1590d8a73bd00c8a804b83"
+    },
+    "libero/assets/turbosquid_objects/black_book/black_book_texture.png": {
+      "bytes": 186624,
+      "sha256": "b743b0e878a10e579371707f3d135c6e7a80a8c307fffabfe1fea6a784830ec2"
+    },
+    "libero/assets/turbosquid_objects/black_book/visual/black_book_vis.msh": {
+      "bytes": 773296,
+      "sha256": "ca4a7f95bad5dee37a99c0374df132eadf5f8304770e5830f3286d730c844049"
+    },
+    "libero/assets/turbosquid_objects/desk_caddy/desk_caddy.xml": {
+      "bytes": 5572,
+      "sha256": "267de04e2191517700fced70d9f434958ba88d5e8d449e9def43aeaedd82dd85"
+    },
+    "libero/assets/turbosquid_objects/desk_caddy/desk_caddy_texture.png": {
+      "bytes": 11230178,
+      "sha256": "ea07fb85ab5ef7167040e459ae4442827d114d778aaf4f6a8229bc3898406238"
+    },
+    "libero/assets/turbosquid_objects/desk_caddy/visual/desk_caddy_vis.msh": {
+      "bytes": 2696776,
+      "sha256": "c2a31df6411aa382d91553a594faa2cb9577908c3881b9022616f9d6604333a4"
+    },
+    "libero/assets/turbosquid_objects/moka_pot/metal_diff.png": {
+      "bytes": 1036822,
+      "sha256": "4b59ae89c09579b8edcf29df79fc17090f9d9fd1ac8275a7bd3b5cabf376ffaa"
+    },
+    "libero/assets/turbosquid_objects/moka_pot/moka_pot.xml": {
+      "bytes": 4917,
+      "sha256": "b42223663280e10a755a65b395f3d6ef4f2e2ac476024a50c1e66cff9bfe5215"
+    },
+    "libero/assets/turbosquid_objects/moka_pot/rubber_black.png": {
+      "bytes": 492169,
+      "sha256": "8147f34af7c3e5c6b7c8496e34f848662a91d10cb55aae5bab8150eb7ff02e81"
+    },
+    "libero/assets/turbosquid_objects/moka_pot/visual/moka_pot_body_vis.msh": {
+      "bytes": 155212,
+      "sha256": "5b3009030d48d383572e7a3930ef0bbb55e16b59e9f2451a798c904dfdc227ca"
+    },
+    "libero/assets/turbosquid_objects/moka_pot/visual/moka_pot_handle_vis.msh": {
+      "bytes": 81772,
+      "sha256": "a9eb6b68faa6bb883cfa4c3d308935d4b777041a750e52ddebb048d387dc95b8"
+    },
+    "libero/assets/turbosquid_objects/porcelain_mug/porcelain_mug.xml": {
+      "bytes": 6073,
+      "sha256": "cd72828fc40d20ccd8d3fb08ae37fbc87cb9957309eb4e3d04244554491f753e"
+    },
+    "libero/assets/turbosquid_objects/porcelain_mug/porcelain_mug_texture.png": {
+      "bytes": 7293802,
+      "sha256": "bab4363b4e86e3352718ef1c3849a632fa06f83528bb408f4b533ceb01b3bc25"
+    },
+    "libero/assets/turbosquid_objects/porcelain_mug/visual/porcelain_mug_vis.msh": {
+      "bytes": 1797568,
+      "sha256": "e0dc3f0a0585d172c6ff22e49173774e37bc8a4a8e74d8c583ecb7eb314ffc13"
+    },
+    "libero/assets/turbosquid_objects/red_coffee_mug/red_coffee_mug.xml": {
+      "bytes": 3485,
+      "sha256": "53ea9985fcbcb6ead587056a801e795967ac2bd5329ceedc2aed006467dc5f80"
+    },
+    "libero/assets/turbosquid_objects/red_coffee_mug/red_coffee_mug_texture.png": {
+      "bytes": 9780486,
+      "sha256": "056fe075297343bd294678be0f8df694a4f4e0563f42033bb167ce6b5bd0b3a9"
+    },
+    "libero/assets/turbosquid_objects/red_coffee_mug/visual/red_coffee_mug_vis.msh": {
+      "bytes": 1212208,
+      "sha256": "c4f694d1ea953d86ce29a085cf3613363a193a6e99446c190d88c47016d94fb6"
+    },
+    "libero/assets/turbosquid_objects/white_yellow_mug/visual/white_yellow_mug_vis.msh": {
+      "bytes": 913048,
+      "sha256": "aeabcc3a57b84549568a1d6907542ef9e65ea126c101f6f3985deb8b55d3aa79"
+    },
+    "libero/assets/turbosquid_objects/white_yellow_mug/white_yellow_mug.xml": {
+      "bytes": 10121,
+      "sha256": "134bfdb2e605b60609b63c4bae60d833ad027902973dfb6b912768e0870b435e"
+    },
+    "libero/assets/turbosquid_objects/white_yellow_mug/white_yellow_mug_texture.png": {
+      "bytes": 8119611,
+      "sha256": "152a4b711c33e8cb6956233043580331bd0f54d5b3dbc13a9bc870201b295890"
+    },
+    "libero/assets/turbosquid_objects/wine_bottle/cork_texture.png": {
+      "bytes": 1322298,
+      "sha256": "93a9c1d22c7256e423a1473b2bf9107b4e120cd249423f7e01289f9c6fd63feb"
+    },
+    "libero/assets/turbosquid_objects/wine_bottle/label_wine.png": {
+      "bytes": 158360,
+      "sha256": "a8caed4b3414dcf4b72558e339ce1cad1b90b4f159d0d293f06ed04a1f473241"
+    },
+    "libero/assets/turbosquid_objects/wine_bottle/visual/wine_bottle_red_cork_vis.msh": {
+      "bytes": 96352,
+      "sha256": "2b993448e727c8abf8c25a5ed28699e4594dc692e3eaad76a957627f0afcc474"
+    },
+    "libero/assets/turbosquid_objects/wine_bottle/visual/wine_bottle_red_logo_vis.msh": {
+      "bytes": 3472,
+      "sha256": "99e4f2bec9c76a5277dc40efe774f47e9f079ced13b4197f0ac79bb36bc54e47"
+    },
+    "libero/assets/turbosquid_objects/wine_bottle/visual/wine_bottle_red_main_vis.msh": {
+      "bytes": 487096,
+      "sha256": "92a7a897bdac34f47161cb418fbe6f7fc9056d2f0e93647beb8139cffeed270a"
+    },
+    "libero/assets/turbosquid_objects/wine_bottle/wine_bottle.xml": {
+      "bytes": 6827,
+      "sha256": "9bdae6cb59f9260544cb802d4babe32c23b9dd66e0a5fb2bdb4662b468ce1a17"
+    },
+    "libero/assets/turbosquid_objects/wine_rack/light-wood.png": {
+      "bytes": 801173,
+      "sha256": "967be64bdb170d36283bc43c2ae5d525ec88f78bc837dc7d0efc9a28d68caad1"
+    },
+    "libero/assets/turbosquid_objects/wine_rack/mahogany.png": {
+      "bytes": 66375,
+      "sha256": "702a734fef1bf0df4e446f98f571628f81e423caba64b5fcfd683bae42135c3b"
+    },
+    "libero/assets/turbosquid_objects/wine_rack/visual/wine_rack_planes_vis.msh": {
+      "bytes": 65140,
+      "sha256": "f3daf4c20ed4b513b0d3b19d5580aa6f9c677ab6935a138f316b00852714d936"
+    },
+    "libero/assets/turbosquid_objects/wine_rack/visual/wine_rack_stand_vis.msh": {
+      "bytes": 41488,
+      "sha256": "6b4cf3bd2a65f93f41563e86b55b4789965001f78473268b592e59abad9c64fd"
+    },
+    "libero/assets/turbosquid_objects/wine_rack/visual/wine_rack_stoppers_vis.msh": {
+      "bytes": 20752,
+      "sha256": "8647657c858c45b6a55e507689888dffaf80d68d9395f9c7eb5a40eb64e17c62"
+    },
+    "libero/assets/turbosquid_objects/wine_rack/wine_rack.xml": {
+      "bytes": 4121,
+      "sha256": "18f97cd8bb76ed18b2f11d047c5abbe0a2d9490d53ac167e0657c596dd450c3e"
+    },
+    "libero/bddl_files/libero_10/KITCHEN_SCENE3_turn_on_the_stove_and_put_the_moka_pot_on_it.bddl": {
+      "bytes": 1485,
+      "sha256": "491835cc2eb6956f7ce3d1ee4e266377116168fe453e6529fe105e3b0333635d"
+    },
+    "libero/bddl_files/libero_10/KITCHEN_SCENE4_put_the_black_bowl_in_the_bottom_drawer_of_the_cabinet_and_close_it.bddl": {
+      "bytes": 2233,
+      "sha256": "5255fe54d7f25fad4dee8fa30a30033d8cb908f1708d953c91ab609264fb4fb8"
+    },
+    "libero/bddl_files/libero_10/KITCHEN_SCENE6_put_the_yellow_and_white_mug_in_the_microwave_and_close_it.bddl": {
+      "bytes": 1836,
+      "sha256": "456d145f92be049f445fc77673dc583d9d17ea7afe92f6ffcb2fd1fa5565d420"
+    },
+    "libero/bddl_files/libero_10/KITCHEN_SCENE8_put_both_moka_pots_on_the_stove.bddl": {
+      "bytes": 1551,
+      "sha256": "ae1299a707d3e810096ad648948c517de40474bcdacca93a15e17d191e34454a"
+    },
+    "libero/bddl_files/libero_10/LIVING_ROOM_SCENE1_put_both_the_alphabet_soup_and_the_cream_cheese_box_in_the_basket.bddl": {
+      "bytes": 2295,
+      "sha256": "e27ab37f512fe42e35771d6130f531e6a9656929e7b4c60b348b81360cf5675d"
+    },
+    "libero/bddl_files/libero_10/LIVING_ROOM_SCENE2_put_both_the_alphabet_soup_and_the_tomato_sauce_in_the_basket.bddl": {
+      "bytes": 3284,
+      "sha256": "2e661058917f683a25bce480015197f0a2c1911bcbc2b9dd9d947199069c9618"
+    },
+    "libero/bddl_files/libero_10/LIVING_ROOM_SCENE2_put_both_the_cream_cheese_box_and_the_butter_in_the_basket.bddl": {
+      "bytes": 3267,
+      "sha256": "3f552805c7ab34c44debcf38a48b8131d6fee3011dd86c039650b84e0f77d058"
+    },
+    "libero/bddl_files/libero_10/LIVING_ROOM_SCENE5_put_the_white_mug_on_the_left_plate_and_put_the_yellow_and_white_mug_on_the_right_plate.bddl": {
+      "bytes": 2241,
+      "sha256": "0c6749b920bff1e1efe47ffb0e0b801a3e6959a650e710f376dd2b812c74e865"
+    },
+    "libero/bddl_files/libero_10/LIVING_ROOM_SCENE6_put_the_white_mug_on_the_plate_and_put_the_chocolate_pudding_to_the_right_of_the_plate.bddl": {
+      "bytes": 2458,
+      "sha256": "dbc9464b424cdc9b771b92d0b8a8c185b1b539f6a4133b323dc858bcf8f6a9c2"
+    },
+    "libero/bddl_files/libero_10/STUDY_SCENE1_pick_up_the_book_and_place_it_in_the_back_compartment_of_the_caddy.bddl": {
+      "bytes": 2055,
+      "sha256": "07ca32c940d70c065e870452ef9c63e6dfa1d8506e6a86cf9b3763f652ba2d9f"
+    },
+    "libero/bddl_files/libero_goal/open_the_middle_drawer_of_the_cabinet.bddl": {
+      "bytes": 2943,
+      "sha256": "832ab48ec476807c767e8985666e295700f92d1f8daeae1c34eee1e75293769b"
+    },
+    "libero/bddl_files/libero_goal/open_the_top_drawer_and_put_the_bowl_inside.bddl": {
+      "bytes": 2998,
+      "sha256": "3056e4dc72ee590432cfb18c610fd077a572c8b8f256e45328031005dd0b6757"
+    },
+    "libero/bddl_files/libero_goal/push_the_plate_to_the_front_of_the_stove.bddl": {
+      "bytes": 2964,
+      "sha256": "26f22f8ad39a4b2b344b049115c45661a877fa0b4821fb78246725e7e87d8c0b"
+    },
+    "libero/bddl_files/libero_goal/put_the_bowl_on_the_plate.bddl": {
+      "bytes": 2927,
+      "sha256": "358b7781437e412c67d6a7648c1c28796b6b1bf117a25e61316cb8dfeb940e5b"
+    },
+    "libero/bddl_files/libero_goal/put_the_bowl_on_the_stove.bddl": {
+      "bytes": 2961,
+      "sha256": "c6812d6c988be830412aa6fc4801af04d60f8c4565d2625763b6a0f2b843a87f"
+    },
+    "libero/bddl_files/libero_goal/put_the_bowl_on_top_of_the_cabinet.bddl": {
+      "bytes": 2975,
+      "sha256": "2ffba859a154f50c3c99ffb3420743fa5aa65c70bf7d4cd26f5bc81d07be5713"
+    },
+    "libero/bddl_files/libero_goal/put_the_cream_cheese_in_the_bowl.bddl": {
+      "bytes": 2948,
+      "sha256": "81c54eace32b92466598103b3b6e8435ce90f10996ef18cec4a35fe6c4d31a98"
+    },
+    "libero/bddl_files/libero_goal/put_the_wine_bottle_on_the_rack.bddl": {
+      "bytes": 2953,
+      "sha256": "3d3ee18139056aa3780572cde17b1c50dc20ae0d299403f65e514e8471ba0e8e"
+    },
+    "libero/bddl_files/libero_goal/put_the_wine_bottle_on_top_of_the_cabinet.bddl": {
+      "bytes": 2972,
+      "sha256": "2ef6f403a8451e216af44158c1a6c975cf8e5058ad02d78367ac0be443d096fe"
+    },
+    "libero/bddl_files/libero_goal/turn_on_the_stove.bddl": {
+      "bytes": 2891,
+      "sha256": "cbd2a0514d53226c5d09e17af40b22935d4cb6ff8fdaff0d55f555de1adecc13"
+    },
+    "libero/bddl_files/libero_object/pick_up_the_alphabet_soup_and_place_it_in_the_basket.bddl": {
+      "bytes": 2123,
+      "sha256": "df088984da13131f8332ee0f13a7896c6a97afd02ee5007a42e8fc5e0893571e"
+    },
+    "libero/bddl_files/libero_object/pick_up_the_bbq_sauce_and_place_it_in_the_basket.bddl": {
+      "bytes": 2144,
+      "sha256": "8a7e37b76fce5621e649e260dbcfcec7ce2f9a055ca09a4f1ebaf5ca74a739c2"
+    },
+    "libero/bddl_files/libero_object/pick_up_the_butter_and_place_it_in_the_basket.bddl": {
+      "bytes": 2108,
+      "sha256": "5d8053b40ff33246fdbcc38548db84032c6bb647b4b88b6646d9cf6b73a5006c"
+    },
+    "libero/bddl_files/libero_object/pick_up_the_chocolate_pudding_and_place_it_in_the_basket.bddl": {
+      "bytes": 2168,
+      "sha256": "674ceabc400b7b16d46e8eaf678709d4a633235c7e0a80233775044fe38b19b0"
+    },
+    "libero/bddl_files/libero_object/pick_up_the_cream_cheese_and_place_it_in_the_basket.bddl": {
+      "bytes": 2114,
+      "sha256": "7019f37ee158d67a21338a6df0c441dd8f84979b946b5e20bb49463ef0508ea2"
+    },
+    "libero/bddl_files/libero_object/pick_up_the_ketchup_and_place_it_in_the_basket.bddl": {
+      "bytes": 2099,
+      "sha256": "4a4e545483a3fe30cf0ef3dc05bfe5e6ad5e37c94b4376dfa73fe1b60e75b319"
+    },
+    "libero/bddl_files/libero_object/pick_up_the_milk_and_place_it_in_the_basket.bddl": {
+      "bytes": 2102,
+      "sha256": "9910aabf6717e8ba3e24a3f8500d9bce9ee075346ea6961e8fd766f1257d2996"
+    },
+    "libero/bddl_files/libero_object/pick_up_the_orange_juice_and_place_it_in_the_basket.bddl": {
+      "bytes": 2132,
+      "sha256": "6298533e7bcfb83e40779a77fda39216e8cd53f22bf1af6388585dad0abb0b50"
+    },
+    "libero/bddl_files/libero_object/pick_up_the_salad_dressing_and_place_it_in_the_basket.bddl": {
+      "bytes": 2129,
+      "sha256": "024978e9e8f43a49b49d0965f4f426d364ce056307f0fcf5733dc4682fac437a"
+    },
+    "libero/bddl_files/libero_object/pick_up_the_tomato_sauce_and_place_it_in_the_basket.bddl": {
+      "bytes": 2117,
+      "sha256": "b1f4bb69d256a05f693838de46182bb0d3de0de68eec350df1b5b1e76f6c136d"
+    },
+    "libero/bddl_files/libero_spatial/pick_up_the_black_bowl_between_the_plate_and_the_ramekin_and_place_it_on_the_plate.bddl": {
+      "bytes": 3035,
+      "sha256": "9b59eb1287802868ad9bc78d58e6d36d4ba31134e679cfdbdf4b0feb660c959b"
+    },
+    "libero/bddl_files/libero_spatial/pick_up_the_black_bowl_from_table_center_and_place_it_on_the_plate.bddl": {
+      "bytes": 3001,
+      "sha256": "5e19880ebc844f86b89f63b172aab0b7a89f85b6e6955891f544f0ea7d0795d5"
+    },
+    "libero/bddl_files/libero_spatial/pick_up_the_black_bowl_in_the_top_drawer_of_the_wooden_cabinet_and_place_it_on_the_plate.bddl": {
+      "bytes": 3059,
+      "sha256": "4371189e11d9fd29bb548ab9a8adcd741bb0ce41bb66c612672d0e8cb29a52a9"
+    },
+    "libero/bddl_files/libero_spatial/pick_up_the_black_bowl_next_to_the_cookie_box_and_place_it_on_the_plate.bddl": {
+      "bytes": 3006,
+      "sha256": "566c65596f3472e752e6522817bff51bbf3ce5159d7bec1d3554e5ead46b1e55"
+    },
+    "libero/bddl_files/libero_spatial/pick_up_the_black_bowl_next_to_the_plate_and_place_it_on_the_plate.bddl": {
+      "bytes": 3011,
+      "sha256": "c8fbb9effa27b947d04d26862d75273d93cac1806734e53836cd472a08aec1fe"
+    },
+    "libero/bddl_files/libero_spatial/pick_up_the_black_bowl_next_to_the_ramekin_and_place_it_on_the_plate.bddl": {
+      "bytes": 3011,
+      "sha256": "53a7516571412a2f46a27cbf8482d3b76dbad4221858c8f6b565d506c274e61d"
+    },
+    "libero/bddl_files/libero_spatial/pick_up_the_black_bowl_on_the_cookie_box_and_place_it_on_the_plate.bddl": {
+      "bytes": 2982,
+      "sha256": "3d4ccf070c3d9883ae0676f2d888588f98c696ddad71b7694f47c379fc99ef36"
+    },
+    "libero/bddl_files/libero_spatial/pick_up_the_black_bowl_on_the_ramekin_and_place_it_on_the_plate.bddl": {
+      "bytes": 2983,
+      "sha256": "10239815a9d18ad53e09365d453a362ee54d29ca276e04eef411cf1db8d72940"
+    },
+    "libero/bddl_files/libero_spatial/pick_up_the_black_bowl_on_the_stove_and_place_it_on_the_plate.bddl": {
+      "bytes": 2991,
+      "sha256": "dd11837141a30d874ebbbfaae20e91ecc67ec85ab3872ceb4cff3abfcbef7cb0"
+    },
+    "libero/bddl_files/libero_spatial/pick_up_the_black_bowl_on_the_wooden_cabinet_and_place_it_on_the_plate.bddl": {
+      "bytes": 3000,
+      "sha256": "5293e759381b477e126beaf83d738542bbd4d93f522a3eead1066e612bad4a8c"
+    },
+    "libero/benchmark/__init__.py": {
+      "bytes": 6180,
+      "sha256": "33d9b76d8ffd80f51d9ce2f199f0d58cb33983ca1bd1f7230f9591e118f535cf"
+    },
+    "libero/benchmark/libero_suite_task_map.py": {
+      "bytes": 9775,
+      "sha256": "0c950df0a785aa55de968bb38ccd865d2017f71ddbe6f48cfd05ac0742b6d62d"
+    },
+    "libero/benchmark/mu_creation.py": {
+      "bytes": 49347,
+      "sha256": "fd0bb88e921ca97bfd58abbcd2c914b4c7dee8692aaf3af4a048ceb4e7223b50"
+    },
+    "libero/envs/__init__.py": {
+      "bytes": 267,
+      "sha256": "b99601b6b44de6d0078baa66054113881492826bbfbe8cd41e2d39d5bf6f0875"
+    },
+    "libero/envs/arenas/__init__.py": {
+      "bytes": 259,
+      "sha256": "a148bff0a3b0eb37b1d9d22579fbf3b05c7a26753ea026f5621576aa3f82fcb1"
+    },
+    "libero/envs/arenas/coffee_table_arena.py": {
+      "bytes": 1133,
+      "sha256": "dba0b978e3e52d782dd5764e9194805b740734e0f0d0a067373b53803c8fcaf7"
+    },
+    "libero/envs/arenas/empty_arena.py": {
+      "bytes": 1113,
+      "sha256": "db8776aad0d5a2c2e9524d077047c4d8e7c557229ef3714c266985388e05810b"
+    },
+    "libero/envs/arenas/kitchen_arena.py": {
+      "bytes": 5161,
+      "sha256": "3e68fd9c006d9be4cb10654020cbe833e539b9d482fb706b37ead4d0b316d204"
+    },
+    "libero/envs/arenas/living_room_arena.py": {
+      "bytes": 1664,
+      "sha256": "8a933f566140648684d3898e1a19ff0d4abdacdb3a83f031f0c05bf569bb8edc"
+    },
+    "libero/envs/arenas/study_arena.py": {
+      "bytes": 4525,
+      "sha256": "24151c76b2c00ceffbcf4ba67f15b3d261a91576090090bf21ddb8c7ada477e6"
+    },
+    "libero/envs/arenas/style.py": {
+      "bytes": 1027,
+      "sha256": "e9ccc2a8d68be6e8d831d4cd683e022ac05fb7ba62fb3a2a5c9b716cf997a409"
+    },
+    "libero/envs/arenas/table_arena.py": {
+      "bytes": 5154,
+      "sha256": "3599522656246d720d9a5b87d9ad34e5ab243541d0e03e074756c548ce119ae5"
+    },
+    "libero/envs/base_object.py": {
+      "bytes": 645,
+      "sha256": "88ee0d4b2a39f39437d97fb12ec08831cb5064e23a7456d2f882e3baab246f1a"
+    },
+    "libero/envs/bddl_base_domain.py": {
+      "bytes": 32821,
+      "sha256": "0c9f2448c0e47c3d6f79fe5f0e711eec5bef9cfadd8a47ebc5b73481c3edb278"
+    },
+    "libero/envs/bddl_utils.py": {
+      "bytes": 6232,
+      "sha256": "f8148a5054e7818cee1ceddda300ff9f15272f8e6600389abd38f102e477cd8c"
+    },
+    "libero/envs/env_wrapper.py": {
+      "bytes": 8833,
+      "sha256": "b6cf8155ae5680ae4f368ebb54a96666e9600be30dc66baae72feb859a2638b4"
+    },
+    "libero/envs/object_states/__init__.py": {
+      "bytes": 34,
+      "sha256": "1fb9ad68a61066a7a4986f3f5f8610ba4d725b290e3d8944ab628d3e9f8a2d9f"
+    },
+    "libero/envs/object_states/base_object_states.py": {
+      "bytes": 8215,
+      "sha256": "ca6f53123336b6487bdb4feb02534ddb3a0627a4b847fe89da4460520ef01366"
+    },
+    "libero/envs/objects/__init__.py": {
+      "bytes": 453,
+      "sha256": "7b12d5ec910c5396dc5ba8c3ed12b40adbdccdc7edc8f00f6c47da83e9aacc35"
+    },
+    "libero/envs/objects/articulated_objects.py": {
+      "bytes": 8152,
+      "sha256": "5bd9aa14a8776e4471712ea0c419a826a6f235ff65fb18d9caa642a30708a860"
+    },
+    "libero/envs/objects/google_scanned_objects.py": {
+      "bytes": 2483,
+      "sha256": "398548d8365be4555514c3c26847c30d12cb52819545e9fdc42bfd10c4e57836"
+    },
+    "libero/envs/objects/hope_objects.py": {
+      "bytes": 6840,
+      "sha256": "9872095f99faa6340bb2a7809f4e909b419d87b2ac53ae2921ee1f294db9e883"
+    },
+    "libero/envs/objects/site_object.py": {
+      "bytes": 3028,
+      "sha256": "4907bf2550945c395b85fd92725763ada4da533ad50966eb179e637dabeeebf6"
+    },
+    "libero/envs/objects/target_zones.py": {
+      "bytes": 3057,
+      "sha256": "e66ba42e4c153261dd20545ba1e8f6eeac36e5164d1b3baa9815b9a8c4379172"
+    },
+    "libero/envs/objects/turbosquid_objects.py": {
+      "bytes": 5372,
+      "sha256": "34fc834e118747e293f38533d85aa2946798111105659b0b3318b33a4e02b700"
+    },
+    "libero/envs/predicates/__init__.py": {
+      "bytes": 888,
+      "sha256": "e059a52d635ae4bdfe0e4bd6f0a0ca9b53a04444b39b53664fffb38d0838679e"
+    },
+    "libero/envs/predicates/base_predicates.py": {
+      "bytes": 2650,
+      "sha256": "319137e95330dbb22a266a8dceb8110f18413c2bf17461550222228c4bc310a1"
+    },
+    "libero/envs/problems/__init__.py": {
+      "bytes": 489,
+      "sha256": "2d1980568bf81fe7c27f62ed59a2c0376722f726654eb07ced6ea8c6bce017bc"
+    },
+    "libero/envs/problems/libero_coffee_table_manipulation.py": {
+      "bytes": 8960,
+      "sha256": "bf26ae6f8fb9aeea1db2fbabfef2402b527b9f7c2f899649dbb3da7804b84d95"
+    },
+    "libero/envs/problems/libero_floor_manipulation.py": {
+      "bytes": 8800,
+      "sha256": "c263c201fada67baaf3e3d403d369d105379ccda2e90f71d7e03d9b391387e44"
+    },
+    "libero/envs/problems/libero_kitchen_tabletop_manipulation.py": {
+      "bytes": 9434,
+      "sha256": "530ad111d6815fa1ae6d83e6a833ce910cc86cdb66a0195d302f71f4b0c44a48"
+    },
+    "libero/envs/problems/libero_living_room_tabletop_manipulation.py": {
+      "bytes": 9476,
+      "sha256": "b6969f659245e3b6684dc05468146049e3e7fafcda7012d69951fa7a532fb119"
+    },
+    "libero/envs/problems/libero_study_tabletop_manipulation.py": {
+      "bytes": 9433,
+      "sha256": "25aa63d179b4675bf36199f140325841f95c9fc5dc63e931bb86e0ec4314f675"
+    },
+    "libero/envs/problems/libero_tabletop_manipulation.py": {
+      "bytes": 9033,
+      "sha256": "4a069f6bff422c23bbc7e00e5eb8d2271d784efafbb8f7d88eb017733e4ab7ec"
+    },
+    "libero/envs/regions/__init__.py": {
+      "bytes": 1447,
+      "sha256": "64fd7ecbbb1b7fe04b0c2240e0f6c79419cba1b29db8f7f13a91ab2718cce5ed"
+    },
+    "libero/envs/regions/base_region_sampler.py": {
+      "bytes": 36263,
+      "sha256": "08c12685b443d723bdffc3e1820cfb1a9b54eeda54a261ccaeacb7f04f9ab88d"
+    },
+    "libero/envs/regions/object_property_sampler.py": {
+      "bytes": 4476,
+      "sha256": "051fbce5a9aadcdf26bd42b447c1b677e610e0e539132807a3ffb578b6feab60"
+    },
+    "libero/envs/regions/workspace_region_sampler.py": {
+      "bytes": 9770,
+      "sha256": "66b8ce7f7eb18e316fdc1a44a4210ee0a25a24e9a9d49be88dde970960a58b75"
+    },
+    "libero/envs/robots/__init__.py": {
+      "bytes": 307,
+      "sha256": "92d2667dcd9fce0d0ba744bcc317bfc07104136e90f066df04d09cbad5bd489e"
+    },
+    "libero/envs/robots/mounted_panda.py": {
+      "bytes": 1658,
+      "sha256": "c89ab36decca6d9fa242021971513960c3ce31aa42735009c73258f397be126c"
+    },
+    "libero/envs/robots/on_the_ground_panda.py": {
+      "bytes": 1726,
+      "sha256": "7d580aeee632e164f327cf6b1951861bec40cf814cdbe92bcfc469a93e1f9fa8"
+    },
+    "libero/envs/textures.py": {
+      "bytes": 3011,
+      "sha256": "cccc9a7857f54413ca2081fa776391c36180e47d8f2cc6ab9bd5a6283e44f91b"
+    },
+    "libero/envs/utils.py": {
+      "bytes": 12174,
+      "sha256": "81813480479dbd7fd938479dcdc17c258608b3ea4efdefc3e13aff100a89fd6a"
+    },
+    "libero/envs/venv.py": {
+      "bytes": 35315,
+      "sha256": "a970353a592190152f313424738b05457f8e10cbafc7303c756b85aa9425d1e7"
+    },
+    "libero/init_files/libero_10/KITCHEN_SCENE3_turn_on_the_stove_and_put_the_moka_pot_on_it.pruned_init": {
+      "bytes": 22959,
+      "sha256": "02a8401f8d59f5447fc8c5a16f4c158dd8c426c3eaed6779927a2a53e9abf3c5"
+    },
+    "libero/init_files/libero_10/KITCHEN_SCENE4_put_the_black_bowl_in_the_bottom_drawer_of_the_cabinet_and_close_it.pruned_init": {
+      "bytes": 24815,
+      "sha256": "e98ded151f64a036c74c872336dd09b968c379f3c9db7bc333aba37e7c235b86"
+    },
+    "libero/init_files/libero_10/KITCHEN_SCENE6_put_the_yellow_and_white_mug_in_the_microwave_and_close_it.pruned_init": {
+      "bytes": 23663,
+      "sha256": "6b75c8d4d1e1c40b5d99c78ceea380d99ccffb0a484a4cb2d3153488a0afbbe2"
+    },
+    "libero/init_files/libero_10/KITCHEN_SCENE8_put_both_moka_pots_on_the_stove.pruned_init": {
+      "bytes": 22831,
+      "sha256": "44f992e911c84a1340589510ecdaf947a4872966f7678c8364d8bb5d13dc4dac"
+    },
+    "libero/init_files/libero_10/LIVING_ROOM_SCENE1_put_both_the_alphabet_soup_and_the_cream_cheese_box_in_the_basket.pruned_init": {
+      "bytes": 40879,
+      "sha256": "2113ea5923fcbbe1b57b428383934496072f062729d0b72d3021573d55d25abc"
+    },
+    "libero/init_files/libero_10/LIVING_ROOM_SCENE2_put_both_the_alphabet_soup_and_the_tomato_sauce_in_the_basket.pruned_init": {
+      "bytes": 58927,
+      "sha256": "1899fe54c51e24a41d5f9e32254730d6777f4894ab68e0e873f1fa7ae2062030"
+    },
+    "libero/init_files/libero_10/LIVING_ROOM_SCENE2_put_both_the_cream_cheese_box_and_the_butter_in_the_basket.pruned_init": {
+      "bytes": 58991,
+      "sha256": "f8ac06ea8f43bb328d40cba1e6a9767da2f8f5386fd7ff3f845c64a96bf6d2ce"
+    },
+    "libero/init_files/libero_10/LIVING_ROOM_SCENE5_put_the_white_mug_on_the_left_plate_and_put_the_yellow_and_white_mug_on_the_right_plate.pruned_init": {
+      "bytes": 41775,
+      "sha256": "b6f20784b381c75d715f4fdaadda1fb460cbe24adcbad76f381a009419b8474e"
+    },
+    "libero/init_files/libero_10/LIVING_ROOM_SCENE6_put_the_white_mug_on_the_plate_and_put_the_chocolate_pudding_to_the_right_of_the_plate.pruned_init": {
+      "bytes": 35119,
+      "sha256": "6e811394c4ff9a43ae23515d8512e9b657c04344b94dd5baed121b595490514f"
+    },
+    "libero/init_files/libero_10/STUDY_SCENE1_pick_up_the_book_and_place_it_in_the_back_compartment_of_the_caddy.pruned_init": {
+      "bytes": 22831,
+      "sha256": "6cd3937ba18d64e72223222af36888d26ea201840415adbc4dae590454d0a5a8"
+    },
+    "libero/init_files/libero_goal/open_the_middle_drawer_of_the_cabinet.pruned_init": {
+      "bytes": 37615,
+      "sha256": "977efe1216bee72bb4e9fa9ec4be1bcfe37fb00ece815eac117feba019b34b9f"
+    },
+    "libero/init_files/libero_goal/open_the_top_drawer_and_put_the_bowl_inside.pruned_init": {
+      "bytes": 37551,
+      "sha256": "1cd5354ade9ab9f323a518515f961df96123b7daeca017df1f62d3e9ff18794f"
+    },
+    "libero/init_files/libero_goal/push_the_plate_to_the_front_of_the_stove.pruned_init": {
+      "bytes": 37551,
+      "sha256": "794beed679b18bbd7d9fb851c81877a974915ad63addff2d5ac5af0607fafac9"
+    },
+    "libero/init_files/libero_goal/put_the_bowl_on_the_plate.pruned_init": {
+      "bytes": 37615,
+      "sha256": "ef3466ffad734754dc40eba1f6f5712e37aa46b9692c595e0da34f16d3a0c668"
+    },
+    "libero/init_files/libero_goal/put_the_bowl_on_the_stove.pruned_init": {
+      "bytes": 37551,
+      "sha256": "7c1819725af8d08988078d6efb98ddb6dbefadb2e6d20df4ed23a2074f4d9ed1"
+    },
+    "libero/init_files/libero_goal/put_the_bowl_on_top_of_the_cabinet.pruned_init": {
+      "bytes": 37615,
+      "sha256": "c0b7baf82f36f5304488bac91d788800a1c93d0a9fd19a73f448992d5366e145"
+    },
+    "libero/init_files/libero_goal/put_the_cream_cheese_in_the_bowl.pruned_init": {
+      "bytes": 37551,
+      "sha256": "524de11d240f33b93d5218b1779a1ded1037950fcf865f07d0c0029cc48cf3f5"
+    },
+    "libero/init_files/libero_goal/put_the_wine_bottle_on_the_rack.pruned_init": {
+      "bytes": 37487,
+      "sha256": "fa09aa4ade871c1c6be3dd8c93eb3437ea15190fd7dc73b8c986c8d2d3cfb062"
+    },
+    "libero/init_files/libero_goal/put_the_wine_bottle_on_top_of_the_cabinet.pruned_init": {
+      "bytes": 37551,
+      "sha256": "b8c659d17c722bf848065bec6b4d088ab8e90f48b5ae991b2f118b0f2b5bbe4b"
+    },
+    "libero/init_files/libero_goal/turn_on_the_stove.pruned_init": {
+      "bytes": 37551,
+      "sha256": "ed121db31d749647d70741c4c4ef0bd8e0876663986578795968e962d9b91340"
+    },
+    "libero/init_files/libero_object/pick_up_the_alphabet_soup_and_place_it_in_the_basket.pruned_init": {
+      "bytes": 53039,
+      "sha256": "b9023e5546b239cacb2aaa3c76df3b73c3de6f97500fea5e27a0db9827002a19"
+    },
+    "libero/init_files/libero_object/pick_up_the_bbq_sauce_and_place_it_in_the_basket.pruned_init": {
+      "bytes": 53039,
+      "sha256": "c524077b0c23006f28fc06760a5b5ab37eee67287b5329e84a34b0a8bd599b4a"
+    },
+    "libero/init_files/libero_object/pick_up_the_butter_and_place_it_in_the_basket.pruned_init": {
+      "bytes": 53551,
+      "sha256": "f0925a8653c5902c5a4d78a2053365382ad7d05be7f059abe19c2004ffc5dc59"
+    },
+    "libero/init_files/libero_object/pick_up_the_chocolate_pudding_and_place_it_in_the_basket.pruned_init": {
+      "bytes": 53935,
+      "sha256": "1124189363e76609da182dd92217cd02c41be58e88c42e3949d23ba160da75a5"
+    },
+    "libero/init_files/libero_object/pick_up_the_cream_cheese_and_place_it_in_the_basket.pruned_init": {
+      "bytes": 53359,
+      "sha256": "5ea5483bca8abd80a8f1935e2c60570d60eaaf6a985c283d62805b46fb76aa94"
+    },
+    "libero/init_files/libero_object/pick_up_the_ketchup_and_place_it_in_the_basket.pruned_init": {
+      "bytes": 53295,
+      "sha256": "b987f7b11e8f9b47353cd7882e1da38ecdf6ec9715ad8a84346583ea71049fd3"
+    },
+    "libero/init_files/libero_object/pick_up_the_milk_and_place_it_in_the_basket.pruned_init": {
+      "bytes": 52399,
+      "sha256": "4a86269faf4c98baff4c1428997ac828d00c56922a9a131be94e19b6027e1db2"
+    },
+    "libero/init_files/libero_object/pick_up_the_orange_juice_and_place_it_in_the_basket.pruned_init": {
+      "bytes": 52975,
+      "sha256": "35b19ffab1fe08c6457ebd732c37d04b9bc0d22b7ce7de015986092ddddea151"
+    },
+    "libero/init_files/libero_object/pick_up_the_salad_dressing_and_place_it_in_the_basket.pruned_init": {
+      "bytes": 53423,
+      "sha256": "6f6793ee550419a4a79dcb6ac83a9ba7bbf5e76e92fef26b82b6a7a10f72b04a"
+    },
+    "libero/init_files/libero_object/pick_up_the_tomato_sauce_and_place_it_in_the_basket.pruned_init": {
+      "bytes": 53487,
+      "sha256": "2326da7ccacd3ebc75d80847f92d2e310b537b8dbbd8a76840a29b13f00f9a65"
+    },
+    "libero/init_files/libero_spatial/pick_up_the_black_bowl_between_the_plate_and_the_ramekin_and_place_it_on_the_plate.pruned_init": {
+      "bytes": 44271,
+      "sha256": "cbbc73792ce546c9bec181fd328a411d3183074840b282671dee481511381d0a"
+    },
+    "libero/init_files/libero_spatial/pick_up_the_black_bowl_from_table_center_and_place_it_on_the_plate.pruned_init": {
+      "bytes": 43951,
+      "sha256": "27d5b81d739f969e40c72b6c88699e57a91ea61209946b21c593aae5990689cb"
+    },
+    "libero/init_files/libero_spatial/pick_up_the_black_bowl_in_the_top_drawer_of_the_wooden_cabinet_and_place_it_on_the_plate.pruned_init": {
+      "bytes": 44591,
+      "sha256": "deef3df529e0bb57658b973bbb3baf02b02922db065c025a73ebfcd11eb54d46"
+    },
+    "libero/init_files/libero_spatial/pick_up_the_black_bowl_next_to_the_cookie_box_and_place_it_on_the_plate.pruned_init": {
+      "bytes": 44335,
+      "sha256": "ab86fb7b5942dc0fec762eae57e72bf636106b1c10ad8ce57227723d8eb9a81b"
+    },
+    "libero/init_files/libero_spatial/pick_up_the_black_bowl_next_to_the_plate_and_place_it_on_the_plate.pruned_init": {
+      "bytes": 44079,
+      "sha256": "f43df2d80042130ac8770590d83f1a1e6fd4df7479aebc392aa2ed6e3bd0b83e"
+    },
+    "libero/init_files/libero_spatial/pick_up_the_black_bowl_next_to_the_ramekin_and_place_it_on_the_plate.pruned_init": {
+      "bytes": 44207,
+      "sha256": "9b6927b6ef03460ab055141e1a1154ad85e5e290058d8ed3a8a314aff911f864"
+    },
+    "libero/init_files/libero_spatial/pick_up_the_black_bowl_on_the_cookie_box_and_place_it_on_the_plate.pruned_init": {
+      "bytes": 44143,
+      "sha256": "0627f5f5ce3ef23be546571012be8ef603d93bcb4032bc80feb34937ba580140"
+    },
+    "libero/init_files/libero_spatial/pick_up_the_black_bowl_on_the_ramekin_and_place_it_on_the_plate.pruned_init": {
+      "bytes": 44079,
+      "sha256": "2d2c50b7dcbf861fffa94d576f217ed34153e57487010d7a109a220d4d97189b"
+    },
+    "libero/init_files/libero_spatial/pick_up_the_black_bowl_on_the_stove_and_place_it_on_the_plate.pruned_init": {
+      "bytes": 44335,
+      "sha256": "ea9cba2814bc166f3682f3f5a97329467839bcf584069cd419191b6c17adae25"
+    },
+    "libero/init_files/libero_spatial/pick_up_the_black_bowl_on_the_wooden_cabinet_and_place_it_on_the_plate.pruned_init": {
+      "bytes": 44335,
+      "sha256": "08b0ac928dcc524a66d963851a6a4eece9aeb782b38466006e403a70e3287867"
+    },
+    "libero/utils/__init__.py": {
+      "bytes": 1738,
+      "sha256": "fb382c7a116e6b9da49c6b8c53209f7a2825a12a640f3b007b663435ae19ce46"
+    },
+    "libero/utils/bddl_generation_utils.py": {
+      "bytes": 13546,
+      "sha256": "2ff3fe4d5c72358970f6e3a1f38ceabe6098b92949d5fc8b1c209db74085eca8"
+    },
+    "libero/utils/dataset_utils.py": {
+      "bytes": 3877,
+      "sha256": "e082f99790ebaabb65b762fb59727b93f3ca7addb3b0d3fea56dfe9cec97c81a"
+    },
+    "libero/utils/download_utils.py": {
+      "bytes": 6375,
+      "sha256": "695469b05b7ea9f1b8967ac9b92ca40f5b9ef3f2634fd999a36d58fe86e01aad"
+    },
+    "libero/utils/log_utils.py": {
+      "bytes": 1445,
+      "sha256": "b1e0e938dba6c5d6273b4aee3c7489a486ee53b1e450e3efba8601547402d8e1"
+    },
+    "libero/utils/mu_utils.py": {
+      "bytes": 4598,
+      "sha256": "862138b46937b830199d4dd4c4c4ab3f4a781bceb44a06f031d0dd57cdfb111e"
+    },
+    "libero/utils/object_utils.py": {
+      "bytes": 1902,
+      "sha256": "ad64fe82b5ee82d437acab244c27598527a05ed18a570d60049d43575aeeab63"
+    },
+    "libero/utils/task_generation_utils.py": {
+      "bytes": 3472,
+      "sha256": "8a7b134a33075299afdf91fab957ce522beea03e14df04ec4595ec10be6ecd14"
+    },
+    "libero/utils/time_utils.py": {
+      "bytes": 318,
+      "sha256": "b853805998ca83717dbf14e3d7e4e724fc3979b9ca18a3bd6c9bd25d8d7029de"
+    },
+    "libero/utils/utils.py": {
+      "bytes": 2257,
+      "sha256": "30e78e4f05a9ef25d6ccf55e3d7ab5739b39f58c098a9ab91b78fb57919ea6ba"
+    },
+    "libero/utils/video_utils.py": {
+      "bytes": 2965,
+      "sha256": "bf049b7541a2df044f0338d00c8b005e4bc24cc79d698cc4683c457bac2ffc90"
+    }
+  }
+}

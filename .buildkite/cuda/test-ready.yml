@@ -38,6 +38,26 @@ steps:
           - "pytest -sv tests/ -m 'core_model and cpu' -n 4 --dist loadgroup"
         mirror_hardwares: l4_1
 
+      - label: "Cosmos3 · CPU regressions and client package"
+        timeout_in_minutes: 25
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        source_file_dependencies:
+          - vllm_omni/diffusion/models/cosmos3/
+          - vllm_omni/entrypoints/cosmos3/
+          - examples/cosmos3/
+          - tests/entrypoints/cosmos3/
+          - benchmarks/cosmos3/
+          - tools/cosmos3/
+          - plugins/cosmos3_client/
+        commands:
+          - python3 -m venv --system-site-packages .venv-cosmos3-tests
+          - .venv-cosmos3-tests/bin/python -m pip install 'numpy<2' 'scipy<1.16' 'llvmlite==0.44.0' 'numba==0.61.2' 'pybase64>=1.5.0'
+          - .venv-cosmos3-tests/bin/python -m pip install --no-deps -e plugins/cosmos3_client
+          - .venv-cosmos3-tests/bin/python -m pytest -sv tests/entrypoints/cosmos3 -m 'core_model and cpu'
+          - .venv-cosmos3-tests/bin/python -m pytest -sv plugins/cosmos3_client/tests -m 'core_model and cpu'
+        mirror_hardwares: l4_1
+
       # AMD READY R2-01 is non-blocking, so fail the change that moves its
       # pinned collection here. Some parametrizations need a visible GPU.
       - label: "Simple · ROCm R2-01 Collection Count"
