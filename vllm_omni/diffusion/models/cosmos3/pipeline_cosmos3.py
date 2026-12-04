@@ -4667,6 +4667,7 @@ class Cosmos3OmniDiffusersPipeline(
         native_policy = policy_profile in {"libero10_native_nonstream_v1", "libero10_native_constant_v1"}
         if policy_profile is not None and not native_policy:
             raise ValueError(f"Unsupported Cosmos3 policy_profile: {policy_profile!r}")
+        measure_sampler = native_policy and os.environ.get("COSMOS3_EXECUTION_TIMING", "0") != "0"
         return_video = bool(self._get_sp_param(sp, "return_video", True))
         action_stream = self._get_sp_param(sp, "action_stream", None)
         if action_stream is not None and policy_profile != "libero10_native_nonstream_v1":
@@ -4716,18 +4717,19 @@ class Cosmos3OmniDiffusersPipeline(
                     )
                 image_tensor = action_video_tensor[:, :, 0]
 
-            raw_action_dim_param = self._get_sp_param(sp, "raw_action_dim", None)
+            raw_action_dim_param = self._get_sp_param(sp, "raw_action_dim", 10 if native_policy else None)
             raw_action_dim = int(raw_action_dim_param) if raw_action_dim_param is not None else None
             clean_action = None
             action_condition_indexes = None
             if native_policy:
-                if getattr(self, "enable_diffusion_pipeline_profiler", False):
+                if measure_sampler and getattr(self, "enable_diffusion_pipeline_profiler", False):
                     raise ValueError("Disable diffusion pipeline profiling for MoH policy timing")
                 if action_video_tensor is not None:
                     action_video_tensor = self._to_vae_device(action_video_tensor)
                 elif image_tensor is not None:
                     image_tensor = self._to_vae_device(image_tensor)
-                sampling_start = sampler_timestamp(self.device.type)
+                if measure_sampler:
+                    sampling_start = sampler_timestamp(self.device.type)
             action_prepared = self._prepare_action_latents(
                 mode=action_mode,
                 action_chunk_size=action_chunk_size,
@@ -4901,7 +4903,7 @@ class Cosmos3OmniDiffusersPipeline(
                 latents = diffusion_output
 
         policy_timing = (
-            {"infer_ms": (sampler_timestamp(self.device.type) - sampling_start) * 1000} if native_policy else None
+            {"infer_ms": (sampler_timestamp(self.device.type) - sampling_start) * 1000} if measure_sampler else None
         )
 
         # --- Decode ---

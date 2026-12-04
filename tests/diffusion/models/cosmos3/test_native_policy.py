@@ -23,10 +23,11 @@ from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def run_policy(*, return_video=None, seed=0, constant=False, stream=None):
+def run_policy(*, return_video=None, seed=0, constant=False, stream=None, raw_action_dim=10, profiling=False):
     pipeline = _make_cosmos3_pipeline()
     pipeline.transformer = pipeline.transformer.__class__(latent_channel_size=2, action_gen=True, action_dim=64)
     ForwardRouting()._install_forward_stubs(pipeline)
+    pipeline.enable_diffusion_pipeline_profiler = profiling
     sampler = Harness()
     pipeline.diffuse = lambda **kwargs: Cosmos3OmniDiffusersPipeline.diffuse(sampler, **kwargs)
     decoded = []
@@ -40,10 +41,11 @@ def run_policy(*, return_video=None, seed=0, constant=False, stream=None):
         "policy_profile": "libero10_native_constant_v1" if constant else "libero10_native_nonstream_v1",
         "action_mode": "policy",
         "action_chunk_size": 16,
-        "raw_action_dim": 10,
         "domain_name": "libero",
         "native_frame_size": [16, 16, 16, 16],
     }
+    if raw_action_dim is not None:
+        extras["raw_action_dim"] = raw_action_dim
     if stream is not None:
         extras["action_stream"] = stream
     if return_video is not None:
@@ -118,3 +120,38 @@ def test_streamed_full_chunk_matches_final_with_optional_video(monkeypatch, retu
     assert len(calls) == 10
     assert events[0]["step"] == 1 and events[-1]["step"] == 10
     assert bool(decoded) == (return_video is not False)
+
+
+def test_native_policy_defaults_action_dimension():
+    implicit, _, _ = run_policy(raw_action_dim=None)
+    explicit, _, _ = run_policy(raw_action_dim=10)
+    torch.testing.assert_close(implicit.output["payload"]["actions"], explicit.output["payload"]["actions"], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("profiling", [False, True])
+def test_disabled_sampler_timing_never_synchronizes(monkeypatch, profiling):
+    from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3
+
+    monkeypatch.delenv("COSMOS3_EXECUTION_TIMING", raising=False)
+    monkeypatch.setattr(pipeline_cosmos3, "sampler_timestamp", lambda device: pytest.fail("timing is disabled"))
+    result, _, calls = run_policy(profiling=profiling)
+    assert len(calls) == 10
+    assert result.output["metadata"]["actions"]["policy_timing"] is None
+
+
+def test_enabled_sampler_timing_measures_both_boundaries(monkeypatch):
+    from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3
+
+    timestamps = iter([1.0, 1.25])
+    calls = []
+    def stamp(device):
+        calls.append(device)
+        return next(timestamps)
+
+    monkeypatch.setenv("COSMOS3_EXECUTION_TIMING", "1")
+    monkeypatch.setattr(pipeline_cosmos3, "sampler_timestamp", stamp)
+    result, _, _ = run_policy()
+    assert calls == ["cpu", "cpu"]
+    assert result.output["metadata"]["actions"]["policy_timing"]["infer_ms"] == 250
+    with pytest.raises(ValueError, match="profiling"):
+        run_policy(profiling=True)

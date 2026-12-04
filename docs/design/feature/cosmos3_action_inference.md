@@ -30,9 +30,12 @@ selected by the existing Simple Test sweep; optional CUDA and native-reference
 checks require their respective environments.
 
 The native sampler uses `moh_sample_actions_v2`; v1 values do not establish
-this completed-device timing contract. Native sampler wall timing synchronizes the worker device before its start and
-end timestamps. Input transfer and output conversion remain outside the interval.
-Legacy action requests retain support for the diffusion pipeline profiler.
+this completed-device timing contract. With `COSMOS3_EXECUTION_TIMING=1`, native
+sampler wall timing synchronizes the worker device before its start and end
+timestamps. Input transfer and output conversion remain outside the interval.
+With timing disabled (the default), no timing synchronization is added and the
+diffusion pipeline profiler remains available. When enabled, sampler timing and
+the pipeline profiler are mutually exclusive.
 
 `return_video` controls video decoding and delivery only. Both video-enabled and
 action-only requests finish the full sampling grid and return all 16 actions in
