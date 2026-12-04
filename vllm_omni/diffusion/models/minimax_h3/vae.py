@@ -459,7 +459,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             self.remote.to(device=initial_device)
         decoder = getattr(self.remote.model, "decoder", None)
         if quant_config is not None:
-            self._int8_report = install_h3_video_vae_int8(
+            install_h3_video_vae_int8(
                 decoder,
                 quant_config,
                 quant_device=device,

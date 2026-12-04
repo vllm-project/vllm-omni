@@ -47,7 +47,6 @@ def quantized_vae(monkeypatch, mocker):
     events: list[tuple[str, object]] = []
     remote = _Remote(events)
     quant_config = DiffusionInt8Config()
-    report = object()
     monkeypatch.setattr(
         vae_module,
         "_load_component_config",
@@ -74,7 +73,6 @@ def quantized_vae(monkeypatch, mocker):
         assert all(p.device.type == "cpu" and p.dtype == torch.float32 for p in remote.parameters())
         events.append(("quantize", None))
         decoder[0] = _StoredInt8Linear()
-        return report
 
     def stager(modules, device, **kwargs):
         assert device == torch.device("cuda")
@@ -102,7 +100,6 @@ def quantized_vae(monkeypatch, mocker):
         decoder_source=None,
     )
     optimization.assert_not_called()
-    assert vae._int8_report is report
     return vae, events
 
 
