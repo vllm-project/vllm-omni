@@ -195,6 +195,18 @@ def test_the_prompt_length_estimate_counts_the_lead(lead, streamed):
     assert estimate == _build(_builder(), info)[0].shape[0]
 
 
+def test_a_whole_text_lead_past_its_end_takes_the_largest_lead_with_a_warning(mocker):
+    """A request that skipped the estimate must not stop the engine: raising in preprocess would."""
+    logger = mocker.patch("vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder.logger")
+    builder = _builder()
+    largest = _build(builder, _custom_voice(text_lead=[len(TEXT) + 1]))
+    logger.warning_once.assert_not_called()
+    clamped = _build(builder, _custom_voice(text_lead=[len(TEXT) + 5], req_id="r"))
+    assert torch.equal(clamped[0], largest[0]) and torch.equal(clamped[1], largest[1])
+    logger.warning_once.assert_called_once()
+    assert logger.warning_once.call_args.args[1:] == ("r", len(TEXT) + 5, len(TEXT), len(TEXT) + 1)
+
+
 def test_an_open_stream_trails_no_end_and_a_short_ended_text_fills_the_lead():
     builder = _builder()
     # Lead 1 with two ids so far: id 0 leads, id 1 sits on BOS, nothing trails yet.

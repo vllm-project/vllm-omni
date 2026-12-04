@@ -3,6 +3,8 @@
 """The Qwen3-TTS ``text_lead`` speech request field: typed, validated, passed to the engine."""
 
 import asyncio
+import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -13,11 +15,15 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.request import Request
 
-from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
+from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest, StreamingSpeechSessionConfig
 from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
 from vllm_omni.entrypoints.openai.tts_adapters import SpeechServingContext
+from vllm_omni.entrypoints.openai.tts_adapters.gepard import GepardAdapter
+from vllm_omni.entrypoints.openai.tts_adapters.kimi_audio import KimiAudioAdapter
 from vllm_omni.entrypoints.openai.tts_adapters.qwen3_tts import Qwen3TTSAdapter
+from vllm_omni.entrypoints.openai.tts_adapters.yue2 import Yue2Adapter
 from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import (
+    PRECOMPUTED_TEXT_IDS_KEY,
     Qwen3TTSPromptEmbedsBuilder,
     assistant_text_ids,
     num_assistant_text_ids,
@@ -48,6 +54,32 @@ def _request(**fields) -> OpenAICreateSpeechRequest:
 def test_text_lead_is_a_non_negative_integer(value):
     with pytest.raises(ValidationError):
         _request(text_lead=value)
+
+
+@pytest.mark.parametrize("value", [True, False, 2.0, "2"])
+@pytest.mark.parametrize("model", [OpenAICreateSpeechRequest, StreamingSpeechSessionConfig])
+def test_text_lead_refuses_json_booleans_and_other_non_integers(model, value):
+    """A lax int field would read JSON true as a lead of 1: the REST request (a 422) and the session refuse it."""
+    fields = {"input": "three word text"} if model is OpenAICreateSpeechRequest else {}
+    with pytest.raises(ValidationError, match="text_lead"):
+        model.model_validate_json(json.dumps({**fields, "text_lead": value}))
+    assert model.model_validate_json(json.dumps({**fields, "text_lead": 2})).text_lead == 2
+
+
+@pytest.mark.parametrize(
+    ("adapter_cls", "fields"),
+    [
+        (Yue2Adapter, {"input": "[Verse]\nTwinkle, twinkle, little star", "instructions": "gentle acoustic folk"}),
+        (GepardAdapter, {"input": "Hello there."}),
+        (KimiAudioAdapter, {"input": "Hello there."}),
+    ],
+)
+def test_adapters_that_refuse_unused_fields_refuse_a_text_lead(adapter_cls, fields):
+    engine = SimpleNamespace(model_config=SimpleNamespace(model="model", revision=None, async_chunk=False))
+    adapter = adapter_cls(SpeechServingContext(server=SimpleNamespace(engine_client=engine), engine_client=engine))
+    assert adapter.validate(OpenAICreateSpeechRequest(**fields)) is None
+    for lead in (0, 2):
+        assert "text_lead" in adapter.validate(OpenAICreateSpeechRequest(**fields, text_lead=lead))
 
 
 @pytest.mark.parametrize(
@@ -133,6 +165,13 @@ def _estimate(**info):
         codec_language_id=None,
         spk_is_dialect=None,
     )
+
+
+def test_the_estimate_bounds_a_lead_by_the_precomputed_ids_the_builder_uses():
+    # The builder lays out precomputed template ids, not the tokenized text (3 ids here).
+    assert _estimate(non_streaming_mode=False, text_lead=7, **{PRECOMPUTED_TEXT_IDS_KEY: list(range(8 + 6))})
+    with pytest.raises(TextLeadError, match="exceeds the text's 1 tokens"):
+        _estimate(non_streaming_mode=False, text_lead=3, **{PRECOMPUTED_TEXT_IDS_KEY: list(range(8 + 1))})
 
 
 def test_an_offline_whole_text_request_learns_its_text_lead_is_too_long_before_it_runs():

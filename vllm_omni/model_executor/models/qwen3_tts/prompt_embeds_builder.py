@@ -46,7 +46,7 @@ from vllm_omni.core.sched.utils import streaming_update_replaces_prompt
 from vllm_omni.utils.audio import mel_filter_bank
 from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
 
-from .text_lead import TextLeadError, lead_layout, non_streaming_mode, text_lead, text_lead_error
+from .text_lead import TEXT_LEAD_KEY, TextLeadError, lead_layout, non_streaming_mode, text_lead, text_lead_error
 
 if TYPE_CHECKING:
     from .configuration_qwen3_tts import Qwen3TTSConfig, Qwen3TTSTalkerConfig
@@ -200,10 +200,34 @@ def check_text_update(prompt: Any, sampling_params_list: Sequence[Any]) -> Any:
         buffer = item.get("model_intermediate_buffer")
         if streaming_update_replaces_prompt((buffer, item.get("additional_information"))):
             check_text_prompt(item, sampling_params_list)
-        elif isinstance(buffer, dict) and ("text" in buffer or PRECOMPUTED_TEXT_IDS_KEY in buffer):
-            if not has_tts_text_conditioning(buffer, allow_blank_text=False):
+        elif isinstance(buffer, dict):
+            if ("text" in buffer or PRECOMPUTED_TEXT_IDS_KEY in buffer) and not has_tts_text_conditioning(
+                buffer, allow_blank_text=False
+            ):
                 raise ValueError(_TEXT_ERROR)
+            # The first chunk's mode is not visible here; a malformed lead would raise in the Talker.
+            if TEXT_LEAD_KEY in buffer:
+                try:
+                    text_lead(buffer)
+                except ValueError as exc:
+                    raise TextLeadError(str(exc)) from exc
     return prompt
+
+
+def _check_text_lead(view: Mapping[str, Any]) -> None:
+    """Refuse a lead the Talker cannot lay out, bounded by the precomputed text ids it would consume."""
+    if TEXT_LEAD_KEY not in view:
+        return
+    # An input stream's text has no length yet; without precomputed ids, stage 0 has no tokenizer.
+    num_text_ids = None if "input_stream" in view else _precomputed_num_text_ids(view)
+    if (error := text_lead_error(view, num_text_ids)) is not None:
+        raise TextLeadError(error)
+
+
+def _precomputed_num_text_ids(info: Mapping[str, Any]) -> int | None:
+    """Text ids in the request's precomputed template ids, which the builder uses over ``text``; else ``None``."""
+    ids = coerce_token_ids(info.get(PRECOMPUTED_TEXT_IDS_KEY), device=torch.device("cpu"))
+    return None if ids is None else num_assistant_text_ids(int(ids.shape[-1]))
 
 
 @on_streaming_updates(check_text_update)
@@ -225,7 +249,8 @@ def check_text_prompt(prompt: Any, sampling_params_list: Sequence[Any]) -> Any:
     (``OmniIntermediateBuffer.add_request``), must keep the text too; the V1
     runner applies ``additional_information`` last. A client ``trailing_text``
     hidden state does not count, since the Talker writes its own at first
-    prefill.
+    prefill. A ``text_lead`` that the prompt cannot lay out raises
+    :class:`TextLeadError` here for the same reason.
 
     Streaming-input updates run :func:`check_text_update` instead: a plain
     update keeps the first chunk's ``additional_information``, though its own
@@ -239,6 +264,8 @@ def check_text_prompt(prompt: Any, sampling_params_list: Sequence[Any]) -> Any:
         views = (info, {**info, **buffer} if isinstance(buffer, dict) else info)
         if not all(has_tts_text_conditioning(view, allow_blank_text=False) for view in views):
             raise ValueError(_TEXT_ERROR)
+        for view in views:
+            _check_text_lead(view)
     return prompt
 
 
@@ -1825,9 +1852,22 @@ class Qwen3TTSPromptEmbedsBuilder:
                 talker_prompt = torch.cat([talker_prompt, text_all + pad_row, eos_row, tail], dim=1)
                 trailing_text_hidden = tts_pad_embed
             elif (lead := text_lead(info_dict)) > 0:
+                text_ids = assistant_text_ids(input_ids)
+                num_text_ids = int(text_ids.shape[1])
+                if lead > num_text_ids + 1 and not isinstance(stream, dict):
+                    # A whole text sent without the prompt length estimate, which refuses this lead. Raising
+                    # here would stop the engine: lay out the largest lead, the whole text and its END.
+                    logger.warning_once(
+                        "Qwen3-TTS request %s: text_lead %d exceeds its %d text tokens plus the END; using %d",
+                        info_dict.get("req_id"),
+                        lead,
+                        num_text_ids,
+                        num_text_ids + 1,
+                    )
+                    lead = num_text_ids + 1
                 talker_prompt, trailing_text_hidden = lead_layout(
                     talker_prompt,
-                    assistant_text_ids(input_ids),
+                    text_ids,
                     project=self._project_text_ids,
                     ended=text_input_is_complete(info_dict),
                     lead=lead,
@@ -1978,9 +2018,14 @@ class Qwen3TTSPromptEmbedsBuilder:
         assistant_len = len(tokenize_prompt(build_assistant_text(text)))
         if assistant_len < 8:
             raise ValueError(f"Unexpected assistant prompt length: {assistant_len}")
-        # A lead the prompt cannot lay out is a client error, raised here before the request runs. An input
-        # stream's text has no length yet: its scheduler text input refuses a final text too short for the lead.
-        num_text_ids = None if "input_stream" in info else num_assistant_text_ids(assistant_len)
+        # A lead the prompt cannot lay out is a client error, raised here before the request runs. It is bounded
+        # by the ids the builder lays out: precomputed template ids over the tokenized text. An input stream's
+        # text has no length yet: its scheduler text input refuses a final text too short for the lead.
+        num_text_ids = None
+        if TEXT_LEAD_KEY in info and "input_stream" not in info:
+            num_text_ids = _precomputed_num_text_ids(info)
+            if num_text_ids is None:
+                num_text_ids = num_assistant_text_ids(assistant_len)
         if (lead_error := text_lead_error(info, num_text_ids, task_type=task_type)) is not None:
             raise TextLeadError(lead_error)
 

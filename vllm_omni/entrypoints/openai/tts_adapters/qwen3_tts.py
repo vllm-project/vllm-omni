@@ -686,6 +686,11 @@ class Qwen3TTSAdapter(ARTTSAdapter):
             return 2048
 
     async def create_incremental_input(self, request: "OpenAICreateSpeechRequest") -> IncrementalTTSInput:
+        # Incremental input always lays out the streaming prompt (build() refuses an explicit true).
+        # Record that on the request, so its validation sees the mode a text lead applies to.
+        if request.non_streaming_mode is None:
+            request.non_streaming_mode = False
+
         def create() -> _Qwen3TTSIncrementalInput:
             self._load_text_tokenizer()
             if self._streaming_tokenizer_spec is None:

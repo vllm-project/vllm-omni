@@ -177,9 +177,16 @@ audio. Use it only with a checkpoint trained with that lead.
   Other requests with a lead get HTTP 400.
 - The lead may be at most the text's token count plus one: the lead rows can
   hold the whole text and its end. A larger lead gets HTTP 400.
+- A WebSocket session may set `text_lead` in `session.config`. With
+  `model_input_mode="incremental"` the request always uses the streaming
+  layout, so `non_streaming_mode` may be omitted.
 - Offline and engine callers set `additional_information["text_lead"] = [k]`.
   The Talker's prompt length estimate applies the same checks and raises
-  `TextLeadError` (a `ValueError`) for a lead the prompt cannot lay out.
+  `TextLeadError` (a `ValueError`) for a lead the prompt cannot lay out. The
+  engine also refuses such a lead before submission when it can tell: a
+  malformed or inapplicable lead, or one past precomputed text token ids. A
+  whole text that skipped the estimate and has a lead past its end gets the
+  largest lead (the whole text and its end) and a warning in the server log.
 - A request with `additional_information["input_stream"]` (text appended while
   it runs) may also set a lead. Its prefill waits for `k + 1` text tokens, or
   for the final update. A final update that leaves fewer than `k - 1` tokens

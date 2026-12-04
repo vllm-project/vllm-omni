@@ -791,6 +791,24 @@ def test_native_preserves_normal_sampling_options(native_app):
     assert params.stop_token_ids == [42] and params.ignore_eos
 
 
+def test_incremental_session_text_lead_reaches_the_model_request(native_app):
+    # Incremental input always lays out the streaming prompt, so the lead needs no non_streaming_mode.
+    with TestClient(native_app.app) as client, client.websocket_connect("/v1/audio/speech/stream") as ws:
+        ws.send_json({**_NATIVE_CONFIG, "text_lead": 2})
+        ws.send_json({"type": "input.text", "text": "Hello "})
+        ws.send_json({"type": "input.done"})
+        events, _ = _finish_utterance(ws)
+        assert not any(event["type"] == "error" or event.get("error") for event in events)
+    info = native_app.engine.submissions[0]["prompt"]["additional_information"]
+    # The Talker's create_input_stream reads the lead from here.
+    assert info["text_lead"] == [2] and info["non_streaming_mode"] == [False] and "input_stream" in info
+    with TestClient(native_app.app) as client, client.websocket_connect("/v1/audio/speech/stream") as ws:
+        ws.send_json({**_NATIVE_CONFIG, "text_lead": 2, "non_streaming_mode": True})
+        ws.send_json({"type": "input.text", "text": "Hello "})
+        assert "non_streaming_mode=false" in ws.receive_json()["message"]
+    assert len(native_app.engine.submissions) == 1
+
+
 @pytest.mark.asyncio
 async def test_incremental_reuses_ordinary_validation_before_build(native_app, mocker):
     model_input = SimpleNamespace(build=mocker.AsyncMock())
