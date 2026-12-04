@@ -88,6 +88,30 @@ def test_minicpmo_duplex_command_runs_from_sh_and_preserves_pytest_status(tmp_pa
     assert "pytest-stderr" in result.stderr
 
 
+def test_minicpmo_ascend_changes_select_npu_nightly_jobs() -> None:
+    pipeline_path = Path(".buildkite/npu/test-npu-nightly.yml")
+    doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
+    expected_labels = {
+        ":full_moon: Omni · MiniCPM-o 4.5 Test",
+        ":full_moon: Omni · MiniCPM-o 4.5 · Duplex Test",
+        ":full_moon: Omni · MiniCPM-o 4.5 · Perf Test (A3, 2 cards)",
+    }
+    for module in (
+        "minicpmo_dspark_sampler",
+        "minicpmo_worker",
+        "minicpmo_runner",
+        "minicpmo_prefill_graph",
+        "minicpmo_talker_context",
+        "minicpmo_talker_batched_decode",
+        "minicpmo_talker_fused_decode",
+    ):
+        changed_file = f"vllm_omni/platforms/npu/models/{module}.py"
+        filtered = filter_pipeline_by_source_dependencies(doc, [changed_file], pipeline_path=pipeline_path)
+        selected_labels = {step.get("label") for step in _leaf_steps(filtered["steps"])}
+        missing = expected_labels - selected_labels
+        assert not missing, f"{changed_file} did not select {sorted(missing)}"
+
+
 def test_bootstrap_if_injected_by_step_key() -> None:
     rendered = _render_bootstrap_pipeline(
         BOOTSTRAP_STEPS_TEMPLATE,
@@ -656,30 +680,6 @@ def test_source_file_dependencies_key_expands_from_registry() -> None:
         ["vllm_omni/diffusion/models/qwen_image/transformer.py"],
     )
     assert "Diffusion · Qwen Image Test" not in _surviving_labels(doc, ["vllm_omni/unrelated.py"])
-
-
-def test_minicpmo_ascend_changes_select_npu_nightly_jobs() -> None:
-    pipeline_path = Path(".buildkite/npu/test-npu-nightly.yml")
-    doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
-    expected_labels = {
-        ":full_moon: Omni · MiniCPM-o 4.5 Test",
-        ":full_moon: Omni · MiniCPM-o 4.5 · Duplex Test",
-        ":full_moon: Omni · MiniCPM-o 4.5 · Perf Test (A3, 2 cards)",
-    }
-    for module in (
-        "minicpmo_dspark_sampler",
-        "minicpmo_worker",
-        "minicpmo_runner",
-        "minicpmo_prefill_graph",
-        "minicpmo_talker_context",
-        "minicpmo_talker_batched_decode",
-        "minicpmo_talker_fused_decode",
-    ):
-        changed_file = f"vllm_omni/platforms/npu/models/{module}.py"
-        filtered = filter_pipeline_by_source_dependencies(doc, [changed_file], pipeline_path=pipeline_path)
-        selected_labels = {step.get("label") for step in _leaf_steps(filtered["steps"])}
-        missing = expected_labels - selected_labels
-        assert not missing, f"{changed_file} did not select {sorted(missing)}"
 
 
 def test_npu_platform_change_does_not_select_shared_minimax_h3_jobs() -> None:
