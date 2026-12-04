@@ -17,12 +17,13 @@ import json
 import math
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+import anyio
 import pybase64 as base64
 from vllm.logger import init_logger
 from websockets.exceptions import ConnectionClosed
@@ -739,28 +740,33 @@ async def _admitted_session(
     from vllm_omni.clients.duplex import DuplexProtocolError
     from vllm_omni.clients.realtime import RealtimeDuplexClient
 
-    deadline = time.monotonic() + _ADMISSION_RETRY_WINDOW_S
-    while True:
-        async with RealtimeDuplexClient(url, additional_headers=additional_headers) as client:
-            try:
-                await client.configure(model, **session_options)
-            except (ConnectionError, DuplexProtocolError, TimeoutError):
-                events = client.events.events
-                capacity_rejected = any(
-                    event.get("type") == "error"
-                    and isinstance(error := event.get("error"), dict)
-                    and error.get("code") == "resource_exhausted"
-                    and error.get("retryable") is True
-                    for event in events
+    async with AsyncExitStack() as session:
+        # Bound connect, configure and retry backoff together. Once admitted,
+        # streaming the clip has its own deadlines.
+        with anyio.fail_after(_ADMISSION_RETRY_WINDOW_S):
+            while True:
+                client = await session.enter_async_context(
+                    RealtimeDuplexClient(url, additional_headers=additional_headers)
                 )
-                remaining = deadline - time.monotonic()
-                if not capacity_rejected or any(e.get("type") == "session.created" for e in events) or remaining <= 0:
-                    raise
-            else:
-                yield client
-                return
-        logger.warning("DuplexEval session admission is at capacity; retrying before sending input")
-        await asyncio.sleep(min(1.0, remaining))
+                try:
+                    await client.configure(model, **session_options)
+                except (ConnectionError, DuplexProtocolError, TimeoutError):
+                    events = client.events.events
+                    capacity_rejected = any(
+                        event.get("type") == "error"
+                        and isinstance(error := event.get("error"), dict)
+                        and error.get("code") == "resource_exhausted"
+                        and error.get("retryable") is True
+                        for event in events
+                    )
+                    if not capacity_rejected or any(e.get("type") == "session.created" for e in events):
+                        raise
+                else:
+                    break
+                await session.aclose()
+                logger.warning("DuplexEval session admission is at capacity; retrying before sending input")
+                await asyncio.sleep(1.0)
+        yield client
 
 
 async def generate_sample(

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
@@ -59,7 +60,7 @@ async def test_admission_stops_at_deadline(monkeypatch):
     factory = Mock(return_value=rejected)
     monkeypatch.setattr("vllm_omni.clients.realtime.RealtimeDuplexClient", factory)
     monkeypatch.setattr(runner, "_ADMISSION_RETRY_WINDOW_S", 0.0)
-    with pytest.raises(ConnectionError, match="closed"):
+    with pytest.raises(TimeoutError):
         async with runner._admitted_session("ws://example", "model", None):
             pytest.fail("unexpected admission")
     factory.assert_called_once()
@@ -73,3 +74,31 @@ async def test_admitted_session_failure_is_not_retried(monkeypatch):
         async with runner._admitted_session("ws://example", "model", None):
             raise ConnectionError("stream failed")
     factory.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("block_at", ["connect", "configure"])
+async def test_admission_bounds_handshake(monkeypatch, block_at):
+    client = _session()
+    gate = asyncio.Event()
+    operation = client.__aenter__ if block_at == "connect" else client.configure
+
+    async def wait(*args, **kwargs):
+        await gate.wait()
+
+    operation.side_effect = wait
+    monkeypatch.setattr("vllm_omni.clients.realtime.RealtimeDuplexClient", Mock(return_value=client))
+    monkeypatch.setattr(runner, "_ADMISSION_RETRY_WINDOW_S", 0.01)
+    with pytest.raises(TimeoutError):
+        async with runner._admitted_session("ws://example", "model", None):
+            pytest.fail("unexpected admission")
+    if block_at == "configure":
+        client.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_admitted_stream_outlives_handshake_timeout(monkeypatch):
+    monkeypatch.setattr("vllm_omni.clients.realtime.RealtimeDuplexClient", Mock(return_value=_session()))
+    monkeypatch.setattr(runner, "_ADMISSION_RETRY_WINDOW_S", 0.01)
+    async with runner._admitted_session("ws://example", "model", None):
+        await asyncio.sleep(0.03)

@@ -3980,12 +3980,21 @@ async def _profile_replay(enabled, base_url, session, extra_headers):
         return
     print("Starting profiler...")
     started = await async_request_profile(base_url + "/start_profile", session, extra_headers=extra_headers)
+    if not started.success:
+        raise RuntimeError(f"Failed to start profiler: {started.error}")
+
+    replay_completed = False
     try:
         yield
+        replay_completed = True
     finally:
-        if started.success:
-            print("Stopping profiler...")
-            await async_request_profile(base_url + "/stop_profile", session, extra_headers=extra_headers)
+        print("Stopping profiler...")
+        stopped = await async_request_profile(base_url + "/stop_profile", session, extra_headers=extra_headers)
+        if not stopped.success:
+            message = f"Failed to stop profiler: {stopped.error}"
+            if replay_completed:
+                raise RuntimeError(message)
+            logger.error("%s", message)
 
 
 async def benchmark(
@@ -4206,7 +4215,7 @@ async def benchmark(
             probe_outputs.append(await request_func(request_func_input=probe_input, session=session))
             await asyncio.sleep(interval)
 
-    async with _profile_replay(profile, base_url, session, extra_headers):
+    async with session, _profile_replay(profile, base_url, session, extra_headers):
         probe_task: asyncio.Task | None = None
         if probe_request_rate > 0:
             print(f"Probe request rate: {probe_request_rate} req/s")
@@ -4309,7 +4318,6 @@ async def benchmark(
         benchmark_end_time = datetime.now().isoformat()
 
     if endpoint_type == "realtime-video":
-        await session.close()
         return await asyncio.to_thread(
             finalize_realtime_video,
             input_requests,
@@ -4612,7 +4620,6 @@ async def benchmark(
         result_percentile_metrics.append("e2el")
         process_one_metric("e2el")
 
-    await session.close()
     return result
 
 

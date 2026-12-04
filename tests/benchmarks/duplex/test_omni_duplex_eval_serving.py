@@ -1075,13 +1075,16 @@ async def test_benchmark_bounds_decoded_media_and_shares_reference(tmp_path, pre
 
 
 @pytest.mark.asyncio
-async def test_cancelled_replay_stops_server_profiler(monkeypatch):
+@pytest.mark.parametrize("stop_success", [True, False])
+async def test_cancelled_replay_stops_server_profiler(monkeypatch, stop_success):
+    errors = []
+    monkeypatch.setattr(patch.logger, "error", lambda fmt, msg: errors.append(fmt % msg))
     calls = []
     replaying = asyncio.Event()
 
     async def request(url, session, extra_headers):
         calls.append(url)
-        return SimpleNamespace(success=True)
+        return SimpleNamespace(success=len(calls) == 1 or stop_success, error="stop failed")
 
     async def replay():
         async with patch._profile_replay(True, "http://localhost", None, {}):
@@ -1094,7 +1097,26 @@ async def test_cancelled_replay_stops_server_profiler(monkeypatch):
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+    if not stop_success:
+        assert errors == ["Failed to stop profiler: stop failed"]
     assert calls == ["http://localhost/start_profile", "http://localhost/stop_profile"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_endpoint", ["start_profile", "stop_profile"])
+async def test_profile_endpoint_failure_fails_replay(monkeypatch, failed_endpoint):
+    calls = []
+
+    async def request(url, session, extra_headers):
+        endpoint = url.rsplit("/", 1)[1]
+        calls.append(endpoint)
+        return SimpleNamespace(success=endpoint != failed_endpoint, error="Not Found")
+
+    monkeypatch.setattr(patch, "async_request_profile", request)
+    with pytest.raises(RuntimeError, match="Not Found"):
+        async with patch._profile_replay(True, "http://localhost", None, {}):
+            assert failed_endpoint == "stop_profile"
+    assert calls == (["start_profile"] if failed_endpoint == "start_profile" else ["start_profile", "stop_profile"])
 
 
 def test_artifact_io_failure_preserves_service_results(tmp_path, prepared, monkeypatch):
