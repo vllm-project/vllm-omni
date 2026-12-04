@@ -17,6 +17,7 @@ from tests.helpers.mark import hardware_test
 from tests.model_executor.models.haru.conftest import CHECKPOINT_CONFIG, EOS, PAD, TINY_SPEC, build_tiny_codec
 from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_deploy
 from vllm_omni.engine.duplex.json_utils import json_byte_len, json_dumps_text, json_loads
+from vllm_omni.engine.duplex.session.helpers import audio_payload_size_bytes
 from vllm_omni.entrypoints.duplex.audio_encoding import encode_audio as encode_duplex_audio
 from vllm_omni.entrypoints.openai.audio_utils_mixin import _float32_to_pcm16_bytes
 from vllm_omni.model_executor.common.audio.pcm import decode_pcm_f32le_base64, decode_pcm_f32le_bytes
@@ -135,12 +136,27 @@ def test_haru_122b_moe_config_and_expert_quantization() -> None:
     assert cfg.spec.router_bias is True
     assert text.tie_word_embeddings is False
 
-    raw_q = {"quant_algo": "NVFP4", "quantized_modules": ["lm.layers.0.mlp.experts.0.gate_proj"]}
+    raw_q = {
+        "quant_algo": "NVFP4",
+        "quantized_modules": ["lm.layers.0.mlp.experts.0.gate_proj", "lm.layers.2.mlp.experts.1.up_proj"],
+    }
     mixed = expert_quantization(raw_q, num_layers=4)
     assert mixed is not None
     assert mixed["quant_method"] == "modelopt"
     assert mixed["quant_algo"] == "MIXED_PRECISION"
     assert "model.layers.0.mlp.experts.0.gate_proj" in mixed["quantized_layers"]
+    assert "model.layers.2.mlp.experts.0.gate_proj" in mixed["quantized_layers"]
+    assert "model.layers.1.mlp.experts.0.gate_proj" not in mixed["quantized_layers"]
+    assert "model.layers.3.mlp.experts.0.gate_proj" not in mixed["quantized_layers"]
+
+
+@pytest.mark.cpu
+def test_audio_payload_size_bytes_handles_typed_memoryview() -> None:
+    arr = np.zeros(10, dtype=np.float32)
+    assert audio_payload_size_bytes({"audio": memoryview(arr)}) == 40
+    assert audio_payload_size_bytes({"audio": b"abcd"}) == 4
+    assert audio_payload_size_bytes({"data": base64.b64encode(b"abc").decode("ascii")}) == 3
+    assert audio_payload_size_bytes({}) == 0
 
 
 @pytest.mark.cpu
@@ -364,24 +380,91 @@ def test_haru_runtime_preprocess_batch_rows_atomic_rollback(monkeypatch) -> None
 
 
 @pytest.mark.cpu
-def test_haru_model_state_remove_request_releases_slot(monkeypatch) -> None:
+def test_haru_runtime_sr_cpu_and_open_slot_rollback(monkeypatch) -> None:
     monkeypatch.setattr(runtime_module, "load_tokenizer", lambda _path: _Tok())
     model = _TinyHaru()
+    with torch.device("meta"):
+        rt = HaruRuntime(model, model_path="unused", max_slots=4, max_batch_size=2)
+    assert rt._sr_cpu.device.type == "cpu"
+    assert int(rt._sr_cpu.item()) == TINY_SPEC.sample_rate
+    assert rt._max_batch_size == 2
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("codec stream init boom")
+
+    monkeypatch.setattr(runtime_module, "open_stream", _boom)
+    plen = prompt_length(_Tok(), "be brief", 0, False, TINY_SPEC.frame_samples)
+    free_before = len(rt._free_slots)
+    with pytest.raises(RuntimeError, match="codec stream init boom"):
+        rt.add_row(
+            torch.zeros(plen, dtype=torch.long),
+            None,
+            {
+                "request_id": "req-fail",
+                "_omni_num_computed_tokens": 0,
+                "_omni_prompt_len": plen,
+                **_make_duplex_info(TINY_SPEC.frame_samples, first=True),
+            },
+        )
+    assert rt._conversations == {}
+    assert len(rt._free_slots) == free_before
+
+
+@pytest.mark.cpu
+def test_haru_runtime_stream_weight_guard_and_reload_invalidation(monkeypatch) -> None:
+    monkeypatch.setattr(runtime_module, "load_tokenizer", lambda _path: _Tok())
+    model = _TinyHaru()
+    model.register_buffer("stream_weight", torch.zeros((2, TINY_SPEC.hidden_size)), persistent=False)
+    model._stream_weight_loaded = False
     rt = HaruRuntime(model, model_path="unused", max_slots=4)
-    model.runtime = rt
 
     plen = prompt_length(_Tok(), "be brief", 0, False, TINY_SPEC.frame_samples)
     rt.add_row(
         torch.zeros(plen, dtype=torch.long),
         None,
         {
-            "request_id": "req-1",
+            "request_id": "req-sw",
             "_omni_num_computed_tokens": 0,
             "_omni_prompt_len": plen,
             **_make_duplex_info(TINY_SPEC.frame_samples, first=True),
         },
     )
-    assert "req-1" in rt._conversations
+    hidden = torch.ones((1, TINY_SPEC.hidden_size))
+    logits = torch.full((1, 16), 3.0)
+    rt.adjust_logits(hidden, logits)
+    # When stream_weight is not yet loaded, PAD/EOP logits fall back to lm_head (not zeroed stream_weight).
+    expected = hidden[0].float() @ model.lm_head.weight[[TINY_SPEC.pad_token_id, TINY_SPEC.eop_token_id]].float().T
+    assert float(logits[0, TINY_SPEC.pad_token_id].item()) == pytest.approx(float(expected[0].item()))
+    assert float(logits[0, TINY_SPEC.eop_token_id].item()) == pytest.approx(float(expected[1].item()))
+
+    # warm_up(reload=True) clears cached encoded reference latents without clobbering active slots.
+    rt._ref_mean_cache["k"] = (torch.zeros(1), 0)
+    free_before = list(rt._free_slots)
+    rt.warm_up(reload=True)
+    assert rt._ref_mean_cache == {}
+    assert rt._free_slots == free_before
+
+
+@pytest.mark.cpu
+def test_haru_model_state_lifecycle_preserves_resumable_conversation_across_slot_release(monkeypatch) -> None:
+    monkeypatch.setattr(runtime_module, "load_tokenizer", lambda _path: _Tok())
+    model = _TinyHaru()
+    rt = HaruRuntime(model, model_path="unused", max_slots=4)
+    model.runtime = rt
+
+    plen = prompt_length(_Tok(), "be brief", 0, False, TINY_SPEC.frame_samples)
+    for rid in ("req-1", "req-2"):
+        rt.add_row(
+            torch.zeros(plen, dtype=torch.long),
+            None,
+            {
+                "request_id": rid,
+                "_omni_num_computed_tokens": 0,
+                "_omni_prompt_len": plen,
+                **_make_duplex_info(TINY_SPEC.frame_samples, first=True),
+            },
+        )
+    assert "req-1" in rt._conversations and "req-2" in rt._conversations
 
     class _FakeIntermediateBuf:
         def __init__(self) -> None:
@@ -396,12 +479,23 @@ def test_haru_model_state_remove_request_releases_slot(monkeypatch) -> None:
         def release_request(self, req_id: str, req_index: int) -> None:
             del req_id, req_index
 
+        def suspend_audio(self, req_id: str, req_index: int) -> None:
+            del req_id, req_index
+
     state = object.__new__(HaruModelState)
     state.model = model
     state.intermediate_buffer = _FakeIntermediateBuf()  # type: ignore[assignment]
     state._mtp_state = _FakeMtp()  # type: ignore[assignment]
+
+    # Inter-frame runner slot release must preserve resumable duplex conversation state.
     state.remove_request(0)
+    assert "req-1" in rt._conversations
+
+    # Preemption and request completion must release the conversation and its slot.
+    state.on_request_preempted("req-1", 0)
     assert "req-1" not in rt._conversations
+    model.on_requests_finished({"req-2"})
+    assert "req-2" not in rt._conversations
 
 
 @pytest.mark.cpu
@@ -547,6 +641,67 @@ def test_triton_codec_pool_matches_codec_stream_and_isolates_slots() -> None:
             assert torch.equal(prev_out, prev_out_copy)
         prev_out = wav_pool
         prev_out_copy = wav_pool.clone()
+
+    # Verify bounded max_batch_size < max_slots chunks larger batches cleanly.
+    chunked_pool = TritonCodecPool(codec, max_slots=4, max_batch_size=2, buckets=(1, 2, 4))
+    chunked_pool.warmup()
+    assert chunked_pool._buckets == [1, 2]
+    ref_chunked = {s: CodecStream(codec, batch=1) for s in (0, 1, 2)}
+    torch.manual_seed(321)
+    audio3 = torch.randn((3, cfg.frame_samples), device="cuda", dtype=torch.bfloat16) * 0.2
+    slots3 = torch.tensor([0, 1, 2], device="cuda", dtype=torch.long)
+    enc3 = chunked_pool.encode_batch(audio3, slots3)
+    enc3_ref = torch.cat([ref_chunked[s].encode(audio3[s : s + 1]) for s in range(3)], dim=0)
+    assert _snr_db(enc3_ref, enc3) > 30.0
+    dec3 = chunked_pool.decode_batch(enc3, slots3)
+    dec3_ref = torch.cat([ref_chunked[s].decode(enc3_ref[s : s + 1]) for s in range(3)], dim=0)
+    assert _snr_db(dec3_ref, dec3) > 30.0
+
+
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gpu_router_meanflow_graph_and_pcm16_kernel() -> None:
+    # 1) Router Triton kernel parity on CUDA with MoE expert counts.
+    torch.manual_seed(11)
+    for num_experts, top_k in ((128, 8), (256, 8)):
+        logits = torch.randn(7, num_experts, device="cuda", dtype=torch.float32)
+        bias = torch.randn(num_experts, device="cuda", dtype=torch.float32) * 0.3
+        weights, ids = fused_biased_logits_topk_softmax(logits, bias, top_k=top_k)
+        ref_ids = torch.topk(logits + bias, top_k, dim=-1).indices
+        ref_w = torch.softmax(logits.gather(-1, ref_ids), dim=-1)
+        assert torch.equal(ids.sort(dim=-1).values, ref_ids.sort(dim=-1).values)
+        assert torch.allclose(
+            weights.gather(-1, ids.argsort(dim=-1)),
+            ref_w.gather(-1, ref_ids.argsort(dim=-1)),
+            atol=1e-5,
+        )
+
+    # 2) MeanFlowHead CUDA graph capture & replay parity (including chunked batch > max_batch_size).
+    torch.manual_seed(12)
+    cfg = HaruHeadConfig(hidden_size=64, latent_dim=16, num_layers=2, ffn_ratio=2.0, num_steps=1)
+    head = MeanFlowHead(cfg).to(device="cuda", dtype=torch.bfloat16).eval()
+    ref_inputs = [
+        (
+            torch.randn(b, 64, device="cuda", dtype=torch.bfloat16),
+            torch.randn(b, 16, device="cuda", dtype=torch.bfloat16),
+            torch.linspace(1.0, 2.0, b, device="cuda", dtype=torch.bfloat16),
+        )
+        for b in (1, 3, 8, 10)
+    ]
+    refs = [head.sample(h, n, g) for h, n, g in ref_inputs]
+    head.optimize_for_inference(max_batch_size=8)
+    assert head._sample_graphs
+    for (h, n, g), ref in zip(ref_inputs, refs):
+        got = head.sample(h, n, g)
+        assert torch.allclose(got, ref, atol=2e-2, rtol=2e-2)
+
+    # 3) _bf16_to_pcm16 Triton kernel boundary & NaN parity with symmetric PyTorch fallback.
+    edge_bf16 = torch.tensor(
+        [-1.5, -1.0, -0.5, 0.0, float("nan"), 0.5, 1.0, 1.5], device="cuda", dtype=torch.bfloat16
+    ).unsqueeze(0)
+    got_i16 = runtime_module._bf16_to_pcm16(edge_bf16).cpu().numpy()[0]
+    expected_i16 = np.array([-32767, -32767, -16384, 0, 0, 16384, 32767, 32767], dtype=np.int16)
+    assert np.array_equal(got_i16, expected_i16)
 
 
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
@@ -740,7 +895,6 @@ def test_gdn_pdl_chain_matches_reference() -> None:
         qkv_conv_pdl = torch.empty_like(x_pdl)
         out_rec_pdl = torch.zeros(batch, 1, h_v, v_dim, device="cuda", dtype=torch.bfloat16)
         out_pdl = torch.empty(batch, z_dim, device="cuda", dtype=torch.bfloat16)
-        early = batch <= 4
         _causal_conv1d_update_pdl_kernel[(batch, triton.cdiv(qkv_dim, 256))](
             x_pdl,
             conv_w,
@@ -757,11 +911,11 @@ def test_gdn_pdl_chain_matches_reference() -> None:
             stride_cs_tok=cs_pdl.stride(2),
             stride_w_dim=conv_w.stride(0),
             stride_w_w=conv_w.stride(1),
+            stride_indices_seq=cs_idx.stride(0),
             HAS_BIAS=True,
             BLOCK_N=256,
             PAD_SLOT_ID=_VLLM_PAD_SLOT_ID,
             USE_PDL=True,
-            EARLY_SIGNAL=early,
             num_warps=4,
             launch_pdl=True,
         )
@@ -791,7 +945,7 @@ def test_gdn_pdl_chain_matches_reference() -> None:
             SOFTPLUS_THRESHOLD=20.0,
             USE_QK_L2NORM_IN_KERNEL=True,
             PAD_SLOT_ID=_VLLM_PAD_SLOT_ID,
-            PDL_MODE=2 if early else 1,
+            PDL_MODE=1,
             num_warps=4,
             launch_pdl=True,
         )
@@ -817,3 +971,57 @@ def test_gdn_pdl_chain_matches_reference() -> None:
         assert torch.allclose(out_pdl[:active_n], out_ref[:active_n], atol=1e-2)
         if batch > 1:
             assert torch.equal(out_rec_pdl[-1], torch.zeros_like(out_rec_pdl[-1]))
+
+    # Verify enable_haru_pdl_chains fallback guards (use_replayssm=True, unsupported activation, bad stride).
+    from vllm_omni.model_executor.models.haru.gdn_pdl import enable_haru_pdl_chains
+
+    fallback_hits: list[str] = []
+
+    class _FakeLinearAttn(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv1d = nn.Conv1d(
+                qkv_dim, qkv_dim, kernel_size=4, groups=qkv_dim, device="cuda", dtype=torch.bfloat16
+            )
+            self.activation = "silu"
+            self.use_replayssm = True
+            self.head_k_dim = k_dim
+            self.A_log = torch.zeros(h_v, device="cuda", dtype=torch.float32)
+            self.dt_bias = torch.zeros(h_v, device="cuda", dtype=torch.float32)
+            self.kv_cache = (
+                torch.zeros(4, qkv_dim, 3, device="cuda", dtype=torch.bfloat16),
+                torch.zeros(4, h_v, v_dim, k_dim, device="cuda", dtype=torch.bfloat16),
+            )
+
+        def _forward_core_decode_non_spec(self, *_args: Any) -> None:
+            fallback_hits.append("decode")
+
+        def _fused_gdn_gated_rms_norm(self, **kw: Any) -> torch.Tensor:
+            fallback_hits.append("norm")
+            return kw["out"]
+
+    fake_layer = nn.Module()
+    fake_layer.linear_attn = _FakeLinearAttn()
+    fake_lm = nn.Module()
+    fake_lm.layers = nn.ModuleList([fake_layer])
+    enable_haru_pdl_chains(fake_lm)
+
+    class _FakeMeta:
+        num_actual_tokens = 1
+        non_spec_state_indices_tensor = torch.tensor([1], device="cuda", dtype=torch.int32)
+
+    fake_layer.linear_attn._forward_core_decode_non_spec(
+        torch.zeros(1, qkv_dim, device="cuda", dtype=torch.bfloat16),
+        torch.zeros(1, h_v, device="cuda", dtype=torch.bfloat16),
+        torch.zeros(1, h_v, device="cuda", dtype=torch.bfloat16),
+        torch.zeros(1, h_v, v_dim, device="cuda", dtype=torch.bfloat16),
+        _FakeMeta(),
+    )
+    fake_layer.linear_attn._fused_gdn_gated_rms_norm(
+        x=dummy,
+        z=dummy,
+        weight=torch.ones(16, device="cuda", dtype=torch.bfloat16),
+        out=dummy,
+        activation="gelu",
+    )
+    assert fallback_hits == ["decode", "norm"]

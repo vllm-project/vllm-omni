@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Adapted from https://github.com/higurashi-ai/Haru (Apache-2.0), haru_vllm/haru_vllm/model.py and
 # haru/haru/models/haru.py @ d3612b0.
-"""Haru-4B: the Qwen3.5 backbone on vLLM's engine, the audio parts in model hooks.
+"""Haru: the Qwen3.5 backbone on vLLM's engine, the audio parts in model hooks.
 
 One language-model position is one 133 ms frame. Its input is the sum of three
 streams at that frame: the model's text token, the model's audio latent and the
@@ -28,6 +28,7 @@ from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLM
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 
 from vllm_omni.model_executor.models.haru import codec_triton
+from vllm_omni.model_executor.models.haru.configuration_haru import DEFAULT_GRAPH_BUCKETS
 from vllm_omni.model_executor.models.haru.gdn_pdl import enable_haru_pdl_chains
 from vllm_omni.model_executor.models.haru.meanflow_head import MeanFlowHead
 from vllm_omni.model_executor.models.haru.router import add_expert_bias
@@ -78,8 +79,18 @@ class HaruForConditionalGeneration(Qwen3_5ForCausalLM):
         self.register_buffer("latent_bias", torch.zeros(()))
         # PAD and EOP rows of the output embedding in float32; a TP-sharded lm_head holds only a vocab slice.
         self.register_buffer("stream_weight", torch.zeros(2, spec.hidden_size, dtype=torch.float32), persistent=False)
+        self._stream_weight_loaded = False
         max_num_seqs = int(getattr(vllm_config.scheduler_config, "max_num_seqs", 16) or 16)
-        self.runtime = HaruRuntime(self, model_path=str(vllm_config.model_config.model), max_slots=max_num_seqs)
+        additional_cfg = getattr(vllm_config, "additional_config", None) or {}
+        duplex_max_sessions = int(additional_cfg.get("duplex_max_sessions") or additional_cfg.get("max_sessions") or 0)
+        max_slots = max(max_num_seqs, duplex_max_sessions)
+        max_batch_size = min(max_num_seqs, DEFAULT_GRAPH_BUCKETS[-1])
+        self.runtime = HaruRuntime(
+            self,
+            model_path=str(vllm_config.model_config.model),
+            max_slots=max_slots,
+            max_batch_size=max_batch_size,
+        )
 
     # ------------------------------------------------------------ latents
 
@@ -130,7 +141,11 @@ class HaruForConditionalGeneration(Qwen3_5ForCausalLM):
     # ------------------------------------------------------------ weights
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        output = "lm.embed_tokens.weight" if self.config.tie_word_embeddings else "lm_head.weight"
+        output_names = (
+            {"lm.embed_tokens.weight", "model.embed_tokens.weight"}
+            if self.config.tie_word_embeddings
+            else {"lm_head.weight"}
+        )
         stream_ids = [self.haru_config.pad_token_id, self.haru_config.eop_token_id]
         scalars = {"latent_scale": self.latent_scale, "latent_bias": self.latent_bias}
         expert_biases: dict[str, torch.Tensor] = {}
@@ -139,11 +154,13 @@ class HaruForConditionalGeneration(Qwen3_5ForCausalLM):
             if mlp is not None and hasattr(mlp, "expert_bias"):
                 expert_biases[f"lm.layers.{idx}.mlp.expert_bias"] = mlp.expert_bias
         loaded: set[str] = set()
+        self._stream_weight_loaded = False
 
         def tensors() -> Iterator[tuple[str, torch.Tensor]]:
             for name, tensor in weights:
-                if name == output:
+                if name in output_names:
                     self.stream_weight.copy_(tensor[stream_ids].to(self.stream_weight))
+                    self._stream_weight_loaded = True
                 if name in scalars:
                     scalars[name].copy_(tensor.reshape(()).to(scalars[name]))
                     loaded.add(name)
@@ -156,7 +173,18 @@ class HaruForConditionalGeneration(Qwen3_5ForCausalLM):
         ignore_prefixes = ["lm_head."] if self.config.tie_word_embeddings else []
         loader = AutoWeightsLoader(self, ignore_unexpected_prefixes=ignore_prefixes)
         loaded |= loader.load_weights(tensors(), mapper=self.hf_to_vllm_mapper)
-        self.runtime.warm_up()
+        if not self._stream_weight_loaded:
+            # Derive stream_weight after loading (covers dummy weight loads or post-mapping names).
+            if self.config.tie_word_embeddings:
+                idx_t = torch.tensor(stream_ids, dtype=torch.long, device=self.stream_weight.device)
+                self.stream_weight.copy_(self.model.embed_input_ids(idx_t).to(self.stream_weight))
+                self._stream_weight_loaded = True
+            else:
+                lm_w = getattr(getattr(self, "lm_head", None), "weight", None)
+                if lm_w is not None and lm_w.ndim == 2 and lm_w.shape[0] > max(stream_ids):
+                    self.stream_weight.copy_(lm_w[stream_ids].to(self.stream_weight))
+                    self._stream_weight_loaded = True
+        self.runtime.warm_up(reload=True)
         return loaded
 
 

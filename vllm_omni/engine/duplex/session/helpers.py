@@ -111,7 +111,9 @@ def assistant_playback_active(session: DuplexEngineSession) -> bool:
 
 def audio_payload_size_bytes(payload: Mapping[str, object]) -> int:
     audio = payload.get("audio") or payload.get("data")
-    if isinstance(audio, (bytes, bytearray, memoryview)):
+    if isinstance(audio, memoryview):
+        return audio.nbytes
+    if isinstance(audio, (bytes, bytearray)):
         return len(audio)
     if not isinstance(audio, str):
         return 0

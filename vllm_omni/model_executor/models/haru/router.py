@@ -25,9 +25,8 @@ from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
 from vllm_omni.model_executor.models.haru.pdl import is_pdl_supported
 
 try:
+    from vllm.triton_utils import HAS_TRITON as _HAS_TRITON
     from vllm.triton_utils import tl, triton
-
-    _HAS_TRITON = True
 except ImportError:
     _HAS_TRITON = False
 

@@ -24,9 +24,8 @@ from vllm_omni.model_executor.models.haru.pdl import is_pdl_supported
 from vllm_omni.model_executor.models.haru.sampling import DryConfig
 
 try:
+    from vllm.triton_utils import HAS_TRITON as _HAS_TRITON
     from vllm.triton_utils import tl, triton
-
-    _HAS_TRITON = True
 except ImportError:
     _HAS_TRITON = False
 

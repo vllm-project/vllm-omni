@@ -47,9 +47,8 @@ if TYPE_CHECKING:
     from vllm_omni.model_executor.models.haru.vibevoice_codec import CodecStream
 
 try:
+    from vllm.triton_utils import HAS_TRITON as _HAS_TRITON
     from vllm.triton_utils import tl, triton
-
-    _HAS_TRITON = True
 except ImportError:
     _HAS_TRITON = False
 
@@ -132,12 +131,28 @@ if _HAS_TRITON:
         if USE_PDL:
             tl.extra.cuda.gdc_wait()
         x = tl.load(src_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        x = tl.where(x == x, x, 0.0)
         x = tl.minimum(tl.maximum(x, -1.0), 1.0) * 32767.0
         # Round half to nearest integer (matches torch.round on symmetric range).
         rounded = tl.extra.cuda.libdevice.rint(x)
         tl.store(dst_ptr + offs, rounded.to(tl.int16), mask=mask)
         if USE_PDL:
             tl.extra.cuda.gdc_launch_dependents()
+
+
+def _bf16_to_pcm16(audio_bf16: torch.Tensor) -> torch.Tensor:
+    """Fused 1-pass bf16 -> int16 PCM quantization on GPU (NaN -> 0, clamp [-1, 1], rint)."""
+    if _HAS_TRITON and audio_bf16.is_cuda and audio_bf16.is_contiguous() and audio_bf16.numel() > 0:
+        audio_pcm16 = torch.empty(audio_bf16.shape, device=audio_bf16.device, dtype=torch.int16)
+        n_el = audio_bf16.numel()
+        block = 1024
+        use_pdl = is_pdl_supported()
+        launch_kw = {"launch_pdl": True} if use_pdl else {}
+        _bf16_to_pcm16_kernel[(triton.cdiv(n_el, block),)](
+            audio_bf16, audio_pcm16, n_el, BLOCK=block, USE_PDL=use_pdl, num_warps=4, **launch_kw
+        )
+        return audio_pcm16
+    return (torch.nan_to_num(audio_bf16.float(), nan=0.0).clamp(-1.0, 1.0) * 32767.0).round().to(torch.int16)
 
 
 @dataclass
@@ -203,10 +218,21 @@ def _decode_frame_f32_np(audio_field: bytes | bytearray | memoryview | str, fram
 
 
 class HaruRuntime:
-    def __init__(self, model: HaruForConditionalGeneration, model_path: str, max_slots: int = 64):
+    def __init__(
+        self,
+        model: HaruForConditionalGeneration,
+        model_path: str,
+        max_slots: int = 64,
+        max_batch_size: int | None = None,
+    ):
         self._model = model
         self._model_path = model_path
         self._max_slots = max(1, int(max_slots))
+        self._max_batch_size = (
+            min(self._max_slots, max(1, int(max_batch_size)))
+            if max_batch_size is not None
+            else min(self._max_slots, DEFAULT_GRAPH_BUCKETS[-1])
+        )
         self._tokenizer = None
         self._conversations: dict[str, _Conversation] = {}
         self._free_slots: list[int] = list(range(self._max_slots - 1, -1, -1))
@@ -216,7 +242,8 @@ class HaruRuntime:
         self._sample_rate = config.sample_rate
         self._stream_ids = [config.pad_token_id, config.eop_token_id]
         self._banned = sorted(set(self._stream_ids) | ({config.eos_token_id} - {None}))
-        self._sr_cpu = torch.tensor(self._sample_rate, dtype=torch.int32)
+        # Always allocate on CPU even when HaruForConditionalGeneration.__init__ runs inside CUDA device context.
+        self._sr_cpu = torch.tensor(self._sample_rate, dtype=torch.int32, device="cpu")
 
         # GPU batched pools & pre-allocated buffers (initialized in warm_up once weights are on CUDA).
         self._use_gpu_fast_path = False
@@ -253,20 +280,33 @@ class HaruRuntime:
     def use_gpu_fast_path(self) -> bool:
         return self._use_gpu_fast_path
 
-    def _init_gpu_pools(self) -> None:
+    def _init_gpu_pools(self, *, reload: bool = False) -> None:
         model = self._model
         device = model.codec.device
         if (
-            self._use_gpu_fast_path
-            or not _HAS_TRITON
+            not _HAS_TRITON
             or device.type != "cuda"
             or not codec_triton.is_available()
             or model.codec.dtype != torch.bfloat16
         ):
             return
-        from vllm_omni.model_executor.models.haru.codec_triton.stream import TritonCodecPool
+        from vllm_omni.model_executor.models.haru.codec_triton import stream as codec_stream_mod
 
-        self._codec_pool = TritonCodecPool(model.codec, max_slots=self._max_slots)
+        if self._use_gpu_fast_path:
+            if not reload:
+                return
+            # Refresh weight-derived caches and CUDA graphs after load_weights() reload.
+            codec_stream_mod._LAYERS.pop(model.codec, None)
+            self._codec_pool = codec_stream_mod.TritonCodecPool(
+                model.codec, max_slots=self._max_slots, max_batch_size=self._max_batch_size
+            )
+            self._codec_pool.warmup()
+            model.head.optimize_for_inference(max_batch_size=self._max_batch_size)
+            return
+
+        self._codec_pool = codec_stream_mod.TritonCodecPool(
+            model.codec, max_slots=self._max_slots, max_batch_size=self._max_batch_size
+        )
         self._codec_pool.warmup()
         self._dry_pool = GpuDryPool(self._max_slots, DryConfig(), self._banned, device)
         self._last_tokens = torch.zeros(self._max_slots, dtype=torch.long, device=device)
@@ -278,25 +318,31 @@ class HaruRuntime:
         self._stream_ids_gpu = torch.tensor(self._stream_ids, dtype=torch.long, device=device)
         self._banned_ids_gpu = torch.tensor(self._banned, dtype=torch.long, device=device)
         self._pinned_audio_in = torch.empty(
-            (self._audio_ring_depth, self._max_slots, self._frame_samples), dtype=torch.float32, pin_memory=True
+            (self._audio_ring_depth, self._max_batch_size, self._frame_samples), dtype=torch.float32, pin_memory=True
         )
-        self._gpu_audio_in = torch.empty((self._max_slots, self._frame_samples), dtype=torch.float32, device=device)
+        self._gpu_audio_in = torch.empty(
+            (self._max_batch_size, self._frame_samples), dtype=torch.float32, device=device
+        )
         self._pinned_meta = torch.empty((self._meta_ring_depth, 4, self._max_slots), dtype=torch.int64, pin_memory=True)
         self._gpu_meta = torch.empty((4, self._max_slots), dtype=torch.int64, device=device)
         self._audio_events = [torch.cuda.Event() for _ in range(self._audio_ring_depth)]
         self._meta_events = [torch.cuda.Event() for _ in range(self._meta_ring_depth)]
         self._seeds_gpu = torch.zeros(self._max_slots, dtype=torch.int64, device=device)
         self._rng_steps_gpu = torch.zeros(self._max_slots, dtype=torch.int64, device=device)
-        model.head.optimize_for_inference(max_batch_size=self._max_slots)
+        model.head.optimize_for_inference(max_batch_size=self._max_batch_size)
         self._use_gpu_fast_path = True
 
     @torch.no_grad()
-    def warm_up(self) -> None:
+    def warm_up(self, *, reload: bool = False) -> None:
         """Run every audio code path once, so the first conversation starts without a delay."""
         model = self._model
+        if reload:
+            self._ref_mean_cache.clear()
         self._tokenizer = load_tokenizer(self._model_path)
-        self._init_gpu_pools()
+        self._init_gpu_pools(reload=reload)
         if not self._use_gpu_fast_path:
+            if reload:
+                model.head.optimize_for_inference(max_batch_size=self._max_batch_size)
             stream = open_stream(model.codec, backend="auto")
             frame = torch.zeros(1, self._frame_samples)
             for _ in range(2):
@@ -306,32 +352,34 @@ class HaruRuntime:
             # the first live multi-session step never hits a cold JIT stall (~220 ms).
             device = model.codec.device
             head_dtype = model.head.cond_proj.weight.dtype
-            buckets = sorted({b for b in DEFAULT_GRAPH_BUCKETS if b <= self._max_slots} | {self._max_slots})
+            buckets = sorted({b for b in DEFAULT_GRAPH_BUCKETS if b <= self._max_batch_size} | {self._max_batch_size})
             assert self._dry_pool is not None and self._codec_pool is not None
-            for b in buckets:
-                slots = torch.arange(b, device=device, dtype=torch.int64)
-                steps = torch.ones(b, device=device, dtype=torch.int64)
-                means = torch.zeros((b, self._latent_dim), device=device, dtype=model.codec.dtype)
-                user_lat = self._batched_codec_sample(means, slots, steps)
-                toks = torch.zeros(b, device=device, dtype=torch.long)
-                model_lat = torch.zeros((b, self._latent_dim), device=device, dtype=torch.float32)
-                _ = model.embed_streams(toks, model_lat, user_lat)
-                _ = self._batched_head_noise(slots, steps, head_dtype)
-                dummy_logits = torch.zeros((b, 256), device=device, dtype=torch.float32)
-                self._dry_pool.apply(dummy_logits, slots, slots)
-                self._dry_pool.update(slots, toks)
-                if _HAS_TRITON:
-                    dummy_audio = torch.zeros((b, self._frame_samples), device=device, dtype=torch.bfloat16)
-                    dummy_pcm = torch.empty((b, self._frame_samples), device=device, dtype=torch.int16)
-                    n_el = dummy_audio.numel()
-                    use_pdl = is_pdl_supported()
-                    launch_kw = {"launch_pdl": True} if use_pdl else {}
-                    _bf16_to_pcm16_kernel[(triton.cdiv(n_el, 1024),)](
-                        dummy_audio, dummy_pcm, n_el, BLOCK=1024, USE_PDL=use_pdl, num_warps=4, **launch_kw
-                    )
-            for s in range(self._max_slots):
-                self._dry_pool.reset_slot(s, enabled=False)
-                self._codec_pool.reset_slot(s)
+            # Only run dummy slot warmup when no live conversations occupy slots.
+            if not self._conversations:
+                for b in buckets:
+                    slots = torch.arange(b, device=device, dtype=torch.int64)
+                    steps = torch.ones(b, device=device, dtype=torch.int64)
+                    means = torch.zeros((b, self._latent_dim), device=device, dtype=model.codec.dtype)
+                    user_lat = self._batched_codec_sample(means, slots, steps)
+                    toks = torch.zeros(b, device=device, dtype=torch.long)
+                    model_lat = torch.zeros((b, self._latent_dim), device=device, dtype=torch.float32)
+                    _ = model.embed_streams(toks, model_lat, user_lat)
+                    _ = self._batched_head_noise(slots, steps, head_dtype)
+                    dummy_logits = torch.zeros((b, 256), device=device, dtype=torch.float32)
+                    self._dry_pool.apply(dummy_logits, slots, slots)
+                    self._dry_pool.update(slots, toks)
+                    if _HAS_TRITON:
+                        dummy_audio = torch.zeros((b, self._frame_samples), device=device, dtype=torch.bfloat16)
+                        dummy_pcm = torch.empty((b, self._frame_samples), device=device, dtype=torch.int16)
+                        n_el = dummy_audio.numel()
+                        use_pdl = is_pdl_supported()
+                        launch_kw = {"launch_pdl": True} if use_pdl else {}
+                        _bf16_to_pcm16_kernel[(triton.cdiv(n_el, 1024),)](
+                            dummy_audio, dummy_pcm, n_el, BLOCK=1024, USE_PDL=use_pdl, num_warps=4, **launch_kw
+                        )
+                for s in self._free_slots:
+                    self._dry_pool.reset_slot(s, enabled=False)
+                    self._codec_pool.reset_slot(s)
         silence_latent(model.codec)
         model.codec.encode(torch.zeros(30 * model.haru_config.sample_rate))
 
@@ -479,6 +527,11 @@ class HaruRuntime:
         assert self._pinned_meta is not None and self._gpu_meta is not None
         assert self._last_tokens is not None and self._last_latents is not None
         assert self._seeds_gpu is not None and self._rng_steps_gpu is not None
+
+        if len(live_rows) > self._max_batch_size:
+            for off in range(0, len(live_rows), self._max_batch_size):
+                self._fill_live_embeds_batched(live_rows[off : off + self._max_batch_size], embeds)
+            return
 
         k = len(live_rows)
         audio_slot, audio_ev = self._acquire_audio_slot()
@@ -663,24 +716,28 @@ class HaruRuntime:
         embeds = model.embed_streams(
             prompt.tokens, prompt.model_latents, prompt.user_latents, prompt.model_mask, prompt.user_mask
         )
-        # Allocate the conversation slot only after prompt encoding succeeds (no slot leak on error).
+        # Allocate the conversation slot only after prompt encoding succeeds, and release on any setup error.
         slot_id = self._alloc_slot()
-        if self._use_gpu_fast_path:
-            assert self._codec_pool is not None and self._dry_pool is not None
-            assert self._last_tokens is not None and self._last_latents is not None
-            assert self._guidance_gpu is not None and self._eop_bias_gpu is not None and self._seeds_gpu is not None
-            self._codec_pool.reset_slot(slot_id)
-            self._dry_pool.reset_slot(slot_id, enabled=bool(options.dry))
-            self._last_tokens[slot_id] = 0
-            self._last_latents[slot_id].zero_()
-            self._guidance_gpu[slot_id] = float(options.guidance_scale)
-            self._eop_bias_gpu[slot_id] = float(options.eop_bias)
-            self._seeds_gpu[slot_id] = seed_i64
-            codec_stream = None
-            dry_state = None
-        else:
-            codec_stream = open_stream(model.codec, backend="auto")
-            dry_state = DryState(DryConfig(), set(self._banned)) if options.dry else None
+        try:
+            if self._use_gpu_fast_path:
+                assert self._codec_pool is not None and self._dry_pool is not None
+                assert self._last_tokens is not None and self._last_latents is not None
+                assert self._guidance_gpu is not None and self._eop_bias_gpu is not None and self._seeds_gpu is not None
+                self._codec_pool.reset_slot(slot_id)
+                self._dry_pool.reset_slot(slot_id, enabled=bool(options.dry))
+                self._last_tokens[slot_id] = 0
+                self._last_latents[slot_id].zero_()
+                self._guidance_gpu[slot_id] = float(options.guidance_scale)
+                self._eop_bias_gpu[slot_id] = float(options.eop_bias)
+                self._seeds_gpu[slot_id] = seed_i64
+                codec_stream = None
+                dry_state = None
+            else:
+                codec_stream = open_stream(model.codec, backend="auto")
+                dry_state = DryState(DryConfig(), set(self._banned)) if options.dry else None
+        except BaseException:
+            self._free_slot(slot_id)
+            raise
         return _Conversation(
             options=options,
             slot_id=slot_id,
@@ -708,7 +765,9 @@ class HaruRuntime:
         self._hidden = hidden
         # float32 from here on: bfloat16 cannot hold the recomputed PAD / EOP logits.
         logits = logits.float()
-        stream_weight = getattr(self._model, "stream_weight", None)
+        stream_weight = (
+            getattr(self._model, "stream_weight", None) if getattr(self._model, "_stream_weight_loaded", True) else None
+        )
 
         if self._use_gpu_fast_path:
             assert self._dry_pool is not None and self._eop_bias_gpu is not None
@@ -745,20 +804,21 @@ class HaruRuntime:
             self._dry_pool.apply(logits, rows_gpu, slots_gpu)
 
             # 2. Single batched FP32 matmul for PAD/EOP stream logits + eop_bias.
-            stream_weight_f32 = (
-                stream_weight
-                if stream_weight is not None and stream_weight.dtype == torch.float32
-                else (
-                    stream_weight.float()
-                    if stream_weight is not None
-                    else self._model.lm_head.weight.index_select(0, self._stream_ids_gpu).float()
-                )
-            )
-            active_hidden = hidden if len(active_rows) == hidden.shape[0] else hidden.index_select(0, rows_gpu)
-            stream_vals = active_hidden.float() @ stream_weight_f32.T  # [K, 2]
-            stream_vals[:, 1] += self._eop_bias_gpu.index_select(0, slots_gpu)
-            logits[rows_gpu, self._stream_ids[0]] = stream_vals[:, 0]
-            logits[rows_gpu, self._stream_ids[1]] = stream_vals[:, 1]
+            lm_head_w = getattr(getattr(self._model, "lm_head", None), "weight", None)
+            if stream_weight is not None:
+                stream_weight_f32 = stream_weight if stream_weight.dtype == torch.float32 else stream_weight.float()
+            elif lm_head_w is not None and lm_head_w.ndim == 2 and lm_head_w.shape[0] > max(self._stream_ids):
+                stream_weight_f32 = lm_head_w.index_select(0, self._stream_ids_gpu).float()
+            else:
+                stream_weight_f32 = None
+            if stream_weight_f32 is not None:
+                active_hidden = hidden if len(active_rows) == hidden.shape[0] else hidden.index_select(0, rows_gpu)
+                stream_vals = active_hidden.float() @ stream_weight_f32.T  # [K, 2]
+                stream_vals[:, 1] += self._eop_bias_gpu.index_select(0, slots_gpu)
+                logits[rows_gpu, self._stream_ids[0]] = stream_vals[:, 0]
+                logits[rows_gpu, self._stream_ids[1]] = stream_vals[:, 1]
+            else:
+                logits[rows_gpu, self._stream_ids[1]] += self._eop_bias_gpu.index_select(0, slots_gpu)
 
             # 3. Rare frame-0 speak_first masking.
             if force_text_rows:
@@ -768,16 +828,21 @@ class HaruRuntime:
 
         # CPU / fallback path
         stream = torch.tensor(self._stream_ids, device=logits.device)
-        stream_weight_f32 = (
-            stream_weight.float() if stream_weight is not None else self._model.lm_head.weight[stream].float()
-        )
+        lm_head_w = getattr(getattr(self._model, "lm_head", None), "weight", None)
+        if stream_weight is not None:
+            stream_weight_f32 = stream_weight.float()
+        elif lm_head_w is not None and lm_head_w.ndim == 2 and lm_head_w.shape[0] > max(self._stream_ids):
+            stream_weight_f32 = lm_head_w[stream].float()
+        else:
+            stream_weight_f32 = None
         for index, row in enumerate(self._rows):
             conversation = row.conversation
             if conversation is None or not row.samples:
                 continue
             if conversation.dry is not None:
                 conversation.dry.apply(logits[index])
-            logits[index, stream] = hidden[index].float() @ stream_weight_f32.T
+            if stream_weight_f32 is not None:
+                logits[index, stream] = hidden[index].float() @ stream_weight_f32.T
             if conversation.options.eop_bias:
                 logits[index, self._stream_ids[1]] += conversation.options.eop_bias
             if conversation.force_text > 0:
@@ -869,17 +934,7 @@ class HaruRuntime:
 
         audio_bf16 = self._codec_pool.decode_batch(latents[:, None, :], slots_gpu)  # [K, 3200] bf16
         # Fused 1-pass bf16 -> pcm16 quantization on GPU (halves D2H bandwidth, zero extra f32 allocs).
-        if _HAS_TRITON and audio_bf16.is_cuda and audio_bf16.is_contiguous():
-            audio_pcm16 = torch.empty(audio_bf16.shape, device=audio_bf16.device, dtype=torch.int16)
-            n_el = audio_bf16.numel()
-            block = 1024
-            use_pdl = is_pdl_supported()
-            launch_kw = {"launch_pdl": True} if use_pdl else {}
-            _bf16_to_pcm16_kernel[(triton.cdiv(n_el, block),)](
-                audio_bf16, audio_pcm16, n_el, BLOCK=block, USE_PDL=use_pdl, num_warps=4, **launch_kw
-            )
-        else:
-            audio_pcm16 = (audio_bf16.float().clamp(-1.0, 1.0) * 32767.0).round().to(torch.int16)
+        audio_pcm16 = _bf16_to_pcm16(audio_bf16)
         return audio_pcm16, active_rows, has_discarded
 
     @torch.no_grad()

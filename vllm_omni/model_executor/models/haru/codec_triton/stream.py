@@ -347,15 +347,21 @@ class TritonCodecPool:
         self,
         codec: VibeVoiceCodec,
         max_slots: int,
+        max_batch_size: int | None = None,
         buckets: tuple[int, ...] = DEFAULT_GRAPH_BUCKETS,
     ):
         if codec.device.type != "cuda":
             raise ValueError("TritonCodecPool needs the codec on a CUDA device")
         self.codec = codec
         self.max_slots = max(1, int(max_slots))
+        self.max_batch_size = (
+            min(self.max_slots, max(1, int(max_batch_size)))
+            if max_batch_size is not None
+            else min(self.max_slots, buckets[-1])
+        )
         self.frame_samples = codec.config.frame_samples
         self.latent_dim = codec.config.latent_dim
-        self._buckets = sorted({b for b in buckets if b <= self.max_slots} | {self.max_slots})
+        self._buckets = sorted({b for b in buckets if b <= self.max_batch_size} | {self.max_batch_size})
         max_bucket = self._buckets[-1]
         encoder, decoder = _codec_layers(codec)
 
@@ -425,7 +431,7 @@ class TritonCodecPool:
         for b in self._buckets:
             if b >= count:
                 return b
-        raise ValueError(f"batch count {count} exceeds TritonCodecPool max_slots={self.max_slots}")
+        raise ValueError(f"batch count {count} exceeds TritonCodecPool max_batch_size={self._buckets[-1]}")
 
     def encode_batch(self, audio: torch.Tensor, slot_ids: torch.Tensor) -> torch.Tensor:
         """``audio [K, 3200]`` on GPU + ``slot_ids [K]`` int64 -> latent means ``[K, 1, D]`` (bfloat16)."""
@@ -434,9 +440,18 @@ class TritonCodecPool:
             return torch.empty((0, 1, self.latent_dim), device=audio.device, dtype=torch.bfloat16)
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("TritonCodecPool cannot run inside another CUDA graph capture")
-        graph = self._enc_graphs[self._pick_bucket(count)]
-        graph.build()
-        return graph.step(audio, slot_ids)
+        max_b = self._buckets[-1]
+        if count <= max_b:
+            graph = self._enc_graphs[self._pick_bucket(count)]
+            graph.build()
+            return graph.step(audio, slot_ids)
+        chunks = []
+        for off in range(0, count, max_b):
+            end = min(off + max_b, count)
+            graph = self._enc_graphs[self._pick_bucket(end - off)]
+            graph.build()
+            chunks.append(graph.step(audio[off:end], slot_ids[off:end]))
+        return torch.cat(chunks, dim=0)
 
     def decode_batch(self, latents: torch.Tensor, slot_ids: torch.Tensor) -> torch.Tensor:
         """``latents [K, 1, D]`` on GPU + ``slot_ids [K]`` int64 -> audio ``[K, 3200]`` (bfloat16)."""
@@ -445,9 +460,18 @@ class TritonCodecPool:
             return torch.empty((0, self.frame_samples), device=latents.device, dtype=torch.bfloat16)
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("TritonCodecPool cannot run inside another CUDA graph capture")
-        graph = self._dec_graphs[self._pick_bucket(count)]
-        graph.build()
-        return graph.step(latents, slot_ids)
+        max_b = self._buckets[-1]
+        if count <= max_b:
+            graph = self._dec_graphs[self._pick_bucket(count)]
+            graph.build()
+            return graph.step(latents, slot_ids)
+        chunks = []
+        for off in range(0, count, max_b):
+            end = min(off + max_b, count)
+            graph = self._dec_graphs[self._pick_bucket(end - off)]
+            graph.build()
+            chunks.append(graph.step(latents[off:end], slot_ids[off:end]))
+        return torch.cat(chunks, dim=0)
 
 
 class TritonCodecStream:

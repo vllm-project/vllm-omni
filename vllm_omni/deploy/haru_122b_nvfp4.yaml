@@ -21,7 +21,7 @@ stages:
     mamba_ssm_cache_dtype: bfloat16
     max_num_seqs: 96
     max_model_len: 4096
-    gpu_memory_utilization: 0.90
+    gpu_memory_utilization: 0.95
     skip_tokenizer_init: true
     enable_prefix_caching: false
     async_scheduling: true

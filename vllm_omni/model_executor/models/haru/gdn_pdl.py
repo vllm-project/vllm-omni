@@ -3,16 +3,14 @@
 # ruff: noqa: N803
 """Programmatic Dependent Launch (PDL) chain optimizations for Haru / Qwen3.5 on SM90+/SM120.
 
-Applies aggressive PDL chain tuning across the 36 Gated DeltaNet layers per decode step:
+Applies PDL overlap across the 36 Gated DeltaNet layers per decode step:
   1. ``causal_conv1d_update_pdl``: pre-loads ``conv_state_indices``, conv history taps
      (``col0..col2``), weights (``w0..w3``), and bias — and shifts history slots — *before*
-     ``gdc_wait()``. At small batches (``B <= 4``), signals ``gdc_launch_dependents()`` before
-     ``gdc_wait()`` so 3 kernels remain resident simultaneously.
+     ``gdc_wait()``, then signals ``gdc_launch_dependents()`` strictly after writing ``o``.
   2. ``fused_recurrent_gdn_packed_decode_pdl``: pre-loads ``ssm_state_indices``, the entire
      ``[BV, K]`` recurrent state tile ``h0``, ``a``, ``b``, ``A_log``, ``dt_bias``, and applies
-     the exponential decay ``b_h *= exp(g)`` *before* ``gdc_wait()``. At ``B <= 4`` signals
-     ``gdc_launch_dependents()`` before ``gdc_wait()``; at larger batches signals right after
-     storing ``o`` and before writing back the large ``ht`` state tile.
+     the exponential decay ``b_h *= exp(g)`` *before* ``gdc_wait()``, then signals
+     ``gdc_launch_dependents()`` strictly after writing ``o`` and before writing back ``ht``.
   3. ``fused_gdn_gated_rms_norm_pdl``: pre-loads ``w`` and strided ``z`` and computes
      ``act(z)`` *before* ``gdc_wait()``, waiting only for ``x`` from the recurrent kernel.
 """
@@ -30,9 +28,8 @@ from torch import nn
 from vllm_omni.model_executor.models.haru.pdl import is_pdl_supported
 
 try:
+    from vllm.triton_utils import HAS_TRITON as _HAS_TRITON
     from vllm.triton_utils import tl, triton
-
-    _HAS_TRITON = True
 except ImportError:
     _HAS_TRITON = False
 
@@ -51,11 +48,6 @@ def _detect_vllm_pad_slot_id() -> int:
 
 
 _VLLM_PAD_SLOT_ID = _detect_vllm_pad_slot_id()
-
-# Empirically tuned on RTX PRO 6000 Blackwell (SM120):
-# - B <= 4: low CTA count leaves plenty of free SMs for 3-kernel residency (signal before wait).
-# - 5 <= B <= 96: standard PDL overlap (signal after output stores) avoids SM contention.
-_EARLY_SIGNAL_MAX_BATCH = 4
 
 
 if _HAS_TRITON:
@@ -77,11 +69,11 @@ if _HAS_TRITON:
         stride_cs_tok: tl.constexpr,
         stride_w_dim: tl.constexpr,
         stride_w_w: tl.constexpr,
+        stride_indices_seq: tl.constexpr,
         HAS_BIAS: tl.constexpr,
         BLOCK_N: tl.constexpr,
         PAD_SLOT_ID: tl.constexpr,
         USE_PDL: tl.constexpr,
-        EARLY_SIGNAL: tl.constexpr,
     ):
         """Single-token width-4 SiLU causal conv1d update with weight/state prefetch before gdc_wait."""
         idx_seq = tl.program_id(0)
@@ -94,7 +86,7 @@ if _HAS_TRITON:
         idx_feats = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
         mask = idx_feats < dim
 
-        cs_idx = tl.load(state_idx_ptr + idx_seq).to(tl.int64)
+        cs_idx = tl.load(state_idx_ptr + idx_seq * stride_indices_seq).to(tl.int64)
         if cs_idx == PAD_SLOT_ID or cs_idx < 0:
             if USE_PDL:
                 tl.extra.cuda.gdc_wait()
@@ -120,18 +112,16 @@ if _HAS_TRITON:
         tl.store(cs_base, col1.to(conv_state_ptr.dtype.element_ty), mask=mask)
         tl.store(cs_base + stride_cs_tok, col2.to(conv_state_ptr.dtype.element_ty), mask=mask)
 
-        if USE_PDL and EARLY_SIGNAL:
-            tl.extra.cuda.gdc_launch_dependents()
         if USE_PDL:
             tl.extra.cuda.gdc_wait()
 
         x_raw = tl.load(x_ptr + idx_seq * stride_x_b + idx_feats, mask=mask, other=0.0)
-        tl.store(cs_base + 2 * stride_cs_tok, x_raw, mask=mask)
+        tl.store(cs_base + 2 * stride_cs_tok, x_raw.to(conv_state_ptr.dtype.element_ty), mask=mask)
         acc += x_raw.to(tl.float32) * w3
         out = acc * tl.sigmoid(acc)
         tl.store(o_ptr + idx_seq * stride_o_b + idx_feats, out.to(o_ptr.dtype.element_ty), mask=mask)
 
-        if USE_PDL and not EARLY_SIGNAL:
+        if USE_PDL:
             tl.extra.cuda.gdc_launch_dependents()
 
     @triton.jit
@@ -198,9 +188,7 @@ if _HAS_TRITON:
         beta_val = tl.sigmoid(b_val)
         b_h *= tl.exp(g_val)
 
-        # Mode 2 (small B): signal dependent gated_rms_norm before waiting on conv1d (3 kernels resident).
-        if PDL_MODE == 2:
-            tl.extra.cuda.gdc_launch_dependents()
+        # Wait for causal_conv1d_update's mixed_qkv before consuming q/k/v or releasing dependents.
         if PDL_MODE >= 1:
             tl.extra.cuda.gdc_wait()
 
@@ -220,8 +208,8 @@ if _HAS_TRITON:
         b_o = tl.sum(b_h * b_q[None, :], 1)
         tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
 
-        # Mode 1 (medium/large B): signal dependent gated_rms_norm before writing back ht.
-        if PDL_MODE == 1:
+        # Signal dependent gated_rms_norm strictly after storing o and before writing back ht.
+        if PDL_MODE >= 1:
             tl.extra.cuda.gdc_launch_dependents()
 
         p_ht = ht + state_idx * stride_final_state_token + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
@@ -317,7 +305,18 @@ def fused_gdn_gated_rms_norm_pdl(
             **kwargs,
         )
 
-    if not _HAS_TRITON or not x.is_cuda or scale is not None:
+    if (
+        not _HAS_TRITON
+        or not x.is_cuda
+        or scale is not None
+        or x.ndim != 2
+        or z.ndim != 2
+        or out.ndim != 2
+        or x.stride(-1) != 1
+        or z.stride(-1) != 1
+        or out.stride(-1) != 1
+        or activation not in ("silu", "swish", "sigmoid")
+    ):
         return _delegate()
     # Delegate to the layer's original quantized path if out_proj expects static FP8 activations.
     if out_proj is not None:
@@ -337,6 +336,7 @@ def fused_gdn_gated_rms_norm_pdl(
     block_n = triton.next_power_of_2(head_v_dim)
     rows_per_block = 1 if num_tokens <= 16 else (2 if num_tokens <= 128 else 4)
     grid = (triton.cdiv(num_tokens, rows_per_block), num_v_heads)
+    launch_kw = {"launch_pdl": True} if use_pdl else {}
     _fused_gdn_gated_rms_norm_pdl_kernel[grid](
         x,
         z,
@@ -354,7 +354,7 @@ def fused_gdn_gated_rms_norm_pdl(
         ACTIVATION=activation,
         USE_PDL=use_pdl,
         num_warps=min(max(block_n // 256, 1), 8),
-        launch_pdl=use_pdl,
+        **launch_kw,
     )
     return out
 
@@ -373,7 +373,11 @@ def _make_pdl_decode_non_spec(orig_fn: Callable[..., None]) -> Callable[..., Non
         num_actual_tokens = int(attn_metadata.num_actual_tokens)
         conv_w_raw = self.conv1d.weight
         if (
-            num_actual_tokens <= 0
+            not _HAS_TRITON
+            or getattr(self, "use_replayssm", False)
+            or num_actual_tokens <= 0
+            or conv_w_raw.ndim != 3
+            or conv_w_raw.size(1) != 1
             or conv_w_raw.size(2) != 4
             or self.activation != "silu"
             or mixed_qkv.stride(-1) != 1
@@ -390,19 +394,35 @@ def _make_pdl_decode_non_spec(orig_fn: Callable[..., None]) -> Callable[..., Non
         # Support both DS ([slots, dim, width-1]) and SD ([slots, width-1, dim]) conv state layouts.
         conv_state = raw_cs if raw_cs.shape[-2] == dim else raw_cs.transpose(-1, -2)
         ssm_state = self_kv_cache[1]
-        if ssm_state.ndim != 4 or ssm_state.stride(-1) != 1 or conv_state.size(-1) < 3:
+        if ssm_state.ndim != 4 or conv_state.size(-1) != 3:
+            orig_fn(mixed_qkv, b, a, core_attn_out, attn_metadata)
+            return
+
+        HV, V, K = int(ssm_state.shape[-3]), int(ssm_state.shape[-2]), int(ssm_state.shape[-1])
+        H = (dim - HV * V) // (2 * K)
+        if (
+            H <= 0
+            or HV % H != 0
+            or (2 * H * K + HV * V) != dim
+            or ssm_state.stride(-1) != 1
+            or ssm_state.stride(-2) != K
+            or ssm_state.stride(-3) != V * K
+            or core_attn_out.ndim != 3
+            or core_attn_out.stride(-1) != 1
+            or core_attn_out.stride(-2) != V
+            or core_attn_out.stride(-3) != HV * V
+        ):
             orig_fn(mixed_qkv, b, a, core_attn_out, attn_metadata)
             return
 
         x_in = mixed_qkv[:num_actual_tokens]
         a_in = a[:num_actual_tokens]
         b_in = b[:num_actual_tokens]
-        conv_weights = conv_w_raw.view(conv_w_raw.size(0), 4)
+        conv_weights = conv_w_raw.squeeze(1)
         conv_bias = self.conv1d.bias
         has_bias = conv_bias is not None
         qkv_out = torch.empty_like(x_in)
 
-        early_signal = num_actual_tokens <= _EARLY_SIGNAL_MAX_BATCH
         _causal_conv1d_update_pdl_kernel[(num_actual_tokens, triton.cdiv(dim, 256))](
             x_in,
             conv_weights,
@@ -419,21 +439,18 @@ def _make_pdl_decode_non_spec(orig_fn: Callable[..., None]) -> Callable[..., Non
             stride_cs_tok=conv_state.stride(2),
             stride_w_dim=conv_weights.stride(0),
             stride_w_w=conv_weights.stride(1),
+            stride_indices_seq=state_indices.stride(0),
             HAS_BIAS=has_bias,
             BLOCK_N=256,
             PAD_SLOT_ID=_VLLM_PAD_SLOT_ID,
             USE_PDL=True,
-            EARLY_SIGNAL=early_signal,
             num_warps=4,
             launch_pdl=True,
         )
 
-        HV, V, K = int(ssm_state.shape[-3]), int(ssm_state.shape[-2]), int(ssm_state.shape[-1])
-        H = (dim - HV * V) // (2 * K)
         bv = 32 if V >= 32 else triton.next_power_of_2(V)
         bk = triton.next_power_of_2(K)
         out_buf = core_attn_out[:num_actual_tokens].unsqueeze(1)
-        pdl_mode = 2 if early_signal else 1
 
         _fused_recurrent_gdn_pdl_kernel[(triton.cdiv(V, bv), num_actual_tokens * HV)](
             qkv_out,
@@ -461,7 +478,7 @@ def _make_pdl_decode_non_spec(orig_fn: Callable[..., None]) -> Callable[..., Non
             SOFTPLUS_THRESHOLD=20.0,
             USE_QK_L2NORM_IN_KERNEL=True,
             PAD_SLOT_ID=_VLLM_PAD_SLOT_ID,
-            PDL_MODE=pdl_mode,
+            PDL_MODE=1,
             num_warps=4,
             launch_pdl=True,
         )
@@ -480,8 +497,15 @@ def _make_pdl_gated_rms_norm(orig_fn: Callable[..., torch.Tensor]) -> Callable[.
 
 def enable_haru_pdl_chains(lm_model: nn.Module) -> None:
     """Attach SM90+/SM120 PDL chain optimizations to Haru's Qwen3.5 GDN layers."""
-    if not is_pdl_supported():
+    if not _HAS_TRITON or not is_pdl_supported():
         return
+    try:
+        import vllm.envs as vllm_envs
+
+        if vllm_envs.VLLM_BATCH_INVARIANT:
+            return
+    except (ImportError, AttributeError):
+        pass
 
     for layer in getattr(lm_model, "layers", ()):
         linear_attn = getattr(layer, "linear_attn", None)

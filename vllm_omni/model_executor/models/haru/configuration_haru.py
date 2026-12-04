@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Adapted from https://github.com/higurashi-ai/Haru (Apache-2.0), haru/haru/config.py and
 # haru_vllm/haru_vllm/configuration.py @ d3612b0.
-"""Haru-4B configuration.
+"""Haru configuration.
 
 ``HaruConfig`` is the Hugging Face config vLLM reads from ``config.json``; its
 ``text_config`` is the Qwen3.5 backbone. ``HaruConfig.spec`` returns the frozen
@@ -17,6 +17,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
+import regex as re
 from transformers import AutoConfig, PretrainedConfig, Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 
 _BACKBONES: dict[str, type[PretrainedConfig]] = {
@@ -50,11 +51,20 @@ def expert_quantization(quantization: dict[str, Any], num_layers: int) -> dict[s
     if quantization.get("quant_algo") != "NVFP4" or not all(".mlp.experts." in name for name in modules):
         raise ValueError(f"unsupported Haru quantization: {quantization.get('quant_algo')} of {modules}")
     recipe = {"quant_algo": "NVFP4", "group_size": int(quantization.get("group_size", 16))}
+    layer_indices = sorted(
+        {
+            int(match.group(1))
+            for name in modules
+            if (match := re.search(r"\.layers\.(\d+)\.", name)) is not None and 0 <= int(match.group(1)) < num_layers
+        }
+    )
+    if not layer_indices:
+        layer_indices = list(range(num_layers))
     return {
         "quant_method": "modelopt",
         **recipe,
         "quant_algo": "MIXED_PRECISION",
-        "quantized_layers": {f"model.layers.{i}.mlp.experts.0.gate_proj": recipe for i in range(num_layers)},
+        "quantized_layers": {f"model.layers.{i}.mlp.experts.0.gate_proj": recipe for i in layer_indices},
     }
 
 

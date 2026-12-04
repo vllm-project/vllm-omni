@@ -148,16 +148,10 @@ class HaruModelState(OmniMambaHybridModelState):
         super().on_request_preempted(req_id, req_index)
         self.model.runtime.release({req_id})
 
-    def remove_request(self, req_index_or_id: int | str) -> None:
-        req_index = self._resolve_req_index(req_index_or_id)
-        req_id = (
-            self.intermediate_buffer.buffers[req_index].get("req_id")
-            if req_index is not None
-            else (req_index_or_id if isinstance(req_index_or_id, str) else None)
-        )
-        super().remove_request(req_index_or_id)
-        if req_id is not None:
-            self.model.runtime.release({str(req_id)})
+    # Note: do NOT release HaruRuntime conversations in remove_request().
+    # Resumable duplex requests release their MRv2 runner slot between frames
+    # (lifecycle.release_req_ids) while keeping KV/Mamba cache and conversation
+    # state alive; true teardown arrives via on_requests_finished / on_request_preempted.
 
     def prepare_streaming_audio_output(
         self,
