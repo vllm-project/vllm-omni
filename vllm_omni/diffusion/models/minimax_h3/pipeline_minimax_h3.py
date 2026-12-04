@@ -39,7 +39,7 @@ from vllm_omni.diffusion.cache.cachedit import (
 )
 from vllm_omni.diffusion.cache.teacache.hook import TeaCacheHook
 from vllm_omni.diffusion.cancellation import check_request_cancellation
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import AttentionSpec, DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.parallel_state import get_world_group, init_world_group
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
@@ -1134,7 +1134,9 @@ class MiniMaxH3Pipeline(
         service_schedule = od_config.diffusion_attention_schedule
         profiles = service_schedule.profiles.values() if service_schedule is not None else ()
         self._rocm_h3_grouped_fmha = any(
-            spec is not None and spec.rocm_h3_grouped_fmha
+            isinstance(spec, AttentionSpec)
+            and spec.rocm_h3_grouped_fmha is not None
+            and spec.rocm_h3_grouped_fmha.enabled
             for config in (od_config.diffusion_attention_config, *profiles)
             for spec in (config.default, *config.per_role.values())
         )

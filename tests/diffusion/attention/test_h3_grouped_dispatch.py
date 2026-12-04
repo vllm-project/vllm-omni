@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from dataclasses import asdict
+
 import pytest
 import torch
 
@@ -8,21 +10,84 @@ from vllm_omni.diffusion.attention.backends import flash_attn
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.backends.utils import fa, rocm_h3_fmha
 from vllm_omni.diffusion.attention.backends.utils.rocm_h3_bounds import has_packed_fmha_bounds, packed_cu_seqlens
-from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec
+from vllm_omni.diffusion.data import (
+    AttentionConfig,
+    AttentionScheduleConfig,
+    AttentionSpec,
+    BlockSparseAttentionSpec,
+    OmniDiffusionConfig,
+    RocmH3GroupedFMHASpec,
+)
 from vllm_omni.diffusion.models.minimax_h3.attention import flash_h3
 from vllm_omni.diffusion.models.minimax_h3.attention.flash_h3 import MiniMaxH3FlashAttentionImpl
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 
+@pytest.mark.parametrize("position", ["default", "per_role"])
+def test_h3_grouped_discovery_preserves_selected_block_startup(monkeypatch, position):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+
+    sparse = BlockSparseAttentionSpec(name="block_sparse")
+    config = AttentionConfig(default=sparse) if position == "default" else AttentionConfig(per_role={"self": sparse})
+    od_config = OmniDiffusionConfig(diffusion_attention_config=config)
+    pipeline = pipeline_module.MiniMaxH3Pipeline.__new__(pipeline_module.MiniMaxH3Pipeline)
+
+    def stop_before_model_loading():
+        raise RuntimeError("attention configuration initialized")
+
+    monkeypatch.setattr(pipeline_module, "get_local_device", stop_before_model_loading)
+    with pytest.raises(RuntimeError, match="attention configuration initialized"):
+        pipeline.__init__(od_config=od_config)
+    assert not pipeline._rocm_h3_grouped_fmha
+
+
 def test_h3_grouped_fmha_typed_option():
-    config = AttentionConfig(per_role={"self": {"backend": "FLASH_ATTN", "rocm_h3_grouped_fmha": True}})
-    assert config.per_role["self"].backend_kwargs() == {"rocm_h3_grouped_fmha": True}
+    config = AttentionConfig(per_role={"self": {"backend": "FLASH_ATTN", "rocm_h3_grouped_fmha": {"enabled": True}}})
+    spec = config.per_role["self"]
+    assert isinstance(spec, AttentionSpec)
+    assert isinstance(spec.rocm_h3_grouped_fmha, RocmH3GroupedFMHASpec)
+    assert spec.backend_kwargs() == {"rocm_h3_grouped_fmha": True}
+    restored = AttentionConfig(
+        per_role={"self": {"backend": "FLASH_ATTN", "rocm_h3_grouped_fmha": asdict(spec.rocm_h3_grouped_fmha)}}
+    )
+    assert restored.per_role["self"].backend_kwargs() == spec.backend_kwargs()
     assert AttentionSpec("FLASH_ATTN").backend_kwargs() is None
+    assert AttentionSpec("FLASH_ATTN", rocm_h3_grouped_fmha={}).backend_kwargs() is None
+    assert AttentionSpec("FLASH_ATTN", rocm_h3_grouped_fmha=RocmH3GroupedFMHASpec()).backend_kwargs() is None
     with pytest.raises(ValueError, match="requires the FLASH_ATTN"):
-        AttentionSpec("TORCH_SDPA", rocm_h3_grouped_fmha=True)
+        AttentionSpec("TORCH_SDPA", rocm_h3_grouped_fmha={"enabled": True})
     with pytest.raises(TypeError, match="boolean"):
-        AttentionSpec("FLASH_ATTN", rocm_h3_grouped_fmha="false")
+        AttentionSpec("FLASH_ATTN", rocm_h3_grouped_fmha={"enabled": "false"})
+    with pytest.raises(TypeError, match="Expected dict or RocmH3GroupedFMHASpec"):
+        AttentionSpec("FLASH_ATTN", rocm_h3_grouped_fmha=True)
+    with pytest.raises(TypeError, match="unexpected keyword"):
+        AttentionSpec("FLASH_ATTN", rocm_h3_grouped_fmha={"enable": True})
+
+
+@pytest.mark.parametrize("position", ["default", "per_role", "profile_default", "profile_role"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_h3_grouped_discovery_reads_typed_options(monkeypatch, position, enabled):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+
+    spec = AttentionSpec("FLASH_ATTN", rocm_h3_grouped_fmha={"enabled": enabled})
+    config = AttentionConfig(default=spec) if position.endswith("default") else AttentionConfig(per_role={"self": spec})
+    scheduled = position.startswith("profile")
+    od_config = OmniDiffusionConfig(
+        diffusion_attention_config=AttentionConfig() if scheduled else config,
+        diffusion_attention_schedule=AttentionScheduleConfig(profiles={"grouped": config}, default=[])
+        if scheduled
+        else None,
+    )
+    pipeline = pipeline_module.MiniMaxH3Pipeline.__new__(pipeline_module.MiniMaxH3Pipeline)
+
+    def stop_before_model_loading():
+        raise RuntimeError("attention configuration initialized")
+
+    monkeypatch.setattr(pipeline_module, "get_local_device", stop_before_model_loading)
+    with pytest.raises(RuntimeError, match="attention configuration initialized"):
+        pipeline.__init__(od_config=od_config)
+    assert pipeline._rocm_h3_grouped_fmha is enabled
 
 
 @pytest.mark.parametrize("scenario", ["enabled", "disabled", "causal", "cross", "scale", "other_fa", "deterministic"])

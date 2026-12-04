@@ -48,8 +48,12 @@ enable grouped AITER attention in the FLASH_ATTN configuration.
 
 ```bash
 vllm-omni serve <model> --num-gpus 4 --usp 4 --ring 1 \
-  --diffusion-attention-config '{"default":{"backend":"FLASH_ATTN","rocm_h3_grouped_fmha":true}}'
+  --diffusion-attention-config '{"default":{"backend":"FLASH_ATTN","rocm_h3_grouped_fmha":{"enabled":true}}}'
 ```
+
+The dedicated `rocm_h3_grouped_fmha` block accepts a boolean `enabled` field,
+which defaults to `false`. It is valid only with `FLASH_ATTN`. Omitting the
+block or setting `enabled` to `false` keeps ordinary attention.
 
 The option covers the two-segment 37,760-row H3 video layouts with 128-wide
 heads. It changes the workgroup traversal of AITER's grouped BF16 kernel and

@@ -93,6 +93,9 @@ unstructured keyword dictionaries:
 - `block_sparse` is consumed by block-sparse backends such as RainFusion; and
 - `fastvideo_vsa_topk` is consumed by FastVideo VSA; and
 - `sparge` is consumed by the XPU SPARGE INT8 sparse attention backend.
+- `rocm_h3_grouped_fmha` is a default-off typed block consumed by the
+  MiniMax-H3 specialization of `FLASH_ATTN` on ROCm. Its boolean `enabled`
+  field opts into grouped BF16 execution when the native layout guards pass.
 
 A backend reads only the fields it owns and rejects incompatible values. New
 options should be added to a shared typed spec only when more than one backend

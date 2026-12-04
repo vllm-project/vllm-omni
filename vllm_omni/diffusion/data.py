@@ -2562,6 +2562,23 @@ class BlockSparseSpec:
 
 
 @dataclass
+class RocmH3GroupedFMHASpec:
+    """Default-off MiniMax-H3 grouped FLASH_ATTN controls for gfx950.
+
+    ``enabled`` must be a boolean; other values raise ``TypeError`` before
+    constructing an attention backend. Runtime shape checks still decide
+    whether an enabled request can use the grouped kernel.
+    """
+
+    enabled: bool = False
+
+    def __post_init__(self) -> None:
+        """Reject non-boolean opt-in values instead of coercing their truthiness."""
+        if not isinstance(self.enabled, bool):
+            raise TypeError("rocm_h3_grouped_fmha.enabled must be a boolean")
+
+
+@dataclass
 class AttentionSpec:
     """Specifies a backend and its typed backend-specific config for one attention role."""
 
@@ -2574,14 +2591,15 @@ class AttentionSpec:
     sparge: SpargeAttnSpec | None = None
     block_sparse: BlockSparseSpec | None = None
     skip_calibration: dict | None = field(default=None, repr=False)
-    rocm_h3_grouped_fmha: bool = False
+    rocm_h3_grouped_fmha: RocmH3GroupedFMHASpec | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.backend, str):
             raise TypeError(f"Expected str for AttentionSpec.backend, got {type(self.backend)!r}")
-        if not isinstance(self.rocm_h3_grouped_fmha, bool):
-            raise TypeError("rocm_h3_grouped_fmha must be a boolean")
-        if self.rocm_h3_grouped_fmha and self.backend.upper() != "FLASH_ATTN":
+        self.rocm_h3_grouped_fmha = self._coerce(
+            self.rocm_h3_grouped_fmha, RocmH3GroupedFMHASpec, "rocm_h3_grouped_fmha"
+        )
+        if self.rocm_h3_grouped_fmha is not None and self.backend.upper() != "FLASH_ATTN":
             raise ValueError("rocm_h3_grouped_fmha requires the FLASH_ATTN backend")
         self.skip_softmax = self._coerce(self.skip_softmax, SkipSoftmaxSpec, "skip_softmax")
         self.quant = self._coerce(self.quant, AttnQuantSpec, "quant")
@@ -2638,7 +2656,7 @@ class AttentionSpec:
     def backend_kwargs(self) -> dict[str, Any] | None:
         """Serialize typed backend config into the kwargs dict the backend impl consumes."""
         kw: dict[str, Any] = {}
-        if self.rocm_h3_grouped_fmha:
+        if self.rocm_h3_grouped_fmha is not None and self.rocm_h3_grouped_fmha.enabled:
             kw["rocm_h3_grouped_fmha"] = True
         if self.backend.upper() == "FASTVIDEO_VSA" and self.fastvideo_vsa_provider != "auto":
             kw["provider"] = self.fastvideo_vsa_provider
