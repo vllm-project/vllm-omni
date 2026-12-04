@@ -1,7 +1,10 @@
 # SOV-Omni-1-Mini 4-GPU DP=4 (num_replicas=4) FP8 + FP8 KV maximum-concurrency deployment profile.
 #
-# Scales concurrency and throughput linearly across 4 independent FP8+FP8KV replicas with zero
-# cross-GPU AllReduce overhead (~808k total KV cache tokens, engine TTFT 100-128ms up to C=128).
+# Scales concurrency and throughput across 4 independent FP8+FP8KV replicas with zero
+# cross-GPU AllReduce overhead (~808k total KV cache tokens).
+# Verified on Seed-TTS-Eval EN (4x RTX PRO 6000):
+#   - C=1 Cached TTFT: 51.6ms | C=32 TTFT: 105.9ms | C=64 TTFT: 148.8ms (1,036.1 out_tok/s)
+#   - Peak throughput (C=512): 2,427.2 out_tok/s, 149.24 req/s, 700.5xRT (13.09x tok/s vs baseline)
 #
 # Recommended launch command:
 #   OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \

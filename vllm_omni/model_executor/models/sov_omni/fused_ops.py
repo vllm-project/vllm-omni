@@ -10,13 +10,13 @@ Five reusable, CUDA-graph-safe fused kernels with exact PyTorch fallbacks:
   2. ``fused_mul_and_silu_rms_norm``: fuses ``MulAndSilu`` (SwiGLU with gate on
      second half: ``val * silu(gate)``) and ``RMSNorm`` into a single pass,
      eliminating the intermediate ``[B, T, D]`` DRAM write/read round-trip.
-  3. ``fused_residual_layer_norm``: fuses ``residual = residual + x`` and
-     ``LayerNorm(residual, weight, bias, eps)`` into a single pass, returning
+  3. ``fused_residual_layer_norm_``: in-place ``residual = residual + x`` fused
+     with ``LayerNorm(residual, weight, bias, eps)``, returning
      ``(normed, updated_residual)`` — eliminates 2N HBM round-trips across
      N-layer pre-LN Transformer encoders (e.g., 64 passes in 32-layer Whisper).
   4. ``fused_gelu_transpose_add_pos``: fuses ``gelu(x).transpose(1, 2) + pos``
      directly from NCHW ``(B, D, T)`` conv output to contiguous ``(B * T, D)``.
-  5. ``fused_logit_softcap_``: in-place ``logits = scale * cap * tanh(logits / cap)``
+  5. ``fused_logit_softcap_``: in-place ``logits = cap * tanh((logits * scale) / cap)``
      for softcapped LLMs (Gemma 2/3/4, Grok), eliminating 3 intermediate
      ``[B, vocab_size]`` allocations and cutting softcap HBM traffic by 3x.
 """
@@ -132,7 +132,7 @@ if _HAS_TRITON:
         row_mask = row_ids < N_rows
         row_bases = row_ids[:, None] * D
 
-        # Pass 1: in-place residual add + Welford/sum-of-squares accumulation
+        # Pass 1: in-place residual add + single-pass sum and sum-of-squares accumulation
         s_sum = tl.zeros((ROWS_PER_CTA,), dtype=tl.float32)
         sq_sum = tl.zeros((ROWS_PER_CTA,), dtype=tl.float32)
         for c_off in tl.static_range(0, D, CHUNK_D):
@@ -264,7 +264,7 @@ def fused_pad_stack_rms_norm(
     t_pad = t_out * stack_factor
     if t_pad != t_in:
         x = F.pad(x, (0, 0, 0, t_pad - t_in))
-    stacked = x.view(bsz, t_out, out_dim)
+    stacked = x.reshape(bsz, t_out, out_dim)
     x_f32 = stacked.float()
     rstd = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + eps)
     return (x_f32 * rstd).to(x.dtype) * weight
@@ -353,18 +353,6 @@ def fused_residual_layer_norm_(
     return normed, residual
 
 
-def fused_residual_layer_norm(
-    x: torch.Tensor,
-    residual: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor | None = None,
-    eps: float = 1e-5,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Out-of-place wrapper returning ``(LayerNorm(residual + x), residual + x)``."""
-    updated = residual.clone()
-    return fused_residual_layer_norm_(x, updated, weight, bias, eps)
-
-
 def fused_gelu_transpose_add_pos(
     x_nchw: torch.Tensor,
     pos_embed: torch.Tensor,
@@ -396,6 +384,21 @@ def fused_gelu_transpose_add_pos(
     return y.reshape(bsz * seq_len, dim).contiguous()
 
 
+def _is_leading_contiguous(tensor: torch.Tensor) -> bool:
+    """Return True if leading dims ``0..ndim-2`` can be collapsed into one 2D row dim."""
+    if tensor.ndim <= 2:
+        return True
+    expected_stride = tensor.stride(-2)
+    for dim in range(tensor.ndim - 2, -1, -1):
+        size = tensor.shape[dim]
+        if size == 1:
+            continue
+        if tensor.stride(dim) != expected_stride:
+            return False
+        expected_stride *= size
+    return True
+
+
 def fused_logit_softcap_(
     logits: torch.Tensor,
     soft_cap: float,
@@ -407,7 +410,7 @@ def fused_logit_softcap_(
     uses 2D int64 indexing to support non-contiguous padded-vocab slices and
     large batches without int32 overflow, and cuts HBM traffic 3x.
     """
-    if _HAS_TRITON and logits.is_cuda and logits.stride(-1) == 1:
+    if _HAS_TRITON and logits.is_cuda and logits.stride(-1) == 1 and _is_leading_contiguous(logits):
         if logits.numel() == 0:
             return logits
         logits_2d = (

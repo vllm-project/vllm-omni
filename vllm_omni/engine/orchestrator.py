@@ -1836,6 +1836,13 @@ class OrchestratorBase:
                         continue
                     item = pending_get.result()
                     pending_get = None
+                elif reconcile_event.is_set():
+                    reconcile_event.clear()
+                    if not reconcile_task.done():
+                        reconcile_task.cancel()
+                    reconcile_task = asyncio.create_task(reconcile_event.wait(), name="orch-reconcile-wait")
+                    next_reconcile = _time.monotonic() + _ORCH_READER_RECONCILE_INTERVAL_S
+                    _reconcile_readers()
                 elif _time.monotonic() >= next_reconcile:
                     next_reconcile = _time.monotonic() + _ORCH_READER_RECONCILE_INTERVAL_S
                     _reconcile_readers()

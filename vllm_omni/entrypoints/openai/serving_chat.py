@@ -1544,8 +1544,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         "frequency_penalty",
         "presence_penalty",
         "n",
-        "skip_special_tokens",
-        "spaces_between_special_tokens",
     }
 
     def _request_sampling_overrides(self, request: ChatCompletionRequest) -> dict[str, Any]:
@@ -1567,6 +1565,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         # adjust_request(); preserve False without clobbering YAML defaults when True.
         if getattr(request, "skip_special_tokens", None) is False:
             overrides["skip_special_tokens"] = False
+        if getattr(request, "spaces_between_special_tokens", None) is False:
+            overrides["spaces_between_special_tokens"] = False
 
         if "max_completion_tokens" in explicit_fields and request.max_completion_tokens is not None:
             overrides["max_tokens"] = request.max_completion_tokens
@@ -1931,16 +1931,13 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                             prompt_has_reasoning_end = bool(
                                 res.prompt_token_ids and reasoning_parser.is_reasoning_end(res.prompt_token_ids)
                             )
-                            if prompt_has_reasoning_end:
-                                for idx_r in range(num_choices):
-                                    reasoning_end_arr[idx_r] = True
 
                         # just update previous_texts and previous_token_ids only when needed
                         need_history_copy = (
                             tool_choice_auto
                             or bool(tool_choice_function_name)
                             or request.tool_choice == "required"
-                            or (reasoning_parser is not None and not reasoning_end_arr[i])
+                            or reasoning_parser is not None
                         )
                         if need_history_copy:
                             assert previous_texts is not None
@@ -2028,7 +2025,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 # set reasoning status to end.
                                 # Only keep 'content', remove 'reasoning'.
                                 if reasoning_parser.is_reasoning_end(as_list(output.token_ids)) or (
-                                    res.prompt_token_ids and reasoning_parser.is_reasoning_end(res.prompt_token_ids)
+                                    prompt_has_reasoning_end
                                 ):
                                     reasoning_end_arr[i] = True
                                     if delta_message and delta_message.content:
@@ -2074,12 +2071,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                             fn_name_returned = function_name_returned[i]
                             output_token_ids = as_list(output.token_ids)
 
-                            if (
-                                reasoning_parser is not None
-                                and not reasoning_end_arr[i]
-                                and res.prompt_token_ids
-                                and reasoning_parser.is_reasoning_end(res.prompt_token_ids)
-                            ):
+                            if reasoning_parser is not None and not reasoning_end_arr[i] and prompt_has_reasoning_end:
                                 reasoning_end_arr[i] = True
 
                             if reasoning_parser and not reasoning_end_arr[i]:
@@ -2142,7 +2134,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 # set reasoning status to end.
                                 # Remove the text and token ids related
                                 # to 'reasoning'.
-                                if res.prompt_token_ids and reasoning_parser.is_reasoning_end(res.prompt_token_ids):
+                                if prompt_has_reasoning_end:
                                     reasoning_end_arr[i] = True
                                     current_token_ids = output_token_ids
                                     if delta_message and delta_message.content:
@@ -2204,20 +2196,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
                         # when only reasoning
                         elif reasoning_parser:
-                            if reasoning_end_arr[i]:
-                                delta_message = DeltaMessage(content=delta_text)
-                            else:
-                                output_token_ids = as_list(output.token_ids)
-                                delta_message = reasoning_parser.extract_reasoning_streaming(
-                                    previous_text,
-                                    current_text,
-                                    delta_text,
-                                    previous_token_ids,
-                                    current_token_ids,
-                                    output_token_ids,
-                                )
-                                if reasoning_parser.is_reasoning_end(output_token_ids):
-                                    reasoning_end_arr[i] = True
+                            delta_message = reasoning_parser.extract_reasoning_streaming(
+                                previous_text,
+                                current_text,
+                                delta_text,
+                                previous_token_ids,
+                                current_token_ids,
+                                output.token_ids,
+                            )
                         # handle streaming just a content delta
                         else:
                             delta_message = DeltaMessage(content=delta_text)

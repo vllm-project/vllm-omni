@@ -21,7 +21,7 @@ encoder + 8x SwiGLU projector + Gemma 4 31B architecture:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 
@@ -348,10 +348,11 @@ class SovOmniForConditionalGeneration(UltravoxModel):
             )
 
             tp_size = 1
-            try:
-                tp_size = get_tensor_model_parallel_world_size()
-            except Exception:
-                tp_size = 1
+            if torch.distributed.is_initialized():
+                try:
+                    tp_size = get_tensor_model_parallel_world_size()
+                except (AssertionError, RuntimeError):
+                    tp_size = 1
             tp_ctx = graph_capture(device) if tp_size > 1 else nullcontext(None)
 
             replay_stream = torch.cuda.current_stream(device=device)
@@ -411,40 +412,57 @@ class SovOmniForConditionalGeneration(UltravoxModel):
                 self._audio_cudagraph_failed = True
             return None
 
+    def _replay_audio_cudagraph_buckets(
+        self,
+        batch_size: int,
+        num_mel_bins: int,
+        mel_frames: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        copy_bucket: Callable[[torch.Tensor, int, int], None],
+        consume_bucket: Callable[[torch.Tensor, int, int], None],
+    ) -> bool:
+        """Greedily decompose ``batch_size`` across captured power-of-two audio CUDA graph buckets."""
+        if not (self._use_audio_cudagraph and not self._audio_cudagraph_failed and device.type == "cuda"):
+            return False
+
+        offset = 0
+        remaining = batch_size
+        while remaining > 0:
+            bucket = next(
+                (b for b in _AUDIO_CG_BUCKETS if b <= remaining and b not in self._audio_cg_failed_buckets),
+                None,
+            )
+            if bucket is None:
+                return False
+            captured = self._get_or_capture_audio_graph(bucket, num_mel_bins, mel_frames, dtype, device)
+            if captured is None:
+                return False
+            copy_bucket(captured.static_input, offset, bucket)
+            captured.graph.replay()
+            consume_bucket(captured.static_output, offset, bucket)
+            offset += bucket
+            remaining -= bucket
+        return True
+
     def _run_full_context_fast_path(self, audio_features: torch.Tensor) -> torch.Tensor:
         """Encode full-context (3000-frame) mel batches via CUDA graphs or cached metadata."""
         batch_size, num_mel_bins, mel_frames = audio_features.shape
         device = audio_features.device
         dtype = audio_features.dtype
 
-        if self._use_audio_cudagraph and not self._audio_cudagraph_failed and device.type == "cuda":
-            # Greedy decomposition into captured power-of-two buckets (16, 8, 4, 2, 1)
-            # avoids wasted Whisper FLOPs while keeping every sub-batch graphed.
-            outputs: list[torch.Tensor] = []
-            offset = 0
-            remaining = batch_size
-            all_graphed = True
-            while remaining > 0:
-                bucket = next(
-                    (b for b in _AUDIO_CG_BUCKETS if b <= remaining and b not in self._audio_cg_failed_buckets),
-                    None,
-                )
-                if bucket is None:
-                    all_graphed = False
-                    break
-                captured = self._get_or_capture_audio_graph(bucket, num_mel_bins, mel_frames, dtype, device)
-                if captured is None:
-                    all_graphed = False
-                    break
-                captured.static_input.copy_(audio_features[offset : offset + bucket])
-                captured.graph.replay()
-                # Clone so subsequent replays in the same batch or future turns
-                # cannot clobber the returned view.
-                outputs.append(captured.static_output.clone())
-                offset += bucket
-                remaining -= bucket
-            if all_graphed:
-                return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
+        outputs: list[torch.Tensor] = []
+
+        def _copy(static_input: torch.Tensor, offset: int, bucket: int) -> None:
+            static_input.copy_(audio_features[offset : offset + bucket])
+
+        def _consume(static_output: torch.Tensor, _offset: int, _bucket: int) -> None:
+            # Clone so subsequent replays in the same batch or future turns
+            # cannot clobber the returned view.
+            outputs.append(static_output.clone())
+
+        if self._replay_audio_cudagraph_buckets(batch_size, num_mel_bins, mel_frames, dtype, device, _copy, _consume):
+            return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
 
         # Cached-metadata eager fallback (still avoids per-call NumPy/H2D rebuilds).
         seq_len = (mel_frames - 1) // 2 + 1
@@ -494,37 +512,31 @@ class SovOmniForConditionalGeneration(UltravoxModel):
         device = audio_features.device
         dtype = audio_features.dtype
 
-        if not (self._use_audio_cudagraph and not self._audio_cudagraph_failed and device.type == "cuda"):
-            return None
-
         sliced_chunks: list[torch.Tensor] = []
-        offset = 0
-        remaining = batch_size
-        while remaining > 0:
-            bucket = next(
-                (b for b in _AUDIO_CG_BUCKETS if b <= remaining and b not in self._audio_cg_failed_buckets),
-                None,
-            )
-            if bucket is None:
-                return None
-            captured = self._get_or_capture_audio_graph(bucket, num_mel_bins, mel_frames, dtype, device)
-            if captured is None:
-                return None
-            captured.static_input.copy_(audio_features[offset : offset + bucket])
-            captured.graph.replay()
+
+        def _copy(static_input: torch.Tensor, offset: int, bucket: int) -> None:
+            static_input.copy_(audio_features[offset : offset + bucket])
+
+        def _consume(static_output: torch.Tensor, offset: int, bucket: int) -> None:
             # Slice BEFORE clone: copies only valid tokens (e.g. 25 instead of 188 for a 4s turn).
             for local_i in range(bucket):
                 tok_len = int(token_lens[offset + local_i])
-                sliced_chunks.append(captured.static_output[local_i, :tok_len].clone())
-            offset += bucket
-            remaining -= bucket
+                sliced_chunks.append(static_output[local_i, :tok_len].clone())
+
+        if not self._replay_audio_cudagraph_buckets(
+            batch_size, num_mel_bins, mel_frames, dtype, device, _copy, _consume
+        ):
+            return None
         return sliced_chunks
 
     def _parse_and_validate_audio_input(self, **kwargs: object) -> UltravoxAudioInputs | None:
-        # Stash compact-mel tail fill constants (kept on CPU) without mutating the
-        # TensorSchema returned by super()._parse_and_validate_audio_input.
-        self._current_pad_fill = kwargs.get("audio_pad_fill")
-        return super()._parse_and_validate_audio_input(**kwargs)
+        # Reset before validation so a None return or exception never leaves stale
+        # audio_pad_fill metadata for a subsequent request.
+        self._current_pad_fill = None
+        parsed = super()._parse_and_validate_audio_input(**kwargs)
+        if parsed is not None and parsed["type"] == "audio_features":
+            self._current_pad_fill = kwargs.get("audio_pad_fill")
+        return parsed
 
     @staticmethod
     def _flatten_compact_audio_chunks(data: NestedTensors, target_dtype: torch.dtype) -> list[torch.Tensor]:
@@ -563,23 +575,9 @@ class SovOmniForConditionalGeneration(UltravoxModel):
         device = chunks[0].device
         dtype = chunks[0].dtype
 
-        if not (self._use_audio_cudagraph and not self._audio_cudagraph_failed and device.type == "cuda"):
-            return None
-
-        batch_size = len(chunks)
         sliced_chunks: list[torch.Tensor] = []
-        offset = 0
-        remaining = batch_size
-        while remaining > 0:
-            bucket = next(
-                (b for b in _AUDIO_CG_BUCKETS if b <= remaining and b not in self._audio_cg_failed_buckets),
-                None,
-            )
-            if bucket is None:
-                return None
-            captured = self._get_or_capture_audio_graph(bucket, num_mel_bins, mel_frames, dtype, device)
-            if captured is None:
-                return None
+
+        def _copy(static_input: torch.Tensor, offset: int, bucket: int) -> None:
             # Expand each chunk's active frames + exact constant silent tail directly
             # into static_input on GPU at GDDR7 bandwidth (zero intermediate 3000-frame alloc).
             for local_i in range(bucket):
@@ -587,17 +585,47 @@ class SovOmniForConditionalGeneration(UltravoxModel):
                 chunk = chunks[idx]
                 t_active = int(chunk.shape[-1])
                 if t_active >= mel_frames:
-                    captured.static_input[local_i].copy_(chunk[:, :mel_frames])
+                    static_input[local_i].copy_(chunk[:, :mel_frames])
                 else:
-                    captured.static_input[local_i, :, :t_active].copy_(chunk)
-                    captured.static_input[local_i, :, t_active:].fill_(float(pad_fills[idx]))
-            captured.graph.replay()
+                    static_input[local_i, :, :t_active].copy_(chunk)
+                    static_input[local_i, :, t_active:].fill_(float(pad_fills[idx]))
+
+        def _consume(static_output: torch.Tensor, offset: int, bucket: int) -> None:
             for local_i in range(bucket):
                 tok_len = int(token_lens[offset + local_i])
-                sliced_chunks.append(captured.static_output[local_i, :tok_len].clone())
-            offset += bucket
-            remaining -= bucket
+                sliced_chunks.append(static_output[local_i, :tok_len].clone())
+
+        if not self._replay_audio_cudagraph_buckets(
+            len(chunks), num_mel_bins, mel_frames, dtype, device, _copy, _consume
+        ):
+            return None
         return sliced_chunks
+
+    @staticmethod
+    def _group_chunk_embeddings(
+        chunks: Sequence[torch.Tensor] | torch.Tensor,
+        num_chunks_list: Sequence[int],
+        token_lens: Sequence[int] | None = None,
+    ) -> tuple[torch.Tensor, ...]:
+        """Group per-chunk embeddings into one tensor per audio item."""
+        per_audio_embeds: list[torch.Tensor] = []
+        chunk_idx = 0
+        for n_chunks in num_chunks_list:
+            n_chunks_int = int(n_chunks)
+            if token_lens is None:
+                if n_chunks_int == 1:
+                    per_audio_embeds.append(chunks[chunk_idx])
+                else:
+                    per_audio_embeds.append(torch.cat(list(chunks[chunk_idx : chunk_idx + n_chunks_int]), dim=0))
+            else:
+                assert isinstance(chunks, torch.Tensor)
+                if n_chunks_int == 1:
+                    per_audio_embeds.append(chunks[chunk_idx, : int(token_lens[chunk_idx])])
+                else:
+                    parts = [chunks[chunk_idx + i, : int(token_lens[chunk_idx + i])] for i in range(n_chunks_int)]
+                    per_audio_embeds.append(torch.cat(parts, dim=0))
+            chunk_idx += n_chunks_int
+        return tuple(per_audio_embeds)
 
     @staticmethod
     def _flatten_cpu_scalars(val: object) -> list[float]:
@@ -634,25 +662,16 @@ class SovOmniForConditionalGeneration(UltravoxModel):
         token_lens: list[int] = [int(x) for x in self._flatten_cpu_scalars(audio_token_len)]
         num_chunks_list: list[int] = [int(x) for x in self._flatten_cpu_scalars(audio_num_chunks)]
 
-        # Compact active-frame mel path: expand directly into static graph input on GPU.
-        if pad_fill is not None and not self.pad_audio_to_max_context:
+        # Compact active-frame mel path: expand with each chunk's exact acoustic
+        # silence fill constant (also required when pad_audio_to_max_context=True
+        # so silent tails never fall back to 0.0 zero-padding).
+        if pad_fill is not None:
             pad_fills: list[float] = self._flatten_cpu_scalars(pad_fill)
             chunks = self._flatten_compact_audio_chunks(audio_input["data"], self.audio_tower.dtype)
-            if len(chunks) == len(pad_fills) == len(token_lens):
+            if chunks and len(chunks) == len(pad_fills) == len(token_lens):
                 sliced_chunks = self._run_compact_full_context_sliced_fast_path(chunks, pad_fills, token_lens)
                 if sliced_chunks is not None:
-                    per_audio_embeds: list[torch.Tensor] = []
-                    chunk_idx = 0
-                    for n_chunks in num_chunks_list:
-                        n_chunks_int = int(n_chunks)
-                        if n_chunks_int == 1:
-                            per_audio_embeds.append(sliced_chunks[chunk_idx])
-                        else:
-                            per_audio_embeds.append(
-                                torch.cat(sliced_chunks[chunk_idx : chunk_idx + n_chunks_int], dim=0)
-                            )
-                        chunk_idx += n_chunks_int
-                    return tuple(per_audio_embeds)
+                    return self._group_chunk_embeddings(sliced_chunks, num_chunks_list)
                 # Eager fallback for compact mel: expand on GPU into full 3000-frame batch.
                 mel_frames = int(self.audio_tower.max_context_length)
                 full_batch = torch.empty(
@@ -668,19 +687,7 @@ class SovOmniForConditionalGeneration(UltravoxModel):
                         full_batch[idx, :, :t_active].copy_(chunk)
                         full_batch[idx, :, t_active:].fill_(float(fill_val))
                 embeddings = self._audio_features_to_embeddings(full_batch, audio_lens, audio_token_len)
-                per_audio_embeds = []
-                chunk_idx = 0
-                for n_chunks in num_chunks_list:
-                    n_chunks_int = int(n_chunks)
-                    if n_chunks_int == 1:
-                        per_audio_embeds.append(embeddings[chunk_idx, : int(token_lens[chunk_idx])])
-                    else:
-                        parts = [
-                            embeddings[chunk_idx + i, : int(token_lens[chunk_idx + i])] for i in range(n_chunks_int)
-                        ]
-                        per_audio_embeds.append(torch.cat(parts, dim=0))
-                    chunk_idx += n_chunks_int
-                return tuple(per_audio_embeds)
+                return self._group_chunk_embeddings(embeddings, num_chunks_list, token_lens)
 
         audio_features = pad_and_concat_to_dim3(audio_input["data"])
         if self.pad_audio_to_max_context:
@@ -695,31 +702,10 @@ class SovOmniForConditionalGeneration(UltravoxModel):
             sliced_chunks = self._run_full_context_sliced_fast_path(features_cast, token_lens)
 
         if sliced_chunks is not None:
-            per_audio_embeds = []
-            chunk_idx = 0
-            for n_chunks in num_chunks_list:
-                n_chunks_int = int(n_chunks)
-                if n_chunks_int == 1:
-                    per_audio_embeds.append(sliced_chunks[chunk_idx])
-                else:
-                    per_audio_embeds.append(torch.cat(sliced_chunks[chunk_idx : chunk_idx + n_chunks_int], dim=0))
-                chunk_idx += n_chunks_int
-            return tuple(per_audio_embeds)
+            return self._group_chunk_embeddings(sliced_chunks, num_chunks_list)
 
         embeddings = self._audio_features_to_embeddings(features_cast, audio_lens, audio_token_len)
-
-        per_audio_embeds = []
-        chunk_idx = 0
-        for n_chunks in num_chunks_list:
-            n_chunks_int = int(n_chunks)
-            if n_chunks_int == 1:
-                per_audio_embeds.append(embeddings[chunk_idx, : int(token_lens[chunk_idx])])
-            else:
-                parts = [embeddings[chunk_idx + i, : int(token_lens[chunk_idx + i])] for i in range(n_chunks_int)]
-                per_audio_embeds.append(torch.cat(parts, dim=0))
-            chunk_idx += n_chunks_int
-
-        return tuple(per_audio_embeds)
+        return self._group_chunk_embeddings(embeddings, num_chunks_list, token_lens)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         """Compute vocabulary logits with in-place fused Triton softcapping.

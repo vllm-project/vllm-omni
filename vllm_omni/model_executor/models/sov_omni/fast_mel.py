@@ -90,34 +90,12 @@ class FastWhisperMelExtractor:
             math.ceil((n_valid_samples + half_fft) / self.hop_length) + 1,
         )
 
-        if active_frames >= self.nb_max_frames:
-            padded = torch.zeros(self.n_samples, dtype=torch.float32)
-            padded[:n_valid_samples] = wav
-            stft = torch.stft(
-                padded,
-                n_fft=self.n_fft,
-                hop_length=self.hop_length,
-                window=self._window,
-                center=True,
-                return_complex=True,
-            )
-            stft_s = stft[..., :-1]
-            magnitudes = stft_s.real.square().add_(stft_s.imag.square())
-            mel_spec = self._mel_filters @ magnitudes
-            log_spec = torch.clamp(mel_spec, min=1e-10).log10_()
-            max_val = float(log_spec.max().item())
-            floor_val = max(max_val - 8.0, -10.0)
-            log_spec = torch.clamp(log_spec, min=floor_val)
-            log_spec.add_(4.0).mul_(0.25)
-            out_full = log_spec.to(dtype=out_dtype)
-            if compact:
-                return out_full, valid_mel_frames, (floor_val + 4.0) * 0.25
-            return out_full, valid_mel_frames
-
-        # Short-clip fast path: pad only enough zeros to cover `active_frames`
-        # plus right-side STFT half-window so reflect-pad never touches non-zero samples.
-        active_samples = min(self.n_samples, active_frames * self.hop_length + half_fft)
-        padded = torch.zeros(active_samples, dtype=torch.float32)
+        # Short clips pad only enough zeros to cover `active_frames` plus the
+        # right-side STFT half-window so reflect-pad never touches non-zero samples.
+        is_full = active_frames >= self.nb_max_frames
+        target_frames = self.nb_max_frames if is_full else active_frames
+        pad_samples = self.n_samples if is_full else min(self.n_samples, active_frames * self.hop_length + half_fft)
+        padded = torch.zeros(pad_samples, dtype=torch.float32)
         padded[:n_valid_samples] = wav
 
         stft = torch.stft(
@@ -128,7 +106,7 @@ class FastWhisperMelExtractor:
             center=True,
             return_complex=True,
         )
-        stft_s = stft[..., :active_frames]
+        stft_s = stft[..., :target_frames]
         magnitudes = stft_s.real.square().add_(stft_s.imag.square())
         mel_active = self._mel_filters @ magnitudes
         log_active = torch.clamp(mel_active, min=1e-10).log10_()
@@ -138,11 +116,14 @@ class FastWhisperMelExtractor:
         log_active.add_(4.0).mul_(0.25)
 
         fill_val = (floor_val + 4.0) * 0.25
+        active_out = log_active.to(dtype=out_dtype)
         if compact:
-            return log_active.to(dtype=out_dtype).contiguous(), valid_mel_frames, fill_val
+            return active_out.contiguous(), valid_mel_frames, fill_val
+        if is_full:
+            return active_out, valid_mel_frames
 
         out = torch.empty((self.feature_size, self.nb_max_frames), dtype=out_dtype)
-        out[:, :active_frames].copy_(log_active.to(dtype=out_dtype))
+        out[:, :active_frames].copy_(active_out)
         out[:, active_frames:].fill_(fill_val)
         return out, valid_mel_frames
 

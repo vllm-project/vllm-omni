@@ -3,9 +3,9 @@
 # Keep devices within a single NUMA/PCIe root complex (e.g., "0,1" or "4,5" on 8x Pro6000).
 # Verified on Seed-TTS-Eval EN (2x RTX PRO 6000):
 #   - WER: 0.71% (identical to BF16)
-#   - C=1 Cached TTFT: 54.3ms | TPOT: 17.00ms (58.9 tok/s — 2.70x faster than BF16 baseline)
-#   - Interactive sweet spot (C=8-16): 98-145ms TTFT p50, 19.2-21.0ms TPOT (47-52 tok/s/user)
-#   - Peak throughput (C=96): 969.4 out_tok/s, 55.35 req/s, 249.9xRT
+#   - C=1 Cached TTFT: 51.9ms | TPOT: 16.90-16.94ms (59.0-59.2 tok/s — 2.71x faster than BF16 baseline)
+#   - Interactive sweet spot (C=8-16): 89.0-126.1ms TTFT p50, 17.66-20.62ms TPOT (48.5-56.6 tok/s/user)
+#   - Peak throughput (C=128): 1,260.8 out_tok/s, 69.89 req/s, 315.5xRT
 #
 # Recommended launch command:
 #   OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \

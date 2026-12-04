@@ -168,6 +168,81 @@ async def test_replica_attached_at_runtime_is_read_without_waiting_for_reconcile
     assert pool.membership_listener is None
 
 
+@pytest.mark.asyncio
+async def test_replica_attached_under_continuous_queue_drain_wakes_immediately(
+    orchestrator_factory, monkeypatch
+) -> None:
+    """Membership wakeup must run even while ready_q stays non-empty on the get_nowait() fast path."""
+    monkeypatch.setattr(orchestrator_module, "_ORCH_READER_RECONCILE_INTERVAL_S", 3600.0)
+    stage0 = FakeStageClient(stage_type="llm", final_output=True)
+    processor = RecordingOutputProcessor()
+    orchestrator_fixture = orchestrator_factory([stage0], output_processors=[processor])
+
+    try:
+        pool = orchestrator_fixture.orchestrator.stage_pools[0]
+        await _wait_for(lambda: pool.membership_listener is not None)
+        for idx in range(8):
+            stage0.push_engine_core_outputs(_engine_core_outputs(f"burst-{idx}", 1.0))
+        attached = FakeStageClient(stage_type="llm", final_output=True)
+        attached.replica_id = pool.add_client("tcp://replica-1", attached)
+        attached.push_engine_core_outputs(_engine_core_outputs("attached-during-burst", 1.0))
+
+        await _wait_for(
+            lambda: any(
+                output.request_id == "attached-during-burst"
+                for call in processor.process_calls
+                for output in call[0][0]
+            )
+        )
+    finally:
+        await _shutdown_orchestrator(orchestrator_fixture)
+
+
+@pytest.mark.asyncio
+async def test_put_request_queue_fast_path_and_full_fallback() -> None:
+    """Cross-loop single-message puts use sync_q.put_nowait when room exists and fall back when full."""
+    engine = object.__new__(AsyncOmniEngine)
+    engine.request_queue = janus.Queue(maxsize=1)
+    engine.orchestrator_loop = object()  # Distinct from current running loop.
+    bridged_calls: list[object] = []
+
+    async def _fake_bridge(owned_put_factory, outcome) -> None:
+        bridged_calls.append((owned_put_factory, outcome))
+        outcome["parent_enqueued"] = True
+
+    engine._bridge_owned_put = _fake_bridge
+
+    try:
+        # 1. Non-empty capacity: single-message group lands via sync_q.put_nowait without bridging.
+        outcome_fast = {"parent_enqueued": False}
+        await engine._put_request_queue_group("msg-1", [], outcome_fast)
+        assert outcome_fast["parent_enqueued"] is True
+        assert bridged_calls == []
+        assert engine.request_queue.sync_q.qsize() == 1
+
+        # 2. Queue full: falls back to _bridge_owned_put.
+        outcome_full = {"parent_enqueued": False}
+        await engine._put_request_queue_group("msg-2", [], outcome_full)
+        assert len(bridged_calls) == 1
+        assert outcome_full["parent_enqueued"] is True
+
+        # 3. _put_request_queue also falls back when full, and succeeds via put_nowait once drained.
+        await engine._put_request_queue("msg-3")
+        assert len(bridged_calls) == 2
+
+        assert engine.request_queue.sync_q.get_nowait() == "msg-1"
+        await engine._put_request_queue("msg-4")
+        assert len(bridged_calls) == 2
+        assert engine.request_queue.sync_q.get_nowait() == "msg-4"
+
+        # 4. Non-empty companions always route through _bridge_owned_put.
+        outcome_cfg = {"parent_enqueued": False}
+        await engine._put_request_queue_group("msg-5", ["companion-1"], outcome_cfg)
+        assert len(bridged_calls) == 3
+    finally:
+        engine.request_queue.close()
+
+
 # ---------------------------------------------------------------------------
 # Final-output delivery (OutputQueueSink -> AsyncOmniEngine.get_outputs_async)
 # ---------------------------------------------------------------------------

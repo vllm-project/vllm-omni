@@ -17,7 +17,6 @@ from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, resolve_pipeline_
 from vllm_omni.config.stage_config import _DEPLOY_DIR, load_deploy_config
 from vllm_omni.model_executor.models.registry import _OMNI_MODELS, OmniModelRegistry
 from vllm_omni.model_executor.models.sov_omni.pipeline import SOV_OMNI_PIPELINE
-from vllm_omni.model_executor.models.sov_omni.reasoning_router import SovOmniReasoningRouter
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -29,15 +28,16 @@ class _StubAudioTower:
 
 
 @dataclass
-class _StubEmbedder:
-    embeddings: np.ndarray
+class _StubSubConfig:
+    model_type: str
 
-    def encode(
-        self,
-        items: list[np.ndarray],
-        **_kwargs: object,
-    ) -> np.ndarray:
-        return self.embeddings[: len(items)]
+
+@dataclass
+class _StubUltravoxConfig:
+    model_type: str
+    architectures: list[str]
+    text_config: _StubSubConfig | dict[str, str]
+    audio_config: _StubSubConfig | dict[str, str]
 
 
 def test_pipeline_registered_and_resolved():
@@ -47,13 +47,46 @@ def test_pipeline_registered_and_resolved():
     assert resolved is SOV_OMNI_PIPELINE
     assert resolve_pipeline_config("sov_omni") is SOV_OMNI_PIPELINE
     assert resolved.model_arch == "SovOmniForConditionalGeneration"
-    assert "UltravoxModel" in resolved.hf_architectures
     assert len(resolved.stages) == 1
     stage = resolved.stages[0]
     assert stage.final_output is True
     assert stage.final_output_type == "text"
     assert stage.requires_multimodal_data is True
     assert stage.supports_native_mrv2_data_plane is True
+
+    # Conditional resolver matches Gemma 4 + Whisper Ultravox models only.
+    gemma4_cfg = _StubUltravoxConfig(
+        model_type="ultravox",
+        architectures=["UltravoxModel"],
+        text_config=_StubSubConfig(model_type="gemma4_text"),
+        audio_config=_StubSubConfig(model_type="whisper"),
+    )
+    assert resolve_pipeline_config("ultravox", gemma4_cfg) is SOV_OMNI_PIPELINE
+
+    gemma4_dict_cfg = _StubUltravoxConfig(
+        model_type="ultravox",
+        architectures=["UltravoxModel"],
+        text_config={"model_type": "gemma4_text"},
+        audio_config={"model_type": "whisper"},
+    )
+    assert resolve_pipeline_config("ultravox", gemma4_dict_cfg) is SOV_OMNI_PIPELINE
+
+    # Standard Llama-backbone Ultravox or non-Whisper audio encoder must NOT be hijacked.
+    llama_cfg = _StubUltravoxConfig(
+        model_type="ultravox",
+        architectures=["UltravoxModel"],
+        text_config=_StubSubConfig(model_type="llama"),
+        audio_config=_StubSubConfig(model_type="whisper"),
+    )
+    assert resolve_pipeline_config("ultravox", llama_cfg) is None
+
+    non_whisper_cfg = _StubUltravoxConfig(
+        model_type="ultravox",
+        architectures=["UltravoxModel"],
+        text_config=_StubSubConfig(model_type="gemma4_text"),
+        audio_config=_StubSubConfig(model_type="hubert"),
+    )
+    assert resolve_pipeline_config("ultravox", non_whisper_cfg) is None
 
 
 @pytest.mark.parametrize(
@@ -82,12 +115,28 @@ def test_stage_config_factory_discovers_sov_omni_dir(tmp_path):
                 "architectures": ["UltravoxModel"],
                 "audio_token_index": 258881,
                 "stack_factor": 8,
+                "text_config": {"model_type": "gemma4_text"},
+                "audio_config": {"model_type": "whisper"},
             }
         ),
         encoding="utf-8",
     )
     pipeline = StageConfigFactory.get_pipeline_config(str(tmp_path), trust_remote_code=False)
     assert pipeline is SOV_OMNI_PIPELINE
+
+
+def test_stage_config_factory_does_not_hijack_llama_ultravox(monkeypatch):
+    llama_cfg = _StubUltravoxConfig(
+        model_type="ultravox",
+        architectures=["UltravoxModel"],
+        text_config=_StubSubConfig(model_type="llama"),
+        audio_config=_StubSubConfig(model_type="whisper"),
+    )
+    monkeypatch.setattr(StageConfigFactory, "get_hf_config", classmethod(lambda cls, *args, **kwargs: llama_cfg))
+    monkeypatch.setattr(
+        StageConfigFactory, "try_infer_model_type", classmethod(lambda cls, *args, **kwargs: "ultravox")
+    )
+    assert StageConfigFactory.get_pipeline_config("fake/llama-ultravox", trust_remote_code=False) is None
 
 
 def test_model_registered_in_omni_registry():
@@ -141,20 +190,60 @@ def test_zero_sync_audio_slicing_matches_mask_slicing():
         assert torch.equal(a, b)
 
 
-def test_reasoning_router_logistic_math():
-    router = object.__new__(SovOmniReasoningRouter)
-    router.weight = np.array([2.0, -1.0], dtype=np.float32)
-    router.bias = 0.25
-    router.threshold = 0.5129
-    router.config = {"normalize_embeddings": True}
+def test_compact_mel_pad_to_max_context_and_no_state_leak(monkeypatch):
+    from vllm.model_executor.models.ultravox import UltravoxModel
 
-    fake_embs = np.array([[0.8, 0.2], [-0.9, 0.5]], dtype=np.float32)
-    router.embedder = _StubEmbedder(fake_embs)
+    from vllm_omni.model_executor.models.sov_omni.modeling_sov_omni import SovOmniForConditionalGeneration
 
-    probs = router.probabilities([np.zeros(1600, dtype=np.float32), np.zeros(1600, dtype=np.float32)])
-    assert probs[0] > router.threshold
-    assert probs[1] < router.threshold
-    assert router.needs_reasoning(np.zeros(1600, dtype=np.float32)) is True
+    # 1. pad_audio_to_max_context=True must still expand compact mel with exact fill_val (not 0.0).
+    dummy = object.__new__(SovOmniForConditionalGeneration)
+    dummy.pad_audio_to_max_context = True
+    dummy._use_audio_cudagraph = False
+    dummy._audio_cudagraph_failed = False
+    dummy.audio_tower = _StubAudioTower(dtype=torch.float32, max_context_length=16)
+    dummy.multi_modal_projector = None
+    dummy._current_pad_fill = torch.tensor([-1.5], dtype=torch.float32)
+
+    captured_features: list[torch.Tensor] = []
+
+    def _capture_embed(features: torch.Tensor, _lens: torch.Tensor, _tok_lens: torch.Tensor) -> torch.Tensor:
+        captured_features.append(features.clone())
+        return torch.ones((features.shape[0], 4, 8), dtype=features.dtype)
+
+    dummy._audio_features_to_embeddings = _capture_embed
+    active = torch.full((1, 4, 6), 0.25, dtype=torch.float32)
+    out = dummy._process_audio_input(
+        {
+            "type": "audio_features",
+            "data": active,
+            "lens": torch.tensor([16], dtype=torch.long),
+            "token_len": torch.tensor([2], dtype=torch.long),
+            "num_chunks": torch.tensor([1], dtype=torch.long),
+        }
+    )
+    assert len(out) == 1
+    assert out[0].shape == (2, 8)
+    assert len(captured_features) == 1
+    assert captured_features[0].shape == (1, 4, 16)
+    assert torch.all(captured_features[0][0, :, :6] == 0.25)
+    assert torch.all(captured_features[0][0, :, 6:] == -1.5)
+    assert dummy._current_pad_fill is None
+
+    # 2. Failed or None validation in _parse_and_validate_audio_input must never leak _current_pad_fill.
+    dummy._current_pad_fill = torch.tensor([-1.25])
+    monkeypatch.setattr(UltravoxModel, "_parse_and_validate_audio_input", lambda self, **kwargs: None)
+    assert dummy._parse_and_validate_audio_input(audio_pad_fill=torch.tensor([-1.5])) is None
+    assert dummy._current_pad_fill is None
+
+    dummy._current_pad_fill = torch.tensor([-1.25])
+
+    def _raise_parse(self: object, **_kwargs: object) -> object:
+        raise ValueError("invalid audio")
+
+    monkeypatch.setattr(UltravoxModel, "_parse_and_validate_audio_input", _raise_parse)
+    with pytest.raises(ValueError, match="invalid audio"):
+        dummy._parse_and_validate_audio_input(audio_pad_fill=torch.tensor([-1.5]))
+    assert dummy._current_pad_fill is None
 
 
 def test_fast_whisper_mel_matches_hf_feature_extractor():
@@ -200,6 +289,14 @@ def test_fused_projector_ops_match_reference():
     ref1 = (x_pad * torch.rsqrt(x_pad.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * w1.float()).to(dtype)
     torch.testing.assert_close(out1, ref1, rtol=1e-2, atol=1e-2)
 
+    # Non-contiguous fallback with t_pad == t_in must not raise from .view().
+    x_nc = torch.randn((2, 1280, 16), device=device, dtype=dtype).transpose(1, 2)
+    assert not x_nc.is_contiguous()
+    out1_nc = fused_pad_stack_rms_norm(x_nc, w1, stack_factor=8, eps=1e-6)
+    x_nc_ref = x_nc.reshape(2, 2, 1280 * 8).float()
+    ref1_nc = (x_nc_ref * torch.rsqrt(x_nc_ref.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * w1.float()).to(dtype)
+    torch.testing.assert_close(out1_nc, ref1_nc, rtol=1e-2, atol=1e-2)
+
     y = torch.randn((2, 188, 4096), device=device, dtype=dtype)
     w2 = torch.randn((2048,), device=device, dtype=dtype)
     out2 = fused_mul_and_silu_rms_norm(y, w2, eps=1e-6)
@@ -216,21 +313,22 @@ def test_fused_encoder_and_softcap_ops_match_reference():
     from vllm_omni.model_executor.models.sov_omni.fused_ops import (
         fused_gelu_transpose_add_pos,
         fused_logit_softcap_,
-        fused_residual_layer_norm,
+        fused_residual_layer_norm_,
     )
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     torch.manual_seed(7)
 
-    # 1. fused_residual_layer_norm
+    # 1. fused_residual_layer_norm_ (in-place residual update)
     x = torch.randn((32, 1280), device=device, dtype=dtype)
     res = torch.randn((32, 1280), device=device, dtype=dtype)
+    ref_res = res + x
     w = torch.randn((1280,), device=device, dtype=dtype)
     b = torch.randn((1280,), device=device, dtype=dtype)
-    normed, upd_res = fused_residual_layer_norm(x, res, w, b, eps=1e-5)
-    ref_res = res + x
+    normed, upd_res = fused_residual_layer_norm_(x, res, w, b, eps=1e-5)
     ref_norm = F.layer_norm(ref_res.float(), (1280,), w.float(), b.float(), 1e-5).to(dtype)
+    assert upd_res is res
     torch.testing.assert_close(upd_res, ref_res, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(normed, ref_norm, rtol=1e-2, atol=1e-2)
 
@@ -252,6 +350,13 @@ def test_fused_encoder_and_softcap_ops_match_reference():
     ref_sliced = (torch.tanh((sliced.float() * 0.5) / 30.0) * 30.0).to(dtype)
     fused_logit_softcap_(sliced, soft_cap=30.0, scale=0.5)
     torch.testing.assert_close(sliced, ref_sliced, rtol=1e-2, atol=1e-2)
+
+    # 3D slice with non-contiguous leading dims must safely fall back without .view() crash.
+    base3d = torch.randn((2, 4, 64), device=device, dtype=dtype) * 15.0
+    sliced3d = base3d[:, :2, :48]
+    ref_sliced3d = (torch.tanh((sliced3d.float() * 0.5) / 30.0) * 30.0).to(dtype)
+    fused_logit_softcap_(sliced3d, soft_cap=30.0, scale=0.5)
+    torch.testing.assert_close(sliced3d, ref_sliced3d, rtol=1e-2, atol=1e-2)
 
 
 def test_compact_mel_matches_full_mel_bit_identically():

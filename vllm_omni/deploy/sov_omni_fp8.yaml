@@ -5,10 +5,10 @@
 # + compact active-frame mel transfer + soxr resampling + CUDA-graphed Whisper encoder/projector.
 #
 # Verified on Seed-TTS-Eval EN (1x RTX PRO 6000):
-#   - WER: 0.71% (identical to BF16)
-#   - C=1 Cached TTFT: 50.7-53.6ms | TPOT: 27.0-27.3ms (36.7-37.1 tok/s)
-#   - Interactive sweet spot (C=16-32): 149-297ms TTFT p50, 30-35ms TPOT, 314-501 out_tok/s
-#   - Peak saturation (C=96-128): 843.5 out_tok/s, 47.5-48.3 req/s, 214-218xRT (4.55x vs baseline)
+#   - WER: 0.71% (3/422, identical to BF16)
+#   - C=1 Cached TTFT: 50.2ms | TPOT: 27.10ms (36.9 tok/s)
+#   - Interactive sweet spot (C=16-32): 128.4-200.2ms TTFT p50, 3.2-4.3ms host overhead
+#   - Peak throughput: 1,006.7 out_tok/s (C=96) | 58.85 req/s, 267.9xRT (C=160) (5.43x tok/s vs baseline)
 #
 # Recommended launch command:
 #   OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \

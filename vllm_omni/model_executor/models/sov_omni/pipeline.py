@@ -9,7 +9,7 @@ Single-stage audio-native multimodal language model:
 
 from __future__ import annotations
 
-from typing import Any
+from transformers import PretrainedConfig
 
 from vllm_omni.config.stage_config import (
     PipelineConfig,
@@ -20,7 +20,9 @@ from vllm_omni.config.stage_config import (
 SOV_OMNI_PIPELINE = PipelineConfig(
     model_type="ultravox",
     model_arch="SovOmniForConditionalGeneration",
-    hf_architectures=("UltravoxModel",),
+    # Leave hf_architectures empty so StageConfigFactory's architecture fallback
+    # cannot bypass resolve_ultravox_pipeline for non-Gemma-4 Ultravox models.
+    hf_architectures=(),
     default_deploy_config_name="sov_omni.yaml",
     stages=(
         StagePipelineConfig(
@@ -41,7 +43,20 @@ SOV_OMNI_PIPELINE = PipelineConfig(
 )
 
 
-def resolve_ultravox_pipeline(hf_config: Any | None = None) -> PipelineConfig:
-    """Resolve the Ultravox / SOV-Omni pipeline from an HF config."""
-    del hf_config
-    return SOV_OMNI_PIPELINE
+def _subconfig_model_type(subconfig: object) -> str | None:
+    if isinstance(subconfig, dict):
+        model_type = subconfig.get("model_type")
+        return str(model_type) if model_type is not None else None
+    model_type = getattr(subconfig, "model_type", None)
+    return str(model_type) if model_type is not None else None
+
+
+def resolve_ultravox_pipeline(hf_config: PretrainedConfig | None = None) -> PipelineConfig | None:
+    """Resolve the SOV-Omni pipeline only for Gemma 4 + Whisper Ultravox models."""
+    if hf_config is None:
+        return SOV_OMNI_PIPELINE
+    text_model_type = _subconfig_model_type(getattr(hf_config, "text_config", None))
+    audio_model_type = _subconfig_model_type(getattr(hf_config, "audio_config", None))
+    if text_model_type == "gemma4_text" and audio_model_type == "whisper":
+        return SOV_OMNI_PIPELINE
+    return None

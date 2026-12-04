@@ -245,7 +245,6 @@ class _ModelEngineOverrides(TypedDict, total=False):
     logprobs_mode: str
     mm_processor_kwargs: dict[str, Any]
     mm_processor_cache_type: str
-    mm_encoder_tp_mode: str
     hf_token: bool | str
     hf_config_path: str
     generation_config: str
@@ -706,7 +705,6 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     logprobs_mode: str | None = None
     mm_processor_kwargs: dict[str, Any] | None = None
     mm_processor_cache_type: str | None = None
-    mm_encoder_tp_mode: str | None = None
     hf_token: bool | str | None = None
     hf_config_path: str | None = None
     generation_config: str | None = None
