@@ -3005,6 +3005,11 @@ def test_encoder_incompatible_with_the_plan_keeps_the_dit_mmap_plan(tmp_path: Pa
     assert result.plan is not None
     assert result.plan.planned_source_prefixes == frozenset({"transformer."})
     assert set(result.plan.bindings) == {"transformer.weight"}
+    # The partial plan keeps the reason the encoder was dropped, so the loader's
+    # stranded-component error can name it instead of a generic message.
+    assert result.fallback_reason is not None
+    assert "text encoder" in result.fallback_reason
+    assert "text_encoder" in result.fallback_reason
 
     # The DiT alone must still be validated; a broken DiT keeps the fallback.
     save_file({"other": full}, str(tmp_path / "transformer" / "model.safetensors"))
@@ -3099,6 +3104,22 @@ def test_encoder_transport_group_size_matches_the_backend(
         )
         == expected
     )
+
+
+@pytest.mark.parametrize(
+    ("uses_allgather", "group_size", "expected"),
+    [
+        (True, 2, "AllGather"),
+        (True, 4, "AllGather"),
+        (True, 1, "rank-local"),
+        (False, 4, "rank-local"),
+    ],
+)
+def test_host_weight_plan_transfer_matches_the_source_group(uses_allgather, group_size, expected):
+    """The plan log must use the same group as the source handling under SP."""
+    from vllm_omni.diffusion.model_loader.diffusers_loader import _host_weight_plan_transfer
+
+    assert _host_weight_plan_transfer(uses_allgather, group_size) == expected
 
 
 def test_dlo_plan_failure_on_a_meta_model_fails_loudly(monkeypatch):
