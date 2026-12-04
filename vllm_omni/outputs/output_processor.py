@@ -320,6 +320,8 @@ class OmniRequestState(RequestState):
                 self.sent_tokens_offset = self.detokenizer.num_output_tokens()
 
         external_req_id = self.external_req_id
+        num_cached_tokens = self.num_cached_tokens
+        num_cache_creation_tokens = self.num_cache_creation_tokens
 
         output = self._new_completion_output(new_token_ids, finish_reason, stop_reason, routed_experts)
 
@@ -330,6 +332,9 @@ class OmniRequestState(RequestState):
             if not outputs:
                 return None
             external_req_id = self.parent_req.external_req_id
+            if self.parent_req.num_cached_tokens is not None:
+                num_cached_tokens = self.parent_req.num_cached_tokens
+                num_cache_creation_tokens = self.parent_req.num_cache_creation_tokens
 
         return self._new_request_output(
             external_req_id,
@@ -337,6 +342,8 @@ class OmniRequestState(RequestState):
             finished,
             kv_transfer_params,
             ec_transfer_params,
+            num_cached_tokens=num_cached_tokens,
+            num_cache_creation_tokens=num_cache_creation_tokens,
         )
 
     def _new_completion_output(
@@ -426,6 +433,9 @@ class OmniRequestState(RequestState):
         kv_transfer_params: dict[str, Any] | None = None,
         ec_transfer_params: dict[str, Any] | None = None,
         error: RequestError | None = None,
+        *,
+        num_cached_tokens: int | None = None,
+        num_cache_creation_tokens: int | None = None,
     ) -> RequestOutput | PoolingRequestOutput:
         """Create request output, handling no-detokenizer generation stages.
 
@@ -435,6 +445,10 @@ class OmniRequestState(RequestState):
         Completion outputs without a logprobs processor are built directly
         with ``prompt_logprobs=None``.
         """
+        if num_cached_tokens is None:
+            num_cached_tokens = self.num_cached_tokens
+        if num_cache_creation_tokens is None:
+            num_cache_creation_tokens = self.num_cache_creation_tokens
         if self.logprobs_processor is not None or isinstance(outputs[0], PoolingOutput):
             return super()._new_request_output(
                 external_req_id,
@@ -443,6 +457,8 @@ class OmniRequestState(RequestState):
                 kv_transfer_params,
                 ec_transfer_params,
                 error=error,
+                num_cached_tokens=num_cached_tokens,
+                num_cache_creation_tokens=num_cache_creation_tokens,
             )
 
         # No-detokenizer path: build RequestOutput directly.
@@ -462,8 +478,8 @@ class OmniRequestState(RequestState):
             finished=finished,
             kv_transfer_params=kv_transfer_params,
             ec_transfer_params=ec_transfer_params,
-            num_cached_tokens=self.num_cached_tokens,
-            num_cache_creation_tokens=self.num_cache_creation_tokens,
+            num_cached_tokens=num_cached_tokens,
+            num_cache_creation_tokens=num_cache_creation_tokens,
             metrics=self.stats,
         )
 
