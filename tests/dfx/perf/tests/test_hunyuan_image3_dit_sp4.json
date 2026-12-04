@@ -145,6 +145,18 @@
           4
         ],
         "percentile_metrics": "e2el",
+        "baseline": {
+          "A3": {
+            "mean_e2el_ms": [
+              2616.758229312836,
+              9376.739924453432
+            ],
+            "request_throughput": [
+              0.38122133070352915,
+              0.40633773756308106
+            ]
+          }
+        },
         "dataset_name": "random",
         "tokenizer": "gpt2",
         "random_input_len": 8,

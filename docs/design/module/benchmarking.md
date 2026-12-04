@@ -69,13 +69,16 @@ The A3 image-edit case enables `custom_ensure_client_side_data` so the shared
 dataset loader fetches the input image and encodes it as a PNG data URL before
 warmup and measurement. Requests reuse that payload instead of asking the
 server to download the remote image for every request. The image-edit backend
-decodes inline data URLs into multipart image file uploads, avoiding the
-server's size limit for ordinary text fields. Initial dataset
-preparation still requires access to the image source.
+uploads fully inlined images as multipart image files, avoiding the server's
+size limit for ordinary text fields. Mixed HTTP/inline image references retain
+URL fields to preserve their order; their existing text-field limit remains.
+Initial dataset preparation still requires access to the image source.
 Two excluded warmups precede the fixed eight-step, guidance-2.5, seed-42
-workloads. The cases collect new hardware-specific baselines, independently
-of the GPU FP8 and legacy chat-client baselines. The legacy diffusion runner
-remains available for other models.
+workloads. The A3 DiT SP4 case checks its baseline calibrated from
+[NPU CI build #13654](https://buildkite.com/vllm/vllm-omni-npu-ci/builds/13654).
+AR plus DiT still collects results until a complete A3 run can establish its
+baseline. Both are independent of the GPU FP8 and legacy chat-client baselines.
+The legacy diffusion runner remains available for other models.
 
 The Realtime benchmark probe lives in `vllm_omni.clients.realtime` and reuses
 the public duplex event collector. Benchmark modules import client libraries
