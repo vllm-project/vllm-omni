@@ -66,11 +66,25 @@ def video_frames_for(num_samples: int, sample_rate: int, fps: int) -> int:
     return max(1, -(-num_samples * fps // sample_rate))
 
 
-def to_video_rate(features: torch.Tensor, fps: int, video_frames_per_chunk: int) -> tuple[torch.Tensor, int]:
-    """Sample [num_layers, T @ 25 Hz, dim] features at the video frame rate, zero-padded to a
-    whole number of chunks. Returns ([1, num_layers, dim, num_chunks * frames], num_chunks)."""
+def chunks_for_frames(frames: int, video_frames_per_chunk: int, first_chunk_shortfall: int) -> int:
+    """The fewest chunks whose decoded video covers ``frames``, when the first chunk decodes
+    ``first_chunk_shortfall`` frames fewer than the others (at least one chunk)."""
+    return max(1, -(-(frames + first_chunk_shortfall) // video_frames_per_chunk))
+
+
+def to_video_rate(
+    features: torch.Tensor,
+    fps: int,
+    video_frames_per_chunk: int,
+    first_chunk_shortfall: int = 0,
+    speech_frames: int | None = None,
+) -> tuple[torch.Tensor, int]:
+    """Sample [num_layers, T @ 25 Hz, dim] features at the video frame rate, zero-padded to the
+    chunks whose decoded video covers the speech: the frames the features span, or ``speech_frames``
+    when more. Returns ([1, num_layers, dim, num_chunks * frames], num_chunks)."""
     num_layers, t, dim = features.shape
-    num_chunks = int(t / (video_frames_per_chunk * FEATURE_RATE / fps)) + 1
+    frames = max(-(-t * fps // FEATURE_RATE), speech_frames or 0)
+    num_chunks = chunks_for_frames(frames, video_frames_per_chunk, first_chunk_shortfall)
     n = num_chunks * video_frames_per_chunk
     index = np.round(np.linspace(0, n / fps, n, endpoint=False) * FEATURE_RATE).astype(np.int64)
     out = features.new_zeros(num_layers, dim, n)

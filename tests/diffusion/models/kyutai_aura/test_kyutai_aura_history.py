@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from vllm_omni.diffusion.models.kyutai_aura.audio import to_video_rate, video_frames_for
+from vllm_omni.diffusion.models.kyutai_aura.audio import chunks_for_frames, to_video_rate, video_frames_for
 from vllm_omni.diffusion.models.kyutai_aura.config import (
     KYUTAI_AURA_1_3B,
     closest_bucket,
@@ -73,11 +73,44 @@ def test_history_keeps_anchor_and_latest_chunks():
 
 def test_to_video_rate_pads_to_whole_chunks():
     features = torch.arange(250, dtype=torch.float32).view(1, 250, 1).expand(1, 250, 3)
-    out, chunks = to_video_rate(features, fps=16, video_frames_per_chunk=16)
+    # 10 s of speech is 160 frames; 10 chunks decode only 157, so the plan has 11.
+    out, chunks = to_video_rate(features, fps=16, video_frames_per_chunk=16, first_chunk_shortfall=3)
     assert chunks == 11 and out.shape == (1, 1, 3, 176)
     # Frame k samples the 25 Hz feature nearest to k / 16 s; frames past the speech are zero.
     assert out[0, 0, 0, 159].item() == round(159 * 25 / 16)
     assert torch.count_nonzero(out[0, 0, :, 160:]) == 0
+
+
+@pytest.mark.parametrize(
+    "frames, chunks",
+    [(1, 1), (12, 1), (13, 1), (14, 2), (15, 2), (16, 2), (29, 2), (30, 3), (45, 3), (46, 4)],
+)
+def test_chunks_for_frames_covers_the_first_chunks_shortfall(frames, chunks):
+    cfg = KYUTAI_AURA_1_3B
+    assert (cfg.video_frames_per_chunk, cfg.first_chunk_shortfall) == (16, 3)  # the chunk sizes 13, 16, 16, ...
+    assert chunks_for_frames(frames, cfg.video_frames_per_chunk, cfg.first_chunk_shortfall) == chunks
+
+
+def test_chunks_for_frames_is_the_fewest_chunks_that_cover():
+    cfg = KYUTAI_AURA_1_3B
+    for frames in range(1, 301):
+        chunks = chunks_for_frames(frames, cfg.video_frames_per_chunk, cfg.first_chunk_shortfall)
+        decoded = chunks * cfg.video_frames_per_chunk - cfg.first_chunk_shortfall
+        assert decoded >= frames and (chunks == 1 or decoded - cfg.video_frames_per_chunk < frames), frames
+
+
+def test_to_video_rate_plans_for_the_speech_frames_when_the_features_span_fewer():
+    cfg = KYUTAI_AURA_1_3B
+    features = torch.ones(1, 20, 3)  # 0.8 s at 25 Hz spans 13 frames: one chunk
+    _, chunks = to_video_rate(features, cfg.fps, cfg.video_frames_per_chunk, cfg.first_chunk_shortfall)
+    assert chunks == 1
+    # 0.9 s of speech needs 15 frames, but the first chunk decodes 13: a second chunk is needed.
+    speech_frames = video_frames_for(21600, 24000, cfg.fps)
+    assert speech_frames == 15
+    out, chunks = to_video_rate(
+        features, cfg.fps, cfg.video_frames_per_chunk, cfg.first_chunk_shortfall, speech_frames=speech_frames
+    )
+    assert chunks == 2 and out.shape[-1] == 32
 
 
 def test_buckets_and_checkpoint_resolution(tmp_path):

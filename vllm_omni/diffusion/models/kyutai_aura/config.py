@@ -95,6 +95,11 @@ class KyutaiAuraConfig:
         return self.vae_stride[0] * self.frames_per_chunk
 
     @property
+    def first_chunk_shortfall(self) -> int:
+        """Frames the first chunk decodes fewer than the others: the VAE decodes its first latent frame to one."""
+        return self.vae_stride[0] - 1
+
+    @property
     def rope_max_chunk(self) -> int | None:
         """Last chunk index whose positions fit in one training segment, or None (no freeze)."""
         if not self.rope_reindex:

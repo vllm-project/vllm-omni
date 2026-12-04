@@ -243,12 +243,16 @@ class KyutaiAuraPipeline(nn.Module, SupportImageInput, SupportAudioInput):
         prompt: str = DEFAULT_PROMPT,
         seed: int = 42,
         num_chunks: int | None = None,
+        speech_frames: int | None = None,
     ) -> Iterator[tuple[int, int, torch.Tensor]]:
         """Yield (chunk index, number of chunks, video [3, frames, H, W] in [-1, 1]) per chunk.
-        The video covers the whole speech, rounded up to a whole chunk, or ``num_chunks`` chunks."""
+        The video covers the whole speech (at least ``speech_frames`` frames, after the first chunk's
+        shortfall), rounded up to a whole chunk, or ``num_chunks`` chunks."""
         cfg = self.cfg
         frames_per_chunk = cfg.video_frames_per_chunk
-        speech_features, speech_chunks = to_video_rate(self.audio_features(audio), cfg.fps, frames_per_chunk)
+        speech_features, speech_chunks = to_video_rate(
+            self.audio_features(audio), cfg.fps, frames_per_chunk, cfg.first_chunk_shortfall, speech_frames
+        )
         speech_features = speech_features.to(device=self.device, dtype=torch.bfloat16)
         total = speech_chunks if num_chunks is None else min(int(num_chunks), speech_chunks)
 
@@ -330,7 +334,9 @@ class KyutaiAuraPipeline(nn.Module, SupportImageInput, SupportAudioInput):
         delivered: list[float] = []
         sent = 0
         start = time.perf_counter()
-        generated = self.generate_chunks(image, audio, text, seed=seed, num_chunks=num_chunks)
+        generated = self.generate_chunks(
+            image, audio, text, seed=seed, num_chunks=num_chunks, speech_frames=speech_frames
+        )
         for index, total, video in crop_chunks(generated, speech_frames):
             sent += 1
             if emit is not None:
@@ -343,7 +349,6 @@ class KyutaiAuraPipeline(nn.Module, SupportImageInput, SupportAudioInput):
             return [DiffusionOutput(finished=True, chunk_index=max(sent - 1, 0), total_chunks=sent)]
         self._log_speed(delivered, [c.shape[1] for c in chunks])
         video = torch.cat(chunks, dim=1)[None]
-        # The speech is cut to the video only when the video ends first (num_chunks, or a chunk count from the
-        # speech features that stops up to three frames short); otherwise both end together.
+        # The speech is cut to the video only when num_chunks ends the video first; otherwise both end together.
         waveform = waveform[: int(round(video.shape[2] / self.cfg.fps * sample_rate))]
         return [DiffusionOutput(output=(video, np.asarray(waveform), sample_rate, self.cfg.fps))]
