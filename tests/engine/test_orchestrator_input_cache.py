@@ -262,7 +262,9 @@ def shm_pipeline(cache_pipeline, monkeypatch, request):
     async def receive(request_id, state, result, **kwargs):
         feature = result.mm_features[0]
         for _ in range(readers):
-            received = SimpleNamespace(mm_hash=feature.mm_hash, identifier=feature.identifier, data=feature.data)
+            received = SimpleNamespace(
+                mm_hash=feature.mm_hash, identifier=feature.identifier, data=feature.data, skip_mm_cache=False
+            )
             p.receiver.get_and_update_features([received])
             assert received.data == {"pixel_values": bytes(400 * 1024)}
         p.received.append(request_id)
@@ -313,7 +315,7 @@ async def test_shm_failed_retries_preserve_unread_older_media(shm_pipeline, path
     await p.submit("retry", path)
     assert "address" in p.processed[-1][1]
     for _ in range(storage.n_readers):
-        feature = SimpleNamespace(mm_hash="older", identifier="older", data=outstanding)
+        feature = SimpleNamespace(mm_hash="older", identifier="older", data=outstanding, skip_mm_cache=False)
         p.receiver.get_and_update_features([feature])
         assert feature.data == original
     for i in range(5):
