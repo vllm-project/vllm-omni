@@ -86,6 +86,7 @@ steps:
           - "docker/Dockerfile.npu"
           - "docker/Dockerfile.npu.ci"
           - "requirements/npu.txt"
+          - "requirements/npu-base.txt"
           - "vllm_omni/diffusion/attention/parallel/"
           - "vllm_omni/diffusion/distributed/"
           - "tests/diffusion/distributed/test_ulysses_symmetric_memory_npu.py"

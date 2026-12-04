@@ -55,9 +55,10 @@ RUN python3 -m pip install -U pip && \
       "torchmetrics==1.9.0" \
       --default-timeout=60
 
-# Install the same NPU dependencies that setup.py declares before copying
-# the source tree so source-only changes can reuse this layer.
-COPY requirements/npu.txt requirements/common.txt requirements/
+# The first pip install already resolved the extra NPU packages with the CI tools.
+# Use the base requirements here and for the cached editable install.
+COPY requirements/common.txt requirements/
+COPY requirements/npu-base.txt requirements/npu.txt
 
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh && \
