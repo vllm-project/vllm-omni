@@ -196,6 +196,14 @@ def _fp32_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
     return norm(x.float()).to(x.dtype)
 
 
+def _decoder_linear(linear: nn.Linear, x: torch.Tensor, per_tile: bool) -> torch.Tensor:
+    # On Ascend, folding independent tiles into linear's row dimension can
+    # select different accumulation tiling. Keep each original GEMM shape.
+    if per_tile:
+        return torch.cat([linear(tile) for tile in x.split(1)], dim=0)
+    return linear(x)
+
+
 class _Attention(nn.Module):
     def __init__(self, heads: int, dim_head: int, eps: float) -> None:
         super().__init__()
@@ -207,15 +215,17 @@ class _Attention(nn.Module):
         self.to_qkv = nn.Linear(dim, 3 * dim)
         self.to_out = nn.Linear(dim, dim)
 
-    def forward(self, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor], *, per_tile: bool = False
+    ) -> torch.Tensor:
         batch, seq, _ = x.shape
         # Per-head interleaved [q | k | v] layout.
-        qkv = self.to_qkv(x).view(batch, seq, self.heads, 3 * self.dim_head)
+        qkv = _decoder_linear(self.to_qkv, x, per_tile).view(batch, seq, self.heads, 3 * self.dim_head)
         q, k, v = torch.chunk(qkv, 3, dim=-1)
         q = _apply_rope(_fp32_norm(self.norm_q, q), *rope)
         k = _apply_rope(_fp32_norm(self.norm_k, k), *rope)
         out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
-        return self.to_out(out.transpose(1, 2).reshape(batch, seq, -1))
+        return _decoder_linear(self.to_out, out.transpose(1, 2).reshape(batch, seq, -1), per_tile)
 
 
 class _FeedForward(nn.Module):
@@ -225,9 +235,9 @@ class _FeedForward(nn.Module):
         self.w1 = nn.Linear(dim, inner * 2)
         self.w2 = nn.Linear(inner, dim)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate, up = self.w1(x).chunk(2, dim=-1)
-        return self.w2(F.silu(gate).mul_(up))
+    def forward(self, x: torch.Tensor, *, per_tile: bool = False) -> torch.Tensor:
+        gate, up = _decoder_linear(self.w1, x, per_tile).chunk(2, dim=-1)
+        return _decoder_linear(self.w2, F.silu(gate).mul_(up), per_tile)
 
 
 class _TransformerBlock(nn.Module):
@@ -241,9 +251,11 @@ class _TransformerBlock(nn.Module):
         self.ff = _FeedForward(dim)
         self.scale2 = nn.Parameter(torch.zeros(dim))
 
-    def forward(self, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
-        x = x + self.attn(_fp32_norm(self.norm1, x), rope) * self.scale1
-        return x + self.ff(_fp32_norm(self.norm2, x)) * self.scale2
+    def forward(
+        self, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor], *, per_tile: bool = False
+    ) -> torch.Tensor:
+        x = x + self.attn(_fp32_norm(self.norm1, x), rope, per_tile=per_tile) * self.scale1
+        return x + self.ff(_fp32_norm(self.norm2, x), per_tile=per_tile) * self.scale2
 
 
 class _ViT2dDecoder(nn.Module):
@@ -278,15 +290,17 @@ class _ViT2dDecoder(nn.Module):
         self.register_buffer("mask_token", torch.zeros(1, 1, dim))
 
     @staticmethod
-    def _linear_no_autocast(linear: nn.Linear, x: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    def _linear_no_autocast(
+        linear: nn.Linear, x: torch.Tensor, out_dtype: torch.dtype, per_tile: bool = False
+    ) -> torch.Tensor:
         with torch.autocast(x.device.type, enabled=False):
-            return linear(x.to(linear.weight.dtype)).to(out_dtype)
+            return _decoder_linear(linear, x.to(linear.weight.dtype), per_tile).to(out_dtype)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, per_tile: bool = False) -> torch.Tensor:
         """``[B, C, h, w]`` latents to ``[B, 3, 16h, 16w]`` normalized pixels."""
         batch, _, height, width = x.shape
         tokens = x.flatten(2).transpose(1, 2).contiguous()
-        hidden = self._linear_no_autocast(self.x_embedder, tokens, tokens.dtype)
+        hidden = self._linear_no_autocast(self.x_embedder, tokens, tokens.dtype, per_tile)
         num_patches = hidden.shape[1]
         suffix = [self.register_tokens.expand(batch, -1, -1), torch.zeros_like(hidden[:, :1])]
         hidden = torch.cat([hidden, *suffix], dim=1)
@@ -298,9 +312,9 @@ class _ViT2dDecoder(nn.Module):
         cos, sin = self.pos_embed(ids)
         rope = (cos.to(rope_dtype), sin.to(rope_dtype))
         for block in self.transformer_blocks:
-            hidden = block(hidden, rope)
+            hidden = block(hidden, rope, per_tile=per_tile)
         hidden = self.norm_out(hidden)
-        out = self._linear_no_autocast(self.proj_out, hidden, hidden.dtype)[:, :num_patches]
+        out = self._linear_no_autocast(self.proj_out, hidden, hidden.dtype, per_tile)[:, :num_patches]
         patch = self.patch_size
         out = out.view(batch, height, width, -1, patch, patch).permute(0, 3, 1, 4, 2, 5)
         return out.reshape(batch, -1, height * patch, width * patch)
@@ -426,7 +440,7 @@ class MiniMaxH3ImageVAE(nn.Module):
 
     # -- encode -------------------------------------------------------------
 
-    def _tiled(self, x: torch.Tensor, fn, *, latent_in: bool, group: Any = None) -> torch.Tensor:
+    def _tiled(self, x: torch.Tensor, fn, *, latent_in: bool, group: Any = None, map_tiles=None) -> torch.Tensor:
         """Run ``fn`` over the released tile grid and blend the results.
 
         With a process group of several ranks, tiles are assigned round-robin
@@ -443,7 +457,7 @@ class MiniMaxH3ImageVAE(nn.Module):
             for top, tile_h in zip(y_idx, y_len)
             for left, tile_w in zip(x_idx, x_len)
         ]
-        outputs = _run_tiles(tiles, fn, group)
+        outputs = _run_tiles(tiles, fn, group, map_tiles=map_tiles)
         columns = len(x_idx)
         rows = [outputs[row * columns : (row + 1) * columns] for row in range(len(y_idx))]
         if latent_in:
@@ -491,6 +505,19 @@ class MiniMaxH3ImageVAE(nn.Module):
     def _decode_tile(self, z: torch.Tensor) -> torch.Tensor:
         return self.decoder(self.post_quant_conv(z.squeeze(2))).unsqueeze(2)
 
+    def _decode_eager_tiles(self, tiles: list[torch.Tensor]) -> list[torch.Tensor]:
+        outputs = []
+        # Bound temporary activations independently of image size and keep
+        # convolutions and linear projections at the single-tile batch shape.
+        for start in range(0, len(tiles), 4):
+            group = tiles[start : start + 4]
+            if len(group) == 1:
+                outputs.append(self._decode_tile(group[0]))
+                continue
+            inputs = torch.cat([self.post_quant_conv(tile.squeeze(2)) for tile in group], dim=0)
+            outputs.extend(self.decoder(inputs, per_tile=True).unsqueeze(2).split(1))
+        return outputs
+
     def prepare_decoder_weights(self, dtype: torch.dtype = torch.bfloat16) -> None:
         """Cast the decoder weights to ``dtype``; the RoPE bases stay FP32 because
         the angle math runs in FP32 and rounded bases shift every frequency."""
@@ -534,7 +561,15 @@ class MiniMaxH3ImageVAE(nn.Module):
             decode_tile = self._decode_graphs
         with torch.autocast(device_type=raw.device.type, dtype=torch.bfloat16):
             if self.decoder_tiling:
-                decoded = self._tiled(raw, decode_tile, latent_in=True, group=group)
+                map_tiles = None
+                if (
+                    raw.device.type == "npu"
+                    and raw.shape[0] == 1
+                    and not getattr(self, "_h3_npu_tile_graph_installed", False)
+                    and not hasattr(decode_tile, "map")
+                ):
+                    map_tiles = self._decode_eager_tiles
+                decoded = self._tiled(raw, decode_tile, latent_in=True, group=group, map_tiles=map_tiles)
             else:
                 decoded = decode_tile(raw)
             decoded = decoded.squeeze(2)
@@ -548,14 +583,16 @@ def _group_world(group: Any) -> tuple[int, int]:
     return dist.get_world_size(group), dist.get_rank(group)
 
 
-def _run_tiles(tiles: list[torch.Tensor], fn, group: Any) -> list[torch.Tensor]:
+def _run_tiles(tiles: list[torch.Tensor], fn, group: Any, *, map_tiles=None) -> list[torch.Tensor]:
     """``[fn(tile) for tile in tiles]``, with tiles assigned round-robin over ``group``."""
+    if map_tiles is None:
+        map_tiles = getattr(fn, "map", None)
     world, rank = _group_world(group)
     if world == 1 or len(tiles) < world:
         # Fewer tiles than ranks: every rank runs the whole grid locally.
-        return fn.map(tiles) if hasattr(fn, "map") else [fn(tile) for tile in tiles]
+        return map_tiles(tiles) if map_tiles is not None else [fn(tile) for tile in tiles]
     mine = [tiles[index] for index in range(rank, len(tiles), world)]
-    local = fn.map(mine) if hasattr(fn, "map") else [fn(tile) for tile in mine]
+    local = map_tiles(mine) if map_tiles is not None else [fn(tile) for tile in mine]
     shape, dtype = local[0].shape, local[0].dtype
     if any(output.shape != shape or output.dtype != dtype for output in local):
         raise ValueError("MiniMax H3 image VAE tiles must share one output shape")

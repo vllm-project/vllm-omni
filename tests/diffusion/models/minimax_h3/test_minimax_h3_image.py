@@ -336,6 +336,35 @@ def test_vae_round_trip_shapes_and_fp32_statistics(tmp_path):
     assert pixels.dtype == torch.float32 and 0.0 <= pixels.min() and pixels.max() <= 1.0
 
 
+def test_eager_decoder_groups_keep_each_projection_at_single_tile_shape():
+    decoder = image_vae._ViT2dDecoder(_tiny_vae_config()["vit_decoder_kwargs"], in_channels=24)
+    # Nonzero residual scales exercise both attention and feedforward outputs.
+    for block in decoder.transformer_blocks:
+        block.scale1.data.fill_(1)
+        block.scale2.data.fill_(1)
+    generator = torch.Generator().manual_seed(17)
+    tiles = torch.randn(3, 24, 2, 3, generator=generator)
+    batches = []
+
+    def record_batch(module, args):
+        batches.append(args[0].shape[0])
+
+    with torch.no_grad():
+        expected = torch.cat([decoder(tile) for tile in tiles.split(1)])
+        hooks = [
+            layer.register_forward_pre_hook(record_batch)
+            for layer in decoder.modules()
+            if isinstance(layer, torch.nn.Linear)
+        ]
+        try:
+            actual = decoder(tiles, per_tile=True)
+        finally:
+            for hook in hooks:
+                hook.remove()
+    assert batches and set(batches) == {1}
+    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+
+
 def test_prepare_decoder_weights_keeps_fp32_rope_bases():
     with torch.device("cpu"):
         vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config())
