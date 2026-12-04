@@ -26,8 +26,8 @@ from vllm_omni.diffusion.layers.fused_moe import FusedMoE
 from vllm_omni.diffusion.models.cosmos3.mixed_precision import (
     Cosmos3MixedPrecisionConfig,
     Cosmos3MixedPrecisionRuntime,
+    moe,
 )
-from vllm_omni.diffusion.models.cosmos3.mixed_precision import moe
 from vllm_omni.diffusion.models.cosmos3.mixed_precision.moe import dequantize_fp8_experts
 from vllm_omni.diffusion.models.cosmos3.mixed_precision.runtime import (
     Cosmos3MixedPrecisionLinearMethod,
