@@ -54,6 +54,11 @@ def _make_bare_talker():
     talker._delayed_audio_copy_use_events = False
     talker._coalesce_audio_d2h = False
     talker._enable_batched_vae_decode = False
+    # __new__ bypasses __init__, so the soft-limiter switch resolved from
+    # VLLM_OMNI_SPEECH_SOFT_LIMIT is missing; these tests assert the raw
+    # mock decoder samples, so keep the limiter off here (its own behavior
+    # is covered by test_soft_limit.py).
+    talker._soft_limit_enabled = False
     talker._audio_copy_stream = None
     talker._enable_vae_cuda_graph = False
     talker._enable_cfm_cuda_graph = False
