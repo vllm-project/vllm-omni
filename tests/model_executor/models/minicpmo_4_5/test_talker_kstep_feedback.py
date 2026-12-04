@@ -1400,6 +1400,75 @@ def test_cuda_kstep_feedback_updates_the_latest_committed_code():
     assert state == {"step": 3, "last_code": 22, "finished": True}
 
 
+@pytest.mark.parametrize("boundary", [None, "floor", "no_audio", "turn_end", "finished", "disabled"])
+def test_native_kstep_requires_guaranteed_frames_and_preserves_condition(boundary):
+    model, states, _ = _cuda_prepare_stub()
+    model.config = SimpleNamespace(duplex_talker_nonterminal_graph=boundary != "disabled")
+    state = states["a"]
+    state.update(min_tokens=3 if boundary == "floor" else 8, max_tokens=3 if boundary == "no_audio" else 9)
+    state["finished"] = boundary == "finished"
+    state["codes"] = torch.tensor([9, 10, 11])
+    info = {
+        "native_duplex": True,
+        "request_id": "a",
+        "duplex": {"epoch": 5, "turn_id": 3},
+        "meta": {
+            "streaming_condition_seq": 2,
+            "native_duplex_segment_text": "语音",
+            "turn_end": boundary == "turn_end",
+        },
+    }
+    hidden = torch.zeros(1, 8)
+    workspace = MiniCPMO45OmniTTSForConditionalGeneration.prepare_cuda_kstep(
+        model, hidden, 2, model_intermediate_buffer=[info], request_token_spans=[(0, 1)]
+    )
+    if boundary:
+        assert workspace is None
+        return
+    # Confirmed request history contains only 11; retain the preceding condition as well.
+    assert workspace.history[0][workspace.history[0] >= 0].tolist() == [9, 10, 11]
+    for frame, code in enumerate((13, 14)):
+        workspace.advance(torch.tensor([code]), frame, _EOS_ID)
+    output = MiniCPMO45OmniTTSForConditionalGeneration.commit_cuda_kstep(model, hidden)
+    data = output.multimodal_outputs
+    assert data["codes"]["audio"][0].flatten().tolist() == [13, 14]
+    meta = data["meta"]
+    assert meta["codec_frame_valid"][0].tolist() == [True, True]
+    assert [
+        meta[k][0].item() for k in ("native_duplex", "duplex_epoch", "duplex_turn_id", "streaming_condition_seq")
+    ] == [True, 5, 3, 2]
+    assert bytes(meta["llm_output_text_utf8"][0].tolist()).decode() == "语音"
+    assert not meta["turn_end"][0].item()
+    assert state["codes"].tolist() == [9, 10, 11, 13, 14]
+    assert model._request_codec_history["a"] == [11, 13, 14]
+
+
+def test_native_kstep_condition_ceiling_crops_each_history_before_fallback():
+    model, states, _ = _cuda_prepare_stub()
+    model.config = SimpleNamespace(duplex_talker_nonterminal_graph=True)
+    infos = []
+    for request_id, ceiling, initial in [("a", 5, [9, 10, 11]), ("b", 10, [21, 22])]:
+        states[request_id].update(min_tokens=ceiling, max_tokens=ceiling, codes=torch.tensor(initial))
+        infos.append({"native_duplex": True, "request_id": request_id, "duplex": {"epoch": 0, "turn_id": 1}})
+    hidden = torch.zeros(2, 8)
+    workspace = MiniCPMO45OmniTTSForConditionalGeneration.prepare_cuda_kstep(
+        model, hidden, 4, model_intermediate_buffer=infos, request_token_spans=[(0, 1), (1, 2)]
+    )
+    for frame in range(4):
+        workspace.advance(torch.tensor([30 + frame, 40 + frame]), frame, _EOS_ID)
+    output = MiniCPMO45OmniTTSForConditionalGeneration.commit_cuda_kstep(model, hidden)
+    meta = output.multimodal_outputs["meta"]
+    assert [row.tolist() for row in meta["codec_frame_valid"]] == [[True, True, False, False], [True] * 4]
+    assert [row.item() for row in meta["finished"]] == [True, False]
+    audio_codes = infos[0]["audio_codes"]
+    assert isinstance(audio_codes, dict)
+    assert audio_codes["current"].tolist() == [30, 31]
+    assert states["a"]["codes"].tolist() == [9, 10, 11, 30, 31]
+    assert states["b"]["codes"].tolist() == [21, 22, 40, 41, 42, 43]
+    assert model._request_codec_history["a"] == [11, 30, 31]
+    assert states["a"]["step"] == 5 and states["b"]["step"] == 8
+
+
 def test_cuda_kstep_bank_migrates_rows_without_host_refresh(monkeypatch):
     model, states, prepare = _cuda_prepare_stub()
     workspace = prepare()

@@ -384,12 +384,14 @@ class StreamingAudioGraphEncoder:
         cache_buckets: Sequence[int] | None = None,
         page_positions: int = DEFAULT_KV_PAGE_POSITIONS,
         pinned_h2d: bool = False,
+        isolated_pool: bool = False,
     ) -> None:
         weight, config = encoder.conv1.weight, encoder.config
         if weight.device.type != "cuda":
             raise ValueError("StreamingAudioGraphEncoder requires a CUDA encoder")
         self.encoder, self.projection, self.pooler = encoder, projection, pooler
         self.device, self.dtype = weight.device, weight.dtype
+        self.isolated_pool = isolated_pool
         self.pool_step, self.page_positions, self.pinned_h2d = int(pool_step), int(page_positions), bool(pinned_h2d)
         self.embed_dim, self.num_heads = int(config.d_model), int(config.encoder_attention_heads)
         self.max_positions = int(encoder.embed_positions.weight.shape[0])
@@ -429,7 +431,8 @@ class StreamingAudioGraphEncoder:
         self._mask = zeros((batch, 1, self.unit_length, total))
         self._position_ids = torch.zeros((batch, self.unit_length), dtype=torch.long, device=self.device)
         self._positions = torch.arange(max(self.max_positions, self.unit_length), device=self.device)
-        pool = current_platform.get_global_graph_pool()
+        # Overlapping Whisper and SigLIP replays must not alias graph intermediates.
+        pool = None if self.isolated_pool else current_platform.get_global_graph_pool()
         current_stream = torch.cuda.current_stream(self.device)
         for key in itertools.product(self.batch_sizes, self.cache_buckets):
             views = self._views(*key)
@@ -442,6 +445,8 @@ class StreamingAudioGraphEncoder:
             graph = torch.cuda.CUDAGraph()
             with torch.inference_mode(), torch.cuda.graph(graph, pool=pool):
                 self._graphs[key] = (graph, self._forward(*views, key[1]))
+            if self.isolated_pool and pool is None:
+                pool = graph.pool()
 
     def _forward(
         self,

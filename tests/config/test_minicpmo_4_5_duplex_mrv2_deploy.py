@@ -33,6 +33,15 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
     return config, merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)
 
 
+def test_cuda_c8_keeps_encoder_and_codec_graphs(monkeypatch):
+    _, stages = _resolve_stages(monkeypatch, "cuda", "minicpmo_4_5_duplex_cuda_c8.yaml")
+    vision = stages[0].yaml_engine_args["hf_overrides"]
+    # The C8 overlay replaces each stage's hf_overrides mapping as a whole.
+    assert vision["vision_cuda_graph"] is True
+    assert vision["vision_config"]["_attn_implementation"] == "sdpa"
+    assert stages[1].yaml_engine_args["hf_overrides"]["duplex_talker_nonterminal_graph"] is True
+
+
 def test_h200_cuda_keeps_stage_hf_overrides(monkeypatch):
     _, stages = _resolve_stages(monkeypatch, "cuda", "minicpmo_4_5_duplex_h200.yaml")
     flags = stages[0].yaml_engine_args["hf_overrides"]
