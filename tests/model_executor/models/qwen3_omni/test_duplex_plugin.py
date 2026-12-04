@@ -1662,7 +1662,15 @@ async def test_a_truncated_image_is_refused_instead_of_poisoning_every_later_tur
             broken["content"].append(
                 {"type": "input_audio", "audio": pcm16_base64(), "format": "pcm16", "sample_rate_hz": 16000}
             )
-        events = await h.run(CreateItem(item=broken))
+        h.submit(CreateItem(item=broken))
+
+        async def wait_for_withdrawal():
+            events = []
+            while not any(event.type == "conversation.item.deleted" for event in events):
+                events.extend(await h.settle())
+            return events
+
+        events = await asyncio.wait_for(wait_for_withdrawal(), timeout=5)
 
         wire = [e.to_realtime() for e in events]
         assert [e["type"] for e in wire if e["type"] == "error"], "a truncated image must be reported"
