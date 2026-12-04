@@ -81,9 +81,10 @@ def test_duplex_mrv2_profile_keeps_deferred_platforms_on_v1(monkeypatch, platfor
 
 def test_duplex_mrv2_profile_npu_full_mrv2(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "npu")
-    _, talker, vocoder = stages
+    thinker, talker, vocoder = stages
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
     assert [s.yaml_runtime["devices"] for s in stages] == ["0", "0", "0"]
+    assert thinker.yaml_engine_args["additional_config"]["vision_resampler_max_frames"] == 16
     assert talker.yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["code2wav_encoder_padded_flow_history"] == 416
@@ -99,7 +100,8 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     assert thinker_options["encoder_enable_npu_graph"] is True
     assert thinker_options["encoder_max_npu_graphs"] == 4
     assert thinker.yaml_engine_args["hf_overrides"]["rope_parameters"]["rope_type"] == "yarn"
-    assert {"per_request_rope", "vision_resampler_max_frames"}.isdisjoint(thinker_options)
+    assert "per_request_rope" not in thinker_options
+    assert thinker_options["vision_resampler_max_frames"] == 16
     assert thinker.yaml_engine_args["interleave_mm_strings"] is True
     assert thinker.yaml_engine_args["media_io_kwargs"]["video"] == {"fps": 1, "num_frames": 128}
     assert talker.yaml_runtime["num_replicas"] == 2

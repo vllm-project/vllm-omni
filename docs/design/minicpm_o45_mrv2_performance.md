@@ -57,11 +57,14 @@ The Ascend MiniCPM-o MRv2 Thinker automatically selects per-request RoPE
 for compatible YaRN configurations with a 10,240-token native context and
 prefix caching disabled. Set `per_request_rope: false` in the Thinker's
 `additional_config` to use only the configured YaRN table.
-The padded vision path on Ascend resamples in batches of 16 by default when
-the vision encoder uses its default batch size. With a custom vision batch
-size, resampling remains unbounded by default. Set
-`vision_resampler_max_frames` to override the limit or set it to `0` to
-resample the entire padded batch together.
+The shared Ascend deploy profile sets `vision_resampler_max_frames: 16` for
+the padded vision path. In an overlay, set this key under
+`engine_extras.additional_config` in the Thinker entry in `platforms.npu.stages`.
+The Ascend platform entry takes precedence over the shared stage entry.
+Set the limit to `0` to resample the entire padded batch together.
+When the option is absent, the Ascend padded path uses a limit of 16 with
+the default vision encoder batch size and resamples the entire batch with a
+custom vision encoder batch size.
 Thinker batches with both decode rows and a prefill exceeding the batch token
 budget use eager execution.
 
