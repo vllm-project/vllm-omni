@@ -154,32 +154,28 @@ def _resolve_single_doc_packed(query: torch.Tensor, key: torch.Tensor,
 
 
 def _is_single_doc_real_pad(pp) -> bool:
-    """packed_padding 是否为 H3 单请求 [real,pad] 单文档契约。
+    """packed_padding 是否为 H3 单请求 [real,pad] 单文档契约（sync-free 预检）。
 
-    True 条件（与 minimax_h3_transformer.py:583 的填充方式一一对应）：
-      - q_length == kv_length（单请求 real 前缀长，real 与 pad 共享 kv）；
-      - cu_seqlens_q/k 恰 2 条目且规范化 [0, len]（单文档 [0, used] 视图）；
-      - host CPU int tensor（metadata 是 host 元数据，读值零 device sync）。
-    任一不满足 → False（保守回退）：3/4 条目真多文档、非规范化 cu、
-    设备张量、浮点 cu 都在这里被拦下。
+    与 _resolve_single_doc_packed 的 host 元数据原则一致：只读 shape 与
+    Python int，不读张量值 —— serve 的 cu_seqlens 是 device 张量
+    （minimax_h3_transformer.py:1590 "attention never reads cu_seqlens
+    scalars off the device"），读值会在热路径上 device-sync。
+      - q_length / kv_length 是 Python int 且相等（real 前缀长）；
+      - cu_seqlens_q/k 存在且各恰 2 条目（numel，零 sync）。
+    值级契约（规范化 [0,used]、4 条目真多文档等）由 forward_npu 里
+    _resolve_single_doc_packed 对 extra 真实张量权威校验（不符 → 回退+日志）。
     """
     if pp is None:
         return True
     try:
-        if int(pp.q_length) != int(pp.kv_length):
+        if not isinstance(pp.q_length, int) or not isinstance(pp.kv_length, int):
+            return False
+        if pp.q_length != pp.kv_length:
             return False
         cuq, cuk = pp.cu_seqlens_q, pp.cu_seqlens_k
         if cuq is None or cuk is None:
             return False
         if cuq.numel() != 2 or cuk.numel() != 2:
-            return False
-        if cuq.device.type != "cpu" or cuk.device.type != "cpu":
-            return False
-        if cuq.is_floating_point() or cuk.is_floating_point():
-            return False
-        if int(cuq[0]) != 0 or int(cuq[1]) != int(pp.q_length):
-            return False
-        if int(cuk[0]) != 0 or int(cuk[1]) != int(pp.kv_length):
             return False
         return True
     except Exception:
@@ -235,11 +231,11 @@ class Hif8V9AttentionImpl(FlashAttentionImpl):
         if attn_metadata is None:
             return True
         # packed_padding 非 None 且不是 H3 单请求 [real,pad] 单文档契约
-        # （q_len==kv_len + 规范化 2 元素 cu [0,len] + host int）→ 真多文档打包，
-        # 上游显式说不行的不能抢。H3 单请求（mask_free_packed_padding=True，
-        # NPU+use_ring=False）照填非 None PackedPaddingMetadata；放行后真实张量
-        # 契约由 forward_npu 里 _resolve_single_doc_packed 权威校验（4 条目
-        # 真多文档在那里被拦下并回退）。
+        # （sync-free 预检：q_len==kv_len Python int + cu 各恰 2 条目）→ 真多文档
+        # 打包，上游显式说不行的不能抢。H3 单请求（mask_free_packed_padding=True，
+        # NPU+use_ring=False）照填非 None PackedPaddingMetadata（cu 是 device 张量，
+        # 读值会 device-sync）；放行后真实张量契约由 forward_npu 里
+        # _resolve_single_doc_packed 权威校验（4 条目真多文档在那里被拦下并回退）。
         pp = getattr(attn_metadata, "packed_padding", None)
         if pp is not None and not _is_single_doc_real_pad(pp):
             _log_fallback_once("v9 guard: multi-doc packed_padding")
@@ -468,9 +464,23 @@ def _selftest():
         cu_seqlens_q = torch.tensor([0, 4, 9]); cu_seqlens_k = torch.tensor([0, 4, 9])
     m = M(); m.packed_padding = PPMulti()
     assert impl._should_use_v9(m) is False, "G5: 3-elem cu / multi-doc must still revert"
+    # G5 v2: serve 真实形态 —— cu 是 device 张量（meta 模拟非 CPU），预检只看
+    # shape（零 sync），必须放行
+    class PPDev:
+        q_length = 7; kv_length = 7
+        cu_seqlens_q = torch.empty(2, dtype=torch.int32, device="meta")
+        cu_seqlens_k = torch.empty(2, dtype=torch.int32, device="meta")
+    m = M(); m.packed_padding = PPDev()
+    assert impl._should_use_v9(m) is True, "G5 v2: device-resident 2-elem cu must pass"
+    # q_len != kv_len（real 与 kv 长度不一致）仍必须回退
+    class PPLong:
+        q_length = 7; kv_length = 8
+        cu_seqlens_q = torch.tensor([0, 7]); cu_seqlens_k = torch.tensor([0, 8])
+    m = M(); m.packed_padding = PPLong()
+    assert impl._should_use_v9(m) is False, "G5 v2: q_len != kv_len must still revert"
     m = M(); m.full_attn_spans = [(0, 4)]
     assert impl._should_use_v9(m) is False
-    print("STRUCTURAL CASES: 8/8 PASS")
+    print("STRUCTURAL CASES: 10/10 PASS")
 
     # ---- forward_npu MOCK 链路（切片 + 回填语义） --------------------------
     # 用 H3 形态 metadata：[real, pad] 打包，验证输出 shape == 输入 shape
