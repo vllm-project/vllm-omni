@@ -1263,7 +1263,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         pending_aux_output: Any | None = None,
         streaming_audio: StreamingAudioSnapshot | None = None,
         extra_multimodal_outputs: tuple[dict[str, Any], torch.cuda.Event] | None = None,
-        request_errors: tuple[torch.Tensor, str] | None = None,
+        request_errors: tuple[torch.Tensor, list[str | None]] | None = None,
         num_rejected_tokens: torch.Tensor | None = None,
         hidden_state_slices: dict[str, torch.Tensor] | None = None,
     ):
@@ -1592,13 +1592,17 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
             _merge_hidden_state_payloads(self.model_runner_output, self._hidden_state_payloads)
 
         if self._request_errors is not None:
-            flags, reason = self._request_errors
+            flags, reasons = self._request_errors
             output = self.model_runner_output
             output.request_errors = {}
             for index, (req_id, failed) in enumerate(zip(output.req_ids, flags.tolist(), strict=True)):
                 if not failed:
                     continue
-                output.request_errors[req_id] = reason
+                # Each request reports its own reason; fall back to the
+                # generic message only if a reason was never recorded.
+                output.request_errors[req_id] = (
+                    reasons[index] or "Model prefill could not restore accepted session context"
+                )
                 # Never publish failed audio or an ordinary EOS to the native
                 # data plane; the scheduler supplies the ERROR termination.
                 output.sampled_token_ids[index] = []
