@@ -286,6 +286,48 @@ class Qwen3OmniVisionEncoderCudaGraphMixin:
             return True
         return sum(int(t) for t, _, _ in grid) <= max_frames_per_batch
 
+    def get_encoder_cudagraph_replay_chunks(
+        self, mm_kwargs: dict[str, Any], specs: list[EncoderItemSpec], max_budget: int, max_frames: int
+    ) -> tuple[list[dict[str, Any]], list[int]] | None:
+        """Split independent video frames to fit the captured graph."""
+        if self.get_input_modality(mm_kwargs) != "video":
+            return None
+        grid = self._image_grid(mm_kwargs)
+        if len(grid) != len(specs):
+            return None
+        pixels = mm_kwargs["pixel_values_videos"]
+        chunk_grids = []
+        owners = []
+        pixel_slices = []
+        offset = 0
+        for index, ((t, h, w), spec) in enumerate(zip(grid, specs)):
+            t, h, w = int(t), int(h), int(w)
+            if min(t, h, w) <= 0 or h * w > MAX_GRAPH_FRAME_PATCHES or spec.output_tokens % t or spec.input_size % t:
+                return None
+            frame_tokens = spec.output_tokens // t
+            frame_pixels = spec.input_size // t
+            if frame_tokens <= 0 or frame_tokens > max_budget:
+                return None
+            frames_per_replay = max_budget // frame_tokens
+            if max_frames:
+                frames_per_replay = min(frames_per_replay, max_frames)
+            if frames_per_replay <= 0:
+                return None
+            for start in range(0, t, frames_per_replay):
+                count = min(frames_per_replay, t - start)
+                begin = offset + start * frame_pixels
+                chunk_grids.append([count, h, w])
+                owners.append(index)
+                pixel_slices.append(pixels[begin : begin + count * frame_pixels])
+            offset += spec.input_size
+        if len(owners) == len(specs):
+            return None
+        chunk_kwargs = [
+            {"pixel_values_videos": pixels_chunk, "video_grid_thw": [grid_chunk]}
+            for pixels_chunk, grid_chunk in zip(pixel_slices, chunk_grids)
+        ]
+        return chunk_kwargs, owners
+
     def _audio_lengths(self, mm_kwargs: dict[str, Any]) -> list[int]:
         lengths = mm_kwargs["audio_feature_lengths"]
         return [int(n) for n in (lengths if isinstance(lengths, list) else lengths.tolist())]

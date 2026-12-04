@@ -9,8 +9,6 @@ from vllm.logger import init_logger
 from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 
-from vllm_omni.model_executor.models.qwen3_omni.vision_encoder_cudagraph import MAX_GRAPH_FRAME_PATCHES
-
 logger = init_logger(__name__)
 
 
@@ -93,54 +91,6 @@ class SingleReplayEncoderCudaGraphManager(EncoderCudaGraphManager):
             for path, budgets in self.path_token_budgets.items()
         )
 
-    def _chunked_video_kwargs(self, mm_kwargs: dict[str, Any], specs: list[EncoderItemSpec]):
-        """Split a video batch into frame chunks that each fit the largest graph.
-
-        Qwen3-Omni vision attention and RoPE are per frame, so concatenating
-        chunk embeddings matches one forward. Images and frames that cannot be
-        split this way return None and stay eager.
-        """
-        if self.use_dp or self.model.get_input_modality(mm_kwargs) != "video":
-            return None
-        grid = mm_kwargs["video_grid_thw"]
-        grid = grid if isinstance(grid, list) else grid.tolist()
-        if len(grid) != len(specs):
-            return None
-        max_budget = max(max(budgets) for budgets in self.path_token_budgets.values())
-        max_frames = self.max_frames_per_batch
-        pixels = mm_kwargs["pixel_values_videos"]
-        chunk_grids = []
-        owners = []
-        pixel_slices = []
-        offset = 0
-        for index, ((t, h, w), spec) in enumerate(zip(grid, specs)):
-            t, h, w = int(t), int(h), int(w)
-            if min(t, h, w) <= 0 or h * w > MAX_GRAPH_FRAME_PATCHES or spec.output_tokens % t or spec.input_size % t:
-                return None
-            frame_tokens = spec.output_tokens // t
-            frame_pixels = spec.input_size // t
-            if frame_tokens <= 0 or frame_tokens > max_budget:
-                return None
-            frames_per_replay = max_budget // frame_tokens
-            if max_frames:
-                frames_per_replay = min(frames_per_replay, max_frames)
-            if frames_per_replay <= 0:
-                return None
-            for start in range(0, t, frames_per_replay):
-                count = min(frames_per_replay, t - start)
-                begin = offset + start * frame_pixels
-                chunk_grids.append([count, h, w])
-                owners.append(index)
-                pixel_slices.append(pixels[begin : begin + count * frame_pixels])
-            offset += spec.input_size
-        if len(owners) == len(specs):
-            return None
-        chunk_kwargs = [
-            {"pixel_values_videos": pixels_chunk, "video_grid_thw": [grid_chunk]}
-            for pixels_chunk, grid_chunk in zip(pixel_slices, chunk_grids)
-        ]
-        return chunk_kwargs, owners, len(specs)
-
     def execute(self, mm_kwargs: dict[str, Any]) -> list[torch.Tensor] | None:  # type: ignore[override]
         # Models may keep a group eager when a graph would not reproduce it.
         specs = self._get_item_specs(mm_kwargs)
@@ -152,12 +102,16 @@ class SingleReplayEncoderCudaGraphManager(EncoderCudaGraphManager):
             return super().execute(mm_kwargs)
         if self._fits_one_replay(mm_kwargs, specs):
             return self._replay_group(mm_kwargs, specs)
-        chunked = self._chunked_video_kwargs(mm_kwargs, specs)
+        split = getattr(self.model, "get_encoder_cudagraph_replay_chunks", None)
+        chunked = None
+        if split is not None:
+            max_budget = max(max(budgets) for budgets in self.path_token_budgets.values())
+            chunked = split(mm_kwargs, specs, max_budget, self.max_frames_per_batch)
         if chunked is None:
             self.graph_misses += len(specs)
             return None
-        chunk_kwargs, owners, item_count = chunked
-        grouped: list[list[torch.Tensor]] = [[] for _ in range(item_count)]
+        chunk_kwargs, owners = chunked
+        grouped: list[list[torch.Tensor]] = [[] for _ in specs]
         for kwargs, owner in zip(chunk_kwargs, owners):
             chunk_specs = self._get_item_specs(kwargs)
             chunk_outputs = self._replay_group(kwargs, chunk_specs)
