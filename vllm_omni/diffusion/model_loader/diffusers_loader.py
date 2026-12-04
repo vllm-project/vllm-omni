@@ -180,6 +180,11 @@ def _encoder_transport_group_size(*, data_parallel_size: int, sequence_parallel_
     return data_parallel_size if data_parallel_size > 1 else sequence_parallel_size
 
 
+def _host_weight_plan_transfer(dit_uses_allgather: bool, group_size: int) -> str:
+    """Describe a host-weight plan with the same group the sources use."""
+    return "AllGather" if dit_uses_allgather and group_size > 1 else "rank-local"
+
+
 @dataclasses.dataclass(frozen=True)
 class _HSDPLoadRoot:
     name: str
@@ -1007,7 +1012,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                         )
                     logger.info(
                         "DLO host-weight plan active (%s, %s): skipping ordinary materialization for %s",
-                        "AllGather" if dit_uses_allgather and data_parallel_size > 1 else "rank-local",
+                        _host_weight_plan_transfer(dit_uses_allgather, dlo_group_size),
                         host_weight_plan.backing_kind,
                         sorted(host_weight_plan.planned_source_prefixes) or "legacy DiT sources",
                     )
