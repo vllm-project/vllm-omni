@@ -4,14 +4,12 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 from pathlib import Path
 
 import pytest
 import requests
 import torch
-from huggingface_hub import snapshot_download
 
 from tests.e2e.accuracy.helpers import (
     assert_video_metadata,
@@ -23,15 +21,21 @@ from tests.e2e.accuracy.helpers import (
     write_accuracy_result,
 )
 from tests.e2e.accuracy.minimax_h3.asset_download import download_reference_asset
+from tests.e2e.accuracy.minimax_h3.h3_recipe import (
+    MODEL_REPO_ID,
+    SERVER_STARTUP_TIMEOUT_SECONDS,
+)
+from tests.e2e.accuracy.minimax_h3.h3_recipe import (
+    model_name as _model_name,
+)
+from tests.e2e.accuracy.minimax_h3.h3_recipe import (
+    server_args as _server_args,
+)
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniServer
 
 pytestmark = [pytest.mark.benchmark, pytest.mark.diffusion, pytest.mark.full_model]
 
-MODEL_REPO_ID = "MiniMaxAI/MiniMax-H3"
-# The previously pinned revision was removed from the Hugging Face repository.
-MODEL_REVISION = "main"
-MODEL_ENV_VAR = "VLLM_TEST_MINIMAX_H3_FL2VA_MODEL"
 REF2VA_MODEL_ENV_VAR = "VLLM_TEST_MINIMAX_H3_REF2VA_MODEL"
 I2VA_REFERENCE_VIDEO_URL = "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/assets/i2va.mp4"
 I2VA_REFERENCE_VIDEO_SHA256 = "5a5d6e0fcdda7e6a5d98cb92d9e5cb4b6b0b44d6e1dfd5a370d16dfaa79b9ae6"
@@ -113,67 +117,11 @@ REQUEST_TIMEOUT_SECONDS = 60 * 60
 # A cold MI325 FL2VA load reached 11/13 shards before the previous 30-minute
 # deadline (AMD Buildkite #14272). Keep startup bounded while allowing the
 # retained four-GPU accuracy workload to finish loading.
-ENGINE_INIT_TIMEOUT_SECONDS = 60 * 60
-SERVER_STARTUP_TIMEOUT_SECONDS = 65 * 60
 # By default Inductor benchmarks several reduction-kernel configs on first use
 # and keeps the fastest; those configs sum in different orders. The denoiser
 # amplifies that into per-process SSIM/PSNR modes on both sides of the gate, so
 # the official-reference comparison runs Inductor in its deterministic mode.
 DETERMINISTIC_INDUCTOR_ENV = {"TORCHINDUCTOR_DETERMINISTIC": "1"}
-
-
-def _model_name(model_env_var: str = MODEL_ENV_VAR, component: str = "FL2VA") -> str:
-    configured = os.environ.get(model_env_var)
-    if configured:
-        return configured
-
-    snapshot_root = snapshot_download(
-        repo_id=MODEL_REPO_ID,
-        revision=MODEL_REVISION,
-        allow_patterns=[f"{component}/**"],
-    )
-    return str(Path(snapshot_root) / component)
-
-
-def _server_args() -> list[str]:
-    args = [
-        "--trust-remote-code",
-        # Both official-reference requests use fixed shapes. Keep regional
-        # compilation static so cold Inductor codegen is stable across CI nodes.
-        "--no-diffusion-compile-dynamic",
-        "--num-gpus",
-        "4",
-        "--usp",
-        "4",
-        "--ring",
-        "1",
-    ]
-    if torch.version.hip is None:
-        # Preserve the CUDA configuration qualified by build #17716. H100 needs
-        # the four-way HSDP shard to leave enough memory for generation.
-        args.extend(["--use-hsdp", "--hsdp-shard-size", "4"])
-    else:
-        # The FL2VA checkpoint is about 62 GiB, which fits on each MI325 GPU.
-        # Loading directly onto the accelerators avoids the full CPU-resident
-        # model copy held by every HSDP worker. Sequential reads also bound the
-        # remaining per-rank safetensors staging memory in the shared pod.
-        args.append("--disable-multithread-weight-load")
-    args.extend(
-        [
-            "--text-encoder-tp-size",
-            "4",
-            "--vae-patch-parallel-size",
-            "4",
-            "--vae-parallel-mode",
-            "tile",
-            "--vae-use-tiling",
-            "--stage-init-timeout",
-            str(ENGINE_INIT_TIMEOUT_SECONDS),
-            "--init-timeout",
-            str(ENGINE_INIT_TIMEOUT_SECONDS),
-        ]
-    )
-    return args
 
 
 def _probe_audio(path: Path) -> dict[str, str | int]:
