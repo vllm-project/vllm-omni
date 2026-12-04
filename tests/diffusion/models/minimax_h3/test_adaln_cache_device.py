@@ -35,6 +35,7 @@ def _projection_worker(rank, world_size, rendezvous, offload_weights, compiled, 
     current_omni_platform.set_device(device)
     config = VllmConfig(device_config=DeviceConfig(device=device_type))
     with set_current_vllm_config(config):
+        current_omni_platform.init_diffusion_worker_vllm_config(config)
         init_distributed_environment(
             world_size=world_size,
             rank=rank,
