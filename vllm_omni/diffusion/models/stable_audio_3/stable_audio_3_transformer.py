@@ -1403,7 +1403,6 @@ class ContinuousTransformer(nn.Module):
         if self.rotary_pos_emb is not None:
             rotary_pos_emb = self.rotary_pos_emb.forward_from_seq_len(x.shape[1])
             if not torch.is_grad_enabled() and rotary_pos_emb[0].ndim == 2:
-                # All self-attention layers use the same positions for this forward.
                 freqs = rotary_pos_emb[0].float()
                 self_attn_rope = (freqs.cos(), freqs.sin())
         else:

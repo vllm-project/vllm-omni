@@ -79,8 +79,12 @@ def test_self_attention_rope_is_shared_only_within_one_forward(differential):
     from vllm_omni.diffusion.models.stable_audio_3.stable_audio_3_transformer import ContinuousTransformer
 
     model = ContinuousTransformer(
-        dim=64, depth=2, dim_heads=64, num_memory_tokens=1,
-        zero_init_branch_outputs=False, attn_kwargs={"differential": differential},
+        dim=64,
+        depth=2,
+        dim_heads=64,
+        num_memory_tokens=1,
+        zero_init_branch_outputs=False,
+        attn_kwargs={"differential": differential},
     )
     x = torch.randn(2, 7, 64, requires_grad=True)
     tables = []
