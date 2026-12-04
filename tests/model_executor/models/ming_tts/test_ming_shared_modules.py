@@ -278,15 +278,23 @@ def test_dense_reference_prompt_matches_checkpoint(patch_size, instruction_end, 
     assert prompt["prompt_token_ids"][-(3 + reference_patches) :] == [1, 2, 1] + [100] * reference_patches
 
 
-def test_pad_prompt_waveform_prepends_zeros_for_dense():
-    waveform = pad_prompt_waveform(torch.ones(3527), patch_size=1, pad_side="left")
-    assert waveform.shape == (1, 3528)
+@pytest.mark.parametrize(
+    ("patch_size", "expected_len"),
+    [(1, 3528), (4, 14112)],
+)
+def test_pad_prompt_waveform_prepends_zeros_for_dense(patch_size, expected_len):
+    waveform = pad_prompt_waveform(torch.ones(3527), patch_size=patch_size, pad_side="left")
+    assert waveform.shape == (1, expected_len)
     assert waveform[0, [0, -1]].tolist() == [0.0, 1.0]
 
 
-def test_pad_prompt_waveform_keeps_right_padding_by_default():
-    waveform = pad_prompt_waveform(torch.ones(3527), patch_size=1)
-    assert waveform.shape == (1, 3528)
+@pytest.mark.parametrize(
+    ("patch_size", "expected_len"),
+    [(1, 3528), (4, 14112)],
+)
+def test_pad_prompt_waveform_keeps_right_padding_by_default(patch_size, expected_len):
+    waveform = pad_prompt_waveform(torch.ones(3527), patch_size=patch_size)
+    assert waveform.shape == (1, expected_len)
     assert waveform[0, [0, -1]].tolist() == [1.0, 0.0]
 
 
