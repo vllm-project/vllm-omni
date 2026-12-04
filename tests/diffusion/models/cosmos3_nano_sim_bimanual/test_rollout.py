@@ -133,6 +133,7 @@ def fake_pipeline(*, prefix: bool = True) -> tuple[Any, Any]:
     from test_action_schema import manifest
 
     pipe = pipeline_methods()()
+    pipe._ar_diffusion_kv_state = None
     pipe.manifest = manifest()
     pipe._states = {}
     pipe._distilled_num_steps = 4

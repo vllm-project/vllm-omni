@@ -28,6 +28,7 @@ from vllm_omni.diffusion.models.cosmos3_nano_sim_bimanual.utils import (
     split_interleaved_action_vision_tokens,
     zero_null_action_values,
 )
+from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import ARDiffusionPagedLayerInputs, paged_write_attn
 from vllm_omni.platforms import current_omni_platform
 
 
@@ -68,6 +69,7 @@ class Cosmos3NanoSimBimanualJointAttention(Cosmos3CrossAttention):
         real_text_kv_len: int,
         freqs_cos: torch.Tensor,
         freqs_sin: torch.Tensor,
+        paged_context: ARDiffusionPagedLayerInputs | None = None,
         dense_history: tuple[torch.Tensor, torch.Tensor] | None = None,
         dense_joint_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         dense_history_tokens: int = 0,
@@ -106,7 +108,17 @@ class Cosmos3NanoSimBimanualJointAttention(Cosmos3CrossAttention):
             null_frame_indexes=null_action_frame_indexes,
         )
 
-        if dense_joint_kv is not None:
+        if paged_context is not None:
+            output = paged_write_attn(
+                paged_context,
+                q[0],
+                k[0],
+                v[0],
+                text_k[0, :real_text_kv_len],
+                text_v[0, :real_text_kv_len],
+                self.head_dim**-0.5,
+            ).unsqueeze(0)
+        elif dense_joint_kv is not None:
             # Full-history storage is already text + committed history. Only
             # current K/V changes; keep the exact dense attention layout/policy.
             joint_k, joint_v = dense_joint_kv
@@ -325,6 +337,7 @@ class Cosmos3NanoSimBimanualTransformer(Cosmos3VFMTransformer):
         fps: float,
         action_latents: torch.Tensor | None,
         action_domain_ids: torch.Tensor,
+        paged_kv: list[ARDiffusionPagedLayerInputs] | None = None,
         dense_history: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
         dense_attention: CosmosSimDenseAttentionCache | None = None,
         condition_vision: bool = False,
@@ -354,6 +367,11 @@ class Cosmos3NanoSimBimanualTransformer(Cosmos3VFMTransformer):
             raise ValueError(
                 f"Cosmos3-Nano-Sim-Bimanual expected {self.num_hidden_layers} text KV layers, got {len(text_kv)}"
             )
+        if paged_kv is not None:
+            if len(paged_kv) != self.num_hidden_layers or dense_attention is not None or dense_history is not None:
+                raise ValueError("Paged Cosmos requires one context per layer and no dense cache")
+            if frame_causal:
+                raise ValueError("Paged Cosmos clean commits must run framewise")
         if dense_attention is not None and dense_history is not None:
             raise ValueError("Dense joint storage cannot be combined with separate dense history")
         dense_joint_kv = None if dense_attention is None else dense_attention.kv
@@ -425,7 +443,7 @@ class Cosmos3NanoSimBimanualTransformer(Cosmos3VFMTransformer):
         if dense_attention is not None and self._inductor_cudagraphs:
             freqs_cos, freqs_sin = dense_attention.stage_rope(freqs_cos, freqs_sin, geometry.patch_grid)
 
-        collect_current_kv = dense_joint_kv is None
+        collect_current_kv = paged_kv is None and dense_joint_kv is None
         current_kv: list[tuple[torch.Tensor, torch.Tensor]] = []
         with self._offload_context("generator"):
             for layer_idx, layer in enumerate(self.gen_layers):
@@ -437,6 +455,7 @@ class Cosmos3NanoSimBimanualTransformer(Cosmos3VFMTransformer):
                     real_text_kv_len=real_text_kv_len,
                     freqs_cos=freqs_cos,
                     freqs_sin=freqs_sin,
+                    paged_context=None if paged_kv is None else paged_kv[layer_idx],
                     dense_history=None if dense_history is None else dense_history[layer_idx],
                     dense_joint_kv=None if dense_joint_kv is None else dense_joint_kv[layer_idx],
                     dense_history_tokens=dense_history_tokens,
