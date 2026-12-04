@@ -38,6 +38,8 @@ def comparison_runner(tmp_path: Path):
     template = tmp_path / "template.json"
     pipeline = yaml.safe_load((ROOT / ".buildkite/cuda/test-sglang-omni.yml").read_text())
     for step in pipeline["steps"]:
+        # The agent's JSON dry run expands YAML command lists to one string.
+        step["command"] = "\n".join(step.pop("commands"))
         for plugin in step.get("plugins", []):
             if "kubernetes" in plugin:
                 plugin["github.com/buildkite-plugins/kubernetes-buildkite-plugin"] = plugin.pop("kubernetes")
@@ -120,7 +122,9 @@ def test_targeted_refresh_builds_image_only_for_explicit_valid_selection(
         (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
         assert job["key"] == "image-build-sglang-omni"
         assert job["agents"] == {"queue": "medium_cpu_queue_premerge"}
-        assert job["commands"][-1].endswith(f"build_weekly_comparison.py --only-models {models}")
+        assert "commands" not in job
+        assert job["command"].splitlines()[-1].endswith(f"build_weekly_comparison.py --only-models {models}")
+        assert "docker build --progress=plain" not in job["command"]
 
 
 def test_targeted_refresh_uploads_only_wan_with_built_image(comparison_runner, tmp_path):
@@ -184,6 +188,7 @@ def test_shared_candidate_freezes_config_in_benchmark_job(comparison_runner, tmp
     assert calls == ["buildkite-agent pipeline upload"]
     (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
     assert job["key"] == f"candidate-sglang-{case}" and "unqualified candidate" in job["label"]
+    assert "commands" not in job
     assert job["agents"]["queue"] == "mithril-h100-pool"
     container = next(iter(job["plugins"][0].values()))["podSpec"]["containers"][0]
     assert container["resources"]["limits"]["nvidia.com/gpu"] == 2
@@ -263,7 +268,7 @@ def test_schedule_first_uploads_only_cpu_image_builder(comparison_runner, tmp_pa
     (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
     assert job["key"] == "image-build-sglang-omni"
     assert job["agents"] == {"queue": "medium_cpu_queue_premerge"}
-    assert job["commands"][-1] == "python3 .buildkite/cuda/scripts/build_weekly_comparison.py"
+    assert job["command"].splitlines()[-1] == "python3 .buildkite/cuda/scripts/build_weekly_comparison.py"
 
 
 @pytest.mark.parametrize("toml_available", [False, True])
@@ -271,7 +276,7 @@ def test_weekly_cpu_installs_tomli_only_when_no_toml_parser_exists(comparison_ru
     result, _ = comparison_runner({})
     assert result.returncode == 0, result.stderr
     (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
-    bootstrap = job["commands"][-2]
+    bootstrap = job["command"].splitlines()[-2]
     bindir = tmp_path / "bootstrap-bin"
     bindir.mkdir()
     stub = bindir / "python3"

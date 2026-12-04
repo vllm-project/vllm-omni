@@ -270,17 +270,20 @@ def shared_candidate_job(benchmark: dict, case: str) -> dict:
         label=f":speaker: SGLang-Omni · {case} · {cards} H100 · unqualified candidate",
         env={"COMPARISON_CONFIG": config},
         artifact_paths=[result, f"{snapshot}/*.json", f"{snapshot}/*.yaml"],
-        commands=[
-            f"python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter {adapter} --output-dir {snapshot}",
-            f"jq -e --arg name {shlex.quote(test_name)} --argjson hardware {shlex.quote(json.dumps(hardware))} "
-            "'length == 1 and (.[0] | .test_name == $$name and "
-            "[.mark[] | objects | .hardware_marks // empty] == [$$hardware])' "
-            '"$${COMPARISON_CONFIG}"',
-            *benchmark["commands"],
-            'jq -se --arg config "$${COMPARISON_CONFIG}" '
-            "'length == 1 and (.[0] | .completed > 0 and .completed == .num_prompts and .failed == 0 "
-            f"and .experiment_metadata.test_config.path == $$config)' {result}",
-        ],
+        command="\n".join(
+            [
+                "python3 -m tests.dfx.perf.scripts.resolve_comparison_config "
+                f"--adapter {adapter} --output-dir {snapshot}",
+                f"jq -e --arg name {shlex.quote(test_name)} --argjson hardware {shlex.quote(json.dumps(hardware))} "
+                "'length == 1 and (.[0] | .test_name == $$name and "
+                "[.mark[] | objects | .hardware_marks // empty] == [$$hardware])' "
+                '"$${COMPARISON_CONFIG}"',
+                benchmark["command"],
+                'jq -se --arg config "$${COMPARISON_CONFIG}" '
+                "'length == 1 and (.[0] | .completed > 0 and .completed == .num_prompts and .failed == 0 "
+                f"and .experiment_metadata.test_config.path == $$config)' {result}",
+            ]
+        ),
     )
     return job
 
@@ -303,13 +306,7 @@ def weekly_job(job: dict, environment: dict) -> None:
         COMPARISON_SGLANG_REVISION=environment["installed_packages"]["sglang"]["sglang"],
         COMPARISON_ENVIRONMENT_LOCK="tests/dfx/perf/results/comparison-environment.json",
     )
-    # Some helpers inherit the YAML command list; Buildkite accepts one command
-    # representation, so normalize it before prepending the artifact download.
-    commands = job.pop("command", None)
-    inherited = job.pop("commands", [])
-    if commands is None:
-        commands = "\n".join(inherited)
-    commands = commands.replace(
+    commands = job["command"].replace(
         '.experiment_metadata.server_revision == "0.5.22"',
         ".experiment_metadata.server_revision == " + json.dumps(environment["installed_packages"]["sglang"]["sglang"]),
     )
@@ -354,7 +351,7 @@ def smoke_pipeline(
     benchmark = weekly_steps["nightly-sglang-omni-qwen3-omni"]
     candidates = [shared_candidate_job(benchmark, model) for model in only_models or [] if model in CANDIDATE_ADAPTERS]
     if weekly and environment is None:
-        image["commands"] = [
+        commands = [
             'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"',
             "aws ecr-public get-login-password --region us-east-1 | "
             "docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7",
@@ -364,7 +361,8 @@ def smoke_pipeline(
             "python3 .buildkite/cuda/scripts/build_weekly_comparison.py",
         ]
         if only_models is not None:
-            image["commands"][-1] += " --only-models " + shlex.quote(",".join(only_models))
+            commands[-1] += " --only-models " + shlex.quote(",".join(only_models))
+        image["command"] = "\n".join(commands)
         pipeline["steps"] = [image]
         return pipeline
     if environment is not None and not weekly:
