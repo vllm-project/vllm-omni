@@ -14,8 +14,10 @@ stages:
   - stage_id: 0
     devices: "0"
     tensor_parallel_size: 1
-    # Haru selects experts with router bias; humming W4A16 is non-monolithic and fast on Blackwell.
-    moe_backend: humming
+    # Haru selects experts with router bias; cutlass is a built-in non-monolithic NVFP4 backend.
+    # If the optional `humming` wheel is installed, switching to `moe_backend: humming` gives
+    # higher throughput and lower latency on Blackwell SM120.
+    moe_backend: cutlass
     mamba_ssm_cache_dtype: bfloat16
     max_num_seqs: 96
     max_model_len: 4096

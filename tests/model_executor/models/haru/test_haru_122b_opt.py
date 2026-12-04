@@ -512,20 +512,34 @@ def test_triton_codec_pool_matches_codec_stream_and_isolates_slots() -> None:
     assert empty_enc.shape == (0, 1, cfg.latent_dim)
     assert empty_dec.shape == (0, cfg.frame_samples)
 
-    # Compare 3 active slots inside padded bucket=4 against reference PyTorch CodecStream.
-    ref_streams = [CodecStream(codec, batch=1) for _ in range(3)]
-    slots = torch.tensor([0, 2, 3], device="cuda", dtype=torch.long)
+    # Compare 3 active slots inside padded bucket=4 against reference PyTorch CodecStream,
+    # including staggered history lengths and swapping batch slot positions between steps.
+    ref_streams = {s: CodecStream(codec, batch=1) for s in (0, 2, 3)}
+    # Advance slot 0 by 2 extra frames alone so slots carry different streaming histories.
+    for pre in range(2):
+        torch.manual_seed(50 + pre)
+        solo_audio = torch.randn((1, cfg.frame_samples), device="cuda", dtype=torch.bfloat16) * 0.2
+        solo_slot = torch.tensor([0], device="cuda", dtype=torch.long)
+        m_solo = pool.encode_batch(solo_audio, solo_slot)
+        m_ref = ref_streams[0].encode(solo_audio)
+        assert _snr_db(m_ref, m_solo) > 30.0
+        w_solo = pool.decode_batch(m_solo, solo_slot)
+        w_ref = ref_streams[0].decode(m_ref)
+        assert _snr_db(w_ref, w_solo) > 30.0
+
+    slot_orders = ([0, 2, 3], [3, 0, 2], [2, 3, 0], [0, 3, 2], [3, 2, 0], [2, 0, 3])
     prev_out: torch.Tensor | None = None
     prev_out_copy: torch.Tensor | None = None
-    for step in range(6):
+    for step, order in enumerate(slot_orders):
+        slots = torch.tensor(order, device="cuda", dtype=torch.long)
         torch.manual_seed(100 + step)
         audio = torch.randn((3, cfg.frame_samples), device="cuda", dtype=torch.bfloat16) * 0.2
         means_pool = pool.encode_batch(audio, slots)
-        means_ref = torch.cat([ref_streams[i].encode(audio[i : i + 1]) for i in range(3)], dim=0)
+        means_ref = torch.cat([ref_streams[s].encode(audio[i : i + 1]) for i, s in enumerate(order)], dim=0)
         assert _snr_db(means_ref, means_pool) > 30.0
 
         wav_pool = pool.decode_batch(means_pool, slots)
-        wav_ref = torch.cat([ref_streams[i].decode(means_ref[i : i + 1]) for i in range(3)], dim=0)
+        wav_ref = torch.cat([ref_streams[s].decode(means_ref[i : i + 1]) for i, s in enumerate(order)], dim=0)
         assert _snr_db(wav_ref, wav_pool) > 30.0
 
         # Verify previous replay's output tensor was cloned and not overwritten by the new replay.
@@ -606,6 +620,31 @@ def test_haru_runtime_gpu_fast_path_ring_wraparound_and_slot_reuse(monkeypatch) 
         _, _, discarded = rt.finish_step_gpu(["s1"], tok, num_s)
         assert discarded is not None
         assert bool(discarded.item()) is (step == 35)
+
+    # Heterogeneous batch: row 0 is an unfinished chunked prefill (samples=False, num_sampled=0),
+    # row 1 is a live decode frame (samples=True, num_sampled=1). Must not flag has_discarded.
+    mixed_embeds = torch.empty((2, spec.hidden_size), device="cuda", dtype=torch.bfloat16)
+    rt.preprocess_batch_rows(
+        req_ids=["s_chunk", "s1"],
+        starts=[0, 1],
+        spans=[1, 1],
+        computed_list=[0, plen + 36],
+        prompt_lens=[plen, plen + 37],
+        infos=[_make_duplex_info(spec.frame_samples, first=True), _make_duplex_info(spec.frame_samples)],
+        input_ids=torch.zeros((2,), device="cuda", dtype=torch.long),
+        embeds=mixed_embeds,
+    )
+    mixed_hidden = torch.randn((2, spec.hidden_size), device="cuda", dtype=torch.bfloat16)
+    rt.adjust_logits(mixed_hidden, torch.randn((2, 32), device="cuda", dtype=torch.float32))
+    mixed_audio, mixed_active, mixed_discarded = rt.finish_step_gpu(
+        ["s_chunk", "s1"],
+        torch.tensor([[0], [13]], device="cuda", dtype=torch.int64),
+        torch.tensor([0, 1], device="cuda"),
+    )
+    assert mixed_audio is not None and mixed_audio.shape == (1, spec.frame_samples)
+    assert mixed_active == [1]
+    assert mixed_discarded is not None and not bool(mixed_discarded.item())
+    rt.release({"s_chunk"})
 
     # Release slot and verify _last_tokens / _last_latents are zeroed (no cross-session leakage).
     slot_id = rt._conversations["s1"].slot_id
