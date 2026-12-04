@@ -54,6 +54,7 @@ class AudioProjector(nn.Module):
 class HaruForConditionalGeneration(Qwen3_5ForCausalLM):
     has_preprocess = True
     have_multimodal_outputs = True
+    mrv2_forward_returns_tensor = True
     omni_pooler_payload_include_hidden = False
     # A conversation's prompt grows by one frame per step: keep its batch row.
     resume_streaming_rows_in_place = True
@@ -74,7 +75,8 @@ class HaruForConditionalGeneration(Qwen3_5ForCausalLM):
         self.register_buffer("latent_bias", torch.zeros(()))
         # PAD and EOP rows of the output embedding in float32; a TP-sharded lm_head holds only a vocab slice.
         self.register_buffer("stream_weight", torch.zeros(2, spec.hidden_size, dtype=torch.float32), persistent=False)
-        self.runtime = HaruRuntime(self, model_path=str(vllm_config.model_config.model))
+        max_num_seqs = int(getattr(vllm_config.scheduler_config, "max_num_seqs", 16) or 16)
+        self.runtime = HaruRuntime(self, model_path=str(vllm_config.model_config.model), max_slots=max_num_seqs)
 
     # ------------------------------------------------------------ latents
 

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pybase64 as base64
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -19,21 +20,44 @@ def encode_audio(
 ) -> str | None:
     """Encode a model audio tensor/array into base64 in ``response_format``.
 
-    Moved from the serving runtime bridge; uses the shared ``AudioMixin``
-    encoder directly instead of going through the chat service.
+    Fast-paths ``pcm`` / ``pcm16`` at normal speed directly via ``pybase64`` without
+    instantiating ``AudioMixin`` / ``CreateAudio`` per 133 ms duplex frame.
     """
     if audio_data is None:
         return None
     try:
         import torch
 
+        eff_speed = float(speed) if isinstance(speed, int | float) and speed > 0 else 1.0
+        fmt_lower = response_format.lower() if isinstance(response_format, str) else ""
+
+        # Zero-overhead fast path for realtime PCM16 streaming (covers both int16 and float32).
+        if fmt_lower in ("pcm", "pcm16") and eff_speed == 1.0:
+            if isinstance(audio_data, torch.Tensor):
+                arr = audio_data.detach().cpu().numpy()
+            else:
+                arr = np.asarray(audio_data)
+            if arr.ndim > 1:
+                arr = arr.reshape(-1)
+            if arr.dtype == np.int16:
+                pcm_bytes = np.ascontiguousarray(arr, dtype="<i2").tobytes()
+            else:
+                pcm_bytes = np.round(np.clip(arr.astype(np.float32, copy=False), -1.0, 1.0) * 32767.0).astype(
+                    "<i2"
+                ).tobytes()
+            return base64.b64encode(pcm_bytes).decode("ascii")
+
         from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin
         from vllm_omni.entrypoints.openai.protocol.audio import CreateAudio
 
         if isinstance(audio_data, torch.Tensor):
-            audio_tensor = audio_data.detach().cpu().float().numpy()
+            if audio_data.dtype == torch.int16:
+                audio_tensor = audio_data.detach().cpu().numpy().astype(np.float32) / 32768.0
+            else:
+                audio_tensor = audio_data.detach().cpu().float().numpy()
         else:
-            audio_tensor = np.asarray(audio_data, dtype=np.float32)
+            arr = np.asarray(audio_data)
+            audio_tensor = arr.astype(np.float32) / 32768.0 if arr.dtype == np.int16 else arr.astype(np.float32)
         if audio_tensor.ndim > 1:
             audio_tensor = audio_tensor.reshape(-1)
         audio_response = AudioMixin().create_audio(
@@ -41,7 +65,7 @@ def encode_audio(
                 audio_tensor=audio_tensor,
                 sample_rate=sample_rate_hz,
                 response_format=response_format,
-                speed=float(speed) if isinstance(speed, int | float) and speed > 0 else 1.0,
+                speed=eff_speed,
                 stream_format="audio",
                 base64_encode=True,
             )

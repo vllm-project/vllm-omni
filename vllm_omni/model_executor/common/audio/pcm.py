@@ -18,18 +18,21 @@ PCM_F32LE_BYTES_PER_SAMPLE = 4
 
 
 def decode_pcm_f32le_base64(encoded: object, *, model: str = "audio", check_finite: bool = True) -> bytes:
-    """Decode base64 ``pcm_f32le`` into raw bytes, refusing partial or non-finite samples.
+    """Decode base64 (or pre-decoded raw bytes) ``pcm_f32le`` into raw bytes, refusing partial or non-finite samples.
 
     ``model`` names the caller in error messages so a client sees which model
     rejected its audio. ``check_finite=False`` leaves the finiteness check to a
     caller that checks many chunks at once (:func:`check_pcm_f32le_finite`).
     """
-    if not isinstance(encoded, str):
+    if isinstance(encoded, (bytes, bytearray, memoryview)):
+        raw = bytes(encoded)
+    elif isinstance(encoded, str):
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(f"{model} audio is not valid base64") from exc
+    else:
         raise ValueError(f"{model} audio must be base64 pcm_f32le")
-    try:
-        raw = base64.b64decode(encoded, validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise ValueError(f"{model} audio is not valid base64") from exc
     if len(raw) % PCM_F32LE_BYTES_PER_SAMPLE:
         raise ValueError(f"{model} pcm_f32le byte length must be divisible by four")
     if check_finite:

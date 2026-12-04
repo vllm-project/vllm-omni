@@ -492,14 +492,13 @@ _WINDOW_STAGES: dict[tuple, int] = {}
 
 def launch_deepest(key: tuple, launch: Callable[[int], None]) -> int:
     """Launch with the deepest pipeline in ``WINDOW_STAGES`` that fits the device's shared memory."""
-    if key in _WINDOW_STAGES:
-        launch(_WINDOW_STAGES[key])
-        return _WINDOW_STAGES[key]
-    for stages in WINDOW_STAGES:
+    cached = _WINDOW_STAGES.get(key)
+    candidates = (cached, *(s for s in WINDOW_STAGES if s < cached)) if cached is not None else WINDOW_STAGES
+    for stages in candidates:
         try:
             launch(stages)
         except OutOfResources:
-            if stages == WINDOW_STAGES[-1]:
+            if stages == candidates[-1]:
                 raise
             continue
         _WINDOW_STAGES[key] = stages

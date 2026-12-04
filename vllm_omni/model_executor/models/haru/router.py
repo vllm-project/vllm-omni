@@ -44,6 +44,7 @@ if _HAS_TRITON:
         E: tl.constexpr,
         K: tl.constexpr,
         BLOCK_E: tl.constexpr,
+        BLOCK_K: tl.constexpr,
     ):
         """Select top-K experts by ``logits + bias`` and write ``softmax(logits[topk])``."""
         m = tl.program_id(0)
@@ -56,20 +57,21 @@ if _HAS_TRITON:
         scores = tl.where(mask, logits + bias, -float("inf"))
 
         neg_inf = -float("inf")
+        k_offs = tl.arange(0, BLOCK_K)
+        k_mask = k_offs < K
+        sel_logits = tl.full([BLOCK_K], neg_inf, dtype=tl.float32)
         max_val = neg_inf
         for k_idx in tl.static_range(K):
             _, best_id = tl.max(scores, axis=0, return_indices=True)
             best_logit = tl.sum(tl.where(offs == best_id, logits, 0.0), axis=0)
             tl.store(ids_ptr + m * stride_im + k_idx, best_id.to(tl.int32))
-            tl.store(weights_ptr + m * stride_wm + k_idx, best_logit)
+            sel_logits = tl.where(k_offs == k_idx, best_logit, sel_logits)
             max_val = tl.maximum(max_val, best_logit)
             scores = tl.where(offs == best_id, neg_inf, scores)
 
-        k_offs = tl.arange(0, K)
-        sel_logits = tl.load(weights_ptr + m * stride_wm + k_offs)
-        exps = tl.exp(sel_logits - max_val)
+        exps = tl.where(k_mask, tl.exp(sel_logits - max_val), 0.0)
         w = exps / tl.sum(exps, axis=0)
-        tl.store(weights_ptr + m * stride_wm + k_offs, w)
+        tl.store(weights_ptr + m * stride_wm + k_offs, w, mask=k_mask)
 
 
 def fused_biased_logits_topk_softmax(
@@ -80,7 +82,13 @@ def fused_biased_logits_topk_softmax(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select top-k experts using ``gating_output + expert_bias`` and softmax unbiased logits."""
     out_id_dtype = torch.int32 if indices_type is None else indices_type
-    if _HAS_TRITON and gating_output.is_cuda and gating_output.shape[-1] <= 1024 and top_k <= 32:
+    if (
+        _HAS_TRITON
+        and gating_output.is_cuda
+        and gating_output.stride(-1) == 1
+        and gating_output.shape[-1] <= 1024
+        and top_k <= 32
+    ):
         M, E = gating_output.shape
         if M == 0:
             return (
@@ -90,6 +98,7 @@ def fused_biased_logits_topk_softmax(
         weights = torch.empty((M, top_k), device=gating_output.device, dtype=torch.float32)
         ids = torch.empty((M, top_k), device=gating_output.device, dtype=torch.int32)
         block_e = triton.next_power_of_2(E)
+        block_k = triton.next_power_of_2(top_k)
         num_warps = 2 if block_e <= 256 else 4
         _biased_logits_topk_softmax_kernel[(M,)](
             gating_output,
@@ -103,6 +112,7 @@ def fused_biased_logits_topk_softmax(
             E=E,
             K=top_k,
             BLOCK_E=block_e,
+            BLOCK_K=block_k,
             num_warps=num_warps,
         )
         if out_id_dtype != torch.int32:
@@ -170,8 +180,11 @@ def add_expert_bias(layers: nn.ModuleList, top_k: int) -> None:
         count = int(gate.weight.shape[0])
         mlp.register_buffer("expert_bias", torch.zeros(count, dtype=torch.float32, device=gate.weight.device))
         # Request exact float32 router logits directly from GateLinear (avoids redundant FP32 GEMM).
-        if hasattr(gate, "out_dtype"):
-            gate.out_dtype = torch.float32
+        if not hasattr(gate, "out_dtype"):
+            raise RuntimeError(
+                f"MoE gate {type(gate).__name__} does not expose out_dtype; cannot guarantee float32 router logits"
+            )
+        gate.out_dtype = torch.float32
         experts.router = BiasedLogitsTopKRouter(
             top_k=top_k,
             global_num_experts=count,

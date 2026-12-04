@@ -69,7 +69,11 @@ _EXTRA_BODY = {
 
 def _frame_buffer() -> FixedFramePcmAppendBuffer:
     return FixedFramePcmAppendBuffer(
-        sample_rate_hz=SAMPLE_RATE, frame_samples=FRAME_SAMPLES, chunk_period_ms=CHUNK_PERIOD_MS, model="Haru"
+        sample_rate_hz=SAMPLE_RATE,
+        frame_samples=FRAME_SAMPLES,
+        chunk_period_ms=CHUNK_PERIOD_MS,
+        model="Haru",
+        raw_bytes=True,
     )
 
 
@@ -206,14 +210,18 @@ class HaruDuplexPlugin(DuplexModelPlugin):
         final: bool,
         sampling_params: object,
     ) -> DuplexAppendPlan:
-        decode_pcm_f32le_payload(payload, sample_rate_hz=SAMPLE_RATE, exact_samples=FRAME_SAMPLES, model="Haru")
+        raw = decode_pcm_f32le_payload(payload, sample_rate_hz=SAMPLE_RATE, exact_samples=FRAME_SAMPLES, model="Haru")
         first = seq <= 1
+        # Carry raw PCM bytes directly to the worker (avoids redundant base64 decode on GPU worker thread).
+        wire_payload = dict(payload)  # type: ignore[call-overload]
+        wire_payload.pop("data", None)
+        wire_payload["audio"] = b"" if first else raw
         duplex: dict[str, object] = {
             "data_plane": True,
             "session_id": fence.session_id,
             "epoch": fence.epoch,
             "seq": seq,
-            "payload": dict(payload),  # type: ignore[call-overload]
+            "payload": wire_payload,
         }
         if first:
             duplex["runtime_config"] = {"haru": runtime_config.get("haru")}
