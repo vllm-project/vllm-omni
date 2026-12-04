@@ -7,7 +7,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -391,6 +391,43 @@ class _VideoVAEPartProxy(nn.Module):
         return self._vae
 
 
+_PINNED_HOST_OOM_TOKENS = (
+    "mallochost",
+    "207001",
+    "el0004",
+    "out of memory",
+    "failed to allocate memory",
+)
+
+
+def _is_pinned_host_oom(exc: BaseException) -> bool:
+    if isinstance(exc, MemoryError):
+        return True
+    message = str(exc).lower()
+    return any(token in message for token in _PINNED_HOST_OOM_TOKENS)
+
+
+def _create_vae_stager(
+    module: nn.Module | Iterable[nn.Module],
+    device: torch.device,
+    *,
+    pin_memory: bool,
+    label: str,
+) -> PinnedModuleStager:
+    try:
+        return PinnedModuleStager(module, device, pin_memory=pin_memory)
+    except (RuntimeError, MemoryError) as exc:
+        if not pin_memory or not _is_pinned_host_oom(exc):
+            raise
+        logger.warning(
+            "Pinned host staging unavailable for MiniMax H3 %s on %s (%s); falling back to pageable host staging.",
+            label,
+            device,
+            exc,
+        )
+        return PinnedModuleStager(module, device, pin_memory=False)
+
+
 class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
     """Adapter around the checkpoint's native parallel-tiled video VAE."""
 
@@ -574,23 +611,27 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         the checkpoint's structure is not discoverable, fall back to
         whole-module staging (the previous single-stager behavior).
         """
+        requested_pin_memory = getattr(self, "_pin_memory", True)
         part_names = ("encoder", "quant_conv", "post_quant_conv", "decoder")
         if all(isinstance(getattr(self.model, name, None), nn.Module) for name in part_names):
-            self._encoder_stager = PinnedModuleStager(
+            self._encoder_stager = _create_vae_stager(
                 [self.model.encoder, self.model.quant_conv],
                 device,
-                pin_memory=getattr(self, "_pin_memory", True),
+                pin_memory=requested_pin_memory,
+                label="video VAE encoder",
             )
-            self._decoder_stager = PinnedModuleStager(
+            self._decoder_stager = _create_vae_stager(
                 [self.model.post_quant_conv, self.model.decoder],
                 device,
-                pin_memory=getattr(self, "_pin_memory", True),
+                pin_memory=requested_pin_memory,
+                label="video VAE decoder",
             )
             return
-        self._stager = PinnedModuleStager(
+        self._stager = _create_vae_stager(
             self.remote,
             device,
-            pin_memory=getattr(self, "_pin_memory", True),
+            pin_memory=requested_pin_memory,
+            label="video VAE",
         )
 
     def _part_stager(self, part: str) -> PinnedModuleStager | None:
@@ -1516,10 +1557,11 @@ class MiniMaxH3AudioVAE(nn.Module):
             install_native_mx_vae(self.remote.model, offline_checkpoint, device)
         self._stager = None
         if initial_device.type == "cpu" and device.type not in ("cpu", "meta"):
-            self._stager = PinnedModuleStager(
+            self._stager = _create_vae_stager(
                 self.remote,
                 device,
                 pin_memory=pin_memory,
+                label="audio VAE",
             )
         self.model = self.remote.model
         self.sample_rate = int(self.config_dict["sample_rate"])
