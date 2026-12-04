@@ -14,10 +14,10 @@ pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 @hardware_test(res={"rocm": "MI350"}, num_cards=1)
 @torch.inference_mode()
 def test_grouped_fmha_on_strided_receive():
-    if torch.version.hip is None or not torch.cuda.is_available():
+    if torch.version.hip is None or not torch.accelerator.is_available():
         pytest.skip("ROCm is required")
     device = torch.device("cuda", torch.accelerator.current_device_index())
-    if torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx950":
+    if torch.get_device_module(device).get_device_properties(device).gcnArchName.split(":")[0] != "gfx950":
         pytest.skip("requires gfx950")
     if native._code_object() is None:
         pytest.skip("installed AITER has no qualified gfx950 grouped kernel")

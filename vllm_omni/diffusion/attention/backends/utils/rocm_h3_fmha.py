@@ -16,19 +16,15 @@ import torch
 from .rocm_h3_bounds import GROUPED_CUTS
 
 SHAPE = (1, 37760, 14, 128)
-# https://github.com/ROCm/aiter/blob/50bfa78d/hsa/gfx950/fmha_v3_fwd/fwd_hd128_bf16_group.co
 _STOCK_SHA = "c64e27c2a14a22eac8d841dc16ea67d29a7bedfd674e4cfc81a67c5c892294c1"
 _SCHEDULED_SHA = "c04afb7b5e38f0933fad59b797df3d3ea6cdbb85663938442e974b390b011880"
 _STRIDES = ((1792, 128, 1), (5376, 128, 1), (5376, 384, 1))
-_PLANS = {}
+_Plan = tuple[ctypes.CDLL, ctypes.c_void_p, ctypes.c_void_p]
+_PLANS: dict[tuple[int, int | None], _Plan | None] = {}
 _LOAD_LOCK = Lock()
 
 
 def _with_tile_first_grid(original: bytes) -> bytes | None:
-    # The released grouped kernel uses s2/s3/s4 as (head, sequence, tile).
-    # There are three self moves in the prologue before the first use of those
-    # IDs. Swap X and Z there, and launch (tile, sequence, head). The file
-    # digest also identifies the symbol, ISA, free temporary s40 and kernarg ABI.
     if hashlib.sha256(original).hexdigest() != _STOCK_SHA:
         return None
 
@@ -43,8 +39,6 @@ def _with_tile_first_grid(original: bytes) -> bytes | None:
 
 @lru_cache(maxsize=1)
 def _code_object() -> bytes | None:
-    # Wheels put the public code objects in aiter_meta. Source installs may
-    # expose a different catalog; allow the regular AITER dispatcher there.
     try:
         image = resources.files("aiter_meta").joinpath("hsa/gfx950/fmha_v3_fwd/fwd_hd128_bf16_group.co")
         return _with_tile_first_grid(image.read_bytes())
@@ -53,7 +47,6 @@ def _code_object() -> bytes | None:
 
 
 class _Slot(ctypes.Union):
-    # AITER fmha_fwd_v3_args in csrc/include/mha_fwd.h pads each argument to 16 bytes.
     _fields_ = [
         ("pointer", ctypes.c_void_p),
         ("u32", ctypes.c_uint32),
@@ -88,12 +81,12 @@ def _layout_args(row_stride: int, head_stride: int) -> _Args:
     args.tile_stride.u32 = 256 * row_stride * 2
     args.o_seq_stride.u32, args.o_head_stride.u32 = 1792 * 2, 128 * 2
     args.gqa.u32 = 1
-    args.options.u32 = 5  # grouped, no mask, no dropout
+    args.options.u32 = 5
     return args
 
 
 @lru_cache(maxsize=1)
-def _hip():
+def _hip() -> ctypes.CDLL | None:
     ptr = ctypes.c_void_p
     u = ctypes.c_uint
     try:
@@ -107,7 +100,7 @@ def _hip():
     return lib
 
 
-def _load():
+def _load() -> _Plan | None:
     image = _code_object()
     lib = _hip()
     if image is None or lib is None:
@@ -119,18 +112,26 @@ def _load():
     if lib.hipModuleGetFunction(ctypes.byref(fn), mod, b"_ZN5aiter25fmha_fwd_hd128_bf16_groupE"):
         lib.hipModuleUnload(mod)
         return None
-    # Keep one module per device/context for the lifetime of graph replays.
     return lib, mod, fn
 
 
-def try_grouped_fmha(q, k, v, cu_q, cu_k, *, max_seqlen):
+def try_grouped_fmha(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_q: torch.Tensor,
+    cu_k: torch.Tensor,
+    *,
+    max_seqlen: int,
+) -> torch.Tensor | None:
     """Preconditions include two owner-validated packed segments and default softmax scale."""
     if torch.version.hip is None or torch.compiler.is_compiling() or q.device.type != "cuda":
         return None
-    if max_seqlen not in GROUPED_CUTS or q.stride()[1:] not in _STRIDES:
+    if max_seqlen not in GROUPED_CUTS or q.layout != torch.strided or q.stride()[1:] not in _STRIDES:
         return None
     if any(
-        t.shape != SHAPE
+        t.layout != torch.strided
+        or t.shape != SHAPE
         or t.dtype != torch.bfloat16
         or t.device != q.device
         or t.is_neg()
@@ -142,7 +143,8 @@ def try_grouped_fmha(q, k, v, cu_q, cu_k, *, max_seqlen):
     ):
         return None
     if any(
-        t.device != q.device
+        t.layout != torch.strided
+        or t.device != q.device
         or t.dtype != torch.int32
         or t.is_neg()
         or t.is_conj()
@@ -152,19 +154,20 @@ def try_grouped_fmha(q, k, v, cu_q, cu_k, *, max_seqlen):
     ):
         return None
     with torch.accelerator.device_index(q.device.index):
+        device_module = torch.get_device_module(q.device)
         key = os.getpid(), q.device.index
         if key not in _PLANS:
-            if torch.cuda.is_current_stream_capturing():
+            if device_module.is_current_stream_capturing():
                 return None
             with _LOAD_LOCK:
                 if key not in _PLANS:
-                    arch = torch.cuda.get_device_properties(q.device).gcnArchName.split(":")[0]
+                    arch = device_module.get_device_properties(q.device).gcnArchName.split(":")[0]
                     _PLANS[key] = _load() if arch == "gfx950" else None
         plan = _PLANS[key]
         if plan is None:
             return None
         lib, _, fn = plan
-        stream = torch.cuda.current_stream(q.device)
+        stream = device_module.current_stream(q.device)
         out = torch.empty(SHAPE, dtype=q.dtype, device=q.device)
         args = _Args.from_buffer_copy(_layout_args(q.stride(1), q.stride(2)))
         args.o.pointer = out.data_ptr()
@@ -172,7 +175,6 @@ def try_grouped_fmha(q, k, v, cu_q, cu_k, *, max_seqlen):
         args.q_bounds.pointer = args.padded_q_bounds.pointer = cu_q.data_ptr()
         args.k_bounds.pointer = args.padded_k_bounds.pointer = cu_k.data_ptr()
         size = ctypes.c_size_t(ctypes.sizeof(args))
-        # HIP_LAUNCH_PARAM_BUFFER_POINTER / BUFFER_SIZE / END from hip_runtime_api.h.
         extra = (ctypes.c_void_p * 5)(1, ctypes.addressof(args), 2, ctypes.addressof(size), 3)
         rc = lib.hipModuleLaunchKernel(fn, 148, 2, 14, 512, 1, 1, 0, stream.cuda_stream, None, extra)
         if rc:

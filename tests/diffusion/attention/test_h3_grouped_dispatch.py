@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -27,12 +26,14 @@ def test_h3_grouped_fmha_typed_option():
 
 
 @pytest.mark.parametrize("scenario", ["enabled", "disabled", "causal", "cross", "scale", "other_fa", "deterministic"])
-def test_only_h3_override_enables_grouped_attention(monkeypatch, scenario):
+def test_only_h3_override_enables_grouped_attention(monkeypatch, mocker, scenario):
     monkeypatch.setattr(fa, "IS_AITER", scenario != "other_fa")
     monkeypatch.setattr(fa, "IS_FLASH_ATTN_4", False)
     monkeypatch.setattr(flash_h3.current_omni_platform, "is_rocm", lambda: True)
     monkeypatch.setattr(
-        flash_attn, "get_current_diffusion_config_or_none", lambda: Mock(fa_deterministic=scenario == "deterministic")
+        flash_attn,
+        "get_current_diffusion_config_or_none",
+        lambda: mocker.Mock(fa_deterministic=scenario == "deterministic"),
     )
     kwargs = dict(
         num_heads=56,
@@ -57,7 +58,6 @@ def test_h3_grouped_bound_provenance(monkeypatch):
         assert not has_packed_fmha_bounds(bound.clone(), 37750)
         owned[1] = 1
         assert bound[1] == 37750
-        # Restoring identical values must not reinstate the original version.
         bound.add_(1).sub_(1)
         assert not has_packed_fmha_bounds(bound, 37750)
     assert not has_packed_fmha_bounds(packed_cu_seqlens([0, 37752, 37760], cpu), 37752)
@@ -67,8 +67,7 @@ def test_h3_grouped_bound_provenance(monkeypatch):
     "scenario",
     ["grouped", "declined", "separate_k", "unmarked", "mutable", "stale", "wrong_max", "mask", "vdn", "bias"],
 )
-def test_h3_grouped_fmha_dispatch(monkeypatch, scenario):
-    # Miniature strided receive views isolate the dispatcher from hardware.
+def test_h3_grouped_fmha_dispatch(monkeypatch, mocker, scenario):
     packet = torch.randn(1, 16, 3, 2, 4)
     q, k, v = packet.unbind(dim=2)
     assert not q.is_contiguous()
@@ -94,9 +93,9 @@ def test_h3_grouped_fmha_dispatch(monkeypatch, scenario):
         extra["cu_seqlens_k"] = bounds.clone()
 
     sentinel = torch.zeros_like(q)
-    grouped = Mock(return_value=sentinel if scenario == "grouped" else None)
+    grouped = mocker.Mock(return_value=sentinel if scenario == "grouped" else None)
     monkeypatch.setattr(rocm_h3_fmha, "try_grouped_fmha", grouped)
-    original = Mock(return_value=q.reshape(16, 2, 4))
+    original = mocker.Mock(return_value=q.reshape(16, 2, 4))
     monkeypatch.setattr(fa, "HAS_FLASH_ATTN", True)
     monkeypatch.setattr(fa, "flash_attn_varlen_func", original)
     impl = MiniMaxH3FlashAttentionImpl(num_heads=2, head_size=4, softmax_scale=0.5, causal=False)
@@ -114,7 +113,7 @@ def test_h3_grouped_fmha_dispatch(monkeypatch, scenario):
 
 
 @pytest.mark.parametrize("scenario", ["fp8", "piecewise", "incomplete"])
-def test_h3_keeps_specialized_flash_semantics(monkeypatch, scenario):
+def test_h3_keeps_specialized_flash_semantics(monkeypatch, mocker, scenario):
     monkeypatch.setattr(torch.version, "hip", "test")
     cut = 37750
     cu = packed_cu_seqlens([0, cut, 37760], torch.device("cpu"))
@@ -133,9 +132,11 @@ def test_h3_keeps_specialized_flash_semantics(monkeypatch, scenario):
         del extra["cu_seqlens_k"]
     metadata = AttentionMetadata(extra=extra, full_attn_spans=[[(0, 16)]] if scenario == "piecewise" else None)
     q, k, v = torch.randn(1, 16, 3, 2, 4).unbind(dim=2)
-    fallback = Mock(return_value=q)
+    fallback = mocker.Mock(return_value=q)
     monkeypatch.setattr(flash_attn.FlashAttentionImpl, "forward_hip", fallback)
-    grouped = Mock(side_effect=AssertionError("specialized FlashAttention semantics use the inherited implementation"))
+    grouped = mocker.Mock(
+        side_effect=AssertionError("specialized FlashAttention semantics use the inherited implementation")
+    )
     monkeypatch.setattr(rocm_h3_fmha, "try_grouped_fmha", grouped)
     impl = MiniMaxH3FlashAttentionImpl(num_heads=2, head_size=4, softmax_scale=0.5)
     impl.rocm_h3_grouped_fmha = True

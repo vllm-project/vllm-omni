@@ -32,7 +32,6 @@ def test_schedule_only_changes_stock_register_moves():
 
 @pytest.mark.parametrize(("row_stride", "head_stride"), [(1792, 128), (5376, 128), (5376, 384)])
 def test_input_strides_and_contiguous_output_abi(row_stride, head_stride):
-    # All native strides are in bytes, including the stride between 256-row query tiles.
     args = native._layout_args(row_stride, head_stride)
     assert ctypes.sizeof(args) == 656
     assert args.seq_stride.u32 == args.k_seq_stride.u32 == args.v_seq_stride.u32 == row_stride * 2

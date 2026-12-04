@@ -9,9 +9,6 @@ from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionImpl
 from vllm_omni.diffusion.attention.backends.utils.rocm_h3_bounds import has_packed_fmha_bounds
 from vllm_omni.platforms import current_omni_platform
 
-# Only the ordinary two-document H3 owner publishes these fields. A mode
-# adding further semantics (e.g. VDN, reference KV, or quantization) delegates
-# to the selected FlashAttention implementation.
 _GROUPED_KEYS = frozenset(
     {
         "cu_seqlens_q",
@@ -85,7 +82,5 @@ class MiniMaxH3FlashAttentionImpl(FlashAttentionImpl):
                     if output is not None:
                         return output
 
-                # This rank can decline after Ulysses has delivered head planes
-                # as views. Restore the dense layout the generic backend expects.
                 query, key, value = query.contiguous(), key.contiguous(), value.contiguous()
         return super().forward_hip(query, key, value, attn_metadata)
