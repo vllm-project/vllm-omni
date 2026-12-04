@@ -144,9 +144,6 @@ variants:
 compatible_strategies: []
 
 hardware_overrides:
-  # AMD Instinct uses the default VAE tile graphs with one replica on ROCm.
-  # MI300X and MI355X share the MI325X (gfx942) and MI350X (gfx950)
-  # architectures (not measured).
   mi300x:
     install_note: "Use the vllm/vllm-omni:minimax-h3-image-rocm image; the pip command installs CUDA wheels."
   mi325x:
