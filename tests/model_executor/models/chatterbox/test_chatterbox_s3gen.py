@@ -1123,22 +1123,25 @@ def test_original_cfm_schedule_matches_mu_dtype_quantized_times() -> None:
     """Original flow computes the cosine schedule in mu.dtype, then promotes to FP32 in solve_euler."""
     from vllm_omni.model_executor.models.chatterbox.s3gen_core.flow_matching import CausalConditionalCFM
 
-    class _DummyEstimator(nn.Module):
-        dtype = torch.float32
-
     seen_t: list[torch.Tensor] = []
 
-    def _capture_est(x, mask=None, mu=None, t=None, spks=None, cond=None, r=None, attn_mask=None):
-        seen_t.append(t.clone())
-        return torch.zeros_like(x)
+    class _CaptureEstimator(nn.Module):
+        dtype = torch.float32
 
-    cfm = CausalConditionalCFM(estimator=_DummyEstimator())
+        def attention_inputs(self, mask, dtype):
+            return {}
+
+        def forward(self, x, mask=None, mu=None, t=None, spks=None, cond=None, r=None):
+            seen_t.append(t.clone())
+            return torch.zeros_like(x)
+
+    cfm = CausalConditionalCFM(estimator=_CaptureEstimator())
     mu = torch.zeros(1, 80, 4, dtype=torch.bfloat16)
     mask = torch.ones(1, 1, 4, dtype=torch.bfloat16)
     noised = torch.zeros(1, 80, 4, dtype=torch.bfloat16)
     spks = torch.zeros(1, 80, dtype=torch.bfloat16)
     cond = torch.zeros(1, 80, 4, dtype=torch.bfloat16)
-    cfm(mu, mask, n_timesteps=10, noised_mels=noised, spks=spks, cond=cond, meanflow=False, estimator_fn=_capture_est)
+    cfm(mu, mask, n_timesteps=10, noised_mels=noised, spks=spks, cond=cond, meanflow=False)
 
     expected = torch.linspace(0, 1, 11, dtype=torch.bfloat16)
     expected = (1 - torch.cos(expected * 0.5 * torch.pi)).float()

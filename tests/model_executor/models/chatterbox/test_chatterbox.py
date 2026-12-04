@@ -5,6 +5,7 @@ from collections.abc import Callable
 import pytest
 import torch
 from torch import nn
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.models.interfaces_base import is_text_generation_model
 
 from tests.model_executor.models.chatterbox.helpers import DEPLOY, build_stage, stage_vllm_config
@@ -137,6 +138,22 @@ def test_forward_passes_runner_keywords_through(built_stage: BuiltStage) -> None
     assert all(torch.equal(a, b) for a, b in zip(through_wrapper["audio"], direct["audio"], strict=True))
     assert [int(rate) for rate in through_wrapper["sr"]] == [24000, 24000]
     assert unified.model.streams == {}
+
+
+def test_finalizing_the_wrapper_runs_the_stage_hook_once(
+    built_stage: BuiltStage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """vLLM runs ``process_weights_after_loading`` on every module, the stage before the wrapper.
+
+    The wrapper's own hook must not forward to the stage's a second time.
+    """
+    unified = built_stage("turbo", 1)
+    calls: list[nn.Module] = []
+    monkeypatch.setattr(ChatterboxS3Gen, "process_weights_after_loading", lambda self: calls.append(self))
+
+    finalize_model_weights(unified)
+
+    assert calls == [unified.model]
 
 
 def test_unknown_stage_is_refused_by_name(model_dir: str) -> None:

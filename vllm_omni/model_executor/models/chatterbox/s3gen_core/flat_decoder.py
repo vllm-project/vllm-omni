@@ -184,8 +184,23 @@ class FlatConditionalDecoder(nn.Module):
 
     @property
     def uses_fa_varlen(self) -> bool:
-        """Whether mixed-length batches run on FA varlen, so the solvers need no SDPA mask."""
+        """Whether mixed-length half-precision batches run on FA varlen."""
         return self.fa_varlen is not None
+
+    def attention_inputs(self, mask: torch.Tensor | None, dtype: torch.dtype) -> dict[str, torch.Tensor | None]:
+        """The attention arguments of ``forward`` for a frame mask, which the solvers build once per call.
+
+        Args:
+            mask: Frame mask, shape (B, 1, T), or None when every frame is valid.
+            dtype: The dtype of the estimator's inputs.
+
+        Returns:
+            ``cu_seqlens`` for a mixed-length half-precision batch on varlen,
+            otherwise ``attn_mask``, the additive bias of ``mask``.
+        """
+        if mask is not None and self.fa_varlen is not None and dtype in (torch.float16, torch.bfloat16):
+            return {"attn_mask": None, "cu_seqlens": _build_2seg_cu_seqlens(mask)}
+        return {"attn_mask": build_attn_mask(mask, dtype), "cu_seqlens": None}
 
     @torch.inference_mode()
     def warm_up_varlen(self) -> None:
@@ -213,6 +228,7 @@ class FlatConditionalDecoder(nn.Module):
         cond: torch.Tensor | None = None,
         r: torch.Tensor | None = None,
         attn_mask: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Predict the velocity of ``x``, as ``ConditionalDecoder.forward`` does.
 
@@ -224,8 +240,10 @@ class FlatConditionalDecoder(nn.Module):
             spks: Speaker embedding, shape (B, spk_emb_dim), or None.
             cond: Conditioning mel, shape (B, 80, T), or None.
             r: End time for meanflow, shape (1,), or None.
-            attn_mask: The additive bias of ``mask``. Built from it when None
-                and varlen is not used.
+            attn_mask: The additive bias of ``mask``, from ``attention_inputs``.
+            cu_seqlens: The varlen segment offsets of ``mask``, from
+                ``attention_inputs``. Both are built from ``mask`` when neither
+                is given.
 
         Returns:
             The predicted velocity, shape (B, 80, T).
@@ -245,15 +263,11 @@ class FlatConditionalDecoder(nn.Module):
             parts.append(cond)
         x = torch.cat(parts, dim=1)
 
-        cu_seqlens: torch.Tensor | None = None
-        if mask is not None and self.fa_varlen is not None and x.dtype in (torch.float16, torch.bfloat16):
-            cu_seqlens = _build_2seg_cu_seqlens(mask)
-            attn_mask = None
-        else:
-            if attn_mask is None:
-                attn_mask = build_attn_mask(mask, x.dtype)
-            if attn_mask is not None and attn_mask.ndim == 3:
-                attn_mask = attn_mask.unsqueeze(1)
+        if mask is not None and attn_mask is None and cu_seqlens is None:
+            attention = self.attention_inputs(mask, x.dtype)
+            attn_mask, cu_seqlens = attention["attn_mask"], attention["cu_seqlens"]
+        if attn_mask is not None and attn_mask.ndim == 3:
+            attn_mask = attn_mask.unsqueeze(1)
 
         hiddens: list[torch.Tensor] = []
         for idx, (resnet, _, downsample) in enumerate(est.down_blocks):
@@ -301,7 +315,7 @@ class FlowMirror:
 
     def __init__(self, flow: nn.Module, flow_dtype: str) -> None:
         self.device = flow.input_embedding.weight.device
-        self.dtype = torch.bfloat16 if flow_dtype == "bfloat16" else torch.float32
+        self.dtype = self.execution_dtype(flow_dtype)
         if self.dtype == torch.bfloat16:
             memo: dict[int, object] = {}
             for t in (*flow.parameters(), *flow.buffers()):
@@ -312,3 +326,30 @@ class FlowMirror:
         else:
             self.flow = flow
         self.estimator = FlatConditionalDecoder(self.flow.decoder.estimator)
+
+    @staticmethod
+    def execution_dtype(flow_dtype: str) -> torch.dtype:
+        """The dtype the flow runs in for the config's ``flow_dtype``."""
+        return torch.bfloat16 if flow_dtype == "bfloat16" else torch.float32
+
+    def fits(self, flow: nn.Module, flow_dtype: str) -> bool:
+        """Whether this mirror serves ``flow`` in ``flow_dtype``: same device and execution dtype."""
+        return self.device == flow.input_embedding.weight.device and self.dtype == self.execution_dtype(flow_dtype)
+
+    @torch.no_grad()
+    def refill(self, flow: nn.Module) -> None:
+        """Copy ``flow``'s current weights into the mirror in place.
+
+        Every mirror tensor keeps its address, so CUDA graphs captured on the
+        mirror stay valid. A float32 mirror is ``flow`` itself and needs no
+        copy.
+
+        Args:
+            flow: The flow this mirror was built from, holding new weights.
+        """
+        if self.flow is flow:
+            return
+        mirror = dict(self.flow.named_parameters())
+        mirror.update(self.flow.named_buffers())
+        for name, tensor in (*flow.named_parameters(), *flow.named_buffers()):
+            mirror[name].copy_(tensor)

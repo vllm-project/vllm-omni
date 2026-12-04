@@ -15,11 +15,7 @@
 # limitations under the License.
 """S3Gen's flow-matching solvers: guided Euler for the standard checkpoint, plain Euler for meanflow."""
 
-from collections.abc import Callable
-
 import torch
-
-from vllm_omni.model_executor.models.chatterbox.s3gen_core.decoder import build_attn_mask
 
 # Upstream's classifier-free guidance strength (``CFM_PARAMS``), used by the
 # standard checkpoint; the distilled meanflow checkpoint needs none.
@@ -52,7 +48,7 @@ class CausalConditionalCFM(torch.nn.Module):
         spks=None,
         cond=None,
         meanflow=False,
-        estimator_fn: Callable[..., torch.Tensor] | None = None,
+        estimator: torch.nn.Module | None = None,
         estimator_dtype: torch.dtype | None = None,
     ):
         """Integrate the flow from noise to a mel.
@@ -70,8 +66,8 @@ class CausalConditionalCFM(torch.nn.Module):
             cond (torch.Tensor, optional): Conditioning mel, the reference prompt's frames.
             meanflow (bool, optional): Whether the estimator is a distilled meanflow model, which
                 is stepped without guidance. Defaults to False.
-            estimator_fn (Callable, optional): The estimator to call, such as the mirror's flat
-                one. Defaults to ``self.estimator.forward``.
+            estimator (torch.nn.Module, optional): The estimator to call, such as the mirror's
+                flat one. Defaults to ``self.estimator``.
             estimator_dtype (torch.dtype, optional): The dtype of the estimator's inputs.
 
         Returns:
@@ -89,7 +85,7 @@ class CausalConditionalCFM(torch.nn.Module):
                     mask=mask,
                     spks=spks,
                     cond=cond,
-                    estimator_fn=estimator_fn,
+                    estimator=estimator,
                     estimator_dtype=estimator_dtype,
                 ),
                 None,
@@ -105,7 +101,7 @@ class CausalConditionalCFM(torch.nn.Module):
                 mask=mask,
                 spks=spks,
                 cond=cond,
-                estimator_fn=estimator_fn,
+                estimator=estimator,
                 estimator_dtype=estimator_dtype,
             ),
             None,
@@ -119,7 +115,7 @@ class CausalConditionalCFM(torch.nn.Module):
         mask: torch.Tensor | None,
         spks: torch.Tensor,
         cond: torch.Tensor,
-        estimator_fn: Callable[..., torch.Tensor] | None = None,
+        estimator: torch.nn.Module | None = None,
         estimator_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         """Euler steps with classifier-free guidance, the conditional and unconditional rows in one batch.
@@ -135,8 +131,8 @@ class CausalConditionalCFM(torch.nn.Module):
             mask (torch.Tensor | None): Frame mask, shape (B, 1, T), or None when every frame is valid.
             spks (torch.Tensor): Speaker embedding, shape (B, 80).
             cond (torch.Tensor): Conditioning mel, shape (B, 80, T).
-            estimator_fn: The estimator to call, such as the mirror's flat one.
-                Defaults to ``self.estimator.forward``.
+            estimator: The estimator to call, such as the mirror's flat one.
+                Defaults to ``self.estimator``.
             estimator_dtype: The dtype of the estimator's inputs. Defaults to
                 the estimator's parameter dtype.
 
@@ -148,7 +144,7 @@ class CausalConditionalCFM(torch.nn.Module):
         x = x.float()
         t_span = t_span.float()
         mu, mask, spks, cond = cast_all(mu, mask, spks, cond, dtype=target_dtype)
-        run_est = self.estimator.forward if estimator_fn is None else estimator_fn
+        est = self.estimator if estimator is None else estimator
 
         # Rows [:B] are conditional; rows [B:] keep zero mu, speaker and condition.
         B, T = mu.size(0), x.size(2)
@@ -159,12 +155,8 @@ class CausalConditionalCFM(torch.nn.Module):
         spks_in[:B] = spks
         cond_in = torch.zeros([2 * B, 80, T], device=x.device, dtype=target_dtype)
         cond_in[:B] = cond
-        if mask is None:
-            mask_in = None
-            attn_mask = None
-        else:
-            mask_in = torch.cat([mask, mask], dim=0)
-            attn_mask = None if getattr(run_est, "uses_fa_varlen", False) else build_attn_mask(mask_in, target_dtype)
+        mask_in = None if mask is None else torch.cat([mask, mask], dim=0)
+        attention = est.attention_inputs(mask_in, target_dtype)
 
         for t, r in zip(t_span[:-1], t_span[1:]):
             t1 = t.unsqueeze(dim=0)
@@ -173,15 +165,7 @@ class CausalConditionalCFM(torch.nn.Module):
             x_in[:B] = x_step
             x_in[B:] = x_step
             t_in = t1.expand(2 * B)
-            dxdt = run_est(
-                x=x_in,
-                mask=mask_in,
-                mu=mu_in,
-                t=t_in,
-                spks=spks_in,
-                cond=cond_in,
-                attn_mask=attn_mask,
-            ).float()
+            dxdt = est(x=x_in, mask=mask_in, mu=mu_in, t=t_in, spks=spks_in, cond=cond_in, **attention).float()
             dxdt, cfg_dxdt = torch.split(dxdt, [B, B], dim=0)
             dxdt = (1.0 + INFERENCE_CFG_RATE) * dxdt - INFERENCE_CFG_RATE * cfg_dxdt
             dt = r1 - t1
@@ -197,7 +181,7 @@ class CausalConditionalCFM(torch.nn.Module):
         mask: torch.Tensor | None,
         spks: torch.Tensor,
         cond: torch.Tensor,
-        estimator_fn: Callable[..., torch.Tensor] | None = None,
+        estimator: torch.nn.Module | None = None,
         estimator_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         """Plain Euler steps, each also giving the estimator its end time, as meanflow needs.
@@ -209,8 +193,8 @@ class CausalConditionalCFM(torch.nn.Module):
             mask (torch.Tensor | None): Frame mask, shape (B, 1, T), or None when every frame is valid.
             spks (torch.Tensor): Speaker embedding, shape (B, 80).
             cond (torch.Tensor): Conditioning mel, shape (B, 80, T).
-            estimator_fn: The estimator to call, such as the mirror's flat one.
-                Defaults to ``self.estimator.forward``.
+            estimator: The estimator to call, such as the mirror's flat one.
+                Defaults to ``self.estimator``.
             estimator_dtype: The dtype of the estimator's inputs. Defaults to
                 the estimator's parameter dtype.
 
@@ -222,13 +206,13 @@ class CausalConditionalCFM(torch.nn.Module):
         x = x.float()
         t_span = t_span.float()
         mu, mask, spks, cond = cast_all(mu, mask, spks, cond, dtype=target_dtype)
-        run_est = self.estimator.forward if estimator_fn is None else estimator_fn
-        attn_mask = None if getattr(run_est, "uses_fa_varlen", False) else build_attn_mask(mask, target_dtype)
+        est = self.estimator if estimator is None else estimator
+        attention = est.attention_inputs(mask, target_dtype)
 
         for t, r in zip(t_span[..., :-1], t_span[..., 1:]):
             t1, r1 = t[None], r[None]
             x_step = x if x.dtype == target_dtype else x.to(target_dtype)
-            dxdt = run_est(x_step, mask=mask, mu=mu, t=t1, spks=spks, cond=cond, r=r1, attn_mask=attn_mask).float()
+            dxdt = est(x_step, mask=mask, mu=mu, t=t1, spks=spks, cond=cond, r=r1, **attention).float()
             dt = r1 - t1
             x = x + dt * dxdt
 

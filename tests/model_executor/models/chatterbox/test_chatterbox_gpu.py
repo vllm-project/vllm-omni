@@ -17,6 +17,8 @@ import pytest
 import torch
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.utils import get_current_attn_backends
+from vllm.model_executor.model_loader.reload.inplace import reload_weights
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.utils import (
     get_supported_kv_cache_layouts,
@@ -555,13 +557,68 @@ def test_stage_1_flow_mirror_keeps_fp32_weights_and_drops_on_reload() -> None:
 
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_stage_1_flow_mirror_follows_flow_dtype_and_device() -> None:
+    """A mirror built for one ``flow_dtype`` is not reused for another, nor kept off CUDA.
+
+    The decoder benchmark's precision probe switches ``flow_dtype`` between
+    calls on one decoder.
+    """
+    device = torch.device("cuda:0")
+    torch.manual_seed(12)
+    cfg = ChatterboxConfig(variant="turbo", flow_dtype="float32")
+    decoder = S3GenDecoder(cfg, max_utterance_tokens=512, noise_seed=0).to(device).eval()
+
+    fp32 = decoder._get_flow_mirror()
+    assert fp32 is not None and fp32.dtype == torch.float32 and fp32.flow is decoder.flow
+    cfg.flow_dtype = "bfloat16"
+    bf16 = decoder._get_flow_mirror()
+    assert bf16 is not None and bf16.dtype == torch.bfloat16 and bf16 is not fp32
+    cfg.flow_dtype = "float32"
+    decoder.process_weights_after_loading()
+    assert decoder._flow_mirror is not bf16 and decoder._flow_mirror.dtype == torch.float32
+
+    decoder.to("cpu")
+    assert decoder._get_flow_mirror() is None and decoder._flow_mirror is None
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_stage_1_flow_mirror_follows_kernel_format_reload(tmp_path: Path) -> None:
+    """A kernel-format reload copies into the parameters without ``load_state_dict``.
+
+    The mirror follows it in place: same object, same tensor addresses.
+    """
+    device = torch.device("cuda:0")
+    vllm_config = stage_vllm_config(write_model_dir(tmp_path), DEPLOY["turbo"], 1)
+    torch.manual_seed(1)
+    with torch.device(device):
+        stage = ChatterboxS3Gen(vllm_config=vllm_config)
+    stage.load_weights([(name, tensor.to(device)) for name, tensor in stage.state_dict().items()])
+    finalize_model_weights(stage)
+    stage.eval()
+    mirror = stage._flow_mirror
+    assert mirror is not None
+    addresses = {name: tensor.data_ptr() for name, tensor in mirror.flow.state_dict().items()}
+
+    torch.manual_seed(2)
+    new = {name: torch.randn_like(param) for name, param in stage.named_parameters()}
+    with set_current_vllm_config(vllm_config), torch.no_grad():
+        reload_weights(vllm_config, stage, iter(new.items()), None, is_checkpoint_format=False)
+
+    assert stage._get_flow_mirror() is mirror
+    assert {name: tensor.data_ptr() for name, tensor in mirror.flow.state_dict().items()} == addresses
+    for name, param in mirror.flow.named_parameters():
+        assert torch.equal(param, new[f"flow.{name}"].to(torch.bfloat16)), name
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_stage_1_startup_hook_runs_the_varlen_kernel(tmp_path: Path) -> None:
-    """``load_weights`` builds the mirror and the worker's startup hook runs its varlen kernel once."""
+    """Loading builds the mirror and the worker's startup hook runs its varlen kernel once."""
     device = torch.device("cuda:0")
     with torch.device(device):
         stage = ChatterboxS3Gen(vllm_config=stage_vllm_config(write_model_dir(tmp_path), DEPLOY["turbo"], 1))
     assert stage._flow_mirror is None
     stage.load_weights([(name, tensor.to(device)) for name, tensor in stage.state_dict().items()])
+    finalize_model_weights(stage)
     stage.eval()
     mirror = stage._flow_mirror
     assert mirror is not None

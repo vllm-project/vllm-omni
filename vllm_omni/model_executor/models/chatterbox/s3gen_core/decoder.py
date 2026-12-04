@@ -232,6 +232,18 @@ class ConditionalDecoder(nn.Module):
         """The estimator's parameter dtype, which the solvers cast their inputs to."""
         return self.final_proj.weight.dtype
 
+    def attention_inputs(self, mask: torch.Tensor | None, dtype: torch.dtype) -> dict[str, torch.Tensor | None]:
+        """The attention arguments of ``forward`` for a frame mask, which the solvers build once per call.
+
+        Args:
+            mask: Frame mask, shape (B, 1, T), or None when every frame is valid.
+            dtype: The dtype of the estimator's inputs.
+
+        Returns:
+            ``attn_mask``, the additive bias of ``mask``.
+        """
+        return {"attn_mask": build_attn_mask(mask, dtype)}
+
     def forward(self, x, mask, mu, t, spks=None, cond=None, r=None, attn_mask=None):
         """Predict the velocity of the noisy mel ``x`` at time ``t``.
 

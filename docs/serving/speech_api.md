@@ -1281,8 +1281,11 @@ the speaker cache is encoded again in whatever batch is current, so cloned-voice
 output can vary slightly with concurrency and cache state; see the
 [H100 recipe](https://github.com/vllm-project/vllm-omni/tree/main/recipes/ResembleAI/Chatterbox-H100.md#reference-conditioning-batch).
 
-On NVIDIA CUDA, stage 1 runs the S3Gen flow on a BF16 copy of its weights. The
-stage's FP32 `state_dict` and the FP32 HiFT vocoder do not change. Equal-length
+On NVIDIA CUDA, with the default `flow_dtype: bfloat16`, stage 1 runs the S3Gen
+flow on a BF16 copy of its weights. The stage's FP32 `state_dict` and the FP32
+HiFT vocoder do not change. With `hf_overrides: {flow_dtype: float32}` on stage
+1, the flow runs on its FP32 weights without a copy, mixed-length batches use
+masked SDPA, and startup skips the varlen kernel described below. Equal-length
 batches use PyTorch SDPA without a mask. Mixed-length BF16 batches use vLLM's
 FlashAttention varlen kernel (FA3 on Hopper, FA2 on Ampere/Ada/Blackwell) when
 the device supports it, and masked SDPA otherwise. On sm_12x Blackwell GPUs

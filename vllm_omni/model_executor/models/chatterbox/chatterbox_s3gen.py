@@ -232,7 +232,7 @@ def flow_mels(
         n_timesteps=n_timesteps,
         noised_mels=noise,
         meanflow=meanflow,
-        estimator_fn=mirror.estimator if mirror is not None else None,
+        estimator=mirror.estimator if mirror is not None else None,
         estimator_dtype=mirror.dtype if mirror is not None else None,
     )
     return [feat[i : i + 1, :, prompt_lens[i] * ratio : valid[i]] for i in range(len(tokens))]
@@ -357,23 +357,44 @@ class S3GenDecoder(nn.Module):
         """Drop the flow mirror, so the next decode copies the current weights."""
         self._flow_mirror = None
 
+    def process_weights_after_loading(self) -> None:
+        """Fill the flow mirror from the weights vLLM just loaded.
+
+        vLLM calls this after the initial load and after every in-place
+        reload, including kernel-format reloads that copy into the parameters
+        without ``load_state_dict``. An existing mirror is refilled in place,
+        so its tensors keep their addresses. Otherwise the mirror is built
+        here, and loading accounts for its memory on CUDA.
+        """
+        mirror = self._flow_mirror
+        if mirror is not None and mirror.fits(self.flow, self.config.flow_dtype):
+            mirror.refill(self.flow)
+        else:
+            self._get_flow_mirror(ignore_training=True)
+
     def _get_flow_mirror(self, *, ignore_training: bool = False) -> FlowMirror | None:
         """The flow's CUDA execution mirror, built from the current weights on first use.
 
         The mirror is not a submodule, so ``state_dict()`` does not change.
         Loading weights into the flow, alone or through this decoder, drops it.
+        A mirror on another device or in another ``flow_dtype`` is rebuilt,
+        and one left over when the flow moves off CUDA is dropped.
 
         Args:
             ignore_training: Build the mirror even in training mode, as
-                ``load_weights`` does.
+                ``process_weights_after_loading`` does.
 
         Returns:
             The mirror, or None off CUDA and in training mode.
         """
-        weight = self.flow.input_embedding.weight
-        if not weight.is_cuda or not current_omni_platform.is_cuda() or (self.training and not ignore_training):
+        if not self.flow.input_embedding.weight.is_cuda or not current_omni_platform.is_cuda():
+            self._flow_mirror = None
             return None
-        if self._flow_mirror is None or self._flow_mirror.device != weight.device:
+        if self.training and not ignore_training:
+            return None
+        if self._flow_mirror is None or not self._flow_mirror.fits(self.flow, self.config.flow_dtype):
+            # Drop the old mirror first, so two never share the device.
+            self._flow_mirror = None
             self._flow_mirror = FlowMirror(self.flow, self.config.flow_dtype)
         return self._flow_mirror
 
@@ -759,8 +780,6 @@ class ChatterboxS3Gen(S3GenDecoder):
 
         Strict: a key this stage does not own, or a parameter the file does
         not fill, fails the load instead of leaving random weights behind.
-        On CUDA it also builds the flow mirror, so loading accounts for its
-        memory.
 
         Args:
             weights: The checkpoint's tensors by name, the reference
@@ -771,7 +790,6 @@ class ChatterboxS3Gen(S3GenDecoder):
         """
         state = {name: tensor for name, tensor in weights if not name.startswith(REFERENCE_ENCODER_PREFIXES)}
         self.load_state_dict(state, strict=True)
-        self._get_flow_mirror(ignore_training=True)
         return set(state)
 
     def capture_auxiliary_graphs(self) -> None:
