@@ -3205,6 +3205,7 @@ async def async_request_music(
                 raise ValueError("Expected a non-empty WAV response")
         elapsed = time.perf_counter() - start
         output.latency = elapsed
+        # Streaming continuity and underrun metrics are undefined for complete WAV responses.
         output.audio_latency = elapsed
         output.audio_frames = frames
         output.audio_duration = frames / sample_rate
@@ -4422,7 +4423,6 @@ async def benchmark(
     )
     _attach_omni_chat_to_request_func_input(input_requests[0], test_input)
     _attach_seed_tts_to_request_func_input(input_requests[0], test_input)
-    _attach_wildsong_to_request_func_input(input_requests[0], test_input)
     _attach_omniinteract_to_request_func_input(input_requests[0], test_input)
     attach_duplex_eval(input_requests[0], test_input)
     test_input = bind_realtime_video(input_requests[0], test_input)
@@ -4888,7 +4888,7 @@ async def benchmark(
 
     from vllm_omni.benchmarks.validation import request_coverage
 
-    result.update(request_coverage(outputs))
+    result.update(request_coverage(outputs, require_audio_ttfp=endpoint_type != "music"))
 
     from vllm_omni.benchmarks.data_modules.daily_omni_eval import (
         compute_daily_omni_accuracy_metrics,
