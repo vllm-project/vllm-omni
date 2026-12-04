@@ -47,7 +47,7 @@ def test_validate_rejects_prompt_at_budget() -> None:
     assert "too long" in _adapter().validate(_request(" ".join(["w"] * words)))
 
 
-@pytest.mark.parametrize("max_new_tokens", [MISO_MAX_SEQ_LEN - 1, MISO_MAX_SEQ_LEN, 4096])
+@pytest.mark.parametrize("max_new_tokens", [MISO_DEFAULT_MAX_FRAMES + 1, MISO_MAX_SEQ_LEN - 1, 4096])
 def test_validate_rejects_frames_without_prompt_room(max_new_tokens: int) -> None:
     assert _adapter().validate(_request(max_new_tokens=max_new_tokens)) is not None
 

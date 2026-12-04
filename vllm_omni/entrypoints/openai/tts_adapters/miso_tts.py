@@ -41,7 +41,8 @@ class MisoTTSAdapter(ARTTSAdapter):
     stage_keys = frozenset({"miso_tts"})
     model_archs = frozenset({"MisoTTSTalkerForConditionalGeneration"})
     name = "miso_tts"
-    max_new_tokens_max = MISO_MAX_SEQ_LEN - 1
+    # Matches stage 0 max_tokens in deploy/miso_tts.yaml.
+    max_new_tokens_max = MISO_DEFAULT_MAX_FRAMES
 
     async def warmup(self) -> None:
         await asyncio.to_thread(self._load_text_tokenizer)

@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - Linux system with CUDA GPU
-- Python 3.10+
+- Python 3.11+
 - `uv` package manager
 
 ## Installation Steps
