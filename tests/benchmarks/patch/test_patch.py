@@ -2773,6 +2773,7 @@ async def test_a_late_non_final_reply_stops_at_the_overall_deadline() -> None:
     assert client.timeouts[0] == pytest.approx(0.3, abs=0.02)
     assert all(later < client.timeouts[0] for later in client.timeouts[1:])
 
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid_kind", ["empty", "malformed_wav", "empty_wav", "invalid_base64", "inconsistent_wav"])
 async def test_chat_audio_timing_ignores_unplayable_chunks(mocker: MockerFixture, invalid_kind: str):
