@@ -527,7 +527,7 @@ def test_model_binding_fuses_native_duplex_rows_with_step_metadata():
     model = _binding_model()
     hidden = torch.zeros(2, 4)
     infos = [
-        _duplex_info("a", epoch=1, turn_id=3, condition_seq=5, text="hi"),
+        _duplex_info("a", epoch=1, turn_id=3, condition_seq=5, text="hi", **{SPEECH_FLUSH_KEY: True}),
         _duplex_info("b", epoch=0, turn_id=0, condition_seq=2, text="\u4f60\u597d", text_without_audio=True),
     ]
     kwargs = {"model_intermediate_buffer": infos, "request_token_spans": [(0, 1), (1, 2)]}
@@ -544,7 +544,7 @@ def test_model_binding_fuses_native_duplex_rows_with_step_metadata():
     assert [v.item() for v in meta["streaming_condition_seq"]] == [5, 2]
     assert [bytes(v.tolist()).decode("utf-8") for v in meta["llm_output_text_utf8"]] == ["hi", "\u4f60\u597d"]
     assert [v.item() for v in meta["turn_end"]] == [False, False]
-    assert [v.item() for v in meta[SPEECH_FLUSH_KEY]] == [False, False]
+    assert [v.item() for v in meta[SPEECH_FLUSH_KEY]] == [True, False]
     assert [v.item() for v in meta[TEXT_WITHOUT_AUDIO_KEY]] == [False, True]
     assert [d.flatten().tolist() for d in output.multimodal_outputs["codes"]["audio"]] == [[3, 5], [4, 6]]
 
