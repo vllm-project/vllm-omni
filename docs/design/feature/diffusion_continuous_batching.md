@@ -354,7 +354,10 @@ _mixfusion_plan = {
   implement configuration/preparation callbacks.
 
 The hooks stay inert unless the driver arms a `MixFusionStep`; without one
-the model runs its ordinary dense forward. Model-specific eligibility is
+the model runs its ordinary dense forward. They are mounted only when
+server-level `enable_mixfusion` is set, or step execution is on for a
+pipeline that supports MixFusion, because request execution never admits
+MixFusion. Model-specific eligibility is
 resolved before admission. Runtime validation rejects unexpected editing or
 reference inputs and missing `img_shapes` / `txt_seq_lens` on a scheduled
 Qwen-Image packed batch. The fused joint QK-norm-RoPE
