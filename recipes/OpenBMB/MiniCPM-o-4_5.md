@@ -107,7 +107,9 @@ with vLLM 0.34; a custom overlay that selects V1 is rejected.
 For streaming chat with audio output, the opt-in
 [`minicpmo_4_5_turn_chunked.yaml`](../../vllm_omni/deploy/minicpmo_4_5_turn_chunked.yaml)
 starts the Talker on the first 10 reply tokens instead of the completed reply,
-so first audio no longer grows with the reply length. It also drops the
+so first audio no longer grows with the reply length. The early start needs the
+reply's `<|tts_bos|>`: send `"chat_template_kwargs": {"use_tts_template": true}`
+with the request, or the whole reply waits for the Thinker. It also drops the
 Talker's 50-code floor for every request, non-streaming ones included, so short
 replies sound different from `minicpmo_4_5_turn.yaml`. See
 [the chunked handoff](../../docs/design/minicpm_o45_mrv2_performance.md#turn-mode-chunked-talker-handoff).
