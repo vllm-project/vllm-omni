@@ -279,6 +279,25 @@ def test_native_resumable_publishes_only_scheduler_commits(plane, reserve_output
     assert terminal_payload is None
 
 
+def test_prewarmed_non_resumable_receiver_publishes_terminal_without_a_step(plane, monkeypatch):
+    """A prewarmed downstream request whose upstream ended before producing any
+    input (#11346) is finished by the scheduler without a GPU slot. Its own
+    terminal must still reach the next stage, or that stage waits for the
+    input deadline."""
+    from vllm_omni.core.sched.output import OmniChunkRecvHandle
+
+    monkeypatch.setattr(plane, "register_chunk_recv", lambda handle: None)
+    plane.register_receivers([OmniChunkRecvHandle(request_id="internal", external_req_id="external")])
+
+    assert plane.request_terminal({"internal"}) == 1
+    [(terminal, terminal_payload)] = plane.record.batches[-1]
+    assert terminal.is_finished()
+    assert terminal.external_req_id == "external"
+    assert terminal_payload is None
+    assert "internal" not in plane._native_requests
+    assert not plane._native_terminal_pending
+
+
 def test_tp_follower_does_not_hold_resumable_outputs(raw_plane):
     from vllm_omni.core.sched.output import OmniChunkCommit
 

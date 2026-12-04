@@ -480,7 +480,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         """Emit terminal markers only after all deferred outputs are enqueued."""
         self._raise_output_error()
         with self._native_output_lock:
-            if getattr(self, "_native_resumable", False) and self._can_send:
+            if self._can_send:
                 for req_id in req_ids - self._native_requests.keys():
                     handle = self._chunk_receiver_handles.get(req_id)
                     if handle is not None:
@@ -566,7 +566,9 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
 
     def register_receivers(self, handles: list[Any]) -> None:
         for handle in handles:
-            if getattr(self, "_native_resumable", False):
+            # Keep the handle so request_terminal() can still publish this
+            # request's terminal if it finishes without ever running a step.
+            if getattr(self, "_native_resumable", False) or self._async_chunk:
                 self._chunk_receiver_handles[handle.request_id] = handle
             self.register_chunk_recv(handle)
 
