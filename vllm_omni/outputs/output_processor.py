@@ -514,7 +514,7 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
         """
         super().__init__(
             tokenizer=tokenizer,
-            log_stats=log_stats,
+            collect_stats=log_stats,
             stream_interval=stream_interval,
             tracing_enabled=tracing_enabled,
             admission_stats=admission_stats,
@@ -739,7 +739,7 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
             parent_req=parent_req,
             request_index=request_index,
             queue=queue,
-            log_stats=self.log_stats,
+            collect_stats=self.collect_stats,
             stream_interval=self.stream_interval,
         )
         cast(OmniRequestState, req_state).is_pooling_request = request.pooling_params is not None

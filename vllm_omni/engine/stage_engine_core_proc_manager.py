@@ -96,7 +96,10 @@ class StageEngineCoreProcManager(CoreEngineProcManager):
             "local_client": local_client,
             "handshake_address": handshake_address,
             "executor_class": executor_class,
-            "log_stats": log_stats,
+            # vLLM v0.35 renamed EngineCoreProc's ``log_stats`` parameter to
+            # ``collect_stats``. Omni keeps ``log_stats`` in its own signatures
+            # and translates here, where the kwargs cross into upstream.
+            "collect_stats": log_stats,
             "tensor_queue": tensor_queue,
             "omni_stage_id": int(omni_stage_id),
             "omni_coordinator_address": omni_coordinator_address,
@@ -145,6 +148,8 @@ class StageEngineCoreProcManager(CoreEngineProcManager):
         self._finalizer = weakref.finalize(self, shutdown, self.processes)
         self.manager_stopped = threading.Event()
         self.failed_proc_name: str | None = None
+        # Mirrors the vLLM v0.35 parent __init__, which this class bypasses.
+        self._coord_store: object | None = None
 
         try:
             for proc, local_dp_rank in zip(self.processes, local_dp_ranks):
