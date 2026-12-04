@@ -9,12 +9,13 @@ import pytest
 import torch
 
 from vllm_omni import platforms
+from vllm_omni.diffusion.attention import distributed_sparse_attention as module
 from vllm_omni.diffusion.attention.backends import rainfusion_attn
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, VideoTokenLayout
+from vllm_omni.diffusion.attention.layer import Attention, AttentionComputation
 from vllm_omni.diffusion.data import MindIEParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.group_coordinator import SequenceParallelResources
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION
-from vllm_omni.diffusion.models.minimax_h3.attention import rainfusion_sdk_dispatch as module
 from vllm_omni.diffusion.models.minimax_h3.attention import rf_reorder_hoist as helper
 from vllm_omni.diffusion.models.minimax_h3.denoise_loop import MiniMaxH3DenoiseBranch
 from vllm_omni.diffusion.models.minimax_h3.packed_sequence import minimax_h3_packed_sequence
@@ -26,7 +27,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.paralle
 def adapter(monkeypatch):
     adapter = SimpleNamespace(module=module, metadata=AttentionMetadata(), calls=[], states=[], group=object())
     adapter.platform = SimpleNamespace(is_npu=lambda: True)
-    for owner in (platforms, module, helper):
+    for owner in (platforms, module, helper, sys.modules[Attention.__module__]):
         monkeypatch.setattr(owner, "current_omni_platform", adapter.platform)
     monkeypatch.setattr(module, "get_ulysses_mode", lambda **_: "strict")
 
@@ -73,6 +74,23 @@ def adapter(monkeypatch):
     )
     adapter.query = torch.zeros((1, 8, 4, 8), dtype=torch.bfloat16)
     return adapter
+
+
+def test_shared_attention_dispatch_without_h3(adapter):
+    layer = Attention.__new__(Attention)
+    torch.nn.Module.__init__(layer)
+    vars(layer).update(
+        vars(adapter.attention),
+        computation=AttentionComputation.SELF,
+        _explicit_cross_contract=False,
+        _active_paged_kv_adapter=lambda: None,
+        _scheduler_paged_kv=False,
+        attn_spec=None,
+    )
+    adapter.metadata.video_layout = VideoTokenLayout(prefix_len=6, latent_grid=(2, 2, 2))
+    q = adapter.query
+    torch.testing.assert_close(layer(q, q, q, adapter.metadata), q + 1)
+    assert len(adapter.calls) == 1
 
 
 def run(adapter, *, query=None):

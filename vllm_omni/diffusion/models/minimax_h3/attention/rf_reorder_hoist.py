@@ -7,9 +7,8 @@ from dataclasses import replace
 import torch
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
+from vllm_omni.diffusion.attention.distributed_sparse_attention import supports_mindiesd_ulysses
 from vllm_omni.platforms import current_omni_platform
-
-from .rainfusion_sdk_dispatch import supports_mindiesd_ulysses
 
 
 def relabel_branch(branch, permutation: torch.Tensor, inverse: torch.Tensor) -> None:

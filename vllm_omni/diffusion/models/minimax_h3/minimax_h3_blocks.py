@@ -397,8 +397,7 @@ class MiniMaxH3Attention(nn.Module):
         # Read once per forward: during an active scheduled denoise step this is
         # the candidate the layer dispatches to, and the packed layout below
         # must match that backend rather than the baseline.
-        resolved_attention = self.attention.effective_attention()
-        impl, backend, _ = resolved_attention
+        backend = self.attention.effective_attention()[1]
         if num_requests > 1:
             if not _attention_isolates_packed_requests(self.attention, backend):
                 backend_name = backend.get_name()
@@ -480,26 +479,6 @@ class MiniMaxH3Attention(nn.Module):
             extra=extra,
             video_layout=video_layout,
         )
-        if num_requests == 1:
-            from .attention.rainfusion_sdk_dispatch import try_distributed_sparse_attention
-
-            parallel_out = try_distributed_sparse_attention(
-                self.attention,
-                q.unsqueeze(0),
-                k.unsqueeze(0),
-                v.unsqueeze(0),
-                metadata,
-                resolved_attention=resolved_attention,
-            )
-            if parallel_out is not None:
-                return parallel_out.squeeze(0)
-            if video_layout is not None and video_layout.pre_rearranged:
-                if (
-                    backend is None
-                    or backend.get_name() != "RAINFUSION_ATTN"
-                    or impl._resolve_plan(metadata) is not None
-                ):
-                    raise ValueError("RF-reordered sparse rows require the admitted MindIE parallel executor")
         return self.attention(
             q.unsqueeze(0),
             k.unsqueeze(0),
