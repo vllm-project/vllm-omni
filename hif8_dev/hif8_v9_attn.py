@@ -198,9 +198,9 @@ class Hif8V9AttentionImpl(FlashAttentionImpl):
         super().__init__(*args, **kwargs)
         self.v9_adapter = Hif8V9Adapter(mock=HIF8_V9_MOCK)
 
-    def _quant_fa_fallback(self, q, k, v):
-        """quant_flash_attn (CANN 9.2 cann_ops_transformer) all-hiF8 前向。
-        BSND bf16 in/out，与 v9 路径同一契约。"""
+    def _run_qfa(self, q, k, v):
+        """quant_flash_attn (CANN 9.2 cann_ops_transformer) all-hiF8 前向，
+        与 v9_adapter 同级的另一 FA 算子实现（非 fallback）。BSND bf16 in/out。"""
         from hif8_dev.hif8_qfa import quant_fa_forward
         return quant_fa_forward(q, k, v,
                                 softmax_scale=getattr(self, "softmax_scale", 1.0),
@@ -264,11 +264,12 @@ class Hif8V9AttentionImpl(FlashAttentionImpl):
             _sk = (tuple(query.shape), tuple(key.shape))
             if _sk not in _V9_SHAPE_SEEN:
                 _V9_SHAPE_SEEN.add(_sk)
-                print(f"[hif8_shapes] q={tuple(query.shape)} k={tuple(key.shape)} "
-                      f"v={tuple(value.shape)} "
-                      f"softmax_scale={getattr(self, 'softmax_scale', None)} "
-                      f"num_heads={getattr(self, 'num_heads', None)} "
-                      f"head_size={getattr(self, 'head_size', None)}", flush=True)
+                _get_logger().debug(
+                    "[hif8_shapes] q=%s k=%s v=%s softmax_scale=%s num_heads=%s head_size=%s",
+                    tuple(query.shape), tuple(key.shape), tuple(value.shape),
+                    getattr(self, "softmax_scale", None),
+                    getattr(self, "num_heads", None),
+                    getattr(self, "head_size", None))
 
         if not self._should_use_v9(attn_metadata):
             return super().forward_npu(query, key, value, attn_metadata)
@@ -284,7 +285,7 @@ class Hif8V9AttentionImpl(FlashAttentionImpl):
             _uk = ("used", used_q, used_k)
             if _uk not in _V9_SHAPE_SEEN:
                 _V9_SHAPE_SEEN.add(_uk)
-                print(f"[hif8_shapes] used_q={used_q} used_k={used_k}", flush=True)
+                _get_logger().debug("[hif8_shapes] used_q=%s used_k=%s", used_q, used_k)
 
 
         # 非默认注意力模式守卫：v9 只实现稠密 full，VSA 稀疏/VDN/reference-KV
@@ -306,9 +307,18 @@ class Hif8V9AttentionImpl(FlashAttentionImpl):
         vv = value[:, :used_k]
 
         if os.environ.get("HIF8_ATTN_IMPL", "").lower() == "qfa":
-            # quant_flash_attn 路径（CANN 9.2），与 v9 同一守卫集（D=128/非GQA/非causal）
+            # quant_flash_attn 路径（默认 CANN 包），与 v9 同一守卫集（D=128/非GQA/非causal）。
+            # 默认包 quant_flash_attn 的 head_dim 仅支持 {64,72,128,256}（EZ9903）；
+            # 其它 head_dim（如 token_refiner 的 D）一律回退父类 bf16，避免算子崩。
+            hd = qv.shape[-1] if qv.ndim else None
+            if hd not in (64, 72, 128, 256):
+                _log_fallback_once(f"qfa guard: unsupported head_dim={hd} (default cann supports 64/72/128/256)")
+                return super().forward_npu(query, key, value, attn_metadata)
+            if getattr(self, "causal", False):
+                _log_fallback_once("qfa guard: causal=True")
+                return super().forward_npu(query, key, value, attn_metadata)
             try:
-                out = self._quant_fa_fallback(qv, kv, vv)
+                out = self._run_qfa(qv, kv, vv)
             except Exception as e:
                 _log_fallback_once(f"qfa path failed: {type(e).__name__}")
                 return super().forward_npu(query, key, value, attn_metadata)
@@ -362,7 +372,7 @@ def _register():
     # C4：注册结果必须可见——裸吞会让"backend 没接上"与"kernel 回退"两种
     # 失败混淆成同一种静默
     if ok:
-        print("[HIF8_V9] backend registered: FLASH_ATTN -> Hif8V9AttentionBackend", flush=True)
+        _get_logger().info("[HIF8_V9] backend registered: FLASH_ATTN -> Hif8V9AttentionBackend")
     elif HAS_VLLM_OMNI:
         _get_logger().warning("[HIF8_V9] backend registration returned falsy")
 

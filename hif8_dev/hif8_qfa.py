@@ -82,7 +82,7 @@ def _causal_mask(device: torch.device) -> torch.Tensor:
     return m
 
 
-def quant_fa_forward(
+def _quant_fa_forward_impl(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
@@ -124,6 +124,32 @@ def quant_fa_forward(
         layout_kv="BSND", layout_out="BSND",
     )
     return out.to(torch.bfloat16).contiguous()
+
+_OPP_KEY = "ASCEND_CUSTOM_OPP_PATH"
+_ENV_WARMED = False
+
+
+def quant_fa_forward(*args, **kwargs):
+    """Env-guarded public entry: the first QFA call in a process must resolve
+    aclnn ops with a clean ASCEND_CUSTOM_OPP_PATH. The vllm-omni serve parent
+    and mindiesd prepend their vendor OPP packages to that var before spawning
+    workers, and the quant_flash_attn op lookup SIGSEGVs while scanning them.
+    Resolution is cached per process, so only the first call needs the guard;
+    afterwards the var is restored so mindie/vllm custom ops behave normally.
+    """
+    global _ENV_WARMED
+    if _ENV_WARMED:
+        return _quant_fa_forward_impl(*args, **kwargs)
+    saved = os.environ.get(_OPP_KEY)
+    try:
+        if saved is not None:
+            del os.environ[_OPP_KEY]
+        out = _quant_fa_forward_impl(*args, **kwargs)
+        _ENV_WARMED = True
+        return out
+    finally:
+        if saved is not None:
+            os.environ[_OPP_KEY] = saved
 
 
 def is_available() -> bool:

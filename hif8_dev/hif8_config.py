@@ -39,16 +39,11 @@ import torch
 # ---------------------------------------------------------------------------
 try:
     from vllm.model_executor.layers.linear import (
-        LinearBase, LinearMethodBase, UnquantizedLinearMethod)
+        LinearBase, UnquantizedLinearMethod)
     from vllm.model_executor.layers.quantization import QuantizationMethods
     from vllm.model_executor.layers.quantization.base_config import (
         QuantizationConfig, QuantizeMethodBase)
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        is_layer_skipped)
-    from vllm.model_executor.parameter import (
-        ChannelQuantScaleParameter, ModelWeightParameter)
-    from vllm.model_executor.utils import replace_parameter
-    from vllm_omni.platforms import current_omni_platform
+    from vllm.model_executor.parameter import ModelWeightParameter
     HAS_VLLM = True
 except Exception:  # pragma: no cover - CPU dry-run path（本机无 vllm）
     HAS_VLLM = False
@@ -107,7 +102,15 @@ NPU_QUANT_MATMUL_MAX_OUT_FEATURES = int(
     os.environ.get("HIF8_MAX_N", "65535"))
 
 HIF8_ANCHOR = 15.0  # 3-bit 顶格网格点 15（对齐训练 P_HIF8_SCALE）
-HIF8_DTYPE = getattr(torch_npu, "hifloat8", 290) if HAS_NPU else 290
+if HAS_NPU:
+    if not hasattr(torch_npu, "hifloat8"):
+        raise RuntimeError(
+            "torch_npu has no 'hifloat8' attribute (dtype code 290). "
+            "This build/runtime lacks HiF8 dtype — cannot run HiF8 quantization. "
+            "Check torch_npu version / CANN runtime (requires CANN 9.2).")
+    HIF8_DTYPE = getattr(torch_npu, "hifloat8")
+else:
+    HIF8_DTYPE = 290
 
 # 只量化的 trunk linear 层（对齐训练 200 条）
 HIF8_LINEAR_NAMES = ("qkv_proj", "out_proj", "fc1", "fc2")
@@ -116,6 +119,16 @@ HIF8_SKIP_NAMES = (
     "adaln", "patch_embed", "time_embedder", "final_layer",
     "pos_embed", "proj_in", "proj_out", "conv_in", "conv_out",
 )
+
+
+def _get_logger():
+    """真机用 vllm logger；CPU dry-run 退化为 print（无 vllm）。"""
+    try:
+        import vllm.logger as _vlog
+        return _vlog.init_logger(__name__)
+    except Exception:  # pragma: no cover - CPU dry-run path
+        import logging
+        return logging.getLogger(__name__)
 
 
 def is_layer_skipped_hif8(prefix: str) -> bool:
@@ -227,23 +240,65 @@ class Hif8OnlineLinearMethod(QuantizeMethodBase):
 
     def _fell_back_to_unquantized(self, layer: LinearBase, *args,
                                   **kwargs) -> bool:
-        """wide-layer fallback：N 超限时回退 bf16（不量化）。"""
+        """wide-layer fallback：N 超限时回退 bf16（不量化）。
+
+        修复（代码检视）：
+          (a) 用 vllm ModelWeightParameter 创建权重并复用 weight_loader，使
+              vLLM 的 TP 切分加载能正确对位（裸 torch.nn.Parameter 无
+              weight_loader 会让 TP 加载直接失败）。
+          (b) 显式把 layer.quant_method 换成 UnquantizedLinearMethod，避免
+              后续 apply() 读到不存在的 layer.hif8_weight 而崩（对齐
+              int8_config.py:127-130 的正确做法）。
+        维度判定与 _create_quant_weights 同源（input_size_per_partition /
+        output_partition_sizes / input_size / output_size），保证回退权重
+        的 TP 分区形状与 weight_loader 写入语义一致。
+        """
+        # 超限判定用全量 output_size（与调用方约定一致）
         output_size = kwargs.get("output_size")
         if output_size is None and len(args) >= 2:
             output_size = args[1]
         if output_size is None:
             output_size = getattr(layer, "output_size", None)
-        if output_size is not None and \
-                output_size > NPU_QUANT_MATMUL_MAX_OUT_FEATURES:
-            # 回退：创建普通 bf16 权重（由 UnquantizedLinearMethod 语义接管）
+        if output_size is None or \
+                output_size <= NPU_QUANT_MATMUL_MAX_OUT_FEATURES:
+            return False
+
+        # (b) 交给 UnquantizedLinearMethod 语义，apply 走父类 bf16 路径
+        #     （不再读 hif8_weight）。
+        layer.quant_method = UnquantizedLinearMethod()
+
+        # 分区形状（与 _create_quant_weights 同源），供 weight_loader 写入
+        input_size_pp = kwargs.get("input_size_per_partition")
+        output_partition_sizes = kwargs.get("output_partition_sizes")
+        if input_size_pp is None:
+            input_size_pp = kwargs.get("input_size", getattr(layer, "input_size", 0))
+        if output_partition_sizes is None:
+            output_partition_sizes = [
+                kwargs.get("output_size", getattr(layer, "output_size", 0))]
+        output_size_pp = sum(output_partition_sizes)
+        params_dtype = kwargs.get("params_dtype", torch.bfloat16)
+        weight_loader = kwargs.get("weight_loader")
+
+        if HAS_VLLM:
+            # (a) ModelWeightParameter：input_dim=1 / output_dim=0 + weight_loader，
+            #     使 vLLM TP 切分加载正确写入（同 _create_quant_weights 的做法）。
+            weight = ModelWeightParameter(
+                data=torch.empty(output_size_pp, input_size_pp,
+                                 dtype=params_dtype),
+                input_dim=1,
+                output_dim=0,
+                weight_loader=weight_loader,
+            )
+            weight.requires_grad_(False)
+        else:
             weight = torch.nn.Parameter(
-                torch.empty(output_size, getattr(layer, "input_size", 0),
-                            dtype=torch.bfloat16),
+                torch.empty(output_size_pp, input_size_pp, dtype=params_dtype),
                 requires_grad=False,
             )
-            layer.register_parameter("weight", weight)
-            return True
-        return False
+            if weight_loader is not None:
+                weight.weight_loader = weight_loader
+        layer.register_parameter("weight", weight)
+        return True
 
     def _create_quant_weights(self, layer: LinearBase, *args, **kwargs):
         """创建权重参数：仅 bf16 权重（挂 weight_loader + scale）。
@@ -315,13 +370,14 @@ class Hif8OnlineLinearMethod(QuantizeMethodBase):
                             and abs(_sc - float(scale)) <= 1e-6 * max(1.0, float(scale))
                             and float(entry.get("anchor", 0)) == float(self.anchor)):
                         hif8 = entry["hif8"].to(w.device)
-                        print("[hif8_cache] HIT %s" % self._prefix, flush=True)
+                        _get_logger().info("[hif8_cache] HIT %s", self._prefix)
                     else:
-                        print("[hif8_cache] STALE %s (shape/scale/anchor mismatch)"
-                              % self._prefix, flush=True)
+                        _get_logger().warning(
+                            "[hif8_cache] STALE %s (shape/scale/anchor mismatch)",
+                            self._prefix)
                 except Exception as e:  # pragma: no cover
-                    print("[hif8_cache] load failed %s: %r" % (self._prefix, e),
-                          flush=True)
+                    _get_logger().warning("[hif8_cache] load failed %s: %r",
+                                          self._prefix, e)
             if hif8 is None:
                 hif8 = _hif8_encode(w, scale)
                 if cpath:
@@ -333,11 +389,11 @@ class Hif8OnlineLinearMethod(QuantizeMethodBase):
                              "anchor": float(self.anchor)},
                             cpath + ".tmp")
                         os.replace(cpath + ".tmp", cpath)
-                        print("[hif8_cache] SAVE %s -> %s" % (self._prefix, cpath),
-                              flush=True)
+                        _get_logger().info("[hif8_cache] SAVE %s -> %s",
+                                           self._prefix, cpath)
                     except Exception as e:  # pragma: no cover
-                        print("[hif8_cache] save failed %s: %r" % (self._prefix, e),
-                              flush=True)
+                        _get_logger().warning("[hif8_cache] save failed %s: %r",
+                                              self._prefix, e)
             layer.register_parameter(
                 "hif8_weight",
                 torch.nn.Parameter(hif8, requires_grad=False),
@@ -361,10 +417,12 @@ class Hif8OnlineLinearMethod(QuantizeMethodBase):
               bias: Optional[torch.Tensor] = None) -> torch.Tensor:
         """激活 per-token 动态量化 -> npu_quant_matmul（x1/x2 均 hif8）。"""
         if not HAS_NPU:
-            # CPU dry-run：回退 bf16 matmul（仅用于接线验证）
+            # CPU dry-run：回退 bf16 matmul（仅用于接线验证）。
+            # CPU 路径只注册了 bf16 `weight`（+weight_scale），从不注册
+            # hif8_weight，因此这里直接用 layer.weight（原 hif8_weight 分支为死代码）。
             w = getattr(layer, "weight", None)
-            if w is None:
-                w = layer.hif8_weight.float() * layer.weight_scale
+            if w is None:  # pragma: no cover - 防御：normal linear 无 weight 时给单位权重
+                w = torch.ones(x.shape[-1], x.shape[-1], dtype=layer.weight_scale.dtype)
             out = torch.nn.functional.linear(x.float(), w.float(), bias)
             return out
 
@@ -372,13 +430,15 @@ class Hif8OnlineLinearMethod(QuantizeMethodBase):
         ori_dtype = x.dtype
         x = x.reshape(-1, ori_shape[-1])
 
-        # 激活 per-token scale = amax/15，必须 1 维 [M]（A5 pertoken_scale 要求
-        # shape (m,)，[M,1] 会报 EZ1001 / aclnnQuantMatmulV5 失败）
-        a_scale = (x.abs().amax(dim=-1) / self.anchor).float()
-        a_scale = torch.where(torch.isfinite(a_scale) & (a_scale > 0), a_scale,
-                              torch.ones_like(a_scale))
-        # per-row 量化：1 维 scale + axis=0（[M,1] 不支持）
-        a_q = torch_npu.npu_quantize(x, a_scale, None, HIF8_DTYPE, axis=0)
+        # 激活 per-token 动态量化：npu_dynamic_quant（fused amax+cast）与
+        # hif8_qfa.py 的编码原语对齐（dst_type=290=hifloat8, dst_type_max=15）。
+        # 实测 per-token 语义：scale = rowMax/15（shape [M]），与旧的
+        # 手动 amax 版本位一致（epochs 实测 scale 相等）。
+        # 权重仍用 per-tensor 单 scale（w_scale [1]），与 matmul 的 x2 scale 语义一致。
+        a_q, a_scale = torch_npu.npu_dynamic_quant(
+            x, smooth_scales=None, group_index=None,
+            dst_type=HIF8_DTYPE, dst_type_max=int(self.anchor))
+        a_q = a_q.contiguous()
 
         # 权重 scale（per-tensor [1]）
         w_scale = layer.weight_scale.float()
@@ -440,18 +500,14 @@ class DiffusionHif8Config(QuantizationConfig):
 
     def get_quant_method(self, layer: torch.nn.Module,
                          prefix: str) -> Optional[QuantizeMethodBase]:
-        """按层前缀返回量化方法；白名单层返回 UnquantizedLinearMethod。"""
+        """按层前缀返回量化方法；白名单层返回 UnquantizedLinearMethod。
+
+        唯一的量化方法分发入口（框架经 component_config.py 调用）。
+        旧 get_method() 已移除——它与 get_quant_method 语义漂移（白名单层
+        一返回 UnquantizedLinearMethod、一返回 None），且无外部调用点。
+        """
         if is_layer_skipped_hif8(prefix):
             return UnquantizedLinearMethod()
-        method = Hif8OnlineLinearMethod(self)
-        method._prefix = prefix
-        return method
-
-    # -- 兼容旧接口（序列化 / 反序列化，供 config 注入链使用） --------------
-    def get_method(self, prefix: str) -> Optional[Hif8OnlineLinearMethod]:
-        """按层前缀返回量化方法；白名单层返回 None（不量化）。"""
-        if is_layer_skipped_hif8(prefix):
-            return None
         method = Hif8OnlineLinearMethod(self)
         method._prefix = prefix
         return method

@@ -88,7 +88,7 @@ def phase_decision(args):
         return torch.zeros_like(q)
 
     impl.v9_adapter.forward = rec_v9
-    impl._quant_fa_fallback = rec_qfa
+    impl._run_qfa = rec_qfa
 
     q = torch.randn(*qkv_shape)
     k = torch.randn(*qkv_shape)
