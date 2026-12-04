@@ -43,6 +43,7 @@ from vllm_omni.model_executor.models.interfaces import SupportsMRv2MultiFrameDec
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.utils.mm_outputs import partition_flat_payload, snapshot_mm_payload
+from vllm_omni.worker.action_capture import encode_action_capture_step
 from vllm_omni.worker.sparse_audio import resolve_sparse_mm_routing
 from vllm_omni.worker_v2.mooncake_capture import snapshot_mooncake_output
 from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
@@ -166,6 +167,10 @@ class OmniARModelRunner(OmniGPUModelRunner):
         self._async_mm_snapshot_pending = [False] * 4
         self._async_mm_snapshot_cursor = 0
         self._last_multimodal_snapshot_slot: int | None = None
+        # Per-step capture payloads keyed by request id, and the ids that sampled a
+        # unit this step; consumed when the model-runner output is built.
+        self._action_capture_step: dict[str, bytes] = {}
+        self._action_capture_expected_ids: set[str] = set()
 
     def _dummy_run(self, num_tokens: int, *args: Any, **kwargs: Any) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         # Upstream autotuning uses the batch token budget even when one dummy
@@ -388,6 +393,15 @@ class OmniARModelRunner(OmniGPUModelRunner):
             multimodal_outputs = self._retain_multimodal_outputs(multimodal_outputs)
             snapshot_slot = self._last_multimodal_snapshot_slot
             self._last_multimodal_snapshot_slot = None
+
+        if sampling_output.action_capture is not None:
+            self._action_capture_step, self._action_capture_expected_ids = encode_action_capture_step(
+                sampling_output.action_capture, input_batch.req_ids
+            )
+        else:
+            self._action_capture_step = {}
+            self._action_capture_expected_ids = set()
+
         post_sample = getattr(self.model_state, "post_sample", None)
         if post_sample is not None:
             post_sample(
@@ -454,6 +468,14 @@ class OmniARModelRunner(OmniGPUModelRunner):
         )
         model_runner_output.kv_extracted_req_ids = kv_extracted
         model_runner_output._async_chunk = bool(getattr(self.model_config, "async_chunk", False))
+        # Expected ids are the requests that sampled a capture unit, fixed before encoding.
+        step = self._action_capture_step
+        expected_ids = self._action_capture_expected_ids
+        self._action_capture_step = {}
+        self._action_capture_expected_ids = set()
+        if step:
+            model_runner_output.action_capture_payloads = [step.get(req_id) for req_id in input_batch.req_ids]
+            model_runner_output.action_capture_expected = [req_id in expected_ids for req_id in input_batch.req_ids]
 
         prepare_streaming = getattr(self.model_state, "prepare_streaming_audio_output", None)
         streaming_audio = (
