@@ -434,7 +434,11 @@ steps:
             pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline -m "npu and A3 and cards_1" --test-config-file tests/dfx/perf/tests/test_qwen_image_21_turbo_vllm_omni.json
             EXIT=$$?
             buildkite-agent artifact upload "tests/dfx/perf/results/*.json"
-            exit $$EXIT
+            UPLOAD_EXIT=$$?
+            if [ $$EXIT -ne 0 ]; then
+              exit $$EXIT
+            fi
+            exit $$UPLOAD_EXIT
       - label: ":full_moon: Diffusion X2I(&A&T) · MiniMax-H3-Image · Diffusers Accuracy Calibration · A3"
         key: nightly-diffusion-minimax-h3-image-diffusers-accuracy-a3
         source_file_dependencies: [diffusion_minimax_h3_image_diffusers_accuracy, ci_npu]
