@@ -300,7 +300,7 @@ def resolve_offline_components(
         if not isinstance(supplied_paths, dict) or not supplied_paths:
             raise ValueError("offline_quantization requires path or nonempty components")
         paths = supplied_paths
-    if unknown_components := set(paths) - {"transformer"}:
+    if unknown_components := set(paths) - {"transformer", "video_vae", "audio_vae"}:
         raise ValueError(f"unsupported offline components: {sorted(unknown_components)}")
     checkpoints = {name: OfflineComponentCheckpoint(path) for name, path in paths.items()}
     for checkpoint in checkpoints.values():
@@ -308,3 +308,40 @@ def resolve_offline_components(
     # Load-time reconstruction always runs: NativeMXLinearMethod re-encodes the
     # reconstructed weights once via LazyWeightMixin rather than streaming packed bytes.
     return checkpoints
+
+
+def load_offline_vae_weights(model: torch.nn.Module, checkpoint: OfflineComponentCheckpoint) -> None:
+    """Replace the original VAE state before installing its inference patches."""
+    state = model.state_dict(keep_vars=True)
+    loaded: set[str] = set()
+    with torch.no_grad():
+        for name, weight in checkpoint.iter_weights():
+            if name.endswith(".weight_quantizer.bias"):
+                # ModelSlim can serialize the same floating bias twice. Only
+                # discard this known alias when its canonical bias is present
+                # and identical; never mask an unknown or conflicting tensor.
+                canonical = name.removesuffix("weight_quantizer.bias") + "bias"
+                spec = checkpoint.tensors.get(canonical)
+                if spec is None or canonical not in state:
+                    raise ValueError(f"offline VAE bias alias lacks canonical target: {name}")
+                with safe_open(str(spec.file), framework="pt", device="cpu") as reader:
+                    bias = reader.get_tensor(canonical)
+                if weight.dtype != bias.dtype or weight.shape != bias.shape or not torch.equal(weight, bias):
+                    raise ValueError(f"offline VAE bias alias conflicts with canonical tensor: {name}")
+                continue
+            if name not in state and name.endswith((".weight_g", ".weight_v")):
+                # PyTorch's parametrized weight_norm accepts the legacy g/v
+                # names through load_state_dict hooks. Mirror that naming
+                # conversion for this streaming copy without buffering a VAE.
+                module, _, kind = name.rpartition(".")
+                original = 0 if kind == "weight_g" else 1
+                name = f"{module}.parametrizations.weight.original{original}"
+            target = state.get(name)
+            if target is None or target.shape != weight.shape:
+                raise ValueError(f"offline VAE tensor does not match original architecture: {name}")
+            if name in loaded:
+                raise ValueError(f"duplicate offline VAE target: {name}")
+            target.copy_(weight)
+            loaded.add(name)
+    if missing := state.keys() - loaded:
+        raise ValueError(f"offline VAE checkpoint is incomplete: {sorted(missing)[:8]}")

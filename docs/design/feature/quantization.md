@@ -176,9 +176,14 @@ Before native dispatch, FP4 weight views with nonzero storage offsets are
 copied into a zero-offset buffer, bounded to one output chunk. DLO buffers
 and wide AdaLN slices can otherwise expose incorrect packed-FP4 addressing;
 contiguity alone does not establish a zero storage offset.
-Native Linear inputs and outputs remain FP16, BF16, or FP32. Custom component
-readers bypass direct checkpoint mmap; HSDP and host weight runtime are rejected
-for these overrides. See the
+Native Linear inputs and outputs remain FP16, BF16, or FP32. Checkpoint VAE
+dtype helpers must not cast activations to the packed weight's uint8 dtype;
+the adapter dispatches native layers without that cast and rejects integer
+activations. Audio encoder attention routes QKV through the native module,
+then adds the checkpoint's separate Q/K/V biases once before floating attention.
+Custom component readers bypass direct checkpoint mmap; HSDP and host weight
+runtime are rejected for these overrides. VAE state replacement happens before
+inference patches are installed. See the
 [MXFP8 guide](../../user_guide/quantization/mxfp8.md#minimax-h3-offline-mx-checkpoints)
 for the supported checkpoint contract and limitations.
 

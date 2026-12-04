@@ -12,6 +12,9 @@ fallback is used.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import wraps
+from types import MethodType
 from typing import TYPE_CHECKING
 
 import torch
@@ -146,6 +149,112 @@ def native_mx_linear(
     if bias is not None:
         output = output + bias.to(output_dtype)
     return output.reshape(*shape[:-1], weight.shape[0])
+
+
+class NativeMXLinear(nn.Module):
+    """VAE Linear with byte storage and a floating input/output contract.
+
+    ``weight.dtype`` describes packed storage, never the activation dtype.
+    Checkpoint callers that inspect it must use the adapter installed below.
+    """
+
+    def __init__(self, linear: nn.Linear, bits: int, device: torch.device) -> None:
+        super().__init__()
+        self.in_features, self.out_features, self.bits = linear.in_features, linear.out_features, bits
+        weight, scale = quantize_mx_weight(linear.weight, bits, device)
+        storage_device = linear.weight.device
+        self.weight = nn.Parameter(weight.to(storage_device), requires_grad=False)
+        self.weight_scale = nn.Parameter(scale.to(storage_device), requires_grad=False)
+        self.register_parameter("bias", linear.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.ndim < 1 or x.shape[-1] != self.in_features:
+            raise ValueError("native MX input does not match logical Linear width")
+        return native_mx_linear(x, self.weight, self.weight_scale, self.bits, self.bias)
+
+
+def _with_native_mx_activation_dtype(original: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
+    @wraps(original)
+    def linear_with_module_dtype(
+        linear: nn.Module, tensor: torch.Tensor, out_dtype: torch.dtype | None = None
+    ) -> torch.Tensor:
+        if not isinstance(linear, NativeMXLinear):
+            return original(linear, tensor, out_dtype)
+        # Do not infer activation precision from uint8 MX weight storage. The
+        # cast must be avoided here: converting back inside forward is too late.
+        output = linear(tensor)
+        return output if out_dtype is None else output.to(out_dtype)
+
+    setattr(linear_with_module_dtype, "_h3_native_mx_activation_aware", True)
+    return linear_with_module_dtype
+
+
+def _native_mx_causal_attention(self: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """Checkpoint audio attention, routing QKV through the native module.
+
+    The checkpoint uses F.linear(qkv.weight, external_bias), bypassing forward.
+    Its QKV has no internal bias; apply its separate Q/K/V biases exactly once.
+    Attention itself and the checkpoint's head reduction remain floating point.
+    """
+    batch, sequence, _ = x.shape
+    qkv = self.qkv(x)
+    bias = torch.cat((self.q_bias, self.zero_k_bias, self.v_bias))
+    qkv = qkv + bias.to(dtype=qkv.dtype)
+    q, k, v = qkv.reshape(batch, sequence, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4).unbind(0)
+    x = nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=True)
+    if self.in_dim > self.out_dim:
+        x = torch.mean(x, dim=1)
+        if self.in_dim // self.num_heads != self.out_dim:
+            x = nn.functional.adaptive_avg_pool1d(x, self.out_dim)
+    else:
+        x = x.transpose(1, 2).reshape(batch, sequence, -1)
+    return self.proj(x)
+
+
+def _install_native_mx_vae_callers(model: nn.Module) -> None:
+    for module in model.modules():
+        # Remote video VAE functions share their checkpoint module namespace.
+        # Dispatch only NativeMXLinear differently; floating models using that
+        # same namespace still delegate to the original helper unchanged.
+        namespace = getattr(type(module).forward, "__globals__", {})
+        helper = namespace.get("_linear_with_module_dtype")
+        if callable(helper) and not getattr(helper, "_h3_native_mx_activation_aware", False):
+            namespace["_linear_with_module_dtype"] = _with_native_mx_activation_dtype(helper)
+
+        qkv = getattr(module, "qkv", None)
+        if not isinstance(qkv, NativeMXLinear) or not hasattr(module, "q_bias"):
+            continue
+        required = ("zero_k_bias", "v_bias", "in_dim", "out_dim", "num_heads", "head_dim", "proj")
+        if not all(hasattr(module, attr) for attr in required) or qkv.bias is not None:
+            raise ValueError(
+                "unsupported native MX audio attention contract: expected bias-free QKV and external biases"
+            )
+        if qkv.in_features != module.in_dim or qkv.out_features != 3 * module.num_heads * module.head_dim:
+            raise ValueError("unsupported native MX audio attention QKV shape")
+        module.forward = MethodType(_native_mx_causal_attention, module)
+
+
+def install_native_mx_vae(model: nn.Module, checkpoint: OfflineComponentCheckpoint, device: torch.device) -> int:
+    """Replace only delivery-quantized Linear modules before staging is built."""
+    count = 0
+    for name in checkpoint.tensors:
+        if not name.endswith(".weight"):
+            continue
+        bits = _target_bits(checkpoint.description.get(name, "FLOAT"))
+        if bits is None:
+            continue
+        path = name.removesuffix(".weight")
+        linear = model.get_submodule(path)
+        if not isinstance(linear, nn.Linear):
+            raise ValueError(f"native MX VAE weight does not target Linear: {path}")
+        parent_path, _, child = path.rpartition(".")
+        parent = model.get_submodule(parent_path) if parent_path else model
+        setattr(parent, child, NativeMXLinear(linear, bits, device))
+        count += 1
+    if count:
+        _install_native_mx_vae_callers(model)
+    logger.info("Installed H3 native MX VAE mode=%s matrices=%d", checkpoint.execution_mode, count)
+    return count
 
 
 class NativeMXLinearMethod(LazyWeightMixin, LinearMethodBase):

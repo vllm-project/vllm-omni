@@ -293,6 +293,8 @@ omni = Omni(
         "offline_quantization": {
             "components": {
                 "transformer": "/path/to/mx/transformer",
+                "video_vae": "/path/to/mx/video_vae",
+                "audio_vae": "/path/to/mx/audio_vae",
             },
             "execution_mode": "native_mx",
         },
@@ -300,8 +302,8 @@ omni = Omni(
 )
 ```
 
-- Pass `path` for a single transformer directory or `components` with
-  `"transformer"` to override DiT weights.
+- Pass `path` for a single transformer directory or `components` to override
+  any subset of `transformer`, `video_vae`, and `audio_vae`.
 - Keep `quantization_config=None` when overriding `transformer`. `execution_mode`
   defaults to `native_auto` (resolving to `native_mx` on Ascend A5); use
   `execution_mode="dequantize"` for CPU floating-point weight reconstruction
@@ -312,8 +314,13 @@ omni = Omni(
 - At load time, all delivery scales (including optional FP32 dual scales) are
   applied before encoding weights once into native single-scale MX groups of
   32 for `npu_dynamic_mx_quant` and `npu_quant_matmul`.
+- Offline VAE overrides construct the VAE from its original config and
+  modeling code without loading the original VAE weight file first, require
+  both encoder and decoder enabled, and replace only quantized `nn.Linear`
+  layers.
 - Currently requires a standalone native H3 partition without HSDP, host
-  weight runtime, LoRA/fused adapters, or a combined FL2VA/Ref2VA model.
+  weight runtime, LoRA/fused adapters, replacement VAE decoders, or a combined
+  FL2VA/Ref2VA model.
 - Real Ascend A5 kernel regression tests (`tests/platforms/npu/quant/test_h3_native_mx.py`)
   are currently validated manually on A5 hardware because NPU CI pipelines do
   not yet define an A5 test lane; run manually on A5 with
