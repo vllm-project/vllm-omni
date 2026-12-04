@@ -18,6 +18,7 @@ logger = init_logger(__name__)
 
 
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 
 
@@ -63,6 +64,15 @@ class OmniPlatform(Platform):
         return self._omni_enum == OmniPlatformEnum.OOT
 
     @classmethod
+    def prepare_model_quant_config(cls, quant_config, *, model_config=None):
+        """Adapt the stage quantization configuration before constructing its layers."""
+        return quant_config
+
+    @classmethod
+    def resolve_expert_quant_config(cls, quant_config, prefix: str):
+        return quant_config
+
+    @classmethod
     def prepare_stage_engine(cls) -> None:
         """Install platform runtime compatibility before constructing a stage engine."""
         return None
@@ -88,6 +98,11 @@ class OmniPlatform(Platform):
 
     @classmethod
     def prepare_diffusion_op_runtime(cls, op_name: str, **kwargs: Any) -> None:
+        return None
+
+    @classmethod
+    def apply_diffusion_model_patches(cls, model: nn.Module, od_config: "OmniDiffusionConfig") -> None:
+        """Apply platform-specific rewrites after common model initialization."""
         return None
 
     @classmethod
@@ -145,6 +160,47 @@ class OmniPlatform(Platform):
         raise NotImplementedError
 
     @classmethod
+    def resolve_diffusion_attn_backend(
+        cls,
+        selected_backend: str | None,
+        head_size: int,
+        allow_trtllm_default: bool = True,
+        *,
+        method: str = "dense",
+        implementation: str = "auto",
+    ) -> str:
+        """Resolve a provider for the requested execution method.
+
+        Dense requests retain each platform's existing selection policy. Sparse
+        requests use the adapter's selection checks, never dense-kernel support
+        checks. Actual sparse tensor support remains request-preparation work.
+        Platforms may override this entry point for method-specific policy.
+        """
+        if method == "dense":
+            return cls.get_diffusion_attn_backend_cls(
+                selected_backend=selected_backend,
+                head_size=head_size,
+                allow_trtllm_default=allow_trtllm_default,
+            )
+        if method != "block_sparse":
+            raise ValueError(f"Unknown diffusion attention method: {method}")
+        if selected_backend is None:
+            raise ValueError("block_sparse requires an explicit backend")
+        # The current shared selector/orchestration requires CUDA, independently
+        # of which provider executes its selected blocks.
+        if cls._omni_enum != OmniPlatformEnum.CUDA:
+            raise ValueError(f"block_sparse requires CUDA; current platform is {cls._omni_enum.value}")
+
+        from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
+
+        backend = DiffusionAttentionBackendEnum[selected_backend.upper()]
+        adapter_cls = backend.get_class().get_block_sparse_adapter()
+        if adapter_cls is None:
+            raise ValueError(f"{backend.name}: no adapter for the shared block selection")
+        adapter_cls.validate_selection(implementation, head_size)
+        return backend.get_path()
+
+    @classmethod
     def validate_diffusion_attn_backend(cls, selected_backend: str) -> None:
         """Reject an explicitly selected backend this platform cannot run.
 
@@ -159,12 +215,24 @@ class OmniPlatform(Platform):
 
         supported = backend_cls.supported_platforms
         platform = cls._omni_enum.value
+        out_of_tree = cls._omni_enum == OmniPlatformEnum.OOT
         if supported is not None and platform not in supported:
+            suggestion = "TORCH_SDPA" if out_of_tree else "FLASH_ATTN or TORCH_SDPA"
             raise ValueError(
                 f"The {backend_upper} diffusion attention backend runs on {', '.join(supported)} only, "
                 f"but the current platform is {platform}. Select a backend supported here, "
-                "such as FLASH_ATTN or TORCH_SDPA."
+                f"such as {suggestion}."
             )
+        if out_of_tree:
+            from vllm_omni.diffusion.attention.backends.abstract import AttentionImpl
+
+            # Out-of-tree platforms dispatch to forward_oot, which only some
+            # implementations provide; reject the others before the first forward.
+            if backend_cls.get_impl_cls().forward_oot is AttentionImpl.forward_oot:
+                raise ValueError(
+                    f"The {backend_upper} diffusion attention backend does not implement forward_oot, "
+                    "so it cannot run on out-of-tree platforms. Select a backend that does, such as TORCH_SDPA."
+                )
         backend_cls.validate_available()
 
     @classmethod
@@ -349,6 +417,13 @@ class OmniPlatform(Platform):
 
     @classmethod
     def supports_float64(cls) -> bool:
+        return True
+
+    @classmethod
+    def supports_device_tensor_ipc(cls) -> bool:
+        """Whether small device tensors may be pickled inline across the diffusion
+        IPC queue with their device intact. Platforms that return False have them
+        moved to CPU before pickling."""
         return True
 
     @classmethod
