@@ -770,7 +770,7 @@ def test_dlo_text_residency_rejects_explicit_encoder_offload():
 @pytest.mark.parametrize("encoder_loaded", [False, True])
 @pytest.mark.parametrize("compact", [False, True])
 def test_dlo_text_residency_plan_and_placement(
-    monkeypatch, mocker, text_resident, vae_resident, encoder_loaded, compact
+    monkeypatch, mocker, text_resident, vae_resident, encoder_loaded, compact, tmp_path
 ):
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
@@ -785,7 +785,7 @@ def test_dlo_text_residency_plan_and_placement(
         pipeline_module, "is_minimax_h3_modular", mocker.Mock(side_effect=RuntimeError("stop after component plan"))
     )
     config = OmniDiffusionConfig(
-        model="unused",
+        model=str(tmp_path),
         enable_distributed_layerwise_offload=not compact,
         diffusion_offload_config=(
             {"mode": "layer", "components": ["dit"], "layer_options": {"dit": {"weight_transfer": "allgather"}}}
@@ -842,3 +842,27 @@ def test_dlo_text_residency_plan_and_placement(
     assert install_encoder_hooks.call_count == int(encoder_streamed)
     assert pipeline.text_encoder.offload_to_cpu.call_count == int(encoder_streamed)
     assert pipeline.text_encoder.to.call_count == int(encoder_loaded and not encoder_streamed)
+
+
+@pytest.mark.parametrize("option", ["dlo_vae_resident", "dlo_text_encoder_resident"])
+@pytest.mark.parametrize("compact", [False, True])
+def test_dlo_residency_rejects_file_backed_offload(monkeypatch, mocker, option, compact):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+
+    monkeypatch.setattr(pipeline_module, "get_local_device", lambda: torch.device("cuda"))
+    mocker.patch.object(pipeline_module.current_omni_platform, "is_cuda", return_value=True)
+    config = OmniDiffusionConfig(
+        num_gpus=1,
+        enforce_eager=True,
+        enable_distributed_layerwise_offload=not compact,
+        diffusion_offload_config=(
+            {"mode": "layer", "components": ["dit"], "layer_options": {"dit": {"weight_transfer": "allgather"}}}
+            if compact
+            else None
+        ),
+        additional_config={"minimax_h3_file_backed_offload": True},
+        **{option: True},
+    )
+    with pytest.raises(ValueError, match="file-backed offload cannot be combined with other weight management modes"):
+        pipeline_module.MiniMaxH3Pipeline(od_config=config)

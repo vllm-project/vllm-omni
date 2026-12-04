@@ -83,3 +83,15 @@ def test_resident_reaches_worker_and_ipc(typed, cli_value, expected, resident_op
     kwargs = extract_diffusion_stage_config_kwargs(args, stage_id=0, include_engine_adapter_metadata=True)
     kwargs.pop("model")
     assert getattr(OmniDiffusionConfig.from_kwargs(**kwargs), resident_option) is expected
+
+
+@pytest.mark.parametrize("value", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("exclude_scoped", [False, True])
+def test_resident_stage_override_respects_internal_keys(value, reverse, exclude_scoped, resident_option):
+    scoped = f"stage_1_{resident_option}"
+    items = [(resident_option, not value), (scoped, value)]
+    overrides = dict(reversed(items) if reverse else items)
+    excluded = {scoped} if exclude_scoped else {resident_option}
+    expected = {resident_option: not value} if exclude_scoped else {}
+    assert build_stage_runtime_overrides(1, overrides, internal_keys=excluded) == expected

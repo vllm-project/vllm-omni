@@ -130,6 +130,8 @@ stages:
 ```
 
 Both flags require an effective distributed layerwise strategy in MiniMax H3.
+They cannot be combined with `minimax_h3_file_backed_offload`, which requires
+no other weight-management mode.
 Each rank must have enough memory for its resident VAE and encoder weights
 alongside active offloaded components, DLO buffers, activations, and workspaces.
 Encoder residency can also increase startup memory peaks. Insufficient memory

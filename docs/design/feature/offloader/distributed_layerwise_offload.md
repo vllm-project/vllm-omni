@@ -270,6 +270,8 @@ encoder TP ownership and unloaded stubs. The default is false, an effective DLO
 strategy is required, and explicit `text_encoder` offload selection conflicts
 with residency. The VAE flag and DiT offload remain independent. Allocator-cache
 registration and cleanup do not evict these live resident weights.
+Both residency flags require DLO and therefore conflict with file-backed
+offload, whose existing guard rejects other weight-management modes.
 
 MiniMax-H3 DLO keeps one bounded PyTorch allocator cache across its staged
 encoder, DiT, and VAE component boundaries so allocations released by one
