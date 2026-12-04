@@ -151,7 +151,7 @@ def _validate_mindiesd_parameters(attention, query, key, value, metadata, resolv
         or attention.paged_kv_cache_role is not None
         or query.ndim != 4
         or query.shape[0] != 1
-        or query.dtype not in ((torch.bfloat16, torch.float16) if precision == "fp16" else (torch.bfloat16,))
+        or query.dtype not in ((torch.bfloat16, torch.float16) if precision in ("bf16", "fp16") else (torch.bfloat16,))
         or any(t.shape != query.shape or t.dtype != query.dtype or t.device != query.device for t in (key, value))
         or metadata.full_attn_spans is not None
         or metadata.attn_mask is not None
@@ -189,10 +189,8 @@ def _validate_mindiesd_parameters(attention, query, key, value, metadata, resolv
     cp_size = dist.get_world_size(cp_group) if cp_group is not None else 1
     if plan is None or not 0 < plan.used_len <= world * cp_size * query.shape[1]:
         return None
-    if effective_metadata.extra.get("kv_cache_dtype", "float") not in ("float", "bf16", precision):
-        raise ValueError(
-            "MindIE parallel precision must be selected by block_sparse.precision without a conflicting KV dtype"
-        )
+    if effective_metadata.extra.get("kv_cache_dtype", "float") not in ("float", precision):
+        raise ValueError("MindIE parallel block_sparse.precision conflicts with kv_cache_dtype")
     pre_rearranged = bool(getattr(metadata.video_layout, "pre_rearranged", False))
     if cp_group is not None:
         if not pre_rearranged:
@@ -236,8 +234,9 @@ def try_distributed_sparse_attention(
     if resource.config != rf.parallel:
         raise RuntimeError("MindIE parallel configuration must agree across layers sharing a communicator/device")
     tensors = (query, key, value)
-    if rf.precision == "fp16" and query.dtype != torch.float16:
-        tensors = (query.to(torch.float16), key.to(torch.float16), value.to(torch.float16))
+    if rf.precision in ("bf16", "fp16"):
+        dtype = torch.float16 if rf.precision == "fp16" else torch.bfloat16
+        tensors = (query.to(dtype), key.to(dtype), value.to(dtype))
     return resource.execute(
         *tensors,
         spans,

@@ -12,6 +12,7 @@ from vllm_omni import platforms
 from vllm_omni.diffusion.attention import distributed_sparse_attention as module
 from vllm_omni.diffusion.attention.backends import rainfusion_attn
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, VideoTokenLayout
+from vllm_omni.diffusion.attention.backends.rainfusion_attn import RainFusionAttentionImpl
 from vllm_omni.diffusion.attention.layer import Attention, AttentionComputation
 from vllm_omni.diffusion.data import MindIEParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.group_coordinator import SequenceParallelResources
@@ -62,7 +63,14 @@ def adapter(monkeypatch):
     rf = SimpleNamespace(precision="bf16", sparse_type="rf_v3", bsa_backend="eagle", sparsity=0.8)
     rf.parallel = MindIEParallelConfig()
     adapter.impl = SimpleNamespace(rainfusion=rf, softmax_scale=0.125, _resolve_plan=lambda metadata: adapter.plan)
-    adapter.attention = SimpleNamespace(
+    adapter.attention = Attention.__new__(Attention)
+    torch.nn.Module.__init__(adapter.attention)
+    vars(adapter.attention).update(
+        computation=AttentionComputation.SELF,
+        _explicit_cross_contract=False,
+        _active_paged_kv_adapter=lambda: None,
+        _scheduler_paged_kv=False,
+        attn_spec=None,
         causal=False,
         qkv_layout="BSND",
         _has_custom_attention=False,
@@ -76,20 +84,15 @@ def adapter(monkeypatch):
     return adapter
 
 
-def test_shared_attention_dispatch_without_h3(adapter):
-    layer = Attention.__new__(Attention)
-    torch.nn.Module.__init__(layer)
-    vars(layer).update(
-        vars(adapter.attention),
-        computation=AttentionComputation.SELF,
-        _explicit_cross_contract=False,
-        _active_paged_kv_adapter=lambda: None,
-        _scheduler_paged_kv=False,
-        attn_spec=None,
-    )
-    adapter.metadata.video_layout = VideoTokenLayout(prefix_len=6, latent_grid=(2, 2, 2))
-    q = adapter.query
-    torch.testing.assert_close(layer(q, q, q, adapter.metadata), q + 1)
+@pytest.mark.parametrize("kv_dtype,expected", [("bf16", torch.bfloat16), ("float", torch.float16)])
+def test_fp16_respects_explicit_bf16(adapter, monkeypatch, kv_dtype, expected):
+    adapter.impl.rainfusion.precision = "fp16"
+    adapter.metadata.extra["kv_cache_dtype"] = kv_dtype
+    monkeypatch.setitem(sys.modules, "mindiesd", SimpleNamespace(sparse_attention=lambda q, k, v, **kw: q.clone()))
+    monkeypatch.setattr(rainfusion_attn, "_mindiesd_supports_precision", lambda: True)
+    q = torch.full((1, 14, 2, 128), 1.003, dtype=torch.float32)
+    out = RainFusionAttentionImpl._forward_sparse_npu(adapter.impl, q, q, q, adapter.plan, adapter.metadata)
+    assert torch.equal(out, q.to(expected).float())
 
 
 def run(adapter, *, query=None):
@@ -120,12 +123,12 @@ def test_sdk_routes(adapter, sparse_type, precision, backend, quantized, ulysses
     )
     if ulysses:
         use_cp(adapter, ulysses)
-        adapter.metadata.video_layout = VideoTokenLayout(pre_rearranged=True)
         adapter.plan.used_len = 251
         adapter.plan.video_spans = [{"start": 123, "latent_shape": [2, 8, 8]}]
-    dtype = torch.float16 if precision == "fp16" and enabled else torch.bfloat16
+    dtype = torch.float16 if precision in ("bf16", "fp16") and enabled else torch.bfloat16
     query = torch.zeros((1, 32, 56, 128), dtype=dtype)
-    output = run(adapter, query=query)
+    adapter.metadata.video_layout = VideoTokenLayout(pre_rearranged=bool(ulysses))
+    output = adapter.attention(query, query, query, adapter.metadata)
     assert output.dtype == dtype and torch.equal(output, query + 1)
     run(adapter, query=query)
     (state,) = adapter.states
@@ -133,8 +136,9 @@ def test_sdk_routes(adapter, sparse_type, precision, backend, quantized, ulysses
     assert state.quantized_comm is quantized and state.bsa_backend == backend
     assert state.overlap_comm is enabled and state.optimize_attention_pipeline is enabled
     q, k, v, spans, kwargs = adapter.calls[0]
-    if precision == "fp16":
-        assert all(t.dtype == torch.float16 for t in (q, k, v))
+    if precision in ("bf16", "fp16"):
+        expected = torch.float16 if precision == "fp16" else torch.bfloat16
+        assert all(t.dtype == expected for t in (q, k, v))
     else:
         assert q is k is v is query
     assert spans == (adapter.plan.video_spans or [{"start": 6, "latent_shape": [2, 2, 2]}])
@@ -188,9 +192,7 @@ def test_rf_hoist_preserves_modalities_and_declines_an_unresolved_plan(adapter, 
     config = adapter.impl.rainfusion
     config.enabled, config.skip_layers, config.start_step, config.end_step = True, frozenset(), 1, 0
     adapter.impl.layer_idx = 0
-    adapter.impl._resolve_plan = lambda metadata: rainfusion_attn.RainFusionAttentionImpl._resolve_plan(
-        adapter.impl, metadata
-    )
+    adapter.impl._resolve_plan = lambda metadata: RainFusionAttentionImpl._resolve_plan(adapter.impl, metadata)
     adapter.impl._resolve_layout_plan = lambda _: None
     assert not helper.maybe_hoist_branch(branch, model)
     assert not branch.static_kwargs["video_token_layout"].pre_rearranged
@@ -303,7 +305,7 @@ def test_cp_degree_capability_is_owned_by_sdk(adapter, monkeypatch, ulysses_size
     use_cp(adapter, ulysses_size, cp_size)
     config = SimpleNamespace(parallel_config=SimpleNamespace(ulysses_degree=ulysses_size, allgather_degree=cp_size))
     monkeypatch.setattr(rainfusion_attn, "get_current_diffusion_config_or_none", lambda: config)
-    rainfusion_attn.RainFusionAttentionImpl._validate_parallel_config(adapter.impl)
+    RainFusionAttentionImpl._validate_parallel_config(adapter.impl)
     adapter.metadata.video_layout = VideoTokenLayout(pre_rearranged=True)
     q = torch.zeros((1, 32, 56, 128), dtype=torch.bfloat16)
     assert torch.equal(run(adapter, query=q), q + 1)

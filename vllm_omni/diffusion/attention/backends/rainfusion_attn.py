@@ -658,7 +658,7 @@ class RainFusionAttentionImpl(AttentionImpl):
             raise ValueError(_INCOMPATIBLE_MINDIESD)
         extra = attn_metadata.extra if attn_metadata else {}
         requested = extra.get("kv_cache_dtype", self.rainfusion.precision)
-        if requested in ("float", "bf16") and self.rainfusion.precision == "fp16":
+        if requested == "float" and self.rainfusion.precision == "fp16":
             requested = "fp16"
         reason = None
         if requested in ("float", "bf16"):
@@ -686,8 +686,9 @@ class RainFusionAttentionImpl(AttentionImpl):
         # empty tail when the sequence needs no padding.
         q, q_pad = torch.split(query, [used, query.shape[1] - used], dim=1)
         k, v = key[:, :used], value[:, :used]
-        if precision == "fp16":
-            q, k, v = q.to(torch.float16), k.to(torch.float16), v.to(torch.float16)
+        if precision in ("fp16", "bf16"):
+            dtype = torch.float16 if precision == "fp16" else torch.bfloat16
+            q, k, v = q.to(dtype), k.to(dtype), v.to(dtype)
         # Ulysses has already gathered the full sequence onto this rank and split
         # the heads, so read the head count off the tensor rather than num_heads.
         common_kwargs: dict[str, object] = {
@@ -720,7 +721,7 @@ class RainFusionAttentionImpl(AttentionImpl):
                 latent_shape_k=plan.latent_shape,
             )
             out = sparse_attention(q, k, v, **common_kwargs)
-        if precision == "fp16":
+        if precision in ("bf16", "fp16"):
             out = out.to(query.dtype)
         if used == query.shape[1]:
             return out
