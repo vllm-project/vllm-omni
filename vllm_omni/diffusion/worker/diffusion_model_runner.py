@@ -774,8 +774,6 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         reflects the current execution slice and not the global historical
         maximum.
 
-        Reserved peak (``peak_memory_mb``)
-
         Uses max_memory_reserved (CUDA memory pool high-water mark) rather than
         max_memory_allocated so that allocator fragmentation is also visible.
         See: https://docs.pytorch.org/docs/stable/generated/torch.cuda.memory.max_memory_reserved.html
