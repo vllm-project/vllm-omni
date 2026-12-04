@@ -378,11 +378,13 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         )
 
     def fast_path_active(self, request_id: str, output_metadata: Mapping[str, object]) -> bool:
-        """Decode back to back on silence frames while the function head is inside a tool call.
+        """Decode back to back on silence frames inside a tool call or its response injection.
 
         The thinker publishes ``nvc_function_fast_path`` as the call state the
         frame was decoded in, so the first frame inside the call opens the
-        stretch and the frame that decodes ``EOTC`` closes it. One call may
+        stretch and the frame that decodes ``EOTC`` closes it. A frame that
+        injects a forced tool-response token is flagged too, so the response
+        is also injected back to back. One stretch may
         issue at most ``_FAST_PATH_MAX_STEPS`` such frames: a model that never
         leaves the call degrades to one token per client frame again instead of
         spinning unbounded. The count is per request and resets when the flag
