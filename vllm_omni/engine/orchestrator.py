@@ -100,7 +100,7 @@ from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClientBase
 from vllm_omni.engine.stage_init_utils import StageMetadata
 from vllm_omni.engine.stage_pool import StagePool, StageRequestMetrics, StageUnavailableError
 from vllm_omni.errors import DEFAULT_CLIENT_ERROR_TYPE, OmniClientError
-from vllm_omni.inputs.data import OmniPromptType, OmniSamplingParams, PreprocessedStagePrompt
+from vllm_omni.inputs.data import OmniPromptType, OmniSamplingParams
 from vllm_omni.metrics import definitions as metric_defs
 from vllm_omni.metrics.prometheus import OmniRequestCounter
 from vllm_omni.metrics.stat_logger import OmniPrometheusStatLogger
@@ -3041,9 +3041,22 @@ class OrchestratorBase:
     ) -> Any:
         """Process a bypassing request's raw prompt with the input processor that also prepares the
         prompts forwarded to this stage, so the stage keeps a single multimodal cache sender."""
-        if isinstance(prompt, PreprocessedStagePrompt):
+        startup_marker = os.getenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP")
+        if (
+            stage_id == 1
+            and startup_marker
+            and req_id.startswith("minicpmo-talker-startup-")
+            and os.path.isfile(startup_marker)
+            and self._next_stage_input_is_tokens(prompt)
+        ):
+            # A synthetic Talker handoff is already tokenized. Use the same
+            # constructor as a normal Thinker-to-Talker transfer.
             request = await self._build_next_stage_request(
-                req_id, stage_id, prompt, req_state.sampling_params_list[stage_id], replica_id=replica_id
+                req_id,
+                stage_id,
+                prompt,
+                req_state.sampling_params_list[stage_id],
+                replica_id=replica_id,
             )
             return apply_omni_final_stage_metadata(request, req_state.final_stage_id)
         if replica_id is not None:

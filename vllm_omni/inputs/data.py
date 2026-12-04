@@ -92,10 +92,6 @@ class OmniTokensPrompt(TokensPrompt):
     model_intermediate_buffer: NotRequired[dict[str, Any]]
 
 
-class PreprocessedStagePrompt(dict[str, Any]):
-    """Internal, tokenized stage input that already carries its stage payload."""
-
-
 class OmniTokenInputs(TokensInput):
     """Token inputs with optional embeddings and stage payloads.
 

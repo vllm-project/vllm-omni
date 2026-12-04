@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -177,7 +177,6 @@ class OmniEngineBase:
         trust_remote_code: bool | None = None,
         client_config: OmniClientConfig | None = None,
         otlp_traces_endpoint: str | None = None,
-        startup_warmup_directory: Callable[[], str] | None = None,
         **kwargs: Any,
     ) -> None:
         from vllm_omni.tracing import create_tracer_provider
@@ -345,17 +344,6 @@ class OmniEngineBase:
                     if stage_cfg.stage_id != self._single_stage_id_filter:
                         stage_cfg.runtime_config.num_replicas = 0
                         stage_cfg.runtime_config.devices = None
-
-        self.startup_warmup = None
-        if startup_warmup_directory is not None and (self._single_stage_id_filter is None or self.single_stage_mode):
-            from vllm_omni.engine.startup_warmup import configure_startup_warmup
-
-            self.startup_warmup = configure_startup_warmup(
-                resolution.pipeline_config if resolution is not None else pipeline_config,
-                self.stage_configs,
-                startup_warmup_directory,
-                local_stage_id=self._single_stage_id_filter,
-            )
 
         if self._config_resolution is None:
             # Same model, trust_remote_code and deploy path as the resolution

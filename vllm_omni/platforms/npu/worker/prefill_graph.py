@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Exact-length Ascend graphs for single-request MiniCPM-o prefill."""
+"""Exact-length raw NPU graphs for single-request MiniCPM-o prefill."""
 
 from copy import copy
 from pathlib import Path
@@ -12,15 +12,13 @@ from vllm.forward_context import BatchDescriptor, get_forward_context, override_
 from vllm.logger import init_logger
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 
-from vllm_omni.model_executor.models.minicpmo_4_5.config import (
-    TALKER_STARTUP_LENGTHS,
-    TALKER_STARTUP_PREFIX,
-    THINKER_STARTUP_LENGTHS,
-    THINKER_STARTUP_PREFIX,
-)
 from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticShapeAttentionBackendImpl
 
 logger = init_logger(__name__)
+THINKER_STARTUP_PREFIX = "minicpmo-thinker-startup-"
+THINKER_STARTUP_LENGTHS = range(128, 161)
+TALKER_STARTUP_PREFIX = "minicpmo-talker-startup-"
+TALKER_STARTUP_LENGTHS = range(7, 24)
 PREFILL_CAPTURE_FREE_BYTES = 6 * 1024**3
 
 
@@ -151,8 +149,6 @@ def _kv_rows(kv, indices):
 
 
 def run_prefill(runner, model_inputs, batch, desc, *, startup_path, thinker=False):
-    if runner.model_config.enforce_eager:
-        return None
     lengths = THINKER_STARTUP_LENGTHS if thinker else TALKER_STARTUP_LENGTHS
     if batch.num_reqs != 1 or batch.num_tokens not in lengths:
         return None

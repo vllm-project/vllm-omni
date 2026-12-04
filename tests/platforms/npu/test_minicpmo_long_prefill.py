@@ -8,9 +8,9 @@ import pytest
 
 pytest.importorskip("vllm_ascend")
 
-from vllm_omni.platforms.npu.models import minicpmo_prefill_graph as prefill_graph
 from vllm_omni.platforms.npu.models import minicpmo_runner
 from vllm_omni.platforms.npu.models.minicpmo_runner import MiniCPMONPUARModelRunner, _minicpmo_mixed_long_prefill
+from vllm_omni.platforms.npu.worker import prefill_graph
 from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -56,7 +56,7 @@ def test_kstep_talker_prefill_skips_compile_for_graph_reference_and_fallback(
     runner.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(model_stage="tts", architectures=["MiniCPMO45OmniForConditionalGeneration"]),
     )
-    runner._talker_prefill_startup_path = "startup-marker"
+    monkeypatch.setenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP", "startup-marker")
     runner._kstep_ran_last = True
     context = SimpleNamespace(skip_compiled=False)
     monkeypatch.setattr(minicpmo_runner, "get_forward_context", lambda: context)

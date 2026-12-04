@@ -19,7 +19,7 @@ from unittest.mock import Mock
 import pytest
 from omegaconf import OmegaConf
 from pydantic import ValidationError
-from transformers import AutoConfig, PretrainedConfig, Qwen3Config, Qwen3OmniMoeConfig
+from transformers import AutoConfig, PretrainedConfig, Qwen3OmniMoeConfig
 from vllm.config import VllmConfig
 from vllm.config.utils import hash_config
 from vllm.engine.arg_utils import EngineArgs
@@ -296,21 +296,6 @@ def test_scheduler_window_policy_preserves_the_model_compile_key():
         "vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv.MiniCPMO45SchedulerWindowPolicy"
     )
     assert hash_config(config) == original
-
-
-def test_startup_warmup_path_preserves_the_model_compile_key(tmp_path):
-    model_dir = tmp_path / "model"
-    Qwen3Config(architectures=["Qwen3ForCausalLM"]).save_pretrained(model_dir)
-    marker = str(tmp_path / "minicpmo-prefill-1")
-    config = OmniEngineArgs(
-        model=str(model_dir), worker_cls=AR_WORKER_CLS, startup_warmup_path=marker
-    ).create_engine_config()
-    assert config.model_config.startup_warmup_path == marker
-    with_marker = hash_config(config)
-    config.model_config.startup_warmup_path = str(tmp_path / "next-service")
-    assert hash_config(config) == with_marker
-    config.model_config.startup_warmup_path = None
-    assert hash_config(config) == with_marker
 
 
 def test_compute_hash_keeps_stage_connector_settings():

@@ -66,7 +66,7 @@ from vllm_omni.engine.stage_init_utils import StageMetadata
 from vllm_omni.engine.stage_pool import StagePool, StageUnavailableError
 from vllm_omni.entrypoints.client_request_state import ClientRequestState
 from vllm_omni.errors import OmniClientError
-from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams, PreprocessedStagePrompt
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams
 from vllm_omni.metrics.stats import StageRequestStats, StageStats
 from vllm_omni.outputs import OmniRequestOutput, StagePostWarmupMemoryStats
 from vllm_omni.outputs.output_processor import MultimodalOutputProcessor
@@ -1142,9 +1142,10 @@ def test_processed_stage_request_preserves_metadata_forms(metadata_kind, buffer)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("preprocessed", [False, True], ids=["raw", "preprocessed"])
-async def test_add_request_bypassing_stage0_enters_at_stage1(orchestrator_factory, preprocessed) -> None:
-    """Only raw prompts pass through the entry stage's input processor."""
+async def test_add_request_bypassing_stage0_enters_at_stage1(orchestrator_factory) -> None:
+    """A raw prompt with ``entry_stage_id=1`` is processed by stage 1's input processor
+    (the one that also prepares prompts forwarded to it) with the request's LoRA, and
+    never reaches stage 0."""
     stage0 = FakeStageClient(stage_type="llm", final_output=False)
     stage1 = FakeStageClient(stage_type="llm", final_output=True)
     processors = [
@@ -1152,13 +1153,8 @@ async def test_add_request_bypassing_stage0_enters_at_stage1(orchestrator_factor
         FakeOutputProcessor(request_outputs=[_build_request_output("req-bypass", token_ids=[10, 11], finished=True)]),
     ]
     orchestrator_fixture = orchestrator_factory([stage0, stage1], output_processors=processors)
-    embeds = torch.ones(3, 4)
-    if preprocessed:
-        prompt = PreprocessedStagePrompt(prompt_token_ids=[1, 2, 3], prompt_embeds=embeds)
-        lora = None
-    else:
-        prompt = {"prompt_token_ids": [1, 2, 3], "multi_modal_data": {"image": ["frame-0"]}}
-        lora = LoRARequest("adapter", 1, "/adapters/adapter")
+    raw_prompt = {"prompt_token_ids": [1, 2, 3], "multi_modal_data": {"image": ["frame-0"]}}
+    lora = LoRARequest("adapter", 1, "/adapters/adapter")
     processed_prompts: list[Any] = []
 
     def process_inputs(*, request_id, prompt, params, **kwargs):
@@ -1173,8 +1169,8 @@ async def test_add_request_bypassing_stage0_enters_at_stage1(orchestrator_factor
         await _enqueue_add_request(
             orchestrator_fixture,
             request_id="req-bypass",
-            prompt=prompt,
-            original_prompt=prompt,
+            prompt=raw_prompt,
+            original_prompt=raw_prompt,
             sampling_params_list=[_sampling_params(), _sampling_params()],
             final_stage_id=1,
             entry_stage_id=1,
@@ -1182,14 +1178,8 @@ async def test_add_request_bypassing_stage0_enters_at_stage1(orchestrator_factor
         )
 
         await _wait_for(lambda: len(stage1.add_request_calls) == 1)
-        submitted = stage1.add_request_calls[0][0]
-        if preprocessed:
-            assert processed_prompts == []
-            assert submitted.prompt_token_ids.tolist() == [1, 2, 3]
-            assert torch.equal(submitted.prompt_embeds, embeds)
-        else:
-            assert processed_prompts == [(prompt, lora)]
-            assert submitted.prompt_token_ids == [4, 5, 6]
+        assert processed_prompts == [(raw_prompt, lora)]
+        assert stage1.add_request_calls[0][0].prompt_token_ids == [4, 5, 6]
         stage1.push_engine_core_outputs(_engine_core_outputs("stage1-raw", 1.0))
 
         output_msg = await _get_output_message(orchestrator_fixture)

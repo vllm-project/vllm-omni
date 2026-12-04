@@ -554,7 +554,6 @@ class PipelineConfig:
     # Dotted path of the model's ``DuplexModelPlugin``. Online serving uses
     # DuplexOmni only when the deploy configuration selects session_mode: duplex.
     duplex_plugin: str | None = None
-    startup_warmup: str | None = None
     # Preserve legacy turn deployments when adding an optional duplex plugin.
     default_session_mode: str | None = None
     # Legacy duplex wiring of the model that is not ported to the plugin
@@ -1353,6 +1352,16 @@ def _extract_platform_overrides(ps: dict[str, Any]) -> PlatformOverrides:
             overrides["num_replicas"] = runtime_cfg["num_replicas"]
         return PlatformOverrides(overrides, runtime_cfg.get("devices"), runtime_cfg.get("env"))
     overrides = {k: v for k, v in ps.items() if k not in ("stage_id", "devices", "env")}
+    engine_extras = overrides.get("engine_extras")
+    additional_config = overrides.get("additional_config")
+    if (
+        isinstance(engine_extras, dict)
+        and isinstance(engine_extras.get("additional_config"), dict)
+        and isinstance(additional_config, dict)
+    ):
+        overrides["engine_extras"] = _get_recursively_merged_dict(
+            engine_extras, {"additional_config": overrides.pop("additional_config")}
+        )
     return PlatformOverrides(overrides, ps.get("devices"), ps.get("env"))
 
 

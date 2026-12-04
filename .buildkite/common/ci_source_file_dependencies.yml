@@ -163,7 +163,6 @@ x-minicpmo-4-5-ascend: &minicpmo_4_5_ascend
   - vllm_omni/platforms/npu/models/minicpmo_dspark_sampler.py
   - vllm_omni/platforms/npu/models/minicpmo_worker.py
   - vllm_omni/platforms/npu/models/minicpmo_runner.py
-  - vllm_omni/platforms/npu/models/minicpmo_prefill_graph.py
   - vllm_omni/platforms/npu/models/minicpmo_talker_context.py
   - vllm_omni/platforms/npu/models/minicpmo_talker_batched_decode.py
   - vllm_omni/platforms/npu/models/minicpmo_talker_fused_decode.py

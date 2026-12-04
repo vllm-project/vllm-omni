@@ -40,17 +40,6 @@ configuration, which limits the secondary replica's prompt caches, microbatch
 size, and attention-cache copy chunks. On Ascend, the duplex MRv2 Thinker uses
 the native draft gather for synchronous DSpark.
 
-The MiniCPM-o pipeline qualifies eligible local Thinker and Talker prefill
-graphs by default at startup on chat-capable Ascend MRv2 deployments.
-Set `engine_extras.additional_config.prefill_graph_warmup` to `false` in a
-stage's deploy YAML to skip its sweep. Eager execution also skips the sweep.
-The legacy `minicpmo_prefill_precapture` key also works in deploy overlays.
-When both spellings are present in the same configuration block, the new key
-takes precedence.
-The Thinker sweep reserves one token for output within the resolved context
-limit. The Thinker admits the default native RoPE and requests that use the
-native table in the per-request YaRN profile. Eager stages and shapes that
-fail qualification use the reference path.
 The Ascend MiniCPM-o MRv2 Thinker automatically selects per-request RoPE
 for compatible YaRN configurations with a 10,240-token native context and
 prefix caching disabled. Set `per_request_rope: false` in the Thinker's

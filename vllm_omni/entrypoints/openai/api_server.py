@@ -19,11 +19,10 @@ import signal
 import socket
 import time
 from argparse import Namespace
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from http import HTTPStatus
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Annotated, Any, Literal
 
 import torch
@@ -489,16 +488,13 @@ async def omni_run_server_worker(
 
         await omni_init_app_state(engine_client, app.state, args)
 
-        stage_id = getattr(args, "stage_id", None)
-        has_master = (
-            getattr(args, "omni_master_address", None) is not None
-            and getattr(args, "omni_master_port", None) is not None
-        )
-        standalone_stage = stage_id is not None and not has_master
-        if not standalone_stage and not getattr(engine_client, "session_only", False):
-            warmup = getattr(getattr(engine_client, "engine", None), "startup_warmup", None)
-            if warmup is not None:
-                await warmup.execute(engine_client, shared_dir=getattr(args, "_omni_api_server_shared_dir", None))
+        if os.getenv("MINICPMO_NPU_THINKER_PREFILL_STARTUP") or os.getenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP"):
+            if getattr(engine_client, "session_only", False):
+                logger.info("Skipping prefill precapture on the session-only frontend")
+            else:
+                from vllm_omni.platforms.npu.worker.prefill_startup import precapture_prefill
+
+                await precapture_prefill(engine_client, shared_dir=getattr(args, "_omni_api_server_shared_dir", None))
 
         # Complete the configured video request before serve_http can expose
         # /health or admit user traffic. Failure unwinds the engine context.
@@ -557,7 +553,12 @@ async def omni_run_server_worker(
 
         # If we are running a stage by itself with no master, we shutdown all endpoints that may
         # require the full pipeline, and also all inference should be done through /v1/run calls
-        if standalone_stage:
+        stage_id = getattr(args, "stage_id", None)
+        has_master = (
+            getattr(args, "omni_master_address", None) is not None
+            and getattr(args, "omni_master_port", None) is not None
+        )
+        if stage_id is not None and not has_master:
             shutdown_full_pipeline_routes(
                 app,
                 f"This server runs only stage {stage_id}; send each stage's request to "
@@ -706,17 +707,19 @@ async def build_async_omni(
         logger.debug("Forkserver setup complete!")
 
     async with AsyncExitStack() as stack:
-        shared_dir = getattr(args, "_omni_api_server_shared_dir", None)
+        deploy_config = getattr(args, "deploy_config", None)
+        if deploy_config and not getattr(args, "_omni_api_server_shared_dir", None):
+            from vllm_omni.platforms import current_omni_platform
 
-        def startup_warmup_directory() -> str:
-            return shared_dir or stack.enter_context(TemporaryDirectory(prefix="omni-warmup-"))
+            if current_omni_platform.is_npu():
+                from vllm_omni.model_executor.models.minicpmo_4_5.config import npu_prefill_startup_environment
 
+                stack.enter_context(npu_prefill_startup_environment(deploy_config))
         async_omni = await stack.enter_async_context(
             build_async_omni_from_stage_config(
                 args,
                 disable_frontend_multiprocessing=bool(disable_frontend_multiprocessing),
                 client_config=client_config,
-                startup_warmup_directory=startup_warmup_directory if shared_dir or client_config is None else None,
             )
         )
         yield async_omni
@@ -761,7 +764,6 @@ async def build_async_omni_from_stage_config(
     *,
     disable_frontend_multiprocessing: bool = False,
     client_config: OmniClientConfig | None = None,
-    startup_warmup_directory: Callable[[], str] | None = None,
 ) -> AsyncIterator[EngineClient]:
     """Create AsyncOmni from stage configuration.
 
@@ -825,8 +827,6 @@ async def build_async_omni_from_stage_config(
         if client_config is not None:
             kwargs["client_config"] = client_config
         backend_as_process = kwargs.pop("duplex_engine_backend_as_process", False)
-        if startup_warmup_directory is not None and not backend_as_process:
-            kwargs["startup_warmup_directory"] = startup_warmup_directory
         if _should_serve_duplex(model, kwargs):
             if backend_as_process:
                 kwargs["duplex_engine_backend_as_process"] = True

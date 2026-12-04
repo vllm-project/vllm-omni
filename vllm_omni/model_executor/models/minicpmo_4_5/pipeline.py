@@ -21,9 +21,7 @@ from vllm_omni.config.stage_config import (
 from vllm_omni.model_executor.models.minicpmo_4_5.config import MINICPMO_NPU_AR_WORKER
 
 _PROC = "vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni"
-_PREFILL_WARMUP = "vllm_omni.model_executor.models.minicpmo_4_5.prefill_startup.MiniCPMOPrefillWarmup"
 _DEPLOY_CONFIG_KEY_ALIASES = {
-    "minicpmo_prefill_precapture": "prefill_graph_warmup",
     "minicpmo_request_rope": "per_request_rope",
     "minicpmo_resampler_max_frames": "vision_resampler_max_frames",
     "minicpmo_talker_refill_coalesce": "coalesce_kstep_refill",
@@ -62,7 +60,6 @@ MINICPMO_4_5_PIPELINE = PipelineConfig(
     model_type="minicpmo_4_5",
     default_deploy_config_name="minicpmo_4_5.yaml",
     model_arch="MiniCPMO45OmniForConditionalGeneration",
-    startup_warmup=_PREFILL_WARMUP,
     deploy_config_key_aliases=_DEPLOY_CONFIG_KEY_ALIASES,
     stage_deploy_config_key_aliases=_STAGE_DEPLOY_CONFIG_KEY_ALIASES,
     duplex_plugin="vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin.MiniCPMO45DuplexPlugin",
@@ -147,7 +144,6 @@ MINICPMO_4_5_THINKER_ONLY_PIPELINE = PipelineConfig(
     model_type="minicpmo_4_5_thinker_only",
     default_deploy_config_name="minicpmo_4_5_duplex_thinker_only.yaml",
     model_arch="MiniCPMO45OmniForConditionalGeneration",
-    startup_warmup=_PREFILL_WARMUP,
     deploy_config_key_aliases=_DEPLOY_CONFIG_KEY_ALIASES,
     duplex_plugin="vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin.MiniCPMO45DuplexPlugin",
     stages=(

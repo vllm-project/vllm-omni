@@ -100,7 +100,6 @@ def test_minicpmo_ascend_changes_select_npu_nightly_jobs() -> None:
         "minicpmo_dspark_sampler",
         "minicpmo_worker",
         "minicpmo_runner",
-        "minicpmo_prefill_graph",
         "minicpmo_talker_context",
         "minicpmo_talker_batched_decode",
         "minicpmo_talker_fused_decode",

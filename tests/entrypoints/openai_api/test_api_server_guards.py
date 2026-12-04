@@ -48,10 +48,8 @@ from argparse import Namespace
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, NoReturn
-from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -193,27 +191,6 @@ def test_omni_api_worker_sets_parent_death_signal_before_validation(mocker):
         )
 
     death_signal.assert_called_once_with(signal.SIGTERM)
-
-
-@pytest.mark.asyncio
-async def test_private_startup_warmup_directory_lives_with_engine(monkeypatch):
-    engine = _FakeEngineClient()
-    seen = []
-
-    @asynccontextmanager
-    async def build_engine(_args, *, disable_frontend_multiprocessing, client_config, startup_warmup_directory):
-        directory = Path(startup_warmup_directory())
-        seen.append(directory)
-        assert directory.is_dir()
-        yield engine
-        assert directory.is_dir()
-
-    monkeypatch.setattr(api_server, "build_async_omni_from_stage_config", build_engine)
-    async with api_server.build_async_omni(_minimal_args()) as started:
-        assert started is engine
-
-    (directory,) = seen
-    assert not directory.exists()
 
 
 @pytest.mark.asyncio
@@ -815,27 +792,6 @@ async def _serve_assembled_app(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("stage_id", "master_address", "master_port", "warmup_expected"),
-    [(None, None, None, True), (0, None, None, False), (0, "127.0.0.1", 7000, True)],
-)
-async def test_startup_warmup_requires_full_pipeline(
-    monkeypatch, stage_id, master_address, master_port, warmup_expected
-):
-    precapture_prefill = AsyncMock()
-    args = _minimal_args(stage_id=stage_id, omni_master_address=master_address, omni_master_port=master_port)
-    engine_client = _FakeEngineClient()
-    engine_client.engine.startup_warmup = SimpleNamespace(execute=precapture_prefill)
-
-    await _serve_assembled_app(monkeypatch, engine_client, args)
-
-    if warmup_expected:
-        precapture_prefill.assert_awaited_once_with(engine_client, shared_dir=None)
-    else:
-        precapture_prefill.assert_not_called()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("exit_path", ["normal", "app_init", "config", "http_start", "http_run", "cancelled"])
 async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mocker, exit_path):
     events = []
@@ -1136,17 +1092,15 @@ async def test_api_server_assembly_replaces_upstream_routes_and_mounts_omni_rout
 
 @pytest.mark.asyncio
 async def test_session_only_frontend_starts_without_prefill_generation(monkeypatch) -> None:
-    precapture_prefill = AsyncMock()
-
     @asynccontextmanager
     async def build_engine(*_args, **_kwargs):
-        engine_client = _FakeEngineClient(session_only=True)
-        engine_client.engine.startup_warmup = SimpleNamespace(execute=precapture_prefill)
-        yield engine_client
+        yield _FakeEngineClient(session_only=True)
 
     async def serve_http(_app, **_kwargs):
         return asyncio.create_task(asyncio.sleep(0))
 
+    monkeypatch.setenv("MINICPMO_NPU_THINKER_PREFILL_STARTUP", "thinker")
+    monkeypatch.setenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP", "talker")
     monkeypatch.setattr(api_server, "build_openai_app", lambda *_args: FastAPI())
     monkeypatch.setattr(api_server, "build_async_omni", build_engine)
     monkeypatch.setattr(api_server, "omni_init_app_state", lambda *_args: asyncio.sleep(0))
@@ -1154,7 +1108,6 @@ async def test_session_only_frontend_starts_without_prefill_generation(monkeypat
     monkeypatch.setattr(api_server.STORAGE_MANAGER, "start", lambda **_kwargs: asyncio.sleep(0))
 
     await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), _minimal_args())
-    precapture_prefill.assert_not_called()
 
 
 @pytest.mark.asyncio

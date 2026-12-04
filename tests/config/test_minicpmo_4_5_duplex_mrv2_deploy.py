@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Resolve the MiniCPM-o default duplex deployment's CUDA and non-CUDA runners."""
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,11 +18,11 @@ from vllm_omni.config.stage_config import (
     resolve_deploy_yaml,
 )
 from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
-from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config, get_stage_connector_spec
-from vllm_omni.engine.startup_warmup import configure_startup_warmup
+from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
 from vllm_omni.model_executor.models.minicpmo_4_5.config import (
     MINICPMO_NATIVE_ROPE_CONTEXT,
     MINICPMO_NPU_AR_WORKER,
+    npu_prefill_startup_environment,
     resolve_vision_resampler_max_frames,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
@@ -205,39 +206,6 @@ def test_single_card_code2wav_allows_async_scheduling_override(monkeypatch) -> N
     assert "code2wav_primary_sync_scheduling" not in stage_extra
 
 
-@pytest.mark.parametrize(
-    "additional_config",
-    ["{prefill_graph_warmup: false, minicpmo_prefill_precapture: true}", "{minicpmo_prefill_precapture: false}"],
-    ids=["new-key-takes-precedence", "legacy-key"],
-)
-def test_two_card_deploy_can_disable_talker_prefill_in_yaml(monkeypatch, tmp_path, additional_config) -> None:
-    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
-    deploy = tmp_path / "no-talker-precapture.yaml"
-    base = Path(get_deploy_config_path("minicpmo_4_5_2gpu.yaml"))
-    deploy.write_text(
-        f"base_config: {base.as_posix()}\n"
-        "stages:\n"
-        "  - stage_id: 1\n"
-        "    engine_extras:\n"
-        f"      additional_config: {additional_config}\n",
-        encoding="utf-8",
-    )
-    config = _apply_platform_overrides(load_deploy_config(deploy), platform="npu")
-    stages = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=config).stage_configs
-    warmup = configure_startup_warmup(MINICPMO_4_5_PIPELINE, stages, lambda: str(tmp_path))
-    assert warmup is not None
-    assert warmup.paths.keys() == {0}
-    for stage in stages:
-        args = build_engine_args_dict_from_omni_stage_config(stage, "openbmb/MiniCPM-o-4_5")
-        if stage.stage_id == 0:
-            assert args["startup_warmup_path"] == str(warmup.paths[0])
-        else:
-            assert args.get("startup_warmup_path") is None
-        if stage.stage_id in (0, 1):
-            assert args["worker_cls"] == "vllm_omni.platforms.npu.models.minicpmo_worker.MiniCPMONPUARWorker"
-    assert stages[1].runtime_config.num_replicas == 2
-
-
 def test_legacy_options_override_inherited_new_names(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(current_omni_platform, "device_name", "npu")
     base = Path(get_deploy_config_path("minicpmo_4_5_2gpu.yaml"))
@@ -285,6 +253,23 @@ def test_legacy_global_routing_options_keep_stage_ownership() -> None:
     )
     assert overrides["stage_1_additional_config"]["replica_routing_policy"] == "half"
     assert overrides["stage_2_additional_config"]["replica_routing_policy"] == "default"
+
+
+def test_two_card_prefill_startup_uses_private_markers(monkeypatch) -> None:
+    keys = ("MINICPMO_NPU_THINKER_PREFILL_STARTUP", "MINICPMO_NPU_TALKER_PREFILL_STARTUP")
+    for key in keys:
+        monkeypatch.delenv(key, raising=False)
+    with npu_prefill_startup_environment(get_deploy_config_path(_DEPLOY)):
+        assert all(key not in os.environ for key in keys)
+
+    with npu_prefill_startup_environment(get_deploy_config_path("minicpmo_4_5_2gpu.yaml")):
+        thinker, talker = (Path(os.environ[key]) for key in keys)
+        assert thinker.parent == talker.parent and thinker != talker
+        assert not thinker.exists() and not talker.exists()
+        talker.touch()
+
+    assert all(key not in os.environ for key in keys)
+    assert not talker.parent.exists()
 
 
 @pytest.mark.parametrize(("cards", "code2wav_device"), [(2, "1"), (3, "2")])

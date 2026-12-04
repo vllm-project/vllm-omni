@@ -82,23 +82,15 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             and (self.vllm_config.additional_config or {}).get("minicpmo_visual_a16_prefill") is True
         )
         self._visual_a16_reqs: set[str] = set()
-        startup_path = getattr(self.model_config, "startup_warmup_path", None)
-        self._thinker_prefill_startup_path = startup_path if self.model_config.model_stage == "llm" else None
-        self._talker_prefill_startup_path = startup_path if self.model_config.model_stage == "tts" else None
+        self._thinker_prefill_startup_path = (
+            os.getenv("MINICPMO_NPU_THINKER_PREFILL_STARTUP")
+            if self.model_config.model_stage == "llm" and "MiniCPMO45" in str(self.model_config.architectures)
+            else None
+        )
 
     def _minicpmo_rope_model(self):
         thinker = getattr(self.model, "thinker", None)
         return thinker if getattr(thinker, "rope_row_offsets", None) is not None else None
-
-    def _thinker_can_replay_prefill_rope(self, request_id: str) -> bool:
-        if request_id in self._minicpmo_native_rope_reqs:
-            return True
-        thinker = getattr(self.model, "thinker", None)
-        if thinker is None or thinker.rope_row_offsets is not None:
-            return False
-        config = thinker.llm.config
-        rope = getattr(config, "rope_parameters", None) or getattr(config, "rope_scaling", None) or {}
-        return rope.get("rope_type", rope.get("type", "default")) == "default"
 
     def add_requests(self, scheduler_output):
         if self._visual_a16_prefill:
@@ -199,9 +191,9 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             startup_path
             and input_batch.has_prefill
             and input_batch.num_reqs == 1
-            and self._thinker_can_replay_prefill_rope(input_batch.req_ids[0])
+            and input_batch.req_ids[0] in self._minicpmo_native_rope_reqs
         ):
-            from vllm_omni.platforms.npu.models.minicpmo_prefill_graph import run_prefill
+            from vllm_omni.platforms.npu.worker.prefill_graph import run_prefill
 
             output = run_prefill(self, model_inputs, input_batch, batch_desc, thinker=True, startup_path=startup_path)
             if output is not None:
@@ -250,9 +242,9 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             previous = context.skip_compiled
             context.skip_compiled = True
         try:
-            startup_path = self._talker_prefill_startup_path
+            startup_path = os.getenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP")
             if startup_path:
-                from vllm_omni.platforms.npu.models.minicpmo_prefill_graph import run_prefill
+                from vllm_omni.platforms.npu.worker.prefill_graph import run_prefill
 
                 output = run_prefill(self, model_inputs, input_batch, batch_desc, startup_path=startup_path)
                 if output is not None:
