@@ -1316,8 +1316,13 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         config: MiniCPMOConfig = vllm_config.model_config.hf_config
         self.config = config
         self.vllm_config = vllm_config
+        self._enforce_eager = vllm_config.model_config.enforce_eager
         self._native_backbone_graphs = None
-        if getattr(config, "duplex_talker_backbone_graph", False) is True and current_omni_platform.is_cuda():
+        if (
+            not self._enforce_eager
+            and getattr(config, "duplex_talker_backbone_graph", False) is True
+            and current_omni_platform.is_cuda()
+        ):
             from .duplex.talker_backbone import NativeTalkerGraphs
 
             self._native_backbone_graphs = NativeTalkerGraphs()
@@ -2561,6 +2566,8 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
     def prepare_cuda_kstep(self, hidden: torch.Tensor, frames: int, **kwargs: Any) -> TalkerCudaKStepState | None:
         """Bind a decode batch outside capture; unsupported sampling uses the native path."""
         _flush_cuda_kstep_host_pending(self)
+        if getattr(self, "_enforce_eager", False):
+            return None
         infos = kwargs.get("model_intermediate_buffer") or []
         spans = kwargs.get("request_token_spans") or []
         eligible = kwargs.get("request_sample_eligible", [True] * len(infos))

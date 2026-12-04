@@ -80,7 +80,7 @@ class NativeTalkerGraphs:
             if positions is not bucket.positions:
                 return None
             bucket.graph.replay()
-            return bucket.output.clone()
+            return bucket.output
 
         def backbone():
             return model(input_ids=None, positions=positions, intermediate_tensors=None, inputs_embeds=embeddings)
@@ -114,5 +114,5 @@ class NativeTalkerGraphs:
         bucket.graph, bucket.positions, bucket.output = graph, positions, output
         logger.info("Captured native Talker decoder graph for %d rows", len(positions))
         graph.replay()
-        # Each frame outlives the next replay in the MRv2 merged hidden-state result.
-        return output.clone()
+        # The K-step frame loop snapshots this buffer before the next replay.
+        return output
