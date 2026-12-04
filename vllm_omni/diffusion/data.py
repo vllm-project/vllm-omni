@@ -47,6 +47,7 @@ from vllm_omni.diffusion.diffusion_kv.config import (
 from vllm_omni.diffusion.lora.manager import LoRABackend
 from vllm_omni.diffusion.media import DiffusionMediaOutput
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
+from vllm_omni.diffusion.utils.flow_matching import normalize_shift
 from vllm_omni.diffusion.utils.network_utils import is_port_available
 from vllm_omni.errors import client_error_metadata
 from vllm_omni.quantization import build_quant_config
@@ -59,8 +60,32 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+ULYSSES_A2A_BACKENDS = ("auto", "nccl", "copy_engine")
+
 # Accepted values for ``OmniDiffusionConfig.vae_fast_path``.
 VAE_FAST_PATH_LEVELS: tuple[str, ...] = ("off", "lossless", "channels_last")
+
+
+# Cache backends that synchronize their skip decision across the FSDP shard
+# group, so ranks serving different requests still issue identical collectives.
+HSDP_DATA_PARALLEL_CACHE_BACKENDS: frozenset[str] = frozenset({"sea_cache"})
+
+# Default admission wait for hsdp_data_parallel. Without it, the first request
+# of a burst is dispatched alone and the rest wait a full generation for the
+# next wave.
+HSDP_DATA_PARALLEL_DEFAULT_BATCH_WAIT_MS = 500.0
+
+
+def uses_rank_local_dp_concurrency(od_config: object) -> bool:
+    """Whether sharded weights serve different requests on each rank."""
+    from vllm_omni.diffusion.offloader.config import any_selected_component_uses_allgather
+
+    parallel_config = getattr(od_config, "parallel_config", None)
+    if (getattr(parallel_config, "data_parallel_size", 1) or 1) <= 1:
+        return False
+    return bool(
+        getattr(parallel_config, "hsdp_data_parallel", False) or any_selected_component_uses_allgather(od_config)
+    )
 
 
 def _move_diffusion_alias(
@@ -169,6 +194,16 @@ def validate_host_weight_runtime_options(*, mode: object, root: object) -> None:
         raise ValueError("host_weight_runtime_mode must be disabled, preferred, or required")
     if mode != "disabled" and (not isinstance(root, str) or not root.strip()):
         raise ValueError("enabled Host Weight Runtime requires host_weight_runtime_root")
+
+
+def validate_diffusion_sleep(model_class_name: str | None, additional_config: Mapping[str, Any]) -> None:
+    """Reject sleep when retained DiT weights live outside the sleep allocator."""
+    # Some stage configs leave pipeline selection to the worker at load time.
+    if (
+        model_class_name in (None, "MiniMaxH3ImagePipeline")
+        and additional_config.get("minimax_h3_retain_resident_cores") is True
+    ):
+        raise ValueError("minimax_h3_retain_resident_cores is incompatible with sleep mode")
 
 
 def validate_dlo_host_registration_options(
@@ -297,13 +332,26 @@ class DiffusionParallelConfig:
       sequence shapes across the ring group.
     """
 
-    ulysses_a2a_permute: bool = False
-    """Use platform symmetric memory for eligible strict Ulysses exchanges.
+    ulysses_a2a_backend: str = "auto"
+    """Transport for the strict Ulysses all-to-all: ``"auto"``, ``"nccl"`` or ``"copy_engine"``.
 
-    On CUDA, enables CE (copy engines) on a single NVLink-connected node;
-    when disabled, Ulysses uses NCCL. NPU retains its eager, pure Ulysses
-    implementation over WORLD in one HCCS domain, using TorchNPU's NPUSHMEM
-    allocator, Triton-Ascend and a symmetric-memory runtime.
+    On CUDA, ``"copy_engine"`` uses CE (copy engines) on a single node whose GPUs have CUDA peer access (NVLink or PCIe
+    P2P). On NPU it selects the eager, pure Ulysses implementation over WORLD in one HCCS domain, using TorchNPU's
+    NPUSHMEM allocator, Triton-Ascend and a symmetric-memory runtime; ``"auto"`` keeps NPU on its default exchange.
+
+    ``"auto"`` uses the copy engine when the Ulysses group is on one node with CUDA peer access between every pair of
+    ranks and torch symmetric memory, and NCCL otherwise (and always with CUDA-graphed denoising).
+    """
+
+    ulysses_overlap_chunks: int = 0
+    """Overlap the strict-Ulysses exchange with attention in this many head chunks (0 disables).
+
+    On CUDA this applies when the transport is the copy engine (ignored when ``"auto"`` resolves to NCCL). On NPU
+    the overlap is a chunked HCCL pipeline that works over the default transport and does not need symmetric memory.
+    Both require strict pure Ulysses. Each chunk's Q/K/V move to their head owners while earlier chunks compute, and
+    outputs return as each chunk finishes. The first call for each attention kernel and shape runs the overlap and
+    the standard path on every rank and keeps the overlap only if all ranks are bit-identical, so results match the
+    unchunked path exactly; other kernels and shapes keep the standard exchange.
     """
 
     cfg_parallel_size: int = 1
@@ -347,6 +395,14 @@ class DiffusionParallelConfig:
     use_hsdp: bool = False
     """Enable Hybrid Sharded Data Parallel (HSDP) for model weight sharding."""
 
+    hsdp_data_parallel: bool = False
+    """Run one independent request per HSDP rank.
+
+    HSDP still gathers sharded parameters collectively, but each rank computes
+    different activations. This requires all other model-parallel dimensions
+    to be one and compatible requests to execute in lockstep.
+    """
+
     mask_sp_padding: bool = False
     """If True, generate a boolean attention mask for zero-padded SP tokens
     when sequence length is not divisible by the SP world size. The mask
@@ -374,6 +430,10 @@ class DiffusionParallelConfig:
         assert self.allgather_degree > 0, "AllGather degree must be > 0"
         assert self.cfg_parallel_size > 0, "CFG parallel size must be > 0"
         assert self.vae_patch_parallel_size > 0, "VAE patch parallel size must be > 0"
+        if self.ulysses_a2a_backend not in ULYSSES_A2A_BACKENDS:
+            raise ValueError(
+                f"ulysses_a2a_backend must be one of {ULYSSES_A2A_BACKENDS}, but got {self.ulysses_a2a_backend!r}."
+            )
         assert self.vae_parallel_mode in {"tile", "batch", "spatial_shard_height", "spatial_shard_width"}, (
             "vae_parallel_mode must be one of {'tile', 'batch', 'spatial_shard_height', 'spatial_shard_width'}, "
             f"but got {self.vae_parallel_mode!r}."
@@ -397,6 +457,27 @@ class DiffusionParallelConfig:
         assert self.ulysses_mode in {"strict", "advanced_uaa"}, (
             f"ulysses_mode must be one of {{'strict','advanced_uaa'}}, but got {self.ulysses_mode!r}."
         )
+        if self.ulysses_overlap_chunks < 0:
+            raise ValueError(f"ulysses_overlap_chunks must be >= 0, but got {self.ulysses_overlap_chunks}")
+        if self.ulysses_overlap_chunks > 0:
+            # On NPU the overlap is a chunked HCCL pipeline and works over the default transport, so
+            # ``"nccl"`` is a valid choice there; on CUDA it needs the copy-engine transport.
+            from vllm_omni.platforms import current_omni_platform
+
+            default_transport_ok = self.ulysses_a2a_backend == "nccl" and current_omni_platform.is_npu()
+            if (
+                (self.ulysses_a2a_backend == "nccl" and not default_transport_ok)
+                or self.ulysses_mode != "strict"
+                or self.ring_degree != 1
+                or self.allgather_degree != 1
+            ):
+                raise ValueError(
+                    "ulysses_overlap_chunks requires the copy-engine transport (ulysses_a2a_backend 'auto' or "
+                    "'copy_engine') and strict pure Ulysses (ulysses_mode='strict', ring_degree=1, "
+                    "allgather_degree=1). "
+                    f"Got ulysses_a2a_backend={self.ulysses_a2a_backend!r}, ulysses_mode={self.ulysses_mode!r}, "
+                    f"ring_degree={self.ring_degree}, allgather_degree={self.allgather_degree}."
+                )
 
         # Validate HSDP configuration
         if self.use_hsdp:
@@ -411,9 +492,10 @@ class DiffusionParallelConfig:
         # Until the runtime WORLD size is known, an omitted DP dimension means
         # one replica. OmniDiffusionConfig resolves it against num_gpus below.
         data_parallel_size = self.data_parallel_size or 1
+        world_size_dp_factor = 1 if self.use_hsdp and self.hsdp_data_parallel else data_parallel_size
         other_parallel_world_size = (
             self.pipeline_parallel_size
-            * data_parallel_size
+            * world_size_dp_factor
             * self.tensor_parallel_size
             * self.sequence_parallel_size
             * self.cfg_parallel_size
@@ -427,7 +509,7 @@ class DiffusionParallelConfig:
             incompatible = []
             if self.tensor_parallel_size > 1:
                 incompatible.append("TP")
-            if data_parallel_size > 1:
+            if data_parallel_size > 1 and not self.hsdp_data_parallel:
                 incompatible.append("DP")
             if self.pipeline_parallel_size > 1:
                 incompatible.append("PP")
@@ -435,6 +517,24 @@ class DiffusionParallelConfig:
                 incompatible.append("EP")
             if incompatible:
                 raise ValueError("HSDP (FSDP2) is not compatible with " + ", ".join(incompatible))
+            if self.hsdp_data_parallel and (
+                self.tensor_parallel_size
+                * self.sequence_parallel_size
+                * self.pipeline_parallel_size
+                * self.cfg_parallel_size
+                != 1
+            ):
+                raise ValueError(
+                    "hsdp_data_parallel requires tensor, sequence, pipeline, and CFG parallel sizes to all be 1"
+                )
+            if self.hsdp_data_parallel and self.text_encoder_tp_size > 1:
+                # Encoder TP collectives require every encoder rank to process
+                # the same input, while HSDP request ranks own different prompts.
+                raise ValueError("hsdp_data_parallel requires text_encoder_tp_size to be 1")
+            if self.hsdp_data_parallel and self.vae_patch_parallel_size > 1:
+                # Patch-parallel VAE decode splits and stitches tiles across WORLD,
+                # which would mix latents from the different requests on each rank.
+                raise ValueError("hsdp_data_parallel requires vae_patch_parallel_size to be 1")
             if self.hsdp_shard_size == -1:
                 # Auto-calculate: use other_parallel_world_size as shard_size
                 if self.hsdp_replicate_size <= 0:
@@ -466,7 +566,16 @@ class DiffusionParallelConfig:
                             f"must equal world_size from other parallelism ({other_parallel_world_size})"
                         )
                     self.world_size = other_parallel_world_size
+            if self.hsdp_data_parallel:
+                if data_parallel_size not in (1, self.world_size):
+                    raise ValueError(
+                        f"hsdp_data_parallel data_parallel_size must be 1 or HSDP world size "
+                        f"({self.world_size}), but got {data_parallel_size}"
+                    )
+                self.data_parallel_size = self.world_size
         else:
+            if self.hsdp_data_parallel:
+                raise ValueError("hsdp_data_parallel requires use_hsdp=True")
             self.world_size = other_parallel_world_size
 
     def resolve_data_parallel_size(self, world_size: int) -> int:
@@ -475,17 +584,22 @@ class DiffusionParallelConfig:
             raise ValueError(f"WORLD size must be > 0, but got {world_size}")
 
         if self.use_hsdp:
-            if self.data_parallel_size not in (None, 1):
-                raise ValueError("HSDP (FSDP2) requires data_parallel_size to be 1")
+            allowed_dp_sizes = (None, 1, world_size) if self.hsdp_data_parallel else (None, 1)
+            if self.data_parallel_size not in allowed_dp_sizes:
+                expected = f"1 or WORLD size ({world_size})" if self.hsdp_data_parallel else "1"
+                raise ValueError(f"HSDP (FSDP2) requires data_parallel_size to be {expected}")
             expected_world_size = self.hsdp_replicate_size * self.hsdp_shard_size
             if world_size != expected_world_size:
                 raise ValueError(
                     f"WORLD size ({world_size}) must equal HSDP size "
                     f"({self.hsdp_replicate_size} x {self.hsdp_shard_size} = {expected_world_size})"
                 )
-            self.data_parallel_size = 1
+            inferred_data_parallel_size = world_size if self.hsdp_data_parallel else 1
+            if self.vae_parallel_mode == "batch" and inferred_data_parallel_size != 1:
+                raise ValueError("VAE batch parallel decode requires DP, PP, and CFG parallel sizes to be 1")
+            self.data_parallel_size = inferred_data_parallel_size
             self.world_size = world_size
-            return 1
+            return self.data_parallel_size
 
         assert self.sequence_parallel_size is not None
         non_dp_size = (
@@ -782,7 +896,7 @@ def resolve_model_class_name(
 
     if model_type == "praxis":
         return "Praxis1Pipeline"
-    if _looks_like_hidream_o1(model, cfg):
+    if _looks_like_hidream_o1(model, cfg, revision=revision):
         return "HiDreamO1ImagePipeline"
     if _looks_like_flux3(model, cfg):
         return "Flux3Pipeline"
@@ -817,7 +931,7 @@ def resolve_model_class_name(
     if model_type == "vla":
         from vllm_omni.diffusion.utils.hf_utils import _looks_like_dreamzero
 
-        return "DreamZeroPipeline" if _looks_like_dreamzero(model) else None
+        return "DreamZeroPipeline" if _looks_like_dreamzero(model, revision=revision) else None
     if len(architectures) == 1:
         return architectures[0]
     return None
@@ -985,6 +1099,7 @@ class OmniDiffusionConfig:
     # the internal typed resolution used at runtime.
     diffusion_offload_config: dict[str, Any] | None = None
     kv_offload_config: dict[str, Any] | None = None
+    kv_isolate: bool = False
     # Compatibility aliases. Some model-specific legacy stage lifecycles are
     # intentionally broader than the compact dit/text_encoder selector.
     # When enabled, DiT and encoders swap GPU access (mutual exclusion):
@@ -995,6 +1110,9 @@ class OmniDiffusionConfig:
     enable_layerwise_offload: bool = False
     # Distributed layer-wise offloading with H2D + AllGather overlap (RFC-1)
     enable_distributed_layerwise_offload: bool = False
+    # Sub-module level offloading: stream attn/mlp/adaln weights independently
+    # within each DiT block, overlapping H2D with sub-module compute.
+    enable_submodule_offload: bool = False
     # If True: shard weights 1/dp_size + AllGather (saves CPU memory, requires
     # concurrent requests in DP mode). If False: each rank streams the standard
     # loader's rank-local tensors (including TP-local shards) via H2D only.
@@ -1018,6 +1136,7 @@ class OmniDiffusionConfig:
     # VAE memory optimization parameters
     vae_use_slicing: bool = False
     vae_use_tiling: bool = False
+    vae_stack_tiles: bool = True
     # Wan VAE decoder fast path. ``"lossless"`` installs the bit-exact fused
     # kernels on every diffusers Wan VAE, ``"channels_last"`` additionally
     # converts decoder convolution weights to channels-last memory format and
@@ -1027,6 +1146,9 @@ class OmniDiffusionConfig:
     # Independent encoder fast path for the residual, patchified Wan VAE used
     # by Cosmos3. Levels have the same numerical contract as the decoder.
     vae_encode_fast_path: str = "lossless"
+    # Latent frames per spatial-shard decode chunk after the first; None selects
+    # min(4, spatial group size) for installed channels_last, otherwise 1.
+    vae_spatial_temporal_chunk_size: int | None = None
 
     # STA (Sliding Tile Attention) parameters
     mask_strategy_file_path: str | None = None
@@ -1052,6 +1174,16 @@ class OmniDiffusionConfig:
     # a second in-flight request aliasing the same graph key) log and fall
     # back to eager decode.
     enable_cuda_graph_decode: bool = True
+    # Opt-in retention of captured decode-graph entries across requests
+    # (#8586 A2, Qwen-Image-2.1). None defers to the transformer constructor /
+    # checkpoint default (False): idle entries are dropped each request
+    # (#8831 reclaim). True keeps idle entries for re-adoption so a repeated
+    # key replays without recapture, trading VRAM (one prefix K/V copy per
+    # retained entry, bounded by the cuda_graph_max_decode_graphs LRU cap —
+    # entries, not bytes) for recapture latency. Set via
+    # --cuda-graph-persistent-decode or the stage YAML field of the same name;
+    # only effective when enable_cuda_graph_decode is on.
+    cuda_graph_persistent_decode: bool | None = None
     # Controls the generic compilation path used when a pipeline does not
     # provide its own setup_compile() implementation.
     diffusion_compile_granularity: str = "regional"
@@ -1229,8 +1361,9 @@ class OmniDiffusionConfig:
     # Request-mode batch admission: wait briefly for compatible requests to
     # accumulate in the scheduler waiting queue before the first schedule() of
     # a wave.  Improves fused forward batch sizes under bursty HTTP ingress.
-    # 0 disables admission (default; no added latency).
-    request_batch_max_wait_ms: float = 0.0
+    # 0 disables admission. None resolves to
+    # HSDP_DATA_PARALLEL_DEFAULT_BATCH_WAIT_MS with hsdp_data_parallel, else 0.
+    request_batch_max_wait_ms: float | None = None
 
     # Supplementary model specific parameters
     extras: dict[str, Any] = field(default_factory=dict)
@@ -1303,12 +1436,14 @@ class OmniDiffusionConfig:
         )
 
     def __post_init__(self):
-        from vllm_omni.diffusion.kv_offload_config import parse_reference_kv_config
+        from vllm_omni.diffusion.kv_offload_config import parse_reference_kv_config, validate_kv_isolate
 
         if type(self.dlo_chunk_size_mb) is not int or self.dlo_chunk_size_mb <= 0:
             raise ValueError(f"dlo_chunk_size_mb must be a positive integer, got {self.dlo_chunk_size_mb!r}")
 
-        parse_reference_kv_config(self.kv_offload_config)
+        validate_kv_isolate(self.kv_isolate)
+        if not self.kv_isolate:
+            parse_reference_kv_config(self.kv_offload_config)
         if self.hsdp_weight_load_strategy not in {"full", "pre_sharded"}:
             raise ValueError(
                 f"hsdp_weight_load_strategy must be 'full' or 'pre_sharded', got {self.hsdp_weight_load_strategy!r}"
@@ -1321,6 +1456,12 @@ class OmniDiffusionConfig:
         self.stage_input_payload_keys = tuple(self.stage_input_payload_keys)
         self.stage_input_optional_payload_keys = tuple(self.stage_input_optional_payload_keys)
         self.stage_output_payload_keys = tuple(self.stage_output_payload_keys)
+        if self.vae_spatial_temporal_chunk_size is not None and (
+            isinstance(self.vae_spatial_temporal_chunk_size, bool)
+            or not isinstance(self.vae_spatial_temporal_chunk_size, int)
+            or self.vae_spatial_temporal_chunk_size < 1
+        ):
+            raise ValueError("vae_spatial_temporal_chunk_size must be a positive integer")
         if self.vae_fast_path not in VAE_FAST_PATH_LEVELS:
             raise ValueError(f"vae_fast_path must be one of {list(VAE_FAST_PATH_LEVELS)}, got {self.vae_fast_path!r}")
         kernels = KernelConfig(moe_backend=self.moe_backend, linear_backend=self.linear_backend)
@@ -1411,11 +1552,15 @@ class OmniDiffusionConfig:
                 raise ValueError("Native KV transfer does not support sleep mode: registered pages must remain mapped")
 
         self.master_port = self._resolve_master_port()
-        self.request_batch_max_wait_ms = float(self.request_batch_max_wait_ms or 0.0)
-        if not math.isfinite(self.request_batch_max_wait_ms) or self.request_batch_max_wait_ms < 0:
-            raise ValueError(
-                f"request_batch_max_wait_ms must be a finite non-negative number, got {self.request_batch_max_wait_ms}."
-            )
+        if self.request_batch_max_wait_ms is not None:
+            self.request_batch_max_wait_ms = float(self.request_batch_max_wait_ms)
+            if not math.isfinite(self.request_batch_max_wait_ms) or self.request_batch_max_wait_ms < 0:
+                raise ValueError(
+                    "request_batch_max_wait_ms must be a finite non-negative number, "
+                    f"got {self.request_batch_max_wait_ms}."
+                )
+        if self.flow_shift is not None:
+            self.flow_shift = normalize_shift(self.flow_shift, name="flow_shift")
 
         if isinstance(self.profiler_config, dict):
             from vllm.config import ProfilerConfig
@@ -1443,6 +1588,20 @@ class OmniDiffusionConfig:
                 self.num_gpus = 1
 
         self.parallel_config.resolve_data_parallel_size(self.num_gpus)
+        if (
+            self.parallel_config.hsdp_data_parallel
+            and self.cache_backend not in (None, "none")
+            and self.cache_backend not in HSDP_DATA_PARALLEL_CACHE_BACKENDS
+        ):
+            raise ValueError(
+                f"cache_backend={self.cache_backend!r} cannot be combined with hsdp_data_parallel: "
+                "rank-local cache decisions can skip different FSDP weight collectives. "
+                f"Use one of {sorted(HSDP_DATA_PARALLEL_CACHE_BACKENDS)} or disable cache_backend."
+            )
+        if self.request_batch_max_wait_ms is None:
+            self.request_batch_max_wait_ms = (
+                HSDP_DATA_PARALLEL_DEFAULT_BATCH_WAIT_MS if self.parallel_config.hsdp_data_parallel else 0.0
+            )
         # Resolve offload only after DP/SP normalization so cached policy
         # validation observes the actual execution topology.
         offload_strategy = materialize_legacy_offload_flags(self)
@@ -1463,6 +1622,7 @@ class OmniDiffusionConfig:
                         OffloadStrategy.MODEL_LEVEL: "CPU offload",
                         OffloadStrategy.LAYER_WISE: "layerwise offload",
                         OffloadStrategy.DISTRIBUTED_LAYER_WISE: "distributed layerwise offload",
+                        OffloadStrategy.SUBMODULE: "submodule offload",
                     }[offload_strategy]
                 )
             if self.diffusion_attention_schedule is not None:
@@ -1533,6 +1693,18 @@ class OmniDiffusionConfig:
         # Match vLLM's config flow: parse entrypoint shorthands before the
         # config object is built, and keep a single runtime truth source.
         self.diffusion_attention_config = build_attention_config(self.diffusion_attention_config)
+        if self.diffusion_attention_schedule is not None:
+            configs = {"baseline": self.diffusion_attention_config}
+            configs.update(
+                (f"profile {name!r}", profile) for name, profile in self.diffusion_attention_schedule.profiles.items()
+            )
+            for source, config in configs.items():
+                for role, spec in (("default", config.default), *config.per_role.items()):
+                    if isinstance(spec, BlockSparseAttentionSpec):
+                        raise ValueError(
+                            f"diffusion_attention_schedule does not support block_sparse in {source} ({role}); "
+                            "use block_sparse with fixed roles or remove it from the scheduled configuration."
+                        )
         validate_kv_cache_dtype_vs_attention_specs(
             self.diffusion_kv_cache_dtype, self.diffusion_attention_config, self.diffusion_attention_schedule
         )
@@ -1568,7 +1740,7 @@ class OmniDiffusionConfig:
         )
         self.dlo_host_registration_limit_gib = validate_dlo_host_registration_options(
             limit_gib=self.dlo_host_registration_limit_gib,
-            enable_dlo=self.enable_distributed_layerwise_offload,
+            enable_dlo=(self.enable_distributed_layerwise_offload or self.enable_submodule_offload),
             use_allgather=self.dlo_use_allgather,
             hwr_mode=self.host_weight_runtime_mode,
         )
@@ -1656,11 +1828,11 @@ class OmniDiffusionConfig:
         self._propagate_skip_softmax_calibration(tf_config)
 
     def _propagate_skip_softmax_calibration(self, tf_config: "TransformerConfig") -> None:
-        cfg = getattr(self, "diffusion_attention_config", None)
+        cfg = self.diffusion_attention_config
         # The baseline plus every schedule profile, so a profile the service default never
         # references still has its calibration discovered. The loader uses the same helper.
         baseline = cfg if isinstance(cfg, AttentionConfig) else None
-        specs = collect_calibration_specs(baseline, getattr(self, "diffusion_attention_schedule", None))
+        specs = collect_calibration_specs(baseline, self.diffusion_attention_schedule)
         if not specs:
             return
 
@@ -1745,7 +1917,11 @@ class OmniDiffusionConfig:
             )
             # Mixed Flux3 packages also ship a Diffusers index. Native loading
             # must resolve variant quantization from the package config below.
-            if config_dict is not None and self.diffusion_load_format != "diffusers" and _looks_like_flux3(self.model):
+            if (
+                config_dict is not None
+                and self.diffusion_load_format != "diffusers"
+                and _looks_like_flux3(self.model, revision=self.revision)
+            ):
                 config_dict = None
             if config_dict is not None:
                 if self.model_class_name is None:
@@ -1794,13 +1970,13 @@ class OmniDiffusionConfig:
                 )
             else:
                 cfg = get_hf_file_to_dict("config.json", self.model, revision=self.revision)
+                native_model_class = resolve_native_diffusion_model_class(self.model)
+                if native_model_class is not None:
+                    self.model_class_name = native_model_class
+                    self.set_tf_model_config(TransformerConfig())
+                    self.update_multimodal_support()
+                    return
                 if cfg is None:
-                    native_model_class = resolve_native_diffusion_model_class(self.model)
-                    if native_model_class is not None:
-                        self.model_class_name = native_model_class
-                        self.set_tf_model_config(TransformerConfig())
-                        self.update_multimodal_support()
-                        return
                     # Lance ships its top-level config.json one directory above
                     # the per-checkpoint subfolders (``Lance_3B/`` or
                     # ``Lance_3B_Video/``).  Try to recover that case before
@@ -1851,7 +2027,7 @@ class OmniDiffusionConfig:
                 from vllm_omni.diffusion.utils.hf_utils import _looks_like_hidream_o1
 
                 assert self.model is not None
-                is_hidream_o1 = _looks_like_hidream_o1(self.model, cfg)
+                is_hidream_o1 = _looks_like_hidream_o1(self.model, cfg, revision=self.revision)
                 is_flux3 = _looks_like_flux3(self.model, cfg)
                 if self.model_class_name == "HiDreamO1ImagePipeline" and not is_hidream_o1:
                     raise ValueError(f"Checkpoint {self.model} does not have the HiDream-O1 signature")
@@ -1931,7 +2107,7 @@ class OmniDiffusionConfig:
                     from vllm_omni.diffusion.utils.hf_utils import _looks_like_dreamzero
 
                     assert self.model is not None
-                    if _looks_like_dreamzero(self.model):
+                    if _looks_like_dreamzero(self.model, revision=self.revision):
                         self.model_class_name = "DreamZeroPipeline"
                         self.set_tf_model_config(TransformerConfig())
                         self.update_multimodal_support()
@@ -2190,11 +2366,16 @@ class AsyncOutputKind(Enum):
     * ``COMPUTE_DONE`` — worker forward finished, GPU can start next request
     * ``OUTPUT_READY`` — background D2H/SHM packing finished, final output
       is available via ``async_output_id``
+    * ``CHUNK_READY`` — one in-order decoded chunk from a still-running
+      request forward. Does not complete the RPC future and does not mark
+      compute done. The final ``COMPUTE_DONE`` / ``OUTPUT_READY`` pair is
+      still the execution return.
     """
 
     RPC_RESULT = "rpc_result"
     COMPUTE_DONE = "compute_done"
     OUTPUT_READY = "output_ready"
+    CHUNK_READY = "chunk_ready"
 
 
 @dataclass
@@ -2204,6 +2385,11 @@ class AsyncDiffusionOutput:
     In request-mode (``step_execution=False``), all ``result_mq``
     messages use this envelope.  The ``kind`` field routes the message
     to the correct consumer.
+
+    ``CHUNK_READY`` carries the active request id
+    plus ``chunk_index``. The executor caches the
+    unpacked payload under ``async_output_id`` and notifies the engine.
+    It must not resolve ``_rpc_futures``.
     """
 
     kind: AsyncOutputKind
@@ -2212,6 +2398,8 @@ class AsyncDiffusionOutput:
     result: Any | None = None
     output: DiffusionOutput | None = None
     error: str | None = None
+    request_id: str | None = None
+    chunk_index: int | None = None
 
 
 class DiffusionRequestAbortedError(RuntimeError):
@@ -2494,6 +2682,80 @@ class AttentionSpec:
 
 
 @dataclass
+class BlockSparseAttentionSpec:
+    """Configuration for block selection and sparse attention execution."""
+
+    name: str
+    config: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self._validate_fields()
+        from vllm_omni.diffusion.attention.block_selection.registry import normalize_selection
+
+        self.config = {
+            "block_size": self._normalize_block_size(),
+            "selection": normalize_selection(copy.deepcopy(self.config.get("selection"))),
+            "backend": self._normalize_backend(),
+        }
+
+    def _validate_fields(self) -> None:
+        if self.name != "block_sparse":
+            raise ValueError("BlockSparseAttentionSpec requires name='block_sparse'")
+        if not isinstance(self.config, Mapping):
+            raise TypeError("Block-sparse attention config must be a mapping")
+        unknown = self.config.keys() - {"block_size", "selection", "backend"}
+        if unknown:
+            raise ValueError(f"Unknown block_sparse config fields: {sorted(unknown)}")
+
+    def _normalize_block_size(self) -> list[int]:
+        block_size = self.config.get("block_size", [64, 64])
+        if (
+            not isinstance(block_size, (list, tuple))
+            or len(block_size) != 2
+            or any(isinstance(size, bool) or not isinstance(size, int) or size <= 0 for size in block_size)
+        ):
+            raise ValueError("block_size must contain two positive integers [Bq, Bkv]")
+        return list(block_size)
+
+    def _normalize_backend(self) -> dict[str, Any]:
+        backend = self.config.get("backend", {"require": "FLASH_ATTN"})
+        if not isinstance(backend, Mapping) or backend.keys() - {"require", "prefer", "implementation"}:
+            raise ValueError("Invalid block_sparse backend fields")
+        if "prefer" in backend:
+            raise ValueError(
+                "block_sparse backend.prefer is not supported; use backend.require to pin one provider "
+                "until request-time provider selection is implemented"
+            )
+        provider = backend.get("require")
+        if not isinstance(provider, str) or not provider:
+            raise ValueError("block_sparse backend.require must be a provider name")
+        from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
+
+        if provider not in DiffusionAttentionBackendEnum.__members__:
+            raise ValueError(f"Unknown attention provider: {provider}")
+        implementation = backend.get("implementation", "auto")
+        if not isinstance(implementation, str) or not implementation:
+            raise ValueError("implementation must be a nonempty backend-provided ID or 'auto'")
+        return copy.deepcopy(dict(backend))
+
+    @property
+    def backend(self) -> str:
+        return self.config["backend"]["require"]
+
+    @property
+    def implementation(self) -> str:
+        return self.config["backend"].get("implementation", "auto")
+
+    @property
+    def block_size(self) -> tuple[int, int]:
+        return tuple(self.config["block_size"])
+
+    @property
+    def selection(self) -> dict[str, Any]:
+        return copy.deepcopy(self.config["selection"])
+
+
+@dataclass
 class AttentionConfig:
     """Per-role attention backend configuration.
 
@@ -2504,14 +2766,14 @@ class AttentionConfig:
       4. platform default       — unchanged platform logic
     """
 
-    default: AttentionSpec | None = None
-    per_role: dict[str, AttentionSpec] = field(default_factory=dict)
+    default: AttentionSpec | BlockSparseAttentionSpec | None = None
+    per_role: dict[str, AttentionSpec | BlockSparseAttentionSpec] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.default is not None:
             self.default = self._coerce_spec_or_none(self.default, "default")
 
-        normalized_per_role: dict[str, AttentionSpec] = {}
+        normalized_per_role: dict[str, AttentionSpec | BlockSparseAttentionSpec] = {}
         for role_key, spec_data in self._normalize_per_role_mapping(self.per_role).items():
             spec = self._coerce_spec_or_none(spec_data, f"per_role[{role_key!r}]")
             if spec is not None:
@@ -2519,17 +2781,21 @@ class AttentionConfig:
         self.per_role = normalized_per_role
 
     @staticmethod
-    def _coerce_spec(spec_data: Any, field_name: str) -> AttentionSpec:
-        if isinstance(spec_data, AttentionSpec):
+    def _coerce_spec(spec_data: Any, field_name: str) -> AttentionSpec | BlockSparseAttentionSpec:
+        if isinstance(spec_data, (AttentionSpec, BlockSparseAttentionSpec)):
             return spec_data
         if isinstance(spec_data, str):
             return AttentionSpec(backend=spec_data)
         if isinstance(spec_data, Mapping):
+            if "name" in spec_data or "config" in spec_data:
+                if spec_data.keys() - {"name", "config"}:
+                    raise ValueError("Cannot mix backend-specific fields with name/config")
+                return BlockSparseAttentionSpec(**dict(spec_data))
             return AttentionSpec(**dict(spec_data))
         raise TypeError(f"Expected str, dict, or AttentionSpec for {field_name}, got {type(spec_data)!r}")
 
     @classmethod
-    def _coerce_spec_or_none(cls, spec_data: Any, field_name: str) -> AttentionSpec | None:
+    def _coerce_spec_or_none(cls, spec_data: Any, field_name: str) -> AttentionSpec | BlockSparseAttentionSpec | None:
         spec = cls._coerce_spec(spec_data, field_name)
         if spec.backend.lower() == "auto":
             return None
@@ -2568,6 +2834,8 @@ class AttentionConfig:
             "fastvideo_vsa_precision",
             "sparge",
             "block_sparse",
+            "name",
+            "config",
         }
         node_dict = dict(node)
         node_keys = set(node_dict)
@@ -2589,7 +2857,7 @@ class AttentionConfig:
         self,
         role: str = "self",
         role_category: str | None = None,
-    ) -> tuple[AttentionSpec | None, str | None]:
+    ) -> tuple[AttentionSpec | BlockSparseAttentionSpec | None, str | None]:
         """Resolve the AttentionSpec and report which config entry matched."""
         spec = self.per_role.get(role)
         if spec is not None:
@@ -2702,7 +2970,7 @@ def parse_attention_config(
     if fastvideo_vsa_topk is not None:
         if normalized.default is None:
             raise ValueError("--fastvideo-vsa-topk requires --diffusion-attention-backend FASTVIDEO_VSA.")
-        if normalized.default.backend.upper() != "FASTVIDEO_VSA":
+        if not isinstance(normalized.default, AttentionSpec) or normalized.default.backend.upper() != "FASTVIDEO_VSA":
             raise ValueError("--fastvideo-vsa-topk is only valid with the FASTVIDEO_VSA backend.")
         normalized.default.fastvideo_vsa_topk = fastvideo_vsa_topk
         normalized.default.__post_init__()
@@ -2792,7 +3060,7 @@ def validate_kv_cache_dtype_vs_attention_specs(
         for spec in (source_config.default, *source_config.per_role.values())
     ]
     for source, spec in specs:
-        if spec is None or spec.quant is None:
+        if not isinstance(spec, AttentionSpec) or spec.quant is None:
             continue
         if spec.quant.dtype_qk is not None or spec.quant.dtype_vo is not None:
             raise ValueError(

@@ -8,12 +8,13 @@ from __future__ import annotations
 import asyncio
 import time as _time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from vllm.logger import init_logger
+from vllm.outputs import PoolingRequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.engine.output_processor import RequestState
@@ -38,6 +39,8 @@ from vllm_omni.engine import (
     OmniEngineCoreOutputs,
     PayloadSenderInfo,
 )
+from vllm_omni.engine.dit_load_state import DitLoadSnapshot
+from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.engine.serialization import deserialize_additional_information
 from vllm_omni.engine.stage_client import (
     DiffusionSubmitKwargs,
@@ -58,6 +61,7 @@ from vllm_omni.metrics.stats import StageRequestStats as StageRequestMetrics
 from vllm_omni.metrics.stats import StageStats
 from vllm_omni.metrics.utils import (
     coerce_positive_int_scalar,
+    extract_diffusion_scheduler_wait_ms,
     iter_mm_outputs,
     iter_request_output_items,
 )
@@ -265,28 +269,23 @@ class StagePool:
             "reset_mm_cache",
         }
     )
+    _DIT_LOAD_PUSH_TIMEOUT_S: float = 0.5
 
     def __init__(
         self,
         stage_id: int,
-        clients: StagePoolClient | list[StagePoolClient],
+        clients: StagePoolClient | Sequence[StagePoolClient | None],
         *,
         output_processor: Any = None,
         stage_vllm_config: Any = None,
         watermarkers: Mapping[str, Watermarker] | None = None,
         strict_watermarking: bool = False,
     ) -> None:
-        if isinstance(clients, list):
-            normalized_clients: list[StagePoolClient] = list(clients)
-        else:
-            normalized_clients = [clients]
-
-        # Allow empty pools when running in distributed head mode for a
-        # non-self stage; clients will arrive via add_client(...).
         self.stage_id = stage_id
-        # Slots can become None after a dynamic remove_client (distributed mode);
-        # iterate via live_replica_ids() to skip holes.
-        self.clients: list[StagePoolClient | None] = list(normalized_clients)
+        # A slot is empty after a startup failure or dynamic removal. Keep its
+        # index reserved so routing and metrics use the original replica IDs.
+        # Distributed heads can also start with no slots and add clients later.
+        self.clients: list[StagePoolClient | None] = list(clients) if isinstance(clients, Sequence) else [clients]
         self._output_processor = output_processor
         self._stage_vllm_config = stage_vllm_config
         self.collect_stage_metrics = True
@@ -301,6 +300,15 @@ class StagePool:
         self._strict_watermarking = strict_watermarking
         self._watermark_lock = asyncio.Lock()
         self._next_replica_id = 0
+        options = getattr(stage_vllm_config, "additional_config", None)
+        if not isinstance(options, Mapping):
+            options = {}
+        self._balance_talker_replicas = stage_id == 1 and options.get("minicpmo_talker_replica_route") == "half"
+        self._route_code2wav_by_load = (
+            stage_id == 2 and options.get("minicpmo_vocoder_replica_route") == "adaptive_secondary"
+        )
+        self._talker_route_cursor = 0
+        self._code2wav_route_cursor = 0
         self._request_bindings: dict[str, int] = {}
         # Session -> replica. Round-robin would scatter a session's follow-up
         # requests across replicas that do not hold its state. This pool is the
@@ -580,8 +588,12 @@ class StagePool:
         while True:
             candidates = self._collect_serviceable_replicas()
             if candidates:
-                # LB chose an index *into our candidates list*.
-                lb_idx = self._lb.select(task, [rep for rep, _ in candidates])
+                preferred = self._select_talker_replica([rid for _, rid in candidates])
+                lb_idx = (
+                    self._lb.select(task, [rep for rep, _ in candidates])
+                    if preferred is None
+                    else next(i for i, (_, rid) in enumerate(candidates) if rid == preferred)
+                )
                 replica_info, replica_id = candidates[lb_idx]
                 self._affinity[request_id] = replica_info.input_addr
                 if session_id is not None:
@@ -658,7 +670,12 @@ class StagePool:
         if not candidates:
             return None
 
-        lb_idx = self._lb.select(selection_task, [rep for rep, _ in candidates])
+        preferred = self._select_talker_replica([rid for _, rid in candidates])
+        lb_idx = (
+            self._lb.select(selection_task, [rep for rep, _ in candidates])
+            if preferred is None
+            else next(i for i, (_, rid) in enumerate(candidates) if rid == preferred)
+        )
         replica_info, replica_id = candidates[lb_idx]
         self._affinity[request_id] = replica_info.input_addr
         if session_id is not None:
@@ -706,7 +723,7 @@ class StagePool:
         self.release_binding(request_id)
 
     def invalidate_addr(self, input_addr: str) -> list[str]:
-        """Drop affinity rows pointing at ``input_addr``; return affected request ids."""
+        """Return requests routed to ``input_addr``, dropping their affinity rows."""
         affected: list[str] = [rid for rid, addr in self._affinity.items() if addr == input_addr]
         for rid in affected:
             self._affinity.pop(rid, None)
@@ -715,24 +732,21 @@ class StagePool:
     # ---- Legacy (non-distributed) route binding ----
 
     def bind_request_to_replica(self, request_id: str, replica_id: int) -> int:
-        """Bind a real request to a required local replica, without selecting a fallback.
+        """Bind a real request to a required replica, without selecting a fallback.
 
         Call before input preprocessing or sender metadata construction, then
         pass the same pin to submission to recheck availability. Session
         reservations belong to the duplex placement owner, not this ledger.
+
+        Pins use the explicit-routing ledger and availability checks. Translate
+        routing errors for internal callers, which require a stage failure.
         """
-        if self._hub is not None or self._lb is not None:
-            raise StageUnavailableError("pinned replica routing is only supported for local stage pools")
-        if not self.is_replica_available(replica_id):
-            raise StageUnavailableError(f"stage {self.stage_id} pinned replica {replica_id} is unavailable")
-        bound = self.get_bound_replica_id(request_id)
-        if bound is not None and bound != replica_id:
+        try:
+            return self.bind_requested_replica(request_id, replica_id)
+        except OmniClientError as exc:
             raise StageUnavailableError(
-                f"stage {self.stage_id} request {request_id} is bound to replica {bound}, "
-                f"conflicting with pinned replica {replica_id}"
-            )
-        self._request_bindings[request_id] = replica_id
-        return replica_id
+                f"stage {self.stage_id} pinned replica {replica_id} is unavailable or conflicting: {exc}"
+            ) from exc
 
     def parallel_sample_parent_id(self, request_id: str) -> str | None:
         """The id of the n > 1 request whose sample (child request) is ``request_id``, else None."""
@@ -1069,6 +1083,45 @@ class StagePool:
     def session_binding_count(self) -> int:
         return len(self._session_bindings)
 
+    def _select_talker_replica(self, live: list[int]) -> int | None:
+        if not self._balance_talker_replicas or set(live) != {0, 1}:
+            return None
+        replica_id = self._talker_route_cursor
+        self._talker_route_cursor = 1 - replica_id
+        return replica_id
+
+    def select_code2wav_replica(self, request_id: str) -> int | None:
+        """Select a Code2Wav replica before prewarming an unpinned HTTP turn."""
+        if not self._route_code2wav_by_load or set(self.available_replica_ids()) != {0, 1}:
+            return None
+        existing = self.get_bound_replica_id(request_id)
+        if existing is not None:
+            return existing
+        if request_id in self._requested_replica_ids:
+            return None
+        self._code2wav_route_cursor = (self._code2wav_route_cursor + 1) % 4
+        return int(self._prefer_secondary_code2wav())
+
+    def _prefer_secondary_code2wav(self) -> bool:
+        """Compare live and reserved turns against each replica's capacity."""
+        bindings = {
+            **self._requested_replica_ids,
+            **{req: self._addr_to_replica_id.get(addr) for req, addr in self._affinity.items()},
+            **self._request_bindings,
+        }
+        primary = sum(replica == 0 for replica in bindings.values())
+        secondary = sum(replica == 1 for replica in bindings.values())
+        # The secondary shares its device with Thinker and Talker. Include
+        # prewarm reservations and keep headroom for their shared allocations.
+        if secondary >= 16:
+            return False
+        if primary + secondary >= 8:
+            primary_wait = (primary + 1) / 2.5
+            secondary_wait = secondary + 1
+            if abs(primary_wait - secondary_wait) >= 1:
+                return secondary_wait < primary_wait
+        return self._code2wav_route_cursor == 0
+
     def select_replica_id(
         self,
         request_id: str,
@@ -1100,13 +1153,15 @@ class StagePool:
             live = [r for r in self.live_replica_ids() if self.is_replica_available(r)]
             if not live:
                 raise StageUnavailableError(f"stage {self.stage_id} has no live replicas")
-            if len(live) == 1:
-                chosen = live[0]
-            else:
-                # Round-robin over live, available replicas only.
-                start = self._next_replica_id % len(live)
-                chosen = live[start]
-                self._next_replica_id = (self._next_replica_id + 1) % len(live)
+            chosen = self._select_talker_replica(live)
+            if chosen is None:
+                if len(live) == 1:
+                    chosen = live[0]
+                else:
+                    # Round-robin over live, available replicas only.
+                    start = self._next_replica_id % len(live)
+                    chosen = live[start]
+                    self._next_replica_id = (self._next_replica_id + 1) % len(live)
 
         self._request_bindings[request_id] = chosen
         if session_id is not None:
@@ -1132,13 +1187,26 @@ class StagePool:
         request_outputs: list[Any],
         *,
         submit_ts: float,
+        submit_perf: float | None = None,
         request_timestamp: float,
         replica_id: int,
         sampling_params: Any | None = None,
     ) -> StageRequestMetrics:
         """Build stage metrics for outputs produced on one replica."""
-        now = _time.time()
-        stage_gen_time_ms = (now - submit_ts) * 1000.0
+        if submit_perf is not None:
+            stage_gen_time_ms = (_time.perf_counter() - submit_perf) * 1000.0
+        else:
+            stage_gen_time_ms = (_time.time() - submit_ts) * 1000.0
+        scheduler_wait_ms = extract_diffusion_scheduler_wait_ms(request_outputs[0]) if request_outputs else None
+        if scheduler_wait_ms is not None:
+            if scheduler_wait_ms > stage_gen_time_ms:
+                logger.warning(
+                    "Stage-%s diffusion scheduler wait %.3f ms exceeds stage generation %.3f ms",
+                    self.stage_id,
+                    scheduler_wait_ms,
+                    stage_gen_time_ms,
+                )
+            stage_gen_time_ms -= scheduler_wait_ms
         request_id = str(getattr(request_outputs[0], "request_id", "")) if request_outputs else ""
         native_text_metrics = {}
         if request_id:
@@ -1184,6 +1252,7 @@ class StagePool:
             # happens inside the model runner and is not observable here.
             batch_size=1,
             stage_gen_time_ms=stage_gen_time_ms,
+            scheduler_queue_wait_ms=scheduler_wait_ms,
             rx_transfer_bytes=0,
             rx_decode_time_ms=0.0,
             rx_in_flight_time_ms=0.0,
@@ -1220,6 +1289,7 @@ class StagePool:
         image_pixels = self._count_image_pixels(request_outputs) if output_unit_type == "image" else 0
         num_inference_steps = coerce_positive_int_scalar(getattr(sampling_params, "num_inference_steps", None)) or 0
         has_output_timestamps = bool(output_timestamps)
+        now = _time.time()
         first_ts = output_timestamps[0] if has_output_timestamps else now
         serving_time_to_first_output_ms = (
             max((non_empty_first_output_ts - request_timestamp) * 1000.0, 0.0)
@@ -1413,6 +1483,8 @@ class StagePool:
         return self._has_non_empty_output(request_output)
 
     def _has_non_empty_output(self, request_output: Any) -> bool:
+        if isinstance(request_output, PoolingRequestOutput):
+            return self._is_non_empty_value(request_output.outputs.data)
         final_output_type = getattr(request_output, "final_output_type", None)
         if final_output_type is None:
             final_output_type = getattr(self.stage_client, "final_output_type", None)
@@ -1764,6 +1836,15 @@ class StagePool:
                 raise
         return replica_id
 
+    async def append_text(self, update: TextInputUpdate) -> None:
+        """Route only to the replica already owning this active request."""
+        replica_id = self.get_bound_replica_id(update.request_id)
+        if self.stage_type == "diffusion":
+            raise ValueError("Text input append requires an AR stage")
+        if replica_id is None or self.clients[replica_id] is None:
+            raise StageUnavailableError(f"No active replica binding for input append: {update.request_id}")
+        await self._llm_client(replica_id).append_text_async(update)
+
     async def submit_interaction(
         self,
         request_id: str,
@@ -1911,6 +1992,70 @@ class StagePool:
                 replica_id,
             )
             raise
+
+    async def push_dit_load(self, snapshot: DitLoadSnapshot) -> bool:
+        """Push DiT load snapshot to all live AR replicas via UTILITY ZMQ."""
+        payload = dict(snapshot)
+        all_ok = True
+        for replica_id in self.live_replica_ids():
+            client = self.clients[replica_id]
+            if client is None:
+                continue
+            call_utility = getattr(client, "call_utility_async", None)
+            if call_utility is None:
+                continue
+            try:
+                await asyncio.wait_for(
+                    call_utility("omni_update_dit_load", payload),
+                    timeout=self._DIT_LOAD_PUSH_TIMEOUT_S,
+                )
+            except asyncio.TimeoutError:
+                logger.debug(
+                    "[StagePool] push_dit_load timed out (%ss) for stage=%s replica=%s",
+                    self._DIT_LOAD_PUSH_TIMEOUT_S,
+                    self.stage_id,
+                    replica_id,
+                )
+                all_ok = False
+            except Exception:
+                logger.warning(
+                    "[StagePool] push_dit_load failed for stage=%s replica=%s",
+                    self.stage_id,
+                    replica_id,
+                    exc_info=True,
+                )
+                all_ok = False
+        return all_ok
+
+    async def poll_dit_load(self, replica_id: int) -> tuple[int, int, list[str], list[str]] | None:
+        """Query one DiT replica's ``(waiting, running, waiting_ids, running_ids)``."""
+        raw_client = self.clients[replica_id]
+        if raw_client is None or not hasattr(raw_client, "get_dit_load_async"):
+            return None
+        try:
+            return await raw_client.get_dit_load_async()
+        except Exception:
+            logger.debug(
+                "[StagePool] poll_dit_load failed for stage=%s replica=%s",
+                self.stage_id,
+                replica_id,
+                exc_info=True,
+            )
+            return None
+
+    def check_dit_health(self, replica_id: int) -> bool:
+        """Check if a DiT replica is alive and responsive."""
+        raw_client = self.clients[replica_id]
+        if raw_client is None:
+            return False
+        check_fn = getattr(raw_client, "check_health", None)
+        if check_fn is None:
+            return True
+        try:
+            check_fn()
+            return True
+        except Exception:
+            return False
 
     def poll_diffusion_output(self, replica_id: int) -> Any | None:
         """Drain one ready diffusion output from the given replica if present."""
