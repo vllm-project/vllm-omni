@@ -19,6 +19,7 @@ import torch
 from PIL import Image
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.models.minimax_h3.vae_encode_tiling import native_video_encode
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.models.minimax_h3.conditioning import (
     MiniMaxH3EncoderMediaConditioning,
@@ -945,7 +946,8 @@ def _encode_guide_frames(guide: MiniMaxH3TimelineGuide, video_vae: Any, height: 
         return None
     frames = guide.frames.detach().cpu().to(torch.uint8).contiguous()
     if guide.is_clip:
-        rows, shape = video_vae.encode_video(np.asarray(frames.numpy()))
+        with native_video_encode():
+            rows, shape = video_vae.encode_video(np.asarray(frames.numpy()))
         latent_t = int(shape[0])
     else:
         rows = video_vae.encode_image(_image_from_tensor(frames[0]))
@@ -1044,7 +1046,8 @@ def encode_media(
                 visual_shapes.append(tuple(int(item) for item in shape))
             if media.video_edit is not None:
                 frames = np.asarray(media.video_edit.detach().cpu().to(torch.uint8).contiguous().numpy())
-                rows, shape = video_vae.encode_video(frames)
+                with native_video_encode():
+                    rows, shape = video_vae.encode_video(frames)
                 shape = tuple(int(item) for item in shape)
                 expected_shape = (media.latent_t, media.height // 16, media.width // 16)
                 expected_rows = media.latent_t * (media.height // 32) * (media.width // 32)
