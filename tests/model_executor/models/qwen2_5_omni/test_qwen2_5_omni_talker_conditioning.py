@@ -247,9 +247,13 @@ def test_ar_forward_supports_native_capture_and_replay(stage: str | None, monkey
         cudagraph_mode=CUDAGraphMode.FULL,
         _capture_descs={CUDAGraphMode.FULL: [small, large]},
         max_num_reqs=4,
+        dp_size=1,
         is_first_pp_rank=True,
         is_last_pp_rank=True,
-        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1)),
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(supports_multimodal_inputs=False, enable_prompt_embeds=False),
+            parallel_config=SimpleNamespace(data_parallel_size=1),
+        ),
         hidden_states=None,
         aux_hidden_states=[],
         graphs={},
@@ -257,8 +261,8 @@ def test_ar_forward_supports_native_capture_and_replay(stage: str | None, monkey
 
     def cpu_capture(self, create_forward_fn, progress_bar_desc):
         for desc in (small, large):
-            for warmup in (True, False):
-                create_forward_fn(desc, warmup)(CUDAGraphMode.NONE)
+            create_forward_fn(desc)(CUDAGraphMode.NONE)
+            create_forward_fn(desc)(CUDAGraphMode.FULL)
             self.graphs[desc] = SimpleNamespace(replay=lambda: self.hidden_states.add_(10))
 
     monkeypatch.setattr(cudagraph_utils.CudaGraphManager, "capture", cpu_capture)

@@ -40,6 +40,7 @@ def test_mrv2_emits_audio8_frames_from_current_sample_and_hidden(monkeypatch):
             dtype=torch.bfloat16,
             head_dtype=None,
             enable_prompt_embeds=False,
+            supports_multimodal_inputs=False,
             uses_mrope=False,
             max_model_len=32,
             get_inputs_embeds_size=lambda: _DIM,

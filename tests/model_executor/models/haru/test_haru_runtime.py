@@ -199,6 +199,7 @@ def test_mrv2_sampling_emits_audio_and_preserves_conversations(tiny_haru: _TinyH
         model_config=SimpleNamespace(
             dtype=torch.float32,
             enable_prompt_embeds=False,
+            supports_multimodal_inputs=False,
             get_inputs_embeds_size=lambda: HIDDEN,
             max_model_len=2 * PROMPT_LEN,
             uses_mrope=False,
@@ -208,7 +209,7 @@ def test_mrv2_sampling_emits_audio_and_preserves_conversations(tiny_haru: _TinyH
         use_flashinfer_replayssm=False,
     )
     state = init_omni_model_state(config, tiny_haru, None, torch.device("cpu"))
-    runner = SimpleNamespace(model_state=state, batch_sharder=None)
+    runner = SimpleNamespace(model_state=state, batch_sharder=None, masked_token_ids=None)
     standard_sample = partial(GPUModelRunner.sample, runner)
 
     def run_step(req_ids, slots, spans, computed, sampled_ids):
