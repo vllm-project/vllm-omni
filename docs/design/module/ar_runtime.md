@@ -61,6 +61,13 @@ native graph buffers; FULL replay restores the tree before postprocessing.
 Both paths therefore publish the same named hidden-state fields to prefix
 caching and downstream stages.
 
+OmniModelState adds forward metadata only when the model's signature accepts
+it. Real inputs and capture dummy inputs share this contract, resolved before
+capture temporarily wraps the model's forward method. Models accepting
+`**kwargs`, or whose signature cannot be inspected, retain all three metadata
+fields. This does not filter upstream inputs or remove the intermediate buffers
+used by preprocess and postprocess hooks.
+
 Models such as Qwen3-TTS whose `forward()` returns a tensor and whose
 `make_omni_output()` builds the multimodal payload afterward declare
 `mrv2_forward_returns_tensor = True`. Their multimodal-output capability does
@@ -107,6 +114,17 @@ including its `has_topp_only_rows` predicate. Seeded rows pass that predicate to
 top-k/top-p masking before the model's categorical draw with request-local Torch generators.
 Unseeded and greedy rows keep upstream sampling. When mixed rows have already
 been masked, their upstream call disables repeated masking and fused sampling.
+
+Residual codebooks use a second request-owned generator that persists across
+frames and is independent of batch ordering. An explicit `tts_local_seed`
+takes precedence; otherwise the Talker stage seed is domain-separated from
+codebook 0. Seedless requests retain global-RNG sampling. Qwen3-Omni prepares
+the outer MTP graph's uniform input with the eager predictor's exact draw
+shapes: one request-local row at a time for seeded or mixed batches, and one
+contiguous batch tensor per residual step for entirely unseeded batches. Graph
+padding uses a constant and consumes no RNG. This preserves generated values
+and post-draw generator states while keeping the whole-MTP graph available;
+the Qwen3-Omni CUDA and ROCm predictors do not have compensating inner graphs.
 
 Custom samplers register their selected JIT kernels while the runner's startup
 registry is active. The Talker's seeded stream uses native top-k/top-p
