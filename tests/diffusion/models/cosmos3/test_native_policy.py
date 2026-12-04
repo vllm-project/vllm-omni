@@ -125,7 +125,9 @@ def test_streamed_full_chunk_matches_final_with_optional_video(monkeypatch, retu
 def test_native_policy_defaults_action_dimension():
     implicit, _, _ = run_policy(raw_action_dim=None)
     explicit, _, _ = run_policy(raw_action_dim=10)
-    torch.testing.assert_close(implicit.output["payload"]["actions"], explicit.output["payload"]["actions"], rtol=0, atol=0)
+    torch.testing.assert_close(
+        implicit.output["payload"]["actions"], explicit.output["payload"]["actions"], rtol=0, atol=0
+    )
 
 
 @pytest.mark.parametrize("profiling", [False, True])
@@ -144,6 +146,7 @@ def test_enabled_sampler_timing_measures_both_boundaries(monkeypatch):
 
     timestamps = iter([1.0, 1.25])
     calls = []
+
     def stamp(device):
         calls.append(device)
         return next(timestamps)
