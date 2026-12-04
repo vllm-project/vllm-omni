@@ -2627,7 +2627,9 @@ class Cosmos3OmniDiffusersPipeline(
         shaped like ``shape`` (the batch dimension may be omitted). It replaces
         the random draw only; conditioning is still written over it by the
         caller. This makes a request reproducible across implementations whose
-        random number generators differ, which a shared seed cannot do.
+        random number generators differ, which a shared seed cannot do. The
+        generator still advances by the draw it replaces, so later draws do not
+        depend on which streams were supplied.
         """
         if latents is None:
             return randn_tensor(shape, generator=generator, device=self.device, dtype=self.sampling_dtype)
@@ -2640,6 +2642,11 @@ class Cosmos3OmniDiffusersPipeline(
                 f"Cosmos3 initial {name} noise shape mismatch: "
                 f"got {tuple(latents.shape)}, expected {tuple(shape)} for this request."
             )
+        # Draw and discard the noise the generator would have produced, so it advances
+        # exactly as without supplied noise: every later draw from it (the other
+        # streams, the stochastic sampler steps of distilled checkpoints) stays what
+        # the seed gives.
+        randn_tensor(shape, generator=generator, device=self.device, dtype=self.sampling_dtype)
         # Copy: latent preparation writes conditioning in place.
         return latents.to(device=self.device, dtype=self.sampling_dtype, copy=True)
 

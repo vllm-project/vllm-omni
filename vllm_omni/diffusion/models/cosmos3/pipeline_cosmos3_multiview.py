@@ -706,6 +706,9 @@ class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
         seed = self._resolve_seed(sp, generator)
         if generator is None:
             generator = torch.Generator(device=self.device).manual_seed(seed)
+        # Multiview generates neither sound nor actions: reject noise supplied for them,
+        # as the single-view pipeline does, instead of dropping it.
+        self._check_request_noise(sp, sound_enabled=False, action_enabled=False)
         injected_latents = sp.latents if isinstance(sp.latents, torch.Tensor) else None
         latents, velocity_mask, condition_latents = self._prepare_multiview_latents(
             vision_latents=vision_latents,

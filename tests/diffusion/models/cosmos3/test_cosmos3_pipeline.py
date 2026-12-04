@@ -1546,7 +1546,7 @@ def _run_request_latents_video(pipeline, *, seed: int = 123, latents: Any = None
 
 
 def test_request_latents_replace_the_random_draw(make_cosmos3_pipeline) -> None:
-    """``sampling_params.latents`` is the initial noise: the seed stops mattering."""
+    """``sampling_params.latents`` is the initial noise: with a deterministic sampler the seed stops mattering."""
     from diffusers.utils.torch_utils import randn_tensor
 
     pipeline = make_cosmos3_pipeline()
@@ -1565,6 +1565,68 @@ def test_request_latents_replace_the_random_draw(make_cosmos3_pipeline) -> None:
     assert not torch.equal(other_noise, seeded)
     # The caller's tensor is not modified.
     torch.testing.assert_close(supplied, noise)
+
+
+def test_request_latents_advance_the_generator_like_a_draw(make_cosmos3_pipeline) -> None:
+    """Supplied noise still consumes the draw it replaces, so later draws keep their seeded values."""
+    from diffusers.utils.torch_utils import randn_tensor
+
+    pipeline = make_cosmos3_pipeline()
+    shape = (1, 2, 2, 2, 2)
+    seeded = torch.Generator().manual_seed(123)
+    supplied = torch.Generator().manual_seed(123)
+
+    drawn = pipeline._initial_noise(shape, seeded)
+    replaced = pipeline._initial_noise(shape, supplied, latents=torch.zeros(shape))
+
+    assert torch.equal(replaced, torch.zeros(shape))
+    assert not torch.equal(drawn, replaced)
+    # Both generators are at the same position: the next draw is identical.
+    torch.testing.assert_close(
+        randn_tensor((4,), generator=seeded, dtype=torch.float32),
+        randn_tensor((4,), generator=supplied, dtype=torch.float32),
+    )
+
+
+def test_request_latents_reproduce_a_seeded_stochastic_sampler_step(make_cosmos3_pipeline) -> None:
+    """Distilled checkpoints sample stochastically from the request generator at every step.
+
+    Supplying the noise the seed would have drawn must leave that generator where the
+    seeded run has it, so the step's own noise and therefore the result are reproduced.
+    """
+    from vllm_omni.diffusion.models.schedulers.scheduling_flow_match_euler_discrete import (
+        FlowMatchEulerDiscreteScheduler,
+    )
+
+    pipeline = make_cosmos3_pipeline()
+    shape = (1, 2, 2, 2, 2)
+    model_output = torch.linspace(-1.0, 1.0, steps=16).reshape(shape)
+
+    def first_step(latents: torch.Tensor | None) -> torch.Tensor:
+        scheduler = FlowMatchEulerDiscreteScheduler(stochastic_sampling=True)
+        scheduler.set_timesteps(4, device="cpu")
+        generator = torch.Generator().manual_seed(123)
+        sample = pipeline._initial_noise(shape, generator, latents=latents)
+        return scheduler.step(model_output, scheduler.timesteps[0], sample, generator=generator, return_dict=False)[0]
+
+    seeded_noise = pipeline._initial_noise(shape, torch.Generator().manual_seed(123))
+    torch.testing.assert_close(first_step(seeded_noise.clone()), first_step(None))
+
+
+def test_request_video_noise_leaves_the_sound_draw_seeded(make_cosmos3_pipeline) -> None:
+    """Supplying only the video noise does not shift the sound noise drawn after it."""
+    pipeline = make_cosmos3_pipeline()
+    calls = _capture_diffuse_inputs(pipeline)
+    pipeline.transformer = pipeline.transformer.__class__(latent_channel_size=2, sound_gen=True, sound_dim=3)
+    pipeline.transformer.sound_latent_frames_for_sequence_parallel = lambda **kwargs: kwargs["sound_frames"]
+    pipeline._sound_tokenizer = SimpleNamespace(sample_rate=10, latent_ch=3, hop_size=4)
+    pipeline._resolve_sound_target_samples = lambda *args: (20, 2.0, 10)
+    pipeline._decode_sound_latents = lambda *args: torch.ones(1, 2, 20)
+
+    seeded = _run_sound_request(pipeline, calls, seed=123)
+    video_only = _run_sound_request(pipeline, calls, seed=123, latents=torch.zeros_like(seeded["latents"]))
+
+    torch.testing.assert_close(video_only["sound_latents"], seeded["sound_latents"])
 
 
 def test_request_latents_reject_wrong_shape(make_cosmos3_pipeline) -> None:
@@ -5098,6 +5160,30 @@ def test_multiview_forward_rejects_out_of_range_max_sequence_length(make_cosmos3
     )
 
     with pytest.raises(ValueError, match=rf"max_sequence_length must be positive.*requested={length},"):
+        pipeline.forward(make_request_batch({"prompt": "Driving."}, sp))
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("audio_latents", "audio_latents was supplied, but this request does not generate sound"),
+        ("action_latents", "action_latents was supplied, but this request does not generate actions"),
+    ],
+)
+def test_multiview_forward_rejects_noise_for_streams_it_does_not_generate(
+    make_cosmos3_pipeline, field: str, message: str
+) -> None:
+    """Multiview generates only cameras; sound or action noise is rejected, not dropped."""
+    pipeline = _t2v_multiview_pipeline(make_cosmos3_pipeline)
+    sp = make_sampling_params(
+        num_frames=_T2V_MULTIVIEW_FRAMES,
+        num_inference_steps=1,
+        latents=None,
+        extra_args={"multiview": {"views": _t2v_multiview_views()}},
+        **{field: torch.zeros(1, 3, 5)},
+    )
+
+    with pytest.raises(ValueError, match=message):
         pipeline.forward(make_request_batch({"prompt": "Driving."}, sp))
 
 
