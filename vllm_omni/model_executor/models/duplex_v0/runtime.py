@@ -41,6 +41,7 @@ from vllm_omni.model_executor.models.duplex_v0.checkpoint import (
 from vllm_omni.model_executor.models.duplex_v0.streaming import (
     FRAME_PCM16_BYTES,
     FRAME_SAMPLES,
+    SAMPLE_RATE_HZ,
     TURN_LABELS,
     AudioEncoderState,
     CausalTransformerState,
@@ -161,7 +162,7 @@ def _stack_and_validate_wav(
 class DuplexV0ControllerBackend:
     """Shared streaming encoder + turn controller runtime for RightNowAI/duplex-v0."""
 
-    sample_rate_hz: int = 16_000
+    sample_rate_hz: int = SAMPLE_RATE_HZ
     frame_samples: int = FRAME_SAMPLES
 
     def __init__(
@@ -185,8 +186,8 @@ class DuplexV0ControllerBackend:
                 f"controller feat_dim ({controller.cfg['feat_dim']})"
             )
         target_device = torch.device(device) if device is not None else next(encoder.parameters()).device
-        self.device = target_device
-        self.encoder = encoder.to(self.device).eval()
+        self.encoder = encoder.to(target_device).eval()
+        self.device = next(self.encoder.parameters()).device
         self.controller = controller.to(self.device).eval()
         self.use_autocast = (self.device.type != "cpu") if use_autocast is None else use_autocast
         self.autocast_dtype = autocast_dtype

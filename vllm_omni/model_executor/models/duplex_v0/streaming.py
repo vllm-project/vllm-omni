@@ -14,9 +14,9 @@ shipped with ``RightNowAI/duplex-v0`` (Apache-2.0):
   :meth:`step_batched`) execution.
 * :class:`StreamingMel` and :class:`DuplexV0AudioEncoder`: causal log-mel front
   end (240-sample STFT history tail, Slaney filterbank stored in checkpoint
-  buffers) and distilled streaming audio encoder (~38.8M tensors).
+  buffers) and distilled streaming audio encoder (~38.8M parameters).
 * :class:`DuplexV0TurnController` and :class:`TurnAction`: causal streaming
-  turn controller (~89.0M tensors) reading caller and assistant features
+  turn controller (~89.0M parameters) reading caller and assistant features
   jointly at 12.5 Hz and predicting ``WAIT``, ``START``, ``STOP``, or
   ``BACKCHANNEL``.
 """
@@ -319,6 +319,8 @@ class CausalTransformer(nn.Module):
         """
         if not states:
             raise ValueError("states must be non-empty")
+        if batch_per_state <= 0:
+            raise ValueError(f"batch_per_state must be positive; got {batch_per_state}")
         expected_batch = len(states) * batch_per_state
         if x.shape[0] != expected_batch:
             raise ValueError(

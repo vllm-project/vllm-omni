@@ -151,7 +151,7 @@ def read_duplex_v0_checkpoint(
             )
         try:
             raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise DuplexV0ControllerUnavailableError(f"Failed to read duplex-v0 config JSON: {cfg_file}") from exc
         if not isinstance(raw_cfg, Mapping):
             raise DuplexV0ControllerUnavailableError(f"Expected JSON object in {cfg_file}")
@@ -364,10 +364,16 @@ def resolve_duplex_v0_artifacts(
             if controller_config_path is not None
             else (ctl_w.with_suffix(".json") if ctl_w.suffix == ".safetensors" else None)
         )
-        if encoder_config_path is not None and enc_c is not None and not enc_c.is_file():
-            raise DuplexV0ControllerUnavailableError(f"Configured encoder config does not exist: {enc_c}")
-        if controller_config_path is not None and ctl_c is not None and not ctl_c.is_file():
-            raise DuplexV0ControllerUnavailableError(f"Configured controller config does not exist: {ctl_c}")
+        if enc_c is not None and not enc_c.is_file():
+            label = "Configured encoder config" if encoder_config_path is not None else "Encoder sidecar config JSON"
+            raise DuplexV0ControllerUnavailableError(f"{label} does not exist: {enc_c}")
+        if ctl_c is not None and not ctl_c.is_file():
+            label = (
+                "Configured controller config"
+                if controller_config_path is not None
+                else "Controller sidecar config JSON"
+            )
+            raise DuplexV0ControllerUnavailableError(f"{label} does not exist: {ctl_c}")
         return ResolvedDuplexV0Artifacts(
             encoder_weights=enc_w,
             encoder_config=enc_c,

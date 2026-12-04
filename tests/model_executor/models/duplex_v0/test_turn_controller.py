@@ -15,17 +15,11 @@ import torch
 from safetensors.torch import save_file
 
 from vllm_omni.model_executor.models.duplex_v0 import (
-    DEFAULT_CONTROLLER_CONFIG_RELPATH,
-    DEFAULT_CONTROLLER_WEIGHTS_RELPATH,
-    DEFAULT_ENCODER_CONFIG_RELPATH,
-    DEFAULT_ENCODER_WEIGHTS_RELPATH,
     DUPLEX_V0_REPO_ID,
     DUPLEX_V0_REVISION,
     ENCODER_OUT_DIM,
     FRAME_PCM16_BYTES,
     FRAME_SAMPLES,
-    MEL_N_FFT,
-    MEL_N_MELS,
     TURN_LABELS,
     AudioEncoderConfig,
     DuplexV0AudioEncoder,
@@ -41,7 +35,15 @@ from vllm_omni.model_executor.models.duplex_v0 import (
     read_duplex_v0_checkpoint,
     resolve_duplex_v0_artifacts,
 )
+from vllm_omni.model_executor.models.duplex_v0.checkpoint import (
+    DEFAULT_CONTROLLER_CONFIG_RELPATH,
+    DEFAULT_CONTROLLER_WEIGHTS_RELPATH,
+    DEFAULT_ENCODER_CONFIG_RELPATH,
+    DEFAULT_ENCODER_WEIGHTS_RELPATH,
+)
 from vllm_omni.model_executor.models.duplex_v0.streaming import (
+    MEL_N_FFT,
+    MEL_N_MELS,
     CausalTransformer,
     _disable_autocast,
     _rope,
@@ -343,6 +345,19 @@ def test_step_batch_matches_single_session_across_heterogeneous_positions():
         assert bp.action == sp.action
         assert np.allclose(bp.probabilities, sp.probabilities, atol=1e-5)
 
+    for _ in range(15):
+        homo_pairs = [_rand_frame() for _ in range(2)]
+        h_callers = [pair[0] for pair in homo_pairs]
+        h_owns = [pair[1] for pair in homo_pairs]
+        hb = backend.step_batch(s_b, h_callers, h_owns)
+        hs = [backend.step(sess, c, o) for sess, c, o in zip(s_s, h_callers, h_owns)]
+        for bp, sp in zip(hb, hs):
+            assert bp.action == sp.action
+            assert np.allclose(bp.probabilities, sp.probabilities, atol=1e-5)
+
+    with pytest.raises(ValueError, match="batch_per_state must be positive"):
+        controller.tf.step_batched(torch.zeros(1, 1, 64), [controller.tf.init_state()], batch_per_state=0)
+
 
 def test_concurrent_same_session_and_overlapping_batches_are_serialized():
     """Verify per-session locking prevents lost frames and opposite-order batches do not deadlock."""
@@ -555,13 +570,21 @@ def test_provider_error_handling(tmp_path: Path, monkeypatch):
     enc_only.write_bytes(b"not-real")
     ctl_only.write_bytes(b"not-real")
     with pytest.raises(DuplexV0ControllerUnavailableError, match="sidecar config JSON"):
+        resolve_duplex_v0_artifacts(encoder_path=enc_only, controller_path=ctl_only)
+    with pytest.raises(DuplexV0ControllerUnavailableError, match="sidecar config JSON"):
         DuplexV0ControllerProvider(encoder_path=enc_only, controller_path=ctl_only).get()
 
     corrupt_json = bad_dir / "encoder.json"
+    corrupt_json.write_bytes(b"\xff\xfe\xfd")
+    with pytest.raises(DuplexV0ControllerUnavailableError, match="Failed to read duplex-v0 config JSON"):
+        read_duplex_v0_checkpoint(enc_only)
+
     corrupt_json.write_text(
         json.dumps({"cfg": {"dim": 64, "layers": 2, "heads": 4, "window": 20, "out_dim": 32}}),
         encoding="utf-8",
     )
+    with pytest.raises(DuplexV0ControllerUnavailableError, match="Controller sidecar config JSON"):
+        resolve_duplex_v0_artifacts(encoder_path=enc_only, controller_path=ctl_only)
     with pytest.raises(DuplexV0ControllerUnavailableError, match="Failed to load duplex-v0 safetensors"):
         read_duplex_v0_checkpoint(enc_only)
 
@@ -639,6 +662,22 @@ def test_rope_float64_platform_fallback(monkeypatch):
 
     with _disable_autocast("meta"):
         assert torch.zeros(1).item() == 0.0
+
+    tf = CausalTransformer(dim=32, layers=1, heads=4, window=6).eval()
+    x = torch.randn(1, 3, 32)
+    with torch.no_grad():
+        out_step, st = tf.step(x, tf.init_state())
+        out_off = tf(x)
+    assert st.pos == 3
+    assert torch.allclose(out_step, out_off, atol=1e-5)
+
+    enc, ctl = _make_tiny_models(seed=12)
+    concrete_device = torch.device("meta")
+    orig_to = enc.to
+    monkeypatch.setattr(enc, "to", lambda *_args, **_kwargs: orig_to(concrete_device))
+    backend = DuplexV0ControllerBackend(enc, ctl, device="cpu")
+    assert backend.device == concrete_device
+    assert next(backend.controller.parameters()).device == concrete_device
 
 
 @torch.no_grad()
