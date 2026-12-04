@@ -317,7 +317,11 @@ class OpenAIFullDuplexConnection:
     async def _handle_session_update(self, event: types.SessionUpdateEvent):
         s = self.session
         candidate_config = merge_session_config(s.config, event.session)
-        if self._transcription_mode and isinstance(event.session, types.RealtimeSessionCreateRequest):
+        if (
+            self._transcription_mode
+            and self._pending_transcription_mode is False
+            and isinstance(event.session, types.RealtimeSessionCreateRequest)
+        ):
             # Switching from a transcription session back to realtime is a
             # mode change, not a partial audio update. Clear the old ASR
             # settings unless this update explicitly replaces them.

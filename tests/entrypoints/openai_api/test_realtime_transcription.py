@@ -494,6 +494,44 @@ async def test_rejected_update_keeps_live_mode_and_knobs() -> None:
 
 
 @pytest.mark.asyncio
+async def test_partial_transcription_update_preserves_asr_options() -> None:
+    """An unrelated transcription update keeps the existing language and prompt."""
+    hold = asyncio.Event()
+    partial_update = json.dumps(
+        {
+            "type": "session.update",
+            "session": {"type": "transcription", "audio": {"input": {"turn_detection": None}}},
+        }
+    )
+    websocket = _InboundFakeWebSocket(
+        [
+            _transcription_update(),
+            partial_update,
+            _audio_append(b"\x01\x02" * 100),
+            json.dumps({"type": "input_audio_buffer.commit"}),
+        ],
+        disconnect_event=hold,
+    )
+    connection = _make_connection(websocket, _TranscribingEngine(["hello"]))
+    conn_task = asyncio.create_task(connection.handle_connection())
+
+    assert await _wait_for(
+        lambda: bool(_events_of_type(websocket, "conversation.item.input_audio_transcription.completed"))
+    ), f"transcription never completed; got: {[e.get('type') for e in _sent_events(websocket)]}"
+    hold.set()
+    await asyncio.wait_for(conn_task, timeout=5.0)
+
+    assert not _events_of_type(websocket, "error")
+    transcription = connection.session.config.audio.input.transcription
+    assert transcription is not None
+    assert transcription.language == "en"
+    assert transcription.prompt == "board meeting"
+    instructions = connection.transcription_instructions[-1]
+    assert "The language is en." in instructions
+    assert "Context: board meeting" in instructions
+
+
+@pytest.mark.asyncio
 async def test_read_loop_stays_live_during_asr_and_abort_on_disconnect() -> None:
     """Frames are received while ASR is pending; disconnect aborts it once.
 
