@@ -140,9 +140,9 @@ def test_partial_prefill_and_non_finite_rows_are_not_emitted():
     assert tokens.tolist() == [CONTINUE, STOP, STOP]
     assert state.active.tolist() == [True, True, False]
     assert state.llm.calls == [(1.0, 0.25, 1.5, 2)]
-    failed, reason = state.get_request_errors()
+    failed, reasons = state.get_request_errors()
     assert failed.tolist() == [False, False, True]
-    assert "Non-finite Ming3" in reason
+    assert reasons[2] is not None and "Non-finite Ming3" in reasons[2]
     # Exercise host partitioning on a real output, including non-emitting rows.
     host = snapshot.copy_to_cpu(lambda tensor: tensor.clone())
     assert [row["ming3_has_patch"].tolist() for row in host.inter_stage] == [[True], [False], [False]]
@@ -447,7 +447,7 @@ def test_async_model_error_discards_only_failed_rows(monkeypatch):
         input_batch=batch,
         async_chunk=True,
         multimodal_outputs={"codes.audio": torch.tensor([[1], [2]])},
-        request_errors=(flags, "Non-finite flow output"),
+        request_errors=(flags, ["Non-finite flow output", None]),
     )
     # The next step may replace device state; the deferred output owns its copy.
     flags.zero_()
@@ -456,3 +456,33 @@ def test_async_model_error_discards_only_failed_rows(monkeypatch):
     assert output.sampled_token_ids == [[], [8]]
     assert output.inter_stage_outputs[0] is None
     assert output.inter_stage_outputs[1]["codes.audio"].item() == 2
+
+
+def test_async_model_errors_keep_each_requests_reason(monkeypatch):
+    from vllm.v1.worker.gpu.sample.output import SamplerOutput
+
+    from tests.worker_v2.test_omni_ar_model_runner import _async_output
+
+    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    batch = SimpleNamespace(query_start_loc_np=np.array([0, 1, 2]), num_scheduled_tokens=[1, 1], num_reqs=2)
+    flags = torch.tensor([True, True])
+    sampler = SamplerOutput(torch.tensor([[7], [8]]), None, None, torch.tensor([1, 1]), torch.tensor([0, 0]))
+    pending = _async_output(
+        req_ids=("bad-a", "bad-b"),
+        sampler_output=sampler,
+        input_batch=batch,
+        async_chunk=True,
+        multimodal_outputs={"codes.audio": torch.tensor([[1], [2]])},
+        request_errors=(flags, ["missing replay record", "window too large"]),
+    )
+    # The next step may replace device state; the deferred output owns its copy.
+    flags.zero_()
+    output = pending.get_output()
+    # Each request reports its own reason, not the first failure's.
+    assert output.request_errors == {
+        "bad-a": "missing replay record",
+        "bad-b": "window too large",
+    }
+    assert output.sampled_token_ids == [[], []]
+    assert output.inter_stage_outputs[0] is None
+    assert output.inter_stage_outputs[1] is None
