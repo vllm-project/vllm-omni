@@ -20,7 +20,7 @@ from collections import deque
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TextIO
 
 import numpy as np
 import psutil
@@ -240,6 +240,7 @@ class OmniServer:
         startup_timeout: int = SERVER_STARTUP_TIMEOUT_S,
         wait_for_device_memory: bool = True,
         defer_stderr: bool = False,
+        log_file: TextIO | None = None,
     ) -> None:
         self.wait_for_device_memory = wait_for_device_memory
         if self.wait_for_device_memory:
@@ -251,6 +252,7 @@ class OmniServer:
         self.serve_args = list(serve_args)
         self.log_stats = "--disable-log-stats" not in self.serve_args and "--log-stats" in self.serve_args
         self.env_dict = env_dict
+        self.log_file = log_file
         self.use_omni = use_omni
         self.defer_stderr = defer_stderr
         self.proc: subprocess.Popen | None = None
@@ -432,6 +434,7 @@ class OmniServer:
             cmd,
             env=env,
             cwd=_omni_subprocess_cwd(),
+            stdout=self.log_file,
             stderr=subprocess.PIPE,
             encoding="utf-8",
             errors="replace",
@@ -452,6 +455,9 @@ class OmniServer:
                             except (OSError, ValueError):
                                 # A closed capture must not stop draining the pipe.
                                 pass
+                        if self.log_file is not None:
+                            self.log_file.write(line)
+                            self.log_file.flush()
                 except Exception:
                     pass
 

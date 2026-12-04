@@ -1944,8 +1944,10 @@ stages:
         assert [stage.yaml_engine_args["use_v2_model_runner"] for stage in stages] == [True] * 3
         assert [stage.model_config.use_v2_model_runner for stage in structured.stage_configs] == [True] * 3
         assert all(stage.yaml_engine_args["async_chunk"] for stage in stages)
+        thinker_prefix_cache = platform == "cuda"
+        assert stages[0].yaml_engine_args["enable_prefix_caching"] is thinker_prefix_cache
+        assert all(not stage.yaml_engine_args["enable_prefix_caching"] for stage in stages[1:])
         cuda_turn = platform == "cuda" and session_mode == "turn"
-        assert stages[0].yaml_engine_args["enable_prefix_caching"] is cuda_turn
         assert "limit_mm_per_prompt" not in stages[0].yaml_engine_args
         assert deploy.connectors["connector_of_shared_memory"]["extra"]["talker_first_audio"] is (not cuda_turn)
 
@@ -2402,7 +2404,7 @@ stages:
             ("qwen3_omni_moe.yaml", "cuda", True),
             *(("qwen3_omni_moe.yaml", platform, False) for platform in ("npu", "rocm", "xpu", "musa")),
             ("qwen3_omni_moe_h200.yaml", "cuda", False),
-            ("qwen3_omni_duplex.yaml", "cuda", False),
+            ("qwen3_omni_duplex.yaml", "cuda", True),
             ("minicpmo_4_5_turn.yaml", "cuda", True),
             ("realtime_venus_omni_turn.yaml", "cuda", True),
             ("sage_interaction_turn.yaml", "cuda", True),
