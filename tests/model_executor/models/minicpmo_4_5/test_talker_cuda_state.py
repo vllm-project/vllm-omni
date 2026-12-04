@@ -602,9 +602,12 @@ def test_fused_duplex_steps_keep_every_frame_a_prompt_recompute_reads():
     from torch import nn
 
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
+        _CONFIRMED_CODEC_LEDGER_FRAMES,
+        _DUPLEX_TURN_END_CODEC_TOKENS,
         MiniCPMO45OmniTTSForConditionalGeneration,
     )
 
+    assert _CONFIRMED_CODEC_LEDGER_FRAMES >= _DUPLEX_TURN_END_CODEC_TOKENS - 1
     model = _binding_model()
     model._request_audio_states["a"] = {"step": 0, "finished": False, "max_tokens": 40}
     hidden = torch.zeros(1, 4)
@@ -632,7 +635,6 @@ def test_fused_duplex_steps_keep_every_frame_a_prompt_recompute_reads():
         model,
         torch.ones(3, 4),
         request_id="a",
-        # The scheduler's confirmed slice holds the K-step head's 0/1 control rows.
         info_dict={"ids": {"streaming_prompt_previous_codes": [0] * confirmed}},
         meta={"streaming_condition_seq": 4, "streaming_prompt_recompute": True},
     )

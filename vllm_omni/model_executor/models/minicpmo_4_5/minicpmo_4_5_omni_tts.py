@@ -135,9 +135,6 @@ _OFFLINE_CODEC_MAX_NEW_TOKENS = 2048
 # until codec EOS / 4096 and Thinker never starts the next model turn.
 _DUPLEX_CODEC_TOKENS_PER_CHUNK = MINICPMO45_DUPLEX_CODEC_TOKENS_PER_CHUNK
 _DUPLEX_TURN_END_CODEC_TOKENS = MINICPMO45_DUPLEX_TURN_END_CODEC_TOKENS
-#: Confirmed frames the fused K-step keeps per request. Streaming prompt
-#: recompute reads every frame confirmed since the current prompt (at most
-#: ``_DUPLEX_TURN_END_CODEC_TOKENS - 1``), more than the penalty window.
 _CONFIRMED_CODEC_LEDGER_FRAMES = max(HISTORY_WINDOW, _DUPLEX_TURN_END_CODEC_TOKENS)
 #: Frames the Talker forwards per generate_chunk before its cadence EOS.
 _DUPLEX_CODEC_FRAMES_PER_CHUNK = MINICPMO45_DUPLEX_CODEC_TOKENS_PER_CHUNK - 1
