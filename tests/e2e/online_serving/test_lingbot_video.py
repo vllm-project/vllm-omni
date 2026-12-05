@@ -5,15 +5,15 @@
 Online serving smoke for ``robbyant/lingbot-video-dense-1.3b``.
 
 ``test_text_to_image_001`` and ``test_video_generation_modes_001`` are the
-baseline T2I / T2V+TI2V cases (``slow``) on CUDA weekly E2E. Dummy weights
-run at ``--run-level=core_model`` and real weights at
-``--run-level=advanced_model``. Heavier MoE and World coverage stays on
-``full_model`` in ``test_lingbot_video_moe.py`` / ``test_lingbot_world_v2.py``.
+baseline T2I / T2V+TI2V cases (``slow``) on one CUDA weekly E2E job.
+``--run-level=full_model`` loads real weights (same path as
+``advanced_model``) and does not change collection. Heavier MoE and World
+coverage stays on the ``full_model`` grade in ``test_lingbot_video_moe.py``
+/ ``test_lingbot_world_v2.py``.
 
 From ``tests/``::
 
-    pytest -s -v e2e/online_serving/test_lingbot_video.py -m "slow and cuda" --run-level=core_model
-    pytest -s -v e2e/online_serving/test_lingbot_video.py -m "slow and cuda and diffusion" --run-level=advanced_model
+    pytest -s -v e2e/online_serving/test_lingbot_video.py -m "slow and cuda and diffusion" --run-level=full_model
 """
 
 import json

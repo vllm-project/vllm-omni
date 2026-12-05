@@ -10,17 +10,20 @@ Coverage:
 - CacheDiT + Layerwise CPU offloading (1 H100, B200, MI325, or Ascend A2) — ``full_model``
 - CacheDiT + TP=2 + VAE patch parallel=2 (2 H100s, B200s, MI325s, or Ascend A2s) — ``full_model``
 
-The CPU-offload row runs in CUDA weekly E2E. Dummy weights use
-``--run-level=core_model`` and real weights use ``--run-level=advanced_model``.
-NPU nightly still collects that row: its filter is ``-m "npu and A2"``, and
-``--run-level`` does not select tests. The shared default and CacheDiT /
-parallel rows stay ``full_model`` on CUDA, AMD, and NPU nightly, together with
-the video similarity suites in ``tests/e2e/accuracy/hunyuanvideo15_{t2v,i2v}/``.
+The CPU-offload row runs in one CUDA weekly E2E job at
+``--run-level=full_model``. That level loads real weights: it strips
+``load_format: dummy`` and does not swap in a tiny model, the same weight
+path as ``advanced_model``. The pytest grade on that row stays ``slow``;
+``--run-level`` does not select tests, so the weekly ``-m`` filter does not
+collect the nightly ``full_model`` rows. NPU nightly still collects the
+CPU-offload row: its filter is ``-m "npu and A2"``. The shared default and
+CacheDiT / parallel rows stay ``full_model`` on CUDA, AMD, and NPU nightly,
+together with the video similarity suites in
+``tests/e2e/accuracy/hunyuanvideo15_{t2v,i2v}/``.
 
 From ``tests/``::
 
-    pytest -s -v e2e/online_serving/test_hunyuan_video_15_expansion.py -m "slow and diffusion" --run-level=core_model
-    pytest -s -v e2e/online_serving/test_hunyuan_video_15_expansion.py -m "slow and cuda and diffusion" --run-level=advanced_model
+    pytest -s -v e2e/online_serving/test_hunyuan_video_15_expansion.py -m "slow and cuda and diffusion" --run-level=full_model
     pytest -s -v e2e/online_serving/test_hunyuan_video_15_expansion.py -m "full_model and diffusion" --run-level=full_model
 """
 
