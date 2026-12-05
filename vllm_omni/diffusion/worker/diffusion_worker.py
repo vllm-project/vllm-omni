@@ -67,6 +67,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
     init_distributed_environment,
     initialize_model_parallel,
     model_parallel_is_initialized,
+    validate_hccl_overlap_config,
 )
 from vllm_omni.diffusion.forward_context import set_forward_context
 from vllm_omni.diffusion.ipc import (
@@ -591,6 +592,10 @@ class DiffusionWorker:
         self.device = current_omni_platform.get_torch_device(self.local_rank)
         current_omni_platform.set_device(self.device)
 
+        hccl_mode = (getattr(self.od_config, "additional_config", None) or {}).get("hccl_expansion_mode")
+        if hccl_mode is not None:
+            validate_hccl_overlap_config(hccl_mode, self.od_config.parallel_config.ulysses_overlap_chunks, self.device)
+
         # Create vllm_config for parallel configuration. Pass explicit device_config
         # so DeviceConfig does not rely on current_platform in worker subprocesses.
         vllm_config = create_diffusion_vllm_config(self.device, self.od_config)
@@ -624,6 +629,7 @@ class DiffusionWorker:
                 ulysses_degree=parallel_config.ulysses_degree,
                 ring_degree=parallel_config.ring_degree,
                 allgather_degree=parallel_config.allgather_degree,
+                hccl_expansion_mode=hccl_mode,
                 tensor_parallel_size=parallel_config.tensor_parallel_size,
                 pipeline_parallel_size=parallel_config.pipeline_parallel_size,
                 fully_shard_degree=parallel_config.hsdp_shard_size if parallel_config.use_hsdp else 1,
