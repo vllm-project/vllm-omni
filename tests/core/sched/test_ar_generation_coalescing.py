@@ -18,9 +18,11 @@ from tests.core.sched.test_generation_scheduler_init import _config
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler, OmniARScheduler, VLLMScheduler
+from vllm_omni.core.sched.omni_generation_scheduler import OmniGenerationScheduler
 from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
 from vllm_omni.core.sched.output import OmniChunkCommit
 from vllm_omni.core.sched.window_policy import WindowOperation
+from vllm_omni.engine.stage_init_utils import get_stage_connector_spec, load_omni_transfer_config_for_model
 from vllm_omni.outputs import OmniConnectorOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -618,3 +620,63 @@ def test_derived_cuda_profile_preserves_explicit_thinker_scheduling(tmp_path, mo
     for elapsed in (0, 0.007, 0.009):
         monkeypatch.setattr("vllm_omni.core.sched.omni_ar_scheduler.time.monotonic", lambda: elapsed)
         assert not s._should_defer_ar_generation({"0"})
+
+
+@pytest.mark.parametrize(
+    ("deploy_yaml", "expect_express"),
+    [("chatterbox.yaml", False), ("chatterbox_turbo.yaml", False), ("moss_tts_local.yaml", True)],
+)
+def test_deploy_sender_stage_ignores_receiver_coalescing_knobs(deploy_yaml: str, expect_express: bool):
+    transfer_cfg = load_omni_transfer_config_for_model(deploy_yaml, str(get_deploy_config_path(deploy_yaml)))
+    stage0_extra = get_stage_connector_spec(transfer_cfg, 0, async_chunk=True)["extra"]
+    stage1_extra = get_stage_connector_spec(transfer_cfg, 1, async_chunk=True)["extra"]
+    assert stage0_extra["role"] == "sender" and stage1_extra["role"] == "receiver"
+
+    stage0 = scheduler(native=True)
+    stage0.max_num_running_reqs = 8
+    stage0.vllm_config = _config(native=True, tp=2, capacity=8, extras=stage0_extra)
+    stage0.vllm_config.model_config.stage_id = 0
+    stage0.vllm_config.additional_config = {"minicpmo_talker_refill_coalesce": True}
+    _init_policies(stage0)
+    assert (stage0._generation_min_batch_size, stage0._generation_max_wait_s, stage0._talker_refill_coalesce) == (
+        1,
+        0.0,
+        True,
+    )
+
+    stage0.vllm_config.parallel_config.tensor_parallel_size = 1
+    stage0.vllm_config.additional_config = {"generation_min_batch_size": 4, "generation_max_wait_ms": 10}
+    _init_policies(stage0)
+    assert (stage0._generation_min_batch_size, stage0._generation_max_wait_s) == (4, pytest.approx(0.01))
+
+    stage1 = OmniGenerationScheduler.__new__(OmniGenerationScheduler)
+    stage1.vllm_config = _config(native=True, stateful=True, capacity=64, extras=stage1_extra)
+    stage1.max_num_running_reqs = 64
+    stage1._native_data_plane = True
+    stage1._retains_state_across_chunks = True
+    stage1.chunk_transfer_adapter = None
+    stage1.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
+    stage1._init_generation_coalescing(stage1._get_scheduler_extra_config())
+    assert (stage1._generation_min_batch_size, stage1._generation_max_wait_s, stage1._first_chunk_express) == (
+        16,
+        pytest.approx(0.006),
+        expect_express,
+    )
+
+
+def test_deploy_sender_stage_preserves_ar_prefill_admission_knobs():
+    transfer_cfg = load_omni_transfer_config_for_model("fish_omni.yaml", str(get_deploy_config_path("fish_omni.yaml")))
+    stage0_extra = get_stage_connector_spec(transfer_cfg, 0, async_chunk=True)["extra"]
+    assert stage0_extra["role"] == "sender"
+
+    stage0 = scheduler(native=True)
+    stage0.vllm_config = _config(native=True, capacity=128, extras=stage0_extra)
+    stage0.vllm_config.model_config.stage_id = 0
+    _init_policies(stage0)
+    assert (
+        stage0._prefill_admission_min_batch,
+        stage0._prefill_admission_max_wait_s,
+        stage0._prefill_admission_min_running,
+        stage0._generation_min_batch_size,
+        stage0._generation_max_wait_s,
+    ) == (6, pytest.approx(0.1), 32, 1, 0.0)

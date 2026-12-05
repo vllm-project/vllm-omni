@@ -70,6 +70,18 @@ _STATS_INTERVAL_S = 1.0
 _ASYNC_CHUNK_PREWARM_PREFIX = f"{ASYNC_CHUNK_PREWARM_NS}."
 _FINISH_ON_NEXT_STOP_ATTR = f"_{JOYAI_FINISH_ON_NEXT_STOP_KEY}"
 
+_RECEIVER_ONLY_CONNECTOR_KEYS = frozenset(
+    {
+        "generation_min_batch_size",
+        "generation_max_wait_ms",
+        "generation_always_wait_target_batch",
+        "generation_coalescing_policy",
+        "generation_max_regular_batch",
+        "generation_first_chunk_express",
+        "generation_first_chunk_express_min_slack_s",
+    }
+)
+
 
 def _request_finishes_on_next_stop(request: Request) -> bool:
     return request_flag_is_set(request, JOYAI_FINISH_ON_NEXT_STOP_KEY)
@@ -524,13 +536,23 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         self._finish_streaming_session_update(session, update)
 
     def _get_scheduler_extra_config(self) -> dict[str, Any]:
-        """Resolve stage settings, with legacy connector values taking precedence."""
+        """Resolve stage settings, with legacy connector values taking precedence.
+
+        Outgoing (``role == "sender"``) connector extras are shared with the
+        downstream receiver; omit receiver-scoped ``generation_*`` coalescing
+        knobs from them so a sender stage only enables coalescing via its own
+        ``additional_config``.
+        """
         connector_config = getattr(self.vllm_config.model_config, "stage_connector_config", None)
         extra = (
             connector_config.get("extra", connector_config)
             if isinstance(connector_config, dict)
             else getattr(connector_config, "extra", None)
         ) or {}
+        if isinstance(extra, Mapping):
+            role = extra.get("role")
+            if isinstance(role, str) and role.lower() == "sender":
+                extra = {k: v for k, v in extra.items() if k not in _RECEIVER_ONLY_CONNECTOR_KEYS}
         additional = getattr(self.vllm_config, "additional_config", None)
         return {**(additional if isinstance(additional, dict) else {}), **extra}
 

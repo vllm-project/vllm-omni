@@ -328,8 +328,12 @@ generation_always_wait_target_batch: false
 ```
 
 Both AR and generation schedulers accept these keys in stage
-`engine_extras.additional_config` or connector `extra`, with connector values
-taking precedence for compatibility. Waiting is disabled by default and requires
+`engine_extras.additional_config` or incoming/unlabelled connector `extra`,
+with incoming connector values taking precedence for compatibility. Outgoing
+(`role: "sender"`) connectors carry shared edge metadata for downstream
+consumers, so receiver-scoped `generation_*` keys on a sender connector are
+ignored; a sender stage opts into coalescing through its own stage
+`additional_config` instead. Waiting is disabled by default and requires
 a batch target greater than one and a positive wait bound. Enabling it together
 with active prefill admission batching (`ar_prefill_admission_min_batch > 1`)
 or `minicpmo_talker_refill_coalesce: true` raises a configuration error on AR
@@ -348,7 +352,10 @@ is active. Otherwise it runs ready work immediately. An explicit
 `generation_min_batch_size` takes precedence and follows the validation above.
 
 The AR gate counts distinct input-ready streams, runnable waiting requests,
-and running requests with outstanding token work. In-flight execution alone
+and running requests with outstanding token work. Under `OmniCFGARScheduler`,
+complete runnable CFG pairs and standalone waiting requests held back by
+atomic capacity gating still count as runnable waiting candidates, while
+incomplete pairs do not. In-flight execution alone
 does not disqualify an async AR continuation. Input-blocked and finished requests
 do not count. This is a candidate count: upstream token budgets and allocation
 constraints can produce a smaller execution batch.
