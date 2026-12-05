@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import copy
+import queue
 import shutil
 import threading
 import time
@@ -756,6 +757,13 @@ class AsyncOmniEngine(OmniEngineBase):
         if owner_loop is None or owner_loop is asyncio.get_running_loop():
             await self.request_queue.async_q.put(item)
             return
+        # Non-blocking fast path: janus.sync_q.put_nowait is thread-safe and wakes
+        # the orchestrator loop directly without allocating a Future + 2 Events.
+        try:
+            self.request_queue.sync_q.put_nowait(item)
+            return
+        except queue.Full:
+            pass
         await self._bridge_owned_put(lambda: self.request_queue.async_q.put(item), {"parent_enqueued": False})
 
     async def _put_request_queue_group(
@@ -777,6 +785,15 @@ class AsyncOmniEngine(OmniEngineBase):
         if owner_loop is None or owner_loop is asyncio.get_running_loop():
             await self._owned_enqueue_group(msg, companions, outcome)
             return
+        # Fast path for non-CFG single-message submissions (e.g. single-stage LLM_AR):
+        # avoids cross-loop run_coroutine_threadsafe round-trip when queue has room.
+        if not companions:
+            try:
+                self.request_queue.sync_q.put_nowait(msg)
+                outcome["parent_enqueued"] = True
+                return
+            except queue.Full:
+                pass
         await self._bridge_owned_put(lambda: self._owned_enqueue_group(msg, companions, outcome), outcome)
 
     async def _bridge_owned_put(

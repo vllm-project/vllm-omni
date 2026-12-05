@@ -733,6 +733,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     tokenizer,
                     chat_template_kwargs=chat_template_kwargs,  # type: ignore[call-arg]
                 )
+                if hasattr(reasoning_parser, "adjust_request"):
+                    request = reasoning_parser.adjust_request(request)
 
             tool_parser = self.parser_cls.tool_parser_cls if self.parser_cls is not None else None
 
@@ -1559,6 +1561,13 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             if (value is not None and not isinstance(value, list)) or (isinstance(value, list) and len(value) > 0):
                 overrides[field_name] = value
 
+        # Tool/reasoning parsers (e.g. Gemma 4) set skip_special_tokens=False via
+        # adjust_request(); preserve False without clobbering YAML defaults when True.
+        if getattr(request, "skip_special_tokens", None) is False:
+            overrides["skip_special_tokens"] = False
+        if getattr(request, "spaces_between_special_tokens", None) is False:
+            overrides["spaces_between_special_tokens"] = False
+
         if "max_completion_tokens" in explicit_fields and request.max_completion_tokens is not None:
             overrides["max_tokens"] = request.max_completion_tokens
 
@@ -1735,14 +1744,15 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
         # Only one of these will be used, thus previous_texts and
         # all_previous_token_ids will not be used twice in the same iteration.
-        if tool_choice_auto or reasoning_parser:
-            # These are only required in "auto" tool choice case
-            all_previous_token_ids = [[]] * num_choices
+        if tool_choice_auto or reasoning_parser or tool_choice_function_name or request.tool_choice == "required":
+            # Needed whenever tool-call or reasoning streaming tracks incremental history
+            all_previous_token_ids = [[] for _ in range(num_choices)]
             # For reasoning parser and tool call all enabled
             added_content_delta_arr = [False] * num_choices
             reasoning_end_arr = [False] * num_choices
         else:
             all_previous_token_ids = None
+        prompt_has_reasoning_end: bool | None = None
         # Prepare the tool parser if it's needed
         try:
             tool_parser_cls = self.parser_cls.tool_parser_cls if self.parser_cls is not None else None
@@ -1915,8 +1925,21 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
                         delta_message: DeltaMessage | None
 
-                        # just update previous_texts and previous_token_ids
-                        if tool_choice_auto or reasoning_parser:
+                        # Cache prompt_token_ids reasoning-end check once per stream
+                        # instead of rescanning the full prompt on every decode token.
+                        if reasoning_parser is not None and prompt_has_reasoning_end is None:
+                            prompt_has_reasoning_end = bool(
+                                res.prompt_token_ids and reasoning_parser.is_reasoning_end(res.prompt_token_ids)
+                            )
+
+                        # just update previous_texts and previous_token_ids only when needed
+                        need_history_copy = (
+                            tool_choice_auto
+                            or bool(tool_choice_function_name)
+                            or request.tool_choice == "required"
+                            or reasoning_parser is not None
+                        )
+                        if need_history_copy:
                             assert previous_texts is not None
                             assert all_previous_token_ids is not None
                             previous_text = previous_texts[i]
@@ -2002,7 +2025,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 # set reasoning status to end.
                                 # Only keep 'content', remove 'reasoning'.
                                 if reasoning_parser.is_reasoning_end(as_list(output.token_ids)) or (
-                                    res.prompt_token_ids and reasoning_parser.is_reasoning_end(res.prompt_token_ids)
+                                    prompt_has_reasoning_end
                                 ):
                                     reasoning_end_arr[i] = True
                                     if delta_message and delta_message.content:
@@ -2048,12 +2071,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                             fn_name_returned = function_name_returned[i]
                             output_token_ids = as_list(output.token_ids)
 
-                            if (
-                                reasoning_parser is not None
-                                and not reasoning_end_arr[i]
-                                and res.prompt_token_ids
-                                and reasoning_parser.is_reasoning_end(res.prompt_token_ids)
-                            ):
+                            if reasoning_parser is not None and not reasoning_end_arr[i] and prompt_has_reasoning_end:
                                 reasoning_end_arr[i] = True
 
                             if reasoning_parser and not reasoning_end_arr[i]:
@@ -2116,7 +2134,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 # set reasoning status to end.
                                 # Remove the text and token ids related
                                 # to 'reasoning'.
-                                if res.prompt_token_ids and reasoning_parser.is_reasoning_end(res.prompt_token_ids):
+                                if prompt_has_reasoning_end:
                                     reasoning_end_arr[i] = True
                                     current_token_ids = output_token_ids
                                     if delta_message and delta_message.content:
@@ -2191,13 +2209,13 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                             delta_message = DeltaMessage(content=delta_text)
 
                         # update the previous values for the next iteration
-                        if (tool_choice_auto or reasoning_parser) and not self.use_harmony:
+                        if need_history_copy and not self.use_harmony:
                             assert previous_texts is not None
                             assert all_previous_token_ids is not None
                             previous_texts[i] = current_text
                             all_previous_token_ids[i] = current_token_ids
-                        else:
-                            # Update for comprehensive logging even in simple case
+                        elif self.enable_log_outputs and self.request_logger:
+                            # Only accumulate full output text when output logging is enabled
                             assert previous_texts is not None
                             previous_texts[i] += delta_text
 
