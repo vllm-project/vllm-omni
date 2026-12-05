@@ -177,6 +177,17 @@ class TestStreamingAudioResampler:
         reference = torchaudio.functional.resample(torch.from_numpy(waveform), 24000, 8000).numpy()
         np.testing.assert_allclose(actual[100:-100], reference[100:-100], atol=2e-3, rtol=1e-3)
 
+    def test_integer_downsampling_with_single_sample_chunks_after_reset(self):
+        waveform = np.random.default_rng(0).standard_normal(257).astype(np.float32)
+        expected = self._resample(waveform)
+        resampler = StreamingAudioResampler(24000, 8000)
+        resampler.process(waveform[:19], final=True)
+        resampler.reset()
+
+        pieces = [resampler.process(chunk) for chunk in np.split(waveform, waveform.size)]
+        pieces.append(resampler.process(np.empty(0), final=True))
+        np.testing.assert_array_equal(np.concatenate(pieces), expected)
+
     def test_preserves_passband_signal(self):
         samples = np.arange(24000, dtype=np.float32)
         waveform = np.sin(2 * np.pi * 3000 * samples / 24000).astype(np.float32)
