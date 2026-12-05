@@ -35,14 +35,20 @@ from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import triton
 from vllm_omni.diffusion.layers import vae_norm_epilogue as rn
 
 # The kernels run on CUDA and XPU (wan_vae_fastpath._utils.KERNEL_DEVICE_TYPES).
-DEVICE = "xpu" if hasattr(torch, "xpu") and torch.xpu.is_available() else "cuda"
+DEVICE = (
+    "xpu"
+    if hasattr(torch, "xpu") and torch.xpu.is_available()
+    else "musa"
+    if hasattr(torch, "musa") and torch.musa.is_available()
+    else "cuda"
+)
 
 pytestmark = [
     pytest.mark.usefixtures("unpatched_wan_rms_norm"),
     pytest.mark.core_model,
     *hardware_marks(res={"cuda": "L4"}, num_cards=1),
     pytest.mark.diffusion,
-    pytest.mark.skipif(DEVICE == "cuda" and not torch.cuda.is_available(), reason="CUDA or XPU required"),
+    pytest.mark.skipif(DEVICE == "cuda" and not torch.cuda.is_available(), reason="CUDA, XPU, or MUSA required"),
 ]
 
 LOW_PRECISION = [torch.bfloat16, torch.float16]
@@ -50,13 +56,13 @@ LOW_PRECISION = [torch.bfloat16, torch.float16]
 # defers it on XPU (forwards._may_defer_conv_bias); test_xpu_lossless_keeps_conv_bias_in_the_conv
 # covers that side.
 _LOSSLESS_DEFERS_CONV_BIAS = pytest.mark.skipif(
-    DEVICE == "xpu", reason="lossless keeps the conv bias inside the convolution on XPU"
+    DEVICE in ("xpu", "musa"), reason="lossless keeps the conv bias inside the convolution on XPU and MUSA"
 )
 ALL_DTYPES = [torch.bfloat16, torch.float16, torch.float32]
 # Intel CI runs only the tests marked _XPU_CI (under a minute on one B60): enough to show
 # that the fast path is bit-exact on XPU, including the XPU-specific divide and conv-bias
 # rules. Every test still runs on XPU when invoked directly.
-_XPU_CI = hardware_test(res={"xpu": "B60"}, num_cards=1)
+_XPU_CI = hardware_test(res={"xpu": "B60", "musa": "S5000"}, num_cards=1)
 
 
 @pytest.mark.skipif(DEVICE != "cuda", reason="Spatial assembly fusion requires CUDA")
@@ -905,7 +911,7 @@ def test_cached_conv_deferred_bias_matches_autocast(dtype: torch.dtype, force_pr
 
 @_XPU_CI
 @torch.no_grad()
-@pytest.mark.skipif(DEVICE != "xpu", reason="XPU only: oneDNN adds the conv bias inside the accumulator")
+@pytest.mark.skipif(DEVICE not in ("xpu", "musa"), reason="XPU and MUSA add the conv bias inside the fp32 accumulator")
 @pytest.mark.parametrize("dtype", LOW_PRECISION)
 @pytest.mark.parametrize("force_prepad", [False, True])
 def test_xpu_lossless_keeps_conv_bias_in_the_conv(dtype: torch.dtype, force_prepad: bool, monkeypatch) -> None:
@@ -1373,8 +1379,16 @@ def test_channels_last_decoder_keeps_layout_and_stays_close(
     ]
     torch.manual_seed(1)
     latents = torch.randn(1, TINY_RESIDUAL["z_dim"], 3, 6, 10, device=DEVICE).to(dtype)
+    from contextlib import nullcontext
+
+    mudnn_flags = (
+        torch.backends.mudnn.flags(allow_tf32=allow_tf32)
+        if DEVICE == "musa" and hasattr(torch.backends, "mudnn")
+        else nullcontext()
+    )
     with (
         torch.backends.cudnn.flags(enabled=True, allow_tf32=allow_tf32),
+        mudnn_flags,
         torch.autocast(DEVICE, dtype=dtype, enabled=dtype is not torch.float32),
     ):
         expected = reference.decode(latents, return_dict=False)[0]
