@@ -1,78 +1,101 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark" data-call="idle">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="color-scheme" content="light">
+    <meta name="color-scheme" content="dark light">
     <title>Omni Realtime Voice</title>
-    <link rel="stylesheet" href="static/styles.css">
+    <link rel="stylesheet" href="static/styles.css?v=__FULL_DUPLEX_APP_VERSION__">
   </head>
   <body>
-    <header class="app-header">
-      <div>
-        <p id="pageEyebrow" class="eyebrow"></p>
+    <header class="call-header">
+      <div class="identity">
+        <img class="identity-logo" src="static/vllm-omni-logo.png?v=__FULL_DUPLEX_APP_VERSION__"
+             width="1584" height="290" alt="vLLM-Omni">
+        <span class="identity-separator" aria-hidden="true">×</span>
         <h1 id="pageTitle">Omni Realtime Voice</h1>
       </div>
-      <span id="connectionState" class="status status-offline">Offline</span>
+      <div class="header-tools">
+        <span id="connectionState" class="status status-offline" role="status">Offline</span>
+        <button id="themeButton" class="icon-button theme-button" type="button" aria-label="Switch to light theme" title="Switch to light theme"></button>
+        <details id="callSettings" class="settings">
+          <summary class="icon-button settings-button" aria-label="Settings" title="Settings"></summary>
+          <div class="settings-panel">
+            <h2>Settings</h2>
+            <p id="policyLabel" class="turn-policy"></p>
+            <div id="promptControls" class="prompt-controls">
+              <label for="promptPreset">Prompt preset</label>
+              <select id="promptPreset"></select>
+              <label for="systemPrompt">System prompt</label>
+              <textarea id="systemPrompt" rows="4" spellcheck="false"></textarea>
+            </div>
+            <details class="diagnostics">
+              <summary>Event log <span id="eventCount">0 events</span></summary>
+              <div class="diagnostics-toolbar">
+                <span id="runtimeDetail">No active connection</span>
+                <button id="clearLogButton" type="button">Clear</button>
+              </div>
+              <pre id="eventLog" class="event-log" tabindex="0" aria-label="Event log"></pre>
+            </details>
+          </div>
+        </details>
+      </div>
     </header>
 
-    <main>
-      <p id="profileDescription" role="note"></p>
-      <section class="call-bar" aria-label="Session controls">
-        <div class="call-actions">
-          <button id="callButton" class="primary" type="button">Start session</button>
-          <button id="sendTurnButton" class="secondary" type="button" hidden disabled>Send turn</button>
-          <button id="pttButton" class="secondary" type="button" hidden disabled>Hold to talk</button>
-          <button id="muteButton" class="secondary" type="button" disabled>Mute</button>
-          <button id="cameraButton" class="secondary" type="button" disabled>Camera</button>
-          <div id="cameraStage" class="camera-stage">
-            <video id="cameraPreview" muted playsinline style="display:none;width:96px;height:72px;border-radius:8px;object-fit:contain;background:#000"></video>
+    <main class="call-main">
+      <div class="stage-area">
+        <section class="call-stage" aria-label="Call">
+          <div class="voice-stage">
+            <div class="voice-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+            <div class="welcome">
+              <h2 id="welcomeTitle">Talk live with your AI</h2>
+              <p id="profileDescription"></p>
+              <button id="joinCall" class="join-button" type="button">Start call</button>
+              <p id="joinError" class="join-error" role="alert" hidden></p>
+            </div>
+            <div class="call-status">
+              <span id="modelState" role="status">Idle</span>
+              <span id="playbackState" class="visually-hidden">Idle</span>
+            </div>
+          </div>
+          <div id="cameraStage" class="camera-tile">
+            <video id="cameraPreview" muted playsinline style="display:none"></video>
             <div id="highlightLayer"></div>
+            <span class="camera-label">You</span>
+            <button id="cameraSwitchButton" class="icon-button camera-switch" type="button"
+                    aria-label="Switch to rear camera" title="Switch to rear camera" hidden disabled></button>
           </div>
-        </div>
-        <div id="promptControls" style="display:flex;gap:8px;align-items:flex-start;margin-top:8px;width:100%">
-          <label style="display:inline-flex;flex-direction:column;gap:4px;font-size:13px;opacity:.85;white-space:nowrap">
-            Prompt preset
-            <select id="promptPreset" style="font-size:13px;padding:4px 6px;border-radius:6px">
-            </select>
-          </label>
-          <textarea id="systemPrompt" rows="2" placeholder="System prompt" style="flex:1;font-size:13px;padding:6px 8px;border-radius:6px;resize:vertical"></textarea>
-        </div>
-        <div id="microphoneMeter" class="meter" aria-label="Microphone level">
-          <span>Mic</span>
-          <div class="meter-track"><div id="meterFill" class="meter-fill"></div></div>
-        </div>
-        <dl class="runtime-status">
-          <div><dt>Model</dt><dd id="modelState">Idle</dd></div>
-          <div><dt>Playback</dt><dd id="playbackState">Idle</dd></div>
-          <div><dt>Session</dt><dd id="sessionTimer">00:00</dd></div>
-        </dl>
-      </section>
+        </section>
 
-      <section class="conversation-section" aria-labelledby="conversationTitle">
-        <div class="section-heading">
-          <div>
-            <p class="eyebrow">Live transcript</p>
-            <h2 id="conversationTitle">Conversation</h2>
+        <aside id="transcriptPanel" class="transcript-panel" aria-labelledby="transcriptTitle" hidden>
+          <div class="panel-heading">
+            <h2 id="transcriptTitle">Transcript</h2>
+            <button id="closeTranscript" class="icon-button close-button" type="button" aria-label="Close transcript" title="Close transcript"></button>
           </div>
-          <span id="policyLabel" class="policy-label"></span>
-        </div>
-        <div id="conversation" class="conversation" aria-live="polite">
-          <p id="emptyConversation" class="empty-state">Start a session and speak naturally.</p>
-        </div>
-      </section>
+          <div id="conversation" class="conversation" aria-live="polite" role="log" aria-relevant="additions text">
+            <p id="emptyConversation">Your conversation will appear here as you talk.</p>
+          </div>
+        </aside>
+      </div>
 
-      <details class="diagnostics" open>
-        <summary>
-          <span>Event log</span>
-          <span id="eventCount" class="event-count">0 events</span>
-        </summary>
-        <div class="log-toolbar">
-          <span id="runtimeDetail">No active connection</span>
-          <button id="clearLogButton" class="icon-button" type="button" title="Clear event log">Clear</button>
+      <p id="cameraNotice" class="camera-notice" role="status" hidden></p>
+      <footer class="call-dock" aria-label="Call controls">
+        <div class="dock-buttons">
+          <div class="microphone-control">
+            <button id="muteButton" class="icon-button mic-button" title="Toggle microphone" type="button" disabled>Mute</button>
+            <div id="microphoneMeter" class="mic-level" aria-hidden="true"><i id="meterFill"></i></div>
+          </div>
+          <button id="cameraButton" class="icon-button camera-button" title="Toggle camera" type="button" disabled>Camera</button>
+          <button id="transcriptToggle" class="icon-button transcript-button" type="button" aria-label="Open transcript" aria-controls="transcriptPanel" aria-expanded="false" title="Transcript"></button>
+          <button id="sendTurnButton" class="extra-control" type="button" hidden disabled>Send turn</button>
+          <button id="pttButton" class="extra-control ptt-control" type="button" hidden disabled>
+            <span class="ptt-idle">Hold to talk</span>
+            <span class="ptt-held">Release to send</span>
+          </button>
         </div>
-        <pre id="eventLog" class="event-log" aria-live="polite"></pre>
-      </details>
+        <span id="sessionTimer" class="call-timer">00:00</span>
+        <button id="callButton" class="end-button" type="button">Start session</button>
+      </footer>
     </main>
 
     <script>window.OMNI_REALTIME_CONFIG = __FULL_DUPLEX_CONFIG__; window.FULL_DUPLEX_CONFIG = window.OMNI_REALTIME_CONFIG;</script>
@@ -82,5 +105,6 @@
     <script src="static/profiles/aura_ptt.js?v=__FULL_DUPLEX_APP_VERSION__"></script>
     <script src="static/profiles/joyai_turn.js?v=__FULL_DUPLEX_APP_VERSION__"></script>
     <script src="static/app.js?v=__FULL_DUPLEX_APP_VERSION__"></script>
+    <script src="static/call_ui.js?v=__FULL_DUPLEX_APP_VERSION__"></script>
   </body>
 </html>

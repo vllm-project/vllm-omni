@@ -82,6 +82,9 @@ def test_build_app_versions_client_bundle_and_disables_index_cache():
     expected_version_hash = hashlib.sha256()
     for asset_name in (
         "app.js",
+        "call_ui.js",
+        "styles.css",
+        "vllm-omni-logo.png",
         "pcm_worklet.js",
         "playback_worklet.js",
         *[str(p.relative_to(STATIC_DIR)) for p in sorted((STATIC_DIR / "profiles").glob("*.js"))],
@@ -98,6 +101,9 @@ def test_build_app_versions_client_bundle_and_disables_index_cache():
 
     assert index.status_code == 200
     assert f'src="static/app.js?v={expected_version}"' in index.text
+    assert f'src="static/call_ui.js?v={expected_version}"' in index.text
+    assert f'href="static/styles.css?v={expected_version}"' in index.text
+    assert f'src="static/vllm-omni-logo.png?v={expected_version}"' in index.text
     assert index.headers["cache-control"] == "no-store"
 
 
@@ -110,6 +116,9 @@ def test_build_app_exposes_realtime_websocket_and_static_assets():
 
     client = TestClient(app)
     assert client.get("/static/app.js").status_code == 200
+    assert client.get("/static/call_ui.js").status_code == 200
+    assert client.get("/static/styles.css").status_code == 200
+    assert client.get("/static/vllm-omni-logo.png").status_code == 200
     assert client.get("/static/pcm_worklet.js").status_code == 200
     assert client.get("/static/playback_worklet.js").status_code == 200
 

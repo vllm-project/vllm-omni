@@ -3429,6 +3429,7 @@ class DuplexSessionRunner:
                 session,
                 committed=committed,
                 realtime_item_id=realtime_item_id,
+                realtime_event_id=event.get("realtime_event_id"),
                 transcript=event.get("transcript"),
             )
         )
@@ -3657,12 +3658,11 @@ class DuplexSessionRunner:
             session,
             committed=committed,
             realtime_item_id=realtime_item_id,
+            realtime_event_id=event.get("realtime_event_id"),
             transcript=event.get("transcript"),
         )
         committed_payload["overlap_deferred"] = True
         committed_payload["response_create_deferred"] = should_create_response
-        if isinstance(event.get("realtime_event_id"), str):
-            committed_payload["realtime_event_id"] = event["realtime_event_id"]
         self.emit(committed_payload)
         clock = self._input_clock
         if clock is not None and should_create_response:
@@ -3736,6 +3736,7 @@ class DuplexSessionRunner:
                 session,
                 committed=committed,
                 realtime_item_id=realtime_item_id,
+                realtime_event_id=event.get("realtime_event_id"),
                 transcript=event.get("transcript"),
             )
         )
@@ -3944,6 +3945,7 @@ class DuplexSessionRunner:
                 session,
                 committed=committed,
                 realtime_item_id=realtime_item_id,
+                realtime_event_id=event.get("realtime_event_id"),
                 transcript=event.get("transcript"),
             )
         )

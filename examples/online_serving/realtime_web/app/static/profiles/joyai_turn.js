@@ -6,7 +6,6 @@
     const vad = speech && config.turnMode === 'vad';
     return ({
     title: 'JoyAI Realtime',
-    eyebrow: 'Camera observations',
     policy: 'Latest frame • one response at a time',
     description: speech
       ? (vad ? 'Speak and pause to send a turn with the latest camera frame. Requires the ASR duplex deployment and server VAD.'

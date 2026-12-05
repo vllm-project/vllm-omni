@@ -1649,13 +1649,15 @@ async def test_auto_response_commit_with_create_response_precreates_the_forced_a
     try:
         for _ in range(7):
             await h.run(append_audio(3200, value=0.05))
-        events = await h.run(commands.Commit(create_response=True))
+        events = await h.run(commands.Commit(create_response=True, event_id="client-commit"))
         # The explicit request opens the forced response at the commit itself
         # instead of leaving the answer to the model's own speak decision:
         # a native auto-response session can no longer strand the final user
         # turn on a listen decision.
         event_types = types(events)
         assert "input_audio_buffer.committed" in event_types
+        committed = find(events, "input_audio_buffer.committed").to_realtime()
+        assert committed["event"]["realtime_event_id"] == "client-commit"
         committed_at = event_types.index("input_audio_buffer.committed")
         assert "response.created" in event_types[committed_at:]
         created = find(events, "response.created")
