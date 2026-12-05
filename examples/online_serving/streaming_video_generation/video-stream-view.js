@@ -375,7 +375,6 @@
     objectUrl = URL.createObjectURL(mediaSource);
     video.src = objectUrl;
 
-    const activeMediaSource = mediaSource;
     const finish = el(finishAudioId);
     if (finish) finish.hidden = !liveAudio;
     const cancel = el(cancelId);
