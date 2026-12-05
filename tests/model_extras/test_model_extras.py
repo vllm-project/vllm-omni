@@ -34,11 +34,27 @@ from vllm_omni.model_extras import (
         ({"architectures": ["HunyuanImage3ForConditionalGeneration"]}, "hunyuan_image3"),
         ({"model_type": "mammothmoda2"}, "mammoth_moda2"),
         ({"model_type": "qwen2_vl"}, "generic"),
+        ({"model_name": "Lance"}, "lance"),
     ],
 )
 def test_x_to_text_model_family(monkeypatch: pytest.MonkeyPatch, config: dict[str, object], expected: str) -> None:
     monkeypatch.setattr("vllm.transformers_utils.config.get_hf_file_to_dict", lambda *args: config)
     assert get_x_to_text_model_family("unused") == expected
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("model", "family"),
+    [
+        ("example/balance-vl", "generic"),
+        ("lance/another-model", "generic"),
+        ("bytedance-research/Lance", "lance"),
+    ],
+)
+def test_lance_family_fallback(monkeypatch, model, family):
+    monkeypatch.setattr("vllm.transformers_utils.config.get_hf_file_to_dict", lambda *args: None)
+    assert get_x_to_text_model_family(model) == family
 
 
 @pytest.mark.core_model
@@ -585,6 +601,27 @@ def test_unknown_pipeline_uses_default_image_to_image_prompt() -> None:
     assert result == {
         "prompt": "edit",
         "multi_modal_data": {"image": dummy_image},
+    }
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_lance_image_to_video_maps_standard_dimensions() -> None:
+    dummy_image = Image.new("RGB", (64, 64))
+
+    result = build_image_to_video_prompt(
+        "LancePipeline",
+        prompt={"prompt": "animate it", "multi_modal_data": {"image": dummy_image}},
+        height=480,
+        width=848,
+        num_frames=61,
+    )
+
+    assert result["multi_modal_data"] == {"first_frame": dummy_image}
+    assert result["extra_args"] == {
+        "video_height": 480,
+        "video_width": 848,
+        "num_frames": 61,
     }
 
 
