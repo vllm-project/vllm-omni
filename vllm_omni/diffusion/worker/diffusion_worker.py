@@ -2345,8 +2345,6 @@ class WorkerProc:
                     if should_reply:
                         self._return_result(result, rpc_id=rpc_id)
                 except DistributedExecutionError:
-                    # Exit without distributed teardown: peers may be blocked.
-                    # The executor's process monitor terminates the whole group.
                     logger.exception("Fatal distributed execution failure on worker %s", self.gpu_id)
                     os._exit(1)
                 except Exception as e:

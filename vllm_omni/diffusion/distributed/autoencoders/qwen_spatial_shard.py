@@ -26,7 +26,6 @@ from vllm_omni.diffusion.distributed.autoencoders.wan_spatial_shard import (
 def _patch_modules(module: nn.Module, group: dist.ProcessGroup, split_dim: str) -> None:
     if isinstance(module, QwenImageAttentionBlock):
         _patch_attention_block(module, group, split_dim)
-        # Attention runs on the full feature map, including its projection convs.
         return
     for name, child in list(module.named_children()):
         if isinstance(child, QwenImageCausalConv3d):
@@ -36,7 +35,6 @@ def _patch_modules(module: nn.Module, group: dist.ProcessGroup, split_dim: str) 
         else:
             _patch_modules(child, group, split_dim)
             continue
-        # Preserve the loaded Parameters themselves, including requires_grad.
         replacement.weight = child.weight
         replacement.bias = child.bias
         replacement.train(child.training)

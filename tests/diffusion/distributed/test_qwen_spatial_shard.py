@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import signal
 import threading
 import weakref
 from concurrent.futures import Future
@@ -18,6 +19,7 @@ from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfi
 from vllm_omni.diffusion.distributed.autoencoders import qwen_spatial_shard, wan_spatial_shard
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_qwenimage import DistributedAutoencoderKLQwenImage
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import DistributedVaeExecutor
+from vllm_omni.diffusion.executor import multiproc_executor
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor, _ExecutorShutdownCleaner
 from vllm_omni.diffusion.worker.diffusion_worker import WorkerProc
 
@@ -41,7 +43,6 @@ def _executor(mode, size=2, group=None):
     def no_tiles(*args, **kwargs):
         raise AssertionError("spatial decode must not use tile executor")
 
-    # Supply Gloo groups directly without initializing the vLLM worker runtime.
     executor = DistributedVaeExecutor.__new__(DistributedVaeExecutor)
     executor.group = group
     executor._error_group = group
@@ -97,7 +98,6 @@ def _worker(rank, path, direction):
         "gloo", init_method=f"file://{path}", rank=rank, world_size=2, timeout=timedelta(seconds=90)
     )
     try:
-        # Include the production spatial/temporal stage layout at small channel width.
         cases = [(3, 2, 4, 1, False), (4, 7, 3, 1, False), (4, 2, 3, 3, False), (4, 2, 1, 1, False), (4, 2, 3, 3, True)]
         for channels, batch, extent, frames, full_topology in cases:
             torch.manual_seed(42)
@@ -120,7 +120,6 @@ def _worker(rank, path, direction):
                 assert not any(p.requires_grad for p in vae.parameters())
                 assert not any(m.training for m in vae.modules())
                 assert all(v is None for v in vae._feat_map)
-                # A second request and direct tiled_decode retain the explicit mode.
                 torch.testing.assert_close(vae.tiled_decode(z, return_dict=False)[0], expected, rtol=1e-4, atol=1e-5)
                 vae.enable_slicing()
                 torch.testing.assert_close(vae.decode(z, return_dict=False)[0], expected, rtol=1e-4, atol=1e-5)
@@ -130,8 +129,6 @@ def _worker(rank, path, direction):
                 reference.encode(image)
                 vae.encode(image)
                 torch.testing.assert_close(vae.decode(z).sample, expected, rtol=1e-4, atol=1e-5)
-        # Configuration locking is independent of tensor shape; check it once
-        # per direction on the final, already-patched decoder.
         for bad_mode in ["tile", "spatial_shard_width" if direction == "height" else "spatial_shard_height"]:
             vae.distributed_executor.parallel_mode = bad_mode
             for decode in (vae.decode, vae.tiled_decode):
@@ -177,7 +174,6 @@ def _preparation_failure_worker(rank, path):
                 raise torch.OutOfMemoryError("injected preparation OOM")
 
         def forbid_decoder(module, args):
-            # Fail immediately if a healthy rank advances into decoder communication.
             raise AssertionError("decoder entered after another rank failed preparation")
 
         preparation_hook = vae.post_quant_conv.register_forward_pre_hook(fail_preparation)
@@ -189,7 +185,6 @@ def _preparation_failure_worker(rank, path):
             preparation_hook.remove()
             decoder_hook.remove()
         assert all(value is None for value in vae._feat_map)
-        # All ranks have left the failed request together and can decode again.
         with torch.no_grad():
             assert vae.decode(torch.randn(2, 2, 1, 3, 3)).sample.shape == (2, 4, 1, 6, 6)
     finally:
@@ -202,7 +197,7 @@ def test_spatial_preparation_oom_propagates_to_all_ranks(tmp_path):
     )
 
 
-def _spatial_failure_worker(rank, path, ready, start, failure_stage, injected):
+def _spatial_failure_worker(rank, path, ready, start, failure_stage, injected, peer_blocked):
     torch.set_num_threads(1)
     dist.init_process_group(
         "gloo", init_method=f"file://{path}", rank=rank, world_size=2, timeout=timedelta(seconds=60)
@@ -216,7 +211,12 @@ def _spatial_failure_worker(rank, path, ready, start, failure_stage, injected):
     original_ensure_recv_buf = wan_spatial_shard._ensure_recv_buf
 
     def fail_allocation(buf, reference):
-        if rank == 1 and (buf is None or buf.shape != reference.shape):
+        if buf is None or buf.shape != reference.shape:
+            if rank == 0:
+                peer_blocked.set()
+                threading.Event().wait(60)
+                raise AssertionError("blocked halo peer survived shutdown")
+            assert peer_blocked.wait(10), "rank 0 did not enter halo allocation"
             injected.set()
             raise torch.OutOfMemoryError("injected halo allocation OOM")
         return original_ensure_recv_buf(buf, reference)
@@ -229,14 +229,12 @@ def _spatial_failure_worker(rank, path, ready, start, failure_stage, injected):
             isinstance(child, wan_spatial_shard.WanDistConv2d) and any(child._non_split_padding)
             for child in module.children()
         ):
-            # Fail after a padded convolution has actually been replaced.
             assert not getattr(vae, "_qwen_spatial_shard_config", None)
             injected.set()
             raise torch.OutOfMemoryError("injected partial installation OOM")
 
     class DecodeWorker:
         def execute_method(self, method, *args, **kwargs):
-            # A larger request needs new halo buffers after successful warmup.
             with torch.no_grad():
                 return vae.decode(torch.randn(1, 2, 1, 5, 5))
 
@@ -262,28 +260,29 @@ def _spatial_failure_worker(rank, path, ready, start, failure_stage, injected):
                 if message is not None:
                     result, message = message, None
                     return result
-                # A swallowed request error must leave the worker alive long
-                # enough for the parent's failure-notification deadline to expire.
                 threading.Event().wait(60)
                 raise AssertionError("worker continued after spatial decode failure")
 
             proc.recv_message = recv_message
             proc._worker_busy_loop()
     except BaseException as error:
-        # An escaped exception must not look like the worker's fatal exit(1).
         raise SystemExit(2) from error
 
 
 @pytest.mark.parametrize("failure_stage", ["halo", "install"])
-def test_spatial_oom_closes_worker_group(tmp_path, failure_stage):
+def test_spatial_oom_closes_worker_group(tmp_path, failure_stage, monkeypatch):
+    if failure_stage == "halo":
+        monkeypatch.setattr(multiproc_executor, "_WORKER_SHUTDOWN_GRACE_S", 0.25)
+        monkeypatch.setattr(multiproc_executor, "_NPU_WORKER_SHUTDOWN_GRACE_S", 0.25)
     ctx = mp.get_context("spawn")
     ready = [ctx.Event(), ctx.Event()]
     start = ctx.Event()
     injected = ctx.Event()
+    peer_blocked = ctx.Event()
     processes = [
         ctx.Process(
             target=_spatial_failure_worker,
-            args=(rank, str(tmp_path / "gloo"), ready, start, failure_stage, injected),
+            args=(rank, str(tmp_path / "gloo"), ready, start, failure_stage, injected, peer_blocked),
         )
         for rank in range(2)
     ]
@@ -310,15 +309,16 @@ def test_spatial_oom_closes_worker_group(tmp_path, failure_stage):
         assert all(event.wait(60) for event in ready), "workers did not become ready"
         executor._start_worker_monitor()
         start.set()
-        # Well below the 60s process-group timeout: a rank failure must reach
-        # the executor and close its peers, even when rank 1 is not the output rank.
         assert failed.wait(10), "worker group survived a spatial decode failure"
         assert injected.is_set(), "failure did not reach the intended injection point"
         assert executor.is_dead
         assert all(not process.is_alive() for process in processes)
         assert processes[1].exitcode == 1
-        if failure_stage == "install":
-            assert all(process.exitcode == 1 for process in processes)
+        if failure_stage == "halo":
+            assert peer_blocked.is_set()
+            assert processes[0].exitcode == -signal.SIGTERM
+        else:
+            assert processes[0].exitcode == 1
         with pytest.raises(RuntimeError, match="shut down"):
             pending_request.result(timeout=1)
         with pytest.raises(RuntimeError, match="closed"):

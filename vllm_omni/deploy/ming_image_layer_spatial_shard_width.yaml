@@ -1,4 +1,3 @@
-# Ming-Image Design-Layer with two-rank width-sharded VAE decode.
 pipeline: ming_image
 async_chunk: false
 
