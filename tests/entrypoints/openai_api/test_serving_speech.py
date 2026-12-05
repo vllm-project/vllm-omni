@@ -7239,11 +7239,12 @@ class TestTTSAsyncOffloading:
 
         mock_coerce.assert_called_once_with(qwen3_tts_server.engine_client.default_sampling_params_list, True)
 
-    def test_prepare_speech_generation_no_async_chunk_stream_uses_final_only(
-        self, qwen3_tts_server, mocker: MockerFixture
+    @pytest.mark.parametrize("async_chunk", [False, True])
+    def test_prepare_speech_generation_qwen3_stream_follows_async_chunk(
+        self, qwen3_tts_server, mocker: MockerFixture, async_chunk: bool
     ):
-        """Full-payload TTS streaming should not request delta multimodal outputs."""
-        qwen3_tts_server.engine_client.model_config.async_chunk = False
+        assert qwen3_tts_server._adapter.final_only_stream_without_async_chunk
+        qwen3_tts_server.engine_client.model_config.async_chunk = async_chunk
         qwen3_tts_server._adapter.validate = mocker.MagicMock(return_value=None)
         qwen3_tts_server._adapter._build_tts_params = mocker.MagicMock(
             return_value={"text": ["hello"], "task_type": ["CustomVoice"], "speaker": ["Vivian"]}
@@ -7257,12 +7258,13 @@ class TestTTSAsyncOffloading:
 
         asyncio.run(qwen3_tts_server._prepare_speech_generation(request))
 
-        mock_coerce.assert_called_once_with(qwen3_tts_server.engine_client.default_sampling_params_list, False)
+        mock_coerce.assert_called_once_with(qwen3_tts_server.engine_client.default_sampling_params_list, async_chunk)
 
     def test_prepare_speech_generation_no_async_chunk_stream_keeps_delta_for_non_qwen3(
         self, voxtral_server, mocker: MockerFixture
     ):
         """FINAL_ONLY streaming for async_chunk=False is scoped to qwen3_tts only."""
+        assert not voxtral_server._get_tts_adapter().final_only_stream_without_async_chunk
         voxtral_server.engine_client.model_config.async_chunk = False
         mocker.patch.object(voxtral_server._get_tts_adapter(), "validate", return_value=None)
         voxtral_server._adapter._encoder_loaded = mocker.AsyncMock(return_value=False)

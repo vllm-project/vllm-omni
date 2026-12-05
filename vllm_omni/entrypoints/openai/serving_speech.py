@@ -127,11 +127,7 @@ def _stage_speech_metadata(stage: Any) -> tuple[str | None, str | None, str | No
 # the ``stage_keys`` / ``model_archs`` each adapter declares, via
 # ``tts_adapters.detect_tts_model_type``. Adding a TTS model must not require an
 # edit to this module.
-#
-# Audex contract: zero-codec / invalid generations arrive as empty terminal
-# payloads and must fail the request, never serialize as a successful empty
-# WAV. Covers both the TTS ("audex") and TTA ("audex_tta") pipelines.
-_AUDEX_NO_AUDIO_GUARD_MODEL_TYPES = frozenset({"audex", "audex_tta"})
+
 # A shared speaker directory whose mtime is unchanged is trusted once a scan
 # started this long after it, which covers coarse filesystem timestamp ticks.
 _VOICE_DIR_SETTLE_NS = 50_000_000
@@ -2196,10 +2192,6 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                         yield audio_bytes, output_sample_rate
                     else:
                         yield audio_bytes
-            if self._tts_model_type in _AUDEX_NO_AUDIO_GUARD_MODEL_TYPES and first_audio_chunk_s is None:
-                # Audex contract: zero codec tokens must abort the stream, not
-                # complete it cleanly with zero audio bytes.
-                raise ValueError("Audex produced no audio (the thinker emitted zero or invalid codec tokens)")
             if adapter is not None:
                 adapter.validate_stream_audio(has_audio=first_audio_chunk_s is not None)
             # Check before committing the reference-audio artifact or logging
@@ -2470,8 +2462,10 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         # list() makes a copy to avoid mutating the params.
         sampling_params_list = list(self.engine_client.default_sampling_params_list)
         async_chunk = getattr(self.model_config, "async_chunk", True)
-        qwen3_full_payload = self._tts_model_type == "qwen3_tts" and not bool(async_chunk)
-        is_streaming_request = request.is_streaming() and not qwen3_full_payload
+        final_only_stream = (
+            not bool(async_chunk) and adapter is not None and adapter.final_only_stream_without_async_chunk
+        )
+        is_streaming_request = request.is_streaming() and not final_only_stream
         sampling_params_list = coerce_param_message_types(sampling_params_list, is_streaming_request)
 
         # Validate and normalize request-owned sampling before adapters build
@@ -2864,10 +2858,8 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         if audio_tensor.ndim > 1:
             audio_tensor = audio_tensor.squeeze()
 
-        if self._tts_model_type in _AUDEX_NO_AUDIO_GUARD_MODEL_TYPES and int(np.size(audio_tensor)) == 0:
-            # Audex contract: zero codec tokens must fail the request, not
-            # serialize as an empty-but-successful WAV.
-            raise ValueError("Audex produced no audio (the thinker emitted zero or invalid codec tokens)")
+        if adapter is not None:
+            adapter.validate_nonstreaming_audio(has_audio=int(np.size(audio_tensor)) > 0)
 
         audio_obj = CreateAudio(
             audio_tensor=audio_tensor,
