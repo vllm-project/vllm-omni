@@ -4,7 +4,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from functools import partial
 from types import MethodType
 from typing import TYPE_CHECKING
 
@@ -13,8 +14,11 @@ from torch import nn
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
+from vllm_omni.diffusion.layers.npu_quantmm_swiglu import try_quantmm_swiglu
 from vllm_omni.platforms.npu import is_a5
 from vllm_omni.quantization.component_config import ComponentQuantizationConfig
+
+from .ops.vae import _npu_swiglu_forward
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -117,6 +121,36 @@ class _NPUMxfp8VideoVAELinear(nn.Module):
         return result if autocast else result.to(dtype)
 
 
+def _forward_quantmm_swiglu(
+    feed_forward: nn.Module,
+    fallback: Callable[[torch.Tensor], torch.Tensor],
+    x: torch.Tensor,
+) -> torch.Tensor:
+    if feed_forward.training or x.device.type != "npu" or not x.numel() or torch.compiler.is_compiling():
+        return fallback(x)
+    w1, w2 = feed_forward.w1, feed_forward.w2
+    autocast = torch.is_autocast_enabled("npu")
+    compute_dtype = x.dtype
+    if x.dtype == torch.float32:
+        if not autocast:
+            return fallback(x)
+        compute_dtype = torch.get_autocast_dtype("npu")
+    if compute_dtype not in (torch.float16, torch.bfloat16) or w2.weight.device != x.device:
+        return fallback(x)
+    hidden = try_quantmm_swiglu(
+        x,
+        w1.weight,
+        w1.weight_scale,
+        w1._method._quantize_activation,
+        w1.bias,
+        activation_dtype=compute_dtype,
+    )
+    if hidden is None:
+        return fallback(x)
+    result = w2._method._quant_matmul(*hidden, w2, w2.bias, compute_dtype)
+    return result.reshape(*x.shape[:-1], w2.out_features)
+
+
 @torch.compiler.disable
 def _perform_mxfp8_attention_npu(
     self: nn.Module,
@@ -199,10 +233,8 @@ def install_h3_vae_mxfp8(
             num_heads=heads, head_size=head_dim, softmax_scale=head_dim**-0.5, qkv_layout="BSND"
         )
         attention_layers.append((attention, backend))
-        projections = (
-            (attention, ("to_qkv", "to_out")),
-            (getattr(block, "ff", None), ("w1", "w2")),
-        )
+        feed_forward = getattr(block, "ff", None)
+        projections = ((attention, ("to_qkv", "to_out")), (feed_forward, ("w1", "w2")))
         for owner, names in projections:
             if not isinstance(owner, nn.Module):
                 raise ValueError(f"Missing video_vae MXFP8 projections: {names}")
@@ -216,9 +248,14 @@ def install_h3_vae_mxfp8(
                 ):
                     raise ValueError(f"Unsupported video_vae MXFP8 projection: {name}")
                 targets.append((owner, name))
-
     for owner, name in targets:
         setattr(owner, name, _NPUMxfp8VideoVAELinear(getattr(owner, name), config, device, load_device))
+    if load_device.type == "npu":
+        for block in blocks:
+            feed_forward = block.ff
+            activation_only = getattr(feed_forward, "_forward_impl", None)
+            if getattr(activation_only, "__func__", None) is _npu_swiglu_forward:
+                feed_forward._forward_impl = partial(_forward_quantmm_swiglu, feed_forward, activation_only)
     for attention, backend in attention_layers:
         attention._omni_mxfp8_fa = backend
         attention.perform_attention = MethodType(_perform_mxfp8_attention_npu, attention)

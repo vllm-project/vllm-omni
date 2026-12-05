@@ -432,6 +432,52 @@ def test_weight_scale_reshape_contract(n: int, k_groups: int, expected_groups: i
     assert s.is_contiguous()
 
 
+@pytest.mark.parametrize("serialized", [False, True], ids=["online", "offline"])
+def test_mxfp8_formats_the_registered_weight_for_swiglu(monkeypatch, mocker, serialized):
+    import sys
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.layers import npu_quantmm_swiglu
+    from vllm_omni.quantization.mxfp8_config import (
+        DiffusionMXFP8Config,
+        NPUMxfp8LinearMethod,
+        NPUMxfp8OnlineLinearMethod,
+    )
+
+    raw_weight = torch.empty((128, 64), dtype=torch.float8_e4m3fn)
+    raw_scales = torch.empty((128, 1, 2), dtype=torch.uint8)
+    torch_npu = SimpleNamespace(
+        float8_e4m3fn=torch.float8_e4m3fn,
+        float8_e8m0fnu=torch.float8_e8m0fnu,
+        npu_dynamic_mx_quant=mocker.Mock(return_value=(raw_weight, raw_scales)),
+    )
+    monkeypatch.setitem(sys.modules, "torch_npu", torch_npu)
+    layer = Module()
+    layer.weight = torch.nn.Parameter(raw_weight if serialized else torch.empty((128, 64)), requires_grad=False)
+    if serialized:
+        layer.weight_scale = torch.nn.Parameter(raw_scales.reshape(128, 2), requires_grad=False)
+    layer._prepare_nz_for_quantmm_swiglu = True
+    formatted = torch.empty((64, 128), dtype=torch.float8_e4m3fn)
+    registered = []
+
+    def format_registered(weight):
+        assert weight.shape == (64, 128)
+        assert weight.data_ptr() == layer.weight.data_ptr()
+        registered.append(layer.weight)
+        return formatted
+
+    prepare = mocker.patch.object(npu_quantmm_swiglu, "prepare_quantmm_swiglu_nz", side_effect=format_registered)
+    method = NPUMxfp8LinearMethod if serialized else NPUMxfp8OnlineLinearMethod
+    method(DiffusionMXFP8Config(is_checkpoint_mxfp8_serialized=serialized)).process_weights_after_loading(layer)
+
+    prepare.assert_called_once()
+    assert layer.weight is registered[0]
+    assert layer.weight.data_ptr() == formatted.data_ptr()
+    assert layer._quantmm_swiglu_nz_ready
+    assert layer.weight_scale.shape == (1, 128, 2)
+    assert torch_npu.npu_dynamic_mx_quant.call_count == (0 if serialized else 1)
+
+
 def test_num_groups_formula():
     """K_groups formula: ceil(K / 32) — spot-check boundary values."""
     assert (31 + 31) // 32 == 1  # K=31 → 1 group
