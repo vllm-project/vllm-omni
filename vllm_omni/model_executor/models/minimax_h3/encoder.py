@@ -112,7 +112,6 @@ class MiniMaxH3Encoder(MiniMaxH3TextEncoderBackbone):
         if missing:
             raise RuntimeError(f"MiniMax H3 Encoder Stage requires all three encoders; missing {missing}")
         components = vllm_config.additional_config.get("_h3_staged_components", ())
-        # Captured graphs require stable device storage across replays.
         self._offload_text = "text_encoder" in components and vllm_config.model_config.enforce_eager
         self._offload_vae = "vae" in components
         device = get_local_device()
@@ -146,7 +145,6 @@ class MiniMaxH3Encoder(MiniMaxH3TextEncoderBackbone):
     @contextmanager
     def _text_on_device(self) -> Iterator[None]:
         if self._offload_text and self._text_stager is None:
-            # The first execution sees final weights, including loader postprocessing.
             self._text_stager = PinnedModuleStager((self.language_model, self.visual), get_local_device())
         if self._text_stager is not None:
             self._text_stager.load()
@@ -252,7 +250,6 @@ class MiniMaxH3Encoder(MiniMaxH3TextEncoderBackbone):
         **kwargs: Any,
     ) -> OmniOutput:
         sample_eligible = kwargs.get("request_sample_eligible")
-        # A finished slot can run a VAE while other slots still have prefill chunks.
         if sample_eligible is None or any(sample_eligible):
             self.release_idle_weights()
         output = super().make_omni_output(model_outputs, **kwargs)

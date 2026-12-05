@@ -117,8 +117,6 @@ def distribute_component_offload(stages: tuple[StageConfigType, ...]) -> None:
             "_h3_staged_components": components,
         }
     decode = decoder.diffusion_config
-    # A decoder-local policy (including an explicit false legacy flag) takes
-    # precedence over inheritance. Its pipeline already handles local offload.
     explicit = getattr(decode, "_omni_explicit_fields", ())
     decoder_owns_placement = any(
         field in explicit
