@@ -22,9 +22,10 @@ stages:
     # single stage has no connector edge.
     additional_config:
       talker_stream_decode: true
-      # Opt in to first-frame delivery on its own queue for lower first-audio
-      # latency; leave disabled when prioritizing peak throughput.
-      talker_stream_first_audio: false
+      # Emit the first audio frame directly on its own queue for low TTFA.
+      talker_stream_first_audio: true
+      # Gradual chunk ramp eliminates the 1->25 frame streaming continuity cliff.
+      stream_chunk_ramp: [1, 2, 4, 8]
       # Match the standard two-stage profile's voice-clone context boundary.
       # A shorter context (e.g. 25) can change timbre continuity.
       ref_code_context_frames: 72

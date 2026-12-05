@@ -106,6 +106,8 @@ class MTPState:
         self._fast_ok: bool | None = None
         self._audio_buffer: StreamingAudioBuffer | None = None
         self._frame_requests: set[str] = set()
+        self._frame_req_row: dict[str, int] = {}
+        self._frame_valid: torch.Tensor | None = None
         self._suspended_audio: dict[str, SuspendedAudio] = {}
         self._restore_audio: dict[str, list[torch.Tensor]] = {}
         self._talker_inputs: dict[str, TalkerInputs] = {}
@@ -348,7 +350,14 @@ class MTPState:
         self, input_batch: InputBatch, req_states: RequestState, outputs: dict[str, Any]
     ) -> StreamingAudioOutput | None:
         if self._audio_buffer is None:
-            return None
+            stream = getattr(self.owner.model, "stream_decoder", None)
+            if stream is None:
+                return None
+            self._audio_buffer = StreamingAudioBuffer(
+                int(stream.spf),
+                int(self.owner.model.stream_chunk_frames),
+                chunk_ramp=getattr(self.owner.model, "stream_chunk_ramp", ()),
+            )
         wav = outputs.pop("model_outputs", None)
         if not isinstance(wav, torch.Tensor):
             return None
@@ -357,12 +366,41 @@ class MTPState:
         limits = np.minimum(
             req_states.max_seq_len[input_batch.idx_mapping_np[:n]], self.owner.vllm_config.model_config.max_model_len
         )
+        frame_valid = self._frame_valid
+        self._frame_valid = None
+        frame_req_row = self._frame_req_row
+        self._frame_req_row = {}
         requests = [
             self._audio_buffer.requests.get(rid) if rid in self._frame_requests else None for rid in input_batch.req_ids
         ]
         self._frame_requests.clear()
         event = self.decode_event
         self.decode_event = None
+        if frame_valid is not None:
+            row_indices = [frame_req_row.get(rid) for rid in input_batch.req_ids]
+            return StreamingAudioOutput(
+                wav,
+                frame_valid,
+                outputs["sr"][0],
+                event,
+                input_batch.query_start_loc_np[: n + 1].copy(),
+                requests,
+                total_after >= limits,
+                row_indices=row_indices,
+            )
+        if not any(requests) and wav.shape[0] == 0:
+            # Unsampled chunked-prefill step: return an empty StreamingAudioOutput so
+            # the runner skips _async_copy_mm without leaking the (0, spf) sentinel.
+            return StreamingAudioOutput(
+                wav,
+                wav.new_empty(0, dtype=torch.bool),
+                outputs["sr"][0],
+                event,
+                input_batch.query_start_loc_np[: n + 1].copy(),
+                requests,
+                total_after >= limits,
+                row_indices=[None] * n,
+            )
         return StreamingAudioOutput(
             wav,
             outputs["meta"]["codec_frame_valid"],
@@ -582,7 +620,11 @@ class MTPState:
             # request's stream starts after its reference codes, which prime
             # the decoder state first (as Code2Wav's first-chunk context does).
             if self._audio_buffer is None:
-                self._audio_buffer = StreamingAudioBuffer(int(stream.spf), int(model.stream_chunk_frames))
+                self._audio_buffer = StreamingAudioBuffer(
+                    int(stream.spf),
+                    int(model.stream_chunk_frames),
+                    chunk_ramp=getattr(model, "stream_chunk_ramp", ()),
+                )
             self._frame_requests = set(rows_req_id)
             slots = meta_np[bsz : 2 * bsz]
             owners, next_pos = self._stream_slots()
@@ -658,7 +700,7 @@ class MTPState:
             # beside it; only the output copies wait for it.
             side = self._decode_stream
             side.wait_stream(torch.cuda.current_stream())
-            for t in (frame_codes, meta, last_tokens, valid, stream_out):
+            for t in (frame_codes, meta, valid):
                 t.record_stream(side)
             with torch.cuda.stream(side):
                 if self._restore_audio:
@@ -671,10 +713,13 @@ class MTPState:
                     pcm = graphs.replay_prepared(bsz, frame_codes.shape[0])
                 else:
                     pcm = decode(frame_codes, rows, meta[4 * bsz : 5 * bsz])
-                stream_out.index_copy_(0, last_tokens, pcm.reshape(bsz, -1).to(stream_out.dtype))
-                self._send_stream_first_frames(entries, pcm, valid, first_rows)
+                compact_pcm = pcm.reshape(bsz, -1).to(stream_out.dtype, copy=True)
+                self._send_stream_first_frames(entries, compact_pcm, valid, first_rows)
                 done = torch.cuda.Event()
                 done.record(side)
+            multimodal_outputs["model_outputs"] = compact_pcm
+            self._frame_valid = valid
+            self._frame_req_row = {rid: idx for idx, rid in enumerate(rows_req_id)}
             self.decode_event = done
             self._codec_inputs_done = done
             self._stage_meta.retire(done)

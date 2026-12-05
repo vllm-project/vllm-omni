@@ -828,10 +828,11 @@ its latent output belongs to the Code2Wav input contract. Single-stage options
 live in `stages[].additional_config`; two-stage transport and first-frame
 options live in `connectors.*.extra`.
 
-The single-stage profile defaults `talker_stream_first_audio` to `false` for
-throughput. To opt into a separate first-frame delivery queue, save this
-overlay beside the bundled deployment files and pass its path to
-`--deploy-config`:
+The single-stage profile enables `talker_stream_first_audio: true` and a
+progressive `stream_chunk_ramp: [1, 2, 4, 8]` by default for low TTFA and
+smooth playback. To disable the separate first-frame delivery queue or adjust
+the chunk ramp, save this overlay beside the bundled deployment files and pass
+its path to `--deploy-config`:
 
 ```yaml
 base_config: qwen3_tts_fused_single_gpu.yaml
@@ -839,7 +840,8 @@ stages:
   - stage_id: 0
     additional_config:
       talker_stream_decode: true
-      talker_stream_first_audio: true
+      talker_stream_first_audio: false
+      stream_chunk_ramp: [1, 4, 8]
       ref_code_context_frames: 72
       code_predictor_kv_cache: true
       code_predictor_fused_sampling: true
