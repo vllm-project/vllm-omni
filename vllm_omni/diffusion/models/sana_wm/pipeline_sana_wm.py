@@ -309,6 +309,9 @@ class SanaWmPipeline(
         self.text_encoder: nn.Module | None = None
         self.vae: nn.Module | None = None
         self.release_paths: SanaWmLocalPaths | None = None
+        self._current_step_index: int | None = None
+        self._current_sigma: float | torch.Tensor | None = None
+        self._num_timesteps: int | None = None
         self.weights_sources = []
         if od_config is not None and od_config.model is not None:
             # Resolve the checkpoint once at construction (the standard
@@ -670,12 +673,63 @@ class SanaWmPipeline(
         self._last_prompt_attention_mask = prompt_attention_mask
         return hidden_states.to(device=device, dtype=dtype)
 
+    @property
+    def num_timesteps(self) -> int | None:
+        return self._num_timesteps
+
+    @property
+    def current_step_index(self) -> int | None:
+        return self._current_step_index
+
+    @property
+    def current_sigma(self) -> float | torch.Tensor | None:
+        return self._current_sigma
+
+    def _prepare_cache_sigmas(self, scheduler: Any) -> list[float] | None:
+        if not (
+            callable(getattr(self, "_cache_begin_step", None))
+            or callable(getattr(self, "_cache_context_factory", None))
+        ):
+            return None
+        sigmas = getattr(scheduler, "sigmas", None)
+        if sigmas is None:
+            return None
+        if isinstance(sigmas, torch.Tensor):
+            return [float(value) for value in sigmas.detach().cpu().tolist()]
+        return [float(value) for value in sigmas]
+
+    def _set_denoise_step_metadata(
+        self,
+        step_index: int,
+        num_timesteps: int,
+        host_sigmas: list[float] | None,
+    ) -> None:
+        self._current_step_index = step_index
+        self._num_timesteps = num_timesteps
+        self._current_sigma = (
+            host_sigmas[step_index] if host_sigmas is not None and step_index < len(host_sigmas) else None
+        )
+
+    def _clear_denoise_step_metadata(self) -> None:
+        self._current_step_index = None
+        self._current_sigma = None
+
+    def _begin_cache_evaluation(self, branches: tuple[str, ...]) -> None:
+        begin = getattr(self, "_cache_begin_step", None)
+        if callable(begin):
+            begin(branches)
+
     def predict_noise(self, **kwargs: Any) -> torch.Tensor:
         """Single transformer forward.
 
         Overrides the mixin default, which assumes a tuple-returning transformer
         and takes ``result[0]``; SANA-WM's returns the noise prediction directly.
         """
+        context_factory = getattr(self, "_cache_context_factory", None)
+        if callable(context_factory):
+            context_name = getattr(self.transformer, "cfg_branch", None) or "positive"
+            with context_factory(context_name):
+                return self.transformer(**kwargs)
         return self.transformer(**kwargs)
 
     def _decode_native_latents(
@@ -840,82 +894,91 @@ class SanaWmPipeline(
         condition_mask = torch.zeros(cam_batch, 1, cam_frames, 1, 1, device=latents.device, dtype=latents.dtype)
         condition_mask[:, :, 0] = 1.0
 
-        for timestep in timesteps:
-            # (B, 1, F) per-frame timestep, frame 0 forced to 0. Stays fp32:
-            # casting through the bf16 latent dtype would quantise it before
-            # ``SanaWmTimestepEmbedder``'s sinusoidal embed.
-            model_timestep = timestep.float().expand(cam_batch, 1, cam_frames).clone()
-            model_timestep[:, :, 0] = 0.0
-            positive_kwargs = {
-                "hidden_states": latents,
-                "timestep": model_timestep,
-                "encoder_hidden_states": prompt_embeds,
-                "encoder_attention_mask": prompt_attention_mask,
-                "plucker": plucker,
-                "raymap": raymap,
-                "spatial_raymap": spatial_raymap,
-            }
-            negative_kwargs = (
-                {
-                    **positive_kwargs,
-                    "encoder_hidden_states": negative_prompt_embeds,
-                    "encoder_attention_mask": negative_prompt_attention_mask,
+        cache_branches = ("positive", "negative") if do_cfg else ("positive",)
+        num_timesteps = len(timesteps)
+        host_sigmas = self._prepare_cache_sigmas(scheduler)
+        try:
+            for step_index, timestep in enumerate(timesteps):
+                self._set_denoise_step_metadata(step_index, num_timesteps, host_sigmas)
+                self._begin_cache_evaluation(cache_branches)
+                # (B, 1, F) per-frame timestep, frame 0 forced to 0. Stays fp32:
+                # casting through the bf16 latent dtype would quantise it before
+                # ``SanaWmTimestepEmbedder``'s sinusoidal embed.
+                model_timestep = timestep.float().expand(cam_batch, 1, cam_frames).clone()
+                model_timestep[:, :, 0] = 0.0
+                positive_kwargs = {
+                    "hidden_states": latents,
+                    "timestep": model_timestep,
+                    "encoder_hidden_states": prompt_embeds,
+                    "encoder_attention_mask": prompt_attention_mask,
+                    "plucker": plucker,
+                    "raymap": raymap,
+                    "spatial_raymap": spatial_raymap,
                 }
-                if do_cfg
-                else None
-            )
-            # ``cfg_normalize=False`` keeps the plain NVlabs combine,
-            # ``uncond + scale * (cond - uncond)``. Under cfg_parallel_size > 1
-            # the mixin runs one branch per rank and all-gathers instead of
-            # evaluating both branches serially.
-            noise_pred = self.predict_noise_maybe_with_cfg(
-                do_cfg,
-                params.cfg_scale,
-                positive_kwargs,
-                negative_kwargs,
-                cfg_normalize=False,
-            )
+                negative_kwargs = (
+                    {
+                        **positive_kwargs,
+                        "encoder_hidden_states": negative_prompt_embeds,
+                        "encoder_attention_mask": negative_prompt_attention_mask,
+                    }
+                    if do_cfg
+                    else None
+                )
+                # ``cfg_normalize=False`` keeps the plain NVlabs combine,
+                # ``uncond + scale * (cond - uncond)``. Under cfg_parallel_size > 1
+                # the mixin runs one branch per rank and all-gathers instead of
+                # evaluating both branches serially.
+                noise_pred = self.predict_noise_maybe_with_cfg(
+                    do_cfg,
+                    params.cfg_scale,
+                    positive_kwargs,
+                    negative_kwargs,
+                    cfg_normalize=False,
+                )
 
-            # The per-frame contract pairs with a per-token flow-matching Euler
-            # step. Both step branches end at ``prev = sample + dt *
-            # model_output``, but the scheduler defines dt as
-            # ``sigma - sigma_next`` per-token against ``sigma_next - sigma``
-            # standard, so the per-token call takes the sign-flipped prediction
-            # (matching NVlabs ``LTXFlowEuler.sample``); passing the standard
-            # sign here would integrate towards more noise.
-            #
-            # Broadcast the (B, 1, F) timestep to (B, 1, F, H, W) and flatten
-            # F*H*W; frame-0 conditioning tokens are already 0. The flatten
-            # order (F, H, W) matches ``pack_latents``.
-            pt_t = (
-                model_timestep.unsqueeze(-1)
-                .unsqueeze(-1)
-                .expand(cam_batch, 1, cam_frames, latents.shape[3], latents.shape[4])
-                .reshape(cam_batch, -1)
-            )
-            # The per-token branch consumes/returns the packed (B, N, C) layout
-            # and keeps its result in fp32; cast back so the latent dtype stays
-            # stable across steps.
-            stepped_packed = scheduler.step(
-                -pack_latents(noise_pred),
-                timestep,
-                pack_latents(latents),
-                per_token_timesteps=pt_t,
-                return_dict=False,
-            )[0]
-            stepped = unpack_latents(
-                stepped_packed.to(latents.dtype),
-                cam_frames,
-                latents.shape[3],
-                latents.shape[4],
-            )
+                # The per-frame contract pairs with a per-token flow-matching Euler
+                # step. Both step branches end at ``prev = sample + dt *
+                # model_output``, but the scheduler defines dt as
+                # ``sigma - sigma_next`` per-token against ``sigma_next - sigma``
+                # standard, so the per-token call takes the sign-flipped prediction
+                # (matching NVlabs ``LTXFlowEuler.sample``); passing the standard
+                # sign here would integrate towards more noise.
+                #
+                # Broadcast the (B, 1, F) timestep to (B, 1, F, H, W) and flatten
+                # F*H*W; frame-0 conditioning tokens are already 0. The flatten
+                # order (F, H, W) matches ``pack_latents``.
+                pt_t = (
+                    model_timestep.unsqueeze(-1)
+                    .unsqueeze(-1)
+                    .expand(cam_batch, 1, cam_frames, latents.shape[3], latents.shape[4])
+                    .reshape(cam_batch, -1)
+                )
+                # The per-token branch consumes/returns the packed (B, N, C) layout
+                # and keeps its result in fp32; cast back so the latent dtype stays
+                # stable across steps.
+                stepped_packed = scheduler.step(
+                    -pack_latents(noise_pred),
+                    timestep,
+                    pack_latents(latents),
+                    per_token_timesteps=pt_t,
+                    return_dict=False,
+                )[0]
+                stepped = unpack_latents(
+                    stepped_packed.to(latents.dtype),
+                    cam_frames,
+                    latents.shape[3],
+                    latents.shape[4],
+                )
 
-            # Match NVlabs LTXFlowEuler exactly. This is stricter than a plain
-            # condition-frame restore: with bf16 latents, the `t=1000`
-            # comparison rounds `1 - 1e-6` to `1`, so the first full-noise step
-            # is discarded for generated tokens as well.
-            tokens_to_denoise_mask = timestep / float(SANA_WM_NUM_TRAIN_TIMESTEPS) - 1e-6 < (1.0 - condition_mask)
-            latents = torch.where(tokens_to_denoise_mask, stepped, latents)
+                # Match NVlabs LTXFlowEuler exactly. This is stricter than a plain
+                # condition-frame restore: with bf16 latents, the `t=1000`
+                # comparison rounds `1 - 1e-6` to `1`, so the first full-noise step
+                # is discarded for generated tokens as well.
+                tokens_to_denoise_mask = timestep / float(SANA_WM_NUM_TRAIN_TIMESTEPS) - 1e-6 < (1.0 - condition_mask)
+                latents = torch.where(tokens_to_denoise_mask, stepped, latents)
+
+        finally:
+            self._clear_denoise_step_metadata()
 
         output_type = getattr(sampling_params, "output_type", None) or "np"
         output = self._decode_native_latents(latents, output_type=output_type, device=device, dtype=dtype)

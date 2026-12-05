@@ -15,7 +15,6 @@ transformer execution, and postprocessing logic.
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -29,7 +28,6 @@ from vllm_omni.platforms import current_omni_platform
 logger = init_logger(__name__)
 
 
-@dataclass
 class CacheContext:
     """
     Context object containing all model-specific information for caching.
@@ -40,7 +38,9 @@ class CacheContext:
     Attributes:
         modulated_input: Tensor used for cache decision (similarity comparison).
             Must be a torch.Tensor extracted from the first transformer block,
-            typically after applying normalization and modulation.
+            typically after applying normalization and modulation. May be supplied
+            eagerly or computed lazily via ``modulated_input_fn`` on first access
+            so cache backends that do not read it (such as SeaCache) skip that work.
 
         hidden_states: Current hidden states (will be modified by caching).
             Must be a torch.Tensor representing the main image/latent states
@@ -90,15 +90,45 @@ class CacheContext:
         extra_states: Optional dict for additional model-specific state.
             Use this for models that need to pass additional context beyond
             the standard fields.
+
+        modulated_input_fn: Optional zero-argument callable returning the
+            modulated input tensor on demand when ``modulated_input`` is ``None``.
     """
 
-    modulated_input: torch.Tensor
-    hidden_states: torch.Tensor
-    encoder_hidden_states: torch.Tensor | None
-    temb: torch.Tensor
-    run_transformer_blocks: Callable[[], tuple[torch.Tensor, ...]]
-    postprocess: Callable[[torch.Tensor], Any]
-    extra_states: dict[str, Any] | None = None
+    def __init__(
+        self,
+        modulated_input: torch.Tensor | None,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor | None,
+        temb: torch.Tensor,
+        run_transformer_blocks: Callable[[], tuple[torch.Tensor, ...]],
+        postprocess: Callable[[torch.Tensor], Any],
+        extra_states: dict[str, Any] | None = None,
+        modulated_input_fn: Callable[[], torch.Tensor] | None = None,
+    ) -> None:
+        self._modulated_input = modulated_input
+        self._modulated_input_fn = modulated_input_fn
+        self.hidden_states = hidden_states
+        self.encoder_hidden_states = encoder_hidden_states
+        self.temb = temb
+        self.run_transformer_blocks = run_transformer_blocks
+        self.postprocess = postprocess
+        self.extra_states = extra_states
+
+    @property
+    def modulated_input(self) -> torch.Tensor:
+        if self._modulated_input is None:
+            if self._modulated_input_fn is None:
+                raise TypeError("modulated_input must be torch.Tensor, got <class 'NoneType'>")
+            if not callable(self._modulated_input_fn):
+                raise TypeError(f"modulated_input_fn must be callable, got {type(self._modulated_input_fn)}")
+            self._modulated_input = self._modulated_input_fn()
+        return self._modulated_input
+
+    @modulated_input.setter
+    def modulated_input(self, value: torch.Tensor) -> None:
+        self._modulated_input = value
+        self._modulated_input_fn = None
 
     def validate(self) -> None:
         """
@@ -113,8 +143,9 @@ class CacheContext:
         common developer errors early with clear error messages.
         """
         # Validate tensor fields
-        if not isinstance(self.modulated_input, torch.Tensor):
-            raise TypeError(f"modulated_input must be torch.Tensor, got {type(self.modulated_input)}")
+        modulated_input = self.modulated_input
+        if not isinstance(modulated_input, torch.Tensor):
+            raise TypeError(f"modulated_input must be torch.Tensor, got {type(modulated_input)}")
 
         if not isinstance(self.hidden_states, torch.Tensor):
             raise TypeError(f"hidden_states must be torch.Tensor, got {type(self.hidden_states)}")
@@ -135,17 +166,17 @@ class CacheContext:
             raise TypeError(f"postprocess must be callable, got {type(self.postprocess)}")
 
         # Validate tensor shapes are compatible
-        if self.modulated_input.shape[0] != self.hidden_states.shape[0]:
+        if modulated_input.shape[0] != self.hidden_states.shape[0]:
             raise ValueError(
                 f"Batch size mismatch: modulated_input has batch size "
-                f"{self.modulated_input.shape[0]}, but hidden_states has "
+                f"{modulated_input.shape[0]}, but hidden_states has "
                 f"{self.hidden_states.shape[0]}"
             )
 
         # Validate devices match
-        if self.modulated_input.device != self.hidden_states.device:
+        if modulated_input.device != self.hidden_states.device:
             raise ValueError(
-                f"Device mismatch: modulated_input on {self.modulated_input.device}, "
+                f"Device mismatch: modulated_input on {modulated_input.device}, "
                 f"hidden_states on {self.hidden_states.device}"
             )
 
@@ -1797,6 +1828,56 @@ def extract_cosmos3_context(
     )
 
 
+def extract_sana_wm_context(
+    module: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    timestep: torch.Tensor | float | int,
+    *,
+    encoder_hidden_states: torch.Tensor | None = None,
+    encoder_attention_mask: torch.Tensor | None = None,
+    camera_hidden_states: torch.Tensor | None = None,
+    plucker: torch.Tensor | None = None,
+    raymap: torch.Tensor | None = None,
+    spatial_raymap: torch.Tensor | None = None,
+    **kwargs: Any,
+) -> CacheContext:
+    """Extract cache context for SanaWmTransformer3DModel (SeaCache & TeaCache)."""
+    if kwargs:
+        raise TypeError(f"Unexpected SANA-WM transformer kwargs: {sorted(kwargs)}")
+    prep = module._prepare_inputs(
+        hidden_states,
+        timestep,
+        encoder_hidden_states=encoder_hidden_states,
+        encoder_attention_mask=encoder_attention_mask,
+        camera_hidden_states=camera_hidden_states,
+        plucker=plucker,
+        raymap=raymap,
+        spatial_raymap=spatial_raymap,
+    )
+
+    def run_transformer_blocks() -> tuple[torch.Tensor, ...]:
+        return (module._run_blocks(prep.hidden_states, prep),)
+
+    def postprocess(hidden: torch.Tensor) -> torch.Tensor:
+        return module._postprocess(hidden, prep)
+
+    return CacheContext(
+        # Compute block-0 modulated input lazily so SeaCache pays zero extra work
+        # while TeaCache and DataCollectionHook receive a timestep-modulated signal.
+        modulated_input=None,
+        modulated_input_fn=lambda: module.compute_first_block_modulated_input(prep),
+        hidden_states=prep.hidden_states,
+        encoder_hidden_states=None,
+        temb=prep.time_embed,
+        run_transformer_blocks=run_transformer_blocks,
+        postprocess=postprocess,
+        extra_states={
+            "sea_cache_latents": [prep.raw_latents],
+            "sea_cache_noisy_frame_mask": prep.noisy_frame_mask,
+        },
+    )
+
+
 # Registry for model-specific extractors
 # Key: Transformer class name
 # Value: extractor function with signature (module, *args, **kwargs) -> CacheContext
@@ -1808,6 +1889,7 @@ EXTRACTOR_REGISTRY: dict[str, Callable] = {
     "Bagel": extract_bagel_context,
     "Cosmos3EdgeVFMTransformer": extract_cosmos3_context,
     "Cosmos3VFMTransformer": extract_cosmos3_context,
+    "SanaWmTransformer3DModel": extract_sana_wm_context,
     "ZImageTransformer2DModel": extract_zimage_context,
     "MingImageTransformer2DModel": extract_ming_image_context,
     "Flux2Klein": extract_flux2_klein_context,
