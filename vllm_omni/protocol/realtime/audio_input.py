@@ -58,6 +58,7 @@ REALTIME_INPUT_HINT_KEYS = (
     "audio_duration_ms",
     "audio_start_ms",
     "audio_end_ms",
+    "audio_source",
     "is_speech",
     "speech",
     "speech_probability",
@@ -248,7 +249,7 @@ def decode_audio_append(
             audio_bytes = base64.b64decode(cast("str", audio), validate=True)
         except (binascii.Error, ValueError) as exc:
             raise RealtimeProtocolError("input audio is not valid base64", code="bad_audio", event_id=event_id) from exc
-    hints: dict[str, object] = {}
+    hints = {}
     if hints_source is not None:
         copy_realtime_input_hints(hints_source, hints)
     copy_realtime_input_hints(event, hints)

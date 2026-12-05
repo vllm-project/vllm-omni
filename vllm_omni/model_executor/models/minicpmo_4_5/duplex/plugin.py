@@ -16,12 +16,14 @@ import asyncio
 import base64
 import json
 import math
+import os
 from base64 import b64decode
 from binascii import Error as BinasciiError
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import lru_cache
+from io import BytesIO
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -48,7 +50,7 @@ from vllm_omni.engine.duplex.plugin import (
     reject_changed_runtime_value,
     reject_private_runtime_keys,
 )
-from vllm_omni.model_executor.common.duplex.payload import payload_audio
+from vllm_omni.model_executor.common.duplex.payload import decode_pcm_f32le_payload, payload_audio
 from vllm_omni.model_executor.common.duplex.payload import payload_sample_count as _duplex_pcm_sample_count
 from vllm_omni.model_executor.common.request_outputs import coerce_int as _coerce_int
 from vllm_omni.model_executor.common.request_outputs import coerce_int_list as _coerce_int_list
@@ -129,6 +131,9 @@ PRIVATE_RUNTIME_CONFIG_KEYS = frozenset(
         "initial_user_text",
         APPEND_TEXT_TOKEN_IDS_KEY,
         "duplex_window_config",
+        "duplex_voice_retriever",
+        "duplex_voice_query_frontend",
+        "duplex_wait_for_voice_commit",
         "duplex_window_prefix_tokens",
         "duplex_window_suffix_token_ids",
         "duplex_window_previous_marker_token_ids",
@@ -168,8 +173,6 @@ def _duplex_base_frame_blocks(frame: str, tile_pixels: int | None) -> int:
     """
     if tile_pixels is None:
         return _DUPLEX_HD_SLICES_PER_BASE_FRAME
-
-    from io import BytesIO
 
     from PIL import Image
 
@@ -388,6 +391,29 @@ def build_duplex_data_plane_prompt(
         # force_listen. A session that did not ask for them samples exactly
         # as before: neutral values never touch the payload.
         payload = {**payload, "listen_prob_scale": listen_scale, "listen_top_k": listen_top_k}
+    model_fields: dict[str, object] = {"scheduler_token_id": token_id}
+    window = runtime_config.get("duplex_window_config")
+    if isinstance(window, dict) and window.get("sliding_window_mode") == "evidence":
+        query_retrieval = window.get("evidence_query_retrieval") is True
+        model_fields["window_evidence"] = _window_evidence(payload)
+        if (
+            vision_tokens
+            and (query_retrieval or not first_audio_window)
+            and _duplex_pcm_sample_count(payload) == MiniCPMO45DuplexPolicy.CHUNK_SAMPLES
+        ):
+            audio_tokens = MiniCPMO45DuplexPolicy.audio_token_count(MiniCPMO45DuplexPolicy.CHUNK_SAMPLES)
+            if runtime_config.get("duplex_wrap_unit_audio_markers"):
+                audio_tokens += 2
+            model_fields["window_modalities"] = (vision_tokens, audio_tokens)
+    if (
+        runtime_config.get("duplex_wait_for_voice_commit")
+        and not final
+        and isinstance(payload, dict)
+        and "real_audio_samples" in payload
+    ):
+        # A server-owned turn boundary applies to passive media and both
+        # window policies. Release the reply only once the commit arrives.
+        payload = {**payload, "force_listen": True}
     return build_duplex_append_prompt(
         request_id=request_id,
         fence=fence,
@@ -398,8 +424,39 @@ def build_duplex_data_plane_prompt(
         payload=payload,
         final=final,
         prompt_token_ids=[token_id] * token_budget,
-        model_fields={"scheduler_token_id": token_id},
+        model_fields=model_fields,
     )
+
+
+def _window_evidence(payload: object) -> tuple[bytes, float, float]:
+    from PIL import Image
+
+    frame = b""
+    if frames := _duplex_frames(payload):
+        try:
+            with open_image(BytesIO(b64decode(frames[0], validate=True))) as image:
+                image.draft("RGB", (16, 16))
+                frame = image.convert("RGB").resize((16, 16), Image.Resampling.BOX).tobytes()
+        except (BinasciiError, ValueError, OSError, Image.DecompressionBombError):
+            pass
+    if payload_audio(payload) is None:
+        return frame, 0.0, 0.0
+    try:
+        pcm = decode_pcm_f32le_payload(payload, sample_rate_hz=MiniCPMO45DuplexPolicy.SAMPLE_RATE_HZ)
+    except ValueError:
+        return frame, 0.0, 0.0
+    samples = np.frombuffer(pcm, dtype="<f4")
+    window_samples = MiniCPMO45DuplexPolicy.SAMPLE_RATE_HZ // 50
+    count = len(samples) // window_samples
+    if not count:
+        return frame, 0.0, 0.0
+    windows = np.clip(samples[: count * window_samples], -1.0, 1.0).reshape(-1, window_samples)
+    envelope = np.mean(windows * windows, axis=1)
+    energy = float(np.max(envelope))
+    if not math.isfinite(energy) or energy <= 0:
+        return frame, 0.0, 0.0
+    onset = max(0.0, (float(np.max(envelope[:10])) - float(np.median(envelope))) / energy)
+    return frame, energy, onset
 
 
 # ---- engine policy helpers: listen decision ----
@@ -1020,8 +1077,28 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
                 code="unsupported_ref_audio_path",
             )
         runtime_config: dict[str, object] = {"instructions": config.instructions}
-        window_config = self._pop_window_config(extra_body) or MiniCPMO45DuplexWindowConfig()
+        retriever = os.environ.get("VLLM_OMNI_MINICPM_DUPLEX_VOICE_RETRIEVER")
+        window_config = self._pop_window_config(extra_body)
+        if window_config is None:
+            window_config = (
+                MiniCPMO45DuplexWindowConfig(sliding_window_mode="evidence", evidence_query_retrieval=True)
+                if retriever
+                else MiniCPMO45DuplexWindowConfig()
+            )
         runtime_config["duplex_window_config"] = window_config.as_dict()
+        if retriever:
+            # A server-owned commit boundary suits the Recall bench, which
+            # sends its question PCM and then one explicit commit. Native
+            # realtime corpora (Omni-DuplexEval) never send that commit, so
+            # holding every media append in ``force_listen`` would silence the
+            # model for the whole session. Let a session opt out; the retriever
+            # still indexes and restores when it has something to match.
+            wait_for_commit = extra_body.pop("duplex_voice_wait_commit", True)
+            runtime_config["duplex_wait_for_voice_commit"] = bool(wait_for_commit)
+        if retriever and window_config.evidence_query_retrieval:
+            runtime_config["duplex_voice_retriever"] = retriever
+            if frontend := os.environ.get("VLLM_OMNI_MINICPM_DUPLEX_VOICE_QUERY_FRONTEND"):
+                runtime_config["duplex_voice_query_frontend"] = frontend
         # ``duplex_initial_user_text`` is the older extra_body spelling and
         # still works; the session field is the framework-level one.
         initial_user_text = extra_body.pop("duplex_initial_user_text", None)
@@ -1163,6 +1240,9 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             "basic_window_low_tokens",
             "context_previous_max_tokens",
             "context_max_units",
+            "evidence_history_tokens",
+            "evidence_query_retrieval",
+            "evidence_local_prefill",
         )
         provided = {name: extra_body.pop(name) for name in names if name in extra_body}
         if not provided:

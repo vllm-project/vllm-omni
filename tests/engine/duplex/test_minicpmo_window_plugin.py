@@ -282,3 +282,20 @@ def test_final_exact_chunk_append_reserves_one_unit_not_two(seq):
         return len(prompt["prompt_token_ids"])
 
     assert _budget(seq=seq, final=True) == _budget(seq=seq, final=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,local_prefill", [("basic", False), (None, False), ("evidence", True)])
+async def test_voice_deployment_uses_one_commit_boundary_and_opt_in_kv_reuse(monkeypatch, mode, local_prefill):
+    _stub_tokenizer(monkeypatch)
+    monkeypatch.setenv("VLLM_OMNI_MINICPM_DUPLEX_VOICE_RETRIEVER", "server.Provider")
+    extra_body = {"sliding_window_mode": mode} if mode is not None else {}
+    if mode == "evidence":
+        extra_body.update(evidence_query_retrieval=True, evidence_local_prefill=True)
+    config = DuplexSessionConfig(modalities=("text",), extra_body=extra_body)
+    runtime = await _plugin().prepare_runtime_config(config, model_config=None)
+    assert runtime["duplex_wait_for_voice_commit"]
+    assert ("duplex_voice_retriever" in runtime) == (mode != "basic")
+    assert runtime["duplex_window_config"].get("evidence_local_prefill", False) is local_prefill
+    with pytest.raises(module.MiniCPMO45ClientRuntimeConfigError):
+        _plugin().validate_client_extra_body({"duplex_wait_for_voice_commit": False})

@@ -649,6 +649,25 @@ async def test_a_commit_flushes_the_trailing_partial_unit_padded_by_the_model_no
 
 
 @pytest.mark.usefixtures("input_clock_model")
+@pytest.mark.parametrize("wait_for_commit", [True, False])
+async def test_voice_retrieval_submits_final_unit_at_exact_audio_boundary(monkeypatch, wait_for_commit):
+    monkeypatch.setenv("VLLM_OMNI_MINICPM_DUPLEX_VOICE_RETRIEVER", "server.Provider")
+    h = await open_harness(extra_body={**INPUT_CLOCK, "duplex_voice_wait_commit": wait_for_commit})
+    try:
+        await h.run(append_audio(samples=16000))
+        await _deliver_listen(h, h.stage0_request_id())
+        await h.run(commands.Commit(final=True))
+
+        initial, final = h.port.submissions
+        assert initial.prompt["model_intermediate_buffer"]["duplex"]["final"] is False
+        duplex = final.prompt["model_intermediate_buffer"]["duplex"]
+        assert duplex["final"] is True
+        assert duplex["payload"]["real_audio_samples"] == 0
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.usefixtures("input_clock_model")
 async def test_a_segment_end_the_plugin_says_hands_nothing_on_ends_its_unit(monkeypatch: pytest.MonkeyPatch) -> None:
     """A Stage-0 segment end with no decision is classified too: a speak with nothing for the next stage ends."""
 

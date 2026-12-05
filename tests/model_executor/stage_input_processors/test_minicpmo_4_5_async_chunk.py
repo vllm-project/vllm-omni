@@ -226,6 +226,19 @@ def test_steady_chunk_has_three_code_overlap_and_25_new_codes() -> None:
     assert steady.meta.chunk_seq == 1
 
 
+def test_configured_short_chunk_applies_only_at_native_duplex_start() -> None:
+    manager = _manager()
+    manager.connector.config["extra"]["initial_codec_chunk_frames"] = 8
+    assert tts2code2wav_async_chunk(manager, _delta(*range(8)), _request("plain")) is None
+
+    request = _request("duplex")
+    first = tts2code2wav_async_chunk(manager, _duplex_delta(*range(8)), request)
+    assert _codes(first) == [4218, 4218, 4218, *range(8)]
+    assert tts2code2wav_async_chunk(manager, _duplex_delta(*range(8, 32)), request) is None
+    steady = tts2code2wav_async_chunk(manager, _duplex_delta(32), request)
+    assert _codes(steady) == list(range(5, 33))
+
+
 def test_exact_boundary_final_flushes_held_lookahead() -> None:
     manager = _manager()
     request = _request("req")

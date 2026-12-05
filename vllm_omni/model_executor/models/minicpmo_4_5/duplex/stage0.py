@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import logging
 import os
 import time
 from collections.abc import Callable, Generator
@@ -145,6 +146,7 @@ class _MiniCPMO45Stage0SessionState(MiniCPMO45TurnState):
     context_suffix_embeds: list[Any] = field(default_factory=list)
     context_suffix_token_ids: list[int] = field(default_factory=list)
     window_units: list[_MiniCPMO45WindowUnit] = field(default_factory=list)
+    window_archive: dict[int, _MiniCPMO45WindowUnit] = field(default_factory=dict)
     window_enabled: bool = False
     window_previous_ids: list[int] = field(default_factory=list)
     window_previous_marker: list[int] = field(default_factory=list)
@@ -513,7 +515,8 @@ class MiniCPMO45Stage0DuplexRuntime:
         rt = runtime_config or {}
         window_config = rt.get("duplex_window_config")
         state.window_enabled = bool(rt.get("duplex_boundary_token_ids")) or (
-            isinstance(window_config, dict) and window_config.get("sliding_window_mode") in {"basic", "context"}
+            isinstance(window_config, dict)
+            and window_config.get("sliding_window_mode") in {"basic", "context", "evidence"}
         )
         state.wrap_unit_audio_markers = bool(rt.get("duplex_wrap_unit_audio_markers", False))
         state.allow_speech_interruption = bool(rt.get("duplex_allow_speech_interruption", False))
@@ -904,6 +907,10 @@ class MiniCPMO45Stage0DuplexRuntime:
             return result
         if window_result is not None:
             embed_parts, token_ids = window_result
+        if num_frames and state.window_enabled:
+            logger.debug(
+                "MiniCPM-o window camera session=%s epoch=%s seq=%s frames=%d", state.session_id, epoch, seq, num_frames
+            )
         inputs_embeds = torch.cat([self._as_2d_tensor(embed) for embed in embed_parts], dim=0)
         result = self._stage_prefill_result(True, start_time)
         result.update(
@@ -1141,10 +1148,14 @@ class MiniCPMO45Stage0DuplexRuntime:
             carried_units = max(0, int(stage0_window.get("carried_units", 0) or 0))
         except (TypeError, ValueError):
             return None
-        # The scheduler places the newest units: an older one it dropped is never more recent than these.
-        placed = carried[len(carried) - carried_units :] if carried_units else []
+        replay_keep = stage0_window.get("replay_keep")
+        if replay_keep is not None:
+            placed = self._select_evidence_window_units(carried, replay_keep)
+        else:
+            # FIFO replay keeps the newest units.
+            placed = carried[len(carried) - carried_units :] if carried_units else []
         lengths = stage0_window.get("carried_unit_lengths")
-        if carried_units and (
+        if (carried_units or replay_keep is not None) and (
             len(placed) != carried_units
             or (isinstance(lengths, list) and [len(unit.token_ids) for unit in placed] != [int(n) for n in lengths])
         ):
@@ -1176,7 +1187,15 @@ class MiniCPMO45Stage0DuplexRuntime:
                 "MiniCPM-o Stage-0 window history is shorter than the scheduler drop plan: "
                 f"drop={drop_units}, completed={len(state.window_units)}"
             )
-        del state.window_units[:drop_units]
+        evidence_keep = stage0_window.get("evidence_keep")
+        if "retrieval_keep" in stage0_window:
+            self._apply_window_retrieval(state, stage0_window)
+        elif evidence_keep is None:
+            del state.window_units[:drop_units]
+        else:
+            if len(evidence_keep) != len(state.window_units) - drop_units:
+                raise _UnrecoverableWindowError("Inconsistent MiniCPM-o evidence window selection")
+            state.window_units = self._select_evidence_window_units(state.window_units, evidence_keep)
 
         mode = stage0_window.get("mode")
         embeds: list[Any] = []
@@ -1244,6 +1263,80 @@ class MiniCPMO45Stage0DuplexRuntime:
                 f"units={unit_lengths}, pending={pending_len}, drop={drop_units}"
             )
         return embeds, token_ids
+
+    def _select_evidence_window_units(
+        self, units: list[_MiniCPMO45WindowUnit], selection: list[tuple[int, int, int]]
+    ) -> list[_MiniCPMO45WindowUnit]:
+        retained = []
+        previous_index = -1
+        for index, start, count in selection:
+            if not previous_index < index < len(units):
+                raise _UnrecoverableWindowError("Inconsistent MiniCPM-o evidence window selection")
+            unit = units[index]
+            retained.append(self._project_evidence_unit(unit, start, count) if count else unit)
+            previous_index = index
+        return retained
+
+    def _project_evidence_unit(self, unit: _MiniCPMO45WindowUnit, start: int, count: int) -> _MiniCPMO45WindowUnit:
+        stop = start + count
+        if start < 1 or count <= 0 or stop >= len(unit.token_ids) - 1:
+            raise _UnrecoverableWindowError("Inconsistent MiniCPM-o evidence projection")
+        return _MiniCPMO45WindowUnit(
+            embeds=self._slice_embed_list(unit.embeds, 0, start)
+            + self._slice_embed_list(unit.embeds, stop, len(unit.token_ids)),
+            token_ids=unit.token_ids[:start] + unit.token_ids[stop:],
+        )
+
+    def _apply_window_retrieval(self, state: _MiniCPMO45Stage0SessionState, plan: dict[str, Any]) -> None:
+        import torch
+
+        from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_retrieval import STREAMOV_ARCHIVE_TOKENS
+
+        def source_unit(source: int) -> _MiniCPMO45WindowUnit:
+            if source < 0 and -source in state.window_archive:
+                return state.window_archive[-source]
+            if 0 <= source < len(state.window_units):
+                return state.window_units[source]
+            raise _UnrecoverableWindowError("Missing MiniCPM-o retrieval source")
+
+        log_retrieval = plan.get("retrieval_query") and logger.isEnabledFor(logging.DEBUG)
+        started = time.perf_counter() if log_retrieval else 0.0
+        retained = []
+        device = self._model_device()
+        keep = plan["retrieval_keep"]
+        for source, start, count, length in keep:
+            unit = source_unit(source)
+            if count:
+                unit = self._project_evidence_unit(unit, start, count)
+            if len(unit.token_ids) != length:
+                raise _UnrecoverableWindowError("MiniCPM-o retrieved unit length mismatch")
+            if source < 0:
+                unit = _MiniCPMO45WindowUnit([part.to(device) for part in unit.embeds], unit.token_ids)
+            retained.append(unit)
+        sources = {key: (source, source_unit(source)) for key, source in plan["retrieval_archive"]}
+        archive_tokens = sum(len(unit.token_ids) for _, unit in sources.values())
+        if archive_tokens > STREAMOV_ARCHIVE_TOKENS:
+            raise _UnrecoverableWindowError("MiniCPM-o evidence archive exceeds budget")
+        archive = {}
+        for key, (source, unit) in sources.items():
+            if source >= 0:
+                embeds = torch.cat([self._as_2d_tensor(part) for part in unit.embeds], dim=0)
+                unit = _MiniCPMO45WindowUnit([embeds.to("cpu", copy=True)], unit.token_ids)
+            archive[key] = unit
+        state.window_units = retained
+        state.window_archive = archive
+        if log_retrieval:
+            logger.debug(
+                "MiniCPM-o retrieval session=%s seq=%s history=%s archive_tokens=%d "
+                "restored=%s plan_ms=%.3f materialize_ms=%.3f",
+                plan.get("retrieval_session_id"),
+                plan.get("retrieval_seq"),
+                plan["retrieval_history"],
+                archive_tokens,
+                [(-source, start, count, length) for source, start, count, length in keep if source < 0],
+                plan.get("retrieval_plan_ms", 0.0),
+                (time.perf_counter() - started) * 1000,
+            )
 
     @staticmethod
     def _stage_prefill_result(success: bool, start_time: float, reason: str = "") -> dict[str, object]:

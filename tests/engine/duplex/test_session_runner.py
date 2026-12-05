@@ -4498,8 +4498,74 @@ def _speech_then_stop() -> _ScriptedDetector:
     )
 
 
-def _final_submissions(h: Harness) -> list[object]:
+def _final_submissions(h: Harness) -> list[DuplexStageSubmission]:
     return [s for s in h.port.submissions if s.prompt["model_intermediate_buffer"]["duplex"].get("final") is True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("camera", [False, True])
+@pytest.mark.parametrize("vad", [False, True])
+async def test_microphone_query_keeps_pcm_with_or_without_camera(monkeypatch, camera, vad):
+    h = await open_harness()
+    try:
+        monkeypatch.setattr(h.runner, "_server_controls_voice_boundary", lambda: True)
+        if vad:
+            h.runner.control._detector = _speech_then_stop()
+        speech, silence = pcm_f32(4000), pcm_f32(4000, value=0)
+        frames = ("frame",) if camera else ()
+        first = await h.run(
+            commands.AppendAudio(
+                audio=speech,
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                is_speech=True,
+                video_frames=frames,
+                hints={"audio_source": "microphone"},
+            )
+        )
+        second = await h.run(
+            commands.AppendAudio(
+                audio=silence,
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                is_speech=False,
+                hints={"audio_source": "microphone"},
+            )
+        )
+        if vad:
+            assert "input_audio_buffer.speech_started" in types(first)
+            assert "input_audio_buffer.speech_stopped" in types(second)
+            assert types(second).count("input_audio_buffer.committed") == 1
+        else:
+            assert types(await h.run(commands.Commit())).count("input_audio_buffer.committed") == 1
+        [final] = _final_submissions(h)
+        payload = final.prompt["model_intermediate_buffer"]["duplex"]["payload"]
+        assert payload["voice_query_spans"] == [(0, 4000, True), (4000, 8000, False)]
+        assert base64.b64decode(payload["audio"])[: len(speech + silence)] == speech + silence
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_audio_only_playback_cannot_start_a_voice_query(monkeypatch):
+    h = await open_harness()
+    try:
+        monkeypatch.setattr(h.runner, "_server_controls_voice_boundary", lambda: True)
+        h.runner.control._detector = _speech_then_stop()
+        playback, question = pcm_f32(4000, value=0.1), pcm_f32(4000)
+        played = append_audio(samples=4000, value=0.1)
+        events = await h.run(replace(played, hints={"audio_source": "playback"}))
+        assert "input_audio_buffer.speech_started" not in types(events)
+        events = await h.run(append_audio(samples=4000))
+        assert "input_audio_buffer.speech_started" in types(events)
+        await h.run(commands.Commit())
+        [final] = _final_submissions(h)
+        payload = final.prompt["model_intermediate_buffer"]["duplex"]["payload"]
+        assert payload["voice_query_spans"] == [(4000, 8000, True)]
+        assert payload["voice_query_reset"]
+        assert base64.b64decode(payload["audio"])[: len(playback + question)] == playback + question
+    finally:
+        await close_harness(h)
 
 
 @pytest.mark.asyncio

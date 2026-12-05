@@ -127,6 +127,12 @@ def build_append_audio(
         decoded = decode_audio_append(event, defaults=defaults, hints_source=hints_source)
     except RealtimeProtocolError as exc:
         raise DuplexCommandError(str(exc), code=exc.code, event_id=exc.event_id) from exc
+    if "audio_source" in decoded.hints and decoded.hints["audio_source"] not in ("microphone", "playback"):
+        raise DuplexCommandError(
+            "input_audio_buffer.append audio_source must be microphone or playback",
+            code="bad_event",
+            event_id=decoded.event_id,
+        )
     return AppendAudio(
         event_id=decoded.event_id,
         audio=decoded.audio,
@@ -216,6 +222,8 @@ def translate_realtime_command(
         final = payload.get("final", True)
         create_response = payload.get("response_create", payload.get("create_response"))
         is_speech = payload.get("is_speech")
+        if "memory_relevance" in payload or "memory_restore_opening" in payload:
+            raise DuplexCommandError("History retrieval is server-owned", code="bad_event", event_id=event_id)
         return Commit(
             event_id=event_id,
             final=bool(final) if isinstance(final, bool) else True,

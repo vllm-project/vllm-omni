@@ -340,6 +340,8 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             )
             if output_turn_id is not None:
                 listen_result["model_turn_id"] = output_turn_id
+            if (archive_ready := coerce_int(mm_output.get("duplex_voice_archive_ready"))) in (0, 1):
+                listen_result["duplex_voice_archive_ready"] = bool(archive_ready)
             yield listen_result
             return
 
