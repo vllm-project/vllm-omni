@@ -317,6 +317,13 @@ checks expanded input before ordinary backend length validation and submission.
 The shared worker delegates input processing and retains its serialization,
 cancellation join and sender-cache cleanup. Capacity checks count prompt
 embeddings as well as token IDs. Other plugins leave this optional field unset.
+Resumable appends carrying raw `multi_modal_data` use the same renderer and
+sender-cache cleanup; only processed token appends bypass preprocessing.
+Aborting a parent request includes its live stage children before closing the
+model-owned session state, so child cleanup cannot close the same state again.
+Model-state stages admit each epoch through the existing reset RPC before its
+first child is submitted. Cleanup joins pending admission before the close RPC;
+workers retain only live admissions and reject late blocks from closed epochs.
 
 `incremental` folds older text and original audio into a bounded text memory,
 and images into intermediate and long-term visual memories.

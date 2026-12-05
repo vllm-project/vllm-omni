@@ -559,6 +559,8 @@ def _realtime_audio_delta_events(
     target_sample_rate_hz = (
         state.output_sample_rate_hz if state.output_audio_format in {"g711_ulaw", "g711_alaw"} else None
     )
+    video = event.get("video")
+    channels = event.get("channels")
     audio, fmt, converted_sample_rate_hz = convert_output_audio(
         audio,
         source_fmt=source_fmt,
@@ -599,6 +601,8 @@ def _realtime_audio_delta_events(
             format=str(fmt),
             sample_rate_hz=int(sample_rate_hz) if isinstance(sample_rate_hz, int | float) else None,
             metadata=metadata or None,
+            channels=channels if isinstance(video, Mapping) and isinstance(channels, int) else None,
+            video=video if isinstance(video, Mapping) else None,
         )
     )
     return events
