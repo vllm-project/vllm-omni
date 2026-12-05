@@ -24,6 +24,7 @@ from einops import rearrange
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
+from vllm_omni.diffusion.layers.adalayernorm import AdaLayerNorm
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
@@ -786,11 +787,11 @@ def extract_flux2_klein_context(
     # EXTRACT MODULATED INPUT (for cache decision)
     # ============================================================================
     block = module.transformer_blocks[0]
-
-    norm_hidden_states = block.norm1(hidden_states)
-    norm_hidden_states = (1 + double_stream_mod_img[0][1]) * norm_hidden_states + double_stream_mod_img[0][0]
-
-    modulated_input = norm_hidden_states
+    (shift_msa, scale_msa, _), _ = double_stream_mod_img
+    if isinstance(block.norm1, AdaLayerNorm):
+        modulated_input = block.norm1(hidden_states, scale_msa, shift_msa)
+    else:
+        modulated_input = (1 + scale_msa) * block.norm1(hidden_states) + shift_msa
 
     # ============================================================================
     # DEFINE TRANSFORMER EXECUTION (Flux2-specific)
@@ -1252,8 +1253,11 @@ def extract_flux2_context(
     # ============================================================================
     block = module.transformer_blocks[0]
     (shift_msa, scale_msa, gate_msa), _ = double_stream_mod_img
-    modulated_input = block.norm1(hidden_states)
-    modulated_input = (1 + scale_msa) * modulated_input + shift_msa
+    if isinstance(block.norm1, AdaLayerNorm):
+        modulated_input = block.norm1(hidden_states, scale_msa, shift_msa)
+    else:
+        modulated_input = block.norm1(hidden_states)
+        modulated_input = (1 + scale_msa) * modulated_input + shift_msa
 
     # ============================================================================
     # DEFINE TRANSFORMER EXECUTION (Flux2-specific)
