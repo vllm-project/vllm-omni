@@ -39,6 +39,7 @@ from vllm_omni.model_executor.models.sophon_realtime.core.turn_question import (
 
 from .env import api_key as _api_key
 from .env import base_url as _base_url
+from .env import uds as _uds
 
 logger = init_logger(__name__)
 SR = 16000
@@ -68,17 +69,27 @@ class LoopbackTurnChecker:
         self.ssl_context = _unverified_context() if self.base_url.startswith("https://") else None
         self.api_key = api_key if api_key is not None else _api_key()
         self._model_id: str | None = None
+        # These calls carry the user's audio and the server's key to the server's own address: never through an
+        # environment proxy (HTTP_PROXY / HTTPS_PROXY), whatever NO_PROXY says.
+        handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
+        if self.ssl_context is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=self.ssl_context))
+        self._opener = urllib.request.build_opener(*handlers)
+        # ``--uds`` only: there is no TCP listener to call back; turn checks are skipped and replies fall back to the
+        # silence timeout.
+        self.unavailable = "the server listens on a Unix socket (--uds) only" if base_url is None and _uds() else None
 
     def auth_headers(self) -> dict[str, str]:
         """``Authorization`` for this server's own endpoints when it was started with ``--api-key``."""
         return {"Authorization": "Bearer " + self.api_key} if self.api_key else {}
 
+    def _open(self, req: urllib.request.Request, timeout: float):
+        if self.unavailable:
+            raise RuntimeError("sophon turn check unavailable: " + self.unavailable)
+        return self._opener.open(req, timeout=timeout)
+
     def _get(self, path: str, timeout: float):
-        return urllib.request.urlopen(
-            urllib.request.Request(self.base_url + path, headers=self.auth_headers()),
-            timeout=timeout,
-            context=self.ssl_context,
-        )
+        return self._open(urllib.request.Request(self.base_url + path, headers=self.auth_headers()), timeout)
 
     def _model(self) -> str:
         if self._model_id is None:
@@ -121,13 +132,18 @@ class LoopbackTurnChecker:
             data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json", **self.auth_headers()},
         )
-        with urllib.request.urlopen(req, timeout=_REQUEST_TIMEOUT_S, context=self.ssl_context) as r:
+        with self._open(req, _REQUEST_TIMEOUT_S) as r:
             j = json.load(r)
         top = {t["token"]: t["logprob"] for t in j["choices"][0]["logprobs"]["content"][0]["top_logprobs"]}
         probs = answer_probabilities(top, order)
         return probs[FINISHED], probs[BACKCHANNEL]
 
     def wait_ready(self, timeout_s: float = 3600) -> bool:
+        if self.unavailable:
+            logger.warning(
+                "sophon duplex: model turn checks are off (%s); replies follow the silence timeout", self.unavailable
+            )
+            return False
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             try:
@@ -197,7 +213,9 @@ def _ws_connect(url: str, headers: dict[str, str]):
         else "extra_headers"
     )
     tls = {"ssl": _unverified_context()} if url.startswith("wss://") else {}
-    return websockets.connect(url, max_size=None, **({kw: headers} if headers else {}), **tls)
+    # websockets >= 15 follows proxy environment variables by default; the warm-up talks to this server directly.
+    direct = {"proxy": None} if "proxy" in inspect.signature(websockets.connect).parameters else {}
+    return websockets.connect(url, max_size=None, **({kw: headers} if headers else {}), **tls, **direct)
 
 
 def _warm_realtime(base_url: str, headers: dict[str, str] | None = None) -> bool:

@@ -217,6 +217,7 @@ class SophonBuffer(PcmAppendBuffer):
         None  # injected by the plugin: the reply now playing (rid, text, seconds generated, start time, prefix)
     )
     reservations: list = field(default_factory=list)
+    clears: int = 0  # +1 on every acknowledged input clear; stamped on each append so a stale one is never submitted
     lock: threading.Lock = field(default_factory=threading.Lock)
     closed: bool = False  # the framework closed this session: nothing new may be recorded for it
     # injected by the plugin: release a speculative reply (returns False if it already finished generating and can't be
@@ -246,6 +247,10 @@ class SophonBuffer(PcmAppendBuffer):
             for r in self.reservations:
                 r._active = False
             self.reservations.clear()
+            # A reply append refused or rolled back before the clear must not be resent after it: its audio is from
+            # before the clear.
+            self.retry = None
+            self.clears += 1
             self.check_inflight = False
             self.decision = None
             self.decision_ready = False
@@ -322,6 +327,8 @@ class SophonBuffer(PcmAppendBuffer):
         return bool(self.reservations)
 
     def _res(self, op, payload):
+        if payload is not None:
+            payload["sophon_clears"] = self.clears  # checked again after planning (see ``prepare_append_plan``)
         r = _Res(self, op, payload)
         r.t0 = time.monotonic()
         self.reservations.append(r)
@@ -1073,7 +1080,33 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
             with buf.lock:
                 if buf.session_id is None:
                     buf.session_id = getattr(fence, "session_id", None)
-        return await asyncio.to_thread(self.plan_append, **kwargs)
+        plan = await asyncio.to_thread(self.plan_append, **kwargs)
+        # An input clear acknowledged while the worker planned this append dropped its audio: the framework only
+        # rechecks the session epoch, which a clear does not change, so recheck the clear count here before the plan
+        # is submitted. ``_record`` checks it under the same lock, so a clear either lands before the request is
+        # recorded (refused there) or after (forgotten here); either way the cleared audio never reaches the thinker.
+        request_id = kwargs.get("request_id")
+        if buf is not None and isinstance(payload, dict) and payload.get("sophon_clears") is not None:
+            with buf.lock:
+                stale = buf.clears != payload["sophon_clears"]
+            if stale:
+                self._forget_request(request_id, payload.get("spec_id"))
+                raise self._cleared_error(buf)
+        return plan
+
+    @staticmethod
+    def _cleared_error(buf):
+        return DuplexSessionError(
+            "Sophon duplex: input was cleared while the append was planned",
+            code="input_cleared",
+            session_id=buf.session_id if buf is not None else None,
+        )
+
+    def _forget_request(self, request_id, spec_id=None):
+        self._reqs.pop(request_id, None)
+        with self._spec_lock:
+            if spec_id and self._spec_rid.get(spec_id) == request_id:
+                self._spec_rid.pop(spec_id, None)
 
     # ---- prompt
     def _render(self, messages, tools=None):
@@ -1225,7 +1258,7 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
                 "entry": entry,
                 "step": entry["chain"][-1],
             }
-            self._record(buf, request_id, info)
+            self._record(buf, request_id, info, clears=payload.get("sophon_clears"))
             buf.prev_rid = request_id
             logger.info("sophon tool: follow-up request=%s steps=%d", request_id, len(entry["chain"]))
             return DuplexAppendPlan(
@@ -1258,7 +1291,7 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
                 "resume_entry": entry,
                 "said": said,
             }
-            self._record(buf, request_id, info)
+            self._record(buf, request_id, info, clears=payload.get("sophon_clears"))
             buf.prev_rid = request_id
             logger.info("sophon duplex resume request=%s hist=%d said=%r", request_id, len(buf.history), said[-60:])
             return DuplexAppendPlan(
@@ -1301,7 +1334,7 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
             "dropped": False,
             "held": [],
         }
-        self._record(buf, request_id, info, spec_id)
+        self._record(buf, request_id, info, spec_id, clears=payload.get("sophon_clears"))
         if buf is not None and info["released"]:
             buf.prev_rid = request_id
         logger.info(
@@ -1336,7 +1369,7 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
                 )
         return None
 
-    def _record(self, buf, request_id, info, spec_id=None):
+    def _record(self, buf, request_id, info, spec_id=None, clears=None):
         """Record a planned request (and its speculative id). ``plan_append`` runs in a worker thread, so the session
         may have been closed meanwhile; ``close_session`` marks the buffer closed under ``buf.lock`` before sweeping, so
         checking under the same lock means a request is either swept by the close or never recorded."""
@@ -1348,6 +1381,8 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
                     code="session_closed",
                     session_id=buf.session_id,
                 )
+            if buf is not None and clears is not None and buf.clears != clears:
+                raise self._cleared_error(buf)
             with self._spec_lock:
                 if spec_id:
                     self._spec_rid[spec_id] = request_id

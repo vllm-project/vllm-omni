@@ -8,7 +8,7 @@ import sys
 
 import yaml
 
-_LOOPBACK_HOSTS = (None, "", "0.0.0.0", "::")
+_IPV4_WILDCARDS = (None, "", "0.0.0.0")
 
 
 def _argv_after(flag):
@@ -34,8 +34,11 @@ def _config_file_value(name):
     if not isinstance(data, dict):
         return None
     for key in (name, name.replace("-", "_")):
-        if data.get(key) is not None:
-            return str(data[key])
+        v = data.get(key)
+        if isinstance(v, list):  # e.g. ``api-key: [k1, k2]``: any listed key works, use the first non-empty one
+            v = next((x for x in v if x not in (None, "")), None)
+        if v is not None:
+            return str(v)
     return None
 
 
@@ -61,12 +64,18 @@ def port():
 
 
 def base_url():
-    """This server's own address: https when it serves TLS, its bound host unless that is a wildcard."""
-    scheme = "https" if serve_arg("ssl-keyfile") else "http"
+    """This server's own address: https when it serves TLS (``--ssl-keyfile`` or a combined ``--ssl-certfile``), its
+    bound host unless that is a wildcard (``::`` maps to ``::1``, so an IPv6-only listener is reached)."""
+    scheme = "https" if (serve_arg("ssl-keyfile") or serve_arg("ssl-certfile")) else "http"
     host = serve_arg("host")
-    host = "127.0.0.1" if host in _LOOPBACK_HOSTS else host
+    host = "127.0.0.1" if host in _IPV4_WILDCARDS else ("::1" if host == "::" else host)
     host = f"[{host}]" if ":" in host else host
     return f"{scheme}://{host}:{port()}"
+
+
+def uds():
+    """``--uds``: the server listens on a Unix socket only, so there is no TCP address to call back."""
+    return serve_arg("uds")
 
 
 def api_key():

@@ -8,6 +8,7 @@ import http.server
 import json
 import threading
 import time
+import urllib.request
 
 import numpy as np
 import pybase64 as base64
@@ -332,3 +333,151 @@ def test_first_append_is_tagged_with_its_session_before_the_worker_starts(plugin
         asyncio.run(plugin.prepare_append_plan(**kwargs))
     assert seen["session_id"] == "sess-a"
     assert buf.closed and rid not in plugin._reqs and "spec-a" not in plugin._spec_rid
+
+
+# ---------------------------------------------------------------- clear() during speech, refused appends, planning
+def test_clear_during_active_speech_starts_the_next_turn_fresh(plugin):
+    """A clear acknowledged while the user is speaking (onset passed): the next utterance holds only new samples and
+    needs a fresh 100 ms onset."""
+    _, buf = _session(plugin, "s")
+    _append_pcm(buf, np.full(4800 + 100, 0.2))  # 0.3 s of speech (onset after 100 ms) plus a partial frame
+    assert buf.speech_ms > 0 and buf.utt
+    buf.clear()
+    assert buf.speech_ms == 0 and not buf.utt
+    _append_pcm(buf, np.full(960, 0.5))  # 60 ms of new speech: below the onset, nothing is a turn yet
+    assert buf.speech_ms == 0 and not buf.utt
+    _append_pcm(buf, np.full(4800, 0.5))  # onset reached on new speech only
+    assert buf.speech_ms > 0
+    heard = np.frombuffer(bytes(buf.utt), "<f4")
+    assert heard.size > 0 and np.all(heard == np.float32(0.5))
+
+
+def _refused_reply(buf):
+    """A committed reply whose append the framework rolled back: the buffer keeps it to resend."""
+    buf.utt.extend(np.full(16000, 0.2, "<f4").tobytes())
+    p = buf._payload("reply")
+    buf._accept_reply(bytes(buf.utt))
+    buf._res("op-reply", p).rollback()
+    assert buf.retry is not None
+    return p
+
+
+def _silence(buf):
+    payload = {
+        "format": "pcm_f32le",
+        "sample_rate_hz": 16000,
+        "audio": base64.b64encode(np.zeros(1600, "<f4").tobytes()).decode(),
+    }
+    return buf.prepare_append(payload, operation_id="op", chunk_period_ms=100, allow_emit=True)
+
+
+def test_refused_reply_append_is_resent_without_a_clear(plugin):
+    _, buf = _session(plugin, "s")
+    p = _refused_reply(buf)
+    res = _silence(buf)
+    assert res is not None and res.payload["audio"] == p["audio"]
+
+
+def test_refused_reply_append_is_not_resent_after_a_clear(plugin):
+    """A reply append rolled back before a clear holds audio from before the clear: the clear drops it."""
+    _, buf = _session(plugin, "s")
+    _refused_reply(buf)
+    buf.clear()
+    assert buf.retry is None
+    assert _silence(buf) is None
+    assert not buf.reservations
+
+
+def _planned_append(plugin, buf, rid, monkeypatch, *, clear_at):
+    """Run ``prepare_append_plan`` for a reply append taken from the buffer, with a clear landing in the worker
+    either before the request is recorded or after the plan is built."""
+    import asyncio
+
+    monkeypatch.setattr(plugin, "_render", lambda msgs, tools: "prompt")  # no tokenizer on CPU CI
+    buf.utt.extend(np.full(16000, 0.2, "<f4").tobytes())
+    payload = buf._res("op", buf._payload("reply")).payload
+    real_plan, real_record = plugin.plan_append, plugin._record
+
+    def record(*a, **k):
+        if clear_at == "before_record":
+            buf.clear()
+        return real_record(*a, **k)
+
+    def plan(**kwargs):
+        out = real_plan(**kwargs)
+        if clear_at == "after_plan":
+            buf.clear()
+        return out
+
+    monkeypatch.setattr(plugin, "_record", record)
+    monkeypatch.setattr(plugin, "plan_append", plan)
+    kwargs = _append_kwargs(buf, rid)
+    kwargs["payload"] = payload
+    return asyncio.run(plugin.prepare_append_plan(**kwargs))
+
+
+@pytest.mark.parametrize("clear_at", ["before_record", "after_plan"])
+def test_append_planned_across_a_clear_is_not_submitted(plugin, monkeypatch, clear_at):
+    """An append that passed its reservation check before a clear must not be submitted after it: the plan is
+    refused (``input_cleared``) and nothing of it stays recorded."""
+    _, buf = _session(plugin, "sess-a")
+    rid = _rid("sess-a")
+    with pytest.raises(DuplexSessionError) as e:
+        _planned_append(plugin, buf, rid, monkeypatch, clear_at=clear_at)
+    assert e.value.code == "input_cleared"
+    assert rid not in plugin._reqs
+
+
+def test_append_planned_without_a_clear_is_submitted(plugin, monkeypatch):
+    _, buf = _session(plugin, "sess-a")
+    rid = _rid("sess-a")
+    _planned_append(plugin, buf, rid, monkeypatch, clear_at=None)
+    assert plugin._reqs[rid]["buf"] is buf
+
+
+# ---------------------------------------------------------------- the plugin's own address and key
+def test_loopback_turn_check_bypasses_proxy_environment(server, monkeypatch):
+    """The checker's calls carry the user's audio and the server key: they never go through HTTP(S)_PROXY."""
+    srv, url = server
+    for k in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")  # nothing listens there: a proxied call would fail
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setattr(urllib.request, "_opener", None)  # urlopen() caches its proxy settings on first use
+    checker = turn_check.LoopbackTurnChecker(base_url=url, api_key="sk-test")
+    assert checker.wait_ready(timeout_s=5)
+    checker(np.zeros(16000, np.float32), "en", "")
+    assert srv.seen
+
+
+def test_api_key_list_in_the_config_file_uses_the_first_key(monkeypatch, tmp_path):
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    cfg = tmp_path / "serve.yaml"
+    cfg.write_text("api-key:\n  - ''\n  - k1\n  - k2\n")
+    monkeypatch.setattr(sophon_env.sys, "argv", ["vllm", "serve", "m", "--config", str(cfg)])
+    assert sophon_env.api_key() == "k1"
+
+
+@pytest.mark.parametrize(
+    "argv, url",
+    [
+        (["--ssl-certfile", "combined.pem"], "https://127.0.0.1:8000"),
+        (["--ssl-keyfile", "k.pem", "--ssl-certfile", "c.pem"], "https://127.0.0.1:8000"),
+        (["--host", "::"], "http://[::1]:8000"),
+        (["--host", "0.0.0.0", "--port", "9000"], "http://127.0.0.1:9000"),
+        (["--host", "10.0.0.5"], "http://10.0.0.5:8000"),
+    ],
+)
+def test_base_url_follows_the_serve_command_line(monkeypatch, argv, url):
+    monkeypatch.delenv("SOPHON_PORT", raising=False)
+    monkeypatch.setattr(sophon_env.sys, "argv", ["vllm", "serve", "m", *argv])
+    assert sophon_env.base_url() == url
+
+
+def test_unix_socket_only_server_turns_model_turn_checks_off(monkeypatch):
+    monkeypatch.setattr(sophon_env.sys, "argv", ["vllm", "serve", "m", "--uds", "/tmp/s.sock"])
+    checker = turn_check.LoopbackTurnChecker()
+    assert checker.unavailable
+    assert not checker.wait_ready(timeout_s=1)
+    with pytest.raises(RuntimeError):
+        checker(np.zeros(16000, np.float32), "en", "")
