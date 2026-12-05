@@ -142,8 +142,10 @@ their separate `summary_tokens` hard limit and `summary_target_tokens` goal.
 The fixed phase measures a capacity probe, a fresh matched-prefix baseline,
 the matched-prefix candidate, and a full 600-second candidate, all at C8.
 It records `fixed-results.json` and `FIXED_COMPARISON.zh.md`, including failed
-quality or reliability checks. Actual visual batches may be smaller than 100
-because `chunk_tokens` and model capacity still constrain their inputs.
+quality or reliability checks. Visual batches are independent of `chunk_tokens`,
+which limits dialogue/audio compression inputs. Actual visual batches may be
+smaller than 100 because fewer frames are eligible, the image-count limit is
+lower, or the prompt plus reserved visual output exceeds model capacity.
 
 An optional calibration variant sets `history_summary_during_audio: true` in
 its options. The deployment renderer places this in server `model_custom_options`,

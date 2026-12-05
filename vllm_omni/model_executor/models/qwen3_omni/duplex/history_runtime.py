@@ -957,13 +957,6 @@ class QwenHistoryRuntime:
                     ]
                 messages.append({"role": "user", "content": content})
             group = PromptGroup(tuple(messages), (), tuple(images))
-            if (
-                self.limits.chunk_tokens is not None
-                and len(entries) > 1
-                and self._source_tokens(group) > self.limits.chunk_tokens
-            ):
-                entries = entries[:-1]
-                continue
             prompt, count, temperature = self._render_compression(group, "")
             if count + self.limits.visual_summary_tokens <= self.max_model_len:
                 source = replace(work.source, covered_ids=work.source.covered_ids[: len(entries)])
@@ -1060,9 +1053,12 @@ class QwenHistoryRuntime:
                 proposal = self._visual_work(state, None if self.limits.recent_tokens is not None else work) or work
                 if proposal is not None:
                     proposal_key = self._planning_key(state, proposal)
+            visual_candidate = work
             if work is not None and plan is None and token_targets:
                 work = await self._token_work(state, work, audio_provider)
             visual_work = self._visual_work(state, work)
+            if visual_work is not None and work is not None and visual_candidate is not None:
+                visual_work = self._visual_work(state, visual_candidate)
             if visual_work is not None:
                 request = await self._prepare_visual(state, visual_work)
                 if request is not None and token_targets:

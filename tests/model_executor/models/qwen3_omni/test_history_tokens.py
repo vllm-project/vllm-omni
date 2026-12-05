@@ -4,6 +4,7 @@
 
 import asyncio
 import threading
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -12,6 +13,7 @@ import numpy as np
 import pytest
 from PIL import Image
 from vllm.config import ModelConfig
+from vllm.config.multimodal import MultiModalConfig
 
 from tests.model_executor.models.qwen3_omni.test_history_multimodal import image_message
 from tests.model_executor.models.qwen3_omni.test_history_policy import (
@@ -252,22 +254,70 @@ async def test_source_edit_during_token_counting_discards_the_old_plan(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_visual_batch_shrinks_to_token_target_before_the_image_count_limit():
-    owner = runtime(recent_tokens=1, chunk_tokens=200)
-    state = owner.create_state()
-    sync_history(
-        state,
-        [*(image_message(color) for color in ("red", "green", "blue")), {"role": "assistant", "content": "seen"}],
+@pytest.mark.parametrize("frames,chunk_tokens,timestamped", [(3, 200, False), (3, 200, True), (100, 3328, True)])
+async def test_visual_batch_ignores_dialogue_chunk_tokens(mocker, frames, chunk_tokens, timestamped):
+    owner = runtime(recent_tokens=1, chunk_tokens=chunk_tokens, model_context_tokens=65536)
+    owner.bind(
+        Processor(),
+        mocker.Mock(
+            spec=ModelConfig,
+            max_model_len=65536,
+            multimodal_config=MultiModalConfig(limit_per_prompt={"audio": 4, "image": 128}),
+        ),
     )
+    state = owner.create_state()
+    history = [image_message() for _ in range(frames)]
+    if timestamped:
+        for index, message in enumerate(history):
+            message["content"].insert(0, {"type": "text", "text": f"<{index} seconds>"})
+    sync_history(state, [*history, {"role": "assistant", "content": "seen"}])
+    key = owner.policy_for(state, state.history).source_key
+    request = await owner.prepare(state)
+    assert request is not None
+    assert len(request.prompt["multi_modal_data"]["image"]) == frames
+    assert len(request.model_source.source.covered_ids) == frames
+    assert owner._render_visual(request.model_source, tuple(state.visual.memory.pending))[1] > chunk_tokens
+    assert owner.policy_for(state, state.history).source_key == key
+    assert owner.apply(state, request, completion("visual fact"))
+    assert state.visual.covered == frames and not state.omissions
+
+
+@pytest.mark.asyncio
+async def test_visual_note_merge_ignores_dialogue_chunk_tokens():
+    owner = runtime(recent_tokens=1, chunk_tokens=64, visual_chunk_images=1, visual_mid_group=2)
+    state = owner.create_state()
+    sync_history(state, [image_message(), image_message("blue"), {"role": "assistant", "content": "seen"}])
     for _ in range(2):
-        key = owner.policy_for(state, state.history).source_key
         request = await owner.prepare(state)
-        assert request is not None
-        assert len(request.prompt["multi_modal_data"]["image"]) == 1
-        assert len(request.model_source.source.covered_ids) == 1
-        assert owner.policy_for(state, state.history).source_key == key
-        assert owner.apply(state, request, completion("visual fact"))
-    assert state.visual.covered == 2 and not state.omissions
+        assert request.model_source.source.kind == "frames"
+        assert owner.apply(state, request, completion("A person places a red cup on a shelf. " * 10))
+    request = await owner.prepare(state)
+    assert request.model_source.source.kind == "long"
+    assert len(request.model_source.source.covered_ids) == 2
+    assert owner.apply(state, request, completion("A person places a cup on a shelf."))
+    assert not state.visual.memory.mid_term
+    assert len(state.visual.memory.long_term) == 1
+
+
+@pytest.mark.asyncio
+async def test_visual_batch_still_fits_context_and_preserves_the_remaining_frames():
+    owner = runtime(recent_tokens=1, chunk_tokens=64)
+    state = owner.create_state()
+    sync_history(state, [image_message() for _ in range(3)] + [{"role": "assistant", "content": "seen"}])
+    request = await owner.prepare(state)
+    entries = tuple(state.visual.memory.pending)
+    assert len(request.model_source.source.covered_ids) == 3
+    _, count, _, _ = owner._render_visual(request.model_source, entries[:2])
+    owner.max_model_len = count + owner.limits.visual_summary_tokens
+    prompt, actual, _, work = owner._render_visual(request.model_source, entries)
+    assert actual + owner.limits.visual_summary_tokens <= owner.max_model_len
+    assert len(prompt["multi_modal_data"]["image"]) == len(work.source.covered_ids) == 2
+    assert owner.apply(state, replace(request, prompt=prompt, model_source=work), completion("Two events."))
+    assert state.visual.covered == 2 and len(state.visual.memory.pending) == 1
+    request = await owner.prepare(state)
+    assert len(request.model_source.source.covered_ids) == 1
+    assert owner.apply(state, request, completion("Third event."))
+    assert state.visual.covered == 3 and not state.visual.memory.pending and not state.omissions
 
 
 @pytest.mark.asyncio

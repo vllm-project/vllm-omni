@@ -73,6 +73,9 @@ truncated. Uncompressed input peaked at 213 frames with approximately 213
 seconds of waiting. Running for ten minutes did not establish memory quality
 or sufficient compression progress. The configured 100-frame ceiling produced
 actual frame batches of 1–24 because `chunk_tokens=3328` still bounded inputs.
+This describes the measured implementation before visual-input decoupling;
+the current implementation no longer applies that dialogue batch limit to
+visual frame or visual-note inputs. Fresh measurements are required.
 
 Candidate settings were `recent_tokens=7680`, `chunk_tokens=3328`,
 `summary_tokens=4096`, `summary_target_tokens=768`,

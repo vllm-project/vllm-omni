@@ -508,7 +508,7 @@ def fixed(args) -> dict:
         "",
         f"配置：`{json.dumps(options, ensure_ascii=False, sort_keys=True)}`。",
         "视觉摘要提示不设置token目标；4096是生成及保存的硬上限。",
-        "visual_chunk_images=100是批量上限，实际还受chunk_tokens和模型容量限制。",
+        "视觉压缩输入不受chunk_tokens限制；实际批量由可用帧数、图片数量上限和模型上下文容量决定。",
         "",
         "| 指标 | full_history | 候选 |",
         "| --- | ---: | ---: |",

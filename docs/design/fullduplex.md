@@ -551,9 +551,14 @@ adds CPU preparation work and does not bound total Session storage.
 An append during counting preserves the captured original prefix; edits or
 removals of captured sources discard the plan. This lets continuous camera
 observations arrive without repeatedly invalidating older eligible material.
-Visual batches also shrink to `chunk_tokens`, within their existing image-count
-and summary-group targets. Indivisible audio turns and visual entries may exceed
-the soft batch target when they fit the hard model/media limits. An oversized
+Visual frame batches and visual-note merges do not use `chunk_tokens` as an
+input limit. Their eligible source range is preserved before fitting the
+dialogue/audio batch, then their image-count or summary-group limits and the
+effective model context determine the actual visual batch. The full visual
+prompt plus `visual_summary_tokens` must fit the model context; remaining
+sources stay pending. `recent_tokens` still counts visual inputs when deciding
+whether retained history needs compression. Indivisible audio turns may exceed
+the dialogue batch target when they fit the hard model/media limits. An oversized
 text turn uses the existing private excerpt-folding path, even when the whole
 turn would fit the model context. No partial excerpt publishes summary coverage.
 An unusably small `chunk_tokens` value can leave no room for excerpt labels;
