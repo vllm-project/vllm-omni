@@ -76,8 +76,10 @@ Initial dataset preparation still requires access to the image source.
 Two excluded warmups precede the fixed eight-step, guidance-2.5, seed-42
 workloads. The A3 DiT SP4 case checks its baseline calibrated from
 [NPU CI build #13654](https://buildkite.com/vllm/vllm-omni-npu-ci/builds/13654).
-AR plus DiT still collects results until a complete A3 run can establish its
-baseline. Both are independent of the GPU FP8 and legacy chat-client baselines.
+The A3 AR plus DiT case checks its baseline calibrated from
+[NPU CI build #13665](https://buildkite.com/vllm/vllm-omni-npu-ci/builds/13665),
+which completed all 16 C1 and 96 C16 measured requests without failures.
+Both are independent of the GPU FP8 and legacy chat-client baselines.
 The legacy diffusion runner remains available for other models.
 
 The Realtime benchmark probe lives in `vllm_omni.clients.realtime` and reuses

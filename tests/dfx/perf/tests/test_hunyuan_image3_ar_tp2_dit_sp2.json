@@ -199,6 +199,18 @@
           16
         ],
         "percentile_metrics": "e2el",
+        "baseline": {
+          "A3": {
+            "mean_e2el_ms": [
+              46497.969722375274,
+              103073.06641060859
+            ],
+            "request_throughput": [
+              0.021502092066813642,
+              0.143947171285502
+            ]
+          }
+        },
         "dataset_name": "custom_image",
         "dataset_path": "tests/assets/hunyuan_image3/perf_it2i.jsonl",
         "skip_tokenizer_init": true,

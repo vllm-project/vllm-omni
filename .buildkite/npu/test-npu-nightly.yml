@@ -323,6 +323,7 @@ steps:
           - export BENCHMARK_DIR=tests/dfx/perf/results
           - >-
             pytest -sv tests/dfx/perf/scripts/run_benchmark.py
+            --assert-baseline
             --test-config-file tests/dfx/perf/tests/test_hunyuan_image3_ar_tp2_dit_sp2.json
             -m "full_model and diffusion and npu and A3 and cards_4" --run-level full_model
       - label: ":full_moon: HunyuanImage3 Distil INT8 · A3 · DiT SP4"
