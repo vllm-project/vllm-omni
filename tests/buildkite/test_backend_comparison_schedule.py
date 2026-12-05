@@ -229,21 +229,41 @@ def test_removed_weekly_cases_are_not_selectable(comparison_runner):
     assert calls == []
 
 
-def test_schedule_first_uploads_only_cpu_image_builder(comparison_runner, tmp_path):
+def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_path):
     result, calls = comparison_runner({})
     assert result.returncode == 0, result.stderr
     assert calls == ["buildkite-agent pipeline upload"]
-    (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
-    assert job["key"] == "image-build-sglang-omni"
-    assert job["agents"] == {"queue": "medium_cpu_queue_premerge"}
-    assert job["command"].splitlines()[-1] == "python3 .buildkite/cuda/scripts/build_weekly_comparison.py"
+    steps = json.loads((tmp_path / "calls.json").read_text())["steps"]
+    by_key = {step["key"]: step for step in steps}
+    cuda = by_key["image-build-sglang-omni"]
+    assert cuda["agents"] == {"queue": "medium_cpu_queue_premerge"}
+    assert cuda["command"].splitlines()[-1] == "python3 .buildkite/cuda/scripts/build_weekly_comparison.py"
+    npu_image = by_key["image-build-sglang-omni-npu"]
+    assert "if" not in npu_image
+    assert npu_image["agents"] == {"queue": "ascend-a3", "resource_class": "npu-2"}
+    assert "build-comparison-image.sh --image-only" in npu_image["command"]
+    assert "vault.hashicorp.com/role" in str(npu_image["plugins"])
+    npu_cases = [step for step in steps if step.get("depends_on") == "image-build-sglang-omni-npu"]
+    assert [step["key"] for step in npu_cases] == [
+        "perf-sglang-npu-minicpm-o-seed-tts-c64",
+        "perf-sglang-npu-qwen3-omni-seed-tts-c64",
+        "perf-sglang-npu-qwen3-tts-base-c64",
+        "perf-sglang-npu-hunyuan-image3-ar-dit",
+        "perf-sglang-npu-hunyuan-image3-dit-sp4",
+    ]
+    assert all("if" not in step for step in npu_cases)
+    minicpm = by_key["perf-sglang-npu-minicpm-o-seed-tts-c64"]
+    assert minicpm["agents"] == {"queue": "ascend-a3", "resource_class": "npu-2"}
+    assert minicpm["image"].endswith("sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3")
+    assert {step["key"] for step in steps} == {cuda["key"], npu_image["key"], *(step["key"] for step in npu_cases)}
 
 
 @pytest.mark.parametrize("toml_available", [False, True])
 def test_weekly_cpu_installs_tomli_only_when_no_toml_parser_exists(comparison_runner, tmp_path, toml_available):
     result, _ = comparison_runner({})
     assert result.returncode == 0, result.stderr
-    (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
+    steps = json.loads((tmp_path / "calls.json").read_text())["steps"]
+    job = next(step for step in steps if step["key"] == "image-build-sglang-omni")
     bootstrap = job["command"].splitlines()[-2]
     bindir = tmp_path / "bootstrap-bin"
     bindir.mkdir()

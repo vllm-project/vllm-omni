@@ -132,6 +132,30 @@ def weekly_job(job: dict, environment: dict) -> None:
     )
 
 
+NPU_IMAGE_KEY = "image-build-sglang-omni-npu"
+
+
+def _depends_on_npu_image(step: dict) -> bool:
+    depends = step.get("depends_on")
+    if depends == NPU_IMAGE_KEY:
+        return True
+    return isinstance(depends, list) and NPU_IMAGE_KEY in depends
+
+
+def weekly_npu_steps(rendered: dict) -> list[dict]:
+    """NPU image and the cases that already depend on it, without the platform gate."""
+    image = copy.deepcopy(next(step for step in rendered["steps"] if step["key"] == NPU_IMAGE_KEY))
+    image.pop("if", None)
+    cases = []
+    for step in rendered["steps"]:
+        if not _depends_on_npu_image(step):
+            continue
+        job = copy.deepcopy(step)
+        job.pop("if", None)
+        cases.append(job)
+    return [image, *cases]
+
+
 def comparison_pipeline(
     *,
     weekly: bool = False,
@@ -161,7 +185,12 @@ def comparison_pipeline(
         if only_models is not None:
             commands[-1] += " --only-models " + shlex.quote(",".join(only_models))
         image["command"] = "\n".join(commands)
-        return {"env": rendered.get("env", {}), "steps": [image]}
+        steps = [image]
+        # The schedule sets only BACKEND_COMPARISON_ONLY=1. Refresh still asks
+        # for a CUDA model list and stays on the CUDA image.
+        if only_models is None:
+            steps.extend(weekly_npu_steps(rendered))
+        return {"env": rendered.get("env", {}), "steps": steps}
     if environment is not None and not weekly:
         raise ValueError("An environment lock is only supported for weekly jobs")
     if not weekly:

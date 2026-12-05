@@ -57,7 +57,9 @@ copies that digest to
 so the case steps can name the image when the file is uploaded. Case steps set
 `mirror_hardwares` to `a3_npu_2` or `a3_npu_4` and invoke
 `resolve_comparison_config --adapter`. The uploader expands those presets and
-points the image at the comparison tag.
+points the image at the comparison tag. The weekly schedule's first upload,
+`BACKEND_COMPARISON_ONLY=1`, includes this image step and these cases without
+setting `BACKEND_COMPARISON_PLATFORM`.
 
 | Case | Adapter | Class |
 | --- | --- | --- |

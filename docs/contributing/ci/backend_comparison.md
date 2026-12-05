@@ -100,9 +100,15 @@ agent disconnected after 8 of 10 measured requests. T5 precision and native
 UniPC numerical differences remain disclosed in the comparison.
 All weekly GPU jobs share concurrency group `vllm-omni/pr1994/sglang-smoke`
 with a limit of two jobs; each job retains its declared GPU count. Scheduled
-builds do not require PR labels. This route does not upload the regular CUDA bootstrap/test pipelines, hardware mirrors or any
-NPU pipeline. Formal NPU cases are steps in `test-sglang-omni.yml` and run when
-`BACKEND_COMPARISON_PLATFORM=npu` uploads that file. They are not part of the weekly schedule.
+builds do not require PR labels. This route does not upload the regular CUDA
+bootstrap/test pipelines or hardware mirrors.
+
+`BACKEND_COMPARISON_ONLY=1` does not set `BACKEND_COMPARISON_PLATFORM`. The
+first upload still builds the CUDA comparison image, and it also builds
+`image-build-sglang-omni-npu` and runs the NPU cases that depend on that
+image. Those NPU steps are not gated on `BACKEND_COMPARISON_PLATFORM=npu`.
+After the CUDA image lock is recorded, the second upload is only the CUDA
+jobs. A targeted refresh stays on the CUDA image.
 Do not change labels to test the schedule: that would create a separate event.
 
 After the branch contains the reviewed producer changes, create a disabled
