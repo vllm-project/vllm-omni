@@ -21,6 +21,7 @@ from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.data import DiffusionParallelConfig
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+from vllm_omni.diffusion.distributed.ulysses_transport import require_default_ulysses_transport
 
 
 def validate_seedvr2_parallel_config(parallel: DiffusionParallelConfig) -> None:
@@ -29,13 +30,12 @@ def validate_seedvr2_parallel_config(parallel: DiffusionParallelConfig) -> None:
         or parallel.ring_degree != 1
         or parallel.allgather_degree != 1
         or parallel.ulysses_mode != "strict"
-        or parallel.ulysses_a2a_permute
     ):
         raise ValueError(
-            "SeedVR2 window SP requires pure ulysses_degree with ring_degree=allgather_degree=1, "
-            "ulysses_mode='strict', and ulysses_a2a_permute=False. "
-            "The degree selects the SP group; SeedVR2 keeps all attention heads on each rank."
+            "SeedVR2 window SP requires pure ulysses_degree with ring_degree=allgather_degree=1 and "
+            "ulysses_mode='strict'. The degree selects the SP group; SeedVR2 keeps all attention heads on each rank."
         )
+    require_default_ulysses_transport(parallel, "SeedVR2")
 
 
 # Ported from the Apache-2.0 SeedVR2 reference implementation:
@@ -1479,7 +1479,7 @@ class MMModule(nn.Module):
 
 
 class RMSNorm(nn.Module):
-    """Reference ``CustomRMSNorm``: normalise in the input dtype, optional affine."""
+    """RMS normalization with FP32 accumulation for low-precision inputs."""
 
     def __init__(self, dim: int, eps: float = 1e-5, elementwise_affine: bool = True) -> None:
         super().__init__()
@@ -1490,8 +1490,13 @@ class RMSNorm(nn.Module):
             self.register_parameter("weight", None)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        input_dtype = x.dtype
+        # Squaring finite FP16 activations above ~256 overflows to infinity,
+        # silently zeroing the entire token when it is divided by the RMS.
+        if input_dtype in (torch.float16, torch.bfloat16):
+            x = x.float()
         variance = x.pow(2).mean(dim=-1, keepdim=True)
-        x = x / torch.sqrt(variance + self.eps)
+        x = (x / torch.sqrt(variance + self.eps)).to(input_dtype)
         if self.weight is not None:
             x = x * self.weight.to(x.dtype)
         return x

@@ -58,8 +58,18 @@ class TestCreateAudio:
     def audio_tensor(self):
         return np.sin(np.linspace(0, 2 * np.pi, 24000)).astype(np.float32)
 
-    @pytest.mark.parametrize("fmt", ["wav", "mp3", "flac", "opus", "pcm"])
-    def test_create_audio_supported_formats(self, mixin, audio_tensor, fmt):
+    @pytest.mark.parametrize(
+        ("fmt", "media_type", "magic_prefix", "forbidden_prefix"),
+        [
+            ("wav", "audio/wav", b"RIFF", None),
+            ("mp3", "audio/mpeg", None, b"RIFF"),
+            ("flac", "audio/flac", b"fLaC", None),
+            ("opus", None, None, None),
+            ("pcm", None, None, None),
+        ],
+        ids=["wav", "mp3", "flac", "opus", "pcm"],
+    )
+    def test_create_audio_supported_formats(self, mixin, audio_tensor, fmt, media_type, magic_prefix, forbidden_prefix):
         audio_obj = CreateAudio(
             audio_tensor=audio_tensor,
             sample_rate=24000,
@@ -77,41 +87,12 @@ class TestCreateAudio:
             "channels": 1,
         }
 
-    def test_wav_magic_bytes(self, mixin, audio_tensor):
-        audio_obj = CreateAudio(
-            audio_tensor=audio_tensor,
-            sample_rate=24000,
-            response_format="wav",
-            speed=1.0,
-            base64_encode=False,
-        )
-        response = mixin.create_audio(audio_obj)
-        assert response.audio_data[:4] == b"RIFF"
-        assert response.media_type == "audio/wav"
-
-    def test_mp3_encoding(self, mixin, audio_tensor):
-        audio_obj = CreateAudio(
-            audio_tensor=audio_tensor,
-            sample_rate=24000,
-            response_format="mp3",
-            speed=1.0,
-            base64_encode=False,
-        )
-        response = mixin.create_audio(audio_obj)
-        assert response.media_type == "audio/mpeg"
-        assert response.audio_data[:4] != b"RIFF"
-
-    def test_flac_magic_bytes(self, mixin, audio_tensor):
-        audio_obj = CreateAudio(
-            audio_tensor=audio_tensor,
-            sample_rate=24000,
-            response_format="flac",
-            speed=1.0,
-            base64_encode=False,
-        )
-        response = mixin.create_audio(audio_obj)
-        assert response.audio_data[:4] == b"fLaC"
-        assert response.media_type == "audio/flac"
+        if media_type is not None:
+            assert response.media_type == media_type
+        if magic_prefix is not None:
+            assert response.audio_data.startswith(magic_prefix)
+        if forbidden_prefix is not None:
+            assert not response.audio_data.startswith(forbidden_prefix)
 
     def test_unsupported_format_falls_back_to_default(self, mixin, audio_tensor):
         audio_obj = CreateAudio(
@@ -348,7 +329,8 @@ def test_chat_audio_metadata_survives_response_serialization(stream, fmt):
         assert len(raw) == frame_count * 2
 
 
-def test_float32_pcm_fast_path_matches_soundfile():
+@pytest.mark.parametrize("layout", ["mono", "interleaved", "planar", "strided"])
+def test_float32_pcm_fast_path_matches_soundfile(layout):
     from vllm_omni.entrypoints.openai.audio_utils_mixin import _float32_to_pcm16_bytes
 
     rng = np.random.default_rng(0)
@@ -356,9 +338,35 @@ def test_float32_pcm_fast_path_matches_soundfile():
         [
             rng.uniform(-1.2, 1.2, 4096),
             np.array([-1.0, 1.0, 0.0, -0.0, 32767 / 32768, -1 / 32768, 0.5 / 32768, -0.5 / 32768]),
+            np.array([np.nan, np.inf, -np.inf, np.nextafter(np.float32(1 / 32768), np.float32(0))]),
         ]
     ).astype(np.float32)
+    if layout != "mono":
+        audio = np.stack((audio, audio[::-1])).T  # Non-contiguous, channels-last stereo.
+        if layout == "interleaved":
+            audio = np.ascontiguousarray(audio)
+        elif layout == "strided":
+            audio = audio[::2]
+    original = audio.copy()
     with BytesIO() as buffer:
         soundfile.write(buffer, audio, 24000, format="RAW", subtype="PCM_16")
         expected = buffer.getvalue()
     assert _float32_to_pcm16_bytes(audio) == expected
+    np.testing.assert_array_equal(audio, original)
+
+
+def test_float32_pcm_path_matches_soundfile_across_scales():
+    from vllm_omni.entrypoints.openai.audio_utils_mixin import _float32_to_pcm16_bytes
+
+    def reference(audio):
+        with BytesIO() as buffer:
+            soundfile.write(buffer, audio, 24000, format="RAW", subtype="PCM_16")
+            return buffer.getvalue()
+
+    rng = np.random.default_rng(1)
+    for exponent in range(-40, 39, 3):
+        audio = (rng.standard_normal(4096) * 10.0**exponent).astype(np.float32)
+        with np.errstate(over="ignore", invalid="ignore"):
+            assert _float32_to_pcm16_bytes(audio) == reference(audio)
+    stereo = rng.uniform(-1.1, 1.1, (2, 4096)).astype(np.float32).T  # non-contiguous view
+    assert _float32_to_pcm16_bytes(stereo) == reference(stereo)
