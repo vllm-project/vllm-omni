@@ -74,8 +74,8 @@
     ]
   },
   {
-    "test_name": "test_minicpmo_4_5_cuda_async_ngram",
-    "description": "CUDA nightly duplex serving with async_chunk and Thinker N-gram speculation. One model service runs Seed-TTS C1/32, C16/256, C32/512, and C64/1088 in order. C64 gates WER 0.05 and SIM 0.80. The second GPU scores audio. Performance baselines await calibration for this configuration.",
+    "test_name": "test_minicpmo_4_5_cuda_async_seed_tts",
+    "description": "CUDA nightly duplex serving with async_chunk and Thinker speculation. One model service runs Seed-TTS C1/32, C16/256, C32/512, and C64/1088 in order. C64 gates WER 0.05 and SIM 0.80. The second GPU scores audio. Performance baselines await calibration for this configuration.",
     "mark": [
       {
         "hardware_marks": {

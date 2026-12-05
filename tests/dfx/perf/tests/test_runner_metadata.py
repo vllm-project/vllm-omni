@@ -2774,7 +2774,7 @@ def test_offline_model_resolution_uses_the_pinned_revision(monkeypatch, extra):
     assert calls == [("org/model", {"revision": "a" * 40 if extra else None, "local_files_only": True})]
 
 
-def test_minicpmo_cuda_nightly_seed_tts_shares_async_ngram_service():
+def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
     import yaml
 
     from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params
@@ -2787,7 +2787,7 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_ngram_service():
         if "cuda" in case["mark"][0]["hardware_marks"]["res"]
         and any(params["dataset_name"] == "seed-tts" for params in case["benchmark_params"])
     }
-    assert set(cuda_seed_tts) == {"test_minicpmo_4_5_default", "test_minicpmo_4_5_cuda_async_ngram"}
+    assert set(cuda_seed_tts) == {"test_minicpmo_4_5_default", "test_minicpmo_4_5_cuda_async_seed_tts"}
     default = cuda_seed_tts["test_minicpmo_4_5_default"]
     default_server = default["server_params"]
     assert default_server["extra_cli_args"][1] == "vllm_omni/deploy/minicpmo_4_5.yaml"
@@ -2799,7 +2799,7 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_ngram_service():
     assert default_c64["seed_tts_wer_eval"] is True
     assert default_c64["baseline"]["H100"]
 
-    config = cuda_seed_tts["test_minicpmo_4_5_cuda_async_ngram"]
+    config = cuda_seed_tts["test_minicpmo_4_5_cuda_async_seed_tts"]
     c1, mid, c64 = config["benchmark_params"]
     assert (c1["max_concurrency"], c1["num_prompts"], c1["num_warmups"]) == ([1], [32], 2)
     assert (c64["max_concurrency"], c64["num_prompts"], c64["num_warmups"]) == ([64], [1088], 0)
