@@ -26,6 +26,7 @@ from .pipeline_minimax_h3 import (
     MiniMaxH3Pipeline,
     _MiniMaxH3EncodedOutput,
     _prepare_minimax_h3_video_output,
+    _validate_minimax_h3_dlo_residency,
     get_minimax_h3_post_process_func,
 )
 from .vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE
@@ -79,6 +80,7 @@ class MiniMaxH3DecoderPipeline(
         del prefix
         super().__init__()
         self.od_config = od_config
+        _validate_minimax_h3_dlo_residency(od_config)
         self.parallel_config = od_config.parallel_config
         self.device = get_local_device()
         model_path = Path(
@@ -88,6 +90,7 @@ class MiniMaxH3DecoderPipeline(
         load_device = self.device
         if (
             quantization_config is not None
+            and not od_config.dlo_vae_resident
             and od_config.diffusion_offload_config is None
             and offload_streams_blocks(od_config)
             and self.supports_cpu_load_with_online_quantization(quantization_config, self.device)

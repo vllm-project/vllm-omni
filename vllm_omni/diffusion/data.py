@@ -1113,6 +1113,8 @@ class OmniDiffusionConfig:
     # Sub-module level offloading: stream attn/mlp/adaln weights independently
     # within each DiT block, overlapping H2D with sub-module compute.
     enable_submodule_offload: bool = False
+    dlo_vae_resident: bool = False
+    dlo_text_encoder_resident: bool = False
     # If True: shard weights 1/dp_size + AllGather (saves CPU memory, requires
     # concurrent requests in DP mode). If False: each rank streams the standard
     # loader's rank-local tensors (including TP-local shards) via H2D only.
@@ -1444,6 +1446,10 @@ class OmniDiffusionConfig:
         validate_kv_isolate(self.kv_isolate)
         if not self.kv_isolate:
             parse_reference_kv_config(self.kv_offload_config)
+        if type(self.dlo_vae_resident) is not bool:
+            raise ValueError("dlo_vae_resident must be a boolean")
+        if type(self.dlo_text_encoder_resident) is not bool:
+            raise ValueError("dlo_text_encoder_resident must be a boolean")
         if self.hsdp_weight_load_strategy not in {"full", "pre_sharded"}:
             raise ValueError(
                 f"hsdp_weight_load_strategy must be 'full' or 'pre_sharded', got {self.hsdp_weight_load_strategy!r}"
