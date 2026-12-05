@@ -613,14 +613,13 @@ cannot retain the full warmed set. Fresh references still require extraction;
 a warm-reference speedup does not establish cold-reference performance.
 Override `token2wav_runtime_prompt_cache_size` in connector `extra` to trade
 retention memory and temporary-file space for reuse. The backend default remains
-four. A deployment overlay can raise it in connector `extra`.
+four; the CUDA deployment sets it to 16 in connector `extra`.
 
 ## Warm-reference retention validation
 
 Compared `4dc28a45f8` with only `token2wav_runtime_prompt_cache_size` changed
 from 4 to 16. Same reserved NVIDIA L20X GPU 1, vLLM 0.32.0, Torch 2.13.0+cu130,
-MPS and Torch speaker backend; all three stages stay on MRv2. The default
-deployment YAML keeps the backend default of 4; this measurement used an overlay.
+MPS and Torch speaker backend; all three stages stay on MRv2. This historical measurement used an overlay; the CUDA deployment now sets 16.
 
 Fixed English SeedTTS order, C16/N16, 16 warmup requests per startup, five
 measured rounds per startup, two independent starts per configuration.
@@ -658,7 +657,7 @@ and the CFM setup-cache capacity are unchanged.
 
 `vllm_omni/deploy/minicpmo_4_5.yaml` reproduces the latest
 CUDA development configuration: Thinker ngram speculation, 16-frame Talker
-K-step, two Code2Wav replicas on one GPU, grouped reference setup of four,
+K-step, four Code2Wav replicas on one GPU, grouped reference setup of four,
 HiFT continuation shapes 3/43, speaker/S3 graph replay, and Flow FP16.
 The existing turn deployment inherits these defaults. Connector tuning is scoped
 to `platforms.cuda.connectors` in the existing YAML; other platforms retain their

@@ -33,10 +33,10 @@ also provided.
 
 Seed-TTS optimization settings are included in the default
 [`minicpmo_4_5.yaml`](../../vllm_omni/deploy/minicpmo_4_5.yaml)
-deployment. It places all three stages and two Code2Wav replicas
+deployment. It places all three stages and four Code2Wav replicas
 on logical GPU 0, enables grouped reference setup and Flow FP16, and disables
 Thinker prefix caching for ngram speculation. Measurements used private CUDA
-MPS and one large-memory L20X; this is not a qualified production preset.
+MPS and one large-memory L20X; performance on other GPU models requires validation.
 The CUDA profile also drops unused upstream CFM attention buffers before
 placing Code2Wav on the device; its batched backend owns the active caches.
 
@@ -49,73 +49,29 @@ See the [performance contract](../../docs/design/minicpm_o45_mrv2_performance.md
 for controls and performance-evidence limits. CPU background
 reference extraction remains disabled because it regressed the C16 screen.
 
-## Single-GPU CUDA turn tuning
+## Single-GPU CUDA defaults
 
-The following opt-in overlay targets the Seed-TTS C64 workload. All four
-Code2Wav processes share one physical GPU through the inherited CUDA MPS
-configuration; these are stage replicas, not tensor parallelism. Keep the
-default deployment for other workloads. This configuration was measured on
-a large-memory L20X; it has not been qualified on an 80 GB H100 or other GPUs.
-It preserves 25-frame chunks, three frames of left context and five CFM steps.
-
-From the repository root, set `MODEL` to the checkpoint snapshot used by both
-the service and benchmark, then create a local overlay:
+The CUDA defaults use four Code2Wav processes on logical GPU 0 through CUDA
+MPS, 64 sequences per stage, seven-token Thinker ngram speculation, and the
+Talker's K16 codec loop. They retain 25-frame chunks, three frames of left
+context and five CFM steps. NPU and other platforms retain their own settings.
+No tuning overlay is required:
 
 ```bash
-cat > minicpmo-turn-c64.yaml <<'YAML'
-base_config: vllm_omni/deploy/minicpmo_4_5_turn.yaml
-async_chunk: true
-session_mode: turn
-stages:
-  - stage_id: 0
-    max_num_seqs: 64
-  - stage_id: 1
-    max_num_seqs: 64
-  - stage_id: 2
-    max_num_seqs: 64
-platforms:
-  cuda:
-    connectors:
-      connector_of_shared_memory:
-        extra:
-          codec_chunk_frames: 25
-          micro_batch_size: 4
-          token2wav_runtime_prompt_cache_size: 16
-          token2wav_ref_cpu_prefetch_workers: 0
-    stages:
-      - stage_id: 0
-        enable_prefix_caching: false
-        speculative_config:
-          method: ngram
-          num_speculative_tokens: 7
-          prompt_lookup_min: 1
-          prompt_lookup_max: 4
-      - stage_id: 1
-        additional_config:
-          minicpmo_talker_refill_coalesce: true
-          ar_prefill_admission_min_batch: 4
-          ar_prefill_admission_max_wait_ms: 100
-          ar_prefill_admission_min_running: 1
-      - stage_id: 2
-        num_replicas: 4
-        devices: "0,0,0,0"
-        max_num_seqs: 64
-        additional_config:
-          generation_min_batch_size: 4
-          generation_max_wait_ms: 25
-          generation_max_regular_batch: 16
-YAML
+# Automatic deployment selection: realtime duplex and ordinary HTTP chat.
+vllm serve "$MODEL" --omni --trust-remote-code
 
+# Ordinary turn engine; inherits the same CUDA tuning.
 vllm serve "$MODEL" --omni --trust-remote-code \
-  --served-model-name MiniCPM-o-4_5 --deploy-config minicpmo-turn-c64.yaml \
-  --stage-init-timeout 1200 --init-timeout 1500 --log-stats
+  --deploy-config vllm_omni/deploy/minicpmo_4_5_turn.yaml
 ```
 
-Thinker uses seven-token ngram speculation with prefix caching disabled;
-Talker retains the inherited K16 codec loop. The existing
-`test_minicpmo_4_5_async_prefix` performance case instead removes Thinker
-speculation and enables prefix caching. Results from this overlay do not
-establish that case's performance.
+Set `MODEL` to the same checkpoint snapshot for the service and benchmark.
+The realtime session limit remains 16; ordinary HTTP requests use the stage
+queues. The HTTP benchmark below measures generated-audio RTF, not realtime
+`busy_rtf` or `stall_ratio`. The `test_minicpmo_4_5_async_prefix` performance
+case explicitly removes Thinker speculation and enables prefix caching, so
+its server overrides select a different configuration.
 
 To reproduce the request sequence, prepare the English
 `zhaochenyang20/seed-tts-eval` dataset and the dependencies used by the
@@ -138,7 +94,7 @@ for phase in '1 32 2' '16 256 16' '32 512 32' '64 1088 0'; do
   if [ "$concurrency" -eq 64 ]; then
     quality=(--seed-tts-wer-eval --seed-tts-wer-save-items)
   fi
-  vllm bench serve --omni --model MiniCPM-o-4_5 --tokenizer "$MODEL" \
+  vllm bench serve --omni --model "$MODEL" --tokenizer "$MODEL" \
     --trust-remote-code --host 127.0.0.1 --port 8000 \
     --backend openai-chat-omni --endpoint /v1/chat/completions \
     --dataset-name seed-tts --dataset-path "$SEED_TTS_DATA" --seed-tts-locale en \

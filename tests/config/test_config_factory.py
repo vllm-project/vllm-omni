@@ -1634,8 +1634,8 @@ class TestDeployConfigLoading:
         assert "Async" in (stages[0].scheduler_cls or "")
         assert "Async" not in (stages[1].scheduler_cls or "")
         assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
-        assert [stage.devices for stage in deploy.stages] == ["0", "0", "0,0"]
-        assert deploy.stages[2].num_replicas == 2
+        assert [stage.devices for stage in deploy.stages] == ["0", "0", "0,0,0,0"]
+        assert deploy.stages[2].num_replicas == 4
         assert deploy.stages[1].enforce_eager is False
         assert stages[1].yaml_extras["default_sampling_params"]["max_tokens"] == 4096
         assert stages[1].yaml_extras["default_sampling_params"]["min_tokens"] == 50
@@ -1675,8 +1675,46 @@ class TestDeployConfigLoading:
             "prompt_lookup_max": 1,
         }
         assert stages[1].yaml_engine_args["async_scheduling"] is False
-        expected_seqs = [8, 8, 8] if platform == "npu" else [16, 16, 8]
+        expected_seqs = [8, 8, 8] if platform == "npu" else [64, 64, 64]
         assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == expected_seqs
+
+    @pytest.mark.parametrize("deploy_name", [None, "minicpmo_4_5_turn.yaml"], ids=["auto", "turn"])
+    def test_minicpmo_cuda_defaults_need_no_tuning_overlay(self, monkeypatch, deploy_name):
+        monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.device_name", "cuda")
+        hf_config = PretrainedConfig(model_type="minicpmo", architectures=["MiniCPMO"], version="4.5")
+        deploy_path = get_deploy_config_path(deploy_name) if deploy_name else None
+        with patch("vllm_omni.config.config_factory.get_config", return_value=hf_config):
+            config = StageConfigFactory.create_from_model(
+                "openbmb/MiniCPM-o-4_5",
+                trust_remote_code=True,
+                cli_overrides={},
+                deploy_config_path=deploy_path,
+            )
+            stages, _ = StageConfigFactory.create_legacy_stage_configs_from_model(
+                "openbmb/MiniCPM-o-4_5",
+                trust_remote_code=True,
+                cli_overrides={},
+                deploy_config_path=deploy_path,
+            )
+
+        assert config is not None and stages is not None
+        assert config.stage_by_id(2).runtime_config.num_replicas == 4
+        assert [stage.session_mode for stage in stages] == ["turn" if deploy_name else "duplex"] * 3
+        assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [64, 64, 64]
+        assert stages[2].yaml_runtime["devices"] == "0,0,0,0"
+        assert stages[0].yaml_engine_args["enable_prefix_caching"] is False
+        assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 7
+        assert stages[1].yaml_engine_args["additional_config"] == {
+            "minicpmo_talker_refill_coalesce": True,
+            "ar_prefill_admission_min_batch": 4,
+            "ar_prefill_admission_max_wait_ms": 100,
+            "ar_prefill_admission_min_running": 1,
+        }
+        assert stages[2].yaml_engine_args["additional_config"] == {
+            "generation_min_batch_size": 4,
+            "generation_max_wait_ms": 25,
+            "generation_max_regular_batch": 16,
+        }
 
     @pytest.mark.parametrize(
         ("filename", "stage0_devices", "stage1_devices", "stage2_devices", "stage1_replicas"),
