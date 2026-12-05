@@ -11,6 +11,7 @@ import time
 import weakref
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pybase64 as base64
 import pytest
@@ -273,6 +274,12 @@ def test_invalid_cli_combinations(tmp_path, option, value):
 def test_evaluation_requires_a_judge_model(tmp_path):
     with pytest.raises(ValueError, match="--duplex-eval-judge-model"):
         preprocess_serve_args(_args(tmp_path, "--duplex-eval-evaluate"))
+
+
+def test_duplex_eval_accepts_model_server_profiling(tmp_path):
+    args = _args(tmp_path, "--profile")
+    preprocess_serve_args(args)
+    assert args.profile is True
 
 
 @pytest.mark.parametrize(
@@ -1065,6 +1072,51 @@ async def test_benchmark_bounds_decoded_media_and_shares_reference(tmp_path, pre
     assert result["completed"] == 5 and result["omni_duplex_eval"]["published"] == 5
     assert len(refs) == 6 and all(ref() is None for ref in refs)
     assert reference_reads == 1 and all(reference is samples[0].ref_audio for reference in references)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_success", [True, False])
+async def test_cancelled_replay_stops_server_profiler(monkeypatch, stop_success):
+    errors = []
+    monkeypatch.setattr(patch.logger, "error", lambda fmt, msg: errors.append(fmt % msg))
+    calls = []
+    replaying = asyncio.Event()
+
+    async def request(url, session, extra_headers):
+        calls.append(url)
+        return SimpleNamespace(success=len(calls) == 1 or stop_success, error="stop failed")
+
+    async def replay():
+        async with patch._profile_replay(True, "http://localhost", None, {}):
+            replaying.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(patch, "async_request_profile", request)
+    task = asyncio.create_task(replay())
+    await replaying.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    if not stop_success:
+        assert errors == ["Failed to stop profiler: stop failed"]
+    assert calls == ["http://localhost/start_profile", "http://localhost/stop_profile"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_endpoint", ["start_profile", "stop_profile"])
+async def test_profile_endpoint_failure_fails_replay(monkeypatch, failed_endpoint):
+    calls = []
+
+    async def request(url, session, extra_headers):
+        endpoint = url.rsplit("/", 1)[1]
+        calls.append(endpoint)
+        return SimpleNamespace(success=endpoint != failed_endpoint, error="Not Found")
+
+    monkeypatch.setattr(patch, "async_request_profile", request)
+    with pytest.raises(RuntimeError, match="Not Found"):
+        async with patch._profile_replay(True, "http://localhost", None, {}):
+            assert failed_endpoint == "stop_profile"
+    assert calls == (["start_profile"] if failed_endpoint == "start_profile" else ["start_profile", "stop_profile"])
 
 
 def test_artifact_io_failure_preserves_service_results(tmp_path, prepared, monkeypatch):

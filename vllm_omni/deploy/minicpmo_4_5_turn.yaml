@@ -1,6 +1,8 @@
 # MiniCPM-o 4.5 using the turn-based engine and ordinary HTTP serving.
 base_config: minicpmo_4_5.yaml
 session_mode: turn
+duplex_session:
+  max_sessions: 16
 
 stages:
   - stage_id: 0
@@ -12,8 +14,21 @@ platforms:
     stages:
       - stage_id: 0
         # Keep the turn engine's upstream kernel and compilation defaults.
+        hf_overrides:
+          vision_cuda_graph: false
         kernel_config: {}
         compilation_config: {}
+        additional_config: {}
+        speculative_config:
+          method: ngram
+          num_speculative_tokens: 7
+          prompt_lookup_min: 1
+          prompt_lookup_max: 4
+      - stage_id: 1
+        hf_overrides: {}
+      - stage_id: 2
+        num_replicas: 2
+        devices: "0,0"
   rocm:
     stages:
       - stage_id: 0

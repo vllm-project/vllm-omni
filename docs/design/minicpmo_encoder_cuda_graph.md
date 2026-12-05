@@ -6,6 +6,24 @@ default, and captures on the second call with the same shape and CUDA stream.
 Startup profiling can consume slots. Graphs are never evicted: once the cache
 is full, other shapes run eagerly for the lifetime of the model.
 
+On CUDA the native duplex profile also enables packed SigLIP and resampler
+graphs via `hf_overrides.vision_cuda_graph`. That path retains up to 16 graph
+managers and does not consult `encoder_cuda_graph_max_graphs` or
+`encoder_cuda_graph_min_free_bytes`. Set `vision_cuda_graph: false` in the
+stage 0 HF overrides to disable packed capture.
+
+The default MiniCPM-o deployment admits eight live sessions. On CUDA it uses
+one Code2Wav replica. Start it with:
+
+```bash
+vllm-omni serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
+  --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml
+```
+
+This profile uses a two-token minimum for n-gram proposals. On a step with a
+native duplex request, the Thinker scheduler drops the proposed drafts before
+booking tokens. Replay RTF alone does not measure the threshold's effect.
+
 The following `--stage-overrides` JSON configures both encoders on stage 0.
 
 ```json

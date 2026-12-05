@@ -2,6 +2,9 @@
 # Ascend: Thinker on NPU 1; one Talker and Code2Wav replica per NPU.
 base_config: minicpmo_4_5.yaml
 
+duplex_session:
+  max_sessions: 16
+
 stages:
   - stage_id: 1
     devices: "1"

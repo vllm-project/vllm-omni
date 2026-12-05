@@ -1430,6 +1430,8 @@ def _apply_platform_overrides(
                         setattr(base, key, _get_recursively_merged_dict(base_val, val))
                         continue
                 setattr(base, key, val)
+            elif key == "hf_overrides" and isinstance(base.engine_extras.get(key), dict) and isinstance(val, dict):
+                base.engine_extras[key] = _get_recursively_merged_dict(base.engine_extras[key], val)
             else:
                 base.engine_extras[key] = val
         # Platform overlays run after construction and can reintroduce nested
