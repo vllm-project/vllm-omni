@@ -2006,6 +2006,12 @@ source_file_dependencies:
     - tests/dfx/conftest.py
     - tests/dfx/perf/tests/test_qwen_image_21_vllm_omni.json
 
+  diffusion_qwen_image_21_turbo_perf:
+    - *qwen_image_21
+    - tests/dfx/perf/scripts/run_benchmark.py
+    - tests/dfx/conftest.py
+    - tests/dfx/perf/tests/test_qwen_image_21_turbo_vllm_omni.json
+
   diffusion_text_to_image_doc:
     - *qwen_image_21
     - examples/offline_inference/text_to_image/
