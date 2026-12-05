@@ -180,10 +180,18 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
         assert "python3 .buildkite/cuda/scripts/check_vllm_runtime.py --benchmark-client" in step["commands"]
         assert step["agents"]["queue"] == "mithril-h100-pool"
         pod = step["plugins"][0]["kubernetes"]["podSpec"]
-        assert pod["nodeSelector"]["node.kubernetes.io/instance-type"] == "gpu-h100-sxm"
+        assert pod["serviceAccountName"] == "h100-job"
+        assert pod["runtimeClassName"] == "nvidia"
+        assert pod["nodeSelector"] == {"vllm.ai/ci-pool": "h100-isolated"}
+        assert pod["imagePullSecrets"] == [{"name": "k8s-ecr-login-renew-docker-secret"}]
+        assert pod["volumes"] == [
+            {"name": "devshm", "emptyDir": {"medium": "Memory"}},
+            {"name": "hf-cache", "emptyDir": {}},
+        ]
         container = pod["containers"][0]
         assert container["image"].endswith("${BUILDKITE_COMMIT}-sglang-omni")
         assert container["resources"]["limits"]["nvidia.com/gpu"] == 2
+        assert container["env"][0]["valueFrom"]["secretKeyRef"]["name"] == "hf-readonly-token"
 
 
 def test_npu_comparison_cases_ride_sglang_omni_yaml() -> None:

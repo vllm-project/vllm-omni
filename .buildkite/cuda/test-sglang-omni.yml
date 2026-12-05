@@ -49,8 +49,22 @@ steps:
     plugins:
       - kubernetes:
           podSpec:
+            runtimeClassName: nvidia
+            hostNetwork: false
+            automountServiceAccountToken: false
+            serviceAccountName: h100-job
+            securityContext:
+              seccompProfile:
+                type: RuntimeDefault
+            imagePullSecrets:
+              - name: k8s-ecr-login-renew-docker-secret
             containers:
               - image: "936637512419.dkr.ecr.us-west-2.amazonaws.com/vllm-ci-pull-through-cache/q9t5s3a7/vllm-ci-test-repo:${BUILDKITE_COMMIT}-sglang-omni"
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: [ALL]
+                    add: [IPC_LOCK, SYS_RESOURCE]
                 resources:
                   limits:
                     nvidia.com/gpu: 2
@@ -60,22 +74,21 @@ steps:
                   - name: hf-cache
                     mountPath: /root/.cache/huggingface
                 env:
-                  - name: HF_HOME
-                    value: /root/.cache/huggingface
                   - name: VLLM_CI_HF_TOKEN
                     valueFrom:
                       secretKeyRef:
-                        name: hf-token-secret
+                        name: hf-readonly-token
                         key: token
+                  - name: HF_HOME
+                    value: /root/.cache/huggingface
             nodeSelector:
-              node.kubernetes.io/instance-type: gpu-h100-sxm
+              vllm.ai/ci-pool: h100-isolated
             volumes:
               - name: devshm
                 emptyDir:
                   medium: Memory
               - name: hf-cache
-                hostPath:
-                  path: /mnt/hf-cache
+                emptyDir: {}
 
   - <<: *audio_benchmark
     label: ":speaker: SGLang-Omni · Qwen3-TTS Base · 2-GPU voice clone (20 prompts, concurrency 1)"

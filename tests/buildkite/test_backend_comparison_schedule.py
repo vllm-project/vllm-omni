@@ -336,7 +336,13 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
         assert job["agents"] == {"queue": "mithril-h100-pool"}
         assert job["concurrency"] == 2
         assert job["concurrency_group"] == "vllm-omni/pr1994/sglang-smoke"
-        container = next(iter(job["plugins"][0].values()))["podSpec"]["containers"][0]
+        pod = next(iter(job["plugins"][0].values()))["podSpec"]
+        assert pod["serviceAccountName"] == "h100-job"
+        assert pod["runtimeClassName"] == "nvidia"
+        assert pod["nodeSelector"] == {"vllm.ai/ci-pool": "h100-isolated"}
+        assert pod["volumes"][1] == {"name": "hf-cache", "emptyDir": {}}
+        container = pod["containers"][0]
+        assert container["env"][0]["valueFrom"]["secretKeyRef"]["name"] == "hf-readonly-token"
         assert container["resources"]["limits"]["nvidia.com/gpu"] == cards
         if key in {
             "perf-sglang-qwen-image-21",
