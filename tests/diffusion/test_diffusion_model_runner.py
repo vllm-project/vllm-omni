@@ -16,6 +16,7 @@ from vllm_omni.diffusion.data import (
     AttentionScheduleConfig,
     AttentionSpec,
     DiffusionOutput,
+    OmniDiffusionConfig,
     VideoOutputTransportConfig,
 )
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
@@ -37,10 +38,42 @@ from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunn
 from vllm_omni.diffusion.worker.input_batch import InputBatch
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch, split_diffusion_output_by_request
 from vllm_omni.diffusion.worker.utils import StepRequestState
+from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.diffusion]
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("stage_id", [1, 2])
+def test_synchronous_diffusion_shm_receiver_is_visible_at_startup(tmp_path, stage_id):
+    from vllm.config import VllmConfig
+
+    scope = str(tmp_path)
+    key = f"{tmp_path.name}-conditioning"
+    sender = SharedMemoryConnector({"stage_id": stage_id - 1, "wakeup_scope": scope})
+    runner = DiffusionModelRunner(
+        Mock(spec=VllmConfig),
+        OmniDiffusionConfig(
+            stage_id=stage_id,
+            omni_kv_config={
+                "stage_id": stage_id,
+                "connector_config": {"type": "SharedMemoryConnector", "wakeup_scope": scope},
+            },
+        ),
+        torch.device("cpu"),
+    )
+    manager = runner.kv_transfer_manager
+    assert manager is not None
+    from_stage, to_stage = str(stage_id - 1), str(stage_id)
+    try:
+        assert sender.put(from_stage, to_stage, key, {"conditioning": 1})[0]
+        assert manager.connector.get(from_stage, to_stage, key)[0] == {"conditioning": 1}
+    finally:
+        manager.close()
+        sender.close()
 
 
 @contextmanager
