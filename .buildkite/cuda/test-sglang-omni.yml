@@ -189,8 +189,11 @@ steps:
               - name: swr-secret
 
   - <<: *npu_case
-    label: ":speaker: SGLang-Omni · Qwen3-Omni Seed-TTS · 2 A3 · C64"
+    label: ":speaker: SGLang-Omni · Qwen3-Omni Seed-TTS · 3 A3 · C64"
     key: perf-sglang-npu-qwen3-omni-seed-tts-c64
+    agents:
+      queue: "ascend-a3"
+      resource_class: "npu-4"
     commands:
       - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
       - |

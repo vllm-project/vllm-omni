@@ -31,15 +31,16 @@
     "value": {
       "platform": "npu",
       "resource": "A3",
-      "num_cards": 2
+      "num_cards": 3
     },
-    "reason": "Issue 192 runs this Seed-TTS C64 workload on 910C with the same two-card stage split. A3 is the in-repo NPU resource name."
+    "reason": "A3 is the in-repo NPU resource name. The stage split follows main platforms.npu, which is not the issue 192 two-card split.",
+    "card_count_reason": "The CUDA source case is 2 cards. main platforms.npu puts Thinker TP2 on devices 0,1 and Talker plus Code2Wav on device 2, so this candidate requests 3 cards."
   },
   "benchmark_overrides": {
     "name": {
       "expected": "async-prefix-seed-tts-c64",
-      "value": "seed-tts-c64-npu-two-card-candidate",
-      "reason": "The NPU candidate disables radix cache and does not use the H100 code2wav replica pair."
+      "value": "seed-tts-c64-npu-a3-main-candidate",
+      "reason": "The NPU candidate follows main platforms.npu: Thinker TP2 on devices 0,1 and one Code2Wav on device 2. Radix cache stays off."
     },
     "omni_isolate_prefix_cache": {
       "expected": true,
@@ -87,19 +88,19 @@
   },
   "result_metadata": {
     "benchmark_suite": "qwen3-omni-datasets",
-    "configuration": "sglang-npu-two-card-no-prefix-candidate",
+    "configuration": "sglang-npu-a3-main-no-prefix-candidate",
     "comparison_status": "candidate",
     "comparison_gaps": [
-      "Issue 192 uses one card for stage 0 and one card for stages 1 and 2. The NPU vLLM overlay that puts Thinker TP2 on devices 0,1 is not this scenario.",
-      "sgl_qwen3_omni_seed_tts_npu_replica2.yaml is a different three-device replica candidate and is not selected.",
-      "SGLang chat does not propagate cache_salt, so radix cache is disabled unlike the vLLM async-prefix baseline.",
-      "One code2wav replica matches the CUDA source. The H100 SGLang candidate's two replicas are not reused.",
+      "This recipe follows main vllm_omni/deploy/qwen3_omni_moe.yaml platforms.npu: Thinker TP2 on devices 0,1 at memory 0.6, Talker on device 2 at 0.6, one Code2Wav on device 2 at 0.3. It is an intentional divergence from the issue 192 two-card split.",
+      "SGLang has no cudagraph_mode, so main's PIECEWISE setting is not copied. Talker prefill is unchunked, so its max_num_batched_tokens 8192 is not set. Thinker chunked_prefill_size is 8192.",
+      "sgl_qwen3_omni_seed_tts_npu_replica2.yaml still uses two Code2Wav processes and is not selected.",
+      "SGLang chat does not propagate cache_salt, so radix cache is disabled. Main platforms.npu also turns Thinker prefix caching off.",
       "Inter-chunk latency is not measured by this benchmark. Device execution is not validated."
     ],
     "thinker_prefix_caching": false,
     "prefix_cache_isolation": false,
     "stage2_replicas": 1,
-    "inference_devices": 2,
+    "inference_devices": 3,
     "speaker_source": "model_default"
   }
 }

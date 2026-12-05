@@ -61,7 +61,7 @@ on `ascend-a3`, `npu-2` or `npu-4`, and invoke
 | Case | Adapter | Class |
 | --- | --- | --- |
 | MiniCPM Seed-TTS C64 | `tests/dfx/perf/adapters/minicpmo_seed_tts_npu.json` | `npu-2` |
-| Qwen3-Omni Seed-TTS C64 | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json` | `npu-2` |
+| Qwen3-Omni Seed-TTS C64 | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json` | `npu-4` (3 devices: Thinker TP2 on 0,1 and Talker plus Code2Wav on 2, matching main `platforms.npu`; there is no 3-card class) |
 | Qwen3-TTS Base C64 | `tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json` | `npu-2` |
 | HunyuanImage AR+DiT | `tests/dfx/perf/adapters/hunyuan_image3_ar_dit_npu.json` | `npu-4` |
 | HunyuanImage DiT SP4 | `tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_npu.json` | `npu-4` |

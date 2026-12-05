@@ -115,6 +115,7 @@ def _qwen_speech_projection(
     if layout == "h100-replica2":
         if target.get("processes") != {"code2wav": {"num_replicas": 2, "replica_devices": [1, 1]}}:
             raise ValueError("SGLang stage2 topology changed; review the adapter")
+        placement = [0, 1, 1]
     elif layout == "npu-two-card":
         # Issue 192 keeps one code2wav on the second card. The replica2 candidate is separate.
         if "processes" in target:
@@ -122,9 +123,34 @@ def _qwen_speech_projection(
         for name in ("thinker", "talker_ar"):
             if target_stages[name].get("engine", {}).get("attention_backend") != "ascend":
                 raise ValueError("NPU Qwen attention backend changed; review the adapter")
+        placement = [0, 1, 1]
+    elif layout == "npu-a3-main":
+        # main platforms.npu: Thinker TP2 on 0,1 and one Talker plus one Code2Wav on 2.
+        if "processes" in target:
+            raise ValueError("A3 Qwen placement changed; review the adapter")
+        thinker = target_stages["thinker"]
+        talker = target_stages["talker_ar"]
+        vocoder = target_stages["code2wav"]
+        if (
+            thinker.get("gpu") != [0, 1]
+            or thinker.get("tp_size") != 2
+            or thinker.get("gpu_memory_fraction") != 0.6
+            or thinker.get("engine", {}).get("chunked_prefill_size") != 8192
+            or talker.get("gpu") != 2
+            or talker.get("gpu_memory_fraction") != 0.6
+            or vocoder.get("gpu") != 2
+            or vocoder.get("gpu_memory_fraction") != 0.3
+            or vocoder.get("tp_size", 1) != 1
+            or any(
+                target_stages[name].get("engine", {}).get("attention_backend") != "ascend"
+                for name in ("thinker", "talker_ar")
+            )
+        ):
+            raise ValueError("A3 Qwen placement changed; review the adapter")
+        placement = [[0, 1], 2, 2]
     else:
         raise ValueError(f"Unsupported Qwen target layout {layout}")
-    if [target_stages[name].get("gpu") for name in ("thinker", "talker_ar", "code2wav")] != [0, 1, 1]:
+    if [target_stages[name].get("gpu") for name in ("thinker", "talker_ar", "code2wav")] != placement:
         raise ValueError("SGLang stage placement changed; review the adapter")
     if any(
         target_stages[name].get("engine", {}).get("disable_radix_cache") is not True
@@ -310,7 +336,12 @@ def _speech_projection(source: dict, spec: dict, target: dict, root: Path) -> tu
         raise ValueError("Unsupported source server fields; review the adapter")
     deploy_chain, evidence = _deploy_chain(deploy_path, root)
     deploy = deploy_chain[0]
-    layout = "npu-two-card" if profile.endswith("-npu") else "h100-replica2"
+    if profile == "qwen3-omni-speech-npu":
+        layout = "npu-a3-main"
+    elif profile.endswith("-npu"):
+        layout = "npu-two-card"
+    else:
+        layout = "h100-replica2"
     if profile.startswith("qwen3-omni-speech"):
         if len(deploy_chain) != 1:
             raise ValueError("Qwen source deploy inheritance needs adapter review")
@@ -399,11 +430,12 @@ def _apply_hardware(hardware: dict, selection: dict, adapter: dict) -> None:
         "num_cards": selection["hardware"]["num_cards"],
     }
     value = override.get("value", {})
+    card_count_changed = value.get("num_cards") != expected["num_cards"]
     if (
         not override.get("reason")
         or override.get("expected") != expected
         or set(value) != {"platform", "resource", "num_cards"}
-        or value["num_cards"] != expected["num_cards"]
+        or (card_count_changed and not override.get("card_count_reason"))
     ):
         raise ValueError("Hardware override no longer matches the reviewed source card count")
     hardware["res"] = {value["platform"]: value["resource"]}

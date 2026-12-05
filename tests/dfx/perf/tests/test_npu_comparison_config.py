@@ -7,6 +7,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tests.dfx.perf.scripts import resolve_comparison_config as resolver
 
@@ -51,7 +52,19 @@ def test_adapter_keeps_source_workload(name):
     elif name == "qwen3-omni":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [1088])
         assert params["omni_isolate_prefix_cache"] is False
-        assert mark["num_cards"] == 2
+        assert mark["num_cards"] == 3
+        deploy = yaml.safe_load(
+            (resolver.ROOT / "tests/dfx/perf/deploy/sgl_qwen3_omni_seed_tts_npu.yaml").read_text(encoding="utf-8")
+        )
+        stages = deploy["stages"]
+        assert (stages["thinker"]["gpu"], stages["thinker"]["tp_size"], stages["thinker"]["gpu_memory_fraction"]) == (
+            [0, 1],
+            2,
+            0.6,
+        )
+        assert (stages["talker_ar"]["gpu"], stages["code2wav"]["gpu"]) == (2, 2)
+        assert (stages["talker_ar"]["gpu_memory_fraction"], stages["code2wav"]["gpu_memory_fraction"]) == (0.6, 0.3)
+        assert "processes" not in deploy
     elif name == "qwen3-tts":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [128])
         assert params["dataset_path"] == "linyueqian/seed-tts-eval-subset"
