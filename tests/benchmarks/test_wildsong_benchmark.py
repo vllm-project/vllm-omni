@@ -16,11 +16,43 @@ import pytest
 from vllm.benchmarks.lib.endpoint_request_func import RequestFuncInput
 from vllm.benchmarks.serve import TaskType
 
+from benchmarks.music import bench_music
 from vllm_omni.benchmarks.data_modules.wildsong_dataset import WildSongBenchDataset, WildSongSampleRequest
 from vllm_omni.benchmarks.data_modules.wildsong_eval import score, summarize
 from vllm_omni.benchmarks.patch import patch
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.benchmark]
+
+
+def test_music_wrapper_forwards_https_base_url_with_path(tmp_path: Path, monkeypatch, mocker) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bench_music",
+            "--model",
+            "test-model",
+            "--output-dir",
+            str(tmp_path / "results"),
+            "--host",
+            "localhost",
+            "--port",
+            "8080",
+            "--",
+            "--base-url",
+            "https://music.example/bench",
+        ],
+    )
+    run = mocker.patch.object(bench_music.subprocess, "run", return_value=SimpleNamespace(returncode=0))
+
+    assert bench_music.main() == 0
+
+    run.assert_called_once()
+    command = run.call_args.args[0]
+    assert command[command.index("--host") + 1] == "localhost"
+    assert command[command.index("--port") + 1] == "8080"
+    assert command[-2:] == ["--base-url", "https://music.example/bench"]
+    assert command[command.index("--endpoint") + 1] == "/v1/audio/speech"
 
 
 def _wav_bytes(*, frames: int = 2400, rate: int = 24_000) -> bytes:

@@ -6,12 +6,24 @@ Start a YuE2 server, then run from the repository root in the project environmen
 
 ```sh
 python -m benchmarks.music.bench_music \
-  --base-url http://localhost:8000 --model m-a-p/YuE2-3B \
+  --host localhost --port 8000 --model m-a-p/YuE2-3B \
   --output-dir runs/yue2 --num-prompts 32 --num-warmups 2 \
   --max-concurrency 2 --extra-params '{"cot":"full","cfg_scale":1}'
 ```
 
-The equivalent direct command is:
+For an HTTPS endpoint or a reverse proxy with a path prefix, pass `--base-url` after `--` to forward the full address to `vllm bench serve`.
+
+```sh
+python -m benchmarks.music.bench_music \
+  --model m-a-p/YuE2-3B \
+  --output-dir runs/yue2-https --num-prompts 32 --num-warmups 2 \
+  --max-concurrency 2 --extra-params '{"cot":"full","cfg_scale":1}' \
+  -- --base-url https://music.example/bench
+```
+
+This sends requests to `https://music.example/bench/v1/audio/speech`. Replace `https://music.example/bench` with your service's base URL.
+
+## Direct CLI usage
 
 ```sh
 vllm bench serve --omni \
