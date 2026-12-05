@@ -33,7 +33,7 @@ also provided.
 
 Seed-TTS optimization settings are included in the default
 [`minicpmo_4_5.yaml`](../../vllm_omni/deploy/minicpmo_4_5.yaml)
-deployment. It places all three stages and three Code2Wav replicas
+deployment. It places all three stages and two Code2Wav replicas
 on logical GPU 0, enables grouped reference setup and Flow FP16, and disables
 Thinker prefix caching for ngram speculation. Measurements used private CUDA
 MPS and one large-memory L20X; performance on other GPU models requires validation.
@@ -51,7 +51,7 @@ reference extraction remains disabled because it regressed the C16 screen.
 
 ## Single-GPU CUDA defaults
 
-The shared CUDA defaults use three Code2Wav processes on logical GPU 0 through CUDA
+The shared CUDA defaults use two Code2Wav processes on logical GPU 0 through CUDA
 MPS, 64 sequences per stage, seven-token Thinker ngram speculation, and the
 Talker's K16 codec loop. They retain 25-frame chunks, three frames of left
 context and five CFM steps. NPU and other platforms retain their own settings.
@@ -424,7 +424,7 @@ route.
 #### Notes
 
 - The CUDA deployment sets explicit Thinker/Talker KV pools of 8/4 GiB and
-  places three Code2Wav replicas on the same device (four in turn/H200 profiles).
+  places two Code2Wav replicas on the same device (four in turn/H200 profiles).
   Weights, CUDA graphs and
   runtime workspaces also consume memory; see the measured capacity limits above.
 - `--trust-remote-code` is required — the HF repo ships a custom

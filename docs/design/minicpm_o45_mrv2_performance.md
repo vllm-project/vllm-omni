@@ -662,10 +662,10 @@ and the CFM setup-cache capacity are unchanged.
 
 `vllm_omni/deploy/minicpmo_4_5.yaml` reproduces the latest
 CUDA development configuration: Thinker ngram speculation, 16-frame Talker
-K-step, three Code2Wav replicas on one GPU, grouped reference setup of four,
+K-step, two Code2Wav replicas on one GPU, grouped reference setup of four,
 HiFT continuation shapes 3/43, speaker/S3 graph replay, and Flow FP16.
 The turn and H200 deployments explicitly select four Code2Wav replicas.
-The shared duplex deployment uses three to reduce replicated weights, graphs and
+The shared duplex deployment uses two to reduce replicated weights, graphs and
 runtime allocations. This capacity split is not a hardware qualification or a
 guarantee of the same throughput on different GPUs. Connector tuning is scoped
 to `platforms.cuda.connectors` in the existing YAML; other platforms retain their
