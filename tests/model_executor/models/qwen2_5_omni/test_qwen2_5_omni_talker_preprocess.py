@@ -319,6 +319,24 @@ def test_repeated_replay_span_is_identical():
     assert torch.equal(first, second)
 
 
+def test_empty_thinker_output_fails_only_the_request():
+    model = _make_prefill_model()
+    payload = _thinker_payload(num_output_rows=0)
+
+    out_ids, out_embeds, update = model.talker_preprocess(
+        torch.zeros(TALKER_PROMPT_LEN, dtype=torch.long),
+        None,
+        **payload,
+        _omni_is_prefill=True,
+        _omni_prompt_len=TALKER_PROMPT_LEN,
+        _omni_num_computed_tokens=0,
+    )
+
+    assert out_ids.numel() == 0
+    assert out_embeds.numel() == 0
+    assert "request_error" in update
+
+
 def test_missing_runner_metadata_is_rejected():
     # Every in-tree runner supplies the span positions (#3662); without them
     # the span cannot be assembled correctly, so preprocessing fails loudly.

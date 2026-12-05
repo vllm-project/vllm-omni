@@ -780,6 +780,19 @@ class Qwen2_5OmniForConditionalGeneration(
         # Ensure we have base embeddings when only ids are provided
         if input_embeds is None and input_ids is not None:
             input_embeds = self.talker.embed_input_ids(input_ids)
+        output_token_ids = payload.get("ids", {}).get("output")
+        if not isinstance(output_token_ids, (list, torch.Tensor)) or len(output_token_ids) == 0:
+            return (
+                input_ids[:0] if input_ids is not None else torch.empty(0, dtype=torch.long),
+                input_embeds[:0] if input_embeds is not None else torch.empty(0, self.talker.config.hidden_size),
+                {
+                    "request_error": (
+                        "Thinker produced no output token with a captured "
+                        "hidden state, so the Talker has nothing to prefill "
+                        "from (e.g. a speech request with max_tokens=1)."
+                    )
+                },
+            )
         req_input_ids, req_embeds, update_dict = self.thinker_to_talker_process(input_ids, input_embeds, payload)
         if req_embeds.shape[0] != prompt_len:
             raise ValueError(
