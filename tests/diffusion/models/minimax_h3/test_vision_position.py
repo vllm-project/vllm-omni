@@ -5,6 +5,7 @@
 import ast
 import importlib.util
 import sys
+from bisect import bisect_left
 from pathlib import Path
 
 import pytest
@@ -188,7 +189,7 @@ def test_vision_sp_position_dispatches_only_local_tokens(mocker, size, last_rank
         spatial_merge_size=2,
         config=mocker.Mock(num_heads=16),
         patch_embed=lambda pixels: pixels,
-        rot_pos_emb=lambda grid: torch.zeros(24, 2),
+        rot_pos_emb=mocker.Mock(side_effect=lambda grid, token_indices: torch.zeros(len(token_indices), 2)),
         blocks=[],
         deepstack_visual_indexes=[],
         merger=lambda hidden, sequence_parallel=None: hidden,
@@ -213,6 +214,36 @@ def test_vision_sp_position_dispatches_only_local_tokens(mocker, size, last_rank
     namespace["dist"].get_world_size.assert_called_once_with(group)
     ids = namespace["build_vision_plan"]((12, 12), size).rank_token_indices[rank]
     assert patch_shapes == [(len(ids), 4)]
+    model.rot_pos_emb.assert_called_once_with(grid, token_indices=ids)
     assert_bytes(result, reference_interpolate(model, grid)[list(ids)])
     assert deep == []
     assert calls == [{"token_indices": ids}]
+
+
+@pytest.mark.parametrize("size", [2, 4, 8])
+def test_local_rotary_frequencies_match_full_table(size):
+    path = Path(__file__).resolve().parents[4] / "vllm_omni/diffusion/models/minimax_h3/encoder.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    vision = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MiniMaxH3Qwen3VLVisionModel"
+    )
+    rotary = next(node for node in vision.body if isinstance(node, ast.FunctionDef) and node.name == "rot_pos_emb")
+    namespace = {"torch": torch, "bisect_left": bisect_left}
+    exec(compile(extracted_module(rotary), str(path), "exec"), namespace)
+
+    class Model:
+        spatial_merge_size = 2
+        rot_pos_emb = namespace["rot_pos_emb"]
+
+        @staticmethod
+        def rotary_pos_emb(size):
+            return torch.arange(size * 3, dtype=torch.float32).view(size, 3)
+
+    grid = torch.tensor([[1, 2, 2], [2, 2, 6]])
+    model = Model()
+    full = model.rot_pos_emb(grid)
+    plan = load_module().build_vision_plan((4, 12, 12), size)
+    for ids in plan.rank_token_indices:
+        local = model.rot_pos_emb(grid, token_indices=ids)
+        expected = full[list(ids)].contiguous()
+        assert_bytes(local.contiguous(), expected)

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import itertools
 import re
+from bisect import bisect_left
 from collections.abc import Iterable
 from contextlib import nullcontext
 from pathlib import Path
@@ -684,12 +685,31 @@ class MiniMaxH3Qwen3VLVisionModel(nn.Module):
         # keeps the replicated vision path.
         self.sequence_parallel_group: dist.ProcessGroup | None = None
 
-    def rot_pos_emb(self, grid_thw: torch.Tensor) -> torch.Tensor:
+    def rot_pos_emb(self, grid_thw: torch.Tensor, *, token_indices: tuple[int, ...] | None = None) -> torch.Tensor:
+        """Build rotary frequencies for all tokens or one ordered SP shard."""
         merge_size = self.spatial_merge_size
         grid_thw_list = grid_thw.tolist()
         max_hw = max(max(h, w) for _, h, w in grid_thw_list)
         freq_table = self.rotary_pos_emb(max_hw).to(device=grid_thw.device)
         device = freq_table.device
+        if token_indices is not None:
+            coordinates = []
+            offset = cursor = 0
+            for frames, height, width in grid_thw_list:
+                area = height * width
+                end = offset + frames * area
+                stop = bisect_left(token_indices, end, lo=cursor)
+                for token in token_indices[cursor:stop]:
+                    block, inner = divmod((token - offset) % area, merge_size**2)
+                    block_y, block_x = divmod(block, width // merge_size)
+                    inner_y, inner_x = divmod(inner, merge_size)
+                    coordinates.append((block_y * merge_size + inner_y, block_x * merge_size + inner_x))
+                offset, cursor = end, stop
+            if cursor != len(token_indices):
+                raise ValueError("vision rotary position token lies outside the grid")
+            positions = torch.tensor(coordinates, dtype=torch.long, device=device).view(-1, 2)
+            return freq_table[positions].flatten(1)
+
         total_tokens = sum(t * h * w for t, h, w in grid_thw_list)
         pos_ids = torch.empty((total_tokens, 2), dtype=torch.long, device=device)
         offset = 0

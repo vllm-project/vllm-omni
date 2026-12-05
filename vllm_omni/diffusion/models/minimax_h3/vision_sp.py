@@ -21,6 +21,7 @@ from .vision_parallel import VisionAllToAll, build_vision_plan, gather_vision_ou
 if TYPE_CHECKING:
     from .encoder import MiniMaxH3Qwen3VLVisionAttention, MiniMaxH3Qwen3VLVisionModel
 
+
 def segment_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     """Attend over a segment with the heads assigned to this rank."""
     return F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False)
@@ -45,9 +46,9 @@ def forward_vision_sp(
     hidden = model.patch_embed(pixels.index_select(0, select))
     position = model.fast_pos_embed_interpolate(grid, token_indices=ids)
     hidden = hidden + position
-    rope = model.rot_pos_emb(grid).reshape(sum(lengths), -1)
+    rope = model.rot_pos_emb(grid, token_indices=ids)
     emb = torch.cat((rope, rope), dim=-1)
-    cos, sin = emb.cos().index_select(0, select), emb.sin().index_select(0, select)
+    cos, sin = emb.cos(), emb.sin()
     deepstack = []
     # Invoke each original block so DLO pre/post hooks still stage its weights.
     for number, block in enumerate(model.blocks):
