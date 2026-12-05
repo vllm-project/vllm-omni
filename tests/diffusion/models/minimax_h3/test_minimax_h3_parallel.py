@@ -333,7 +333,8 @@ def test_denoise_branch_keeps_rope_construction_on_the_reference_path_off_npu(
     assert model.forward_calls == 2
 
 
-def test_strict_sp_local_span_uses_rank_owned_rows(monkeypatch):
+@pytest.mark.parametrize(("ulysses", "ring"), [(8, 1), (1, 8), (4, 2)])
+def test_strict_sp_local_span_uses_rank_owned_rows(monkeypatch, ulysses, ring):
     from vllm_omni.diffusion import forward_context
     from vllm_omni.diffusion.distributed import parallel_state
     from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as h3
@@ -342,8 +343,8 @@ def test_strict_sp_local_span_uses_rank_owned_rows(monkeypatch):
     monkeypatch.setattr(forward_context, "get_ulysses_mode", lambda **kwargs: "strict")
     monkeypatch.setattr(parallel_state, "get_sequence_parallel_world_size", lambda: 8)
     monkeypatch.setattr(parallel_state, "get_sequence_parallel_rank", lambda: 3)
-    monkeypatch.setattr(parallel_state, "get_ulysses_parallel_world_size", lambda: 8)
-    monkeypatch.setattr(parallel_state, "get_ring_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(parallel_state, "get_ulysses_parallel_world_size", lambda: ulysses)
+    monkeypatch.setattr(parallel_state, "get_ring_parallel_world_size", lambda: ring)
     monkeypatch.setattr(parallel_state, "get_allgather_parallel_world_size", lambda: 1)
 
     assert h3._sequence_parallel_local_span(16, hooks_applied=True) == (6, 2)
@@ -355,7 +356,7 @@ def test_strict_sp_local_span_uses_rank_owned_rows(monkeypatch):
         (False, "strict", 16, 8, 1, 1),
         (True, "advanced_uaa", 16, 8, 1, 1),
         (True, "strict", 17, 8, 1, 1),
-        (True, "strict", 16, 4, 2, 1),
+        (True, "strict", 16, 2, 2, 1),
         (True, "strict", 16, 1, 1, 8),
     ],
 )
