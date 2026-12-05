@@ -96,6 +96,32 @@ unit's text and hidden states.
 Replayed prefill cannot reopen an ended reply. This does not change the separate
 conversation-item text-turn capability or replace assistant playback controls.
 
+## MiniCPM-o 4.5 on one Ascend card
+
+The standard `minicpmo_4_5.yaml` applies this profile to native duplex on one
+Ascend card. It places all three stages on the device and admits eight
+sessions. Turn, multi-card, and other model profiles inherit
+`minicpmo_4_5_base.yaml`. A custom overlay inherits its selected base profile.
+
+| Stage | Enabled paths |
+| --- | --- |
+| Thinker media | Early CPU frame preparation, direct JPEG decode to pinned RGB, exact fused BF16 resize and patch packing, and a separate vision stream. Eligible visual grids share cached encoder inputs and pre-captured vision graphs. |
+| Thinker audio | Ingress filter-bank prefetch, batching, an exact all-zero PCM shortcut, and paged Whisper history with graphs for supported shapes. |
+| Thinker inference | FULL graphs with explicit buckets, W8A8 gate/up projections on eligible prefills, packed prompt handoff, and a nonblocking sampling snapshot. Native top-k/top-p graph replay preserves the request's sampled uniform. The ngram proposer is disabled on this profile. |
+| Talker | Hybrid-context native fused decode for qualified 128/256-token buckets and cached prefill on qualified short cache hits. |
+
+The Ascend image builds the JPEG decoder from source. Source deployments can
+build the same shared library against libjpeg-turbo and set
+`duplex_vision_direct_jpeg_library` in the Thinker HF overrides if it is stored
+outside the system library path. JPEG inputs outside the supported geometry or
+encoding use the existing image decoder. The fused resize verifies the BF16
+input against the CPU reference before committing the optimized path.
+
+Talker prefill checks hidden states and written KV against the existing forward
+at two context lengths. Qualification returns the existing output and restores
+its KV. Shape mismatches keep the existing path. Graph capture increases
+initialization time and Talker qualification can add first-use latency.
+
 ## Playback completion ownership
 
 Cancellation of a retained model stream identifies the response owning its

@@ -262,3 +262,126 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
         assert reference.call_count == 16
     else:
         assert not runner._talker_compact_ready and runner._talker_compact_rejected
+
+
+def test_native_thinker_sampling_graph_respects_enforce_eager():
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
+        MiniCPMO45OmniForConditionalGeneration,
+    )
+
+    model = Mock(
+        config=Mock(duplex_thinker_sampling_graph=True),
+        model_stage="llm",
+        vllm_config=Mock(model_config=Mock(enforce_eager=True, session_mode="duplex")),
+    )
+    MiniCPMO45OmniForConditionalGeneration._capture_duplex_thinker_sampling_graph(model)
+    model._module_device.assert_not_called()
+
+
+def test_cached_duplex_talker_prefill_respects_enforce_eager():
+    from vllm_omni.platforms.npu.worker.npu_omni_v2_model_runner import NPUOmniARModelRunner
+
+    runner = Mock(
+        model_config=Mock(enforce_eager=True, session_mode="duplex"),
+        vllm_config=Mock(additional_config={"minicpmo_talker_cached_prefill": True}),
+    )
+    runner._kstep_active.return_value = True
+    assert not NPUOmniARModelRunner._cached_talker_prefill_enabled(runner)
+    runner._kstep_active.assert_not_called()
+
+
+@pytest.mark.parametrize("blocked", ["triton", "graph", "pool"])
+def test_native_thinker_sampling_graph_skips_unsupported_runtime(monkeypatch, blocked):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import duplex_thinker_sampling_tiles as module
+    from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
+
+    monkeypatch.setattr(module, "HAS_TRITON", blocked != "triton")
+    monkeypatch.setattr(NPUExactGraphRunner, "is_supported", staticmethod(lambda: blocked != "graph"))
+    if blocked == "pool":
+        monkeypatch.delattr(torch.npu, "graph_pool_handle", raising=False)
+    prepare, choose = Mock(), Mock()
+    graph = module.DuplexSamplingGraph(prepare, choose, torch.device("npu"), 2051)
+    assert graph.runner.stats["captures"] == 0
+    prepare.assert_not_called()
+    choose.assert_not_called()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_native_thinker_sampling_graph_preserves_cutoff_draws(dtype):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_thinker_sampling_tiles import (
+        DuplexSamplingGraph,
+    )
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
+        MiniCPMO45OmniForConditionalGeneration as Model,
+    )
+
+    device = torch.device("npu")
+    vocab = 2051
+    logits = torch.full((2, vocab), -2.0, dtype=dtype, device=device)
+    logits[:, 512] = 0
+    logits[:, ::3] = -1
+    draws = torch.tensor([0.00001, 0.75], device=device)
+    candidates = Model._duplex_top_k_top_p_candidates(logits, top_k=20, top_p=0.8)
+    expected = Model._duplex_draw_candidates(logits, candidates, draws)
+    graph = DuplexSamplingGraph(Model._duplex_top_k_top_p_candidates, Model._duplex_draw_candidates, device, vocab)
+    actual = graph.maybe_sample(logits, draws, 20, 0.8)
+    assert actual is not None
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert graph.maybe_sample(logits, draws, 20, 0.9) is None
+
+
+@pytest.mark.parametrize("scenario", ["match", "kv_mismatch", "update_failure"])
+def test_cached_duplex_talker_qualification(monkeypatch, scenario):
+    from vllm_omni.platforms.npu.worker import talker_cached_prefill as module
+
+    tensor = torch.ones(2, 4)
+    cache = torch.zeros_like(tensor)
+    metadata = {"layer": Mock(slot_mapping=torch.arange(2))}
+    prefill = module._Prefill(tensor, torch.arange(2), metadata, 128)
+    graph = Mock(hidden=tensor, bind=Mock())
+
+    def graph_forward(_):
+        cache.fill_(1 if scenario == "match" else 2)
+        if scenario == "update_failure":
+            raise RuntimeError("failed after replay submission")
+
+    def stock_forward():
+        cache.fill_(1)
+        return tensor
+
+    graph.replay_cached.side_effect = graph_forward
+    monkeypatch.setattr(module, "_prefill", lambda *args: prefill)
+    monkeypatch.setattr(module, "_cache_rows", lambda *args: [("layer", cache)])
+    monkeypatch.setattr(module, "PrefillGraph", lambda *args, **kwargs: graph)
+    monkeypatch.setattr(torch.npu, "mem_get_info", lambda: (module.PREFILL_CAPTURE_FREE_BYTES, 0))
+    runner = Mock()
+    batch = Mock(num_tokens=2)
+    cached_prefill = module.CachedTalkerPrefill()
+    if scenario == "update_failure":
+        with pytest.raises(RuntimeError, match="failed after replay submission"):
+            cached_prefill.run(runner, {}, batch, stock_forward)
+        torch.testing.assert_close(cache, 2 * tensor)
+        return
+
+    assert cached_prefill.run(runner, {}, batch, stock_forward) is tensor
+    torch.testing.assert_close(cache, tensor)
+    prefill.context = 160
+    assert cached_prefill.run(runner, {}, batch, stock_forward) is tensor
+    torch.testing.assert_close(cache, tensor)
+    if scenario == "match":
+        result = cached_prefill.run(runner, {}, batch, lambda: pytest.fail("qualified shape used stock forward"))
+        assert result is not tensor
+        torch.testing.assert_close(result, tensor)
+    else:
+        assert cached_prefill.run(runner, {}, batch, stock_forward) is tensor
+        assert graph.replay_cached.call_count == 1
+
+
+def test_cached_duplex_prefill_rejects_changed_mask_before_binding():
+    graph = prefill_graph.PrefillGraph.__new__(prefill_graph.PrefillGraph)
+    graph.cached_capacity = 512
+    graph.metadata = {"layer": Mock(attn_mask=torch.zeros(4))}
+    live_metadata = {"layer": Mock(attn_mask=torch.ones(4))}
+
+    with pytest.raises(ValueError, match="attention mask changed"):
+        graph.bind(None, None, None, live_metadata)

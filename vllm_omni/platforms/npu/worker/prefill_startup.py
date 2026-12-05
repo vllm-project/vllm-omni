@@ -114,7 +114,7 @@ async def _precapture_talker_prefill(engine, marker):
                     output_modalities=["audio"],
                     entry_stage_id=1,
                 )
-                await asyncio.wait_for(_drain_prefill(stream), timeout=30)
+                await asyncio.wait_for(_drain_prefill(stream), timeout=180)
     finally:
         marker.unlink()
     logger.info("[talker-prefill-startup] finished synthetic handoffs")

@@ -1553,6 +1553,8 @@ class SiglipVisionTransformer(SiglipPreTrainedModel):
         self.post_layernorm = nn.LayerNorm(embed_dim, eps=config.layer_norm_eps)
         self._use_flash_attention_2 = config._attn_implementation == "flash_attention_2"
         self._encoder_graph = None
+        self._grouped_vision_enabled = False
+        self._grouped_vision_weights = None
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -1563,6 +1565,12 @@ class SiglipVisionTransformer(SiglipPreTrainedModel):
     def _encode_last_hidden_state(
         self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None
     ) -> torch.Tensor:
+        if self._grouped_vision_weights is not None:
+            from .vision_grouped_singleton import eligible, encode
+
+            if eligible(self, hidden_states, attention_mask):
+                logger.info_once("[duplex-vision-grouped] active for one 1032-token frame")
+                return encode(self, hidden_states, self._grouped_vision_weights)
         output = self.encoder(
             inputs_embeds=hidden_states,
             attention_mask=attention_mask,
@@ -1615,6 +1623,7 @@ class SiglipVisionTransformer(SiglipPreTrainedModel):
         if not torch.any(~patch_attention_mask):
             attention_mask = None
         else:
+            patch_attention_mask = patch_attention_mask.to(device=hidden_states.device, non_blocking=True)
             attention_mask = (
                 _prepare_4d_attention_mask(patch_attention_mask, hidden_states.dtype)
                 if not self._use_flash_attention_2
@@ -3394,6 +3403,12 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
                 config.vision_config._attn_implementation = "sdpa"
 
             self.vpm = SiglipVisionTransformer(config.vision_config)
+            self._duplex_fixed_grid_enabled = (vllm_config.additional_config or {}).get(
+                "minicpmo_vision_fixed_grid", False
+            ) is True
+            self.vpm._grouped_vision_enabled = (vllm_config.additional_config or {}).get(
+                "minicpmo_vision_grouped_singleton", False
+            ) is True
             self.vpm._encoder_graph = make_encoder_graph(self.vpm._encode_last_hidden_state, vllm_config)
             # Drop last layer if configured
             if config.drop_vision_last_layer:
@@ -3631,6 +3646,9 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         tgt_sizes = data["tgt_sizes"]
 
         vpm = self.vpm
+        fixed_grid = getattr(self, "_duplex_fixed_grid_encoder", None)
+        if fixed_grid is not None and not self.vision_packed_encode and fixed_grid.matches(pixel_values, tgt_sizes):
+            return fixed_grid(pixel_values[0])
         if self.vision_packed_encode:
             layouts = _packed_vision_layouts(pixel_values, tgt_sizes, vpm.embeddings.patch_size)
             if layouts is not None:
@@ -3659,7 +3677,8 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         max_patches = num_patches.max().item()
         assert isinstance(max_patches, int)
 
-        patch_attn_mask = torch.zeros((B, max_patches), dtype=torch.bool, device=device)
+        mask_device = tgt_sizes.device if device.type == "npu" and tgt_sizes.device.type == "cpu" else device
+        patch_attn_mask = torch.zeros((B, max_patches), dtype=torch.bool, device=mask_device)
         for i, num_patches_item in enumerate(num_patches):
             patch_attn_mask[i, :num_patches_item] = True
 
@@ -3689,7 +3708,8 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
                 outputs.append(self.resampler(embeddings[:, :patches], tgt_sizes[start:end]))
             return torch.cat(outputs, dim=0)
         if B <= vision_batch_size:
-            return self.resampler(encode_vision(0, B), tgt_sizes)
+            vision_embedding = encode_vision(0, B)
+            return self.resampler(vision_embedding, tgt_sizes)
 
         vision_embeddings = [
             encode_vision(start, min(start + vision_batch_size, B)) for start in range(0, B, vision_batch_size)
@@ -3973,12 +3993,40 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             return False
         return requested is not None or self.apm.conv1.weight.device.type in ("cuda", "cpu")
 
-    def build_streaming_audio_graph_encoder(self, *, unit_frames: int) -> bool:
-        """Capture CUDA graphs of the streaming encoder's steady unit. Failures stay eager."""
+    def build_streaming_audio_graph_encoder(self, *, unit_frames: int, first_unit_frames: int | None = None) -> bool:
+        """Capture graphs of the streaming encoder's steady unit after weights load."""
         self._duplex_audio_cuda_graph_encoder = None
+        self._duplex_audio_npu_graph_encoder = None
         config = self.config
-        enabled = bool(getattr(config, "duplex_audio_encoder_cuda_graph", True)) and not self._enforce_eager
-        if not self.supports_streaming_audio_batch() or not enabled:
+        if not self.supports_streaming_audio_batch() or self._enforce_eager:
+            return False
+        if self.apm.conv1.weight.device.type == "npu":
+            shapes = getattr(config, "duplex_whisper_npu_paged_graph_shapes", ())
+            if shapes and self.apm.conv1.weight.dtype == torch.bfloat16:
+                from .minicpmo_whisper_paged import PagedWhisperHistory
+                from .minicpmo_whisper_paged_graph import WhisperPagedTransformerGraph
+
+                slots = int(getattr(config, "duplex_whisper_npu_paged_slots", 0))
+                if slots <= 0:
+                    raise ValueError("Paged Whisper graph capture requires a positive pool size")
+                pool = PagedWhisperHistory(self.apm, slots)
+                self._duplex_whisper_paged_history = pool
+                paged_graph = WhisperPagedTransformerGraph(self.apm, pool)
+                if not paged_graph.precapture(shapes):
+                    return False
+                self._duplex_whisper_paged_graph = paged_graph
+                logger.info(
+                    "[duplex-whisper-paged] pre-captured %d transformer graphs before KV memory sizing",
+                    paged_graph.runner.stats["captures"],
+                )
+                return True
+            if getattr(config, "duplex_audio_encoder_npu_graph", False) is not True:
+                return False
+            if first_unit_frames is None:
+                return False
+            return self._build_streaming_audio_npu_graph_encoder(first_unit_frames, unit_frames)
+        enabled = bool(getattr(config, "duplex_audio_encoder_cuda_graph", True))
+        if not enabled:
             return False
         if self.apm.conv1.weight.device.type != "cuda":
             logger.info("MiniCPM-o streaming audio encoder CUDA graph needs a CUDA device; staying eager")
@@ -4016,6 +4064,35 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         )
         return True
 
+    def _build_streaming_audio_npu_graph_encoder(self, first_unit_frames: int, unit_frames: int) -> bool:
+        if not all(hasattr(torch.npu, name) for name in ("NPUGraph", "graph", "graph_pool_handle")):
+            logger.info("MiniCPM-o streaming audio encoder remains eager because NPUGraph is unavailable")
+            return False
+        history_lengths = streaming_audio.exact_streaming_cache_lengths(
+            first_unit_frames, unit_frames, self.apm.embed_positions.weight.shape[0]
+        )
+        if not history_lengths:
+            return False
+        wrapper = streaming_audio.NPUStreamingAudioGraphEncoder(
+            self.apm,
+            self.audio_projection_layer,
+            self.audio_avg_pooler,
+            unit_frames=int(unit_frames),
+            pool_step=int(self.config.audio_pool_step),
+            batch_sizes=(1,),
+            cache_buckets=history_lengths,
+            page_positions=self._duplex_audio_kv_page_positions(),
+            exact_history=True,
+        )
+        wrapper.capture()
+        self._duplex_audio_npu_graph_encoder = wrapper
+        logger.info(
+            "Captured MiniCPM-o streaming audio encoder NPU graphs: unit_frames=%d cache_buckets=%s",
+            unit_frames,
+            wrapper.cache_buckets,
+        )
+        return True
+
     def get_audio_embedding_streaming_batch(
         self,
         chunks: Sequence[Any],
@@ -4024,6 +4101,38 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         graph = getattr(self, "_duplex_audio_cuda_graph_encoder", None)
         if graph is not None:
             return graph.encode(chunks)
+        npu_graph = getattr(self, "_duplex_audio_npu_graph_encoder", None)
+        if npu_graph is not None and len(chunks) == 1:
+            return npu_graph.encode(chunks)
+        cfg = self.config
+        slots = int(getattr(cfg, "duplex_whisper_npu_paged_slots", 0))
+        weight = self.apm.conv1.weight
+        if slots > 0 and weight.device.type == "npu" and weight.dtype == torch.bfloat16:
+            from .minicpmo_whisper_paged import PagedWhisperHistory, PagedWhisperPoolFullError, to_dense_chunks
+
+            pool = getattr(self, "_duplex_whisper_paged_history", None)
+            if pool is None:
+                pool = PagedWhisperHistory(self.apm, slots)
+                self._duplex_whisper_paged_history = pool
+                logger.info(
+                    "[duplex-whisper-paged] enabled %d slots (%d MiB)",
+                    slots,
+                    pool.storage.numel() * pool.storage.element_size() // (1 << 20),
+                )
+            if pool.accepts(chunks):
+                try:
+                    return streaming_audio.encode_streaming_audio_batch(
+                        self.apm,
+                        self.audio_projection_layer,
+                        self.audio_avg_pooler,
+                        chunks,
+                        pool_step=int(cfg.audio_pool_step),
+                        paged_history=pool,
+                        paged_transformer_graph=getattr(self, "_duplex_whisper_paged_graph", None),
+                    )
+                except PagedWhisperPoolFullError:
+                    logger.warning_once("[duplex-whisper-paged] capacity reached, returning to dense histories")
+            chunks = to_dense_chunks(chunks)
         return streaming_audio.encode_streaming_audio_batch(
             self.apm,
             self.audio_projection_layer,
@@ -4031,6 +4140,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             chunks,
             pool_step=int(self.config.audio_pool_step),
             page_positions=self._duplex_audio_kv_page_positions(),
+            npu_fused_attention=getattr(self.config, "duplex_audio_encoder_npu_fused_attention", False) is True,
         )
 
     def _duplex_audio_kv_page_positions(self) -> int:
@@ -4155,6 +4265,20 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             for k, _ in vision_weights:
                 suffix = k.replace("vpm.", "")
                 loaded_weights.add("vpm." + suffix)
+            if self.vpm._grouped_vision_enabled and not missing:
+                from .vision_grouped_singleton import prepare
+
+                self.vpm._grouped_vision_weights = prepare(self.vpm)
+                if self.vpm._grouped_vision_weights is None:
+                    logger.warning("[duplex-vision-grouped] checkpoint or device did not qualify")
+                else:
+                    packed = self.vpm._grouped_vision_weights
+                    extra = sum(
+                        tensor.untyped_storage().nbytes()
+                        for layer in packed
+                        for tensor in (*layer.qkv_bias, layer.fc1_weight, layer.fc2_weight)
+                    )
+                    logger.info("[duplex-vision-grouped] prepared %d layers, %d extra weight bytes", len(packed), extra)
 
         # --- Resampler ---
         if self.resampler is not None and resampler_weights:
@@ -4165,6 +4289,14 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             if unexpected:
                 logger.warning("Resampler unexpected: %s", unexpected)
             loaded_weights.update("resampler." + k for k, _ in clean)
+            if getattr(self, "_duplex_fixed_grid_enabled", False) and not missing:
+                from .vision_fixed_singleton_grid import prepare_fixed_grid
+
+                self._duplex_fixed_grid_encoder = prepare_fixed_grid(self.vpm, self.resampler)
+                if self._duplex_fixed_grid_encoder is None:
+                    logger.warning("[duplex-vision-fixed-grid] checkpoint or device did not qualify")
+                else:
+                    logger.info("[duplex-vision-fixed-grid] cached fixed singleton inputs")
 
         # --- 语言模型 (strip "llm." → "model.*" / "lm_head.*") ---
         if language_model_weights:

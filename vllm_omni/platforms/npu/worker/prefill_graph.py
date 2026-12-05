@@ -4,6 +4,7 @@
 
 from copy import copy
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 from torch.utils._pytree import tree_leaves, tree_map
@@ -34,7 +35,19 @@ class PrefillGraph:
         layers,
         *,
         thinker=False,
+        cached_capacity=None,
     ):
+        self.cached_capacity = cached_capacity
+        if cached_capacity is not None:
+            from vllm_ascend.attention.attention_v1 import FIAParamProvider
+            from vllm_ascend.compilation.updatable_graph import UpdatableGraph
+
+            first = next(iter(metadata.values()))
+            block = runner.vllm_config.cache_config.block_size
+            self.cached_block_size = block
+            self.cached_blocks = first.block_tables.new_empty((1, cached_capacity // block))
+            self.cached_lse = embeds.new_empty(1)
+            self.cached_update_stream = torch.npu.Stream()
         self.embeds = torch.empty_like(embeds)
         self.positions = torch.empty_like(positions)
         self.input_ids = torch.empty_like(input_ids) if input_ids is not None else None
@@ -62,7 +75,14 @@ class PrefillGraph:
             self.layer_slot_group[name] = group_name
             static = copy(layer_metadata)
             static.slot_mapping = self.slot_groups[group_name]
-            if not thinker:
+            if cached_capacity is not None:
+                static.block_tables = self.cached_blocks
+                static.talker_cached_sparse_frame = (
+                    FIAParamProvider(name, sliding_window=None),
+                    cached_capacity,
+                    self.cached_lse,
+                )
+            elif not thinker:
                 static.talker_prefill_exact = True
                 static.static_shape_prefill_bucket = embeds.shape[0]
             self.metadata[name] = static
@@ -112,7 +132,7 @@ class PrefillGraph:
                 forward()
         finally:
             current.wait_stream(warmup)
-        self.graph = torch.npu.NPUGraph()
+        self.graph = UpdatableGraph() if cached_capacity is not None else torch.npu.NPUGraph()
         if not hasattr(runner, "_prefill_capture_pool"):
             runner._prefill_capture_pool = torch.npu.graph_pool_handle()
         # Graphs replay serially on this worker. The caller snapshots live outputs.
@@ -121,7 +141,30 @@ class PrefillGraph:
         self.replays = 0
         logger.info("[%s-prefill-graph] captured tokens=%d", "thinker" if thinker else "talker", size)
 
+    def replay_cached(self, metadata):
+        from vllm_ascend.compilation.updatable_graph import ContextSource
+
+        if len(self.graph.tasks) != len(self.metadata):
+            raise ValueError("Cached Talker graph did not capture one FIA task per layer")
+        first = next(iter(metadata.values()))
+        live = SimpleNamespace(
+            actual_seq_lengths_q=first.actual_seq_lengths_q,
+            seq_lens_list=first.seq_lens_list,
+            block_tables=self.cached_blocks,
+        )
+        tasks = self.graph.resolve_tasks(ContextSource(dict.fromkeys(metadata, live)))
+        self.cached_update_stream.wait_stream(torch.npu.current_stream())
+        self.graph.replay()
+        self.graph.update(self.cached_update_stream, tasks)
+
     def bind(self, embeds, positions, input_ids, metadata):
+        if self.cached_capacity is not None:
+            if any(layer.attn_mask is not metadata[name].attn_mask for name, layer in self.metadata.items()):
+                raise ValueError("Cached Talker prefill attention mask changed after capture")
+            first = next(iter(metadata.values()))
+            pages = (first.seq_lens_list[0] + self.cached_block_size - 1) // self.cached_block_size
+            self.cached_blocks.copy_(first.block_tables[:, :1].expand_as(self.cached_blocks))
+            self.cached_blocks[:, :pages].copy_(first.block_tables[:, :pages])
         if self.input_ids is not None:
             self.input_ids.copy_(input_ids)
         self.embeds.copy_(embeds)

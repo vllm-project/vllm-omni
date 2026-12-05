@@ -36,7 +36,7 @@ vllm serve ./Realtime-Venus/Realtime-Venus-Omni \
 The default profile serves continuous audio/video sessions over WebSocket.
 Omitting `--deploy-config` selects this same full-duplex profile automatically.
 
-The profile inherits the [MiniCPM-o deployment](../../vllm_omni/deploy/minicpmo_4_5.yaml)
+The profile inherits the [MiniCPM-o deployment](../../vllm_omni/deploy/minicpmo_4_5_base.yaml)
 settings, changing only the pipeline identity. This includes five Flow steps
 and, on CUDA, FP16 Flow, the default TF32 policy and two Code2Wav replicas on
 logical GPU 0. CUDA graphs and Talker multi-frame decode are shared as well.
