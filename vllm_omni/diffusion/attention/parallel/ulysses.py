@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import torch.distributed as dist
@@ -19,6 +19,7 @@ from vllm_omni.diffusion.distributed.packed_qkv import (
     packed_output_all_to_all,
     packed_qkv_all_to_all,
     packed_qkv_eligible,
+    prepared_qkv_all_to_all,
 )
 from vllm_omni.diffusion.forward_context import (
     get_forward_context,
@@ -290,6 +291,19 @@ class UlyssesParallelAttention:
     def name(self) -> str:
         return "ulysses"
 
+    def prepared_qkv_world_size(self) -> int:
+        """World size for a direct producer wire, or zero for other transports."""
+        if (
+            self._packed_qkv
+            and not self.ce_overlap_chunks
+            and self._scatter_idx == 2
+            and self._gather_idx == 1
+            and self._sp_group.ring_world_size == self._sp_group.allgather_world_size == 1
+            and get_ulysses_mode(default="strict") == "strict"
+        ):
+            return self._sp_group.ulysses_world_size
+        return 0
+
     def pre_attention(
         self,
         query: torch.Tensor,
@@ -314,6 +328,21 @@ class UlyssesParallelAttention:
 
             validate_a2a_permute_config(ulysses_mode=mode)
         ulysses_world_size = self._sp_group.ulysses_world_size
+        prepared_wire = None if attn_metadata is None else attn_metadata.prepared_qkv_wire
+        if prepared_wire is not None:
+            assert attn_metadata is not None
+            if (
+                self.prepared_qkv_world_size() != ulysses_world_size
+                or not packed_qkv_eligible(query, key, value, ulysses_world_size)
+                or any(
+                    t is not None
+                    for t in (attn_metadata.joint_query, attn_metadata.joint_key, attn_metadata.joint_value)
+                )
+                or attn_metadata.extra.get("gate_compress") is not None
+            ):
+                raise ValueError(
+                    "Prepared QKV requires pure strict Ulysses with the packed transport and no joint inputs"
+                )
         use_packed_qkv = False
         gate_compress = None
         if attn_metadata is not None:
@@ -587,7 +616,12 @@ class UlyssesParallelAttention:
                 and gate_compress is None
                 and packed_qkv_eligible(query, key, value, ulysses_world_size)
             ):
-                query, key, value = packed_qkv_all_to_all(self._ulysses_pg, query, key, value, self._use_sync)
+                if prepared_wire is None:
+                    query, key, value = packed_qkv_all_to_all(self._ulysses_pg, query, key, value, self._use_sync)
+                else:
+                    assert attn_metadata is not None
+                    query, key, value = prepared_qkv_all_to_all(self._ulysses_pg, prepared_wire, self._use_sync)
+                    attn_metadata = replace(attn_metadata, prepared_qkv_wire=None)
                 use_packed_qkv = True
             else:
                 query = SeqAllToAll4D.apply(

@@ -335,6 +335,15 @@ class PackedPaddingMetadata:
 
 @dataclass
 class AttentionMetadata:
+    """Per-forward attention data, including an optional authoritative QKV wire.
+
+    ``prepared_qkv_wire`` holds normalized/rotated values in contiguous
+    [world, B, S_local, H_local, 3, D] order. When set, accompanying Q/K/V
+    projection views describe shape/device only. Attention consumes the wire
+    or materializes its local values before any other path reads Q/K/V.
+    Every forward owns its wire allocation.
+    """
+
     attn_mask: torch.Tensor | None = None
     joint_attn_mask: torch.Tensor | None = None
     # a joint mask for the joint query, key, and value, depends the joint_strategy
@@ -390,6 +399,7 @@ class AttentionMetadata:
     cross_kv_rows_validated: bool = False
     cross_query_mask: torch.Tensor | None = None
     cross_pair_mask_validated: bool = False
+    prepared_qkv_wire: torch.Tensor | None = None
 
     @classmethod
     def for_cross_kv_mask(cls, mask: torch.Tensor, *, kv_slice: slice | None = None) -> "AttentionMetadata":

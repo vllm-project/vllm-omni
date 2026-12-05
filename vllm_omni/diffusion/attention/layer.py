@@ -51,11 +51,13 @@ from vllm_omni.diffusion.attention.capabilities import (
 from vllm_omni.diffusion.attention.parallel import build_parallel_attention_strategy
 from vllm_omni.diffusion.attention.parallel.base import NoParallelAttention
 from vllm_omni.diffusion.attention.parallel.ring import RingParallelAttention
+from vllm_omni.diffusion.attention.parallel.ulysses import UlyssesParallelAttention
 from vllm_omni.diffusion.attention.selector import get_attn_backend_for_role
 from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.data import BlockSparseAttentionSpec
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.layout import assert_backend_layout_supported
+from vllm_omni.diffusion.distributed.packed_qkv import materialize_local_qkv, validate_prepared_qkv_wire
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
 from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelInput
 from vllm_omni.diffusion.forward_context import (
@@ -992,6 +994,8 @@ class Attention(nn.Module):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
+        if attn_metadata is not None and attn_metadata.prepared_qkv_wire is not None:
+            return self._forward_prepared_qkv(query, key, value, attn_metadata)
         if attn_metadata is not None and attn_metadata.extra.get(MIXFUSION_PLAN_KEY) is not None:
             # MixFusion chunked layout: recover each request to
             # ``text + full image`` right before the kernel and scatter back
@@ -1041,6 +1045,44 @@ class Attention(nn.Module):
             # fail on the fused attention region.
             return self._forward_hsdp_compile_boundary(query, key, value, attn_metadata)
 
+        return self._forward_impl(query, key, value, attn_metadata)
+
+    def prepared_qkv_world_size(self) -> int:
+        """Return the active producer-wire topology, or zero when unsupported.
+
+        A producer can avoid materializing local normalized Q/K/V only when
+        the first consumer is the ordinary packed Ulysses exchange.
+        """
+        if self._schedule_configured or self._scheduler_paged_kv or self.use_ring:
+            return 0
+        strategy = self._get_active_parallel_strategy()
+        return strategy.prepared_qkv_world_size() if isinstance(strategy, UlyssesParallelAttention) else 0
+
+    @torch.compiler.disable
+    def _forward_prepared_qkv(
+        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, attn_metadata: AttentionMetadata
+    ) -> torch.Tensor:
+        """Consume the authoritative wire before alternate paths can read Q/K/V."""
+        wire = attn_metadata.prepared_qkv_wire
+        assert wire is not None
+        validate_prepared_qkv_wire(wire)
+        world, batch, tokens, heads, _, width = wire.shape
+        shape = (batch, tokens, world * heads, width)
+        if any(
+            t.shape != shape or t.device != wire.device or t.dtype != wire.dtype or t.requires_grad
+            for t in (query, key, value)
+        ):
+            raise ValueError("Prepared QKV projection views must match the wire's logical shape, device and dtype")
+        if (
+            self.prepared_qkv_world_size() != world
+            or attn_metadata.joint_query is not None
+            or attn_metadata.joint_key is not None
+            or attn_metadata.joint_value is not None
+            or attn_metadata.extra.get("gate_compress") is not None
+            or attn_metadata.extra.get(MIXFUSION_PLAN_KEY) is not None
+        ):
+            query, key, value = materialize_local_qkv(wire)
+            return self.forward(query, key, value, replace(attn_metadata, prepared_qkv_wire=None))
         return self._forward_impl(query, key, value, attn_metadata)
 
     def supports_multi_doc_packed_varlen(self, kv_cache_dtype: str | None = None) -> bool:
