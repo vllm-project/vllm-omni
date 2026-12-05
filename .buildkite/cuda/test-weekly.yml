@@ -796,6 +796,38 @@ steps:
           - pytest -s -v tests/e2e/online_serving/test_qwen_image.py -m 'slow and diffusion and cuda' --run-level 'advanced_model'
         mirror_hardwares: h100_1
 
+      # HunyuanVideo-1.5 and LingBot-Video functional cases moved out of CUDA
+      # ready/merge. --run-level stays with the original job so dummy-weight
+      # and real-weight runs do not collapse into one sweep. full_model rows
+      # stay on CUDA, AMD, and NPU nightly.
+      - label: "Diffusion · HunyuanVideo-1.5 Test"
+        timeout_in_minutes: 40
+        commands:
+          - export VLLM_IMAGE_FETCH_TIMEOUT=60
+          - pytest -s -v tests/e2e/online_serving/test_hunyuan_video_15_expansion.py -m 'slow and diffusion' --run-level 'core_model'
+        mirror_hardwares: h100_1
+
+      - label: "Diffusion · HunyuanVideo-1.5 Test · Advanced"
+        timeout_in_minutes: 40
+        commands:
+          - export VLLM_IMAGE_FETCH_TIMEOUT=60
+          - pytest -s -v tests/e2e/online_serving/test_hunyuan_video_15_expansion.py -m 'slow and cuda and diffusion' --run-level 'advanced_model'
+        mirror_hardwares: h100_1
+
+      - label: "Diffusion · LingBot-Video Test"
+        timeout_in_minutes: 40
+        commands:
+          - export VLLM_IMAGE_FETCH_TIMEOUT=60
+          - pytest -s -v tests/e2e/online_serving/test_lingbot_video.py -m 'slow and cuda' --run-level 'core_model'
+        mirror_hardwares: h100_1
+
+      - label: "Diffusion · LingBot-Video Test · Advanced"
+        timeout_in_minutes: 40
+        commands:
+          - export VLLM_IMAGE_FETCH_TIMEOUT=60
+          - pytest -s -v tests/e2e/online_serving/test_lingbot_video.py -m 'slow and cuda and diffusion' --run-level 'advanced_model'
+        mirror_hardwares: h100_1
+
       - label: ":full_moon: Diffusion X2I(&A&T) · Function Test with H100 · Single-GPU"
         timeout_in_minutes: 120
         commands:

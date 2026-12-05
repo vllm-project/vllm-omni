@@ -367,19 +367,3 @@ steps:
           - export VLLM_IMAGE_FETCH_TIMEOUT=60
           - pytest -s -v tests/e2e/online_serving/test_minimax_h3_dlo_dp2_t2va.py -m 'core_model and cuda and diffusion' --run-level 'core_model'
         mirror_hardwares: h100_2
-
-      - label: "Diffusion · HunyuanVideo-1.5 Test"
-        source_file_dependencies: diffusion_hunyuan_video_function
-        timeout_in_minutes: 40
-        commands:
-          - export VLLM_IMAGE_FETCH_TIMEOUT=60
-          - pytest -s -v tests/e2e/online_serving/test_hunyuan_video_15_expansion.py -m 'core_model and diffusion' --run-level 'core_model'
-        mirror_hardwares: h100_1
-
-      - label: "Diffusion · LingBot-Video Test"
-        source_file_dependencies: diffusion_lingbot_function
-        timeout_in_minutes: 40
-        commands:
-          - export VLLM_IMAGE_FETCH_TIMEOUT=60
-          - pytest -s -v tests/e2e/online_serving/test_lingbot_video.py -m 'core_model and cuda' --run-level 'core_model'
-        mirror_hardwares: h100_1
