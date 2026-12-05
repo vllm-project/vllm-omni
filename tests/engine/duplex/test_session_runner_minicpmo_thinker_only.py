@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 from tokenizers import Tokenizer, decoders, models
 from transformers import PreTrainedTokenizerFast
 
@@ -20,6 +21,7 @@ from tests.engine.duplex.test_session_runner import (
     append_audio,
     close_harness,
     commands,
+    find,
     open_harness,
     stage_stats,
     types,
@@ -77,6 +79,75 @@ def _stage0(request_id: str, token_ids: list[int], text: str, *, stop: bool) -> 
             "special_token_ids": dict(SPECIAL_TOKEN_IDS),
         },
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("token_ids", "model_listen"),
+    [([LISTEN], True), ([SPEAK, A, TURN_EOS, LISTEN], False), ([LISTEN, SPEAK, A, CHUNK_EOS], False)],
+    ids=["listen", "speech-ending-in-listen", "speech-after-earlier-listen"],
+)
+async def test_processed_input_reports_thinker_only_unit_outcome(token_ids: list[int], model_listen: bool) -> None:
+    h = await open_harness(plugin=_thinker_only_plugin(), stage_count=1)
+    try:
+        await h.run(append_audio(samples=16001))
+        committed = find(await h.run(commands.Commit()), "input_audio_buffer.committed")
+        assert committed.details["processing_required"] is True
+        output = _stage0(h.stage0_request_id(), token_ids, "", stop=True)
+        output.outputs[0].cumulative_token_ids = token_ids
+        output.outputs[0].token_ids = token_ids[-1:]
+        events = await h.deliver_and_settle(
+            output,
+            stage_id=0,
+            segment_finished=True,
+            segment_token_ids=token_ids[-1:],
+            segment_output_metadata={
+                "meta.duplex_input_item_id_utf8": torch.tensor(list(committed.item_id.encode()), dtype=torch.uint8)
+            },
+        )
+        [processed] = [event.to_realtime()["event"] for event in events if event.type == "duplex.input.processed"]
+        assert processed["item_id"] == committed.item_id
+        assert processed["epoch"] == committed.details["epoch"]
+        assert processed["model_listen"] is model_listen
+        if model_listen:
+            assert find(events, "response.listen").details["model_listen"] is True
+        else:
+            assert "".join(event.delta for event in events if event.type == "response.output_text.delta") == "嗯，"
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_processed_listen_after_length_capped_unit_uses_its_own_tokens() -> None:
+    h = await open_harness(plugin=_thinker_only_plugin(), stage_count=1)
+    try:
+        await h.run(append_audio(samples=16001))
+        committed = find(await h.run(commands.Commit()), "input_audio_buffer.committed")
+        request_id = h.stage0_request_id()
+        prior_tokens = [SPEAK, A, B, TURN_EOS]
+        prior = _stage0(request_id, prior_tokens, "嗯，好的", stop=True)
+        prior.outputs[0].finish_reason = "length"
+        prior.outputs[0].stop_reason = None
+        h.deliver(prior, stage_id=0, segment_finished=True, segment_token_ids=[TURN_EOS])
+        listen = _stage0(request_id, [LISTEN], "", stop=True)
+        listen.outputs[0].cumulative_token_ids = [*prior_tokens, LISTEN]
+        h.deliver(
+            listen,
+            stage_id=0,
+            segment_finished=True,
+            segment_token_ids=[LISTEN],
+            segment_output_metadata={
+                "meta.duplex_input_item_id_utf8": torch.tensor(list(committed.item_id.encode()), dtype=torch.uint8)
+            },
+        )
+        events = await h.settle()
+        assert find(events, "response.done").status == "failed"
+        assert find(events, "response.listen").details["model_listen"] is True
+        processed = find(events, "duplex.input.processed").to_realtime()["event"]
+        assert processed["item_id"] == committed.item_id
+        assert processed["model_listen"] is True
+    finally:
+        await close_harness(h)
 
 
 @pytest.mark.asyncio

@@ -503,27 +503,37 @@ async def test_cancelled_wave_cannot_overfill_encoder_queue(
     original = speech._adapter
     assert isinstance(original, ChatterboxOriginalAdapter)
     admission = original.conditioning_capacity
-    batches = EncoderBatches(encoder(original), hold=True)
+    encoder_started = asyncio.Event()
+    release_encoder = asyncio.Event()
+
+    async def encode_batch(references: list[tuple[np.ndarray, int]]) -> list[VoiceConditioning]:
+        encoder_started.set()
+        await release_encoder.wait()
+        return [original.builtin_voice for _ in references]
+
+    monkeypatch.setattr(original, "condition_batch_async", encode_batch)
     try:
         first = [asyncio.create_task(original.resolve_voice(reference(1, seed=index))) for index in range(admission)]
-        assert await asyncio.to_thread(batches.started.wait, 30)
+        await asyncio.wait_for(encoder_started.wait(), 30)
         # Every first-wave request holds a slot before the wave is cancelled.
         await wait_for_admission(original, first)
         for request in first:
             request.cancel()
         await asyncio.gather(*first, return_exceptions=True)
+        assert all(request.cancelled() for request in first)
+        assert original.conditioning_slots.locked()
         second = [
             asyncio.create_task(original.resolve_voice(reference(1, seed=index)))
             for index in range(admission, 2 * admission)
         ]
-        await asyncio.sleep(0.1)
+        # Let each second-wave request reach the admission semaphore.
+        await asyncio.sleep(0)
         assert len(original.conditioning_pending) == admission
         assert original.conditioning_queue.qsize() <= admission
         assert not any(request.done() for request in second)
-        batches.released.set()
+        release_encoder.set()
         voices = await asyncio.wait_for(asyncio.gather(*second), 60)
     finally:
-        batches.remove()
         speech.shutdown()
 
     assert all(isinstance(voice, VoiceConditioning) for voice in voices)
