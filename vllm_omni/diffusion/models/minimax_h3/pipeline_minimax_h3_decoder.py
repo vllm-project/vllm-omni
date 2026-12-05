@@ -29,6 +29,7 @@ from .pipeline_minimax_h3 import (
     get_minimax_h3_post_process_func,
 )
 from .vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE
+from .vae_int8 import owns_h3_eager_quantization, select_h3_video_vae_quant_config
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
 
 
@@ -58,6 +59,7 @@ def resolve_minimax_h3_decoder_model_path(
 class MiniMaxH3DecoderPipeline(
     nn.Module, DiffusionPipelineProfilerMixin, SupportAudioOutput, SupportsComponentDiscovery
 ):
+    owns_eager_quantization = staticmethod(owns_h3_eager_quantization)
     supports_step_execution: ClassVar[bool] = False
     supports_cpu_load_with_online_quantization = staticmethod(supports_h3_vae_mxfp8_cpu_load)
     dummy_run_num_frames: ClassVar[int] = 0
@@ -81,28 +83,35 @@ class MiniMaxH3DecoderPipeline(
         self.od_config = od_config
         self.parallel_config = od_config.parallel_config
         self.device = get_local_device()
+        quantization_config = od_config.quantization_config
+        video_vae_quant_config = select_h3_video_vae_quant_config(quantization_config)
+        legacy_manual_components = getattr(od_config, "diffusion_offload_config", None) is None and (
+            offload_streams_blocks(od_config)
+        )
+        video_load_device = self.device
+        if (
+            legacy_manual_components
+            and quantization_config is not None
+            and (
+                video_vae_quant_config is not None
+                or self.supports_cpu_load_with_online_quantization(quantization_config, self.device)
+            )
+        ):
+            video_load_device = torch.device("cpu")
+            self._offload_plan = OffloadPlan(on_demand_component_paths=frozenset({"video_vae"}))
         model_path = Path(
             resolve_minimax_h3_decoder_model_path(str(od_config.model), od_config.revision, od_config.task_type)
         )
-        quantization_config = od_config.quantization_config
-        load_device = self.device
-        if (
-            quantization_config is not None
-            and od_config.diffusion_offload_config is None
-            and offload_streams_blocks(od_config)
-            and self.supports_cpu_load_with_online_quantization(quantization_config, self.device)
-        ):
-            load_device = torch.device("cpu")
-            self._offload_plan = OffloadPlan(on_demand_component_paths=frozenset({"video_vae"}))
         self.video_vae = MiniMaxH3VideoVAE(
             str(model_path / "video_vae"),
             device=self.device,
-            load_device=load_device,
+            load_device=video_load_device,
             decode_only=True,
             trust_remote_code=od_config.trust_remote_code,
             lightvae_decoder_path=resolve_h3_lightvae_decoder_path(od_config.additional_config),
             stack_decode_tiles=od_config.vae_stack_tiles,
             quantization_config=quantization_config,
+            quant_config=video_vae_quant_config,
         )
         self.audio_vae = MiniMaxH3AudioVAE(
             str(model_path / "audio_vae"),

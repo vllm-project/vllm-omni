@@ -377,6 +377,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         quantization_config: QuantizationConfig | None = None,
         allow_decoder_compile: bool = False,
         stack_decode_tiles: bool = True,
+        quant_config: QuantizationConfig | None = None,
     ) -> None:
         super().__init__()
         self._device_target = device
@@ -388,6 +389,26 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             raise ValueError("MiniMax H3 video VAE cannot be both encode-only and decode-only")
         if lightvae_decoder_path is not None and decoder_source is not None:
             raise ValueError("lightvae_decoder_path cannot be combined with video_vae_decoder")
+        if quant_config is not None:
+            from vllm_omni.quantization.component_config import ComponentQuantizationConfig
+
+            if isinstance(quantization_config, ComponentQuantizationConfig):
+                component_quant = quantization_config.component_configs.get("video_vae")
+                if component_quant is not None and component_quant is not quant_config:
+                    raise ValueError("conflicting Video VAE quantization configurations")
+            if lightvae_decoder_path is not None:
+                raise ValueError("MiniMax H3 Video VAE online INT8 cannot be combined with a LiteVAE decoder")
+            from .vae_int8 import (
+                install_h3_video_vae_int8,
+                validate_h3_video_vae_quant_config,
+            )
+
+            validate_h3_video_vae_quant_config(
+                quant_config,
+                device=device,
+                encode_only=self.encode_only,
+                decoder_source=decoder_source,
+            )
         from .vae_nvfp4 import (
             install_nvfp4_video_decoder,
             released_decoder_pixels,
@@ -398,7 +419,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         self._pixel_transform = released_decoder_pixels if decoder_path is not None else None
         if self.encode_only and decoder_path is not None:
             raise ValueError("An encode-only VAE cannot load a replacement video decoder")
-        decoder_quant = resolve_h3_vae_mxfp8(quantization_config, device)
+        decoder_quant = resolve_h3_vae_mxfp8(quantization_config, device) if quant_config is None else None
         if decoder_quant is not None and (self.encode_only or decoder_path is not None or lightvae_decoder_path):
             raise ValueError("video_vae MXFP8 requires the native MiniMax H3 video decoder")
         self.config_dict = _load_component_config(component_path)
@@ -426,15 +447,35 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         # weights may be materialized in FP16 because reference decode casts
         # those same tensors through CUDA autocast on every tile.
         initial_device = load_device or device
-        weight_device = torch.device("cpu") if decoder_path is not None or decoder_quant is not None else initial_device
+        weight_device = (
+            torch.device("cpu")
+            if decoder_path is not None or decoder_quant is not None or quant_config is not None
+            else initial_device
+        )
         self.remote.eval().to(device=weight_device, dtype=torch.float32)
         if decoder_path is not None:
             install_nvfp4_video_decoder(self.remote.model, decoder_path)
             self.decode_dtype = torch.bfloat16
             self.remote.to(device=initial_device)
         decoder = getattr(self.remote.model, "decoder", None)
+        if quant_config is not None:
+            install_h3_video_vae_int8(
+                decoder,
+                quant_config,
+                quant_device=device,
+                storage_device=initial_device,
+                compute_dtype=self.decode_dtype,
+            )
+            self.remote.to(device=initial_device)
+            if not self.decode_only and next(self.remote.parameters()).dtype != torch.float32:
+                raise ValueError("MiniMax H3 INT8 video VAE requires an FP32 encoder/boundary first parameter")
         # LiteVAE retains native transformer blocks and has a separate validation scope.
-        if decoder is not None and decoder_path is None and (device.type != "npu" or lightvae_decoder_path is None):
+        if (
+            decoder is not None
+            and decoder_path is None
+            and quant_config is None
+            and (device.type != "npu" or lightvae_decoder_path is None)
+        ):
             install_h3_vae_optimizations(
                 decoder,
                 device=device,
