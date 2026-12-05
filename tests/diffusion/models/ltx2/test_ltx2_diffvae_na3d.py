@@ -3,6 +3,8 @@
 
 """ROCm qualification for the bounded LTX-2.5 DiffVAE Triton fallback."""
 
+import math
+
 import pytest
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -44,3 +46,24 @@ def test_triton_na3d_matches_explicit_inward_shift_mask_on_rocm(shape: tuple[int
     assert actual.isfinite().all()
     assert float((actual - expected).norm() / expected.norm()) < 0.005
     torch.testing.assert_close(actual, expected, atol=0.008, rtol=0.025)
+
+
+@hardware_test(res={"rocm": "MI325"}, num_cards=1)
+@torch.inference_mode()
+def test_triton_na3d_handles_more_than_2_31_elements_on_rocm():
+    from vllm_omni.diffusion.models.ltx2.ops.na3d import na3d
+
+    shape = (1, 80, 272, 480, 4, 64)
+    assert math.prod(shape) > 2**31 > math.prod(shape) // shape[4]
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    query, key, value = [torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=generator) for _ in range(3)]
+
+    expected = torch.empty_like(query)
+    for head in range(shape[4]):
+        expected[..., head : head + 1, :] = na3d(
+            *(tensor[..., head : head + 1, :].contiguous() for tensor in (query, key, value)),
+            kernel_size=(11, 11, 11),
+        )
+    actual = na3d(query, key, value, kernel_size=(11, 11, 11))
+
+    assert torch.equal(actual, expected)
