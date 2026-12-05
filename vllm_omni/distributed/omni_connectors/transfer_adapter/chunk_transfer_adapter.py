@@ -1084,7 +1084,7 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
             # sender/receiver state; otherwise a late old-turn put can erase a
             # newly admitted turn for the same request.
             if is_payload_finished and is_finished:
-                self.cleanup(request.request_id, external_req_id)
+                self.cleanup_sender(external_req_id)
         else:
             # R1.2 of #4855. connector.put returning False is a silent drop: no
             # exception, no retry, and the caller's `if success:` block simply
@@ -1129,6 +1129,10 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
 
     def cleanup_receiver(self, request_id: str) -> None:
         """Reclaim receiver-side per-request state (keyed by internal id).
+
+        Scheduler thread only: the scheduler iterates and rebuilds the
+        chunk-parking deques without a lock. The save thread reclaims sender
+        state with ``cleanup_sender`` instead.
 
         Safe to call from the scheduler while ``connector.get()`` is in
         flight: cleanup and the post-get state commit are serialized, and a
