@@ -50,7 +50,7 @@ from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.diffusion.utils.flow_matching import normalize_shift
 from vllm_omni.diffusion.utils.network_utils import is_port_available
 from vllm_omni.errors import client_error_metadata
-from vllm_omni.quantization import build_quant_config
+from vllm_omni.quantization import ComponentQuantizationConfig, build_quant_config
 
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, ProfilerConfig
@@ -86,6 +86,20 @@ def uses_rank_local_dp_concurrency(od_config: object) -> bool:
     return bool(
         getattr(parallel_config, "hsdp_data_parallel", False) or any_selected_component_uses_allgather(od_config)
     )
+
+
+def requires_prefix_bf16_dlo(quant_config: QuantizationConfig | None) -> bool:
+    """Return whether any routed quantization config requests an active DLO BF16 prefix."""
+    if isinstance(quant_config, ComponentQuantizationConfig):
+        return any(
+            requires_prefix_bf16_dlo(config)
+            for config in (*quant_config.component_configs.values(), quant_config.default_config)
+        )
+    if quant_config is None:
+        return False
+    prefix_steps = getattr(quant_config, "prefix_bf16_steps", 0)
+    master_mode = getattr(quant_config, "prefix_bf16_master_mode", "cpu")
+    return bool(prefix_steps) and master_mode == "dlo"
 
 
 def _move_diffusion_alias(
@@ -1689,6 +1703,7 @@ class OmniDiffusionConfig:
                     f"quantization_config must be str, dict, QuantizationConfig, or None, "
                     f"got {type(self.quantization_config)!r}"
                 )
+        self._validate_prefix_bf16_offload()
 
         # Match vLLM's config flow: parse entrypoint shorthands before the
         # config object is built, and keep a single runtime truth source.
@@ -1825,7 +1840,31 @@ class OmniDiffusionConfig:
         """
         self.tf_model_config = tf_config
         self._propagate_quantization_from_tf_config(tf_config)
+        self._validate_prefix_bf16_offload()
         self._propagate_skip_softmax_calibration(tf_config)
+
+    def _validate_prefix_bf16_offload(self) -> None:
+        """Reject an active DLO master without the distributed transport owner."""
+        from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload
+
+        if resolve_offload(self).strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE:
+            return
+
+        offline_cfg = (self.additional_config or {}).get("offline_quantization")
+        offline_dlo = (
+            isinstance(offline_cfg, Mapping)
+            and bool(offline_cfg.get("prefix_bf16_steps", 0))
+            and offline_cfg.get("prefix_bf16_master_mode", "stream") == "dlo"
+        )
+        global_dlo = isinstance(self.quantization_config, QuantizationConfig) and requires_prefix_bf16_dlo(
+            self.quantization_config
+        )
+        if global_dlo or offline_dlo:
+            raise ValueError(
+                "prefix_bf16_master_mode='dlo' requires distributed layerwise offload; "
+                "select a distributed diffusion_offload_config or enable_distributed_layerwise_offload, "
+                "or use prefix_bf16_master_mode='stream', 'cpu', or 'resident'"
+            )
 
     def _propagate_skip_softmax_calibration(self, tf_config: "TransformerConfig") -> None:
         cfg = self.diffusion_attention_config

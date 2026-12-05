@@ -33,7 +33,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm_omni.diffusion.attention.backends.trtllm_calibration import apply_skip_softmax_calibration
 from vllm_omni.diffusion.attention.layer import validate_attention_schedule_candidates
 from vllm_omni.diffusion.config import set_current_diffusion_config
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import OmniDiffusionConfig, requires_prefix_bf16_dlo
 from vllm_omni.diffusion.distributed.hsdp import (
     HSDPInferenceConfig,
     HSDPShardContext,
@@ -215,6 +215,9 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         weight_name_patterns: tuple[str, ...] | None = None
         """Optional tensor-name globs applied before safetensor materialization."""
 
+        weight_iterator_factory: Callable[[], Iterable[tuple[str, torch.Tensor]]] | None = None
+        """Optional streaming component reader for serialized checkpoint formats."""
+
     counter_before_loading_weights: float = 0.0
     counter_after_loading_weights: float = 0.0
 
@@ -387,6 +390,10 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         model: nn.Module | None = None,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
+        if source.weight_iterator_factory is not None:
+            if self.counter_before_loading_weights == 0.0:
+                self.counter_before_loading_weights = time.perf_counter()
+            return ((source.prefix + name, tensor) for name, tensor in source.weight_iterator_factory())
         _, hf_weights_files, use_safetensors = self._prepare_weights(
             source.model_or_path,
             source.subfolder,
@@ -810,8 +817,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 dit_uses_allgather = dit_distributed_offload and resolved_offload.uses_allgather(DIT_COMPONENT)
                 tensor_parallel_size = int(self.parallel_config.tensor_parallel_size)
                 use_hsdp = bool(self.parallel_config.use_hsdp)
-                data_parallel_size = int(self.parallel_config.data_parallel_size)
-                sequence_parallel_size = int(self.parallel_config.sequence_parallel_size)
+                data_parallel_size = self.parallel_config.data_parallel_size or 1
+                sequence_parallel_size = self.parallel_config.sequence_parallel_size or 1
                 dlo_group_size = data_parallel_size if data_parallel_size > 1 else sequence_parallel_size
                 modules = ModuleDiscovery.discover(model)
                 plan = get_offload_plan(model)
@@ -841,14 +848,14 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     if unsupported_methods:
                         raise ValueError(
                             "DLO+AllGather supports online quantization only for "
-                            "per-tensor FP8, INT8, MXFP8, and MXFP4 linears "
+                            "per-tensor FP8, INT8, MXFP8, MXFP4, and H3 plain-byte MX linears "
                             "(host-loaded unquantized fallback layers are also allowed); "
                             f"unsupported online methods: {', '.join(sorted(unsupported_methods))}. "
                             "Use rank-local transfer for the affected component or "
                             "disable online quantization."
                         )
                     logger.info(
-                        "Validated online methods (per-tensor FP8, INT8, MXFP8, MXFP4) "
+                        "Validated online methods (per-tensor FP8, INT8, MXFP8, MXFP4, H3 plain-byte MX) "
                         "for every component using DLO+AllGather"
                     )
 
@@ -881,7 +888,12 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 hwr_active = hwr_state is not None
                 if hwr_active and hwr_state is not None:
                     self.host_weight_plan = cast(HostWeightPlan | None, hwr_state.get("plan"))
-                if dit_distributed_offload and not hwr_active and not self._force_canonical_load:
+                if (
+                    dit_distributed_offload
+                    and not hwr_active
+                    and not self._force_canonical_load
+                    and not any(source.weight_iterator_factory is not None for source in weight_sources)
+                ):
                     lora_backend = self.od_config.lora_backend
                     has_distilled_lora = lora_backend in (LoRABackend.DISTILL, "distill") and bool(
                         self.od_config.lora_path
@@ -945,6 +957,9 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             self.load_weights(model)
                     self._maybe_fuse_distilled_lora(model)
                     self._process_weights_after_loading(model, target_device)
+                    load_prefix_weights = getattr(model, "load_bf16_prefix_fallback_weights", None)
+                    if callable(load_prefix_weights):
+                        load_prefix_weights()
 
                 # A warm final-layout hit has already completed all
                 # byte-changing work through the restorer.  Shared runtime
@@ -1035,9 +1050,9 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
     def _unsupported_dlo_allgather_online_quant_methods(model: nn.Module) -> tuple[str, ...]:
         """Return unsupported online-quant methods for DLO AllGather.
 
-        Per-tensor online FP8, online INT8, online MXFP8, and the vLLM XPU
-        MXFP4 online method are safe after the ordinary loader has finalized
-        their weight and scale parameters.
+        Per-tensor online FP8, online INT8, online MXFP8, and online MXFP4
+        (NPU single-scale and vLLM XPU) methods are safe after the ordinary
+        loader has finalized their weight and scale parameters.
         DLO shards those runtime tensors by dtype and reconstructs their
         recorded shapes and strides before the kernel consumes them. They all
         keep plain transportable 1-byte dtypes over ordinary strided views:
@@ -1050,6 +1065,9 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
           contiguous (K/32, N) buffer).
         - online MXFP4 (vLLM XPU kernel): packed float4_e2m1fn_x2 weight plus
           a uint8/e8m0 block scale, both one-byte transport dtypes.
+        - H3 native MX: contiguous uint8 weight (N, K) for FP8 or packed
+          (N, K/2) for FP4, plus contiguous uint8 E8M0 scale (N, K/64, 2).
+          These are plain ND byte tensors, not dual-scale or NZ storage.
 
         Both shape families are already covered by the physical-order packing
         that online FP8 requires. Other online methods may create different
@@ -1066,6 +1084,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             Fp8PerTensorOnlineLinearMethod,
         )
 
+        from vllm_omni.diffusion.models.minimax_h3.native_mx import NativeMXLinearMethod
         from vllm_omni.quantization.int8_config import (
             Int8OnlineLinearMethod,
             NPUInt8OnlineLinearMethod,
@@ -1089,10 +1108,14 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
         try:
             from vllm_omni.quantization.mxfp4_config import (
+                NPUMxfp4OnlineLinearMethod,
                 VllmMxfp4OnlineLinearMethod,
             )
 
-            mxfp4_online_methods: tuple[type, ...] = (VllmMxfp4OnlineLinearMethod,)
+            mxfp4_online_methods: tuple[type, ...] = (
+                NPUMxfp4OnlineLinearMethod,
+                VllmMxfp4OnlineLinearMethod,
+            )
         except ImportError:
             # MXFP4 requires a vLLM build with Mxfp4OnlineLinearMethod support.
             mxfp4_online_methods = ()
@@ -1102,13 +1125,16 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             Int8OnlineLinearMethod,
             NPUInt8OnlineLinearMethod,
             UnquantizedHostLinearMethod,
+            NativeMXLinearMethod,
             *mxfp8_online_methods,
             *mxfp4_online_methods,
         )
 
+        from vllm_omni.quantization.timestep_bf16_fallback import unwrap_linear_method
+
         unsupported: set[str] = set()
         for module in model.modules():
-            quant_method = getattr(module, "quant_method", None)
+            quant_method = unwrap_linear_method(getattr(module, "quant_method", None))
             if not getattr(quant_method, "uses_meta_device", False):
                 continue
             if not isinstance(quant_method, allowed_online_methods):
@@ -1392,6 +1418,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     model = DiffusersAdapterPipeline(od_config=self.od_config, device=target_device)
                 else:
                     raise ValueError(f"Unknown load_format: {load_format}")
+        self._validate_prefix_bf16_offload_components(model)
         prepare_model_for_weight_reload(model, self.od_config, target_device)
         return model
 
@@ -1531,6 +1558,44 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         model = model.eval()
         self._attach_offload_startup_state(model)
         return model
+
+    def _validate_prefix_bf16_offload_components(self, model: nn.Module) -> None:
+        """Check actual quantized components before loading any checkpoint weights."""
+
+        def uses_dlo_prefix(module: nn.Module) -> bool:
+            return any(
+                requires_prefix_bf16_dlo(getattr(getattr(layer, "quant_method", None), "quant_config", None))
+                for layer in module.modules()
+            )
+
+        if not uses_dlo_prefix(model):
+            return
+
+        from vllm_omni.diffusion.offloader.base import OffloadConfig
+        from vllm_omni.diffusion.offloader.plan_resolver import resolve_offload_plan
+
+        config = OffloadConfig.from_od_config(self.od_config)
+        if config.strategy is not OffloadStrategy.DISTRIBUTED_LAYER_WISE:
+            raise ValueError("prefix_bf16_master_mode='dlo' requires distributed layerwise offload")
+        resolved = resolve_offload_plan(model, config)
+        for component in resolved.components:
+            if not component.selected and uses_dlo_prefix(component.module):
+                raise ValueError(
+                    f"prefix_bf16_master_mode='dlo' requires distributed layerwise offload "
+                    f"for component {component.path!r}; include this component in diffusion_offload_config "
+                    "or use prefix_bf16_master_mode='cpu' or 'resident'"
+                )
+        selected_modules = {
+            id(layer) for component in resolved.components if component.selected for layer in component.module.modules()
+        }
+        for path, layer in model.named_modules():
+            quant_config = getattr(getattr(layer, "quant_method", None), "quant_config", None)
+            if id(layer) not in selected_modules and requires_prefix_bf16_dlo(quant_config):
+                raise ValueError(
+                    f"prefix_bf16_master_mode='dlo' for layer {path!r} requires a selected "
+                    "distributed layerwise offload component; declare and select its component, "
+                    "or use prefix_bf16_master_mode='cpu' or 'resident'"
+                )
 
     def _load_model_with_pre_sharded_hsdp(
         self,
