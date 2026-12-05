@@ -374,6 +374,38 @@ def test_eager_decoder_groups_preserve_tile_order_and_single_tile_projections():
         torch.testing.assert_close(output, ref, atol=1e-6, rtol=1e-5)
 
 
+@pytest.mark.parametrize("decode", [False, True])
+def test_tiled_forward_preserves_batch_dependent_child_hook(decode):
+    vae = image_vae.MiniMaxH3ImageVAE.__new__(image_vae.MiniMaxH3ImageVAE)
+    torch.nn.Module.__init__(vae)
+    vae.tile_size, vae.tile_overlap_min = 32, 16
+    stage = torch.nn.Sequential(torch.nn.Identity())
+    if decode:
+        vae.decoder, vae.post_quant_conv = stage, torch.nn.Identity()
+    else:
+        vae.encoder, vae.quant_conv = stage, torch.nn.Identity()
+    extent = 4 if decode else 64
+    image = torch.arange(extent**2, dtype=torch.float32).view(1, 1, 1, extent, extent)
+    batches = []
+
+    def center(module, args, output):
+        batches.append(output.shape[0])
+        return output - output.mean(dim=0, keepdim=True)
+
+    def tile(value):
+        value = stage(value)
+        return value.repeat_interleave(16, dim=-1).repeat_interleave(16, dim=-2) if decode else value[..., ::16, ::16]
+
+    def grouped(tiles):
+        return list(tile(torch.cat(tiles)).split(1))
+
+    with stage[0].register_forward_hook(center):
+        output = vae._tiled(image, tile, latent_in=decode, map_tiles=grouped)
+
+    assert len(batches) > 1 and set(batches) == {1}
+    assert torch.count_nonzero(output).item() == 0
+
+
 def test_prepare_decoder_weights_keeps_fp32_rope_bases():
     with torch.device("cpu"):
         vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config())
