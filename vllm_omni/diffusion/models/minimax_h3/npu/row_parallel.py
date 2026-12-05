@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Keep the H3 residual token rows local between native TP projections."""
+
+from __future__ import annotations
+
+import os
+
+import torch
+import torch.distributed as dist
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
+# Each of the twelve left-associated and three balanced BF16 addition trees for
+# four ranks, and a single final rounding, has a different pair of results.
+# These rank-local constants test the collective independently of the model.
+_ORDER_WITNESSES = (
+    (-0.0228271484375, 4.25, -3.921875, -0.2021484375),
+    (10.125, -1.2890625, 0.140625, -7.34375),
+)
+
+
+def _peer_order(rank: int, band: int) -> tuple[int, ...]:
+    # CANN AllReduceChunkMesh assigns three bands to each owning rank. It
+    # starts from that rank's partial and rotates the three peers by band.
+    return (rank, *((rank + (i + band) % 3 + 1) % 4 for i in range(3)))
+
+
+def _sum_order(parts: torch.Tensor, order: tuple[int, ...]) -> torch.Tensor:
+    first, second, third, fourth = order
+    return ((parts[first] + parts[second]) + parts[third]) + parts[fourth]
+
+
+class RowParallelResidual:
+    """Use ordinary HCCL and native linear layers around a row-sharded residual."""
+
+    def __init__(self, group, *, rows: int, width: int) -> None:
+        self.group = group
+        self.rows = rows
+        self.width = width
+        self.rank = group.rank_in_group
+        # AllReduceChunkMesh rounds each subrange up to 128 bytes (64 BF16
+        # elements). The last subrange consumes the remaining elements.
+        count = rows * width // 4
+        chunk = ((count + 191) // 192) * 64
+        self.bands = (chunk, min(chunk, count - chunk), max(0, count - 2 * chunk))
+        self.orders = tuple(_peer_order(self.rank, band) for band in range(3))
+
+    def verify(self, sample: torch.Tensor) -> bool:
+        matches = torch.ones((), dtype=torch.bool, device=sample.device)
+        for witness in _ORDER_WITNESSES:
+            values = sample.new_tensor(witness)
+            full = sample.new_full((self.rows, self.width), witness[self.rank])
+            reference = self.shard(self.group.all_reduce(full)).flatten()
+            for band, order in zip(reference.split(self.bands), self.orders, strict=True):
+                matches &= (band.view(torch.int16) == _sum_order(values, order).view(torch.int16)).all()
+        agreement = matches.to(device="cpu", dtype=torch.int32)
+        dist.all_reduce(agreement, op=dist.ReduceOp.MIN, group=self.group.cpu_group)
+        return bool(agreement.item())
+
+    def shard(self, tensor: torch.Tensor) -> torch.Tensor:
+        return tensor.chunk(4, dim=0)[self.rank]
+
+    def gather(self, tensor: torch.Tensor) -> torch.Tensor:
+        full = tensor.new_empty((self.rows, *tensor.shape[1:]))
+        dist.all_gather_into_tensor(full, tensor.contiguous(), group=self.group.device_group)
+        return full
+
+    def column(self, layer, tensor: torch.Tensor) -> torch.Tensor:
+        full = self.gather(tensor)
+        return layer(full)[0]
+
+    def row(self, layer, tensor: torch.Tensor) -> torch.Tensor:
+        local = layer.quant_method.apply(layer, tensor, bias=None)
+        received = torch.empty_like(local)
+        dist.all_to_all_single(received, local, group=self.group.device_group)
+        parts = received.view(4, -1)
+        return torch.cat(
+            [_sum_order(band, order) for band, order in zip(parts.split(self.bands, dim=1), self.orders, strict=True)]
+        ).view(-1, self.width)
+
+
+def native_residual(model, tensor: torch.Tensor) -> RowParallelResidual | None:
+    from vllm.distributed import get_tp_group
+    from vllm.model_executor.layers.linear import RowParallelLinear, UnquantizedLinearMethod
+
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import (
+        MiniMaxH3Attention,
+        MiniMaxH3DiTBlock,
+        MiniMaxH3MLP,
+    )
+
+    tp = get_tp_group()
+    rows, width = tensor.shape
+    if (
+        tensor.device.type != "npu"
+        or tp.world_size != 4
+        or rows % 4
+        or rows * width < 4 * 192
+        or (rows * width) % (4 * 64)
+        or tensor.dtype != torch.bfloat16
+    ):
+        return None
+    key = (id(tp), rows, width, tensor.device)
+    cache = getattr(model, "_native_residual_layouts", None)
+    if cache is None:
+        cache = model._native_residual_layouts = {}
+    if key in cache and cache[key] is None:
+        return None
+    eligible = (
+        os.environ.get("HCCL_DETERMINISTIC", "").lower() == "true"
+        and torch.npu.get_device_name(tensor.device.index) == "Ascend910B1"
+        and not torch.nn.modules.module._global_forward_hooks
+        and not torch.nn.modules.module._global_forward_pre_hooks
+        and not any(layer._forward_hooks or layer._forward_pre_hooks for layer in model.blocks.modules())
+        and all(
+            type(block) is MiniMaxH3DiTBlock
+            and type(block.attn) is MiniMaxH3Attention
+            and type(block.mlp) is MiniMaxH3MLP
+            and getattr(block.forward, "__func__", None) is MiniMaxH3DiTBlock.forward
+            and getattr(block.attn.forward, "__func__", None) is MiniMaxH3Attention.forward
+            and getattr(block.mlp.forward, "__func__", None) is MiniMaxH3MLP.forward
+            and block.attn.vdn is None
+            and block.attn.to_gate_compress is None
+            and all(
+                getattr(layer.forward, "__func__", None) is RowParallelLinear.forward
+                and layer.input_is_parallel
+                and layer.reduce_results
+                and layer.tp_size == tp.world_size
+                for layer in (block.attn.out_proj, block.mlp.fc2)
+            )
+            and all(
+                type(layer.quant_method) is UnquantizedLinearMethod
+                and layer.weight.device == tensor.device
+                and layer.bias is None
+                and layer.weight.dtype == torch.bfloat16
+                for layer in (block.attn.qkv_proj, block.attn.out_proj, block.mlp.fc1, block.mlp.fc2)
+            )
+            for block in model.blocks
+        )
+    )
+    allowed = torch.tensor([eligible], dtype=torch.int32, device="cpu")
+    dist.all_reduce(allowed, op=dist.ReduceOp.MIN, group=tp.cpu_group)
+    if not allowed.item():
+        return None
+    if key not in cache:
+        layout = RowParallelResidual(tp, rows=rows, width=width)
+        if len(cache) >= 8:
+            cache.pop(next(iter(cache)))
+        cache[key] = layout if layout.verify(tensor) else None
+        if tp.rank_in_group == 0:
+            logger.info("MiniMax H3 native row reduction for %d x %d verified=%s", rows, width, cache[key] is not None)
+    return cache[key]
