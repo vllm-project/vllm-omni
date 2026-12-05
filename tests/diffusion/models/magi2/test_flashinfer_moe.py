@@ -41,9 +41,7 @@ def test_host_checkpoint_and_forward_do_not_require_flashinfer(monkeypatch):
 
 @pytest.mark.parametrize("dim", [256, 512])
 @pytest.mark.parametrize("resident", [False, True])
-@pytest.mark.parametrize(
-    "device", [pytest.param("cuda", marks=hardware_marks(res={"cuda": "RTX5090"}, num_cards=1))]
-)
+@pytest.mark.parametrize("device", [pytest.param("cuda", marks=hardware_marks(res={"cuda": "RTX5090"}, num_cards=1))])
 @torch.inference_mode()
 def test_flashinfer_forward_reload_and_bias(dim, resident, device, monkeypatch):
     import flashinfer.fused_moe as fi
