@@ -46,8 +46,6 @@ def test_host_checkpoint_and_forward_do_not_require_flashinfer(monkeypatch):
 def test_flashinfer_forward_reload_and_bias(dim, resident, device, monkeypatch):
     import flashinfer.fused_moe as fi
 
-    if not hasattr(fi, "multi_head_latent_moe"):
-        pytest.skip("requires FlashInfer multi_head_latent_moe")
     layer = make_layer(dim, device)
     x = torch.randn(19, 2, dim, dtype=torch.bfloat16, device=device)
     state = {name: value.cpu().clone() for name, value in layer.state_dict().items()}
