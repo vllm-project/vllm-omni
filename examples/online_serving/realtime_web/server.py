@@ -452,6 +452,7 @@ def build_app(
             async with websockets.connect(
                 backend_url,
                 max_size=64 * 1024 * 1024,
+                ping_interval=None,
             ) as backend:
                 tool_followups = {
                     "count": 0,

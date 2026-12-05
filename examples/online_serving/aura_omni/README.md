@@ -83,15 +83,23 @@ capabilities.
 
 ### Browser UI
 
-AURA has no client VAD: control is **push-to-talk** on the shared shell from
+Control is **push-to-talk** by default on the shared shell from
 [#7585](https://github.com/vllm-project/vllm-omni/pull/7585)
 ([`examples/online_serving/realtime_web/`](../realtime_web/README.md)), profile
 `aura-ptt` (hold = `is_speech=true` PCM + sticky frames; release = `commit`;
-silent+frames for vision-follow). Thin wrapper:
+silent+frames for vision-follow). Add `--vad` to stream PCM continuously and
+let Silero `server_vad` commit after ~500 ms of silence (camera should stay
+on so sticky frames travel with each chunk; vision-follow is off in this
+mode). The backend needs `duplex_session.server_vad_model_path`. Thin wrapper:
 
 ```bash
 python -m examples.online_serving.aura_omni.realtime_web \
     --ws-backend ws://127.0.0.1:8099 --model aurateam/AURA --port 7862
+```
+
+```bash
+python -m examples.online_serving.aura_omni.realtime_web \
+    --ws-backend ws://127.0.0.1:8099 --model aurateam/AURA --vad --port 7862
 ```
 
 For AURA_v2, point `--ws-backend` at the v2 server and pass
