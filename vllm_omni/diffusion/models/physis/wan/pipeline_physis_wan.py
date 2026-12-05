@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -27,8 +30,12 @@ from vllm_omni.diffusion.models.physis.common import (
 from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import (
     get_wan22_post_process_func as get_wan22_post_process_func,
 )
+from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import ARDiffusionNoisyKVSpec, NoisyKVState
+from vllm_omni.experimental.ar_diffusion.request_binding import kv_request_binding
 
 from .sampler import WAN21_1_3B, WAN21_14B, WAN22_5B, WanFourStepSampler
+
+_SINK_LATENT_FRAMES = 3
 
 PROFILES = {
     "wan21_1p3b": (WAN21_1_3B, (1, 16, 1, 60, 104), 19),
@@ -65,8 +72,7 @@ class PhysisStageWanTransformer(StageWanTransformer):
         for name, parameter in self._wan.named_parameters():
             if fp32_parts.intersection(name.split(".")):
                 parameter.data = parameter.data.float()
-        self.sink_pages = {}
-        self.capture_sink = False
+        self.capture_sink: Callable[[int, torch.Tensor, torch.Tensor], None] | None = None
         self._physis_chunk = 0
         self._physis_layer = 0
         self._physis_latent = None
@@ -130,8 +136,8 @@ class PhysisStageWanTransformer(StageWanTransformer):
         key = attn.norm_k(key).unflatten(2, (attn.num_kv_heads, attn.head_dim))
         value = value.unflatten(2, (attn.num_kv_heads, attn.head_dim))
         ctx = self._cell_kv_ctx
-        if self.capture_sink:
-            self.sink_pages[self._physis_layer] = (key[0].detach().contiguous(), value[0].detach().contiguous())
+        if self.capture_sink is not None:
+            self.capture_sink(self._physis_layer, key[0], value[0])
         history_tokens = 0
         if ctx is not None:
             ctx.key_pool.index_copy_(0, ctx.video_slots, key[0])
@@ -141,7 +147,9 @@ class PhysisStageWanTransformer(StageWanTransformer):
             slots = (
                 blocks[:, None] * ctx.block_size + torch.arange(ctx.block_size, device=blocks.device)[None, :]
             ).flatten()
-            sink_key, sink_value = self.sink_pages[self._physis_layer]
+            if ctx.external_sink is None:
+                raise RuntimeError("Physis Wan Same-Step requires a clean sink for each local layer")
+            sink_key, sink_value = ctx.external_sink
             key = torch.cat((sink_key, ctx.key_pool.index_select(0, slots)), dim=0).unsqueeze(0)
             value = torch.cat((sink_value, ctx.value_pool.index_select(0, slots)), dim=0).unsqueeze(0)
             history_tokens = key.shape[1] - query.shape[1]
@@ -235,6 +243,18 @@ class PhysisWanPipeline(CausVidWanPipeline):
         )
         return plan, extra, 4
 
+    def ar_diffusion_noisy_kv_spec(self) -> ARDiffusionNoisyKVSpec:
+        # S=D places each layer's matching-step history on a single rank.
+        return replace(
+            super().ar_diffusion_noisy_kv_spec(),
+            max_history_versions=self.max_history_chunks,
+            max_external_sink_tokens=self.transformer.seq_len_for_latent(self._sink_latent_shape()),
+            materialize_sink_key=False,
+        )
+
+    def _sink_latent_shape(self):
+        return (*self.latent_shape[:2], _SINK_LATENT_FRAMES, *self.latent_shape[3:])
+
     def _sink_forward(self, latent, timestep, *, step, pp):
         tf = self.transformer
         group = self.pp_rank % self.layer_groups
@@ -253,24 +273,50 @@ class PhysisWanPipeline(CausVidWanPipeline):
             pp.broadcast(result, src=self.layer_groups - 1)
         return result
 
+    def _prepare_clean_sink(self, request_id: str, latent: torch.Tensor, *, pp, kv: NoisyKVState) -> None:
+        tf = self.transformer
+        group = self.pp_rank % self.layer_groups
+        readers = tuple(range(group, self.step_replicas * self.layer_groups, self.layer_groups))
+        source = readers[-1]
+        if self.pp_rank == source:
+            hidden = tf.embed(latent) if group == 0 else pp.recv_tensor_dict(src=source - 1)["hidden_states"]
+            timestep = torch.zeros((), dtype=torch.float32)
+            tf.capture_sink = partial(kv.store_external_sink, request_id)
+            try:
+                for block in range(tf.start_layer, tf.end_layer):
+                    hidden = tf.block(block, hidden, chunk=0, step=4, latent=latent, timestep=timestep)
+            finally:
+                tf.capture_sink = None
+            if group < self.layer_groups - 1:
+                pp.send_tensor_dict({"hidden_states": hidden}, dst=source + 1)
+        kv.distribute_external_sink(
+            request_id,
+            rank=self.pp_rank,
+            source=source,
+            readers=readers,
+            tokens=tf.seq_len_for_latent(tuple(latent.shape)),
+            pp_group=pp,
+        )
+
     def forward(self, req):
         ctx = self._execution_context()
-        _, pp = resolve_pp_rank_and_group()
+        kv = ctx.kv
+        if not isinstance(kv, NoisyKVState):
+            raise RuntimeError("Physis Wan requires NoisyKVState for the clean sink")
+        pp = ctx.spec.pp_group
         param = next(self.transformer.parameters())
         device, dtype = param.device, torch.bfloat16
         outputs = []
         for item in _as_request_list(req):
             plan, extra, _ = self._plan_for(item)
             seed = int(extra.get("seed", item.sampling_params.seed or 0))
-            request_id = str(item.request_id)
+            request_id = kv_request_binding(item).owner
             prompt = self._encode_prompt(self._prompt_text(item.prompt), device, dtype)
             tf = self.transformer
-            tf.sink_pages.clear()
-            tf.capture_sink = False
             tf.prepare_cell(prompt)
             timing = CellTiming(bool(extra.get("collect_chunk_timing", False)))
             sampler = WanFourStepSampler(self.profile)
-            shape = (*self.latent_shape[:2], 3, *self.latent_shape[3:])
+            shape = self._sink_latent_shape()
             latent = sampler.initial_noise(shape, device=device, dtype=dtype, seed=seed, chunk=0)
             sink_timesteps = [torch.tensor(t, dtype=torch.float32) for t in self.profile.timesteps]
             for step, timestep in enumerate(sink_timesteps):
@@ -278,21 +324,23 @@ class PhysisWanPipeline(CausVidWanPipeline):
                 latent = sampler.advance(latent, prediction, step=step, seed=seed, chunk=0)
             sink_latent = latent
             timing.mark(0)
-            tf.capture_sink = True
-            self._sink_forward(latent, torch.zeros((), dtype=torch.float32), step=4, pp=pp)
-            tf.capture_sink = False
-            ctx.enqueue(request_id, plan, chunk_tokens=self.block_size)
-            adapter = PhysisWanCell(
-                tf,
-                sampler=sampler,
-                prompt_embeds=prompt,
-                latent_shape=self.latent_shape,
-                seed=seed,
-                device=device,
-                dtype=dtype,
-                on_finished=timing.mark,
-            )
-            run_cell_pipeline(ctx=ctx, members={request_id: adapter})
+            try:
+                self._prepare_clean_sink(request_id, latent, pp=pp, kv=kv)
+                ctx.enqueue(request_id, plan, chunk_tokens=self.block_size)
+                adapter = PhysisWanCell(
+                    tf,
+                    sampler=sampler,
+                    prompt_embeds=prompt,
+                    latent_shape=self.latent_shape,
+                    seed=seed,
+                    device=device,
+                    dtype=dtype,
+                    on_finished=timing.mark,
+                )
+                run_cell_pipeline(ctx=ctx, members={request_id: adapter})
+            except Exception:
+                ctx.drop(request_id)
+                raise
             finished = self._gather_finished(adapter.finished, pp)
             durations = timing.durations(pp)
             if self.pp_rank == 0:
@@ -304,5 +352,4 @@ class PhysisWanPipeline(CausVidWanPipeline):
                 outputs.append(result)
             else:
                 outputs.append(self._placeholder_output(device, dtype))
-            tf.sink_pages.clear()
         return outputs
