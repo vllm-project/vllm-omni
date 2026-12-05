@@ -1858,7 +1858,6 @@ def test_build_connector_meta_saves_only_new_blocks_after_mixed_hit(
     assert load.load_spec == LoadSpec(vllm_cached_tokens=16, kvpool_cached_tokens=32, can_load=True)
     assert not load.can_save
 
-    # On the next step the first two blocks are available and the suffix runs.
     request.num_computed_tokens = 32
     block_ids = blocks.get_block_ids()
     step = SchedulerOutput.make_empty()
@@ -1894,8 +1893,6 @@ def test_promotion_does_not_hold_capture_lock_and_rechecks_attempt(connector, ca
     save_prefix(connector, attempt, 2)
 
     def promote(ids, rows):
-        # The output-builder thread may need the connector before it can
-        # release a local staging slot that promotion is waiting to claim.
         acquired = threading.Event()
 
         def capture_peer():
@@ -1938,8 +1935,7 @@ def test_combined_aligned_prompt_keeps_final_block_for_compute(connector):
     spec = connector.connector_scheduler.load_specs["mixed"]
     assert (spec.vllm_cached_tokens, spec.kvpool_cached_tokens) == (4, 12)
     assert spec.tail_key_boundaries == (TailKeyBoundary(0, 12),)
-    # On the next request all reusable whole blocks are local; the last block
-    # is recomputed without consulting Mooncake, just like native local APC.
+
     request.request_id = "next"
     assert connector.get_num_new_matched_tokens(request, 12) == (0, False)
     assert lookup.call_count == 1
@@ -1976,8 +1972,6 @@ def test_internal_pool_write_failure_is_not_reported_as_recoverable_load(connect
     connector._read_executor.run()
     connector.native_result = KVConnectorTransferResults(finished_recving={attempt.token})
     try:
-        # The manager cannot recover its writer invariants after this failure.
-        # Returning failed_recving would falsely promise a healthy retry.
         with pytest.raises(RuntimeError, match="local pool writer failure"):
             connector.get_transfer_results(set())
         assert not recorded(connector.connector_worker, "joint_load")
@@ -2103,8 +2097,6 @@ def test_hs_failure_waits_for_a_cpu_sibling(connector, monkeypatch, failure):
                 if submissions == 2:
                     assert entered.wait(timeout=5)
                     if failure == "submit_after_queue":
-                        # ThreadPoolExecutor can enqueue before trying to start
-                        # another worker. Its caller may never get this Future.
                         submit(*args, **fields)
                         assert sibling_entered.wait(timeout=5)
                     failed.set()
@@ -2122,8 +2114,7 @@ def test_hs_failure_waits_for_a_cpu_sibling(connector, monkeypatch, failure):
             if failure == "submit_after_queue":
                 release_first.set()
                 assert first_finished.wait(timeout=5)
-            # A held sibling, even without a returned Future, keeps the read
-            # and its staging reservation alive until all CPU access ends.
+
             with pytest.raises(TimeoutError):
                 future.result(timeout=0.2)
         finally:

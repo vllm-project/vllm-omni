@@ -84,7 +84,7 @@ _HS_HEADER_ALLOWANCE = 16392
 # One Store round trip fetches the HS objects and completion records of up to
 # this many payload bytes, far below the client's default 4 GiB buffer.
 _READ_BATCH_BYTES = 16 * 1024 * 1024
-# Bound a native KV call so HS copies can enter the same local memcpy queue.
+
 _KV_READ_BATCH_BYTES = 96 * 1024 * 1024
 _KV_POLL_SECONDS = 0.005
 # The load path and library version do not change cached values;
@@ -207,15 +207,12 @@ class JointStoreWorker(MooncakeStoreWorker):
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         super().register_kv_caches(kv_caches)
-        # Registration precedes request submission. Scope batching to the
-        # native receiver; lookup, HS reads, and writes keep the original Store.
+
         for receiver in self.kv_recv_threads:
             if not isinstance(receiver.store, _KVReadStore):
                 receiver.store = _KVReadStore(receiver.store)
 
     def wait_for_save(self, metadata: MooncakeStoreConnectorMetadata) -> None:
-        # Initialize the native writer's cursor before it sees its first job.
-        # token_ids_start is also meaningful when KV event tokens are disabled.
         if self.kv_send_thread is not None:
             with self.kv_send_thread.done_task_lock:
                 for req in metadata.requests:
@@ -491,8 +488,6 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         req_id = request.request_id
         previous = self._local_tokens.get(req_id)
         if previous is not None and previous != num_computed_tokens:
-            # A pending lookup owns its original suffix. GPU eviction while
-            # it waits can change that suffix; never apply the old reply.
             self._end_lookup(req_id)
         self._local_tokens[req_id] = num_computed_tokens
         if self.local_prefix_caching:
@@ -508,8 +503,6 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
             return 0, False
         started = self._lookup_started.setdefault(req_id, time.monotonic())
         if num_computed_tokens:
-            # Chained hashes keep their identity when sliced. The native RPC
-            # returns suffix-relative boundaries; translate them back once.
             result = self.connector_scheduler.client.lookup(
                 req_id,
                 request.num_tokens - num_computed_tokens,
@@ -790,8 +783,7 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         n = tokens - attempt.local_tokens
         if not hashes or len(hashes) * self.block_size != n:
             raise ValueError("incomplete HS prefix")
-        # Size and dtype come from the admitted request/model, not the payload.
-        # No output reaches promotion or a request until every block validates.
+
         outputs = {
             name: torch.empty((n, self.hidden_size), dtype=self.hs_dtype, device="cpu")
             for name in ("embedding", "hidden")
@@ -805,10 +797,6 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
             keys = [hs_key(self.namespace, block_hash) for block_hash in batch]
             return store.get_batch([name for key in keys for name in (key, key + ":ready")])
 
-        # The read owns both pools. A failed submission can already have queued
-        # work without returning its Future; context exit still drains it.
-        # At most one 16 MiB batch is read ahead, within the existing 3x row
-        # reservation. No output is published until all batches validate.
         with (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="omni-mooncake-hs-prefetch") as reader,
             ThreadPoolExecutor(max_workers=2, thread_name_prefix="omni-mooncake-hs-decode") as decoder,
@@ -916,8 +904,6 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
                     pending.failure_reported = True
                     self._record_load(pending, pending.reason)
                 if (pending.failed or attempt.cancelled) and pending.kv_done and not pending.completion_reported:
-                    # The GPU destinations can be freed once native copies
-                    # drain, even while a failed CPU read still holds memory.
                     current = self._attempts.get(attempt.req_id)
                     if current is None or current.token == token:
                         finished.add(attempt.req_id)
@@ -927,21 +913,14 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         for token, pending, tensors in ready:
             attempt = pending.attempt
             if not pending.failed and not attempt.cancelled and self.local_prefix_caching:
-                # Pool import can wait for an async output to release staging.
-                # That output calls capture_step, so never hold our lock here.
                 try:
                     if self._prefix_cache_promoter is None or tensors is None:
                         raise RuntimeError("Mooncake local prefix pool is not initialized")
                     self._prefix_cache_promoter(list(pending.ordered_block_ids), tensors)
                 except ValueError as exc:
-                    # Validation has not touched pool rows. Internal writer
-                    # failures are fatal under the local cache contract and
-                    # must propagate instead of advertising safe recompute.
                     logger.warning("Mooncake HS promotion failed for %s: %s", attempt.req_id, exc)
                     pending.fail("promotion_error")
             with self._lock:
-                # Promotion may have waited while cancellation retired this
-                # attempt. Never publish its completion for a successor.
                 current = self._attempts.get(attempt.req_id)
                 active = current is attempt and not attempt.cancelled
                 self._reserved_bytes -= pending.reserved_bytes
@@ -1170,8 +1149,6 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
             if attempt.rows is None:
                 attempt.rows = RequestHS(prompt_len, self.block_size, self.settings.max_hs_bytes)
                 if self.local_prefix_caching:
-                    # The local manager assembles both local and promoted rows.
-                    # Stage only whole blocks computed by this attempt.
                     attempt.rows.skip_prefix(start_token)
             fresh_end = min(prompt_len, start_token + tensors["embedding"].shape[0])
             computed = max(0, fresh_end - start_token)

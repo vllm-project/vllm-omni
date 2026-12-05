@@ -245,8 +245,7 @@ def _map_offload_config(args: "OmniEngineArgs") -> None:
             raise ValueError("mooncake_config cannot be combined with an explicit kv_transfer_config")
         if kv_store.get("kv_role", "kv_both") != "kv_both":
             raise ValueError("Mooncake KV/HS caching requires kv_role=kv_both")
-        # Preserve the external-only default; local/Mooncake cooperation is
-        # enabled explicitly on the Thinker stage.
+
         if args.enable_prefix_caching is None:
             args.enable_prefix_caching = False
         args.kv_transfer_config = KVTransferConfig(

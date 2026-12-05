@@ -535,9 +535,7 @@ class OmniPrefixCacheManager:
                     promoted_tids.append(tid)
                 finally:
                     write_ctx.snapshot.release()
-        # Each writer retains its staging page after the step holder is
-        # released above. Stage the next chunk while it writes, then withhold
-        # receive completion until every destination row has been committed.
+
         self._controller.join(promoted_tids)
         with self._state_lock:
             self._commit_drained_writes()

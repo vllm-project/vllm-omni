@@ -246,9 +246,7 @@ def test_two_level_local_external_mixed_promotion_and_failure(tmp_path, monkeypa
     pytest.importorskip("mooncake")
     model = os.environ.get("MOONCAKE_TEST_MODEL", MODEL)
     full = helpers.prompts(1)[0]
-    # A shorter request shares the beginning but closes its user message early.
-    # After a local reset it repopulates only the leading part of the full
-    # prompt; the remaining full-prompt blocks must come from Mooncake.
+
     short = {
         "prompt": full["prompt"].split("Fact 12:")[0]
         + "Repeat Fact 0 above word for word.<|im_end|>\n<|im_start|>assistant\n"

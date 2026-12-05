@@ -2247,8 +2247,7 @@ def test_external_promotion_overlaps_staging_but_waits_for_every_write(monkeypat
             finally:
                 release.set()
             future.result(timeout=5)
-        # Five chunks through two staging pages must not overwrite a page
-        # whose earlier pool write is still using it.
+
         slots = mgr._get_hit_slots(20, block_ids)
         torch.testing.assert_close(mgr._pool.rows("capture", slots), rows, rtol=0, atol=0)
         assert not any(mgr._controller._staging_pool._busy)

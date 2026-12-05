@@ -43,7 +43,6 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
             if runner.omni_prefix_cache is not None:
                 from vllm_omni.worker_v2.mooncake_capture import bind_mooncake_prefix_cache
 
-                # The native connector now owns the final GPU KV views.
                 bind_mooncake_prefix_cache(runner)
 
     def weight_sharing_control(self, operation: str, messages: tuple[bytes, ...] = ()) -> dict[str, object]:

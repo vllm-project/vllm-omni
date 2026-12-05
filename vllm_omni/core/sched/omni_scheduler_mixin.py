@@ -1328,9 +1328,6 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         cudagraph_stats: CUDAGraphStat | None,
         perf_stats: PerfStats | None,
     ) -> None:
-        # Connector records are drained every engine step, but scheduler
-        # statistics are emitted at most once a second. Retain records until
-        # that emission instead of dropping transfers from throttled steps.
         pending = getattr(self, "_pending_kv_connector_stats", None)
         if pending is not None:
             kv_connector_stats = pending.aggregate(kv_connector_stats) if kv_connector_stats is not None else pending

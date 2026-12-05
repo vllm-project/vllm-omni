@@ -128,7 +128,7 @@ def test_mooncake_promotion_binds_after_native_connector_activation(monkeypatch,
     connector = MagicMock(spec=OmniMooncakeStoreConnector)
     active = ActiveKVConnector.__new__(ActiveKVConnector)
     active.kv_connector = connector
-    # vLLM 0.34 uses the real no-op wrapper until extensible memory is final.
+
     runner.kv_connector = NO_OP_KV_CONNECTOR if extensible else active
     runner._init_omni_prefix_cache(is_profiling=False)
 

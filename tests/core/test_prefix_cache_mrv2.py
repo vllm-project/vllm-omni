@@ -217,14 +217,13 @@ def test_resume_above_watermark_replays_gap(harness):
 
 
 def test_external_promotion_combines_local_external_and_fresh_rows(harness):
-    # One local block followed by a noncontiguous external destination.
     harness.mgr.discard_step(harness.step([("warm", 0, 4)], new=[("warm", 0, [0])])[1])
     external = torch.full((4, HIDDEN), 42.0)
     harness.mgr.promote_blocks([3], {HIDDEN_KEY: external})
     _, step_id = harness.step([("mixed", 8, 2)], new=[("mixed", 8, [0, 3, 4])], finished=["warm"])
     expected = torch.cat((rows_for(range(4)), external, rows_for([16, 17])))
     assert torch.equal(harness.mgr.materialize(step_id, ["mixed"]).hidden_states["mixed"], expected)
-    # A later request serves the promoted block entirely through local lookup.
+
     _, step_id = harness.step([("local", 8, 2)], new=[("local", 8, [0, 3, 5])], finished=["mixed"])
     expected = torch.cat((rows_for(range(4)), external, rows_for([20, 21])))
     assert torch.equal(harness.mgr.materialize(step_id, ["local"]).hidden_states["local"], expected)

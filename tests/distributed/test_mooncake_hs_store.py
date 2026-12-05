@@ -231,8 +231,7 @@ def test_native_mixed_read_skips_locally_resident_prefix(native_store, native_co
     assert store.put(kv_key, b"test-kv-commit") == 0
     expected = tensors(10)
     connector._save_hs(PendingSave(attempt, [(4, 8, expected)], 0))
-    # Neither local object exists in the Store. The suffix must still restore
-    # using its absolute token range in the safetensors header.
+
     assert store.batch_is_exist([local_hs, local_kv]) == [0, 0]
     actual = connector._read_hs(attempt, 8)
     assert all(torch.equal(actual[name], expected[name]) for name in expected)
