@@ -28,7 +28,7 @@ from .pipeline_minimax_h3 import (
     _prepare_minimax_h3_video_output,
     get_minimax_h3_post_process_func,
 )
-from .vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE
+from .vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE, vae_omni_ops_enabled
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
 
 
@@ -80,6 +80,7 @@ class MiniMaxH3DecoderPipeline(
         super().__init__()
         self.od_config = od_config
         self.parallel_config = od_config.parallel_config
+        use_omni_ops = vae_omni_ops_enabled(od_config.additional_config)
         self.device = get_local_device()
         model_path = Path(
             resolve_minimax_h3_decoder_model_path(str(od_config.model), od_config.revision, od_config.task_type)
@@ -101,6 +102,7 @@ class MiniMaxH3DecoderPipeline(
             decode_only=True,
             trust_remote_code=od_config.trust_remote_code,
             lightvae_decoder_path=resolve_h3_lightvae_decoder_path(od_config.additional_config),
+            use_omni_ops=use_omni_ops,
             stack_decode_tiles=od_config.vae_stack_tiles,
             quantization_config=quantization_config,
         )
