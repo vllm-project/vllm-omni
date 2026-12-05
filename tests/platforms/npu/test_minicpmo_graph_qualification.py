@@ -3,6 +3,7 @@
 """Prefill and decode graphs must qualify against the reference path."""
 
 import asyncio
+import random
 from contextlib import nullcontext
 from unittest.mock import Mock
 
@@ -15,7 +16,13 @@ pytest.importorskip("vllm_ascend")
 from vllm.config import CUDAGraphMode
 
 from tests.helpers.mark import hardware_marks
-from vllm_omni.platforms.npu.worker import prefill_graph, prefill_startup, talker_batched_decode, talker_fused_decode
+from vllm_omni.platforms.npu.worker import (
+    prefill_graph,
+    prefill_startup,
+    talker_batched_decode,
+    talker_fused_batch,
+    talker_fused_decode,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
 
@@ -181,6 +188,63 @@ def test_fused_decode_checks_shadow_before_commit(monkeypatch, matches):
     )
     assert commit.call_count == int(matches)
     assert graph.run.call_count == (2 if matches else 1)
+
+
+def test_fused_batch_commits_per_request_eos_and_rng():
+    width = talker_fused_decode.WIDTH
+    eos = 255
+    requests = []
+    packed = []
+    for row, stop_frame in enumerate((0, 3, width)):
+        step = 50 + row
+        state = {"step": step, "codes": torch.tensor([row]), "last_code": row, "codec_full_ids": []}
+        sampler = {"step": step, "history": [row], "generator": random.Random(row)}
+        requests.append(talker_fused_decode.LiveRequest({}, str(row), state, sampler))
+        packed.append(
+            [
+                [10 + row * width + frame if frame < stop_frame else eos, frame < stop_frame, frame >= stop_frame, 0]
+                for frame in range(width)
+            ]
+        )
+    hidden = torch.arange(width * len(requests) * 2).reshape(width, len(requests), 2).float()
+    talker = Mock()
+    talker._request_codec_history = {}
+    talker._host_sample_device_ids = torch.arange(eos + 1)
+    talker._step_constants.return_value = (
+        torch.tensor([0.0, -torch.inf]),
+        torch.tensor([-torch.inf, 0.0]),
+        torch.tensor(False),
+        torch.tensor(True),
+        torch.empty((0, 1), dtype=torch.long),
+    )
+    output = talker_fused_batch.commit_batch(
+        talker,
+        requests,
+        hidden,
+        torch.tensor(packed).transpose(0, 1),
+        packed,
+        [talker_fused_decode.summarize(frames) for frames in packed],
+    )
+
+    assert torch.equal(output.text_hidden_states, hidden.transpose(0, 1).reshape(-1, 2))
+    stop_ids = talker.set_batch_stop_logits.call_args.args[0].argmax(-1).reshape(len(requests), width).tolist()
+    assert stop_ids == [[1] * width, [0] * 3 + [1] * (width - 3), [0] * width]
+    out = output.multimodal_outputs
+    assert [flag.item() for flag in out["meta"]["finished"]] == [True, True, False]
+    for row, (emitted, draws) in enumerate(((0, 1), (3, 4), (width, width))):
+        live = requests[row]
+        codes = [frame[0] for frame in packed[row][:emitted]]
+        rng = random.Random(row)
+        for _ in range(draws):
+            rng.random()
+        assert live.sampler["generator"].getstate() == rng.getstate()
+        assert live.state["step"] == live.sampler["step"] == 50 + row + draws
+        assert live.state["codec_full_ids"] == [frame[0] for frame in packed[row][:draws]]
+        assert live.state["last_code"] == (codes[-1] if codes else row)
+        assert live.sampler["history"] == ([row] + codes)[-width:]
+        assert live.info["audio_codes"]["current"].item() == packed[row][draws - 1][0]
+        assert out["codes"]["audio"][row].reshape(-1).tolist() == codes
+        assert out["meta"]["codec_frame_valid"][row].tolist() == [True] * emitted
 
 
 @pytest.mark.parametrize(
