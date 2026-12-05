@@ -406,6 +406,25 @@ def test_tiled_forward_preserves_batch_dependent_child_hook(decode):
     assert torch.count_nonzero(output).item() == 0
 
 
+def test_decoder_respects_custom_attention_forward_without_tile_keyword(monkeypatch):
+    vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config())
+    decoder = vae.decoder
+    assert vae._can_group_decode_tiles(vae._decode_tile)
+    assert not vae._can_group_decode_tiles(lambda tile: vae._decode_tile(tile))
+    block = decoder.transformer_blocks[0]
+    calls = []
+
+    def attention(hidden, rope):
+        calls.append(hidden.shape[0])
+        return torch.zeros_like(hidden)
+
+    monkeypatch.setattr(block.attn, "forward", attention)
+    assert not vae._can_group_decode_tiles(vae._decode_tile)
+    pixels = decoder(torch.randn(1, 24, 2, 3))
+    assert pixels.shape == (1, 3, 32, 48)
+    assert calls == [1]
+
+
 def test_prepare_decoder_weights_keeps_fp32_rope_bases():
     with torch.device("cpu"):
         vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config())
