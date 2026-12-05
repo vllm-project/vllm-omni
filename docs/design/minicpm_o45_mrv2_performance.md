@@ -20,8 +20,8 @@ caching on (see "Thinker prefix cache with drafts" below).
 Turn mode uses the stage-level MRv2 contracts from #8184. Thinker emits live
 latent metadata outside graph replay; Talker keeps codec history and EOS
 control on device. Code2Wav reuses mainline Whole-Euler Flow graphs and shared
-prompt state. The previous experimental block compilation, tiled attention,
-channels-last and merged-CFM implementations are removed.
+prompt state. Eligible CUDA CFM shapes use tiled attention in the fused DiT
+body; unsupported shapes retain the existing attention fallback.
 
 ## Ascend two-card profile
 
@@ -102,6 +102,15 @@ On CUDA, disabling TF32 with `token2wav_allow_tf32: false` or
 `cfm_fused_body: true` overrides that choice and may use TF32 attention.
 Slot pooling and its `cfm_row_offset_merge` option remain opt-in. Fusion changes
 floating-point rounding and does not promise identical waveforms.
+
+On NVIDIA CUDA, the fused body gathers both causal convolution histories
+directly into the caller's CNN cache instead of materializing intermediate
+gathers. Other backends retain their existing cache updates. SM90 FP16
+attention with eight 64-wide heads uses a 16-row query tile when the original
+32-row grid has fewer than two CTAs per SM; the key tile stays 64. Other
+geometries retain the 32-row query tile. The CFM step-graph path keeps the
+cache returned by replay, which can own storage distinct from the supplied
+output buffer.
 
 ## Optional CFM precision and speaker replay
 
@@ -256,7 +265,7 @@ load.
 ### CUDA MRv2 Talker K-step
 
 Use `minicpmo_4_5_turn.yaml` for CUDA turn serving. It inherits FlashAttention,
-synchronous scheduling, seven continuation drafts and the control stop ID from
+synchronous scheduling, fifteen continuation drafts and the control stop ID from
 `minicpmo_4_5.yaml`. The MRv2 Talker uses one FlashAttention query per codec
 frame, advances the position and KV slot, and re-embeds the confirmed codec.
 For a single-frame control, override CUDA stage 1 with
@@ -266,6 +275,19 @@ Mixed prefill and decode steps use the single-frame codec path. A K-step batch
 replays a CUDA graph when its sampling settings are supported, and falls back
 to the same per-frame attention view for other settings. The connector receives
 only valid codec frames, including the final short batch at EOS.
+
+For the batched-noise CUDA sampler, the Talker captures one frame and replays
+it sequentially K times after one graph-cache lookup. A device cursor selects
+each frame's position, KV slot, sequence length and pregenerated noise, and
+stores its outputs in the original row/frame order. Attention layers sharing
+metadata retain that aliasing; independent groups retain separate buffers.
+Capture warmup and failure rollback restore the request state, KV and RNG.
+Other sampling paths retain the full-K graph callback and eager fallback.
+
+Prefill admission is decided once per scheduler step. The draft guard and
+waiting-queue isolation share that decision, including when the maximum wait
+deadline passes during scheduling. Deferring a fresh prefill preserves K-step
+drafts only while the running requests still have uniform decode spans.
 
 The profile enables CUDA MPS for the colocated stages. CUDA Graphs are captured
 on demand for the batch sizes seen by the Talker. To prewarm a newly started

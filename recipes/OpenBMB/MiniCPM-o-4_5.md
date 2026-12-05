@@ -49,6 +49,114 @@ See the [performance contract](../../docs/design/minicpm_o45_mrv2_performance.md
 for controls and performance-evidence limits. CPU background
 reference extraction remains disabled because it regressed the C16 screen.
 
+## Single-GPU CUDA turn tuning
+
+The following opt-in overlay targets the Seed-TTS C64 workload. All four
+Code2Wav processes share one physical GPU through the inherited CUDA MPS
+configuration; these are stage replicas, not tensor parallelism. Keep the
+default deployment for other workloads. This configuration was measured on
+a large-memory L20X; it has not been qualified on an 80 GB H100 or other GPUs.
+It preserves 25-frame chunks, three frames of left context and five CFM steps.
+
+From the repository root, set `MODEL` to the checkpoint snapshot used by both
+the service and benchmark, then create a local overlay:
+
+```bash
+cat > minicpmo-turn-c64.yaml <<'YAML'
+base_config: vllm_omni/deploy/minicpmo_4_5_turn.yaml
+async_chunk: true
+session_mode: turn
+stages:
+  - stage_id: 0
+    max_num_seqs: 64
+  - stage_id: 1
+    max_num_seqs: 64
+  - stage_id: 2
+    max_num_seqs: 64
+platforms:
+  cuda:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          codec_chunk_frames: 25
+          micro_batch_size: 4
+          token2wav_runtime_prompt_cache_size: 16
+          token2wav_ref_cpu_prefetch_workers: 0
+    stages:
+      - stage_id: 0
+        enable_prefix_caching: false
+        speculative_config:
+          method: ngram
+          num_speculative_tokens: 7
+          prompt_lookup_min: 1
+          prompt_lookup_max: 4
+      - stage_id: 1
+        additional_config:
+          minicpmo_talker_refill_coalesce: true
+          ar_prefill_admission_min_batch: 4
+          ar_prefill_admission_max_wait_ms: 100
+          ar_prefill_admission_min_running: 1
+      - stage_id: 2
+        num_replicas: 4
+        devices: "0,0,0,0"
+        max_num_seqs: 64
+        additional_config:
+          generation_min_batch_size: 4
+          generation_max_wait_ms: 25
+          generation_max_regular_batch: 16
+YAML
+
+vllm serve "$MODEL" --omni --trust-remote-code \
+  --served-model-name MiniCPM-o-4_5 --deploy-config minicpmo-turn-c64.yaml
+```
+
+Thinker uses seven-token ngram speculation with prefix caching disabled;
+Talker retains the inherited K16 codec loop. The existing
+`test_minicpmo_4_5_async_prefix` performance case instead removes Thinker
+speculation and enables prefix caching. Results from this overlay do not
+establish that case's performance.
+
+To reproduce the request sequence, prepare the English
+`zhaochenyang20/seed-tts-eval` dataset and the dependencies used by the
+[Seed-TTS evaluator](../../vllm_omni/benchmarks/data_modules/seed_tts_eval.py).
+Set `SEED_TTS_DATA` to the dataset directory and give the evaluator the same
+GPU visibility as the service.
+Run all four phases against the same freshly started service, with no extra
+requests between phases. C64 scoring starts after the timed request phase.
+
+```bash
+RESULTS=results-r1
+export SEED_TTS_EVAL_DEVICE=cuda:0
+export SEED_TTS_SIM_EVAL=1 SEED_TTS_SIM_DEVICE=cuda:0
+export SEED_TTS_UTMOS_EVAL=1 SEED_TTS_UTMOS_DEVICE=cuda:0
+export SEED_TTS_WER_SAVE_AUDIO_DIR="$RESULTS/c64-audio"
+
+for phase in '1 32 2' '16 256 16' '32 512 32' '64 1088 0'; do
+  read -r concurrency prompts warmups <<< "$phase"
+  quality=()
+  if [ "$concurrency" -eq 64 ]; then
+    quality=(--seed-tts-wer-eval --seed-tts-wer-save-items)
+  fi
+  vllm bench serve --omni --model MiniCPM-o-4_5 --tokenizer "$MODEL" \
+    --trust-remote-code --host 127.0.0.1 --port 8000 \
+    --backend openai-chat-omni --endpoint /v1/chat/completions \
+    --dataset-name seed-tts --dataset-path "$SEED_TTS_DATA" --seed-tts-locale en \
+    --no-oversample --disable-shuffle --seed 0 --request-rate inf \
+    --num-prompts "$prompts" --max-concurrency "$concurrency" \
+    --num-warmups "$warmups" --omni-fail-fast-on-timeout \
+    --ready-check-timeout-sec 0 \
+    --extra-body '{"modalities":["text","audio"],"chat_template_kwargs":{"enable_thinking":false,"use_tts_template":true}}' \
+    --percentile-metrics ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration \
+    --save-result --save-detailed --result-dir "$RESULTS" \
+    --result-filename "c${concurrency}-n${prompts}.json" "${quality[@]}"
+done
+```
+
+Repeat with a fresh service and a separate results directory. Each complete
+sweep submits 1,938 HTTP requests, including warmups, and scores all 1,088
+C64 utterances. Preserve every repeat and inspect request/scoring failures
+alongside RTF, WER and SIM.
+
 ## References
 
 - [Two-card Ascend features and serving](MiniCPM-o-4_5-Ascend.md).
