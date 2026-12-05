@@ -1320,6 +1320,7 @@ def test_stage_launch_uses_configured_mps_pipe_and_rejects_conflicts(monkeypatch
     monkeypatch.setattr(runtime_mod, "acquire_device_locks", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(runtime_mod, "physical_gpu_uuid", lambda _: "GPU-example")
     monkeypatch.setattr(runtime_mod.current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(runtime_mod.current_omni_platform, "is_ppu", lambda: False)
     monkeypatch.setattr(cuda_mps.shutil, "which", lambda _: "/bin/mps-control")
     controls = []
 

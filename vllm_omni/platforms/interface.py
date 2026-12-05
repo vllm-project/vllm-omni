@@ -54,6 +54,10 @@ class OmniPlatform(Platform):
     def is_cuda(self) -> bool:
         return self._omni_enum == OmniPlatformEnum.CUDA
 
+    @classmethod
+    def is_ppu(cls) -> bool:
+        return False
+
     def is_rocm(self) -> bool:
         return self._omni_enum == OmniPlatformEnum.ROCM
 

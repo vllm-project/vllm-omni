@@ -85,6 +85,7 @@ def mps_runtime(monkeypatch):
     runtime._mps_unavailable_gpus = {}
     monkeypatch.setattr(stage_runtime, "physical_gpu_uuid", lambda device: "GPU-example")
     monkeypatch.setattr(stage_runtime.current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(stage_runtime.current_omni_platform, "is_ppu", lambda: False)
     yield runtime
     runtime._close_mps_servers()
 
@@ -206,6 +207,18 @@ def test_runtime_skips_ambiguous_placement(devices, monkeypatch):
     monkeypatch.setattr(stage_runtime, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
     config = {"cuda_mps": True}
     assert runtime._mps_environment(devices, config) == {}
+    assert config["cuda_mps"] is False
+
+
+def test_runtime_skips_mps_on_ppu(monkeypatch):
+    from vllm_omni.engine import stage_runtime
+
+    runtime = StageRuntime.__new__(StageRuntime)
+    monkeypatch.setattr(
+        stage_runtime, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True, is_ppu=lambda: True)
+    )
+    config = {"cuda_mps": True}
+    assert runtime._mps_environment("0", config) == {}
     assert config["cuda_mps"] is False
 
 
