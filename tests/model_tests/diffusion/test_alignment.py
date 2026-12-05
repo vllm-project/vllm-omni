@@ -113,6 +113,7 @@ EXCLUDED_MODELS = [
     # Pro DiT is ~56 GiB bf16 and the Hub checkpoint is gated. Covered by
     # tests/diffusion/models/kandinsky6 and the real-checkpoint E2E smoke.
     "Kandinsky6TI2VAPipeline",
+    "KandinskyImageSRPipeline",
     "OmniVoicePipeline",
     "OmniVoice",
     "Cosmos3OmniDiffusersPipeline",
