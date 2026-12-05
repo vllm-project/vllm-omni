@@ -65,6 +65,7 @@ def test_video_pipeline_rejects_non_video_final_outputs(stage_configs):
         "SanaVideoPipeline",
         "SanaImageToVideoPipeline",
         "SanaWmPipeline",
+        "BoundlessWorldModelPipeline",
     ],
 )
 def test_registered_video_aliases_declare_video_output(model_class_name):
