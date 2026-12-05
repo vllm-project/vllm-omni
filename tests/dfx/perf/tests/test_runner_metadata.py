@@ -892,6 +892,10 @@ def test_voxtral_perf_replays_c1_readiness_after_nightly_split(monkeypatch):
         assert call["num_warmups"] == expected_warmups
 
 
+def _qwen3_c8_params(config):
+    return next(p for p in config["benchmark_params"] if p["name"] == "c8_accuracy_response_stats")
+
+
 @pytest.mark.parametrize("dataset", ["omniinteract", "omni_duplex_eval"])
 def test_qwen3_duplex_c8_measures_and_judges_distinct_samples(monkeypatch, dataset, pytestconfig):
     from dataclasses import dataclass
@@ -903,7 +907,7 @@ def test_qwen3_duplex_c8_measures_and_judges_distinct_samples(monkeypatch, datas
 
     config_path = Path(__file__).with_name(f"test_qwen3_omni_duplex_{dataset}.json")
     config = json.loads(config_path.read_text())[0]
-    params = dict(config["benchmark_params"][0])
+    params = _qwen3_c8_params(config)
     count = 60 if dataset == "omniinteract" else 120
     prefix = "omniinteract" if dataset == "omniinteract" else "duplex_eval"
     assert not params.get("duplex_performance_only")
@@ -1010,7 +1014,11 @@ def test_perf_sweep_collects_all_baseline_regressions(monkeypatch, pytestconfig)
         ([167.096, 155.2, 156.0], False),
     ],
 )
-def test_perf_sweep_confirms_h100_ttfp_with_median(monkeypatch, tmp_path, ttfp_values, passes):
+@pytest.mark.parametrize(
+    "sweep_name,sweep_value",
+    [("max_concurrency", 64), ("request_rate", 0.5)],
+)
+def test_perf_sweep_confirms_h100_ttfp_with_median(monkeypatch, tmp_path, ttfp_values, passes, sweep_name, sweep_value):
     from tests.dfx.conftest import BENCHMARK_RESULT_PATH_KEY, PerformanceBaselineRegressionError
     from tests.dfx.perf.scripts import run_benchmark
 
@@ -1052,7 +1060,7 @@ def test_perf_sweep_confirms_h100_ttfp_with_median(monkeypatch, tmp_path, ttfp_v
         "test_name": config["test_name"],
         "params": {
             "num_prompts": [4],
-            "max_concurrency": [64],
+            sweep_name: [sweep_value],
             "baseline_confirmation": {
                 "H100": {
                     "metrics": ["median_audio_ttfp_ms", "mean_audio_ttfp_ms"],
@@ -1080,6 +1088,7 @@ def test_perf_sweep_confirms_h100_ttfp_with_median(monkeypatch, tmp_path, ttfp_v
             )
 
     assert len(calls) == 3
+    assert [call["flow"] for call in calls] == [sweep_value] * 3
     assert all("--baseline-confirmation" not in call["args"] for call in calls)
     assert [call.get("result_filename_suffix") for call in calls] == [None, "confirmation-2", "confirmation-3"]
     result_paths = list(tmp_path.glob("attempt-*.json"))
@@ -1489,11 +1498,12 @@ def test_minicpmo_duplex_eval_config_replays_pr_correction_ids_at_c8(monkeypatch
     config = json.loads((Path(__file__).parent / "test_minicpmo_4_5_omni_duplex_eval.json").read_text())[0]
     qwen3 = json.loads((Path(__file__).parent / "test_qwen3_omni_duplex_omni_duplex_eval.json").read_text())[0]
     params = config["benchmark_params"][0]
-    qwen3_ids = qwen3["benchmark_params"][0]["duplex_eval_ids"]
+    qwen3_c8 = _qwen3_c8_params(qwen3)
+    qwen3_ids = qwen3_c8["duplex_eval_ids"]
     assert params["duplex_eval_ids"] == qwen3_ids
     assert len(set(params["duplex_eval_ids"])) == params["num_prompts"][0] == 120
     assert params["duplex_eval_split"] == "PR_correction"
-    assert params["duplex_eval_mix"] == qwen3["benchmark_params"][0]["duplex_eval_mix"] == "question"
+    assert params["duplex_eval_mix"] == qwen3_c8["duplex_eval_mix"] == "question"
     assert "duplex_eval_accuracy_config" not in params
     assert config["judge_server_params"]["model"] == params["duplex_eval_judge_model"]
     assert params["duplex_eval_evaluate"]
@@ -2390,7 +2400,7 @@ def _qwen3_joint_result(dataset):
     from pathlib import Path
 
     config = json.loads(Path(__file__).with_name(f"test_qwen3_omni_duplex_{dataset}.json").read_text())[0]
-    params = config["benchmark_params"][0]
+    params = _qwen3_c8_params(config)
     count = params["num_prompts"][0]
     result = _response_performance_result(params["dataset_name"])
     result["completed"] = count
@@ -2496,7 +2506,8 @@ def test_qwen3_correction_score_floor(case_index, hardware, monkeypatch, pytestc
     monkeypatch.setattr(runner, "get_runtime_resource_label", lambda: hardware)
     monkeypatch.setattr(runner, "run_benchmark", benchmark)
     server = ServerEndpoint(judge_base_url="http://localhost:8001")
-    case = {"test_name": config["test_name"], "params": config["benchmark_params"][0]}
+    c8 = _qwen3_c8_params(config)
+    case = {"test_name": config["test_name"], "params": c8}
     accuracy["pr"]["mean_all_success"] = 84 / count
     runner.test_performance_benchmark(server, case, pytestconfig)
     accuracy["pr"]["mean_all_success"] = 83 / count

@@ -133,6 +133,7 @@ MEDIAN_PEAK_MEMORY_MB = f"median_{PEAK_MEMORY_MB}"
 STD_PEAK_MEMORY_MB = f"std_{PEAK_MEMORY_MB}"
 PERCENTILES_PEAK_MEMORY_MB = f"percentiles_{PEAK_MEMORY_MB}"
 
+STAGE_ICL_MS = "stage_icl_ms"
 STAGE_DURATIONS_MEAN = "stage_durations_mean"
 STAGE_DURATIONS_P50 = "stage_durations_p50"
 STAGE_DURATIONS_P99 = "stage_durations_p99"
@@ -185,6 +186,7 @@ AUDIO_SAMPLE_RATE = "audio_sample_rate"
 NUM_REQUESTS_RUNNING = METRIC_PREFIX + "num_requests_running"
 NUM_REQUESTS_WAITING = METRIC_PREFIX + "num_requests_waiting"
 E2E_REQUEST_LATENCY_S = METRIC_PREFIX + "e2e_request_latency_s"
+IDLE_WAKE_WAIT_S = METRIC_PREFIX + "idle_wake_wait_s"
 
 # Per-finished_reason Counter; finished_reason ∈ {stop, length, abort, ...}.
 # Aborts include client disconnect / cancellation paths. Counter auto-suffixes

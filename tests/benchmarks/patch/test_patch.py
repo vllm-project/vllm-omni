@@ -7,6 +7,7 @@ Unit tests for patch.py
 
 import asyncio
 import base64
+import io
 import json
 import time
 from argparse import Namespace
@@ -504,10 +505,11 @@ def create_sse_chunk(data_dict):
     return f"data: {json.dumps(data_dict)}\n\n".encode()
 
 
-def test_chat_text_timing_metrics_request_stage_metrics():
+@pytest.mark.parametrize("percentile_metrics", ["ttft,tpot,itl,e2el", "icl"])
+def test_chat_stage_timing_metrics_request_stage_metrics(percentile_metrics):
     args = Namespace(
         backend="openai-chat-omni",
-        percentile_metrics="ttft,tpot,itl,e2el",
+        percentile_metrics=percentile_metrics,
         print_stage=False,
         extra_body={},
     )
@@ -1090,54 +1092,6 @@ class TestTextLatencyAttribute:
         output = MixRequestFuncOutput()
         assert hasattr(output, "text_latency"), "MixRequestFuncOutput should have text_latency attribute"
 
-    def test_text_latency_initial_value(self):
-        """Test that text_latency initializes to a default value"""
-        output = MixRequestFuncOutput()
-        # Check if attribute exists and has a value (should be 0.0 or similar default)
-        text_latency = getattr(output, "text_latency", None)
-        assert text_latency is not None or hasattr(output, "text_latency"), "text_latency attribute should exist"
-
-    @pytest.mark.asyncio
-    async def test_text_latency_assigned_with_text_response(self, mocker: MockerFixture):
-        """Test that text_latency is assigned when text response is received"""
-        request_input = RequestFuncInput(
-            model="test-model",
-            model_name="test-model",
-            prompt="test prompt",
-            api_url="http://test.com/v1/chat/completions",
-            prompt_len=10,
-            output_len=20,
-        )
-
-        # Create response chunks with text modality
-        chunks = [
-            create_sse_chunk(
-                {
-                    "choices": [{"delta": {"content": "Hello"}}],
-                    "modality": "text",
-                }
-            ),
-            create_sse_chunk(
-                {
-                    "choices": [{"delta": {"content": " world"}}],
-                    "modality": "text",
-                }
-            ),
-            b"data: [DONE]\n\n",
-        ]
-
-        mock_response = MockResponse(200, chunks)
-        mock_session = mocker.AsyncMock()
-        mock_session.post = mocker.MagicMock(return_value=mock_response)
-
-        # Act
-        output = await async_request_openai_chat_omni_completions(request_input, mock_session)
-
-        # Assert
-        assert output.success is True
-        assert hasattr(output, "text_latency"), "Output should have text_latency attribute"
-        assert output.text_latency > 0, "text_latency should be greater than 0 for text response"
-
     @pytest.mark.asyncio
     async def test_text_latency_updated_with_multiple_text_chunks(self, mocker: MockerFixture):
         """Test that text_latency is updated as more text chunks arrive"""
@@ -1316,7 +1270,7 @@ class TestTextLatencyAttribute:
 
     @pytest.mark.asyncio
     async def test_text_latency_value_consistency(self, mocker: MockerFixture):
-        """Test that text_latency matches latency minus ttft relationship"""
+        """Text latency is positive and lies between TTFT and total latency"""
         request_input = RequestFuncInput(
             model="test-model",
             model_name="test-model",
@@ -1358,6 +1312,8 @@ class TestTextLatencyAttribute:
         assert output.ttft <= output.text_latency <= output.latency, (
             "text_latency should be between ttft and total latency"
         )
+
+        assert output.text_latency > 0, "text_latency should be greater than 0 for text response"
 
 
 # ============================================================================
@@ -1759,7 +1715,50 @@ _MIN_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQ
 
 
 @pytest.mark.asyncio
-async def test_image_edits_defaults_to_non_streaming_json(mocker: MockerFixture) -> None:
+@pytest.mark.parametrize("size", [64, 1024 * 1024 + 1])
+@pytest.mark.parametrize("encoding", ["base64", "BASE64"])
+async def test_image_edit_data_url_is_a_file_part(size: int, encoding: str) -> None:
+    """Inline images must survive the server's 1 MiB multipart text limit."""
+    import aiohttp
+    from starlette.datastructures import Headers, UploadFile
+    from starlette.formparsers import MultiPartParser
+
+    image_bytes = b"x" * size
+    form = aiohttp.FormData()
+    patch._add_image_edit_input_to_form(form, f"data:image/png;{encoding}," + base64.b64encode(image_bytes).decode())
+    payload = form()
+    buffer = io.BytesIO()
+
+    class Writer:
+        async def write(self, chunk: bytes) -> None:
+            buffer.write(chunk)
+
+    await payload.write(Writer())
+
+    async def stream():
+        yield buffer.getvalue()
+
+    parsed = await MultiPartParser(Headers({"content-type": payload.content_type}), stream()).parse()
+    try:
+        assert "url" not in parsed
+        image = parsed["image"]
+        assert isinstance(image, UploadFile)
+        assert image.content_type == "image/png"
+        assert await image.read() == image_bytes
+    finally:
+        await parsed.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "references",
+    [
+        [f"data:image/png;base64,{_MIN_PNG_B64}"],
+        ["https://example.com/a.png", f"data:image/png;base64,{_MIN_PNG_B64}"],
+        [f"data:image/png;base64,{_MIN_PNG_B64}", "https://example.com/a.png"],
+    ],
+)
+async def test_image_edits_defaults_to_non_streaming_json(mocker: MockerFixture, references: list[str]) -> None:
     """Single-stage servers reject stream=true; default path must send stream=false + JSON."""
 
     class MockJsonResponse:
@@ -1789,6 +1788,7 @@ async def test_image_edits_defaults_to_non_streaming_json(mocker: MockerFixture)
             return None
 
     captured_stream: list[str] = []
+    captured_images: list[tuple[str, object]] = []
     import aiohttp
 
     real_add_field = aiohttp.FormData.add_field
@@ -1796,6 +1796,8 @@ async def test_image_edits_defaults_to_non_streaming_json(mocker: MockerFixture)
     def tracking_add_field(self, name, value=None, **kwargs):
         if name == "stream":
             captured_stream.append(str(value))
+        if name in {"image", "url"}:
+            captured_images.append((name, value))
         return real_add_field(self, name, value, **kwargs)
 
     mocker.patch.object(aiohttp.FormData, "add_field", tracking_add_field)
@@ -1810,12 +1812,16 @@ async def test_image_edits_defaults_to_non_streaming_json(mocker: MockerFixture)
         api_url="http://test.com/v1/images/edits",
         prompt_len=4,
         output_len=1,
-        multi_modal_content=[{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_MIN_PNG_B64}"}}],
+        multi_modal_content=[{"type": "image_url", "image_url": {"url": reference}} for reference in references],
         extra_body={"num_inference_steps": 4},
     )
     output = await async_request_openai_image_edits_omni(request, mock_session, pbar=None)
 
     assert captured_stream == ["false"]
+    if any(reference.startswith("https://") for reference in references):
+        assert captured_images == [("url", reference) for reference in references]
+    else:
+        assert captured_images == [("image", base64.b64decode(_MIN_PNG_B64))]
     assert output.success is True
     assert not output.error
     assert output.image_count == 1
@@ -2434,14 +2440,31 @@ def test_get_samples_forwards_upstream_multimodal_backends_kwarg(mocker: MockerF
 
 @pytest.mark.asyncio
 async def test_benchmark_preserves_stage_metrics_request_order_and_missing_snapshots(monkeypatch):
-    """Persist compact formal-request snapshots in input order, excluding warmups and retaining gaps."""
+    """Persist ordered compact snapshots and summarize measured internal chunk intervals."""
     second_finished = asyncio.Event()
     completion_order = []
     # Request 1 carries the empty dict that openai-chat-omni initializes before any SSE merge.
     snapshots = [
-        {"1": {"num_tokens_out": 1536, "finish_reason": "length", "vllm_itls_ms": [8.0, 9.0]}},
+        {
+            "0": {"output_unit_type": "text", "inter_output_latencies_ms": [999.0]},
+            "1": {
+                "num_tokens_out": 1536,
+                "finish_reason": "length",
+                "vllm_itls_ms": [8.0, 9.0],
+                "output_unit_type": "stream",
+                "inter_output_latencies_ms": [10.0, 20.0],
+            },
+        },
         {},
-        {"1": {"num_tokens_out": 486, "finish_reason": "stop"}, "2": {"audio_frames": 24000, "audio_duration_s": 1.0}},
+        {
+            "1": {
+                "num_tokens_out": 486,
+                "finish_reason": "stop",
+                "output_unit_type": "stream",
+                "inter_output_latencies_ms": [30.0, float("inf")],
+            },
+            "2": {"audio_frames": 24000, "audio_duration_s": 1.0},
+        },
     ]
     expected = [
         {"1": {"num_tokens_out": 1536, "finish_reason": "length"}},
@@ -2488,8 +2511,8 @@ async def test_benchmark_preserves_stage_metrics_request_order_and_missing_snaps
         disable_tqdm=True,
         num_warmups=2,
         profile=False,
-        selected_percentile_metrics=[],
-        selected_percentiles=[],
+        selected_percentile_metrics=["icl"],
+        selected_percentiles=[95.0],
         ignore_eos=True,
         goodput_config_dict={},
         max_concurrency=3,
@@ -2500,6 +2523,7 @@ async def test_benchmark_preserves_stage_metrics_request_order_and_missing_snaps
     )
     assert completion_order.index(1) < completion_order.index(0)
     assert result["request_stage_metrics"] == expected
+    assert result["stage_icl_ms"] == {"1": {"count": 3, "mean": 20.0, "median": 20.0, "p95": 29.0}}
 
 
 @pytest.mark.asyncio
