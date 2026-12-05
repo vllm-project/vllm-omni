@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 from torch.profiler import record_function
@@ -69,6 +69,7 @@ from vllm_omni.diffusion.models.interface import (
     SupportsSamplingStep,
     adopt_request_scoped_cache_dit,
     is_request_scoped_cache_dit_enabled,
+    supports_chunk_step_grouping,
     supports_interaction_apply,
     supports_step_execution,
 )
@@ -91,6 +92,7 @@ from vllm_omni.diffusion.sched.interface import (
     NewRequestData,
     validate_new_request_data_identity,
 )
+from vllm_omni.diffusion.worker.chunk_executor import advance_chunk
 from vllm_omni.diffusion.worker.input_batch import InputBatch, scatter_latents
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.diffusion.worker.stage_payload import DiffusionStagePayloadMixin
@@ -224,6 +226,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
     operations including loading, compilation, offloading, caching, and execution.
     The Worker only handles infrastructure (device, distributed env).
     """
+
+    _chunk_step_grouping: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -1579,16 +1583,121 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 if new_req.diffusion_kv_metadata is not None:
                     self.install_diffusion_kv_metadata(new_req.diffusion_kv_metadata)
                     installed_request_ids.append(new_req.request_id)
-            return self._execute_stepwise_core(
-                scheduler_output,
+            self._dispatch_step_resumes(scheduler_output)
+            run_step = partial(
+                self._execute_stepwise_core,
                 record_output_peak_memory=record_output_peak_memory,
                 in_diffusion_kv_memory_profile=in_diffusion_kv_memory_profile,
             )
+            if self._groups_chunk_steps(scheduler_output):
+                output = self._execute_grouped_chunk(scheduler_output, run_step)
+            else:
+                output = run_step(scheduler_output)
+            self._apply_step_wait(scheduler_output, output)
+            return output
         except Exception:
             self.release_step_requests(scheduler_output.scheduled_request_ids)
             if installed_request_ids:
                 self.remove_diffusion_kv_requests(installed_request_ids)
             raise
+
+    def _dispatch_step_resumes(self, scheduler_output: DiffusionSchedulerOutput) -> None:
+        """Let the pipeline install the input each woken request resumes with.
+
+        The scheduler owns the wait deadline and chooses the wake reason. This
+        runs before the step builds its batch and inside any binding a runner
+        subclass wraps around the call. A failure propagates to the stepwise
+        exception path, which releases the scheduled requests.
+        """
+        if not scheduler_output.step_resumes:
+            return
+        resume = getattr(self.pipeline, "ar_diffusion_resume_step", None)
+        if not callable(resume):
+            raise RuntimeError("Pipeline requested a step wait without a resume hook")
+        for request_id, reason in scheduler_output.step_resumes.items():
+            resume(self.state_cache[request_id], reason)
+
+    def _apply_step_wait(self, scheduler_output: DiffusionSchedulerOutput, output: BatchRunnerOutput) -> None:
+        """Ask the pipeline whether each request that emitted a clean chunk waits before the next one."""
+        wait_hook = getattr(self.pipeline, "ar_diffusion_step_wait", None)
+        if not callable(wait_hook):
+            return
+        for request_id in scheduler_output.scheduled_request_ids:
+            state = self.state_cache.get(request_id)
+            request_output = output.get_request_output(request_id)
+            if (
+                state is not None
+                and request_output is not None
+                and not request_output.finished
+                and request_output.result is not None
+                and not request_output.result.error
+            ):
+                request_output.wait_for_interaction = wait_hook(state)
+
+    def _groups_chunk_steps(self, scheduler_output: DiffusionSchedulerOutput) -> bool:
+        """Policy: does this stepwise call run the scheduled request's chunk to its boundary?
+
+        Only on a runner that opts in, for a lone streaming request of a
+        pipeline that declares ``supports_chunk_step_grouping``. The step that
+        reaches the chunk boundary is left for a fresh call. This lets the
+        scheduler process an interaction that arrived during the grouped work
+        before the pipeline applies interactions and prepares the next chunk.
+
+        This can only reduce interaction latency for chunks with at least two
+        denoise steps. A one-step chunk has no pre-boundary step at which to
+        yield, so it retains the baseline one-call interaction latency.
+        """
+        return (
+            self._chunk_step_grouping
+            and bool(self.od_config.streaming_output)
+            and len(scheduler_output.scheduled_request_ids) == 1
+            and supports_chunk_step_grouping(self.pipeline)
+        )
+
+    def _execute_grouped_chunk(
+        self,
+        scheduler_output: DiffusionSchedulerOutput,
+        run_step: Callable[[DiffusionSchedulerOutput], BatchRunnerOutput],
+    ) -> BatchRunnerOutput:
+        """Run the single-step core once, then repeatedly up to the step before the chunk boundary.
+
+        Further steps of the request's current chunk use a continuation of the
+        scheduler output: the request is presented as a cached request, with
+        nothing to admit or retire and none of the wave's one-time connector,
+        resume or interaction-boundary fields, so every further step is what
+        the next scheduler cycle would have asked for. Grouping steps this way
+        drops the scheduler/executor round trips between them.
+
+        The final step is deliberately not grouped. Returning at the
+        penultimate step gives the scheduler an opportunity to process RPCs
+        before the next call reaches the chunk boundary. One-step chunks have
+        no penultimate step, so their boundary remains part of the first call.
+
+        The loop stops at the first call that emits a result (a chunk or an
+        error), finishes the request, or leaves it without state; the core
+        already handles a mid-chunk failure or interrupt by finishing the
+        request with an error and dropping its state.
+        """
+        (request_id,) = scheduler_output.scheduled_request_ids
+        initial_state = self.state_cache.get(request_id)
+        previous_step_in_chunk = initial_state.step_in_chunk if initial_state is not None else None
+        output = run_step(scheduler_output)
+        continuation = DiffusionSchedulerOutput(
+            step_id=scheduler_output.step_id,
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=CachedRequestData(request_ids=[request_id]),
+            finished_req_ids=set(),
+            num_running_reqs=scheduler_output.num_running_reqs,
+            num_waiting_reqs=scheduler_output.num_waiting_reqs,
+            use_mixfusion=scheduler_output.use_mixfusion,
+        )
+        return advance_chunk(
+            request_id,
+            self.state_cache,
+            output,
+            partial(run_step, continuation),
+            previous_step=previous_step_in_chunk,
+        )
 
     def _step_execution_batch(self, states: Sequence[StepRequestState]) -> ExecutionBatch:
         """Describe independent step members before packing model-specific tensors."""
