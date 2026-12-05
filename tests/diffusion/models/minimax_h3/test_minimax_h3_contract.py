@@ -761,16 +761,19 @@ def test_encoder_task_validation_and_transformer_routing():
         "component_partition",
         "source_partitions",
         "expected_tasks",
+        "merged_transformer",
     ),
     [
-        (None, "combined", 2, "FL2VA", ["FL2VA", "Ref2VA"], {"t2va", "fl2va", "ref2va"}),
-        ("fl2va", "fl2va", 1, "FL2VA", ["FL2VA"], {"t2va", "fl2va"}),
-        ("ref2va", "ref2va", 1, "Ref2VA", ["Ref2VA"], {"ref2va"}),
+        (None, "combined", 2, "FL2VA", ["FL2VA", "Ref2VA"], {"t2va", "fl2va", "ref2va"}, False),
+        ("fl2va", "fl2va", 1, "FL2VA", ["FL2VA"], {"t2va", "fl2va"}, False),
+        ("ref2va", "ref2va", 1, "Ref2VA", ["Ref2VA"], {"ref2va"}, False),
+        ("fl2va", "fl2va", 1, "FL2VA", ["FL2VA"], {"t2va"}, True),
     ],
 )
 @pytest.mark.parametrize("load_text_encoder", [None, True, False])
 @pytest.mark.parametrize("trust_remote_code", [False, True])
 @pytest.mark.parametrize("custom_transformer", [False, True])
+@pytest.mark.parametrize("quantization_request", [None, {"transformer": None, "default": None}, {"default": None}])
 def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     monkeypatch,
     tmp_path,
@@ -780,9 +783,11 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     component_partition,
     source_partitions,
     expected_tasks,
+    merged_transformer,
     load_text_encoder,
     trust_remote_code,
     custom_transformer,
+    quantization_request,
 ):
     from vllm_omni.diffusion.data import (
         DiffusionParallelConfig,
@@ -873,12 +878,31 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     # independently resolve the gated repository through the local HF cache.
     monkeypatch.setattr("vllm_omni.diffusion.data.get_model_path", lambda model, revision: model)
 
+    merged_path = tmp_path / "qat" / "transformer"
+    if merged_transformer:
+        merged_path.mkdir(parents=True)
+        (merged_path / "config.json").write_text("{}")
+        (merged_path / "model.safetensors").touch()
+        (merged_path.parent / "model_index.json").write_text(
+            json.dumps(
+                {
+                    "_minimax_h3": {
+                        "partition": "fl2va",
+                        "tasks": ["t2va"],
+                        "base_schedule": [1, 0.7, 0.4, 0.15, 0],
+                        "sigma_shift_scales": {"video": 10, "audio": 2},
+                    }
+                }
+            )
+        )
+
     od_config = OmniDiffusionConfig(
         model="MiniMaxAI/MiniMax-H3",
         trust_remote_code=trust_remote_code,
         revision=None,
         task_type=task_type,
-        quantization_config=None,
+        quantization_config=quantization_request,
+        additional_config={"transformer_checkpoint": str(merged_path)} if merged_transformer else {},
         parallel_config=DiffusionParallelConfig(
             cfg_parallel_size=1,
             text_encoder_tp_size=1,
@@ -888,6 +912,17 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
         od_config.model_loaded["text_encoder"] = load_text_encoder
         od_config.model_loaded["vae_encoder"] = load_text_encoder
     pipeline_cls = CustomPipeline if custom_transformer else pipeline_module.MiniMaxH3Pipeline
+    if expected_dits == 2 and load_text_encoder is False:
+        serialized_partition = "FL2VA" if trust_remote_code else "Ref2VA"
+        metadata = {"quantization_config": {"quant_method": "mxfp4", "is_checkpoint_mxfp4_serialized": True}}
+        (tmp_path / serialized_partition / "transformer" / "config.json").write_text(json.dumps(metadata))
+    else:
+        serialized_partition = None
+    if quantization_request is not None and serialized_partition is not None:
+        with pytest.raises(ValueError, match="Quantization is disabled"):
+            pipeline_cls(od_config=od_config)
+        assert not created["dit"]
+        return
     pipeline = pipeline_cls(od_config=od_config)
     expect_encoder = load_text_encoder is not False
 
@@ -897,8 +932,21 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
         assert type(pipeline.transformers_ref) is FakeDiT
     assert pipeline.partition == expected_partition
     assert pipeline.supported_tasks == expected_tasks
+    if merged_transformer:
+        assert pipeline._base_schedule_by_partition["fl2va"].base_schedule == (1, 0.7, 0.4, 0.15, 0)
+        assert pipeline.default_video_shift == 10 and pipeline.default_audio_shift == 2
     assert len(created["dit"]) == expected_dits
     assert all(kwargs["diffusers_weights"] is False for _, kwargs in created["dit"])
+    for partition_name, (_, kwargs) in zip(source_partitions, created["dit"], strict=True):
+        quant_config = kwargs["quant_config"]
+        from vllm_omni.diffusion.models.minimax_h3.qat import h3_quantization_lora_error
+
+        dit = pipeline.transformers_ref if partition_name == "Ref2VA" and expected_dits == 2 else pipeline.transformer
+        assert dit._quantization_lora_error == h3_quantization_lora_error(quant_config)
+        if partition_name == serialized_partition:
+            assert quant_config.is_checkpoint_mxfp4_serialized
+        else:
+            assert quant_config is None
     component_path = tmp_path / component_partition
     assert created["video_vae"] == [str(component_path / "video_vae")]
     assert created["audio_vae"] == [str(component_path / "audio_vae")]
@@ -942,11 +990,14 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     if expected_partition == "ref2va":
         assert pipeline._transformer_for_task("ref2va") is pipeline.transformer
     assert [source.model_or_path for source in pipeline.weights_sources] == [
-        *(str(tmp_path / partition_name) for partition_name in source_partitions),
+        *([str(merged_path)] if merged_transformer else [str(tmp_path / part) for part in source_partitions]),
         *([str(component_path)] if expect_encoder else []),
     ]
+    transformer_subfolders: list[str | None] = (
+        [None] if merged_transformer else ["transformer"] * len(source_partitions)
+    )
     assert [source.subfolder for source in pipeline.weights_sources] == [
-        *("transformer" for _ in source_partitions),
+        *transformer_subfolders,
         *(["text_encoder"] if expect_encoder else []),
     ]
     expected_prefixes = ["transformer."]
