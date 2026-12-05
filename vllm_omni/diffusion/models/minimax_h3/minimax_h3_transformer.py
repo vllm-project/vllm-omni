@@ -1792,6 +1792,25 @@ class MiniMaxH3DiTModel(nn.Module):
         if getattr(self, "adaln_cache", None) is not None:
             self.adaln_cache.prepare(t_emb)
 
+        native_rows = None
+        if (
+            hidden.device.type == "npu"
+            and not self.training
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not hints
+            and local_len == seq_len
+            and reference_kv_state is None
+            and reference_isolation is None
+            and vdn_window is None
+        ):
+            from .npu.row_parallel import native_residual
+
+            native_rows = native_residual(self, hidden)
+            if native_rows is not None:
+                hidden = native_rows.shard(hidden)
+                block_combined = native_rows.shard(block_combined)
+
         last_block = len(self.blocks) - 1
         handover = {}
         for block_index, block in enumerate(self.blocks):
@@ -1812,6 +1831,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 reference_isolation=reference_isolation,
                 vdn_window=vdn_window,
                 **handover,
+                **({"native_rows": native_rows} if native_rows is not None else {}),
                 **({"defer_gate": True} if defer_gate else {}),
             )
             handover = {}
@@ -1820,6 +1840,8 @@ class MiniMaxH3DiTModel(nn.Module):
                 handover = {"pending_gate": pending_gate}
             if block_index in hints:
                 hidden = hidden + hints.pop(block_index) * control_scale
+        if native_rows is not None:
+            hidden = native_rows.gather(hidden)
         if local_len == seq_len:
             hidden = self.sp_gather(hidden)
             final_inverse_indices = (
