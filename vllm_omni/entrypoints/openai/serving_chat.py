@@ -98,7 +98,10 @@ from vllm.entrypoints.serve.engine.protocol import (
     ErrorResponse,
     UsageInfo,
 )
-from vllm.entrypoints.serve.engine.typing import ChatLikeRequest
+try:
+    from vllm.entrypoints.serve.engine.types import ChatLikeRequest
+except ImportError:
+    from vllm.entrypoints.serve.engine.typing import ChatLikeRequest
 from vllm.entrypoints.serve.utils.api_utils import should_include_usage
 from vllm.entrypoints.serve.utils.tool_calls_utils import maybe_filter_parallel_tool_calls
 from vllm.inputs import PromptType

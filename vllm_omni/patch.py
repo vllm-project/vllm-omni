@@ -668,7 +668,10 @@ def _patch_cumem_free_callback_cuda() -> None:
     if getattr(CuMemAllocator._python_free_callback, "_omni_cumem_cuda_patched", False):
         return
 
-    original_unmap_and_release = cumem_module.unmap_and_release
+    original_unmap_and_release = getattr(cumem_module, "unmap_and_release", None)
+    if original_unmap_and_release is None:
+        _PATCH_LOGGER.debug("[cumem-cuda] unmap_and_release removed in newer vLLM; skipping patch")
+        return
 
     # v0.34-pin backups are cudaHostRegister'd; unregister them exactly like
     # the pin's own _python_free_callback does (release, then null) instead of

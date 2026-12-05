@@ -509,6 +509,139 @@ class Pi05ForActionPrediction(nn.Module):
             x_t = flow_matching.euler_step(x_t, v_t, dt)
         return x_t
 
+    def sample_actions_with_trace(
+        self,
+        images: list[torch.Tensor],
+        image_masks: list[torch.Tensor],
+        lang_tokens: torch.Tensor,
+        lang_masks: torch.Tensor,
+        *,
+        noise: torch.Tensor | None = None,
+        num_steps: int | None = None,
+        sigmas: torch.Tensor | None = None,
+        step_noises: torch.Tensor | None = None,
+        generator: torch.Generator | list[torch.Generator] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run flow-ODE / flow-SDE denoising and return ``(actions, chains, transition_logprobs)``.
+
+        Matches RLinf's ``rl_sampler.sample_mean_var`` and ``gaussian_logprob``:
+        - ``sigmas`` has shape ``(B, num_steps)``; steps with ``sigma == 0`` use exact ODE.
+        - ``chains`` has shape ``(B, num_steps + 1, action_horizon, action_dim)``.
+        - ``transition_logprobs`` has shape ``(B, num_steps, action_horizon, action_dim)``.
+        """
+        import math
+
+        if num_steps is None:
+            num_steps = self.num_inference_steps
+
+        bsize = lang_tokens.shape[0]
+        device = lang_tokens.device
+        if noise is None:
+            noise_shape = (self.action_horizon, self.action_dim)
+            if isinstance(generator, list):
+                if len(generator) != bsize:
+                    raise ValueError(f"Expected {bsize} generators, got {len(generator)}.")
+                noise = torch.stack(
+                    [torch.randn(noise_shape, dtype=torch.float32, device=device, generator=item) for item in generator]
+                )
+            else:
+                noise = torch.randn(
+                    bsize,
+                    *noise_shape,
+                    dtype=torch.float32,
+                    device=device,
+                    generator=generator,
+                )
+        else:
+            noise = noise.to(device=device, dtype=torch.float32)
+
+        if sigmas is None:
+            sigmas_t = torch.zeros((bsize, num_steps), dtype=torch.float32, device=device)
+        else:
+            sigmas_t = sigmas.to(device=device, dtype=torch.float32)
+            if sigmas_t.ndim == 1:
+                sigmas_t = sigmas_t.unsqueeze(0).expand(bsize, -1)
+
+        prefix_embs, prefix_pad_masks, prefix_att_masks = backbone.embed_multimodal_prefix(
+            images,
+            image_masks,
+            lang_tokens,
+            lang_masks,
+            paligemma=self.paligemma_with_expert.paligemma,
+            expected_num_views=int(self.config.max_cameras),
+        )
+        prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+        prefix_att_2d_masks_4d = prepare_attention_masks_4d(prefix_att_2d_masks)
+
+        _, past_key_values = self.paligemma_with_expert.forward(
+            attention_mask=prefix_att_2d_masks_4d,
+            position_ids=prefix_position_ids,
+            past_key_values=None,
+            inputs_embeds=[prefix_embs, None],
+            use_cache=True,
+        )
+
+        timesteps = torch.cat(
+            [
+                torch.linspace(1.0, 1.0 / num_steps, num_steps, device=device, dtype=torch.float32),
+                torch.zeros(1, device=device, dtype=torch.float32),
+            ]
+        )
+        log_two_pi = math.log(2.0 * math.pi)
+        x_t = noise
+        chains = [x_t.clone()]
+        logprobs: list[torch.Tensor] = []
+
+        for idx in range(num_steps):
+            t_val = float(timesteps[idx].item())
+            t_next = float(timesteps[idx + 1].item())
+            delta = t_val - t_next
+            time_tensor = torch.full((bsize,), t_val, dtype=torch.float32, device=device)
+            v_t = self.denoise_step(
+                prefix_pad_masks=prefix_pad_masks,
+                past_key_values=past_key_values,
+                x_t=x_t,
+                timestep=time_tensor,
+            ).to(torch.float32)
+
+            x0_pred = x_t - v_t * t_val
+            x1_pred = x_t + v_t * (1.0 - t_val)
+            sigma_i = sigmas_t[:, idx][:, None, None].expand_as(x_t)
+            x0_weight = 1.0 - t_next
+            x1_weight = t_next - (sigma_i * sigma_i) * delta / (2.0 * t_val)
+            x_t_mean = x0_pred * x0_weight + x1_pred * x1_weight
+            x_t_std = math.sqrt(delta) * sigma_i
+
+            if step_noises is not None:
+                step_eps = step_noises[idx].to(device=device, dtype=torch.float32)
+            else:
+                if isinstance(generator, list):
+                    step_eps = torch.stack(
+                        [
+                            torch.randn(
+                                (self.action_horizon, self.action_dim),
+                                dtype=torch.float32,
+                                device=device,
+                                generator=item,
+                            )
+                            for item in generator
+                        ]
+                    )
+                else:
+                    step_eps = torch.randn(x_t.shape, dtype=torch.float32, device=device, generator=generator)
+
+            x_t = x_t_mean + step_eps * x_t_std
+            zero_mask = x_t_std == 0
+            std_safe = torch.where(zero_mask, torch.ones_like(x_t_std), x_t_std)
+            lp = -torch.log(std_safe) - 0.5 * log_two_pi - 0.5 * ((x_t - x_t_mean) / std_safe) ** 2
+            lp = torch.where(zero_mask, torch.zeros_like(lp), lp)
+
+            chains.append(x_t.clone())
+            logprobs.append(lp)
+
+        return x_t, torch.stack(chains, dim=1).contiguous(), torch.stack(logprobs, dim=1).contiguous()
+
     # ── Weight loading ───────────────────────────────────────────────
     def load_weights(
         self,

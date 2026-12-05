@@ -1162,6 +1162,8 @@ class DiffusionWorker:
             init_info: Dictionary containing backend-specific initialization info
         """
         engine = self._get_weight_transfer_engine()
+        if hasattr(init_info, "init_info"):
+            init_info = init_info.init_info
         typed_init_info = engine.parse_init_info(init_info)
         engine.init_transfer_engine(typed_init_info)
 
@@ -1174,16 +1176,18 @@ class DiffusionWorker:
             )
         if update_id is not None and (not isinstance(update_id, str) or not update_id.strip()):
             raise ValueError("update_id must be a non-empty string")
+        inplace = bool(getattr(self.model_runner.pipeline, "supports_inplace_weight_reload", False))
         try:
-            if update_id is not None:
-                from vllm_omni.lora.weight_transfer import _accepts_update_id
+            if not inplace:
+                if update_id is not None:
+                    from vllm_omni.lora.weight_transfer import _accepts_update_id
 
-                if _accepts_update_id(engine.start_weight_update):
-                    engine.start_weight_update(update_id=update_id)
+                    if _accepts_update_id(engine.start_weight_update):
+                        engine.start_weight_update(update_id=update_id)
+                    else:
+                        engine.start_weight_update()
                 else:
                     engine.start_weight_update()
-            else:
-                engine.start_weight_update()
         except BaseException:
             try:
                 engine.reset_weight_update_target()
@@ -1236,8 +1240,12 @@ class DiffusionWorker:
         engine = self._get_weight_transfer_engine()
         if not self._weight_update_active:
             raise RuntimeError("finish_weight_update called without a matching start_weight_update.")
+        inplace = bool(getattr(self.model_runner.pipeline, "supports_inplace_weight_reload", False))
         try:
-            engine.finish_weight_update()
+            if not inplace:
+                engine.finish_weight_update()
+            elif hasattr(engine, "_packed_importer"):
+                engine._packed_importer.close()
         finally:
             self._weight_update_active = False
             self._weight_update_id = None
