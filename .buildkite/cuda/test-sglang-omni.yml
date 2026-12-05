@@ -1,7 +1,8 @@
 # Comparison jobs name a hardware preset from .buildkite/common/ci_mirror_hardwares.yml.
-# upload expands mirror_hardwares the same way as main, then points test-runner
-# presets at this pipeline's comparison image tag. Do not inline agents or pod specs.
-# The Ascend image build uses npu_image_build, the same preset as the NPU bootstrap.
+# upload expands mirror_hardwares the same way as main, then points the preset
+# image at this pipeline's comparison tag. Do not inline agents or pod specs here.
+# The NPU image-build step keeps the Ascend BuildKit agent block from main's
+# bootstrap, because that agent is not a mirror_hardwares preset.
 env:
   # Expanded once by the uploader after Buildkite resolves HEAD. All jobs must
   # use that checkout and the corresponding immutable image tag.
@@ -84,7 +85,44 @@ steps:
       - bash .buildkite/npu/scripts/build-comparison-image.sh --image-only
     env:
       BUILDKITD_ADDR: "tcp://buildkitd-service.buildkitd:1234"
-    mirror_hardwares: npu_image_build
+    agents:
+      queue: "ascend-a3"
+      resource_class: "npu-2"
+    plugins:
+      - kubernetes:
+          metadata:
+            annotations:
+              vault.hashicorp.com/agent-init-first: "true"
+              vault.hashicorp.com/agent-inject: "true"
+              vault.hashicorp.com/agent-inject-perms-ca.pem: "0400"
+              vault.hashicorp.com/agent-inject-perms-cert.pem: "0400"
+              vault.hashicorp.com/agent-inject-perms-config.json: "0400"
+              vault.hashicorp.com/agent-inject-perms-key.pem: "0400"
+              vault.hashicorp.com/agent-inject-secret-ca.pem: internal/data/ascend/buildkitd
+              vault.hashicorp.com/agent-inject-secret-cert.pem: internal/data/ascend/buildkitd
+              vault.hashicorp.com/agent-inject-secret-config.json: internal/data/ascend/buildkitd
+              vault.hashicorp.com/agent-inject-secret-key.pem: internal/data/ascend/buildkitd
+              vault.hashicorp.com/agent-inject-template-ca.pem: "{{- with secret \"internal/data/ascend/buildkitd\" -}}\n{{ .Data.data.RootCA }}\n{{- end }}"
+              vault.hashicorp.com/agent-inject-template-cert.pem: "{{- with secret \"internal/data/ascend/buildkitd\" -}}\n{{ .Data.data.ClientCaCert }}\n{{- end }}"
+              vault.hashicorp.com/agent-inject-template-config.json: "{{- with secret \"internal/data/ascend/buildkitd\" -}}\n{{ .Data.data.dockerConfig }}\n{{- end }}"
+              vault.hashicorp.com/agent-inject-template-key.pem: "{{- with secret \"internal/data/ascend/buildkitd\" -}}\n{{ .Data.data.ClientCaKey }}\n{{- end }}"
+              vault.hashicorp.com/agent-pre-populate-only: "true"
+              vault.hashicorp.com/agent-run-as-group: "1000"
+              vault.hashicorp.com/agent-run-as-user: "1000"
+              vault.hashicorp.com/agent-service-account-token-volume-name: token-vol
+              vault.hashicorp.com/role: ascend-gha-runners
+              vault.hashicorp.com/secret-volume-path: /home/user/.docker/
+              vault.hashicorp.com/tls-skip-verify: "true"
+          podSpecPatch:
+            volumes:
+              - name: token-vol
+                projected:
+                  defaultMode: 420
+                  sources:
+                    - serviceAccountToken:
+                        audience: api
+                        expirationSeconds: 600
+                        path: token
 
   - &npu_case
     label: ":speaker: SGLang-Omni · MiniCPM Seed-TTS · 2 A3 · C64"

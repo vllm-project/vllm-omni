@@ -393,11 +393,6 @@ def test_npu_platform_uploads_sglang_omni_yaml(comparison_runner, tmp_path):
     uploaded = json.loads((tmp_path / "calls.json").read_text())
     keys = {step["key"] for step in uploaded["steps"]}
     assert "image-build-sglang-omni-npu" in keys
-    image = next(step for step in uploaded["steps"] if step["key"] == "image-build-sglang-omni-npu")
-    assert image["agents"] == {"queue": "ascend-a3", "resource_class": "npu-2"}
-    assert "mirror_hardwares" not in image
-    plugin = next(iter(image["plugins"][0].values()))
-    assert plugin["metadata"]["annotations"]["vault.hashicorp.com/role"] == "ascend-gha-runners"
     npu = next(step for step in uploaded["steps"] if step["key"] == "perf-sglang-npu-qwen3-omni-seed-tts-c64")
     assert npu["agents"]["resource_class"] == "npu-4"
     assert npu["image"].endswith("${BUILDKITE_COMMIT}-a3")

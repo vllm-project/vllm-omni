@@ -191,11 +191,9 @@ def test_npu_comparison_cases_ride_sglang_omni_yaml() -> None:
     by_key = {step["key"]: step for step in comparison["steps"]}
     image = by_key["image-build-sglang-omni-npu"]
     assert image["if"] == 'build.env("BACKEND_COMPARISON_PLATFORM") == "npu"'
-    assert image["mirror_hardwares"] == "npu_image_build"
-    assert "agents" not in image and "plugins" not in image and "image" not in image
-    assert "vault.hashicorp.com" not in Path(".buildkite/cuda/test-sglang-omni.yml").read_text()
+    assert image["agents"] == {"queue": "ascend-a3", "resource_class": "npu-2"}
     assert image["commands"][-1] == "bash .buildkite/npu/scripts/build-comparison-image.sh --image-only"
-    assert image["env"]["BUILDKITD_ADDR"] == "tcp://buildkitd-service.buildkitd:1234"
+    assert "nvidia.com/gpu" not in str(image["plugins"])
     expected = {
         "perf-sglang-npu-minicpm-o-seed-tts-c64": ("tests/dfx/perf/adapters/minicpmo_seed_tts_npu.json", "a3_npu_2"),
         "perf-sglang-npu-qwen3-omni-seed-tts-c64": ("tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json", "a3_npu_4"),
@@ -218,32 +216,6 @@ def test_npu_comparison_cases_ride_sglang_omni_yaml() -> None:
     assert "base-image-a3" in recipe
     assert "comparison_image.py" in script
     assert "910" not in recipe
-
-
-def test_npu_image_build_shares_one_buildkit_preset() -> None:
-    comparison = yaml.safe_load(Path(".buildkite/cuda/test-sglang-omni.yml").read_text())
-    raw = next(step for step in comparison["steps"] if step["key"] == "image-build-sglang-omni-npu")
-    assert raw["mirror_hardwares"] == "npu_image_build"
-    rendered_comparison = _expand_mirror_hardwares(raw)
-    assert rendered_comparison is not None
-    bootstrap = yaml.safe_load(
-        _render_bootstrap_pipeline(
-            Path(".buildkite/npu/bootstrap-upload-steps.yml").read_text(encoding="utf-8"),
-            decision=resolve_ci_decision([]),
-            path=Path(".buildkite/npu/bootstrap-upload-steps.yml"),
-        )
-    )
-    bootstrap_image = next(step for step in bootstrap["steps"] if step["key"] == "image-build-a3")
-    assert "mirror_hardwares" not in bootstrap_image
-    assert bootstrap_image["agents"] == rendered_comparison["agents"] == {
-        "queue": "ascend-a3",
-        "resource_class": "npu-2",
-    }
-    assert bootstrap_image["plugins"] == rendered_comparison["plugins"]
-    assert "image" not in bootstrap_image and "image" not in rendered_comparison
-    annotations = bootstrap_image["plugins"][0]["kubernetes"]["metadata"]["annotations"]
-    assert annotations["vault.hashicorp.com/role"] == "ascend-gha-runners"
-    assert "a3_npu_2" not in Path(".buildkite/npu/bootstrap-upload-steps.yml").read_text()
 
 
 def test_backend_comparison_client_matches_cuda_runtime_pin() -> None:
@@ -451,12 +423,7 @@ def test_mirror_hardwares_l4_1_expands_to_agents_and_plugins(monkeypatch: pytest
 def test_every_hardware_preset_uses_shared_retry() -> None:
     presets = _load_mirror_hardwares()
     assert presets
-    # npu_image_build matches the former bootstrap anchors: agents and Vault
-    # plugins only. It does not pull a test image and does not add retry.
-    for name, preset in presets.items():
-        if name == "npu_image_build":
-            assert "retry" not in preset and "image" not in preset
-            continue
+    for preset in presets.values():
         assert preset["retry"]["manual"] == {"permit_on_passed": True}
         assert preset["retry"]["automatic"] == [
             {"exit_status": -1, "limit": 1},

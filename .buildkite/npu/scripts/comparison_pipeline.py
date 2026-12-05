@@ -59,8 +59,8 @@ def validate_request(env: dict[str, str], checkout: str) -> str:
 def render_pipeline(env: dict[str, str], checkout: str, lock: dict | None = None) -> dict:
     commit = validate_request(env, checkout)
     if lock is None:
-        hardware = yaml.safe_load((ROOT / ".buildkite/common/ci_mirror_hardwares.yml").read_text())
-        template = hardware["mirror_hardwares"]["npu_image_build"]
+        bootstrap = yaml.safe_load((ROOT / ".buildkite/npu/bootstrap-upload-steps.yml").read_text())
+        template = next(step for step in bootstrap["steps"] if step["key"] == "image-build-a3")
         step = {key: copy.deepcopy(template[key]) for key in ("agents", "plugins")}
         step.update(
             label="Build Ascend SGLang comparison image",
