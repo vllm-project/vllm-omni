@@ -15,7 +15,7 @@ not load H3 weights. Every mode runs on a remote vLLM-Omni service.
   - A **combined** service (repository ID, no `--task-type`) serves all three
     modes without a restart: `t2va` and `fl2va` use the FL2VA DiT, and
     `ref2va` uses the Ref2VA DiT. See the recipe's
-    [four-GPU combined service](../../../recipes/MiniMaxAI/MiniMax-H3.md#four-gpus-throughput-oriented-combined-service)
+    [four-GPU combined service](../../../recipes/MiniMaxAI/MiniMax-H3-CUDA.md#four-gpus-throughput-oriented-combined-service)
     for a starting point. It needs both checkpoint partitions.
   - A service started with `--task-type fl2va` serves T2VA and FL2VA only, and
     one started with `--task-type ref2va` serves Ref2VA only.

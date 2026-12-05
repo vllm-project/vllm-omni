@@ -1,5 +1,7 @@
 # MiniMax-H3 on RTX PRO 5000 Blackwell GPUs
 
+[Model guide](MiniMax-H3.md) · [Deployment choices](MiniMax-H3.md#choose-a-deployment) · [HTTP API](MiniMax-H3.md#http-api-examples)
+
 This recipe runs MiniMax-H3 in BF16 on 72 GiB RTX PRO 5000 Blackwell GPUs. It
 contains the validated two-GPU DLO configuration and the recommended resident
 configurations: TP1 x Ulysses2 with 20 resident layers on two GPUs, TP2 x

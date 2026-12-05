@@ -1,5 +1,7 @@
 # MiniMax H3 disaggregated encoder stage
 
+[Model guide](MiniMax-H3.md) · [Deployment choices](MiniMax-H3.md#choose-a-deployment) · [HTTP API](MiniMax-H3.md#http-api-examples)
+
 This opt-in topology runs the Qwen3-VL text encoder, video VAE encoder, and
 audio WVAE encoder together in a vLLM stage. It sends their conditioning
 payload over shared memory by default, or opt-in NIXL, to an encoder-free

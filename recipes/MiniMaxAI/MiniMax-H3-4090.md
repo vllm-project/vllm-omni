@@ -1,5 +1,7 @@
 # MiniMax-H3 on RTX 4090
 
+[Model guide](MiniMax-H3.md) · [Deployment choices](MiniMax-H3.md#choose-a-deployment) · [HTTP API](MiniMax-H3.md#http-api-examples)
+
 This recipe uses BF16 weights, tiled VAE decode, tensor parallelism, optional
 Ulysses sequence parallelism, and distributed layerwise offload (DLO). It is the
 24 GiB sibling of [MiniMax-H3-5090.md](MiniMax-H3-5090.md): the two-GPU topology
@@ -24,7 +26,7 @@ current implementation because resident layers retain pinned CPU master copies.
 A single RTX 4090 is not covered here. The one-GPU DLO profile in the RTX 5090
 recipe peaked at 26.50 GiB with 12 resident layers, which exceeds 24 GiB. On one
 4090, use the model-level CPU offload command in
-[MiniMax-H3.md](MiniMax-H3.md#single-gpu-accuracy-and-memory-first) instead, or
+[CUDA guide](MiniMax-H3-CUDA.md#single-gpu-blockwise-capacity-path) instead, or
 lower the resident count and re-measure before trusting it.
 
 > **Modular H3:** after #5720 lands, preserve this recipe's one-partition
