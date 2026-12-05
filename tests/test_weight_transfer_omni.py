@@ -467,6 +467,39 @@ def test_weight_transfer_api_start_weight_update_optional_update_id():
     engine.start_weight_update.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("results", "expected"),
+    [([[False, False], False], False), ([[False, True], False], True), ([[False], True], True)],
+)
+def test_abort_weight_update_reports_any_matching_worker(results, expected):
+    import asyncio
+
+    enabled = SimpleNamespace(weight_transfer_config={"backend": "ipc"})
+    omni = _omni_with_stages([enabled, None, enabled])
+    omni.collective_rpc = AsyncMock(return_value=results)
+
+    assert asyncio.run(omni.abort_weight_update(" A ")) is expected
+    omni.collective_rpc.assert_awaited_once_with(method="abort_weight_update", args=(" A ",), stage_ids=[0, 2])
+
+
+def test_weight_transfer_api_abort_surfaces_partial_failure():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from vllm_omni.entrypoints.serve.weight_transfer_api import router
+
+    enabled = SimpleNamespace(weight_transfer_config={"backend": "ipc"})
+    omni = _omni_with_stages([enabled, enabled])
+    omni.collective_rpc = AsyncMock(return_value=[[True], {"supported": False, "error": "worker unavailable"}])
+    app = FastAPI()
+    app.include_router(router)
+    app.state.engine_client = omni
+    with TestClient(app) as client:
+        response = client.post("/abort_weight_update", json={"update_id": "A"})
+    assert response.status_code == 500
+    assert response.json() == {"error": "Failed to abort weight update"}
+
+
 def _reload_config(**overrides):
     return SimpleNamespace(
         **{

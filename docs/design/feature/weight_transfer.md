@@ -74,9 +74,13 @@ flag alone does not establish support for every DiT model or backend.
 ## Lifecycle and ownership
 
 1. `init_weight_transfer_engine(init_info)` initializes the configured transport.
-2. `start_weight_update()` begins a reload session.
+2. `start_weight_update(update_id=None)` begins a reload session.
 3. `update_weights(update_info)` receives one chunk; this call may repeat.
 4. `finish_weight_update()` completes loading before generation resumes.
+
+For an interrupted tagged session, `abort_weight_update(update_id)` forwards the
+original ID to each configured worker. An idle worker or one serving a different
+ID skips the abort. The call returns true if any worker aborted that session.
 
 AR workers inherit upstream worker methods. Diffusion workers expose the same
 methods and delegate to upstream WTE, with guards against invalid call ordering.
@@ -182,6 +186,7 @@ POST /init_weight_transfer_engine   {"init_info": <backend handshake>}
 POST /start_weight_update
 POST /update_weights                {"update_info": <backend payload>}
 POST /finish_weight_update
+POST /abort_weight_update           {"update_id": "<same ID as start>"}
 ```
 
 The HTTP layer passes payloads to the engine. Invalid JSON, non-object request
