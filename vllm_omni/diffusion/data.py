@@ -2284,8 +2284,8 @@ class DiffusionOutput:
         """Order consumer reads and keep storage alive on the consuming stream."""
         if self._ready_event is not None:
             self._ready_event.wait()
-        for tensor in self._ready_tensors:
-            tensor.record_stream(torch.accelerator.current_stream(tensor.device))
+            for tensor in self._ready_tensors:
+                tensor.record_stream(torch.accelerator.current_stream(tensor.device))
         self._ready_event = None
         self._ready_tensors = ()
 

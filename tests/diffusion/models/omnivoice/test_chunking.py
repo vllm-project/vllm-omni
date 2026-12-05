@@ -220,6 +220,43 @@ def test_copy_audio_to_cpu_does_not_copy_cpu_input():
     assert _copy_audio_to_cpu(audio, copy_stream=None) is audio
 
 
+class _DeviceAudioWithoutRecordStream:
+    device = SimpleNamespace(type="fake_accelerator")
+
+    def record_stream(self, stream):
+        raise RuntimeError("operator 'aten::record_stream' is not implemented")
+
+
+@pytest.fixture
+def pinned_host_audio(monkeypatch):
+    host_audio = Mock()
+    monkeypatch.setattr(torch, "empty_like", lambda *args, **kwargs: host_audio)
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda device=None: "compute-stream")
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda stream: None)
+    return host_audio
+
+
+def test_copy_audio_to_cpu_keeps_source_alive_until_caller_synchronizes(pinned_host_audio):
+    audio = _DeviceAudioWithoutRecordStream()
+    copy_stream = Mock()
+    pending: list[object] = []
+
+    assert _copy_audio_to_cpu(audio, copy_stream, pending) is pinned_host_audio
+
+    copy_stream.wait_stream.assert_called_once_with("compute-stream")
+    pinned_host_audio.copy_.assert_called_once_with(audio, non_blocking=True)
+    copy_stream.synchronize.assert_not_called()
+    assert pending == [audio]
+
+
+def test_copy_audio_to_cpu_without_pending_list_synchronizes(pinned_host_audio):
+    copy_stream = Mock()
+
+    assert _copy_audio_to_cpu(_DeviceAudioWithoutRecordStream(), copy_stream) is pinned_host_audio
+
+    copy_stream.synchronize.assert_called_once_with()
+
+
 class _RecordingPipeline(OmniVoicePipeline):
     def __init__(self):
         torch.nn.Module.__init__(self)
