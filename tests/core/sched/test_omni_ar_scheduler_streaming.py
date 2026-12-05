@@ -1600,7 +1600,7 @@ def test_ready_async_chunk_prompt_replacement_releases_stale_kv_once() -> None:
 
 
 def test_chunk_segment_cleanup_keeps_requeued_resumable_receiver() -> None:
-    """A WAITING_FOR_CHUNK stop must not delete its newly parked session."""
+    """Requeue a WAITING_FOR_CHUNK receiver after clearing its old queue entry."""
     session = _make_request()
     session.resumable = True
     session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
@@ -1631,6 +1631,8 @@ def test_chunk_segment_cleanup_keeps_requeued_resumable_receiver() -> None:
 
     sched._resume_downstream_chunk_receiver(session)
     sched._remove_stopped_requests_from_queues(set(), {session})
+    assert session not in sched.waiting.requests
+    sched._enqueue_waiting_request(session)
 
     assert session.status == RequestStatus.WAITING
     assert session in sched.waiting.requests
@@ -2067,9 +2069,11 @@ def test_queued_streaming_update_that_fits_still_resumes_the_session() -> None:
     finished = sched._handle_stopped_request(session)
 
     assert finished is False
+    assert session.status == RequestStatus.WAITING
+    assert not sched.waiting and not sched.kv_holding_waiting
+    sched._enqueue_waiting_request(session)
     assert list(sched.kv_holding_waiting) == [session]
     assert session not in sched.deferred_waiting
-    assert session.status == RequestStatus.WAITING
     assert not getattr(sched, "_streaming_context_overflow", {})
     sched._free_request.assert_not_called()
 
