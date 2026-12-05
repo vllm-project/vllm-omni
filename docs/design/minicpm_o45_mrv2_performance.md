@@ -64,6 +64,8 @@ ordinary TF32 for CFM DiT GEMMs within Code2Wav forward/capture only
 The previous process matmul policy is restored afterwards. cuDNN's TF32 policy
 is independent. HiFT stays IEEE FP32. TF32 changes rounding.
 The CUDA duplex profile uses MRv2 on all three stages.
+The H200 profile inherits matching FP16 Flow and attention caches. Forcing
+BF16 storage caches disables fused CFM and its dependent slot pool.
 
 The shared Code2Wav backend defaults to the fused CFM body on CUDA and NPU,
 and on ROCm when FP16 CFM or full-flow precision is selected, subject to
@@ -660,10 +662,10 @@ and the CFM setup-cache capacity are unchanged.
 
 `vllm_omni/deploy/minicpmo_4_5.yaml` reproduces the latest
 CUDA development configuration: Thinker ngram speculation, 16-frame Talker
-K-step, two Code2Wav replicas on one GPU, grouped reference setup of four,
+K-step, three Code2Wav replicas on one GPU, grouped reference setup of four,
 HiFT continuation shapes 3/43, speaker/S3 graph replay, and Flow FP16.
 The turn and H200 deployments explicitly select four Code2Wav replicas.
-The shared duplex deployment uses two to reduce replicated weights, graphs and
+The shared duplex deployment uses three to reduce replicated weights, graphs and
 runtime allocations. This capacity split is not a hardware qualification or a
 guarantee of the same throughput on different GPUs. Connector tuning is scoped
 to `platforms.cuda.connectors` in the existing YAML; other platforms retain their

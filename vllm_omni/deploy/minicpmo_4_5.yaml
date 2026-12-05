@@ -1,4 +1,3 @@
-# MiniCPM-o 4.5 three-stage deploy on one GPU.
 pipeline: minicpmo_4_5
 # Keep MRv1 as the global default for deferred platforms; CUDA, ROCm, NPU and
 # XPU select MRv2 below.
@@ -242,8 +241,8 @@ platforms:
           ar_prefill_admission_min_batch: 4
           ar_prefill_admission_max_wait_ms: 100
       - stage_id: 2
-        num_replicas: 2
-        devices: "0,0"
+        num_replicas: 3
+        devices: "0,0,0"
         gpu_memory_utilization: 0.15
         max_num_seqs: 64
         additional_config:
