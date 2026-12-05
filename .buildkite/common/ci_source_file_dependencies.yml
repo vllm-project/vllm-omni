@@ -2032,7 +2032,7 @@ source_file_dependencies:
 
   diffusion_hunyuan_image3_perf_npu:
     - *hunyuan_image3_perf
-    - vllm_omni/platforms/npu/worker/npu_omni_v2_model_runner.py
+    - vllm_omni/platforms/npu/worker/npu_omni_model_runner.py
     - vllm_omni/platforms/npu/layers/moe/
     - vllm_omni/platforms/npu/platform.py
 
