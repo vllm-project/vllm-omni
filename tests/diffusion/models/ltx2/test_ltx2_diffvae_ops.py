@@ -174,6 +174,7 @@ def isolated_runtime_state():
         (256, 257),
         (256, 16385),
         (256, 131075),
+        (512, 49153),
         (512, 65539),
         (1024, 32771),
         (2048, 16387),
@@ -209,6 +210,24 @@ def test_diffvae_swiglu_tiled_is_bit_exact(dim: int, rows: int, isolated_runtime
 )
 def test_diffvae_swiglu_tile_rows_keep_a_constant_hidden_budget(dim: int, expected_rows: int) -> None:
     assert swiglu_ops._tile_rows(1_000_000, 4 * dim) == expected_rows
+
+
+@hardware_test(res={"rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize(
+    ("rows", "dim", "expected_spans"),
+    [
+        (257, 256, [(0, 257)]),
+        (16384, 256, [(0, 16384)]),
+        (16385, 256, [(0, 16384), (16384, 16385)]),
+        (49153, 512, [(0, 49152), (49152, 49153)]),
+        (131075, 256, [(0, 131072), (131072, 131075)]),
+    ],
+)
+def test_diffvae_swiglu_tile_spans_isolate_unaligned_tail(
+    rows: int, dim: int, expected_spans: list[tuple[int, int]]
+) -> None:
+    tile_rows = swiglu_ops._tile_rows(rows, 4 * dim)
+    assert swiglu_ops._tile_spans(rows, tile_rows) == expected_spans
 
 
 def test_diffvae_swiglu_tiled_permanently_falls_back_after_failure(
