@@ -41,6 +41,24 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 model_path = "hf-internal-testing/tiny-helios-modular-pipe"
 
 
+def test_component_reader_keeps_prefix_and_skips_default_file_preparation(monkeypatch):
+    loader = object.__new__(DiffusersPipelineLoader)
+    loader.counter_before_loading_weights = 0.0
+    monkeypatch.setattr(loader, "_prepare_weights", lambda *_: pytest.fail("custom reader must own file loading"))
+    weight = torch.tensor([[1, -2]], dtype=torch.int8)
+    source = DiffusersPipelineLoader.ComponentSource(
+        model_or_path="unused",
+        subfolder=None,
+        revision=None,
+        prefix="transformer.",
+        weight_iterator_factory=lambda: iter([("proj.weight", weight)]),
+    )
+    items = list(loader._get_weights_iterator(source))
+    assert items[0][0] == "transformer.proj.weight"
+    assert items[0][1] is weight
+    assert loader.counter_before_loading_weights > 0
+
+
 @pytest.fixture(scope="module")
 def prefetch_helios_model():
     """Downloads the tiny helios model prior to running a test."""
@@ -1218,6 +1236,21 @@ def test_video_vae_mxfp8_cpu_offload_load_device(
     assert loader.quant_config is quant_config
 
 
+def test_offline_component_reader_bypasses_dlo_direct_mmap(monkeypatch):
+    config = _compact_layer_offload_config(["dit"], {"dit": {"weight_transfer": "allgather"}})
+    loader = DiffusersPipelineLoader(LoadConfig(), config)
+    model = _DummyPipelineModel(source_prefix="transformer.")
+    model.weights_sources[0].weight_iterator_factory = lambda: iter(())
+    _stub_ordinary_loader(loader, model, monkeypatch, loader_module)
+    monkeypatch.setattr(
+        loader_module,
+        "build_checkpoint_mmap_plan",
+        lambda *_args, **_kwargs: pytest.fail("direct mmap would bypass offline reconstruction"),
+    )
+    assert loader.load_model(load_device="cpu") is model
+    assert loader.take_host_weight_plan() is None
+
+
 def test_text_encoder_allgather_rejects_unsupported_online_quantization(monkeypatch):
     config = _compact_layer_offload_config(
         ["text_encoder"],
@@ -1566,7 +1599,7 @@ def test_dlo_allgather_rejects_unvalidated_online_quant_method(monkeypatch):
         ),
     )
 
-    with pytest.raises(ValueError, match="per-tensor FP8, INT8, MXFP8, and MXFP4 linears"):
+    with pytest.raises(ValueError, match="per-tensor FP8, INT8, MXFP8"):
         loader.load_model(load_device="cpu")
 
 
@@ -1591,6 +1624,32 @@ def test_dlo_allgather_allows_online_mxfp4_vllm_method():
     model.transformer.quant_method = object.__new__(VllmMxfp4OnlineLinearMethod)
 
     assert DiffusersPipelineLoader._unsupported_dlo_allgather_online_quant_methods(model) == ()
+
+
+def test_dlo_allgather_allows_h3_native_mx_method():
+    from vllm_omni.diffusion.models.minimax_h3.native_mx import NativeMXLinearMethod
+
+    model = nn.Module()
+    model.transformer = nn.Linear(2, 2, bias=False)
+    model.transformer.quant_method = NativeMXLinearMethod(8)
+
+    assert DiffusersPipelineLoader._unsupported_dlo_allgather_online_quant_methods(model) == ()
+
+
+def test_dlo_load_model_defaults_none_dp_and_sp_sizes_to_one(monkeypatch):
+    config = _compact_layer_offload_config(["dit"], {"dit": {"weight_transfer": "allgather"}})
+    config._resolved_diffusion_offload = loader_module.resolve_offload(config)
+    config.parallel_config.data_parallel_size = None
+    config.parallel_config.sequence_parallel_size = None
+    loader = DiffusersPipelineLoader(LoadConfig(), config)
+    model = _DummyPipelineModel(source_prefix="transformer.")
+    _stub_ordinary_loader(loader, model, monkeypatch, loader_module)
+    monkeypatch.setattr(
+        loader_module,
+        "build_checkpoint_mmap_plan",
+        lambda *_args, **_kwargs: HostWeightPlanResult(None, "no mmap plan"),
+    )
+    assert loader.load_model(load_device="cpu") is model
 
 
 def test_dlo_allgather_rejects_configurable_online_fp8_blocks():
