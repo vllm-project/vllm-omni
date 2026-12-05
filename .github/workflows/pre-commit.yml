@@ -17,6 +17,7 @@ permissions:
 
 jobs:
   pre-commit:
+    if: github.event_name != 'push' || !github.event.deleted
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -26,16 +27,48 @@ jobs:
         with:
           python-version: "3.12"
           cache: 'pip'
-      - name: Validate marks in changed tests
-        if: github.event_name == 'pull_request'
+      - name: Resolve changed-file baseline
+        id: lint-range
+        if: github.event_name != 'workflow_dispatch'
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          git diff -z --name-only --diff-filter=ACMR "$BASE_SHA...$HEAD_SHA" -- tests \
-            | xargs -0 -r python tools/pre_commit/check_test_marks.py
-      - uses: pre-commit/action@v3.0.1
-        # Don't run historical-debt hooks against the whole tree in CI yet.
-        # They still run locally on changed files.
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            base=$(git rev-parse HEAD^1)
+          elif [ "$BEFORE_SHA" = 0000000000000000000000000000000000000000 ]; then
+            base=$(git merge-base "refs/remotes/origin/$DEFAULT_BRANCH" HEAD)
+          else
+            if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags origin "$BEFORE_SHA"
+            fi
+            base=$(git merge-base "$BEFORE_SHA" HEAD)
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+      - name: Ensure ShellCheck is available
+        run: |
+          if ! command -v shellcheck >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          fi
+      - name: Run pre-commit on changed files
+        if: github.event_name != 'workflow_dispatch'
+        uses: pre-commit/action@v3.0.1
+        with:
+          extra_args: --from-ref ${{ steps.lint-range.outputs.base }} --to-ref HEAD
+      - name: Validate Buildkite pipelines when shared inputs change
+        if: github.event_name != 'workflow_dispatch'
         env:
-          SKIP: check-mark,markdownlint-cli2,shellcheck,check-spdx-header,mypy-3.10
+          BASE_SHA: ${{ steps.lint-range.outputs.base }}
+        run: |
+          shared_changes=$(git diff --name-only "$BASE_SHA" HEAD -- \
+            .buildkite/common/ .buildkite/cuda/bootstrap-upload-steps.yml \
+            pyproject.toml tests/helpers/mark.py tools/pre_commit/check_buildkite.py)
+          if [ -n "$shared_changes" ]; then
+            pre-commit run check-buildkite --all-files --show-diff-on-failure
+          fi
+      - name: Run the whole-tree pre-commit checks
+        if: github.event_name == 'workflow_dispatch'
+        uses: pre-commit/action@v3.0.1
+        with:
+          extra_args: --all-files --hook-stage manual
