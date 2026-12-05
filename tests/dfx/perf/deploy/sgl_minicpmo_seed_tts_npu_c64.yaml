@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+# Issue 192 NPU Seed-TTS C64. Two visible Ascend devices: Thinker and Talker
+# on device 0, one Code2Wav on device 1. This is not the H100 replica2 layout
+# and not the single-request smoke, which keeps talker max_running_requests at 32.
+# Physical 910C card/die mapping still has to be confirmed on the host.
+config_cls: MiniCPMOSpeechPipelineConfig
+model_path: openbmb/MiniCPM-o-4_5
+stages:
+  preprocessing:
+    gpu_memory_fraction: 0.01
+  image_encoder:
+    gpu_memory_fraction: 0.02
+  audio_encoder:
+    gpu_memory_fraction: 0.02
+  thinker:
+    gpu: 0
+    gpu_memory_fraction: 0.70
+    engine:
+      attention_backend: ascend
+      disable_cuda_graph: false
+      enable_torch_compile: false
+      chunked_prefill_size: 8192
+      max_running_requests: 64
+      mem_fraction_static: 0.70
+      sampling_backend: pytorch
+      disable_speculative_decoding: true
+      disable_radix_cache: false
+  talker:
+    gpu: 0
+    gpu_memory_fraction: 0.15
+    engine:
+      attention_backend: ascend
+      disable_cuda_graph: false
+      enable_torch_compile: false
+      max_running_requests: 64
+      mem_fraction_static: 0.15
+      sampling_backend: pytorch
+      disable_speculative_decoding: true
+  code2wav:
+    process: code2wav
+    gpu: 1
+    factory:
+      enable_dit_torch_compile: false
+      enable_hift_torch_compile: false

@@ -22,6 +22,8 @@ class ServerEndpoint:
     port: int = 8000
     model: str = "model"
     judge_base_url: str | None = None
+    config_path: str | None = None
+    server_revision: str | None = None
 
 
 @dataclass(frozen=True)
@@ -163,6 +165,93 @@ def test_task_excluded_from_cli_args():
     assert "--task" not in args
     assert "--enabled" not in args
     assert "--dataset-name" in args
+
+
+def test_default_runner_discovery_excludes_sglang():
+    from tests.dfx.perf.scripts import run_benchmark
+
+    assert run_benchmark.SERVER_TYPE == "vllm-omni"
+    assert all(cfg.get("server_type", "vllm-omni") == "vllm-omni" for cfg in run_benchmark.BENCHMARK_CONFIGS)
+
+
+@pytest.mark.parametrize(
+    ("config_name", "model_type"),
+    [
+        ("adapters/qwen3_tts_base_h100_c64.json", "tts"),
+        ("adapters/qwen3_omni_seed_tts_h100.json", "omni"),
+        ("adapters/qwen3_omni_seed_tts_replica2.json", "omni"),
+    ],
+)
+def test_explicit_sglang_config_uses_shared_marks(monkeypatch, tmp_path, config_name: str, model_type: str):
+    import runpy
+    import sys
+    from pathlib import Path
+
+    config = Path(__file__).parents[1] / config_name
+    if config.parent.name == "adapters":
+        from tests.dfx.perf.scripts.resolve_comparison_config import resolve_comparison_config
+
+        resolved = resolve_comparison_config(config)
+        config = tmp_path / "resolved.json"
+        config.write_text(json.dumps(resolved), encoding="utf-8")
+    runner = Path(__file__).parents[1] / "scripts" / "run_benchmark.py"
+    monkeypatch.setattr(sys, "argv", ["pytest", "--test-config-file", str(config)])
+    module = runpy.run_path(str(runner))
+    assert module["SERVER_TYPE"] == "sglang-omni"
+    assert len(module["paired_benchmark_params"]) == 1
+    names = {mark.name for mark in module["paired_benchmark_params"][0].marks}
+    assert {"gpu", "cuda", "H100", "cards_2", "full_model", model_type} <= names
+
+
+@pytest.mark.parametrize("sweep_name,sweep_values", [("max_concurrency", [1, 2]), ("request_rate", [0.1, 0.2])])
+def test_sglang_uses_common_client_metadata(monkeypatch, sweep_name, sweep_values):
+    from pathlib import Path
+
+    from tests.dfx.perf.scripts import run_benchmark
+
+    monkeypatch.setattr(run_benchmark, "SERVER_TYPE", "sglang-omni")
+    monkeypatch.setattr(
+        run_benchmark,
+        "CONFIG_FILE_PATH",
+        str(Path(__file__).parents[1] / "adapters" / "qwen3_omni_seed_tts_h100.json"),
+    )
+    monkeypatch.setattr(run_benchmark, "get_runtime_resource_label", lambda: "H200")
+    calls = []
+
+    def benchmark(**kwargs):
+        calls.append(kwargs)
+        return {"completed": kwargs["num_prompt"]}
+
+    monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
+    run_benchmark.test_performance_benchmark(
+        ServerEndpoint(model="test-model"),
+        {
+            "test_name": "sglang_smoke",
+            "params": {
+                "dataset_name": "seed-tts",
+                "num_prompts": [1, 2],
+                sweep_name: sweep_values,
+                "num_warmups": [0, 3],
+            },
+        },
+        pytestconfig=PytestOptions(assert_baseline=False),
+    )
+    assert len(calls) == 2
+    for index, call in enumerate(calls):
+        assert call["resource_label"] == "H200"
+        assert call["num_warmups"] == [0, 3][index]
+        assert call["args"].count("--model") == 1
+        metadata = call["experiment_metadata"]
+        assert metadata["server_type"] == "sglang-omni"
+        assert metadata["server_revision"] is None
+        assert metadata["workload"]["num_warmups"] == call["num_warmups"]
+        assert metadata["workload"]["num_prompts"] == index + 1
+        assert metadata["workload"]["max_concurrency"] == (
+            sweep_values[index] if sweep_name == "max_concurrency" else None
+        )
+        assert metadata["workload"]["request_rate"] == (
+            "inf" if sweep_name == "max_concurrency" else sweep_values[index]
+        )
 
 
 def test_enabled_false_entry_is_skipped():
@@ -569,6 +658,7 @@ def test_run_benchmark_persists_distinct_benchmark_params_name(tmp_path, monkeyp
     shared_test = "test_wan22_i2v_usp2"
     name_a = "832x480_frames81_steps4"
     name_b = "1280x720_frames121_steps4"
+    experiment_metadata = {"schema_version": 1, "workload": {"num_warmups": 2, "seed": None}}
 
     result_a = dfx_conftest.run_benchmark(
         args=["--host", "127.0.0.1", "--port", "8000"],
@@ -591,6 +681,7 @@ def test_run_benchmark_persists_distinct_benchmark_params_name(tmp_path, monkeyp
         random_output_len=1,
         resource_label="H800",
         benchmark_params_name=name_b,
+        experiment_metadata=experiment_metadata,
     )
 
     assert result_a["test_name"] == shared_test
@@ -599,6 +690,8 @@ def test_run_benchmark_persists_distinct_benchmark_params_name(tmp_path, monkeyp
     assert result_b["name"] == name_b
     assert "benchmark_params" not in result_a
     assert "benchmark_params" not in result_b
+    assert "experiment_metadata" not in result_a
+    assert result_b["experiment_metadata"] == experiment_metadata
 
     files = sorted(p.name for p in result_dir.glob("result_*.json"))
     assert len(files) == 2
@@ -1018,10 +1111,20 @@ def test_perf_sweep_collects_all_baseline_regressions(monkeypatch, pytestconfig)
     "sweep_name,sweep_value",
     [("max_concurrency", 64), ("request_rate", 0.5)],
 )
-def test_perf_sweep_confirms_h100_ttfp_with_median(monkeypatch, tmp_path, ttfp_values, passes, sweep_name, sweep_value):
+@pytest.mark.parametrize("server_type", ["vllm-omni", "sglang-omni"])
+def test_perf_sweep_confirms_h100_ttfp_with_median(
+    monkeypatch, tmp_path, ttfp_values, passes, sweep_name, sweep_value, server_type
+):
     from tests.dfx.conftest import BENCHMARK_RESULT_PATH_KEY, PerformanceBaselineRegressionError
     from tests.dfx.perf.scripts import run_benchmark
 
+    monkeypatch.setattr(run_benchmark, "SERVER_TYPE", server_type)
+    monkeypatch.setattr(
+        run_benchmark,
+        "CONFIG_FILE_PATH",
+        str(Path(__file__).parents[1] / "adapters" / "qwen3_omni_seed_tts_h100.json"),
+    )
+    server = ServerEndpoint(model="test-model")
     config = {
         "test_name": "test_confirm_h100_ttfp",
         "server_params": {"model": "test-model"},
@@ -1080,14 +1183,22 @@ def test_perf_sweep_confirms_h100_ttfp_with_median(monkeypatch, tmp_path, ttfp_v
     pytestconfig = PytestOptions()
 
     if passes:
-        run_benchmark.test_performance_benchmark(ServerEndpoint(model="test-model"), case, pytestconfig=pytestconfig)
+        run_benchmark.test_performance_benchmark(server, case, pytestconfig=pytestconfig)
     else:
         with pytest.raises(PerformanceBaselineRegressionError, match="confirmed_median_of=3"):
-            run_benchmark.test_performance_benchmark(
-                ServerEndpoint(model="test-model"), case, pytestconfig=pytestconfig
-            )
+            run_benchmark.test_performance_benchmark(server, case, pytestconfig=pytestconfig)
 
     assert len(calls) == 3
+    for call in calls:
+        metadata = call["experiment_metadata"]
+        if server_type == "sglang-omni":
+            assert metadata["server_type"] == server_type
+            assert metadata["workload"]["num_prompts"] == 4
+            assert metadata["workload"]["num_warmups"] == call["num_warmups"]
+            assert metadata["workload"]["request_rate"] == (sweep_value if sweep_name == "request_rate" else "inf")
+            assert metadata["workload"]["max_concurrency"] == (sweep_value if sweep_name == "max_concurrency" else None)
+        else:
+            assert metadata is None
     assert [call["flow"] for call in calls] == [sweep_value] * 3
     assert all("--baseline-confirmation" not in call["args"] for call in calls)
     assert [call.get("result_filename_suffix") for call in calls] == [None, "confirmation-2", "confirmation-3"]

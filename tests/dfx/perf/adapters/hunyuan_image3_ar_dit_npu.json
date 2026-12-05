@@ -1,0 +1,116 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_hunyuan_image3_ar_tp2_dit_sp2.json",
+    "test_name": "test_hunyuan_image3_distil_fp8_ar_tp2_dit_sp2",
+    "benchmark_name": "custom_it2i_steps8",
+    "model": "tencent/HunyuanImage-3.0-Instruct-Distil",
+    "hardware": {
+      "resource": "H100",
+      "num_cards": 4
+    },
+    "backend": null,
+    "endpoint": "/v1/images/edits"
+  },
+  "test_name": "test_sglang_hunyuan_image3_npu_ar_dit",
+  "server_type": "sglang-diffusion",
+  "server_params": {
+    "serve_args": {
+      "config": "tests/dfx/perf/deploy/sgl_hunyuan_image3_npu_ar_dit.yaml"
+    }
+  },
+  "source_deploy": {
+    "profile": "hunyuan-image-ar-dit-npu",
+    "expected": {
+      "serve_args": {
+        "trust-remote-code": true,
+        "enable-diffusion-pipeline-profiler": true,
+        "stage-init-timeout": 900,
+        "init-timeout": 1800,
+        "quantization": "fp8",
+        "deploy-config": "vllm_omni/deploy/hunyuan_image_3_moe.yaml"
+      },
+      "stage_overrides": {
+        "0": {
+          "devices": "0,1",
+          "tensor_parallel_size": 2,
+          "max_num_seqs": 16,
+          "gpu_memory_utilization": 0.85,
+          "enforce_eager": false,
+          "enable_prefix_caching": false,
+          "max_num_batched_tokens": 32768
+        },
+        "1": {
+          "devices": "2,3",
+          "additional_config": {
+            "vae_cudnn_benchmark": true
+          },
+          "max_num_batched_tokens": 32768,
+          "parallel_config": {
+            "tensor_parallel_size": 1,
+            "sequence_parallel_size": 2,
+            "ulysses_degree": 2,
+            "ring_degree": 1,
+            "allgather_degree": 1,
+            "enable_expert_parallel": true,
+            "vae_patch_parallel_size": 2
+          },
+          "vae_use_tiling": true
+        }
+      },
+      "update": {
+        "stages": {
+          "0": {
+            "output_connectors": {
+              "to_stage_1": "shared_memory_connector"
+            }
+          },
+          "1": {
+            "input_connectors": {
+              "from_stage_0": "shared_memory_connector"
+            },
+            "omni_kv_config.enable_kv_async_prefetch": false
+          }
+        }
+      }
+    },
+    "target_serve_args": {
+      "backend": "sglang",
+      "num-gpus": 4,
+      "vae-tiling": true,
+      "warmup-mode": "off"
+    },
+    "expected_pipeline": "hunyuan_image_3_moe"
+  },
+  "result_metadata": {
+    "comparison_status": "candidate",
+    "comparison_gaps": [
+      "Live main A3 case test_hunyuan_image3_distil_int8_ar_tp2_dit_sp2_a3 is not in this checkout, so the resolver still audits the GPU source test_hunyuan_image3_distil_fp8_ar_tp2_dit_sp2. The shared workload is custom image edits, concurrency 1 and 16, prompts 16 and 96, eight steps, extra_body seed 42. Added num_warmups 2 and top-level seed 42 from the A3 case.",
+      "Mapped: Distil model, num-gpus 4, and vae-tiling true. This is not the default 8-card platforms.npu.",
+      "Not mapped: no --stages, so AR TP2 on devices 0,1 is not split from DiT TP1/SP2/Ulysses2/ring1/CFG1 on devices 2,3. Also omitted: AR INT8 routed experts with BF16 dense linears, DiT INT8, AR mem 0.85, DiT mem 0.65, enforce_eager, prefix cache off, max_num_batched_tokens 32768, EP2, vae_patch_parallel_size 2, allgather_degree 1, and the shared-memory connector. --vae-sp is not patch degree 2. --quantization does not accept the INT8 config. H100 fp8 is not copied.",
+      "custom_ensure_client_side_data and return_stage_metrics stay on the vLLM A3 case and are not added to this launch."
+    ]
+  },
+  "hardware_override": {
+    "expected": {
+      "platform": "cuda",
+      "resource": "H100",
+      "num_cards": 4
+    },
+    "value": {
+      "platform": "npu",
+      "resource": "A3",
+      "num_cards": 4
+    },
+    "reason": "PR 11661 runs this four-device layout on A3. Card count stays 4. H100 fp8 and the A3 INT8 config are not copied onto SGLang."
+  },
+  "benchmark_additions": {
+    "num_warmups": {
+      "value": 2,
+      "reason": "PR 11661's A3 cases exclude two warmups. The GPU source case on this branch does not set num_warmups."
+    },
+    "seed": {
+      "value": 42,
+      "reason": "PR 11661's A3 cases set seed 42. The GPU source case does not set a top-level seed."
+    }
+  }
+}

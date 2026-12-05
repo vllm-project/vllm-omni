@@ -109,6 +109,199 @@ def test_bootstrap_steps_loaded_from_file() -> None:
     assert "placeholder:" not in steps
 
 
+def test_backend_comparison_entry_excludes_regular_cuda_pipeline() -> None:
+    entry = yaml.safe_load(Path(".buildkite/cuda/pipeline.yml").read_text())
+    steps = {step["key"]: step for step in entry["steps"]}
+    assert set(steps) == {"upload-ci-pipeline", "upload-backend-comparison"}
+    regular = steps["upload-ci-pipeline"]
+    comparison = steps["upload-backend-comparison"]
+    # Both routes exclude/include explicit schedule requests symmetrically;
+    # the execution/condition matrix is in test_backend_comparison_schedule.py.
+    assert regular["if"] == (
+        '(build.env("BACKEND_COMPARISON_PLATFORM") == null || build.env("BACKEND_COMPARISON_PLATFORM") == "") && '
+        '(build.env("BACKEND_COMPARISON_ONLY") == null || build.env("BACKEND_COMPARISON_ONLY") == "") && '
+        'build.branch != "refs/pull/1994/head" && '
+        '(build.branch == "main" || !(build.pull_request.labels includes "backend-comparison-test"))'
+    )
+    assert comparison["if"] == (
+        '!(build.pull_request.labels includes "backend-comparison-test" && build.pull_request.labels includes "npu-test") && '
+        '((build.env("BACKEND_COMPARISON_PLATFORM") != null && build.env("BACKEND_COMPARISON_PLATFORM") != "") || '
+        '(build.env("BACKEND_COMPARISON_ONLY") != null && build.env("BACKEND_COMPARISON_ONLY") != "") || '
+        'build.branch == "refs/pull/1994/head" || '
+        '(build.branch != "main" && build.pull_request.labels includes "backend-comparison-test"))'
+    )
+    assert regular["commands"] == [
+        "python3 .buildkite/common/scripts/upload_pipeline.py --upload .buildkite/cuda/bootstrap-upload-steps.yml"
+    ]
+    command = comparison["commands"][0]
+    assert command.count("comparison_smoke_pipeline.py --render | buildkite-agent pipeline upload") == 2
+    assert "pipeline upload .buildkite/cuda/test-sglang-omni.yml" not in command
+    assert "depends_on" not in comparison
+    assert comparison["agents"] == {"queue": "medium_cpu_queue_premerge"}
+
+
+@pytest.mark.parametrize(
+    "changed_file",
+    [".buildkite/cuda/test-nightly.yml", "tests/dfx/perf/scripts/run_benchmark.py", "docs/foo.md"],
+)
+def test_regular_cuda_uploads_do_not_include_backend_comparison(changed_file: str) -> None:
+    rendered = _render_bootstrap_pipeline(
+        _load_bootstrap_steps(CUDA_BOOTSTRAP_STEPS),
+        decision=resolve_ci_decision([changed_file]),
+        path=CUDA_BOOTSTRAP_STEPS,
+    )
+    assert "backend-comparison-test" not in rendered
+    assert "test-sglang-omni.yml" not in NIGHTLY_YAML.read_text()
+
+
+def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
+    comparison = yaml.safe_load(Path(".buildkite/cuda/test-sglang-omni.yml").read_text())
+    by_key = {step["key"]: step for step in comparison["steps"]}
+    build = by_key["image-build-sglang-omni"]
+    cuda_if = (
+        'build.env("BACKEND_COMPARISON_PLATFORM") == null || '
+        'build.env("BACKEND_COMPARISON_PLATFORM") == "" || '
+        'build.env("BACKEND_COMPARISON_PLATFORM") == "cuda"'
+    )
+    assert "depends_on" not in build
+    assert build["if"] == cuda_if
+    expected = {
+        "perf-sglang-qwen3-omni-seed-tts-c64": ("tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json", "h100_2"),
+        "perf-sglang-qwen3-tts-base-c64": ("tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json", "h100_2"),
+        "perf-sglang-hunyuan-image3-ar-dit": ("tests/dfx/perf/adapters/hunyuan_image3_ar_dit_h100.json", "h100_4"),
+        "perf-sglang-hunyuan-image3-dit-sp4": ("tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_h100.json", "h100_4"),
+    }
+    assert "nightly-sglang-omni-qwen3-omni" not in by_key
+    assert "nightly-sglang-omni-qwen3-tts" not in by_key
+    for key, (adapter, preset) in expected.items():
+        step = by_key[key]
+        assert step["if"] == cuda_if
+        assert step["depends_on"] == "image-build-sglang-omni"
+        assert step["mirror_hardwares"] == preset
+        assert "agents" not in step and "plugins" not in step and "image" not in step
+        rendered = "\n".join(step["commands"])
+        assert f"resolve_comparison_config --adapter {adapter}" in rendered
+        assert "resolved.json" in rendered
+        assert "test_qwen3_omni_sglang.json" not in rendered
+        assert "test_qwen3_tts_sglang.json" not in rendered
+
+
+def test_npu_comparison_cases_ride_sglang_omni_yaml() -> None:
+    comparison = yaml.safe_load(Path(".buildkite/cuda/test-sglang-omni.yml").read_text())
+    by_key = {step["key"]: step for step in comparison["steps"]}
+    image = by_key["image-build-sglang-omni-npu"]
+    assert image["if"] == 'build.env("BACKEND_COMPARISON_PLATFORM") == "npu"'
+    assert image["agents"] == {"queue": "ascend-a3", "resource_class": "npu-2"}
+    assert image["commands"][-1] == "bash .buildkite/npu/scripts/build-comparison-image.sh --image-only"
+    assert "nvidia.com/gpu" not in str(image["plugins"])
+    expected = {
+        "perf-sglang-npu-minicpm-o-seed-tts-c64": ("tests/dfx/perf/adapters/minicpmo_seed_tts_npu.json", "a3_npu_2"),
+        "perf-sglang-npu-qwen3-omni-seed-tts-c64": ("tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json", "a3_npu_4"),
+        "perf-sglang-npu-qwen3-tts-base-c64": ("tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json", "a3_npu_2"),
+        "perf-sglang-npu-hunyuan-image3-ar-dit": ("tests/dfx/perf/adapters/hunyuan_image3_ar_dit_npu.json", "a3_npu_4"),
+        "perf-sglang-npu-hunyuan-image3-dit-sp4": ("tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_npu.json", "a3_npu_4"),
+    }
+    for key, (adapter, preset) in expected.items():
+        step = by_key[key]
+        rendered = str(step)
+        assert step["depends_on"] == "image-build-sglang-omni-npu"
+        assert step["mirror_hardwares"] == preset
+        assert "agents" not in step and "plugins" not in step and "image" not in step
+        assert step["if"] == 'build.env("BACKEND_COMPARISON_PLATFORM") == "npu"'
+        assert f"--adapter {adapter}" in step["commands"][-1]
+        assert "nvidia.com/gpu" not in rendered
+        assert "mithril-h100-pool" not in rendered
+    recipe = Path(".buildkite/npu/scripts/comparison_image.py").read_text()
+    script = Path(".buildkite/npu/scripts/build-comparison-image.sh").read_text()
+    assert "base-image-a3" in recipe
+    assert "comparison_image.py" in script
+    assert "910" not in recipe
+
+
+def test_backend_comparison_client_matches_cuda_runtime_pin() -> None:
+    standard = Path("docker/Dockerfile.ci").read_text()
+    comparison = Path("docker/Dockerfile.other").read_text()
+    for name in ("VLLM_VERSION", "VLLM_PRECOMPILED_WHEEL_COMMIT"):
+        pin = next(line for line in standard.splitlines() if line.startswith(f"ARG {name}="))
+        assert pin in comparison.splitlines()
+    assert '"vllm==${VLLM_VERSION}"' in comparison
+    assert "-r requirements/cuda-runtime.txt --override requirements/cuda-telemetry-overrides.txt" in comparison
+    assert "tools/build_gradio_pillow13.py" in comparison
+    assert "tools/prepare_ci_telemetry.py --check-runtime --repair-cusparselt" in comparison
+    assert "check_vllm_runtime.py --benchmark-client" in comparison
+    assert "--collect-only" in comparison
+    assert "ENV LD_PRELOAD" not in comparison
+    assert "ENV LD_LIBRARY_PATH" not in comparison
+
+
+def test_backend_comparison_deploy_uses_both_requested_gpus() -> None:
+    from tests.dfx.perf.scripts.resolve_comparison_config import resolve_comparison_config
+
+    config = resolve_comparison_config("tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json")[0]
+    hardware = next(mark["hardware_marks"] for mark in config["mark"] if isinstance(mark, dict))
+    assert hardware == {"res": {"cuda": "H100"}, "num_cards": 2}
+    deploy = yaml.safe_load(Path(config["server_params"]["serve_args"]["config"]).read_text())
+    (workload,) = config["benchmark_params"]
+    assert (workload["num_prompts"], workload["max_concurrency"]) == ([128], [64])
+    assert deploy["config_cls"] == "Qwen3TTSPipelineConfig"
+    assert deploy["model_path"] == config["server_params"]["model"]
+    assert deploy["stages"]["tts_engine"] == {"process": "pipeline", "gpu": 0}
+    assert deploy["stages"]["vocoder"] == {"process": "vocoder", "gpu": 1}
+
+
+def test_qwen3_omni_comparison_matches_seed_tts_source() -> None:
+    from tests.dfx.perf.scripts.resolve_comparison_config import resolve_comparison_config
+
+    config = resolve_comparison_config("tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json")[0]
+    assert config["server_type"] == "sglang-omni"
+    hardware = next(mark["hardware_marks"] for mark in config["mark"] if isinstance(mark, dict))
+    assert hardware == {"res": {"cuda": "H100"}, "num_cards": 2}
+    deploy = yaml.safe_load(Path(config["server_params"]["serve_args"]["config"]).read_text())
+    assert deploy["config_cls"] == "Qwen3OmniSpeechPipelineConfig"
+    assert deploy["model_path"] == config["server_params"]["model"] == "Qwen/Qwen3-Omni-30B-A3B-Instruct"
+    assert "processes" not in deploy
+    assert {name: stage["gpu"] for name, stage in deploy["stages"].items()} == {
+        "image_encoder": 0,
+        "audio_encoder": 0,
+        "thinker": 0,
+        "talker_ar": 1,
+        "code2wav": 1,
+    }
+    (workload,) = config["benchmark_params"]
+    source = next(
+        item
+        for item in json.loads(Path("tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json").read_text())
+        if item["test_name"] == "test_qwen3_omni_datasets_cuda_async_seed"
+    )
+    baseline = next(item for item in source["benchmark_params"] if item["name"] == "async-prefix-seed-tts-c64")
+    assert (workload["dataset_name"], workload["max_concurrency"], workload["num_prompts"]) == (
+        baseline["dataset_name"],
+        baseline["max_concurrency"],
+        baseline["num_prompts"],
+    )
+    assert workload["omni_isolate_prefix_cache"] is False
+    assert deploy["stages"]["thinker"]["engine"]["disable_radix_cache"] is True
+    assert deploy["stages"]["talker_ar"]["engine"]["disable_radix_cache"] is True
+
+
+def test_backend_comparison_labels_skip_npu_entry_only_for_prs() -> None:
+    entry = yaml.safe_load(Path(".buildkite/npu/pipeline-npu.yml").read_text())["steps"][0]
+    assert entry["if"] == (
+        '(build.env("BACKEND_COMPARISON_PLATFORM") == null || build.env("BACKEND_COMPARISON_PLATFORM") == "") && '
+        '(build.env("BACKEND_COMPARISON_ONLY") == null || build.env("BACKEND_COMPARISON_ONLY") == "") && '
+        'build.branch != "refs/pull/1994/head" && '
+        '(build.branch == "main" || !(build.pull_request.labels includes "backend-comparison-test" || '
+        'build.pull_request.labels includes "sglang-omni-test"))'
+    )
+    rendered = _render_bootstrap_pipeline(
+        BOOTSTRAP_STEPS_TEMPLATE,
+        decision=resolve_ci_decision(["docker/Dockerfile.other"]),
+        path=Path(".buildkite/npu/bootstrap-upload-steps.yml"),
+    )
+    assert "sglang-omni-test" not in rendered
+    assert "backend-comparison-test" not in rendered
+
+
 def test_docs_only_allows_main_scheduled_nightly_weekly_only() -> None:
     """skip_all: no PR labels; main + NIGHTLY=1 / WEEKLY=1 / NON_CRITICAL=1 still gates scheduled CI."""
     rendered = _render(["docs/foo.md"])

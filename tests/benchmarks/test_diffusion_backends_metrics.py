@@ -1,8 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 import pytest
 
 from benchmarks.diffusion.backends import (
     RequestFuncInput,
     async_request_chat_completions,
+    async_request_openai_image_generations,
     endpoint_filename_token,
     normalize_endpoint,
 )
@@ -32,6 +36,33 @@ class _MockSession:
 
     def post(self, *args, **kwargs):
         return _MockResponse(self._payload)
+
+
+@pytest.mark.core_model
+@pytest.mark.benchmark
+@pytest.mark.cpu
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "memory_fields,expected",
+    [
+        pytest.param({"usage": None, "peak_memory_mb": 8192.0}, 8192.0, id="sglang-null-usage"),
+        pytest.param({"usage": None, "peak_memory_mb": None}, 0.0, id="nullable-memory"),
+        pytest.param({"peak_memory_mb": 8192.0}, 8192.0, id="sglang-top-level-memory"),
+        pytest.param({"usage": {"peak_memory_mb": 4096.0}}, 4096.0, id="vllm-nested-memory"),
+        pytest.param({"usage": {"peak_memory_mb": 0.0}, "peak_memory_mb": 8192.0}, 0.0, id="nested-zero-precedence"),
+    ],
+)
+async def test_image_generations_accepts_optional_usage_and_memory(memory_fields, expected):
+    payload = {"data": [{"b64_json": "image-response"}], **memory_fields}
+    output = await async_request_openai_image_generations(
+        RequestFuncInput(prompt="draw a cat", api_url="http://test.local/v1/images/generations", model="test-model"),
+        session=_MockSession(payload),
+    )
+
+    assert output.success is True, output.error
+    assert output.error == ""
+    assert output.response_body == payload
+    assert output.peak_memory_mb == expected
 
 
 @pytest.mark.core_model

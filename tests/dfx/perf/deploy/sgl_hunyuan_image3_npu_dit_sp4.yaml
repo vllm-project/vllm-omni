@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+# Shared by the H100 and A3 adapters. The A3 shape is live main
+# test_hunyuan_image3_distil_int8_dit_sp4_a3: Distil, devices 0-3,
+# TP=1, SP=4, Ulysses=4, ring=1, CFG=1, VAE tiling on.
+# sglang 0.5.23 maps those to num-gpus, tp-size, sp-degree, ulysses-degree,
+# ring-degree, cfg-parallel-size, and vae-tiling. HunyuanImage3 defaults
+# vae_tiling to false, so vae-tiling is set explicitly.
+# Not mapped, because sglang 0.5.23 has no equivalent flag:
+# INT8 quantization_config (method int8, quantize_experts), EP4,
+# vae_patch_parallel_size 4, gpu_memory_utilization 0.65, and
+# allgather_degree 1. --vae-sp is a boolean and is not a patch degree.
+# --quantization online methods are fp8, mxfp4, and convrot_int8, not that INT8 spec.
+# warmup-mode off is the SGLang server compile warmup, not a field in the A3 case.
+model_path: tencent/HunyuanImage-3.0-Instruct-Distil
+serve_args:
+  backend: sglang
+  num-gpus: 4
+  tp-size: 1
+  sp-degree: 4
+  ulysses-degree: 4
+  ring-degree: 1
+  cfg-parallel-size: 1
+  vae-tiling: true
+  warmup-mode: "off"

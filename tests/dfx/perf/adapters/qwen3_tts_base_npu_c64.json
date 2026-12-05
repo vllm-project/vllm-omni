@@ -1,0 +1,91 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_tts.json",
+    "test_name": "test_qwen3_tts_base",
+    "benchmark_match": {
+      "dataset_name": "seed-tts",
+      "eval_phase": "throughput",
+      "max_concurrency": [
+        8,
+        16,
+        64
+      ]
+    },
+    "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+    "hardware": {
+      "resource": "H100",
+      "num_cards": 2
+    },
+    "backend": "openai-audio-speech",
+    "endpoint": "/v1/audio/speech"
+  },
+  "test_name": "test_sglang_qwen3_tts_base_npu_c64",
+  "server_type": "sglang-omni",
+  "server_params": {
+    "env": {
+      "SGLANG_OMNI_STARTUP_TIMEOUT": "1800"
+    },
+    "serve_args": {
+      "config": "tests/dfx/perf/deploy/sgl_qwen3_tts_1_7b_npu.yaml"
+    }
+  },
+  "hardware_override": {
+    "expected": {
+      "platform": "cuda",
+      "resource": "H100",
+      "num_cards": 2
+    },
+    "value": {
+      "platform": "npu",
+      "resource": "A3",
+      "num_cards": 2
+    },
+    "reason": "Issue 192's 2-card 2-stage Qwen3-TTS row runs on 910C. The source case is already marked for two cards. A3 is the in-repo NPU resource name."
+  },
+  "benchmark_overrides": {
+    "max_concurrency": {
+      "expected": [
+        8,
+        16,
+        64
+      ],
+      "value": [
+        64
+      ],
+      "reason": "Issue 192's 2-card row is the C64 point of this sweep. C8 and C16 stay in the source and are not separate NPU scenarios."
+    },
+    "num_prompts": {
+      "expected": [
+        80,
+        128,
+        128
+      ],
+      "value": [
+        128
+      ],
+      "reason": "Keep the prompt count paired with concurrency 64 in the source sweep."
+    }
+  },
+  "source_deploy": {
+    "profile": "qwen3-tts",
+    "expected": {
+      "stage_overrides": {
+        "1": {
+          "devices": "1"
+        }
+      }
+    }
+  },
+  "result_metadata": {
+    "benchmark_suite": "qwen3-tts-base",
+    "configuration": "sglang-npu-two-card-c64",
+    "comparison_status": "candidate",
+    "comparison_gaps": [
+      "The source sweep is concurrency 8/16/64 with prompt counts 80/128/128. This route keeps the C64 point and its paired 128 prompts.",
+      "The dataset is linyueqian/seed-tts-eval-subset, the in-repo Qwen3-TTS-Base case, not the 1088-utterance MiniCPM Seed-TTS repo.",
+      "No 1-card 2-stage source exists for the issue's C1 row, so that row is not this adapter.",
+      "Ascend attention is set on the TTS engine. Device execution is not validated."
+    ],
+    "inference_devices": 2
+  }
+}

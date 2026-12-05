@@ -974,6 +974,7 @@ def run_benchmark(
     benchmark_params_name: str | None = None,
     result_filename_suffix: str | None = None,
     accuracy_baseline: dict[str, Any] | None = None,
+    experiment_metadata: dict[str, object] | None = None,
     check_duplex_eval_exit_code: bool = True,
     result_transform: Callable[[dict[str, Any], int], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -1097,6 +1098,8 @@ def run_benchmark(
     result["test_name"] = test_name
     if benchmark_params_name:
         result["name"] = benchmark_params_name
+    if experiment_metadata is not None:
+        result["experiment_metadata"] = experiment_metadata
     if result_transform is not None:
         result = result_transform(result, returncode)
     # OmniInteract accuracy is published only in ``result_acc_*.json`` below;

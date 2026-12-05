@@ -1,0 +1,494 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Exercise PR-owned comparison routing with local stubs; never submit jobs."""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+ROOT = Path(__file__).resolve().parents[2]
+ENTRY = ROOT / ".buildkite/cuda/pipeline.yml"
+COMMIT = "a" * 40
+
+
+@pytest.fixture
+def comparison_runner(tmp_path: Path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    calls = tmp_path / "calls"
+    stub = bindir / "buildkite-agent"
+    stub.write_text(
+        "#!/bin/bash\n"
+        'if [[ "$*" == *"--dry-run"* ]]; then cat "$TEST_TEMPLATE"; exit 0; fi\n'
+        'printf "%s %s\\n" "${0##*/}" "$*" >> "$TEST_CALLS"\n'
+        'if [[ "$*" == "pipeline upload" ]]; then cat > "$TEST_CALLS.json"; fi\n'
+    )
+    stub.chmod(0o755)
+    template = tmp_path / "template.json"
+    pipeline = yaml.safe_load((ROOT / ".buildkite/cuda/test-sglang-omni.yml").read_text())
+    for step in pipeline["steps"]:
+        # The agent's JSON dry run expands YAML command lists to one string.
+        step["command"] = "\n".join(step.pop("commands"))
+        for plugin in step.get("plugins", []):
+            if "kubernetes" in plugin:
+                plugin["github.com/buildkite-plugins/kubernetes-buildkite-plugin"] = plugin.pop("kubernetes")
+    template.write_text(json.dumps(pipeline))
+    git = bindir / "git"
+    git.write_text('#!/bin/bash\nprintf "%s\\n" "$TEST_CHECKOUT"\n')
+    git.chmod(0o755)
+    # Set up the checked-out renderer path used by the real upload command.
+    python = bindir / "python3"
+    python.write_text(f'#!/bin/bash\nexec {shlex.quote(sys.executable)} "$@"\n')
+    python.chmod(0o755)
+    (tmp_path / ".buildkite").symlink_to(ROOT / ".buildkite", target_is_directory=True)
+    entry = yaml.safe_load(ENTRY.read_text())
+    command = next(step for step in entry["steps"] if step["key"] == "upload-backend-comparison")["commands"][0]
+    # Every dollar in the routing command is interpreted at job time, including the regex end anchor.
+    assert "$" not in command.replace("$$", ""), "Unescaped dollar in Buildkite upload command"
+    command = command.replace("$$", "$")
+    env = {
+        "PATH": f"{bindir}:/usr/bin:/bin",
+        "TEST_CALLS": str(calls),
+        "TEST_TEMPLATE": str(template),
+        "TEST_CHECKOUT": COMMIT,
+        "BACKEND_COMPARISON_ONLY": "1",
+        "BUILDKITE_SOURCE": "schedule",
+        "BUILDKITE_BRANCH": "refs/pull/1994/head",
+        "BUILDKITE_PIPELINE_SLUG": "vllm-omni",
+        "BUILDKITE_REPO": "https://github.com/vllm-project/vllm-omni.git",
+        "BUILDKITE_COMMIT": COMMIT,
+    }
+
+    def run(overrides: dict[str, str], environment: dict | None = None, only_models: str | None = None):
+        selected_command = command
+        if environment is not None:
+            lock = tmp_path / "environment.json"
+            lock.write_text(json.dumps(environment))
+            selected_command = (
+                "set -euo pipefail; python3 .buildkite/cuda/scripts/comparison_smoke_pipeline.py --weekly "
+                f"--environment-lock {lock} "
+                + (f"--only-models {only_models} " if only_models is not None else "")
+                + "| buildkite-agent pipeline upload"
+            )
+        result = subprocess.run(
+            ["/bin/bash", "-c", selected_command],
+            cwd=tmp_path,
+            env={**env, **overrides},
+            capture_output=True,
+            text=True,
+        )
+        return result, calls.read_text().splitlines() if calls.exists() else []
+
+    return run
+
+
+@pytest.mark.parametrize(
+    ("source", "models", "success"),
+    [
+        ("api", "qwen3-tts-base-c64", True),
+        ("api", "qwen3-omni-seed-tts-c64", True),
+        ("api", "hunyuan-image3-dit-sp4", True),
+        ("schedule", "qwen3-omni-seed-tts-c64", False),
+        ("api", "wan22-i2v", False),
+        ("api", "qwen3-tts", False),
+        ("schedule", "wan22-i2v", False),
+        ("webhook", "wan22-i2v", False),
+        ("api", "", False),
+        ("api", "npu", False),
+        ("api", "cosmos3-t2i", False),
+        ("api", "hunyuanvideo15", False),
+        ("api", "wan22-i2v,npu", False),
+        ("api", "wan22-i2v,wan22-i2v", False),
+    ],
+)
+def test_targeted_refresh_builds_image_only_for_explicit_valid_selection(
+    comparison_runner, tmp_path, source, models, success
+):
+    result, calls = comparison_runner(
+        {"BACKEND_COMPARISON_ONLY": "refresh", "BUILDKITE_SOURCE": source, "BACKEND_COMPARISON_CASES": models}
+    )
+    assert (result.returncode == 0) == success, result.stderr
+    assert calls == (["buildkite-agent pipeline upload"] if success else [])
+    if success:
+        (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
+        assert job["key"] == "image-build-sglang-omni"
+        assert job["agents"] == {"queue": "medium_cpu_queue_premerge"}
+        assert "commands" not in job
+        assert job["command"].splitlines()[-1].endswith(f"build_weekly_comparison.py --only-models {models}")
+        assert "docker build --progress=plain" not in job["command"]
+
+
+def test_targeted_refresh_uploads_only_hunyuan_with_built_image(comparison_runner, tmp_path):
+    digest = "sha256:" + "c" * 64
+    environment = {
+        "image_digest": digest,
+        "sglang_omni_revision": "b" * 40,
+        "installed_packages": {"sglang": {"sglang": "0.5.23"}},
+    }
+    result, calls = comparison_runner({}, environment, only_models="hunyuan-image3-dit-sp4")
+    assert result.returncode == 0, result.stderr
+    assert calls == ["buildkite-agent pipeline upload"]
+    (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
+    assert job["key"] == "perf-sglang-hunyuan-image3-dit-sp4"
+    assert job["depends_on"] == "image-build-sglang-omni"
+    container = next(iter(job["plugins"][0].values()))["podSpec"]["containers"][0]
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == 4
+    assert container["image"].endswith("@" + digest)
+    assert "artifact download" in job["command"]
+    assert "hunyuan_image3_dit_sp4_h100.json" in job["command"]
+    assert "git -C /tmp apply" not in job["command"]
+
+
+def test_targeted_refresh_uploads_only_tts_without_schedule_condition(comparison_runner, tmp_path):
+    digest = "sha256:" + "c" * 64
+    environment = {
+        "image_digest": digest,
+        "sglang_omni_revision": "b" * 40,
+        "installed_packages": {"sglang": {"sglang": "0.5.23"}},
+    }
+    result, calls = comparison_runner(
+        {"BACKEND_COMPARISON_ONLY": "refresh", "BUILDKITE_SOURCE": "api"},
+        environment,
+        only_models="qwen3-tts-base-c64",
+    )
+    assert result.returncode == 0, result.stderr
+    assert calls == ["buildkite-agent pipeline upload"]
+    (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
+    assert job["key"] == "perf-sglang-qwen3-tts-base-c64"
+    assert "if" not in job  # The explicit API selection must survive Buildkite's condition evaluation.
+    assert job["depends_on"] == "image-build-sglang-omni"
+    assert job["agents"] == {"queue": "mithril-h100-pool"}
+    assert "qwen3_tts_base_h100_c64.json" in job["command"]
+    container = next(iter(job["plugins"][0].values()))["podSpec"]["containers"][0]
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == 2
+    assert container["image"].endswith("@" + digest)
+    assert "artifact download" in job["command"]
+
+
+def test_issue_192_omni_job_resolves_one_replica_adapter(comparison_runner, tmp_path):
+    digest = "sha256:" + "c" * 64
+    environment = {
+        "image_digest": digest,
+        "sglang_omni_revision": "b" * 40,
+        "installed_packages": {"sglang": {"sglang": "0.5.23"}},
+    }
+    result, calls = comparison_runner({}, environment, only_models="qwen3-omni-seed-tts-c64")
+    assert result.returncode == 0, result.stderr
+    assert calls == ["buildkite-agent pipeline upload"]
+    (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
+    assert job["key"] == "perf-sglang-qwen3-omni-seed-tts-c64"
+    assert "commands" not in job
+    assert job["agents"]["queue"] == "mithril-h100-pool"
+    container = next(iter(job["plugins"][0].values()))["podSpec"]["containers"][0]
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == 2
+    assert container["image"].endswith("@" + digest)
+    assert "qwen3_omni_seed_tts_h100.json" in job["command"]
+    assert "qwen3_omni_seed_tts_replica2.json" not in job["command"]
+    output = tmp_path / "generated"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tests.dfx.perf.scripts.resolve_comparison_config",
+            "--adapter",
+            "tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json",
+            "--output-dir",
+            str(output),
+        ],
+        cwd=ROOT,
+        check=True,
+    )
+    (case_spec,) = json.loads((output / "resolved.json").read_text())
+    assert case_spec["server_params"]["serve_args"]["config"].endswith("target-deploy.yaml")
+    deploy = yaml.safe_load((output / "target-deploy.yaml").read_text())
+    assert "processes" not in deploy
+    assert case_spec["benchmark_params"][0]["max_concurrency"] == [64]
+    assert case_spec["benchmark_params"][0]["omni_isolate_prefix_cache"] is False
+
+
+def test_removed_weekly_cases_are_not_selectable(comparison_runner):
+    result, calls = comparison_runner(
+        {
+            "BACKEND_COMPARISON_ONLY": "refresh",
+            "BUILDKITE_SOURCE": "api",
+            "BACKEND_COMPARISON_CASES": "minicpm-o-seed-tts-c64",
+        }
+    )
+    assert result.returncode != 0
+    assert "issue 192" in result.stderr
+    assert calls == []
+
+
+def test_schedule_first_uploads_only_cpu_image_builder(comparison_runner, tmp_path):
+    result, calls = comparison_runner({})
+    assert result.returncode == 0, result.stderr
+    assert calls == ["buildkite-agent pipeline upload"]
+    (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
+    assert job["key"] == "image-build-sglang-omni"
+    assert job["agents"] == {"queue": "medium_cpu_queue_premerge"}
+    assert job["command"].splitlines()[-1] == "python3 .buildkite/cuda/scripts/build_weekly_comparison.py"
+
+
+@pytest.mark.parametrize("toml_available", [False, True])
+def test_weekly_cpu_installs_tomli_only_when_no_toml_parser_exists(comparison_runner, tmp_path, toml_available):
+    result, _ = comparison_runner({})
+    assert result.returncode == 0, result.stderr
+    (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
+    bootstrap = job["command"].splitlines()[-2]
+    bindir = tmp_path / "bootstrap-bin"
+    bindir.mkdir()
+    stub = bindir / "python3"
+    stub.write_text(
+        '#!/bin/bash\nif [[ "$1" == "-c" ]]; then exit "$TEST_IMPORT_EXIT"; fi\n'
+        'printf "%s\\n" "$*" > "$TEST_PIP_CALL"\n'
+    )
+    stub.chmod(0o755)
+    pip_call = tmp_path / "pip-call"
+    result = subprocess.run(
+        ["/bin/bash", "-c", bootstrap],
+        env={
+            "PATH": f"{bindir}:/usr/bin:/bin",
+            "TEST_IMPORT_EXIT": "0" if toml_available else "1",
+            "TEST_PIP_CALL": str(pip_call),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert pip_call.exists() is not toml_available
+    if not toml_available:
+        assert pip_call.read_text().strip() == "-m pip install tomli==2.4.1"
+
+
+def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_runner, tmp_path):
+    digest = "sha256:" + "c" * 64
+    environment = {
+        "image_reference": "public.ecr.aws/q9t5s3a7/vllm-ci-test-repo@" + digest,
+        "image_digest": digest,
+        "sglang_omni_revision": "b" * 40,
+        "installed_packages": {"sglang": {"sglang": "0.5.23"}},
+    }
+    result, calls = comparison_runner({}, environment)
+    assert result.returncode == 0, result.stderr
+    assert calls == ["buildkite-agent pipeline upload"]
+    pipeline = json.loads((tmp_path / "calls.json").read_text())
+    assert pipeline["env"] == {"BACKEND_COMPARISON_COMMIT": "${BUILDKITE_COMMIT}"}
+    jobs = {step["key"]: step for step in pipeline["steps"]}
+    assert set(jobs) == {
+        "perf-sglang-qwen3-omni-seed-tts-c64",
+        "perf-sglang-qwen3-tts-base-c64",
+        "perf-sglang-hunyuan-image3-ar-dit",
+        "perf-sglang-hunyuan-image3-dit-sp4",
+    }
+    for key, cards in (
+        ("perf-sglang-qwen3-omni-seed-tts-c64", 2),
+        ("perf-sglang-qwen3-tts-base-c64", 2),
+        ("perf-sglang-hunyuan-image3-ar-dit", 4),
+        ("perf-sglang-hunyuan-image3-dit-sp4", 4),
+    ):
+        job = jobs[key]
+        assert job["agents"] == {"queue": "mithril-h100-pool"}
+        assert job["concurrency"] == 2
+        assert job["concurrency_group"] == "vllm-omni/pr1994/sglang-smoke"
+        pod = next(iter(job["plugins"][0].values()))["podSpec"]
+        assert pod["serviceAccountName"] == "h100-job"
+        assert pod["runtimeClassName"] == "nvidia"
+        assert pod["nodeSelector"] == {"vllm.ai/ci-pool": "h100-isolated"}
+        assert pod["volumes"][1] == {"name": "hf-cache", "emptyDir": {}}
+        container = pod["containers"][0]
+        assert container["env"][0]["valueFrom"]["secretKeyRef"]["name"] == "hf-readonly-token"
+        assert container["resources"]["limits"]["nvidia.com/gpu"] == cards
+        assert "resolve_comparison_config --adapter" in job["command"]
+        assert "test_qwen3_omni_sglang.json" not in job["command"]
+        assert "test_qwen3_tts_sglang.json" not in job["command"]
+        assert container["image"] == (
+            "936637512419.dkr.ecr.us-west-2.amazonaws.com/"
+            "vllm-ci-pull-through-cache/q9t5s3a7/vllm-ci-test-repo@" + digest
+        )
+        assert job["depends_on"] == "image-build-sglang-omni"
+        assert "commands" not in job
+        assert "artifact download" in job["command"]
+        assert job["env"]["COMPARISON_SGLANG_OMNI_REVISION"] == "b" * 40
+        assert job["env"]["COMPARISON_SGLANG_REVISION"] == "0.5.23"
+    assert "qwen3_omni_seed_tts_h100.json" in jobs["perf-sglang-qwen3-omni-seed-tts-c64"]["command"]
+    # Rendering the private pull URI does not rewrite the published source lock.
+    assert json.loads((tmp_path / "environment.json").read_text()) == environment
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"BACKEND_COMPARISON_ONLY": ""},
+        {"BACKEND_COMPARISON_ONLY": "0"},
+        {"BUILDKITE_SOURCE": "webhook"},
+        {"BUILDKITE_SOURCE": "ui"},
+        {"BUILDKITE_SOURCE": "api"},
+        {"BUILDKITE_BRANCH": "main"},
+        {"BUILDKITE_BRANCH": "congw729:ci/separate-image"},
+        {"BUILDKITE_PIPELINE_SLUG": "vllm-omni-npu-ci"},
+        {"BUILDKITE_REPO": "https://github.com/congw729/vllm-omni.git"},
+        {"BUILDKITE_COMMIT": "HEAD"},
+        {"TEST_CHECKOUT": "b" * 40},
+        {"NIGHTLY": "1"},
+        {"WEEKLY": "1"},
+        {"NON_CRITICAL": "1"},
+        {"MIRROR_HW": "B200"},
+        {"BACKEND_COMPARISON_PLATFORM": "npu"},
+        {"BACKEND_COMPARISON_PLATFORM": "unknown"},
+        {"BACKEND_COMPARISON_PLATFORM": "cuda", "BACKEND_COMPARISON_ONLY": ""},
+    ],
+)
+def test_invalid_comparison_stops_without_uploading_any_pipeline(comparison_runner, overrides):
+    result, calls = comparison_runner(overrides)
+    assert result.returncode != 0
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("mode", "source", "cases", "success"),
+    [
+        ("smoke", "api", "qwen-image,cosmos3-nano", False),
+        ("smoke", "webhook", "qwen-image", False),
+        ("smoke", "schedule", "qwen-image", False),
+        ("smoke", "api", "npu", False),
+        ("smoke", "api", "qwen3-omni-seed-tts-c64", False),
+        ("smoke", "api", "", False),
+    ],
+)
+def test_manual_smokes_require_explicit_models_and_api_source(
+    comparison_runner, tmp_path, mode, source, cases, success
+):
+    result, calls = comparison_runner(
+        {"BACKEND_COMPARISON_ONLY": mode, "BUILDKITE_SOURCE": source, "BACKEND_COMPARISON_CASES": cases}
+    )
+    assert (result.returncode == 0) == success, result.stderr
+    assert calls == []
+
+
+def test_minicpm_h100_is_not_a_comparison_job(comparison_runner):
+    result, calls = comparison_runner(
+        {"BACKEND_COMPARISON_ONLY": "smoke", "BUILDKITE_SOURCE": "api", "BACKEND_COMPARISON_CASES": "minicpm-o-perf"}
+    )
+    assert result.returncode != 0
+    assert calls == []
+    pipeline = (ROOT / ".buildkite/cuda/test-sglang-omni.yml").read_text()
+    assert "minicpmo_seed_tts_h100.json" not in pipeline
+    assert "test_minicpmo_4_5_sglang.json" not in pipeline
+
+
+def test_npu_platform_uploads_sglang_omni_yaml(comparison_runner, tmp_path):
+    result, calls = comparison_runner({"BACKEND_COMPARISON_PLATFORM": "npu", "BACKEND_COMPARISON_ONLY": ""})
+    assert result.returncode == 0, result.stderr
+    assert calls == ["buildkite-agent pipeline upload"]
+    uploaded = json.loads((tmp_path / "calls.json").read_text())
+    keys = {step["key"] for step in uploaded["steps"]}
+    assert "image-build-sglang-omni-npu" in keys
+    npu = next(step for step in uploaded["steps"] if step["key"] == "perf-sglang-npu-qwen3-omni-seed-tts-c64")
+    assert npu["agents"]["resource_class"] == "npu-4"
+    assert npu["image"].endswith("${BUILDKITE_COMMIT}-a3")
+    assert "mirror_hardwares" not in npu
+
+
+def test_existing_label_selected_comparison_still_uploads(comparison_runner, tmp_path):
+    result, calls = comparison_runner(
+        {"BACKEND_COMPARISON_ONLY": "", "BUILDKITE_BRANCH": "congw729:ci/separate-image", "BUILDKITE_SOURCE": "webhook"}
+    )
+    assert result.returncode == 0, result.stderr
+    assert calls == ["buildkite-agent pipeline upload"]
+    uploaded = json.loads((tmp_path / "calls.json").read_text())
+    omni = next(step for step in uploaded["steps"] if step["key"] == "perf-sglang-qwen3-omni-seed-tts-c64")
+    cuda_if = (
+        'build.env("BACKEND_COMPARISON_PLATFORM") == null || '
+        'build.env("BACKEND_COMPARISON_PLATFORM") == "" || '
+        'build.env("BACKEND_COMPARISON_PLATFORM") == "cuda"'
+    )
+    assert omni["if"] == cuda_if
+    container = next(iter(omni["plugins"][0].values()))["podSpec"]["containers"][0]
+    assert container["image"].endswith("$BUILDKITE_COMMIT-sglang-omni")
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == 2
+    assert "check_vllm_runtime.py --benchmark-client" in omni["command"]
+    assert "qwen3_omni_seed_tts_replica2" not in omni["command"]
+
+
+def test_shared_bootstrap_reaches_the_pr_owned_cuda_entry():
+    # The installed init selects v2 only when this file is present. Recheck
+    # this contract when rebasing: a new generator needs its own routing.
+    assert not (ROOT / ".buildkite/.pipeline_gen_v2").exists()
+    assert ENTRY.is_file()
+
+
+@pytest.mark.parametrize("branch", ["main", "refs/pull/1994/head", "congw729:ci/separate-image"])
+@pytest.mark.parametrize("flag", [None, "", "0", "1"])
+@pytest.mark.parametrize("comparison_label", [False, True])
+def test_only_one_entry_route_is_selected(branch: str, flag: str | None, comparison_label: bool):
+    selected = []
+    for step in yaml.safe_load(ENTRY.read_text())["steps"]:
+        # Evaluate the boolean subset used by these actual YAML expressions;
+        # values are fixed test inputs, and no builtins are available.
+        expression = step["if"].replace('build.env("BACKEND_COMPARISON_ONLY")', repr(flag))
+        expression = expression.replace('build.env("BACKEND_COMPARISON_PLATFORM")', "None")
+        expression = expression.replace('build.pull_request.labels includes "npu-test"', "False")
+        expression = expression.replace(
+            'build.pull_request.labels includes "backend-comparison-test"', repr(comparison_label)
+        )
+        expression = expression.replace("build.branch", repr(branch)).replace("null", "None")
+        expression = expression.replace("&&", "and").replace("||", "or").replace("!(", "not (")
+        if eval(expression, {"__builtins__": {}}):
+            selected.append(step["key"])
+    if flag or branch == "refs/pull/1994/head" or (branch != "main" and comparison_label):
+        assert selected == ["upload-backend-comparison"]
+    else:
+        assert selected == ["upload-ci-pipeline"]
+
+
+@pytest.mark.parametrize("checkout_matches", [False, True])
+def test_child_jobs_verify_the_uploader_commit_before_work(tmp_path: Path, checkout_matches: bool):
+    pipeline = yaml.safe_load((ROOT / ".buildkite/cuda/test-sglang-omni.yml").read_text())
+    assert pipeline["env"] == {"BACKEND_COMPARISON_COMMIT": "${BUILDKITE_COMMIT}"}
+    stub = tmp_path / "git"
+    stub.write_text('#!/bin/bash\nprintf "%s\\n" "$TEST_CHECKOUT"\n')
+    stub.chmod(0o755)
+    for step in pipeline["steps"]:
+        result = subprocess.run(
+            ["/bin/bash", "-c", step["commands"][0].replace("$$", "$")],
+            env={
+                "PATH": f"{tmp_path}{os.pathsep}/usr/bin:/bin",
+                "TEST_CHECKOUT": COMMIT if checkout_matches else "b" * 40,
+                "BACKEND_COMPARISON_COMMIT": COMMIT,
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert (result.returncode == 0) == checkout_matches
+
+
+@pytest.mark.parametrize(
+    "cases",
+    ["qwen-image-21-perf", "wan22-i2v-perf", "cosmos3-t2i-perf", "hunyuanvideo15,minimax-h3", "minimax-h3-perf"],
+)
+def test_removed_workloads_are_not_uploaded(comparison_runner, cases):
+    result, calls = comparison_runner(
+        {"BACKEND_COMPARISON_ONLY": "smoke", "BUILDKITE_SOURCE": "api", "BACKEND_COMPARISON_CASES": cases}
+    )
+    assert result.returncode != 0, result.stdout
+    assert calls == []
+    pipeline = (ROOT / ".buildkite/cuda/test-sglang-omni.yml").read_text()
+    for leftover in (
+        "test_qwen3_omni_sglang.json",
+        "test_qwen3_tts_sglang.json",
+        "test_qwen_image_21_sglang.json",
+        "test_wan22_i2v_sglang.json",
+        "test_minimax_h3_sglang.json",
+        "test_minicpmo_4_5_sglang.json",
+    ):
+        assert leftover not in pipeline

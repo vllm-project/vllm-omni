@@ -133,6 +133,37 @@ confirmed median.
 
 ## Qwen3-Omni dataset accuracy and performance
 
+Backend comparison workloads can be materialized on CPU from one selected
+CUDA case and uniquely selected benchmark plus an explicit backend adapter. Shared input
+and quality fields follow the source; deployment and incompatible request
+fields remain reviewed backend differences. Generated evidence identifies
+the source, adapter, deployment (including parent YAMLs) and effective configuration. Performance
+baselines belonging to the source backend are not inherited. This explicit
+preparation does not expand ordinary test discovery or weekly job selection.
+
+CUDA generated candidates require explicit selection in a manual comparison
+refresh. The uploader resolves and validates the shared source before building
+an image and derives accelerator resources from that resolved case. The model
+job freezes the same commit's inputs, checks the planned configuration, and
+passes the frozen `resolved.json` to DFX. Its artifacts include nested source
+and deployment snapshots alongside the measured results. Candidate execution
+does not qualify a scene for weekly scheduling or cross-backend comparison.
+
+The opt-in Ascend comparison smoke
+uses the same Seed-TTS manifest parser without loading the vLLM runtime. It
+records its single-request overrides and executed Ascend deployment separately
+from the shared CUDA workload. A smoke WAV establishes response validity;
+formal quality, streaming metrics and cross-backend matching require their own
+acceptance evidence. Its dedicated pipeline never uploads ordinary NPU tests.
+
+The five formal NPU adapters are steps in `test-sglang-omni.yml`. The
+`vllm-omni` comparison uploader includes them when
+`BACKEND_COMPARISON_PLATFORM=npu`. Each step resolves `--adapter` and runs on
+Ascend A3. The same file's CUDA steps are the issue 192 H100 rows that have a
+matching source: Qwen3-Omni Seed-TTS C64, Qwen3-TTS Base C64, and the two
+HunyuanImage cases. Those steps also resolve `--adapter`. Machine blocks come
+from `mirror_hardwares`.
+
 Qwen3-Omni's dataset scenarios use the shared DFX JSON runner. An explicit
 accuracy flag selects scoring independently of concurrency. Accuracy scenarios
 share their measured inference requests with performance collection and use the

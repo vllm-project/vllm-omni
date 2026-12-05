@@ -1,0 +1,204 @@
+# Comparison jobs name a hardware preset from .buildkite/common/ci_mirror_hardwares.yml.
+# upload expands mirror_hardwares the same way as main, then points the preset
+# image at this pipeline's comparison tag. Do not inline agents or pod specs here.
+# The NPU image-build step keeps the Ascend BuildKit agent block from main's
+# bootstrap, because that agent is not a mirror_hardwares preset.
+env:
+  # Expanded once by the uploader after Buildkite resolves HEAD. All jobs must
+  # use that checkout and the corresponding immutable image tag.
+  BACKEND_COMPARISON_COMMIT: "${BUILDKITE_COMMIT}"
+steps:
+  - label: ":docker: Build SGLang-Omni comparison image"
+    key: image-build-sglang-omni
+    if: 'build.env("BACKEND_COMPARISON_PLATFORM") == null || build.env("BACKEND_COMPARISON_PLATFORM") == "" || build.env("BACKEND_COMPARISON_PLATFORM") == "cuda"'
+    timeout_in_minutes: 60
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - "aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7"
+      # Explicit historical inputs for manually selected diagnostics. Weekly
+      # builds replace this command with the snapshot resolver/image producer.
+      - >-
+        docker build --progress=plain --file docker/Dockerfile.other
+        --build-arg SGLANG_OMNI_COMMIT=137eaa97b7ba426b13aa8837d37c5ba4e0a0daba
+        --build-arg SGLANG_BASE_IMAGE=lmsysorg/sglang@sha256:5fc09edb6a0bb1d5b6992b543723c66d08f86d7a507e951e87e0d05db4ac766e
+        --build-arg UCX_COMMIT=d8e50df6651b9ea5b76f23aee0aefbf053a4137a
+        -t vllm-omni-ci-sglang .
+      - "docker tag vllm-omni-ci-sglang public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:${BUILDKITE_COMMIT}-sglang-omni"
+      - "docker push public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:${BUILDKITE_COMMIT}-sglang-omni"
+    agents:
+      queue: medium_cpu_queue_premerge
+
+  - &cuda_case
+    label: ":speaker: SGLang-Omni · Qwen3-Omni Seed-TTS · 2 H100 · C64"
+    key: perf-sglang-qwen3-omni-seed-tts-c64
+    if: &cuda_if 'build.env("BACKEND_COMPARISON_PLATFORM") == null || build.env("BACKEND_COMPARISON_PLATFORM") == "" || build.env("BACKEND_COMPARISON_PLATFORM") == "cuda"'
+    mirror_hardwares: h100_2
+    depends_on: image-build-sglang-omni
+    timeout_in_minutes: 240
+    artifact_paths:
+      - tests/dfx/perf/results/**/*
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json --output-dir tests/dfx/perf/results/generated/qwen3-omni-seed-tts-c64
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen3-omni-seed-tts-c64/resolved.json --run-level full_model
+
+  - <<: *cuda_case
+    label: ":speaker: SGLang-Omni · Qwen3-TTS Base · 2 H100 · C64"
+    key: perf-sglang-qwen3-tts-base-c64
+    mirror_hardwares: h100_2
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json --output-dir tests/dfx/perf/results/generated/qwen3-tts-base-c64
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen3-tts-base-c64/resolved.json --run-level full_model
+
+  - <<: *cuda_case
+    label: ":frame_with_picture: SGLang · HunyuanImage AR+DiT · 4 H100"
+    key: perf-sglang-hunyuan-image3-ar-dit
+    mirror_hardwares: h100_4
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/hunyuan_image3_ar_dit_h100.json --output-dir tests/dfx/perf/results/generated/hunyuan-image3-ar-dit
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/hunyuan-image3-ar-dit/resolved.json --run-level full_model
+
+  - <<: *cuda_case
+    label: ":frame_with_picture: SGLang · HunyuanImage DiT SP4 · 4 H100"
+    key: perf-sglang-hunyuan-image3-dit-sp4
+    mirror_hardwares: h100_4
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_h100.json --output-dir tests/dfx/perf/results/generated/hunyuan-image3-dit-sp4
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/hunyuan-image3-dit-sp4/resolved.json --run-level full_model
+
+  # A3 comparison image. The builder is comparison_image.py; its recipe stays
+  # the digest-pinned lmsysorg/sglang:v0.5.23-cann9.1.0-a3 base. --image-only
+  # copies that digest to a commit tag this file can name at upload time.
+  - label: ":buildkit: Build Ascend SGLang comparison image"
+    key: image-build-sglang-omni-npu
+    if: build.env("BACKEND_COMPARISON_PLATFORM") == "npu"
+    timeout_in_minutes: 90
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - bash .buildkite/npu/scripts/build-comparison-image.sh --image-only
+    env:
+      BUILDKITD_ADDR: "tcp://buildkitd-service.buildkitd:1234"
+    agents:
+      queue: "ascend-a3"
+      resource_class: "npu-2"
+    plugins:
+      - kubernetes:
+          metadata:
+            annotations:
+              vault.hashicorp.com/agent-init-first: "true"
+              vault.hashicorp.com/agent-inject: "true"
+              vault.hashicorp.com/agent-inject-perms-ca.pem: "0400"
+              vault.hashicorp.com/agent-inject-perms-cert.pem: "0400"
+              vault.hashicorp.com/agent-inject-perms-config.json: "0400"
+              vault.hashicorp.com/agent-inject-perms-key.pem: "0400"
+              vault.hashicorp.com/agent-inject-secret-ca.pem: internal/data/ascend/buildkitd
+              vault.hashicorp.com/agent-inject-secret-cert.pem: internal/data/ascend/buildkitd
+              vault.hashicorp.com/agent-inject-secret-config.json: internal/data/ascend/buildkitd
+              vault.hashicorp.com/agent-inject-secret-key.pem: internal/data/ascend/buildkitd
+              vault.hashicorp.com/agent-inject-template-ca.pem: "{{- with secret \"internal/data/ascend/buildkitd\" -}}\n{{ .Data.data.RootCA }}\n{{- end }}"
+              vault.hashicorp.com/agent-inject-template-cert.pem: "{{- with secret \"internal/data/ascend/buildkitd\" -}}\n{{ .Data.data.ClientCaCert }}\n{{- end }}"
+              vault.hashicorp.com/agent-inject-template-config.json: "{{- with secret \"internal/data/ascend/buildkitd\" -}}\n{{ .Data.data.dockerConfig }}\n{{- end }}"
+              vault.hashicorp.com/agent-inject-template-key.pem: "{{- with secret \"internal/data/ascend/buildkitd\" -}}\n{{ .Data.data.ClientCaKey }}\n{{- end }}"
+              vault.hashicorp.com/agent-pre-populate-only: "true"
+              vault.hashicorp.com/agent-run-as-group: "1000"
+              vault.hashicorp.com/agent-run-as-user: "1000"
+              vault.hashicorp.com/agent-service-account-token-volume-name: token-vol
+              vault.hashicorp.com/role: ascend-gha-runners
+              vault.hashicorp.com/secret-volume-path: /home/user/.docker/
+              vault.hashicorp.com/tls-skip-verify: "true"
+          podSpecPatch:
+            volumes:
+              - name: token-vol
+                projected:
+                  defaultMode: 420
+                  sources:
+                    - serviceAccountToken:
+                        audience: api
+                        expirationSeconds: 600
+                        path: token
+
+  - &npu_case
+    label: ":speaker: SGLang-Omni · MiniCPM Seed-TTS · 2 A3 · C64"
+    key: perf-sglang-npu-minicpm-o-seed-tts-c64
+    if: build.env("BACKEND_COMPARISON_PLATFORM") == "npu"
+    mirror_hardwares: a3_npu_2
+    depends_on: image-build-sglang-omni-npu
+    timeout_in_minutes: 240
+    artifact_paths:
+      - tests/dfx/perf/results/**/*
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - |
+        bash -e <<'BACKEND_NPU'
+        source /usr/local/Ascend/ascend-toolkit/set_env.sh
+        set -euo pipefail
+        python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_seed_tts_npu.json --output-dir tests/dfx/perf/results/generated/minicpm-o-seed-tts-c64
+        export BENCHMARK_DIR=tests/dfx/perf/results
+        python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-seed-tts-c64/resolved.json --run-level full_model
+        BACKEND_NPU
+
+  - <<: *npu_case
+    label: ":speaker: SGLang-Omni · Qwen3-Omni Seed-TTS · 3 A3 · C64"
+    key: perf-sglang-npu-qwen3-omni-seed-tts-c64
+    mirror_hardwares: a3_npu_4
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - |
+        bash -e <<'BACKEND_NPU'
+        source /usr/local/Ascend/ascend-toolkit/set_env.sh
+        set -euo pipefail
+        python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json --output-dir tests/dfx/perf/results/generated/qwen3-omni-seed-tts-c64
+        export BENCHMARK_DIR=tests/dfx/perf/results
+        python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen3-omni-seed-tts-c64/resolved.json --run-level full_model
+        BACKEND_NPU
+
+  - <<: *npu_case
+    label: ":speaker: SGLang-Omni · Qwen3-TTS Base · 2 A3 · C64"
+    key: perf-sglang-npu-qwen3-tts-base-c64
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - |
+        bash -e <<'BACKEND_NPU'
+        source /usr/local/Ascend/ascend-toolkit/set_env.sh
+        set -euo pipefail
+        python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json --output-dir tests/dfx/perf/results/generated/qwen3-tts-base-c64
+        export BENCHMARK_DIR=tests/dfx/perf/results
+        python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen3-tts-base-c64/resolved.json --run-level full_model
+        BACKEND_NPU
+
+  - <<: *npu_case
+    label: ":frame_with_picture: SGLang · HunyuanImage AR+DiT · 4 A3"
+    key: perf-sglang-npu-hunyuan-image3-ar-dit
+    mirror_hardwares: a3_npu_4
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - |
+        bash -e <<'BACKEND_NPU'
+        source /usr/local/Ascend/ascend-toolkit/set_env.sh
+        set -euo pipefail
+        python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/hunyuan_image3_ar_dit_npu.json --output-dir tests/dfx/perf/results/generated/hunyuan-image3-ar-dit
+        export BENCHMARK_DIR=tests/dfx/perf/results
+        python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/hunyuan-image3-ar-dit/resolved.json --run-level full_model
+        BACKEND_NPU
+
+  - <<: *npu_case
+    label: ":frame_with_picture: SGLang · HunyuanImage DiT SP4 · 4 A3"
+    key: perf-sglang-npu-hunyuan-image3-dit-sp4
+    mirror_hardwares: a3_npu_4
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - |
+        bash -e <<'BACKEND_NPU'
+        source /usr/local/Ascend/ascend-toolkit/set_env.sh
+        set -euo pipefail
+        python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_npu.json --output-dir tests/dfx/perf/results/generated/hunyuan-image3-dit-sp4
+        export BENCHMARK_DIR=tests/dfx/perf/results
+        python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/hunyuan-image3-dit-sp4/resolved.json --run-level full_model
+        BACKEND_NPU

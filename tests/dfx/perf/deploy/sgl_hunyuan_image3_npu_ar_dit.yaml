@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# Shared by the H100 and A3 adapters. The A3 shape is live main
+# test_hunyuan_image3_distil_int8_ar_tp2_dit_sp2_a3, not the default 8-card
+# platforms.npu in vllm_omni/deploy/hunyuan_image_3_moe.yaml.
+# Mapped: Distil model path, four devices as num-gpus 4, and vae_use_tiling
+# as vae-tiling. HunyuanImage3Pipeline is one pipeline.
+# Not mapped, because sglang 0.5.23 has no equivalent:
+# --stages, so AR TP=2 on devices 0,1 cannot be split from DiT TP=1 SP=2
+# Ulysses=2 ring=1 CFG=1 on devices 2,3. Those DiT degrees are not applied
+# to the whole pipeline. Also unmapped: AR INT8 routed experts with BF16
+# dense linears, DiT INT8 experts and supported dense, AR mem 0.85 and DiT
+# mem 0.65, AR enforce_eager, prefix cache off, max_num_batched_tokens 32768,
+# EP2, vae_patch_parallel_size 2, allgather_degree 1, and the shared-memory
+# connector. --vae-sp is a boolean and is not patch degree 2.
+# --quantization does not accept the vLLM INT8 quantization_config.
+# warmup-mode off is the SGLang server compile warmup, not a field in the A3 case.
+model_path: tencent/HunyuanImage-3.0-Instruct-Distil
+serve_args:
+  backend: sglang
+  num-gpus: 4
+  vae-tiling: true
+  warmup-mode: "off"
