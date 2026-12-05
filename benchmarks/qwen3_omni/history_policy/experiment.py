@@ -1037,7 +1037,13 @@ def main():
             manifest = json.loads(path.read_text())
             if manifest.get("version") != MANIFEST_VERSION or "source_identity" not in manifest:
                 raise ValueError("Data predate the content/source audit; use a new frozen data directory")
-    environment_path = args.output / ("controller-environment.json" if args.schedule_runs else "environment.json")
+    environment_path = args.output / (
+        "speech-environment.json"
+        if args.phase == "speech"
+        else "controller-environment.json"
+        if args.schedule_runs
+        else "environment.json"
+    )
     environment = {
         "python": sys.version,
         "model": args.model,

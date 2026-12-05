@@ -1109,6 +1109,40 @@ def test_changed_controller_model_does_not_overwrite_measured_environment(tmp_pa
     assert json.loads(environment.read_text()) == original
 
 
+def test_speech_preparation_and_omni_measurement_freeze_separate_environments(tmp_path, monkeypatch):
+    from benchmarks.qwen3_omni.history_policy import experiment
+
+    data = tmp_path / "data"
+    data.mkdir()
+    measured = tmp_path / "measured"
+    measured.mkdir()
+    (measured / "cohort.json").write_text('{"passed": true}')
+    monkeypatch.setattr(experiment, "prepare_speech", lambda args: None)
+    monkeypatch.setattr(experiment, "run_once", lambda *args, **kwargs: measured)
+    for phase, gpus in (("speech", 1), ("smoke", 2)):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "experiment",
+                "--data-root",
+                str(data),
+                "--output",
+                str(tmp_path),
+                "--model",
+                "weights",
+                "--phase",
+                phase,
+                "--gpus",
+                str(gpus),
+                "--execute",
+            ],
+        )
+        experiment.main()
+    assert json.loads((tmp_path / "speech-environment.json").read_text())["gpus"] == 1
+    assert json.loads((tmp_path / "environment.json").read_text())["gpus"] == 2
+
+
 def test_engine_expanded_input_tokens_are_joined_to_own_question_interval(tmp_path):
     (tmp_path / "results.jsonl").write_text(
         json.dumps(
