@@ -36,9 +36,6 @@ _TOLERANCE_MAX_ABS = 1e-2
 _TOLERANCE_MEAN_ABS = 1e-3
 _TOLERANCE_PSNR_DB = 50.0
 
-# (batch, z_dim, frames, height, width). The 7-batch case mirrors six decomposed
-# layers plus the composite frame; the 16x16 latent case stays below the tile
-# threshold and must therefore fall back to full non-tiled decode in ``tile``.
 _LATENT_CASES = (
     (1, 16, 1, 128, 128),
     (7, 16, 1, 128, 128),
@@ -86,8 +83,6 @@ def _worker(rank: int, split_dim: str, return_dict: dict, master_port: str) -> N
     model = os.environ.get("VLLM_OMNI_TEST_QWEN_VAE", _QWEN_VAE_MODEL)
     try:
         for case_id, (batch, z_dim, frames, height, width) in enumerate(_LATENT_CASES):
-            # Spatial decode patches the decoder in place and binds its mode.
-            # Each case needs a fresh VAE to run the unpatched reference first.
             vae = _load_qwen_vae(model, dtype).to(device=device, dtype=dtype).eval()
             generator = torch.Generator(device=device).manual_seed(0)
             latents = torch.randn(
@@ -98,19 +93,14 @@ def _worker(rank: int, split_dim: str, return_dict: dict, master_port: str) -> N
             )
 
             with torch.inference_mode():
-                # Single-rank full decode: the ground truth for every comparison.
                 vae.use_tiling = False
                 vae.set_parallel_size(1, mode="tile")
                 reference = vae.decode(latents, return_dict=False)[0].float()
 
-                # Tile / tile-parallel decode. For the small latent shape this
-                # stays under the tile threshold and therefore runs the same
-                # full non-tiled decoder.
                 vae.use_tiling = True
                 vae.set_parallel_size(_WORLD_SIZE, mode="tile")
                 tiled = vae.decode(latents, return_dict=False)[0].float()
 
-                # Spatially-sharded decode along the requested dimension.
                 vae.use_tiling = True
                 vae.set_parallel_size(_WORLD_SIZE, mode=f"spatial_shard_{split_dim}")
                 sharded = vae.decode(latents, return_dict=False)[0].float()
@@ -149,8 +139,6 @@ def test_qwen_spatial_shard_decode_matches_reference(split_dim: str) -> None:
         spatial_mode = f"spatial_shard_{split_dim}"
         assert f"{case_id}:{spatial_mode}:shape" in return_dict, f"rank 0 did not report {spatial_mode} case {shape}"
 
-        # Tile is intentionally lossy for above-threshold shapes and is not
-        # gated; for the small below-threshold shape it is exact (PSNR inf).
         tile_psnr = return_dict[f"{case_id}:tile:psnr"]
         if shape == (1, 16, 1, 16, 16):
             tile_max = return_dict[f"{case_id}:tile:max_abs_diff"]
@@ -182,9 +170,6 @@ def test_qwen_spatial_shard_decode_matches_reference(split_dim: str) -> None:
         assert spatial_psnr >= _TOLERANCE_PSNR_DB, (
             f"{spatial_mode} PSNR {spatial_psnr} below {_TOLERANCE_PSNR_DB} for {shape}"
         )
-        # Allow at most twice the RGB error, with a 1e-3 absolute floor
-        # for near-exact RGB. The global 1e-2 gate alone cannot detect an
-        # alpha-only regression below that threshold.
         alpha_max = return_dict[f"{case_id}:{spatial_mode}:channel_A_max_abs_diff"]
         rgb_max = max(return_dict[f"{case_id}:{spatial_mode}:channel_{name}_max_abs_diff"] for name in ("R", "G", "B"))
         alpha_limit = max(2 * rgb_max, 1e-3)

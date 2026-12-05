@@ -401,8 +401,6 @@ class RayDiffusionWorkerWrapper:
                     else:
                         result = self.worker.execute_method(method, *(args or ()), **(kwargs or {}))
         except DistributedExecutionError:
-            # Peers may be blocked in device communication. Exit immediately
-            # so the actor monitor can close the whole worker group.
             logger.exception("Fatal distributed execution failure on Ray worker %s", self.rank)
             os._exit(1)
         except SystemExit:

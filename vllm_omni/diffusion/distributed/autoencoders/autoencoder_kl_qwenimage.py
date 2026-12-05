@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from contextlib import nullcontext
 from typing import Any
@@ -66,8 +66,6 @@ class DistributedAutoencoderKLQwenImage(AutoencoderKLQwenImage, DistributedVaeMi
                 )
         try:
             installed = getattr(self, "_qwen_spatial_shard_config", None)
-            # The config is set only after installation succeeds. Skip the
-            # installation all_reduce on subsequent decode calls.
             if size > 1 and installed is None:
                 try:
                     with executor._sync_errors("spatial decode installation"):
@@ -75,8 +73,6 @@ class DistributedAutoencoderKLQwenImage(AutoencoderKLQwenImage, DistributedVaeMi
                             self, executor.group, executor.parallel_mode.removeprefix("spatial_shard_")
                         )
                 except Exception as error:
-                    # Installation mutates the decoder in place; no rank may
-                    # reuse the group if a peer has a partially patched decoder.
                     raise DistributedExecutionError(
                         "Qwen spatial decode installation failed; the worker group must be restarted."
                     ) from error
@@ -93,8 +89,6 @@ class DistributedAutoencoderKLQwenImage(AutoencoderKLQwenImage, DistributedVaeMi
                 out = torch.cat(chunks, dim=2).clamp(-1, 1)
             except Exception as error:
                 if size > 1:
-                    # A peer may already be waiting in halo/attention/gather
-                    # communication. Another collective cannot report this safely.
                     raise DistributedExecutionError(
                         "Qwen spatial decode failed during distributed execution; the worker group must be restarted."
                     ) from error
