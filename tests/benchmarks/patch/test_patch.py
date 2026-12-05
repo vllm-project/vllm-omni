@@ -2775,7 +2775,10 @@ async def test_a_late_non_final_reply_stops_at_the_overall_deadline() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("invalid_kind", ["empty", "malformed_wav", "empty_wav", "invalid_base64", "inconsistent_wav"])
+@pytest.mark.parametrize(
+    "invalid_kind",
+    ["empty", "malformed_wav", "empty_wav", "invalid_base64", "inconsistent_wav", "partial_frame", "missing_frame"],
+)
 async def test_chat_audio_timing_ignores_unplayable_chunks(mocker: MockerFixture, invalid_kind: str):
     def wav_content(frames: int, rate: int = 24000) -> str:
         buffer = io.BytesIO()
@@ -2786,12 +2789,15 @@ async def test_chat_audio_timing_ignores_unplayable_chunks(mocker: MockerFixture
             writer.writeframes(b"\x00\x00" * frames)
         return base64.b64encode(buffer.getvalue()).decode()
 
+    two_frames = base64.b64decode(wav_content(2))
     invalid = {
         "empty": "",
         "malformed_wav": base64.b64encode(b"not a wav").decode(),
         "empty_wav": wav_content(0),
         "invalid_base64": "!!!!",
         "inconsistent_wav": wav_content(24000, 48000),
+        "partial_frame": base64.b64encode(two_frames[:-1]).decode(),
+        "missing_frame": base64.b64encode(two_frames[:-2]).decode(),
     }[invalid_kind]
     # Empty/invalid leading packets must not start TTFA; dropped trailing
     # packets must not extend the generation interval used by RTF.

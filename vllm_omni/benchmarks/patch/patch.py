@@ -2350,8 +2350,10 @@ async def async_request_openai_chat_omni_completions(
                                                             wav_reader.getsampwidth(),
                                                             wav_reader.getframerate(),
                                                         )
-                                                        pcm_bytes = wav_reader.readframes(wav_reader.getnframes())
-                                                        if len(pcm_bytes) < params[0] * params[1]:
+                                                        frame_count = wav_reader.getnframes()
+                                                        pcm_bytes = wav_reader.readframes(frame_count)
+                                                        expected_bytes = frame_count * params[0] * params[1]
+                                                        if not pcm_bytes or len(pcm_bytes) != expected_bytes:
                                                             continue
                                                         if wav_audio_params is None:
                                                             wav_audio_params = params
@@ -4512,8 +4514,9 @@ async def benchmark(
         return None
 
     audio_fields = ("audio_ttfp", "audio_rtf", "audio_duration", "audio_frames")
-    if any(metric.startswith("audio") for metric in selected_percentile_metrics) or any(
-        measured_audio_value(output, field) is not None for output in outputs for field in audio_fields
+    if CAPTURE_AUDIO_STREAM_DETAILS.get() and (
+        any(metric.startswith("audio") for metric in selected_percentile_metrics)
+        or any(measured_audio_value(output, field) is not None for output in outputs for field in audio_fields)
     ):
         result["audio_request_metrics"] = [
             {
