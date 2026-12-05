@@ -318,7 +318,10 @@ def vdn_window():
 
 @pytest.mark.parametrize("refiner", [False, True], ids=["teacher", "refiner"])
 @pytest.mark.parametrize("with_vdn", [False, True])
-def test_attention_preserves_upstream_vdn_argument_on_base_path(monkeypatch, vdn_window, refiner, with_vdn):
+@pytest.mark.parametrize("wide_fmha_path", [None, "/test/wide.hsaco"])
+def test_attention_preserves_upstream_vdn_argument_on_base_path(
+    monkeypatch, vdn_window, refiner, with_vdn, wide_fmha_path
+):
     from contextlib import nullcontext
     from unittest.mock import Mock
 
@@ -346,9 +349,36 @@ def test_attention_preserves_upstream_vdn_argument_on_base_path(monkeypatch, vdn
             cu_seqlens=torch.tensor([0, 2]),
             max_seqlen=2,
             vdn_window=window,
+            wide_fmha_path=wide_fmha_path,
         )
     assert output is hidden
     assert base_forward.call_args.kwargs["vdn_window"] is window
+    assert base_forward.call_args.kwargs["wide_fmha_path"] is wide_fmha_path
+
+
+def test_streaming_attention_rejects_wide_fmha_before_running_kernels():
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.taomate_h3.attention import (
+        StreamContext,
+        TaoMateH3StreamingAttention,
+        stream_context,
+    )
+
+    attention = object.__new__(TaoMateH3StreamingAttention)
+    nn.Module.__init__(attention)
+    attention.layer_name = "blocks.0.attn"
+    with (
+        stream_context(Mock(spec=StreamContext)),
+        pytest.raises(ValueError, match="does not support wide BF16 attention"),
+    ):
+        attention(
+            torch.zeros(2, 4),
+            rope_table=None,
+            cu_seqlens=torch.tensor([0, 2]),
+            max_seqlen=2,
+            wide_fmha_path="/test/wide.hsaco",
+        )
 
 
 def test_streaming_attention_rejects_vdn_before_running_kernels(vdn_window):
