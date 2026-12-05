@@ -9,6 +9,8 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from vllm_omni.diffusion.models.interface import supports_chunk_step_grouping as supports_chunk_step_grouping
+
 if TYPE_CHECKING:
     from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import ARDiffusionNoisyKVSpec, NoisyKVState
@@ -260,12 +262,3 @@ class SupportsARDiffusionNoisyKV(Protocol):
         The pipeline must not retain ``state`` after the context exits.
         """
         ...
-
-
-def supports_chunk_step_grouping(pipeline: object) -> bool:
-    """Whether a step-execution ``pipeline`` declares that one chunk's steps may run without scheduler cycles.
-
-    An AR-runner policy input, consulted only after the pipeline has already been admitted to step
-    execution; LingBot-World declares it as a class attribute.
-    """
-    return bool(getattr(pipeline, "supports_chunk_step_grouping", False))

@@ -38,6 +38,7 @@ from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
 from vllm_omni.diffusion.interaction.types import (
     ChunkMediaSpec,
+    InteractionBoundaryContext,
     InteractionChunkMetadata,
 )
 from vllm_omni.diffusion.ipc import (
@@ -1171,18 +1172,36 @@ class TestRunner:
 
         monkeypatch.setattr(DiffusionModelRunner, "_execute_stepwise_core", recording_core)
 
-        first = runner.execute_stepwise(_make_scheduler_output(_make_step_request(4), finished_req_ids={"old"}))
+        wave = _make_scheduler_output(_make_step_request(4), finished_req_ids={"old"})
+        wave.kv_prefetch_job = {"request_id": "next", "kv_sender_info": {}}
+        wave.kv_connector_metadata = MagicMock()
+        wave.kv_transfer_request_ids = {"req-1"}
+        wave.kv_required_request_ids = {"req-1"}
+        wave.kv_prefetch_connector_metadata = MagicMock()
+        wave.kv_prefetch_request_ids = {"next"}
+        wave.kv_finished_request_ids = {"old"}
+        receive = MagicMock()
+        runner.kv_transfer_manager.receive_multi_kv_cache_distributed = receive
+
+        first = runner.execute_stepwise(wave)
 
         assert first.get_request_output("req-1").result is None
         assert runner.pipeline.prepare_calls == 1
+        receive.assert_called_once()
         assert len(seen) == 2
-        assert [n.request_id for n in seen[0].scheduled_new_reqs] == ["req-1"]
-        continuation = seen[1]
-        assert continuation.scheduled_new_reqs == []
-        assert continuation.scheduled_cached_reqs.request_ids == ["req-1"]
-        assert continuation.finished_req_ids == set()
-        assert continuation.kv_prefetch_job is None and continuation.kv_connector_metadata is None
-        assert continuation.step_id == seen[0].step_id
+        assert seen[0] is wave
+        assert seen[1] == _make_cached_scheduler_output(step_id=wave.step_id)
+
+        # Finish the first chunk, then deliver the next chunk's boundary context once.
+        runner.execute_stepwise(_make_cached_scheduler_output(step_id=1))
+        seen.clear()
+        next_wave = _make_cached_scheduler_output(step_id=2)
+        next_wave.interaction_boundaries = {"req-1": InteractionBoundaryContext(boundary_at=1.0)}
+        runner.execute_stepwise(next_wave)
+
+        assert seen == [next_wave, _make_cached_scheduler_output(step_id=2)]
+        receive.assert_called_once()
+        assert runner.pipeline.prepare_calls == 1
 
     def test_ar_runner_grouped_steps_see_the_same_inputs_as_per_step_calls(self, monkeypatch):
         """Every grouped step sees the latents and timestep step_scheduler just advanced, exactly as per-step calls do."""
@@ -1230,7 +1249,7 @@ class TestRunner:
         """The shared runner is one step per call; the AR runner groups only a lone streaming request that declares it."""
         base = _make_runner()
         base.od_config.streaming_output = True
-        base.pipeline = _ChunkedStepPipeline()
+        base.pipeline = _ThreeStepChunkPipeline()
         base.pipeline.supports_chunk_step_grouping = True
         monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
         first = DiffusionModelRunner.execute_stepwise(base, _make_scheduler_output(_make_step_request(4)))
