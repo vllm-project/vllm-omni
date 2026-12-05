@@ -28,7 +28,7 @@ from __future__ import annotations
 import asyncio
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, suppress
+from contextlib import AbstractContextManager, aclosing, suppress
 from typing import Any
 from uuid import uuid4
 
@@ -49,6 +49,7 @@ from vllm_omni.engine.duplex.messages import (
 from vllm_omni.engine.duplex.process_engine import ProcessDuplexEngineClient
 from vllm_omni.engine.duplex_omni_engine import DuplexOmniEngine
 from vllm_omni.entrypoints.async_omni import AsyncOmni
+from vllm_omni.entrypoints.transcription import SameModelTranscriber
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.protocol.duplex.action_records import DuplexActionRecordSet
 
@@ -336,6 +337,24 @@ class DuplexSessionHandle:
         self._outbox.close()
 
 
+class _SessionRecognizer:
+    """The runner owns the job; AsyncOmni owns generation on the frontend loop."""
+
+    def __init__(self, recognizer: SameModelTranscriber, default_model: str):
+        self.recognizer = recognizer
+        self.default_model = default_model
+        self.loop = asyncio.get_running_loop()
+
+    def settings(self, values):
+        return self.recognizer.validate_settings({"model": self.default_model, **values}).model_dump(exclude_none=True)
+
+    async def recognize(self, parts, settings, request_id):
+        future = asyncio.run_coroutine_threadsafe(
+            self.recognizer.transcribe_committed(parts, settings, request_id), self.loop
+        )
+        return await asyncio.wrap_future(future)
+
+
 class DuplexOmni(AsyncOmni):
     """Async Python API for full-duplex models (see module docstring).
 
@@ -347,6 +366,7 @@ class DuplexOmni(AsyncOmni):
     """
 
     session_only: bool = False
+    input_transcriber: SameModelTranscriber | None = None
     final_output_task: asyncio.Task[None] | None
     engine: DuplexOmniEngine | ProcessDuplexEngineClient  # type: ignore[assignment]
 
@@ -388,8 +408,9 @@ class DuplexOmni(AsyncOmni):
     async def generate(self, *args: Any, **kwargs: Any) -> AsyncGenerator[OmniRequestOutput, None]:
         if self.session_only:
             raise NotImplementedError("The process duplex backend serves sessions only; use open_session()")
-        async for output in super().generate(*args, **kwargs):
-            yield output
+        async with aclosing(super().generate(*args, **kwargs)) as generator:
+            async for output in generator:
+                yield output
 
     async def aclose(self) -> None:
         """Release sessions and flush the process shutdown before joining it."""
@@ -495,8 +516,17 @@ class DuplexOmni(AsyncOmni):
         self._final_output_handler()
         self._handles[session_id] = handle
         try:
+            options = {}
+            if not self.session_only and isinstance(self.engine, DuplexOmniEngine):
+                if self.input_transcriber is None and self.transcription_stage is not None:
+                    self.input_transcriber = SameModelTranscriber(self, self.transcription_stage, {self.model})
+                if self.input_transcriber is not None:
+                    default_model = session_config.model
+                    if default_model not in self.input_transcriber.model_names:
+                        default_model = next(iter(sorted(self.input_transcriber.model_names)))
+                    options["recognizer"] = _SessionRecognizer(self.input_transcriber, default_model)
             result = await self.engine.open_session_async(
-                session_id, session_config, output_buffer=handle._outbox, timeout=timeout
+                session_id, session_config, output_buffer=handle._outbox, timeout=timeout, **options
             )
         except BaseException:
             handle._mark_closed("open_failed")

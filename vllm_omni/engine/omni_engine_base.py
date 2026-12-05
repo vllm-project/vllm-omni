@@ -850,6 +850,13 @@ class OmniEngineBase:
 
     def get_stage_renderer(self, stage_id: int) -> BaseRenderer:
         """Return the renderer for chat requests that bypass stage 0 and enter at ``stage_id``."""
+        if stage_id not in self._entry_stage_renderers:
+            # Direct comprehension requests need their own stage's tokenizer
+            # and processor even on pipelines with no chat bypass configured.
+            config = self.stage_vllm_configs[stage_id]
+            if config is None:
+                raise KeyError(stage_id)
+            self._entry_stage_renderers[stage_id] = build_omni_renderer(config)
         return self._entry_stage_renderers[stage_id]
 
     def get_stage_metadata(self, stage_id: int) -> StageRuntimeInfo:

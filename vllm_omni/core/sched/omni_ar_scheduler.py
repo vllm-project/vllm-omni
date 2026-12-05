@@ -501,7 +501,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         return getattr(config, key, default) if config is not None else default
 
     def _omni_final_stage_flags(self, request: Request) -> tuple[bool, bool]:
-        """Return ``(is_stage_zero_final, force_kv_transfer)`` from request metadata."""
         payload = getattr(request, "additional_information", None)
         if payload is None:
             return False, False
@@ -515,7 +514,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 return cached[1], cached[2]
 
         info = deserialize_additional_information(payload)
-        is_final = info.get("omni_final_stage_id") == 0
+        model_config = getattr(getattr(self, "vllm_config", None), "model_config", None)
+        is_final = info.get("omni_final_stage_id") == getattr(model_config, "stage_id", 0)
         force_kv = bool(info.get("omni_force_kv_transfer", False))
         if cache is not None:
             cache[rid] = (payload_id, is_final, force_kv)
@@ -559,7 +559,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             self._dtps.update_dit_load(dit_load)
 
     def _request_omits_kv_transfer_to_next_stage(self, request: Request) -> bool:
-        """True when this stage-zero-final request does not need downstream KV."""
+        """True when this terminal request does not need downstream KV."""
         is_final, force_kv = self._omni_final_stage_flags(request)
         return is_final and not force_kv
 

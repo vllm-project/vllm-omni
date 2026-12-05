@@ -3431,6 +3431,8 @@ class OrchestratorBase:
     ) -> None:
         """Forward output from the current logical stage to the next one."""
         next_logical = src_stage_id + 1
+        if next_logical > req_state.final_stage_id:
+            return
         next_pool = self.stage_pools[next_logical]
         pinned_replica_id = self._session_route(next_logical, req_state)
         if pinned_replica_id is not None:

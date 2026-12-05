@@ -552,7 +552,13 @@ class ModelChannel:
             if request_context.request_id != request_id:
                 request_id = request_context.request_id
             if not already_submitted:
-                session.request_resources[(stage_id, request_id)].input_audio_part = input_audio_part
+                resource = session.request_resources[(stage_id, request_id)]
+                resource.input_audio_part = input_audio_part
+                if isinstance(payload, Mapping):
+                    source = payload.get("realtime_item_id")
+                    resource.independent_input_recognition = isinstance(source, str) and session.owns_input_recognition(
+                        source
+                    )
             prompt_payload: dict[str, object] = (
                 {str(key): value for key, value in payload.items()} if isinstance(payload, Mapping) else {}
             )
@@ -589,6 +595,17 @@ class ModelChannel:
                 "modalities": list(session.response_config.resolved_modalities),
             }
             prompt_session.update(self._ctx.plugin.extra_prompt_config(request_context.runtime_config))
+            if "target_source_id" in prompt_payload:
+                prompt_session["response_history_indices"] = session.response_history_indices(
+                    prompt_payload["target_item_id"], prompt_payload["target_source_id"]
+                )
+                # Tool results can arrive after newer user input. Their
+                # response owner, not their arrival index, selects the pair.
+                prompt_session["tool_source_ids"] = {
+                    origin.call_id: owner
+                    for origin in self._ctx.tool_calls.origins()
+                    if (owner := session.response_source_id(origin.response_id)) is not None
+                }
             prompt_session["stage_sampling_params"] = request_context.sampling_params
             if view_policy is not None:
                 assert snapshot is not None
@@ -618,6 +635,10 @@ class ModelChannel:
             )
             # Preparation may yield while cancellation or session teardown runs.
             # Never submit the worker's stale result to the model.
+            if "target_source_id" in prompt_payload and session.user_source_ids_for_items(
+                (prompt_payload["target_item_id"],)
+            ) != (prompt_payload["target_source_id"],):
+                raise DuplexInputCapacityError("Selected input was deleted before submission")
             if session.epoch != fence.epoch or session.state != DuplexSessionState.OPEN:
                 raise DuplexFenceMismatchError(session.fence, fence)
             if not isinstance(append_plan, DuplexAppendPlan):
@@ -1039,10 +1060,13 @@ class ModelChannel:
                     and session.is_draining_request(item.request_id)
                 ):
                     return None
-        if item.input_transcript:
+        resource = session.request_resources.get((item.stage_id, item.request_id))
+        independent_recognition = (resource is not None and resource.independent_input_recognition) or (
+            item.input_item_id is not None and session.owns_input_recognition(item.input_item_id)
+        )
+        if item.input_transcript and not independent_recognition:
             # This runs on the same mailbox as conversation edits and cancel,
             # after the request's fence has been checked above.
-            resource = session.request_resources.get((item.stage_id, item.request_id))
             if item.input_item_id is None or session.update_input_transcript(
                 item.input_item_id,
                 item.input_transcript,

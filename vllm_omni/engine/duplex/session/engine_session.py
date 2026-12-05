@@ -27,6 +27,7 @@ from vllm_omni.engine.duplex.config import (
     DuplexAssistantAudioTextMark,
     DuplexCapabilities,
     DuplexCommittedInput,
+    DuplexConfigError,
     DuplexContextViewPolicy,
     DuplexPlaybackCommitPolicy,
     DuplexPlaybackCursor,
@@ -38,7 +39,7 @@ from vllm_omni.engine.duplex.config import (
     ResponseCreateOptions,
     effective_function_call_retry_policy,
 )
-from vllm_omni.engine.duplex.contracts import DuplexFence
+from vllm_omni.engine.duplex.contracts import CommittedAudioRecognizer, DuplexFence
 from vllm_omni.engine.duplex.events import TurnEvent
 from vllm_omni.engine.duplex.session.action_ledger import ActionLedgerError, SessionActionLedger
 from vllm_omni.engine.duplex.session.context_ledger import DuplexContextLedger
@@ -168,6 +169,8 @@ class ConversationHistory:
     #: User turns that entered the session. Never rewinds.
     user_turn_seq: int = 0
     item_ids: dict[str, dict[str, object]] = field(default_factory=dict)
+    response_source_ids: dict[str, int] = field(default_factory=dict)
+    recognition_sources: set[int] = field(default_factory=set)
     history_item_placeholders: dict[str, dict[str, object]] = field(default_factory=dict)
     item_audio_text_marks: dict[str, list[DuplexAssistantAudioTextMark]] = field(default_factory=dict)
     # Preserve audio provenance with stored history after releasing its cursor.
@@ -196,6 +199,7 @@ class DuplexRequestResource:
     fence: DuplexFence
     submitted: bool = False
     input_audio_part: dict[str, object] | None = field(default=None, repr=False)
+    independent_input_recognition: bool = False
 
 
 @dataclass
@@ -256,7 +260,9 @@ class DuplexEngineSession:
     _conversation: ConversationHistory = field(default_factory=ConversationHistory, repr=False)
     _context_ledger: DuplexContextLedger = field(default_factory=DuplexContextLedger, repr=False)
     model_state: DuplexModelSessionState | None = field(default=None, repr=False)
+    recognizer: CommittedAudioRecognizer | None = field(default=None, repr=False)
     projector: RealtimeProjectionState | None = field(default=None, repr=False)
+    on_history_slot_filled: Callable[[str, int], None] | None = field(default=None, repr=False)
     created_monotonic: float = field(default_factory=time.monotonic)
     #: Pipeline width for the per-response ``OrchestratorAggregator`` table.
     num_stages: int = 1
@@ -717,6 +723,11 @@ class DuplexEngineSession:
             self._conversation.messages.append(message)
         self._conversation.item_ids[item_id] = message
         self._track_history_message(message, item_id=item_id)
+        if placeholder is not None and self.on_history_slot_filled is not None:
+            # The reserved slot was invisible when tool anchors counted model
+            # messages. Filling it, unlike later transcript edits, adds one.
+            index = next(i for i, current in enumerate(self._visible_history_messages()) if current is message)
+            self.on_history_slot_filled(item_id, index)
         return message
 
     def _discard_history_item_placeholder(self, item_id: str) -> bool:
@@ -895,6 +906,34 @@ class DuplexEngineSession:
         self._conversation.messages.append(message)
         self._track_history_message(message)
 
+    def align_created_item(self, item_id: str, ordered_ids: Iterable[str]) -> int | None:
+        """Place an explicitly positioned source without replacing its media identity.
+
+        Some projected predecessors (e.g. tool outputs) have no message; the
+        plugin represents them separately. Include reserved response slots.
+        """
+        owned = self._conversation.item_ids
+        message = owned.get(item_id)
+        if message is None:
+            return
+        preceding = None
+        for key in ordered_ids:
+            if key == item_id:
+                break
+            candidate = owned.get(key)
+            if candidate is None:
+                candidate = self._conversation.history_item_placeholders.get(key)
+            if candidate is not None:
+                preceding = candidate
+        messages = self._conversation.messages
+        old = next(i for i, current in enumerate(messages) if current is message)
+        messages.pop(old)
+        pos = next((i + 1 for i, current in enumerate(messages) if current is preceding), 0)
+        messages.insert(pos, message)
+        if old != pos:
+            self._track_history_message(message, changed=True)
+        return next(i for i, current in enumerate(self._visible_history_messages()) if current is message)
+
     def notify_new_user_item(self, message: dict[str, object] | None = None) -> None:
         """Mark an owned user message or an unbound seed ready for a response."""
         self._conversation.user_turn_seq += 1
@@ -914,6 +953,9 @@ class DuplexEngineSession:
     def pending_user_source_ids(self) -> tuple[int, ...]:
         """Capture exact input eligibility before an asynchronous response attempt."""
         return tuple(sorted(self._conversation.unanswered_user_source_ids))
+
+    def consume_user_source(self, source_id: int) -> None:
+        self._conversation.unanswered_user_source_ids.discard(source_id)
 
     def restore_unanswered_user_sources(self, source_ids: tuple[int, ...]) -> None:
         """Rearm still-effective rejected input without consuming new arrivals.
@@ -1035,6 +1077,59 @@ class DuplexEngineSession:
             epoch=self.epoch,
             input_commit_seq=self._input.commit_seq,
         )
+
+    def validate_transcription(self, config: DuplexSessionConfig) -> None:
+        values = config.extra_body.get("realtime_input_audio_transcription")
+        if values is None:
+            return
+        if self.recognizer is None or not isinstance(values, dict):
+            raise DuplexConfigError("Same-model input transcription is unavailable")
+        try:
+            config.extra_body["realtime_input_audio_transcription"] = self.recognizer.settings(values)
+        except ValueError as exc:
+            raise DuplexConfigError("Unsupported input transcription model, language or options") from exc
+
+    def claim_input_recognition(self, item_id: str) -> bool:
+        (source_id,) = self.user_source_ids_for_items((item_id,))
+        if source_id in self._conversation.recognition_sources:
+            return False
+        self._conversation.recognition_sources.add(source_id)
+        return True
+
+    def owns_input_recognition(self, item_id: str) -> bool:
+        return any(key in self._conversation.recognition_sources for key in self.user_source_ids_for_items((item_id,)))
+
+    def target_source_id(self, item_id: object) -> int:
+        if (
+            not isinstance(item_id, str)
+            or self.input_audio_part(item_id) is None
+            or item_id in self._conversation.hard_truncations_ms
+        ):
+            raise DuplexConfigError("input_item_id must identify retained user audio")
+        return self._history_source(self._conversation.item_ids[item_id]).source_id
+
+    def response_source_id(self, response_id: str | None) -> int | None:
+        return self._conversation.response_source_ids.get(f"item_{response_id}") if response_id else None
+
+    def response_history_indices(self, item_id: str, source_id: int) -> list[int]:
+        if self.target_source_id(item_id) != source_id:
+            raise DuplexConfigError("Selected input was deleted")
+        indices = []
+        before_target = same_turn = True
+        for i, message in enumerate(self._visible_history_messages()):
+            source = self._history_source(message)
+            if not before_target and message.get("role") == "user":
+                same_turn = False
+            owner = self._conversation.response_source_ids.get(source.item_id)
+            if (
+                before_target
+                or message.get("role") == "system"
+                or (owner == source_id if owner is not None else same_turn)
+            ):
+                indices.append(i)
+            if source.source_id == source_id:
+                before_target = False
+        return indices
 
     def input_audio_part(self, item_id: str) -> dict[str, object] | None:
         """Return the native audio part whose identity owns this item's ASR."""
@@ -1176,6 +1271,18 @@ class DuplexEngineSession:
             self._log_response_aggregator()
         self._activate_response_options()
         response_id = f"resp-{self.session_id}-{self.epoch}-{uuid4().hex[:8]}"
+        metadata = self.response_config.extra_body.get("realtime_response_metadata")
+        if isinstance(metadata, dict) and "input_item_id" in metadata:
+            self._conversation.response_source_ids[f"item_{response_id}"] = self.target_source_id(
+                metadata["input_item_id"]
+            )
+        else:
+            for message in reversed(self._visible_history_messages()):
+                if message.get("role") == "user":
+                    self._conversation.response_source_ids[f"item_{response_id}"] = self._history_source(
+                        message
+                    ).source_id
+                    break
         self._response.active_response_id = response_id
         self._response.active_response_turn_id = self.turn_id if turn_id is None else int(turn_id)
         self._clear_response_request_timing()
@@ -1894,6 +2001,8 @@ class DuplexEngineSession:
             )
 
     def delete_history_item(self, item_id: str) -> bool:
+        self._conversation.response_source_ids.pop(item_id, None)
+        self._conversation.recognition_sources.difference_update(self.user_source_ids_for_items((item_id,)))
         response_id = item_id.removeprefix("item_") if item_id.startswith("item_") else None
         audio_only = response_id is not None and self.has_audio_only_response(response_id)
         if audio_only:
@@ -2384,8 +2493,6 @@ class DuplexEngineSession:
         if realtime_prompt is not None:
             payload["prompt"] = realtime_prompt
         realtime_transcription = _copy_mapping(extra_body.get("realtime_input_audio_transcription"))
-        if realtime_transcription is not None:
-            payload["input_audio_transcription"] = realtime_transcription
         realtime_noise_reduction = _copy_mapping(extra_body.get("realtime_input_audio_noise_reduction"))
         if realtime_noise_reduction is not None:
             payload["input_audio_noise_reduction"] = realtime_noise_reduction
@@ -2404,6 +2511,12 @@ class DuplexEngineSession:
             for key, value in copied_session.items():
                 if key not in payload and key != "extra_body":
                     payload[key] = value
+        # Echo the accepted specification, not a stale copy of the last wire update.
+        payload["input_audio_transcription"] = realtime_transcription
+        if realtime_transcription is not None or isinstance(payload.get("audio"), dict):
+            audio = dict(payload.get("audio") or {})
+            audio["input"] = {**(audio.get("input") or {}), "transcription": realtime_transcription}
+            payload["audio"] = audio
         return payload
 
 

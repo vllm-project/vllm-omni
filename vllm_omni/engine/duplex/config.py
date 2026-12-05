@@ -44,6 +44,20 @@ class DuplexConfigError(ValueError):
         self.param = param
 
 
+def _apply_transcription_settings(extra_body, payload):
+    from vllm_omni.protocol.realtime.session import transcription_update
+
+    try:
+        present, settings = transcription_update(payload)
+    except ValueError as exc:
+        raise DuplexConfigError(str(exc)) from exc
+    if present:
+        if settings is None:
+            extra_body.pop("realtime_input_audio_transcription", None)
+        else:
+            extra_body["realtime_input_audio_transcription"] = dict(settings)
+
+
 def _output_modalities(payload: Mapping[str, object]) -> tuple[str, ...] | None:
     """Preserve omission and validate both spellings before applying defaults."""
     resolved: tuple[str, ...] | None = None
@@ -683,7 +697,6 @@ class DuplexSessionConfig:
         from vllm_omni.engine.duplex.turn_detection import normalize_turn_detection_session_payload
         from vllm_omni.protocol.duplex import (
             RealtimeInputDefaults,
-            input_audio_transcription_config,
             json_safe_realtime_payload,
             realtime_max_output_tokens,
             realtime_overlap_fields,
@@ -724,9 +737,7 @@ class DuplexSessionConfig:
         prompt = payload.get("prompt")
         if isinstance(prompt, dict):
             extra_body["realtime_prompt"] = dict(prompt)
-        transcription = input_audio_transcription_config(payload)
-        if isinstance(transcription, dict):
-            extra_body["realtime_input_audio_transcription"] = dict(transcription)
+        _apply_transcription_settings(extra_body, payload)
         noise_reduction = payload.get("input_audio_noise_reduction")
         if isinstance(noise_reduction, dict):
             extra_body["realtime_input_audio_noise_reduction"] = dict(noise_reduction)
@@ -795,7 +806,6 @@ class DuplexSessionConfig:
         from vllm_omni.engine.duplex.realtime_commands import duplex_response_format
         from vllm_omni.protocol.duplex import (
             REALTIME_OUTPUT_AUDIO_FORMATS,
-            input_audio_transcription_config,
             json_safe_realtime_payload,
             parse_realtime_audio_format,
             realtime_max_output_tokens,
@@ -986,11 +996,7 @@ class DuplexSessionConfig:
             self.extra_body["realtime_prompt"] = dict(payload["prompt"])
         elif "prompt" in payload and payload.get("prompt") is None:
             self.extra_body.pop("realtime_prompt", None)
-        transcription = input_audio_transcription_config(payload)
-        if isinstance(transcription, dict):
-            self.extra_body["realtime_input_audio_transcription"] = dict(transcription)
-        elif "input_audio_transcription" in payload and payload.get("input_audio_transcription") is None:
-            self.extra_body.pop("realtime_input_audio_transcription", None)
+        _apply_transcription_settings(self.extra_body, payload)
         if isinstance(payload.get("input_audio_noise_reduction"), dict):
             self.extra_body["realtime_input_audio_noise_reduction"] = dict(payload["input_audio_noise_reduction"])
         elif "input_audio_noise_reduction" in payload and payload.get("input_audio_noise_reduction") is None:
