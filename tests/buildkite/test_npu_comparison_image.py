@@ -83,6 +83,18 @@ def test_native_manifest_and_installed_source(builder, upstream, tmp_path, monke
         builder.installation(source, upstream)
 
 
+def test_append_layer_installs_formal_client_packages():
+    text = (ROOT / "docker/Dockerfile.comparison-npu").read_text()
+    installed = text.index("python -I /run/comparison/comparison_image.py --installed")
+    install = text.index("python -m pip install --upgrade-strategy only-if-needed")
+    assert installed < install
+    for package in ("watchfiles", "pydantic-settings", "ijson", "pytest-asyncio", "pytest-timeout"):
+        assert package in text
+    assert "prometheus-fastapi-instrumentator" not in text
+    assert "numpy>=1.26,<1.27" in text
+    assert "scipy>=1.13,<1.14" in text
+
+
 @pytest.mark.parametrize(
     "replacement",
     ["lmsysorg/sglang:latest", BASE.replace("-a3", "-950"), BASE[:-1], BASE.replace("v0.5.23", "v0.5.22")],

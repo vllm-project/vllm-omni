@@ -3,3 +3,15 @@
 WORKDIR /
 RUN --mount=from=comparison-evidence,target=/run/comparison \
     python -I /run/comparison/comparison_image.py --installed
+
+# Formal A3 benchmark client and pytest collection. The pins keep an
+# already-installed numpy 1.26.x and scipy 1.13.x from being upgraded.
+RUN printf '%s\n' 'numpy>=1.26,<1.27' 'scipy>=1.13,<1.14' > /tmp/comparison-npu-pins.txt \
+    && python -m pip install --upgrade-strategy only-if-needed \
+        --constraint /tmp/comparison-npu-pins.txt \
+        watchfiles \
+        pydantic-settings \
+        ijson \
+        pytest-asyncio \
+        pytest-timeout \
+    && rm -f /tmp/comparison-npu-pins.txt
