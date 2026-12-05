@@ -21,6 +21,3 @@ platforms:
       - stage_id: 1
         # Stage 1 has dedicated GPUs in this profile; retain automatic sizing.
         kv_cache_memory_bytes: null
-      - stage_id: 2
-        num_replicas: 2
-        devices: "0,0"
