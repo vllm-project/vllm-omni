@@ -197,17 +197,6 @@ steps:
           - export VLLM_MOE_USE_DEEP_GEMM="0"
           - pytest -s -v tests/e2e/ -m "full_model and L4 and B200 and tts and cards_1" --run-level "full_model" --ignore=tests/e2e/accuracy
 
-      - label: ":full_moon: TTS · Perf Test · Single-GPU"
-        source_file_dependencies: tts_qwen3_tts_perf
-        key: nightly-tts-performance-single
-        timeout_in_minutes: 180
-        artifact_paths:
-          - tests/dfx/perf/results/*.json
-        commands:
-          - export BENCHMARK_DIR=tests/dfx/perf/results
-          - export VLLM_ALLOW_LONG_MAX_MODEL_LEN="1"
-          - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_tts.json -m "H100 and B200 and cards_1"
-
       - label: ":full_moon: TTS · Perf Test · 2-GPU"
         source_file_dependencies: tts_qwen3_tts_perf
         key: nightly-tts-performance-2gpu
@@ -217,7 +206,7 @@ steps:
         commands:
           - export BENCHMARK_DIR=tests/dfx/perf/results
           - export VLLM_ALLOW_LONG_MAX_MODEL_LEN="1"
-          - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_tts.json -m "H100 and B200 and cards_2"
+          - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_tts.json -k test_qwen3_tts_base -m "full_model and H100 and B200 and cards_2"
 
   - group: ":card_index_dividers: Tiny Model Tests [Multi-GPU]"
     key: nightly-tiny-model-test-group
@@ -295,32 +284,6 @@ steps:
         commands:
           - pytest -sv tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_hunyuan_image3_ar_tp2_dit_sp2.json -m "full_model and diffusion and H100 and B200 and cards_4" --run-level full_model
           - pytest -sv tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_hunyuan_image3_dit_sp4.json -m "full_model and diffusion and H100 and B200 and cards_4" --run-level full_model
-
-      - label: ":full_moon: Diffusion X2I(&A&T) · Perf Test · Qwen-Image-2.1 · Single-GPU"
-        source_file_dependencies: diffusion_qwen_image_21_perf
-        key: nightly-diffusion-x2iat-performance-qwen-image-21-single
-        timeout_in_minutes: 180
-        # Qwen-Image-2.1 emits a 4D dense attn_mask once a batch mixes prompt
-        # lengths (the 512 high-concurrency sweep). The auto-selected FLASH_ATTN
-        # masked path only accepts 2D masks and asserts. Pin SDPA, which consumes
-        # the 4D mask natively.
-        env:
-          DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
-        artifact_paths:
-          - tests/dfx/perf/results/*.json
-        commands:
-          - export BENCHMARK_DIR=tests/dfx/perf/results
-          - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_qwen_image_21_vllm_omni.json -m "H100 and B200 and cards_1"
-
-      - label: ":full_moon: Diffusion X2I(&A&T) · Perf Test · Qwen-Image-2.1 · 4-GPU"
-        source_file_dependencies: diffusion_qwen_image_21_perf
-        key: nightly-diffusion-x2iat-performance-qwen-image-21-4gpu
-        timeout_in_minutes: 180
-        artifact_paths:
-          - tests/dfx/perf/results/*.json
-        commands:
-          - export BENCHMARK_DIR=tests/dfx/perf/results
-          - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_qwen_image_21_vllm_omni.json -m "H100 and B200 and cards_4"
 
       - label: ":full_moon: Diffusion X2I(&A&T) · MiniMax-H3-Image · Diffusers Accuracy Calibration"
         key: nightly-diffusion-minimax-h3-image-diffusers-accuracy
@@ -476,43 +439,6 @@ steps:
           - pytest -s -v tests/e2e/accuracy/hunyuanvideo15_t2v/test_hunyuanvideo15_t2v_video_similarity.py -m "full_model and H100 and B200 and (cards_1 or cards_2)" --run-level full_model
           - pytest -s -v tests/e2e/accuracy/hunyuanvideo15_i2v/test_hunyuanvideo15_i2v_video_similarity.py -m "full_model and H100 and B200 and (cards_1 or cards_2)" --run-level full_model
 
-      - label: ":full_moon: Diffusion X2V · Perf Test · Single-GPU"
-        source_file_dependencies: diffusion_wan22_perf
-        key: nightly-diffusion-x2v-performance-single
-        timeout_in_minutes: 180
-        artifact_paths:
-          - tests/dfx/perf/results/*.json
-        commands:
-          - export BENCHMARK_DIR=tests/dfx/perf/results
-          - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_wan22_i2v_vllm_omni.json -m "H100 and B200 and cards_1"
-
-      - label: ":full_moon: Diffusion X2V · Perf Test · 2-GPU"
-        source_file_dependencies: diffusion_wan22_perf
-        key: nightly-diffusion-x2v-performance-2gpu
-        timeout_in_minutes: 180
-        artifact_paths:
-          - tests/dfx/perf/results/*.json
-        commands:
-          - export BENCHMARK_DIR=tests/dfx/perf/results
-          - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_wan22_i2v_vllm_omni.json -m "H100 and B200 and cards_2"
-
-      - label: ":full_moon: Diffusion X2V · Perf Test · HunyuanVideo-1.5"
-        source_file_dependencies: diffusion_hunyuan_video_perf
-        key: nightly-diffusion-x2v-performance-hunyuanvideo15
-        timeout_in_minutes: 180
-        artifact_paths:
-          - tests/dfx/perf/results/*.json
-        commands:
-          - export BENCHMARK_DIR=tests/dfx/perf/results
-          - |
-            set +e
-            pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_hunyuanvideo15_t2v_vllm_omni.json -m "H100 and B200 and (cards_1 or cards_2)"
-            EXIT1=$$?
-            pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_hunyuanvideo15_i2v_vllm_omni.json -m "H100 and B200 and (cards_1 or cards_2)"
-            EXIT2=$$?
-            if [ $$EXIT1 -ne 0 ]; then exit $$EXIT1; fi
-            exit $$EXIT2
-
       - label: ":full_moon: Diffusion X2V · Perf Test · MiniMax-H3"
         source_file_dependencies: diffusion_minimax_h3_perf
         key: nightly-diffusion-x2v-performance-minimax-h3
@@ -521,17 +447,8 @@ steps:
           - tests/dfx/perf/results/*.json
         commands:
           - export BENCHMARK_DIR=tests/dfx/perf/results
-          - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_minimax_h3_vllm_omni.json -m "H100 and B200 and cards_4"
+          - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_minimax_h3_vllm_omni.json -m "full_model and H100 and B200 and cards_4"
 
-      - label: ":full_moon: Diffusion X2V · Perf Test · LingBot"
-        source_file_dependencies: diffusion_lingbot_perf
-        key: nightly-diffusion-x2v-performance-lingbot
-        timeout_in_minutes: 180
-        artifact_paths:
-          - tests/dfx/perf/results/*.json
-        commands:
-          - export BENCHMARK_DIR=tests/dfx/perf/results
-          - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_lingbot_video_vllm_omni.json -m "H100 and B200 and cards_1"
       - label: ":full_moon: Diffusion X2V · LingBot World Perf Test · 2-GPU"
         key: lingbot-cuda-nightly-performance
         source_file_dependencies: lingbot_world_perf
@@ -640,12 +557,7 @@ steps:
     depends_on:
       - nightly-omni-performance-no-async-chunk
       - nightly-omni-performance-async-chunk
-      - nightly-tts-performance-single
       - nightly-tts-performance-2gpu
-      - nightly-diffusion-x2iat-performance-qwen-image-21-single
-      - nightly-diffusion-x2iat-performance-qwen-image-21-4gpu
-      - nightly-diffusion-x2v-performance-single
-      - nightly-diffusion-x2v-performance-2gpu
     if: build.env("NIGHTLY") == "1" && build.env("EMAIL_DISTRIBUTION") == "1"
     artifact_paths:
       - tests/dfx/perf/results/*.xlsx
@@ -654,14 +566,9 @@ steps:
       - pip install openpyxl
       - export DEFAULT_INPUT_DIR=tests/dfx/perf/results
       - export DEFAULT_OUTPUT_DIR=tests/dfx/perf/results
-      - buildkite-agent artifact download "tests/dfx/perf/results/*.json" . --step nightly-tts-performance-single
       - buildkite-agent artifact download "tests/dfx/perf/results/*.json" . --step nightly-tts-performance-2gpu
       - buildkite-agent artifact download "tests/dfx/perf/results/*.json" . --step nightly-omni-performance-no-async-chunk
       - buildkite-agent artifact download "tests/dfx/perf/results/*.json" . --step nightly-omni-performance-async-chunk
-      - buildkite-agent artifact download "tests/dfx/perf/results/*.json" . --step nightly-diffusion-x2iat-performance-qwen-image-21-single
-      - buildkite-agent artifact download "tests/dfx/perf/results/*.json" . --step nightly-diffusion-x2iat-performance-qwen-image-21-4gpu
-      - buildkite-agent artifact download "tests/dfx/perf/results/*.json" . --step nightly-diffusion-x2v-performance-single
-      - buildkite-agent artifact download "tests/dfx/perf/results/*.json" . --step nightly-diffusion-x2v-performance-2gpu
       - python tools/nightly/generate_nightly_perf_excel.py
       - python tools/nightly/generate_nightly_perf_html.py
       - python tools/nightly/send_nightly_email.py --report-file "tests/dfx/perf/results/*.xlsx, tests/dfx/perf/results/*.html"

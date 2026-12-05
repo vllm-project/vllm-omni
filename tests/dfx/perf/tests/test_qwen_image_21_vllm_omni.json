@@ -11,7 +11,7 @@
           "num_cards": 1
         }
       },
-      "full_model",
+      "slow",
       "diffusion"
     ],
     "description": "Single-device baseline (no parallelism)",
@@ -68,7 +68,7 @@
           "num_cards": 1
         }
       },
-      "full_model",
+      "slow",
       "diffusion"
     ],
     "description": "Single-device baseline (no parallelism)",
@@ -109,7 +109,7 @@
           "num_cards": 1
         }
       },
-      "full_model",
+      "slow",
       "diffusion"
     ],
     "description": "Single-device step execution: sequential 512/1536 plus 512 concurrency sweep. One server (max-num-seqs 8).",
@@ -185,7 +185,7 @@
           "num_cards": 1
         }
       },
-      "full_model",
+      "slow",
       "diffusion"
     ],
     "description": "Single-device step execution: sequential 512 plus 512 concurrency sweep. One server (max-num-seqs 8).",
@@ -244,7 +244,7 @@
           "num_cards": 4
         }
       },
-      "full_model",
+      "slow",
       "diffusion"
     ],
     "description": "Ulysses SP=4",
@@ -285,7 +285,7 @@
           "num_cards": 4
         }
       },
-      "full_model",
+      "slow",
       "diffusion"
     ],
     "description": "Ulysses SP=4",

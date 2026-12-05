@@ -14,7 +14,7 @@
           "num_cards": 1
         }
       },
-      "full_model",
+      "slow",
       "diffusion"
     ],
     "description": "Single-device LingBot dense T2V baseline at 320x192, 9 frames, 2 steps.",

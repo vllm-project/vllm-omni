@@ -15,6 +15,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 AMD_FILTER_PATH = Path(".buildkite/amd/scripts/filter_test_suite.py")
 AMD_COMBINER_PATH = Path(".buildkite/amd/scripts/combine_test_suites.py")
 AMD_NIGHTLY_PIPELINE = Path(".buildkite/amd/test-amd-nightly.yml")
+AMD_WEEKLY_PIPELINE = Path(".buildkite/amd/test-amd-weekly.yml")
 AMD_READY_PIPELINE = Path(".buildkite/amd/test-amd-ready.yml")
 TINY_DIFFUSION_LABELS = {
     "ROCm · Tiny Diffusion Multi-GPU · 2-GPU",
@@ -167,7 +168,9 @@ def test_voxtral_runtime_changes_keep_voxtral_perf_nightly(changed_file: str) ->
         pipeline_path=AMD_NIGHTLY_PIPELINE,
     )
 
-    assert {"Voxtral TTS Perf", "Voxtral TTS C1 Latency"} <= _labels(filtered)
+    moved = {"Voxtral TTS Perf", "Voxtral TTS C1 Latency"}
+    assert not moved & _labels(filtered)
+    assert moved <= _labels(_load_pipeline(AMD_WEEKLY_PIPELINE))
 
 
 @pytest.mark.parametrize(

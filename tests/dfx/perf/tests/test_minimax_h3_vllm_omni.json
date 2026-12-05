@@ -82,7 +82,7 @@
           "num_cards": 4
         }
       },
-      "full_model",
+      "slow",
       "diffusion"
     ],
     "description": "MiniMax-H3 FL2VA first-frame image-to-video+audio on 4 GPUs (USP4 + HSDP4, encoder-TP4, VAE-PP4 tile)",
@@ -160,7 +160,7 @@
           "num_cards": 4
         }
       },
-      "full_model",
+      "slow",
       "diffusion"
     ],
     "description": "MiniMax-H3 Ref2VA video-reference-to-video+audio on 4 GPUs (USP4 + HSDP4, encoder-TP4, VAE-PP4 tile)",
@@ -369,7 +369,7 @@
           "num_cards": 4
         }
       },
-      "full_model",
+      "slow",
       "diffusion"
     ],
     "description": "MiniMax-H3 Ref2VA with DLO, INT8 and RainFusion on 4 A3 NPUs. The 8-step CI workload starts sparse attention after 2 dense steps to exercise the sparse path at lower cost. Performance is recorded without an A3 threshold pending calibration; output quality and runtime require A3 validation.",
@@ -506,7 +506,7 @@
           "num_cards": 4
         }
       },
-      "full_model",
+      "slow",
       "diffusion"
     ],
     "description": "MiniMax-H3 FL2VA first-frame image-to-video+audio on 4 GPUs (USP4, encoder-TP4, VAE-PP4 tile) (MI300: no HSDP, as in the ROCm T2VA function test)",
@@ -580,7 +580,7 @@
           "num_cards": 4
         }
       },
-      "full_model",
+      "slow",
       "diffusion"
     ],
     "description": "MiniMax-H3 Ref2VA video-reference-to-video+audio on 4 GPUs (USP4, encoder-TP4, VAE-PP4 tile) (MI300: no HSDP, as in the ROCm T2VA function test)",

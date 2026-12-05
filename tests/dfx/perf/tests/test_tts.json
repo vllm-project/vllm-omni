@@ -307,7 +307,7 @@
           "num_cards": 2
         }
       },
-      "full_model",
+      "slow",
       "tts"
     ],
     "server_params": {
@@ -616,7 +616,7 @@
           "num_cards": 2
         }
       },
-      "full_model",
+      "slow",
       "tts"
     ],
     "server_params": {
@@ -899,7 +899,7 @@
           "num_cards": 1
         }
       },
-      "full_model",
+      "slow",
       "tts"
     ],
     "server_params": {
@@ -1048,7 +1048,7 @@
           "num_cards": 1
         }
       },
-      "full_model",
+      "slow",
       "tts"
     ],
     "server_params": {
@@ -1295,7 +1295,7 @@
           "num_cards": 1
         }
       },
-      "full_model",
+      "slow",
       "tts"
     ],
     "server_params": {
@@ -1354,7 +1354,7 @@
           "num_cards": 1
         }
       },
-      "full_model",
+      "slow",
       "tts"
     ],
     "server_params": {
@@ -1601,7 +1601,7 @@
           "num_cards": 1
         }
       },
-      "full_model",
+      "slow",
       "tts"
     ],
     "server_params": {

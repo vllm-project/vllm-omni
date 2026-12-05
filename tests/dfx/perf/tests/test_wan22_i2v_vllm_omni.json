@@ -14,7 +14,7 @@
           "num_cards": 1
         }
       },
-      "full_model",
+      "slow",
       "diffusion"
     ],
     "description": "Single-device baseline",
@@ -84,7 +84,7 @@
           "num_cards": 2
         }
       },
-      "full_model",
+      "slow",
       "diffusion"
     ],
     "description": "USP=2 + VAE patch parallel=2 + HSDP + VAE slicing",
