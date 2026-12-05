@@ -682,6 +682,12 @@ workloads and must be validated separately.
 Streaming-audio encoder graph batches follow the realtime session cap, avoiding
 the unused batch-32 arena when only 16 sessions can be admitted.
 
+The final automatic deployment on L20X had a sampled whole-device serving
+peak of 82,378 MiB (80.447 GiB), covering startup through generation and
+excluding subsequent quality scoring. The streaming-audio graph arena fell
+from 3.59 to 2.06 GiB, but the whole-device peak did not decrease. These samples
+do not define a universal memory minimum or qualify deployment on an 80GB GPU.
+
 The CUDA deployment sets `cfm_drop_upstream_att_buffer: true` to remove the
 unused upstream CFM/DiT chunk attention buffers before device placement.
 `BatchedToken2Wav` manages its request and graph caches separately. The core

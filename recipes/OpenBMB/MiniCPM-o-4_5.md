@@ -66,6 +66,11 @@ vllm serve "$MODEL" --omni --trust-remote-code \
   --deploy-config vllm_omni/deploy/minicpmo_4_5_turn.yaml
 ```
 
+On the measured L20X, the final automatic deployment reached a sampled
+whole-device serving peak of 82,378 MiB (80.447 GiB), from startup through
+generation and excluding later quality scoring. This is not a universal
+minimum-memory requirement; deployment on an 80GB GPU has not been qualified.
+
 Set `MODEL` to the same checkpoint snapshot for the service and benchmark.
 The realtime session limit remains 16; ordinary HTTP requests use the stage
 queues. The HTTP benchmark below measures generated-audio RTF, not realtime
