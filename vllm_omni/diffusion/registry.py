@@ -249,6 +249,11 @@ _DIFFUSION_MODELS = {
         "pipeline",
         "MingImageDiffusionPipeline",
     ),
+    "Motubrain2Pipeline": (
+        "motubrain2",
+        "pipeline_motubrain2",
+        "Motubrain2Pipeline",
+    ),
     "SanaWmPipeline": (
         "sana_wm",
         "pipeline_sana_wm",
@@ -270,12 +275,12 @@ _DIFFUSION_MODELS = {
         "Gr00tN1d7Pipeline",
     ),
     "Pi0Pipeline": (
-        "pi0",
+        "pi.pi0",
         "pipeline_pi0",
         "Pi0Pipeline",
     ),
     "Pi05Pipeline": (
-        "pi05",
+        "pi.pi05",
         "pipeline_pi05",
         "Pi05Pipeline",
     ),
@@ -297,6 +302,16 @@ _DIFFUSION_MODELS = {
         "video_depth_anything",
         "pipeline_video_depth_anything",
         "VideoDepthAnythingPipeline",
+    ),
+    "DepthAnything3Pipeline": (
+        "depth_anything_3",
+        "pipeline_depth_anything_3",
+        "DepthAnything3Pipeline",
+    ),
+    "Sam3DBodyPipeline": (
+        "sam3d_body",
+        "pipeline_sam3d_body",
+        "Sam3DBodyPipeline",
     ),
     "LongCatImageEditPipeline": (
         "longcat_image",
@@ -434,6 +449,16 @@ _DIFFUSION_MODELS = {
         "pipeline_cosmos3",
         "Cosmos3OmniDiffusersPipeline",
     ),
+    "Cosmos3MultiviewPipeline": (
+        "cosmos3",
+        "pipeline_cosmos3_multiview",
+        "Cosmos3MultiviewPipeline",
+    ),
+    "Cosmos3NanoSimBimanualPipeline": (
+        "cosmos3_nano_sim_bimanual",
+        "pipeline_cosmos3_nano_sim_bimanual",
+        "Cosmos3NanoSimBimanualPipeline",
+    ),
     "DiffusersAdapterPipeline": (
         "diffusers_adapter",
         "pipeline_diffusers_adapter",
@@ -542,6 +567,8 @@ def supports_mixfusion(od_config: OmniDiffusionConfig) -> bool:
 
 
 _NO_CACHE_ACCELERATION = {
+    # Motubrain owns checkpoint-specific cache decisions inside its native denoising loop.
+    "Motubrain2Pipeline",
     # Praxis-1 jointly denoises video and actions in its own Euler window loop.
     "Praxis1Pipeline",
     # Pipelines that do not support cache acceleration (cache_dit / tea_cache).
@@ -561,6 +588,9 @@ _NO_CACHE_ACCELERATION = {
     "Sam3Model",
     "Sam3VideoModel",
     "LingBotWorldCausalDMDPipeline",
+    # Cache-DiT has not been validated with the model-local FlexAttention mask.
+    "Cosmos3MultiviewPipeline",
+    "Cosmos3NanoSimBimanualPipeline",
     "TaoMateH3Pipeline",
     # PDD release: one fused output head per step, nothing to cache or skip.
     "MiniMaxH3ImagePipeline",
@@ -645,6 +675,11 @@ def initialize_model(
             model.vae.use_slicing = od_config.vae_use_slicing
         if hasattr(model, "vae") and hasattr(model.vae, "use_tiling"):
             model.vae.use_tiling = od_config.vae_use_tiling
+
+        from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
+
+        if isinstance(getattr(model, "vae", None), DistributedAutoencoderKLWan):
+            model.vae.spatial_temporal_chunk_size = od_config.vae_spatial_temporal_chunk_size
 
         if is_distributed_vae:
             model.vae.set_parallel_size(vae_pp_size, mode=vae_mode)
@@ -845,6 +880,8 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "SenseNovaU1Pipeline": "get_sensenova_u1_post_process_func",
     "Cosmos3OmniDiffusersPipeline": "get_cosmos3_post_process_func",
     "Cosmos3OmniPipeline": "get_cosmos3_post_process_func",
+    "Cosmos3MultiviewPipeline": "get_cosmos3_multiview_post_process_func",
+    "Cosmos3NanoSimBimanualPipeline": "get_cosmos3_post_process_func",
     "HiDreamO1ImagePipeline": "get_hidream_o1_image_post_process_func",
     "StableDiffusionXLPipeline": "get_sdxl_image_post_process_func",
     "Krea2Pipeline": "get_krea2_post_process_func",
@@ -863,6 +900,8 @@ _DIFFUSION_IR_OP_PRIORITY_FUNCS = {
     # where mod_folder and mod_relname are defined and mapped using `_DIFFUSION_MODELS` via the `arch` key.
     "Cosmos3OmniDiffusersPipeline": "get_cosmos3_ir_op_priority_func",
     "Cosmos3OmniPipeline": "get_cosmos3_ir_op_priority_func",
+    "Cosmos3MultiviewPipeline": "get_cosmos3_ir_op_priority_func",
+    "Cosmos3NanoSimBimanualPipeline": "get_cosmos3_ir_op_priority_func",
 }
 
 _DIFFUSION_PRE_PROCESS_FUNCS = {
@@ -900,6 +939,8 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "SanaWmPipeline": "get_sana_wm_pre_process_func",
     "Cosmos3OmniDiffusersPipeline": "get_cosmos3_pre_process_func",
     "Cosmos3OmniPipeline": "get_cosmos3_pre_process_func",
+    "Cosmos3MultiviewPipeline": "get_cosmos3_multiview_pre_process_func",
+    "Cosmos3NanoSimBimanualPipeline": "get_cosmos3_nano_sim_bimanual_pre_process_func",
     "MammothModa2DiTPipeline": "get_mammoth_moda2_pre_process_func",
     "Kandinsky6TI2VAPipeline": "get_kandinsky6_pre_process_func",
     "Flux3Pipeline": "get_flux3_pre_process_func",

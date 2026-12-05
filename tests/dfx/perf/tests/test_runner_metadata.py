@@ -24,6 +24,111 @@ class ServerEndpoint:
     judge_base_url: str | None = None
 
 
+@dataclass(frozen=True)
+class PytestOptions:
+    """Typed option reader for direct benchmark-runner unit tests."""
+
+    assert_baseline: bool = True
+    require_baseline: bool = False
+    require_duplex_eval_score_floors: bool = False
+
+    def getoption(self, name: str) -> bool:
+        return bool(getattr(self, name))
+
+
+def test_request_failure_assertion_shows_the_underlying_error():
+    from tests.dfx.perf.scripts.run_benchmark import assert_result
+
+    with pytest.raises(AssertionError, match="server_vad_unavailable: missing Silero") as caught:
+        assert_result({"completed": 0, "errors": ["", "server_vad_unavailable: missing Silero"]}, {}, 120)
+    assert "0/120 completed" in str(caught.value)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_server_vad_preflight_checks_only_enabled_vad_workloads(monkeypatch, enabled):
+    from tests.dfx.perf.scripts import run_benchmark
+    from vllm_omni.engine.duplex.vad import ServerVADUnavailableError, SileroVADBackendProvider
+
+    monkeypatch.setattr(
+        run_benchmark,
+        "BENCHMARK_CONFIGS",
+        [
+            {
+                "test_name": "offline-vad",
+                "benchmark_params": [{"enabled": enabled, "duplex_eval_turn_detection": "server_vad"}],
+            }
+        ],
+    )
+    calls = []
+
+    def unavailable(self):
+        calls.append(self.model_path)
+        raise ServerVADUnavailableError("server_vad needs a local Silero artifact")
+
+    monkeypatch.setattr(SileroVADBackendProvider, "get", unavailable)
+    if enabled:
+        with pytest.raises(ServerVADUnavailableError, match="local Silero artifact"):
+            run_benchmark._preflight_server_vad("offline-vad", [])
+        assert calls == [None]
+    else:
+        run_benchmark._preflight_server_vad("offline-vad", [])
+        assert calls == []
+
+
+@pytest.mark.parametrize(
+    "deploy_args",
+    [
+        ("--deploy-config", "offline.yaml"),
+        ("--deploy-config=offline.yaml",),
+        ("--deploy-config", "unused.yaml", "--deploy-config", "offline.yaml"),
+        ("--deploy-config=unused.yaml", "--deploy-config=offline.yaml"),
+        ("--deploy-config", "unused.yaml", "--deploy-config=offline.yaml"),
+        ("--deploy-config=unused.yaml", "--deploy-config", "offline.yaml"),
+    ],
+)
+def test_server_vad_preflight_fails_before_model_resolution_or_server_start(monkeypatch, deploy_args):
+    from tests.dfx.perf.scripts import run_benchmark
+    from vllm_omni.config import stage_config
+    from vllm_omni.engine.duplex.vad import ServerVADUnavailableError, SileroVADBackendProvider
+
+    monkeypatch.setattr(
+        run_benchmark,
+        "BENCHMARK_CONFIGS",
+        [
+            {
+                "test_name": "offline-vad",
+                "benchmark_params": [{"duplex_eval_turn_detection": "server_vad"}],
+            }
+        ],
+    )
+    deploy_paths = []
+
+    def resolve_deploy(path):
+        deploy_paths.append(path)
+        return {"duplex_session": {"server_vad_model_path": f"/models/{Path(path).stem}/silero.onnx"}}
+
+    monkeypatch.setattr(stage_config, "resolve_deploy_yaml", resolve_deploy)
+    selected = []
+
+    def unavailable(self):
+        selected.append(self.model_path)
+        raise ServerVADUnavailableError("Configured Silero VAD model does not exist")
+
+    def must_not_start(*args, **kwargs):
+        pytest.fail("model startup ran before VAD validation")
+
+    monkeypatch.setattr(SileroVADBackendProvider, "get", unavailable)
+    monkeypatch.setattr(run_benchmark, "_resolve_offline_model", must_not_start)
+    monkeypatch.setattr(run_benchmark, "OmniServer", must_not_start)
+    server = ("offline-vad", "model", None, None, deploy_args, True)
+    with pytest.raises(ServerVADUnavailableError, match="does not exist"):
+        with run_benchmark._start_omni_server(server):
+            pytest.fail("unavailable VAD yielded a server")
+    # Match the serving CLI: the final flag overrides any earlier default.
+    assert deploy_paths == ["offline.yaml"]
+    assert selected == ["/models/offline/silero.onnx"]
+
+
 def test_task_excluded_from_cli_args():
     """'task' field must not become --task CLI arg."""
     params = {
@@ -744,6 +849,53 @@ def test_num_warmups_preserves_explicit_zero():
     assert _resolve_num_warmups({"num_warmups": 0}, default=4) == 0
 
 
+def test_voxtral_perf_replays_c1_readiness_after_nightly_split(monkeypatch):
+    from tests.dfx.perf.scripts import run_benchmark
+    from vllm_omni.entrypoints.cli.benchmark.serve import OmniBenchmarkServingSubcommand
+    from vllm_omni.utils.tracking_parser import TrackingArgumentParser
+
+    config_path = Path(__file__).with_name("test_tts.json")
+    config = next(
+        case for case in json.loads(config_path.read_text(encoding="utf-8")) if case["test_name"] == "test_voxtral_tts"
+    )
+    phases = {
+        params["eval_phase"]: params
+        for params in config["benchmark_params"]
+        if params["eval_phase"] in {"throughput", "stress"}
+    }
+    calls = []
+
+    def benchmark(**kwargs):
+        calls.append(kwargs)
+        return {"completed": kwargs["num_prompt"]}
+
+    monkeypatch.setattr(run_benchmark, "BENCHMARK_CONFIGS", [config])
+    monkeypatch.setattr(run_benchmark, "get_runtime_resource_label", lambda: "MI300")
+    monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
+    monkeypatch.setattr(
+        run_benchmark, "assert_result", lambda *args, check_baseline=False, require_baseline=False: None
+    )
+
+    for phase in ("throughput", "stress"):
+        run_benchmark.test_performance_benchmark(
+            ServerEndpoint(model=config["server_params"]["model"]),
+            {"test_name": config["test_name"], "params": phases[phase]},
+            pytestconfig=PytestOptions(assert_baseline=False),
+        )
+
+    assert len(calls) == 2
+    for call, expected_warmups in zip(calls, (8, 2), strict=True):
+        parser = TrackingArgumentParser()
+        OmniBenchmarkServingSubcommand.add_cli_args(parser)
+        args = parser.parse_args(call["args"])
+        assert args.ready_check_timeout_sec == 600
+        assert call["num_warmups"] == expected_warmups
+
+
+def _qwen3_c8_params(config):
+    return next(p for p in config["benchmark_params"] if p["name"] == "c8_accuracy_response_stats")
+
+
 @pytest.mark.parametrize("dataset", ["omniinteract", "omni_duplex_eval"])
 def test_qwen3_duplex_c8_measures_and_judges_distinct_samples(monkeypatch, dataset, pytestconfig):
     from dataclasses import dataclass
@@ -755,7 +907,7 @@ def test_qwen3_duplex_c8_measures_and_judges_distinct_samples(monkeypatch, datas
 
     config_path = Path(__file__).with_name(f"test_qwen3_omni_duplex_{dataset}.json")
     config = json.loads(config_path.read_text())[0]
-    params = dict(config["benchmark_params"][0])
+    params = _qwen3_c8_params(config)
     count = 60 if dataset == "omniinteract" else 120
     prefix = "omniinteract" if dataset == "omniinteract" else "duplex_eval"
     assert not params.get("duplex_performance_only")
@@ -778,7 +930,9 @@ def test_qwen3_duplex_c8_measures_and_judges_distinct_samples(monkeypatch, datas
     monkeypatch.setattr(run_benchmark, "BENCHMARK_CONFIGS", [config])
     monkeypatch.setattr(run_benchmark, "get_runtime_resource_label", lambda: "H100")
     monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
-    monkeypatch.setattr(run_benchmark, "assert_result", lambda *args, check_baseline=False: None)
+    monkeypatch.setattr(
+        run_benchmark, "assert_result", lambda *args, check_baseline=False, require_baseline=False: None
+    )
     run_benchmark.test_performance_benchmark(
         ServerEndpoint(), {"test_name": config["test_name"], "params": params}, pytestconfig=pytestconfig
     )
@@ -811,6 +965,328 @@ def test_num_warmups_resolves_each_sweep_point():
     assert [
         _resolve_num_warmups({"num_warmups": [1, 8, 16]}, default=4, sweep_index=i, sweep_size=3) for i in range(3)
     ] == [1, 8, 16]
+
+
+def test_perf_sweep_collects_all_baseline_regressions(monkeypatch, pytestconfig):
+    from tests.dfx.conftest import PerformanceBaselineRegressionError
+    from tests.dfx.perf.scripts import run_benchmark
+
+    config = {
+        "test_name": "test_collect_baselines",
+        "server_params": {"model": "test-model"},
+        "benchmark_params": [],
+    }
+    calls = []
+
+    def benchmark(**kwargs):
+        calls.append(kwargs["flow"])
+        return {"completed": kwargs["num_prompt"], "flow": kwargs["flow"]}
+
+    def assert_regression(result, _params, _num_prompt, *, check_baseline=False, require_baseline=False):
+        raise PerformanceBaselineRegressionError(f"performance baseline regression:\nflow={result['flow']}")
+
+    monkeypatch.setattr(run_benchmark, "BENCHMARK_CONFIGS", [config])
+    monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
+    monkeypatch.setattr(run_benchmark, "assert_result", assert_regression)
+    case = {
+        "test_name": config["test_name"],
+        "params": {"num_prompts": [2, 4], "max_concurrency": [1, 4]},
+    }
+
+    with pytest.raises(PerformanceBaselineRegressionError) as exc_info:
+        run_benchmark.test_performance_benchmark(
+            ServerEndpoint(model="test-model"),
+            case,
+            pytestconfig=pytestconfig,
+        )
+
+    assert calls == [1, 4]
+    message = str(exc_info.value)
+    assert "across 2 sweep(s)" in message
+    assert "max_concurrency=1 num_prompts=2" in message
+    assert "max_concurrency=4 num_prompts=4" in message
+
+
+@pytest.mark.parametrize(
+    "ttfp_values,passes",
+    [
+        ([167.096, 141.569, 151.8997], True),
+        ([167.096, 155.2, 156.0], False),
+    ],
+)
+@pytest.mark.parametrize(
+    "sweep_name,sweep_value",
+    [("max_concurrency", 64), ("request_rate", 0.5)],
+)
+def test_perf_sweep_confirms_h100_ttfp_with_median(monkeypatch, tmp_path, ttfp_values, passes, sweep_name, sweep_value):
+    from tests.dfx.conftest import BENCHMARK_RESULT_PATH_KEY, PerformanceBaselineRegressionError
+    from tests.dfx.perf.scripts import run_benchmark
+
+    config = {
+        "test_name": "test_confirm_h100_ttfp",
+        "server_params": {"model": "test-model"},
+        "benchmark_params": [],
+    }
+    calls = []
+    results = [
+        {
+            "completed": 4,
+            "Hardware": "H100",
+            "median_audio_ttfp_ms": value,
+            "mean_audio_ttfp_ms": value,
+            "request_throughput": 1.0,
+            "baseline": {
+                "H100": {
+                    "median_audio_ttfp_ms": 129.2319,
+                    "mean_audio_ttfp_ms": 129.2319,
+                    "request_throughput": 1.0,
+                }
+            },
+        }
+        for value in ttfp_values
+    ]
+
+    def benchmark(**kwargs):
+        calls.append(kwargs)
+        result = dict(results[len(calls) - 1])
+        result_path = tmp_path / f"attempt-{len(calls)}.json"
+        result_path.write_text(json.dumps(result), encoding="utf-8")
+        result[BENCHMARK_RESULT_PATH_KEY] = str(result_path)
+        return result
+
+    monkeypatch.setattr(run_benchmark, "BENCHMARK_CONFIGS", [config])
+    monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
+    case = {
+        "test_name": config["test_name"],
+        "params": {
+            "num_prompts": [4],
+            sweep_name: [sweep_value],
+            "baseline_confirmation": {
+                "H100": {
+                    "metrics": ["median_audio_ttfp_ms", "mean_audio_ttfp_ms"],
+                    "attempts": 3,
+                    "tolerance": 0.20,
+                }
+            },
+            "baseline": {
+                "H100": {
+                    "median_audio_ttfp_ms": [129.2319],
+                    "mean_audio_ttfp_ms": [129.2319],
+                    "request_throughput": [1.0],
+                }
+            },
+        },
+    }
+    pytestconfig = PytestOptions()
+
+    if passes:
+        run_benchmark.test_performance_benchmark(ServerEndpoint(model="test-model"), case, pytestconfig=pytestconfig)
+    else:
+        with pytest.raises(PerformanceBaselineRegressionError, match="confirmed_median_of=3"):
+            run_benchmark.test_performance_benchmark(
+                ServerEndpoint(model="test-model"), case, pytestconfig=pytestconfig
+            )
+
+    assert len(calls) == 3
+    assert [call["flow"] for call in calls] == [sweep_value] * 3
+    assert all("--baseline-confirmation" not in call["args"] for call in calls)
+    assert [call.get("result_filename_suffix") for call in calls] == [None, "confirmation-2", "confirmation-3"]
+    result_paths = list(tmp_path.glob("attempt-*.json"))
+    assert result_paths == [tmp_path / "attempt-1.json"]
+    persisted = json.loads(result_paths[0].read_text(encoding="utf-8"))
+    assert BENCHMARK_RESULT_PATH_KEY not in persisted
+    assert persisted["median_audio_ttfp_ms"] == sorted(ttfp_values)[1]
+    assert persisted["mean_audio_ttfp_ms"] == sorted(ttfp_values)[1]
+    assert persisted["baseline_confirmation_result"] == {
+        "status": "passed" if passes else "failed",
+        "attempts_completed": 3,
+        "attempts_configured": 3,
+        "tolerance": 0.20,
+        "metrics": {
+            "mean_audio_ttfp_ms": {"values": ttfp_values, "median": sorted(ttfp_values)[1]},
+            "median_audio_ttfp_ms": {"values": ttfp_values, "median": sorted(ttfp_values)[1]},
+        },
+    }
+
+
+def test_h100_confirmation_tolerance_resolves_per_sweep():
+    from tests.dfx.conftest import PerformanceBaselineRegressionError
+    from tests.dfx.perf.scripts.run_benchmark import _baseline_confirmation_policy
+
+    params = {
+        "baseline_confirmation": {
+            "H100": {
+                "metrics": ["median_audio_ttfp_ms", "mean_audio_ttfp_ms"],
+                "attempts": 3,
+                "tolerance": [0.10, 0.10, 0.20],
+            }
+        }
+    }
+    result = {"Hardware": "H100"}
+    regression = PerformanceBaselineRegressionError(
+        "TTFP regression",
+        failed_metrics={"median_audio_ttfp_ms"},
+        threshold_metrics={"median_audio_ttfp_ms"},
+    )
+
+    policies = [
+        _baseline_confirmation_policy(params, result, regression, sweep_index=index, sweep_size=3) for index in range(3)
+    ]
+
+    assert [policy[2] for policy in policies if policy is not None] == [0.10, 0.10, 0.20]
+
+
+def test_perf_sweep_does_not_retry_a_hard_throughput_regression(monkeypatch):
+    from tests.dfx.conftest import PerformanceBaselineRegressionError
+    from tests.dfx.perf.scripts import run_benchmark
+
+    config = {
+        "test_name": "test_hard_h100_regression",
+        "server_params": {"model": "test-model"},
+        "benchmark_params": [],
+    }
+    calls = []
+
+    def benchmark(**kwargs):
+        calls.append(kwargs)
+        return {
+            "completed": 4,
+            "Hardware": "H100",
+            "median_audio_ttfp_ms": 120.0,
+            "mean_audio_ttfp_ms": 120.0,
+            "request_throughput": 0.8,
+            "baseline": {
+                "H100": {
+                    "median_audio_ttfp_ms": 100.0,
+                    "mean_audio_ttfp_ms": 100.0,
+                    "request_throughput": 1.0,
+                }
+            },
+        }
+
+    monkeypatch.setattr(run_benchmark, "BENCHMARK_CONFIGS", [config])
+    monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
+    case = {
+        "test_name": config["test_name"],
+        "params": {
+            "num_prompts": [4],
+            "max_concurrency": [64],
+            "baseline_confirmation": {
+                "H100": {
+                    "metrics": ["median_audio_ttfp_ms", "mean_audio_ttfp_ms"],
+                    "attempts": 3,
+                    "tolerance": 0.20,
+                }
+            },
+            "baseline": {
+                "H100": {
+                    "median_audio_ttfp_ms": [100.0],
+                    "mean_audio_ttfp_ms": [100.0],
+                    "request_throughput": [1.0],
+                }
+            },
+        },
+    }
+    pytestconfig = PytestOptions()
+
+    with pytest.raises(PerformanceBaselineRegressionError, match="request_throughput"):
+        run_benchmark.test_performance_benchmark(ServerEndpoint(model="test-model"), case, pytestconfig=pytestconfig)
+
+    assert len(calls) == 1
+
+
+def test_perf_sweep_consolidates_confirmation_aborted_by_hard_retry(monkeypatch, tmp_path):
+    from tests.dfx.conftest import BENCHMARK_RESULT_PATH_KEY, PerformanceBaselineRegressionError
+    from tests.dfx.perf.scripts import run_benchmark
+
+    config = {
+        "test_name": "test_confirmation_hard_retry_regression",
+        "server_params": {"model": "test-model"},
+        "benchmark_params": [],
+    }
+    calls = []
+    results = [
+        {
+            "completed": 4,
+            "Hardware": "H100",
+            "median_audio_ttfp_ms": 120.0,
+            "mean_audio_ttfp_ms": 120.0,
+            "request_throughput": 1.0,
+            "baseline": {
+                "H100": {
+                    "median_audio_ttfp_ms": 100.0,
+                    "mean_audio_ttfp_ms": 100.0,
+                    "request_throughput": 1.0,
+                }
+            },
+        },
+        {
+            "completed": 4,
+            "Hardware": "H100",
+            "median_audio_ttfp_ms": 105.0,
+            "mean_audio_ttfp_ms": 105.0,
+            "request_throughput": 0.8,
+            "baseline": {
+                "H100": {
+                    "median_audio_ttfp_ms": 100.0,
+                    "mean_audio_ttfp_ms": 100.0,
+                    "request_throughput": 1.0,
+                }
+            },
+        },
+    ]
+
+    def benchmark(**kwargs):
+        calls.append(kwargs)
+        result = dict(results[len(calls) - 1])
+        result_path = tmp_path / f"attempt-{len(calls)}.json"
+        result_path.write_text(json.dumps(result), encoding="utf-8")
+        result[BENCHMARK_RESULT_PATH_KEY] = str(result_path)
+        return result
+
+    monkeypatch.setattr(run_benchmark, "BENCHMARK_CONFIGS", [config])
+    monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
+    case = {
+        "test_name": config["test_name"],
+        "params": {
+            "num_prompts": [4],
+            "max_concurrency": [64],
+            "baseline_confirmation": {
+                "H100": {
+                    "metrics": ["median_audio_ttfp_ms", "mean_audio_ttfp_ms"],
+                    "attempts": 3,
+                    "tolerance": 0.20,
+                }
+            },
+            "baseline": {
+                "H100": {
+                    "median_audio_ttfp_ms": [100.0],
+                    "mean_audio_ttfp_ms": [100.0],
+                    "request_throughput": [1.0],
+                }
+            },
+        },
+    }
+    pytestconfig = PytestOptions()
+
+    with pytest.raises(PerformanceBaselineRegressionError, match="request_throughput"):
+        run_benchmark.test_performance_benchmark(ServerEndpoint(model="test-model"), case, pytestconfig=pytestconfig)
+
+    assert [call.get("result_filename_suffix") for call in calls] == [None, "confirmation-2"]
+    result_paths = list(tmp_path.glob("attempt-*.json"))
+    assert result_paths == [tmp_path / "attempt-1.json"]
+    persisted = json.loads(result_paths[0].read_text(encoding="utf-8"))
+    assert persisted["request_throughput"] == 0.8
+    assert persisted["baseline_confirmation_result"] == {
+        "status": "aborted_hard_regression",
+        "attempts_completed": 2,
+        "attempts_configured": 3,
+        "tolerance": 0.20,
+        "metrics": {
+            "mean_audio_ttfp_ms": {"values": [120.0, 105.0], "median": 112.5},
+            "median_audio_ttfp_ms": {"values": [120.0, 105.0], "median": 112.5},
+        },
+    }
 
 
 @pytest.mark.parametrize(
@@ -965,6 +1441,20 @@ def test_duplex_eval_result_rejects_missing_measurements(field, metric):
         assert_result(result, {"dataset_name": "omni-duplex-eval"}, 1)
 
 
+def test_minicpmo_duplex_eval_skips_per_session_client_latency():
+    from tests.dfx.perf.scripts.run_benchmark import assert_result
+
+    result, _, count, _ = _qwen3_joint_result("omni_duplex_eval")
+    params = json.loads((Path(__file__).parent / "test_minicpmo_4_5_omni_duplex_eval.json").read_text())[0][
+        "benchmark_params"
+    ][1]
+    result["test_name"] = "test_minicpmo_4_5_omni_duplex_eval"
+    for session in result["duplex_session_metrics"]:
+        session["client_ttft_ms"] = {"count": 0, "mean": 0.0}
+        session["client_ttfp_ms"] = {"count": 0, "mean": 0.0}
+    assert_result(result, params, count)
+
+
 @pytest.mark.parametrize("prefix", ["omniinteract", "duplex_eval"])
 @pytest.mark.parametrize("judge_url", [None, "http://127.0.0.1:8001"])
 def test_dataset_judging_uses_launched_judge(monkeypatch, prefix, judge_url, pytestconfig):
@@ -980,7 +1470,9 @@ def test_dataset_judging_uses_launched_judge(monkeypatch, prefix, judge_url, pyt
 
     monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
     # The result contract is covered above; exercise actual CLI assembly here.
-    monkeypatch.setattr(run_benchmark, "assert_result", lambda *args, check_baseline=False: None)
+    monkeypatch.setattr(
+        run_benchmark, "assert_result", lambda *args, check_baseline=False, require_baseline=False: None
+    )
     server = ServerEndpoint(judge_base_url=judge_url)
     case = {
         "test_name": "test_duplex",
@@ -996,24 +1488,23 @@ def test_dataset_judging_uses_launched_judge(monkeypatch, prefix, judge_url, pyt
         assert args[args.index(f"--{prefix.replace('_', '-')}-judge-base-url") + 1] == judge_url
 
 
-@pytest.mark.parametrize(("hardware", "enforce_score_floors"), [("H100", True), ("MI300", False)])
-def test_minicpmo_duplex_eval_config_replays_accuracy_ids_at_c8(
-    monkeypatch, hardware, enforce_score_floors, pytestconfig
-):
+def test_minicpmo_duplex_eval_config_replays_pr_correction_ids_at_c8(monkeypatch, pytestconfig):
     from pathlib import Path
 
     from tests.dfx.perf.scripts import run_benchmark
-    from tests.e2e.accuracy.omni_duplex_eval.validation import select_duplex_eval_baseline
     from vllm_omni.entrypoints.cli.benchmark.serve import OmniBenchmarkServingSubcommand
     from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
-    test_root = Path(__file__).resolve().parents[3]
     config = json.loads((Path(__file__).parent / "test_minicpmo_4_5_omni_duplex_eval.json").read_text())[0]
-    accuracy = json.loads((test_root / "e2e/accuracy/omni_duplex_eval/omni_duplex_eval_ci_config.json").read_text())
-    ids = {str(sample_id) for values in accuracy["sample_ids_per_split"].values() for sample_id in values}
-    params = config["benchmark_params"][0]
-    assert len(params["duplex_eval_ids"]) == len(ids) == 66
-    assert set(params["duplex_eval_ids"]) == ids
+    qwen3 = json.loads((Path(__file__).parent / "test_qwen3_omni_duplex_omni_duplex_eval.json").read_text())[0]
+    params = next(p for p in config["benchmark_params"] if p["max_concurrency"] == [8])
+    qwen3_c8 = _qwen3_c8_params(qwen3)
+    qwen3_ids = qwen3_c8["duplex_eval_ids"]
+    assert params["duplex_eval_ids"] == qwen3_ids
+    assert len(set(params["duplex_eval_ids"])) == params["num_prompts"][0] == 120
+    assert params["duplex_eval_split"] == "PR_correction"
+    assert params["duplex_eval_mix"] == qwen3_c8["duplex_eval_mix"] == "question"
+    assert "duplex_eval_accuracy_config" not in params
     assert config["judge_server_params"]["model"] == params["duplex_eval_judge_model"]
     assert params["duplex_eval_evaluate"]
     assert "duplex_eval_score_floor_hardware" not in params
@@ -1021,6 +1512,9 @@ def test_minicpmo_duplex_eval_config_replays_accuracy_ids_at_c8(
     assert config["server_params"]["update"] == {
         "duplex_session.max_sessions": 8,
         "duplex_session.collect_stats": True,
+        "platforms.npu.stages.2.num_replicas": 2,
+        "platforms.npu.stages.2.devices": "0,0",
+        "platforms.npu.stages.2.gpu_memory_utilization": 0.11,
     }
     assert params["percentile-metrics"] == "ttft,audio_ttfp,audio_rtf,e2el,audio_duration"
     assert params["metric-percentiles"] == "50,95"
@@ -1035,14 +1529,16 @@ def test_minicpmo_duplex_eval_config_replays_accuracy_ids_at_c8(
 
     calls = []
     monkeypatch.setattr(run_benchmark, "BENCHMARK_CONFIGS", [config])
-    monkeypatch.setattr(run_benchmark, "get_runtime_resource_label", lambda: hardware)
+    monkeypatch.setattr(run_benchmark, "get_runtime_resource_label", lambda: "H100")
 
     def benchmark(**kwargs):
         calls.append(kwargs)
-        return {"completed": 66}
+        return {"completed": 120}
 
     monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
-    monkeypatch.setattr(run_benchmark, "assert_result", lambda *args, check_baseline=False: None)
+    monkeypatch.setattr(
+        run_benchmark, "assert_result", lambda *args, check_baseline=False, require_baseline=False: None
+    )
     run_benchmark.test_performance_benchmark(
         ServerEndpoint(model="openbmb/MiniCPM-o-4_5", judge_base_url="http://localhost:8001"),
         {"test_name": config["test_name"], "params": params},
@@ -1054,26 +1550,93 @@ def test_minicpmo_duplex_eval_config_replays_accuracy_ids_at_c8(
     OmniBenchmarkServingSubcommand.add_cli_args(parser)
     args = parser.parse_args(call["args"])
     assert args.duplex_eval_ids == params["duplex_eval_ids"]
-    assert args.num_prompts == 66
+    assert args.num_prompts == 120
     assert args.max_concurrency == 8
     assert args.save_detailed
-    assert args.duplex_eval_split == "all"
+    assert args.duplex_eval_split == "PR_correction"
+    assert args.duplex_eval_mix == "question"
     assert args.disable_shuffle
-    assert call["num_warmups"] == 0
+    assert call["num_warmups"] == 2
     assert args.ready_check_timeout_sec == 0
     assert args.trust_remote_code
     assert args.duplex_eval_evaluate
     assert args.duplex_eval_judge_base_url == "http://localhost:8001"
+    assert "--duplex-eval-require-score-floors" not in call["args"]
     assert "--duplex-eval-accuracy-config" not in call["args"]
     assert "--duplex-eval-score-floor-hardware" not in call["args"]
     assert "--required-duplex-metrics" not in call["args"]
     assert args.duplex_metric_aggregation == "response"
-    selected = select_duplex_eval_baseline(accuracy, hardware)
-    assert bool(selected) == enforce_score_floors
-    assert call["accuracy_baseline"] == selected
+    assert call["accuracy_baseline"] is None
 
 
-@pytest.mark.parametrize("device_env", ["CUDA_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES"])
+def test_minicpmo_duplex_eval_c1_shares_server_and_skips_judging(monkeypatch, pytestconfig, tmp_path):
+    from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params
+    from tests.dfx.perf.scripts import run_benchmark
+    from vllm_omni.entrypoints.cli.benchmark.serve import OmniBenchmarkServingSubcommand
+    from vllm_omni.utils.tracking_parser import TrackingArgumentParser
+
+    config = json.loads((Path(__file__).parent / "test_minicpmo_4_5_omni_duplex_eval.json").read_text())[0]
+    params, c8_params = config["benchmark_params"]
+    c1, c8 = create_paired_omni_benchmark_pytest_params([config], tmp_path)
+    assert c1.id.endswith("-c1_perf")
+    assert c8.id.endswith("-omni-duplex-eval")
+    assert c1.values[0] == c8.values[0]
+    assert (c1.values[1][1], c8.values[1][1]) == (0, 1)
+    # Duration-quantile PR_correction cohort from Omni-DuplexEval snapshot
+    # de63329f76daa5e0c604363ef6a2c383dfba45f6, in C8 replay order.
+    expected_ids = ["3", "25", "42", "55", "72", "78", "81", "82", "96", "97", "100", "104", "119", "121", "128"]
+    assert params["duplex_eval_ids"] == expected_ids
+    sample_ids = set(expected_ids)
+    assert params["duplex_eval_ids"] == [sample for sample in c8_params["duplex_eval_ids"] if sample in sample_ids]
+    assert params["duplex_eval_response_root"] != c8_params["duplex_eval_response_root"]
+    assert params["required_duplex_metrics"] == c8_params["required_duplex_metrics"]
+    assert not params.get("duplex_performance_only", False)
+
+    calls = []
+    monkeypatch.setattr(run_benchmark, "BENCHMARK_CONFIGS", [config])
+    monkeypatch.setattr(run_benchmark, "get_runtime_resource_label", lambda: "H100")
+
+    def benchmark(**kwargs):
+        calls.append(kwargs)
+        return {"completed": 15}
+
+    monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
+    monkeypatch.setattr(run_benchmark, "assert_result", lambda *args, **kwargs: None)
+    run_benchmark.test_performance_benchmark(
+        ServerEndpoint(model=config["server_params"]["model"], judge_base_url="http://localhost:8001"),
+        {"test_name": config["test_name"], "params": params},
+        pytestconfig=pytestconfig,
+    )
+    (call,) = calls
+    parser = TrackingArgumentParser()
+    OmniBenchmarkServingSubcommand.add_cli_args(parser)
+    args = parser.parse_args(call["args"])
+    assert args.duplex_eval_ids == params["duplex_eval_ids"]
+    assert args.num_prompts == 15
+    assert args.max_concurrency == 1
+    assert args.duplex_eval_split == "PR_correction"
+    assert args.duplex_eval_mix == "question"
+    assert args.disable_shuffle
+    assert args.save_detailed
+    assert call["num_warmups"] == 2
+    assert not args.duplex_eval_evaluate
+    assert "--duplex-eval-judge-base-url" not in call["args"]
+    assert args.duplex_metric_aggregation == "response"
+    assert call["accuracy_baseline"] is None
+
+
+def test_minicpmo_pr_correction_accepts_zero_success_without_floor():
+    from tests.dfx.perf.scripts.run_benchmark import assert_result
+
+    result, _, count, accuracy = _qwen3_joint_result("omni_duplex_eval")
+    params = json.loads((Path(__file__).parent / "test_minicpmo_4_5_omni_duplex_eval.json").read_text())[0][
+        "benchmark_params"
+    ][1]
+    accuracy["pr"]["mean_all_success"] = 0.0
+    assert_result(result, params, count)
+
+
+@pytest.mark.parametrize("device_env", ["CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES"])
 @pytest.mark.parametrize(("devices", "judge_index", "expected"), [("4,7", "1", "7"), ("4,7,3", "2", "3")])
 def test_judge_uses_allocated_device(monkeypatch, device_env, devices, judge_index, expected):
     from tests.dfx.perf.scripts import run_benchmark as runner
@@ -1085,6 +1648,8 @@ def test_judge_uses_allocated_device(monkeypatch, device_env, devices, judge_ind
 
     @contextmanager
     def server(model, args, **kwargs):
+        assert kwargs["wait_for_device_memory"] is False
+        assert kwargs["defer_stderr"] is True
         seen.append(kwargs["env_dict"])
 
         class Endpoint:
@@ -1101,6 +1666,26 @@ def test_judge_uses_allocated_device(monkeypatch, device_env, devices, judge_ind
     assert __import__("os").environ[device_env] == devices
     with pytest.raises(ValueError, match="outside"):
         runner._resolve_judge_visible_devices(str(len(devices.split(","))), device_env)
+
+
+def test_performance_server_defers_stderr_replay(monkeypatch):
+    from tests.dfx.perf.scripts import run_benchmark as runner
+
+    seen = []
+
+    @contextmanager
+    def server(model, args, **kwargs):
+        seen.append(kwargs)
+        yield ServerEndpoint(model=model)
+
+    monkeypatch.setattr(runner, "OmniServer", server)
+    monkeypatch.setattr(runner, "_resolve_offline_model", lambda model, revision=None: model)
+    monkeypatch.setattr(runner, "_judge_server_params_for_test", lambda test_name: None)
+    monkeypatch.setattr(runner, "_omni_server_env", lambda: {})
+    with runner._start_omni_server(("perf-case", "model", None, None, (), False)):
+        pass
+    assert len(seen) == 1
+    assert seen[0]["defer_stderr"] is True
 
 
 def test_omniinteract_result_rejects_incomplete_artifacts():
@@ -1405,7 +1990,9 @@ def test_omniinteract_ephemeral_artifacts_override_output_dir(tmp_path, monkeypa
         return {"completed": 4}
 
     monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
-    monkeypatch.setattr(run_benchmark, "assert_result", lambda *args, check_baseline=False: None)
+    monkeypatch.setattr(
+        run_benchmark, "assert_result", lambda *args, check_baseline=False, require_baseline=False: None
+    )
     monkeypatch.setattr(run_benchmark, "BENCHMARK_CONFIGS", [])
     monkeypatch.setattr(run_benchmark, "get_runtime_resource_label", lambda: "H100")
     server = ServerEndpoint(judge_base_url="http://127.0.0.1:8001")
@@ -1443,7 +2030,9 @@ def test_omniinteract_persisted_artifacts_keep_configured_output_dir(tmp_path, m
         return {"completed": 4}
 
     monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
-    monkeypatch.setattr(run_benchmark, "assert_result", lambda *args, check_baseline=False: None)
+    monkeypatch.setattr(
+        run_benchmark, "assert_result", lambda *args, check_baseline=False, require_baseline=False: None
+    )
     monkeypatch.setattr(run_benchmark, "BENCHMARK_CONFIGS", [])
     monkeypatch.setattr(run_benchmark, "get_runtime_resource_label", lambda: "H100")
     server = ServerEndpoint(judge_base_url="http://127.0.0.1:8001")
@@ -1679,7 +2268,7 @@ def _realtime_video_perf_record():
     }
 
 
-def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baselines(monkeypatch):
+def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baselines(monkeypatch, pytestconfig):
     from pathlib import Path
 
     from tests.dfx.conftest import is_diffusion_perf_config, load_benchmark_configs
@@ -1718,6 +2307,7 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
         runner.test_performance_benchmark(
             SimpleNamespace(host="localhost", port=8000, model="fixture-model"),
             {"test_name": config["test_name"], "params": params},
+            pytestconfig=pytestconfig,
         )
     assert len(calls) == 2  # One candidate recipe per hardware, with no reference loop.
 
@@ -1793,6 +2383,49 @@ def test_recorded_video_json_keeps_raw_metrics_hardware_and_recipe(tmp_path, mon
         assert saved[key] == record[key]
 
 
+@pytest.mark.parametrize("exit_code,write_result", [(0, True), (1, True), (1, False)])
+def test_result_transform_persists_failure_diagnostics(tmp_path, monkeypatch, exit_code, write_result):
+    """A failed CLI must still publish the callback's annotations for review."""
+    import io
+
+    from tests.dfx import conftest as dfx
+
+    class BenchmarkProcess:
+        def __init__(self, command, **kwargs):
+            self.stdout, self.stderr = io.StringIO(""), io.StringIO("")
+            if write_result:
+                path = (
+                    Path(command[command.index("--result-dir") + 1]) / command[command.index("--result-filename") + 1]
+                )
+                path.write_text(json.dumps({"completed": 1, "raw_marker": "retained"}))
+
+        def wait(self):
+            return exit_code
+
+    def annotate(result, returncode):
+        assert result["Hardware"] == "H200"
+        assert returncode == exit_code
+        return {
+            **result,
+            "benchmark_exit_code": returncode,
+            "validation_errors": ["incomplete workload"],
+            "qualification_scope": "smoke",
+        }
+
+    monkeypatch.setenv("BENCHMARK_DIR", str(tmp_path))
+    monkeypatch.setattr(dfx.subprocess, "Popen", BenchmarkProcess)
+    result = dfx.run_benchmark(
+        [], "test_dataset_callback", 1, "seed-tts", 4, resource_label="H200", result_transform=annotate
+    )
+    [saved_path] = tmp_path.glob("result_*.json")
+    saved = json.loads(saved_path.read_text())
+    assert saved == result
+    assert saved["validation_errors"] == ["incomplete workload"]
+    assert saved["benchmark_exit_code"] == exit_code
+    if write_result:
+        assert saved["raw_marker"] == "retained"
+
+
 def _response_performance_result(dataset_name):
     result = {"completed": 16, "duplex_metric_aggregation": "response"}
     if dataset_name == "omni-duplex-eval":
@@ -1823,7 +2456,7 @@ def _qwen3_joint_result(dataset):
     from pathlib import Path
 
     config = json.loads(Path(__file__).with_name(f"test_qwen3_omni_duplex_{dataset}.json").read_text())[0]
-    params = config["benchmark_params"][0]
+    params = _qwen3_c8_params(config)
     count = params["num_prompts"][0]
     result = _response_performance_result(params["dataset_name"])
     result["completed"] = count
@@ -1911,6 +2544,36 @@ def test_qwen3_correction_run_rejects_boolean_coverage_count(field):
         assert_result(result, params, count)
 
 
+@pytest.mark.parametrize(("case_index", "hardware"), [(0, "H100"), (1, "910"), (0, "B200")])
+def test_qwen3_correction_score_floor(case_index, hardware, monkeypatch, pytestconfig):
+    from tests.dfx.perf.scripts import run_benchmark as runner
+
+    configs = json.loads(Path(__file__).with_name("test_qwen3_omni_duplex_omni_duplex_eval.json").read_text())
+    config = configs[case_index]
+    result, _, count, accuracy = _qwen3_joint_result("omni_duplex_eval")
+    expected_label = "A3" if hardware == "910" else hardware
+
+    def benchmark(**kwargs):
+        assert kwargs["resource_label"] == expected_label
+        assert "--runtime-resource-aliases" not in kwargs["args"]
+        result["Hardware"] = kwargs["resource_label"]
+        return result
+
+    monkeypatch.setattr(runner, "get_runtime_resource_label", lambda: hardware)
+    monkeypatch.setattr(runner, "run_benchmark", benchmark)
+    server = ServerEndpoint(judge_base_url="http://localhost:8001")
+    c8 = _qwen3_c8_params(config)
+    case = {"test_name": config["test_name"], "params": c8}
+    accuracy["pr"]["mean_all_success"] = 84 / count
+    runner.test_performance_benchmark(server, case, pytestconfig)
+    accuracy["pr"]["mean_all_success"] = 83 / count
+    if hardware == "B200":
+        runner.test_performance_benchmark(server, case, pytestconfig)
+    else:
+        with pytest.raises(AssertionError, match="PR correction mean_all_success"):
+            runner.test_performance_benchmark(server, case, pytestconfig)
+
+
 @pytest.mark.parametrize("value", [None, float("nan"), float("inf"), True, -0.1, 1.1])
 def test_qwen3_correction_run_requires_valid_accuracy_score(value):
     from tests.dfx.perf.scripts.run_benchmark import assert_result
@@ -1944,28 +2607,42 @@ def test_response_performance_rejects_missing_artifacts(dataset_name, field, val
 
 def test_minicpmo_omniinteract_local_config_uses_c8_and_ephemeral_artifacts():
     config = json.loads((Path(__file__).parent / "test_minicpmo_4_5_omniinteract.json").read_text())[0]
-    assert config["omniinteract_aggregate_min_ia_qtf1"] == 0.2
+    assert "omniinteract_aggregate_min_ia_qtf1" not in config
     assert config["server_params"]["extra_cli_args"][1] == "vllm_omni/deploy/minicpmo_4_5.yaml"
     update = config["server_params"]["update"]
-    assert update["duplex_session.collect_stats"] is True
-    assert update["duplex_session.max_sessions"] == 8
-    subsets = []
-    for params in config["benchmark_params"]:
-        assert all(update["duplex_session.max_sessions"] >= concurrency for concurrency in params["max_concurrency"])
-        assert params["omniinteract_persist_artifacts"] is False
-        assert "omniinteract_output_dir" not in params
-        assert params["percentile-metrics"] == "ttft,audio_ttfp,audio_rtf,e2el,audio_duration"
-        assert "tpot" not in params["percentile-metrics"]
-        assert "itl" not in params["percentile-metrics"]
-        assert params["required_duplex_metrics"] == [
-            "duplex_client_rtf",
-            "duplex_client_ttfp_ms",
-            "duplex_client_ttft_ms",
-            "duplex_busy_rtf",
-            "duplex_stall_ratio",
-        ]
-        subsets.append(params["omniinteract_subsets"])
-    assert subsets == ["1q1a", "1q1a_math", "1qna"]
+    assert update == {
+        "duplex_session.max_sessions": 8,
+        "duplex_session.collect_stats": True,
+    }
+    assert len(config["benchmark_params"]) == 1
+    params = config["benchmark_params"][0]
+    assert params["omniinteract_subsets"] == "1q1a_math"
+    assert params["num_prompts"] == [60]
+    assert params["omniinteract_evaluate"] is True
+    assert "omniinteract_min_ia_qtf1" not in params
+    assert all(update["duplex_session.max_sessions"] >= concurrency for concurrency in params["max_concurrency"])
+    assert params["omniinteract_persist_artifacts"] is False
+    assert "omniinteract_output_dir" not in params
+    assert params["percentile-metrics"] == "ttft,audio_ttfp,audio_rtf,e2el,audio_duration"
+    assert "tpot" not in params["percentile-metrics"]
+    assert "itl" not in params["percentile-metrics"]
+    assert params["required_duplex_metrics"] == [
+        "duplex_client_rtf",
+        "duplex_client_ttfp_ms",
+        "duplex_client_ttft_ms",
+        "duplex_busy_rtf",
+        "duplex_stall_ratio",
+    ]
+
+
+def test_minicpmo_omniinteract_records_ia_qtf1_without_floor():
+    from tests.dfx.perf.scripts.run_benchmark import assert_result
+
+    result, _, count, _ = _qwen3_joint_result("omniinteract")
+    params = json.loads((Path(__file__).parent / "test_minicpmo_4_5_omniinteract.json").read_text())[0][
+        "benchmark_params"
+    ][0]
+    assert_result(result, params, count)
 
 
 @pytest.mark.parametrize("dataset", ["omniinteract", "omni_duplex_eval"])
@@ -2050,6 +2727,32 @@ def test_inline_deploy_modifications_require_a_deploy_path(tmp_path, field):
         _create_unique_server_params([config], tmp_path)
 
 
+def test_qwen3_omni_async_perf_uses_default_deploy_and_preserves_cold_start_timeout():
+    from tests.dfx.conftest import _create_unique_server_params
+    from tests.dfx.perf.scripts.run_benchmark import (
+        DEPLOY_CONFIGS_DIR,
+        _cli_flag_value,
+        _merge_omni_default_server_args,
+    )
+
+    config_path = Path(__file__).with_name("test_qwen3_omni_async_chunk.json")
+    config = json.loads(config_path.read_text(encoding="utf-8"))[0]
+    deploy_dir = Path(__file__).resolve().parents[4] / "vllm_omni" / "deploy"
+    assert DEPLOY_CONFIGS_DIR == deploy_dir
+
+    row = _create_unique_server_params([config], DEPLOY_CONFIGS_DIR)[0]
+    assert row[2] is None
+
+    extra_cli_args = list(row[4])
+    effective_args = extra_cli_args + _merge_omni_default_server_args(
+        extra_cli_args,
+        use_omni=row[5],
+    )
+    assert effective_args.count("--stage-init-timeout") == 1
+    assert _cli_flag_value(effective_args, "--stage-init-timeout") == "900"
+    assert _cli_flag_value(effective_args, "--init-timeout") == "900"
+
+
 @pytest.mark.parametrize("extra", [("--revision", "a" * 40), (f"--revision={'a' * 40}",), ()])
 def test_offline_model_resolution_uses_the_pinned_revision(monkeypatch, extra):
     import huggingface_hub
@@ -2069,3 +2772,198 @@ def test_offline_model_resolution_uses_the_pinned_revision(monkeypatch, extra):
     revision = runner._cli_flag_value(extra, "--revision")
     assert runner._resolve_offline_model("org/model", revision=revision) == "/cache/snapshot"
     assert calls == [("org/model", {"revision": "a" * 40 if extra else None, "local_files_only": True})]
+
+
+def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
+    import yaml
+
+    from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params
+    from tests.dfx.perf.scripts.run_benchmark import DEPLOY_CONFIGS_DIR, _cli_flag_value
+
+    configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
+    cuda_seed_tts = {
+        case["test_name"]: case
+        for case in configs
+        if "cuda" in case["mark"][0]["hardware_marks"]["res"]
+        and any(params["dataset_name"] == "seed-tts" for params in case["benchmark_params"])
+    }
+    assert set(cuda_seed_tts) == {"test_minicpmo_4_5_default", "test_minicpmo_4_5_cuda_async_seed_tts"}
+    default = cuda_seed_tts["test_minicpmo_4_5_default"]
+    default_server = default["server_params"]
+    assert default_server["extra_cli_args"][1] == "vllm_omni/deploy/minicpmo_4_5.yaml"
+    assert "--no-async-chunk" in default_server["extra_cli_args"]
+    assert default_server["update"]["async_chunk"] is False
+    assert default_server["update"]["duplex_session.max_sessions"] == 64
+    (default_c64,) = default["benchmark_params"]
+    assert (default_c64["max_concurrency"], default_c64["num_prompts"]) == ([64], [1088])
+    assert default_c64["seed_tts_wer_eval"] is True
+    assert default_c64["baseline"]["H100"]
+
+    config = cuda_seed_tts["test_minicpmo_4_5_cuda_async_seed_tts"]
+    c1, mid, c64 = config["benchmark_params"]
+    assert (c1["max_concurrency"], c1["num_prompts"], c1["num_warmups"]) == ([1], [32], 2)
+    assert (c64["max_concurrency"], c64["num_prompts"], c64["num_warmups"]) == ([64], [1088], 0)
+    assert (mid["max_concurrency"], mid["num_prompts"]) == ([16, 32], [256, 512])
+    assert "seed_tts_wer_eval" not in c1 and "seed_tts_wer_eval" not in mid
+    assert c64["seed_tts_wer_eval"] is True
+    assert c64["max_seed_tts_mean_wer"] == 0.05
+    assert c64["min_seed_tts_mean_sim"] == 0.80
+    assert all(not point.get("baseline") for point in (c1, c64, mid))
+
+    pairs = create_paired_omni_benchmark_pytest_params([config], DEPLOY_CONFIGS_DIR)
+    assert [pair.values[1][1] for pair in pairs] == [0, 1, 2]
+    assert pairs[0].values[0] == pairs[1].values[0] == pairs[2].values[0]
+    cli_args = pairs[0].values[0][4]
+    assert "--no-async-chunk" not in cli_args
+    deploy_path = _cli_flag_value(cli_args, "--deploy-config")
+    assert deploy_path is not None
+    deploy = yaml.safe_load(Path(deploy_path).read_text(encoding="utf-8"))
+    assert deploy["session_mode"] == "duplex"
+    assert deploy["duplex_session"]["max_sessions"] == 64
+    assert deploy["async_chunk"] is True
+    cuda_stages = {stage["stage_id"]: stage for stage in deploy["platforms"]["cuda"]["stages"]}
+    assert cuda_stages[0]["enable_prefix_caching"] is False
+    assert cuda_stages[0]["kernel_config"] == {}
+    assert cuda_stages[0]["compilation_config"] == {}
+    assert cuda_stages[0]["speculative_config"]["method"] == "ngram"
+    assert cuda_stages[0]["speculative_config"]["num_speculative_tokens"] == 7
+    assert cuda_stages[1]["speculative_config"]["num_speculative_tokens"] == 15
+
+
+def test_minicpmo_cuda_nightly_daily_omni_keeps_async_prefix():
+    configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
+    daily = next(case for case in configs if case["test_name"] == "test_minicpmo_4_5_async_prefix_daily_omni")
+    daily_params = daily["benchmark_params"][0]
+    assert daily["mark"][0]["hardware_marks"]["num_cards"] == 2
+    assert daily_params["max_concurrency"] == [8]
+    assert daily_params["num_prompts"] == [1197]
+    assert daily_params["daily_omni_pack_mode"] == "minicpm-interleave"
+    assert daily_params["temperature"] == 0
+    assert daily_params["output_len"] == 512
+    assert daily_params["min_daily_omni_accuracy"] == 0.77
+    assert "tpot" in daily_params["percentile-metrics"]
+    assert daily["server_params"]["update"]["session_mode"] == "turn"
+    assert daily["server_params"]["update"]["stages"]["0"]["enable_prefix_caching"] is True
+
+
+def test_minicpmo_npu_nightly_seed_tts_matrix():
+    configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
+    by_name = {config["test_name"]: config for config in configs}
+    default = by_name["test_minicpmo_4_5_npu_default"]
+    prefix = by_name["test_minicpmo_4_5_npu_async_prefix"]
+    default_params = default["benchmark_params"][0]
+    prefix_by_name = {item["name"]: item for item in prefix["benchmark_params"]}
+    npu_stage2 = {
+        "platforms.npu.stages.2.num_replicas": 2,
+        "platforms.npu.stages.2.devices": "0,0",
+        "platforms.npu.stages.2.gpu_memory_utilization": 0.11,
+    }
+    topology_1card = "1 card · 3-stage · stage2: 2 replicas"
+    assert default["description"].startswith(topology_1card)
+    assert prefix["description"].startswith(topology_1card)
+    assert "test_minicpmo_4_5_npu_nightly_async_prefix_c32" not in by_name
+    assert "test_minicpmo_4_5_npu_nightly_async_prefix_c64" not in by_name
+    assert default["mark"][0]["hardware_marks"] == {"res": {"npu": "A3"}, "num_cards": 2}
+    assert default["server_params"]["update"]["async_chunk"] is False
+    assert "--no-async-chunk" in default["server_params"]["extra_cli_args"]
+    assert default["server_params"]["update"]["duplex_session.max_sessions"] == 16
+    assert default["server_params"]["update"]["platforms.npu.stages.2.num_replicas"] == 2
+    assert {key: default["server_params"]["update"][key] for key in npu_stage2} == npu_stage2
+    assert default_params["name"] == "default-seed-tts-c16"
+    assert default_params["max_concurrency"] == [16]
+    assert default_params["num_prompts"] == [1088]
+    assert default_params["seed_tts_wer_eval"] is True
+    assert default_params["max_seed_tts_mean_wer"] == 0.05
+    assert default_params["min_seed_tts_mean_sim"] == 0.80
+    assert "tpot" in default_params["percentile-metrics"]
+    assert prefix["server_params"]["extra_cli_args"][1] == "vllm_omni/deploy/minicpmo_4_5_turn.yaml"
+    assert prefix["server_params"]["update"]["stages"]["0"]["enable_prefix_caching"] is True
+    assert prefix["server_params"]["update"]["platforms.npu.stages.0.enable_prefix_caching"] is True
+    assert prefix["server_params"]["update"]["platforms.npu.stages.0.max_num_seqs"] == 16
+    assert {key: prefix["server_params"]["update"][key] for key in npu_stage2} == npu_stage2
+    assert list(prefix_by_name) == [
+        "async-prefix-seed-tts-c1",
+        "async-prefix-seed-tts-c16",
+    ]
+    assert prefix_by_name["async-prefix-seed-tts-c1"]["max_concurrency"] == [1]
+    assert prefix_by_name["async-prefix-seed-tts-c1"]["num_prompts"] == [32]
+    assert "seed_tts_wer_eval" not in prefix_by_name["async-prefix-seed-tts-c1"]
+    assert prefix_by_name["async-prefix-seed-tts-c16"]["max_concurrency"] == [16]
+    assert prefix_by_name["async-prefix-seed-tts-c16"]["num_prompts"] == [1088]
+    assert prefix_by_name["async-prefix-seed-tts-c16"]["seed_tts_wer_eval"] is True
+    assert prefix_by_name["async-prefix-seed-tts-c16"]["max_seed_tts_mean_wer"] == 0.05
+    assert prefix_by_name["async-prefix-seed-tts-c16"]["min_seed_tts_mean_sim"] == 0.80
+
+
+def test_minicpmo_daily_omni_nightly_config_uses_c8_and_minicpm_recipe():
+    configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
+    config = next(item for item in configs if item["test_name"] == "test_minicpmo_4_5_async_prefix_daily_omni")
+    params = config["benchmark_params"][0]
+    assert params["max_concurrency"] == [8]
+    assert params["num_prompts"] == [1197]
+    assert params["daily_omni_pack_mode"] == "minicpm-interleave"
+    assert params["temperature"] == 0
+    assert params["output_len"] == 512
+    assert params["min_daily_omni_accuracy"] == 0.77
+    assert "tpot" in params["percentile-metrics"]
+    assert config["server_params"]["update"]["session_mode"] == "turn"
+    assert config["server_params"]["update"]["stages"]["0"]["enable_prefix_caching"] is True
+
+
+def test_chat_accuracy_gates_daily_omni_and_seed_tts():
+    from tests.dfx.perf.scripts.run_benchmark import assert_result
+
+    daily = {
+        "completed": 1,
+        "daily_omni_accuracy": 0.5,
+        "daily_omni_evaluated_ok": 1,
+    }
+    with pytest.raises(AssertionError, match="daily_omni_accuracy"):
+        assert_result(daily, {"dataset_name": "daily-omni", "min_daily_omni_accuracy": 0.77}, 1)
+    daily["daily_omni_accuracy"] = 0.8
+    assert_result(daily, {"dataset_name": "daily-omni", "min_daily_omni_accuracy": 0.77}, 1)
+
+    seed = {
+        "seed_tts_session_count": 1,
+        "completed": 1,
+        "failed": 0,
+        "seed_tts_request_failed": 0,
+        "seed_tts_content_evaluated": 1,
+        "seed_tts_content_error_mean": 0.2,
+        "seed_tts_sim_evaluated": 1,
+        "seed_tts_sim_mean": 0.9,
+        "timed_out_requests": 0,
+        "cancelled_after_timeout_requests": 0,
+    }
+    with pytest.raises(AssertionError, match="WER"):
+        assert_result(
+            seed,
+            {
+                "dataset_name": "seed-tts",
+                "seed_tts_wer_eval": True,
+                "max_seed_tts_mean_wer": 0.05,
+                "min_seed_tts_mean_sim": 0.80,
+            },
+            1,
+        )
+    seed["seed_tts_content_error_mean"] = 0.02
+    assert_result(
+        seed,
+        {
+            "dataset_name": "seed-tts",
+            "seed_tts_wer_eval": True,
+            "max_seed_tts_mean_wer": 0.05,
+            "min_seed_tts_mean_sim": 0.80,
+        },
+        1,
+    )
+
+
+def test_tpot_in_percentile_metrics_requires_samples():
+    from tests.dfx.perf.scripts.run_benchmark import assert_result
+
+    result = {"completed": 1, "num_tpot_samples": 0, "mean_tpot_ms": 1.0}
+    with pytest.raises(AssertionError, match="No measured tpot samples"):
+        assert_result(result, {"percentile-metrics": "ttft,tpot,e2el"}, 1)
+    result["num_tpot_samples"] = 1
+    assert_result(result, {"percentile-metrics": "ttft,tpot,e2el"}, 1)
