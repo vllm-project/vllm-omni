@@ -99,6 +99,11 @@ code; its real-clock performance and quality require fresh measurement.
 
 ## Remaining acceptance
 
+The automated reliability gate checks necessary conditions such as accepted
+summaries and later memory use. It does not yet enforce a sustained compression
+rate or bound the backlog trend in every session. A `reliability=true` field
+alone is therefore insufficient to establish continuous progress or acceptance.
+
 Freeze a reliable configuration using only eight-concurrent real-clock
 calibration. Then run two paired repetitions per policy: eight held-out videos
 at concurrency one and 64 at concurrency eight. Evaluate the complete common

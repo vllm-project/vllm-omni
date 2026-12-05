@@ -53,7 +53,14 @@ def aggregate(directory: Path, parts: list[Path], videos: list[str]) -> Path:
                 "passed": all(cohort["passed"] for cohort in cohorts),
             },
         )
-        write_json(staging / "launch.json", {"kind": "aggregate", "parts": [str(part) for part in parts]})
+        write_json(
+            staging / "launch.json",
+            {
+                "kind": "aggregate",
+                "parts": [str(part) for part in parts],
+                "model": json.loads((parts[0] / "launch.json").read_text())["model"],
+            },
+        )
         if directory.exists():
             raise ValueError("Refusing to replace an existing aggregate")
         staging.rename(directory)

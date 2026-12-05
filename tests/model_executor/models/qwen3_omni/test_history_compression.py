@@ -6,8 +6,10 @@ import json
 from dataclasses import FrozenInstanceError, replace
 
 import pytest
+from vllm.config import ModelConfig
 
 from tests.model_executor.models.qwen3_omni.test_history_policy import (
+    Processor,
     audio_message,
     completion,
     runtime,
@@ -16,6 +18,7 @@ from tests.model_executor.models.qwen3_omni.test_history_policy import (
     text_history,
 )
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
+from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
     AudioEntry,
     CompressionAudioRef,
@@ -27,6 +30,7 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
     QwenHistoryPolicy,
     load_history_policy,
 )
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime import QwenHistoryRuntime
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -70,6 +74,27 @@ def test_visual_defaults_are_independent_of_dialogue_summary_size():
     assert limits.visual_chunk_images == 100
     assert limits.visual_summary_tokens == 4096
     assert limits.visual_summary_repetition_penalty == 1.05
+
+
+@pytest.mark.parametrize("model_limit,configured_limit", [(4096, None), (8192, 4096), (4096, 8192)])
+def test_visual_summary_capacity_rejects_unusable_effective_context(mocker, model_limit, configured_limit):
+    owner = QwenHistoryRuntime("incremental", {"max_context_tokens": configured_limit})
+    model = mocker.Mock(spec=ModelConfig, max_model_len=model_limit, multimodal_config=None)
+    with pytest.raises(DuplexRuntimeConfigError, match="visual_summary_tokens"):
+        owner.bind(Processor(), model)
+
+
+@pytest.mark.parametrize("policy", ["full_history", "bounded_recent", "recent"])
+def test_visual_summary_capacity_does_not_restrict_noncompressing_policies(mocker, policy):
+    owner = QwenHistoryRuntime(policy, {})
+    owner.bind(Processor(), mocker.Mock(spec=ModelConfig, max_model_len=4096, multimodal_config=None))
+    assert owner.max_model_len == 4096
+
+
+def test_visual_summary_capacity_allows_an_explicit_smaller_output_limit(mocker):
+    owner = QwenHistoryRuntime("incremental", {"visual_summary_tokens": 512})
+    owner.bind(Processor(), mocker.Mock(spec=ModelConfig, max_model_len=4096, multimodal_config=None))
+    assert owner.max_model_len == 4096
 
 
 @pytest.mark.parametrize("penalty", [0, -1, True, "1.05", None, float("nan"), float("inf"), float("-inf")])

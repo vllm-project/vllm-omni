@@ -510,6 +510,11 @@ length-truncated result. Visual prompts do not specify a token-length target.
 `visual_summary_tokens` independently bounds generation, raw and parsed output,
 and storage for both frame summaries and visual-note consolidation. Changing
 `summary_tokens` or `summary_target_tokens` does not change those visual limits.
+For a policy that compresses visual history, `visual_summary_tokens` must be
+below the effective context limit (the smaller of model capacity and
+`max_context_tokens`). Initialization rejects an unusable reservation. Smaller
+contexts therefore need an explicit smaller visual limit; noncompressing
+policies do not reserve visual summary output.
 Both visual paths apply `visual_summary_repetition_penalty` (default 1.05) to
 reduce repeated-token generation. The value must be finite and positive;
 1.0 disables the penalty for comparison. It does not change dialogue/audio

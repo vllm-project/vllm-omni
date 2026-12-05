@@ -3,6 +3,7 @@
 """Data integrity, legal video prefixes, and conservative answer accounting."""
 
 import argparse
+import contextlib
 import hashlib
 import http.server
 import io
@@ -145,6 +146,59 @@ def test_completed_legacy_audit_can_resume_but_modified_material_cannot(tmp_path
     fixture.write_text("different source")
     with pytest.raises(ValueError, match="source material"):
         legacy_regression(args)
+
+
+@pytest.mark.parametrize("target", [128, 768])
+@pytest.mark.parametrize("visual", [False, True])
+def test_legacy_run_keeps_captured_settings_separate_from_current_limits(tmp_path, monkeypatch, target, visual):
+    from benchmarks.qwen3_omni.history_policy import experiment, legacy
+
+    case = {
+        "id": "captured",
+        "video_id": "v",
+        "images": [],
+        "system": "original prompt",
+        "user": "Visual source messages 1–8:\nA person puts a red cup on a shelf."
+        if visual
+        else "Remember that my preferred color is red.",
+        "prompt_sha256": "captured-hash",
+    }
+    fixture = tmp_path / "fixture.json"
+    fixture.write_text(json.dumps({"cases": [case]}))
+
+    @contextlib.contextmanager
+    def server(args, directory, options, mode):
+        directory.mkdir()
+        yield
+
+    requests = []
+
+    def response(request, timeout):
+        requests.append(json.loads(request.data))
+        return io.BytesIO(
+            json.dumps(
+                {
+                    "choices": [
+                        {"finish_reason": "stop", "message": {"content": "A person puts a red cup on a shelf."}}
+                    ],
+                    "usage": {"completion_tokens": 16},
+                }
+            ).encode()
+        )
+
+    monkeypatch.setattr(experiment, "Server", server)
+    monkeypatch.setattr(legacy.urllib.request, "urlopen", response)
+    args = argparse.Namespace(output=tmp_path, legacy_fixture=fixture, summary_target_tokens=target, port=1234)
+    result = legacy.run(args)
+    assert result["hard_limits"] == [2048, 4096]
+    assert result["captured"]["passed"] == 1
+    assert all(row["passed"] for row in result["by_hard_limit"].values())
+    assert len(requests) == 7
+    assert requests[0]["messages"][0]["content"] == case["system"]
+    assert requests[0]["repetition_penalty"] == 1.0
+    assert requests[0]["max_tokens"] == 512
+    assert all(request["repetition_penalty"] == (1.05 if visual else 1.0) for request in requests[1:])
+    assert [request["max_tokens"] for request in requests[1:]] == ([4096] * 6 if visual else [2048] * 3 + [4096] * 3)
 
 
 def test_captured_summary_replay_preserves_text_and_checks_image_material(tmp_path):
@@ -988,6 +1042,73 @@ def test_cached_fast_replay_cannot_be_reused_for_realclock(tmp_path):
         run_once(argparse.Namespace(output=tmp_path, gpus=2), "old", {}, "full_history", manifest, 1)
 
 
+@pytest.mark.parametrize("change", [None, "model", "concurrency", "max_questions", "prefixes"])
+def test_cached_run_checks_model_and_complete_workload_identity(tmp_path, change):
+    from benchmarks.qwen3_omni.history_policy.data import digest
+    from benchmarks.qwen3_omni.history_policy.experiment import run_once
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("{}")
+    prefix = tmp_path / "prefixes.json"
+    prefix.write_text("{}")
+    directory = tmp_path / "runs/cached"
+    directory.mkdir(parents=True)
+    (directory / "cohort.json").write_text("{}")
+    (directory / "source.json").write_text(json.dumps(source_manifest()))
+    (directory / "deploy.yaml").write_text(yaml.safe_dump(profile({}, "full_history", 2)))
+    (directory / "launch.json").write_text(json.dumps({"model": "weights-a"}))
+    (directory / "client-settings.json").write_text(
+        json.dumps(
+            {
+                "clock": "realtime",
+                "modality": "text",
+                "videos": "",
+                "manifest_sha256": digest(manifest),
+                "concurrency": 8,
+                "max_questions": 0,
+                "prefixes_sha256": digest(prefix) if change == "prefixes" else None,
+            }
+        )
+    )
+    args = argparse.Namespace(output=tmp_path, gpus=2, model="weights-b" if change == "model" else "weights-a")
+    options = {"max_questions": 1} if change == "max_questions" else {}
+    if change is None:
+        assert run_once(args, "cached", {}, "full_history", manifest, 8) == directory
+    else:
+        with pytest.raises(ValueError):
+            run_once(args, "cached", {}, "full_history", manifest, 1 if change == "concurrency" else 8, **options)
+
+
+def test_changed_controller_model_does_not_overwrite_measured_environment(tmp_path, monkeypatch):
+    from benchmarks.qwen3_omni.history_policy import experiment
+
+    data = tmp_path / "data"
+    data.mkdir()
+    environment = tmp_path / "environment.json"
+    original = {"model": "weights-a", "gpus": 2}
+    environment.write_text(json.dumps(original))
+    monkeypatch.setattr(experiment, "run_once", lambda *args, **kwargs: pytest.fail("Unexpected model startup"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "experiment",
+            "--data-root",
+            str(data),
+            "--output",
+            str(tmp_path),
+            "--model",
+            "weights-b",
+            "--phase",
+            "smoke",
+            "--execute",
+        ],
+    )
+    with pytest.raises(ValueError, match="model"):
+        experiment.main()
+    assert json.loads(environment.read_text()) == original
+
+
 def test_engine_expanded_input_tokens_are_joined_to_own_question_interval(tmp_path):
     (tmp_path / "results.jsonl").write_text(
         json.dumps(
@@ -1019,6 +1140,7 @@ def test_long_realclock_cohort_is_split_without_losing_raw_sessions(tmp_path, mo
         for file in ("source.json", "client-settings.json"):
             (directory / file).write_text("{}")
         (directory / "deploy.yaml").write_text("{}")
+        (directory / "launch.json").write_text(json.dumps({"model": "weights"}))
         (directory / "results.jsonl").write_text("".join(json.dumps({"video_id": v}) + "\n" for v in videos))
         (directory / "cohort.json").write_text(
             json.dumps(

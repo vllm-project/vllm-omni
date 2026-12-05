@@ -58,10 +58,10 @@ def run(args) -> dict:
         raise ValueError("Preserve the previous legacy attempt; choose a new output directory")
     results = []
     policy = IncrementalHistoryPolicy()
-    limits = summary_limits(args)
+    hard_limits = summary_limits(args)
     with Server(args, directory, {}, "full_history"):
         with (directory / "results.jsonl").open("x", buffering=1) as journal:
-            for variant, hard_limit, repeats in [("captured", 512, 1), *(("current", n, 3) for n in limits)]:
+            for variant, hard_limit, repeats in [("captured", 512, 1), *(("current", n, 3) for n in hard_limits)]:
                 for repeat in range(repeats):
                     for case in manifest["cases"]:
                         batch = (
@@ -74,8 +74,9 @@ def run(args) -> dict:
                         )
                         limits = HistoryLimits(
                             summary_tokens=hard_limit,
-                            summary_target_tokens=getattr(args, "summary_target_tokens", 768),
-                            visual_summary_tokens=hard_limit,
+                            summary_target_tokens=getattr(args, "summary_target_tokens", 768)
+                            if variant == "current"
+                            else None,
                         )
                         visual = any(
                             isinstance(part, CompressionImageRef)
@@ -93,12 +94,13 @@ def run(args) -> dict:
                             ).instructions
                         )
                         messages = request_messages(case, fixture.parent, instructions)
+                        output_limit = limits.visual_summary_tokens if variant == "current" and visual else hard_limit
                         body = {
                             "model": "qwen-history",
                             "messages": messages,
                             "modalities": ["text"],
                             "temperature": 0,
-                            "max_tokens": hard_limit,
+                            "max_tokens": output_limit,
                             "repetition_penalty": limits.visual_summary_repetition_penalty
                             if variant == "current" and visual
                             else 1.0,
@@ -124,12 +126,13 @@ def run(args) -> dict:
                             "video_id": case["video_id"],
                             "variant": variant,
                             "hard_limit": hard_limit,
+                            "output_limit": output_limit,
                             "repetition_penalty": body["repetition_penalty"],
                             "repeat": repeat,
                             "elapsed_s": time.monotonic() - started,
                             "finish_reason": choice.get("finish_reason"),
                             "tokens": tokens,
-                            "passed": bool(valid and tokens is not None and 0 < tokens <= hard_limit),
+                            "passed": bool(valid and tokens is not None and 0 < tokens <= output_limit),
                             "text": text,
                             "response": output,
                             "instructions": instructions,
@@ -151,7 +154,7 @@ def run(args) -> dict:
         "fixture_sha256": digest(fixture),
         "cases": len(manifest["cases"]),
         "summary_target_tokens": getattr(args, "summary_target_tokens", 768),
-        "hard_limits": list(limits),
+        "hard_limits": list(hard_limits),
         "captured": {
             "passed": sum(r["passed"] for r in results if r["variant"] == "captured"),
             "attempts": len(manifest["cases"]),
@@ -166,7 +169,7 @@ def run(args) -> dict:
                     if r["variant"] == "current" and r["hard_limit"] == n
                 ),
             }
-            for n in limits
+            for n in hard_limits
         },
     }
     write_json(args.output / "legacy-summary-audit.json", summary)

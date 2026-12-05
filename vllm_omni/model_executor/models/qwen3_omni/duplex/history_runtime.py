@@ -139,6 +139,14 @@ class QwenHistoryRuntime:
             self.max_model_len = min(self.max_model_len, self.limits.max_context_tokens)
         if self.uses_history_context and self.max_model_len <= self.limits.summary_tokens:
             raise DuplexRuntimeConfigError("Qwen history policy requires a context limit larger than the summary")
+        if (
+            self.uses_history_context
+            and self.policy.compress_visual_history
+            and self.max_model_len <= self.limits.visual_summary_tokens
+        ):
+            raise DuplexRuntimeConfigError(
+                "Qwen visual history requires visual_summary_tokens below the effective model context limit"
+            )
 
     @property
     def uses_history_context(self) -> bool:

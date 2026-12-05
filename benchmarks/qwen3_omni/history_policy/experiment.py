@@ -232,7 +232,7 @@ class Server:
         ]
         write_json(
             self.directory / "launch.json",
-            {"command": command, "cuda_visible_devices": environment["CUDA_VISIBLE_DEVICES"]},
+            {"command": command, "model": self.args.model, "cuda_visible_devices": environment["CUDA_VISIBLE_DEVICES"]},
         )
         self.log = (self.directory / "server.log").open("w")
         self.process = subprocess.Popen(
@@ -399,16 +399,20 @@ def run_once(
         settings = json.loads((directory / "client-settings.json").read_text())
         if settings.get("clock") != kwargs["clock"] or settings.get("modality") != kwargs.get("modality", "text"):
             raise ValueError("Delivery clock or question modality changed since this attempt")
+        if settings.get("concurrency") != concurrency or settings.get("max_questions") != max_questions:
+            raise ValueError("Concurrency or question limit changed since this attempt")
         if settings.get("videos", "") != ",".join(kwargs.get("videos") or []):
             raise ValueError("Selected videos changed since this attempt")
         if settings["manifest_sha256"] != digest(manifest):
             raise ValueError("Input cohort changed since this attempt")
-        if kwargs.get("prefixes") and settings.get("prefixes_sha256") != digest(kwargs["prefixes"]):
+        if settings.get("prefixes_sha256") != (digest(prefixes) if prefixes else None):
             raise ValueError("Comparable prefix changed since this attempt")
         if kwargs.get("modality") == "speech" and settings.get("speech_manifest_sha256") != digest(
             args.data_root / "speech" / "manifest.json"
         ):
             raise ValueError("Frozen spoken input changed since this attempt")
+        if json.loads((directory / "launch.json").read_text())["model"] != args.model:
+            raise ValueError("Model weights changed since this attempt; use a new output root")
         return directory
     if directory.exists():
         raise ValueError(f"Partial attempt is preserved at {directory}; do not overwrite or replace a failed run")
@@ -1033,21 +1037,25 @@ def main():
             manifest = json.loads(path.read_text())
             if manifest.get("version") != MANIFEST_VERSION or "source_identity" not in manifest:
                 raise ValueError("Data predate the content/source audit; use a new frozen data directory")
-    write_json(
-        args.output / ("controller-environment.json" if args.schedule_runs else "environment.json"),
-        {
-            "python": sys.version,
-            "model": args.model,
-            "gpus": args.gpus,
-            "hardware_alias": "Host-reported L20X is H200, as confirmed by the host owner",
-            "packages": {
-                name: importlib.metadata.version(name)
-                for name in ("vllm", "vllm-omni", "torch", "transformers", "nvidia-cutlass-dsl")
-            },
-            "gpu_mapping": os.environ.get("CUDA_VISIBLE_DEVICES"),
-            "platform": os.uname()._asdict() if hasattr(os.uname(), "_asdict") else list(os.uname()),
+    environment_path = args.output / ("controller-environment.json" if args.schedule_runs else "environment.json")
+    environment = {
+        "python": sys.version,
+        "model": args.model,
+        "gpus": args.gpus,
+        "hardware_alias": "Host-reported L20X is H200, as confirmed by the host owner",
+        "packages": {
+            name: importlib.metadata.version(name)
+            for name in ("vllm", "vllm-omni", "torch", "transformers", "nvidia-cutlass-dsl")
         },
-    )
+        "gpu_mapping": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "platform": os.uname()._asdict() if hasattr(os.uname(), "_asdict") else list(os.uname()),
+    }
+    if environment_path.exists():
+        previous_environment = json.loads(environment_path.read_text())
+        for field in ("model", "gpus", "packages"):
+            if previous_environment.get(field) != environment[field]:
+                raise ValueError(f"Experiment {field} changed; use a new output root")
+    write_json(environment_path, environment)
     if args.phase == "legacy":
         if args.legacy_fixture is None:
             raise ValueError("Legacy regression requires captured failed source material")

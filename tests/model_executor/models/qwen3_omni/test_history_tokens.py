@@ -121,6 +121,7 @@ async def test_deployment_overlay_loads_token_targets_into_compression(tmp_path)
         "duplex_session:\n  model_custom_options:\n    history_policy: incremental\n"
         "    history_limits:\n      recent_messages: 1\n      chunk_messages: 1\n"
         "      recent_tokens: 1000\n      chunk_tokens: 230\n      summary_tokens: 64\n"
+        "      visual_summary_tokens: 512\n"
     )
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
     plugin.configure_server(load_deploy_config(config_path).duplex_session)
