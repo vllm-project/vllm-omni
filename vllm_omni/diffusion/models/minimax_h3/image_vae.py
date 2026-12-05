@@ -198,6 +198,12 @@ def _fp32_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
 
 def _decoder_linear(linear: nn.Linear, x: torch.Tensor, per_tile: bool) -> torch.Tensor:
     if per_tile:
+        if x.device.type == "npu" and x.size(0) > 1:
+            from .npu.vae import grouped_decoder_linear
+
+            result = grouped_decoder_linear(linear, x)
+            if result is not None:
+                return result
         return torch.cat([linear(tile) for tile in x.split(1)], dim=0)
     return linear(x)
 
