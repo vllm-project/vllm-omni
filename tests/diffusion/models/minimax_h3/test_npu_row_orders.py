@@ -115,3 +115,62 @@ def test_request_replication_obeys_group_budget_and_reads_new_weights(mocker, re
                 assert list(request.weights) == [first]
                 assert torch.all(request.weights[first][0] == value)
     assert copy.call_count == (0 if remote_allocation_failed else 4)
+
+
+@pytest.mark.parametrize("length,offset", [(63, 0), (64, 0), (64, 1)])
+def test_snapshot_checks_both_halves_nan_payload_and_unaligned_storage(length, offset):
+    from vllm_omni.diffusion.models.minimax_h3.npu.row_parallel import _same_weight_bits
+
+    source = torch.zeros(length + offset, dtype=torch.bfloat16)[offset:]
+    words = source.view(torch.int16)
+    words[0], words[1] = 0x7FC1, -32768
+    snapshot = source.clone()
+    assert _same_weight_bits(source, snapshot)
+    for index in (0, 1, length - 1):
+        words[index].bitwise_xor_(1)
+        assert not _same_weight_bits(source, snapshot)
+        words[index].bitwise_xor_(1)
+    assert not _same_weight_bits(source, snapshot[:-1])
+
+
+def test_replica_requests_pin_validated_weights_and_observe_peer_mutations(mocker):
+    from vllm_omni.diffusion.layers.activation import SiluAndMul
+    from vllm_omni.diffusion.models.minimax_h3.npu.row_parallel import RequestFFNReplicas
+
+    mlp = torch.nn.Module()
+    mlp.fc1 = torch.nn.Linear(4, 8, bias=False, dtype=torch.bfloat16)
+    mlp.fc2 = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+    mlp.act_fn = SiluAndMul()
+    model = SimpleNamespace(blocks=[SimpleNamespace(mlp=mlp)])
+    group = SimpleNamespace(world_size=4, rank_in_group=2, device_group=object(), cpu_group=object())
+    layout = RowParallelResidual(group, rows=64, width=64)
+    mocker.patch.object(torch, "npu", SimpleNamespace(mem_get_info=lambda _: (4096, 8192)), create=True)
+    mocker.patch.dict(sys.modules, {"torch_npu": SimpleNamespace(npu_grouped_matmul=lambda *args: None)})
+    remote_change = False
+
+    def agree(value, **kwargs):
+        if remote_change and value.ndim == 1:
+            value.zero_()
+
+    def gather(target, source, **kwargs):
+        target.view(-1, *source.shape).copy_(source.expand(4, *source.shape))
+
+    mocker.patch("torch.distributed.all_reduce", side_effect=agree)
+    gather_mock = mocker.patch("torch.distributed.all_gather_into_tensor", side_effect=gather)
+
+    def request():
+        req = RequestFFNReplicas()
+        req.prepare(model, layout, mlp.fc1.weight)
+        return req.weights[mlp]
+
+    with torch.inference_mode():
+        original = request()
+        assert request()[0] is original[0]
+        assert gather_mock.call_count == 2
+        old = original[0].clone()
+        mlp.fc1.weight.data.view(torch.int16)[-1, -1].bitwise_xor_(1)
+        changed = request()
+        assert torch.equal(original[0].view(torch.int16), old.view(torch.int16))
+        assert changed[0] is not original[0] and gather_mock.call_count == 4
+        remote_change = True
+        assert request()[0] is not changed[0] and gather_mock.call_count == 6
