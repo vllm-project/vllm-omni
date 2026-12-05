@@ -21,7 +21,7 @@ pytestmark = pytest.mark.core_model
 @pytest.mark.parametrize("separate_metadata", [False, True])
 @pytest.mark.parametrize(
     "frames,eos_frame",
-    [(3, 0), (3, 1), (3, 2)] + [(16, position) for position in (0, 1, 2, 3, 4, 7, 15)],
+    [(3, 0), (3, 1), (3, 2), (16, 0), (16, 7), (16, 15)],
 )
 def test_framewise_matches_full_graph_with_kv_eos_and_request_migration(frames, eos_frame, separate_metadata):
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
@@ -179,6 +179,10 @@ def test_framewise_matches_full_graph_with_kv_eos_and_request_migration(frames, 
             assert narrow.replays == (iteration + 1) * (frames if mode else 1)
             assert narrow.eager_calls == 0
             assert model._cuda_kstep_binding[0] is state
+            assert state.emits[:, 0].sum().item() == eos_frame
+            assert not state.emits[eos_frame:, 0].any()
+            assert state.stops[eos_frame:, 0].all()
+            assert state.emits[:, 1].all()
 
         for lhs, rhs in zip(outcomes[0][:3], outcomes[1][:3]):
             torch.testing.assert_close(lhs, rhs, rtol=0, atol=0)

@@ -236,8 +236,6 @@ class CUDANarrowStep:
         key = ("fused", state_key)
         captured = self.graphs.get(key)
         if captured is None and key in self.capture_failures:
-            # Failed captures are not retried (retrying re-runs the failing
-            # work every step); the eager fallback is permanent, so log it.
             self.capture_failure_eager += 1
             if self.capture_failure_eager == 1 or self.capture_failure_eager % 200 == 0:
                 logger.info(
@@ -310,8 +308,6 @@ class CUDANarrowStep:
         self.graphs.move_to_end(key)
         if len(self.graphs) > 4:
             _, dropped = self.graphs.popitem(last=False)
-            # Silent eviction turns into an invisible re-capture mid-run, which
-            # looks like a slow step rather than a hit-rate collapse.
             logger.info(
                 "[kstep-cuda-graph] evicted graph graph_replays=%d total_replays=%d cached=%d",
                 dropped.replays,
@@ -510,10 +506,6 @@ def run_cuda_fused_step(
     if workspace is None:
         _decline("fused:kstep-workspace")
         return None
-    # The sampling state is bound on the object that actually owns the method
-    # (the Talker); the wrapper only delegates the callable. Reading it off the
-    # wrapper would silently yield an empty generator tuple, so the RNG op
-    # inside the capture would fail as unregistered.
     owner = _sampling_owner(prepare, model)
     initial = narrow._fused_initial_embeds
     if initial is None:
