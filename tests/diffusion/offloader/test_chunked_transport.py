@@ -148,3 +148,39 @@ def test_chunked_hook_validates_transformed_metadata(monkeypatch, kind, change):
             hook.initialize_hook(nn.Module())
         # Rejected transforms must fail before the original weights are cleared.
         torch.testing.assert_close(block.weight, values)
+
+
+def test_chunked_weight_transform_accepts_prevalidated_runtime_shape(monkeypatch):
+    """Shape-changing mmap transforms (e.g. MAGI-2 EP slice) are accepted when prevalidated."""
+    patch_offload_runtime(monkeypatch, dist_backend.current_omni_platform)
+    values = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    block = nn.Module()
+    block.register_parameter("weight", nn.Parameter(values.clone()))
+    hook = dist_backend.DistributedLayerwiseOffloadHook(
+        next_block=block,
+        device=torch.device("cpu"),
+        dp_group=object(),
+        dp_size=2,
+        rank=0,
+        pin_memory=False,
+        tensor_transforms={id(block.weight): lambda tensor: tensor[:2].contiguous()},
+        tensor_expected_metadata={id(block.weight): (torch.float32, (2, 4))},
+    )
+    hook.initialize_hook(nn.Module())
+    assert hook.metadata[torch.float32][0]["shape"] == torch.Size((2, 4))
+
+    # Mismatched output shape against the prevalidated runtime shape still fails closed.
+    bad_block = nn.Module()
+    bad_block.register_parameter("weight", nn.Parameter(values.clone()))
+    bad_hook = dist_backend.DistributedLayerwiseOffloadHook(
+        next_block=bad_block,
+        device=torch.device("cpu"),
+        dp_group=object(),
+        dp_size=2,
+        rank=0,
+        pin_memory=False,
+        tensor_transforms={id(bad_block.weight): lambda tensor: tensor[:3].contiguous()},
+        tensor_expected_metadata={id(bad_block.weight): (torch.float32, (2, 4))},
+    )
+    with pytest.raises(ValueError, match="chunked weight transform changed tensor metadata for 'weight'"):
+        bad_hook.initialize_hook(nn.Module())
