@@ -104,6 +104,29 @@ confirmed median.
 
 ## Qwen3-Omni dataset accuracy and performance
 
+Backend comparison workloads can be materialized on CPU from one selected
+CUDA case and uniquely selected benchmark plus an explicit backend adapter. Shared input
+and quality fields follow the source; deployment and incompatible request
+fields remain reviewed backend differences. Generated evidence identifies
+the source, adapter, deployment (including parent YAMLs) and effective configuration. Performance
+baselines belonging to the source backend are not inherited. This explicit
+preparation does not expand ordinary test discovery or weekly job selection.
+
+CUDA generated candidates require explicit selection in a manual comparison
+refresh. The uploader resolves and validates the shared source before building
+an image and derives accelerator resources from that resolved case. The model
+job freezes the same commit's inputs, checks the planned configuration, and
+passes the frozen `resolved.json` to DFX. Its artifacts include nested source
+and deployment snapshots alongside the measured results. Candidate execution
+does not qualify a scene for weekly scheduling or cross-backend comparison.
+
+The opt-in Ascend comparison smoke
+uses the same Seed-TTS manifest parser without loading the vLLM runtime. It
+records its single-request overrides and executed Ascend deployment separately
+from the shared CUDA workload. A smoke WAV establishes response validity;
+formal quality, streaming metrics and cross-backend matching require their own
+acceptance evidence. Its dedicated pipeline never uploads ordinary NPU tests.
+
 Qwen3-Omni's dataset scenarios use the shared DFX JSON runner. An explicit
 accuracy flag selects scoring independently of concurrency. Accuracy scenarios
 share their measured inference requests with performance collection and use the

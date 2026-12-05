@@ -1,0 +1,238 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Build the Ascend A3 smoke image from a build-scoped SGLang-Omni snapshot."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from importlib import metadata
+from pathlib import Path
+
+REPO = "https://github.com/sgl-project/sglang-omni.git"
+IMAGE = "swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/sglang-omni-comparison-npu"
+RESULTS = Path("tests/dfx/perf/results")
+INSTALLATION = Path("/opt/comparison-npu-installation.json")
+RECIPES = ("pyproject_npu.toml", "docker/npu.Dockerfile", "scripts/npu/config.py", "scripts/npu/install_npu.sh")
+SOURCE_FILES = (
+    "sglang_omni/__init__.py",
+    "sglang_omni/models/minicpm_o/native_config.py",
+    "sglang_omni/models/minicpm_o/bootstrap.py",
+    "sglang_omni/models/minicpm_o/talker_model_runner.py",
+    "sglang_omni/models/minicpm_o/talker_session.py",
+)
+
+
+def output(*args: str) -> str:
+    return subprocess.check_output(args, text=True).strip()
+
+
+def run(*args: str) -> None:
+    subprocess.run(args, check=True)
+
+
+def get_record(key: str) -> dict | None:
+    status = subprocess.run(["buildkite-agent", "meta-data", "exists", key], check=False)
+    if status.returncode == 100:
+        return None
+    status.check_returncode()
+    return json.loads(output("buildkite-agent", "meta-data", "get", key))
+
+
+def set_record(key: str, value: dict) -> None:
+    run("buildkite-agent", "meta-data", "set", key, json.dumps(value, sort_keys=True))
+
+
+def upload(name: str, data: dict) -> None:
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    path = RESULTS / name
+    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    run("buildkite-agent", "artifact", "upload", str(path))
+
+
+def check_hex(value: str, length: int) -> str:
+    if len(value) != length or any(c not in "0123456789abcdef" for c in value):
+        raise ValueError(f"Expected a lowercase {length}-character hex identifier")
+    return value
+
+
+def checksum(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def source_lock(checkout: Path, resolution: dict) -> dict:
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib
+
+    dockerfile = (checkout / "docker/npu.Dockerfile").read_text().splitlines()
+    stages = [line.strip() for line in dockerfile if line.lstrip().upper().startswith("FROM ")]
+    if stages != ["FROM ${SGLANG_IMAGE}"] or "ARG SGLANG_IMAGE" not in dockerfile:
+        raise ValueError("The upstream NPU recipe must build from the selected SGLANG_IMAGE")
+    project = tomllib.loads((checkout / "pyproject_npu.toml").read_text())
+    stack = project["tool"]["sglang-omni"]["npu"]
+    version = stack["sglang-version"]
+    base = stack["base-image-a3"]
+    image, separator, digest = base.partition("@sha256:")
+    tag = image.rsplit(":", 1)[-1]
+    prefix = f"v{version}-cann"
+    if not separator or not tag.startswith(prefix) or not tag.endswith("-a3"):
+        raise ValueError("Expected the declared SGLang release and a digest-pinned A3 base image")
+    check_hex(digest, 64)
+    cann_version = tag.removeprefix(prefix).removesuffix("-a3")
+    if len(cann_version.split(".")) != 3 or not all(part.isdigit() for part in cann_version.split(".")):
+        raise ValueError("Expected a CANN release in the A3 base image tag")
+    return {
+        **resolution,
+        "sglang_version": version,
+        "cann_version": cann_version,
+        "sglang_base_image": base,
+        "upstream_recipe_sha256": {name: checksum(checkout / name) for name in RECIPES},
+        "source_files_sha256": {name: checksum(checkout / name) for name in SOURCE_FILES},
+        "image_tag": f"{IMAGE}:a3-{resolution['build_id']}-{resolution['runner_commit'][:12]}-"
+        f"{resolution['sglang_omni_revision'][:12]}",
+    }
+
+
+def installation(source: dict, checkout: Path) -> dict:
+    from packaging.version import Version
+
+    packages = {d.metadata["Name"].lower().replace("_", "-"): d.version for d in metadata.distributions()}
+    required = {"sglang", "sglang-omni", "torch", "torch-npu", "triton-ascend", "sgl-kernel-npu"}
+    if missing := required - packages.keys():
+        raise ValueError(f"Incomplete installed NPU stack: {sorted(missing)}")
+    if Version(packages["sglang"]).release[:3] != Version(source["sglang_version"]).release:
+        raise ValueError("Installed SGLang differs from the declared NPU release")
+    if Version(packages["torch"]).release[:2] != Version(packages["torch-npu"]).release[:2]:
+        raise ValueError("Installed torch and torch-npu major/minor releases differ")
+    omni = metadata.distribution("sglang-omni")
+    verified = {}
+    for path in omni.files or ():
+        if path.parts[0] == "sglang_omni" and path.suffix == ".py":
+            digest = hashlib.sha256(path.read_binary()).hexdigest()
+            if digest != checksum(checkout / path):
+                raise ValueError(f"Installed SGLang-Omni module differs from upstream: {path}")
+            verified[str(path)] = digest
+    actual = {name: verified.get(name) for name in source["source_files_sha256"]}
+    if actual != source["source_files_sha256"]:
+        raise ValueError("Installed SGLang-Omni files differ from the frozen Git source")
+    return {
+        **source,
+        "installed_packages": packages,
+        "installed_source_files": actual,
+        "verified_python_module_count": len(verified),
+        "verified_python_modules_sha256": hashlib.sha256(json.dumps(verified, sort_keys=True).encode()).hexdigest(),
+    }
+
+
+def build_image(directory: Path, checkout: Path, source: dict) -> str:
+    recipe = directory / "recipe"
+    recipe.mkdir()
+    (recipe / "Dockerfile").write_bytes(
+        (checkout / "docker/npu.Dockerfile").read_bytes()
+        + b"\n"
+        + Path("docker/Dockerfile.comparison-npu").read_bytes()
+    )
+    evidence = directory / "evidence"
+    evidence.mkdir()
+    shutil.copyfile(__file__, evidence / "comparison_image.py")
+    (evidence / "source.json").write_text(json.dumps(source))
+    result = directory / "buildkit.json"
+    credentials = Path("/home/user/.docker")
+    os.environ["DOCKER_CONFIG"] = str(credentials)
+    run(
+        "buildctl",
+        "--addr=" + os.environ.get("BUILDKITD_ADDR", "tcp://buildkitd-service.buildkitd:1234"),
+        f"--tlscacert={credentials}/ca.pem",
+        f"--tlscert={credentials}/cert.pem",
+        f"--tlskey={credentials}/key.pem",
+        "build",
+        "--frontend=dockerfile.v0",
+        "--local",
+        f"context={checkout}",
+        "--local",
+        f"dockerfile={recipe}",
+        "--local",
+        f"evidence={evidence}",
+        "--opt",
+        "context:comparison-evidence=local:evidence",
+        "--opt",
+        "platform=linux/arm64",
+        "--opt",
+        f"build-arg:SGLANG_IMAGE={source['sglang_base_image']}",
+        "--import-cache",
+        f"type=registry,ref={IMAGE}:build-cache-a3",
+        "--export-cache",
+        f"type=registry,ref={IMAGE}:build-cache-a3,mode=max,ignore-error=true",
+        "--output",
+        f"type=image,name={source['image_tag']},push=true",
+        "--metadata-file",
+        str(result),
+        "--progress=plain",
+    )
+    digest = json.loads(result.read_text())["containerimage.digest"]
+    if not digest.startswith("sha256:"):
+        raise ValueError("Missing BuildKit SHA-256 image digest")
+    check_hex(digest.removeprefix("sha256:"), 64)
+    return digest
+
+
+def main() -> None:
+    runner = check_hex(os.environ["BACKEND_COMPARISON_COMMIT"], 40)
+    if output("git", "rev-parse", "HEAD") != runner:
+        raise ValueError("Checkout differs from the frozen comparison runner")
+    identity = {"build_id": os.environ["BUILDKITE_BUILD_ID"], "runner_commit": runner}
+    resolution = get_record("comparison-npu-upstream")
+    if resolution is None:
+        revision, ref = output("git", "ls-remote", REPO, "refs/heads/main").split()
+        if ref != "refs/heads/main":
+            raise ValueError("Expected upstream main")
+        resolution = {**identity, "sglang_omni_revision": check_hex(revision, 40)}
+        set_record("comparison-npu-upstream", resolution)
+    if any(resolution[key] != value for key, value in identity.items()):
+        raise ValueError("Stored NPU resolution belongs to another build or runner")
+    revision = check_hex(resolution["sglang_omni_revision"], 40)
+    image = get_record("comparison-npu-image")
+    if image is None:
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            checkout = directory / "upstream"
+            run("git", "init", "--quiet", str(checkout))
+            run("git", "-C", str(checkout), "fetch", "--depth=1", REPO, revision)
+            run("git", "-C", str(checkout), "checkout", "--quiet", "--detach", revision)
+            source = source_lock(checkout, resolution)
+            upload("comparison-npu-source.json", source)
+            digest = build_image(directory, checkout, source)
+            image = {**source, "image_digest": digest, "image_reference": f"{IMAGE}@{digest}"}
+            set_record("comparison-npu-image", image)
+    else:
+        if any(image[key] != value for key, value in resolution.items()):
+            raise ValueError("Stored NPU image belongs to another source snapshot")
+        upload(
+            "comparison-npu-source.json",
+            {k: v for k, v in image.items() if k not in {"image_digest", "image_reference"}},
+        )
+    digest = image["image_digest"]
+    check_hex(digest.removeprefix("sha256:"), 64)
+    if not digest.startswith("sha256:") or image["image_reference"] != f"{IMAGE}@{digest}":
+        raise ValueError("Stored image reference must match the immutable comparison image digest")
+    upload("comparison-npu-image.json", image)
+    run("buildkite-agent", "meta-data", "set", "comparison-npu-image-reference", image["image_reference"])
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--installed"]:
+        source = json.loads(Path("/run/comparison/source.json").read_text())
+        INSTALLATION.write_text(
+            json.dumps(installation(source, Path("/workspace/sglang-omni")), indent=2, sort_keys=True) + "\n"
+        )
+    elif not sys.argv[1:]:
+        main()
+    else:
+        raise SystemExit("Usage: comparison_image.py [--installed]")

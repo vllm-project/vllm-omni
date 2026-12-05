@@ -1,0 +1,14 @@
+diff --git a/sglang/multimodal_gen/configs/sample/hunyuan_image3.py b/sglang/multimodal_gen/configs/sample/hunyuan_image3.py
+--- a/sglang/multimodal_gen/configs/sample/hunyuan_image3.py
++++ b/sglang/multimodal_gen/configs/sample/hunyuan_image3.py
+@@ -59,6 +59,10 @@ class HunyuanImage3SamplingParams(SamplingParams):
+     output_max_ratio_error: float = 0.0005
+     output_pad_value: float = 0.0
+
++    @classmethod
++    def image_request_extra_fields(cls) -> frozenset[str]:
++        return frozenset({"bot_task", "system_prompt"})
++
+     # Supported resolutions (height, width) - must be divisible by 16
+     supported_resolutions: list[tuple[int, int]] | None = field(
+         default_factory=lambda: [

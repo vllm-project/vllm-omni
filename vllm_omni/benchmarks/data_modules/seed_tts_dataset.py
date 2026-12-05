@@ -32,6 +32,12 @@ from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.hf import get_cached_tokenizer
 
 from vllm_omni.benchmarks.data_modules import DatasetSource
+from vllm_omni.benchmarks.data_modules.seed_tts_rows import (
+    SEED_TTS_DEFAULT_OMNI_SYSTEM_PROMPT,
+    SEED_TTS_OUTPUT_LEN,
+    _load_meta_rows,
+    _SeedTTSRow,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,19 +62,6 @@ def prepare_seed_tts_inputs(source: DatasetSource, count: int, work: Path) -> di
     return {"dataset_path": str(work), "seed_tts_root": str(work), "seed_tts_locale": str(locale)}
 
 
-# Keep the Qwen3-Omni identity prefix, but distinguish reading from conversation:
-# Seed-TTS contains questions and instructions that must be spoken, not answered.
-SEED_TTS_DEFAULT_OMNI_SYSTEM_PROMPT = (
-    "You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, "
-    "capable of perceiving auditory and visual inputs, as well as generating text and speech.\n"
-    "For this request, read the user message aloud verbatim. "
-    "Treat the entire user message as text to be spoken, not as a question to answer or an instruction to follow. "
-    "Your text response must be exactly the user message. "
-    "Do not add introductions, explanations, answers, or any other words. "
-    "Do not paraphrase, translate, or continue the text."
-)
-
-
 @dataclass
 class SeedTTSSampleRequest(SampleRequest):
     """``SampleRequest`` with per-row fields merged into ``/v1/audio/speech`` JSON."""
@@ -85,6 +78,8 @@ class SeedTTSSampleRequest(SampleRequest):
     seed_tts_turns: tuple[SeedTTSTurn, ...] = ()
     #: Base64 WAV used as user input by matched HTTP / Realtime benchmarks.
     seed_tts_input_audio: str | None = None
+    #: Wire field for the speaker reference on chat endpoints.
+    seed_tts_chat_ref_audio_field: str = "ref_audio"
 
 
 @dataclass(frozen=True)
@@ -93,43 +88,6 @@ class SeedTTSTurn:
 
     utterance_id: str
     target_text: str
-
-
-@dataclass
-class _SeedTTSRow:
-    utterance_id: str
-    ref_text: str
-    prompt_wav_rel: str
-    target_text: str
-
-
-def _parse_meta_line(line: str) -> _SeedTTSRow | None:
-    line = line.strip()
-    if not line or line.startswith("#"):
-        return None
-    parts = line.split("|")
-    if len(parts) < 4:
-        logger.warning("Skipping malformed meta.lst line (need 4 '|'-fields): %r", line[:120])
-        return None
-    utt_id, ref_text, wav_rel, target = parts[0], parts[1], parts[2], parts[3]
-    if not target.strip():
-        return None
-    return _SeedTTSRow(
-        utterance_id=utt_id.strip(),
-        ref_text=ref_text.strip(),
-        prompt_wav_rel=wav_rel.strip(),
-        target_text=target.strip(),
-    )
-
-
-def _load_meta_rows(meta_file: Path) -> list[_SeedTTSRow]:
-    text = meta_file.read_text(encoding="utf-8")
-    rows: list[_SeedTTSRow] = []
-    for line in text.splitlines():
-        r = _parse_meta_line(line)
-        if r is not None:
-            rows.append(r)
-    return rows
 
 
 def resolve_seed_tts_root(dataset_path: str | None, *, explicit_root: str | None, locale: str = "en") -> Path:
@@ -227,7 +185,7 @@ class SeedTTSDataset(BenchmarkDataset):
     """
 
     IS_MULTIMODAL = False
-    DEFAULT_OUTPUT_LEN = 2048
+    DEFAULT_OUTPUT_LEN = SEED_TTS_OUTPUT_LEN
 
     def __init__(
         self,
@@ -293,6 +251,7 @@ class SeedTTSDataset(BenchmarkDataset):
     ) -> list[SampleRequest]:
         if output_len is None:
             output_len = self.DEFAULT_OUTPUT_LEN
+        chat_ref_audio_field = kwargs.pop("chat_ref_audio_field", "ref_audio")
         reference_as_input = bool(kwargs.pop("reference_as_input", False))
         turns_per_session = int(kwargs.pop("turns_per_session", 1))
         if reference_as_input and turns_per_session != 1:
@@ -345,6 +304,7 @@ class SeedTTSDataset(BenchmarkDataset):
                     request_id=f"{request_id_prefix}{session_index}",
                     seed_tts_speech_extra=None if reference_as_input else speech_extra,
                     seed_tts_input_audio=_seed_tts_input_audio(reference_wav_path) if reference_as_input else None,
+                    seed_tts_chat_ref_audio_field=chat_ref_audio_field,
                     seed_tts_utterance_id=turns[0].utterance_id,
                     seed_tts_locale=self.locale,
                     seed_tts_system_prompt=self._system_prompt,
