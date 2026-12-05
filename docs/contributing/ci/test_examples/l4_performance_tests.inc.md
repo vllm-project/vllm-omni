@@ -17,7 +17,7 @@ workloads and a separate Qwen3-Omni DuplexEval job.
 
 #### How the runner picks cases
 
-Without **`--test-config-file`**, `run_benchmark.py` scans all `*.json` under `tests/dfx/perf/tests/` and keeps cases whose `benchmark_params` use ``dataset_name`` (omni, TTS, and image/video OpenAI generation via `vllm bench serve --omni`). `is_diffusion_perf_config()` skips a retired schema that uses ``dataset`` without ``dataset_name``.
+Without **`--test-config-file`**, `run_benchmark.py` loads every `*.json` under `tests/dfx/perf/tests/` (omni, TTS, and image/video OpenAI generation via `vllm bench serve --omni`). Each `benchmark_params` row uses ``dataset_name``.
 
 #### Running perf cases
 
@@ -67,8 +67,8 @@ Pass **`--test-config-file`** to load one JSON file, or omit it for the bulk sca
 | mark               | No        | Pytest marks; see **`mark` field** below                                                 |
 | server_params      | Yes       | Server-side configuration parameters                                                     |
 | benchmark_params   | Yes       | Benchmark running parameters                                                             |
-| server_type        | Diffusion | Only for diffusion-script JSON; omit on omni-bench generation cases                      |
-| benchmark_endpoint | Optional  | Legacy diffusion custom-jsonl alias; prefer `benchmark_params[].endpoint`                |
+| server_type        | No        | Omit. The removed diffusion script was the only reader                                  |
+| benchmark_endpoint | No        | Omit. Set `benchmark_params[].endpoint` instead                                          |
 
 Omit `mark` only for configs not meant to be filtered by `-m`. Cases that call `/v1/images/edits`, `/v1/images/generations`, or `/v1/videos` use the same `benchmark_params` schema as Omni/TTS (`dataset_name`, `endpoint`, `extra_body`) and are executed by `run_benchmark.py` — do not set `server_type` or `task` on those cases.
 

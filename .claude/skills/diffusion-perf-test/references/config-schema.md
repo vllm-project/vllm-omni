@@ -6,23 +6,16 @@ matches the runner that the CI step invokes.
 
 ## One runner
 
-Performance cases use `run_benchmark.py`. The split that used to select a second
-script is now only a skip filter, by `benchmark_params` keys, not by marks,
-`server_type`, or endpoint:
+Performance cases use `run_benchmark.py`. Each `benchmark_params` row sets
+`dataset_name` (omni, TTS, and OpenAI image/video generation via
+`vllm bench serve --omni`). Do not use the removed diffusion-client shape
+(`dataset` without `dataset_name`). Selection is not based on marks,
+`server_type`, or endpoint.
 
-- `benchmark_params[].dataset_name` → `run_benchmark.py` (omni / TTS / OpenAI
-  image+video generation via `vllm bench serve --omni`).
-- `benchmark_params[].dataset` **without** `dataset_name` → retired
-  diffusion-client schema. `run_benchmark.py` skips those cases.
-
-`is_diffusion_perf_config()` in [tests/dfx/conftest.py](../../../../tests/dfx/conftest.py)
-implements the skip. `run_benchmark.py` loads every `*.json` under the tests
-directory and then filters out that retired schema. When `--test-config-file` contains
-at least one filtered case, it prints what it kept:
-
-```
---test-config-file: loaded N omni/tts/generation case(s); skipped M remaining diffusion case(s) (chat completions / custom jsonl)
-```
+`run_benchmark.py` loads the committed JSON directly. Without
+`--test-config-file` it loads every `*.json` under `tests/dfx/perf/tests/`
+and prints the case count. With `--test-config-file` it loads that file and
+prints nothing.
 
 For a Qwen-Image-2.1-style image or video generation case, use
 `run_benchmark.py`. Do not set `server_type` or `task` on those cases.
@@ -142,9 +135,9 @@ Keys that are excluded from the generic forwarding (`exclude_keys` in
 keys (`_OMNIINTERACT_AGGREGATE_MIN_IA_QTF1`, `_OMNIINTERACT_AGGREGATE_SUBSETS`,
 `_OMNIINTERACT_AGGREGATE_GROUP`).
 
-Some excluded keys belong to other runners. `enable_negative_prompt` is consumed
-by the legacy diffusion benchmark client, not by the unified runner; copying it
-from a legacy row has no effect here. `trust_remote_code` is excluded from the
+`enable_negative_prompt` is an unused leftover from the removed diffusion
+benchmark client; copying it from an old row has no effect here.
+`trust_remote_code` is excluded from the
 generic forwarding but is appended explicitly as `--trust-remote-code`.
 
 ## Sweep semantics
@@ -198,9 +191,11 @@ therefore does **not** by itself prove the benchmark ran; check its contents.
 1. **Wrong key case.** snake_case is required. `num-prompts`/`max-concurrency`
    produce empty sweep lists → `zip` yields nothing → **zero benchmark iterations
    run and the test still passes**.
-2. **Wrong runner/schema.** A legacy-schema config run through `run_benchmark.py`
-   (or the reverse) is skipped, pytest selects 0 tests, and the step exits 5.
-   The matching-runner regression test catches this; see
+2. **Retired schema.** `benchmark_params` must use `dataset_name`. A `dataset`
+   key without `dataset_name` is the removed diffusion-client shape.
+   `test_buildkite_perf_steps_use_matching_runner_schema` rejects that shape
+   on pipeline configs and rejects leftover `run_diffusion_benchmark.py`
+   pointers. See
    [ci-wiring.md](ci-wiring.md#validate-collection-routing-and-execution).
 3. **Missing `tokenizer`** for `dataset_name: random` → `assert tokenizer is
    not None`. A `processor/`-style tokenizer additionally logs a harmless

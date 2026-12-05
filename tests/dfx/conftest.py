@@ -273,20 +273,6 @@ def resolve_pytest_marks(mark_field: Any) -> list[pytest.MarkDecorator]:
     raise ValueError(f"mark must be a list; got {type(mark_field).__name__}")
 
 
-def is_diffusion_perf_config(cfg: dict[str, Any]) -> bool:
-    """True for retired perf JSON that ``run_benchmark.py`` skips.
-
-    ``benchmark_params[].dataset`` without ``dataset_name`` is the old
-    diffusion-client schema. Remaining cases use ``dataset_name``.
-    """
-    for params in cfg.get("benchmark_params") or []:
-        if not isinstance(params, dict):
-            continue
-        if "dataset" in params and "dataset_name" not in params:
-            return True
-    return False
-
-
 def _marks_by_test_name(configs: list[dict[str, Any]]) -> dict[str, list[pytest.MarkDecorator]]:
     return {str(cfg["test_name"]): resolve_pytest_marks(cfg.get("mark")) for cfg in configs}
 

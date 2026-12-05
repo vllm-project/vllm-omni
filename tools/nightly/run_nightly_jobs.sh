@@ -42,7 +42,7 @@
 #     From repo root: pytest -sv -m "<markers> and local_model" (markers from MODEL_TYPE: omni, tts,
 #     diffusion; all → "(omni or tts or diffusion) and local_model"). Not filtered by nightly YAML.
 #     LABEL_SUBSTR: if set, restrict to tests/**/test_*.py basenames and tests/dfx/perf/tests/*.json
-#                   whose filename contains the substring (benchmark runner via is_diffusion_perf_config).
+#                   whose filename contains the substring (run via run_benchmark.py).
 #
 #   stability (when included in TEST_TYPE):
 #     From repo root: pytest -s -v --run-level=full_model \
@@ -715,21 +715,13 @@ def perf_json_model_family(json_basename: str) -> str:
     return "diffusion"
 
 
-def perf_json_runner(json_basename: str) -> Path | None:
-    """Return ``run_benchmark.py``, or None for the retired diffusion-client schema."""
-    json_path = REPO_ROOT / PERF_TESTS_REL / json_basename
-    try:
-        if str(REPO_ROOT) not in sys.path:
-            sys.path.insert(0, str(REPO_ROOT))
-        from tests.dfx.conftest import is_diffusion_perf_config, load_configs
+def perf_json_runner(json_basename: str) -> Path:
+    """Return ``run_benchmark.py`` for a committed perf JSON config.
 
-        configs = load_configs(str(json_path))
-        if configs and any(is_diffusion_perf_config(cfg) for cfg in configs):
-            print(f"# skip (legacy diffusion benchmark schema): {json_basename}", file=sys.stderr)
-            return None
-        return RUN_BENCHMARK_REL
-    except Exception as exc:
-        print(f"# warn: could not classify {json_basename}: {exc}", file=sys.stderr)
+    Every remaining file under ``tests/dfx/perf/tests/`` uses ``dataset_name``.
+    ``json_basename`` is the config the caller already selected.
+    """
+    del json_basename
     return RUN_BENCHMARK_REL
 
 

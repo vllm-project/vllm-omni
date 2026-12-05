@@ -318,53 +318,19 @@ def test_create_unique_server_pytest_params_applies_marks(tmp_path):
     assert not any(m.name == "H100" for m in by_id["test_without_mark"].marks)
 
 
-def test_is_diffusion_perf_config():
-    from tests.dfx.conftest import is_diffusion_perf_config
-
-    assert not is_diffusion_perf_config(
-        {
-            "test_name": "omni_a",
-            "mark": [{"hardware_marks": {"res": {"cuda": "H100"}}}, "omni"],
-            "benchmark_params": [{"dataset_name": "random", "endpoint": "/v1/chat/completions"}],
-        }
-    )
-    assert is_diffusion_perf_config(
-        {
-            "test_name": "diff_a",
-            "server_type": "vllm-omni",
-            "mark": [{"hardware_marks": {"res": {"cuda": "H100"}}}, "diffusion"],
-            "benchmark_params": [{"task": "t2i", "dataset": "random"}],
-        }
-    )
-    videos_cfg = {
-        "test_name": "diff_videos",
-        "server_type": "vllm-omni",
-        "mark": [{"hardware_marks": {"res": {"cuda": "H100"}}}, "diffusion"],
-        "benchmark_params": [{"task": "t2v", "dataset_name": "random", "endpoint": "/v1/videos"}],
-    }
-    assert not is_diffusion_perf_config(videos_cfg)
-    custom_edits_cfg = {
-        "test_name": "diff_custom_edits",
-        "server_type": "vllm-omni",
-        "benchmark_endpoint": "/v1/images/edits",
-        "benchmark_params": [{"dataset": "custom", "task": "ti2i"}],
-    }
-    assert is_diffusion_perf_config(custom_edits_cfg)
-
-
 def test_buildkite_perf_steps_use_matching_runner_schema():
-    """Every Buildkite step must run a perf JSON with the runner matching its schema.
+    """Buildkite perf steps must point at ``run_benchmark.py`` and the current schema.
 
     Regression for #8074: the NPU nightly HunyuanVideo-1.5 step kept invoking
     ``run_diffusion_benchmark.py`` after the JSON was migrated to the omni-bench
-    schema (#7737). The runner skipped every case as omni-bench, pytest selected
-    0 tests and the step failed with exit 5.
+    schema (#7737). The runner skipped every case, pytest selected 0 tests, and
+    the step failed with exit 5. The retired runner is gone. A case is still
+    rejected when any ``benchmark_params`` dict has ``dataset`` and does not
+    have ``dataset_name``.
     """
     import json
     import re
     from pathlib import Path
-
-    from tests.dfx.conftest import is_diffusion_perf_config
 
     repo_root = Path(__file__).resolve().parents[4]
     step_re = re.compile(
@@ -382,10 +348,17 @@ def test_buildkite_perf_steps_use_matching_runner_schema():
             config_path = repo_root / config_rel
             assert config_path.exists(), f"{pipeline}: perf config not found: {config_rel}"
             cases = json.loads(config_path.read_text(encoding="utf-8"))
-            mismatched = [cfg["test_name"] for cfg in cases if is_diffusion_perf_config(cfg)]
+            mismatched = [
+                cfg["test_name"]
+                for cfg in cases
+                if any(
+                    isinstance(params, dict) and "dataset" in params and "dataset_name" not in params
+                    for params in cfg.get("benchmark_params") or []
+                )
+            ]
             assert not mismatched, (
                 f"{pipeline}: run_benchmark.py runs {config_rel}, but case(s) {mismatched} "
-                "use the retired diffusion-client schema and would be skipped"
+                "use the retired diffusion-client schema (dataset without dataset_name)"
             )
 
     assert invocations, "no perf runner invocations found; the scan regex or pipeline layout changed"
@@ -430,12 +403,11 @@ def test_merge_omni_default_server_args_respects_json():
 def test_prefix_benchmark_uses_unified_runner(monkeypatch, pytestconfig):
     from pathlib import Path
 
-    from tests.dfx.conftest import is_diffusion_perf_config, load_benchmark_configs
+    from tests.dfx.conftest import load_benchmark_configs
     from tests.dfx.perf.scripts import run_benchmark
 
     configs = load_benchmark_configs(str(Path(__file__).with_name("test_hunyuan_image3_prefix_caching.json")))
     assert len(configs) == 3
-    assert all(not is_diffusion_perf_config(config) for config in configs)
     assert all(config["benchmark_params"] == configs[0]["benchmark_params"] for config in configs)
     monkeypatch.setattr(run_benchmark, "BENCHMARK_CONFIGS", configs)
     monkeypatch.setattr(run_benchmark, "get_runtime_resource_label", lambda: "H100")
@@ -2116,12 +2088,12 @@ def _realtime_video_perf_record():
 def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baselines(monkeypatch, pytestconfig):
     from pathlib import Path
 
-    from tests.dfx.conftest import is_diffusion_perf_config, load_benchmark_configs
+    from tests.dfx.conftest import load_benchmark_configs
     from tests.dfx.perf.scripts import run_benchmark as runner
     from vllm_omni.benchmarks.realtime_video.serving import build_serve_args
 
     configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
-    assert len(configs) == 2 and all(not is_diffusion_perf_config(row) for row in configs)
+    assert len(configs) == 2
     monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", configs)
     calls = []
 

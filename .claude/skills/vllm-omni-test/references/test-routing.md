@@ -160,7 +160,7 @@ Nightly **L4** for a model is often **multiple jobs** in `test-nightly.yml`, not
 |-------|----------|-------|
 | `test_name` | Yes | Unique server/workload id |
 | `mark` | Recommended | When present: **`hardware_marks` required** + optional `marks` (`full_model`, `diffusion`, `local_model`, …). Parsed by `resolve_pytest_marks`; enables local `-m` filtering. |
-| `dataset_name` | Yes for perf | Selects `run_benchmark.py`. A `dataset` key without `dataset_name` is the retired schema and is skipped. |
+| `dataset_name` | Yes for perf | Required on each `benchmark_params` row. All committed perf cases run through `run_benchmark.py`. |
 | `benchmark_endpoint` | Diffusion | e.g. `/v1/videos`, `/v1/images/generations` |
 | `server_params` | Yes | `model`, `serve_args`, … |
 | `benchmark_params[]` | Yes | Each row: **`name`** (pytest id suffix), workload fields, **`baseline`** |
@@ -169,7 +169,7 @@ Copy structure from `test_cosmos3_vllm_omni.json` (2-GPU mark example).
 
 **Omni perf JSON**: `test_qwen3_omni_*.json` — same `mark` shape with `"marks": ["full_model", "omni"]`; run via `run_benchmark.py`.
 
-**Runner**: all perf cases use `run_benchmark.py`. `is_diffusion_perf_config()` only skips the retired `dataset`-without-`dataset_name` schema.
+**Runner**: all perf cases use `run_benchmark.py`. Each `benchmark_params` row sets `dataset_name`.
 
 **Param ids**: `{test_name}-{benchmark_params.name}` (e.g. `test_tts-p0`, not `test_tts-0`).
 
