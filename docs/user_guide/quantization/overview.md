@@ -28,7 +28,8 @@ For the internal architecture and backend extension points, see the
 | Ascend NPU | ❌ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ | ✅ | ⭕ |
 
 Legend: `✅` supported, `❌` unsupported, `⭕` not verified in this
-guide. FP8 on Ampere may use a weight-only path where available.
+guide. FP8 on Ampere runs weight-only; see [FP8](fp8.md#hardware-support)
+for its memory and speed trade-off.
 
 ## Model Type Support
 
