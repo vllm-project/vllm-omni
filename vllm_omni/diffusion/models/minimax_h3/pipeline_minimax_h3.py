@@ -885,6 +885,8 @@ class MiniMaxH3Pipeline(
         lora_path: str | Path,
         dtype: torch.dtype,
     ) -> tuple[LoRAModel, PEFTHelper] | None:
+        if getattr(self, "_offline_checkpoints", None):
+            raise ValueError("offline H3 component overrides do not support LoRA or fused adapters")
         # A cache eviction may be followed by a different adapter reusing the
         # same client-supplied ID. Every real load replaces the classification.
         self._clear_adaln_caches()
@@ -1216,12 +1218,14 @@ class MiniMaxH3Pipeline(
         self._file_backed_offload = file_backed
         self._offline_checkpoints = resolve_offline_components(additional_config.get("offline_quantization"))
         if self._offline_checkpoints:
-            if file_backed:
-                raise ValueError("offline H3 component loading does not support minimax_h3_file_backed_offload")
-            if getattr(od_config, "lora_path", None) or getattr(od_config, "enable_lora", False):
+            if file_backed or getattr(od_config.parallel_config, "use_hsdp", False):
+                raise ValueError("offline H3 component loading does not support file-backed offload or HSDP")
+            if (
+                getattr(od_config, "lora_path", None)
+                or getattr(od_config, "enable_lora", False)
+                or getattr(od_config, "lora_application", "runtime") == "merged"
+            ):
                 raise ValueError("offline H3 component overrides do not support LoRA or fused adapters")
-            if getattr(od_config.parallel_config, "use_hsdp", False):
-                raise ValueError("offline H3 component loading does not support HSDP")
             if getattr(od_config, "host_weight_runtime_mode", "disabled") != "disabled":
                 raise ValueError("offline H3 component loading requires host_weight_runtime_mode='disabled'")
         if (
@@ -1447,22 +1451,17 @@ class MiniMaxH3Pipeline(
             "transformer",
         )
         offline_transformer = self._offline_checkpoints.get("transformer")
-        native_mx = any(checkpoint.execution_mode == "native_mx" for checkpoint in self._offline_checkpoints.values())
-        if self._offline_checkpoints:
-            if offline_transformer is not None:
-                if native_mx:
-                    if od_config.quantization_config is not None:
-                        raise ValueError(
-                            "offline native MX selects quantization from delivery metadata; remove overrides"
-                        )
-                    from .native_mx import H3NativeMXConfig
-
-                    transformer_quant_config = H3NativeMXConfig.from_checkpoint(offline_transformer)
-                elif transformer_quant_config is not None:
-                    raise ValueError("offline dequantize mode requires transformer quantization_config=None")
+        native_mx_config = None
+        if offline_transformer is not None:
             if modular or ref2va_model_path is not None or control_path:
                 raise ValueError("offline component overrides currently require a standalone native H3 partition")
-        if offline_transformer is not None:
+            if transformer_quant_config is not None:
+                raise ValueError("offline transformer loading requires transformer quantization_config=None")
+            if offline_transformer.execution_mode == "native_mx":
+                from .native_mx import H3NativeMXConfig
+
+                native_mx_config = H3NativeMXConfig.from_checkpoint(offline_transformer)
+                transformer_quant_config = native_mx_config
             self.weights_sources[0] = DiffusersPipelineLoader.ComponentSource(
                 model_or_path=str(offline_transformer.path),
                 subfolder=None,
@@ -1478,7 +1477,7 @@ class MiniMaxH3Pipeline(
 
             transformer_quant_config = fasth3_fp8_config(model_path / transformer_component)
         packed_dit = model_path / transformer_component / "nvfp4_weights.safetensors"
-        if packed_dit.is_file():
+        if offline_transformer is None and packed_dit.is_file():
             from vllm.distributed import get_tensor_model_parallel_rank
 
             from .checkpoint_quantization import FastH3NVFP4Config
@@ -1508,8 +1507,8 @@ class MiniMaxH3Pipeline(
             )
         if offline_transformer is not None:
             self.transformer._strict_offline_loading = True
-            if native_mx:
-                transformer_quant_config.validate_model_targets(self.transformer)
+            if native_mx_config is not None:
+                native_mx_config.validate_model_targets(self.transformer)
         if self._fasth3_checkpoint is not None:
             spec = self._fasth3_checkpoint
             if isinstance(spec, FastH3OmniCheckpointSpec) and self.transformer.arch.pdd_steps != 32:

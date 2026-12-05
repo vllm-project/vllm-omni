@@ -157,30 +157,13 @@ This prevents a model from interpreting serialized weights with an online
 loader or silently applying the wrong method to one transformer in a
 multi-transformer pipeline.
 
-MiniMax H3's `additional_config.offline_quantization` overrides component weight
-sources while preserving the original model snapshot's architecture and
-non-overridden components. Its streaming reader validates the ModelSlim MX
-scheme (`W8A8_MXFP8`, `W4A4_MXFP4`, or `W4A4_MXFP4_DUALSCALE`), tensor dtype,
-shape, shard index, and required scales before loading.
-
-H3 accepts mixed MXFP8 and single-scale or dual-scale MXFP4 deliveries through
-an explicit `execution_mode="dequantize"` compatibility path, which reconstructs
-floating weights using all serialized scale levels without native MX compute.
-The `execution_mode="native_mx"` adapter instead re-encodes the reconstructed
-weights once at load time on Ascend A5 (`Ascend950*`), preserving delivery bit
-widths: MXFP8 uses W8A8 and MXFP4 uses native single-scale W4A4. Runtime
-activation quantization and GEMM use Ascend MX operators without a floating
-GEMM fallback. Plain uint8 weight/scale parameters preserve their bytes through
-DLO; packed FP4 does not use the incompatible dual-level/NZ representation.
-Before native dispatch, FP4 weight views with nonzero storage offsets are
-copied into a zero-offset buffer, bounded to one output chunk. DLO buffers
-and wide AdaLN slices can otherwise expose incorrect packed-FP4 addressing;
-contiguity alone does not establish a zero storage offset.
-Native Linear inputs and outputs remain FP16, BF16, or FP32. Custom component
-readers bypass direct checkpoint mmap; HSDP and host weight runtime are rejected
-for these overrides. See the
-[MXFP8 guide](../../user_guide/quantization/mxfp8.md#minimax-h3-offline-mx-checkpoints)
-for the supported checkpoint contract and limitations.
+MiniMax H3's `additional_config.offline_quantization` overrides the transformer
+weight source with ModelSlim MXFP8/MXFP4 deliveries while keeping the original
+snapshot's architecture and other components (`dequantize` reconstructs on CPU;
+`native_mx` on Ascend A5 encodes once into plain ND uint8 bytes for native MX
+GEMM without floating fallback, compatible with DLO AllGather and bypassing
+direct mmap; HSDP/HWR rejected). See the
+[MXFP8 guide](../../user_guide/quantization/mxfp8.md#minimax-h3-offline-mx-checkpoints).
 
 ## Model and layer integration
 
@@ -325,7 +308,10 @@ passing factory tests alone does not establish production support.
 ## Design invariants
 
 - `quantization_config` is the single runtime source of truth after config
-  normalization.
+  normalization, except for MiniMax H3 offline transformer overrides where
+  `additional_config.offline_quantization` requires resolved transformer
+  `quantization_config=None` (and `native_mx` enables per-layer native methods
+  from delivery metadata).
 - A checkpoint method mismatch fails loudly instead of risking weight
   corruption.
 - Components without an explicit supported quantization path remain in their
