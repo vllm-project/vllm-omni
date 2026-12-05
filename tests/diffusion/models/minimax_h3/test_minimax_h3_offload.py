@@ -866,3 +866,108 @@ def test_dlo_residency_rejects_file_backed_offload(monkeypatch, mocker, option, 
     )
     with pytest.raises(ValueError, match="file-backed offload cannot be combined with other weight management modes"):
         pipeline_module.MiniMaxH3Pipeline(od_config=config)
+
+
+@pytest.mark.parametrize("option", ["dlo_vae_resident", "dlo_text_encoder_resident"])
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_decoder_dlo_residency_rejects_non_dlo_before_loading(monkeypatch, mocker, option, layerwise):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_decoder as decoder_module
+
+    device = mocker.Mock(side_effect=RuntimeError("device resolution must not run"))
+    monkeypatch.setattr(decoder_module, "get_local_device", device)
+    config = OmniDiffusionConfig(enable_layerwise_offload=layerwise, **{option: True})
+    with pytest.raises(ValueError, match="requires distributed layerwise offload"):
+        decoder_module.MiniMaxH3DecoderPipeline(od_config=config)
+    device.assert_not_called()
+
+
+@pytest.mark.parametrize("resident", [False, True])
+@pytest.mark.parametrize("compact", [False, True])
+def test_decoder_dlo_residency_accepts_effective_dlo(monkeypatch, mocker, tmp_path, resident, compact):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_decoder as decoder_module
+
+    monkeypatch.setattr(decoder_module, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(decoder_module, "resolve_minimax_h3_decoder_model_path", lambda *args: str(tmp_path))
+    video, audio = torch.nn.Module(), torch.nn.Module()
+    for component in (video, audio):
+        component.load_to_device = mocker.Mock()
+        component.offload_to_cpu = mocker.Mock()
+    monkeypatch.setattr(decoder_module, "MiniMaxH3VideoVAE", mocker.Mock(return_value=video))
+    monkeypatch.setattr(decoder_module, "MiniMaxH3AudioVAE", mocker.Mock(return_value=audio))
+    config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        enable_distributed_layerwise_offload=not compact,
+        diffusion_offload_config=(
+            {"mode": "layer", "components": ["dit"], "layer_options": {"dit": {"weight_transfer": "allgather"}}}
+            if compact
+            else None
+        ),
+        dlo_vae_resident=resident,
+    )
+    pipeline = decoder_module.MiniMaxH3DecoderPipeline(od_config=config)
+    assert pipeline.vae is video
+    for component in (video, audio):
+        with pipeline._component_on_device(component):
+            pass
+        expected = int(not resident and not compact)
+        assert component.load_to_device.call_count == expected
+        assert component.offload_to_cpu.call_count == expected
+
+
+@pytest.mark.parametrize("name", ["video_vae", "audio_vae", "encoder", "decoder"])
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_resident_component_failure_releases_cache_without_eviction(mocker, name, cleanup_fails):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
+    from vllm_omni.diffusion.models.minimax_h3.vae import _VideoVAEPartProxy
+
+    pipeline = object.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.od_config = OmniDiffusionConfig(enable_distributed_layerwise_offload=True, dlo_vae_resident=True)
+    for module_name in ("video_vae", "audio_vae"):
+        component = torch.nn.Module()
+        component.load_to_device = mocker.Mock()
+        component.offload_to_cpu = mocker.Mock()
+        setattr(pipeline, module_name, component)
+    component = (
+        _VideoVAEPartProxy(pipeline.video_vae, name) if name in ("encoder", "decoder") else getattr(pipeline, name)
+    )
+    component.load_to_device = mocker.Mock()
+    component.offload_to_cpu = mocker.Mock()
+    cache = mocker.Mock()
+    if cleanup_fails:
+        cache.release_if_needed.side_effect = RuntimeError("cleanup failed")
+    pipeline._dlo_component_cache = cache
+    failure = RuntimeError("component failed")
+    with pytest.raises(RuntimeError) as raised:
+        with pipeline._component_on_device(component):
+            raise failure
+    assert raised.value is failure
+    cache.release_if_needed.assert_called_once_with(force=True)
+    component.load_to_device.assert_not_called()
+    component.offload_to_cpu.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["load", "encode"])
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_resident_text_failure_releases_cache_without_eviction(mocker, phase, cleanup_fails):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
+
+    pipeline = object.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.od_config = OmniDiffusionConfig(enable_distributed_layerwise_offload=True, dlo_text_encoder_resident=True)
+    pipeline.text_encoder = mocker.Mock()
+    failure = RuntimeError("text failed")
+    getattr(pipeline.text_encoder, "load_to_device" if phase == "load" else "encode_ids").side_effect = failure
+    cache = mocker.Mock()
+    if cleanup_fails:
+        cache.release_if_needed.side_effect = RuntimeError("cleanup failed")
+    pipeline._dlo_component_cache = cache
+    with pytest.raises(RuntimeError) as raised:
+        pipeline._encode_text_hidden(torch.tensor([1, 2]), {})
+    assert raised.value is failure
+    cache.release_if_needed.assert_called_once_with(force=True)
+    pipeline.text_encoder.offload_to_cpu.assert_not_called()

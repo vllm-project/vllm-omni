@@ -739,6 +739,19 @@ class _SingleRankEncoderGroup:
         self.device_group = None
 
 
+def _validate_minimax_h3_dlo_residency(od_config: OmniDiffusionConfig) -> None:
+    if getattr(od_config, "dlo_vae_resident", False) and (
+        resolve_offload_strategy(od_config) is not OffloadStrategy.DISTRIBUTED_LAYER_WISE
+    ):
+        raise ValueError("MiniMax H3 dlo_vae_resident requires distributed layerwise offload")
+    if getattr(od_config, "dlo_text_encoder_resident", False):
+        offload = resolve_offload(od_config)
+        if offload.strategy is not OffloadStrategy.DISTRIBUTED_LAYER_WISE:
+            raise ValueError("MiniMax H3 dlo_text_encoder_resident requires distributed layerwise offload")
+        if offload.public is not None and offload.offloads(TEXT_ENCODER_COMPONENT):
+            raise ValueError("dlo_text_encoder_resident conflicts with diffusion_offload_config selecting text_encoder")
+
+
 class MiniMaxH3Pipeline(
     nn.Module,
     DenoiseProgressMixin,
@@ -1124,18 +1137,7 @@ class MiniMaxH3Pipeline(
         del prefix
         super().__init__()
         self.od_config = od_config
-        if getattr(od_config, "dlo_vae_resident", False) and (
-            resolve_offload_strategy(od_config) is not OffloadStrategy.DISTRIBUTED_LAYER_WISE
-        ):
-            raise ValueError("MiniMax H3 dlo_vae_resident requires distributed layerwise offload")
-        if getattr(od_config, "dlo_text_encoder_resident", False):
-            offload = resolve_offload(od_config)
-            if offload.strategy is not OffloadStrategy.DISTRIBUTED_LAYER_WISE:
-                raise ValueError("MiniMax H3 dlo_text_encoder_resident requires distributed layerwise offload")
-            if offload.public is not None and offload.offloads(TEXT_ENCODER_COMPONENT):
-                raise ValueError(
-                    "dlo_text_encoder_resident conflicts with diffusion_offload_config selecting text_encoder"
-                )
+        _validate_minimax_h3_dlo_residency(od_config)
         self.parallel_config = od_config.parallel_config
         if int(self.parallel_config.cfg_parallel_size) != 1:
             raise ValueError("MiniMax-H3 is CFG-distilled and has no negative branch; cfg_parallel_size must be 1")
@@ -2102,8 +2104,9 @@ class MiniMaxH3Pipeline(
                 return self.text_encoder.encode_ids(input_ids, **vision_kwargs)
 
         # Keep Qwen resident when it is not selected for layerwise offload.
-        self.text_encoder.load_to_device()
-        return self.text_encoder.encode_ids(input_ids, **vision_kwargs)
+        with self._component_on_device(self.text_encoder):
+            self.text_encoder.load_to_device()
+            return self.text_encoder.encode_ids(input_ids, **vision_kwargs)
 
     def _uses_manual_component_offload(self, component: nn.Module) -> bool:
         if getattr(self, "_file_backed_offload", False):
@@ -2223,12 +2226,12 @@ class MiniMaxH3Pipeline(
                     component.offload_to_cpu()
                 except BaseException:
                     logger.exception("Failed to release %s after component failure", component.__class__.__name__)
-                cache = getattr(self, "_dlo_component_cache", None)
-                if cache is not None:
-                    try:
-                        cache.release_if_needed(force=True)
-                    except BaseException:
-                        logger.exception("Failed to release retained allocator cache after component failure")
+            cache = getattr(self, "_dlo_component_cache", None)
+            if cache is not None:
+                try:
+                    cache.release_if_needed(force=True)
+                except BaseException:
+                    logger.exception("Failed to release retained allocator cache after component failure")
             raise
         else:
             if staged:
