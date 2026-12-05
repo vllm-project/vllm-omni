@@ -316,33 +316,6 @@ def video_response_from_request(model_name: str, req: VideoGenerationRequest) ->
     return resp
 
 
-def _status_code_for_video_failure(error: VideoError | None) -> int:
-    if error is None:
-        return HTTPStatus.INTERNAL_SERVER_ERROR.value
-
-    if isinstance(error.code, int):
-        if 400 <= error.code < 600:
-            return error.code
-        return HTTPStatus.INTERNAL_SERVER_ERROR.value
-
-    if error.code == "HTTPException":
-        status_text, _, _ = error.message.partition(":")
-        try:
-            status_code = int(status_text)
-        except ValueError:
-            return HTTPStatus.INTERNAL_SERVER_ERROR.value
-        if 400 <= status_code < 600:
-            return status_code
-        return HTTPStatus.INTERNAL_SERVER_ERROR.value
-
-    if error.code == "EngineDeadError":
-        return HTTPStatus.INTERNAL_SERVER_ERROR.value
-    if error.code == "EngineGenerateError":
-        return HTTPStatus.INTERNAL_SERVER_ERROR.value
-
-    return HTTPStatus.INTERNAL_SERVER_ERROR.value
-
-
 def _video_error_from_exception(exc: Exception) -> VideoError:
     if isinstance(exc, HTTPException):
         message = str(exc.detail) if exc.detail else str(exc)
