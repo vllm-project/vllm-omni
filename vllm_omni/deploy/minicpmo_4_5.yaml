@@ -238,11 +238,18 @@ platforms:
         async_scheduling: false
         default_sampling_params:
           stop_token_ids: [1]
+        additional_config:
+          ar_prefill_admission_min_batch: 4
+          ar_prefill_admission_max_wait_ms: 100
       - stage_id: 2
         num_replicas: 4
         devices: "0,0,0,0"
         gpu_memory_utilization: 0.15
         max_num_seqs: 64
+        additional_config:
+          generation_min_batch_size: 4
+          generation_max_wait_ms: 25
+          generation_max_regular_batch: 16
 
   rocm:
     # vLLM 0.34 removed Model Runner V1; preserve the shared duplex topology

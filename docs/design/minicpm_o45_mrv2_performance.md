@@ -669,15 +669,15 @@ Speaker replay also checks the selected backend, so CPU ONNX Runtime and
 TensorRT overrides remain usable. The development runs used private CUDA MPS
 on one L20X; the CUDA tuning is not qualified for other platforms.
 
-CUDA stages admit up to 64 sequences each. Refill coalescing, AR prefill admission
-batching, Code2Wav batch waiting and the regular-batch cap retain their backend
-defaults: disabled, with no added wait or regular-batch cap. Their existing
-controls remain available for workload-specific tuning. Single-factor screens
-did not establish that activating them was needed for the measured C64 target;
-AR admission waiting also increased low-concurrency first-audio latency.
-The combined disabled profile met that target with lower C4 first-audio latency
-and a higher C64 mean RTF than the all-on control. This is a latency/throughput
-tradeoff, rather than a universally optimal scheduler setting.
+CUDA stages admit up to 64 sequences each. Talker admits fresh prefills in
+groups of four, waiting at most 100 ms while another request is running.
+Code2Wav waits up to 25 ms for four ready requests and caps a regular batch at 16.
+Refill coalescing keeps its disabled backend default. These existing controls
+remain workload-specific: disabling all policies met the C64 target and lowered
+C4 first-audio latency, but had a higher C64 mean RTF and native stall ratio in
+the screen. The throughput-oriented CUDA defaults retain admission and Code2Wav
+batching; latency-focused deployments can disable admission waiting. This is a
+latency/throughput tradeoff, rather than a universally optimal scheduler setting.
 Each replica retains up to 16 idle reference features; CPU background reference
 extraction remains off. These settings are shared by
 automatic deployment selection and the turn YAML, without a tuning overlay.

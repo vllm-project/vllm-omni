@@ -163,7 +163,7 @@ def test_multigpu_deploy_inherits_cuda_serving_defaults(monkeypatch, cards, code
     assert (vocoder.yaml_runtime["devices"], vocoder.yaml_runtime["num_replicas"]) == (code2wav_device, 1)
     assert talker.yaml_engine_args["attention_backend"] == "FLASH_ATTN"
     assert talker.yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
-    assert not vocoder.yaml_engine_args.get("additional_config")
+    assert vocoder.yaml_engine_args["additional_config"]["generation_min_batch_size"] == 4
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["token2wav_float16"] is True
     assert extra["token2wav_n_timesteps"] == 5
