@@ -257,7 +257,11 @@ def build_pipeline(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline_auk, "AuKVAE", _StubVAE)
 
     def _build(
-        variant: str = "base", *, model_config: dict[str, Any] | None = None, quantization: Any = None
+        variant: str = "base",
+        *,
+        model_config: dict[str, Any] | None = None,
+        quantization: Any = None,
+        enforce_eager: bool = False,
     ) -> tuple[AuKPipeline, list[dict[str, Any]]]:
         calls: list[dict[str, Any]] = []
         monkeypatch.setattr(pipeline_auk, "sample_latents", _stub_sampler(calls))
@@ -267,6 +271,7 @@ def build_pipeline(tmp_path, monkeypatch):
             model_class_name="AuKPipeline",
             model_config=model_config or {},
             quantization_config=quantization,
+            enforce_eager=enforce_eager,
         )
         return AuKPipeline(od_config=od_config), calls
 
@@ -965,6 +970,66 @@ class TestRequestParsing:
         monkeypatch.setattr(pipeline, "_resolve_generator", lambda _sp: shared_gen)
         pipeline.forward(DiffusionRequestBatch(shared_reqs))
         assert recorded_shapes == [(1, 150), (1, 20000), (1, 150)]
+
+    def test_ref_budget_uses_actual_graph_bucket_geometry(self, build_pipeline, monkeypatch):
+        from vllm_omni.diffusion.models.auk import pipeline_auk
+
+        def run_wave(
+            ref_lengths: list[int],
+            *,
+            loop_graph: bool,
+            enforce_eager: bool = False,
+            budget: int = 32768,
+        ) -> list[tuple[int, int]]:
+            pipeline, _ = build_pipeline(
+                enforce_eager=enforce_eager,
+                model_config={
+                    "auk_dit_loop_graph": loop_graph,
+                    "auk_dit_max_batch_ref_frames": budget,
+                },
+            )
+
+            def fake_encode(audio, *, sample=False, generator=None):
+                del sample, generator
+                frames = int(audio) if isinstance(audio, int) else 0
+                return torch.zeros(1, frames, pipeline.latent_dim)
+
+            recorded_shapes: list[tuple[int, int]] = []
+
+            def fake_sample_latents(dit, *, ref, gen_frames, **kwargs):
+                del dit, kwargs
+                recorded_shapes.append((ref.shape[0], ref.shape[1]))
+                return torch.zeros(ref.shape[0], gen_frames, pipeline.latent_dim)
+
+            monkeypatch.setattr(pipeline, "_encode_source", fake_encode)
+            monkeypatch.setattr(pipeline_auk, "sample_latents", fake_sample_latents)
+
+            requests = [
+                _batch(_prompt(audio=ref_len, knobs={"gen_seconds": 2.0}), seed=idx, output_type="latent").requests[0]
+                for idx, ref_len in enumerate(ref_lengths)
+            ]
+            outputs = pipeline.forward(DiffusionRequestBatch(requests))
+            assert len(outputs) == len(ref_lengths)
+            return recorded_shapes
+
+        # 65 x 500 = 32,500 <= 32,768 raw, but loop-graph rounds B=65 -> 128
+        # (128 x 500 = 64,000 > 32,768), so the splitter must break at B=64.
+        assert run_wave([500] * 65, loop_graph=True) == [(64, 500), (1, 500)]
+
+        # 64 x 501 = 32,064 <= 32,768 raw, but _REF_ALIGNMENT=50 rounds 501 -> 550
+        # (64 x 550 = 35,200 > 32,768), so the splitter breaks at B=32 (32 x 550 = 17,600).
+        assert run_wave([501] * 64, loop_graph=True) == [(32, 501), (32, 501)]
+
+        # 127 x 150 + 1 x 10,000 still keeps the 127 peers together because
+        # batch_bucket(127)=128 and round_up(150, 50)=150 -> 128 x 150 = 19,200 <= 32,768.
+        mixed_128 = [10000] + [0 if idx % 2 == 0 else 150 for idx in range(127)]
+        assert run_wave(mixed_128, loop_graph=True) == [(127, 150), (1, 10000)]
+
+        # Without loop-graph batch rounding (single-step graph), B=65 is not padded to 128
+        # and round_up(500, 50) == 500, so 65 x 500 = 32,500 stays in one wave.
+        assert run_wave([500] * 65, loop_graph=False) == [(65, 500)]
+        # Under enforce_eager, neither batch nor ref alignment applies.
+        assert run_wave([501] * 64, loop_graph=True, enforce_eager=True) == [(64, 501)]
 
     def test_unseeded_multi_schedule_preserves_request_order_rng(self, build_pipeline):
         pipeline, _ = build_pipeline()

@@ -191,20 +191,47 @@ def _pad_conditions(tensors: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Te
     return batch, mask
 
 
+def _effective_graph_ref_frames(
+    batch_size: int,
+    max_ref_len: int,
+    *,
+    bucket_batch: bool,
+    ref_alignment: int,
+) -> int:
+    """Padded reference frames after CUDA-graph batch-ladder and ref-length rounding."""
+    effective_batch = AuKCUDAGraphWrapper._batch_bucket(batch_size) if bucket_batch else batch_size
+    effective_ref = round_up(max_ref_len, ref_alignment) if max_ref_len > 0 and ref_alignment > 1 else max_ref_len
+    return effective_batch * effective_ref
+
+
 def _split_wave_by_ref_budget(
     items: list[_RequestCondition],
     max_batch_ref_frames: int,
+    *,
+    bucket_batch: bool = False,
+    ref_alignment: int = 1,
 ) -> list[list[_RequestCondition]]:
-    """Split a schedule-compatible wave so ``B * max(ref_len) <= max_batch_ref_frames``.
+    """Split a schedule-compatible wave so graph-padded ``B * max(ref_len) <= max_batch_ref_frames``.
 
-    Prevents a single long-reference outlier from forcing short or text-only peers
-    to allocate a multi-gigabyte ``ConvPosEmbedding`` unfold workspace during
-    reference padding. Reorders by ascending reference length unless items share
-    a ``torch.Generator``, preserving exact RNG consumption order when shared.
+    Prevents both long-reference outliers and off-ladder batch/reference rounding
+    (e.g. ``B=65`` rounded up to the ``128`` loop-graph bucket, or ``ref_len``
+    rounded up to ``_REF_ALIGNMENT``) from exceeding the padded-frame budget and
+    allocating an oversized ``ConvPosEmbedding`` unfold workspace. Reorders by
+    ascending reference length unless items share a ``torch.Generator``,
+    preserving exact RNG consumption order when shared.
     """
     if len(items) <= 1:
         return [items]
-    if len(items) * max(item.ref.shape[1] for item in items) <= max_batch_ref_frames:
+    max_ref = max(int(item.ref.shape[1]) for item in items)
+    if (
+        _effective_graph_ref_frames(
+            len(items),
+            max_ref,
+            bucket_batch=bucket_batch,
+            ref_alignment=ref_alignment,
+        )
+        <= max_batch_ref_frames
+    ):
         return [items]
 
     gen_ids = [id(item.generator) for item in items if item.generator is not None]
@@ -217,7 +244,16 @@ def _split_wave_by_ref_budget(
     for item in ordered:
         ref_len = int(item.ref.shape[1])
         next_max = max(cur_max_ref, ref_len)
-        if current and (len(current) + 1) * next_max > max_batch_ref_frames:
+        if (
+            current
+            and _effective_graph_ref_frames(
+                len(current) + 1,
+                next_max,
+                bucket_batch=bucket_batch,
+                ref_alignment=ref_alignment,
+            )
+            > max_batch_ref_frames
+        ):
             sub_waves.append(current)
             current = [item]
             cur_max_ref = ref_len
@@ -805,9 +841,17 @@ class AuKPipeline(nn.Module, SupportAudioInput, SupportAudioOutput, SupportsComp
         for group_key in list(open_groups):
             _flush_group(group_key)
 
+        graph_enabled = bool(getattr(self.cudagraph_wrapper, "enabled", False))
+        bucket_batch = graph_enabled and bool(getattr(self.cudagraph_wrapper, "loop_graph", False))
+        ref_alignment = AuKCUDAGraphWrapper._REF_ALIGNMENT if graph_enabled else 1
         outputs: dict[int, DiffusionOutput] = {}
         for (nfe, cfg, sway, t_grid, target_bucket), wave_items in waves:
-            for items in _split_wave_by_ref_budget(wave_items, self.max_dit_batch_ref_frames):
+            for items in _split_wave_by_ref_budget(
+                wave_items,
+                self.max_dit_batch_ref_frames,
+                bucket_batch=bucket_batch,
+                ref_alignment=ref_alignment,
+            ):
                 text, c_mask = _pad_conditions([item.text for item in items])
                 if len(items) == 1:
                     ref = items[0].ref
