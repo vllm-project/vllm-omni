@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+import sys
 from itertools import permutations
 from types import SimpleNamespace
 
@@ -50,3 +51,23 @@ def test_mesh_layout_checks_every_address(rank, flip_one_element, mocker):
     agreement = mocker.patch("torch.distributed.all_reduce")
     assert layout.verify(sample) == (not flip_one_element)
     agreement.assert_called_once()
+
+
+def test_gather_projection_reads_current_weights(mocker):
+    group = SimpleNamespace(rank_in_group=0, world_size=4, device_group=mocker.Mock())
+    group.device_group._get_backend.return_value.get_hccl_comm_name.return_value = "tp"
+    layer = torch.nn.Linear(4, 5, bias=False)
+    x = torch.randn(2, 4)
+    layout = RowParallelResidual(group, rows=64, width=64)
+
+    def fused(local, rhs, name, size, *, gather_output):
+        assert (name, size, gather_output) == ("tp", 4, False)
+        assert rhs.is_contiguous()
+        return local.repeat(size, 1) @ rhs, None
+
+    mocker.patch.dict(sys.modules, {"torch_npu": SimpleNamespace(npu_all_gather_base_mm=fused)})
+    with torch.no_grad():
+        for scale in (1, 2):
+            layer.weight.mul_(scale)
+            torch.testing.assert_close(layout.column(layer, x), layer(x.repeat(4, 1)))
+    group.device_group._get_backend.assert_called_once()
