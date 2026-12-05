@@ -40,6 +40,7 @@ class RowParallelResidual:
         self.rows = rows
         self.width = width
         self.rank = group.rank_in_group
+        self.comm_name: str | None = None
         # AllReduceChunkMesh rounds each subrange up to 128 bytes (64 BF16
         # elements). The last subrange consumes the remaining elements.
         count = rows * width // 4
@@ -68,8 +69,22 @@ class RowParallelResidual:
         return full
 
     def column(self, layer, tensor: torch.Tensor) -> torch.Tensor:
-        full = self.gather(tensor)
-        return layer(full)[0]
+        import torch_npu
+
+        if self.comm_name is None:
+            backend = self.group.device_group._get_backend(tensor.device)
+            self.comm_name = backend.get_hccl_comm_name(self.rank)
+        # The native collective feeds gathered token blocks to GEMM as they
+        # arrive. Read the live projection weight on every call, including
+        # after checkpoint reloads.
+        result, _ = torch_npu.npu_all_gather_base_mm(
+            tensor.contiguous(),
+            layer.weight.t().contiguous(),
+            self.comm_name,
+            self.group.world_size,
+            gather_output=False,
+        )
+        return result
 
     def row(self, layer, tensor: torch.Tensor) -> torch.Tensor:
         local = layer.quant_method.apply(layer, tensor, bias=None)
@@ -82,8 +97,9 @@ class RowParallelResidual:
 
 
 def native_residual(model, tensor: torch.Tensor) -> RowParallelResidual | None:
+    import torch_npu
     from vllm.distributed import get_tp_group
-    from vllm.model_executor.layers.linear import RowParallelLinear, UnquantizedLinearMethod
+    from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear, UnquantizedLinearMethod
 
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import (
         MiniMaxH3Attention,
@@ -111,6 +127,8 @@ def native_residual(model, tensor: torch.Tensor) -> RowParallelResidual | None:
     eligible = (
         os.environ.get("HCCL_DETERMINISTIC", "").lower() == "true"
         and torch.npu.get_device_name(tensor.device.index) == "Ascend910B1"
+        and callable(getattr(torch_npu, "npu_all_gather_base_mm", None))
+        and hasattr(tp.device_group._get_backend(tensor.device), "get_hccl_comm_name")
         and not torch.nn.modules.module._global_forward_hooks
         and not torch.nn.modules.module._global_forward_pre_hooks
         and not any(layer._forward_hooks or layer._forward_pre_hooks for layer in model.blocks.modules())
@@ -121,6 +139,14 @@ def native_residual(model, tensor: torch.Tensor) -> RowParallelResidual | None:
             and getattr(block.forward, "__func__", None) is MiniMaxH3DiTBlock.forward
             and getattr(block.attn.forward, "__func__", None) is MiniMaxH3Attention.forward
             and getattr(block.mlp.forward, "__func__", None) is MiniMaxH3MLP.forward
+            and all(
+                getattr(layer.forward, "__func__", None) is ColumnParallelLinear.forward
+                and not layer.gather_output
+                and layer.tp_size == tp.world_size
+                and layer.weight.is_contiguous()
+                and all(size % 16 == 0 for size in layer.weight.shape)
+                for layer in (block.attn.qkv_proj, block.mlp.fc1)
+            )
             and block.attn.vdn is None
             and block.attn.to_gate_compress is None
             and all(
