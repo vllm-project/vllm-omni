@@ -8,10 +8,10 @@ import copy
 import os
 import time
 from collections.abc import Callable, Generator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
-from threading import Lock
+from threading import BoundedSemaphore, Event, Lock
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -37,7 +37,8 @@ logger = init_logger(__name__)
 _MINICPMO45_SPECIAL_TOKEN_FIELDS = MiniCPMO45DuplexPolicy.SPECIAL_TOKEN_FIELDS
 _MINICPMO45_OPTIONAL_TOKEN_FIELDS = MiniCPMO45DuplexPolicy.OPTIONAL_TOKEN_FIELDS
 _MINICPMO45_FRAME_POOL_LOCK = Lock()
-_MINICPMO45_FRAME_POOL: ThreadPoolExecutor | None = None
+_MINICPMO45_FRAME_POOLS: dict[tuple[int, bool], ThreadPoolExecutor] = {}
+_MAX_EARLY_FRAME_BATCHES = 32
 
 
 def _optional_int(value: Any) -> int | None:
@@ -47,16 +48,22 @@ def _optional_int(value: Any) -> int | None:
         return None
 
 
-def _frame_preprocess_pool() -> ThreadPoolExecutor | None:
-    """Shared pool for camera-frame JPEG decode and slicing (both release the GIL); ``None`` on one CPU."""
-    global _MINICPMO45_FRAME_POOL
-    workers = min(4, os.cpu_count() or 1)
+def _frame_preprocess_pool(max_workers: int | None, *, prefetch: bool = False) -> ThreadPoolExecutor | None:
+    """Keep incoming prefetch work separate from scheduled frame preparation."""
+    available = os.cpu_count() or 1
+    if max_workers is not None and hasattr(os, "sched_getaffinity"):
+        available = len(os.sched_getaffinity(0))
+    workers = min(4 if max_workers is None else max_workers, available)
     if workers <= 1:
         return None
+    key = workers, prefetch
     with _MINICPMO45_FRAME_POOL_LOCK:
-        if _MINICPMO45_FRAME_POOL is None:
-            _MINICPMO45_FRAME_POOL = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="minicpmo45-frames")
-    return _MINICPMO45_FRAME_POOL
+        pool = _MINICPMO45_FRAME_POOLS.get(key)
+        if pool is None:
+            name = "minicpmo45-prefetch" if prefetch else "minicpmo45-frames"
+            pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=name)
+            _MINICPMO45_FRAME_POOLS[key] = pool
+    return pool
 
 
 class _UnrecoverableWindowError(RuntimeError):
@@ -254,6 +261,30 @@ class MiniCPMO45Stage0DuplexRuntime:
         self._incremental_fbank = (
             getattr(getattr(stage_model, "config", None), "duplex_incremental_fbank", False) is True
         )
+        configured_workers = getattr(getattr(stage_model, "config", None), "duplex_vision_cpu_workers", None)
+        self._vision_cpu_workers = (
+            configured_workers if type(configured_workers) is int and configured_workers > 0 else None
+        )
+        self._vision_prefetch_workers = 0
+        if getattr(getattr(stage_model, "config", None), "duplex_vision_early_cpu", False) is True:
+            total_workers = min(
+                self._vision_cpu_workers or 4,
+                len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1),
+            )
+            self._vision_prefetch_workers = total_workers // 2 if total_workers >= 4 else 0
+            self._vision_cpu_workers = total_workers - self._vision_prefetch_workers
+        self._early_vision_slots = BoundedSemaphore(_MAX_EARLY_FRAME_BATCHES)
+        self._early_vision_frames_lock = Lock()
+        self._early_vision_frames: dict[
+            tuple[str, int | None, int], tuple[tuple[object, ...], Future[list[Any] | None], Event]
+        ] = {}
+        self._bf16_vision_processor = None
+        if getattr(getattr(stage_model, "config", None), "duplex_bf16_vision_preprocess", False) is True:
+            from .vision_bf16 import BF16VisionFrameProcessor
+
+            image_processor = getattr(self.processor, "image_processor", None)
+            if type(image_processor).__name__ == "MiniCPMVImageProcessor":
+                self._bf16_vision_processor = BF16VisionFrameProcessor.try_create(self.processor)
         # Built with the model, before its weights load and it switches to eval mode:
         # the streaming encoder's CUDA graphs are captured later, by build_audio_cuda_graph().
         self._audio_graph_attempted = False
@@ -369,6 +400,12 @@ class MiniCPMO45Stage0DuplexRuntime:
         self._carried_window_units.pop(session_id, None)
         self._handed_window_units.pop(session_id, None)
         self._replay_sources.pop(session_id, None)
+        pending = getattr(self, "_early_vision_frames", None)
+        if pending:
+            with self._early_vision_frames_lock:
+                for key in [key for key in pending if key[0] == session_id]:
+                    _, _, discarded = pending.pop(key)
+                    discarded.set()
         for rid in list(self._replay_windows):
             if duplex_stage0_session_id(rid) == session_id:
                 self._replay_windows.pop(rid, None)
@@ -479,7 +516,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         return self._maybe_enable_incremental_fbank(processor)
 
     def _maybe_enable_incremental_fbank(self, processor: Any) -> Any:  # Any: remote-code processor
-        """Put the processor's streaming mel front end on the incremental path (``duplex_incremental_fbank``)."""
+        """Select an enabled streaming mel optimization for this session."""
         mel_processor = getattr(processor, "_streaming_mel_processor", None)
         if getattr(self, "_incremental_fbank", False) and mel_processor is not None:
             from vllm_omni.model_executor.models.minicpmo_4_5.duplex.incremental_fbank import enable_incremental_fbank
@@ -489,6 +526,13 @@ class MiniCPMO45Stage0DuplexRuntime:
                     "MiniCPM-o duplex_incremental_fbank: %s is not supported; the streaming fbank recomputes in full",
                     type(mel_processor).__name__,
                 )
+        elif mel_processor is not None:
+            config = getattr(getattr(self, "stage_model", None), "config", None)
+            if getattr(config, "duplex_zero_fbank", False) is True:
+                from .duplex_zero_fbank import enable_zero_fbank
+
+                if not enable_zero_fbank(mel_processor):
+                    logger.warning_once("MiniCPM-o exact all-zero fbank guard selected the original processor")
         return processor
 
     @staticmethod
@@ -639,6 +683,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         *,
         video_frames: list[Image.Image] | None = None,
         encoded_frames: list[list[torch.Tensor]] | None = None,
+        prepared_frames: list[Any] | None = None,
         input_text_token_ids: list[int] | None = None,
         text_before_unit: bool = False,
         epoch: int | None = None,
@@ -691,7 +736,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 # after the scheduler accepted a segment stop. Rebuild from
                 # the scheduler's canonical boundary, just like its content.
                 state.pending_terminator_token = completed_terminator
-        num_frames = len(encoded_frames) if encoded_frames is not None else len(video_frames or ())
+        num_frames = len(encoded_frames if encoded_frames is not None else (prepared_frames or video_frames or ()))
         # Client TEXT units are separate from server-owned result tokens
         # appended after the unit's media embeddings below.
         if interruption:
@@ -735,7 +780,11 @@ class MiniCPMO45Stage0DuplexRuntime:
         if num_frames:
             self._require_vision_token_ids()
             if encoded_frames is None:
-                encoded_frames = self._stage_vision_embeddings(video_frames or [])
+                encoded_frames = (
+                    self._encode_processed_vision_batch(prepared_frames)
+                    if prepared_frames is not None
+                    else self._stage_vision_embeddings(video_frames or [])
+                )
             if encoded_frames is None or len(encoded_frames) != num_frames:
                 return self._stage_prefill_result(False, start_time, "streaming vision embedding failed")
             if any(not slices for slices in encoded_frames):
@@ -1870,19 +1919,37 @@ class MiniCPMO45Stage0DuplexRuntime:
         process_image = getattr(self.processor, "process_image", None)
         if not callable(process_image):
             return None
+        fast_processor = getattr(self, "_bf16_vision_processor", None)
+        if fast_processor is not None:
+            import torch
+
+            vision = getattr(self.thinker, "vpm", None)
+            weight = next(vision.parameters(), None) if vision is not None else None
+            if weight is None or weight.device.type != "npu" or weight.dtype != torch.bfloat16:
+                fast_processor = None
         out: list[Any] = []
         for frame, max_slices in zip(frames, self._official_max_slice_nums(len(frames))):
             try:
-                out.append(process_image([frame], max_slice_nums=max_slices))
+                if fast_processor is None:
+                    out.append(process_image([frame], max_slice_nums=max_slices))
+                else:
+                    out.append(fast_processor.process(frame, max_slices))
             except Exception:  # noqa: BLE001 - prefill fails with a reason
                 return None
         return out
 
     def frame_kwargs(self, duplex: dict[str, Any], payload: dict[str, object]) -> dict[str, Any]:
-        """``encoded_frames`` prefetched for this append, else its decoded ``video_frames`` (``ValueError``)."""
+        """Use device or host work already prepared for this append before decoding inline."""
         encoded = self.take_prefetched_vision(duplex)
         if encoded is not None:
             return {"encoded_frames": encoded}
+        frames = payload.get("video_frames")
+        if isinstance(frames, list) and frames:
+            ready = self._take_early_vision_frames(self._vision_prefetch_key(duplex), tuple(frames))
+            if ready is not None:
+                processed = ready.result()
+                if processed is not None:
+                    return {"prepared_frames": processed}
         return {"video_frames": self._decode_video_frames_payload(payload)}
 
     @staticmethod
@@ -1890,6 +1957,77 @@ class MiniCPMO45Stage0DuplexRuntime:
         """``(session_id, epoch, seq)`` of an append, parsed like ``preprocess`` does; ``None`` if unkeyed."""
         session_id, seq = str(duplex.get("session_id") or ""), _optional_int(duplex.get("seq"))
         return (session_id, _optional_int(duplex.get("epoch")), seq) if session_id and seq is not None else None
+
+    def prefetch_vision_cpu(self, buffer: dict[str, Any]) -> None:
+        """Queue only CPU frame work when a native append reaches the stage socket."""
+        duplex = buffer.get("duplex")
+        if not isinstance(duplex, dict) or duplex.get("data_plane") is not True:
+            return
+        key = self._vision_prefetch_key(duplex)
+        payload = duplex.get("payload")
+        frames = payload.get("video_frames") if isinstance(payload, dict) else None
+        if key is None or not isinstance(frames, list) or not frames:
+            return
+        pool = _frame_preprocess_pool(self._vision_prefetch_workers, prefetch=True)
+        if pool is None:
+            return
+        with self._early_vision_frames_lock:
+            pending = self._early_vision_frames
+            if self._vision_prefetch_workers == 0 or key in pending:
+                return
+            if len(pending) >= _MAX_EARLY_FRAME_BATCHES:
+                completed = next((old for old, (_, work, _) in pending.items() if work.done()), None)
+                if completed is None:
+                    return
+                del pending[completed]
+            if not self._early_vision_slots.acquire(blocking=False):
+                return
+            inputs = tuple(frames)
+            discarded = Event()
+            try:
+                future = pool.submit(self._prepare_early_vision_payload, inputs, discarded)
+            except (OSError, RuntimeError):
+                discarded.set()
+                self._vision_prefetch_workers = 0
+                logger.warning_once("MiniCPM-o early frame prefetch disabled after worker startup failure")
+                return
+            pending[key] = (inputs, future, discarded)
+        future.add_done_callback(lambda _: self._early_vision_slots.release())
+
+    def _take_early_vision_frames(
+        self, key: tuple[str, int | None, int] | None, frames: tuple[object, ...]
+    ) -> Future[list[Any] | None] | None:
+        if key is None or not getattr(self, "_early_vision_frames", None):
+            return None
+        with self._early_vision_frames_lock:
+            pending = self._early_vision_frames.get(key)
+            if pending is None or pending[0] != frames:
+                return None
+            del self._early_vision_frames[key]
+        _, future, discarded = pending
+        if not future.done():
+            discarded.set()
+            return None
+        if future.cancelled():
+            return None
+        logger.info_once("MiniCPM-o early CPU frame preprocessing used")
+        return future
+
+    def _prepare_early_vision_payload(self, frames: tuple[object, ...], discarded: Event) -> list[Any] | None:
+        if discarded.is_set():
+            return None
+        try:
+            return self._prepare_vision_payload(frames)
+        except Exception:  # noqa: BLE001
+            logger.debug("MiniCPM-o early CPU frame preprocessing failed", exc_info=True)
+            return None
+
+    def _prepare_vision_payload(self, frames: tuple[object, ...]) -> list[Any] | None:
+        try:
+            decoded = self._decode_video_frames_payload({"video_frames": list(frames)})
+        except ValueError:
+            return None
+        return self._preprocess_frames(decoded) if decoded else None
 
     def prefetch_vision(self, appends: list[dict[str, Any]]) -> None:
         """Encode this step's appends' camera frames in ``vision_batch_size``-append tower calls.
@@ -1911,20 +2049,23 @@ class MiniCPMO45Stage0DuplexRuntime:
         if not jobs or not callable(getattr(self.processor, "process_image", None)):
             return
 
-        def preprocess(frames: tuple[object, ...]) -> list[Any] | None:
-            try:
-                decoded = self._decode_video_frames_payload({"video_frames": list(frames)})
-            except ValueError:
-                return None
-            return self._preprocess_frames(decoded) if decoded else None
-
-        pool = _frame_preprocess_pool() if len(jobs) > 1 else None
+        pool = _frame_preprocess_pool(getattr(self, "_vision_cpu_workers", None)) if len(jobs) > 1 else None
 
         def start(chunk: list[tuple[Any, tuple[object, ...]]]) -> list[Any]:
-            return [pool.submit(preprocess, frames) if pool is not None else frames for _, frames in chunk]
+            out = []
+            for key, frames in chunk:
+                early = self._take_early_vision_frames(key, frames)
+                out.append(early or (pool.submit(self._prepare_vision_payload, frames) if pool is not None else frames))
+            return out
 
         def finish(started: list[Any]) -> list[list[Any] | None]:
-            return [item.result() if pool is not None else preprocess(item) for item in started]
+            ready = []
+            for item in started:
+                if not isinstance(item, Future):
+                    ready.append(self._prepare_vision_payload(item))
+                    continue
+                ready.append(item.result())
+            return ready
 
         size = self._vision_prefetch_chunk_size()
         chunks = [jobs[begin : begin + size] for begin in range(0, len(jobs), size)]

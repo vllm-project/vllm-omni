@@ -236,3 +236,30 @@ def test_platform_connector_overlay_preserves_inherited_options(tmp_path, monkey
     # Worker resolution also adds transport-owned role/wakeup metadata.
     for key, value in expected["connector_of_shared_memory"]["extra"].items():
         assert stage_extra[key] == value
+
+
+def test_ascend_duplex_preparation_is_opt_in(monkeypatch) -> None:
+    flags = {
+        "duplex_audio_encoder_batching": True,
+        "duplex_bf16_vision_preprocess": True,
+        "duplex_pack_prompt_handoff": True,
+        "duplex_vision_cpu_workers": 8,
+        "duplex_vision_early_cpu": True,
+        "duplex_zero_fbank": True,
+    }
+    profile = "minicpmo_4_5_ascend_duplex_preparation.yaml"
+    baseline, baseline_stages = _resolve_stages(monkeypatch, "npu")
+    config, stages = _resolve_stages(monkeypatch, "npu", profile)
+    assert config.duplex_session.max_sessions == baseline.duplex_session.max_sessions == 16
+    args = dict(stages[0].yaml_engine_args)
+    assert args.pop("hf_overrides") == flags
+    assert args == baseline_stages[0].yaml_engine_args
+    for name in ("minicpmo_4_5_2gpu.yaml", "realtime_venus_omni.yaml", "sage_interaction.yaml"):
+        deploy = resolve_deploy_yaml(get_deploy_config_path(name))
+        stage_lists = (deploy.get("stages", []), deploy.get("platforms", {}).get("npu", {}).get("stages", []))
+        assert not any(
+            flags.keys() & stage.get("hf_overrides", {}).keys() for entries in stage_lists for stage in entries
+        ), name
+    _, gpu = _resolve_stages(monkeypatch, "cuda", profile)
+    _, gpu_baseline = _resolve_stages(monkeypatch, "cuda")
+    assert gpu[0].yaml_engine_args == gpu_baseline[0].yaml_engine_args

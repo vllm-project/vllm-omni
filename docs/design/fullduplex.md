@@ -1754,6 +1754,21 @@ vision CUDA graphs and the fused scaled softmax remain enabled in that profile.
 Selecting SDPA explicitly allows fused encoder layers, but can change BF16 vision
 outputs and requires rechecking long-video recognition for the workload.
 
+On Ascend, use `minicpmo_4_5_ascend_duplex_preparation.yaml` with
+`--deploy-config` to enable the single-card MiniCPM-o preparation profile.
+It prepares compatible camera frames
+in an affinity-aware CPU pool. The worker may start this work at append receipt.
+It matches ready results by session, epoch, append sequence, and frame payload.
+An unfinished prefetch falls back to ordinary frame preparation.
+The BF16 patch path uses the original image geometry and verifies its inputs
+against the checkpoint processor before use.
+
+The profile uses the existing streaming audio batch encoder for compatible
+sessions. Entirely zero PCM windows use the guarded log-mel shortcut, with
+nonzero windows still processed by the checkpoint. The Thinker can pass prompt
+IDs as a little-endian byte snapshot. The Talker accepts both packed snapshots
+and legacy lists.
+
 MiniCPM-o deployments select `TRITON_ATTN` for CUDA stage 0, including the
 standalone 2-GPU, 3-GPU and 8x4090 layouts and inherited replica and turn-mode
 profiles. Talker and NPU attention settings are unchanged. This aligns the

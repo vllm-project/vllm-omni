@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+from concurrent.futures import Future
+from threading import BoundedSemaphore, Event, Lock
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex import stage0
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_zero_fbank import enable_zero_fbank
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.vision_bf16 import BF16VisionFrameProcessor
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+def test_unfinished_prefetch_is_discarded_and_falls_back():
+    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
+    runtime._early_vision_frames_lock = Lock()
+    key = ("session", 1, 2)
+    future = Future()
+    another = Future()
+    discarded = Event()
+    runtime._early_vision_frames = {
+        key: (("frame",), future, discarded),
+        ("other", 0, 0): (("other frame",), another, Event()),
+    }
+
+    assert runtime._take_early_vision_frames(key, ("different retry frame",)) is None
+    assert not future.done()
+    assert runtime._take_early_vision_frames(key, ("frame",)) is None
+    assert discarded.is_set()
+    assert not future.done()
+    assert not another.done()
+    assert key not in runtime._early_vision_frames
+
+
+def test_running_prefetch_is_not_waited_on_and_ready_retry_is_reused():
+    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
+    runtime._early_vision_frames_lock = Lock()
+    key = ("session", 1, 2)
+    slow = Future()
+    assert slow.set_running_or_notify_cancel()
+    runtime._early_vision_frames = {key: (("frame",), slow, Event())}
+
+    assert runtime._take_early_vision_frames(key, ("frame",)) is None
+    assert not slow.done()
+    ready = Future()
+    ready.set_result(["prepared"])
+    runtime._early_vision_frames[key] = (("frame",), ready, Event())
+    slow.set_result(["discarded"])
+    assert runtime._take_early_vision_frames(key, ("frame",)) is ready
+    assert ready.result() == ["prepared"]
+
+
+def test_zero_fbank_rejects_unknown_and_incomplete_processors():
+    class StreamingMelProcessorExact:
+        pass
+
+    assert not enable_zero_fbank(object())
+    assert not enable_zero_fbank(StreamingMelProcessorExact())
+
+
+def test_zero_fbank_qualification_exception_keeps_original_processor():
+    class MiniCPMAAudioProcessor:
+        sampling_rate = 16000
+        n_fft = 400
+        hop_length = 160
+        n_samples = 480000
+        dither = 0.0
+        mel_filters = np.empty((201, 80))
+
+    class StreamingMelProcessorExact:
+        sample_rate = 16000
+        feature_extractor = MiniCPMAAudioProcessor()
+
+        def __copy__(self):
+            raise RuntimeError("processor cannot be cloned")
+
+    processor = StreamingMelProcessorExact()
+    assert not enable_zero_fbank(processor)
+    assert type(processor) is StreamingMelProcessorExact
+
+
+def test_discarded_queue_entries_hold_prefetch_capacity(monkeypatch):
+    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
+    runtime._early_vision_frames_lock = Lock()
+    runtime._early_vision_frames = {}
+    runtime._early_vision_slots = BoundedSemaphore(2)
+    runtime._vision_prefetch_workers = 2
+    queued = []
+
+    def submit(function, *args):
+        pending = Future()
+        queued.append((function, args, pending))
+        return pending
+
+    monkeypatch.setattr(stage0, "_frame_preprocess_pool", lambda *args, **kwargs: SimpleNamespace(submit=submit))
+    prep = Mock()
+    runtime._prepare_vision_payload = prep
+
+    def append(seq):
+        runtime.prefetch_vision_cpu(
+            {"duplex": {"data_plane": True, "session_id": "s", "seq": seq, "payload": {"video_frames": ["frame"]}}}
+        )
+
+    for seq in range(4):
+        append(seq)
+        assert runtime._take_early_vision_frames(("s", None, seq), ("frame",)) is None
+    assert len(queued) == 2
+    function, args, pending = queued[0]
+    assert all(not item[2].done() for item in queued)
+    pending.set_result(function(*args))
+    prep.assert_not_called()
+    append(4)
+    assert len(queued) == 3
+
+
+def test_bf16_processor_construction_fails_safely():
+    assert BF16VisionFrameProcessor.try_create(object()) is None
+
+
+def test_bf16_processing_error_calls_original_processor():
+    process_image = Mock(return_value={"reference": True})
+    bf16 = BF16VisionFrameProcessor.__new__(BF16VisionFrameProcessor)
+    bf16.processor = SimpleNamespace(process_image=process_image)
+    bf16._verified = {}
+    bf16._prepare = Mock(side_effect=RuntimeError("could not pack frame"))
+    frame = object()
+
+    assert bf16.process(frame, 1) == {"reference": True}
+    process_image.assert_called_once_with([frame], max_slice_nums=1)
+
+
+def test_thread_start_failure_disables_prefetch_and_discards_queued_work(monkeypatch):
+    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
+    runtime._early_vision_frames_lock = Lock()
+    runtime._early_vision_frames = {}
+    runtime._early_vision_slots = BoundedSemaphore(1)
+    runtime._vision_prefetch_workers = 2
+    runtime._prepare_vision_payload = Mock()
+    queued = []
+
+    def submit(function, *args):
+        queued.append((function, args))
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(stage0, "_frame_preprocess_pool", lambda *args, **kwargs: SimpleNamespace(submit=submit))
+    for seq in range(3):
+        runtime.prefetch_vision_cpu(
+            {"duplex": {"data_plane": True, "session_id": "s", "seq": seq, "payload": {"video_frames": ["frame"]}}}
+        )
+
+    assert runtime._vision_prefetch_workers == 0
+    assert len(queued) == 1
+    assert not runtime._early_vision_slots.acquire(blocking=False)
+    function, args = queued[0]
+    assert function(*args) is None
+    runtime._prepare_vision_payload.assert_not_called()
