@@ -30,6 +30,7 @@ import uvloop
 import vllm.envs as envs
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.routing import APIRoute
 from PIL import Image
 from starlette.datastructures import State
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -491,6 +492,10 @@ async def omni_run_server_worker(
                 "These mutate model weights and must not be exposed in "
                 "untrusted environments."
             )
+            # Upstream dev mode may have registered these paths first.
+            for route in weight_transfer_api.router.routes:
+                if isinstance(route, APIRoute):
+                    remove_route_from_app(app, route.path, route.methods)
             app.include_router(weight_transfer_api.router)
 
         # OMNI: Override upstream exception handlers with Omni-aware versions

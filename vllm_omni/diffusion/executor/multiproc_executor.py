@@ -290,11 +290,12 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
 
         result = response.get("result")
         if isinstance(result, bool):
-            # Only bool-returning RPCs participate in the all-rank AND.
             # Non-bool results leave bool_result unset and are ignored here.
             bool_results = [
                 status.get("bool_result") for status in rank_statuses if status.get("bool_result") is not None
             ]
+            if response.get("method") == "abort_weight_update":
+                return result or any(bool_results)
             if bool_results and not all(bool_results):
                 return False
         return result

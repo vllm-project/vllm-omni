@@ -147,7 +147,9 @@ def _spawn_ipc_exporter(source_tensors: list[tuple[str, torch.Tensor]]):
     return payload, proc
 
 
-async def _transfer_weights(engine: AsyncOmni, source_tensors: list[tuple[str, torch.Tensor]]) -> None:
+async def _transfer_weights(
+    engine: AsyncOmni, source_tensors: list[tuple[str, torch.Tensor]], weight_version: str | None = None
+) -> None:
     """Run one full four-phase round with the given source tensors.
 
     The payload is built by a helper process that mirrors
@@ -157,9 +159,10 @@ async def _transfer_weights(engine: AsyncOmni, source_tensors: list[tuple[str, t
     """
     payload, exporter = _spawn_ipc_exporter(source_tensors)
     try:
-        await engine.start_weight_update()
+        update_id = uuid.uuid4().hex if weight_version is not None else None
+        await engine.start_weight_update(update_id=update_id, require_update_id_on_finish=update_id is not None)
         await engine.update_weights(payload)
-        await engine.finish_weight_update()
+        await engine.finish_weight_update(weight_version=weight_version, update_id=update_id)
     finally:
         del payload
         exporter.terminate()
@@ -262,7 +265,7 @@ async def test_weight_transfer_changes_generation():
         # Step 4: Ship the pristine snapshot again -> image3 must return to
         # (near) image1.
         restored_tensors = [(name, tensor.clone()) for name, tensor in pristine_tensors]
-        await _transfer_weights(engine, restored_tensors)
+        await _transfer_weights(engine, restored_tensors, weight_version="restored")
 
         output3 = await _generate_once(
             engine, prompt, request_id=f"restored_{uuid.uuid4().hex[:8]}", sampling_params=sampling_params
