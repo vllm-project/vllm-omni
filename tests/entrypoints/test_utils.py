@@ -21,7 +21,6 @@ from vllm_omni.config.composable_parallel import (
     StrategySpec,
     TakeRank,
 )
-from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
 from vllm_omni.config.resolver import (
     OmniConfigResolution,
     _convert_dataclasses_to_dict,
@@ -613,7 +612,9 @@ class TestResolveOmniConfig:
         assert resolved.omni_lb_policy is None
 
     def test_registered_resolution_exposes_forced_aligner_topology(self, mocker: MockerFixture):
-        pipeline = OMNI_PIPELINES["qwen3_tts"]
+        from vllm_omni.config.pipeline_registry import resolve_pipeline_config
+
+        pipeline = resolve_pipeline_config("qwen3_tts")
         assert isinstance(pipeline, PipelineConfig)
         mocker.patch(
             "vllm_omni.config.config_factory.StageConfigFactory.get_pipeline_config",

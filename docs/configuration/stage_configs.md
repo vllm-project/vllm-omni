@@ -760,12 +760,8 @@ Select one of these deployment profiles:
 
 | Profile | Runner | Code2Wav graph batches | Intended use |
 | --- | --- | --- | --- |
-| `qwen3_tts.yaml` | V2 | B1 | Shipped default; experimental |
-| `qwen3_tts_high_concurrency_b2.yaml` | V2 | B1, B2 | Opt-in throughput tuning |
-| `qwen3_tts_high_concurrency_b4.yaml` | V2 | B1, B2, B3, B4 | Experimental throughput / buffered playback |
-| `qwen3_tts_high_concurrency_single_gpu.yaml` | V2 | B1–B8 | Experimental two-stage deployment on one GPU, with MPS |
-| `qwen3_tts_high_concurrency.yaml` | V2 (default) | Existing defaults | Original high-concurrency tuning |
-| `qwen3_tts_fused_single_gpu.yaml` | V2 | N/A (in-Talker decoder) | Opt-in single-stage CUDA pipeline on one GPU |
+| `qwen3_tts_fused_single_gpu.yaml` | V2 | N/A (in-Talker decoder) | Shipped CUDA default on >= 32 GiB GPUs (single-stage on one GPU) |
+| `qwen3_tts.yaml` | V2 | B1 | Default on 24 GiB CUDA GPUs, non-CUDA platforms, and explicit two-stage deployments |
 
 Use `qwen3_tts.yaml` for the default V2 deployment on CUDA, ROCm, NPU and XPU.
 The B2/B4 and single-GPU profiles retain their distinct tuning; they are not required to enable V2.
@@ -804,21 +800,23 @@ its existing `talker_mtp` entry point for V1.
 
 ### Selecting one or two Qwen3-TTS stages
 
-Choose the deployment profile explicitly with `--deploy-config`. The default
-`qwen3_tts` pipeline retains two stages: the Talker publishes codec chunks to
-Code2Wav, which produces audio. Its stage devices can be placed on the same
-GPU or on separate GPUs. `qwen3_tts_fused` is a separate, opt-in pipeline for
-one CUDA GPU: the Talker owns the stateful codec decoder and emits PCM directly,
-without a Code2Wav engine or stage connector.
+On CUDA GPUs with at least 32 GiB total memory, `qwen3_tts` defaults to the
+single-stage `qwen3_tts_fused` pipeline (`qwen3_tts_fused_single_gpu.yaml`):
+the Talker owns the stateful codec decoder and emits PCM directly on one GPU,
+without a Code2Wav engine or stage connector. On smaller CUDA GPUs (such as
+24 GiB L4) and non-CUDA platforms (NPU, ROCm, XPU, MUSA), `qwen3_tts` defaults
+to the two-stage `qwen3_tts_2stage` pipeline (`qwen3_tts.yaml`). Either topology
+can still be selected explicitly with `--deploy-config` (for example, pass
+`--deploy-config vllm_omni/deploy/qwen3_tts.yaml` when using `-tp > 1`,
+`--no-async-chunk`, `--enable-prefix-caching`, or `/v1/run`).
 
 ```bash
-# Two stages on one GPU; the two-stage pipeline remains independently selectable.
-vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --omni \
-  --deploy-config vllm_omni/deploy/qwen3_tts_high_concurrency_single_gpu.yaml
+# Default on >= 32 GiB CUDA GPUs: one stage on one GPU; no inter-stage transport or Code2Wav scheduling.
+vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --omni
 
-# One stage on one GPU; no inter-stage transport or Code2Wav scheduling.
+# Explicit two-stage deployment (default on 24 GiB CUDA GPUs and non-CUDA platforms).
 vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --omni \
-  --deploy-config vllm_omni/deploy/qwen3_tts_fused_single_gpu.yaml
+  --deploy-config vllm_omni/deploy/qwen3_tts.yaml
 ```
 
 The single-stage profile requires CUDA, V2, asynchronous chunks, TP=PP=1,
@@ -828,10 +826,9 @@ its latent output belongs to the Code2Wav input contract. Single-stage options
 live in `stages[].additional_config`; two-stage transport and first-frame
 options live in `connectors.*.extra`.
 
-The single-stage profile defaults `talker_stream_first_audio` to `false` for
-throughput. To opt into a separate first-frame delivery queue, save this
-overlay beside the bundled deployment files and pass its path to
-`--deploy-config`:
+To override single-stage options (such as enabling `talker_stream_first_audio`
+or reducing `max_num_seqs` for 24 GiB cards), save an overlay beside the
+bundled deployment files and pass its path to `--deploy-config`:
 
 ```yaml
 base_config: qwen3_tts_fused_single_gpu.yaml
@@ -864,10 +861,8 @@ the shared worker does not select Qwen's context length or codebook layout.
 
 ### Qwen3-TTS first-frame delivery and rollback
 
-The standard `qwen3_tts.yaml`, `qwen3_tts_high_concurrency.yaml`
-and `qwen3_tts_high_concurrency_b2.yaml` profiles
-enable the `talker_first_audio` connector option, as does the experimental
-two-stage `qwen3_tts_high_concurrency_single_gpu.yaml` profile.
+The two-stage `qwen3_tts.yaml` profile enables the `talker_first_audio`
+connector option.
 This changes the default CUDA MRV2 streaming path:
 residual prediction runs eagerly after the Talker sample, the Talker loads
 an additional first-frame decoder with its weights and CUDA graphs, and the
@@ -936,10 +931,8 @@ does not claim bitwise or quality equivalence.
 ### Experimental MPS deployment
 
 NVIDIA MPS lets colocated CUDA stage processes share GPU execution resources.
-It is disabled by default. The experimental
-`qwen3_tts_high_concurrency_single_gpu.yaml` profile sets `cuda_mps: true`,
-alongside cached residual prediction, fused sampling, time-major codec
-convolutions, first-frame delivery, and larger graph batches.
+It is disabled by default; set `cuda_mps: true` in a custom two-stage deploy
+overlay to opt in.
 
 A missing `nvidia-cuda-mps-control` binary, an MPS daemon that fails to start
 or answer `get_server_list` (including an unreachable operator-managed

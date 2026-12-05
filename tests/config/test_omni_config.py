@@ -351,14 +351,14 @@ def test_serve_routes_llm_only_cache_flag_in_mixed_pipeline() -> None:
 def test_serve_rejects_ambiguous_kv_cache_memory_budget() -> None:
     with pytest.raises(ValueError, match=r"--kv-cache-memory-bytes .*\[0, 1\].*--stage-overrides"):
         _from_pipeline_key(
-            "qwen3_tts",
+            "qwen3_tts_2stage",
             cli_overrides={SERVE_CLI_SCOPE_KEY: True, "kv_cache_memory_bytes": 1048576},
         )
 
 
 def test_serve_scopes_kv_cache_budget_and_keeps_pipeline_flags() -> None:
     config = _from_pipeline_key(
-        "qwen3_tts",
+        "qwen3_tts_2stage",
         cli_overrides={
             SERVE_CLI_SCOPE_KEY: True,
             "stage_id": 0,
@@ -375,7 +375,7 @@ def test_serve_scopes_kv_cache_budget_and_keeps_pipeline_flags() -> None:
     assert [stage.model_config.served_model_name for stage in config.stage_configs] == [["custom-tts"]] * 2
 
 
-@pytest.mark.parametrize("model_type", ["qwen3_tts", "minimax_h3_disaggregated"])
+@pytest.mark.parametrize("model_type", ["qwen3_tts_2stage", "minimax_h3_disaggregated"])
 @pytest.mark.parametrize("stage_id", ["1", "01"])
 def test_serve_nested_stage_parallel_config_masks_flat_tp(model_type: str, stage_id: str) -> None:
     config = _from_pipeline_key(
@@ -393,7 +393,7 @@ def test_serve_nested_stage_parallel_config_masks_flat_tp(model_type: str, stage
 def test_serve_nested_null_does_not_mask_flat_llm_tp() -> None:
     with pytest.raises(ValueError, match=r"--tensor-parallel-size .*\[0, 1\].*--stage-overrides"):
         _from_pipeline_key(
-            "qwen3_tts",
+            "qwen3_tts_2stage",
             cli_overrides={
                 SERVE_CLI_SCOPE_KEY: True,
                 "tensor_parallel_size": 2,
@@ -772,7 +772,7 @@ def test_frontend_log_stats_flag_is_not_an_unowned_stage_argument(disabled):
 
 def test_from_pipeline_config_applies_cli_overrides_without_stage_config_runtime_bridge():
     omni_config = _from_pipeline_key(
-        "qwen3_tts",
+        "qwen3_tts_2stage",
         cli_overrides={
             "stage_0_max_num_seqs": 7,
             "stage_1_tensor_parallel_size": 2,
@@ -997,9 +997,9 @@ def test_stage_scoped_disable_lora_overrides_global_enable_on_single_stage_pipel
 @pytest.mark.parametrize(
     ("model_type", "cli_overrides"),
     [
-        ("qwen3_tts", {"enable_lora": True}),
-        ("qwen3_tts", {"max_lora_rank": 64}),
-        ("qwen3_tts", {"max_cpu_loras": 4}),
+        ("qwen3_tts_2stage", {"enable_lora": True}),
+        ("qwen3_tts_2stage", {"max_lora_rank": 64}),
+        ("qwen3_tts_2stage", {"max_cpu_loras": 4}),
         ("bagel", {"enable_lora": True}),
         ("bagel", {"max_lora_rank": 64}),
     ],
@@ -1143,7 +1143,7 @@ def test_from_pipeline_config_rejects_full_payload_input_capability_overrides(
     engine_extras,
     cli_overrides,
 ):
-    pipeline = _resolve_pipeline_or_skip("qwen3_tts")
+    pipeline = _resolve_pipeline_or_skip("qwen3_tts_2stage")
     deploy = DeployConfig(
         stages=[
             StageDeployConfig(
@@ -1171,7 +1171,7 @@ def test_from_pipeline_config_rejects_full_payload_input_capability_overrides(
     ids=["global", "ar-stage", "generation-stage"],
 )
 def test_from_pipeline_config_accepts_upstream_cache_dtype_for_llm_stages(cli_overrides, stage_id):
-    stage = _from_pipeline_key("qwen3_tts", cli_overrides=cli_overrides).stage_by_id(stage_id)
+    stage = _from_pipeline_key("qwen3_tts_2stage", cli_overrides=cli_overrides).stage_by_id(stage_id)
 
     assert stage.cache_config.cache_dtype == "fp8"
     assert "cache_dtype" in stage.cache_config._omni_explicit_fields
@@ -1461,14 +1461,14 @@ def test_from_pipeline_config_records_loaded_deploy_path_on_orchestrator_config(
 
 
 def test_from_pipeline_config_dispatches_async_chunk_processors_without_mutating_topology():
-    pipeline = _resolve_pipeline_or_skip("qwen3_tts")
+    pipeline = _resolve_pipeline_or_skip("qwen3_tts_2stage")
 
-    async_config = _from_pipeline_key("qwen3_tts")
+    async_config = _from_pipeline_key("qwen3_tts_2stage")
     assert async_config.stage_by_id(0).custom_process_next_stage_input_func.endswith("talker2code2wav_async_chunk")
     assert async_config.stage_by_id(1).custom_process_input_func is None
     assert async_config.stage_by_id(1).model_config.requires_full_payload_input is True
 
-    sync_config = _from_pipeline_key("qwen3_tts", cli_overrides={"async_chunk": False})
+    sync_config = _from_pipeline_key("qwen3_tts_2stage", cli_overrides={"async_chunk": False})
     assert sync_config.stage_by_id(0).custom_process_next_stage_input_func.endswith("talker2code2wav_full_payload")
     assert sync_config.stage_by_id(1).custom_process_input_func.endswith("talker2code2wav_token_only")
     assert sync_config.stage_by_id(1).model_config.requires_full_payload_input is True
@@ -1479,7 +1479,7 @@ def test_from_pipeline_config_dispatches_async_chunk_processors_without_mutating
 
 def test_from_pipeline_config_async_chunk_none_preserves_yaml_default():
     """Ensure passing None for async chunk in when creating from pipeline keeps yaml defaults."""
-    config = _from_pipeline_key("qwen3_tts", cli_overrides={"async_chunk": None})
+    config = _from_pipeline_key("qwen3_tts_2stage", cli_overrides={"async_chunk": None})
     talker_cfg = config.stage_by_id(0)
     custom_proc = talker_cfg.custom_process_next_stage_input_func
     assert custom_proc is not None
@@ -2073,34 +2073,15 @@ def test_qwen3_omni_first_frame_checks_the_codec_incoming_connector(tmp_path, co
     assert spec["extra"]["talker_first_audio"] is enabled
 
 
-def test_qwen3_tts_b2_retunes_do_not_change_base_profile():
-    default = resolve_deploy_yaml(_DEPLOY_DIR / "qwen3_tts_high_concurrency.yaml")
-    tuned = resolve_deploy_yaml(_DEPLOY_DIR / "qwen3_tts_high_concurrency_b2.yaml")
-    default_extra = default["connectors"]["connector_of_shared_memory"]["extra"]
-    tuned_extra = tuned["connectors"]["connector_of_shared_memory"]["extra"]
-
-    # B2 batch stays consistent with the graph buckets; the base profile is untouched.
-    assert default_extra["decode_batch_max_size"] == 1
-    assert tuned_extra["decode_batch_max_size"] == 2
-    assert tuned_extra["decode_cudagraph_batch_sizes"] == [1, 2]
-    assert tuned_extra["code_predictor_prefix_graphs"] is False
-    assert tuned["stages"][1]["enforce_eager"] is False
-    assert default["stages"][1]["enforce_eager"] is True
-
-
-def test_qwen3_tts_high_concurrency_single_gpu_rocm_uses_mrv2_with_eager_code2wav():
-    deploy_path = _DEPLOY_DIR / "qwen3_tts_high_concurrency_single_gpu.yaml"
-    deploy = _apply_platform_overrides(load_deploy_config(deploy_path), platform="rocm")
-    pipeline = _resolve_pipeline_or_skip("qwen3_tts")
-
-    assert deploy.cuda_mps is False
-    assert deploy.stages[1].enforce_eager is True
-
+def test_qwen3_tts_fused_profile_uses_mrv2_single_stage():
+    deploy_path = _DEPLOY_DIR / "qwen3_tts_fused_single_gpu.yaml"
+    deploy = load_deploy_config(deploy_path)
+    assert deploy.pipeline == "qwen3_tts_fused"
+    pipeline = _resolve_pipeline_or_skip("qwen3_tts_fused")
     stages = merge_pipeline_deploy(pipeline, deploy)
-    assert [stage.yaml_engine_args["use_v2_model_runner"] for stage in stages] == [True, True]
-    assert stages[1].yaml_engine_args["enforce_eager"] is True
-    assert [stage.yaml_runtime["devices"] for stage in stages] == ["0", "0"]
-    assert all(stage.yaml_runtime.get("cuda_mps", False) is False for stage in stages)
+    assert len(stages) == 1
+    assert stages[0].yaml_engine_args["use_v2_model_runner"] is True
+    assert stages[0].yaml_engine_args["additional_config"]["talker_stream_decode"] is True
 
 
 def test_vllm_omni_stage_config_public_fields_use_typed_stage_realizations():
@@ -2631,7 +2612,7 @@ def test_diffusion_parallel_config_derives_sequence_parallel_size_from_all_three
 
 
 def test_stage_realizations_use_stage_specific_parallel_config_types():
-    qwen_config = _from_pipeline_key("qwen3_tts")
+    qwen_config = _from_pipeline_key("qwen3_tts_2stage")
     ar_stage = qwen_config.stage_by_id(0)
     generation_stage = qwen_config.stage_by_id(1)
     diffusion_stage = _from_pipeline_key("hunyuan_image3_dit").stage_by_id(0)
@@ -3436,7 +3417,7 @@ def test_dlo_and_reference_kv_config_reject_invalid_settings(chunk_size_mb, kv_c
 @pytest.mark.parametrize("pipeline_async", [True, False])
 @pytest.mark.parametrize("stage_async", [None, False, True])
 def test_stage_async_chunk_opt_out_matches_legacy_config(pipeline_async, stage_async):
-    pipeline = _resolve_pipeline_or_skip("qwen3_tts")
+    pipeline = _resolve_pipeline_or_skip("qwen3_tts_2stage")
     deploy = DeployConfig(
         async_chunk=pipeline_async,
         stages=[StageDeployConfig(stage_id=i, async_chunk=stage_async) for i in (0, 1)],
@@ -3455,7 +3436,7 @@ def test_stage_async_chunk_opt_out_matches_legacy_config(pipeline_async, stage_a
 @pytest.mark.parametrize("disabled_stage", [0, 1])
 @pytest.mark.parametrize("builder", [merge_pipeline_deploy, VllmOmniConfig.from_pipeline_config])
 def test_async_chunk_rejects_mismatched_connector_edge(disabled_stage, builder):
-    pipeline = _resolve_pipeline_or_skip("qwen3_tts")
+    pipeline = _resolve_pipeline_or_skip("qwen3_tts_2stage")
     deploy = DeployConfig(
         async_chunk=True,
         stages=[StageDeployConfig(stage_id=disabled_stage, async_chunk=False)],
@@ -3471,7 +3452,7 @@ def test_async_chunk_rejects_mismatched_connector_edge(disabled_stage, builder):
 @pytest.mark.parametrize("from_yaml", [False, True])
 @pytest.mark.parametrize("builder", [merge_pipeline_deploy, VllmOmniConfig.from_pipeline_config])
 def test_async_chunk_rejects_quoted_false_before_selecting_processors(tmp_path, scope, from_yaml, builder):
-    pipeline = _resolve_pipeline_or_skip("qwen3_tts")
+    pipeline = _resolve_pipeline_or_skip("qwen3_tts_2stage")
     if from_yaml:
         path = tmp_path / "quoted_false.yaml"
         path.write_text(
@@ -3597,11 +3578,14 @@ def test_structured_diffusion_stage_rejects_explicit_shared_engine_field(field_n
         _build_single_diffusion_config(**config_kwargs)
 
 
-def test_mps_is_explicit_only_in_experimental_single_gpu_profile():
+def test_mps_is_explicit_only_in_deploy_overlay(tmp_path):
     assert not load_deploy_config(_DEPLOY_DIR / "qwen3_tts.yaml").cuda_mps
-    deploy = load_deploy_config(_DEPLOY_DIR / "qwen3_tts_high_concurrency_single_gpu.yaml")
+    assert not load_deploy_config(_DEPLOY_DIR / "qwen3_tts_fused_single_gpu.yaml").cuda_mps
+    overlay = tmp_path / "mps.yaml"
+    overlay.write_text(f"base_config: {_DEPLOY_DIR / 'qwen3_tts.yaml'}\ncuda_mps: true\n")
+    deploy = load_deploy_config(overlay)
     assert deploy.cuda_mps
-    pipeline = _resolve_pipeline_or_skip("qwen3_tts")
+    pipeline = _resolve_pipeline_or_skip("qwen3_tts_2stage")
     stages = merge_pipeline_deploy(pipeline, deploy)
     assert all(stage.yaml_runtime["cuda_mps"] is True for stage in stages)
 
@@ -3613,12 +3597,12 @@ def test_mps_config_rejects_string_boolean(tmp_path):
         load_deploy_config(path)
 
 
-def test_mps_stays_in_runtime_instead_of_engine_arguments():
+def test_mps_stays_in_runtime_instead_of_engine_arguments(tmp_path):
     from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
 
-    config = _from_pipeline_key(
-        "qwen3_tts", deploy_config_path=str(_DEPLOY_DIR / "qwen3_tts_high_concurrency_single_gpu.yaml")
-    )
+    overlay = tmp_path / "mps.yaml"
+    overlay.write_text(f"base_config: {_DEPLOY_DIR / 'qwen3_tts.yaml'}\ncuda_mps: true\n")
+    config = _from_pipeline_key("qwen3_tts_2stage", deploy_config_path=str(overlay))
     for stage in config.stage_configs:
         assert stage.runtime_config.cuda_mps
         args = build_engine_args_dict_from_omni_stage_config(stage, model="test-model")

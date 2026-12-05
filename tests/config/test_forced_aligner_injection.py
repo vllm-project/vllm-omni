@@ -25,7 +25,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 def test_inject_appends_pooling_aligner_stage():
-    pipeline = _PIPELINE_REGISTRY["qwen3_tts"]
+    pipeline = _PIPELINE_REGISTRY["qwen3_tts_2stage"]
     deploy = DeployConfig()
     n0 = len(pipeline.stages)
 
@@ -57,7 +57,7 @@ def test_inject_appends_pooling_aligner_stage():
 
 def test_inject_from_config_only():
     # --forced-aligner-config alone (model in the YAML) must also inject.
-    pipeline = _PIPELINE_REGISTRY["qwen3_tts"]
+    pipeline = _PIPELINE_REGISTRY["qwen3_tts_2stage"]
     deploy = DeployConfig()
     n0 = len(pipeline.stages)
 
@@ -71,7 +71,7 @@ def test_inject_from_config_only():
 
 
 def test_inject_noop_without_forced_aligner():
-    pipeline = _PIPELINE_REGISTRY["qwen3_tts"]
+    pipeline = _PIPELINE_REGISTRY["qwen3_tts_2stage"]
     deploy = DeployConfig()
 
     ext_pipeline, ext_deploy = inject_forced_aligner_stage(pipeline, deploy, {})
@@ -85,7 +85,7 @@ def test_inject_noop_without_forced_aligner():
 def test_aligner_uses_completed_audio_without_disabling_upstream_chunks(async_chunk, cli_async_chunk):
     from vllm_omni.config.config_factory import StageConfigFactory
 
-    pipeline = _PIPELINE_REGISTRY["qwen3_tts"]
+    pipeline = _PIPELINE_REGISTRY["qwen3_tts_2stage"]
     deploy = DeployConfig(async_chunk=async_chunk)
     resolution = StageConfigFactory._resolve_legacy_from_registry(
         pipeline,
@@ -104,7 +104,7 @@ def test_aligner_uses_completed_audio_without_disabling_upstream_chunks(async_ch
 
 def test_injected_aligner_survives_typed_config_and_runtime_projections():
     pipeline, deploy = inject_forced_aligner_stage(
-        _PIPELINE_REGISTRY["qwen3_tts"],
+        _PIPELINE_REGISTRY["qwen3_tts_2stage"],
         DeployConfig(),
         {"forced_aligner": "/models/Qwen3-ForcedAligner-0.6B"},
     )
