@@ -314,6 +314,7 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
     def _cached_talker_prefill_enabled(self) -> bool:
         return (
             getattr(self.model_config, "session_mode", None) == "duplex"
+            and not getattr(self.model_config, "enforce_eager", False)
             and self._kstep_active()
             and (self.vllm_config.additional_config or {}).get("minicpmo_talker_cached_prefill") is True
         )

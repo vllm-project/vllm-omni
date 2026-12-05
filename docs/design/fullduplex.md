@@ -96,10 +96,14 @@ unit's text and hidden states.
 Replayed prefill cannot reopen an ended reply. This does not change the separate
 conversation-item text-turn capability or replace assistant playback controls.
 
-## Opt-in Ascend vision, sampling, and Talker graphs
+## Ascend vision, sampling, and Talker graphs
 
-A custom MiniCPM-o 4.5 native-duplex MRv2 deployment can set the following keys
-in its Ascend platform stage entries. All three options default to off.
+The standard MiniCPM-o 4.5 deployment enables these paths for single-card
+native duplex on Ascend. The turn and multi-card profiles inherit the shared
+base configuration. Custom overlays inherit the defaults of their selected
+base profile. Set a key to `false` in the matching Ascend platform stage entry
+to disable a path. A stage configured with `enforce_eager: true` uses its
+existing eager path.
 
 | Stage | Deployment option | Eligible path |
 | --- | --- | --- |
@@ -112,7 +116,10 @@ the configured vision path. The Talker qualifies each supported query length
 by comparing hidden states and written KV against the original forward on
 two context lengths. During qualification it returns the original result
 and restores the original KV. Ineligible or mismatched shapes use the
-existing path. Qualification can add first-use latency.
+existing path. Thinker captures sampling graphs during startup when Triton
+and graph-pool support are available, increasing startup time and device
+memory use. A capture failure can require a restart with the sampling option
+disabled. Talker qualification can add first-use latency.
 
 ## Playback completion ownership
 

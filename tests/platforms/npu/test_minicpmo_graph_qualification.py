@@ -264,6 +264,48 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
         assert not runner._talker_compact_ready and runner._talker_compact_rejected
 
 
+def test_native_thinker_sampling_graph_respects_enforce_eager():
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
+        MiniCPMO45OmniForConditionalGeneration,
+    )
+
+    model = Mock(
+        config=Mock(duplex_thinker_sampling_graph=True),
+        model_stage="llm",
+        vllm_config=Mock(model_config=Mock(enforce_eager=True, session_mode="duplex")),
+    )
+    MiniCPMO45OmniForConditionalGeneration._capture_duplex_thinker_sampling_graph(model)
+    model._module_device.assert_not_called()
+
+
+def test_cached_duplex_talker_prefill_respects_enforce_eager():
+    from vllm_omni.platforms.npu.worker.npu_omni_v2_model_runner import NPUOmniARModelRunner
+
+    runner = Mock(
+        model_config=Mock(enforce_eager=True, session_mode="duplex"),
+        vllm_config=Mock(additional_config={"minicpmo_talker_cached_prefill": True}),
+    )
+    runner._kstep_active.return_value = True
+    assert not NPUOmniARModelRunner._cached_talker_prefill_enabled(runner)
+    runner._kstep_active.assert_not_called()
+
+
+@pytest.mark.parametrize("blocked", ["triton", "graph", "pool"])
+def test_native_thinker_sampling_graph_skips_unsupported_runtime(monkeypatch, blocked):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import duplex_thinker_sampling_tiles as module
+    from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
+
+    monkeypatch.setattr(module, "HAS_TRITON", blocked != "triton")
+    monkeypatch.setattr(NPUExactGraphRunner, "is_supported", staticmethod(lambda: blocked != "graph"))
+    if blocked == "pool":
+        monkeypatch.delattr(torch.npu, "graph_pool_handle", raising=False)
+    prepare, choose = Mock(), Mock()
+    graph = module.DuplexSamplingGraph(prepare, choose, torch.device("npu"), 2051)
+    assert graph.runner.stats["captures"] == 0
+    prepare.assert_not_called()
+    choose.assert_not_called()
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_native_thinker_sampling_graph_preserves_cutoff_draws(dtype):
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_thinker_sampling_tiles import (

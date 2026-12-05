@@ -2130,6 +2130,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if (
             getattr(self.config, "duplex_thinker_sampling_graph", False) is not True
             or self.model_stage != "llm"
+            or getattr(self.vllm_config.model_config, "enforce_eager", False)
             or getattr(self.vllm_config.model_config, "session_mode", "turn") != "duplex"
             or self.thinker is None
         ):

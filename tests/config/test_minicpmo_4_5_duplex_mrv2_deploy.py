@@ -33,6 +33,42 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
     return config, merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)
 
 
+@pytest.mark.parametrize(
+    ("deploy_name", "platform", "enabled"),
+    [
+        (_DEPLOY, "npu", True),
+        (_DEPLOY, "cuda", False),
+        (_DEPLOY, "rocm", False),
+        ("minicpmo_4_5_turn.yaml", "npu", False),
+        ("minicpmo_4_5_2gpu.yaml", "npu", False),
+        ("minicpmo_4_5_3gpu.yaml", "npu", False),
+        ("minicpmo_4_5_3gpu_stage1_replicas.yaml", "npu", False),
+        ("minicpmo_4_5_4gpu_stage1_replicas.yaml", "npu", False),
+        ("minicpmo_4_5_duplex_h200.yaml", "npu", False),
+        ("realtime_venus_omni.yaml", "npu", False),
+        ("sage_interaction.yaml", "npu", False),
+    ],
+)
+def test_single_card_npu_native_duplex_graph_defaults(monkeypatch, deploy_name, platform, enabled) -> None:
+    monkeypatch.setattr(current_omni_platform, "device_name", platform)
+    config = _apply_platform_overrides(load_deploy_config(get_deploy_config_path(deploy_name)), platform=platform)
+    stages = {stage.stage_id: stage for stage in config.stages}
+    thinker = stages[0].engine_extras
+    talker = stages[1].engine_extras
+    vision = thinker.get("additional_config", {})
+    flags = (
+        vision.get("minicpmo_vision_fixed_grid") is True,
+        thinker.get("hf_overrides", {}).get("duplex_thinker_sampling_graph") is True,
+        talker.get("additional_config", {}).get("minicpmo_talker_cached_prefill") is True,
+    )
+    assert flags == (enabled, enabled, enabled)
+    if enabled:
+        assert config.session_mode == "duplex"
+        assert [stage.devices for stage in config.stages] == ["0", "0", "0"]
+        assert vision["encoder_enable_npu_graph"] is True
+        assert vision["encoder_max_npu_graphs"] == 4
+
+
 def test_duplex_mrv2_cuda_profile(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "cuda")
     assert config.session_mode == "duplex"
