@@ -90,6 +90,7 @@ class MiniMaxH3DecoderPipeline(
         load_device = self.device
         if (
             quantization_config is not None
+            and not od_config.dlo_vae_resident
             and od_config.diffusion_offload_config is None
             and offload_streams_blocks(od_config)
             and self.supports_cpu_load_with_online_quantization(quantization_config, self.device)

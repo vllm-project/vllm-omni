@@ -249,3 +249,33 @@ def test_video_vae_mxfp8_releases_replaced_linear_before_next_conversion(monkeyp
 
     assert original_qkv() is None
     assert isinstance(block.attn.to_qkv, nn.Identity)
+
+
+@pytest.mark.parametrize("resident", [False, True])
+def test_standalone_decoder_mxfp8_placement_follows_vae_residency(tmp_path, mocker, resident):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_decoder as decoder
+    from vllm_omni.diffusion.offloader import OffloadConfig, resolve_offload_plan
+    from vllm_omni.quantization import build_quant_config
+
+    config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        task_type="fl2va",
+        enable_distributed_layerwise_offload=True,
+        dlo_vae_resident=resident,
+        quantization_config=build_quant_config({"video_vae": {"method": "mxfp8"}}),
+    )
+    device = mocker.Mock(spec=torch.device, type="npu")
+    mocker.patch.object(decoder, "get_local_device", return_value=device)
+    video_vae = mocker.Mock(spec=decoder.MiniMaxH3VideoVAE)
+    create_video_vae = mocker.patch.object(decoder, "MiniMaxH3VideoVAE", return_value=video_vae)
+    mocker.patch.object(decoder, "MiniMaxH3AudioVAE", return_value=nn.Module())
+    mocker.patch.object(decoder.MiniMaxH3DecoderPipeline, "setup_diffusion_pipeline_profiler")
+
+    pipeline = decoder.MiniMaxH3DecoderPipeline(od_config=config)
+
+    expected_device = device if resident else torch.device("cpu")
+    assert create_video_vae.call_args.kwargs["load_device"] == expected_device
+    plan = resolve_offload_plan(pipeline, OffloadConfig.from_od_config(config))
+    assert [component.path for component in plan.vaes if component.on_demand] == ([] if resident else ["video_vae"])
+    assert pipeline._uses_manual_component_offload(video_vae) is not resident
