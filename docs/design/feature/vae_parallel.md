@@ -466,9 +466,9 @@ another full latent copy. A nonaligned temporal loop that does not expose its
 prepared latent keeps native execution. The file-backed encoder stage clears
 decoder-only geometry settings; the subsequent decoder retains them. With a
 synchronization per wave, scheduling cost sums each wave's maximum rank load.
-An unstacked K1 plan retains native execution when neither wave count nor
-maximum rank tile load improves. LiteVAE and replacement decoders do not
-install this native-only scheduler, including with the environment opt-in.
+An unstacked K1 plan retains native execution if there are fewer tiles than
+ranks or if the maximum rank tile load does not improve. LiteVAE and replacement
+decoders do not install this native-only scheduler, including with the environment opt-in.
 
 ## Testing
 

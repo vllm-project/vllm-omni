@@ -713,9 +713,10 @@ in the existing `--additional-config` JSON; for example:
 `H3_VIDEO_DECODER_CROSS_CHUNK`; omission retains that environment fallback,
 which defaults to off. `tile_batch_size` is a positive integer and caps the
 scheduler's packed tiles per forward, subject to the native stacking limit.
-`1` disables per-forward batching; an unstacked K1 plan retains native execution
-unless it reduces wave count or maximum rank tile load. When the batch limit is
-omitted, the existing batch-size and batching environment controls still apply.
+`1` disables per-forward batching. An unstacked K1 plan retains native execution
+if there are fewer tiles than ranks or if the maximum rank tile load does not
+improve. When the batch limit is omitted, the existing batch-size and batching
+environment controls still apply.
 The two geometry settings are in output pixels and apply to native Video VAE
 decode independently of cross-chunk scheduling. Omitted geometry uses the
 checkpoint values. The resolved pair must be divisible by the spatial VAE ratio

@@ -226,14 +226,12 @@ def test_unstacked_one_tile_limit_keeps_native_calls(monkeypatch, selection):
     assert adapter.model._h3_vae_reshape_last_stats["status"] == "native-unstacked-no-gain"
 
 
-@pytest.mark.parametrize(("tiles", "gathers"), [(3, [2, 2, 2, 2, 2, 2]), (1, [2, 2])])
-def test_unstacked_one_tile_limit_keeps_plans_that_improve_a_cost(monkeypatch, tiles, gathers):
-    """Keep K1 scheduled when either the round count or the maximum rank load improves.
+@pytest.mark.parametrize(("tiles", "gathers"), [(3, [2, 2, 2, 2, 2, 2]), (1, [])])
+def test_unstacked_one_tile_limit_requires_rank_coverage_and_less_tile_load(monkeypatch, tiles, gathers):
+    """Keep K1 scheduled when all ranks have native tiles and the maximum load falls.
 
-    Three tiles on two ranks trade six rounds for four to lower the slowest rank's load
-    from eight tiles to six; this is the trade the real adapter reaches. One tile on two
-    ranks halves the rounds, but the real adapter decodes rank-locally when tiles are
-    fewer than ranks, so that case checks the pool rule directly.
+    Three tiles on two ranks lower the slowest rank's load from eight tiles to six.
+    One tile on two ranks stays native without a scheduler gather.
     """
     monkeypatch.setenv("H3_VIDEO_DECODER_CROSS_CHUNK", "1")
     adapter = TemporalAdapter()
@@ -255,4 +253,4 @@ def test_unstacked_one_tile_limit_keeps_plans_that_improve_a_cost(monkeypatch, t
     actual = adapter.decode_latent(latent=value)
     assert actual.shape == value.shape and torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
     assert observed == gathers
-    assert adapter.model._h3_vae_reshape_last_stats["active"]
+    assert adapter.model._h3_vae_reshape_last_stats["active"] is bool(gathers)

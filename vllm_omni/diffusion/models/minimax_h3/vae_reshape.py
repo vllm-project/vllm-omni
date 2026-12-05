@@ -590,9 +590,9 @@ def _cross_chunk_tiling(adapter, latent, *, all_outputs):
         size = int(adapter._native_parallel_state()["sp_size"]) if model.parallel_tiling else 1
         waves = (pool.total + size - 1) // size
         native_load = ((pool.tiles + size - 1) // size) * pool.chunks
-        if waves >= pool.chunks and waves >= native_load:
+        if pool.tiles < size or waves >= native_load:
             pool.stats.update(
-                active=False, status="native-unstacked-no-gain", reason="K1 has no wave or tile-load gain"
+                active=False, status="native-unstacked-no-gain", reason="K1 has idle ranks or no tile-load gain"
             )
             model._h3_vae_reshape_last_stats = pool.stats
             del pool, latent
