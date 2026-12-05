@@ -374,9 +374,22 @@ class RequestProjectionReplicas:
                 self.weights[layer] = previous[layer]
         previous.clear()
 
+        # Invalidated copies can still be pinned by another active request.
+        # Limit new storage using current free memory on the smallest peer.
+        # Reused snapshots need no fresh reservation.
+        fresh_bytes = 0
+        if len(self.weights) < len(layers):
+            free = torch.npu.mem_get_info(tensor.device)[0]
+            fresh = torch.tensor(free // 2, dtype=torch.int64, device="cpu")
+            dist.all_reduce(fresh, op=dist.ReduceOp.MIN, group=group.cpu_group)
+            fresh_bytes = int(fresh.item())
         for layer, weights in layers.items():
             if layer in self.weights:
                 continue
+            cost = group.world_size * sum(w.nbytes for w in weights)
+            if cost > fresh_bytes:
+                continue
+            fresh_bytes -= cost
             buffers = None
             try:
                 buffers = tuple(w.new_empty((group.world_size * w.shape[0], *w.shape[1:])) for w in weights)
