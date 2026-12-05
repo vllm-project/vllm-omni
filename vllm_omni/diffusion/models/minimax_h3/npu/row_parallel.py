@@ -128,7 +128,7 @@ class RowParallelResidual:
         witness = None
         try:
             inputs, weight, reference = self._projection_witness(shape, sample, generator)
-            witness = self.shard(inputs), weight.t().contiguous(), reference
+            witness = self.shard(inputs), weight.t(), reference
         except torch.OutOfMemoryError:
             pass
         ready = torch.tensor(witness is not None, dtype=torch.int32, device="cpu")
@@ -149,7 +149,9 @@ class RowParallelResidual:
         if shape not in self._verified_column_shapes:
             self._verified_column_shapes[shape] = self._column_matches(shape, tensor)
         if self._verified_column_shapes[shape]:
-            return self._gather_mm(tensor, layer.weight.t().contiguous())
+            # The native collective accepts a transposed view. Rebuilding a
+            # contiguous copy here would move the full weight on every step.
+            return self._gather_mm(tensor, layer.weight.t())
         return layer.quant_method.apply(layer, self.gather(tensor), bias=None)
 
     def row(self, layer, tensor: torch.Tensor) -> torch.Tensor:

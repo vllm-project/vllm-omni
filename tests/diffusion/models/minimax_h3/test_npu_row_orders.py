@@ -64,7 +64,8 @@ def test_gather_projection_reads_current_weights(mocker):
 
     def fused(local, rhs, name, size, *, gather_output):
         assert (name, size, gather_output) == ("tp", 4, False)
-        assert rhs.is_contiguous()
+        assert rhs.t().is_contiguous()
+        assert rhs.untyped_storage().data_ptr() == layer.weight.untyped_storage().data_ptr()
         return local.repeat(size, 1) @ rhs, None
 
     mocker.patch.dict(sys.modules, {"torch_npu": SimpleNamespace(npu_all_gather_base_mm=fused)})
