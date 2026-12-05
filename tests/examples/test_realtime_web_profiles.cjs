@@ -579,6 +579,29 @@ test('MiniCPM retains microphone upload while speaking and acknowledges speaker 
   assert.equal(app.ui.state().running, false);
 });
 
+test('a drain landing after the next response still acknowledges its own playback', async () => {
+  // The server commits MiniCPM playback on this ack, so a response that
+  // finishes draining after the next one started must not lose it.
+  const app = shell('minicpm-native');
+  await app.ui.startSession();
+  const player = app.nodes.find(n => n.name === 'fullduplex-pcm-playback');
+  await app.ui.handleEvent({ type: 'response.speak', response_id: 'a' });
+  await app.ui.handleEvent({ type: 'response.output_audio.delta', delta: 'AAAAAA==', response_id: 'a' });
+  // B opens while A is still queued; the worklet keeps reporting A's drain.
+  await app.ui.handleEvent({ type: 'response.speak', response_id: 'b' });
+  await app.ui.handleEvent({ type: 'response.output_audio.delta', delta: 'AAAAAA==', response_id: 'b' });
+  app.elements.get('playbackState').textContent = 'Playing';
+
+  player.port.onmessage({ data: { type: 'playback-drained', responseId: 'a', playedMs: 100 } });
+
+  const acks = app.sockets[0].sent.filter(m => m.type === 'playback.ack');
+  assert.deepEqual(acks.map(m => m.response_id), ['a']);
+  assert.equal(acks[0].played_ms, 100);
+  assert.equal(app.ui.state().assistantActive, true, 'the newer response stays active');
+  assert.equal(app.elements.get('playbackState').textContent, 'Playing', 'B still owns the UI state');
+  await app.ui.stopSession({ terminal: false });
+});
+
 test('VAD handshake errors remain visible after resource cleanup', async () => {
   const app = shell('qwen3-turn', 'vad', { error: { type: 'error', code: 'unsupported', error: 'Realtime API is not available' } });
   await app.ui.startSession();
@@ -780,6 +803,14 @@ test('the camera retires its oldest image instead of exhausting the session budg
   // A new call reopens the budget; stale ids from the old one must not linger.
   assert.equal(plain(p.initialMessages(config, 'x')).length > 0, true);
   assert.equal(plain(p.imageMessages('JPEG')).length, 1);
+});
+
+test('a withdrawn camera image frees its place in the Qwen frame history', () => {
+  const p = profiles['qwen3-turn']({ ...config, turnMode: 'vad' });
+  const ids = Array.from({ length: 8 }, () => p.imageMessages('JPEG')[0].item.id);
+  p.mapEvent({ type: 'conversation.item.deleted', item_id: ids[0] });
+  assert.deepEqual(plain(p.imageMessages('JPEG')).map(message => message.type), ['conversation.item.create']);
+  assert.deepEqual(plain(p.imageMessages('JPEG'))[0], { type: 'conversation.item.delete', item_id: ids[1] });
 });
 
 test('AURA PTT profile sets duplex, is_speech append, commit on release, and shell flags', () => {

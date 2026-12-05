@@ -560,6 +560,17 @@ def test_registered_history_item_cannot_inherit_another_responses_marks(response
     assert "item_imported" not in session._conversation.item_audio_text_marks
 
 
+def test_deleting_a_parent_preserves_a_reused_child_id():
+    session = _session()
+    session.register_history_item("parent", {"role": "user", "content": "spoken"})
+    session.register_history_item("child", {"role": "user", "content": "image"})
+    session.link_derived_history_item("parent", "child")
+    assert session.delete_history_item("child")
+    session.register_history_item("child", {"role": "user", "content": "new input"})
+    assert session.delete_history_items("parent") == ["parent"]
+    assert session.history_item_ids["child"]["content"] == "new input"
+
+
 # ---- turn signals / model turns ----
 
 

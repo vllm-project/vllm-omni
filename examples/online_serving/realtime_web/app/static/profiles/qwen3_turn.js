@@ -7,8 +7,7 @@
     let interruptOnSpeech = vad;
     let imageSeq = 0;
     let imageItems = [];
-    // The engine refuses a ninth image (or 4 MiB of them) for the whole
-    // session, so the camera track retires its own oldest frame instead.
+    // Keep up to eight camera frames in the current session.
     const MAX_IMAGE_ITEMS = 8;
     const hint = 'This Qwen deployment needs session_mode: duplex with Server VAD enabled.' +
       (semantic ? ' Semantic VAD also requires the pre-downloaded Smart Turn artifact.' : '');
@@ -76,6 +75,9 @@
       ack: (responseId, playedMs) => vad ? { type: 'playback.ack', response_id: responseId,
         item_id: `item_${responseId}`, played_ms: playedMs, committed_ms: playedMs } : null,
       mapEvent(event) {
+        if (event.type === 'conversation.item.deleted') {
+          imageItems = imageItems.filter(id => id !== event.item_id);
+        }
         if (event.type === 'session.created' || event.type === 'session.updated') {
           const input = event.session?.audio?.input;
           const turnDetection = input && 'turn_detection' in input

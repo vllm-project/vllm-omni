@@ -259,7 +259,7 @@ class AppendAttempt:
             # Already queued successors keep their failed predecessor. A new
             # client commit may retry admission without a poisoned append tail.
             if self.ctx.tasks.append_tail is asyncio.current_task():
-                self.ctx.tasks.append_tail = None
+                self.ctx.tasks.clear_append_tail()
             return False
         except Exception as exc:
             # Compensate while the session is still open, so the client gets

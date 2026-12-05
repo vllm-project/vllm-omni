@@ -1354,10 +1354,17 @@ class DuplexSessionRunner:
             previous_user_items = session.unanswered_user_items()
             control = resolve_create_item(projector, command)
             self._emit_events(control.events)
+            item_id = str(command.item["id"])
+            acknowledged = item_id in projector.conversation_items
             for payload in control.payloads:
+                if payload["type"] == "input_audio_buffer.append":
+                    projector.input_speech_started = True
+                    projector.input_audio_buffer_has_audio = True
                 await self._run_internal_payload(payload)
+                if acknowledged and item_id not in projector.conversation_items:
+                    return
             if session.unanswered_user_items() > previous_user_items:
-                self.memory.note_user_item(command.payload(), str(command.item["id"]))
+                self.memory.note_user_item(command.payload(), item_id)
         elif isinstance(command, DeleteItem):
             deleted_user_source = bool(session.user_source_ids_for_items((command.item_id,)))
             control = resolve_delete_item(projector, command)
@@ -2417,7 +2424,7 @@ class DuplexSessionRunner:
         if clock_unit is not None:
             self._track_input_clock_append(task, clock_unit)
             self._arm_input_clock_timer()
-        self.tasks.append_tail = task
+        self.tasks.set_append_tail(task, final=final)
         self.tasks.track_append_task(
             task,
             epoch=append_epoch,
@@ -2471,17 +2478,22 @@ class DuplexSessionRunner:
         if not predecessor_ok:
             # Appends queued behind a failed predecessor stop; a later
             # command is an explicit retry and starts a new chain.
-            self.tasks.append_tail = None
+            self.tasks.clear_append_tail(predecessor)
 
     async def _wait_for_append_tail(self) -> bool:
         predecessor = self.tasks.append_tail
         if predecessor is None:
             return True
+        completed_turn = predecessor.done() and self.tasks.append_tail_final
         try:
             clock = self._input_clock
             if clock is not None and not await self._input_clock_wait_for_append(clock, predecessor):
                 return False
-            return await predecessor
+            succeeded = await predecessor
+            if completed_turn and not succeeded:
+                self.tasks.clear_append_tail(predecessor)
+                return True
+            return succeeded
         except asyncio.CancelledError:
             if helpers.task_is_cancelling(asyncio.current_task()):
                 raise

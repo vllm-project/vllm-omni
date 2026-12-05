@@ -99,6 +99,12 @@ if TYPE_CHECKING:
     from vllm_omni.engine.duplex.turn_detection import TurnDetectionResult
 
 
+#: Marks the image half of a spoken item with the client id it was split from,
+#: so the session can delete the two together. Internal to the engine: it is
+#: stripped before the item reaches the wire.
+DERIVED_ITEM_PARENT_KEY = "_derived_from_item_id"
+
+
 def _str_or_none(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
@@ -1548,6 +1554,14 @@ def resolve_truncate_item(state: RealtimeProjectionState, command: TruncateItem,
     return ResolvedControl(payloads=[command.payload(), ack_payload], events=[])
 
 
+def _unused_derived_item_id(state: RealtimeProjectionState, item_id: str) -> str:
+    """An id for the image half of a spoken item that no client item owns."""
+    candidate = f"{item_id}_image"
+    while candidate in state.conversation_items:
+        candidate = f"{item_id}_image_{uuid4().hex[:8]}"
+    return candidate
+
+
 def resolve_create_item(state: RealtimeProjectionState, command: CreateItem) -> ResolvedControl:
     """Expand ``conversation.item.create`` the way the old translator did.
 
@@ -1649,13 +1663,11 @@ def resolve_create_item(state: RealtimeProjectionState, command: CreateItem) -> 
                 speech_hints, audio=append.audio, fmt=append.format, overlap_silence_rms=state.overlap_silence_rms
             ):
                 continue
-            state.input_speech_started = True
             payload = append.payload()
             copy_realtime_input_hints(part, payload)
             copy_realtime_input_hints(item, payload)
             audio_payloads.append(payload)
     if audio_payloads:
-        state.input_audio_buffer_has_audio = True
         transcript = input_transcript_from_item(item)
         commit_payload: dict[str, object] = {
             "type": "input_audio_buffer.commit",
@@ -1672,10 +1684,16 @@ def resolve_create_item(state: RealtimeProjectionState, command: CreateItem) -> 
             # Images cannot ride it: the commit would overwrite them. So they
             # travel as their own item, stored ahead of the audio describing
             # them, under an id derived from the one the client named.
+            #
+            # The derivation is not a contract: a client may already own the
+            # name it produces, so an id in use is skipped rather than
+            # overwritten, and the parent is recorded so a later
+            # ``conversation.item.delete`` takes the images with it.
             image_item = dict(item)
-            image_item["id"] = f"{item_id}_image"
+            image_item["id"] = _unused_derived_item_id(state, item_id)
             image_item["status"] = "completed"
             image_item["content"] = list(image_parts)
+            image_item[DERIVED_ITEM_PARENT_KEY] = item_id
             payloads.append({**signal_payload, "payload": {"item": image_item}})
         payloads.extend([*audio_payloads, commit_payload])
         return ResolvedControl(payloads=payloads, events=ack_events)
@@ -1691,6 +1709,7 @@ def resolve_create_item(state: RealtimeProjectionState, command: CreateItem) -> 
 
 
 __all__ = [
+    "DERIVED_ITEM_PARENT_KEY",
     "RealtimeProjectionState",
     "ResolvedCommit",
     "ResolvedControl",

@@ -169,6 +169,10 @@ class ConversationHistory:
     user_turn_seq: int = 0
     item_ids: dict[str, dict[str, object]] = field(default_factory=dict)
     history_item_placeholders: dict[str, dict[str, object]] = field(default_factory=dict)
+    #: Client item id -> ids this session stored on its behalf. A spoken item
+    #: carrying images is split in two, and the client only knows the id it
+    #: named, so deleting that one has to take the other with it.
+    derived_item_parents: dict[str, str] = field(default_factory=dict)
     item_audio_text_marks: dict[str, list[DuplexAssistantAudioTextMark]] = field(default_factory=dict)
     # Preserve audio provenance with stored history after releasing its cursor.
     retired_audio_item_ids: set[str] = field(default_factory=set)
@@ -1893,7 +1897,24 @@ class DuplexEngineSession:
                 playback=self._playback_cursor_for_item_id(item_id),
             )
 
+    def link_derived_history_item(self, parent_item_id: str, derived_item_id: str) -> None:
+        """Record an item this session stored on a client item's behalf."""
+        if not parent_item_id or not derived_item_id or parent_item_id == derived_item_id:
+            return
+        self._conversation.derived_item_parents[derived_item_id] = parent_item_id
+
     def delete_history_item(self, item_id: str) -> bool:
+        return bool(self.delete_history_items(item_id))
+
+    def delete_history_items(self, item_id: str) -> list[str]:
+        """Remove the item and its derived items, returning the IDs actually removed."""
+        parents = self._conversation.derived_item_parents
+        item_ids = [item_id, *(child for child, parent in parents.items() if parent == item_id)]
+        for key in item_ids:
+            parents.pop(key, None)
+        return [key for key in item_ids if self._delete_one_history_item(key)]
+
+    def _delete_one_history_item(self, item_id: str) -> bool:
         response_id = item_id.removeprefix("item_") if item_id.startswith("item_") else None
         audio_only = response_id is not None and self.has_audio_only_response(response_id)
         if audio_only:
