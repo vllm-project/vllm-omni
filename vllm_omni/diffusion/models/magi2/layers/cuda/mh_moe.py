@@ -75,8 +75,6 @@ class Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         if not self._resident_weights or not self.gate.is_cuda or not self.has_real_moe_heads:
             return
         prepared = self._pack()
-        # Only the native bank should occupy device memory between calls. Retain the
-        # canonical BF16 values on the host for checkpoint reload, state_dict and .to().
         for param in (self.W_gate, self.W_up, self.W_down):
             if param.is_cuda:
                 param.data = param.detach().cpu()
@@ -100,9 +98,6 @@ class Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
                 self.prepare_bf16_weights()
             weights = self._prepared
         else:
-            # Offload and mmap loaders may refill the same device storage with a
-            # different layer, even for inference tensors without a version counter.
-            # Do not retain its native layout across offload boundaries.
             weights = self._pack()
         _, run = _flashinfer_ops()
         main_bias = (os.environ.get("MAGI2_ROUTER_BIAS_SOURCE") or "ema").strip().lower() == "main"
