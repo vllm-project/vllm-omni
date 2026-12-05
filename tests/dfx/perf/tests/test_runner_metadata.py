@@ -290,6 +290,42 @@ def test_load_benchmark_configs_from_dir(tmp_path):
     assert [c["test_name"] for c in configs] == ["test_a", "test_b"]
 
 
+def test_load_benchmark_configs_rejects_explicit_retired_schema(tmp_path):
+    """An explicit dataset-only perf JSON fails at load, before parametrization."""
+    from tests.dfx.conftest import load_benchmark_configs
+
+    case_name = "test_retired_diffusion_case"
+    legacy_path = tmp_path / "legacy_diffusion_perf.json"
+    legacy_path.write_text(
+        json.dumps(
+            [
+                {
+                    "test_name": case_name,
+                    "server_params": {"model": "org/retired-model"},
+                    "benchmark_params": [{"name": "row", "dataset": "random", "task": "t2v"}],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    def assert_rejected(caught) -> None:
+        message = str(caught.value)
+        assert str(legacy_path.resolve()) in message
+        assert case_name in message
+        assert "dataset_name" in message
+        assert "run_benchmark.py" in message
+        assert "run_diffusion_benchmark.py" in message
+
+    with pytest.raises(ValueError) as explicit:
+        load_benchmark_configs(str(legacy_path))
+    assert_rejected(explicit)
+
+    with pytest.raises(ValueError) as merged:
+        load_benchmark_configs(config_dir=tmp_path)
+    assert_rejected(merged)
+
+
 def test_create_unique_server_pytest_params_applies_marks(tmp_path):
     from tests.dfx.conftest import create_unique_server_pytest_params
 
