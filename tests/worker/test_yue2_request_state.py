@@ -40,6 +40,54 @@ def model(mocker):
     return model
 
 
+def test_mixed_discard_and_live_rows_scatter_only_live_token(model, mocker):
+    """A batch mixing a discarded prefill row with a live decode row must
+    scatter only the live row's token.
+
+    Regression: the plans tuple grew `use_device_history` and `managed` fields,
+    but the non-contiguous scatter path still unpacked six elements.
+    """
+    model._states["s"] = y._RequestState("s", model._states["r"].constants, prompt_len=3, prefix_ids=[1, 2, 3])
+    model._step_rows = [("r", 0, 2), ("s", 3, 1)]
+    model._step_discard = [True, False]
+    mocker.patch.object(
+        y,
+        "sample_rows",
+        return_value=(torch.tensor([y.CODEC_OFFSET + 7]), torch.tensor([False])),
+    )
+    out = model.sample(torch.zeros((2, y.VOCAB_SIZE)), None)
+    assert out.sampled_token_ids.tolist() == [[0], [y.CODEC_OFFSET + 7]]
+
+
+def test_runner_managed_sampler_returns_device_token_without_pending_copy(model, mocker):
+    model._states["r"].scheduler_managed = True
+    model._step_rows = [("r", 3, 1)]
+    history = torch.tensor([[1, 2, 3, y.CODEC_OFFSET + 2, 0]])
+    result = model.sample(
+        torch.zeros((1, y.VOCAB_SIZE)),
+        None,
+        device_history=(history, torch.tensor([0]), torch.tensor([4]), torch.tensor([y.CODEC_OFFSET + 2])),
+    )
+    assert result.sampled_token_ids.tolist() == [[y.CODEC_OFFSET + 7]]
+    vocab = y.PHASE_VOCAB["semantic"]
+    assert y.sample_rows.call_args.kwargs["window_cols"].tolist() == [[vocab.num_cols, vocab.col(y.CODEC_OFFSET + 2)]]
+    assert not model._states["r"].history and model._pending is None
+    y.torch.Event.assert_not_called()
+
+
+def test_runner_managed_sampler_uses_device_eos_for_lookahead(model):
+    model._states["r"].scheduler_managed = True
+    model._step_rows = [("r", 3, 1)]
+    history = torch.tensor([[1, 2, 3, y.MUSIC_END]])
+    result = model.sample(
+        torch.zeros((1, y.VOCAB_SIZE)),
+        None,
+        device_history=(history, torch.tensor([0]), torch.tensor([4]), history[:, -1]),
+    )
+    assert result.sampled_token_ids.tolist() == [[y.MUSIC_END]]
+    assert model._pending is None
+
+
 def test_pending_draw_is_discarded_after_chunked_recompute(model) -> None:
     """A preempted in-flight draw never advances history or the frame limit."""
     logits = torch.zeros((1, y.VOCAB_SIZE))

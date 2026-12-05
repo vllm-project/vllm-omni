@@ -140,10 +140,24 @@ def _http_speech(
 @pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
-@pytest.mark.parametrize("cfg_scale", [1.0, 1.5], ids=["unguided", "paired-cfg"])
-@pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
+@pytest.mark.parametrize(
+    ("omni_server", "cfg_scale"),
+    [
+        pytest.param(tts_server_params[0].values[0], 1.0, id="unguided"),
+        pytest.param(
+            OmniServerParams(
+                model=MODEL,
+                stage_config_path=get_deploy_config_path("yue2.yaml"),
+                server_args=["--disable-log-stats", "--stage-overrides", '{"0":{"async_scheduling":false}}'],
+            ),
+            1.5,
+            id="paired-cfg",
+        ),
+    ],
+    indirect=["omni_server"],
+)
 def test_yue2_automatic_abc_to_audio(omni_server, cfg_scale: float) -> None:
-    """Replace an ABC prompt under the same ID, then synthesize on V2.
+    """Transition from ABC to semantic under the same ID, then synthesize on V2.
 
     A short ABC budget exercises truncation propagation. The semantic budget
     equals its minimum length, so the truncation flag must be true regardless
@@ -406,7 +420,7 @@ async def test_yue2_preemption_and_synthesis_abort(chunked, enforce_eager, monke
         abc_prefix = abc_prefix_ids(tokenizer.encode, CAPTION, LYRICS, "melody")
         params = SamplingParams(
             max_tokens=64,
-            stop_token_ids=STOP_TOKEN_IDS,
+            stop_token_ids=[ABC_END],
             detokenize=False,
             extra_args={
                 KEY_PHASE: "abc",
