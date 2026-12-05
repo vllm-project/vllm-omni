@@ -518,21 +518,21 @@ class MiniMaxH3ImageVAE(nn.Module):
         return self.decoder(self.post_quant_conv(z.squeeze(2))).unsqueeze(2)
 
     def _can_group_decode_tiles(self, decode_tile) -> bool:
-        # Custom tile or module forwards can depend on one call per tile.
-        if getattr(decode_tile, "__func__", None) is not MiniMaxH3ImageVAE._decode_tile:
+        # Only these native roles accept the grouped per_tile keyword.
+        if getattr(decode_tile, "__func__", None) is not _NATIVE_DECODE_TILE or type(self.decoder) is not _ViT2dDecoder:
             return False
-        native_types = (
-            _ViT2dDecoder,
-            _TransformerBlock,
-            _Attention,
-            _FeedForward,
-            _RotaryEmbedding2d,
-            nn.Linear,
-            nn.RMSNorm,
-            nn.LayerNorm,
-            nn.ModuleList,
+        if any(
+            type(block) is not _TransformerBlock
+            or type(block.attn) is not _Attention
+            or type(block.ff) is not _FeedForward
+            for block in self.decoder.transformer_blocks
+        ):
+            return False
+        return all(
+            type(layer) in _NATIVE_DECODER_FORWARDS
+            and getattr(layer.forward, "__func__", None) is _NATIVE_DECODER_FORWARDS[type(layer)]
+            for layer in self.decoder.modules()
         )
-        return all(type(layer) in native_types and "forward" not in vars(layer) for layer in self.decoder.modules())
 
     def _decode_eager_tiles(self, tiles: list[torch.Tensor]) -> list[torch.Tensor]:
         outputs = []
@@ -604,6 +604,25 @@ class MiniMaxH3ImageVAE(nn.Module):
             decoded = decoded.squeeze(2)
             pixels = decoded * self.pixel_std.to(decoded.dtype) + self.pixel_mean.to(decoded.dtype)
         return pixels.float().clamp_(0, 1)
+
+
+# Preserve the released calls if a backend or adapter replaces a class-level
+# forward after import, including a custom implementation with the old signature.
+_NATIVE_DECODE_TILE = MiniMaxH3ImageVAE._decode_tile
+_NATIVE_DECODER_FORWARDS = {
+    cls: cls.forward
+    for cls in (
+        _ViT2dDecoder,
+        _TransformerBlock,
+        _Attention,
+        _FeedForward,
+        _RotaryEmbedding2d,
+        nn.Linear,
+        nn.RMSNorm,
+        nn.LayerNorm,
+        nn.ModuleList,
+    )
+}
 
 
 def _group_world(group: Any) -> tuple[int, int]:
