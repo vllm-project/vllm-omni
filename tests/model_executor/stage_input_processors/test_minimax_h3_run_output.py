@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Client-side round trip of the MiniMax H3 standalone encoder output."""
+
 import pytest
 import torch
 from vllm.sampling_params import RequestOutputKind
 from vllm.v1.engine import FinishReason
+
 from vllm_omni.data_entry_keys import flatten_payload
 from vllm_omni.entrypoints.openai.serving_run import decode_output, encode_payload
 from vllm_omni.model_executor.models.minimax_h3.conditioning import (
@@ -13,7 +15,10 @@ from vllm_omni.model_executor.models.minimax_h3.conditioning import (
 )
 from vllm_omni.model_executor.models.minimax_h3.encoder import MiniMaxH3StandaloneEncoder
 from vllm_omni.outputs.output_processor import OmniRequestState
+
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
 def _conditioning(with_media: bool) -> MiniMaxH3EncoderConditioning:
     if not with_media:
         return MiniMaxH3EncoderConditioning(
@@ -46,6 +51,8 @@ def _conditioning(with_media: bool) -> MiniMaxH3EncoderConditioning:
         ),
         keyframe_frame_indices=(0, 16),
     )
+
+
 def _runner_payload(payload: dict) -> dict:
     # Encoder.make_omni_output emits dotted private layout metadata and [N, 1]
     # token roles; the runner flattens the nested categories.
@@ -53,6 +60,8 @@ def _runner_payload(payload: dict) -> dict:
     payload[f"kv_metadata.{MINIMAX_H3_ENCODER_LAYOUT_KEY}"] = payload.pop("kv_metadata")[MINIMAX_H3_ENCODER_LAYOUT_KEY]
     payload["meta"] = {"token_role_ids": payload["meta"]["token_role_ids"].reshape(-1, 1)}
     return flatten_payload(payload)
+
+
 def _request_state() -> OmniRequestState:
     return OmniRequestState(
         request_id="r",
@@ -72,6 +81,8 @@ def _request_state() -> OmniRequestState:
         log_stats=False,
         stream_interval=1,
     )
+
+
 @pytest.mark.parametrize("with_media", [False, True])
 def test_standalone_encoder_run_output_decodes_to_nested_payload(with_media):
     original = _conditioning(with_media)
@@ -111,3 +122,6 @@ def test_standalone_encoder_run_output_decodes_to_nested_payload(with_media):
         "visual_condition_shapes",
         "audio_condition_lengths",
         "ref_blocks",
+        "keyframe_frame_indices",
+    ):
+        assert getattr(conditioning, name) == getattr(original, name)
