@@ -2529,6 +2529,31 @@ class RainFusionPrecision(str, Enum):
     MIX = "mix"
 
 
+def _coerce_spec(value: Any, cls: type, field_name: str) -> Any:
+    if value is None or isinstance(value, cls):
+        return value
+    if isinstance(value, Mapping):
+        return cls(**dict(value))
+    raise TypeError(f"Expected dict or {cls.__name__} for {field_name}, got {type(value)!r}")
+
+
+@dataclass
+class MindIEQuantSpec:
+    """MindIE-SD quantized dense attention options."""
+
+    precision: str | None = None
+    fp8_fa_mode: str | None = None
+    mxfp4_scale_alg: int | None = None
+    mxfp4_dst_type_max: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.precision is not None and self.precision not in ("fp8", "mxfp8", "mxfp4"):
+            raise ValueError(f"fallback_quant.precision must be fp8, mxfp8 or mxfp4; got {self.precision!r}.")
+
+    def to_kwargs(self) -> dict[str, Any]:
+        return {name: value for name, value in vars(self).items() if value is not None}
+
+
 @dataclass
 class BlockSparseSpec:
     """User-facing controls shared by block-sparse attention backends.
@@ -2546,8 +2571,10 @@ class BlockSparseSpec:
     precision: str = RainFusionPrecision.BF16.value
     skip_layers: str | list[int] | None = None
     skip_layer_indices: set[int] | None = field(default=None, repr=False)
+    fallback_quant: MindIEQuantSpec | None = None
 
     def __post_init__(self) -> None:
+        self.fallback_quant = _coerce_spec(self.fallback_quant, MindIEQuantSpec, "block_sparse.fallback_quant")
         self.sparsity = _in_range(self.sparsity, "block_sparse.sparsity", 0.0, 1.0) or 0.0
         if self.start_step < 0:
             raise ValueError(f"block_sparse.start_step must be >= 0; got {self.start_step!r}.")
@@ -2622,13 +2649,12 @@ class AttentionSpec:
                 f"backend={self.backend!r}. Remove block_sparse or set a supported backend."
             )
 
-    @staticmethod
-    def _coerce(value: Any, cls: type, field_name: str) -> Any:
-        if value is None or isinstance(value, cls):
-            return value
-        if isinstance(value, Mapping):
-            return cls(**dict(value))
-        raise TypeError(f"Expected dict or {cls.__name__} for {field_name}, got {type(value)!r}")
+    _coerce = staticmethod(_coerce_spec)
+
+    @property
+    def uses_quantized_fallback(self) -> bool:
+        fallback = self.block_sparse.fallback_quant if self.block_sparse is not None else None
+        return fallback is not None and fallback.precision is not None
 
     def backend_kwargs(self) -> dict[str, Any] | None:
         """Serialize typed backend config into the kwargs dict the backend impl consumes."""
@@ -2677,6 +2703,8 @@ class AttentionSpec:
             kw["precision"] = bs.precision
             if bs.skip_layer_indices:
                 kw["skip_layers"] = sorted(bs.skip_layer_indices)
+            if bs.fallback_quant is not None and (fallback_kw := bs.fallback_quant.to_kwargs()):
+                kw["fallback_quant"] = fallback_kw
 
         return kw or None
 
@@ -3040,7 +3068,7 @@ def validate_kv_cache_dtype_vs_attention_specs(
     """Reject a global attention-quant knob combined with per-backend quant specs.
 
     ``diffusion_kv_cache_dtype`` requests quantized attention for every layer;
-    an explicit ``quant`` spec is the advanced per-backend override. Setting both
+    an explicit backend or fallback precision selects quantization per role. Setting both
     is contradictory intent — fail fast instead of picking one silently. A pure
     ``flashinfer_backend`` variant pin without dtypes is not a conflict. Attention
     schedule profiles follow the same rule, because a scheduled step keeps the
@@ -3060,9 +3088,14 @@ def validate_kv_cache_dtype_vs_attention_specs(
         for spec in (source_config.default, *source_config.per_role.values())
     ]
     for source, spec in specs:
-        if not isinstance(spec, AttentionSpec) or spec.quant is None:
+        if not isinstance(spec, AttentionSpec):
             continue
-        if spec.quant.dtype_qk is not None or spec.quant.dtype_vo is not None:
+        if spec.uses_quantized_fallback:
+            raise ValueError(
+                f"diffusion_kv_cache_dtype conflicts with {source} block_sparse.fallback_quant.precision. "
+                "Set the precision in one place."
+            )
+        if spec.quant is not None and (spec.quant.dtype_qk is not None or spec.quant.dtype_vo is not None):
             raise ValueError(
                 f"diffusion_kv_cache_dtype conflicts with a {source} quant spec: "
                 "the unified knob already requests quantized attention. Remove the explicit "

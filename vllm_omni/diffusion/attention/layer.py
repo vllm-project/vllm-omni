@@ -53,7 +53,7 @@ from vllm_omni.diffusion.attention.parallel.base import NoParallelAttention
 from vllm_omni.diffusion.attention.parallel.ring import RingParallelAttention
 from vllm_omni.diffusion.attention.selector import get_attn_backend_for_role
 from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
-from vllm_omni.diffusion.data import BlockSparseAttentionSpec
+from vllm_omni.diffusion.data import AttentionSpec, BlockSparseAttentionSpec
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.layout import assert_backend_layout_supported
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
@@ -72,7 +72,7 @@ from vllm_omni.diffusion.mixfusion.packed_attention import (
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.data import AttentionScheduleConfig, AttentionSpec, OmniDiffusionConfig
+    from vllm_omni.diffusion.data import AttentionScheduleConfig, OmniDiffusionConfig
 
 logger = init_logger(__name__)
 
@@ -109,20 +109,19 @@ def _attention_identity(
     )
 
 
-def _promote_marked_paged_default(
+def _resolve_marked_paged_backend(
     backend_cls: type[AttentionBackend],
-    spec: "AttentionSpec | None",
+    spec: AttentionSpec | BlockSparseAttentionSpec | None,
     *,
     scheduler_paged_kv: bool,
     paged_kv_cache_role: str | None,
 ) -> type[AttentionBackend]:
-    """Return FLASH_ATTN for a marked paged layer whose platform default lacks paged KV support.
-
-    The promotion applies only when the Scheduler owns paged KV (PAGED_SCHEDULER mode), the layer has
-    a paged KV cache role and no explicit spec chose ``backend_cls``; otherwise ``backend_cls`` is
-    returned unchanged.
-    """
-    if scheduler_paged_kv and paged_kv_cache_role is not None and spec is None and not backend_cls.supports_paged_kv:
+    """Resolve the backend for a marked layer when the Scheduler owns its KV cache."""
+    if not scheduler_paged_kv or paged_kv_cache_role is None:
+        return backend_cls
+    if isinstance(spec, AttentionSpec) and spec.uses_quantized_fallback:
+        raise ValueError("RainFusion fallback_quant precision is incompatible with Scheduler-managed paged KV.")
+    if spec is None and not backend_cls.supports_paged_kv:
         # FLASH_ATTN is the only selector that advertises paged KV; see
         # docs/design/feature/diffusion_paged_kv_cache.md#platform-matrix. It comes from the registry
         # because the user did not request it, so the platform's explicit-backend check (CuTe FA4 on
@@ -602,7 +601,7 @@ class Attention(nn.Module):
                 role_category=role_category,
                 allow_trtllm_default=allow_trtllm_default,
             )
-            attn_backend_cls = _promote_marked_paged_default(
+            attn_backend_cls = _resolve_marked_paged_backend(
                 selected_backend_cls,
                 spec,
                 scheduler_paged_kv=scheduler_paged_kv,
@@ -844,7 +843,7 @@ class Attention(nn.Module):
                 role_category=role_category,
                 allow_trtllm_default=allow_trtllm_default,
             )
-            backend_cls = _promote_marked_paged_default(
+            backend_cls = _resolve_marked_paged_backend(
                 backend_cls,
                 spec,
                 scheduler_paged_kv=self._scheduler_paged_kv,
@@ -960,14 +959,15 @@ class Attention(nn.Module):
     def _effective_kv_cache_dtype(self) -> str | None:
         """The quantization policy this forward would run attention with.
 
-        None means dequantized (unset, "float" or "auto"); a policy disabled
-        by ``_disable_kv_quant`` or the skip rules reports "float". Mirrors
-        what ``_with_kv_cache_dtype`` would inject, without touching metadata,
-        so capability checks can gate on the same policy.
+        None leaves precision to the selected backend. A skipped global or
+        fallback quantization policy reports "float" to force native precision.
         """
         dtype = getattr(self, "_kv_cache_dtype", None)
         if dtype in (None, "float", "auto"):
-            return None
+            spec = self.effective_attention()[2] if self._schedule_configured else getattr(self, "attn_spec", None)
+            if not isinstance(spec, AttentionSpec) or not spec.uses_quantized_fallback:
+                return None
+            dtype = None
         if getattr(self, "_disable_kv_quant", False) or not self._should_apply_kv_cache_quant():
             return "float"
         return dtype
@@ -1487,7 +1487,7 @@ class Attention(nn.Module):
                 raise ValueError("H3 reference isolation requires noncausal local/pure-Ulysses attention")
             if not isinstance(isolation, tuple) or len(isolation) != 2:
                 raise TypeError("reference isolation metadata must be a (state, compact) tuple")
-            isolated_dense = self._reference_isolation_dense_impl()
+            isolated_dense = self._reference_isolation_dense_forward()
         chunks = self._ulysses_ce_overlap_chunks(strategy, query, key, value, attn_metadata, use_paged_attention)
         if chunks:
             output = self._ulysses_ce_overlap_or_none(strategy, query, key, value, attn_metadata, chunks)
@@ -1600,7 +1600,7 @@ class Attention(nn.Module):
                         value,
                         attn_metadata,
                         compact=compact,
-                        dense_forward=isolated_dense.forward,
+                        dense_forward=isolated_dense,
                         dynamic_forward=(
                             self.attention.forward if self.attn_backend.get_name() == "RAINFUSION_ATTN" else None
                         ),
@@ -1757,14 +1757,14 @@ class Attention(nn.Module):
 
         return self.paged_kv_cache_role is not None and self._active_paged_kv_adapter() is not None
 
-    def _reference_isolation_dense_impl(self) -> AttentionImpl:
+    def _reference_isolation_dense_forward(self) -> Callable[..., torch.Tensor]:
         if self.qkv_layout != "BSND":
             raise ValueError("H3 reference isolation requires BSND Q/K/V")
         backend = self.attn_backend.get_name()
         if backend in {"FLASH_ATTN", "SDPA"}:
-            return self.attention
+            return self.attention.forward
         if backend == "RAINFUSION_ATTN":
-            return self.attention.dense_fallback
+            return self.attention._forward_dense_fallback_npu
         raise ValueError(f"H3 reference isolation does not support backend {backend!r}")
 
     def _run_local_attention(self, query, key, value, attn_metadata):
