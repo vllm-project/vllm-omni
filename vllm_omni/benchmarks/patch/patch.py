@@ -168,6 +168,8 @@ def should_request_stage_metrics(args: Any) -> bool:
     if isinstance(percentile_metrics, str):
         percentile_metrics = percentile_metrics.split(",")
     selected_metrics = {str(metric).strip().lower() for metric in percentile_metrics}
+    if backend == "openai-chat-omni" and "icl" in selected_metrics:
+        return True
     if backend == "openai-chat-omni" and selected_metrics.intersection({"tpot", "itl"}):
         # Client receive timestamps normally provide these metrics. Under
         # enough load, however, every text token can be coalesced into one
@@ -1325,7 +1327,7 @@ def _iter_video_reference_inputs(value: Any) -> Iterable[dict[str, str]]:
             yield from _iter_video_reference_inputs(value[key])
 
 
-def _add_image_edit_input_to_form(form: aiohttp.FormData, image_input: Any) -> None:
+def _add_image_edit_input_to_form(form: aiohttp.FormData, image_input: Any, *, inline_as_file: bool = True) -> None:
     if isinstance(image_input, dict) and "bytes" in image_input:
         form.add_field(
             "image",
@@ -1338,10 +1340,23 @@ def _add_image_edit_input_to_form(form: aiohttp.FormData, image_input: Any) -> N
     if isinstance(image_input, Mapping) and _is_structured_image_reference(image_input):
         image_url = image_input.get("image_url")
         if isinstance(image_url, str) and image_url:
-            _add_image_edit_input_to_form(form, image_url)
+            _add_image_edit_input_to_form(form, image_url, inline_as_file=inline_as_file)
             return
 
     if isinstance(image_input, str):
+        if inline_as_file and image_input.startswith("data:image"):
+            header, separator, payload = image_input.partition(",")
+            if not separator or not header.lower().endswith(";base64"):
+                raise ValueError("Image edit data URL must be base64 encoded")
+            mime = header.removeprefix("data:").split(";", 1)[0]
+            suffix = mimetypes.guess_extension(mime) or ".bin"
+            form.add_field(
+                "image",
+                base64.b64decode(payload, validate=True),
+                filename=f"benchmark{suffix}",
+                content_type=mime,
+            )
+            return
         if image_input.startswith(("data:image", "http://", "https://")):
             form.add_field("url", image_input)
             return
@@ -2792,8 +2807,10 @@ async def async_request_openai_image_edits_omni(
                 "openai-image-edits-omni requires image multimodal content. "
                 "For synthetic inputs, use --dataset-name random-mm with an image bucket."
             )
+        image_urls = (image.get("image_url") if isinstance(image, Mapping) else image for image in image_inputs)
+        inline_as_file = not any(isinstance(url, str) and url.startswith(("http://", "https://")) for url in image_urls)
         for image_input in image_inputs:
-            _add_image_edit_input_to_form(form, image_input)
+            _add_image_edit_input_to_form(form, image_input, inline_as_file=inline_as_file)
     except Exception:
         output.success = False
         output.error = traceback.format_exc()
@@ -4445,6 +4462,8 @@ async def benchmark(
             "max_concurrent_requests": mm_metrics.max_concurrent_requests,
             "rtfx": mm_metrics.rtfx,
         }
+        if "icl" in selected_percentile_metrics:
+            result[defs.STAGE_ICL_MS] = getattr(mm_metrics, defs.STAGE_ICL_MS)
         if getattr(mm_metrics, defs.TOTAL_VIDEO_DURATION_S) > 0:
             result["video_metric_scopes"] = {defs.VIDEO_RTF: defs.VIDEO_RTF_SERVER_SCOPE}
         for sample_count in (

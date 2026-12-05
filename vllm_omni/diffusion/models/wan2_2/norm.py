@@ -30,8 +30,6 @@ class RMSNormVAE(CustomOp):
         self.bias = nn.Parameter(torch.zeros(shape)) if bias else None
         self.epsilon = epsilon
 
-        self.gamma_rmsnorm = None
-
     def forward_cuda(
         self,
         x: torch.Tensor,
@@ -48,16 +46,17 @@ class RMSNormVAE(CustomOp):
         self,
         x: torch.Tensor,
     ) -> torch.Tensor:
+        if x.device.type != "npu":
+            return self.forward_native(x)
         import torch_npu
 
-        if self.gamma_rmsnorm is None:
-            self.gamma_rmsnorm = self.gamma.reshape(-1)
+        gamma_rmsnorm = self.gamma.reshape(-1)
 
         if self.channel_first:
             x = x.transpose(1, -1)
-            out = torch_npu.npu_rms_norm(x, self.gamma_rmsnorm, epsilon=self.epsilon)[0].transpose(1, -1)
+            out = torch_npu.npu_rms_norm(x, gamma_rmsnorm, epsilon=self.epsilon)[0].transpose(1, -1)
         else:
-            out = torch_npu.npu_rms_norm(x, self.gamma_rmsnorm, epsilon=self.epsilon)[0]
+            out = torch_npu.npu_rms_norm(x, gamma_rmsnorm, epsilon=self.epsilon)[0]
 
         if self.bias is not None:
             out = out + self.bias

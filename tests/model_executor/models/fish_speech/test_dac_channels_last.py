@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Channels-last DAC decoding matches the module decoder (CUDA, random weights)."""
 
+import copy
+
 import pytest
 import torch
 
@@ -11,8 +13,10 @@ pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "H100", "rocm
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
+_CODECS: dict[torch.dtype, torch.nn.Module] = {}
 
-def _codec(dtype):
+
+def _build_codec(dtype: torch.dtype) -> torch.nn.Module:
     from vllm_omni.model_executor.models.fish_speech.dac_utils import bake_weight_norm, build_dac_codec
 
     torch.manual_seed(0)
@@ -20,6 +24,22 @@ def _codec(dtype):
     bake_weight_norm(codec)
     codec.encoder = None
     return codec.to("cuda", dtype).eval()
+
+
+def _codec(dtype: torch.dtype) -> torch.nn.Module:
+    codec = _CODECS.get(dtype)
+    if codec is None:
+        codec = _build_codec(dtype)
+        _CODECS[dtype] = codec
+    return codec
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _shared_dac_codecs():
+    yield
+    _CODECS.clear()
+    if torch.cuda.is_available():
+        torch.accelerator.empty_cache()
 
 
 def _codes(batch, frames):
@@ -30,7 +50,14 @@ def _codes(batch, frames):
 
 def _full_transformer(decoder):
     """Random weights leave the window transformer at 1% of the output (layer scale 1e-2),
-    which hides attention errors: give its layers full weight."""
+    which hides attention errors: give its layers full weight.
+
+    ``ChannelsLastDACDecoder.transformer`` is the shared codec's
+    ``quantizer.post_module``, not a copy. Deepcopy it before filling scales
+    so later tests still see the baked 1e-2 gammas. Channels-last conv weights
+    are already private copies; this is the parameter tensor those tests rewrite.
+    """
+    decoder.transformer = copy.deepcopy(decoder.transformer)
     for layer in decoder.transformer.layers:
         layer.attention_layer_scale.gamma.data.fill_(1.0)
         layer.ffn_layer_scale.gamma.data.fill_(1.0)
