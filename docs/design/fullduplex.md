@@ -96,6 +96,24 @@ unit's text and hidden states.
 Replayed prefill cannot reopen an ended reply. This does not change the separate
 conversation-item text-turn capability or replace assistant playback controls.
 
+## Opt-in Ascend vision, sampling, and Talker graphs
+
+A custom MiniCPM-o 4.5 native-duplex MRv2 deployment can set the following keys
+in its Ascend platform stage entries. All three options default to off.
+
+| Stage | Deployment option | Eligible path |
+| --- | --- | --- |
+| Thinker | `additional_config.minicpmo_vision_fixed_grid` | One BF16 24 × 43 patch grid using the encoder graph. Set `additional_config.encoder_enable_npu_graph` to enable the encoder graph. |
+| Thinker | `hf_overrides.duplex_thinker_sampling_graph` | Native top-k 20 and top-p 0.8 sampling, batch widths 1–8. Sampling still consumes each request's existing random draw. |
+| Talker | `additional_config.minicpmo_talker_cached_prefill` | One native K-step request with 2–8 new tokens, 128-token KV blocks, and at most 512 tokens of total context. |
+
+The fixed-grid visual path uses the same frame resolution. Other grids use
+the configured vision path. The Talker qualifies each supported query length
+by comparing hidden states and written KV against the original forward on
+two context lengths. During qualification it returns the original result
+and restores the original KV. Ineligible or mismatched shapes use the
+existing path. Qualification can add first-use latency.
+
 ## Playback completion ownership
 
 Cancellation of a retained model stream identifies the response owning its

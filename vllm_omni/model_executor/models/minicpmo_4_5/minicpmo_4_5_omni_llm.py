@@ -3394,6 +3394,10 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
                 config.vision_config._attn_implementation = "sdpa"
 
             self.vpm = SiglipVisionTransformer(config.vision_config)
+            self._duplex_fixed_grid_enabled = (
+                getattr(vllm_config.model_config, "session_mode", "turn") == "duplex"
+                and (vllm_config.additional_config or {}).get("minicpmo_vision_fixed_grid") is True
+            )
             self.vpm._encoder_graph = make_encoder_graph(self.vpm._encode_last_hidden_state, vllm_config)
             # Drop last layer if configured
             if config.drop_vision_last_layer:
@@ -3631,6 +3635,9 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         tgt_sizes = data["tgt_sizes"]
 
         vpm = self.vpm
+        fixed_grid = getattr(self, "_duplex_fixed_grid_encoder", None)
+        if fixed_grid is not None and not self.vision_packed_encode and fixed_grid.matches(pixel_values, tgt_sizes):
+            return fixed_grid(pixel_values[0])
         if self.vision_packed_encode:
             layouts = _packed_vision_layouts(pixel_values, tgt_sizes, vpm.embeddings.patch_size)
             if layouts is not None:
@@ -4165,6 +4172,10 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             if unexpected:
                 logger.warning("Resampler unexpected: %s", unexpected)
             loaded_weights.update("resampler." + k for k, _ in clean)
+            if not missing and getattr(self, "_duplex_fixed_grid_enabled", False):
+                from .vision_fixed_singleton_grid import prepare_fixed_grid
+
+                self._duplex_fixed_grid_encoder = prepare_fixed_grid(self.vpm, self.resampler)
 
         # --- 语言模型 (strip "llm." → "model.*" / "lm_head.*") ---
         if language_model_weights:

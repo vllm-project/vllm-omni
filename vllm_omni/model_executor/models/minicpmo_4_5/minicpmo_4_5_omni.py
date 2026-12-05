@@ -1558,9 +1558,12 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 # pageable host copy and block the host on queued GPU work.
                 members_t = index_to_device(members, device)
                 group_logits = stage2_logits[members_t] / temps[members_t]
-                candidates = self._duplex_top_k_top_p_candidates(group_logits, top_k=top_k, top_p=top_p)
                 group_uniforms = torch.stack([uniforms[local_idx] for local_idx in members])
-                draws = self._duplex_draw_candidates(group_logits, candidates, group_uniforms)
+                graph = getattr(self, "_duplex_thinker_sampling_graph", None)
+                draws = graph.maybe_sample(group_logits, group_uniforms, top_k, top_p) if graph else None
+                if draws is None:
+                    candidates = self._duplex_top_k_top_p_candidates(group_logits, top_k=top_k, top_p=top_p)
+                    draws = self._duplex_draw_candidates(group_logits, candidates, group_uniforms)
                 for i, local_idx in enumerate(members):
                     samples[local_idx] = draws[i : i + 1]
         tokens = torch.cat(samples)  # type: ignore[arg-type]
@@ -2002,7 +2005,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
     @staticmethod
     def _duplex_top_k_top_p_candidates(
-        logits: torch.Tensor, *, top_k: int, top_p: float
+        logits: torch.Tensor, *, top_k: int, top_p: float, cutoff_tiles: list[torch.Tensor] | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """``softmax(_top_k_top_p_filter(logits))`` on its support as ``(probs, indices, kth, ties)``, no host read.
 
@@ -2015,11 +2018,18 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if 0 < k < vocab:
             values, indices = torch.topk(logits, k, dim=-1)
             kth = values[..., -1:]
-            values = values.masked_fill(values <= kth, float("-inf"))
-            perm = torch.argsort(indices, dim=-1)
-            values, order = torch.sort(values.gather(-1, perm), descending=True, dim=-1, stable=True)
-            indices = indices.gather(-1, perm).gather(-1, order)
-            tied = (logits == kth).sum(dim=-1, keepdim=True)
+            if cutoff_tiles is not None:
+                from .duplex.duplex_thinker_sampling_tiles import count_cutoff_ties, stable_order_candidates
+
+                values, indices = stable_order_candidates(values, indices)
+                tied, tiles = count_cutoff_ties(logits, kth)
+                cutoff_tiles.append(tiles)
+            else:
+                values = values.masked_fill(values <= kth, float("-inf"))
+                perm = torch.argsort(indices, dim=-1)
+                values, order = torch.sort(values.gather(-1, perm), descending=True, dim=-1, stable=True)
+                indices = indices.gather(-1, perm).gather(-1, order)
+                tied = (logits == kth).sum(dim=-1, keepdim=True)
         else:
             values, indices = torch.sort(logits, descending=True, dim=-1, stable=True)
             kth = torch.full_like(values[..., :1], float("-inf"))
@@ -2054,6 +2064,8 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         logits: torch.Tensor,
         candidates: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         uniforms: torch.Tensor,
+        *,
+        cutoff_tiles: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Per row, the inverse-CDF draw of ``_duplex_top_k_top_p_candidates(logits)`` at a uniform in [0, 1)."""
         probs, indices, kth, ties = candidates
@@ -2065,6 +2077,10 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         block = probs[..., -1:]
         share = (target - (cdf[..., -1:] - block)) / block.clamp(min=torch.finfo(cdf.dtype).tiny) * ties
         j = torch.minimum(share.floor().clamp(min=0), (ties - 1).clamp(min=0).to(share.dtype)).long()
+        if cutoff_tiles is not None:
+            from .duplex.duplex_thinker_sampling_tiles import select_cutoff_tie
+
+            return select_cutoff_tie(logits, kth, cutoff_tiles, j, slot, token, probs.shape[-1] - 1)
         tied = logits == kth
         tie_token = (tied & (tied.cumsum(dim=-1) == j + 1)).int().argmax(dim=-1, keepdim=True)
         return torch.where(slot == probs.shape[-1] - 1, tie_token, token).squeeze(-1)
@@ -2107,7 +2123,32 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             loaded_weights.update(talker_loaded)
 
         self._capture_duplex_audio_graphs()
+        self._capture_duplex_thinker_sampling_graph()
         return loaded_weights
+
+    def _capture_duplex_thinker_sampling_graph(self) -> None:
+        if (
+            getattr(self.config, "duplex_thinker_sampling_graph", False) is not True
+            or self.model_stage != "llm"
+            or getattr(self.vllm_config.model_config, "session_mode", "turn") != "duplex"
+            or self.thinker is None
+        ):
+            return
+        device = self._module_device(self.thinker)
+        speculation = self.vllm_config.speculative_config
+        if device.type != "npu" or (speculation is not None and speculation.method != "ngram"):
+            return
+        from .duplex.duplex_thinker_sampling_tiles import DuplexSamplingGraph
+
+        vocab = int(self.thinker.llm.logits_processor.org_vocab_size)
+        if vocab <= DuplexSamplingGraph.TOP_K:
+            return
+        self._duplex_thinker_sampling_graph = DuplexSamplingGraph(
+            self._duplex_top_k_top_p_candidates,
+            self._duplex_draw_candidates,
+            device,
+            vocab,
+        )
 
     def _capture_duplex_audio_graphs(self) -> None:
         """Capture the duplex streaming audio encoder graphs while the model loads.

@@ -424,7 +424,51 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
         torch_npu.npu_fused_infer_attention_score.out(workspace=workspace, out=[output, lse], **fia_kwargs)
         return output.view(bucket, self.num_heads, self.head_size), bucket
 
+    def _cached_talker_sparse_fia(self, query, key, value, kv_cache, metadata, output):
+        provider, capacity, lse = metadata.talker_cached_sparse_frame
+        key, value, block, table, lengths = self._get_fia_params(key, value, metadata, kv_cache)
+        kwargs = dict(
+            query=query,
+            key=key,
+            value=value,
+            atten_mask=metadata.attn_mask,
+            block_table=table,
+            input_layout="TND",
+            block_size=block,
+            actual_seq_lengths=metadata.actual_seq_lengths_q,
+            actual_seq_lengths_kv=lengths,
+            num_key_value_heads=self.num_kv_heads,
+            num_heads=self.num_heads,
+            scale=self.scale,
+            sparse_mode=3,
+        )
+
+        def allocate_workspace():
+            exact = torch_npu._npu_fused_infer_attention_score_get_max_workspace(**kwargs)
+            maximum = torch_npu._npu_fused_infer_attention_score_get_max_workspace(
+                **dict(kwargs, actual_seq_lengths_kv=[capacity])
+            )
+            return max((exact, maximum), key=lambda tensor: tensor.nbytes)
+
+        rows = int(query.shape[0])
+        workspace = static_shape_decode.graph_workspace(
+            rows,
+            capacity,
+            ("cached_talker_sparse", self.num_heads, self.num_kv_heads, self.head_size, block, query.dtype),
+            allocate_workspace,
+        )
+        args = dict(kwargs, workspace=workspace, out=[output, lse])
+        if torch.npu.is_current_stream_capturing():
+            from vllm_ascend.compilation.updatable_graph import register_task
+
+            register_task(torch_npu.npu_fused_infer_attention_score.out, args, provider)
+        else:
+            torch_npu.npu_fused_infer_attention_score.out(**args)
+        return output
+
     def forward_impl(self, query, key, value, kv_cache, attn_metadata, output):
+        if getattr(attn_metadata, "talker_cached_sparse_frame", None) is not None:
+            return self._cached_talker_sparse_fia(query, key, value, kv_cache, attn_metadata, output)
         if getattr(attn_metadata, "talker_prefill_exact", False):
             hidden, _ = self._static_shape_prefill_fia(
                 query, key.contiguous(), value.contiguous(), attn_metadata, output

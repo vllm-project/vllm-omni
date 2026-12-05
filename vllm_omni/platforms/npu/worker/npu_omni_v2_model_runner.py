@@ -311,6 +311,13 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
             else None
         )
 
+    def _cached_talker_prefill_enabled(self) -> bool:
+        return (
+            getattr(self.model_config, "session_mode", None) == "duplex"
+            and self._kstep_active()
+            and (self.vllm_config.additional_config or {}).get("minicpmo_talker_cached_prefill") is True
+        )
+
     def _minicpmo_rope_model(self):
         thinker = getattr(self.model, "thinker", None)
         return thinker if getattr(thinker, "rope_row_offsets", None) is not None else None
@@ -402,6 +409,23 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
             self._omni_kstep_dummy_profile = was_profile
 
     def _call_model(self, model_inputs, *, input_batch, batch_desc):
+        if input_batch.has_prefill and self._cached_talker_prefill_enabled():
+            from vllm_omni.platforms.npu.worker.talker_cached_prefill import CachedTalkerPrefill
+
+            cached_prefill = getattr(self, "_cached_talker_prefill", None)
+            if cached_prefill is None:
+                cached_prefill = self._cached_talker_prefill = CachedTalkerPrefill()
+            return cached_prefill.run(
+                self,
+                model_inputs,
+                input_batch,
+                lambda: self._call_model_without_cached_prefill(
+                    model_inputs, input_batch=input_batch, batch_desc=batch_desc
+                ),
+            )
+        return self._call_model_without_cached_prefill(model_inputs, input_batch=input_batch, batch_desc=batch_desc)
+
+    def _call_model_without_cached_prefill(self, model_inputs, *, input_batch, batch_desc):
         if (
             self._visual_a16_prefill
             and input_batch.has_prefill
