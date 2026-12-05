@@ -252,8 +252,9 @@ class _TransformerBlock(nn.Module):
     def forward(
         self, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor], *, per_tile: bool = False
     ) -> torch.Tensor:
-        x = x + self.attn(_fp32_norm(self.norm1, x), rope, per_tile=per_tile) * self.scale1
-        return x + self.ff(_fp32_norm(self.norm2, x), per_tile=per_tile) * self.scale2
+        tile_options = {"per_tile": True} if per_tile else {}
+        x = x + self.attn(_fp32_norm(self.norm1, x), rope, **tile_options) * self.scale1
+        return x + self.ff(_fp32_norm(self.norm2, x), **tile_options) * self.scale2
 
 
 class _ViT2dDecoder(nn.Module):
@@ -298,7 +299,8 @@ class _ViT2dDecoder(nn.Module):
         """``[B, C, h, w]`` latents to ``[B, 3, 16h, 16w]`` normalized pixels."""
         batch, _, height, width = x.shape
         tokens = x.flatten(2).transpose(1, 2).contiguous()
-        hidden = self._linear_no_autocast(self.x_embedder, tokens, tokens.dtype, per_tile)
+        tile_options = {"per_tile": True} if per_tile else {}
+        hidden = self._linear_no_autocast(self.x_embedder, tokens, tokens.dtype, **tile_options)
         num_patches = hidden.shape[1]
         suffix = [self.register_tokens.expand(batch, -1, -1), torch.zeros_like(hidden[:, :1])]
         hidden = torch.cat([hidden, *suffix], dim=1)
@@ -310,9 +312,9 @@ class _ViT2dDecoder(nn.Module):
         cos, sin = self.pos_embed(ids)
         rope = (cos.to(rope_dtype), sin.to(rope_dtype))
         for block in self.transformer_blocks:
-            hidden = block(hidden, rope, per_tile=per_tile)
+            hidden = block(hidden, rope, **tile_options)
         hidden = self.norm_out(hidden)
-        out = self._linear_no_autocast(self.proj_out, hidden, hidden.dtype, per_tile)[:, :num_patches]
+        out = self._linear_no_autocast(self.proj_out, hidden, hidden.dtype, **tile_options)[:, :num_patches]
         patch = self.patch_size
         out = out.view(batch, height, width, -1, patch, patch).permute(0, 3, 1, 4, 2, 5)
         return out.reshape(batch, -1, height * patch, width * patch)
@@ -515,6 +517,23 @@ class MiniMaxH3ImageVAE(nn.Module):
     def _decode_tile(self, z: torch.Tensor) -> torch.Tensor:
         return self.decoder(self.post_quant_conv(z.squeeze(2))).unsqueeze(2)
 
+    def _can_group_decode_tiles(self, decode_tile) -> bool:
+        # Custom tile or module forwards can depend on one call per tile.
+        if getattr(decode_tile, "__func__", None) is not MiniMaxH3ImageVAE._decode_tile:
+            return False
+        native_types = (
+            _ViT2dDecoder,
+            _TransformerBlock,
+            _Attention,
+            _FeedForward,
+            _RotaryEmbedding2d,
+            nn.Linear,
+            nn.RMSNorm,
+            nn.LayerNorm,
+            nn.ModuleList,
+        )
+        return all(type(layer) in native_types and "forward" not in vars(layer) for layer in self.decoder.modules())
+
     def _decode_eager_tiles(self, tiles: list[torch.Tensor]) -> list[torch.Tensor]:
         outputs = []
         max_tiles = 16
@@ -576,6 +595,7 @@ class MiniMaxH3ImageVAE(nn.Module):
                     and raw.shape[0] == 1
                     and not getattr(self, "_h3_npu_tile_graph_installed", False)
                     and not hasattr(decode_tile, "map")
+                    and self._can_group_decode_tiles(decode_tile)
                 ):
                     map_tiles = self._decode_eager_tiles
                 decoded = self._tiled(raw, decode_tile, latent_in=True, group=group, map_tiles=map_tiles)
