@@ -798,8 +798,8 @@ def test_multiview_preprocess_checks_shared_prompt_and_camera_captions(fake_cosm
         get_cosmos3_multiview_pre_process_func,
     )
 
-    initialized = []
-    checked = []
+    initialized: list[SimpleNamespace] = []
+    checked: list[str] = []
     fake_cosmos3_guardrails.is_guardrails_enabled = _server_and_request_guardrail_gate
     fake_cosmos3_guardrails.ensure_initialized = initialized.append
     fake_cosmos3_guardrails.check_text_safety = checked.append
@@ -908,7 +908,7 @@ def test_multiview_postprocess_preserves_camera_order_lidar_and_metadata(output_
 def test_multiview_postprocess_releases_converted_view_before_next_camera(monkeypatch, output_type: str) -> None:
     from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3_multiview as pipeline_module
 
-    converted_views = []
+    converted_views: list[weakref.ReferenceType] = []
 
     class TrackingVideoProcessor(pipeline_module.VideoProcessor):
         def postprocess_video(self, video, output_type="np"):
@@ -3045,6 +3045,7 @@ def tiny_real_cosmos3_transformer(monkeypatch: pytest.MonkeyPatch) -> nn.Module:
     from tests.diffusion.models.cosmos3.test_cosmos3_transformer import _tiny_cosmos3_config
     from vllm_omni.diffusion.attention import selector
     from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
+    from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
     from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
     from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3
     from vllm_omni.platforms import current_omni_platform
@@ -3059,6 +3060,7 @@ def tiny_real_cosmos3_transformer(monkeypatch: pytest.MonkeyPatch) -> nn.Module:
         "resolve_diffusion_attn_backend",
         lambda **kwargs: DiffusionAttentionBackendEnum.TORCH_SDPA.get_path(),
     )
+    monkeypatch.setattr(SDPAImpl, "forward", SDPAImpl.forward_oot)
     selector._cached_get_backend_cls.cache_clear()
     torch.manual_seed(0)
     model = transformer_cosmos3.Cosmos3VFMTransformer(
@@ -4005,7 +4007,8 @@ class TestForwardRouting:
         assert torch.equal(events[1][1], self._serial_t2i_draws(1)[0])
         assert output.output["image"].shape[0] == 1
 
-    def test_forward_i2v_sound_and_action_routes(self, make_cosmos3_pipeline) -> None:
+    @pytest.mark.parametrize("profiling", [False, True])
+    def test_forward_i2v_sound_and_action_routes(self, make_cosmos3_pipeline, profiling) -> None:
         pipeline = make_cosmos3_pipeline()
         captured = self._install_forward_stubs(pipeline)
         image_tensor = torch.zeros(1, 3, 16, 16)
@@ -4068,6 +4071,7 @@ class TestForwardRouting:
         assert captured["diffuse_calls"][-1]["sound_latents"] is sound_latents
         assert output.output["audio_sample_rate"] == 10
 
+        pipeline.enable_diffusion_pipeline_profiler = profiling
         pipeline.transformer = pipeline.transformer.__class__(latent_channel_size=2, action_gen=True, action_dim=4)
         output = pipeline.forward(
             make_request_batch(
