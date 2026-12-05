@@ -194,8 +194,23 @@ def native_residual(model, tensor: torch.Tensor) -> RowParallelResidual | None:
     return cache[key]
 
 
+def _same_weight_bits(source: torch.Tensor, snapshot: torch.Tensor) -> torch.Tensor:
+    """Compare every byte, including NaN payloads and both signs of zero."""
+    if source.shape != snapshot.shape or source.dtype != snapshot.dtype or source.device != snapshot.device:
+        return source.new_zeros((), dtype=torch.bool)
+    # The 910B vector compare handles 32-bit integers efficiently. The byte
+    # view also supports an odd last dimension or an unaligned sliced weight.
+    aligned = (
+        source.shape[-1] * source.element_size() % 4 == 0
+        and source.storage_offset() * source.element_size() % 4 == 0
+        and snapshot.storage_offset() * snapshot.element_size() % 4 == 0
+    )
+    dtype = torch.int32 if aligned else torch.uint8
+    return (source.contiguous().view(dtype) == snapshot.contiguous().view(dtype)).all()
+
+
 class RequestFFNReplicas:
-    """Resident TP weight shards owned by one denoising request."""
+    """A request holds immutable gathered weights while the model serves other requests."""
 
     def __init__(self) -> None:
         self.weights: dict[torch.nn.Module, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -210,23 +225,60 @@ class RequestFFNReplicas:
         from vllm_omni.diffusion.layers.activation import SiluAndMul
 
         group = layout.group
+        saved = getattr(model, "_native_ffn_replicas", None)
+        previous = saved[2].copy() if saved and saved[0] is group and saved[1] == tensor.device else {}
+        model._native_ffn_replicas = None
+        del saved
         eligible = callable(getattr(torch_npu, "npu_grouped_matmul", None)) and all(
             type(block.mlp.act_fn) is SiluAndMul
             and getattr(block.mlp.act_fn.forward, "__func__", None) is SiluAndMul.forward
             for block in model.blocks
         )
-        free = torch.npu.mem_get_info(tensor.device)[0] if eligible else 0
-        # Leave at least half of the currently free memory for activations,
-        # attention workspaces and the image decoder.
-        budget = torch.tensor(free // 2, dtype=torch.int64, device="cpu")
+        capacity = 0
+        if eligible:
+            free = torch.npu.mem_get_info(tensor.device)[0]
+            resident = sum(up.nbytes + down.nbytes for up, down in previous.values())
+            capacity = (free + resident) // 2
+        budget = torch.tensor(capacity, dtype=torch.int64, device="cpu")
         dist.all_reduce(budget, op=dist.ReduceOp.MIN, group=group.cpu_group)
         remaining = int(budget.item())
+        layers = []
         for block in model.blocks:
             mlp = block.mlp
-            up, down = mlp.fc1.weight, mlp.fc2.weight
-            cost = group.world_size * (up.nbytes + down.nbytes)
-            if remaining < cost:
+            cost = group.world_size * (mlp.fc1.weight.nbytes + mlp.fc2.weight.nbytes)
+            if cost > remaining:
                 break
+            remaining -= cost
+            layers.append(mlp)
+        if not layers:
+            return
+
+        # A mutation on any one peer invalidates the whole layer on every rank.
+        # Validate the actual contents even for inference parameters, which lack
+        # a version counter, and for writers that update a parameter through .data.
+        try:
+            missing = tensor.new_zeros((), dtype=torch.bool)
+            unchanged = torch.stack(
+                [
+                    _same_weight_bits(mlp.fc1.weight, previous[mlp][0][layout.rank])
+                    & _same_weight_bits(mlp.fc2.weight, previous[mlp][1][layout.rank])
+                    if mlp in previous
+                    else missing
+                    for mlp in layers
+                ]
+            ).to(device="cpu", dtype=torch.int32)
+        except torch.OutOfMemoryError:
+            unchanged = torch.zeros(len(layers), dtype=torch.int32, device="cpu")
+        dist.all_reduce(unchanged, op=dist.ReduceOp.MIN, group=group.cpu_group)
+        for mlp, valid in zip(layers, unchanged.tolist(), strict=True):
+            if valid:
+                self.weights[mlp] = previous[mlp]
+        previous.clear()
+
+        for mlp in layers:
+            if mlp in self.weights:
+                continue
+            up, down = mlp.fc1.weight, mlp.fc2.weight
             buffers = None
             try:
                 buffers = (
@@ -235,8 +287,6 @@ class RequestFFNReplicas:
                 )
             except torch.OutOfMemoryError:
                 pass
-            # Agree before either device collective. A rank that runs out of
-            # workspace keeps the normal TP implementation for the rest.
             available = torch.tensor(buffers is not None, dtype=torch.int32, device="cpu")
             dist.all_reduce(available, op=dist.ReduceOp.MIN, group=group.cpu_group)
             if not available.item():
@@ -244,5 +294,5 @@ class RequestFFNReplicas:
             assert buffers is not None
             for target, source in zip(buffers, (up, down), strict=True):
                 dist.all_gather_into_tensor(target, source.contiguous(), group=group.device_group)
-            self.weights[mlp] = (buffers[0].view(-1, *up.shape), buffers[1].view(-1, *down.shape))
-            remaining -= cost
+            self.weights[mlp] = buffers[0].view(-1, *up.shape), buffers[1].view(-1, *down.shape)
+        model._native_ffn_replicas = group, tensor.device, self.weights.copy()
