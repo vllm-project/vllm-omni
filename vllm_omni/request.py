@@ -46,6 +46,9 @@ class OmniRequest(Request):
         model_intermediate_buffer: dict | None = None,
         payload_sender_info: PayloadSenderInfo | None = None,
         return_hidden_states: bool = False,
+        resume_from_full_prompt: bool = False,
+        append_prefix_length: int | None = None,
+        append_prefix_digest: bytes | None = None,
         **kwargs,
     ):
         if prompt_embeds is not None:
@@ -70,6 +73,9 @@ class OmniRequest(Request):
         # Typed per-request opt-in for last-layer hidden-state return
         # (RL teacher rollouts); read by the MRv2 runner's add_requests.
         self.return_hidden_states: bool = bool(return_hidden_states)
+        self.resume_from_full_prompt = resume_from_full_prompt
+        self.append_prefix_length = append_prefix_length
+        self.append_prefix_digest = append_prefix_digest
 
     @staticmethod
     def _maybe_decode_prompt_embeds(
@@ -125,6 +131,9 @@ class OmniRequest(Request):
             payload_sender_info=request.payload_sender_info,
             return_hidden_states=getattr(request, "return_hidden_states", False),
             resumable=request.resumable,
+            resume_from_full_prompt=getattr(request, "resume_from_full_prompt", False),
+            append_prefix_length=getattr(request, "append_prefix_length", None),
+            append_prefix_digest=getattr(request, "append_prefix_digest", None),
             session_id=request.session_id,
             kv_hints=request.kv_hints,
             reasoning_ended=request.reasoning_ended,
@@ -150,6 +159,10 @@ class OmniStreamingUpdate:
     sampling_params: SamplingParams | None
     additional_information: AdditionalInformationPayload | None = None
     model_intermediate_buffer: dict | None = None
+    resume_from_full_prompt: bool = False
+    append_prefix_length: int | None = None
+    append_prefix_digest: bytes | None = None
+    cache_salt: str | None = None
 
     @classmethod
     def from_request(cls, request: "Request") -> "OmniStreamingUpdate | None":
@@ -163,4 +176,8 @@ class OmniStreamingUpdate:
             sampling_params=request.sampling_params,
             additional_information=request.additional_information,
             model_intermediate_buffer=getattr(request, "model_intermediate_buffer", None),
+            resume_from_full_prompt=getattr(request, "resume_from_full_prompt", False),
+            append_prefix_length=getattr(request, "append_prefix_length", None),
+            append_prefix_digest=getattr(request, "append_prefix_digest", None),
+            cache_salt=request.cache_salt,
         )
