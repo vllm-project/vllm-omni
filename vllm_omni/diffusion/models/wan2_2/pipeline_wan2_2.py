@@ -69,6 +69,7 @@ from vllm_omni.diffusion.models.wan2_2.conditioning import (
 from vllm_omni.diffusion.models.wan2_2.scheduling_wan_euler import WanEulerScheduler
 from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import WanSelfAttention, WanTransformer3DModel
 from vllm_omni.diffusion.offloader import OffloadPlan
+from vllm_omni.diffusion.offloader.placement import place_component
 from vllm_omni.diffusion.postprocess import interpolate_video_tensor
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.request import OmniDiffusionRequest
@@ -594,14 +595,20 @@ class Wan22Pipeline(
                 prefetch_list=component_subfolders,
                 local_files_only=local_files_only,
             )
-            self.text_encoder = from_pretrained_with_prefetch(
-                UMT5EncoderModel.from_pretrained,
-                model,
-                subfolder="text_encoder",
-                prefetch_list=component_subfolders,
-                local_files_only=local_files_only,
-                torch_dtype=dtype,
-            ).to(self.device)
+            self.text_encoder = place_component(
+                from_pretrained_with_prefetch(
+                    UMT5EncoderModel.from_pretrained,
+                    model,
+                    subfolder="text_encoder",
+                    prefetch_list=component_subfolders,
+                    local_files_only=local_files_only,
+                    torch_dtype=dtype,
+                ),
+                "text_encoder",
+                od_config,
+                self.device,
+                model=model,
+            )
         else:
             self.tokenizer = None
             self.text_encoder = None
