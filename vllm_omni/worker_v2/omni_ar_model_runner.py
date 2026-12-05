@@ -931,7 +931,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         if not finished:
             return
 
-        kv_caches = getattr(self, "kv_caches", None)
+        kv_caches = getattr(self, "_omni_kv_caches_for_transfer", getattr(self, "kv_caches", None))
         if kv_caches is None:
             return
 
