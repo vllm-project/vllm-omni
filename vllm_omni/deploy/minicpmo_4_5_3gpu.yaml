@@ -1,5 +1,5 @@
 # One GPU per stage on devices 0, 1, and 2.
-base_config: minicpmo_4_5.yaml
+base_config: minicpmo_4_5_base.yaml
 
 stages:
   - stage_id: 0

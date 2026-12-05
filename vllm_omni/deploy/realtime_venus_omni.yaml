@@ -1,3 +1,3 @@
 # Realtime-Venus Omni: full duplex by default on the shared three-stage core.
-base_config: minicpmo_4_5.yaml
+base_config: minicpmo_4_5_base.yaml
 pipeline: realtime_venus_omni

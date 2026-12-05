@@ -31,6 +31,7 @@ from vllm_omni.config.stage_config import (
     DuplexSessionRuntimeConfig,
     PipelineConfig,
     load_deploy_config,
+    resolve_platform_duplex_session,
 )
 from vllm_omni.config.weight_sharing import WeightSharingConfig
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
@@ -731,13 +732,11 @@ class OmniEngineBase:
         # No duplex_runtime_extension / duplex_serving_adapter / duplex_control
         # here: the pre-framework wiring they named is gone, and design rule 3
         # in docs/design/fullduplex.md keeps duplex vocabulary out of the base.
-        self.duplex_session_config = DuplexSessionRuntimeConfig()
-        if config_path is not None:
-            if self.deploy_config is not None and self._deploy_config_source == str(config_path):
-                # Already parsed in __init__; the same yaml twice is pure cost.
-                self.duplex_session_config = self.deploy_config.duplex_session
-            else:
-                self.duplex_session_config = load_deploy_config(config_path).duplex_session
+        if config_path is None:
+            self.duplex_session_config = DuplexSessionRuntimeConfig()
+            return
+        deploy = self.deploy_config if self._deploy_config_source == str(config_path) else None
+        self.duplex_session_config = resolve_platform_duplex_session(deploy or load_deploy_config(config_path))
 
     def _resolve_stage_configs(
         self,

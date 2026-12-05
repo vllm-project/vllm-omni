@@ -14,6 +14,8 @@ from vllm_omni.model_executor.duplex_sampling import DuplexSamplingHelper
 from vllm_omni.utils.device_copy import index_to_device
 from vllm_omni.worker_v2.omni_sampler import OmniSampler
 
+from .sampling_snapshot import npu_sampling_snapshot
+
 
 def _keep_thinker_payload(payload: dict[str, Any], num_sampled: list[int]) -> dict[str, Any]:
     return payload
@@ -80,11 +82,15 @@ class MiniCPMO45DuplexSampler(OmniSampler):
             # Mixed lookahead/re-emitted EOS rows or the synchronous policy
             # fallback still need one owned snapshot of the final result.
             tokens = sampled_ids.reshape(-1)
-            host = torch.empty(tokens.shape, dtype=tokens.dtype, pin_memory=tokens.device.type == "cuda")
-            host.copy_(tokens, non_blocking=True)
-            ready = torch.Event(device=tokens.device) if tokens.device.type == "cuda" else None
-            if ready is not None:
-                ready.record()
+            snapshot = npu_sampling_snapshot(self.model, tokens)
+            if snapshot is None:
+                host = torch.empty(tokens.shape, dtype=tokens.dtype, pin_memory=tokens.device.type == "cuda")
+                host.copy_(tokens, non_blocking=True)
+                ready = torch.Event(device=tokens.device) if tokens.device.type == "cuda" else None
+                if ready is not None:
+                    ready.record()
+            else:
+                host, ready = snapshot
         self._pending_history = ([(row.request_id, self._histories[row.request_id]) for row in rows], host, ready)
 
     def _metadata(self, input_batch, rows, infos, device):

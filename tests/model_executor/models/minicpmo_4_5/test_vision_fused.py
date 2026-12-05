@@ -143,3 +143,25 @@ def test_packed_vision_adapter_protocol() -> None:
 )
 def test_vision_encode_paths(overrides, encoder_graphs, expected) -> None:
     assert _vision_encode_paths(SimpleNamespace(**overrides), encoder_graphs=encoder_graphs) == expected
+
+
+def test_fixed_duplex_grid_matches_reference():
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import Resampler
+    from vllm_omni.model_executor.models.minicpmo_4_5.vision_fixed_singleton_grid import FixedGridVision
+
+    config = SiglipVisionConfig(
+        hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=4, image_size=28, patch_size=2
+    )
+    config._attn_implementation = "sdpa"
+    vision = SiglipVisionTransformer(config).eval()
+    vision._encoder_graph = vision._encode_last_hidden_state
+    resampler = Resampler(num_queries=4, embed_dim=32, num_heads=4).eval()
+    pixels = torch.randn(3, 2, 2 * 24 * 43)
+    sizes = torch.tensor([[24, 43]], dtype=torch.int32)
+    mask = torch.ones(1, 24 * 43, dtype=torch.bool)
+    with torch.inference_mode():
+        features = vision(pixels.unsqueeze(0), patch_attention_mask=mask, tgt_sizes=sizes).last_hidden_state
+        fixed_grid = FixedGridVision(vision, resampler)
+        assert fixed_grid.matches([pixels], sizes)
+        assert not fixed_grid.matches([pixels], sizes.flip(-1))
+        torch.testing.assert_close(fixed_grid(pixels), resampler(features, sizes))

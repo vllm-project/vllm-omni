@@ -16,6 +16,7 @@ from vllm_omni.config.stage_config import (
     resolve_deploy_yaml,
 )
 from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
+from vllm_omni.engine.omni_engine_base import OmniEngineBase
 from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
 from vllm_omni.model_executor.models.minicpmo_4_5.config import npu_prefill_startup_environment
 from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
@@ -31,6 +32,66 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
     monkeypatch.setattr(current_omni_platform, "device_name", platform)
     config = _apply_platform_overrides(load_deploy_config(get_deploy_config_path(deploy_name)), platform=platform)
     return config, merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)
+
+
+@pytest.mark.parametrize(
+    ("deploy_name", "platform", "enabled"),
+    [
+        (_DEPLOY, "npu", True),
+        (_DEPLOY, "cuda", False),
+        (_DEPLOY, "rocm", False),
+        ("minicpmo_4_5_turn.yaml", "npu", False),
+        ("minicpmo_4_5_2gpu.yaml", "npu", False),
+        ("minicpmo_4_5_3gpu.yaml", "npu", False),
+        ("minicpmo_4_5_3gpu_stage1_replicas.yaml", "npu", False),
+        ("minicpmo_4_5_4gpu_stage1_replicas.yaml", "npu", False),
+        ("minicpmo_4_5_duplex_h200.yaml", "npu", False),
+        ("realtime_venus_omni.yaml", "npu", False),
+        ("sage_interaction.yaml", "npu", False),
+    ],
+)
+def test_single_card_npu_native_duplex_optimization_defaults(monkeypatch, deploy_name, platform, enabled) -> None:
+    monkeypatch.setattr(current_omni_platform, "device_name", platform)
+    config = _apply_platform_overrides(load_deploy_config(get_deploy_config_path(deploy_name)), platform=platform)
+    stages = {stage.stage_id: stage for stage in config.stages}
+    thinker = stages[0].engine_extras
+    talker = stages[1].engine_extras
+    vision = thinker.get("additional_config", {})
+    flags = (
+        vision.get("minicpmo_vision_fixed_grid") is True,
+        thinker.get("hf_overrides", {}).get("duplex_thinker_sampling_graph") is True,
+        talker.get("additional_config", {}).get("minicpmo_talker_cached_prefill") is True,
+        thinker.get("hf_overrides", {}).get("duplex_vision_cube_frame") is True,
+        thinker.get("hf_overrides", {}).get("duplex_ingress_fbank_prefetch") is True,
+        vision.get("minicpmo_thinker_prefill_w8a8") is True,
+        talker.get("additional_config", {}).get("minicpmo_talker_native_fused_commit") is True,
+    )
+    assert all(flag == enabled for flag in flags)
+    if enabled:
+        assert config.session_mode == "duplex"
+        assert config.duplex_session.max_sessions == 8
+        assert [stage.devices for stage in config.stages] == ["0", "0", "0"]
+        assert thinker.get("speculative_config") is None
+        assert thinker["hf_overrides"]["duplex_whisper_npu_paged_slots"] == 9
+        assert thinker["hf_overrides"]["duplex_vision_graph_warm_shapes"] == [[1, 1032], [2, 1032]]
+        assert stages[0].compilation_config["cudagraph_mode"] == "FULL"
+        assert vision["encoder_enable_npu_graph"] is True
+        assert vision["encoder_max_npu_graphs"] == 4
+
+
+@pytest.mark.parametrize("explicit", (True, False))
+def test_single_card_npu_worker_and_admission_caps_match(monkeypatch, explicit: bool) -> None:
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    path = str(get_deploy_config_path(_DEPLOY))
+    engine = object.__new__(OmniEngineBase)
+    engine.deploy_config = load_deploy_config(path) if explicit else None
+    engine._deploy_config_source = path if explicit else None
+    engine._set_pipeline_runtime_config(MINICPMO_4_5_PIPELINE, path)
+
+    deploy = load_deploy_config(path)
+    stages = merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, deploy)
+    assert engine.duplex_session_config.max_sessions == 8
+    assert all(stage.yaml_engine_args["duplex_max_sessions"] == 8 for stage in stages)
 
 
 def test_duplex_mrv2_cuda_profile(monkeypatch) -> None:

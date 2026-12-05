@@ -14,10 +14,12 @@ RUN python3 -c 'from importlib.metadata import version; print(version("vllm"))' 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         ffmpeg \
+        gcc \
         libgl1 \
         libglib2.0-0 \
         libgomp1 \
         libjemalloc2 \
+        libjpeg-dev \
         libsm6 \
         libxext6 \
         libxrender1 \
@@ -107,5 +109,7 @@ FROM deps
 ARG APP_DIR=/vllm-workspace/vllm-omni
 WORKDIR ${APP_DIR}
 COPY --link . .
+RUN cc -O3 -shared -fPIC vllm_omni/model_executor/models/minicpmo_4_5/duplex/jpeg_rgb.c \
+    -ljpeg -o /usr/local/lib/libvllm_omni_duplex_jpeg.so && ldconfig
 
 ENTRYPOINT []

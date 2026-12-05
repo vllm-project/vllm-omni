@@ -9,13 +9,10 @@ import itertools
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import Protocol
 
 import torch
 from torch import nn
-
-if TYPE_CHECKING:
-    from torch.cuda import CUDAGraph
 
 #: Growth step of a session buffer, in encoder positions (a 1 s unit is 50):
 #: at most five reallocations per 1500-position cycle, ~12 MiB average slack.
@@ -215,6 +212,9 @@ def encode_streaming_audio_batch(
     *,
     pool_step: int,
     page_positions: int = DEFAULT_KV_PAGE_POSITIONS,
+    npu_fused_attention: bool = False,
+    paged_history=None,
+    paged_transformer_graph=None,
 ) -> tuple[list[torch.Tensor | None], list[StreamingAudioKVCache | None]]:
     """Encode one streaming unit per session in one encoder pass."""
     implementation = getattr(encoder.config, "_attn_implementation", None) or "eager"
@@ -244,7 +244,11 @@ def encode_streaming_audio_batch(
         pooled_length = ((feature_length - 1) // 2 + 1 - pool_step) // pool_step + 1
         cache = chunk.cache
         if cache is None or cache.length + length >= max_positions:
-            cache = StreamingAudioKVCache.for_encoder(encoder, page_positions)
+            cache = (
+                StreamingAudioKVCache.for_encoder(encoder, page_positions)
+                if paged_history is None
+                else paged_history.new_session()
+            )
         rows.append(_Row(index, frames, prefix, length, pooled_length, cache, past=cache.length))
         features.append(feature)
     if not rows:
@@ -254,7 +258,8 @@ def encode_streaming_audio_batch(
     for row in rows:
         row.offset = offset
         offset += row.length
-        row.cache.reserve(row.total, dtype=dtype, device=device)
+        if paged_history is None:
+            row.cache.reserve(row.total, dtype=dtype, device=device)
 
     # CNN front end on the zero-padded batch, transformer layers on the packed rows.
     mel = _stack_features(rows, features, device).to(dtype=dtype)
@@ -271,31 +276,78 @@ def encode_streaming_audio_batch(
 
     # Every per-row view is built once here, not per layer: at batch sizes
     # that matter the host cost of view ops, not the GPU, bounds this loop.
-    views = [row.cache.layer_views(row.past, row.total) for row in rows]
+    views = [row.cache.layer_views(row.past, row.total) for row in rows] if paged_history is None else []
+    paged_batch = paged_history.prepare(rows) if paged_history is not None else None
     lengths = [row.length for row in rows]
     total_rows = sum(lengths)
     head_dim = embed_dim // num_heads
-    # The per-session path passes an all-zero additive mask; keep it for the same attention kernel.
-    masks = [torch.zeros((1, 1, row.length, row.total), dtype=dtype, device=device) for row in rows]
-    for layer_index, layer in enumerate(encoder.layers):
-        attention = layer.self_attn
-        residual = hidden
-        normed = layer.self_attn_layer_norm(hidden)
-        query = attention.q_proj(normed) * attention.scaling
-        key, value = attention.k_proj(normed), attention.v_proj(normed)
-        destinations = [view[0][layer_index] for view in views] + [view[1][layer_index] for view in views]
-        torch._foreach_copy_(destinations, [*key.split(lengths), *value.split(lengths)])
-        queries = query.view(1, total_rows, num_heads, head_dim).transpose(1, 2).split(lengths, dim=2)
-        attended = [
-            _attend(row_query, view[2][layer_index], view[3][layer_index], mask, implementation)
-            for row_query, view, mask in zip(queries, views, masks, strict=True)
+    fuse_attention = (
+        paged_history is None
+        and npu_fused_attention
+        and device.type == "npu"
+        and dtype == torch.bfloat16
+        and len(rows) > 1
+    )
+    if fuse_attention:
+        from torch_npu import npu_fusion_attention
+
+        query_ends = list(itertools.accumulate(lengths))
+        cache_ends = list(itertools.accumulate(row.total for row in rows))
+        layer_caches = [
+            (
+                [view[2][i][0].transpose(0, 1) for view in views],
+                [view[3][i][0].transpose(0, 1) for view in views],
+            )
+            for i in range(len(encoder.layers))
         ]
-        # [1, heads, rows, head_dim] per row -> packed [rows, embed_dim].
-        attended_rows = (attended[0] if len(attended) == 1 else torch.cat(attended, dim=2)).transpose(1, 2)
-        hidden = residual + attention.out_proj(attended_rows.reshape(total_rows, embed_dim))
-        residual = hidden
-        hidden = layer.activation_fn(layer.fc1(layer.final_layer_norm(hidden)))
-        hidden = residual + layer.fc2(hidden)
+    masks = (
+        []
+        if (fuse_attention or paged_batch is not None)
+        else [torch.zeros((1, 1, row.length, row.total), dtype=dtype, device=device) for row in rows]
+    )
+    from_graph = (
+        paged_transformer_graph.run(hidden, lengths, paged_batch)
+        if paged_transformer_graph is not None and paged_batch is not None
+        else None
+    )
+    if from_graph is not None:
+        hidden = from_graph
+    else:
+        for layer_index, layer in enumerate(encoder.layers):
+            attention = layer.self_attn
+            residual = hidden
+            normed = layer.self_attn_layer_norm(hidden)
+            query = attention.q_proj(normed) * attention.scaling
+            key, value = attention.k_proj(normed), attention.v_proj(normed)
+            if paged_batch is not None:
+                attended_rows = paged_history.attend(layer_index, query, key, value, paged_batch)
+            else:
+                destinations = [view[0][layer_index] for view in views] + [view[1][layer_index] for view in views]
+                torch._foreach_copy_(destinations, [*key.split(lengths), *value.split(lengths)])
+                if fuse_attention:
+                    keys, values = layer_caches[layer_index]
+                    attended_rows = npu_fusion_attention(
+                        query.view(total_rows, num_heads, head_dim),
+                        torch.cat(keys),
+                        torch.cat(values),
+                        head_num=num_heads,
+                        input_layout="TND",
+                        actual_seq_qlen=query_ends,
+                        actual_seq_kvlen=cache_ends,
+                        scale=1.0,
+                        sparse_mode=0,
+                    )[0]
+                else:
+                    queries = query.view(1, total_rows, num_heads, head_dim).transpose(1, 2).split(lengths, dim=2)
+                    attended = [
+                        _attend(row_query, view[2][layer_index], view[3][layer_index], mask, implementation)
+                        for row_query, view, mask in zip(queries, views, masks, strict=True)
+                    ]
+                    attended_rows = (attended[0] if len(attended) == 1 else torch.cat(attended, dim=2)).transpose(1, 2)
+            hidden = residual + attention.out_proj(attended_rows.reshape(total_rows, embed_dim))
+            residual = hidden
+            hidden = layer.activation_fn(layer.fc1(layer.final_layer_norm(hidden)))
+            hidden = residual + layer.fc2(hidden)
     hidden = encoder.layer_norm(hidden)
     embeds = projection(hidden)
     if all(row.length % pool_step == 0 for row in rows):
@@ -349,6 +401,16 @@ def steady_unit_length(unit_frames: int) -> int:
     return conv_length - trim
 
 
+def exact_streaming_cache_lengths(first_unit_frames: int, steady_frames: int, max_positions: int) -> tuple[int, ...]:
+    """History lengths for steady units, before and after the encoder resets."""
+    steady = steady_unit_length(steady_frames)
+    first = (first_unit_frames + 1) // 2 - _extra_context_trim(STEADY_SUFFIX_EXTRA_FRAMES)
+    if min(steady, first) <= 0:
+        return ()
+    cutoff = max_positions - steady
+    return tuple(sorted(set(range(0, cutoff, steady)) | set(range(first, cutoff, steady))))
+
+
 def row_is_steady(chunk: StreamingAudioChunk, *, expected_frames: int) -> bool:
     frames = int(chunk.features.shape[-1])
     return (
@@ -369,8 +431,14 @@ class _Group:
     past: int
 
 
+class _ReplayGraph(Protocol):
+    def replay(self) -> None: ...
+
+
 class StreamingAudioGraphEncoder:
     """Pre-captured CUDA graphs of the streaming encoder's steady unit shape."""
+
+    _device_type = "cuda"
 
     def __init__(
         self,
@@ -384,13 +452,15 @@ class StreamingAudioGraphEncoder:
         cache_buckets: Sequence[int] | None = None,
         page_positions: int = DEFAULT_KV_PAGE_POSITIONS,
         pinned_h2d: bool = False,
+        exact_history: bool = False,
     ) -> None:
         weight, config = encoder.conv1.weight, encoder.config
-        if weight.device.type != "cuda":
-            raise ValueError("StreamingAudioGraphEncoder requires a CUDA encoder")
+        if weight.device.type != self._device_type:
+            raise ValueError(f"{type(self).__name__} requires a {self._device_type} encoder")
         self.encoder, self.projection, self.pooler = encoder, projection, pooler
         self.device, self.dtype = weight.device, weight.dtype
         self.pool_step, self.page_positions, self.pinned_h2d = int(pool_step), int(page_positions), bool(pinned_h2d)
+        self.exact_history = exact_history
         self.embed_dim, self.num_heads = int(config.d_model), int(config.encoder_attention_heads)
         self.max_positions = int(encoder.embed_positions.weight.shape[0])
         self.implementation = getattr(config, "_attn_implementation", None) or "eager"
@@ -401,12 +471,15 @@ class StreamingAudioGraphEncoder:
         if self.unit_length <= 0 or self.pooled_length <= 0:
             raise ValueError(f"unit_frames={unit_frames} pool_step={pool_step} leaves no steady unit output")
         self.batch_sizes = normalize_buckets(batch_sizes or DEFAULT_GRAPH_BATCH_SIZES)
-        self.cache_buckets = normalize_buckets(cache_buckets or DEFAULT_GRAPH_CACHE_BUCKETS)
+        self.cache_buckets = tuple(
+            sorted({int(v) for v in (cache_buckets or DEFAULT_GRAPH_CACHE_BUCKETS) if int(v) >= 0})
+        )
         if not self.batch_sizes or not self.cache_buckets:
             raise ValueError("StreamingAudioGraphEncoder needs at least one batch size and one cache bucket")
         self.max_batch, self.max_cache_bucket = max(self.batch_sizes), max(self.cache_buckets)
         # (batch, cache length) -> (graph, pooled output); every graph reads prefix views of one storage.
-        self._graphs: dict[tuple[int, int], tuple[CUDAGraph, torch.Tensor]] = {}
+        self._graphs: dict[tuple[int, int], tuple[_ReplayGraph, torch.Tensor]] = {}
+        self.replay_count = 0
 
     def _views(self, batch: int, cache_len: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         total = cache_len + self.unit_length
@@ -417,17 +490,20 @@ class StreamingAudioGraphEncoder:
             self._position_ids[:batch],
         )
 
-    def capture(self) -> None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("cannot capture the streaming audio encoder graph mid-capture")
-        from vllm.platforms import current_platform
-
+    def _allocate_buffers(self) -> None:
         batch, total = self.max_batch, self.max_cache_bucket + self.unit_length
         zeros = functools.partial(torch.zeros, dtype=self.dtype, device=self.device)
         self._mel = zeros((batch, int(self.encoder.config.num_mel_bins), self.unit_frames))
         self._cache = zeros((len(self.encoder.layers), 2, batch, total, self.embed_dim))
         self._mask = zeros((batch, 1, self.unit_length, total))
         self._position_ids = torch.zeros((batch, self.unit_length), dtype=torch.long, device=self.device)
+
+    def capture(self) -> None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("cannot capture the streaming audio encoder graph mid-capture")
+        from vllm.platforms import current_platform
+
+        self._allocate_buffers()
         pool = current_platform.get_global_graph_pool()
         current_stream = torch.cuda.current_stream(self.device)
         for key in itertools.product(self.batch_sizes, self.cache_buckets):
@@ -450,12 +526,25 @@ class StreamingAudioGraphEncoder:
         position_ids: torch.Tensor,
         cache_len: int,
     ) -> torch.Tensor:
+        return self._forward_encoded(self._conv_features(mel), cache, mask, position_ids, cache_len)
+
+    def _conv_features(self, mel: torch.Tensor) -> torch.Tensor:
         encoder = self.encoder
-        batch = mel.shape[0]
         hidden = nn.functional.gelu(encoder.conv1(mel))
         hidden = nn.functional.gelu(encoder.conv2(hidden)).permute(0, 2, 1)
         prefix = _extra_context_trim(STEADY_PREFIX_EXTRA_FRAMES)
-        hidden = hidden[:, prefix : prefix + self.unit_length, :]
+        return hidden[:, prefix : prefix + self.unit_length, :]
+
+    def _forward_encoded(
+        self,
+        hidden: torch.Tensor,
+        cache: torch.Tensor,
+        mask: torch.Tensor,
+        position_ids: torch.Tensor,
+        cache_len: int,
+    ) -> torch.Tensor:
+        encoder = self.encoder
+        batch = hidden.shape[0]
         hidden = hidden + encoder.embed_positions(position_ids)
         head_dim = self.embed_dim // self.num_heads
         for layer_index, layer in enumerate(encoder.layers):
@@ -479,6 +568,9 @@ class StreamingAudioGraphEncoder:
         embeds = self.projection(hidden)
         return self.pooler(embeds.transpose(1, 2)).transpose(1, 2)
 
+    def _invoke_graph(self, graph: _ReplayGraph, mel: torch.Tensor) -> None:
+        graph.replay()
+
     def encode(
         self,
         chunks: Sequence[StreamingAudioChunk],
@@ -491,7 +583,11 @@ class StreamingAudioGraphEncoder:
             cache_in = chunk.cache
             reset = cache_in is not None and cache_in.length + self.unit_length >= self.max_positions
             past = 0 if reset or cache_in is None else cache_in.length
-            if not row_is_steady(chunk, expected_frames=self.unit_frames) or past > self.max_cache_bucket:
+            if (
+                not row_is_steady(chunk, expected_frames=self.unit_frames)
+                or past > self.max_cache_bucket
+                or (self.exact_history and past not in self.cache_buckets)
+            ):
                 eager.append(index)
                 continue
             cache_out = StreamingAudioKVCache.for_encoder(self.encoder, self.page_positions) if reset else cache_in
@@ -541,10 +637,42 @@ class StreamingAudioGraphEncoder:
                 cache[:, :, slot, pad:cache_len, :].copy_(row.cache_in.history(row.past))
             position_ids[slot].copy_(torch.arange(row.past, row.past + self.unit_length, device=self.device))
         graph, pooled = self._graphs[(batch, cache_len)]
-        graph.replay()
+        self._invoke_graph(graph, mel)
+        self.replay_count += 1
         for slot, row in enumerate(group):
             outputs[row.index] = pooled[slot, : self.pooled_length].clone()
             row.cache_out.reserve(row.past + self.unit_length, dtype=self.dtype, device=self.device)
             row.cache_out.commit(row.past, cache[:, :, slot, cache_len : cache_len + self.unit_length, :])
             row.cache_out.length = row.past + self.unit_length
             caches[row.index] = row.cache_out
+
+
+class NPUStreamingAudioGraphEncoder(StreamingAudioGraphEncoder):
+    """Replay the streaming Whisper transformer while keeping Conv1d eager."""
+
+    _device_type = "npu"
+
+    def capture(self) -> None:
+        npu = torch.npu
+        if npu.is_current_stream_capturing():
+            raise RuntimeError("cannot capture the streaming audio encoder graph mid-capture")
+        self._allocate_buffers()
+        self._encoder_inputs = torch.zeros(
+            (self.max_batch, self.unit_length, self.embed_dim), dtype=self.dtype, device=self.device
+        )
+        pool = npu.graph_pool_handle()
+        for batch, cache_len in itertools.product(self.batch_sizes, self.cache_buckets):
+            _, cache, mask, positions = self._views(batch, cache_len)
+            inputs = self._encoder_inputs[:batch]
+            with torch.inference_mode():
+                self._forward_encoded(inputs, cache, mask, positions, cache_len)
+                npu.synchronize()
+                graph = npu.NPUGraph()
+                with npu.graph(graph, pool=pool):
+                    pooled = self._forward_encoded(inputs, cache, mask, positions, cache_len)
+                npu.synchronize()
+            self._graphs[batch, cache_len] = (graph, pooled)
+
+    def _invoke_graph(self, graph: _ReplayGraph, mel: torch.Tensor) -> None:
+        self._encoder_inputs[: mel.shape[0]].copy_(self._conv_features(mel))
+        graph.replay()

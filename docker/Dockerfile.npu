@@ -9,7 +9,9 @@ WORKDIR ${APP_DIR}
 COPY . .
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends libjemalloc2 && \
+    apt-get install -y --no-install-recommends gcc libjemalloc2 libjpeg-dev && \
+    cc -O3 -shared -fPIC vllm_omni/model_executor/models/minicpmo_4_5/duplex/jpeg_rgb.c \
+        -ljpeg -o /usr/local/lib/libvllm_omni_duplex_jpeg.so && ldconfig && \
     rm -rf /var/lib/apt/lists/*
 
 # Avoid glibc heap corruption at Python shutdown with the NPU runtime.

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import random
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
@@ -17,7 +18,10 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
     HISTORY_WINDOW,
+    SPEECH_FLUSH_KEY,
+    TEXT_WITHOUT_AUDIO_KEY,
     _codec_int_param,
+    _native_duplex_row_meta,
     _request_key,
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
@@ -63,7 +67,10 @@ def prepare_step(runner, talker, batch_desc, model_inputs, batch):
     if len(info) != 1 or not isinstance(info[0], dict):
         return None
     info = info[0]
-    if info.get("native_duplex") or info.get("_omni_is_prefill"):
+    options = runner.vllm_config.additional_config or {}
+    if info.get("_omni_is_prefill"):
+        return None
+    if info.get("native_duplex") and options.get("minicpmo_talker_native_fused_shadow") is not True:
         return None
     request_id = _request_key(info, 0)
     talker._flush_deferred_cleanup()
@@ -133,6 +140,8 @@ class TalkerFusedGraph:
         self.capacity = capacity
         self.talker = talker
         self.eos = talker._codec_eos_id
+        self.native_checks = 0
+        self.native_failed = False
         device = live.embeds.device
         self.embeds = torch.empty_like(live.embeds[:1])
         self.positions = torch.empty_like(live.positions[:WIDTH])
@@ -358,17 +367,34 @@ def check_shadow(talker, result, live, packed, kv, shadow_slots, graph):
     return codes == expected and stop_match and max_error == 0.0
 
 
+def native_step_metadata(info):
+    native, epoch, turn_id, text, turn_end = _native_duplex_row_meta(info)
+    meta = info.get("meta")
+    meta = meta if isinstance(meta, Mapping) else {}
+    sequence = meta.get("streaming_condition_seq")
+    return {
+        "native_duplex": [torch.tensor(native, dtype=torch.bool)],
+        "duplex_epoch": [torch.tensor(epoch, dtype=torch.long)],
+        "duplex_turn_id": [torch.tensor(turn_id, dtype=torch.long)],
+        "streaming_condition_seq": [torch.tensor(sequence if isinstance(sequence, int) else -1, dtype=torch.long)],
+        "llm_output_text_utf8": [torch.tensor(list(text.encode("utf-8")), dtype=torch.uint8)],
+        "turn_end": [torch.tensor(turn_end, dtype=torch.bool)],
+        SPEECH_FLUSH_KEY: [torch.tensor(bool(meta.get(SPEECH_FLUSH_KEY)), dtype=torch.bool)],
+        TEXT_WITHOUT_AUDIO_KEY: [torch.tensor(bool(meta.get(TEXT_WITHOUT_AUDIO_KEY)), dtype=torch.bool)],
+    }
+
+
 def run_fused_step(runner, batch_desc, model_inputs, batch, run_model):
     def baseline():
         return runner._run_kstep_frames(model_inputs, batch, run_model=run_model)
 
+    length = None
     if getattr(runner, "_talker_fused_disabled", False):
         return baseline()
     model_len = runner.model_config.max_model_len
     hybrid = hybrid_enabled(runner)
     if model_len != CAPACITY and not hybrid:
         return baseline()
-    length = None
     if hybrid and batch.num_reqs == 1:
         length = scheduled_length(batch, 1, WIDTH)
         if length is None or length > CAPACITY:
@@ -378,12 +404,26 @@ def run_fused_step(runner, batch_desc, model_inputs, batch, run_model):
     if live is None:
         return baseline()
 
+    native_shadow = live.info.get("native_duplex") is True
+    attempts = getattr(runner, "_native_fused_shadow_attempts", 0)
+    options = runner.vllm_config.additional_config or {}
+    native_commit = native_shadow and options.get("minicpmo_talker_native_fused_commit") is True
+    if native_shadow and not native_commit and attempts >= 16:
+        return baseline()
     capacity = CAPACITY
     lengths = getattr(batch, "seq_lens_np", None)
     if lengths is not None and len(lengths) >= 1 and runner.vllm_config.cache_config.block_size == 128:
         length = int(lengths[0])
         if WIDTH <= length <= 256:
             capacity = 128 if length <= 128 else 256
+    max_capacity = options.get("minicpmo_talker_native_fused_max_capacity", CAPACITY)
+    if native_commit and capacity > max_capacity:
+        logger.info_once(
+            "[talker-native-fused] using original decode for context capacity=%d beyond the enabled limit=%d",
+            capacity,
+            max_capacity,
+        )
+        return baseline()
     graphs = getattr(runner, "_talker_fused_graphs", None)
     if graphs is None:
         graphs = runner._talker_fused_graphs = {}
@@ -395,37 +435,62 @@ def run_fused_step(runner, batch_desc, model_inputs, batch, run_model):
             runner._talker_fused_disabled = True
             logger.exception("[talker-fused-decode] graph setup declined")
             return baseline()
-    if graph.qualified is False:
+    if graph.qualified is False and not native_shadow:
         return baseline()
-    shadow = graph.qualified is None
+    native_checks = getattr(graph, "native_checks", 0)
+    if native_commit and getattr(graph, "native_failed", False):
+        return baseline()
+    if native_shadow:
+        shadow = not native_commit or native_checks < 2
+        if shadow and attempts >= 16:
+            return baseline()
+    else:
+        shadow = graph.qualified is None
     if tuple(live.metadata) != graph.layer_names:
         return baseline()
+    if native_shadow and shadow:
+        runner._native_fused_shadow_attempts = attempts + 1
+        logger.info_once("[talker-native-shadow] eligible 16-frame duplex decode reached")
     graph.bind(live)
-    saved = graph.snapshot_kv() if shadow else None
+    saved = graph.snapshot_kv() if shadow or native_commit else None
     try:
         hidden, packed = graph.run()
         codes, stops, guard, draws = summarize(packed)
-        if not shadow:
-            if guard:
-                # Every speculative write belongs to this step's reserved
-                # range. The baseline overwrites the consumed prefix and
-                # the scheduler drops the remainder on EOS.
-                logger.info("[talker-fused-decode] numeric fallback req=%s", live.request_id)
-                return baseline()
-            runner._kstep_ran_last = True
-            return commit(talker, live, hidden, packed, codes, stops, draws)
-        assert saved is not None
-        slots = saved[0]
-        shadow_kv = [cache.index_select(0, slots) for cache in graph.kv]
+        if shadow:
+            assert saved is not None
+            slots = saved[0]
+            shadow_kv = [cache.index_select(0, slots) for cache in graph.kv]
     except (RuntimeError, TypeError, AttributeError):
         runner._talker_fused_disabled = True
         logger.exception("[talker-fused-decode] capture or replay failed")
         if saved is not None:
             graph.restore_kv(saved)
         return baseline()
+    if not shadow:
+        if guard:
+            logger.info("[talker-fused-decode] numeric fallback req=%s", live.request_id)
+            if native_commit:
+                assert saved is not None
+                graph.restore_kv(saved)
+            return baseline()
+        metadata = native_step_metadata(live.info) if native_commit else None
+        result = commit(talker, live, hidden, packed, codes, stops, draws)
+        if metadata is not None:
+            result.multimodal_outputs["meta"].update(metadata)
+            logger.debug("[talker-native-fused] committed ordinary step: codes=%d capacity=%d", len(codes), capacity)
+        runner._kstep_ran_last = True
+        return result
     graph.restore_kv(saved)
     result = baseline()
     ok = check_shadow(talker, result, live, packed, shadow_kv, slots, graph)
+    if native_shadow:
+        logger.debug("[talker-native-shadow] parity=%s guard=%s capacity=%d", ok, guard, capacity)
+        if native_commit and not guard:
+            if ok:
+                graph.native_checks = native_checks + 1
+            else:
+                graph.native_failed = True
+        return result
     if not guard:
         graph.qualified = ok
         if not ok:

@@ -9,7 +9,7 @@ import math
 import re
 import warnings
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
@@ -1177,6 +1177,10 @@ def _merge_platforms(
         merged_conns = _merge_connectors(bp.get("connectors"), op.get("connectors"))
         if merged_conns is not None:
             merged_plat["connectors"] = merged_conns
+        if "duplex_session" in bp or "duplex_session" in op:
+            merged_plat["duplex_session"] = _get_recursively_merged_dict(
+                bp.get("duplex_session") or {}, op.get("duplex_session") or {}
+            )
         merged[plat] = merged_plat
     return merged
 
@@ -1356,17 +1360,35 @@ def _validate_mrv2_default_sampling_params(
         )
 
 
-def _apply_platform_overrides(
-    deploy: DeployConfig,
-    platform: str | None = None,
-) -> DeployConfig:
-    """Merge platform-specific runner and stage overrides into deploy config."""
+def _deployment_platform(platform: str | None) -> str | None:
     if platform is None:
         from vllm_omni.platforms import current_omni_platform
 
         device_name = current_omni_platform.device_name
         platform = device_name.lower() if device_name is not None else None
+    return platform
+
+
+def resolve_platform_duplex_session(deploy: DeployConfig, platform: str | None = None) -> DuplexSessionRuntimeConfig:
+    platform_name = _deployment_platform(platform)
+    section = (deploy.platforms or {}).get(platform_name) if platform_name is not None else None
+    overrides = section.get("duplex_session") if section else None
+    if overrides is None:
+        return deploy.duplex_session
+    if not isinstance(overrides, dict):
+        raise ValueError("platform duplex_session must be a mapping")
+    return replace(deploy.duplex_session, **overrides)
+
+
+def _apply_platform_overrides(
+    deploy: DeployConfig,
+    platform: str | None = None,
+) -> DeployConfig:
+    """Merge platform-specific runner and stage overrides into deploy config."""
+    platform = _deployment_platform(platform)
     platform_section = (deploy.platforms or {}).get(platform) if platform is not None else None
+    if platform_section is not None and "duplex_session" in platform_section:
+        deploy.duplex_session = resolve_platform_duplex_session(deploy, platform)
     platform_connectors = platform_section.get("connectors") if platform_section else None
     if platform_connectors is not None:
         if not isinstance(platform_connectors, dict):
