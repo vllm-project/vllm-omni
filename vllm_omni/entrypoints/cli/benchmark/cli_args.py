@@ -589,7 +589,11 @@ def update_omni_help(parser: argparse.ArgumentParser) -> None:
                 'For text metrics, "ttft", "tpot", and "itl" affect the global benchmark and text '
                 'stage metrics. "tpop" also requests text TPOT/TPOP globally and per stage, and internal '
                 'stream TPOP. "ttfc", "tpoc", and "icl" only affect internal stream stage metrics. '
-                'Audio metrics include "audio_ttfp", "audio_rtf", "audio_duration", and "audio_underrun". '
+                'Audio metrics include "audio_ttfp", "audio_rtf", "audio_duration", "audio_underrun", '
+                '"audio_max_single_underrun", "total_underrun", "audio_underrun_event_count", "audio_underrun_ratio", '
+                '"audio_underrun_events_per_minute", '
+                'and "audio_continuity_rate" (alias "audio_continuity_ok_rate"). '
+                "Continuity compares total_underrun to the threshold over measured audio replies, not a percentile. "
                 'Realtime video supports "e2el", "video_ttfc", "video_fps", "video_rtf", and '
                 '"video_steady_interval"; all are selected by default for that backend.'
             )
