@@ -2871,21 +2871,31 @@ async def test_chat_audio_timing_ignores_unplayable_chunks(mocker: MockerFixture
     # Empty/invalid leading packets must not start TTFA; dropped trailing
     # packets must not extend the generation interval used by RTF.
     leading = "" if invalid_kind == "inconsistent_wav" else invalid
-    events = [("audio", leading), ("text", "hello"), ("audio", wav_content(24000)), ("audio", invalid)]
+    events = [
+        ("audio", leading),
+        ("text", "hello"),
+        ("audio", wav_content(24000)),
+        ("audio", invalid),
+        ("audio", wav_content(24000)),
+        ("audio", invalid),
+    ]
     chunks = [
         create_sse_chunk({"modality": modality, "choices": [{"delta": {"content": content}}]})
         for modality, content in events
     ]
     session = mocker.Mock()
     session.post.return_value = MockResponse(200, chunks + [b"data: [DONE]\n\n"])
-    mocker.patch.object(patch, "time", SimpleNamespace(perf_counter=iter([10.0, 11.0, 12.0, 13.0, 14.0]).__next__))
+    timestamps = iter([10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0])
+    mocker.patch.object(patch, "time", SimpleNamespace(perf_counter=timestamps.__next__))
 
     output = await async_request_openai_chat_omni_completions(_seed_tts_request_func_input(), session)
 
     assert output.success
     assert output.audio_ttfp == pytest.approx(3.0)
-    assert output.audio_duration == pytest.approx(1.0)
-    assert output.audio_rtf == pytest.approx(3.0)
-    assert output.audio_frames == 24000
+    assert output.audio_chunk_intervals_s == pytest.approx([2.0])
+    assert output.audio_latency == pytest.approx(5.0)
+    assert output.audio_duration == pytest.approx(2.0)
+    assert output.audio_rtf == pytest.approx(2.5)
+    assert output.audio_frames == 48000
     assert output.generated_text == "hello"
     assert output.ttft == pytest.approx(2.0)
