@@ -163,12 +163,15 @@ quality close to the BF16 reference.
 
 ### Online Quantization Example
 
+This Qwen-Image example excludes one image-stream MLP projection in block 0.
+List the full runtime prefix of each projection you want to keep in BF16.
+
 ```bash
 python -m vllm_omni.quantization.tools.compare_diffusion_trajectory_similarity \
   --task t2i \
   --model Qwen/Qwen-Image \
   --candidate-quantization fp8 \
-  --ignored-layers img_mlp \
+  --ignored-layers transformer_blocks.0.img_mlp.net.0.proj \
   --prompt "a cup of coffee on the table" \
   --height 512 --width 512 \
   --num-inference-steps 20 \
