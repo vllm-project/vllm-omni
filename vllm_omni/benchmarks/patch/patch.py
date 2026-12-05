@@ -168,6 +168,8 @@ def should_request_stage_metrics(args: Any) -> bool:
     if isinstance(percentile_metrics, str):
         percentile_metrics = percentile_metrics.split(",")
     selected_metrics = {str(metric).strip().lower() for metric in percentile_metrics}
+    if backend == "openai-chat-omni" and "icl" in selected_metrics:
+        return True
     if backend == "openai-chat-omni" and selected_metrics.intersection({"tpot", "itl"}):
         # Client receive timestamps normally provide these metrics. Under
         # enough load, however, every text token can be coalesced into one
@@ -4435,6 +4437,8 @@ async def benchmark(
             "max_concurrent_requests": mm_metrics.max_concurrent_requests,
             "rtfx": mm_metrics.rtfx,
         }
+        if "icl" in selected_percentile_metrics:
+            result[defs.STAGE_ICL_MS] = getattr(mm_metrics, defs.STAGE_ICL_MS)
         if getattr(mm_metrics, defs.TOTAL_VIDEO_DURATION_S) > 0:
             result["video_metric_scopes"] = {defs.VIDEO_RTF: defs.VIDEO_RTF_SERVER_SCOPE}
         for sample_count in (
