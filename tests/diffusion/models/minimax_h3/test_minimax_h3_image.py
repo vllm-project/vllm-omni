@@ -690,3 +690,28 @@ def test_request_reference_limit_and_order(count):
         assert [image.getpixel((0, 0))[0] for image in parsed["references"]] == list(range(count))
         assert parsed["steps"] == 6
         assert parsed["canvas"] == (2048, 2048)
+
+
+@pytest.mark.parametrize("changed_word", [False, True])
+def test_independent_decoder_projection_witness_preserves_rng_and_detects_rounding(changed_word, monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3.npu import vae
+
+    calls = []
+
+    def grouped(xs, weight, bias):
+        calls.append(xs.shape)
+        result = torch.stack([torch.nn.functional.linear(x, weight, bias) for x in xs])
+        if changed_word:
+            result.view(torch.int16)[-1, -1, -1].bitwise_xor_(1)
+        return result
+
+    monkeypatch.setattr(vae, "_grouped_linear", grouped)
+    vae._matches_tile_linear.cache_clear()
+    try:
+        state = torch.get_rng_state().clone()
+        for _ in range(2):
+            assert vae._matches_tile_linear(torch.device("cpu"), 3, 5, 32, 16) is not changed_word
+        assert calls == [(3, 5, 16)]
+        assert torch.equal(state, torch.get_rng_state())
+    finally:
+        vae._matches_tile_linear.cache_clear()
