@@ -151,7 +151,7 @@ Content-Type: application/json
 | `language` | string | "Auto" | Language (see supported languages below) |
 | `instructions` | string | "" | Voice style/emotion instructions |
 | `max_new_tokens` | integer | 2048 | Maximum tokens to generate |
-| `temperature` | float | null | Sampling temperature for the first autoregressive stage. Uses vLLM validation and normalization before adapter metadata and stage sampling: finite values in `[0, 2]`, with small positive values raised to `0.01`; `0` selects greedy sampling. A non-null top-level value overrides `extra_params.temperature`; otherwise the legacy nested value or deployment default is used. For Qwen3-TTS, also controls residual Code Predictor sampling unless explicit `extra_params.subtalker_sampling_params` are supplied; see Sampling overrides below. Models whose generation does not consume it (MiniMax Music 3, OmniVoice, VoxCPM2, Voxtral TTS, Ming TTS / Ming-flash-omni TTS, MOSS-TTS family, Higgs Audio v2, Gepard, YuE2, Ming3 Audio) and pure-diffusion TTS deployments reject this field with HTTP 400. For Audex with `cfg_scale > 1`, an explicit value overrides the tuned default of 0.05. |
+| `temperature` | float | null | Sampling temperature for the first autoregressive stage. Uses vLLM validation and normalization before adapter metadata and stage sampling: finite values in `[0, 2]`, with small positive values raised to `0.01`; `0` selects greedy sampling. A non-null top-level value overrides `extra_params.temperature`; otherwise the legacy nested value or deployment default is used. For Qwen3-TTS, also controls residual Code Predictor sampling unless explicit `extra_params.subtalker_sampling_params` are supplied; see Sampling overrides below. Models whose generation does not consume it (MiniMax Music 3, OmniVoice, VoxCPM2, Voxtral TTS, Ming TTS / Ming-flash-omni TTS, MOSS-TTS family, Higgs Audio v2, Gepard, YuE2, Ming3 Audio, VibeVoice) and pure-diffusion TTS deployments reject this field with HTTP 400. For Audex with `cfg_scale > 1`, an explicit value overrides the tuned default of 0.05. |
 | `seed` | integer | null | Random seed for repeatable generation. |
 | `initial_codec_chunk_frames` | integer | null | Per-request initial chunk size override for TTFA tuning. When null, IC is computed dynamically based on server load. |
 | `non_streaming_mode` | bool | null | Qwen3-TTS prompt construction mode override. Does not affect HTTP response streaming or async-chunk pipelining. When null, Qwen3-TTS uses model defaults: Base=false, CustomVoice/VoiceDesign=true. |
@@ -246,7 +246,7 @@ responses and `truncated` on the SSE `speech.audio.done` event:
   why generation stopped. This does not mean the audio is complete.
 
 Models that report it today: Qwen3-TTS, Breeze-TTS-2, Fish Audio Drama 3,
-CosyVoice3, Voxtral TTS and YuE2 (YuE2 on non-streaming responses only, from
+CosyVoice3, Voxtral TTS, VibeVoice, and YuE2 (YuE2 on non-streaming responses only, from
 its own metadata). Qwen3-TTS returns the generated audio when any task
 (Base, CustomVoice or VoiceDesign) reaches its length limit, including a
 server-derived budget. It does not retry or raise an error solely because
@@ -375,11 +375,15 @@ Upload a new voice sample for voice cloning in Base task TTS requests.
 
 | Parameter | Type | Required | Description |
 | ----------- | ------ | ---------- | ------------- |
-| `audio_sample` | file | Yes | Audio file (max 10MB, supported formats: wav, mp3, flac, ogg, aac, webm, mp4/m4a). AAC, WebM and MP4/M4A are decoded with the same loader as inline `ref_audio`. Without a content type (or with `application/octet-stream`) the format is taken from the filename extension. |
+| `audio_sample` | file | Yes | Audio file (size limit described below; supported formats: wav, mp3, flac, ogg, aac, webm, mp4/m4a). AAC, WebM and MP4/M4A are decoded with the same loader as inline `ref_audio`. Without a content type (or with `application/octet-stream`) the format is taken from the filename extension. |
 | `consent` | string | Yes | Consent recording ID |
 | `name` | string | Yes | Name for the new voice |
 | `ref_text` | string | No | Transcript of the audio. When provided, enables in-context voice cloning (higher quality). Without it, only the speaker embedding is extracted. |
 | `speaker_description` | string | No | Free-form description of the voice (e.g. "warm narrator", "energetic presenter"). Stored as metadata and returned in `GET /v1/audio/voices`. |
+
+The upload size limit is 10 MiB per 30 seconds of the model's reference-duration
+cap: 10 MiB by default, or 20 MiB for VibeVoice's 60-second cap. File size is
+checked before decoding; the decoded duration must also fit the model's cap.
 
 **Response Example:**
 
