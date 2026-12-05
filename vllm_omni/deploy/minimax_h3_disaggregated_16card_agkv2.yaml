@@ -37,7 +37,7 @@ stages:
   - stage_id: 0 # encoder: text TP8 + video VAE patch8 + audio VAE leader
     devices: "0,1,2,3,4,5,6,7"
     tensor_parallel_size: 8
-    gpu_memory_utilization: 0.2
+    gpu_memory_utilization: 0.375
     max_model_len: 65536
     max_num_seqs: 1
     enforce_eager: true
@@ -59,6 +59,8 @@ stages:
     max_num_seqs: 1
     enforce_eager: true
     enable_distributed_layerwise_offload: true
+    additional_config:
+      empty_cache_before_stage_end: true
     model_loaded:
       text_encoder: false
       vae_encoder: false

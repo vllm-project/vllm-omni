@@ -116,22 +116,14 @@ has not been validated** here; these examples are not a tested multi-node
 launch procedure. CPU wiring and payload-contract tests do not establish native
 NIXL, GPU, Turbo-weight, or cross-node execution success.
 
-## Optional DiT cache release on shared Ascend devices
+## DiT cache release on shared devices
 
-For the [16-die three-stage deployment](../../vllm_omni/deploy/minimax_h3_disaggregated_16card_agkv2.yaml),
-enable cache release in the existing Stage 1 entry if idle DiT allocator blocks
-leave too little device memory for the VAE or the next request's encoder:
-
-```yaml
-stages:
-  - stage_id: 1
-    additional_config:
-      empty_cache_before_stage_end: true
-```
-
-The option defaults to `false`. When enabled, each DiT worker releases idle
-blocks after denoising and output preparation, before handing the latents to
-the VAE. The next DiT request may need to allocate those blocks again.
+The [16-die three-stage deployment](../../vllm_omni/deploy/minimax_h3_disaggregated_16card_agkv2.yaml)
+sets Stage 0 `gpu_memory_utilization` to `0.375` for the encoder and enables
+`additional_config.empty_cache_before_stage_end` on Stage 1. Each DiT
+worker releases idle allocator blocks before handing the latents to the VAE,
+which decodes on eight of the same devices. The next DiT request may need to
+allocate these blocks again. The option defaults to `false` when omitted.
 
 ## Optional NIXL configuration
 

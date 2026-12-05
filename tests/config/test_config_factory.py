@@ -1935,6 +1935,14 @@ stages:
         if deploy.trust_remote_code is not None:
             assert {s.yaml_engine_args.get("trust_remote_code") for s in stages} == {deploy.trust_remote_code}
 
+    def test_h3_agkv2_configures_stage_memory_for_shared_devices(self):
+        deploy = load_deploy_config(get_deploy_config_path("minimax_h3_disaggregated_16card_agkv2.yaml"))
+        stages = merge_pipeline_deploy(OMNI_PIPELINES["minimax_h3_disaggregated_decode"], deploy)
+        assert stages[0].yaml_engine_args["gpu_memory_utilization"] == 0.375
+        assert [
+            stage.yaml_engine_args.get("additional_config", {}).get("empty_cache_before_stage_end") for stage in stages
+        ] == [None, True, None]
+
     def test_minimax_h3_resolvers_reach_production_engine_args(self, tmp_path: Path, monkeypatch):
         from vllm_omni.engine import stage_init_utils
 
