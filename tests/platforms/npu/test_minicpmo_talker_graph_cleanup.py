@@ -37,12 +37,14 @@ def test_cleanup_runs_when_device_graph_skips_talker_forward(rows):
     talker.tts_model = _Backbone().to("npu")
     talker._deferred_cleanup_ids = set()
     talker._request_audio_states = {"live": {"step": 1}}
-    talker._request_condition_states = {}
-    talker._decode_codec_ids = {}
+    talker._request_condition_states = {"live": {"condition_seq": 1}}
+    talker._request_codec_history = {"live": [2]}
+    talker._request_host_codec_states = {"live": {"history": [2]}}
     model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
     nn.Module.__init__(model)
     model.model_stage = "tts"
     model.talker = talker
+    model.model = talker
     inputs = torch.randn(rows, 8, device="npu")
     for _ in range(3):
         talker(inputs_embeds=inputs)
@@ -55,16 +57,17 @@ def test_cleanup_runs_when_device_graph_skips_talker_forward(rows):
         done = f"done-{step}"
         talker._request_audio_states[done] = {}
         talker._request_condition_states[done] = {}
-        talker._decode_codec_ids[done] = inputs
-        talker.on_requests_finished([done])
-        model.preprocess_batch(req_ids=["live"], model_intermediate_buffer={}, device=inputs.device)
+        talker._request_codec_history[done] = [3]
+        talker._request_host_codec_states[done] = {"history": [3]}
+        model.on_requests_finished([done])
+        assert talker._request_audio_states == {"live": {"step": 1}}
+        assert talker._request_condition_states == {"live": {"condition_seq": 1}}
+        assert talker._request_codec_history == {"live": [2]}
+        assert talker._request_host_codec_states == {"live": {"history": [2]}}
+        assert not talker._deferred_cleanup_ids
         inputs.normal_()
         expected = talker.tts_model.projection(inputs)
         graph.replay()
         torch.npu.synchronize()
         torch.testing.assert_close(output, expected)
         assert talker.tts_model.calls == calls
-        assert talker._request_audio_states == {"live": {"step": 1}}
-        assert not talker._request_condition_states
-        assert not talker._decode_codec_ids
-        assert not talker._deferred_cleanup_ids

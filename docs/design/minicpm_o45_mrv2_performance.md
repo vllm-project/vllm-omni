@@ -409,9 +409,8 @@ piecewise prefill execution, subject to backend support and capture buckets.
 The default deployment remains `PIECEWISE` until full-model correctness and
 performance have been validated on the target Ascend stack.
 
-Full replay skips Python `Talker.forward`. The model's batch-preprocess hook
-therefore flushes deferred request cleanup before preprocessing reuses codec
-slots. The forward cleanup remains a fallback for direct callers. The Omni
+Full replay skips Python `Talker.forward`. On NPU, the Talker's request-finished
+hook clears request state before MRv2 releases the runner slot for reuse. The Omni
 NPU forward adapter also passes the attention backend to the full graph
 wrapper, matching Ascend's selection of the updatable attention graph path.
 Dynamic attention parameters keep the upstream update/replay ordering.
