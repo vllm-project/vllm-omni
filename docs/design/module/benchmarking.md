@@ -126,6 +126,12 @@ from the shared CUDA workload. A smoke WAV establishes response validity;
 formal quality, streaming metrics and cross-backend matching require their own
 acceptance evidence. Its dedicated pipeline never uploads ordinary NPU tests.
 
+The same A3 comparison image can run the admitted NPU adapters. Each
+performance job calls ``resolve_comparison_config --adapter`` and passes the
+frozen ``resolved.json`` to the existing DFX runner. That admission does not
+qualify a result for the CUDA weekly chart. A device run is still required
+before a candidate is treated as a matched comparison.
+
 Qwen3-Omni's dataset scenarios use the shared DFX JSON runner. An explicit
 accuracy flag selects scoring independently of concurrency. Accuracy scenarios
 share their measured inference requests with performance collection and use the
