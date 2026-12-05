@@ -20,6 +20,7 @@ from vllm_omni.metrics import definitions as defs
 
 _PERCENTILE_ROWS_TYPE = list[tuple[float, float]] | None
 _STAGE_DURATION_MAP_TYPE = dict[str, float] | None
+_STAGE_ICL_MAP_TYPE = dict[str, dict[str, float]] | None
 _FLOAT_LIST_TYPE = list[float]
 _INT_LIST_TYPE = list[int]
 VALID_GOODPUT_METRICS = ("ttft", "tpot", "e2el", defs.AUDIO_TTFP)
@@ -105,6 +106,7 @@ _MULTIMODAL_BENCHMARK_FIELDS = [
     (defs.MEDIAN_PEAK_MEMORY_MB, float, field(default=0.0)),
     (defs.STD_PEAK_MEMORY_MB, float, field(default=0.0)),
     (defs.PERCENTILES_PEAK_MEMORY_MB, _PERCENTILE_ROWS_TYPE, field(default=None)),
+    (defs.STAGE_ICL_MS, _STAGE_ICL_MAP_TYPE, field(default=None)),
     (defs.STAGE_DURATIONS_MEAN, _STAGE_DURATION_MAP_TYPE, field(default=None)),
     (defs.STAGE_DURATIONS_P50, _STAGE_DURATION_MAP_TYPE, field(default=None)),
     (defs.STAGE_DURATIONS_P99, _STAGE_DURATION_MAP_TYPE, field(default=None)),
@@ -145,7 +147,7 @@ _STAGE_BENCHMARK_FIELDS = [
 StageBenchmarkMetrics: Any = make_dataclass(
     "StageBenchmarkMetrics",
     _STAGE_BENCHMARK_FIELDS,
-    namespace={"__doc__": "Aggregated metrics for one pipeline stage (for printing only)."},
+    namespace={"__doc__": "Aggregated metrics for one pipeline stage."},
 )
 
 
@@ -262,9 +264,8 @@ def print_metrics(
     goodput_config_dict,
     metrics: MultiModalsBenchmarkMetrics,
     *,
-    outputs: list[RequestFuncOutput] | None = None,
     selected_percentiles: list[float] | None = None,
-    print_stage: bool = False,
+    stage_metrics: Sequence[StageBenchmarkMetrics] = (),
 ):
     print("{s:{c}^{n}}".format(s=" Serving Benchmark Result ", n=50, c="="))
     print("{:<40} {:<10}".format("Successful requests:", metrics.completed))
@@ -291,10 +292,8 @@ def print_metrics(
             print_image_metrics(selected_percentiles or [], metrics)
         if _has_video_output(metrics):
             print_video_metrics(selected_percentiles or [], metrics)
-        if print_stage and outputs and selected_percentiles is not None:
-            stage_metrics = _build_stage_metrics_from_outputs(outputs)
-            if stage_metrics:
-                print("\n{s:{c}^{n}}".format(s=" Stage Benchmark Result ", n=50, c="="))
+        if stage_metrics and selected_percentiles is not None:
+            print("\n{s:{c}^{n}}".format(s=" Stage Benchmark Result ", n=50, c="="))
             for sm in stage_metrics:
                 print_stage_metrics(
                     task_type,
@@ -794,6 +793,28 @@ def print_stage_metrics(
         )
     elif is_internal_stream_stage:
         _print_internal_stream_stage_metrics(selected_percentile_metrics, selected_percentiles, sm)
+
+
+def _summarize_stage_icl(
+    stages: Sequence[StageBenchmarkMetrics], selected_percentiles: list[float]
+) -> dict[str, dict[str, float]]:
+    """Project internal stream chunk intervals to per-stage JSON summaries in ms."""
+    summary: dict[str, dict[str, float]] = {}
+    for stage in stages:
+        if not defs.stage_modality_flags(stage.final_output_type, stage.output_unit_type).is_internal_stream_stage:
+            continue
+        intervals = [
+            value for value in getattr(stage, defs.INTER_OUTPUT_LATENCIES_MS) if math.isfinite(value) and value >= 0
+        ]
+        if intervals:
+            mean, median, rows = _percentile_rows_seconds(intervals, selected_percentiles, to_ms=False)
+            summary[str(stage.stage_id)] = {
+                "count": len(intervals),
+                "mean": mean,
+                "median": median,
+                **{f"p{_p_label(percentile)}": value for percentile, value in rows},
+            }
+    return summary
 
 
 def _build_stage_metrics_from_outputs(
@@ -1393,6 +1414,10 @@ def calculate_metrics(
             defs.STAGE_DURATIONS_P99: stage_duration_summaries.get(defs.STAGE_DURATIONS_P99) or {},
         },
     )
+    include_icl = _wants_stream_icl(selected_percentile_metrics)
+    stages = _build_stage_metrics_from_outputs(outputs) if print_stage or include_icl else []
+    if include_icl:
+        setattr(metrics, defs.STAGE_ICL_MS, _summarize_stage_icl(stages, selected_percentiles))
     print_metrics(
         task_type,
         selected_percentile_metrics,
@@ -1401,8 +1426,7 @@ def calculate_metrics(
         benchmark_duration,
         goodput_config_dict,
         metrics,
-        outputs=outputs,
         selected_percentiles=selected_percentiles,
-        print_stage=print_stage,
+        stage_metrics=stages if print_stage else (),
     )
     return metrics, actual_output_lens
