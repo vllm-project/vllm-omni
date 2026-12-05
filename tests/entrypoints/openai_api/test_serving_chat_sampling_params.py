@@ -402,7 +402,6 @@ def test_text_only_request_reaches_engine_with_comprehension_task_mode(mock_engi
 def mock_request(mocker: MockerFixture):
     """Create a mock request with all OpenAI sampling params set to None."""
     request = mocker.MagicMock()
-    request._DEFAULT_SAMPLING_PARAMS = ChatCompletionRequest(model="test", messages=[])._DEFAULT_SAMPLING_PARAMS
     # OpenAI standard sampling fields
     request.temperature = None
     request.top_p = None
@@ -433,6 +432,8 @@ def test_request_sampling_overrides_select_explicit_sampling_fields(mock_engine_
         "temperature": 0.7,
         "top_p": 0.8,
         "top_k": 10,
+        "min_p": 0.15,
+        "repetition_penalty": 1.05,
         "max_tokens": 32,
         "min_tokens": 2,
         "seed": 0,
@@ -443,7 +444,7 @@ def test_request_sampling_overrides_select_explicit_sampling_fields(mock_engine_
         "presence_penalty": 0.2,
         "n": 1,
     }
-    request = ChatCompletionRequest(model="test", messages=[], **values)
+    request = ChatCompletionRequest(model="test", messages=[], logprobs=True, **values)
     serving_chat = build_serving_chat(engine_client=mock_engine_client)
     assert serving_chat._request_sampling_overrides(request) == values
 
