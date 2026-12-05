@@ -231,8 +231,30 @@ def _render_bootstrap_pipeline(
 
     platform = _get_bootstrap_platform(path)
     if_exprs = _compute_bootstrap_if_exprs(decision=decision, platform=platform)
-    doc["steps"] = _apply_bootstrap_if(steps, if_exprs)
+    doc["steps"] = _expand_bootstrap_mirror_hardwares(_apply_bootstrap_if(steps, if_exprs))
     return yaml.safe_dump(doc, sort_keys=False, width=4096)
+
+
+def _expand_bootstrap_mirror_hardwares(steps: list[Any]) -> list[Any]:
+    """Expand ``mirror_hardwares`` so bootstrap image steps share the registry."""
+    expanded_steps: list[Any] = []
+    for step in steps:
+        if not isinstance(step, dict):
+            expanded_steps.append(step)
+            continue
+        nested = step.get("steps")
+        if isinstance(nested, list):
+            expanded_steps.append({**step, "steps": _expand_bootstrap_mirror_hardwares(nested)})
+            continue
+        if "mirror_hardwares" not in step:
+            expanded_steps.append(step)
+            continue
+        expanded = _expand_mirror_hardwares(step)
+        if expanded is None:
+            _log(f"omit bootstrap step {step.get('key')!r} (mirror_hardwares does not apply)")
+            continue
+        expanded_steps.append(expanded)
+    return expanded_steps
 
 
 # --- Test pipeline (test-ready.yml, test-merge.yml, test-nightly.yml) ---

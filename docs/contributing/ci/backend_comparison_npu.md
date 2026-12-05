@@ -50,7 +50,9 @@ uploads that file. Set `BACKEND_COMPARISON_PLATFORM=npu` and leave
 `WEEKLY`, `NON_CRITICAL`, or `MIRROR_HW`. This is not a new Buildkite schedule.
 
 The NPU image step in that file runs `.buildkite/npu/scripts/comparison_image.py`
-through `build-comparison-image.sh --image-only`. The recipe is unchanged: a
+through `build-comparison-image.sh --image-only`. Its machine config is
+`mirror_hardwares: npu_image_build`, the same BuildKit preset as the NPU
+bootstrap image steps. It is not `a3_npu_2`. The recipe is unchanged: a
 digest-pinned A3 base, `lmsysorg/sglang:v0.5.23-cann9.1.0-a3`. The script then
 copies that digest to
 `swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3`

@@ -23,6 +23,7 @@
 #   a3_npu_2    — ascend-a3, resource_class npu-2 (A3 CI image tag …:$BUILDKITE_COMMIT-a3)
 #   a5_npu_2    — ascend-a5, resource_class npu-2
 #   310p_npu_1  — ascend-310p, resource_class npu-1
+#   npu_image_build — Ascend BuildKit image build (not a test-runner preset)
 #
 # B200 (b200-k8s): matches vLLM device ``b200-k8s`` from ci-infra
 # (AgentQueue.B200_K8S + b200_plugin_template). Queue routes the K8s pool;
@@ -39,6 +40,44 @@ x-npu-k8s-plugins: &npu_k8s_plugins
       podSpecPatch:
         imagePullSecrets:
           - name: swr-secret
+
+# BuildKit image-build machine. Test-runner presets (a3_npu_2 and the rest) are
+# a different agent: they pull the CI image and only set imagePullSecrets.
+x-npu-image-build-plugins: &npu_image_build_plugins
+  - kubernetes:
+      metadata:
+        annotations:
+          vault.hashicorp.com/agent-init-first: "true"
+          vault.hashicorp.com/agent-inject: "true"
+          vault.hashicorp.com/agent-inject-perms-ca.pem: "0400"
+          vault.hashicorp.com/agent-inject-perms-cert.pem: "0400"
+          vault.hashicorp.com/agent-inject-perms-config.json: "0400"
+          vault.hashicorp.com/agent-inject-perms-key.pem: "0400"
+          vault.hashicorp.com/agent-inject-secret-ca.pem: internal/data/ascend/buildkitd
+          vault.hashicorp.com/agent-inject-secret-cert.pem: internal/data/ascend/buildkitd
+          vault.hashicorp.com/agent-inject-secret-config.json: internal/data/ascend/buildkitd
+          vault.hashicorp.com/agent-inject-secret-key.pem: internal/data/ascend/buildkitd
+          vault.hashicorp.com/agent-inject-template-ca.pem: "{{- with secret \"internal/data/ascend/buildkitd\" -}}\n{{ .Data.data.RootCA }}\n{{- end }}"
+          vault.hashicorp.com/agent-inject-template-cert.pem: "{{- with secret \"internal/data/ascend/buildkitd\" -}}\n{{ .Data.data.ClientCaCert }}\n{{- end }}"
+          vault.hashicorp.com/agent-inject-template-config.json: "{{- with secret \"internal/data/ascend/buildkitd\" -}}\n{{ .Data.data.dockerConfig }}\n{{- end }}"
+          vault.hashicorp.com/agent-inject-template-key.pem: "{{- with secret \"internal/data/ascend/buildkitd\" -}}\n{{ .Data.data.ClientCaKey }}\n{{- end }}"
+          vault.hashicorp.com/agent-pre-populate-only: "true"
+          vault.hashicorp.com/agent-run-as-group: "1000"
+          vault.hashicorp.com/agent-run-as-user: "1000"
+          vault.hashicorp.com/agent-service-account-token-volume-name: token-vol
+          vault.hashicorp.com/role: ascend-gha-runners
+          vault.hashicorp.com/secret-volume-path: /home/user/.docker/
+          vault.hashicorp.com/tls-skip-verify: "true"
+      podSpecPatch:
+        volumes:
+          - name: token-vol
+            projected:
+              defaultMode: 420
+              sources:
+                - serviceAccountToken:
+                    audience: api
+                    expirationSeconds: 600
+                    path: token
 
 # Manual Retry stays available after a green job. Automatic rules rerun once
 # when the agent is lost or stopped. Omit exit 1 (pytest failed) and 137
@@ -810,3 +849,11 @@ mirror_hardwares:
     image: "swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/vllm-omni-ci-npu:${BUILDKITE_COMMIT}-310p"
     retry: *hardware_retry
     plugins: *npu_k8s_plugins
+
+  # Same agents and Vault plugin the NPU bootstrap image steps used to anchor.
+  # No CI test image and no hardware retry: this step builds the image.
+  npu_image_build:
+    agents:
+      queue: "ascend-a3"
+      resource_class: "npu-2"
+    plugins: *npu_image_build_plugins
