@@ -140,6 +140,47 @@ def test_full_payload_abort_discards_partial_and_late_outputs(plane):
     assert not plane._pending_full_payload_send
 
 
+@pytest.mark.parametrize("partial_output", [False, True])
+def test_zonos2_full_payload_abort_sends_finish_and_cleans_up(raw_plane, monkeypatch, partial_output):
+    from vllm_omni.model_executor.models.zonos2.pipeline import ZONOS2_PIPELINE
+
+    raw_plane._async_chunk = False
+    raw_plane._omni_connector = object()
+    raw_plane._request_ids_mapping = {}
+    _, producer = raw_plane._load_custom_func(ZONOS2_PIPELINE.stages[0])
+    assert callable(producer)
+    raw_plane._custom_process_func = producer
+    raw_plane._custom_process_batch_func = None
+    raw_plane._full_payload_replace_keys_cached = frozenset()
+    monkeypatch.setattr(raw_plane, "is_data_transfer_rank", lambda: True)
+    enqueued = []
+
+    def enqueue(request, payload, **_kw):
+        enqueued.append((request, payload))
+        return True, None
+
+    monkeypatch.setattr(raw_plane, "_enqueue_chunk_payload", enqueue)
+    raw_plane.register_request(_new_request())
+    if partial_output:
+        assert _complete(raw_plane, [{"codes.audio": torch.zeros((1, 9), dtype=torch.long)}]) == 0
+    raw_plane.reserve_outputs(["internal"])
+
+    assert raw_plane.abort_requests({"internal"}) == 1
+
+    [(snapshot, payload)] = enqueued
+    assert snapshot.aborted and snapshot.is_finished()
+    assert set(payload) == {"meta"}
+    assert payload["meta"]["finished"].item() is True
+    assert raw_plane.record.cleaned == ["internal"]
+    assert "internal" not in raw_plane._native_requests
+    assert not raw_plane._pending_full_payload_send
+    assert not raw_plane._native_outputs_in_flight
+    assert not raw_plane._native_terminal_pending
+
+    assert _complete(raw_plane, [{"codes.audio": torch.ones((1, 9), dtype=torch.long)}]) == 0
+    assert len(enqueued) == 1
+
+
 @pytest.mark.parametrize("async_chunk", [False, True])
 @pytest.mark.parametrize("stop", ["token", "length"])
 def test_non_resumable_output_stops_before_scheduler_terminal(plane, async_chunk, stop):
