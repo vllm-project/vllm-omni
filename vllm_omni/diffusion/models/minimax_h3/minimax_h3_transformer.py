@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache import MiniMaxH3ReferenceKVTier2State
 
+    from .npu.row_parallel import RequestFFNReplicas
     from .startup_lora import MiniMaxH3StartupLoRA
 
 logger = init_logger(__name__)
@@ -1813,6 +1814,7 @@ class MiniMaxH3DiTModel(nn.Module):
         endpoint_timesteps: torch.Tensor | None = None,
         refined_text: MiniMaxH3RefinedText | None = None,
         adaln_step: MiniMaxH3AdalnStep | None = None,
+        request_ffn_replicas: RequestFFNReplicas | None = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Packed inference forward.
@@ -2139,6 +2141,8 @@ class MiniMaxH3DiTModel(nn.Module):
 
             native_rows = native_residual(self, hidden)
             if native_rows is not None:
+                if request_ffn_replicas is not None:
+                    request_ffn_replicas.prepare(self, native_rows, hidden)
                 hidden = native_rows.shard(hidden)
                 block_combined = native_rows.shard(block_combined)
 
@@ -2183,6 +2187,13 @@ class MiniMaxH3DiTModel(nn.Module):
                 **handover,
                 **({"input_exchange": exchange} if exchange is not None else {}),
                 **({"native_rows": native_rows} if native_rows is not None else {}),
+                **(
+                    {"replica_weights": request_ffn_replicas.weights[block.mlp]}
+                    if native_rows is not None
+                    and request_ffn_replicas is not None
+                    and block.mlp in request_ffn_replicas.weights
+                    else {}
+                ),
                 **({"defer_gate": True} if defer_gate else {}),
                 **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             )

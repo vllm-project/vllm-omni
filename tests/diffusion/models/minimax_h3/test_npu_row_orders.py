@@ -71,3 +71,47 @@ def test_gather_projection_reads_current_weights(mocker):
             layer.weight.mul_(scale)
             torch.testing.assert_close(layout.column(layer, x), layer(x.repeat(4, 1)))
     group.device_group._get_backend.assert_called_once()
+
+
+@pytest.mark.parametrize("remote_allocation_failed", [False, True])
+def test_request_replication_obeys_group_budget_and_reads_new_weights(mocker, remote_allocation_failed):
+    from vllm_omni.diffusion.layers.activation import SiluAndMul
+    from vllm_omni.diffusion.models.minimax_h3.npu.row_parallel import RequestFFNReplicas
+
+    blocks = []
+    for _ in range(2):
+        mlp = torch.nn.Module()
+        mlp.fc1 = torch.nn.Linear(4, 6, bias=False)
+        mlp.fc2 = torch.nn.Linear(3, 4, bias=False)
+        mlp.act_fn = SiluAndMul()
+        blocks.append(SimpleNamespace(mlp=mlp))
+    first = blocks[0].mlp
+    group = SimpleNamespace(world_size=4, rank_in_group=0, device_group=object(), cpu_group=object())
+    cost = group.world_size * (first.fc1.weight.nbytes + first.fc2.weight.nbytes)
+    model = SimpleNamespace(blocks=blocks)
+    layout = RowParallelResidual(group, rows=64, width=64)
+    device = SimpleNamespace(mem_get_info=lambda _: (cost * 2, cost * 8))
+    mocker.patch.object(torch, "npu", device, create=True)
+    mocker.patch.dict(sys.modules, {"torch_npu": SimpleNamespace(npu_grouped_matmul=lambda *args: None)})
+
+    def agree(value, **kwargs):
+        if remote_allocation_failed and value.dtype == torch.int32:
+            value.zero_()
+
+    def gather(target, source, **kwargs):
+        target.view(-1, *source.shape).copy_(source.expand(4, *source.shape))
+
+    mocker.patch("torch.distributed.all_reduce", side_effect=agree)
+    copy = mocker.patch("torch.distributed.all_gather_into_tensor", side_effect=gather)
+    with torch.no_grad():
+        for value in (3, 17):
+            first.fc1.weight.fill_(value)
+            request = RequestFFNReplicas()
+            request.prepare(model, layout, first.fc1.weight)
+            request.prepare(model, layout, first.fc1.weight)
+            if remote_allocation_failed:
+                assert request.weights == {}
+            else:
+                assert list(request.weights) == [first]
+                assert torch.all(request.weights[first][0] == value)
+    assert copy.call_count == (0 if remote_allocation_failed else 4)

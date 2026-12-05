@@ -431,19 +431,15 @@ class MiniMaxH3ImagePipeline(
         # pipeline does; the fused PDD heads stay FP32.
         from vllm_omni.quantization import resolve_component_quant_config
 
-        transformer_quant_config = resolve_component_quant_config(od_config.quantization_config or None, "transformer")
-        self._transformer_quantized = transformer_quant_config is not None
-        npu = self.device.type == "npu"
-        attention_cls = MiniMaxH3Attention
-        if npu:
-            from vllm_omni.platforms.npu._310p import is_310p
-
-            if not is_310p(self.device):
-                from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import MiniMaxH3ImageNPUAttention
-
-                attention_cls = MiniMaxH3ImageNPUAttention
-        self.transformer = MiniMaxH3DiTModel(
-            od_config, quant_config=transformer_quant_config, attention_cls=attention_cls
+        transformer_quant_config = resolve_component_quant_config(od_config.quantization_config, "transformer")
+        self.transformer = MiniMaxH3DiTModel(od_config, quant_config=transformer_quant_config)
+        self._use_request_ffn_replicas = (
+            current_omni_platform.is_npu()
+            and od_config.enforce_eager
+            and transformer_quant_config is None
+            and not od_config.lora_path
+            and not od_config.enable_cpu_offload
+            and not od_config.enable_layerwise_offload
         )
         if self.transformer.arch.audio_enabled:
             raise ValueError("MiniMax-H3-Image requires an audio-free DiT (audio_enabled: false)")
@@ -909,6 +905,17 @@ class MiniMaxH3ImagePipeline(
         if self._reuse_refined_text:
             if self.training or torch.is_grad_enabled():
                 raise ValueError("Refined text reuse requires eval and no_grad")
+            refined_text = MiniMaxH3RefinedText()
+        extra = {}
+        if (
+            getattr(self, "_use_request_ffn_replicas", False)
+            and num_steps > 1
+            and type(self.transformer) is MiniMaxH3DiTModel
+            and getattr(self.transformer.forward, "__func__", None) is MiniMaxH3DiTModel.forward
+        ):
+            from .npu.row_parallel import RequestFFNReplicas
+
+            extra["request_ffn_replicas"] = RequestFFNReplicas()
             context = get_forward_context() if is_forward_context_available() else None
             if context is None or not (context.attention_schedule or context.attention_sigma_schedule):
                 refined_text = MiniMaxH3RefinedText()
@@ -934,6 +941,7 @@ class MiniMaxH3ImagePipeline(
                         pdd_step=step,
                         refined_text=refined_text,
                         adaln_step=adaln_steps[step] if adaln_steps else None,
+                        **extra,
                         **kwargs,
                     )
                     _euler_target_step(video_rows, velocity, n_cond, deltas[step])
