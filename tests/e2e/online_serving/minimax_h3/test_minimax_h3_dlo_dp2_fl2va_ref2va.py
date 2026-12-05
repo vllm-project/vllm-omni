@@ -75,8 +75,16 @@ def _partition_params() -> OmniServerParams:
             "--stage-overrides",
             '{"0": {"enforce_eager": true}, "1": {"enforce_eager": true}}',
         ],
-        stage_init_timeout=1800,
-        init_timeout=1800,
+        # A cold B200 nightly (#10660, build #20135) took ~12 minutes to
+        # download and load the weights (664 s of it downloading), then
+        # logged nothing for ~18 minutes after the DLO mmap realization and
+        # hit the previous 1800 s cap mid-work. Match the 60-minute engine
+        # budget the official-reference accuracy test already uses for the
+        # same class of cold multi-stage load, and its 65-minute fixture
+        # readiness budget so a 40-60 minute cold start still passes setup.
+        stage_init_timeout=3600,
+        init_timeout=3600,
+        startup_timeout=65 * 60,
     )
 
 
