@@ -656,10 +656,12 @@ def test_agent_uses_strict_thread_synchronization(producer):
     assert producer._agent.config["sync_mode"] == "strict"
 
 
-def test_handshake_serves_metadata_when_caller_has_none(producer, consumer):
+@pytest.mark.parametrize("forwarded_host", [None, " AUTO ", "*", "0.0.0.0", "::"])
+def test_handshake_uses_configured_endpoint_without_concrete_metadata(producer, consumer, forwarded_host):
     _, _, published = producer.put("0", "1", "req-1", torch.arange(4, dtype=torch.float32))
 
-    resolved = _wait_for_metadata(consumer, "req-1")
+    metadata = None if forwarded_host is None else {"source_host": forwarded_host, "source_port": PORT}
+    resolved = _wait_for_metadata(consumer, "req-1", metadata)
 
     # msgpack has no tuple type, so region descriptors arrive as lists; get()
     # re-tuples them before handing them to NIXL.
@@ -677,7 +679,8 @@ def test_legacy_metadata_without_generation_skips_the_handshake(consumer):
     assert consumer._resolve_metadata("req-2", direct) is direct
 
 
-def test_source_endpoint_metadata_overrides_configured_sender(consumer, monkeypatch):
+@pytest.mark.parametrize("sender_host", [None, " AUTO "])
+def test_source_endpoint_metadata_overrides_configured_sender(consumer, monkeypatch, sender_host):
     queried = []
     expected = {"schema_version": 1, "kind": "tensors", "tensor_specs": []}
 
@@ -689,7 +692,12 @@ def test_source_endpoint_metadata_overrides_configured_sender(consumer, monkeypa
 
     resolved = consumer._resolve_metadata(
         "req-tp4-rank3",
-        {"source_host": "10.0.0.3", "source_port": PORT + 3 * 16},
+        {
+            "sender_host": sender_host,
+            "sender_zmq_port": PORT,
+            "source_host": "10.0.0.3",
+            "source_port": PORT + 3 * 16,
+        },
     )
 
     assert resolved is expected

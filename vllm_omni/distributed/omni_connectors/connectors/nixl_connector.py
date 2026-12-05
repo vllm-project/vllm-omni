@@ -630,10 +630,10 @@ class NixlConnector(OmniConnectorBase):
             return None
         host = metadata.get("sender_host")
         port = metadata.get("sender_zmq_port")
-        if not host or not port:
+        if not host or is_auto_host(host) or not port:
             host = metadata.get("source_host")
             port = metadata.get("source_port")
-        if not host or not port:
+        if not host or is_auto_host(host) or not port:
             return None
         return str(host), int(port)
 
