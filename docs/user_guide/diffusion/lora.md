@@ -54,6 +54,55 @@ validation; unsupported module suffixes may already fail during loading.
 Checkpoint-to-engine name mapping is tracked in [#8001](https://github.com/vllm-project/vllm-omni/issues/8001);
 until it is available, adapter keys must resolve to supported engine modules.
 
+### Qwen-Image-2.1 packed and split adapters
+
+Both the distill backend and the default PEFT runtime accept Qwen-Image-2.1
+checkpoints with a packed `img_mlp.gate_up` or separate `img_mlp.gate_layer`
+and `img_mlp.proj` targets. The packed format shares A between both projections
+and stores gate rows followed by up rows in B. Each projection is split for TP
+after the loader resolves its global rows.
+
+For PEFT, pass an adapter directory or a local A/B `.safetensors` file with a
+matching `adapter_config.json`. For either original
+[Doodle-in-LoRA checkpoint](https://huggingface.co/ML-Intern-lab/Qwen-Image-2.1-doodle-in-LoRA/tree/cd3fe4d2d568d7224e18d06a732c3b49e55defad),
+keep the author's `config.yaml` alongside the file. Its plain AI Toolkit LoRA
+recipe supplies rank and alpha when the directory has no PEFT config.
+
+To load the packed file on the first edit request, start the engine with the
+base model alone. Use the same edit prompt and parameters for the base reference:
+
+```python
+from PIL import Image
+from vllm.lora.request import LoRARequest
+from vllm_omni import Omni
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.lora.utils import stable_lora_int_id
+from vllm_omni.model_extras.qwen_image_21 import build_image_to_image_prompt
+
+path = "/data/adapters/doodle_in_lora_qwen21.safetensors"
+model_path = "/data/models/Qwen-Image-2.1"
+with Image.open("reference.png") as reference:
+    prompt = build_image_to_image_prompt(
+        "<doodle> Turn the magenta scribble into a brown leather armchair.",
+        None, reference.convert("RGBA"), 512, 512,
+    )
+settings = dict(height=512, width=512, num_inference_steps=20, true_cfg_scale=1.0, seed=42)
+engine = Omni(model=model_path)
+adapter = LoRARequest("doodle", stable_lora_int_id(path), path)
+try:
+    edited = engine.generate(prompt, OmniDiffusionSamplingParams(**settings, lora_request=adapter))
+    base = engine.generate(prompt, OmniDiffusionSamplingParams(**settings))
+finally:
+    engine.close()
+```
+
+To preload the runtime adapter, also pass `lora_path=path`
+to `Omni`. For startup fusion, use
+`Omni(model=model_path, lora_backend="distill", lora_path=path)` and generate
+with ordinary sampling parameters. Distill uses its existing checkpoint scaling
+rules, including embedded alpha tensors. The sidecar configuration described
+above is used by the PEFT runtime.
+
 ## LoRA scale semantics
 
 The request-level `lora_scale` is a multiplier applied on top of the adapter's
