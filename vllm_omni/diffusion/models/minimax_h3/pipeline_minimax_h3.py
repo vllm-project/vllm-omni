@@ -40,7 +40,7 @@ from vllm_omni.diffusion.cache.cachedit import (
 from vllm_omni.diffusion.cache.teacache.hook import TeaCacheHook
 from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
-from vllm_omni.diffusion.distributed.parallel_state import get_world_group, init_world_group
+from vllm_omni.diffusion.distributed.parallel_state import get_world_group, init_subgroup
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
     DenoiseProgressMixin,
@@ -736,6 +736,7 @@ class _SingleRankEncoderGroup:
 
     def __init__(self, rank: int) -> None:
         self.rank_in_group = 0 if rank == 0 else -1
+        self.is_member = rank == 0
         self.device_group = None
 
 
@@ -1978,18 +1979,16 @@ class MiniMaxH3Pipeline(
         """Create the encoder tensor-parallel process group.
 
         The encoder group covers the first ``text_encoder_tp_size`` DiT ranks
-        (the DiT group is always global ranks ``[0, dit_world)``).  Every rank
-        participates in ``new_group`` so the collective completes; ranks
-        outside the group never run encoder collectives.  For a single-rank
-        encoder we return a lightweight placeholder so non-encoder ranks do
-        not need to join a ``GroupCoordinator`` that would assert on ranks
-        outside the group.
+        (the DiT group is always global ranks ``[0, dit_world)``). Every rank
+        participates in ``init_subgroup`` so ``dist.new_group`` completes
+        collectively; non-member ranks receive a ``NonMemberGroupCoordinator``
+        and never run encoder collectives. For a single-rank encoder we return
+        a lightweight placeholder without creating any distributed subgroup.
         """
         if text_encoder_tp_size == 1:
             return _SingleRankEncoderGroup(rank=self._dit_rank)
-        ranks = list(range(text_encoder_tp_size))
-        return init_world_group(
-            ranks=ranks,
+        return init_subgroup(
+            ranks=list(range(text_encoder_tp_size)),
             local_rank=envs.LOCAL_RANK,
             backend=current_omni_platform.dist_backend,
         )
