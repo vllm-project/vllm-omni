@@ -767,11 +767,9 @@ class MiniMaxH3DiTModel(nn.Module):
 
     def _is_sharded_block(self, name: str, module: nn.Module) -> bool:
         """Shard only the leading blocks selected by ``hsdp_shard_layers``."""
-        del module
-        parts = name.split(".")
-        if not (len(parts) == 2 and parts[0] == "blocks" and parts[1].isdigit()):
+        if not self._is_transformer_block(name, module):
             return False
-        return int(parts[1]) < self._shard_layer_limit
+        return int(name.split(".")[1]) < self._shard_layer_limit
 
     _hsdp_shard_conditions = [_is_transformer_block]
     _hsdp_ignored_modules = [
@@ -1032,10 +1030,6 @@ class MiniMaxH3DiTModel(nn.Module):
         self.vsa_gates_enabled = False
         parallel_config = od_config.parallel_config
         shard_layers = parallel_config.hsdp_shard_layers
-        if shard_layers < -1:
-            raise ValueError(f"hsdp_shard_layers={shard_layers} is not a layer count; use -1 or a positive value")
-        if shard_layers == 0:
-            raise ValueError("hsdp_shard_layers=0 would shard no blocks; use -1 to shard every block")
         if shard_layers > 0 and not parallel_config.use_hsdp:
             raise ValueError("hsdp_shard_layers requires use_hsdp")
         if parallel_config.use_hsdp and 0 < shard_layers < len(self.blocks):
