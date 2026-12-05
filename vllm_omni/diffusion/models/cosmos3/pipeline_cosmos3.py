@@ -1245,7 +1245,7 @@ class Cosmos3OmniDiffusersPipeline(
 
     support_image_input: ClassVar[bool] = True
     color_format: ClassVar[str] = "RGB"
-    attention_strategy_components = ("transformer",)
+    attention_strategy_components: ClassVar[tuple[str, ...]] = ("transformer",)
 
     _dit_modules: ClassVar[list[str]] = ["transformer.language_model", "transformer"]
     _encoder_modules: ClassVar[list[str]] = []

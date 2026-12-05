@@ -1528,8 +1528,8 @@ class Cosmos3VFMTransformer(nn.Module):
         attention_strategy_enabled = (
             getattr(getattr(od_config, "diffusion_attention_config", None), "strategy", None) is not None
         )
-        if attention_strategy_enabled and self._language_model_cls is not Cosmos3LanguageModel:
-            raise ValueError("Attention strategies are not supported by this transformer")
+        if attention_strategy_enabled and type(self) is not Cosmos3VFMTransformer:
+            raise ValueError(f"{type(self).__name__} does not support attention strategies")
         model_config = od_config.tf_model_config
         self._validate_supported_config(model_config)
 

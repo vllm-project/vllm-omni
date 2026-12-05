@@ -109,6 +109,22 @@ def test_multiview_rejects_attention_strategy_at_startup(monkeypatch):
 
 
 @pytest.mark.cpu
+def test_layout_unaware_pipelines_decline_attention_strategy(monkeypatch):
+    from vllm_omni.diffusion.attention.strategy import validate_pipeline_attention_strategy
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import Cosmos3MultiviewPipeline
+    from vllm_omni.diffusion.models.cosmos3_nano_sim_bimanual.pipeline_cosmos3_nano_sim_bimanual import (
+        Cosmos3NanoSimBimanualPipeline,
+    )
+
+    common, _ = configure_strategy_test(monkeypatch, "cpu", "cosmos3.gen")
+    for pipeline_cls in (Cosmos3MultiviewPipeline, Cosmos3NanoSimBimanualPipeline):
+        pipeline = object.__new__(pipeline_cls)
+        with pytest.raises(ValueError, match="attention_strategy_components"):
+            validate_pipeline_attention_strategy(pipeline, SimpleNamespace(**common))
+        validate_pipeline_attention_strategy(pipeline, SimpleNamespace(diffusion_attention_config=None))
+
+
+@pytest.mark.cpu
 def test_cosmos3_pipeline_selects_layout_by_generation_tokens():
     from vllm_omni.diffusion.attention.strategy import ForwardStrategyPlan
     from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import Cosmos3OmniDiffusersPipeline
