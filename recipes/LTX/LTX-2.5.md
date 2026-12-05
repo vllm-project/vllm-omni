@@ -130,6 +130,7 @@ Install matching vLLM and vLLM-Omni versions, and ensure `ffmpeg` and
 | NVIDIA GB200 or GB300 | Capacity-based recommendation; not yet verified | All four canonical pipelines |
 | NVIDIA H100 80 GB | FP8 recipe | Distilled one-stage at 960x544 |
 | Intel Arc Pro B70 32 GB | Verified | Offline Full/SFT one-stage T2V at 768x512 |
+| AMD Instinct MI355X 288 GB | Verified; see the [MI355X recipe](./LTX-2.5-MI355X.md) | All four canonical pipelines; 1920x1088 two-stage needs [#11731](https://github.com/vllm-project/vllm-omni/pull/11731) |
 
 The 1920x1088 two-stage examples require about 114 GB of peak GPU memory.
 80 GB GPUs do not have enough safety margin for the canonical two-stage
