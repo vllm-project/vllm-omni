@@ -248,6 +248,8 @@ datasets/
 !benchmarks/mammoth_moda2/reference_results.json
 !benchmarks/duplex_mpe/seeds.json
 !benchmarks/duplex_mpe/configs/*.json
+!benchmarks/c3/audio_inventory.json
+!benchmarks/c3/configs/*.json
 !tests/dfx/perf/tests/*.json
 !tests/e2e/accuracy/lingbot_world/*.lock.json
 !tests/e2e/accuracy/lingbot_world/configs/*.json

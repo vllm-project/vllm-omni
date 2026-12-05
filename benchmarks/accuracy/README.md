@@ -7,6 +7,7 @@ Current integrations:
 
 - `text_to_image/`: GEBench generation + local judge scoring flow.
 - `image_to_image/`: GEdit-Bench generation + local VIEScore-style scoring flow.
+- [`../c3/`](../c3/README.md): C3 bilingual spoken dialogue understanding benchmark (`/v1/chat/completions` audio chat + local OpenAI-compatible judge scoring).
 
 Design notes:
 
