@@ -724,13 +724,36 @@ class _StubPipeline(nn.Module):
         self.vae = vae
 
 
-@pytest.mark.parametrize("device_type", ["cuda", "xpu"])
+def test_musa_keeps_its_own_norm_reduction() -> None:
+    """On MUSA the model's norm forward must decide before the generic path, and a bound
+    forward must upcast.
+
+    `QwenImage21RMS_norm.forward` runs `rms_norm_fastpath_musa`, whose reduction over an fp32
+    copy is the only one bitwise equal to the reference there: MUSA's `linalg.vector_norm`
+    reduces in another order. So the MUSA branch is ordered first, and a bound forward asks for
+    the upcast whatever the family declares for other devices.
+    """
+    import inspect
+
+    from vllm_omni.diffusion.models.qwen_image_21 import autoencoder_kl_qwenimage21 as q
+
+    src = inspect.getsource(q.QwenImage21RMS_norm.forward)
+    musa_at = src.index('x.device.type == "musa"')
+    generic_at = src.index("kernels_allowed(x)")
+    assert musa_at < generic_at, "the generic path would shadow rms_norm_fastpath_musa"
+
+    installer = importlib.import_module(install_wan_vae_fastpath.__module__)
+    assert 'family.rms_norm_upcasts or device.type == "musa"' in inspect.getsource(installer)
+
+
+@pytest.mark.parametrize("device_type", ["cuda", "xpu", "musa"])
 @pytest.mark.parametrize(("level", "expected"), [("lossless", True), ("channels_last", True), ("off", False)])
 def test_registry_hook_installs_on_supported_platform(mocker, device_type: str, level: str, expected: bool) -> None:
     _, vae = _build_pair(TINY_RESIDUAL, torch.float32)
     platform = mocker.Mock()
     platform.is_cuda.return_value = device_type == "cuda"
     platform.is_xpu.return_value = device_type == "xpu"
+    platform.is_musa.return_value = device_type == "musa"
     mocker.patch.object(registry_module, "current_omni_platform", platform)
 
     registry_module._apply_vae_fast_paths_if_enabled(_StubPipeline(vae), SimpleNamespace(vae_fast_path=level))
@@ -781,6 +804,7 @@ def test_registry_hook_skips_unsupported_platform_and_non_wan_vaes(mocker) -> No
     platform = mocker.Mock()
     platform.is_cuda.return_value = False
     platform.is_xpu.return_value = False
+    platform.is_musa.return_value = False
     mocker.patch.object(registry_module, "current_omni_platform", platform)
     registry_module._apply_vae_fast_paths_if_enabled(_StubPipeline(vae), SimpleNamespace(vae_fast_path="lossless"))
     assert not is_installed(vae)
