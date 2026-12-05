@@ -65,7 +65,7 @@ from vllm_omni.diffusion.offloader.config import (
 )
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery, PipelineModules
 from vllm_omni.diffusion.offloader.offload_plan import get_offload_plan
-from vllm_omni.diffusion.registry import initialize_model
+from vllm_omni.diffusion.registry import DiffusionModelRegistry, initialize_model
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
@@ -753,15 +753,24 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             is_offline = getattr(quant_cfg, "data_type", None) == "mx_fp" or getattr(
                 quant_cfg, "is_checkpoint_quantized", False
             )
-            if not is_offline:
-                load_device = device.type
-                offload_after_quant = True
-                logger.info(
-                    "Online quantization with CPU offload, using %s for weight loading (will offload back to CPU)",
-                    load_device,
-                )
-            else:
+            if is_offline:
                 logger.info("Offline-quantized model with CPU offload, loading weights directly on CPU")
+            else:
+                pipeline_cls = None
+                if load_format == "default":
+                    pipeline_cls = DiffusionModelRegistry._try_load_model_cls(
+                        getattr(self.od_config, "model_class_name", None)
+                    )
+                supports_cpu_load = getattr(pipeline_cls, "supports_cpu_load_with_online_quantization", None)
+                if supports_cpu_load is not None and supports_cpu_load(quant_cfg, device):
+                    logger.info("Pipeline handles online quantization during CPU weight loading")
+                else:
+                    load_device = device.type
+                    offload_after_quant = True
+                    logger.info(
+                        "Online quantization with CPU offload, using %s for weight loading (will offload back to CPU)",
+                        load_device,
+                    )
 
         target_device = torch.device(load_device)
 
@@ -793,7 +802,10 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     model = self._init_from_load_format(load_format, target_device, custom_pipeline_name, is_hsdp=False)
 
                 resolved_offload = resolve_offload(self.od_config)
-                distributed_offload = resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+                distributed_offload = resolved_offload.strategy in (
+                    OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                    OffloadStrategy.SUBMODULE,
+                )
                 dit_distributed_offload = distributed_offload and resolved_offload.offloads(DIT_COMPONENT)
                 dit_uses_allgather = dit_distributed_offload and resolved_offload.uses_allgather(DIT_COMPONENT)
                 tensor_parallel_size = int(self.parallel_config.tensor_parallel_size)
@@ -829,14 +841,15 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     if unsupported_methods:
                         raise ValueError(
                             "DLO+AllGather supports online quantization only for "
-                            "per-tensor FP8, INT8, and MXFP8 linears "
+                            "per-tensor FP8, INT8, MXFP8, and MXFP4 linears "
                             "(host-loaded unquantized fallback layers are also allowed); "
                             f"unsupported online methods: {', '.join(sorted(unsupported_methods))}. "
                             "Use rank-local transfer for the affected component or "
                             "disable online quantization."
                         )
                     logger.info(
-                        "Validated online methods (per-tensor FP8, INT8, MXFP8) for every component using DLO+AllGather"
+                        "Validated online methods (per-tensor FP8, INT8, MXFP8, MXFP4) "
+                        "for every component using DLO+AllGather"
                     )
 
                 plan_result = None
@@ -1022,8 +1035,9 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
     def _unsupported_dlo_allgather_online_quant_methods(model: nn.Module) -> tuple[str, ...]:
         """Return unsupported online-quant methods for DLO AllGather.
 
-        Per-tensor online FP8, online INT8, and online MXFP8 are safe after
-        the ordinary loader has finalized their weight and scale parameters.
+        Per-tensor online FP8, online INT8, online MXFP8, and the vLLM XPU
+        MXFP4 online method are safe after the ordinary loader has finalized
+        their weight and scale parameters.
         DLO shards those runtime tensors by dtype and reconstructs their
         recorded shapes and strides before the kernel consumes them. They all
         keep plain transportable 1-byte dtypes over ordinary strided views:
@@ -1034,6 +1048,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
           (NPU: (K, N) weight with (K_groups/2, N, 2) scale) or with the
           scale stored as a transposed view (vLLM kernel, .t() over a
           contiguous (K/32, N) buffer).
+        - online MXFP4 (vLLM XPU kernel): packed float4_e2m1fn_x2 weight plus
+          a uint8/e8m0 block scale, both one-byte transport dtypes.
 
         Both shape families are already covered by the physical-order packing
         that online FP8 requires. Other online methods may create different
@@ -1071,12 +1087,23 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             # as absent when the module cannot be imported.
             mxfp8_online_methods = ()
 
+        try:
+            from vllm_omni.quantization.mxfp4_config import (
+                VllmMxfp4OnlineLinearMethod,
+            )
+
+            mxfp4_online_methods: tuple[type, ...] = (VllmMxfp4OnlineLinearMethod,)
+        except ImportError:
+            # MXFP4 requires a vLLM build with Mxfp4OnlineLinearMethod support.
+            mxfp4_online_methods = ()
+
         allowed_online_methods: tuple[type, ...] = (
             Fp8PerTensorOnlineLinearMethod,
             Int8OnlineLinearMethod,
             NPUInt8OnlineLinearMethod,
             UnquantizedHostLinearMethod,
             *mxfp8_online_methods,
+            *mxfp4_online_methods,
         )
 
         unsupported: set[str] = set()
@@ -1192,10 +1219,11 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 module_device = next(module.parameters(), None)
                 if module_device is not None:
                     module_device = module_device.device
-                needs_device_move = module_device != target_device
+                postprocess_device = getattr(module, "_quant_weight_postprocess_device", target_device)
+                needs_device_move = module_device != postprocess_device
 
                 if needs_device_move:
-                    module.to(target_device)
+                    module.to(postprocess_device)
 
                 quant_method.process_weights_after_loading(module)
 
