@@ -454,7 +454,8 @@ class MiniMaxH3ImagePipeline(
         self._reuse_refined_text = additional.get(
             "minimax_h3_reuse_refined_text", npu and can_reuse_text and od_config.dtype == torch.bfloat16
         )
-        if type(self._reuse_refined_text) is not bool:
+        requested_reuse = additional.get("minimax_h3_reuse_refined_text")
+        if "minimax_h3_reuse_refined_text" in additional and type(requested_reuse) is not bool:
             raise ValueError("minimax_h3_reuse_refined_text must be a bool")
         if self._reuse_refined_text and not can_reuse_text:
             raise ValueError("Text reuse requires native unquantized DiT weights, auto or float KV cache and DP1")
@@ -477,6 +478,11 @@ class MiniMaxH3ImagePipeline(
                     block.attn.attention.attn_backend is not FlashAttentionBackend
                     for block in self.transformer.token_refiner.blocks
                 )
+            )
+            self._npu_step_invariant_text &= native_refiner
+            if requested_reuse and not (
+                self._npu_step_invariant_text
+                or (native_refiner and current_omni_platform.is_cuda() and get_tensor_model_parallel_world_size() == 2)
             ):
                 raise ValueError("Text reuse requires CUDA Flash TP1, TP2, or TP4 with USP1")
         self._online_adaln = self.transformer.adaln_cache.online_checkpoint
@@ -855,6 +861,34 @@ class MiniMaxH3ImagePipeline(
             latent = self.vae.normalize_latent(latent[..., :latent_h, :latent_w])
             rows.append(minimax_h3_patchify_video_latent(latent, patch_size=list(_PATCH)).to(torch.float32))
         return rows
+
+    def _can_reuse_npu_text(self) -> bool:
+        """Require all TP ranks to execute the same request-local refiner policy."""
+        from vllm.distributed import get_tp_group
+
+        from vllm_omni.diffusion.cache.exact_projection_cache import ExactProjectionCache
+
+        current = [
+            layer
+            for subtree in (self.transformer.condition_proj, self.transformer.token_refiner)
+            for layer in subtree.modules()
+        ]
+        eligible = (
+            not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and type(self.transformer) is MiniMaxH3DiTModel
+            and getattr(self.transformer.forward, "__func__", None) is MiniMaxH3DiTModel.forward
+            and not ExactProjectionCache._has_forward_hooks(self)
+            and not any(layer.training or hasattr(layer, "_diffusion_lora_active_slices") for layer in self.modules())
+            and len(current) == len(self._native_text_modules)
+            and all(
+                original() is layer and getattr(layer.forward, "__func__", layer.forward) is implementation
+                for layer, (original, implementation) in zip(current, self._native_text_modules, strict=True)
+            )
+        )
+        vote = torch.tensor([eligible], dtype=torch.int32, device="cpu")
+        torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN, group=get_tp_group().cpu_group)
+        return bool(vote.item())
 
     def _denoise(
         self,
