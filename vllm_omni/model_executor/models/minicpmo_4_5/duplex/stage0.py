@@ -7,7 +7,7 @@ import base64
 import copy
 import os
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -21,6 +21,7 @@ from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
 
 from vllm_omni.core.sched.window_policy import WindowOperation
+from vllm_omni.engine.duplex.token_log import TOKEN_LOG_RUNTIME_KEY, TokenLogConfig, log_token_record
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     INTERRUPTION_KEY,
     MiniCPMO45DuplexPolicy,
@@ -171,6 +172,11 @@ class _MiniCPMO45Stage0SessionState(MiniCPMO45TurnState):
     staged_prefill: tuple[tuple[int | None, int], dict[str, object]] | None = None
     pending_terminator_token: int | None = None
     last_terminator_token: int | None = None
+    #: Set from the server-owned ``duplex_token_log`` runtime key; ``None`` keeps the log off.
+    token_log: TokenLogConfig | None = None
+    #: ``(epoch, seq)`` of the last logged append; deduplicates chunked prefill
+    #: slices and replays unless a preemption rebuild forces a fresh record.
+    token_log_last_identity: tuple[int | None, int | None] | None = None
     quiet_audio_units: int = 0
     speech_after_idle: bool = False
     idle_reply_due: bool = False
@@ -516,6 +522,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             isinstance(window_config, dict) and window_config.get("sliding_window_mode") in {"basic", "context"}
         )
         state.wrap_unit_audio_markers = bool(rt.get("duplex_wrap_unit_audio_markers", False))
+        state.token_log = TokenLogConfig.from_runtime(rt.get(TOKEN_LOG_RUNTIME_KEY))
         state.allow_speech_interruption = bool(rt.get("duplex_allow_speech_interruption", False))
         self._sync_session_runtime_config(state, rt)
         if not self._stage_runtime_ready():
@@ -754,6 +761,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         # pad again here: the first processor chunk is hop-aligned below 1035ms
         # and intentionally leaves a small carry that is not another model unit.
         units_built = 0
+        carried_terminator: int | None = None
         close_interrupted_unit = interruption and state.audio_chunk_idx > 0
         while True:
             if vision_only and units_built:
@@ -807,6 +815,8 @@ class MiniCPMO45Stage0DuplexRuntime:
                     pending_terminator = self.listen_token_id
                 if pending_terminator is not None and units_built == 0:
                     state.pending_terminator_token = None
+                    if not close_interrupted_unit:
+                        carried_terminator = int(pending_terminator)
                     embed_parts.append(self._embed_token(pending_terminator))
                     token_ids.append(int(pending_terminator))
                     closure_token_ids.append(int(pending_terminator))
@@ -921,6 +931,10 @@ class MiniCPMO45Stage0DuplexRuntime:
                 INTERRUPTION_KEY: interruption,
             }
         )
+        if state.token_log is not None:
+            # Which ids were re-fed from the previous unit's output, not generated for this one.
+            result["carried_terminator_token_id"] = carried_terminator
+            result["units_built"] = units_built
         # Standalone VISION input can open a response without speech. Camera
         # frames accompanying silent audio must retain the OMNI speech gate:
         # otherwise every frame can re-open a completed conversation turn.
@@ -1244,6 +1258,69 @@ class MiniCPMO45Stage0DuplexRuntime:
                 f"units={unit_lengths}, pending={pending_len}, drop={drop_units}"
             )
         return embeds, token_ids
+
+    def log_input_tokens(
+        self,
+        state: _MiniCPMO45Stage0SessionState,
+        result: dict[str, object],
+        *,
+        request_id: object,
+        epoch: int | None,
+        seq: int | None,
+        force_listen: bool,
+        turn: int | None = None,
+        token_ids: Sequence[int] | None = None,
+        window_replaced: bool | None = None,
+        force_log: bool = False,
+    ) -> None:
+        """Log one finished append's input ids (after any window/preemption rebuild) with their decoded text."""
+        config = state.token_log
+        if config is None or result.get("success") is not True:
+            return
+        identity = (epoch, seq)
+        if seq is not None and not force_log and state.token_log_last_identity == identity:
+            return
+        state.token_log_last_identity = identity
+        raw_ids = result.get("input_token_ids") or () if token_ids is None else token_ids
+        logged_ids = [int(token_id) for token_id in raw_ids]
+        decode = self._token_log_decode
+        carried = result.get("carried_terminator_token_id")
+        replaced = (result.get("stage0_window_replaced") is True) if window_replaced is None else window_replaced
+        fold_ids = {self.unit_token_id}
+        for placeholder in (
+            self._audio_embedding_placeholder_token_id,
+            self._vision_embedding_placeholder_token_id,
+            self.stage_padding_token_id,
+        ):
+            with suppress(Exception):
+                fold_ids.add(placeholder())
+        log_token_record(
+            direction="input",
+            kind="append",
+            token_ids=logged_ids,
+            decode=decode,
+            config=config,
+            fold_ids=fold_ids,
+            fields={
+                "session": state.session_id,
+                "request": request_id,
+                "stage": 0,
+                "epoch": epoch,
+                "turn": turn,
+                "seq": seq,
+                "units": result.get("units_built"),
+                "force_listen": force_listen,
+                "window_replaced": replaced,
+                # Re-fed from the previous unit's output; it is not a token this unit generated.
+                "carried_terminator": f"{carried}:{decode([int(carried)])}" if isinstance(carried, int) else None,
+            },
+        )
+
+    def _token_log_decode(self, token_ids: list[int]) -> str:
+        decode = getattr(self.tokenizer, "decode", None)
+        if not callable(decode):
+            return "<no decoder>"
+        return decode(token_ids, skip_special_tokens=False)
 
     @staticmethod
     def _stage_prefill_result(success: bool, start_time: float, reason: str = "") -> dict[str, object]:

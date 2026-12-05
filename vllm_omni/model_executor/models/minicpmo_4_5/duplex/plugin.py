@@ -18,7 +18,7 @@ import json
 import math
 from base64 import b64decode
 from binascii import Error as BinasciiError
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -48,6 +48,7 @@ from vllm_omni.engine.duplex.plugin import (
     reject_changed_runtime_value,
     reject_private_runtime_keys,
 )
+from vllm_omni.engine.duplex.token_log import TOKEN_LOG_RUNTIME_KEY, TokenLogConfig
 from vllm_omni.model_executor.common.duplex.payload import payload_audio
 from vllm_omni.model_executor.common.duplex.payload import payload_sample_count as _duplex_pcm_sample_count
 from vllm_omni.model_executor.common.request_outputs import coerce_int as _coerce_int
@@ -60,6 +61,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.capabilities import (
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane import (
     MiniCPMO45DataPlaneSession,
     is_last_tts_chunk,
+    output_turn_id_from_metadata,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.input import MiniCPMO45PcmAppendBuffer
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
@@ -76,7 +78,7 @@ if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
     from vllm.config import ModelConfig
 
-    from vllm_omni.config.stage_config import PipelineConfig
+    from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig, PipelineConfig
 
 
 @dataclass(slots=True)
@@ -134,6 +136,7 @@ PRIVATE_RUNTIME_CONFIG_KEYS = frozenset(
         "duplex_window_previous_marker_token_ids",
         "duplex_window_special_token_ids",
         "duplex_boundary_token_ids",
+        TOKEN_LOG_RUNTIME_KEY,
     }
 )
 
@@ -458,6 +461,35 @@ def _tokenizer_key(model_config: ModelConfig | None) -> str:
     return json.dumps(_tokenizer_ref(model_config))
 
 
+def _special_token_decoder(tokenizer: PreTrainedTokenizerBase | None) -> Callable[[list[int]], str]:
+    """Decode ids for the token log with every special token spelled out."""
+
+    def decode(token_ids: list[int]) -> str:
+        if tokenizer is None:
+            return "<no tokenizer>"
+        return tokenizer.decode(token_ids, skip_special_tokens=False)
+
+    return decode
+
+
+def _decide_output_turn_id(
+    output_metadata: dict[str, object],
+    segment_output_metadata: dict[str, object],
+    streaming_context: object | None,
+) -> int | None:
+    turn_id = output_turn_id_from_metadata(output_metadata)
+    if turn_id is not None:
+        return turn_id
+    turn_id = output_turn_id_from_metadata(segment_output_metadata)
+    if turn_id is not None:
+        return turn_id
+    bridge_states = getattr(streaming_context, "bridge_states", None)
+    duplex_state = bridge_states.get("duplex") if isinstance(bridge_states, dict) else None
+    if isinstance(duplex_state, dict):
+        return _coerce_int(duplex_state.get("model_turn_id", duplex_state.get("turn_id")))
+    return None
+
+
 def _load_tokenizer(model_config: ModelConfig | None) -> PreTrainedTokenizerBase | None:
     tokenizer_path, revision = _tokenizer_ref(model_config)
     if not tokenizer_path:
@@ -750,6 +782,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         # once per tokenizer path and revision, off the orchestrator loop.
         self._tokenizers: dict[str, PreTrainedTokenizerBase | None] = {}
         self._tokenizer_lock = asyncio.Lock()
+        self._token_log: TokenLogConfig | None = None
 
     async def _tokenizer_for(self, model_config: ModelConfig | None) -> PreTrainedTokenizerBase | None:
         key = _tokenizer_key(model_config)
@@ -924,6 +957,15 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             return None
         special_token_ids = _special_token_ids(segment_output_metadata)
         special_token_ids.update(_special_token_ids(output_metadata))
+        if stage_id == 0 and self.data_plane.token_log is not None:
+            self.data_plane.log_stage0_units(
+                request_id=getattr(output, "request_id", None),
+                completion=completion,
+                special_token_ids=special_token_ids,
+                turn=_decide_output_turn_id(output_metadata, segment_output_metadata, streaming_context),
+                fallback_token_ids=segment_token_ids,
+                finished=bool(getattr(output, "finished", False)),
+            )
         listen_id = special_token_ids.get("listen_token_id")
         if listen_id is None:
             return None
@@ -998,6 +1040,11 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
     def capabilities(self, *, max_sessions: int) -> DuplexCapabilities:
         return minicpmo45_native_capabilities(max_sessions=max_sessions)
 
+    def configure_server(self, runtime_config: DuplexSessionRuntimeConfig) -> None:
+        super().configure_server(runtime_config)
+        self._token_log = TokenLogConfig(max_ids=runtime_config.token_log_max_ids) if runtime_config.token_log else None
+        self.data_plane.token_log = self._token_log
+
     def configure_pipeline(self, pipeline_config: PipelineConfig) -> None:
         super().configure_pipeline(pipeline_config)
         self.data_plane.thinker_only = not self.deployment_capabilities(max_sessions=1).emits_audio
@@ -1031,6 +1078,9 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             runtime_config["initial_user_text"] = initial_user_text
         tokenizer = await self._tokenizer_for(model_config)
         runtime_config[TOKENIZER_KEY] = _tokenizer_key(model_config)
+        if self._token_log is not None:
+            runtime_config[TOKEN_LOG_RUNTIME_KEY] = self._token_log.as_runtime()
+            self.data_plane.token_decode = _special_token_decoder(tokenizer)
         if self.data_plane.thinker_only:
             backend = getattr(tokenizer, "backend_tokenizer", None)
             if not isinstance(backend, Tokenizer):
