@@ -305,7 +305,10 @@ class DiffusionEngine:
                 integrations. When omitted, the engine selects a scheduler
                 from the resolved execution mode.
         """
+        engine_init_start = time.perf_counter()
         self.od_config = od_config
+        self._last_dummy_run_skipped: bool = False
+        self.startup_metrics: dict[str, Any] = {}
         # Whether admitted requests may carry OmniCustomPrompt.prompt_ids. Read
         # once from the pipeline class so admission does not touch the registry.
         self._supports_pre_tokenized_prompt_ids: bool | None = supports_pre_tokenized_prompt_ids(od_config)
@@ -348,6 +351,7 @@ class DiffusionEngine:
             self._init_runtime_state()
             self._init_execute_fn()
             self._log_execution_mode(od_config)
+            self.startup_metrics["engine_init_time_s"] = time.perf_counter() - engine_init_start
         except Exception:
             # close() cannot be used because runtime synchronization state may not exist yet.
             scheduler_to_close = getattr(self, "scheduler", None)
@@ -1564,8 +1568,12 @@ class DiffusionEngine:
             An instance of the resolved ``DiffusionEngine`` (sub)class.
         """
         engine_class = DiffusionEngine.resolve_engine_class(config)
+        make_start = time.perf_counter()
         engine = engine_class(config, scheduler=scheduler)
         engine.run_startup_warmup()
+        wall_startup_s = time.perf_counter() - make_start
+        engine.startup_metrics["total_startup_time_s"] = wall_startup_s
+        engine.collect_startup_metrics()
         return engine
 
     def _prefix_cache_enabled(self) -> bool:
@@ -1918,7 +1926,51 @@ class DiffusionEngine:
             if is_start:
                 raise RuntimeError(f"Could not {action} profiler: {e}") from e
 
+    def collect_startup_metrics(self) -> dict[str, Any]:
+        """Collect per-rank startup/compile-cache telemetry and compute critical-path maxima."""
+        worker_metrics: list[dict[str, Any]] = []
+        try:
+            raw_metrics = self.collective_rpc(method="get_startup_metrics")
+            if isinstance(raw_metrics, list):
+                worker_metrics = [m for m in raw_metrics if isinstance(m, dict)]
+        except Exception as exc:
+            logger.debug("get_startup_metrics RPC skipped or failed: %s", exc)
+
+        existing = dict(getattr(self, "startup_metrics", {}) or {})
+        engine_init_time_s = float(existing.get("engine_init_time_s", 0.0))
+        warmup_time_s = float(existing.get("warmup_time_s", 0.0))
+        compile_cache_save_time_s = float(existing.get("compile_cache_save_time_s", 0.0))
+        warmup_skipped = bool(existing.get("warmup_skipped", False))
+        total_startup_time_s = float(
+            existing.get(
+                "total_startup_time_s",
+                engine_init_time_s + warmup_time_s + compile_cache_save_time_s,
+            )
+        )
+        self.startup_metrics = {
+            "engine_init_time_s": engine_init_time_s,
+            "warmup_time_s": warmup_time_s,
+            "compile_cache_save_time_s": compile_cache_save_time_s,
+            "warmup_skipped": warmup_skipped,
+            "total_startup_time_s": total_startup_time_s,
+            "max_model_load_time_s": max(
+                (float(m.get("model_load_time_s", 0.0)) for m in worker_metrics),
+                default=0.0,
+            ),
+            "max_compile_setup_time_s": max(
+                (float(m.get("compile_setup_time_s", 0.0)) for m in worker_metrics),
+                default=0.0,
+            ),
+            "any_compile_applied": any(bool(m.get("compile_applied", False)) for m in worker_metrics),
+            "worker_metrics": worker_metrics,
+        }
+        return self.startup_metrics
+
     def run_startup_warmup(self) -> None:
+        from vllm_omni.diffusion.compile_cache import is_diffusion_mega_cache_enabled
+
+        warmup_start = time.perf_counter()
+        self._last_dummy_run_skipped = False
         try:
             self._dummy_run()
         except Exception as e:
@@ -1928,17 +1980,42 @@ class DiffusionEngine:
 
         additional_config = getattr(self.od_config, "additional_config", None) or {}
         profiles = additional_config.get("helios_vae_warmup_profiles")
-        if profiles is None or (
+        has_helios_profiles = profiles is not None and not (
             isinstance(profiles, Sequence) and not isinstance(profiles, (str, bytes, Mapping)) and not profiles
-        ):
-            return
+        )
+        if has_helios_profiles:
+            try:
+                self.collective_rpc(method="run_helios_vae_warmup")
+            except Exception as e:
+                logger.error(f"Helios VAE warmup failed: {e}")
+                self.close()
+                raise
 
-        try:
-            self.collective_rpc(method="run_helios_vae_warmup")
-        except Exception as e:
-            logger.error(f"Helios VAE warmup failed: {e}")
-            self.close()
-            raise
+        warmup_time_s = time.perf_counter() - warmup_start
+
+        # Only trigger opt-in mega-cache export RPC when mega-cache is enabled.
+        # Placed after optional Helios VAE warmup so early returns never bypass it.
+        compile_cache_save_time_s = 0.0
+        if is_diffusion_mega_cache_enabled() and not bool(getattr(self.od_config, "enforce_eager", False)):
+            save_start = time.perf_counter()
+            try:
+                self.collective_rpc(method="save_compile_cache")
+            except Exception as exc:
+                logger.debug("save_compile_cache RPC skipped or failed: %s", exc)
+            compile_cache_save_time_s = time.perf_counter() - save_start
+
+        existing = dict(getattr(self, "startup_metrics", {}) or {})
+        engine_init_time_s = float(existing.get("engine_init_time_s", 0.0))
+        existing.update(
+            {
+                "engine_init_time_s": engine_init_time_s,
+                "warmup_time_s": float(warmup_time_s),
+                "compile_cache_save_time_s": float(compile_cache_save_time_s),
+                "warmup_skipped": bool(self._last_dummy_run_skipped and not has_helios_profiles),
+                "total_startup_time_s": engine_init_time_s + float(warmup_time_s) + float(compile_cache_save_time_s),
+            }
+        )
+        self.startup_metrics = existing
 
     def _make_dummy_request(
         self,
@@ -2069,8 +2146,10 @@ class DiffusionEngine:
             num_inference_steps=2,
         )
         if req is None:
+            self._last_dummy_run_skipped = True
             logger.info("Skipping dummy warmup run (num_frames=0)")
             return
+        self._last_dummy_run_skipped = False
         logger.info("dummy run to warm up the model")
         output = self.add_req_and_wait_for_response(req)
         if output.error:

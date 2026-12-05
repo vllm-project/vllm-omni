@@ -670,6 +670,15 @@ class DiffusionWorker:
                     format_gib(self.requested_memory),
                 )
             init_workspace_manager(self.device)
+            from vllm_omni.diffusion.compile_cache import DiffusionCompileCacheManager
+
+            self.compile_cache_manager = DiffusionCompileCacheManager(
+                self.od_config,
+                rank=self.rank,
+                world_size=world_size,
+                device=self.device,
+            )
+            self.compile_cache_manager.initialize()
             if (
                 parallel_config.ulysses_a2a_backend == "copy_engine"
                 and parallel_config.ulysses_degree > 1
@@ -898,6 +907,27 @@ class DiffusionWorker:
         if self.model_runner is None:
             raise RuntimeError("Model runner must be initialized before Helios VAE warmup")
         self.model_runner.run_helios_vae_warmup()
+
+    def save_compile_cache(self) -> bool:
+        """Persist opt-in single-shot mega-cache artifacts after startup warmup."""
+        manager = getattr(self, "compile_cache_manager", None)
+        if manager is None:
+            return False
+        return bool(manager.maybe_save_mega_cache())
+
+    def get_startup_metrics(self) -> dict[str, Any]:
+        """Return rank-local startup, model-load, and compile-cache telemetry."""
+        manager = getattr(self, "compile_cache_manager", None)
+        runner = getattr(self, "model_runner", None)
+        return {
+            "rank": self.rank,
+            "model_load_time_s": float(getattr(runner, "model_load_time_s", 0.0)),
+            "compile_setup_time_s": float(getattr(runner, "compile_setup_time_s", 0.0)),
+            "compile_setup_completed": bool(getattr(runner, "compile_setup_completed", False)),
+            "compiled_modules_count": int(getattr(runner, "compiled_modules_count", 0)),
+            "compile_applied": bool(getattr(runner, "compile_applied", False)),
+            "compile_cache": manager.get_stats() if manager is not None else None,
+        }
 
     def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
         """Return native rank-local specs for every diffusion Worker."""

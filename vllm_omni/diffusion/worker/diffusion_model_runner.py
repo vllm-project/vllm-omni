@@ -249,6 +249,11 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self.input_batch: InputBatch | None = None
         self._interaction_coordinator: InteractionCoordinator | None = None
         self.model_memory_usage = 0
+        self.model_load_time_s: float = 0.0
+        self.compile_setup_time_s: float = 0.0
+        self.compile_setup_completed: bool = False
+        self.compiled_modules_count: int = 0
+        self.compile_applied: bool = False
         self.diffusion_kv_backend = DiffusionKVModelRunnerBackend(
             vllm_config=vllm_config,
             od_config=od_config,
@@ -459,11 +464,12 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 if initialize_lora is not None and getattr(self.pipeline, "requires_early_lora_init", False) is True:
                     initialize_lora()
         time_after_load = time.perf_counter()
+        self.model_load_time_s = time_after_load - time_before_load
 
         logger.info(
             "Model loading took %.4f GiB and %.6f seconds",
             m.consumed_memory / GiB_bytes,
-            time_after_load - time_before_load,
+            self.model_load_time_s,
         )
         self.model_memory_usage = int(m.consumed_memory)
         logger.info("Model runner: Model loaded successfully.")
@@ -489,11 +495,28 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         )
 
         # Apply torch.compile if not in eager mode
+        self.compile_setup_time_s = 0.0
+        self.compile_setup_completed = False
+        self.compiled_modules_count = 0
+        self.compile_applied = False
         if not self.od_config.enforce_eager:
             if current_omni_platform.supports_torch_inductor():
+                # Snapshot module callables before compilation so we report actual
+                # compiled regions rather than assuming setup_compile() wrapped anything
+                # (e.g. intentionally eager setup_compile() or unmatched _repeated_blocks).
+                before_callables: dict[int, tuple[object, object, object]] = {}
+                if isinstance(self.pipeline, torch.nn.Module):
+                    for submod in self.pipeline.modules():
+                        before_callables[id(submod)] = (
+                            getattr(submod, "forward", None),
+                            getattr(submod, "_omni_original_forward", None),
+                            getattr(submod, "_compiled_call_impl", None),
+                        )
+                compile_setup_start = time.perf_counter()
                 if hasattr(self.pipeline, "setup_compile"):
                     try:
                         self.pipeline.setup_compile()
+                        self.compile_setup_completed = True
                     except Exception as exc:
                         logger.warning(
                             "Model runner: setup_compile() failed (%s); running without compile.",
@@ -501,6 +524,21 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                         )
                 else:
                     self._compile_pipeline_transformers()
+                    self.compile_setup_completed = True
+                self.compile_setup_time_s = time.perf_counter() - compile_setup_start
+                if isinstance(self.pipeline, torch.nn.Module):
+                    wrapped_count = 0
+                    for submod in self.pipeline.modules():
+                        prev = before_callables.get(id(submod))
+                        cur = (
+                            getattr(submod, "forward", None),
+                            getattr(submod, "_omni_original_forward", None),
+                            getattr(submod, "_compiled_call_impl", None),
+                        )
+                        if prev is None or cur != prev:
+                            wrapped_count += 1
+                    self.compiled_modules_count = wrapped_count
+                    self.compile_applied = wrapped_count > 0
             else:
                 logger.warning(
                     "Model runner: Platform %s does not support torch inductor, skipping torch.compile.",
