@@ -16,6 +16,7 @@ from vllm.v1.engine.input_processor import InputProcessor
 from vllm_omni.diffusion.data import CuMemTag, OmniACK
 from vllm_omni.engine.messages import AddCompanionRequestMessage, ErrorMessage
 from vllm_omni.entrypoints.async_omni import CACHE_RESET_TIMEOUT_S, AsyncOmni
+from vllm_omni.outputs import OmniRequestOutput
 
 pytestmark = [pytest.mark.core_model]
 
@@ -652,20 +653,126 @@ def _rpc_methods(omni: AsyncOmni) -> list[tuple[str, list[int] | None]]:
 
 
 @pytest.mark.cpu
-def test_diffusion_keep_routes_to_backend():
+@pytest.mark.parametrize("mode", ["keep", "step_boundary"])
+def test_diffusion_pause_routes_to_backend(mode):
     async def run() -> None:
         omni = _make_omni(stage_types=["diffusion"])
 
-        await omni.pause_generation(mode="keep", clear_cache=False)
+        await omni.pause_generation(mode=mode, clear_cache=False)
 
         omni.collective_rpc.assert_awaited_once_with(
             method="pause_scheduler",
             args=(),
-            kwargs={"mode": "keep"},
+            kwargs={"mode": mode},
             stage_ids=[0],
         )
         assert await omni.is_paused() is True
         assert omni._hold_admission_until_resume is True
+
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+@pytest.mark.cpu
+@pytest.mark.parametrize("outcome", ["not_paused", "success", "rejected", "timeout", "cancel", "unconsumed"])
+async def test_restore_diffusion_streaming_owns_only_accepted_requests(outcome):
+    omni = _make_omni(stage_types=["diffusion"])
+    omni.engine.num_stages = 1
+    omni.log_stats, omni.request_states = False, {}
+    omni._paused = outcome != "not_paused"
+    omni._paused_stage_ids = {0} if omni._paused else set()
+    omni._abort = AsyncMock()
+    submitted = asyncio.Event()
+
+    async def stage(*args, **kwargs):
+        assert args == ("inner", [{"inner": b"snapshot"}])
+        submitted.set()
+        if outcome == "rejected":
+            raise ValueError("policy mismatch")
+        if outcome == "timeout":
+            raise TimeoutError("staging acknowledgement lost")
+        if outcome == "cancel":
+            await asyncio.Future()
+
+    async def outputs(*args):
+        yield OmniRequestOutput.from_diffusion(request_id="inner", images=[])
+
+    async def restore():
+        async with omni.restore_diffusion_step_streaming(
+            "inner", "outer", [{"inner": b"snapshot"}], policy_ref="v7", max_bytes=128, timeout=1
+        ) as stream:
+            if outcome != "unconsumed":
+                (output,) = [out async for out in stream]
+                assert output.request_id == "inner" and output.finished
+
+    omni.engine.restore_diffusion_step_async = AsyncMock(side_effect=stage)
+    omni._process_orchestrator_results = outputs
+    if outcome == "cancel":
+        task = asyncio.create_task(restore())
+        await asyncio.wait_for(submitted.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    elif outcome in ("not_paused", "rejected", "timeout"):
+        errors = {"not_paused": RuntimeError, "rejected": ValueError, "timeout": TimeoutError}
+        with pytest.raises(errors[outcome]):
+            await restore()
+    else:
+        await restore()
+    assert submitted.is_set() == (outcome != "not_paused")
+    assert not omni.request_states and not omni._admitting
+    if outcome in ("timeout", "cancel", "unconsumed"):
+        assert omni._abort.await_args.args == (["inner"],)
+        assert omni._abort.await_count == 1
+    else:
+        omni._abort.assert_not_awaited()
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("ack", ["finish", "timeout"])
+def test_step_boundary_pause_closes_and_drains_frontend_admission(ack):
+    async def run() -> None:
+        omni = _make_omni(stage_types=["diffusion"])
+        omni._admitting = 1
+        pause = asyncio.create_task(omni.pause_generation(mode="step_boundary", timeout=0.2))
+        try:
+            await asyncio.sleep(0)
+            assert await omni.is_paused()
+            assert not pause.done()
+            omni.collective_rpc.assert_not_awaited()
+            if ack == "timeout":
+                with pytest.raises(TimeoutError):
+                    await pause
+                assert await omni.is_paused()
+                omni.collective_rpc.assert_not_awaited()
+            else:
+                await omni._release_generate_admission()
+                await pause
+                assert omni.collective_rpc.await_args.kwargs["kwargs"] == {"mode": "step_boundary"}
+        finally:
+            if not pause.done():
+                pause.cancel()
+            await asyncio.gather(pause, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
+def test_step_boundary_pause_rejects_ar_targets_before_closing_admission():
+    async def run() -> None:
+        omni = _make_omni(stage_types=["llm", "diffusion"])
+
+        with pytest.raises(ValueError, match="only diffusion stages"):
+            await omni.pause_generation(mode="step_boundary", timeout=5)
+        assert not await omni.is_paused()
+        omni.collective_rpc.assert_not_awaited()
+
+        await omni.pause_generation(mode="step_boundary", stage_ids=[1], timeout=5)
+        omni.collective_rpc.assert_awaited_once_with(
+            method="pause_scheduler", args=(), kwargs={"mode": "step_boundary"}, stage_ids=[1], timeout=5
+        )
+        await omni.resume_generation(stage_ids=[1], timeout=5)
+        assert not await omni.is_paused()
 
     asyncio.run(run())
 

@@ -94,12 +94,20 @@ async def test_sleep_wake_resume_routes_and_rearms(stage_types):
 
 
 @pytest.mark.parametrize(
-    "method", ["sleep", "wake_up", "pause_generation", "resume_generation", "release_kv_cache_memory"]
+    ("method", "kwargs"),
+    [
+        ("sleep", {}),
+        ("wake_up", {}),
+        ("pause_generation", {}),
+        ("pause_generation", {"mode": "step_boundary"}),
+        ("resume_generation", {}),
+        ("release_kv_cache_memory", {}),
+    ],
 )
-async def test_manual_lifecycle_rejected_before_rpc(method):
-    omni = make_omni()
+async def test_manual_lifecycle_rejected_before_rpc(method, kwargs):
+    omni = make_omni(stage_types=("diffusion",)) if kwargs else make_omni()
     with pytest.raises(OmniClientError) as raised:
-        await getattr(omni, method)()
+        await getattr(omni, method)(**kwargs)
     assert raised.value.status_code == 409
     omni.collective_rpc.assert_not_awaited()
     assert not omni._paused
