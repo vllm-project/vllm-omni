@@ -675,6 +675,9 @@ defaults: disabled, with no added wait or regular-batch cap. Their existing
 controls remain available for workload-specific tuning. Single-factor screens
 did not establish that activating them was needed for the measured C64 target;
 AR admission waiting also increased low-concurrency first-audio latency.
+The combined disabled profile met that target with lower C4 first-audio latency
+and a higher C64 mean RTF than the all-on control. This is a latency/throughput
+tradeoff, rather than a universally optimal scheduler setting.
 Each replica retains up to 16 idle reference features; CPU background reference
 extraction remains off. These settings are shared by
 automatic deployment selection and the turn YAML, without a tuning overlay.

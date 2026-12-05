@@ -66,6 +66,12 @@ vllm serve "$MODEL" --omni --trust-remote-code \
   --deploy-config vllm_omni/deploy/minicpmo_4_5_turn.yaml
 ```
 
+Successful starts in the shared-host L20X screen took 564–736 seconds,
+sometimes exceeding the default 600-second global initialization timeout.
+If startup reaches this limit, add the existing `--stage-init-timeout 1200
+--init-timeout 1500` options to either command. These extend startup waiting
+only; they do not change serving performance settings.
+
 On the measured L20X, an earlier four-replica automatic deployment reached a sampled
 whole-device serving peak of 82,378 MiB (80.447 GiB), from startup through
 generation and excluding later quality scoring. This is not a universal
