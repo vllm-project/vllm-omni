@@ -49,8 +49,7 @@ Install the optional CUDA 13 extra:
 pip install 'vllm-omni[fa4]'
 ```
 
-Version `4.0.0b18` is required; earlier beta wheels had known JIT failures on
-Blackwell. On Blackwell, `FLASH_ATTN` is FA4 only: Hopper-only FA2/FA3
+The extra pins `4.0.0b33`. On Blackwell, `FLASH_ATTN` is FA4 only: Hopper-only FA2/FA3
 wheels are not used, even if they import. If FA4 is missing, explicit
 `FLASH_ATTN` is rejected and automatic selection continues to other
 Blackwell backends.
@@ -115,6 +114,28 @@ where those kernels exist, or choose a mask-capable backend.
 
 ```bash
 vllm-omni serve <model> --diffusion-attention-backend FLASHINFER_ATTN
+```
+
+### FlashInfer selected-block attention
+
+FlashInfer can execute the [shared block selection](../../../design/feature/fa4_subblock_poc.md)
+for MHA with equal Q/K/V head dimensions. GQA and MQA are unsupported.
+The sparse adapter passes `implementation` to FlashInfer's
+`VariableBlockSparseAttentionWrapper` and allocates a 128 MiB workspace per call.
+
+For MiniMax H3, pass this JSON to `--diffusion-attention-config` to select
+FlashInfer for the DiT and keep token refinement dense:
+
+```json
+{
+  "default": {"backend": "FLASH_ATTN"},
+  "per_role": {
+    "minimax_h3.dit": {
+      "name": "block_sparse",
+      "config": {"backend": {"require": "FLASHINFER_ATTN", "implementation": "auto"}}
+    }
+  }
+}
 ```
 
 ### FlashInfer quantized attention

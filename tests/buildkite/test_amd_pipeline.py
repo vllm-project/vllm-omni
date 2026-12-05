@@ -75,9 +75,13 @@ NIGHTLY_CROSS_PIPELINE_PARITY_OWNER_LABELS = (
     "Qwen-Image Diffusers Accuracy",
 )
 NIGHTLY_BLOCKING_COLLECTIVE_JOBS = (
-    ("Diffusion Exchange, Ring and CFG Parity · 2 GPUs", "mi300_2"),
-    ("Diffusion Exchange and Ring Parity · 4 GPUs", "mi300_4"),
-    ("Diffusion CFG Parity · 3 Ranks on 4 GPUs", "mi300_4"),
+    ("Diffusion Exchange, Ring and CFG Parity · 2 GPUs", "mi300_2", "diffusion_collective_parity"),
+    ("Diffusion Exchange and Ring Parity · 4 GPUs", "mi300_4", "diffusion_collective_parity"),
+    (
+        "Diffusion CFG and Pipeline Parallel Parity · 3 Ranks on 4 GPUs",
+        "mi300_4",
+        ["diffusion_collective_parity", "diffusion_pipeline_parallel_parity"],
+    ),
 )
 NIGHTLY_BLOCKING_FULL_MODEL_LABELS = (
     "Qwen3-TTS Base Full-Model Expansion",
@@ -232,8 +236,8 @@ def test_cross_pipeline_parity_nightly_owner_is_blocking(label: str) -> None:
     assert "retry" not in step
 
 
-@pytest.mark.parametrize(("label", "agent_pool"), NIGHTLY_BLOCKING_COLLECTIVE_JOBS)
-def test_nightly_collective_owner_is_blocking(label: str, agent_pool: str) -> None:
+@pytest.mark.parametrize(("label", "agent_pool", "dependencies"), NIGHTLY_BLOCKING_COLLECTIVE_JOBS)
+def test_nightly_collective_owner_is_blocking(label: str, agent_pool: str, dependencies: str | list[str]) -> None:
     pipeline = yaml.safe_load(AMD_NIGHTLY_PIPELINE.read_text(encoding="utf-8"))
     matches = [step for step in _walk_steps(pipeline["steps"]) if step.get("label") == label]
 
@@ -244,7 +248,7 @@ def test_nightly_collective_owner_is_blocking(label: str, agent_pool: str) -> No
     assert step["mirror_hardwares"] == ["amdproduction"]
     assert step["grade"] == "Blocking"
     assert step["timeout_in_minutes"] == 60
-    assert step["source_file_dependencies"] == "diffusion_collective_parity"
+    assert step["source_file_dependencies"] == dependencies
     assert "retry" not in step
 
 
@@ -854,7 +858,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "Diffusion · Model Test",
         AMD_READY_PIPELINE,
         "Blocking",
-        118,
+        120,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
     ),
@@ -1030,17 +1034,17 @@ def test_r2_02_entrypoint_execution_guard_is_blocking() -> None:
     assert _R2_02_JUNIT_MESSAGE in joined
     assert "PIPESTATUS[0]" in joined
     assert '(exit "$$status")' in joined
-    assert "leaked_processes_detected=1" in joined
+    assert "check_process_cleanup.py check" in joined
     assert "set -o pipefail" in joined
     pytest_index = next(i for i, command in enumerate(commands) if _R2_02_JUNIT_MESSAGE in command)
-    cleanup_index = next(i for i, command in enumerate(commands) if "leaked_processes_detected=1" in command)
+    cleanup_index = next(i for i, command in enumerate(commands) if "check_process_cleanup.py check" in command)
     assert pytest_index < cleanup_index
 
 
 @pytest.mark.parametrize(
     ("second_ps", "expected_status"),
-    [("same", 0), ("leak", 1), ("ps", 0)],
-    ids=("clean", "leaked-process", "ignored-ps"),
+    [("same", 0), ("leak", 1), ("ps", 0), ("clock-shift", 0)],
+    ids=("clean", "leaked-process", "ignored-ps", "wall-clock-correction"),
 )
 def test_r2_02_entrypoint_cleanup_failure_propagates(
     tmp_path: Path,
@@ -1049,13 +1053,17 @@ def test_r2_02_entrypoint_cleanup_failure_propagates(
 ) -> None:
     step = _find_step(_R2_02_LABEL, AMD_READY_PIPELINE)
     before = next(command for command in step["commands"] if "processes-before.txt" in command)
-    cleanup = next(command for command in step["commands"] if "leaked_processes_detected=1" in command)
+    cleanup = next(command for command in step["commands"] if "check_process_cleanup.py check" in command)
     commands = "\n".join((before, cleanup)).replace("$$", "$")
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     artifact_dir = tmp_path / "artifacts"
     artifact_dir.mkdir()
     count_file = tmp_path / "ps-count"
+    proc = tmp_path / "proc/10"
+    proc.mkdir(parents=True)
+    proc.joinpath("stat").write_text("10 (python) S 1 " + "0 " * 17 + "1000", encoding="utf-8")
+    leak_stat = "99 (leaked) S 1 " + "0 " * 17 + "2000"
 
     def write_executable(name: str, body: str) -> None:
         path = fake_bin / name
@@ -1066,17 +1074,22 @@ def test_r2_02_entrypoint_cleanup_failure_propagates(
     write_executable("sleep", "exit 0\n")
     write_executable(
         "python3",
-        'if [[ "${1:-}" == "-" ]]; then cat >/dev/null; exit 0; fi\nexit 0\n',
+        'if [[ "${1:-}" == "-" ]]; then cat >/dev/null; exit 0; fi\n'
+        'if [[ "${1:-}" == *check_process_cleanup.py && "${2:-}" == snapshot ]]; then\n'
+        '  exec "$REAL_PYTHON" "$@" --proc-root "$PROC_ROOT"; fi\n'
+        'exec "$REAL_PYTHON" "$@"\n',
     )
     write_executable(
         "ps",
         "n=0\n"
         'if [[ -f "$PS_COUNT_FILE" ]]; then n=$(cat "$PS_COUNT_FILE"); fi\n'
         'printf "%s\\n" "$((n + 1))" > "$PS_COUNT_FILE"\n'
-        'printf "%s\\n" "10 1 Mon Nov 2 00:00:00 2026 S python"\n'
+        'start="10:00:00"; if [[ "$n" != 0 && "$PS_SECOND" == clock-shift ]]; then start="09:59:59"; fi\n'
+        'printf "%s\\n" "10 1 Mon Nov 2 $start 2026 S python"\n'
         'if [[ "$n" == "0" ]]; then exit 0; fi\n'
         'case "$PS_SECOND" in\n'
-        '  leak) printf "%s\\n" "99 1 Mon Nov 2 00:00:01 2026 S leaked" ;;\n'
+        '  leak) mkdir -p "$PROC_ROOT/99"\n'
+        f'    printf "%s\\n" "{leak_stat}" > "$PROC_ROOT/99/stat" ;;\n'
         '  ps) printf "%s\\n" "99 1 Mon Nov 2 00:00:01 2026 S ps" ;;\n'
         "esac\n"
         "exit 0\n",
@@ -1091,6 +1104,8 @@ def test_r2_02_entrypoint_cleanup_failure_propagates(
             "HF_HOME": str(tmp_path / "hf"),
             "R2_02_ARTIFACT_DIR": str(artifact_dir),
             "PS_COUNT_FILE": str(count_file),
+            "PROC_ROOT": str(tmp_path / "proc"),
+            "REAL_PYTHON": sys.executable,
             "PS_SECOND": second_ps,
             "TEST_COMMANDS": commands,
         }
@@ -1503,10 +1518,11 @@ def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
 
 
 @pytest.mark.parametrize(
-    ("label", "argv"),
+    ("label", "expected_grade", "argv"),
     [
         (
             "Omni Full-Model Additions · 1-GPU",
+            "Blocking",
             [
                 "tests/e2e/offline_inference/test_qwen3_omni_colocate_async.py",
                 "13",
@@ -1518,6 +1534,7 @@ def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
         ),
         (
             "TTS Full-Model Additions · 1-GPU",
+            "Blocking",
             [
                 "tests/e2e/offline_inference/test_yue2.py",
                 "13",
@@ -1529,11 +1546,11 @@ def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
         ),
     ],
 )
-def test_cuda_function_gap_nightly_jobs_are_nonblocking_burn_in(label: str, argv: list[str]) -> None:
+def test_cuda_function_gap_nightly_jobs(label: str, expected_grade: str, argv: list[str]) -> None:
     step = _find_step(label, AMD_NIGHTLY_PIPELINE)
 
     assert step["agent_pool"] == "mi300_1"
-    assert step["grade"] == "NonBlocking"
+    assert step["grade"] == expected_grade
     assert step["timeout_in_minutes"] == 150
     assert step["env"]["ROCM_E2E_TIMEOUT_MINUTES"] == "135"
     assert step["retry"] == {"automatic": [{"exit_status": 134, "limit": 1}]}
@@ -1570,7 +1587,8 @@ def test_diffusion_quantization_nightly_jobs_mirror_cuda_scopes(label: str, expe
     command = "\n".join(commands)
 
     assert step["agent_pool"] == "mi300_1"
-    assert step["grade"] == "NonBlocking"
+    expected_grade = "Blocking" if label == "Diffusion · Quantization · 1-GPU" else "NonBlocking"
+    assert step["grade"] == expected_grade
     assert step["source_file_dependencies"] == ["diffusion_quantization", "rocm_diffusion_nightly_runner"]
     assert f"run-rocm-diffusion-nightly.sh {expected}" in " ".join(command.split())
     assert command.count(_QUANTIZATION_MARKER) == 1
@@ -1671,6 +1689,25 @@ def test_diffusion_perf_nightly_jobs_mirror_cuda_perf(
         f"--test-config-file tests/dfx/perf/tests/{config}.json --assert-baseline "
         f"-m 'full_model and diffusion and rocm and MI325 and cards_{cards}'"
     ) in command
+
+
+@pytest.mark.parametrize("missing", [None, "mean_e2el_ms", "mean_peak_memory_mb", "request_throughput"])
+def test_lingbot_perf_qualification_requires_complete_mi300_measurements(tmp_path, monkeypatch, missing):
+    step = _find_step("Diffusion X2V · Perf · LingBot-Video Dense · 1-GPU", AMD_NIGHTLY_PIPELINE)
+    command = " ".join(step["commands"])
+    assert step["agent_pool"] == "mi300_1" and step["grade"] == "NonBlocking"
+    assert "1 1 75m rocm-perf-lingbot-dense" in command and "--assert-baseline" in command
+    config = json.loads(Path("tests/dfx/perf/tests/test_lingbot_video_vllm_omni.json").read_text())
+    assert config[0]["mark"][0]["hardware_marks"]["res"]["rocm"] == "MI325"
+    metrics = dict.fromkeys(config[0]["benchmark_params"][0]["baseline"]["H100"], 1)
+    if missing:
+        metrics.pop(missing)
+    result = {"Hardware": "MI300", "completed": 3, "baseline": {}, **metrics}
+    (tmp_path / "result_test_lingbot_video_single_device_sample.json").write_text(json.dumps(result))
+    monkeypatch.setenv("BENCHMARK_DIR", str(tmp_path))
+    guard = step["commands"][-1].split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    checked = subprocess.run([sys.executable, "-c", guard], capture_output=True, text=True)
+    assert (checked.returncode == 0) == (missing is None), checked.stderr
 
 
 def test_chatterbox_perf_nightly_job_collects_until_mi300_baselines() -> None:
@@ -5078,8 +5115,39 @@ def test_promoted_nightly_accuracy_doc_execution_guard(
     )
 
 
+@pytest.mark.parametrize(
+    "label,gpus,nodes",
+    [
+        (
+            "HunyuanVideo-1.5 T2V Default and CacheDiT Layerwise Offload",
+            1,
+            [
+                "test_hunyuan_video_15_t2v_default[default]",
+                "test_hunyuan_video_15_t2v_features[single_card_cachedit_layerwise]",
+            ],
+        ),
+        (
+            "HunyuanVideo-1.5 T2V CacheDiT TP2 VAE2",
+            2,
+            ["test_hunyuan_video_15_t2v_features[parallel_cachedit_tp2_vae2]"],
+        ),
+    ],
+)
+def test_hunyuanvideo15_nightly_feature_allocation(label: str, gpus: int, nodes: list[str]) -> None:
+    step = _find_step(label, AMD_NIGHTLY_PIPELINE)
+    assert step["grade"] == "Blocking"
+    assert step["agent_pool"] == f"mi300_{gpus}"
+    (command,) = step["commands"]
+    program, runner, cards, count, timeout, artifact, *args = split(command)
+    assert (program, runner) == ("bash", ".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh")
+    assert (cards, count) == (str(gpus), str(len(nodes)))
+    assert int(timeout.removesuffix("m")) < step["timeout_in_minutes"]
+    assert step["artifact_paths"] == [f"artifacts/{artifact}/**/*"]
+    assert args[:-2] == [f"tests/e2e/online_serving/test_hunyuan_video_15_expansion.py::{node}" for node in nodes]
+    assert args[-2:] == ["-m", f"full_model and diffusion and rocm and MI325 and cards_{gpus}"]
+
+
 _NIGHTLY_SMOKES_PROMOTIONS = (
-    ("HunyuanVideo-1.5 Default T2V Smoke", 1, "HunyuanVideo-1.5 T2V smoke", "UNUSED_ARTIFACT_DIR", "pytest -s -v"),
     ("LingBot-Video Dense CFG-off Smoke", 1, "LingBot CFG-off smoke", "UNUSED_ARTIFACT_DIR", "pytest -s -v"),
     (
         "Qwen-Image Official-Weight Smoke",
@@ -5100,7 +5168,6 @@ def test_nightly_smokes_promotion_execution_guard(
     tmp_path: Path, label: str, count: int, name: str, artifact_env: str, command_fragment: str, scenario: str
 ) -> None:
     assert _find_step(label, AMD_NIGHTLY_PIPELINE)["grade"] == "Blocking"
-    # LingBot and HunyuanVideo have a step timeout, not an inner timeout command.
     pytest_status = 1 if scenario == "pytest-failure" else 124 if scenario == "timeout" else 0
     timeout_status = 124 if scenario == "timeout" else None
     tests = 0 if scenario == "zero-tests" else count + int(scenario == "wrong-count")
