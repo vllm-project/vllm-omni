@@ -31,7 +31,8 @@ them take turns. For my slot j, written by pred and read by me:
 At the same time I am the writer of succ's slots, and run steps 2 and 3 against succ.
 
 Slots. Each rank owns one symmetric buffer of shape ``[2 slots][K, V][B, S_local, H, D]``, which is
-4 x B*S*H*D elements: 387 MB per GPU at Wan2.2 720p in bf16. It stays allocated across calls
+4 x B*S*H*D elements: 387 MB per GPU at Wan2.2 720p in bf16 with ring degree 8 (S_local = 9450),
+about 1.55 GB with ring degree 2. It stays allocated across calls
 (the workspace only grows). Attention alternates between the two slots, and each block is
 forwarded out of the slot it arrived in, so nothing is staged:
 
