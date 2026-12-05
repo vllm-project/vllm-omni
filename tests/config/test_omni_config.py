@@ -2106,6 +2106,13 @@ def test_diffusion_parallel_config_rejects_hsdp_with_tp_or_dp():
         OmniStageDiffusionParallelConfig(data_parallel_size=2, use_hsdp=True, hsdp_shard_size=2)
 
 
+@pytest.mark.parametrize("bad", [-2, 0])
+def test_diffusion_parallel_config_rejects_invalid_shard_layer_counts(bad):
+    """The stage config must not take a value DiffusionParallelConfig later rejects."""
+    with pytest.raises(ValueError, match="hsdp_shard_layers"):
+        OmniStageDiffusionParallelConfig(hsdp_shard_layers=bad)
+
+
 def test_from_pipeline_config_preserves_legacy_pp_dp_for_world_size():
     cfg = _from_pipeline_key("hunyuan_image3_dit").stage_by_id(0).parallel_config
 

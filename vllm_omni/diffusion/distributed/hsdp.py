@@ -41,6 +41,9 @@ class HSDPInferenceConfig:
     enabled: bool = False
     hsdp_replicate_size: int = 1
     hsdp_shard_size: int = -1  # -1 = auto (shard across entire world)
+    # -1 shards every block; N > 0 leaves blocks N and above resident. Only models
+    # that define _is_sharded_block implement the partial layout.
+    hsdp_shard_layers: int = -1
     param_dtype: torch.dtype = torch.bfloat16
     reduce_dtype: torch.dtype = torch.float32
     output_dtype: torch.dtype | None = None
@@ -120,6 +123,13 @@ def apply_hsdp_to_model(
     Returns:
         HSDP-wrapped model ready for inference
     """
+    if hsdp_config.hsdp_shard_layers > 0 and not hasattr(model, "_is_sharded_block"):
+        raise ValueError(
+            f"hsdp_shard_layers={hsdp_config.hsdp_shard_layers} is implemented only by models that define "
+            f"_is_sharded_block; {type(model).__name__} does not, so the blocks meant to stay resident "
+            "would be sharded anyway"
+        )
+
     context = prepare_hsdp_shard_context(
         model,
         hsdp_config,

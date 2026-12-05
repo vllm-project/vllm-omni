@@ -323,6 +323,7 @@ class _ParallelConfigEngineOverrides(TypedDict, total=False):
     mask_sp_padding: bool
     hsdp_shard_size: int
     hsdp_replicate_size: int
+    hsdp_shard_layers: int
     enable_expert_parallel: bool
 
 
@@ -928,6 +929,7 @@ class OmniStageDiffusionParallelConfig(OmniStageParallelConfig):
     mask_sp_padding: bool = False
     hsdp_shard_size: int = -1
     hsdp_replicate_size: int = Field(default=1, ge=1)
+    hsdp_shard_layers: int = Field(default=-1, ge=-1)
 
     def __post_init__(self) -> None:
         self.data_parallel_index = self.data_parallel_rank
@@ -948,6 +950,11 @@ class OmniStageDiffusionParallelConfig(OmniStageParallelConfig):
             raise ValueError(
                 "vae_parallel_mode must be one of {'tile', 'batch', 'spatial_shard_height', 'spatial_shard_width'}, "
                 f"but got {self.vae_parallel_mode!r}."
+            )
+        if self.hsdp_shard_layers == 0 or self.hsdp_shard_layers < -1:
+            raise ValueError(
+                "hsdp_shard_layers must be -1 (shard every block) or a positive layer count, "
+                f"got {self.hsdp_shard_layers}"
             )
         world_size_dp_factor = 1 if self.use_hsdp and self.hsdp_data_parallel else self.data_parallel_size
         other_parallel_world_size = (
