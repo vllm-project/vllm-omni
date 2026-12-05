@@ -33,6 +33,7 @@ from vllm_omni.diffusion.models.minimax_h3.quality_policy import MINIMAX_H3_HIGH
 from vllm_omni.diffusion.models.minimax_h3.time_request import minimax_h3_time_shift_sigmas
 from vllm_omni.diffusion.sampler import SamplingState
 from vllm_omni.diffusion.worker.utils import StepRequestState
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -2852,7 +2853,17 @@ def test_video_vae_can_load_on_cpu_for_staged_gpu_residency(monkeypatch):
     assert video_vae._device_target.type == "meta"
 
 
-def test_video_vae_uses_snapshot_stager_for_accelerator_target(monkeypatch):
+@pytest.mark.parametrize(
+    "device_type",
+    [
+        "cuda",
+        pytest.param(
+            "npu",
+            marks=pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires Ascend NPU"),
+        ),
+    ],
+)
+def test_video_vae_uses_snapshot_stager_for_accelerator_target(monkeypatch, device_type):
     from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
 
     class FakeRemote(torch.nn.Module):
@@ -2880,7 +2891,7 @@ def test_video_vae_uses_snapshot_stager_for_accelerator_target(monkeypatch):
 
     video_vae = vae_module.MiniMaxH3VideoVAE(
         "unused",
-        device=torch.device("cuda"),
+        device=torch.device(device_type),
         load_device=torch.device("cpu"),
     )
     video_vae.load_to_device()
@@ -2888,11 +2899,183 @@ def test_video_vae_uses_snapshot_stager_for_accelerator_target(monkeypatch):
 
     stager_cls.assert_called_once_with(
         video_vae.remote,
-        torch.device("cuda"),
+        torch.device(device_type),
         pin_memory=True,
     )
     stager.load.assert_called_once_with()
     stager.offload.assert_called_once_with()
+
+
+def test_video_vae_stager_falls_back_to_pageable_on_pinned_host_oom(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
+
+    class FakeRemote(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Linear(1, 1)
+
+    fallback_stager = Mock()
+    calls: list[bool] = []
+
+    def fake_stager(_module, _device, *, pin_memory):
+        calls.append(pin_memory)
+        if pin_memory:
+            raise RuntimeError("aclrtMallocHostWithCfg, error code is 207001, driver error:out of memory")
+        return fallback_stager
+
+    monkeypatch.setattr(
+        vae_module,
+        "_load_component_config",
+        lambda _path: {
+            "latent_channels": 1,
+            "latents_mean": [0.0],
+            "latents_std": [1.0],
+        },
+    )
+    monkeypatch.setattr(
+        vae_module,
+        "_load_remote_component",
+        lambda _path, _config, *, trust_remote_code: FakeRemote(),
+    )
+    monkeypatch.setattr(vae_module, "PinnedModuleStager", fake_stager)
+
+    video_vae = vae_module.MiniMaxH3VideoVAE(
+        "unused",
+        device=torch.device("cuda"),
+        load_device=torch.device("cpu"),
+    )
+
+    assert calls == [True, False]
+    assert video_vae._stager is fallback_stager
+
+
+def test_video_vae_split_stager_keeps_encoder_pinned_when_decoder_ooms(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
+
+    class FakeSplitRemote(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.encoder = torch.nn.Linear(1, 1)
+            self.model.quant_conv = torch.nn.Linear(1, 1)
+            self.model.post_quant_conv = torch.nn.Linear(1, 1)
+            self.model.decoder = torch.nn.Linear(1, 1)
+
+    pinned_stager = Mock()
+    fallback_stager = Mock()
+    calls: list[bool] = []
+
+    def fake_stager(_module, _device, *, pin_memory):
+        calls.append(pin_memory)
+        if len(calls) == 1:
+            return pinned_stager
+        if pin_memory:
+            raise RuntimeError("aclrtMallocHostWithCfg, error code is 207001, driver error:out of memory")
+        return fallback_stager
+
+    monkeypatch.setattr(
+        vae_module,
+        "_load_component_config",
+        lambda _path: {
+            "latent_channels": 1,
+            "latents_mean": [0.0],
+            "latents_std": [1.0],
+        },
+    )
+    monkeypatch.setattr(
+        vae_module,
+        "_load_remote_component",
+        lambda _path, _config, *, trust_remote_code: FakeSplitRemote(),
+    )
+    monkeypatch.setattr(vae_module, "PinnedModuleStager", fake_stager)
+
+    video_vae = vae_module.MiniMaxH3VideoVAE(
+        "unused",
+        device=torch.device("cuda"),
+        load_device=torch.device("cpu"),
+    )
+
+    assert calls == [True, True, False]
+    assert video_vae._encoder_stager is pinned_stager
+    assert video_vae._decoder_stager is fallback_stager
+
+
+def test_audio_vae_stager_preserves_pin_memory_and_falls_back_on_oom(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
+
+    class FakeRemote(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Linear(1, 1)
+
+    stager = Mock()
+    calls: list[bool] = []
+
+    def fake_stager(_module, _device, *, pin_memory):
+        calls.append(pin_memory)
+        if len(calls) > 1 and pin_memory:
+            raise RuntimeError("aclrtMallocHostWithCfg, error code is 207001, driver error:out of memory")
+        return stager
+
+    monkeypatch.setattr(
+        vae_module,
+        "_load_component_config",
+        lambda _path: {"sample_rate": 32000},
+    )
+    monkeypatch.setattr(
+        vae_module,
+        "_load_remote_component",
+        lambda _path, _config, *, trust_remote_code: FakeRemote(),
+    )
+    monkeypatch.setattr(vae_module, "PinnedModuleStager", fake_stager)
+
+    audio_ok = vae_module.MiniMaxH3AudioVAE(
+        "unused",
+        device=torch.device("cuda"),
+        load_device=torch.device("cpu"),
+    )
+    assert calls == [True]
+    assert audio_ok._stager is stager
+
+    audio_oom = vae_module.MiniMaxH3AudioVAE(
+        "unused",
+        device=torch.device("cuda"),
+        load_device=torch.device("cpu"),
+    )
+    assert calls == [True, True, False]
+    assert audio_oom._stager is stager
+
+
+def test_vae_stager_propagates_non_oom_runtime_error(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
+
+    class FakeRemote(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Linear(1, 1)
+
+    monkeypatch.setattr(
+        vae_module,
+        "_load_component_config",
+        lambda _path: {"sample_rate": 32000},
+    )
+    monkeypatch.setattr(
+        vae_module,
+        "_load_remote_component",
+        lambda _path, _config, *, trust_remote_code: FakeRemote(),
+    )
+
+    def raise_backend_error(_module, _device, *, pin_memory):
+        raise RuntimeError("unexpected backend error")
+
+    monkeypatch.setattr(vae_module, "PinnedModuleStager", raise_backend_error)
+
+    with pytest.raises(RuntimeError, match="unexpected backend error"):
+        vae_module.MiniMaxH3AudioVAE(
+            "unused",
+            device=torch.device("cuda"),
+            load_device=torch.device("cpu"),
+        )
 
 
 def test_remote_component_refuses_untrusted_checkpoint_code(monkeypatch):
