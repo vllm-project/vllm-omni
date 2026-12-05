@@ -1,0 +1,120 @@
+[
+  {
+    "test_name": "test_wan22_ti2v_single_device",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "cuda": "H100"
+          },
+          "num_cards": 1
+        }
+      },
+      "full_model",
+      "diffusion"
+    ],
+    "description": "GPU workload using the existing native pipeline: single H100, combined text-plus-image-to-video pipeline, concurrency 1, BF16 for DiT/text encoder/VAE, eager mode, no VAE tiling or CPU offload. Collect client latency and throughput without server profiling. Calibrate an H100 baseline from actual runs. The 24-frame request is rounded by the native pipeline to 25 encoded frames at 24 FPS in local validation.",
+    "server_params": {
+      "model": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+      "serve_args": {
+        "deploy-config": "vllm_omni/deploy/wan2_2.yaml",
+        "dtype": "bfloat16",
+        "max-num-seqs": 1,
+        "flow-shift": 5.0
+      }
+    },
+    "benchmark_params": [
+      {
+        "name": "1280x704_frames24_fps24_steps50_c1",
+        "dataset_name": "random-mm",
+        "tokenizer": "gpt2",
+        "endpoint": "/v1/videos",
+        "num_prompts": 20,
+        "num_warmups": 2,
+        "max_concurrency": 1,
+        "random_input_len": 8,
+        "random_output_len": 1,
+        "random_range_ratio": 0.0,
+        "percentile_metrics": "e2el",
+        "random_mm_base_items_per_request": 1,
+        "random_mm_num_mm_items_range_ratio": 0,
+        "random_mm_limit_mm_per_prompt": {
+          "image": 1
+        },
+        "random_mm_bucket_config": {
+          "(704, 1280, 1)": 1.0
+        },
+        "extra_body": {
+          "width": 1280,
+          "height": 704,
+          "num_frames": 24,
+          "fps": 24,
+          "num_inference_steps": 50,
+          "guidance_scale": 5.0,
+          "seed": 42,
+          "negative_prompt": "Negative prompt for benchmarking diffusion models"
+        }
+      }
+    ]
+  },
+  {
+    "test_name": "test_wan22_ti2v_single_device_a3",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "npu": "A3"
+          },
+          "num_cards": 1
+        }
+      },
+      "full_model",
+      "diffusion"
+    ],
+    "description": "NPU workload using the existing native pipeline: single A3 device, combined text-plus-image-to-video pipeline, concurrency 1, BF16 for DiT/text encoder/VAE, eager mode, no VAE tiling or CPU offload. Collect client latency and throughput without server profiling. Collect an A3 baseline from repeated target-hardware runs; no calibrated baseline is configured. The 24-frame request is rounded by the native pipeline to 25 encoded frames at 24 FPS in local validation.",
+    "server_params": {
+      "model": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+      "serve_args": {
+        "deploy-config": "vllm_omni/deploy/wan2_2.yaml",
+        "dtype": "bfloat16",
+        "max-num-seqs": 1,
+        "flow-shift": 5.0,
+        "stage-init-timeout": 1800,
+        "init-timeout": 2100
+      }
+    },
+    "benchmark_params": [
+      {
+        "name": "1280x704_frames24_fps24_steps50_c1",
+        "dataset_name": "random-mm",
+        "tokenizer": "gpt2",
+        "endpoint": "/v1/videos",
+        "num_prompts": 20,
+        "num_warmups": 2,
+        "max_concurrency": 1,
+        "random_input_len": 8,
+        "random_output_len": 1,
+        "random_range_ratio": 0.0,
+        "percentile_metrics": "e2el",
+        "random_mm_base_items_per_request": 1,
+        "random_mm_num_mm_items_range_ratio": 0,
+        "random_mm_limit_mm_per_prompt": {
+          "image": 1
+        },
+        "random_mm_bucket_config": {
+          "(704, 1280, 1)": 1.0
+        },
+        "extra_body": {
+          "width": 1280,
+          "height": 704,
+          "num_frames": 24,
+          "fps": 24,
+          "num_inference_steps": 50,
+          "guidance_scale": 5.0,
+          "seed": 42,
+          "negative_prompt": "Negative prompt for benchmarking diffusion models"
+        }
+      }
+    ]
+  }
+]
