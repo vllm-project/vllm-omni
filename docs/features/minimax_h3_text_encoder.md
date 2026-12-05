@@ -99,7 +99,6 @@ conditioning canvas, even though no video is generated.
 ```python
 import httpx
 
-from vllm_omni.data_entry_keys import unflatten_payload
 from vllm_omni.entrypoints.openai.serving_run import decode_output
 from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderConditioning
 
@@ -126,9 +125,9 @@ assert "output" in body and "stage_input" not in body
 result = decode_output(body["output"])
 payload = result.outputs[0].multimodal_output
 assert "hidden" not in payload
-features = payload["hidden_states.output"]
+features = payload["hidden_states"]["output"]
 assert features.ndim == 2 and features.shape[1] == 5120
-conditioning = MiniMaxH3EncoderConditioning.from_omni_payload(unflatten_payload(payload))
+conditioning = MiniMaxH3EncoderConditioning.from_omni_payload(payload)
 assert conditioning.token_tags.shape[0] == features.shape[0]
 print(features.shape, features.dtype)
 print(conditioning.task, conditioning.height, conditioning.width, conditioning.num_frames)
@@ -141,13 +140,17 @@ the appropriate task (`fl2va` or `ref2va`) and checkpoint partition.
 
 ## Output contract
 
-| Flat client key | Meaning |
+The decoded `multimodal_output` is a nested mapping. The output processor
+unflattens the runner's dotted keys before the payload reaches the client, and
+the `/v1/run` codec preserves that nesting.
+
+| Client access | Meaning |
 | --- | --- |
-| `hidden_states.output` | `[N, 5120]` Qwen3-VL residual stream, equivalent to `hidden_states[50]` before final RMSNorm |
-| `meta.token_role_ids` | `[N, 1]` token roles; the conditioning decoder restores `[N]` |
-| `embed.embedding` | Packed visual conditioning, or an empty FP32 tensor |
-| `embed.speech_feat` | Packed audio conditioning, or an empty FP32 tensor |
-| `kv_metadata.minimax_h3_encoder_layout` | Integer layout/schema and conditioning metadata |
+| `payload["hidden_states"]["output"]` | `[N, 5120]` Qwen3-VL residual stream, equivalent to `hidden_states[50]` before final RMSNorm |
+| `payload["meta"]["token_role_ids"]` | `[N, 1]` token roles; the conditioning decoder restores `[N]` |
+| `payload["embed"]["embedding"]` | Packed visual conditioning, or an empty FP32 tensor |
+| `payload["embed"]["speech_feat"]` | Packed audio conditioning, or an empty FP32 tensor |
+| `payload["kv_metadata"]["minimax_h3_encoder_layout"]` | Integer layout/schema and conditioning metadata |
 
 `N` covers the complete H3 presentation, including visual tokens, excluding
 graph padding. The backbone executes decoder blocks 0 through 49 and merges
@@ -160,7 +163,9 @@ behavior. The shared backbone already sets `omni_pooler_payload_include_hidden`
 to false, so the same feature matrix is not emitted under a second `hidden` key.
 
 For this non-async-chunk encoder, `omni_client_multimodal_output_keys`
-declares a tuple of unique, non-empty flattened client keys. The shared GPU/NPU
+declares a tuple of unique, non-empty flattened keys such as
+`hidden_states.output`. The runner filters on these dotted names before the
+payload is unflattened for the client. The shared GPU/NPU
 MRv2 runner reads it through `get_model()` and filters the client payload,
 preserving the full inter-stage/pooling payload and their shared list identity.
 An absent or empty declaration keeps the existing behavior. This whitelist
@@ -168,10 +173,12 @@ does not change async-chunk or model-owned output materialization.
 
 ## Migration notes
 
-The 0.34.0 native flattened feature key is `hidden_states.output`, replacing
-the extension's old `hidden_states_output` spelling. Update client indexing
-accordingly. There is only one feature key in the response, with no duplicate
-compatibility alias.
+The 0.34.0 native feature key is `hidden_states.output`, replacing the
+extension's old `hidden_states_output` spelling. Clients receive it nested, so
+replace `payload["hidden_states_output"]` with
+`payload["hidden_states"]["output"]`, and pass the decoded payload directly to
+`MiniMaxH3EncoderConditioning.from_omni_payload`. There is only one feature
+key in the response, with no duplicate compatibility alias.
 
 The old `platforms/npu/worker/npu_ar_model_runner.py` was removed with Model
 Runner V1. Its replacement `NPUOmniARModelRunner` inherits the shared
