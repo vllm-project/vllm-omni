@@ -41,6 +41,10 @@ _METADATA_TENSOR_KEYS: frozenset[str] = frozenset(
         "meta.decode_span",
         "meta.consumed_input_span",
         "meta.committed_token_count",
+        # IndexTTS-2 S2Mel ships its bool flag as a MetaStruct-adjacent
+        # scalar; as a 0-d tensor it cannot be concatenated under any
+        # strategy, so keep the latest value instead.
+        "meta.use_gpt_latent",
     }
 )
 
