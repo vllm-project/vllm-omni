@@ -67,9 +67,9 @@ def test_single_card_npu_native_duplex_optimization_defaults(monkeypatch, deploy
         talker.get("additional_config", {}).get("minicpmo_talker_native_fused_commit") is True,
     )
     assert all(flag == enabled for flag in flags)
+    assert config.duplex_session.max_sessions == (8 if enabled else 16)
     if enabled:
         assert config.session_mode == "duplex"
-        assert config.duplex_session.max_sessions == 8
         assert [stage.devices for stage in config.stages] == ["0", "0", "0"]
         assert thinker.get("speculative_config") is None
         assert thinker["hf_overrides"]["duplex_whisper_npu_paged_slots"] == 9

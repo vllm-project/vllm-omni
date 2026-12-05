@@ -24,6 +24,7 @@ import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
+from time import perf_counter
 from typing import Annotated, Any, Literal, TypeAlias
 
 import numpy as np
@@ -4009,6 +4010,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
                 slots = int(getattr(config, "duplex_whisper_npu_paged_slots", 0))
                 if slots <= 0:
                     raise ValueError("Paged Whisper graph capture requires a positive pool size")
+                started = perf_counter()
                 pool = PagedWhisperHistory(self.apm, slots)
                 self._duplex_whisper_paged_history = pool
                 paged_graph = WhisperPagedTransformerGraph(self.apm, pool)
@@ -4016,8 +4018,9 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
                     return False
                 self._duplex_whisper_paged_graph = paged_graph
                 logger.info(
-                    "[duplex-whisper-paged] pre-captured %d transformer graphs before KV memory sizing",
+                    "[duplex-whisper-paged] pre-captured %d transformer graphs in %.3fs before KV memory sizing",
                     paged_graph.runner.stats["captures"],
+                    perf_counter() - started,
                 )
                 return True
             if getattr(config, "duplex_audio_encoder_npu_graph", False) is not True:
@@ -4268,6 +4271,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             if self.vpm._grouped_vision_enabled and not missing:
                 from .vision_grouped_singleton import prepare
 
+                started = perf_counter()
                 self.vpm._grouped_vision_weights = prepare(self.vpm)
                 if self.vpm._grouped_vision_weights is None:
                     logger.warning("[duplex-vision-grouped] checkpoint or device did not qualify")
@@ -4278,7 +4282,12 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
                         for layer in packed
                         for tensor in (*layer.qkv_bias, layer.fc1_weight, layer.fc2_weight)
                     )
-                    logger.info("[duplex-vision-grouped] prepared %d layers, %d extra weight bytes", len(packed), extra)
+                    logger.info(
+                        "[duplex-vision-grouped] prepared %d layers, %d extra weight bytes in %.3fs",
+                        len(packed),
+                        extra,
+                        perf_counter() - started,
+                    )
 
         # --- Resampler ---
         if self.resampler is not None and resampler_weights:
@@ -4292,11 +4301,14 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             if getattr(self, "_duplex_fixed_grid_enabled", False) and not missing:
                 from .vision_fixed_singleton_grid import prepare_fixed_grid
 
+                started = perf_counter()
                 self._duplex_fixed_grid_encoder = prepare_fixed_grid(self.vpm, self.resampler)
                 if self._duplex_fixed_grid_encoder is None:
                     logger.warning("[duplex-vision-fixed-grid] checkpoint or device did not qualify")
                 else:
-                    logger.info("[duplex-vision-fixed-grid] cached fixed singleton inputs")
+                    logger.info(
+                        "[duplex-vision-fixed-grid] cached fixed singleton inputs in %.3fs", perf_counter() - started
+                    )
 
         # --- 语言模型 (strip "llm." → "model.*" / "lm_head.*") ---
         if language_model_weights:

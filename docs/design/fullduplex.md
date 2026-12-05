@@ -100,8 +100,9 @@ conversation-item text-turn capability or replace assistant playback controls.
 
 The standard `minicpmo_4_5.yaml` applies this profile to native duplex on one
 Ascend card. It places all three stages on the device and admits eight
-sessions. Turn, multi-card, and other model profiles inherit
-`minicpmo_4_5_base.yaml`. A custom overlay inherits its selected base profile.
+sessions. The `standalone_platforms` block applies to the directly selected
+file. Turn, multi-card and other profiles inherit the shared settings from
+`minicpmo_4_5.yaml`.
 
 | Stage | Enabled paths |
 | --- | --- |

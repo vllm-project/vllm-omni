@@ -3,6 +3,8 @@
 
 """Pre-capture configured unmasked signatures on the vision stream."""
 
+from time import perf_counter
+
 import torch
 from vllm.logger import init_logger
 
@@ -25,12 +27,14 @@ def warm_vision_graph(vision, shapes):
             break
         hidden = torch.zeros((batch, tokens, vision.config.hidden_size), dtype=weight.dtype, device=weight.device)
         before = runners.captures
+        started = perf_counter()
         encoder(hidden, None)
         logger.info(
-            "[duplex-vision-graph-warmup] batch=%d tokens=%d captured=%s slots=%d/%d",
+            "[duplex-vision-graph-warmup] batch=%d tokens=%d captured=%s slots=%d/%d elapsed=%.3fs",
             batch,
             tokens,
             runners.captures > before,
             runners.captures,
             runners.max_graphs,
+            perf_counter() - started,
         )

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
+from time import perf_counter
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -746,14 +747,16 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
                 enable_thinker_prefill_w8a8,
             )
 
+            started = perf_counter()
             with DeviceMemoryProfiler() as packed_weights:
                 layers = enable_thinker_prefill_w8a8(self.model, self.vllm_config.parallel_config)
             self.model_memory_usage += packed_weights.consumed_memory
             if layers:
                 logger.info(
-                    "Enabled MiniCPM-o W8A8 prefill gate/up in %d decoder layers, packed bytes=%d",
+                    "Enabled MiniCPM-o W8A8 prefill gate/up in %d decoder layers, packed bytes=%d, elapsed=%.3fs",
                     layers,
                     packed_weights.consumed_memory,
+                    perf_counter() - started,
                 )
         if not getattr(self.model_state, "uses_ascend_attn_metadata", False):
             raise NotImplementedError(

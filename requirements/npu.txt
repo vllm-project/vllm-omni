@@ -1,4 +1,5 @@
 -r common.txt
 onnxruntime>=1.23.2
+hyperpyyaml>=1.2.0
 torchaudio==2.10.0
 cann-shmem>=1.8.0

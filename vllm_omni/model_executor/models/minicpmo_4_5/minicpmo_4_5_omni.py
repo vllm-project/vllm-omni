@@ -23,6 +23,7 @@ import os
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
+from time import perf_counter
 from types import SimpleNamespace
 from typing import Any
 
@@ -2173,11 +2174,18 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         vocab = int(self.thinker.llm.logits_processor.org_vocab_size)
         if vocab <= DuplexSamplingGraph.TOP_K:
             return
-        self._duplex_thinker_sampling_graph = DuplexSamplingGraph(
+        started = perf_counter()
+        graph = DuplexSamplingGraph(
             self._duplex_top_k_top_p_candidates,
             self._duplex_draw_candidates,
             device,
             vocab,
+        )
+        self._duplex_thinker_sampling_graph = graph
+        logger.info(
+            "[duplex-thinker-sampling] captured %d graphs in %.3fs",
+            graph.runner.stats["captures"],
+            perf_counter() - started,
         )
 
     def _capture_duplex_audio_graphs(self) -> None:
