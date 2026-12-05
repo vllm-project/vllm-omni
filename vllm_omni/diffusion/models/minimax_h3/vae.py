@@ -377,6 +377,8 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         quantization_config: QuantizationConfig | None = None,
         allow_decoder_compile: bool = False,
         stack_decode_tiles: bool = True,
+        use_fused_infer_attention: bool = False,
+        use_qkv_fusion: bool = False,
     ) -> None:
         super().__init__()
         self._device_target = device
@@ -386,6 +388,8 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         self.decode_only = bool(decode_only)
         if self.encode_only and self.decode_only:
             raise ValueError("MiniMax H3 video VAE cannot be both encode-only and decode-only")
+        if use_qkv_fusion and not use_fused_infer_attention:
+            raise ValueError("Video VAE QKV fusion requires fused-infer attention")
         if lightvae_decoder_path is not None and decoder_source is not None:
             raise ValueError("lightvae_decoder_path cannot be combined with video_vae_decoder")
         from .vae_nvfp4 import (
@@ -399,6 +403,8 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if self.encode_only and decoder_path is not None:
             raise ValueError("An encode-only VAE cannot load a replacement video decoder")
         decoder_quant = resolve_h3_vae_mxfp8(quantization_config, device)
+        if decoder_quant is not None and use_fused_infer_attention:
+            raise ValueError("Video VAE FIA and MXFP8 attention cannot be enabled together")
         if decoder_quant is not None and (self.encode_only or decoder_path is not None or lightvae_decoder_path):
             raise ValueError("video_vae MXFP8 requires the native MiniMax H3 video decoder")
         self.config_dict = _load_component_config(component_path)
@@ -433,6 +439,21 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             self.decode_dtype = torch.bfloat16
             self.remote.to(device=initial_device)
         decoder = getattr(self.remote.model, "decoder", None)
+        if decoder is not None and decoder_path is None:
+            from .vae_npu_fia import install_vae_npu_fia
+            from .vae_npu_qkv import install_vae_npu_qkv
+
+            install_vae_npu_fia(decoder, device, logger, enabled=use_fused_infer_attention)
+            install_vae_npu_qkv(
+                decoder,
+                device,
+                logger,
+                enabled=use_qkv_fusion and lightvae_decoder_path is None,
+            )
+            if use_qkv_fusion and lightvae_decoder_path is not None:
+                logger.info("[H3_VAE_NPU_QKV] leaving attention unchanged: LiteVAE decoder")
+        elif use_qkv_fusion:
+            logger.info("[H3_VAE_NPU_QKV] leaving attention unchanged: no native video decoder")
         # LiteVAE retains native transformer blocks and has a separate validation scope.
         if decoder is not None and decoder_path is None and (device.type != "npu" or lightvae_decoder_path is None):
             install_h3_vae_optimizations(
