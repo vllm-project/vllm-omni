@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
     from .npu.sp_input_exchange import InputExchange
+    from .npu.row_parallel import RowParallelResidual
     from .reference_isolation import MiniMaxH3ReferenceIsolation
     from .reference_kv_cache import MiniMaxH3ReferenceKVTier2State
 
@@ -561,10 +562,15 @@ class MiniMaxH3Attention(nn.Module):
         return isinstance(impl, MiniMaxH3VSAImpl) and impl.ascend_mode() == "vsa"
 
     def _project_qkv(
-        self, x: torch.Tensor, rope_table: torch.Tensor | None, vdn_window: VDNLayout | None = None
+        self,
+        x: torch.Tensor,
+        rope_table: torch.Tensor | None,
+        vdn_window: VDNLayout | None = None,
+        *,
+        projected: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Project/normalize/rotate QKV, retaining raw Q/K for the VDN branch."""
-        qkv, _ = self.qkv_proj(x)
+        qkv = self.qkv_proj(x)[0] if projected is None else projected
         if self.vdn is not None and vdn_window is None:
             raise ValueError(f"{self._prefix} is VDN-H3 hybrid attention but received no VDN window")
         head_counts = [self.num_heads, self.num_kv_heads, self.num_kv_heads]
@@ -610,6 +616,7 @@ class MiniMaxH3Attention(nn.Module):
         vdn_window: VDNLayout | None = None,
         attention_layout: int | None = None,
         input_exchange: InputExchange | None = None,
+        native_rows: RowParallelResidual | None = None,
     ) -> torch.Tensor:
         """x: [T, hidden] packed thd rows -> [T, hidden].
 
@@ -632,7 +639,11 @@ class MiniMaxH3Attention(nn.Module):
                 projected_rows=total,
             )
         projected = input_exchange.project(self, x) if input_exchange is not None else None
-        if projected is None:
+        if native_rows is not None:
+            projected = native_rows.column(self.qkv_proj, x)
+            q, k, v, q_raw, k_raw = self._project_qkv(x, rope_table, vdn_window, projected=projected)
+            total = q.shape[0]
+        elif projected is None:
             q, k, v, q_raw, k_raw = self._project_qkv(x, rope_table, vdn_window)
         else:
             q, k, v, group = projected
@@ -682,6 +693,8 @@ class MiniMaxH3Attention(nn.Module):
         if self.vdn is not None:
             out = self.vdn.gate_softmax(out, x)
         out = out.reshape(total, self.num_heads * self.head_dim)
+        if native_rows is not None:
+            return native_rows.row(self.out_proj, out)
         out, _ = self.out_proj(out)
         if self.vdn is not None:
             out = self.vdn.add_linear(out, x, q_raw, k_raw, v, vdn_window)
@@ -719,7 +732,9 @@ class MiniMaxH3MLP(nn.Module):
             prefix=f"{prefix}.fc2",
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, native_rows: RowParallelResidual | None = None) -> torch.Tensor:
+        if native_rows is not None:
+            return native_rows.row(self.fc2, self.act_fn(native_rows.column(self.fc1, x)))
         if self._fuse_fc1_swiglu(x):
             hidden = fc1_swiglu(x, self.fc1.weight)
         else:
@@ -962,6 +977,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         pending_gate: tuple[torch.Tensor, torch.Tensor] | None = None,
         defer_gate: bool = False,
         input_exchange: InputExchange | None = None,
+        native_rows: RowParallelResidual | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """x: [T, H]; t_emb: [M, t_dim]; combined_indices: [T]
         (= inverse_indices * modality_num + token_tags.clamp(min=0)).
@@ -1017,6 +1033,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             vdn_window=vdn_window,
             **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             **({"input_exchange": input_exchange} if input_exchange is not None else {}),
+            **({"native_rows": native_rows} if native_rows is not None else {}),
         )
         x, h = indexed_gate_rms_norm_scale_shift(
             residual,
@@ -1029,7 +1046,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             self.norm2.variance_epsilon,
         )
         residual = x
-        h = self.mlp(h)
+        h = self.mlp(h) if native_rows is None else self.mlp(h, native_rows=native_rows)
         if defer_gate:
             return residual, (gate_mlp, h)
         return indexed_gate(residual, gate_mlp, h, combined_indices)

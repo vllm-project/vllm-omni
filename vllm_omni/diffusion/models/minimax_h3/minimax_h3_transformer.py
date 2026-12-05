@@ -2123,6 +2123,25 @@ class MiniMaxH3DiTModel(nn.Module):
             key = adaln_step.digest if adaln_step is not None else self._adaln_cache_key(unique_timesteps, t_emb)
             self.adaln_cache.prepare(t_emb, key=key)
 
+        native_rows = None
+        if (
+            hidden.device.type == "npu"
+            and not self.training
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not hints
+            and local_len == seq_len
+            and reference_kv_state is None
+            and reference_isolation is None
+            and vdn_window is None
+        ):
+            from .npu.row_parallel import native_residual
+
+            native_rows = native_residual(self, hidden)
+            if native_rows is not None:
+                hidden = native_rows.shard(hidden)
+                block_combined = native_rows.shard(block_combined)
+
         last_block = len(self.blocks) - 1
         exchange = None
         if getattr(self, "_use_input_exchange", False):
@@ -2163,6 +2182,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 vdn_window=vdn_window,
                 **handover,
                 **({"input_exchange": exchange} if exchange is not None else {}),
+                **({"native_rows": native_rows} if native_rows is not None else {}),
                 **({"defer_gate": True} if defer_gate else {}),
                 **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             )
@@ -2172,6 +2192,8 @@ class MiniMaxH3DiTModel(nn.Module):
                 handover = {"pending_gate": pending_gate}
             if block_index in hints:
                 hidden = hidden + hints.pop(block_index) * control_scale
+        if native_rows is not None:
+            hidden = native_rows.gather(hidden)
         if local_len == seq_len:
             if not single_device_strategy:
                 hidden = self.sp_gather(hidden)
