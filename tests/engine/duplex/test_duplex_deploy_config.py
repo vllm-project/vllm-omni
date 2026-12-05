@@ -212,18 +212,21 @@ def test_duplex_session_runtime_rejects_non_positive_values(tmp_path, name: str,
 
 
 @pytest.mark.parametrize(
-    ("deploy_yaml", "expected"),
+    ("deploy_yaml", "platform", "expected"),
     [
-        ("minicpmo_4_5.yaml", 16),
-        ("minicpmo_4_5_duplex_h200.yaml", 16),
-        ("minicpmo_4_5_8x4090.yaml", 1),
-        ("minicpmo_4_5_3gpu_stage1_replicas.yaml", 16),
+        ("minicpmo_4_5.yaml", "cuda", 16),
+        ("minicpmo_4_5.yaml", "npu", 8),
+        ("minicpmo_4_5_2gpu.yaml", "npu", 16),
+        ("minicpmo_4_5_duplex_h200.yaml", "cuda", 16),
+        ("minicpmo_4_5_8x4090.yaml", "cuda", 1),
+        ("minicpmo_4_5_3gpu_stage1_replicas.yaml", "cuda", 16),
     ],
 )
-def test_deploy_duplex_max_sessions_tracks_the_deploy_config(deploy_yaml: str, expected: int) -> None:
+def test_deploy_duplex_max_sessions_tracks_the_deploy_config(monkeypatch, deploy_yaml, platform, expected):
     # Guards the admission probe. A capacity edit, a config that declares none,
     # or an overlay inheriting one from its base must surface here rather than
     # as another nightly duplex admission timeout.
+    monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.device_name", platform)
     assert get_deploy_duplex_max_sessions(deploy_yaml) == expected
 
 

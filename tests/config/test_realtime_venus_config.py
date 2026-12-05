@@ -4,6 +4,7 @@
 
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 import yaml
@@ -143,16 +144,17 @@ def test_legacy_processor_registration_restored_on_failure(monkeypatch):
 
 @pytest.mark.parametrize("mode,suffix", [("duplex", ""), ("turn", "_turn")])
 @pytest.mark.parametrize("platform", ["cuda", "npu", "rocm", "xpu", "musa", "cpu"])
-def test_venus_deploy_inherits_minicpm_settings(mode, suffix, platform):
+def test_venus_deploy_inherits_minicpm_settings(mode, suffix, platform, tmp_path):
     from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
 
     config = _apply_platform_overrides(
         load_deploy_config(f"vllm_omni/deploy/realtime_venus_omni{suffix}.yaml"), platform=platform
     )
     base_suffix = "_turn" if mode == "turn" else ""
-    expected = _apply_platform_overrides(
-        load_deploy_config(f"vllm_omni/deploy/minicpmo_4_5{base_suffix}.yaml"), platform=platform
-    )
+    base_config = Path(f"vllm_omni/deploy/minicpmo_4_5{base_suffix}.yaml").resolve()
+    inherited = tmp_path / "shared_deploy.yaml"
+    inherited.write_text(yaml.safe_dump({"base_config": str(base_config)}), encoding="utf-8")
+    expected = _apply_platform_overrides(load_deploy_config(inherited), platform=platform)
     assert config.session_mode == mode
     expected.pipeline = "realtime_venus_omni"
     # Compare the applied settings; inheritance can add empty platform stage lists.

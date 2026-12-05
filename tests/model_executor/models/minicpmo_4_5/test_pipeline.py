@@ -207,7 +207,8 @@ class TestDeployTopology:
         assert deploy.async_chunk is True
         assert [stage.stage_id for stage in stages] == [0, 1, 2]
         assert [stage.yaml_runtime["devices"] for stage in stages] == expected_devices
-        assert ("additional_config" in stages[1].yaml_engine_args) is npu_replicas
+        npu_single = platform == "npu" and filename == "minicpmo_4_5.yaml"
+        assert ("additional_config" in stages[1].yaml_engine_args) is (npu_replicas or npu_single)
         assert "skip_mm_profiling" not in stages[0].yaml_engine_args
         assert stages[1].yaml_engine_args["skip_mm_profiling"] is True
         assert stages[2].yaml_engine_args["skip_mm_profiling"] is True
@@ -271,9 +272,9 @@ class TestDeployTopology:
         assert "code2wav_max_npu_graphs" not in connector_extra
 
         stages = merge_pipeline_deploy(OMNI_PIPELINES[deploy.pipeline], deploy)
-        assert all(
-            stage.yaml_engine_args["compilation_config"]["cudagraph_mode"] == "FULL_DECODE_ONLY" for stage in stages[:2]
-        )
+        thinker_mode = "FULL" if filename == "minicpmo_4_5.yaml" else "FULL_DECODE_ONLY"
+        assert stages[0].yaml_engine_args["compilation_config"]["cudagraph_mode"] == thinker_mode
+        assert stages[1].yaml_engine_args["compilation_config"]["cudagraph_mode"] == "FULL_DECODE_ONLY"
         assert stages[2].yaml_engine_args["enforce_eager"] is True
         # The co-located single-card profile caps capture memory at 32 entries.
         expected_graph_config: dict[str, object] = {
@@ -288,7 +289,7 @@ class TestDeployTopology:
         ("filename", "devices"),
         [("minicpmo_4_5.yaml", ["0", "0", "0"]), ("minicpmo_4_5_2gpu.yaml", ["1", "1,0", "0,1"])],
     )
-    def test_npu_default_uses_mrv2_with_thinker_ngram(self, filename, devices, monkeypatch):
+    def test_npu_duplex_thinker_ngram_is_deploy_specific(self, filename, devices, monkeypatch):
         monkeypatch.setattr(current_omni_platform, "device_name", "npu")
         monkeypatch.setattr(current_omni_platform, "device_type", "npu")
         deploy = load_deploy_config(_DEPLOY_DIR / filename)
@@ -298,12 +299,15 @@ class TestDeployTopology:
         assert all(stage.yaml_engine_args["use_v2_model_runner"] for stage in stages)
         thinker_args = stages[0].yaml_engine_args
         assert thinker_args["async_scheduling"] is False
-        assert thinker_args["speculative_config"] == {
-            "method": "ngram",
-            "num_speculative_tokens": 7,
-            "prompt_lookup_min": 1,
-            "prompt_lookup_max": 1,
-        }
+        if filename == "minicpmo_4_5.yaml":
+            assert thinker_args.get("speculative_config") is None
+        else:
+            assert thinker_args["speculative_config"] == {
+                "method": "ngram",
+                "num_speculative_tokens": 7,
+                "prompt_lookup_min": 1,
+                "prompt_lookup_max": 1,
+            }
         assert stages[1].yaml_engine_args["speculative_config"]["method"] == "ngram"
 
     def test_no_async_chunk_selects_full_payload_processor(self, monkeypatch: pytest.MonkeyPatch) -> None:
