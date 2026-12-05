@@ -144,7 +144,7 @@ def test_multigpu_deploy_inherits_cuda_serving_defaults(monkeypatch, cards, code
     config, stages = _resolve_stages(monkeypatch, "cuda", f"minicpmo_4_5_{cards}gpu.yaml")
     thinker, talker, vocoder = stages
     assert config.duplex_session.max_sessions == 16
-    assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [16, 16, 16]
+    assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [64, 64, 16]
     assert all(stage.yaml_engine_args["use_v2_model_runner"] for stage in stages)
     assert thinker.yaml_engine_args["limit_mm_per_prompt"] == {"image": 64, "audio": 64, "video": 1}
     assert thinker.yaml_engine_args["media_io_kwargs"]["video"] == {"fps": 1, "num_frames": 128}

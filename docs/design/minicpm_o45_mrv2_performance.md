@@ -666,6 +666,16 @@ Speaker replay also checks the selected backend, so CPU ONNX Runtime and
 TensorRT overrides remain usable. The development runs used private CUDA MPS
 on one L20X; the CUDA tuning is not qualified for other platforms.
 
+CUDA stages admit up to 64 sequences each. Talker coalesces refills and admits
+fresh prefills in groups of four, waiting at most 100 ms while another request
+is running. Code2Wav waits up to 25 ms for four ready requests and limits a
+regular batch to 16. Each replica retains up to 16 idle reference features;
+CPU background reference extraction remains off. These settings are shared by
+automatic deployment selection and the turn YAML, without a tuning overlay.
+The realtime session admission limit remains 16, independently of the HTTP
+stage queues. HTTP Seed-TTS RTF and realtime duplex busy RTF measure different
+workloads and must be validated separately.
+
 The CUDA deployment sets `cfm_drop_upstream_att_buffer: true` to remove the
 unused upstream CFM/DiT chunk attention buffers before device placement.
 `BatchedToken2Wav` manages its request and graph caches separately. The core
