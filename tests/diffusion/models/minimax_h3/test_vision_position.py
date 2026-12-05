@@ -211,8 +211,8 @@ def test_vision_sp_position_dispatches_only_local_tokens(mocker, size, last_rank
     group = object()
     result, deep = namespace["forward_vision_sp"](model, pixels, grid, group=group)
     namespace["dist"].get_world_size.assert_called_once_with(group)
-    assert patch_shapes == [(24, 4)]
     ids = namespace["build_vision_plan"]((12, 12), size).rank_token_indices[rank]
+    assert patch_shapes == [(len(ids), 4)]
     assert_bytes(result, reference_interpolate(model, grid)[list(ids)])
     assert deep == []
     assert calls == [{"token_indices": ids}]

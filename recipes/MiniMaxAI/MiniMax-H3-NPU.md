@@ -243,11 +243,12 @@ match `--text-encoder-tp-size`; for TP4, set the vision SP degree to `4`.
 Python and deployment YAML use
 `text_encoder_vision_sp_size` in the diffusion `parallel_config`.
 The default `1` leaves vision computation replicated.
-For segments of at most 1024 tokens, head shards below eight heads are tiled
-to at least eight before SDPA and sliced back; longer segments use the local heads
-directly. CPU fused-SDPA/Gloo tests assert SP1 byte equality across this boundary,
-and NPU checks cover both bands. These are backend/shape-specific validation
-results, not a bitwise guarantee for arbitrary inputs or other SDPA backends.
+Each rank runs patch embedding, projections, normalization, and the MLP on
+its local token rows. Attention exchanges tokens for heads and runs SDPA on
+the assigned heads. Outputs are gathered in the original token order.
+Local patch and Linear kernels can round differently from SP1 on Ascend.
+Validate precision with the target CANN version and input shapes before using
+vision SP for a workload that requires bitwise agreement.
 SP2 is supported, but showed no net speedup in the tested standalone shape;
 it is not a performance recommendation.
 

@@ -131,136 +131,50 @@ def test_empty_rank_shard_keeps_explicit_hidden_dimension(mocker):
     function = next(
         node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "attention_vision_sp"
     )
-    aligned = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "row_aligned_call")
     namespace = {"torch": torch, "segment_attention": lambda q, k, v: v}
     future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
-    module = ast.fix_missing_locations(ast.Module(body=[future, aligned, function], type_ignores=[]))
+    module = ast.fix_missing_locations(ast.Module(body=[future, function], type_ignores=[]))
     exec(compile(module, str(path), "exec"), namespace)
     attention = mocker.Mock(num_heads=16, head_dim=2, qkv=lambda x: x.new_empty((x.shape[0], 96)), proj=lambda x: x)
     transport = mocker.Mock(
         plan=mocker.Mock(segment_lengths=(4,)),
         to_heads=lambda x: x.new_zeros((4, 2, 2)),
         to_tokens=lambda x: x.new_empty((0, 16, 2)),
-        row_layout=lambda device, merged=False: (torch.empty(0, dtype=torch.long, device=device), 4),
-        row_copy_ranges=lambda merged=False: (),
     )
     hidden = torch.empty(0, 32)
     result = namespace["attention_vision_sp"](attention, hidden, (None, None), transport, lambda q, k, c, s: (q, k))
     assert result.shape == (0, 32)
 
 
-def load_row_aligned_call():
-    import ast
-
-    path = Path(__file__).resolve().parents[4] / "vllm_omni/diffusion/models/minimax_h3/vision_sp.py"
-    tree = ast.parse(path.read_text())
-    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "row_aligned_call")
-    future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
-    namespace = {"torch": torch}
-    exec(
-        compile(ast.fix_missing_locations(ast.Module(body=[future, function], type_ignores=[])), str(path), "exec"),
-        namespace,
-    )
-    return namespace["row_aligned_call"]
-
-
-@pytest.mark.parametrize("size,rank", [(2, 0), (2, 1), (4, 0), (4, 3), (8, 0), (8, 1), (8, 7)])
-@pytest.mark.parametrize("lengths", [(4,), (12, 4, 20), (0, 0)])
-@pytest.mark.parametrize("merged", [False, True])
-def test_original_row_layout_is_cached_metadata_only(monkeypatch, size, rank, lengths, merged):
-    module = load_module()
-    monkeypatch.setattr(module.dist, "get_rank", lambda group=None: rank)
-    monkeypatch.setattr(module.dist, "get_world_size", lambda group=None: size)
-    plan = module.build_vision_plan(lengths, size)
-    transport = module.VisionAllToAll(plan)
-    positions, count = transport.row_layout(torch.device("cpu"), merged=merged)
-    rows = plan.rank_merger_indices if merged else plan.rank_token_indices
-    assert positions.tolist() == list(rows[rank])
-    assert count == sum(map(len, rows))
-    assert positions.dtype == torch.long
-    assert transport.row_layout(torch.device("cpu"), merged=merged)[0] is positions
-    ranges = transport.row_copy_ranges(merged=merged)
-    assert [row for begin, end, _source in ranges for row in range(begin, end)] == list(rows[rank])
-    assert [row for begin, end, source in ranges for row in range(source, source + end - begin)] == list(
-        range(len(rows[rank]))
-    )
-    assert transport.row_copy_ranges(merged=merged) is ranges
-    assert transport.calls == 0 and transport.sent_bytes == 0
-
-
-@pytest.mark.parametrize("size,rank", [(2, 0), (2, 1), (4, 0), (4, 3), (8, 0), (8, 1), (8, 7)])
-@pytest.mark.parametrize("merged", [False, True])
-def test_row_aligned_kernel_retains_original_shape_and_positions(monkeypatch, size, rank, merged):
-    module = load_module()
-    monkeypatch.setattr(module.dist, "get_rank", lambda group=None: rank)
-    monkeypatch.setattr(module.dist, "get_world_size", lambda group=None: size)
-    transport = module.VisionAllToAll(module.build_vision_plan((12, 4, 20), size))
-    indices, count = transport.row_layout(torch.device("cpu"), merged=merged)
-    full = torch.arange(count * 3).reshape(count, 3).float()
-
-    class LayoutSensitiveKernel(torch.nn.Module):
-        # Emulate backend dependence on outer shape and row position, rather
-        # than assuming a CPU Linear reproduces the NPU rounding failure.
-        def forward(self, value):
-            row = torch.arange(value.shape[0], dtype=value.dtype)[:, None]
-            return value.sum(dim=-1, keepdim=True) + row + value.shape[0] * 0.25
-
-    kernel = LayoutSensitiveKernel()
-    expected = kernel(full).index_select(0, indices)
-    local = full.index_select(0, indices)
-
-    def reject_scatter(*_args, **_kwargs):
-        raise AssertionError("row alignment must copy contiguous spans without generic scatter")
-
-    monkeypatch.setattr(torch.Tensor, "index_copy_", reject_scatter)
-    actual = load_row_aligned_call()(kernel, local, transport, rows="merged" if merged else "token")
-    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
-    if indices.numel():
-        assert not torch.equal(kernel(local), expected)
-
-
-def test_row_aligned_input_rejects_mismatched_layout(monkeypatch):
-    module = load_module()
-    monkeypatch.setattr(module.dist, "get_rank", lambda group=None: 0)
-    monkeypatch.setattr(module.dist, "get_world_size", lambda group=None: 8)
-    transport = module.VisionAllToAll(module.build_vision_plan((32,), 8))
-    with pytest.raises(ValueError, match="shard layout"):
-        load_row_aligned_call()(torch.nn.Identity(), torch.zeros(3, 4), transport)
-
-
 def load_segment_attention():
-    # Load the real short-segment body without importing the serving dependency tree.
+    # Load the SDPA call without importing the serving dependency tree.
     import ast
 
     path = Path(__file__).resolve().parents[4] / "vllm_omni/diffusion/models/minimax_h3/vision_sp.py"
     tree = ast.parse(path.read_text())
-    nodes = [
-        node
-        for node in tree.body
-        if (isinstance(node, ast.FunctionDef) and node.name == "segment_attention")
-        or (
-            isinstance(node, ast.Assign)
-            and getattr(node.targets[0], "id", None) in ("_MIN_SHORT_SEGMENT_HEADS", "_SHORT_SEGMENT_MAX_TOKENS")
-        )
-    ]
+    function = next(
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "segment_attention"
+    )
     namespace = {"torch": torch, "F": torch.nn.functional}
     future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
     exec(
-        compile(ast.fix_missing_locations(ast.Module(body=[future, *nodes], type_ignores=[])), str(path), "exec"),
+        compile(ast.fix_missing_locations(ast.Module(body=[future, function], type_ignores=[])), str(path), "exec"),
         namespace,
     )
     return namespace["segment_attention"]
 
 
-@pytest.mark.parametrize("heads", [1, 2, 4])
-@pytest.mark.parametrize("seq_len", [7, 1024])
-def test_short_segment_head_tiling_preserves_values(heads, seq_len):
-    generator = torch.Generator().manual_seed(20261118)
-    q, k, v = (torch.randn(1, heads, seq_len, 16, generator=generator, dtype=torch.float32) for _ in range(3))
-    expected = torch.nn.functional.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False)
-    actual = load_segment_attention()(q, k, v)
-    assert actual.shape == expected.shape
-    assert torch.equal(actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
+@pytest.mark.parametrize("seq_len", [7, 1024, 1025])
+def test_segment_attention_passes_only_assigned_heads(monkeypatch, seq_len):
+    q, k, v = (torch.empty(1, 2, seq_len, 16) for _ in range(3))
+
+    def sdpa(query, key, value, **kwargs):
+        assert query is q and key is k and value is v
+        assert kwargs == {"dropout_p": 0.0, "is_causal": False}
+        return value
+
+    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", sdpa)
+    assert load_segment_attention()(q, k, v) is v
 
 
 @pytest.mark.parametrize("size", [2, 4, 8])
@@ -268,7 +182,7 @@ def test_short_segment_head_tiling_preserves_values(heads, seq_len):
 def test_segment_attention_matches_sp1_head_slices(size, seq_len):
     generator = torch.Generator().manual_seed(10779)
     # Match SP1's token-major strides, rather than comparing only with a
-    # contiguous small-head tensor. This guards both sides of the tiling band.
+    # contiguous small-head tensor. Check short and long segments.
     q, k, v = (torch.randn(1, seq_len, 16, 8, generator=generator).transpose(1, 2) for _ in range(3))
     with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.FLASH_ATTENTION):
         expected = torch.nn.functional.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False)
@@ -292,10 +206,3 @@ def test_plan_rejects_unsupported_sp_degree(value):
 def test_sp_group_rejects_invalid_head_split_before_forward(mocker, size, num_heads):
     with pytest.raises(ValueError, match="positive vision head count"):
         load_module().resolve_vision_sp_group(size, mocker.Mock(world_size=size), num_heads=num_heads)
-
-
-def test_row_aligned_call_rejects_unknown_granularity(mocker):
-    transport = mocker.Mock()
-    with pytest.raises(ValueError, match="row layout"):
-        load_row_aligned_call()(torch.nn.Identity(), torch.ones(4, 3), transport, rows="unknown")
-    transport.row_layout.assert_not_called()
