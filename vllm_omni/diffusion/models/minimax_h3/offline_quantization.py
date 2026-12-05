@@ -20,7 +20,10 @@ logger = init_logger(__name__)
 MX8_SCHEME = "W8A8_MXFP8"
 MX4_DUAL_SCHEME = "W4A4_MXFP4_DUALSCALE"
 MX4_SINGLE_SCHEME = "W4A4_MXFP4"
-MX4_SCHEMES = frozenset({MX4_SINGLE_SCHEME, MX4_DUAL_SCHEME})
+MX4_W4A8_SCHEME = "W4A8_MXFP"
+MX4_W4A8_ALIAS_SCHEME = "W4A8_MXFP4"
+MX4_W4A8_SCHEMES = frozenset({MX4_W4A8_SCHEME, MX4_W4A8_ALIAS_SCHEME})
+MX4_SCHEMES = frozenset({MX4_SINGLE_SCHEME, MX4_DUAL_SCHEME, *MX4_W4A8_SCHEMES})
 MX_SCHEMES = frozenset({*MX4_SCHEMES, MX8_SCHEME})
 _FLOAT_DTYPES = {"F16", "BF16", "F32", "F64"}
 _RECONSTRUCT_ROW_CHUNK = 4096
@@ -50,13 +53,22 @@ def require_native_mx_device(device: torch.device | None = None) -> None:
     _require_a5_index(torch_npu.npu.current_device() if index is None else index)
 
 
+def _build_fp4_byte_lut() -> torch.Tensor:
+    vals = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float32)
+    signed = torch.cat((vals, -vals))
+    b = torch.arange(256, dtype=torch.int64)
+    return torch.stack((signed[b & 15], signed[b >> 4]), dim=-1).contiguous()
+
+
+_FP4_BYTE_LUT = _build_fp4_byte_lut()
+
+
 def unpack_fp4(weight: torch.Tensor) -> torch.Tensor:
     """Decode ModelSlim E2M1: the first K element occupies the low nibble."""
     if weight.dtype != torch.uint8 or weight.ndim != 2:
         raise ValueError("packed FP4 weight must be a uint8 matrix")
-    codes = torch.stack((weight & 15, weight >> 4), dim=-1).flatten(-2).long()
-    values = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float32, device=weight.device)
-    return values[codes & 7] * torch.where(codes & 8 != 0, -1.0, 1.0)
+    lut = _FP4_BYTE_LUT if weight.device.type == "cpu" else _FP4_BYTE_LUT.to(weight.device)
+    return lut[weight.to(torch.int32)].flatten(-2)
 
 
 def reconstruct_mx_weight(
@@ -143,7 +155,11 @@ class OfflineComponentCheckpoint:
             if scheme == "FLOAT":
                 continue
             module, _, kind = name.rpartition(".")
-            if kind in {"weight_scale", "weight_dual_scale"} or (kind == "bias" and spec.dtype in _FLOAT_DTYPES):
+            if kind in {"bias", "mul_scale"} and spec.dtype in _FLOAT_DTYPES:
+                continue
+            if kind in {"weight_scale", "weight_dual_scale"}:
+                if self.description.get(module + ".weight") != scheme:
+                    raise ValueError(f"orphan or inconsistent quantization scale: {name}")
                 continue
             expected_dtype = "F8_E4M3" if scheme == MX8_SCHEME else "U8"
             if kind != "weight" or spec.dtype != expected_dtype or len(spec.shape) != 2:
@@ -180,7 +196,7 @@ class OfflineComponentCheckpoint:
             }
             for name, spec in self.tensors.items():
                 kind = name.rpartition(".")[2]
-                scheme = "FLOAT" if kind == "bias" else self.description.get(name, "FLOAT")
+                scheme = "FLOAT" if kind in {"bias", "mul_scale"} else self.description.get(name, "FLOAT")
                 if scheme != "FLOAT" and kind != "weight":
                     continue
                 weight = readers[spec.file].get_tensor(name)
@@ -216,7 +232,7 @@ def resolve_offline_components(config: Mapping[str, object] | None) -> dict[str,
     paths = {"transformer": config["path"]} if "path" in config else config.get("components")
     if not isinstance(paths, Mapping) or not paths:
         raise ValueError("offline_quantization requires path or nonempty components")
-    if unknown_components := set(paths) - {"transformer", "video_vae", "audio_vae"}:
+    if unknown_components := set(paths) - {"transformer", "video_vae", "audio_vae", "text_encoder"}:
         raise ValueError(f"unsupported offline components: {sorted(unknown_components)}")
     if not all(isinstance(p, (str, Path)) and str(p).strip() for p in paths.values()):
         raise ValueError("offline component paths must be non-empty")

@@ -251,3 +251,121 @@ def test_audio_vae_qkv_and_contract_guard(fake_native_gemm, dims, bits):
         bad.qkv.bias = nn.Parameter(torch.ones(24))
         with pytest.raises(ValueError, match="bias-free QKV"):
             native_mx.install_native_mx_vae(bad, _cp({"qkv.weight": "W8A8_MXFP8"}), torch.device("cpu"))
+
+
+def test_text_encoder_native_mx_config_fuses_layers_50_and_supports_mixed_w4a8_w8a8(monkeypatch):
+    for mod in ("vllm.model_executor.layers.linear", "vllm.model_executor.parameter"):
+        monkeypatch.setattr(f"{mod}.get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(f"{mod}.get_tensor_model_parallel_world_size", lambda: 1)
+
+    desc = {
+        "model.visual.blocks.0.attn.qkv.weight": "FLOAT",
+        "model.language_model.embed_tokens.weight": "FLOAT",
+        "model.language_model.layers.0.self_attn.q_proj.weight": "W4A8_MXFP",
+        "model.language_model.layers.0.self_attn.k_proj.weight": "W4A8_MXFP",
+        "model.language_model.layers.0.self_attn.v_proj.weight": "W4A8_MXFP",
+        "model.language_model.layers.0.self_attn.o_proj.weight": "W4A8_MXFP4",
+        "model.language_model.layers.0.mlp.gate_proj.weight": "W4A8_MXFP",
+        "model.language_model.layers.0.mlp.up_proj.weight": "W4A8_MXFP",
+        "model.language_model.layers.0.mlp.down_proj.weight": "W8A8_MXFP8",
+        "model.language_model.layers.0.mlp.down_proj.mul_scale": "FLOAT",
+        "model.language_model.layers.50.mlp.down_proj.weight": "W4A8_MXFP",
+    }
+    config = native_mx.H3TextEncoderNativeMXConfig.from_checkpoint(_cp(desc))
+    assert config.get_name() == "h3_text_encoder_native_mx"
+    assert config.targets == {
+        "text_model.layers.0.self_attn.qkv_proj": (4, 8),
+        "text_model.layers.0.self_attn.o_proj": (4, 8),
+        "text_model.layers.0.mlp.gate_up_proj": (4, 8),
+        "text_model.layers.0.mlp.down_proj": (8, 8),
+    }
+    assert config.mul_scale_targets == {"text_model.layers.0.mlp.down_proj"}
+
+    down = ReplicatedLinear(64, 32, quant_config=config, prefix="text_encoder.text_model.layers.0.mlp.down_proj")
+    assert isinstance(down.quant_method, native_mx.NativeMXLinearMethod)
+    assert (down.quant_method.bits, down.quant_method.act_bits) == (8, 8)
+    assert hasattr(down, "mul_scale")
+
+    qkv = ReplicatedLinear(64, 96, quant_config=config, prefix="text_encoder.text_model.layers.0.self_attn.qkv_proj")
+    assert isinstance(qkv.quant_method, native_mx.NativeMXLinearMethod)
+    assert (qkv.quant_method.bits, qkv.quant_method.act_bits) == (4, 8)
+    assert not hasattr(qkv, "mul_scale")
+
+    model = nn.Module()
+    model.text_model = nn.Module()
+    model.text_model.layers = nn.ModuleList([nn.Module()])
+    model.text_model.layers[0].self_attn = nn.Module()
+    model.text_model.layers[0].self_attn.qkv_proj = qkv
+    model.text_model.layers[0].self_attn.o_proj = ReplicatedLinear(
+        64, 64, quant_config=config, prefix="text_encoder.text_model.layers.0.self_attn.o_proj"
+    )
+    model.text_model.layers[0].mlp = nn.Module()
+    model.text_model.layers[0].mlp.gate_up_proj = ReplicatedLinear(
+        64, 64, quant_config=config, prefix="text_encoder.text_model.layers.0.mlp.gate_up_proj"
+    )
+    model.text_model.layers[0].mlp.down_proj = down
+    config.validate_model_targets(model)
+
+    bad_desc = {
+        "model.language_model.layers.0.self_attn.q_proj.weight": "W4A8_MXFP",
+        "model.language_model.layers.0.self_attn.k_proj.weight": "W8A8_MXFP8",
+        "model.language_model.layers.0.self_attn.v_proj.weight": "W4A8_MXFP",
+    }
+    with pytest.raises(ValueError, match="must share one delivery scheme"):
+        native_mx.H3TextEncoderNativeMXConfig.from_checkpoint(_cp(bad_desc))
+    with pytest.raises(ValueError, match="incompatible delivery format"):
+        native_mx.H3NativeMXConfig.from_checkpoint(_cp({"proj_in.weight": "W4A8_MXFP"}))
+    with pytest.raises(ValueError, match="incompatible delivery format"):
+        native_mx.install_native_mx_vae(nn.Module(), _cp({"proj.weight": "W4A8_MXFP"}), torch.device("cpu"))
+
+
+def test_native_mx_linear_method_passes_act_bits_and_tp_mul_scale(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLEncoder
+
+    monkeypatch.setattr("vllm.model_executor.parameter.get_tensor_model_parallel_rank", lambda: 1)
+    monkeypatch.setattr("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", lambda: 2)
+    method = native_mx.NativeMXLinearMethod(4, act_bits=8, has_mul_scale=True)
+    layer = nn.Module()
+    layer._tp_rank, layer._tp_size = 1, 2
+    method.create_weights(layer, 32, [16], 64, 16, torch.bfloat16, weight_loader=lambda p, w: p.copy_(w))
+    full_scale = torch.arange(64, dtype=torch.float32)
+    layer.mul_scale.weight_loader(layer.mul_scale, full_scale)
+    torch.testing.assert_close(layer.mul_scale.data, full_scale[32:])
+    with pytest.raises(ValueError, match="must be 1D"):
+        layer.mul_scale.weight_loader(layer.mul_scale, torch.ones(2, 32))
+    with pytest.raises(ValueError, match="does not match input partition"):
+        layer.mul_scale.weight_loader(layer.mul_scale, torch.ones(48))
+
+    fused = nn.Module()
+    fused._tp_rank, fused._tp_size = 0, 2
+    method.create_weights(fused, 32, [16, 16], 32, 32, torch.bfloat16, weight_loader=lambda p, w: p.copy_(w))
+    fused_scale = torch.linspace(0.5, 1.5, 32, dtype=torch.float32)
+    fused.mul_scale.weight_loader(fused.mul_scale, fused_scale, "q")
+    fused.mul_scale.weight_loader(fused.mul_scale, fused_scale.clone(), "k")
+    with pytest.raises(ValueError, match="must share identical mul_scale"):
+        fused.mul_scale.weight_loader(fused.mul_scale, fused_scale + 0.1, "v")
+
+    enc = object.__new__(MiniMaxH3Qwen3VLEncoder)
+    assert enc._map_weight_name("model.language_model.layers.0.self_attn.q_proj.mul_scale") == (
+        "text_model.layers.0.self_attn.qkv_proj.mul_scale",
+        "q",
+    )
+    assert enc._map_weight_name("model.language_model.layers.0.mlp.up_proj.mul_scale") == (
+        "text_model.layers.0.mlp.gate_up_proj.mul_scale",
+        1,
+    )
+
+    calls = []
+
+    def fake_linear(x, weight, scale, bits, bias, *, act_bits=None, mul_scale=None):
+        calls.append((bits, act_bits, mul_scale))
+        return torch.zeros(x.shape[0], 16, dtype=x.dtype)
+
+    monkeypatch.setattr(native_mx, "native_mx_linear", fake_linear)
+    layer.input_size_per_partition = 32
+    layer.weight = nn.Parameter(torch.zeros(16, 16, dtype=torch.uint8), requires_grad=False)
+    layer.weight_scale = nn.Parameter(torch.zeros(16, 1, dtype=torch.uint8), requires_grad=False)
+    method.apply(layer, torch.ones(2, 32, dtype=torch.bfloat16))
+    assert len(calls) == 1
+    assert calls[0][:2] == (4, 8)
+    assert calls[0][2] is layer.mul_scale

@@ -158,15 +158,21 @@ loader or silently applying the wrong method to one transformer in a
 multi-transformer pipeline.
 
 MiniMax H3's `additional_config.offline_quantization` overrides component weight
-sources (`transformer`, `video_vae`, `audio_vae`) with ModelSlim MXFP8/MXFP4
-deliveries while keeping the original snapshot's architecture and non-overridden
-components (`dequantize` reconstructs on CPU; `native_mx` on Ascend A5 encodes
-once into plain ND uint8 bytes for native MX GEMM without floating fallback,
-compatible with DLO AllGather and bypassing direct mmap; HSDP/HWR rejected).
-Offline native MX VAE layers are installed on CPU before resident transfer or
-staging, storing `packed_weight` so floating activation-dtype helpers stay
-unchanged alongside instance-local audio QKV adapters; split `vae_decode`
-rejects offline VAE overrides. See the
+sources (`transformer`, `video_vae`, `audio_vae`, `text_encoder`) with ModelSlim
+MXFP8/MXFP4 deliveries (`W8A8_MXFP8`, `W4A8_MXFP` / `W4A8_MXFP4`, `W4A4_MXFP4`,
+`W4A4_MXFP4_DUALSCALE`) while keeping the original snapshot's architecture and
+non-overridden components (`dequantize` reconstructs on CPU; `native_mx` on
+Ascend A5 encodes once into plain ND uint8 bytes for native MX GEMM without
+floating fallback—W8A8/W4A4 with `group_sizes=[1, 1, 32]` and W4A8 with dynamic
+MXFP8 activations, `group_sizes=[0, 0, 32]`, and optional per-channel
+`mul_scale`—compatible with DLO AllGather and bypassing direct mmap; HSDP/HWR
+rejected). For `text_encoder`, `H3TextEncoderNativeMXConfig` targets only the
+retained 50 Qwen3-VL decoder layers and requires fused `qkv_proj` and
+`gate_up_proj` constituents to share one delivery scheme. Offline native MX VAE
+layers are installed on CPU before resident transfer or staging, storing
+`packed_weight` so floating activation-dtype helpers stay unchanged alongside
+instance-local audio QKV adapters; split `vae_decode` rejects offline VAE
+overrides. See the
 [MXFP8 guide](../../user_guide/quantization/mxfp8.md#minimax-h3-offline-mx-checkpoints).
 
 ## Model and layer integration

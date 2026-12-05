@@ -1624,26 +1624,49 @@ class MiniMaxH3Pipeline(
                 )
             self.text_encoder_tp_size = text_encoder_tp_size
             self.text_encoder_group = self._build_text_encoder_group(text_encoder_tp_size)
+            offline_text_encoder = self._offline_checkpoints.get("text_encoder")
+            te_quant_config = _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
+            te_native_mx_config = None
+            if offline_text_encoder is not None:
+                if te_quant_config is not None:
+                    raise ValueError("offline text_encoder loading requires text_encoder quantization_config=None")
+                if offline_text_encoder.execution_mode == "native_mx":
+                    from .native_mx import H3TextEncoderNativeMXConfig
+
+                    te_native_mx_config = H3TextEncoderNativeMXConfig.from_checkpoint(offline_text_encoder)
+                    te_quant_config = te_native_mx_config
             with torch.device("meta") if file_backed else nullcontext():
                 self.text_encoder = MiniMaxH3Qwen3VLEncoder(
                     os.path.join(encoder_model_path, "text_encoder"),
                     device=self.device,
                     load_model=rank < text_encoder_tp_size,
                     encoder_group=self.text_encoder_group,
-                    quant_config=self._record_component_quantization(
-                        "text_encoder", _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
-                    ),
+                    quant_config=self._record_component_quantization("text_encoder", te_quant_config),
                 )
             if rank < text_encoder_tp_size:
-                self.weights_sources.append(
-                    DiffusersPipelineLoader.ComponentSource(
-                        model_or_path=str(encoder_model_path),
-                        subfolder="text_encoder",
-                        revision=od_config.revision,
-                        prefix="text_encoder.",
-                        fall_back_to_pt=False,
+                if offline_text_encoder is not None:
+                    if te_native_mx_config is not None:
+                        te_native_mx_config.validate_model_targets(self.text_encoder)
+                    self.weights_sources.append(
+                        DiffusersPipelineLoader.ComponentSource(
+                            model_or_path=str(offline_text_encoder.path),
+                            subfolder=None,
+                            revision=None,
+                            prefix="text_encoder.",
+                            fall_back_to_pt=False,
+                            weight_iterator_factory=offline_text_encoder.iter_weights,
+                        )
                     )
-                )
+                else:
+                    self.weights_sources.append(
+                        DiffusersPipelineLoader.ComponentSource(
+                            model_or_path=str(encoder_model_path),
+                            subfolder="text_encoder",
+                            revision=od_config.revision,
+                            prefix="text_encoder.",
+                            fall_back_to_pt=False,
+                        )
+                    )
         else:
             self.text_encoder_tp_size = 0
             self.text_encoder_group = None
