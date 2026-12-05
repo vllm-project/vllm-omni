@@ -2775,12 +2775,25 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_ngram_service():
     from tests.dfx.perf.scripts.run_benchmark import DEPLOY_CONFIGS_DIR, _cli_flag_value
 
     configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
-    (config,) = [
-        case
+    cuda_seed_tts = {
+        case["test_name"]: case
         for case in configs
         if "cuda" in case["mark"][0]["hardware_marks"]["res"]
         and any(params["dataset_name"] == "seed-tts" for params in case["benchmark_params"])
-    ]
+    }
+    assert set(cuda_seed_tts) == {"test_minicpmo_4_5_default", "test_minicpmo_4_5_cuda_async_ngram"}
+    default = cuda_seed_tts["test_minicpmo_4_5_default"]
+    default_server = default["server_params"]
+    assert default_server["extra_cli_args"][1] == "vllm_omni/deploy/minicpmo_4_5.yaml"
+    assert "--no-async-chunk" in default_server["extra_cli_args"]
+    assert default_server["update"]["async_chunk"] is False
+    assert default_server["update"]["duplex_session.max_sessions"] == 64
+    (default_c64,) = default["benchmark_params"]
+    assert (default_c64["max_concurrency"], default_c64["num_prompts"]) == ([64], [1088])
+    assert default_c64["seed_tts_wer_eval"] is True
+    assert default_c64["baseline"]["H100"]
+
+    config = cuda_seed_tts["test_minicpmo_4_5_cuda_async_ngram"]
     c1, c64, mid = config["benchmark_params"]
     assert (c1["max_concurrency"], c1["num_prompts"], c1["num_warmups"]) == ([1], [32], 2)
     assert (c64["max_concurrency"], c64["num_prompts"], c64["num_warmups"]) == ([64], [1088], 0)
