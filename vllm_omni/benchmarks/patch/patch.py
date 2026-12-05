@@ -1111,6 +1111,9 @@ def get_samples(args, tokenizer, **kwargs):
     # Handle random-mm dataset (Omni's synthetic multimodal dataset)
     if args.dataset_name == "random-mm":
         dataset = OmniRandomMultiModalDataset(random_seed=args.seed, dataset_path=args.dataset_path)
+        video_options = {}
+        if (video_encode_fps := getattr(args, "random_mm_video_encode_fps", None)) is not None:
+            video_options["video_encode_fps"] = video_encode_fps
         input_requests = dataset.sample(
             tokenizer=tokenizer,
             num_requests=args.num_prompts,
@@ -1124,6 +1127,7 @@ def get_samples(args, tokenizer, **kwargs):
             bucket_config=args.random_mm_bucket_config,
             request_id_prefix=args.request_id_prefix,
             no_oversample=args.no_oversample,
+            **video_options,
         )
         return input_requests
     else:
