@@ -2372,7 +2372,9 @@ async def async_request_openai_chat_omni_completions(
                                             else:
                                                 if output.audio_chunk_intervals_s is None:
                                                     output.audio_chunk_intervals_s = []
-                                                output.audio_chunk_intervals_s.append(audio_elapsed - output.audio_latency)
+                                                output.audio_chunk_intervals_s.append(
+                                                    audio_elapsed - output.audio_latency
+                                                )
                                             output.audio_latency = audio_elapsed
                                     elif modality == "image":
                                         output.image_count += 1
