@@ -33,6 +33,9 @@ INDEXTTS2_PIPELINE = PipelineConfig(
             custom_process_next_stage_input_func=f"{_PROC}.talker2s2mel_full_payload",
             sampling_constraints={
                 "detokenize": False,
+                # INFERENG-12000: kept literal — 8193 is gpt.stop_mel_token,
+                # which lives in a nested dict-shaped config section;
+                # LazyCfgValue reads config attributes, not dict keys.
                 "stop_token_ids": [8193],
             },
         ),
@@ -73,6 +76,9 @@ INDEXTTS25_PIPELINE = PipelineConfig(
             custom_process_next_stage_input_func=f"{_PROC}.talker2s2mel_full_payload",
             sampling_constraints={
                 "detokenize": False,
+                # INFERENG-12000: kept literal — 8193 is gpt.stop_mel_token,
+                # which lives in a nested dict-shaped config section;
+                # LazyCfgValue reads config attributes, not dict keys.
                 "stop_token_ids": [8193],
             },
         ),

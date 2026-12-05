@@ -34,6 +34,9 @@ COVO_AUDIO_PIPELINE = PipelineConfig(
             custom_process_next_stage_input_func=f"{_PROC}.llm2code2wav_full_payload",
             sampling_constraints={
                 "detokenize": True,
+                # INFERENG-12000: kept literal — tencent/Covo-Audio-Chat's
+                # config declares no eos_token_id; 151645 is the Qwen
+                # tokenizer's <|im_end|>, not a config-declared value.
                 "stop_token_ids": [151645],
                 "ignore_eos": True,
             },

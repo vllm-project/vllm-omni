@@ -27,6 +27,8 @@ LFM3_OMNI_PIPELINE = PipelineConfig(
             custom_process_next_stage_input_func=f"{_PROC}.temporal_to_codec_full_payload",
             async_chunk_process_next_stage_input_func=f"{_PROC}.temporal_to_codec_async_chunk",
             recompute_preemption="fail",
+            # INFERENG-12000: kept literal — 124900 is the LFM3 audio-codec
+            # terminator and is not declared by LiquidAI/LFM3-Omni-2B's config.
             sampling_constraints={"detokenize": True, "ignore_eos": True, "stop_token_ids": [124900]},
         ),
         StagePipelineConfig(

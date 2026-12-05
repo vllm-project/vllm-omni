@@ -33,6 +33,7 @@ from vllm_omni.config.stage_config import (
     StagePipelineConfig,
     StageType,
     build_stage_runtime_overrides,
+    finalize_pipeline_config,
     load_deploy_config,
     merge_pipeline_deploy,
     normalize_pipeline_cli_overrides,
@@ -306,7 +307,38 @@ class StageConfigFactory:
         *,
         revision: str | None = None,
     ) -> PipelineConfig | None:
-        """Resolve the PipelineConfig for a model path/name."""
+        """Resolve the PipelineConfig for a model path/name.
+
+        The returned pipeline is *finalized*: every ``LazyCfgValue`` in its
+        stages is resolved against the model's loaded HF config, so callers
+        never see an unresolved marker regardless of which selection path
+        (deploy-config override, model_type registry hit, or HF-architecture
+        fallback) produced it. Selection itself lives in
+        ``_select_pipeline_config``.
+        """
+        pipeline_cfg = cls._select_pipeline_config(
+            model=model,
+            trust_remote_code=trust_remote_code,
+            deploy_config_path=deploy_config_path,
+            user_deploy_config=user_deploy_config,
+            revision=revision,
+        )
+        if pipeline_cfg is None:
+            return None
+        hf_config = cls.get_hf_config(model=model, trust_remote_code=trust_remote_code, revision=revision)
+        return finalize_pipeline_config(pipeline_cfg, hf_config)
+
+    @classmethod
+    def _select_pipeline_config(
+        cls,
+        model: str,
+        trust_remote_code: bool,
+        deploy_config_path: str | None = None,
+        user_deploy_config: DeployConfig | None = None,
+        *,
+        revision: str | None = None,
+    ) -> PipelineConfig | None:
+        """Select (but do not finalize) the PipelineConfig for a model path/name."""
         model_type = cls.try_infer_model_type(model=model, trust_remote_code=trust_remote_code, revision=revision)
         hf_config = cls.get_hf_config(model=model, trust_remote_code=trust_remote_code, revision=revision)
 
