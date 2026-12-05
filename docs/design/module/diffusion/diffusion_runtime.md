@@ -33,6 +33,7 @@ validation_paths:
   - tests/diffusion/test_diffusion_engine_rpc_routing.py
   - tests/diffusion/test_diffusion_scheduler.py
   - tests/diffusion/test_diffusion_model_runner.py
+  - tests/diffusion/models/test_stage_mixin.py
   - tests/diffusion/test_diffusion_worker.py
   - tests/diffusion/test_multiproc_engine_concurrency.py
   - tests/diffusion/test_uniproc_executor.py
@@ -273,6 +274,25 @@ step execution, initialization fails.
     [Diffusion execution modes](../../../user_guide/diffusion/execution_modes.md).
     That guide explains how to select a mode; this page explains what happens
     after the choice is made.
+
+### Stage roles and operators
+
+Wan 2.2 uses `DiffusionStageMixin.run_stage()` for request batches. The role
+determines which components are loaded and which operators may run. Omitting
+the operator selects the existing operation for that deployment.
+
+| Role | Default operator | Result |
+| --- | --- | --- |
+| `FULL` | `FORWARD` | Output from the native pipeline |
+| `ENCODE` | `ENCODE` | Conditioning for the generator |
+| `DENOISE` | `DIFFUSE` | Latents for the decoder |
+| `DENOISE_DECODE` | `DIFFUSE_DECODE` | Decoded output from upstream conditioning |
+| `DECODE` | `DECODE` | Decoded output from upstream latents |
+
+A caller can select an explicit operator when the role has all the required
+components. For example, `DIFFUSE` returns latents on a `FULL` stage.
+`DIFFUSE_DECODE` consumes upstream conditioning and uses Wan's native
+generation and decode path, including worker-side MP4 encoding.
 
 ## Request state and identity
 
