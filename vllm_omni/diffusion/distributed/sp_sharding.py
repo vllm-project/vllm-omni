@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project and The HuggingFace Team
 """Sequence Parallelism sharding utilities.
 
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from typing import cast
 
 import torch
 from vllm.logger import init_logger
@@ -44,6 +46,13 @@ def sp_shard(
 
     Raises:
         ValueError: If validate=True and tensor size is not divisible by world_size.
+        ValueError: If the size cannot be split into one chunk per rank (see below).
+
+    ``torch.chunk`` derives its chunk count from ``ceil(size / world_size)`` and
+    may return fewer than ``world_size`` chunks for small sizes. The check below
+    runs on every rank (the chunk count only depends on the size), so such a
+    layout fails fast everywhere instead of raising ``IndexError`` on the
+    trailing rank while the others enter a collective.
 
     Example:
         # In model forward:
@@ -68,7 +77,16 @@ def sp_shard(
             f"Tensor size along dim {dim} ({size}) must be >= world_size ({world_size}). Tensor shape: {tensor.shape}"
         )
 
-    return tensor.chunk(world_size, dim=dim)[rank]
+    chunks = tensor.chunk(world_size, dim=dim)
+    if len(chunks) != world_size:
+        raise ValueError(
+            f"Tensor size along dim {dim} ({size}) splits into only {len(chunks)} chunks for "
+            f"world_size ({world_size}); torch.chunk sizes chunks by ceil(size / world_size), so "
+            f"the trailing rank(s) would have no shard. Prefer a size of at least "
+            f"{world_size * (world_size - 1)} rows, or a size divisible by {world_size}."
+        )
+
+    return chunks[rank]
 
 
 def sp_gather(
@@ -99,6 +117,63 @@ def sp_gather(
 
     sp_group = get_sp_group()
     return sp_group.all_gather(tensor, dim=dim)
+
+
+def sp_gather_padded(
+    tensor: torch.Tensor,
+    dim: int,
+    global_size: int,
+) -> torch.Tensor:
+    """Gather shards that are not equally long.
+
+    ``all_gather`` needs one shape per rank, while :func:`sp_shard` uses
+    ``torch.chunk``: when ``global_size`` is not divisible by the SP world
+    size, every chunk is full (``ceil(global_size / world_size)`` rows) except
+    the last one. Pad each shard to that largest chunk, gather, then keep the
+    first ``global_size`` rows: only the last rank's shard is short, so its
+    padding sits at the very end of the gathered tensor and a prefix narrow
+    drops exactly the padding, in global order.
+
+    This is the gather counterpart of the strict-mode-friendly
+    :func:`sp_shard_with_padding`, for callers that shard without padding
+    (``advanced_uaa``) or compact rows between the split and the gather
+    (reference-KV reuse).
+
+    Args:
+        tensor: This rank's shard.
+        dim: Dimension along which the tensor was sharded.
+        global_size: Row count along ``dim`` before sharding.
+
+    Returns:
+        The full tensor, ``global_size`` long along ``dim``.
+    """
+    world_size = get_sequence_parallel_world_size()
+    if world_size == 1:
+        if tensor.size(dim) != global_size:
+            raise ValueError(
+                f"SP world size is 1 but the tensor is {tensor.size(dim)} long along dim {dim}, "
+                f"expected global_size={global_size}."
+            )
+        return tensor
+
+    chunk = -(-global_size // world_size)
+    local = tensor.size(dim)
+    if local > chunk:
+        raise ValueError(
+            f"SP shard is {local} long along dim {dim}, but global_size={global_size} with "
+            f"world_size={world_size} allows at most {chunk} rows per rank."
+        )
+
+    padded = tensor
+    if local < chunk:
+        pad_shape = list(tensor.shape)
+        pad_shape[dim] = chunk - local
+        padded = torch.cat([tensor, tensor.new_zeros(pad_shape)], dim=dim)
+
+    gathered = cast(torch.Tensor, get_sp_group().all_gather(padded, dim=dim))
+    if chunk * world_size == global_size:
+        return gathered
+    return gathered.narrow(dim, 0, global_size)
 
 
 def sp_shard_with_padding(
