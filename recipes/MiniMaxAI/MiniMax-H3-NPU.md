@@ -246,9 +246,10 @@ The default `1` leaves vision computation replicated.
 Each rank runs patch embedding, projections, normalization, and the MLP on
 its local token rows. Attention exchanges tokens for heads and runs SDPA on
 the assigned heads. Outputs are gathered in the original token order.
-Local patch and Linear kernels can round differently from SP1 on Ascend.
-Validate precision with the target CANN version and input shapes before using
-vision SP for a workload that requires bitwise agreement.
+The Ascend BF16 path uses the same single-group GEMM for patch embedding and
+vision projections in SP1 and SP. Switching from native Conv3d and Linear can
+change the reference rounding. Validate bitwise agreement on your CANN
+version and input shapes.
 SP2 is supported, but showed no net speedup in the tested standalone shape;
 it is not a performance recommendation.
 

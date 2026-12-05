@@ -503,6 +503,26 @@ class MiniMaxH3Qwen3VLTextRotaryEmbedding(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def _vision_bf16_gmm(value: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+    """Run a single BF16 GEMM with FP32 fused bias on Ascend."""
+    import torch_npu
+
+    return torch_npu.npu_grouped_matmul(
+        [value],
+        [weight.t()],
+        bias=[bias.float()] if bias is not None else None,
+        split_item=0,
+        group_type=-1,
+    )[0]
+
+
+class MiniMaxH3Qwen3VLVisionLinear(nn.Linear):
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        if value.numel() and value.device.type == "npu" and value.dtype == self.weight.dtype == torch.bfloat16:
+            return _vision_bf16_gmm(value, self.weight, self.bias)
+        return super().forward(value)
+
+
 class MiniMaxH3Qwen3VLVisionPatchEmbed(nn.Module):
     def __init__(self, config: Any) -> None:
         super().__init__()
@@ -515,6 +535,11 @@ class MiniMaxH3Qwen3VLVisionPatchEmbed(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         target_dtype = self.proj.weight.dtype
+        if hidden_states.device.type == "npu" and target_dtype == torch.bfloat16:
+            if hidden_states.shape[0] == 0:
+                return hidden_states.new_empty((0, self.embed_dim), dtype=target_dtype)
+            # Each row contains one complete Conv3d window in weight order.
+            return _vision_bf16_gmm(hidden_states.to(dtype=target_dtype), self.proj.weight.flatten(1), self.proj.bias)
         hidden_states = hidden_states.view(
             -1, self.in_channels, self.temporal_patch_size, self.patch_size, self.patch_size
         )
@@ -545,9 +570,9 @@ class MiniMaxH3Qwen3VLVisionPatchMerger(nn.Module):
         self.hidden_size = config.hidden_size * (config.spatial_merge_size**2)
         self.use_postshuffle_norm = use_postshuffle_norm
         self.norm = nn.LayerNorm(self.hidden_size if use_postshuffle_norm else config.hidden_size, eps=1e-6)
-        self.linear_fc1 = nn.Linear(self.hidden_size, self.hidden_size)
+        self.linear_fc1 = MiniMaxH3Qwen3VLVisionLinear(self.hidden_size, self.hidden_size)
         self.act_fn = nn.GELU()
-        self.linear_fc2 = nn.Linear(self.hidden_size, config.out_hidden_size)
+        self.linear_fc2 = MiniMaxH3Qwen3VLVisionLinear(self.hidden_size, config.out_hidden_size)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.norm(x.view(-1, self.hidden_size) if self.use_postshuffle_norm else x).view(-1, self.hidden_size)
@@ -560,8 +585,8 @@ class MiniMaxH3Qwen3VLVisionMLP(nn.Module):
         super().__init__()
         self.hidden_size = config.hidden_size
         self.intermediate_size = config.intermediate_size
-        self.linear_fc1 = nn.Linear(self.hidden_size, self.intermediate_size, bias=True)
-        self.linear_fc2 = nn.Linear(self.intermediate_size, self.hidden_size, bias=True)
+        self.linear_fc1 = MiniMaxH3Qwen3VLVisionLinear(self.hidden_size, self.intermediate_size, bias=True)
+        self.linear_fc2 = MiniMaxH3Qwen3VLVisionLinear(self.intermediate_size, self.hidden_size, bias=True)
         # The reference vision MLP uses the tanh GELU approximation
         # (``gelu_pytorch_tanh``), which differs from the exact erf GELU.
         self.act_fn = nn.GELU(approximate="tanh")
@@ -591,8 +616,8 @@ class MiniMaxH3Qwen3VLVisionAttention(nn.Module):
         self.num_heads = config.num_heads
         self.head_dim = self.dim // self.num_heads
         self.num_key_value_groups = 1
-        self.qkv = nn.Linear(self.dim, self.dim * 3, bias=True)
-        self.proj = nn.Linear(self.dim, self.dim)
+        self.qkv = MiniMaxH3Qwen3VLVisionLinear(self.dim, self.dim * 3, bias=True)
+        self.proj = MiniMaxH3Qwen3VLVisionLinear(self.dim, self.dim)
         self.scaling = self.head_dim**-0.5
 
     def forward(
