@@ -4990,6 +4990,7 @@ def test_omni_duplex_eval_is_one_blocking_nightly_completion_job() -> None:
     assert step["env"]["BENCHMARK_DIR"] == f"{root}/benchmark-results"
     assert step["env"]["ACC_BENCH_RESULT_DIR"] == f"{root}/accuracy"
     assert "test_minicpmo_4_5_omni_duplex_eval.json" in commands
+    assert '-k "not c1_perf"' in commands
     for pipeline_path in (AMD_READY_PIPELINE, AMD_MERGE_PIPELINE):
         text = pipeline_path.read_text(encoding="utf-8")
         assert "MiniCPM-o Omni-DuplexEval CI Guard" not in text
