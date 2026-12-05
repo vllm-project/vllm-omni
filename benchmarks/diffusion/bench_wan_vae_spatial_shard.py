@@ -67,6 +67,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--iters", type=int, default=3)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--json", default=None, help="Write config, environment and every sample here")
+    parser.add_argument(
+        "--save-outputs",
+        default=None,
+        help="Directory for the reference and every case's output (rank 0, torch.save, as computed)",
+    )
     return parser.parse_args()
 
 
@@ -93,6 +98,12 @@ def timed(fn, warmup: int, iters: int, all_ranks: bool = True) -> tuple[torch.Te
 def compare(out: torch.Tensor, ref: torch.Tensor) -> dict[str, float]:
     diff = out.float() - ref
     return {"rel_l2": (diff.norm() / ref.norm()).item(), "max_abs": diff.abs().max().item()}
+
+
+def save_output(directory: str | None, name: str, out: torch.Tensor) -> None:
+    if directory is not None:
+        Path(directory).mkdir(parents=True, exist_ok=True)
+        torch.save(out.detach().cpu(), Path(directory) / f"{name}.pt")
 
 
 def environment() -> dict[str, str]:
@@ -167,6 +178,7 @@ def main() -> None:
             for stage in stages:
                 out, samples = timed(stage_fns[stage], args.warmup, args.iters, all_ranks=False)
                 refs[stage] = out.float()
+                save_output(args.save_outputs, f"reference_1r_{stage}", out)
                 results["reference"][stage] = {"samples_s": samples, "median_s": statistics.median(samples)}
                 print(
                     f"reference 1-card untiled {stage}: median {statistics.median(samples):.3f}s "
@@ -181,6 +193,7 @@ def main() -> None:
                 out, samples = timed(stage_fns[stage], args.warmup, args.iters)
                 if rank != 0:
                     continue
+                save_output(args.save_outputs, f"{case}_{world_size}r_{stage}", out)
                 row = {"samples_s": samples, "median_s": statistics.median(samples)} | compare(out, refs[stage])
                 if stage == "encode" and case.startswith("shard_"):
                     row["sharded_encode_taken"] = vae._spatial_shard_encode_enabled(x)
