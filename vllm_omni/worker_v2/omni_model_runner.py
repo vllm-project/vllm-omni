@@ -825,7 +825,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         if batch_req_state is None:
             return num_toks, max_query_len
         num_toks = batch_req_state.num_tokens
-        if batch_req_state.has_prefill:
+        if batch_req_state.has_prefill and not getattr(batch_req_state, "decode_graph_eligible", False):
             # Varlen decode graphs replay decodes only. Their query bound
             # alone would admit a short prefill.
             max_query_len = None

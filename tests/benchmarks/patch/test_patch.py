@@ -504,10 +504,11 @@ def create_sse_chunk(data_dict):
     return f"data: {json.dumps(data_dict)}\n\n".encode()
 
 
-def test_chat_text_timing_metrics_request_stage_metrics():
+@pytest.mark.parametrize("percentile_metrics", ["ttft,tpot,itl,e2el", "icl"])
+def test_chat_stage_timing_metrics_request_stage_metrics(percentile_metrics):
     args = Namespace(
         backend="openai-chat-omni",
-        percentile_metrics="ttft,tpot,itl,e2el",
+        percentile_metrics=percentile_metrics,
         print_stage=False,
         extra_body={},
     )
@@ -2388,14 +2389,31 @@ def test_get_samples_forwards_upstream_multimodal_backends_kwarg(mocker: MockerF
 
 @pytest.mark.asyncio
 async def test_benchmark_preserves_stage_metrics_request_order_and_missing_snapshots(monkeypatch):
-    """Persist compact formal-request snapshots in input order, excluding warmups and retaining gaps."""
+    """Persist ordered compact snapshots and summarize measured internal chunk intervals."""
     second_finished = asyncio.Event()
     completion_order = []
     # Request 1 carries the empty dict that openai-chat-omni initializes before any SSE merge.
     snapshots = [
-        {"1": {"num_tokens_out": 1536, "finish_reason": "length", "vllm_itls_ms": [8.0, 9.0]}},
+        {
+            "0": {"output_unit_type": "text", "inter_output_latencies_ms": [999.0]},
+            "1": {
+                "num_tokens_out": 1536,
+                "finish_reason": "length",
+                "vllm_itls_ms": [8.0, 9.0],
+                "output_unit_type": "stream",
+                "inter_output_latencies_ms": [10.0, 20.0],
+            },
+        },
         {},
-        {"1": {"num_tokens_out": 486, "finish_reason": "stop"}, "2": {"audio_frames": 24000, "audio_duration_s": 1.0}},
+        {
+            "1": {
+                "num_tokens_out": 486,
+                "finish_reason": "stop",
+                "output_unit_type": "stream",
+                "inter_output_latencies_ms": [30.0, float("inf")],
+            },
+            "2": {"audio_frames": 24000, "audio_duration_s": 1.0},
+        },
     ]
     expected = [
         {"1": {"num_tokens_out": 1536, "finish_reason": "length"}},
@@ -2442,8 +2460,8 @@ async def test_benchmark_preserves_stage_metrics_request_order_and_missing_snaps
         disable_tqdm=True,
         num_warmups=2,
         profile=False,
-        selected_percentile_metrics=[],
-        selected_percentiles=[],
+        selected_percentile_metrics=["icl"],
+        selected_percentiles=[95.0],
         ignore_eos=True,
         goodput_config_dict={},
         max_concurrency=3,
@@ -2454,6 +2472,7 @@ async def test_benchmark_preserves_stage_metrics_request_order_and_missing_snaps
     )
     assert completion_order.index(1) < completion_order.index(0)
     assert result["request_stage_metrics"] == expected
+    assert result["stage_icl_ms"] == {"1": {"count": 3, "mean": 20.0, "median": 20.0, "p95": 29.0}}
 
 
 @pytest.mark.asyncio
