@@ -455,6 +455,18 @@ class MiniMaxH3ImageVAE(nn.Module):
             for top, tile_h in zip(y_idx, y_len)
             for left, tile_w in zip(x_idx, x_len)
         ]
+        if map_tiles is not None:
+            modules = (self.post_quant_conv, self.decoder) if latent_in else (self.encoder, self.quant_conv)
+            # A hook can use its batch dimension or keep state between calls.
+            # Preserve the original one-call-per-tile contract for that subtree.
+            if (
+                torch.nn.modules.module._global_forward_hooks
+                or torch.nn.modules.module._global_forward_pre_hooks
+                or any(
+                    layer._forward_hooks or layer._forward_pre_hooks for module in modules for layer in module.modules()
+                )
+            ):
+                map_tiles = None
         outputs = _run_tiles(tiles, fn, group, map_tiles=map_tiles)
         columns = len(x_idx)
         rows = [outputs[row * columns : (row + 1) * columns] for row in range(len(y_idx))]
