@@ -96,6 +96,9 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`IndexTeam/IndexTTS-2_5.md`](./IndexTeam/IndexTTS-2_5.md) | Online + offline multilingual voice-cloned TTS with native speed and emotion control | 1x NVIDIA H20 96GB |
 | [`InternLM/Sage-Interaction.md`](./InternLM/Sage-Interaction.md) | Live full-duplex spoken dialogue with native `<\|delegate\|>` tool handoff over `/v1/realtime?duplex=1` | 1x NVIDIA RTX 6000D 85GB (or 80GB+ CUDA GPU) |
 | [`Microsoft/VibeVoice-1.5B-H100.md`](./Microsoft/VibeVoice-1.5B-H100.md) | Offline single-speaker TTS with optional voice clone (eager) | 1x H100 80GB |
+| [`MiniMaxAI/Pika-H3-Flex.md`](./MiniMaxAI/Pika-H3-Flex.md) | Pika BF16 adapters and merged NVFP4 QAD six-step drafts | NVFP4 draft validated on 1x B200 |
+| [`Efficient-Large-Model/Open-H3-Regenerate-2K-IC.md`](./Efficient-Large-Model/Open-H3-Regenerate-2K-IC.md) | Default IC up3 refinement after a Pika draft | 1x B200 (124 frames, up3 validated) |
+| [`MiniMaxAI/DMAD-H3.md`](./MiniMaxAI/DMAD-H3.md) | Original DMAD four/eight-step T2VA students | Historical CUDA evidence; current checkout needs GPU requalification |
 | [`MiniMaxAI/MiniMax-H3.md`](./MiniMaxAI/MiniMax-H3.md) | T2VA, FL2VA, image+audio Ref2VA, and multi-video Ref2VA serving | 1x GPU with CPU offload / 4x B300 |
 | [`MiniMaxAI/MiniMax-H3-Image-AMD.md`](./MiniMaxAI/MiniMax-H3-Image-AMD.md) | Six-step text-to-image and image editing HTTP serving | 1x–8x AMD Instinct MI325X or MI350X (measured) |
 | [`MiniMaxAI/MiniMax-H3-Spark-GB10.md`](./MiniMaxAI/MiniMax-H3-Spark-GB10.md) | MiniMax H3 T2VA and Ref2VA on DGX Spark | 1x or 2x DGX Spark (GB10) |

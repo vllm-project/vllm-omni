@@ -1,0 +1,353 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""IC release grids, independent noise, sequential fusion and real sampler inputs."""
+
+import json
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from vllm_omni.diffusion.data import resolve_model_class_name
+from vllm_omni.diffusion.models.minimax_h3 import regenerate_ic as ic
+from vllm_omni.diffusion.models.minimax_h3.packed_tokens import minimax_h3_pack_audio_latent
+from vllm_omni.diffusion.models.minimax_h3.sampling import MiniMaxH3Model, MiniMaxH3ModelBatch
+from vllm_omni.diffusion.sampler import ModelEvaluation, SamplingState
+from vllm_omni.errors import OmniClientError
+from vllm_omni.model_extras import get_video_generation_defaults
+from vllm_omni.model_extras.regenerate_h3 import IC_MODEL_ID
+
+from .test_minimax_h3_regenerate import _draft_conditioning, _regenerate_pipeline, _sampling, _write_bundle
+from .test_minimax_h3_step_execution import _make_branch, _SegmentMeanModel
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
+
+
+@pytest.mark.parametrize(
+    "steps,expected",
+    [
+        (3, [0.834942, 0.696852, 0.468753, 0]),
+        (4, [0.923077, 0.834942, 0.696852, 0.468753, 0]),
+        (8, [1.0, 0.99391, 0.984288, 0.966064, 0.923077, 0.834942, 0.696852, 0.468753, 0]),
+    ],
+)
+def test_ic_release_grids_are_not_the_original_regenerate_grid(steps, expected):
+    assert ic.ic_shifted_sigmas(steps) == pytest.approx(expected, abs=1e-6)
+
+
+def test_ic_noise_matches_released_reference_then_target_order():
+    reference = torch.ones(12, 96)
+    anchor, target = ic.ic_initial_noise(reference, rows=48, seed=42, device=torch.device("cpu"))
+    rng = torch.Generator().manual_seed(42)
+    expected_anchor = 0.999 * reference + 0.001 * torch.randn(12, 96, generator=rng)
+    expected_target = torch.randn(1, 48, 96, generator=rng)[0]
+    assert torch.equal(anchor, expected_anchor)
+    assert torch.equal(target, expected_target)
+
+
+def test_refinement_places_prior_rows_on_each_noise_device():
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+
+    video, audio = MiniMaxH3Pipeline._renoise_rows(
+        (torch.zeros(1, 24, 2, 8, 12), torch.zeros(2, 32, 3)),
+        noise_video=torch.empty(48, 96, device="meta"),
+        noise_audio=torch.zeros(6, 32),
+        sigma_video=0.8,
+        sigma_audio=0.3,
+    )
+    assert video.device.type == "meta"
+    assert audio.device.type == "cpu"
+    assert torch.equal(audio, torch.zeros_like(audio))
+
+
+def _bundle(root):
+    original = _write_bundle(root)
+    lora = {
+        k: v.repeat((128, 1) if k.endswith(".lora_A.weight") else (1, 128))
+        / (1 if k.endswith(".lora_A.weight") else 128)
+        for k, v in original.items()
+    }
+
+    save_file(lora, str(root / ic.IC_LORA_FILE), metadata={"format": "lora"})
+    (root / "config.json").write_text(
+        json.dumps({"name": "Open-H3-Regenerate-2K-IC", "base_component": "transformer_ref"})
+    )
+    (root / "assets").mkdir()
+    save_file({"audio_latents": torch.zeros(2, 32, 3)}, str(root / ic.IC_SILENCE_FILE))
+    hf = {k: (v[:256] if k.endswith(".lora_A.weight") else v[:, :256]) * 0.125 for k, v in lora.items()}
+    for stem, shape in [("linear_1", (8, 4)), ("linear_2", (4, 8))]:
+        for target in ("time_embedder", "endpoint_time_embedder"):
+            hf[f"transformer.{target}.{stem}.lora_A.weight"] = torch.ones(256, shape[1]) * 0.01
+            hf[f"transformer.{target}.{stem}.lora_B.weight"] = (
+                torch.ones(shape[0], 256) * (0.03 if target.startswith("endpoint") else 0.02) * (3 / 256)
+            )
+    save_file(
+        hf,
+        str(root / ic.IC_HYPERFLOW_FILE),
+        metadata={
+            "hyperflow": "true",
+            "hyperflow_version": "1.0",
+            "hyperflow_video_shift": "12.0",
+            "time_embedder_dtype": "fp32",
+            "hyperflow_sigmas": json.dumps(ic.IC_RAW_SIGMAS),
+            "lora_rank": "256",
+            "lora_alpha": "256",
+            "hyperflow_gate": ".25",
+        },
+    )
+    sharp = {}
+    for i in range(2):
+        prefix = f"diffusion_model.blocks.{i}"
+        sharp[prefix + ".attn.qkv_proj.lora_A.weight"] = torch.ones(64, 8) * 0.05
+        sharp[prefix + ".attn.qkv_proj.lora_B.weight"] = torch.arange(24 * 64).reshape(24, 64).float() * 0.001
+        sharp[prefix + ".adaln_proj.linear.lora_A.weight"] = torch.ones(64, 8)
+        sharp[prefix + ".adaln_proj.linear.lora_B.weight"] = torch.zeros(144, 64)
+    save_file(sharp, str(root / ic.IC_SHARP_FILE))
+    return ic.MiniMaxH3RegenerateICAdapter.from_path(root, head_dim=4, num_blocks=2, num_refiner_blocks=1)
+
+
+def test_ic_fusion_preserves_original_endpoint_weights_and_merge_order(tmp_path):
+    adapter = _bundle(tmp_path)
+    for fusion in (adapter.hyperflow, adapter.sharp, adapter.fusion):
+        fusion._device = torch.device("cpu")
+    source = torch.full((8, 4), 0.1)
+    loaded = dict(adapter.apply([("time_embedder.proj_in.weight", source)]))
+    delta = torch.full_like(source, 0.0006)
+    torch.testing.assert_close(loaded["hyperflow_endpoint.proj_in.weight"], source + 1.5 * delta)
+    torch.testing.assert_close(loaded["time_embedder.proj_in.weight"], source + delta)
+    assert loaded["hyperflow_endpoint.proj_in.weight"].data_ptr() != loaded["time_embedder.proj_in.weight"].data_ptr()
+
+
+def test_ic_uses_released_silence_and_rejects_other_durations(tmp_path):
+    adapter = _bundle(tmp_path)
+    assert torch.equal(
+        adapter.silence_rows(num_frames=124, audio_t=3), minimax_h3_pack_audio_latent(torch.zeros(2, 32, 3))
+    )
+    with pytest.raises(OmniClientError, match="124"):
+        adapter.silence_rows(num_frames=125, audio_t=3)
+
+
+def test_ic_refine_context_keeps_draft_as_reference_and_original_audio(tmp_path):
+    adapter = _bundle(tmp_path)
+    pipeline, _ = _regenerate_pipeline(adapter)
+    pipeline._regenerate_silence_rows = lambda *_args, **_kwargs: torch.zeros(6, 32)
+    source = replace(_draft_conditioning(), task="ref2va")
+    counted = {}
+    pipeline._validate_refine_token_budget = lambda **kwargs: counted.update(kwargs)
+    context = pipeline._prepare_regenerate_inputs(source, _sampling())
+    assert counted["ref_blocks"] == context["ref_blocks"]
+    assert context["task"] == "ref2va"
+    assert context["video_shift"] == 12.0
+    assert context["num_steps"] == 3
+    assert torch.equal(context["visual_condition"], source.video_edit_clean_rows)
+    assert context["ref_blocks"] == [{"kind": "video", "latent_t": 2, "latent_h": 4, "latent_w": 6, "ref_audio_t": 0}]
+    assert torch.equal(context["regenerate_output_audio"], torch.full((2, 32, 3), 0.75))
+
+
+def test_sampler_delivers_next_sigma_endpoint_and_clean_audio_timestep():
+    branch, video, audio = _make_branch(text_len=5, latent_t=2, latent_h=4, latent_w=6, audio_t=3, seed=42)
+
+    class RecordingModel(_SegmentMeanModel):
+        hyperflow_gate = 0.25
+
+        def __call__(self, **kwargs):
+            self.last = kwargs
+            return super().__call__(**kwargs)
+
+    model = RecordingModel()
+    branch.locked_audio_rows = torch.zeros_like(audio)
+    state = SamplingState((video[branch.update_mask_dev], audio), ([0.8, 0.4, 0], [0.6, 0.2, 0]))
+    adapter = MiniMaxH3Model(model, branch, (video, audio))
+    outputs = MiniMaxH3ModelBatch({state: adapter})([ModelEvaluation(state, state.latents, (0.8, 0.6))])
+    assert len(outputs) == 1
+    call = model.last
+    times = call["unique_timesteps"]
+    assert torch.equal(call["endpoint_timesteps"], torch.where(torch.isclose(times, times.new_tensor(0.2)), 0.6, times))
+    assert not bool(torch.isclose(times, times.new_tensor(0.4)).any())
+
+
+def test_direct_ic_routing_and_default_refinement_are_up3():
+    assert resolve_model_class_name(IC_MODEL_ID) == "RegenerateH3Pipeline"
+    defaults = get_video_generation_defaults("RegenerateH3Pipeline")
+    assert (defaults.width, defaults.height, defaults.num_inference_steps) == (1344, 768, 3)
+
+
+def test_regenerate_preserved_audio_is_ready_for_the_decoder_device(tmp_path):
+    pipeline, _ = _regenerate_pipeline(_bundle(tmp_path))
+    pipeline.device = torch.device("meta")
+    pipeline._regenerate_silence_rows = lambda *_args, **_kwargs: torch.zeros(6, 32)
+    context = pipeline._prepare_regenerate_inputs(replace(_draft_conditioning(), task="ref2va"), _sampling())
+    assert context["regenerate_output_audio"].device == pipeline.device
+
+
+def test_ic_registry_formats_native_video_audio_and_metadata(tmp_path):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.registry import get_diffusion_post_process_func
+
+    config = OmniDiffusionConfig(model=str(tmp_path), model_class_name="RegenerateH3Pipeline")
+    postprocess = get_diffusion_post_process_func(config)
+    assert postprocess is not None
+    video = torch.zeros(1, 2, 4, 6, 3, dtype=torch.uint8)
+    audio = torch.zeros(1, 2, 16)
+    output = postprocess((video, audio), output_type="pt")
+    assert output["video"] is video
+    assert output["audio"] is audio
+    assert output["fps"] == 24
+    assert output["audio_sample_rate"] == 32000
+
+
+def test_ic_wrapper_preserves_caller_media_and_sampling(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_regenerate_h3 import (
+        MiniMaxH3Pipeline,
+        RegenerateH3Pipeline,
+    )
+
+    monkeypatch.setattr(MiniMaxH3Pipeline, "_prepare_request_inputs", lambda self, prompt, sampling: (prompt, sampling))
+    pipeline = object.__new__(RegenerateH3Pipeline)
+    sampling = _sampling()
+    original_extra = dict(sampling.extra_args)
+    prompt = {"prompt": "workbench", "multi_modal_data": {"source_video": "draft.mp4"}}
+    prepared, prepared_sampling = pipeline._prepare_request_inputs(prompt, sampling)
+    assert prompt["multi_modal_data"] == {"source_video": "draft.mp4"}
+    assert sampling.extra_args == original_extra
+    assert prepared["multi_modal_data"]["video"] == ["draft.mp4"]
+    assert prepared_sampling.extra_args["task"] == "ref2va"
+    assert prepared_sampling.extra_args["regenerate_ic"] is True
+
+
+@pytest.mark.parametrize("typed_cache", [False, True])
+def test_ic_constructor_disables_adaln_cache_for_both_config_forms(tmp_path, monkeypatch, typed_cache):
+    from vllm_omni.diffusion.data import DiffusionCacheConfig, OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_regenerate_h3 import (
+        MiniMaxH3Pipeline,
+        RegenerateH3Pipeline,
+    )
+
+    base = tmp_path / "Ref2VA"
+    (base / "transformer").mkdir(parents=True)
+    (base / "model_index.json").write_text("{}")
+    (base / "transformer/config.json").write_text("{}")
+    config = OmniDiffusionConfig(model=str(tmp_path), additional_config={"regenerate_base_model_path": str(tmp_path)})
+    config.cache_config = DiffusionCacheConfig() if typed_cache else {"minimax_h3_adaln_cache": True}
+
+    def init(self, **kwargs):
+        self.load_text_encoder = True
+        self.load_vae_encoder = True
+        self._regenerate = object()
+
+    monkeypatch.setattr(MiniMaxH3Pipeline, "__init__", init)
+    RegenerateH3Pipeline(od_config=config)
+    assert config.cache_config["minimax_h3_adaln_cache"] is False
+    assert config.cache_config["minimax_h3_adaln_offload"] is False
+    assert config.task_type == "ref2va"
+    assert config.lora_path == str(tmp_path)
+
+
+def test_native_embedding_interpolates_the_distinct_endpoint_profile():
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
+
+    class Projection(torch.nn.Module):
+        def forward(self, x):
+            return x, None
+
+    class Refiner(torch.nn.Module):
+        def forward(self, x, **kwargs):
+            return x
+
+    class Embedding(torch.nn.Module):
+        def __init__(self, scale):
+            super().__init__()
+            self.scale = scale
+
+        def forward(self, x):
+            return self.scale * x[:, None]
+
+    model = object.__new__(MiniMaxH3DiTModel)
+    torch.nn.Module.__init__(model)
+    model.hidden_size = 2
+    model.video_patch_proj = Projection()
+    model.audio_patch_proj = Projection()
+    model.condition_proj = Projection()
+    model.token_refiner = Refiner()
+    model.time_embedder = Embedding(3)
+    model.hyperflow_endpoint = Embedding(5)
+    model.hyperflow_gate = 0.25
+    times = torch.tensor([0.2, 1.0])
+    endpoints = torch.tensor([0.6, 1.0])
+    _, embedded = model._embed(
+        x=torch.ones(1, 4, 2),
+        audio_x=torch.ones(1, 4, 2),
+        text_embeddings_selected=torch.ones(2, 2),
+        unique_timesteps=times,
+        endpoint_timesteps=endpoints,
+        img_pos=torch.tensor([0]),
+        audio_pos=torch.tensor([1]),
+        text_pos=torch.tensor([2, 3]),
+        refiner_cu_seqlens=torch.tensor([0, 2, 2], dtype=torch.int32),
+        refiner_max_seqlen=2,
+        seq_len=4,
+        device=torch.device("cpu"),
+        local_span=(0, 4),
+    )
+    expected = 3 * times + 0.25 * (5 * endpoints - 3 * times)
+    torch.testing.assert_close(embedded[:, 0], expected)
+
+
+def test_ic_build_and_denoise_keep_reference_anchor_and_audio_fixed(tmp_path):
+    from vllm_omni.diffusion.models.minimax_h3.denoise_loop import minimax_h3_denoise_loop
+
+    adapter = _bundle(tmp_path)
+    pipeline, _ = _regenerate_pipeline(adapter)
+    pipeline._regenerate_silence_rows = lambda *_args, **_kwargs: torch.zeros(6, 32)
+
+    class HyperflowModel(_SegmentMeanModel):
+        hyperflow_gate = 0.25
+
+    model = HyperflowModel()
+    pipeline.transformer = model
+    pipeline._transformer_for_task = lambda _: model
+    pipeline.partition = "ref2va"
+    source = replace(_draft_conditioning(), task="ref2va")
+    context = pipeline._prepare_regenerate_inputs(source, _sampling())
+    kwargs = pipeline._denoise_kwargs(context)
+    kwargs.update(latent_h=8, latent_w=12)
+    built = pipeline._build_denoise_inputs(
+        **kwargs,
+        init_latents=(torch.zeros(1, 24, 2, 8, 12), torch.zeros(2, 32, 3)),
+        refine=context["latent_refine"],
+    )
+    branch = built["branch"]
+    expected_anchor, _ = ic.ic_initial_noise(source.video_edit_clean_rows, rows=48, seed=17, device=pipeline.device)
+    assert torch.equal(built["cond_anchor"], expected_anchor)
+    video, audio = minimax_h3_denoise_loop(
+        model=model,
+        positive=branch,
+        initial_video_rows=built["video_rows"],
+        initial_audio_rows=built["audio_rows"],
+        keyframe_cond_rows=built["cond_anchor"],
+        audio_ref_rows=None,
+        sigmas_video=built["sigmas_video"],
+        sigmas_audio=built["sigmas_audio"],
+        device=pipeline.device,
+    )
+    assert len(model.calls) == 3
+    assert torch.isfinite(video).all()
+    assert torch.equal(video[~branch.update_mask_dev], expected_anchor)
+    assert torch.equal(audio, torch.zeros_like(audio))
+
+
+def test_bundle_with_both_adapters_selects_ic_and_keeps_custom_grids_out(tmp_path):
+    from vllm_omni.diffusion.models.minimax_h3.regenerate import resolve_regenerate_adapter
+
+    _bundle(tmp_path)
+    model = SimpleNamespace(arch=SimpleNamespace(attention_head_dim=4, num_layers=2, token_refiner_num_layers=1))
+    adapter = resolve_regenerate_adapter(SimpleNamespace(lora_path=str(tmp_path)), model)
+    assert adapter.is_ic
+    assert adapter.check_request(_sampling()) == 3
+    for key, value in [("sigmas", [1.0, 0.0]), ("guidance_scale", 2.0)]:
+        sampling = _sampling()
+        setattr(sampling, key, value)
+        with pytest.raises(OmniClientError):
+            adapter.check_request(sampling)

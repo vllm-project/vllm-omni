@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -32,7 +33,7 @@ from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION
 from vllm_omni.diffusion.layers.activation import SiluAndMul
-from vllm_omni.diffusion.layers.fused_qk_norm_rope import fused_qkv_split_norm_rope
+from vllm_omni.diffusion.layers.fused_qk_norm_rope import _apply_rope_table, fused_qkv_split_norm_rope
 from vllm_omni.diffusion.layers.indexed_modulation import (
     indexed_gate,
     indexed_gate_rms_norm_scale_shift,
@@ -43,6 +44,7 @@ from vllm_omni.diffusion.layers.rope import RotaryEmbedding
 from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache, PinnedModuleStager
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
+from .numerics import MiniMaxH3RMSNorm, reference_gate, reference_scale_shift
 from .ops.fc1_swiglu import fc1_swiglu, fc1_swiglu_supported
 from .vdnh3 import VDNConfig, VDNH3HybridAttention
 
@@ -196,10 +198,11 @@ def _norm(size: int, *, eps: float, dtype: torch.dtype = _BF16_DTYPE) -> RMSNorm
     # RMSNorm uses fp32 accumulation with bf16 inputs and outputs.
     # torch.nn.RMSNorm upcasts reduced-precision inputs for the variance
     # reduction, matching that accumulation semantic.
-    return RMSNorm(size, eps=eps, dtype=dtype)
+    return MiniMaxH3RMSNorm(size, eps=eps, dtype=dtype)
 
 
 class MiniMaxH3Attention(nn.Module):
+    reference_numerics: bool = False
     # Full sparse checkpoints pin a ratio; legacy adapters use backend top-k.
     vsa_sparsity: float | None = None
     vsa_tile_size: int = 64
@@ -479,12 +482,13 @@ class MiniMaxH3Attention(nn.Module):
             extra=extra,
             video_layout=video_layout,
         )
-        return self.attention(
-            q.unsqueeze(0),
-            k.unsqueeze(0),
-            v.unsqueeze(0),
-            metadata,
-        ).squeeze(0)
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION) if self.reference_numerics else nullcontext():
+            return self.attention(
+                q.unsqueeze(0),
+                k.unsqueeze(0),
+                v.unsqueeze(0),
+                metadata,
+            ).squeeze(0)
 
     def _project_qkv(
         self, x: torch.Tensor, rope_table: torch.Tensor | None, vdn_window: VDNLayout | None = None
@@ -494,6 +498,14 @@ class MiniMaxH3Attention(nn.Module):
         if self.vdn is not None and vdn_window is None:
             raise ValueError(f"{self._prefix} is VDN-H3 hybrid attention but received no VDN window")
         head_counts = [self.num_heads, self.num_kv_heads, self.num_kv_heads]
+        if self.reference_numerics:
+            packed = qkv.unflatten(-1, (-1, self.head_dim))
+            q_raw, k_raw, v = packed.split(head_counts, dim=1)
+            q, k = self.q_norm(q_raw), self.k_norm(k_raw)
+            if rope_table is not None:
+                q = _apply_rope_table(q, rope_table, self.rot_dim)
+                k = _apply_rope_table(k, rope_table, self.rot_dim)
+            return q, k, v, q_raw, k_raw
         if rope_table is None:
             packed = qkv.unflatten(-1, (-1, self.head_dim))
             q_raw, k_raw, v = packed.split(head_counts, dim=1)
@@ -598,6 +610,8 @@ class MiniMaxH3Attention(nn.Module):
 
 
 class MiniMaxH3MLP(nn.Module):
+    reference_numerics: bool = False
+
     def __init__(
         self,
         arch: MiniMaxH3DiTArchConfig,
@@ -629,7 +643,11 @@ class MiniMaxH3MLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self._fuse_fc1_swiglu(x):
+        if self.reference_numerics:
+            hidden, _ = self.fc1(x)
+            gate, up = hidden.chunk(2, dim=-1)
+            hidden = nn.functional.silu(gate) * up
+        elif self._fuse_fc1_swiglu(x):
             hidden = fc1_swiglu(x, self.fc1.weight)
         else:
             hidden, _ = self.fc1(x)
@@ -777,6 +795,8 @@ class MiniMaxH3AdalnProj(nn.Module):
 
 
 class MiniMaxH3DiTBlock(nn.Module):
+    reference_numerics: bool = False
+
     def __init__(
         self,
         arch: MiniMaxH3DiTArchConfig,
@@ -861,7 +881,10 @@ class MiniMaxH3DiTBlock(nn.Module):
             gate_mlp,
         ) = self.adaln_proj(t_emb)
 
-        if pending_gate is None:
+        if self.reference_numerics:
+            residual = x if pending_gate is None else reference_gate(x, *pending_gate, combined_indices)
+            h = reference_scale_shift(self.norm1(residual), shift_msa, scale_msa, combined_indices)
+        elif pending_gate is None:
             residual = x
             h = rms_norm_indexed_scale_shift(
                 x,
@@ -898,18 +921,24 @@ class MiniMaxH3DiTBlock(nn.Module):
             reference_isolation=reference_isolation,
             vdn_window=vdn_window,
         )
-        x, h = indexed_gate_rms_norm_scale_shift(
-            residual,
-            gate_msa,
-            h,
-            self.norm2.weight,
-            shift_mlp,
-            scale_mlp,
-            combined_indices,
-            self.norm2.variance_epsilon,
-        )
+        if self.reference_numerics:
+            x = reference_gate(residual, gate_msa, h, combined_indices)
+            h = reference_scale_shift(self.norm2(x), shift_mlp, scale_mlp, combined_indices)
+        else:
+            x, h = indexed_gate_rms_norm_scale_shift(
+                residual,
+                gate_msa,
+                h,
+                self.norm2.weight,
+                shift_mlp,
+                scale_mlp,
+                combined_indices,
+                self.norm2.variance_epsilon,
+            )
         residual = x
         h = self.mlp(h)
+        if self.reference_numerics:
+            return reference_gate(residual, gate_mlp, h, combined_indices)
         if defer_gate:
             return residual, (gate_mlp, h)
         return indexed_gate(residual, gate_mlp, h, combined_indices)

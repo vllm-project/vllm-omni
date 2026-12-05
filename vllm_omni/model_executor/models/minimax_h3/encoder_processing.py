@@ -645,7 +645,8 @@ def prepare_encoder_inputs(
     if not isinstance(regenerate, bool):
         raise OmniClientError("MiniMax H3 regenerate must be a boolean")
     if regenerate:
-        if task != "t2va" or source_video is None or source_audio is not None:
+        ic = extra_args.get("regenerate_ic") is True
+        if task != ("ref2va" if ic else "t2va") or source_video is None or source_audio is not None:
             raise OmniClientError("MiniMax H3 regenerate takes a prompt and one source_video draft")
         if raw_video_edit_mask is not None or raw_audio_edit_mask is not None:
             raise OmniClientError("MiniMax H3 regenerate does not take noise masks")
@@ -784,7 +785,7 @@ def prepare_encoder_inputs(
                                 item.get("duration_seconds"),
                             ),
                         )
-                        if item["input_has_audio"]
+                        if item["input_has_audio"] and not extra_args.get("regenerate_ic", False)
                         else None
                         for item in prepared_videos
                     ]
