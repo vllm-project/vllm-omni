@@ -874,15 +874,14 @@ class TestDistributedLayerwiseOffloadHook:
         chunked,
         h3_bits,
     ):
-        """DLO must reconstruct finalized MX weights and scales byte-for-byte.
+        """DLO must reconstruct finalized online-MXFP8 tensors byte-for-byte.
 
-        Covers both online-MXFP8 layouts — the NPU method's contiguous
-        pre-transposed (K, N) fp8 weight with a contiguous (K_groups/2, N, 2)
-        e8m0 scale and the XPU vLLM-kernel method's (N, K) fp8 weight whose
-        e8m0 scale is a transposed view over (K/32, N) — as well as the
-        MiniMax-H3 native MX uint8 weight/scale layouts (h3_bits = 4, 8). The
-        weight and e8m0 scale dtype groups must survive the flat-shard
-        AllGather independently.
+        One block carries both finalized online-MXFP8 layouts: the NPU method
+        leaves a contiguous pre-transposed (K, N) fp8 weight with a contiguous
+        (K_groups/2, N, 2) e8m0 block scale, while the vLLM-kernel method
+        (XPU) leaves an (N, K) fp8 weight whose e8m0 scale is a transposed
+        view over a contiguous (K/32, N) buffer.  The fp8 and e8m0 dtype
+        groups must survive the flat-shard AllGather independently.
         """
 
         class OnlineMxfp8Block(nn.Module):
@@ -977,7 +976,9 @@ class TestDistributedLayerwiseOffloadHook:
         assert torch.uint8 in collective_dtypes
         assert torch.float8_e8m0fnu not in collective_dtypes
 
+        assert set(dict(rank0_block.named_parameters()).keys()) == expected.keys()
         for name, tensor in rank0_block.named_parameters():
+            assert tensor.dtype == expected[name].dtype
             assert tensor.stride() == expected_strides[name]
             # Compare raw bytes in logical order: float8/e8m0 CPU upcasts are
             # version-sensitive, while contiguous().view(uint8) is an exact

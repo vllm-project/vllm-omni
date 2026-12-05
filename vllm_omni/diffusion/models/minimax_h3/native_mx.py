@@ -1,14 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Ascend native MX execution for ModelSlim H3 component deliveries.
-
-Delivery dual-scale FP4 uses groups of 32, unlike the runtime's dual-level
-kernel (512). The reader reconstructs FP32 weights using both scales, which are
-narrowed to BF16 during weight staging (matching H3's runtime ``params_dtype``)
-before single-scale MX encoding. That BF16 staging step is an accepted part of
-the error budget relative to 4/8-bit MX group quantization. No floating GEMM
-fallback is used.
-"""
+"""Ascend native MX execution for ModelSlim H3 component deliveries."""
 
 from __future__ import annotations
 
@@ -23,44 +15,35 @@ from vllm.model_executor.utils import replace_parameter
 
 from vllm_omni.quantization.int8_config import LazyWeightMixin
 
-from .offline_quantization import (
-    MX4_DUAL_SCHEME,
-    MX4_SINGLE_SCHEME,
-    MX8_SCHEME,
-    MX_SCHEMES,
-    require_native_family,
-)
+from .offline_quantization import MX4_SCHEMES, MX8_SCHEME, require_native_family
 
 if TYPE_CHECKING:
     from .offline_quantization import OfflineComponentCheckpoint
 
 logger = init_logger(__name__)
 _OUTPUT_CHUNK = 32768
-_EXECUTED_BITS: set[int] = set()
 
 
 def _target_bits(scheme: str) -> int | None:
-    if scheme in {MX4_SINGLE_SCHEME, MX4_DUAL_SCHEME}:
-        return 4
-    return 8 if scheme == MX8_SCHEME else None
+    return 4 if scheme in MX4_SCHEMES else (8 if scheme == MX8_SCHEME else None)
 
 
 @torch.no_grad()
 def quantize_mx_weight(weight: torch.Tensor, bits: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-    """Convert a reconstructed matrix once; return plain transportable bytes."""
+    """Convert a reconstructed matrix once into plain uint8 MX weight and E8M0 scale."""
     import torch_npu
 
-    if device.type != "npu" or bits not in (4, 8):
-        raise ValueError("H3 native MX requires an NPU and bits=4 or bits=8")
     require_native_family("mx", device)
-    if weight.ndim != 2 or min(weight.shape) <= 0 or not torch.isfinite(weight).all():
-        raise ValueError("native MX weight must be a finite matrix")
+    if bits not in (4, 8) or weight.ndim != 2 or min(weight.shape) <= 0:
+        raise ValueError("H3 native MX requires a non-empty 2D weight and bits=4 or bits=8")
     padded_k = (weight.shape[1] + 63) // 64 * 64
     dtype = torch_npu.float4_e2m1fn_x2 if bits == 4 else torch_npu.float8_e4m3fn
     weights, scales = [], []
     for chunk in weight.split(_OUTPUT_CHUNK, dim=0):
-        chunk = chunk.to(device=device, dtype=torch.bfloat16)
-        chunk = nn.functional.pad(chunk, (0, padded_k - weight.shape[1]))
+        chunk = chunk.to(dtype=torch.bfloat16)
+        if not torch.isfinite(chunk).all():
+            raise ValueError("native MX weight must remain finite after BF16 staging")
+        chunk = nn.functional.pad(chunk.to(device=device), (0, padded_k - weight.shape[1]))
         q, scale = torch_npu.npu_dynamic_mx_quant(
             chunk, dst_type=dtype, axis=-1, block_size=32, round_mode="rint", scale_alg=0
         )
@@ -72,35 +55,18 @@ def quantize_mx_weight(weight: torch.Tensor, bits: int, device: torch.device) ->
 def native_mx_linear(
     x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, bits: int, bias: torch.Tensor | None
 ) -> torch.Tensor:
-    """Dynamic MX activations and native low-bit GEMM, including wide H3 AdaLN."""
+    """Dynamic MX activation quant + chunked native low-bit GEMM on Ascend A5."""
     if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise ValueError(
-            "native MX activations must be FP16, BF16, or FP32; packed weight dtype is not an activation dtype"
-        )
+        raise ValueError("native MX activations must be FP16, BF16, or FP32")
 
     import torch_npu
 
     if x.device.type != "npu" or weight.device != x.device or scale.device != x.device:
         raise ValueError("native MX inputs, weight, and scale must reside on the same NPU")
     require_native_family("mx", x.device)
-    if bits not in (4, 8) or x.ndim < 1 or weight.ndim != 2 or weight.dtype != torch.uint8:
-        raise ValueError("native MX requires bits=4/8, byte matrix storage, and a floating activation")
-    if scale.dtype != torch.uint8 or scale.shape != (
-        weight.shape[0],
-        (weight.shape[1] * (2 if bits == 4 else 1)) // 64,
-        2,
-    ):
-        raise ValueError("native MX scale layout must match weight output rows and K groups")
-    if bias is not None and (
-        bias.shape != (weight.shape[0],) or not bias.is_floating_point() or bias.device != x.device
-    ):
-        raise ValueError("native MX bias must match floating output channels on the same NPU")
     shape, output_dtype = x.shape, x.dtype
     padded_k = weight.shape[1] * (2 if bits == 4 else 1)
-    if shape[-1] > padded_k:
-        raise ValueError("native MX input exceeds the prepared weight width")
-    x = x.reshape(-1, shape[-1]).to(torch.bfloat16)
-    x = nn.functional.pad(x, (0, padded_k - shape[-1]))
+    x = nn.functional.pad(x.reshape(-1, shape[-1]).to(torch.bfloat16), (0, padded_k - shape[-1]))
     mx_dtype = torch_npu.float4_e2m1fn_x2 if bits == 4 else torch_npu.float8_e4m3fn
     xq, xs = torch_npu.npu_dynamic_mx_quant(
         x, dst_type=mx_dtype, axis=-1, block_size=32, round_mode="rint", scale_alg=0
@@ -109,40 +75,24 @@ def native_mx_linear(
     for offset in range(0, weight.shape[0], _OUTPUT_CHUNK):
         w = weight[offset : offset + _OUTPUT_CHUNK]
         if bits == 4 and w.storage_offset() != 0:
-            # The FP4 override reinterprets uint8 storage offsets in nibble
-            # units. Rebase DLO views and later AdaLN chunks before dispatch;
-            # contiguous() can return the same view with its nonzero offset.
-            # Copy at most one output chunk, keeping native low-bit compute.
             w = w.clone()
         elif bits == 8:
             w = w.view(torch.float8_e4m3fn)
-        # Keep BF16 output for the documented native MX kernel contract. Audio
-        # VAE's public FP32 boundary is restored after the low-bit multiply.
-        y = torch_npu.npu_quant_matmul(
-            xq,
-            w.transpose(0, 1),
-            scale[offset : offset + _OUTPUT_CHUNK].transpose(0, 1),
-            x1_dtype=mx_dtype,
-            x2_dtype=mx_dtype,
-            scale_dtype=torch_npu.float8_e8m0fnu,
-            pertoken_scale=xs,
-            pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
-            output_dtype=torch.bfloat16,
-            group_sizes=[1, 1, 32],
+        outputs.append(
+            torch_npu.npu_quant_matmul(
+                xq,
+                w.transpose(0, 1),
+                scale[offset : offset + _OUTPUT_CHUNK].transpose(0, 1),
+                x1_dtype=mx_dtype,
+                x2_dtype=mx_dtype,
+                scale_dtype=torch_npu.float8_e8m0fnu,
+                pertoken_scale=xs,
+                pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+                output_dtype=torch.bfloat16,
+                group_sizes=[1, 1, 32],
+            )
         )
-        outputs.append(y)
     output = torch.cat(outputs, dim=-1).to(output_dtype)
-    if bits not in _EXECUTED_BITS:
-        logger.info(
-            "H3 native MX executed W%dA%d: npu_dynamic_mx_quant + npu_quant_matmul; "
-            "activation=%s weight_storage=%s output=%s group=32",
-            bits,
-            bits,
-            xq.dtype,
-            weight.dtype,
-            output.dtype,
-        )
-        _EXECUTED_BITS.add(bits)
     if bias is not None:
         output = output + bias.to(output_dtype)
     return output.reshape(*shape[:-1], weight.shape[0])
@@ -151,36 +101,17 @@ def native_mx_linear(
 class NativeMXLinearMethod(LazyWeightMixin, LinearMethodBase):
     """TP-aware lazy loading followed by native MX conversion once per layer."""
 
+    supports_dlo_allgather_plain_bytes = True
+
     def __init__(self, bits: int) -> None:
         self.bits = bits
-
-    def create_weights(
-        self,
-        layer: nn.Module,
-        input_size_per_partition: int,
-        output_partition_sizes: list[int],
-        input_size: int,
-        output_size: int,
-        params_dtype: torch.dtype,
-        **extra_weight_attrs,
-    ) -> None:
-        super().create_weights(
-            layer,
-            input_size_per_partition,
-            output_partition_sizes,
-            input_size,
-            output_size,
-            params_dtype,
-            **extra_weight_attrs,
-        )
-        layer._native_mx_storage_device = layer._load_device
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
         from vllm_omni.diffusion.distributed.utils import get_local_device
 
-        storage_device = layer._native_mx_storage_device
+        storage_device = layer.weight.device
         weight, scale = quantize_mx_weight(layer.weight, self.bits, get_local_device())
         replace_parameter(layer, "weight", weight.to(storage_device))
         layer.register_parameter("weight_scale", nn.Parameter(scale.to(storage_device), requires_grad=False))
@@ -194,8 +125,6 @@ class NativeMXLinearMethod(LazyWeightMixin, LinearMethodBase):
 
 class H3NativeMXConfig(QuantizationConfig):
     """Delivery-driven model-local MX config; no global quantization override."""
-
-    delivery_schemes = MX_SCHEMES
 
     def __init__(self, targets: dict[str, int]) -> None:
         super().__init__()
@@ -227,20 +156,13 @@ class H3NativeMXConfig(QuantizationConfig):
 
     def validate_model_targets(self, model: nn.Module) -> None:
         installed = {
-            name: module.quant_method.bits
-            for name, module in model.named_modules()
-            if isinstance(getattr(module, "quant_method", None), NativeMXLinearMethod)
+            n: m.quant_method.bits
+            for n, m in model.named_modules()
+            if isinstance(getattr(m, "quant_method", None), NativeMXLinearMethod)
         }
         if installed != self.targets:
-            missing = sorted(self.targets.keys() - installed.keys())
-            mismatched = sorted(
-                name for name in self.targets.keys() & installed.keys() if installed[name] != self.targets[name]
-            )
-            extra = sorted(installed.keys() - self.targets.keys())
-            raise ValueError(
-                f"native MX targets must all use native methods; "
-                f"missing={missing} bits_mismatch={mismatched} extra={extra}"
-            )
+            diff = {k: p for k in self.targets | installed if (p := (self.targets.get(k), installed.get(k)))[0] != p[1]}
+            raise ValueError(f"native MX target mismatch: {diff}")
 
     @classmethod
     def from_checkpoint(cls, checkpoint: OfflineComponentCheckpoint) -> H3NativeMXConfig:
@@ -252,13 +174,11 @@ class H3NativeMXConfig(QuantizationConfig):
                 continue
             module = name.removesuffix(".weight")
             if checkpoint.diffusers_weights:
-                target = _resolve_native_target(module)
-                if target is None:
+                if (target := _resolve_native_target(module)) is None:
                     raise ValueError(f"unsupported native MX H3 projection: {module}")
                 module = target[0]
             scheme = checkpoint.description.get(name, "FLOAT")
-            allowed = cls.delivery_schemes
-            if scheme != "FLOAT" and scheme not in allowed:
+            if scheme != "FLOAT" and _target_bits(scheme) is None:
                 raise ValueError(f"{cls.__name__} incompatible delivery format: {scheme}")
             schemes.setdefault(module, set()).add(scheme)
         targets = {}

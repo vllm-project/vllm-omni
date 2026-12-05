@@ -266,10 +266,8 @@ omni = Omni(model="<autoround-mxfp8-model>")
    platform's implementation (`npu_dynamic_mx_quant` on NPU, vLLM's online
    MXFP8 path on CUDA/XPU). This adds a one-time loading overhead but requires
    no checkpoint preparation.
-2. Offline mode loads FP8 weights directly from the checkpoint. Scales are
-   stored as `uint8` bytes in safetensors (same bit layout as
-   `float8_e8m0fnu`) and are reinterpreted at load time without a dtype
-   conversion.
+2. Offline mode loads preprocessed native MXFP8 or AutoRound FP8 weights directly from the checkpoint (scales are
+   stored as `uint8` bytes in safetensors with the same bit layout as `float8_e8m0fnu` and are reinterpreted at load time without a dtype conversion). MiniMax H3 offline `native_mx` instead stages and encodes once at load time as described below.
 3. If the offline checkpoint was produced with the old `merge_mxfp8_checkpoint.py`
    interface (arguments `--quant-dir`, `--orig-dir`, `--meta-json`,
    `--output-dir`), regenerate it with the current script. The old script
@@ -278,11 +276,7 @@ omni = Omni(model="<autoround-mxfp8-model>")
 
 ## MiniMax H3 offline MX checkpoints
 
-On Ascend A5 (`Ascend950*`), MiniMax H3 can override component weight sources
-with ModelSlim MXFP8 (`W8A8_MXFP8`) and MXFP4 (`W4A4_MXFP4` or
-`W4A4_MXFP4_DUALSCALE`) checkpoints while keeping `model` pointed at the
-original H3 partition for architecture config, tokenizer, text encoder, and
-trusted VAE modeling code.
+On Ascend A5 (`Ascend950*`), MiniMax H3 can override transformer weights with ModelSlim `W8A8_MXFP8` and `W4A4_MXFP4` / `W4A4_MXFP4_DUALSCALE` deliveries while keeping `model` at the original partition:
 
 ```python
 omni = Omni(
@@ -290,31 +284,13 @@ omni = Omni(
     trust_remote_code=True,
     quantization_config=None,
     additional_config={
-        "offline_quantization": {
-            "components": {
-                "transformer": "/path/to/mx/transformer",
-            },
-            "execution_mode": "native_mx",
-        },
+        "offline_quantization": {"components": {"transformer": "/path/to/mx/transformer"}, "execution_mode": "native_mx"},
     },
 )
 ```
 
-- Pass `path` for a single transformer directory or `components` with
-  `"transformer"` to override DiT weights.
-- Keep `quantization_config=None` when overriding `transformer`. `execution_mode`
-  defaults to `native_auto` (resolving to `native_mx` on Ascend A5); use
-  `execution_mode="dequantize"` for CPU floating-point weight reconstruction
-  without native MX kernels.
-- Delivery metadata selects per-layer precision (`W8A8_MXFP8` -> W8A8,
-  `W4A4_MXFP4` / `W4A4_MXFP4_DUALSCALE` -> W4A4, `FLOAT` unchanged). All
-  constituents of a fused QKV projection must share a scheme.
-- At load time, all delivery scales (including optional FP32 dual scales) are
-  applied before encoding weights once into native single-scale MX groups of
-  32 for `npu_dynamic_mx_quant` and `npu_quant_matmul`.
-- Currently requires a standalone native H3 partition without HSDP, host
-  weight runtime, LoRA/fused adapters, or a combined FL2VA/Ref2VA model.
-- Real Ascend A5 kernel regression tests (`tests/platforms/npu/quant/test_h3_native_mx.py`)
-  are currently validated manually on A5 hardware because NPU CI pipelines do
-  not yet define an A5 test lane; run manually on A5 with
-  `pytest -s -v tests/platforms/npu/quant/test_h3_native_mx.py -m 'advanced_model and npu and A5'`.
+- Pass `path` or `components={"transformer": ...}` with transformer `quantization_config=None` (other component configs allowed); `execution_mode` defaults to `native_auto` (`native_mx` on A5), or `dequantize` on CPU.
+- Per-layer precision follows `quant_model_description.json`; fused QKV projections must share one scheme in `native_mx`. Identical `*.safetensors.index.json` aliases coexist; conflicting maps fail.
+- Dual-scale FP4 reconstructs with both scales (omitted `weight_dual_scale` warns and falls back to single-scale), stages in BF16, and encodes once into MX groups of 32.
+- Requires a standalone H3 partition without HSDP, HWR, file-backed offload, ControlNet, LoRA/fused adapters, or combined FL2VA/Ref2VA (standalone `W4A4_MXFP4` Ref2VA is not yet E2E validated on A5).
+- Manual A5 test: `pytest -s -v tests/platforms/npu/quant/test_h3_native_mx.py -m 'advanced_model and npu and A5' --run-level advanced_model`.
