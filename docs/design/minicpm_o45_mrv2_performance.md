@@ -283,6 +283,10 @@ stores its outputs in the original row/frame order. Attention layers sharing
 metadata retain that aliasing; independent groups retain separate buffers.
 Capture warmup and failure rollback restore the request state, KV and RNG.
 Other sampling paths retain the full-K graph callback and eager fallback.
+Ordinary HTTP chat can use this fast path through either the default duplex
+deployment or the turn engine. Requests marked `native_duplex` decline the
+fused workspace and retain the per-frame fallback for their chunk budgets and
+turn-end drain. HTTP throughput does not establish realtime duplex throughput.
 
 Prefill admission is decided once per scheduler step. The draft guard and
 waiting-queue isolation share that decision, including when the maximum wait
@@ -675,6 +679,8 @@ automatic deployment selection and the turn YAML, without a tuning overlay.
 The realtime session admission limit remains 16, independently of the HTTP
 stage queues. HTTP Seed-TTS RTF and realtime duplex busy RTF measure different
 workloads and must be validated separately.
+Streaming-audio encoder graph batches follow the realtime session cap, avoiding
+the unused batch-32 arena when only 16 sessions can be admitted.
 
 The CUDA deployment sets `cfm_drop_upstream_att_buffer: true` to remove the
 unused upstream CFM/DiT chunk attention buffers before device placement.
