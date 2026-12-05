@@ -50,6 +50,11 @@ def test_tiny_checkpoint_is_required_only_when_selected(tmp_path) -> None:
         _validate_local_model_files(str(tmp_path), vae_backend="taew2_2")
     (tmp_path / "taew2_2.pth").touch()
     _validate_local_model_files(str(tmp_path), vae_backend="taew2_2")
+    with pytest.raises(FileNotFoundError, match="FantasyDecoder/model.pt"):
+        _validate_local_model_files(str(tmp_path), vae_backend="fantasydecoder")
+    (tmp_path / "FantasyDecoder").mkdir()
+    (tmp_path / "FantasyDecoder" / "model.pt").touch()
+    _validate_local_model_files(str(tmp_path), vae_backend="fantasydecoder")
     with pytest.raises(ValueError, match="abot_vae"):
         _validate_local_model_files(str(tmp_path), vae_backend="unknown")
 
