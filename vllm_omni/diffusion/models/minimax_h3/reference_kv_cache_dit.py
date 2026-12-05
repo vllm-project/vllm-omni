@@ -15,6 +15,8 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_STATE
 
+from .reference_kv_cache import MiniMaxH3ReferenceKVTier2State, ReferenceKVRefreshRequiredError
+
 logger = init_logger(__name__)
 
 
@@ -39,11 +41,56 @@ class _ReferenceCacheManager:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._manager, name)
 
+    def set_context(self, name: str) -> Any:
+        owner = self._owner()
+        key = owner._reference_resume_key if owner is not None else None
+        if owner is not None and key is not None:
+            state, step = key
+            state = state()
+            if state is not None and state.current_step == step and name == owner.cache_context:
+                # Implicit refresh belongs to the next logical evaluation,
+                # not the full-layout replay of an already-counted probe.
+                return self._manager.get_context()
+        return self._manager.set_context(name)
+
     def can_cache(self, *args, **kwargs) -> bool:
         owner = self._owner()
+        state = owner._reference_state if owner is not None else None
         if owner is not None and owner._reference_force_compute:
+            if state is not None and state.refresh_due:
+                self._request_refresh(owner, state)
             return False
-        return self._manager.can_cache(*args, **kwargs)
+        hit = self._manager.can_cache(*args, **kwargs)
+        if state is not None and state.refresh_due:
+            if hit:
+                state.refresh_reason = "cache_hit_deferred"
+            else:
+                self._request_refresh(owner, state)
+        return hit
+
+    @staticmethod
+    def _request_refresh(owner: "MiniMaxH3CachedBlocks", state: MiniMaxH3ReferenceKVTier2State) -> None:
+        # The clock has advanced, but no middle output/cache hit is committed.
+        owner._reference_resume_key = (ref(state), state.current_step)
+        raise ReferenceKVRefreshRequiredError("due reference KV on a Cache-DiT miss")
+
+    def mark_step_begin(self) -> None:
+        owner = self._owner()
+        state = owner._reference_state if owner is not None else None
+        key = (ref(state), state.current_step) if state is not None else None
+        if key is not None and owner._reference_resume_key == key:
+            owner._reference_resume_key = None
+            # The probe already advanced the request clock. Full-layout
+            # history has just been reset; initialize its calibrators once.
+            context = self._manager.get_context()
+            if context.has_calibrators():
+                for calibrator in context.get_calibrators():
+                    if calibrator is not None:
+                        calibrator.mark_step_begin()
+            return
+        if owner is not None:
+            owner._reference_resume_key = None
+        self._manager.mark_step_begin()
 
 
 class MiniMaxH3CachedBlocks(CachedBlocks_Pattern_3_4_5):
@@ -53,6 +100,7 @@ class MiniMaxH3CachedBlocks(CachedBlocks_Pattern_3_4_5):
         self._reference_state = None
         self._reference_phase_key = None
         self._reference_skips_notified = False
+        self._reference_resume_key = None
         self.context_manager = _ReferenceCacheManager(self.context_manager, self)
 
     def _clear_reference_history(self) -> None:
@@ -94,6 +142,9 @@ class MiniMaxH3CachedBlocks(CachedBlocks_Pattern_3_4_5):
             return super().forward(hidden_states, *args, **kwargs)
 
         self.context_manager.set_context(self.cache_context)
+        if state.current_step == 0 and state.cache_dit_policy == "hit":
+            # Cache-DiT installs this wrapper only inside its patched forward.
+            configure_reference_cache_schedule(nn.ModuleList([self]), state)
         phase_key = (
             ref(state),
             state.reference_epoch,
@@ -118,13 +169,46 @@ class MiniMaxH3CachedBlocks(CachedBlocks_Pattern_3_4_5):
                 # Bn=0 has no tail callback, but still must account for skips.
                 self._notify_reference_skips()
             return result
+        except ReferenceKVRefreshRequiredError:
+            # Keep the single-use clock token for the full-layout replay.
+            self._reference_phase_key = None
+            raise
         except Exception:
+            self._reference_resume_key = None
             self._reference_phase_key = None
             self._clear_reference_history()
             raise
         finally:
             self._reference_state = None
             self._reference_force_compute = False
+
+
+def configure_reference_cache_schedule(blocks: nn.ModuleList, state: MiniMaxH3ReferenceKVTier2State | None) -> None:
+    """Enable hit priority only for the supported single H3 wrapper contract."""
+    if state is None or state.cache_dit_policy != "hit":
+        return
+    supported = (
+        isinstance(state, MiniMaxH3ReferenceKVTier2State)
+        and state.refresh_interval > 1
+        and len(blocks) == 1
+        and isinstance(blocks[0], MiniMaxH3CachedBlocks)
+        and len(list(iter_minimax_h3_blocks(blocks))) == state.num_layers
+    )
+    if supported:
+        wrapper = blocks[0]
+        wrapper.context_manager.set_context(wrapper.cache_context)
+        supported = not wrapper.context_manager.get_context().cache_config.enable_separate_cfg
+    state.cache_dit_schedule_active = supported
+    if supported and state.current_step == 0:
+        state.refresh_reason = "initial"
+    logger.info(
+        "MiniMax-H3 reference-KV Cache-DiT schedule: requested=%s, effective=%s, "
+        "refresh_interval=%d, max_refresh_interval=%s",
+        state.cache_dit_policy,
+        "hit" if supported else "refresh",
+        state.refresh_interval,
+        state.max_refresh_interval,
+    )
 
 
 class MiniMaxH3CachedAdapter(CachedAdapter):
