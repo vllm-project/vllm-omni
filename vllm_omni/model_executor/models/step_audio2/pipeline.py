@@ -45,6 +45,7 @@ STEP_AUDIO2_PIPELINE = PipelineConfig(
             final_output_type="audio",
             engine_output_type="audio",
             model_arch="StepAudio2Token2WavModel",
+            retains_state_across_chunks=True,
             sync_process_input_func=f"{_PROC}.thinker2token2wav",
             sampling_constraints={"detokenize": False},
         ),
