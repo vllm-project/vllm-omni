@@ -556,7 +556,10 @@ class OmniServeCommand(CLISubcommand):
             "--stage-init-timeout",
             type=int,
             default=300,
-            help="The timeout for initializing a single stage in seconds (default: 300)",
+            help=(
+                "The timeout for initializing a single stage in seconds (default: 300). "
+                "Headless stages also use a positive value to wait for the master's deployment ID."
+            ),
         )
         omni_config_group.add_argument(
             "--init-timeout",
@@ -1743,6 +1746,7 @@ def run_headless(args: TrackingNamespace) -> None:
 
     prepare_engine_environment()
     per_replica_devices = get_headless_replica_devices(stage_cfg, stage_id, omni_dp_size_local)
+    stage_init_timeout = getattr(args, "stage_init_timeout", 300)
 
     if stage_cfg.stage_type == "diffusion":
         launch_headless_diffusion_replicas(
@@ -1756,6 +1760,7 @@ def run_headless(args: TrackingNamespace) -> None:
             per_replica_devices=per_replica_devices,
             config_path=cast(str, config_path),
             replica_bind_address=omni_replica_address,
+            stage_init_timeout=stage_init_timeout,
         )
         return
 
@@ -1764,6 +1769,7 @@ def run_headless(args: TrackingNamespace) -> None:
     expected_deployment_id = fetch_deployment_id(
         omni_master_address=omni_master_address,
         omni_master_port=omni_master_port,
+        stage_init_timeout=stage_init_timeout,
     )
     omni_transfer_config = load_omni_transfer_config_for_model(
         model,
