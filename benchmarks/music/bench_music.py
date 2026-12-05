@@ -11,12 +11,12 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import urlparse
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-url", default="http://localhost:8000")
+    parser.add_argument("--host", default="localhost")
+    parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--model", required=True)
     parser.add_argument("--dataset-path", type=Path)
     parser.add_argument("--dataset-revision")
@@ -31,7 +31,8 @@ def main() -> int:
     parser.add_argument("--extra-params", type=json.loads, default={})
     parser.add_argument("--extra-body", type=json.loads, default={})
     parser.add_argument("--per-eval", action="store_true")
-    args, passthrough = parser.parse_known_args()
+    parser.add_argument("extra", nargs=argparse.REMAINDER, help="Extra args passed directly to vllm bench serve")
+    args = parser.parse_args()
 
     if args.output_dir.exists():
         parser.error(f"output directory already exists: {args.output_dir}")
@@ -48,10 +49,6 @@ def main() -> int:
     if args.asr_repeats != 1 and not args.per_eval:
         parser.error("--asr-repeats requires --per-eval")
 
-    base_url = args.base_url.rstrip("/")
-    parsed = urlparse(base_url if "://" in base_url else f"http://{base_url}")
-    host = parsed.hostname or "localhost"
-    port = parsed.port or (443 if parsed.scheme == "https" else 8000)
     command = [
         sys.executable,
         "-m",
@@ -64,9 +61,9 @@ def main() -> int:
         "--endpoint",
         "/v1/audio/speech",
         "--host",
-        host,
+        args.host,
         "--port",
-        str(port),
+        str(args.port),
         "--model",
         args.model,
         "--dataset-name",
@@ -104,8 +101,8 @@ def main() -> int:
     command += ["--extra-body", json.dumps(extra_body)]
     if args.per_eval:
         command.append("--per-eval")
-    if passthrough:
-        command += passthrough
+    passthrough = args.extra[1:] if args.extra[:1] == ["--"] else args.extra
+    command += passthrough
 
     env = os.environ.copy()
     if args.per_eval:
