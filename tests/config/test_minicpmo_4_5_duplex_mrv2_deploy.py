@@ -33,8 +33,9 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
     return config, merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)
 
 
-def test_duplex_mrv2_cuda_profile(monkeypatch) -> None:
-    config, stages = _resolve_stages(monkeypatch, "cuda")
+@pytest.mark.parametrize("deploy_name", [_DEPLOY, "minicpmo_4_5_duplex_h200.yaml"])
+def test_duplex_mrv2_cuda_profile(monkeypatch, deploy_name) -> None:
+    config, stages = _resolve_stages(monkeypatch, "cuda", deploy_name)
     assert config.session_mode == "duplex"
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
     assert stages[1].yaml_engine_args["attention_backend"] == "FLASH_ATTN"
@@ -47,6 +48,17 @@ def test_duplex_mrv2_cuda_profile(monkeypatch) -> None:
     assert [s.yaml_engine_args["max_num_seqs"] for s in stages] == [64, 64, 64]
     assert config.duplex_session.max_sessions == 16
     assert stages[1].yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
+    options = stages[0].yaml_engine_args["hf_overrides"]
+    assert options["duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions"] is True
+    if deploy_name == "minicpmo_4_5_duplex_h200.yaml":
+        for flag in (
+            "duplex_incremental_fbank",
+            "vision_fused_layers",
+            "vision_cuda_graph",
+            "duplex_audio_encoder_cuda_graph",
+            "duplex_audio_encoder_pinned_h2d",
+        ):
+            assert options[flag] is True
 
 
 def test_duplex_mrv2_rocm_profile_preserves_shared_contract(monkeypatch) -> None:

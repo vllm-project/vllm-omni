@@ -201,8 +201,9 @@ platforms:
         max_num_seqs: 64
         kv_cache_memory_bytes: 8589934592
         enable_prefix_caching: false
-        hf_overrides:
-          duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions: true
+        engine_extras:
+          hf_overrides:
+            duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions: true
         speculative_config:
           method: ngram
           num_speculative_tokens: 7
