@@ -48,8 +48,7 @@ def test_duplex_mrv2_cuda_profile(monkeypatch, deploy_name) -> None:
     assert [s.yaml_engine_args["max_num_seqs"] for s in stages] == [64, 64, 64]
     assert config.duplex_session.max_sessions == 16
     assert stages[1].yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
-    options = stages[0].yaml_engine_args["hf_overrides"]
-    assert options["duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions"] is True
+    options = stages[0].yaml_engine_args.get("hf_overrides", {})
     if deploy_name == "minicpmo_4_5_duplex_h200.yaml":
         for flag in (
             "duplex_incremental_fbank",

@@ -38,8 +38,10 @@ def _case(waiting=1):
     return scheduler, active, incoming
 
 
-def test_deferred_prefill_keeps_uniform_kstep_drafts(monkeypatch):
+@pytest.mark.parametrize("min_running", [0, 1])
+def test_deferred_prefill_keeps_uniform_kstep_drafts(monkeypatch, min_running):
     scheduler, active, incoming = _case()
+    scheduler._prefill_admission_min_running = min_running
     monkeypatch.setattr("vllm_omni.core.sched.omni_ar_scheduler.time.time", lambda: 10.010)
     seen = _run_schedule(scheduler, monkeypatch)
     assert seen["admitted"] is None

@@ -97,19 +97,21 @@ def test_graph_build_honors_eager_without_engine_config() -> None:
 
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("session_cap", [None, 2, 3])
-def test_graph_build_captures_on_cuda(mocker, session_cap) -> None:
+@pytest.mark.parametrize(
+    ("session_cap", "explicit_batches", "expected_max_batch"),
+    [(None, [1, 2], 2), (2, None, 2), (3, None, 3), (64, None, 32), (3, [1, 2], 2)],
+)
+def test_graph_build_captures_on_cuda(mocker, session_cap, explicit_batches, expected_max_batch) -> None:
     thinker = _thinker().cuda()
     reference = _thinker().cuda()
     thinker._enforce_eager = False
-    thinker.config.duplex_audio_encoder_cuda_graph_batch_sizes = [1, 2]
+    thinker.config.duplex_audio_encoder_cuda_graph_batch_sizes = explicit_batches
     thinker.config.duplex_audio_encoder_cuda_graph_cache_buckets = [8, 24]
     if session_cap is not None:
         thinker._duplex_max_sessions = session_cap
-        thinker.config.duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions = True
     assert thinker.build_streaming_audio_graph_encoder(unit_frames=24) is True
     assert thinker._duplex_audio_cuda_graph_encoder is not None
-    assert thinker._duplex_audio_cuda_graph_encoder.max_batch == (session_cap or 2)
+    assert thinker._duplex_audio_cuda_graph_encoder.max_batch == expected_max_batch
     replay = mocker.spy(thinker._duplex_audio_cuda_graph_encoder, "_replay")
 
     graph_caches, eager_caches = [None] * 4, [None] * 4

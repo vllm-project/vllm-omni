@@ -604,8 +604,8 @@ generators; seeded requests still require an admitted request id.
 ## Reference reuse across concurrent bursts
 
 The Code2Wav backend keeps a runtime reference cache of 4 unless a deployment
-sets `token2wav_runtime_prompt_cache_size`. The default `minicpmo_4_5.yaml` does
-not raise that target. Each retained entry keeps its
+sets `token2wav_runtime_prompt_cache_size`. The CUDA deployment raises that
+target to 16. Each retained entry keeps its
 temporary reference WAV and cached speech tokens, speaker embedding and mel
 features. Unowned, unpinned entries are evicted when the total exceeds the
 target. Active requests and prefetch pins keep their existing ownership rules
@@ -679,8 +679,11 @@ automatic deployment selection and the turn YAML, without a tuning overlay.
 The realtime session admission limit remains 16, independently of the HTTP
 stage queues. HTTP Seed-TTS RTF and realtime duplex busy RTF measure different
 workloads and must be validated separately.
-Streaming-audio encoder graph batches follow the realtime session cap, avoiding
-the unused batch-32 arena when only 16 sessions can be admitted.
+Unless an explicit `duplex_audio_encoder_cuda_graph_batch_sizes` list is set,
+streaming-audio encoder graph batches follow the realtime session cap, up to
+the default maximum batch of 32. This avoids the unused batch-32 arena when
+only 16 sessions can be admitted. Explicit lists take precedence, including
+larger device-specific buckets.
 
 The final automatic deployment on L20X had a sampled whole-device serving
 peak of 82,378 MiB (80.447 GiB), covering startup through generation and

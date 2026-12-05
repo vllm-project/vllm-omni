@@ -1703,16 +1703,11 @@ class TestDeployConfigLoading:
         assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [64, 64, 64]
         assert stages[2].yaml_runtime["devices"] == "0,0,0,0"
         assert stages[0].yaml_engine_args["enable_prefix_caching"] is False
-        assert (
-            stages[0].yaml_engine_args["hf_overrides"]["duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions"]
-            is True
-        )
         assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 7
         assert stages[1].yaml_engine_args["additional_config"] == {
             "minicpmo_talker_refill_coalesce": True,
             "ar_prefill_admission_min_batch": 4,
             "ar_prefill_admission_max_wait_ms": 100,
-            "ar_prefill_admission_min_running": 1,
         }
         assert stages[2].yaml_engine_args["additional_config"] == {
             "generation_min_batch_size": 4,
