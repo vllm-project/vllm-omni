@@ -12,6 +12,34 @@ from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 logger = init_logger(__name__)
 
 
+def create_single_replay_encoder_manager(vllm_config, device: torch.device, dtype: torch.dtype, model):
+    """Build the single-replay manager, using Ascend ACL graphs on NPU."""
+    if device.type == "npu":
+        from vllm_omni.platforms.npu.models.qwen3_omni_encoder_graphs import SingleReplayEncoderNpuGraphManager
+
+        manager_cls = SingleReplayEncoderNpuGraphManager
+    else:
+        manager_cls = SingleReplayEncoderCudaGraphManager
+    return manager_cls(vllm_config=vllm_config, device=device, dtype=dtype, model=model)
+
+
+def install_single_replay_encoder_manager(model, vllm_config, device: torch.device, dtype: torch.dtype, encoder_runner):
+    """Swap vLLM's generic manager for the single-replay one.
+
+    Model Runner V2 constructs ``EncoderCudaGraphManager`` inside ``ModelState``
+    and replays it from ``EncoderRunner``. Models that set
+    ``encoder_cudagraph_single_replay`` need one graph per group, so replace
+    that manager before capture. A missing runner or manager means encoder
+    graphs are off and there is nothing to replace.
+    """
+    if encoder_runner is None or not getattr(model, "encoder_cudagraph_single_replay", False):
+        return
+    manager = getattr(encoder_runner, "cudagraph_manager", None)
+    if manager is None or isinstance(manager, SingleReplayEncoderCudaGraphManager):
+        return
+    encoder_runner.cudagraph_manager = create_single_replay_encoder_manager(vllm_config, device, dtype, model)
+
+
 class SingleReplayEncoderCudaGraphManager(EncoderCudaGraphManager):
     """Replay an encoder group only when one captured graph holds all of it.
 
@@ -20,8 +48,9 @@ class SingleReplayEncoderCudaGraphManager(EncoderCudaGraphManager):
     tower that is usually slower than one eager call over the whole group, so a
     group that does not fit one graph goes back to the runner, which then
     encodes it with a single ``embed_multimodal`` call. A group that fits is
-    replayed here once per path rather than through the upstream packing. Models
-    opt in by setting ``encoder_cudagraph_single_replay``.
+    replayed here once per path rather than through the upstream packing. A
+    video whose frames are independent replays that same graph on successive
+    frame chunks. Models opt in by setting ``encoder_cudagraph_single_replay``.
     """
 
     def __init__(self, vllm_config, device: torch.device, dtype: torch.dtype, model):
@@ -53,23 +82,44 @@ class SingleReplayEncoderCudaGraphManager(EncoderCudaGraphManager):
                 self.path_token_budgets[path] = capped
             logger.info("Encoder CUDA graph budgets after per-path caps: %s", self.path_token_budgets)
 
+    def _fits_one_replay(self, mm_kwargs: dict[str, Any], specs: list[EncoderItemSpec]) -> bool:
+        replay_supported = getattr(self.model, "encoder_cudagraph_replay_supported", None)
+        if replay_supported is not None and not replay_supported(mm_kwargs, self.max_frames_per_batch):
+            return False
+        return len(specs) <= self.max_batch_size and all(
+            sum(spec.get_path_output_tokens(path) for spec in specs) <= max(budgets)
+            for path, budgets in self.path_token_budgets.items()
+        )
+
     def execute(self, mm_kwargs: dict[str, Any]) -> list[torch.Tensor] | None:  # type: ignore[override]
         # Models may keep a group eager when a graph would not reproduce it.
+        specs = self._get_item_specs(mm_kwargs)
         group_eligible = getattr(self.model, "encoder_cudagraph_group_eligible", None)
         if group_eligible is not None and not group_eligible(mm_kwargs):
-            self.graph_misses += len(self._get_item_specs(mm_kwargs))
+            self.graph_misses += len(specs)
             return None
-        if not self.use_dp:
-            specs = self._get_item_specs(mm_kwargs)
-            fits = len(specs) <= self.max_batch_size and all(
-                sum(spec.get_path_output_tokens(path) for spec in specs) <= max(budgets)
-                for path, budgets in self.path_token_budgets.items()
-            )
-            if not fits:
+        if self.use_dp:
+            return super().execute(mm_kwargs)
+        if self._fits_one_replay(mm_kwargs, specs):
+            return self._replay_group(mm_kwargs, specs)
+        split = getattr(self.model, "get_encoder_cudagraph_replay_chunks", None)
+        chunked = None
+        if split is not None:
+            max_budget = max(max(budgets) for budgets in self.path_token_budgets.values())
+            chunked = split(mm_kwargs, specs, max_budget, self.max_frames_per_batch)
+        if chunked is None:
+            self.graph_misses += len(specs)
+            return None
+        chunk_kwargs, owners = chunked
+        grouped: list[list[torch.Tensor]] = [[] for _ in specs]
+        for kwargs, owner in zip(chunk_kwargs, owners):
+            chunk_specs = self._get_item_specs(kwargs)
+            chunk_outputs = self._replay_group(kwargs, chunk_specs)
+            if chunk_outputs is None or len(chunk_outputs) != 1:
                 self.graph_misses += len(specs)
                 return None
-            return self._replay_group(mm_kwargs, specs)
-        return super().execute(mm_kwargs)
+            grouped[owner].append(chunk_outputs[0])
+        return [torch.cat(parts, dim=0) if len(parts) > 1 else parts[0] for parts in grouped]
 
     def _replay_group(self, mm_kwargs: dict[str, Any], specs: list[EncoderItemSpec]) -> list[torch.Tensor] | None:
         # Upstream packing may still split a group that one graph holds (vLLM
