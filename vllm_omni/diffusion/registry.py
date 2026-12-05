@@ -551,6 +551,11 @@ _DIFFUSION_MODELS = {
         "pipeline_mossimage",
         "MOSSImagePipeline",
     ),
+    "KandinskyImageSRPipeline": (
+        "kandinsky_image_sr",
+        "pipeline_kandinsky_image_sr",
+        "KandinskyImageSRPipeline",
+    ),
 }
 _DIFFUSION_MODELS["MingImageLayeredDiffusionPipeline"] = _DIFFUSION_MODELS["MingImageDiffusionPipeline"]
 
@@ -645,6 +650,7 @@ _NO_CACHE_ACCELERATION = {
     "QwenImage21Pipeline",
     # Four-step causal student with a paged KV ring; step-skipping caches do not apply.
     "Cosmos3NanoSimAutoPipeline",
+    "KandinskyImageSRPipeline",
 }
 
 
@@ -953,6 +959,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "HunyuanImage3ForCausalMM": "get_hunyuan_image3_post_process_func",
     "Kandinsky6TI2VAPipeline": "get_kandinsky6_post_process_func",
     "MOSSImagePipeline": "get_mossimage_post_process_func",
+    "KandinskyImageSRPipeline": "get_kandinsky_image_sr_post_process_func",
 }
 _DIFFUSION_POST_PROCESS_FUNCS["MingImageLayeredDiffusionPipeline"] = _DIFFUSION_POST_PROCESS_FUNCS[
     "MingImageDiffusionPipeline"
@@ -1014,6 +1021,7 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "Kandinsky6TI2VAPipeline": "get_kandinsky6_pre_process_func",
     "Flux3Pipeline": "get_flux3_pre_process_func",
     "PAN2ModularPipeline": "get_pan2_pre_process_func",
+    "KandinskyImageSRPipeline": "get_kandinsky_image_sr_pre_process_func",
 }
 
 

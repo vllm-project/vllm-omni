@@ -14,6 +14,7 @@ from diffusers import (
 )
 from transformers import Gemma2Config, Gemma2Model, GemmaTokenizerFast
 
+from tests.diffusion.models.kandinsky_image_sr_omni.tiny_bundle import write_tiny_bundle
 from tests.helpers.tiny_model import _get_tiny_model_path, build_tiny_from_configs
 
 TINY_CONFIGS_DIR = Path(__file__).parent / "tiny_configs"
@@ -440,3 +441,11 @@ def tiny_wan_builder() -> str:
             "transformer": _shrink_wan_transformer,
         },
     )
+
+
+def tiny_kandinsky_image_sr_builder() -> str:
+    """Build a tiny random Kandinsky ImageSR bundle once; later calls reuse it."""
+    bundle = Path(_get_tiny_model_path("KandinskyImageSRPipeline")) / "bundle"
+    if not (bundle / "model_index.json").exists():
+        write_tiny_bundle(bundle, baked_visual_modulation=True)
+    return str(bundle)
