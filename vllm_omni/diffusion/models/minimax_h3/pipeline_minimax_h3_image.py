@@ -708,19 +708,32 @@ class MiniMaxH3ImagePipeline(
             merge = int(self.processor.image_processor.merge_size) ** 2
             counts = [int(row.prod()) // merge for row in vision["image_grid_thw"]]
         ids, tags, text_len = minimax_h3_image_presentation(self.tokenizer, prompt=prompt, image_token_counts=counts)
+        model_offload = bool(getattr(self, "_model_cpu_offload_modules", None))
+        manual_offload = not model_offload and self._uses_manual_component_offload(self.text_encoder)
+        keep_on_device = (
+            self.device.type == "npu"
+            and self.od_config.enforce_eager
+            and not model_offload
+            and not manual_offload
+            and type(self.text_encoder) is MiniMaxH3Qwen3VLEncoder
+            and getattr(self.text_encoder.encode_ids, "__func__", None) is MiniMaxH3Qwen3VLEncoder.encode_ids
+        )
         hidden = None
         if self._dit_rank < self.text_encoder_tp_size:
-            if getattr(self, "_model_cpu_offload_modules", None):
+            if model_offload:
                 hidden = self.text_encoder(ids, **vision)
-            elif self._uses_manual_component_offload(self.text_encoder):
+            elif manual_offload:
                 with self._component_on_device(self.text_encoder):
                     hidden = self.text_encoder.encode_ids(ids, **vision)
             else:
                 self.text_encoder.load_to_device()
-                hidden = self.text_encoder.encode_ids(ids, **vision)
+                if keep_on_device:
+                    hidden = self.text_encoder.encode_ids(ids, keep_on_device=True, **vision)
+                else:
+                    hidden = self.text_encoder.encode_ids(ids, **vision)
             hidden = hidden[:text_len]
         hidden = _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device)
-        return hidden.cpu(), tags
+        return (hidden if keep_on_device else hidden.cpu()), tags
 
     def _encode_references(
         self, references: list[Image.Image], grids: list[tuple[int, int]], generator: torch.Generator
