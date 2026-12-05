@@ -182,6 +182,9 @@ class _MiniCPMO45Stage0SessionState(MiniCPMO45TurnState):
     max_speak_tokens_per_chunk: int | None = None
     max_delegate_query_tokens: int | None = None
     in_delegate_unit: bool = False
+    keep_listen_on_speech: bool = False
+    #: Whether a listen returned by the current step is kept as a speech yield; rewritten every step.
+    keep_listen_this_step: bool = False
     # Per-append raw draws and their returned IDs. A sampled listen can be
     # converted to tts_bos, and forced controls do not enter the penalty history.
     replay_samples: dict[int, tuple[list[int], list[tuple[int, int | None]]]] = field(default_factory=dict)
@@ -517,6 +520,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         )
         state.wrap_unit_audio_markers = bool(rt.get("duplex_wrap_unit_audio_markers", False))
         state.allow_speech_interruption = bool(rt.get("duplex_allow_speech_interruption", False))
+        state.keep_listen_on_speech = bool(rt.get("duplex_keep_listen_on_speech", False))
         self._sync_session_runtime_config(state, rt)
         if not self._stage_runtime_ready():
             return
