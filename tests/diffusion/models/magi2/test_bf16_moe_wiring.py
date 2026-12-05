@@ -7,10 +7,10 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-import vllm_omni.diffusion.models.magi2.layers.cuda.mh_moe as moe
+import vllm_omni.diffusion.models.magi2.layers.musa.mh_moe as moe
 import vllm_omni.diffusion.models.magi2.layers.musa.mh_moe as musa_moe
 from tests.helpers.mark import hardware_marks
-from vllm_omni.diffusion.models.magi2.layers.cuda import fused_moe_kernels
+from vllm_omni.diffusion.models.magi2.layers.musa import fused_moe_kernels
 from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
 from vllm_omni.platforms import current_omni_platform
 
@@ -197,7 +197,7 @@ def test_bf16_forward_selects_the_k_tile_per_platform(monkeypatch, is_musa):
     moe._bf16_fused_moe_forward(
         x, probabilities, indices, moe._pack_bf16_w13(gate, up), down, config=backend._BF16_MOE_CONFIG
     )
-    k_tile = 64 if is_musa else 32
+    k_tile = 64
     assert tiles == [(True, k_tile), (False, k_tile)]
 
 
@@ -205,11 +205,7 @@ def test_bf16_forward_selects_the_k_tile_per_platform(monkeypatch, is_musa):
 @pytest.mark.parametrize(
     ("device_type", "dtype", "deterministic", "num_tokens", "is_musa", "expected_path"),
     [
-        ("cuda", torch.bfloat16, None, 1, False, "triton"),
-        ("cuda", torch.bfloat16, "0", 4096, False, "bf16"),
-        ("cuda", torch.bfloat16, "1", 4096, False, "triton"),
-        ("cuda", torch.float16, None, 4096, False, "triton"),
-        ("cuda", torch.float32, None, 4096, False, "triton"),
+        ("musa", torch.bfloat16, "1", 1, True, "triton"),
         ("musa", torch.bfloat16, "0", 1, True, "bf16"),
         ("cpu", torch.bfloat16, None, 1, False, "torch"),
     ],
@@ -332,7 +328,7 @@ def test_local_forward_fast_path_propagates_kernel_failure(monkeypatch):
     )
     layer = moe.Magi2MultiHeadMoE(config, ep_group=Magi2ParallelGroup(None, 1, 0))
     x_heads = SimpleNamespace(
-        device=SimpleNamespace(type="cuda"),
+        device=SimpleNamespace(type="musa"),
         dtype=torch.bfloat16,
         is_cuda=True,
         # The fused route is selected for CUDA/MUSA only once the token count

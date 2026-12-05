@@ -607,6 +607,16 @@ class Magi2Pipeline(
             self.transformer.requires_grad_(False)
         else:
             self.transformer = Magi2PreviewTransformer(MAGI2_PREVIEW_CONFIG)
+        if (
+            current_omni_platform.is_cuda()
+            and not self._transformer_is_layerwise_offloaded
+            and not self._transformer_is_hsdp
+        ):
+            from .layers.cuda.mh_moe import Magi2MultiHeadMoE
+
+            for module in self.transformer.modules():
+                if isinstance(module, Magi2MultiHeadMoE):
+                    module.enable_resident_weights()
         self.data_proxy = Magi2DataProxy()
         self.sampler = Magi2PreviewSampler(
             self.transformer,

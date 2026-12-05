@@ -2,20 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Benchmark MAGI-2 multi-head MoE route construction.
 
-Measures the two route-construction stages of
-``vllm_omni.diffusion.models.magi2.layers.cuda.mh_moe`` in isolation:
-
-* ``compute_topk_probs_and_indices`` -- sigmoid, selection bias, top-k,
-  probability gather and L1 normalization;
-* ``global_sort_routes`` -- stable flattened-expert sort, counts and CSR
-  offsets.
-
-Both are reported against their unfused reference implementations, which are
-also used as automatic fallbacks for unsupported inputs.  This is a synthetic
-kernel microbenchmark: it builds random router logits and does not load a
-checkpoint.  ``--with-experts`` additionally times the fused expert kernel so
-the routing share of a whole MoE layer can be read off directly, at the cost of
-about 6 GiB of expert weights.
+Measures the native top-k reference and the stable flattened-expert sort
+used by the Triton MUSA backend. The top-k columns use the same native
+implementation. The sort columns compare the reference and optimized layouts.
+Use benchmark_magi2_bf16_moe in dispatch mode to measure the CUDA FlashInfer
+backend. This synthetic diagnostic can also time the retained Triton expert
+kernel with ``--with-experts``.
 
 Example:
     python benchmarks/kernels/benchmark_magi2_moe_routing.py \
@@ -30,13 +22,15 @@ from collections.abc import Callable
 import torch
 from vllm.triton_utils import triton
 
-from vllm_omni.diffusion.models.magi2.layers.cuda.fused_moe_kernels import (
+from vllm_omni.diffusion.models.magi2.layers.musa.fused_moe_kernels import (
     _reference_global_sort_routes,
     global_sort_routes,
     triton_mh_moe_forward,
 )
-from vllm_omni.diffusion.models.magi2.layers.cuda.mh_moe import compute_topk_probs_and_indices
-from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import _reference_topk_probs_and_indices
+from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import (
+    _reference_topk_probs_and_indices,
+    compute_topk_probs_and_indices,
+)
 
 MiB = 1024**2
 

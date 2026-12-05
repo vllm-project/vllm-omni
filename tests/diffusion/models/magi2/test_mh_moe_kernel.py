@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from tests.helpers.mark import hardware_test
-from vllm_omni.diffusion.models.magi2.layers.cuda import fused_moe_kernels as kernels
+from vllm_omni.diffusion.models.magi2.layers.musa import fused_moe_kernels as kernels
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
