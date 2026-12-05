@@ -84,6 +84,26 @@ The CUDA Docker and CI images configure that runtime at process startup.
 vllm-omni serve <model> --diffusion-attention-backend CUDNN_ATTN
 ```
 
+### Selected-block attention
+
+Install the optional frontend with `uv pip install -e '.[cudnn-bsa]'`. On Hopper, cuDNN can execute the [shared block selection](../../../design/feature/fa4_subblock_poc.md)
+for MHA, MQA, and GQA. It preserves each query head’s selected keys, including
+partial final KV blocks. The cuDNN BSA API requires equal query and KV block
+sizes and accepts `implementation: auto`. For example, pass this configuration
+to `--diffusion-attention-config` for Cosmos3 generation:
+
+```json
+{
+  "default": {"backend": "FLASH_ATTN"},
+  "per_role": {
+    "cosmos3.gen": {
+      "name": "block_sparse",
+      "config": {"backend": {"require": "CUDNN_ATTN", "implementation": "auto"}}
+    }
+  }
+}
+```
+
 ### LTX-2.0 limitation
 
 LTX-2 audio attention has a symbolic head dimension during `torch.compile`
