@@ -1,5 +1,5 @@
 ARG BASE_IMAGE=vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
-FROM ${BASE_IMAGE}
+FROM ${BASE_IMAGE} AS base
 # The base's optional EFA NCCL override conflicts with Torch 2.14 metadata.
 # Use the official wheel's declared NCCL dependency for the Omni runtime.
 ENV UV_OVERRIDE=""
@@ -22,6 +22,29 @@ RUN mkdir -p ${COMMON_WORKDIR}/vllm-omni
 
 # Step 2: Copy vllm-omni code and install
 COPY . ${COMMON_WORKDIR}/vllm-omni
+
+FROM base AS rubin
+WORKDIR ${COMMON_WORKDIR}/vllm-omni
+RUN python3 - <<'PY' > /opt/vllm-base-constraints.txt
+from importlib.metadata import distributions
+
+prefixes = (
+    "vllm", "torch", "triton", "nvidia-", "cuda-", "flashinfer", "flash-attn",
+    "cutlass", "nixl", "nccl", "lmcache", "xformers", "mamba-ssm", "causal-conv1d",
+)
+for dist in distributions():
+    name = dist.metadata["Name"]
+    if name.lower().replace("_", "-").startswith(prefixes):
+        print(f"{name}==={dist.version}")
+PY
+RUN sed -i 's/>=3.11,<3.14/>=3.11,<3.15/' pyproject.toml && \
+    VLLM_OMNI_TARGET_DEVICE=cuda uv pip install \
+    --python "$(python3 -c 'import sys; print(sys.executable)')" \
+    --no-cache-dir --prerelease=allow --constraint /opt/vllm-base-constraints.txt .
+RUN python3 -c "from vllm_omni.entrypoints.cli.main import main"
+ENTRYPOINT []
+
+FROM base AS release
 RUN cd ${COMMON_WORKDIR}/vllm-omni && uv pip install --python "$(python3 -c 'import sys; print(sys.executable)')" --no-cache-dir \
     -r requirements/cuda-runtime.txt --override requirements/cuda-telemetry-overrides.txt \
     "nvidia-nccl-cu13==2.30.7" \

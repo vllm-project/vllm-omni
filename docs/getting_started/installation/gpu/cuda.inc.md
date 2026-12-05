@@ -178,6 +178,11 @@ Nightly CUDA images built from the latest `main` are also available:
 
 Use a commit-pinned tag when you need a reproducible nightly environment.
 
+Experimental Rubin builds use the CUDA 13.5 vLLM nightly base and retain its GPU runtime packages.
+The nightly pipeline publishes `vllm/vllm-omni:cu135-nightly` and
+`vllm/vllm-omni:cu135-nightly-<commit>` for AMD64 and ARM64.
+These images permit Python 3.14; the release Python range remains unchanged.
+
 The [v0.34.0 release](https://github.com/vllm-project/vllm-omni/releases/tag/v0.34.0)
 provides CUDA images for `linux/amd64` and `linux/arm64`. Use the versioned
 tag for a reproducible release environment rather than the rolling `latest` tag.
@@ -212,7 +217,18 @@ and its matching dependencies:
 DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.cuda -t vllm-omni-cuda .
 ```
 
-Both CUDA Dockerfiles pin the same release image by digest and verify the
+Select the experimental Rubin target with vLLM's CUDA 13.5 nightly base:
+
+```bash
+DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.cuda --target rubin \
+    --build-arg BASE_IMAGE=vllm/vllm-openai:cu135-nightly \
+    -t vllm-omni:cu135-nightly .
+```
+
+The Rubin target retains the base runtime and skips release-specific native extension rebuilds.
+Model execution with the nightly vLLM APIs also requires <gh-pr:11552> and <gh-pr:11557>.
+
+The release builds in both CUDA Dockerfiles pin the same image by digest and verify the
 installed vLLM version and source revision. LMCache remains pinned and is rebuilt
 against Torch 2.14; the normal dependency solve checks package consistency.
 The final release images still need model validation:
