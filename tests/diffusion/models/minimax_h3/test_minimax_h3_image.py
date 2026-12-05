@@ -406,7 +406,8 @@ def test_tiled_forward_preserves_batch_dependent_child_hook(decode):
     assert torch.count_nonzero(output).item() == 0
 
 
-def test_decoder_respects_custom_attention_forward_without_tile_keyword(monkeypatch):
+@pytest.mark.parametrize("class_override", [False, True])
+def test_decoder_respects_custom_attention_forward_without_tile_keyword(monkeypatch, class_override):
     vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config())
     decoder = vae.decoder
     assert vae._can_group_decode_tiles(vae._decode_tile)
@@ -418,11 +419,24 @@ def test_decoder_respects_custom_attention_forward_without_tile_keyword(monkeypa
         calls.append(hidden.shape[0])
         return torch.zeros_like(hidden)
 
-    monkeypatch.setattr(block.attn, "forward", attention)
+    if class_override:
+        monkeypatch.setattr(type(block.attn), "forward", lambda self, hidden, rope: attention(hidden, rope))
+    else:
+        monkeypatch.setattr(block.attn, "forward", attention)
     assert not vae._can_group_decode_tiles(vae._decode_tile)
     pixels = decoder(torch.randn(1, 24, 2, 3))
     assert pixels.shape == (1, 3, 32, 48)
     assert calls == [1]
+
+
+def test_decoder_respects_shape_compatible_feed_forward_replacement():
+    vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config())
+    block = vae.decoder.transformer_blocks[0]
+    dim = block.scale2.shape[0]
+    block.ff = torch.nn.Linear(dim, dim)
+
+    assert not vae._can_group_decode_tiles(vae._decode_tile)
+    assert vae.decoder(torch.randn(1, 24, 2, 3)).shape == (1, 3, 32, 48)
 
 
 def test_prepare_decoder_weights_keeps_fp32_rope_bases():
