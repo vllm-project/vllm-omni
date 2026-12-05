@@ -452,6 +452,9 @@ class BlockingVideoHandler:
         if self.stage_configs is None:
             self.stage_configs = stage_configs
 
+    def resolve_video_params(self, request):
+        return request.resolve_video_params()
+
     async def generate_video_bytes(
         self,
         request,
