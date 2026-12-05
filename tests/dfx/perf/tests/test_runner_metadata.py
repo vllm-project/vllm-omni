@@ -2768,32 +2768,49 @@ def test_offline_model_resolution_uses_the_pinned_revision(monkeypatch, extra):
     assert calls == [("org/model", {"revision": "a" * 40 if extra else None, "local_files_only": True})]
 
 
-def test_minicpmo_nightly_default_and_async_prefix_seed_tts_matrix():
+def test_minicpmo_cuda_nightly_seed_tts_shares_async_ngram_service():
+    import yaml
+
+    from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params
+    from tests.dfx.perf.scripts.run_benchmark import DEPLOY_CONFIGS_DIR, _cli_flag_value
+
     configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
-    by_name = {config["test_name"]: config for config in configs}
-    default = by_name["test_minicpmo_4_5_default"]
-    prefix = by_name["test_minicpmo_4_5_async_prefix"]
-    default_params = default["benchmark_params"][0]
-    prefix_perf, prefix_acc = prefix["benchmark_params"]
-    assert default["server_params"]["update"]["async_chunk"] is False
-    assert "--no-async-chunk" in default["server_params"]["extra_cli_args"]
-    assert default_params["max_concurrency"] == [64]
-    assert default_params["num_prompts"] == [1088]
-    assert default_params["seed_tts_wer_eval"] is True
-    assert default_params["max_seed_tts_mean_wer"] == 0.05
-    assert default_params["min_seed_tts_mean_sim"] == 0.80
-    assert "tpot" in default_params["percentile-metrics"]
-    assert prefix["server_params"]["extra_cli_args"][1] == "vllm_omni/deploy/minicpmo_4_5_turn.yaml"
-    assert prefix["server_params"]["update"]["stages"]["0"]["enable_prefix_caching"] is True
-    assert prefix_perf["max_concurrency"] == [1, 16, 32]
-    assert prefix_perf["num_prompts"] == [32, 256, 512]
-    assert "seed_tts_wer_eval" not in prefix_perf
-    assert prefix_acc["max_concurrency"] == [64]
-    assert prefix_acc["num_prompts"] == [1088]
-    assert prefix_acc["seed_tts_wer_eval"] is True
-    assert prefix_acc["min_seed_tts_mean_sim"] == 0.80
-    assert "test_minicpmo_4_5_nightly_seed_c1" not in by_name
-    daily = by_name["test_minicpmo_4_5_async_prefix_daily_omni"]
+    (config,) = [
+        case
+        for case in configs
+        if "cuda" in case["mark"][0]["hardware_marks"]["res"]
+        and any(params["dataset_name"] == "seed-tts" for params in case["benchmark_params"])
+    ]
+    c1, c64, mid = config["benchmark_params"]
+    assert (c1["max_concurrency"], c1["num_prompts"], c1["num_warmups"]) == ([1], [32], 2)
+    assert (c64["max_concurrency"], c64["num_prompts"], c64["num_warmups"]) == ([64], [1088], 0)
+    assert (mid["max_concurrency"], mid["num_prompts"]) == ([16, 32], [256, 512])
+    assert "seed_tts_wer_eval" not in c1 and "seed_tts_wer_eval" not in mid
+    assert c64["seed_tts_wer_eval"] is True
+    assert c64["max_seed_tts_mean_wer"] == 0.05
+    assert c64["min_seed_tts_mean_sim"] == 0.80
+    assert all(not point.get("baseline") for point in (c1, c64, mid))
+
+    pairs = create_paired_omni_benchmark_pytest_params([config], DEPLOY_CONFIGS_DIR)
+    assert [pair.values[1][1] for pair in pairs] == [0, 1, 2]
+    assert pairs[0].values[0] == pairs[1].values[0] == pairs[2].values[0]
+    cli_args = pairs[0].values[0][4]
+    assert "--no-async-chunk" not in cli_args
+    deploy_path = _cli_flag_value(cli_args, "--deploy-config")
+    assert deploy_path is not None
+    deploy = yaml.safe_load(Path(deploy_path).read_text(encoding="utf-8"))
+    assert deploy["session_mode"] == "turn"
+    assert deploy["async_chunk"] is True
+    cuda_stages = {stage["stage_id"]: stage for stage in deploy["platforms"]["cuda"]["stages"]}
+    assert cuda_stages[0]["enable_prefix_caching"] is False
+    assert cuda_stages[0]["speculative_config"]["method"] == "ngram"
+    assert cuda_stages[0]["speculative_config"]["num_speculative_tokens"] == 7
+    assert cuda_stages[1]["speculative_config"]["num_speculative_tokens"] == 15
+
+
+def test_minicpmo_cuda_nightly_daily_omni_keeps_async_prefix():
+    configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
+    daily = next(case for case in configs if case["test_name"] == "test_minicpmo_4_5_async_prefix_daily_omni")
     daily_params = daily["benchmark_params"][0]
     assert daily["mark"][0]["hardware_marks"]["num_cards"] == 2
     assert daily_params["max_concurrency"] == [8]
