@@ -235,6 +235,11 @@ def role_loads_component(role: str, group: Literal["encoder", "dit", "vae"]) -> 
     return group in stage_component_groups(role)
 
 
+def supports_chunk_step_grouping(pipeline: object) -> bool:
+    """Whether the step pipeline can advance within a chunk between scheduler calls."""
+    return bool(getattr(pipeline, "supports_chunk_step_grouping", False))
+
+
 @runtime_checkable
 class SupportsInteractionApply(Protocol):
     """Optional protocol for pipelines with unified mid-generation, chunk-boundary hooks."""
