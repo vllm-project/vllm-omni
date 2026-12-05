@@ -756,6 +756,10 @@ class MiniMaxH3DiTModel(nn.Module):
     )
     _repeated_blocks = ["MiniMaxH3DiTBlock"]
     _layerwise_offload_blocks_attrs = ["blocks"]
+    # PDD selects the final output projection only; attention layouts and
+    # block order are identical across these selectors. Graph keys still
+    # retain it, because the complete forward output does depend on it.
+    _ulysses_head_layout_ignored_kwargs = ("pdd_step",)
     # Set by enable_vdn for a VDN-H3 checkpoint.
     vdn_config: VDNConfig | None = None
 

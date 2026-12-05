@@ -468,6 +468,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self.model_memory_usage = int(m.consumed_memory)
         logger.info("Model runner: Model loaded successfully.")
         warn_if_denoise_graph_unsupported(self.od_config, self.pipeline)
+        if getattr(self.od_config.parallel_config, "ulysses_overlap_chunks", 0) == "auto":
+            from vllm_omni.diffusion.attention.parallel.head_overlap.head_policy import configure_head_overlap
+
+            configure_head_overlap(self.pipeline)
 
         if self.od_config.streaming_output and not self.od_config.step_execution and self._supports_step_mode():
             logger.warning("streaming_output=True enables step execution for a step-capable pipeline.")
@@ -944,6 +948,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 raise ValueError("Cannot execute model with empty prompt")
         if require_request_batch_support and not getattr(self.pipeline, "supports_request_batch", False):
             raise RuntimeError(f"{type(self.pipeline).__name__} does not support request-batch forward.")
+        from vllm_omni.diffusion.attention.parallel.head_overlap.head_policy import request_head_overlap
+
         service = od_config.diffusion_attention_schedule
         sampling_params = [req.sampling_params for req in reqs]
         attention_schedule = resolve_batch_attention_schedule(sampling_params, service)
@@ -1027,6 +1033,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                     in_diffusion_kv_memory_profile=in_diffusion_kv_memory_profile,
                 ),
                 paged_kv_context,
+                request_head_overlap(self.pipeline),
                 request_chunk_emitter(
                     reqs,
                     enabled=self.od_config.streaming_output,

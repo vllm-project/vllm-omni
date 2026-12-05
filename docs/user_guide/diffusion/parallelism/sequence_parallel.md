@@ -232,7 +232,7 @@ In `DiffusionParallelConfig`:
 | `allgather_degree` | int | 1 | Number of GPUs for AllGather-KV sequence parallelism. Gathers K/V in an orthogonal group so every rank runs local-Q/global-KV attention. May be combined with `ulysses_degree`, but not with `ring_degree > 1`. |
 | `ulysses_mode` | str | `"strict"` | Ulysses attention mode. Set to `"advanced_uaa"` to handle arbitrary sequence lengths and head counts without padding. |
 | `ulysses_a2a_backend` | str | `"auto"` | Strict Ulysses all-to-all transport: `auto`, `nccl` or `copy_engine` (see below). On NPU, `copy_engine` selects platform SHMEM. |
-| `ulysses_overlap_chunks` | int | `0` | Overlap the copy-engine exchange with attention in this many head chunks; `0` disables. |
+| `ulysses_overlap_chunks` | int or `"auto"` | `0` | Fixed head chunks, or choose an uneven partition from real layers; `0` disables. |
 | `mask_sp_padding` | bool | `False` | When the sequence length is not divisible by the SP size, tokens are auto-padded with zeros. Set to `True` to mask those padding tokens (strict, but uses the slower varlen attention path); the default `False` leaves them unmasked, keeping the fast path with negligible numerical impact. |
 
 **Notes:**
@@ -253,6 +253,34 @@ vllm serve Qwen/Qwen-Image --omni --ulysses-degree 2 --ulysses-a2a-backend copy_
 
 On NPU, the flag retains the existing
 [NPU symmetric-memory requirements](../../../design/feature/sequence_parallel.md#npu-symmetric-memory-ulysses).
+
+### Adaptive Ulysses head overlap
+
+On a single SM90 node using dense, noncausal BF16 FA3, enable runtime selection with
+`--ulysses-degree 4 --ulysses-a2a-backend copy_engine --ulysses-overlap-chunks auto`.
+This also works with `Omni(..., ulysses_overlap_chunks="auto")`. Actual layers compare native
+packed-QKV CE with at most two minimum-wave head pairs and two three-group partitions,
+without splitting query rows or adding probe forwards. The bounded search supports at most
+32 rank-local heads. A wave estimate generates candidates; six rounds of adjacent native/candidate pairs and
+maximum-rank complete-core times determine whether a split clears the paired-noise and absolute-saving margins.
+Whole cycles stay inside a component when enough layers are available. Insufficient evidence
+permits one bounded retry, then freezes native fallback across requests as well.
+
+Decisions persist for matching execution signatures, including packed valid lengths. A model may
+declare output-head selectors that do not change attention geometry; H3's PDD step does not
+duplicate these routing entries. Workspace growth invalidates old allocation views. Frozen
+layouts perform no further sampling, while new layouts can require preparation and exploration.
+These costs are included in first-use requests and do not establish a universal E2E speedup.
+The current adaptive full-request route runs eagerly; automatic learning followed by CUDA graph
+capture has not been validated. Fixed-route graph replay tests do not establish that support.
+
+Trial outputs enter the real model and head grouping can change floating-point rounding,
+including for a layout that eventually selects native attention. Numerical tests use tolerances.
+Supported replicated prefixes can have nonempty queries when their causal/full segments read
+only replicated prefix KV: those original full-head calls run during image-input communication.
+Only image-query heads are split. Producer-validated `[real, pad]` FlashAttention metadata retains
+its document boundaries. Unsupported masks, prefix dependencies and stateful cache hooks stay
+native. Fixed and automatic partitions share the CE transport.
 
 ## Best Practices
 

@@ -10,7 +10,7 @@ import warnings
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, fields
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import diffusers
 import huggingface_hub
@@ -343,15 +343,14 @@ class DiffusionParallelConfig:
     ranks and torch symmetric memory, and NCCL otherwise (and always with CUDA-graphed denoising).
     """
 
-    ulysses_overlap_chunks: int = 0
-    """Overlap the strict-Ulysses exchange with attention in this many head chunks (0 disables).
+    ulysses_overlap_chunks: int | Literal["auto"] = 0
+    """Overlap the strict-Ulysses exchange with attention by head group (0 disables).
 
-    On CUDA this applies when the transport is the copy engine (ignored when ``"auto"`` resolves to NCCL). On NPU
-    the overlap is a chunked HCCL pipeline that works over the default transport and does not need symmetric memory.
-    Both require strict pure Ulysses. Each chunk's Q/K/V move to their head owners while earlier chunks compute, and
-    outputs return as each chunk finishes. The first call for each attention kernel and shape runs the overlap and
-    the standard path on every rank and keeps the overlap only if all ranks are bit-identical, so results match the
-    unchunked path exactly; other kernels and shapes keep the standard exchange.
+    On CUDA, overlap requires the copy-engine transport. The "auto" chunk setting compares uneven head splits
+    against native attention on real layers. On NPU, a positive chunk count enables a chunked HCCL pipeline
+    over the default transport without symmetric memory. Both require strict pure Ulysses.
+    With a fixed count, each kernel and shape keeps overlap only if its output matches the standard path
+    bit-for-bit on every rank.
     """
 
     cfg_parallel_size: int = 1
@@ -457,16 +456,20 @@ class DiffusionParallelConfig:
         assert self.ulysses_mode in {"strict", "advanced_uaa"}, (
             f"ulysses_mode must be one of {{'strict','advanced_uaa'}}, but got {self.ulysses_mode!r}."
         )
-        if self.ulysses_overlap_chunks < 0:
-            raise ValueError(f"ulysses_overlap_chunks must be >= 0, but got {self.ulysses_overlap_chunks}")
-        if self.ulysses_overlap_chunks > 0:
+        if self.ulysses_overlap_chunks != "auto" and (
+            not isinstance(self.ulysses_overlap_chunks, int) or self.ulysses_overlap_chunks < 0
+        ):
+            raise ValueError(f"ulysses_overlap_chunks must be auto or >= 0, but got {self.ulysses_overlap_chunks}")
+        if self.ulysses_overlap_chunks == "auto" and self.ulysses_degree < 2:
+            raise ValueError("ulysses_overlap_chunks=auto requires ulysses_degree >= 2")
+        if self.ulysses_overlap_chunks:
             # On NPU the overlap is a chunked HCCL pipeline and works over the default transport, so
             # ``"nccl"`` is a valid choice there; on CUDA it needs the copy-engine transport.
             from vllm_omni.platforms import current_omni_platform
 
-            default_transport_ok = self.ulysses_a2a_backend == "nccl" and current_omni_platform.is_npu()
+            npu_fixed = self.ulysses_overlap_chunks != "auto" and current_omni_platform.is_npu()
             if (
-                (self.ulysses_a2a_backend == "nccl" and not default_transport_ok)
+                (self.ulysses_a2a_backend == "nccl" and not npu_fixed)
                 or self.ulysses_mode != "strict"
                 or self.ring_degree != 1
                 or self.allgather_degree != 1
