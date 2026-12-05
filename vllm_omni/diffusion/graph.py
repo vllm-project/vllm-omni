@@ -126,12 +126,12 @@ def _step_dependent_attention(od_config: Any) -> str | None:
     return None
 
 
-def _refusal(od_config: Any) -> str | None:
+def _refusal(od_config: Any, *, allow_enforce_eager: bool = False) -> str | None:
     # Lazy: the offloader package imports diffusion.data, which imports the LoRA
     # manager, which imports this module.
     from vllm_omni.diffusion.offloader.config import offload_enabled
 
-    if od_config.enforce_eager:
+    if od_config.enforce_eager and not allow_enforce_eager:
         return "enforce_eager=True"
     kv_mode = DiffusionKVCacheMode(od_config.diffusion_kv_mode or DiffusionKVCacheMode.DENSE_LEGACY)
     if kv_mode is not DiffusionKVCacheMode.DENSE_LEGACY:
@@ -186,13 +186,16 @@ def build_denoise_graph_runner(
     name: str,
     *,
     refusal: str | None = None,
+    allow_enforce_eager: bool = False,
 ) -> GraphedForward | None:
     """Return a graphed step runner if ``od_config`` opts in and nothing makes a step unsafe to replay.
 
     ``fn`` takes keyword arguments only (tensors, dicts/lists/tuples of them,
     and primitives) and returns a tensor or a container of tensors. ``refusal``
-    lets the pipeline add its own reason to stay eager. The runner is called as
-    ``runner(**kwargs)`` and returns fresh tensors on every call.
+    lets the pipeline add its own reason to stay eager. ``allow_enforce_eager``
+    keeps the graph when ``enforce_eager`` is set, so that flag only turns off
+    torch.compile. The runner is called as ``runner(**kwargs)`` and returns
+    fresh tensors on every call.
     """
     from vllm_omni.diffusion.distributed.utils import get_local_device
 
@@ -201,7 +204,7 @@ def build_denoise_graph_runner(
     logger.info("%s: diffusion_use_graph=%s", name, requested)
     if not requested:
         return None
-    refusal = refusal or _refusal(od_config)
+    refusal = refusal or _refusal(od_config, allow_enforce_eager=allow_enforce_eager)
     group = _capture_agreement_group()
     refusal = refusal or _multi_rank_refusal(group)
     if refusal is not None:

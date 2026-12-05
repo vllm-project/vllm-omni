@@ -14,6 +14,7 @@ It is off by default.
 | ---------- | --------------------------- |
 | Wan2.1 / Wan2.2 (`Wan22Pipeline`) | `Wan DiT` |
 | Z-Image (`ZImagePipeline`) | `ZImage DiT` |
+| Stable Diffusion XL (`StableDiffusionXLPipeline`) | `SDXL UNet` |
 
 Capture and replay use the platform's graphed-forward class
 (`current_omni_platform.get_graphed_forward_cls()`: CUDA graphs on CUDA, XPU
@@ -42,9 +43,11 @@ stages:
 Online serving, without a deploy file:
 
 ```bash
-vllm serve Tongyi-MAI/Z-Image-Turbo --omni \
-  --stage-overrides '{"0": {"diffusion_use_graph": true}}'
+vllm serve Tongyi-MAI/Z-Image-Turbo --omni --diffusion-use-graph
 ```
+
+`--diffusion-graph-release-after-denoise` sets the option of the same name (see
+[Memory](#memory)).
 
 The log states the decision for each pipeline, for example
 `ZImage DiT: diffusion_use_graph=True`, followed by
@@ -58,7 +61,7 @@ work from outside the step's tensor arguments would be frozen at its capture
 value. In these cases the runner is not built, a warning starting with
 `diffusion_use_graph ignored because` is logged, and the request runs eager:
 
-- `--enforce-eager`.
+- `--enforce-eager`, except on SDXL (see below).
 - A paged diffusion KV mode (`diffusion_kv_mode` other than `dense_legacy`).
 - `diffusion_kv_cache_skip_steps` together with a quantized
   `diffusion_kv_cache_dtype`: KV quantization is switched on and off by step
@@ -81,6 +84,12 @@ value. In these cases the runner is not built, a warning starting with
   parallelism): with torch 2.14.0+xpu and oneCCL 2022.1.2, an XPU graph never
   frees the buffers of the collectives it captured, so every recapture leaks
   device memory until the card runs out.
+
+SDXL keeps the denoise graph under `--enforce-eager`. That flag then only turns off `torch.compile`.
+
+```bash
+vllm serve stabilityai/stable-diffusion-xl-base-1.0 --omni --enforce-eager --diffusion-use-graph
+```
 
 Changing the active LoRA adapter, its scale, or its buffers drops the captured
 graphs, and the next step recaptures.
