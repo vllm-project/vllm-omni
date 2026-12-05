@@ -157,6 +157,7 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
         max_seqlen: int,
         packed_total: int | None = None,
         num_requests: int = 1,
+        rocm_head_overlap: bool = False,
         sp_seq_lens: list[int] | None = None,
         video_layout: VideoTokenLayout | None = None,
         vsa_prefix_segments: tuple[int, ...] = (),
@@ -175,6 +176,7 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
                 max_seqlen=max_seqlen,
                 packed_total=packed_total,
                 num_requests=num_requests,
+                rocm_head_overlap=rocm_head_overlap,
                 sp_seq_lens=sp_seq_lens,
                 video_layout=video_layout,
                 vsa_prefix_segments=vsa_prefix_segments,
@@ -190,6 +192,8 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
             raise ValueError("TaoMate-H3 streaming attention does not support reference KV reuse")
         if vdn_window is not None:
             raise ValueError("TaoMate-H3 streaming attention does not support VDN windows")
+        if rocm_head_overlap:
+            raise ValueError("TaoMate-H3 streaming attention does not support head-group overlap")
         if num_requests != 1:
             raise ValueError("TaoMate-H3 streaming attention serves one live document per forward")
         if rope_table is None:
