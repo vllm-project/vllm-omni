@@ -195,6 +195,64 @@ def test_fast_path_flag_is_absent_while_no_call_is_open():
     assert published_fast_paths(envelope) is None
 
 
+def result_runtime(*batches: list[int]) -> dict[str, object]:
+    """A runtime snapshot carrying one queued tool result per batch."""
+    return {
+        "nvc_function_response_generation": len(batches),
+        "nvc_function_response_batches": [
+            {"generation": generation, "token_ids": token_ids} for generation, token_ids in enumerate(batches, 1)
+        ],
+    }
+
+
+def inject_frame(model, runtime, raw=7, requests=("one",)):
+    """Adopt the runtime's result batches, then publish and sample one frame."""
+    for name in requests:
+        model._sync_forced_function_response(model._sessions[name], runtime)
+    return published_fast_paths(publish_then_sample(model, [raw] * len(requests), requests), requests)
+
+
+def test_fast_path_flag_stays_on_while_result_tokens_remain_queued():
+    model = sampler_shell()
+    runtime = result_runtime([30, 31, 32])
+    flags = [inject_frame(model, runtime) for _ in range(3)]
+    assert flags == [[1], [1], None]
+    assert model._sessions["one"]["forced_function_tokens"] == []
+    assert model._duplex_previous_text_tokens["one"] == PAD
+    assert inject_frame(model, runtime) is None
+
+
+def test_a_single_token_result_does_not_open_the_fast_path():
+    model = sampler_shell()
+    assert inject_frame(model, result_runtime([30])) is None
+    assert model._sessions["one"]["forced_function_tokens"] == []
+
+
+def test_a_result_admitted_mid_injection_extends_the_fast_path():
+    model = sampler_shell()
+    assert inject_frame(model, result_runtime([30, 31])) == [1]
+    runtime = result_runtime([30, 31], [40])
+    assert inject_frame(model, runtime) == [1]
+    assert inject_frame(model, runtime) is None
+    assert model._sessions["one"]["forced_function_tokens"] == []
+
+
+def test_result_fast_path_flag_is_published_per_request():
+    model = sampler_shell()
+    model._sync_forced_function_response(model._sessions["one"], result_runtime([30, 31]))
+    envelope = publish_then_sample(model, [7, 7], ("one", "two"))
+    assert published_fast_paths(envelope, ("one", "two")) == [1, 0]
+    envelope = publish_then_sample(model, [7, 7], ("two", "one"))
+    assert published_fast_paths(envelope, ("two", "one")) is None
+
+
+def test_a_result_injected_inside_an_open_call_keeps_the_call_fast():
+    model = sampler_shell()
+    model._sessions["one"]["function_call_active"] = True
+    assert inject_frame(model, result_runtime([30]), raw=EOTC) == [1]
+    assert model._sessions["one"]["function_call_active"] is True
+
+
 @pytest.mark.parametrize("failure", ["missing_request", "duplicate_request", "missing_decisions"])
 def test_invalid_sampling_batch_changes_no_request_policy(failure):
     model = sampler_shell()
@@ -428,7 +486,7 @@ def test_mrv2_duplex_function_feedback_stays_on_the_same_request_and_frame(monke
     model._sessions["one"].update(forced_function_token=30, forced_function_tokens=[30, 31])
     output, wire = _mrv2_frame(model, runner, [EOTC, SOTC], ("one", "two"))
     assert output.sampled_token_ids.tolist() == [[PAD], [PAD]]
-    assert published_fast_paths(wire, ("one", "two")) == [0, 1]
+    assert published_fast_paths(wire, ("one", "two")) == [1, 1]
     assert [int(t) for t in wire.multimodal_outputs["nvc_function_token"]] == [30, SOTC]
     assert [model._sessions[r]["func_token"] for r in ("one", "two")] == [30, SOTC]
     assert model._sessions["one"]["forced_function_tokens"] == [31]
