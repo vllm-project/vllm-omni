@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """Boundless-World-Model (BWM) pipeline.
 
@@ -315,6 +315,11 @@ class BoundlessWorldModelPipeline(
         if len(req.prompts) != 1:
             raise ValueError("BWM supports a single request at a time.")
         output_type = resolve_output_type(req.sampling_params)
+        guidance_scale = req.sampling_params.guidance_scale
+        if guidance_scale is not None and float(guidance_scale) != 1.0:
+            raise ValueError(
+                f"BoundlessWorldModelPipeline has no classifier-free guidance; got guidance_scale={guidance_scale}"
+            )
         prompt = req.prompts[0]
         multi_modal_data = prompt.get("multi_modal_data", {}) if not isinstance(prompt, str) else {}
 

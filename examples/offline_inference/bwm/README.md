@@ -4,7 +4,7 @@ Action-conditioned video world model for robotic manipulation, built on
 Wan2.2-TI2V-5B. Given history frames and a normalized 14-dim end-effector
 action trajectory, BWM generates the resulting manipulation video.
 
-See the recipe for full context: [`recipes/BLM/Boundless-World-Model.md`](../../../recipes/BLM/Boundless-World-Model.md).
+See the recipe for full context: [`recipes/BLM-Lab/Boundless-World-Model-H200.md`](../../../recipes/BLM-Lab/Boundless-World-Model-H200.md).
 
 ## 1. Assemble the model directory (once)
 

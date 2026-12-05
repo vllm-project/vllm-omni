@@ -100,3 +100,18 @@ def test_unsupported_type_rejected_at_forward_ingress():
     req = SimpleNamespace(prompts=[{}], sampling_params=OmniDiffusionSamplingParams(output_type="mp4"))
     with pytest.raises(ValueError, match="output_type"):
         pipeline.forward(req)
+
+
+def test_guidance_scale_rejected_at_forward_ingress():
+    pipeline = object.__new__(BoundlessWorldModelPipeline)
+    req = SimpleNamespace(prompts=[{}], sampling_params=OmniDiffusionSamplingParams(guidance_scale=2.0))
+    with pytest.raises(ValueError, match="guidance_scale"):
+        pipeline.forward(req)
+
+
+@pytest.mark.parametrize("guidance_scale", [None, 1.0])
+def test_guidance_scale_none_and_one_allowed_at_forward_ingress(guidance_scale):
+    pipeline = object.__new__(BoundlessWorldModelPipeline)
+    req = SimpleNamespace(prompts=[{}], sampling_params=OmniDiffusionSamplingParams(guidance_scale=guidance_scale))
+    with pytest.raises(ValueError, match="history frames"):
+        pipeline.forward(req)
