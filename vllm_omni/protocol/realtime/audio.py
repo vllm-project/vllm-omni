@@ -231,23 +231,34 @@ def convert_output_audio(
     target_sample_rate_hz: int | None = None,
 ) -> tuple[str, str, int | None]:
     target = target_fmt.lower()
-    if target not in {"g711_ulaw", "g711_alaw"}:
+    source = source_fmt.lower()
+    source_is_pcm16 = source in {"pcm", "pcm16", "pcm_s16le", "s16le"}
+    resample_pcm16 = (
+        target == "pcm16"
+        and source_is_pcm16
+        and (source_sample_rate_hz or 0) > 0
+        and (target_sample_rate_hz or 0) > 0
+        and source_sample_rate_hz != target_sample_rate_hz
+    )
+    if not resample_pcm16 and target not in {"g711_ulaw", "g711_alaw"}:
         return audio, source_fmt, source_sample_rate_hz
     try:
         raw = base64.b64decode(audio, validate=False)
     except (binascii.Error, ValueError):
         return audio, source_fmt, source_sample_rate_hz
-    source = source_fmt.lower()
     if source == "wav":
         pcm_raw, wav_rate = wav_payload_to_pcm16(raw)
         if pcm_raw is None:
             return audio, source_fmt, source_sample_rate_hz
         raw = pcm_raw
         source_sample_rate_hz = source_sample_rate_hz or wav_rate
-    elif source not in {"pcm", "pcm16", "pcm_s16le", "s16le"} or len(raw) % 2:
+    elif not source_is_pcm16 or len(raw) % 2:
         return audio, source_fmt, source_sample_rate_hz
     target_rate = target_sample_rate_hz or 8_000
     if source_sample_rate_hz is not None:
         raw = resample_pcm16_mono(raw, source_rate_hz=source_sample_rate_hz, target_rate_hz=target_rate)
-    encoded = encode_g711_ulaw(raw) if target == "g711_ulaw" else encode_g711_alaw(raw)
-    return base64.b64encode(encoded).decode("ascii"), target, target_rate
+    if target == "g711_ulaw":
+        raw = encode_g711_ulaw(raw)
+    elif target == "g711_alaw":
+        raw = encode_g711_alaw(raw)
+    return base64.b64encode(raw).decode("ascii"), target, target_rate
