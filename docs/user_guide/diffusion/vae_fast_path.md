@@ -46,7 +46,7 @@ stages:
 
 ## Behavior and limitations
 
-- Only CUDA and XPU are supported. On other platforms the reference decoder runs.
+- Only CUDA, XPU and MUSA are supported. On other platforms the reference decoder runs.
 - The fast path is installed once per VAE instance when the pipeline is
   initialized. It rebinds the forwards of the loaded decoder modules; parameter
   names, `state_dict` keys and weight loading are unchanged.
@@ -326,7 +326,7 @@ gives Qwen-Image-2.1 no decode gain and a slower encode.
 load, `vllm_omni.diffusion.vae_fast_path.apply_vae_fast_paths` gives each
 pipeline VAE the most recently registered `VaeFastPath` that matches it, and
 installs its decoder and its encoder at the configured levels. The Wan-family
-fast path above is the built-in entry (`wan_family`, CUDA and XPU). A VAE with
+fast path above is the built-in entry (`wan_family`, CUDA, XPU and MUSA). A VAE with
 a different architecture gets its own entry instead of its own switches:
 
 ```python

@@ -246,12 +246,12 @@ def _may_defer_conv_bias(owner: nn.Module, x: torch.Tensor) -> bool:
 
     ATen's CUDA convolution adds the bias in a separate pass after cuDNN rounds
     the output, so adding it later (inside the norm or residual kernel) gives
-    the same bits. oneDNN on XPU adds it inside the fp32 accumulator before the
-    one rounding; deferring it changes ~27% of bf16/fp16 outputs by an ulp, so
-    the lossless level keeps the bias in the convolution there. The
-    ``channels_last`` level is tolerance-based and defers everywhere.
+    the same bits. oneDNN on XPU and muDNN on MUSA add it inside the fp32
+    accumulator before the one rounding; deferring it changes ~27% of bf16/fp16
+    outputs by an ulp, so the lossless level keeps the bias in the convolution
+    there. The ``channels_last`` level is tolerance-based and defers everywhere.
     """
-    if x.device.type != "xpu":
+    if x.device.type not in ("xpu", "musa"):
         return True
     cfg = getattr(owner, CFG_ATTR, None)
     return cfg is not None and cfg.channels_last
