@@ -2615,7 +2615,9 @@ def test_producer_raised_eio_remains_nonretryable_producer_failure(tmp_path: Pat
     assert not list(store.artifacts_dir.iterdir())
 
 
-def test_store_and_free_space_capacity_limits_fail_before_publication(tmp_path: Path) -> None:
+def test_store_and_free_space_capacity_limits_fail_before_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     identity = _identity()
     store_limited = _make_store(tmp_path / "store-limit", capacity=CapacityPolicy(max_store_bytes=1))
     store_result = store_limited.get_or_build(
@@ -2630,9 +2632,21 @@ def test_store_and_free_space_capacity_limits_fail_before_publication(tmp_path: 
 
     free_root = tmp_path / "free-limit"
     free_root.mkdir(mode=0o700)
-    # Leave enough margin for filesystem accounting to move between the
-    # preflight measurement and the capacity check.
-    unavailable_reserve = shutil.disk_usage(free_root).free + (1 << 30)
+    # Pin the free-space reading the store's capacity check will take. The
+    # test previously re-measured the live filesystem and asked the store to
+    # keep more than that free, which races against every other process on
+    # the CI runner touching the same disk: free space only has to GROW by
+    # the 1 GiB margin between the two measurements for the check to pass
+    # and the build to be published (#11261). A pinned usage makes the
+    # assertion hermetic — the check always sees exactly the measurement the
+    # reserve was computed from.
+    pinned_usage = shutil.disk_usage(free_root)
+
+    def _pinned_disk_usage(path):
+        return pinned_usage
+
+    monkeypatch.setattr(shutil, "disk_usage", _pinned_disk_usage)
+    unavailable_reserve = pinned_usage.free + (1 << 30)
     free_limited = _make_store(free_root, capacity=CapacityPolicy(min_free_bytes=unavailable_reserve))
     free_result = free_limited.get_or_build(
         BuildRequest(identity),
