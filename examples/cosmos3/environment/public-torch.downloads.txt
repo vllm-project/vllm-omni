@@ -1,0 +1,6 @@
+# Fixed cp312/aarch64 CPU framework wheels; URL hashes are checked by pip.
+# Initial framework dependencies resolve under public-runtime.lock.txt constraints.
+torch @ https://download-r2.pytorch.org/whl/cpu/torch-2.10.0%2Bcpu-cp312-cp312-manylinux_2_28_aarch64.whl#sha256=179451716487f8cb09b56459667fa1f5c4c0946c1e75fbeae77cfc40a5768d87
+torchvision @ https://download-r2.pytorch.org/whl/cpu/torchvision-0.25.0%2Bcpu-cp312-cp312-manylinux_2_28_aarch64.whl#sha256=727334e9a721cfc1ac296ce0bf9e69d9486821bfa5b1e75a8feb6f78041db481
+torchaudio @ https://download-r2.pytorch.org/whl/cpu/torchaudio-2.10.0%2Bcpu-cp312-cp312-manylinux_2_28_aarch64.whl#sha256=2ef1f8d0f0feba5a9364620925c864890b90abc98a65f35895256dd6aa1710be
+torch-npu @ https://files.pythonhosted.org/packages/64/8d/3d10b7852b4e7f1392d6b68457537d3e4cdd8be04dcdaae83c14344b571b/torch_npu-2.10.0.post4-cp312-cp312-manylinux_2_28_aarch64.whl#sha256=5cee8b07d98b2188297916342fc587228bfca5703ffa8f48be1a69373414aa44

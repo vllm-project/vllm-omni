@@ -1,3 +1,6 @@
+# Fixed third-party LIBERO snapshot; licenses and checksums are recorded in its
+# RESOURCE_MANIFEST.json. Preserve upstream code/assets instead of rewriting it.
+exclude: ^plugins/cosmos3_client/vllm_omni_cosmos3_client/_vendor/
 default_install_hook_types:
   - pre-commit
   - commit-msg
@@ -30,7 +33,7 @@ repos:
     hooks:
       - id: typos
         # only for staged files
-        exclude: ^apps/ComfyUI-ABC-Preview/web/vendor/abcjs-basic-min\.cjs$
+        exclude: ^apps/ComfyUI-ABC-Preview/web/vendor/abcjs-basic-min\.cjs$|^examples/cosmos3/environment/public-runtime\.downloads\.txt$
 
   - repo: https://github.com/rhysd/actionlint
     # v1.7.8+ sets `go 1.24.0` in go.mod, which older Go toolchains (and most
@@ -136,6 +139,8 @@ repos:
       types: [shell]
 
     - id: check-spdx-header
+      # These NVIDIA-derived files retain OpenMDW or the client package license.
+      exclude: ^(?:tests/entrypoints/cosmos3/test_action_stream\.py|tests/entrypoints/cosmos3/test_policy_http\.py|plugins/cosmos3_client/vllm_omni_cosmos3_client/closed_loop_eval\.py|plugins/cosmos3_client/vllm_omni_cosmos3_client/eval_metrics\.py|vllm_omni/diffusion/models/cosmos3/has_schedule\.py|vllm_omni/entrypoints/cosmos3/action_policy_common\.py|vllm_omni/entrypoints/cosmos3/action_policy_http\.py|vllm_omni/entrypoints/cosmos3/action_ready_stream\.py|vllm_omni/entrypoints/cosmos3/libero_policy_inputs\.py|vllm_omni/entrypoints/cosmos3/libero_remote_policy\.py|vllm_omni/entrypoints/cosmos3/remote_action_stream\.py|vllm_omni/entrypoints/cosmos3/vllm_omni_action\.py)$
       name: Check SPDX headers
       entry: python tools/pre_commit/check_spdx_header.py
       language: python
