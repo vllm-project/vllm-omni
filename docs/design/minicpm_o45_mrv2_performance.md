@@ -660,9 +660,12 @@ and the CFM setup-cache capacity are unchanged.
 
 `vllm_omni/deploy/minicpmo_4_5.yaml` reproduces the latest
 CUDA development configuration: Thinker ngram speculation, 16-frame Talker
-K-step, four Code2Wav replicas on one GPU, grouped reference setup of four,
+K-step, two Code2Wav replicas on one GPU, grouped reference setup of four,
 HiFT continuation shapes 3/43, speaker/S3 graph replay, and Flow FP16.
-The existing turn deployment inherits these defaults. Connector tuning is scoped
+The turn and H200 deployments explicitly select four Code2Wav replicas.
+The shared duplex deployment uses two to reduce replicated weights, graphs and
+runtime allocations. This capacity split is not a hardware qualification or a
+guarantee of the same throughput on different GPUs. Connector tuning is scoped
 to `platforms.cuda.connectors` in the existing YAML; other platforms retain their
 shared defaults, including FP32 Flow for NPU cross-reference CFM batching.
 Speaker replay also checks the selected backend, so CPU ONNX Runtime and
@@ -671,13 +674,17 @@ on one L20X; the CUDA tuning is not qualified for other platforms.
 
 CUDA stages admit up to 64 sequences each. Talker admits fresh prefills in
 groups of four, waiting at most 100 ms while another request is running.
-Code2Wav waits up to 25 ms for four ready requests and caps a regular batch at 16.
+Code2Wav waits up to 25 ms for four ready requests without an additional
+regular-batch cap; sequence and token budgets still apply.
 Refill coalescing keeps its disabled backend default. These existing controls
 remain workload-specific: disabling all policies met the C64 target and lowered
 C4 first-audio latency, but had a higher C64 mean RTF and native stall ratio in
 the screen. The throughput-oriented CUDA defaults retain admission and Code2Wav
 batching; latency-focused deployments can disable admission waiting. This is a
 latency/throughput tradeoff, rather than a universally optimal scheduler setting.
+Refill coalescing only considers near-full K-step batches with one or two free
+slots and at least eight running requests. C16 cannot exercise this guard with
+a 64-request Talker capacity; a capacity-16 comparison must confirm that it fires.
 Each replica retains up to 16 idle reference features; CPU background reference
 extraction remains off. These settings are shared by
 automatic deployment selection and the turn YAML, without a tuning overlay.

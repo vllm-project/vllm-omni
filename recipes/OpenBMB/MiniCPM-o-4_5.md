@@ -33,7 +33,7 @@ also provided.
 
 Seed-TTS optimization settings are included in the default
 [`minicpmo_4_5.yaml`](../../vllm_omni/deploy/minicpmo_4_5.yaml)
-deployment. It places all three stages and four Code2Wav replicas
+deployment. It places all three stages and two Code2Wav replicas
 on logical GPU 0, enables grouped reference setup and Flow FP16, and disables
 Thinker prefix caching for ngram speculation. Measurements used private CUDA
 MPS and one large-memory L20X; performance on other GPU models requires validation.
@@ -51,17 +51,20 @@ reference extraction remains disabled because it regressed the C16 screen.
 
 ## Single-GPU CUDA defaults
 
-The CUDA defaults use four Code2Wav processes on logical GPU 0 through CUDA
+The shared CUDA defaults use two Code2Wav processes on logical GPU 0 through CUDA
 MPS, 64 sequences per stage, seven-token Thinker ngram speculation, and the
 Talker's K16 codec loop. They retain 25-frame chunks, three frames of left
 context and five CFM steps. NPU and other platforms retain their own settings.
-No tuning overlay is required:
+The turn and H200 deployments explicitly select four Code2Wav replicas.
+This separates the shared duplex memory budget from the larger replica layout;
+GPU-specific capacity and performance still need validation. The scheduler has
+no additional regular-batch cap. No tuning overlay is required:
 
 ```bash
 # Automatic deployment selection: realtime duplex and ordinary HTTP chat.
 vllm serve "$MODEL" --omni --trust-remote-code
 
-# Ordinary turn engine; inherits the same CUDA tuning.
+# Ordinary turn engine with four Code2Wav replicas.
 vllm serve "$MODEL" --omni --trust-remote-code \
   --deploy-config vllm_omni/deploy/minicpmo_4_5_turn.yaml
 ```
@@ -421,7 +424,8 @@ route.
 #### Notes
 
 - The CUDA deployment sets explicit Thinker/Talker KV pools of 8/4 GiB and
-  places four Code2Wav replicas on the same device. Weights, CUDA graphs and
+  places two Code2Wav replicas on the same device (four in turn/H200 profiles).
+  Weights, CUDA graphs and
   runtime workspaces also consume memory; see the measured capacity limits above.
 - `--trust-remote-code` is required — the HF repo ships a custom
   `MiniCPMO` config / model class.

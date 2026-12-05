@@ -35,3 +35,10 @@ stages:
       duplex_audio_encoder_cuda_graph: true
       # Stage 0: Pinned memory async H2D copy for streaming audio chunks
       duplex_audio_encoder_pinned_h2d: true
+
+platforms:
+  cuda:
+    stages:
+      - stage_id: 2
+        num_replicas: 4
+        devices: "0,0,0,0"

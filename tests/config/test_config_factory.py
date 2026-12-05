@@ -1634,8 +1634,8 @@ class TestDeployConfigLoading:
         assert "Async" in (stages[0].scheduler_cls or "")
         assert "Async" not in (stages[1].scheduler_cls or "")
         assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
-        assert [stage.devices for stage in deploy.stages] == ["0", "0", "0,0,0,0"]
-        assert deploy.stages[2].num_replicas == 4
+        assert [stage.devices for stage in deploy.stages] == ["0", "0", "0,0"]
+        assert deploy.stages[2].num_replicas == 2
         assert deploy.stages[1].enforce_eager is False
         assert stages[1].yaml_extras["default_sampling_params"]["max_tokens"] == 4096
         assert stages[1].yaml_extras["default_sampling_params"]["min_tokens"] == 50
@@ -1678,8 +1678,16 @@ class TestDeployConfigLoading:
         expected_seqs = [8, 8, 8] if platform == "npu" else [64, 64, 64]
         assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == expected_seqs
 
-    @pytest.mark.parametrize("deploy_name", [None, "minicpmo_4_5_turn.yaml"], ids=["auto", "turn"])
-    def test_minicpmo_cuda_defaults_need_no_tuning_overlay(self, monkeypatch, deploy_name):
+    @pytest.mark.parametrize(
+        ("deploy_name", "replicas", "devices", "mode"),
+        [
+            (None, 2, "0,0", "duplex"),
+            ("minicpmo_4_5_turn.yaml", 4, "0,0,0,0", "turn"),
+            ("minicpmo_4_5_duplex_h200.yaml", 4, "0,0,0,0", "duplex"),
+        ],
+        ids=["auto", "turn", "h200"],
+    )
+    def test_minicpmo_cuda_defaults_need_no_tuning_overlay(self, monkeypatch, deploy_name, replicas, devices, mode):
         monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.device_name", "cuda")
         hf_config = PretrainedConfig(model_type="minicpmo", architectures=["MiniCPMO"], version="4.5")
         deploy_path = get_deploy_config_path(deploy_name) if deploy_name else None
@@ -1698,10 +1706,10 @@ class TestDeployConfigLoading:
             )
 
         assert config is not None and stages is not None
-        assert config.stage_by_id(2).runtime_config.num_replicas == 4
-        assert [stage.session_mode for stage in stages] == ["turn" if deploy_name else "duplex"] * 3
+        assert config.stage_by_id(2).runtime_config.num_replicas == replicas
+        assert [stage.session_mode for stage in stages] == [mode] * 3
         assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [64, 64, 64]
-        assert stages[2].yaml_runtime["devices"] == "0,0,0,0"
+        assert stages[2].yaml_runtime["devices"] == devices
         assert stages[0].yaml_engine_args["enable_prefix_caching"] is False
         assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 7
         assert stages[1].yaml_engine_args["additional_config"] == {
@@ -1711,14 +1719,13 @@ class TestDeployConfigLoading:
         assert stages[2].yaml_engine_args["additional_config"] == {
             "generation_min_batch_size": 4,
             "generation_max_wait_ms": 25,
-            "generation_max_regular_batch": 16,
         }
 
     @pytest.mark.parametrize(
         ("filename", "stage0_devices", "stage1_devices", "stage2_devices", "stage1_replicas"),
         [
-            ("minicpmo_4_5_3gpu_stage1_replicas.yaml", "0", "1,2", "0,0,0,0", 2),
-            ("minicpmo_4_5_4gpu_stage1_replicas.yaml", "0", "1,2,3", "0,0,0,0", 3),
+            ("minicpmo_4_5_3gpu_stage1_replicas.yaml", "0", "1,2", "0,0", 2),
+            ("minicpmo_4_5_4gpu_stage1_replicas.yaml", "0", "1,2,3", "0,0", 3),
             ("minicpmo_4_5_8x4090_stage1_replicas.yaml", "0,1,2,3", "4,5,6,7", "5", 4),
         ],
     )
