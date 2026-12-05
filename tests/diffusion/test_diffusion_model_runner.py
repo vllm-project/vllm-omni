@@ -31,7 +31,7 @@ from vllm_omni.diffusion.media import (
     VideoValueRange,
 )
 from vllm_omni.diffusion.mixfusion.scheduling import MixFusionRequestInfo
-from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.request import DUMMY_DIFFUSION_REQUEST_ID, OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput, NewRequestData
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.input_batch import InputBatch
@@ -1430,6 +1430,33 @@ def test_execute_model_empty_cache_before_stage_end(monkeypatch, enabled, aborte
     DiffusionModelRunner.execute_model_batch(runner, _make_scheduler_output(num_reqs=1), runner.od_config)
 
     assert calls == (["release", "send"] if enabled and not aborted else ["send"])
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("completed_count", [0, 2])
+def test_stage_end_cache_release_requires_successful_real_output(monkeypatch, completed_count):
+    empty_cache = Mock()
+    monkeypatch.setattr(model_runner_module.current_omni_platform, "empty_cache", empty_cache)
+    runner = _make_batch_runner(_BatchPipeline(outputs=[]))
+    runner.od_config.stage_id = 1
+    runner.od_config.additional_config = {"empty_cache_before_stage_end": True}
+    reqs = [
+        OmniDiffusionRequest(prompt="test", sampling_params=OmniDiffusionSamplingParams(seed=1), request_id=request_id)
+        for request_id in (DUMMY_DIFFUSION_REQUEST_ID, "failed", "aborted", "completed-0", "completed-1")
+    ]
+    outputs = [
+        DiffusionOutput(),
+        DiffusionOutput(error="generation failed"),
+        DiffusionOutput(aborted=True),
+        DiffusionOutput(),
+        DiffusionOutput(),
+    ]
+    size = 3 + completed_count
+
+    runner._maybe_empty_cache_before_stage_end(reqs[:size], outputs[:size])
+
+    assert empty_cache.call_count == int(completed_count > 0)
 
 
 @pytest.mark.core_model
