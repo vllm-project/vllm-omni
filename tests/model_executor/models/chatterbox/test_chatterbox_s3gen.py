@@ -1104,3 +1104,48 @@ def test_streaming_batch_preserves_request_state(decoder: S3GenDecoder) -> None:
             if i != 10:
                 assert torch.equal(changed_state.source, state.source)
                 assert torch.equal(changed_state.speech, state.speech)
+
+
+def test_sinusoidal_pos_emb_preserves_fp32_phase_for_bf16_timesteps() -> None:
+    """1000 * t must be computed in FP32 so BF16 timesteps do not introduce phase errors."""
+    from vllm_omni.model_executor.models.chatterbox.s3gen_core.matcha_decoder import SinusoidalPosEmb
+
+    pos_emb = SinusoidalPosEmb(320)
+    t_bf16 = torch.tensor([0.546875], dtype=torch.bfloat16)
+    t_fp32 = t_bf16.float()
+    out_bf16 = pos_emb(t_bf16)
+    out_fp32 = pos_emb(t_fp32)
+    assert out_bf16.dtype == torch.float32
+    assert torch.allclose(out_bf16, out_fp32, atol=1e-6, rtol=0.0)
+
+
+def test_original_cfm_schedule_matches_mu_dtype_quantized_times() -> None:
+    """Original flow computes the cosine schedule in mu.dtype, then promotes to FP32 in solve_euler."""
+    from vllm_omni.model_executor.models.chatterbox.s3gen_core.flow_matching import CausalConditionalCFM
+
+    seen_t: list[torch.Tensor] = []
+
+    class _CaptureEstimator(nn.Module):
+        dtype = torch.float32
+
+        def attention_inputs(self, mask, dtype):
+            return {}
+
+        def forward(self, x, mask=None, mu=None, t=None, spks=None, cond=None, r=None):
+            seen_t.append(t.clone())
+            return torch.zeros_like(x)
+
+    cfm = CausalConditionalCFM(estimator=_CaptureEstimator())
+    mu = torch.zeros(1, 80, 4, dtype=torch.bfloat16)
+    mask = torch.ones(1, 1, 4, dtype=torch.bfloat16)
+    noised = torch.zeros(1, 80, 4, dtype=torch.bfloat16)
+    spks = torch.zeros(1, 80, dtype=torch.bfloat16)
+    cond = torch.zeros(1, 80, 4, dtype=torch.bfloat16)
+    cfm(mu, mask, n_timesteps=10, noised_mels=noised, spks=spks, cond=cond, meanflow=False)
+
+    expected = torch.linspace(0, 1, 11, dtype=torch.bfloat16)
+    expected = (1 - torch.cos(expected * 0.5 * torch.pi)).float()
+    assert len(seen_t) == 10
+    assert all(t.dtype == torch.float32 for t in seen_t)
+    actual = torch.stack([t[0] for t in seen_t])
+    assert torch.equal(actual, expected[:-1])
