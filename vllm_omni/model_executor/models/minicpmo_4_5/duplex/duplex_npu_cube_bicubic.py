@@ -11,6 +11,8 @@ from vllm.triton_utils import tl, triton
 
 from .duplex_bicubic_filter_table import filter_table
 
+_ROUND_BLOCK_SIZE = 1024
+
 
 def coefficient_planes(source, target):
     starts, counts, weights = filter_table(source, target)
@@ -36,30 +38,38 @@ def coefficient_planes(source, target):
     return parts, center_bias.astype(np.int32)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["count"])
 def _combine_cube_digits(
     low,
     middle,
     high,
-    offset,
     result,
-    rows: tl.constexpr,
-    cols: tl.constexpr,
-    stride: tl.constexpr,
+    count,
     block: tl.constexpr,
 ):
     i = tl.program_id(0) * block + tl.arange(0, block)
-    row = i // cols
-    col = i % cols
-    valid = row < rows
-    index = row * stride + col
-    a = tl.load(low + index, valid, other=0)
-    b = tl.load(middle + index, valid, other=0)
-    c = tl.load(high + index, valid, other=0)
-    bias = tl.load(offset + col)
-    total = (c * 65536) + (b * 256) + a + bias
+    valid = i < count
+    a = tl.load(low + i, valid, other=0)
+    b = tl.load(middle + i, valid, other=0)
+    c = tl.load(high + i, valid, other=0)
+    total = (c * 65536) + (b * 256) + a
     center = tl.maximum(0, tl.minimum(total >> 22, 255)) - 128
     tl.store(result + i, center.to(tl.int8), valid)
+
+
+def _round_cube_digits(low, middle, high):
+    out = torch.empty_like(low, dtype=torch.int8)
+    count = low.numel()
+    _combine_cube_digits[(triton.cdiv(count, _ROUND_BLOCK_SIZE),)](
+        low, middle, high, out, count, _ROUND_BLOCK_SIZE
+    )
+    return out
+
+
+def warmup_cube_bicubic(device: str) -> None:
+    # The flat kernel can be compiled before the first video geometry is known.
+    zeros = torch.zeros(_ROUND_BLOCK_SIZE, device=device, dtype=torch.int32)
+    _round_cube_digits(zeros, zeros, zeros)
 
 
 class ResizeAxis:
@@ -82,14 +92,11 @@ class ResizeAxis:
 
     def finish(self, partials, shape):
         low, middle, high = partials
-        rows = low.shape[0]
-        assert all(value.stride() == low.stride() for value in partials) and low.stride(1) == 1
-        out = torch.empty((*shape[:-1], self.target), device=low.device, dtype=torch.int8)
-        block = 1024
-        _combine_cube_digits[(triton.cdiv(out.numel(), block),)](
-            low, middle, high, self.offset, out, rows, self.target, low.stride(0), block
-        )
-        return out
+        assert all(value.is_contiguous() for value in partials)
+        # Keep the matmul's contiguous padded rows through rounding. Applying the
+        # bias first lets every camera geometry use the same fused kernel.
+        out = _round_cube_digits(low + self.offset, middle, high)
+        return out[:, : self.target].reshape(*shape[:-1], self.target)
 
     def __call__(self, centered):
         return self.finish(self.products(centered), centered.shape)

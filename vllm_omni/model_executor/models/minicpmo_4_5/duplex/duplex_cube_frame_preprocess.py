@@ -7,6 +7,7 @@ import binascii
 import ctypes
 from dataclasses import dataclass
 from io import BytesIO
+from time import perf_counter
 from typing import Any
 
 import numpy as np
@@ -51,6 +52,20 @@ class CubeFramePreprocessor:
             self._jpeg_decoder = decoder
         except (AttributeError, OSError):
             logger.warning("MiniCPM-o direct JPEG library unavailable; using Pillow")
+
+    def warmup(self, device: str) -> None:
+        if torch.device(device).type != "npu":
+            return
+        try:
+            from .duplex_npu_cube_bicubic import warmup_cube_bicubic
+
+            started = perf_counter()
+            warmup_cube_bicubic(device)
+        except Exception:  # noqa: BLE001 - preprocessing already falls back to the CPU on failure
+            self._disabled.update(GEOMETRIES)
+            logger.warning("MiniCPM-o could not warm the duplex bicubic rounding kernel; using CPU", exc_info=True)
+        else:
+            logger.info("MiniCPM-o warmed the duplex bicubic rounding kernel in %.3fs", perf_counter() - started)
 
     def _eligible(self, frame: Image.Image, max_slices: int) -> bool:
         shape = frame.size

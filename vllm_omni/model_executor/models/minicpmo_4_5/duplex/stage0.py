@@ -297,6 +297,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                     self._cube_frame_processor = CubeFramePreprocessor(
                         self._bf16_vision_processor, jpeg_library if isinstance(jpeg_library, str) else None
                     )
+                    self._cube_frame_processor.warmup(device)
         # Built with the model, before its weights load and it switches to eval mode:
         # the streaming encoder's CUDA graphs are captured later, by build_audio_cuda_graph().
         self._audio_graph_attempted = False
