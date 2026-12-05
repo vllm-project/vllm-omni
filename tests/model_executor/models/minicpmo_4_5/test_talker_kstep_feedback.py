@@ -1682,7 +1682,7 @@ def _single_frame_eos(drain: int, previous: list[int], current: list[int]) -> tu
     Retained codes belong to the prompt's conditioning prefix; only this
     condition's decode frames advance the silent and quiet run counters.
     """
-    from tests.model_executor.models.minicpmo_4_5.test_talker_mrv2 import _batch, _req_states, _talker
+    from tests.model_executor.models.minicpmo_4_5.test_minicpmo_talker_output import _batch, _req_states, _talker
 
     talker = _talker()
     prefix = [0] * 4 + previous
