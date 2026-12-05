@@ -615,6 +615,23 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             self.replica_placement.release(session_id)
             raise
 
+    async def release_session_state(self, session_id: str) -> None:
+        """Release model-owned session state on every live Stage-0 replica.
+
+        Unlike scheduler windows, this state has no replica owner: a pipeline
+        may route requests within a session while keeping process-global model
+        state. Broadcasting the idempotent cleanup avoids requiring every such
+        model to opt into a scheduler-window policy.
+        """
+        pool = self.stage_pools[0]
+        releases = [
+            client.collective_rpc_async(method="omni_release_session_state", args=(session_id,))
+            for replica_id in pool.live_replica_ids()
+            if (client := pool.clients[replica_id]) is not None
+        ]
+        if releases:
+            await asyncio.wait_for(asyncio.gather(*releases), timeout=pool.RELEASE_RPC_TIMEOUT_S)
+
     async def release_session_window(self, session_id: str) -> None:
         owners = getattr(self, "_window_replicas", {})
         owner = owners.get(session_id)

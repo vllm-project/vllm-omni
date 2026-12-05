@@ -1307,6 +1307,20 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
             self._sessions.pop(str(request_id), None)
             self._duplex_previous_text_tokens.pop(str(request_id), None)
 
+    def release_session_state(self, session_id: str) -> None:
+        """Drop duplex timeline carry state at logical session teardown.
+
+        Stage-0 request replacement during a tool call is not session teardown;
+        the producer must retain the timeline across that boundary. The duplex
+        session manager calls this lifecycle hook only after the session closes,
+        so it is the correct place to release the process-global carry entry.
+        """
+        from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import (
+            _clear_timeline_state_for_session,
+        )
+
+        _clear_timeline_state_for_session(session_id)
+
     # ------------------------------------------------------------------
     # Weights.
     # ------------------------------------------------------------------

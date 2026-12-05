@@ -1395,6 +1395,12 @@ class DuplexSessionManager:
             self._unregister_session_requests(session_id)
 
     async def _release_session_window(self, session_id: str) -> None:
+        # Model-owned session state must be released even when a pipeline has
+        # no scheduler window policy. The state hook is independent of, and
+        # runs before, the optional scheduler-window release below.
+        release_state = getattr(self.stage_port, "release_session_state", None)
+        if release_state is not None:
+            await release_state(session_id)
         release = getattr(self.stage_port, "release_session_window", None)
         if release is not None:
             await release(session_id)
