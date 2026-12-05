@@ -5,11 +5,11 @@ import asyncio
 import logging
 from inspect import Signature, signature
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from vllm.v1.engine.exceptions import EngineGenerateError
 
@@ -119,7 +119,7 @@ def client(test_app):
     return TestClient(test_app)
 
 
-def _make_api_server_test_app(handler, *, request_id: str = "audio-gen-req-1"):
+def _make_api_server_test_app(handler):
     app = FastAPI()
     app.state.openai_serving_audio_generate = handler
     app.state.engine_client = SimpleNamespace(
@@ -127,11 +127,6 @@ def _make_api_server_test_app(handler, *, request_id: str = "audio-gen-req-1"):
         errored=True,
     )
     app.state.server = SimpleNamespace()
-
-    @app.middleware("http")
-    async def add_request_metadata(request: Request, call_next):
-        request.state.request_metadata = SimpleNamespace(request_id=request_id)
-        return await call_next(request)
 
     app.add_api_route(
         "/v1/audio/generate",
@@ -603,6 +598,27 @@ class TestErrorHandling:
             await server.create_audio_generate(req)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "exc",
+        [EngineGenerateError("generation failed"), OmniEngineDeadError("engine dead", error_stage_id=2)],
+    )
+    @pytest.mark.parametrize("failure_during_iteration", [False, True])
+    async def test_generation_engine_errors_propagate(self, mocker, exc, failure_during_iteration):
+        engine = _make_engine_client()
+
+        async def failed_generator(*args, **kwargs):
+            raise exc
+            yield  # unreachable: the failure occurs while consuming the generator
+
+        engine.generate = mocker.MagicMock(side_effect=failed_generator if failure_during_iteration else exc)
+        server = _make_server(engine_client=engine)
+
+        with pytest.raises(type(exc)) as raised:
+            await server.create_audio_generate(OpenAICreateAudioGenerateRequest(input="test"))
+
+        assert raised.value is exc
+
+    @pytest.mark.asyncio
     async def test_model_outputs_key_fallback(self):
         """Audio data under 'model_outputs' key should be accepted."""
         engine = _make_engine_client(audio_key="model_outputs")
@@ -655,15 +671,23 @@ class TestErrorHandling:
             (EngineGenerateError("engine generate failed"), "engine generate failed", None),
         ],
     )
+    @pytest.mark.parametrize("failure_in_generator", [False, True])
     def test_api_server_engine_error_response_includes_request_and_stage_id(
         self,
         exc,
         expected_message,
         expected_stage_id,
+        failure_in_generator,
+        mocker,
     ):
-        handler = MagicMock()
-        handler.create_audio_generate = AsyncMock(side_effect=exc)
-        app = _make_api_server_test_app(handler)
+        engine = _make_engine_client()
+
+        async def failed_generator(*args, request_id, **kwargs):
+            yield create_mock_audio_output(request_id=request_id)
+            raise exc
+
+        engine.generate = mocker.MagicMock(side_effect=failed_generator if failure_in_generator else exc)
+        app = _make_api_server_test_app(_make_server(engine_client=engine))
 
         with patch.object(serve_errors, "terminate_if_errored") as terminate_mock:
             with TestClient(app) as client:
@@ -673,8 +697,27 @@ class TestErrorHandling:
         payload = response.json()
         assert payload["error"]["message"] == expected_message
         assert payload["error"]["code"] == 500
-        assert payload["error"]["request_id"] == "audio-gen-req-1"
+        engine.generate.assert_called_once()
+        engine_request_id = engine.generate.call_args.kwargs["request_id"]
+        assert engine_request_id.startswith("audiogen-")
+        assert payload["error"]["request_id"] == engine_request_id
         assert payload["error"]["error_stage_id"] == expected_stage_id
+        terminate_mock.assert_called_once()
+
+    def test_api_server_already_dead_engine_includes_request_id(self):
+        engine = _make_engine_client()
+        engine.errored = True
+        engine.dead_error = OmniEngineDeadError("engine dead", error_stage_id=2)
+        app = _make_api_server_test_app(_make_server(engine_client=engine))
+
+        with patch.object(serve_errors, "terminate_if_errored") as terminate_mock:
+            with TestClient(app) as client:
+                response = client.post("/v1/audio/generate", json={"input": "Hello"})
+
+        assert response.status_code == 500
+        payload = response.json()
+        assert payload["error"]["request_id"].startswith("audiogen-")
+        assert payload["error"]["error_stage_id"] == 2
         terminate_mock.assert_called_once()
 
 
