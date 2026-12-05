@@ -155,7 +155,8 @@ def test_replica_requests_pin_validated_weights_and_observe_peer_mutations(mocke
     group = SimpleNamespace(world_size=4, rank_in_group=2, device_group=object(), cpu_group=object())
     layout = RowParallelResidual(group, rows=64, width=64)
     mocker.patch.object(layout, "verified_grouped_shapes", side_effect=lambda shapes, sample: shapes)
-    mocker.patch.object(torch, "npu", SimpleNamespace(mem_get_info=lambda _: (4096, 8192)), create=True)
+    free_bytes = 4096
+    mocker.patch.object(torch, "npu", SimpleNamespace(mem_get_info=lambda _: (free_bytes, 8192)), create=True)
     mocker.patch.dict(sys.modules, {"torch_npu": SimpleNamespace(npu_grouped_matmul=lambda *args: None)})
     remote_change = False
 
@@ -185,6 +186,15 @@ def test_replica_requests_pin_validated_weights_and_observe_peer_mutations(mocke
         assert changed[0] is not original[0] and gather_mock.call_count == 5
         remote_change = True
         assert request()[0] is not changed[0] and gather_mock.call_count == 8
+
+        # All layers were invalidated on a peer. The old snapshots are
+        # pinned by active requests and cannot pay for the new allocations.
+        free_bytes = 128
+        constrained = RequestProjectionReplicas()
+        constrained.prepare(model, layout, mlp.fc1.weight)
+        assert not constrained.weights
+        assert gather_mock.call_count == 8
+        assert torch.equal(original[0].view(torch.int16), old.view(torch.int16))
 
 
 @pytest.mark.parametrize("rank", range(4))
