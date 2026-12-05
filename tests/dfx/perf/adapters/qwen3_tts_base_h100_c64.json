@@ -1,0 +1,78 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_tts.json",
+    "test_name": "test_qwen3_tts_base",
+    "benchmark_match": {
+      "dataset_name": "seed-tts",
+      "eval_phase": "throughput",
+      "max_concurrency": [
+        8,
+        16,
+        64
+      ]
+    },
+    "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+    "hardware": {
+      "resource": "H100",
+      "num_cards": 2
+    },
+    "backend": "openai-audio-speech",
+    "endpoint": "/v1/audio/speech"
+  },
+  "test_name": "test_sglang_qwen3_tts_base_h100_c64",
+  "server_type": "sglang-omni",
+  "server_params": {
+    "env": {
+      "SGLANG_OMNI_STARTUP_TIMEOUT": "1800"
+    },
+    "serve_args": {
+      "config": "tests/dfx/perf/deploy/sgl_qwen3_tts_1_7b.yaml"
+    }
+  },
+  "benchmark_overrides": {
+    "max_concurrency": {
+      "expected": [
+        8,
+        16,
+        64
+      ],
+      "value": [
+        64
+      ],
+      "reason": "Issue 192's 2-card row is the C64 point of this sweep. C8 and C16 stay in the source and are not separate NPU scenarios."
+    },
+    "num_prompts": {
+      "expected": [
+        80,
+        128,
+        128
+      ],
+      "value": [
+        128
+      ],
+      "reason": "Keep the prompt count paired with concurrency 64 in the source sweep."
+    }
+  },
+  "source_deploy": {
+    "profile": "qwen3-tts-cuda",
+    "expected": {
+      "stage_overrides": {
+        "1": {
+          "devices": "1"
+        }
+      }
+    }
+  },
+  "result_metadata": {
+    "benchmark_suite": "qwen3-tts-base",
+    "configuration": "sglang-h100-two-card-c64",
+    "comparison_status": "candidate",
+    "comparison_gaps": [
+      "Issue 192's H100 2-card row is the C64 point of the source sweep (concurrency 8/16/64, prompts 80/128/128). This adapter keeps concurrency 64 and its paired 128 prompts.",
+      "The dataset is linyueqian/seed-tts-eval-subset, the in-repo Qwen3-TTS-Base case.",
+      "The 1-card C1 row is not this adapter. The concurrency-1 workload in the same case is still marked num_cards 2.",
+      "Weekly test_qwen3_tts_sglang.json is 2-card C1 with 20 prompts and is not this formal row."
+    ],
+    "inference_devices": 2
+  }
+}

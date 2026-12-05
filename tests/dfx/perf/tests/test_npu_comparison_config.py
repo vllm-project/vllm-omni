@@ -20,6 +20,11 @@ ADAPTERS = {
     "hunyuan-ar-dit": Path("tests/dfx/perf/adapters/hunyuan_image3_ar_dit_npu.json"),
     "hunyuan-dit": Path("tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_npu.json"),
 }
+GPU_ADAPTERS = {
+    "qwen3-tts": Path("tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json"),
+    "hunyuan-ar-dit": Path("tests/dfx/perf/adapters/hunyuan_image3_ar_dit_h100.json"),
+    "hunyuan-dit": Path("tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_h100.json"),
+}
 
 
 def resolve(adapter: Path):
@@ -82,6 +87,34 @@ def test_adapter_keeps_source_workload(name):
         ) == (4, 1, 4, 1, 1, True)
         for rejected in ("stages", "vae-use-tiling", "vae-patch-parallel-size", "quantization"):
             assert rejected not in serve
+        assert mark["num_cards"] == 4
+
+
+@pytest.mark.parametrize("name", sorted(GPU_ADAPTERS))
+def test_h100_adapter_keeps_cuda_mark(name):
+    case = resolve(GPU_ADAPTERS[name])
+    params = case["benchmark_params"][0]
+    mark = case["mark"][0]["hardware_marks"]
+    assert mark["res"] == {"cuda": "H100"}
+    assert "quantization" not in case["server_params"].get("serve_args", {})
+    if name == "qwen3-tts":
+        assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [128])
+        assert mark["num_cards"] == 2
+    elif name == "hunyuan-ar-dit":
+        assert (params["dataset_name"], params["max_concurrency"], params["num_warmups"]) == (
+            "custom_image",
+            [1, 16],
+            2,
+        )
+        assert case["server_params"]["serve_args"]["num-gpus"] == 4
+        assert mark["num_cards"] == 4
+    else:
+        assert (params["dataset_name"], params["max_concurrency"], params["extra_body"]["num_inference_steps"]) == (
+            "random",
+            [1, 4],
+            8,
+        )
+        assert case["server_params"]["serve_args"]["ulysses-degree"] == 4
         assert mark["num_cards"] == 4
 
 

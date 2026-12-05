@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# SGLang adaptation of vllm-project/vllm-omni#11661's A3 AR TP2 + DiT SP2 case.
+# Shared by the H100 and A3 adapters. SGLang adaptation of
+# vllm-project/vllm-omni#11661's AR TP2 + DiT SP2 case.
 # HunyuanImage3Pipeline is one pipeline. sglang 0.5.23 has no --stages flag, so
 # AR TP2 on devices 0,1 and DiT SP2/EP2 on devices 2,3 are not passed.
 # VAE tiling uses --vae-tiling. VAE patch parallelism, expert parallel, and the

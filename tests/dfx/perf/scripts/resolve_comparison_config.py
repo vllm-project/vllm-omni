@@ -322,7 +322,7 @@ def _speech_projection(source: dict, spec: dict, target: dict, root: Path) -> tu
     return sampling, evidence
 
 
-def _qwen3_tts_projection(source: dict, target: dict, expected: dict) -> dict:
+def _qwen3_tts_projection(source: dict, target: dict, expected: dict, *, ascend: bool) -> dict:
     """Audit the shared two-card Qwen3-TTS stage split. There is no base deploy YAML."""
     params = source["server_params"]
     if set(params) - {"model", "stage_overrides"}:
@@ -337,15 +337,21 @@ def _qwen3_tts_projection(source: dict, target: dict, expected: dict) -> dict:
         or set(stages) != {"tts_engine", "vocoder"}
         or engine.get("gpu") != 0
         or engine.get("process") != "pipeline"
-        or engine.get("engine", {}).get("attention_backend") != "ascend"
         or vocoder.get("gpu") != 1
         or vocoder.get("process") != "vocoder"
+        or (ascend and engine.get("engine", {}).get("attention_backend") != "ascend")
+        or (not ascend and "engine" in engine)
     ):
-        raise ValueError("NPU Qwen3-TTS placement changed; review the adapter")
+        raise ValueError("Qwen3-TTS placement changed; review the adapter")
     return {}
 
 
-DIFFUSION_PROFILES = {"hunyuan-image-ar-dit-npu", "hunyuan-image-dit-npu"}
+DIFFUSION_PROFILES = {
+    "hunyuan-image-ar-dit-npu",
+    "hunyuan-image-dit-npu",
+    "hunyuan-image-ar-dit",
+    "hunyuan-image-dit",
+}
 
 
 def _diffusion_projection(source: dict, target: dict, spec: dict, root: Path) -> tuple[dict, list[dict[str, str]]]:
@@ -458,8 +464,11 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
     profile = deploy_spec["profile"]
     if profile in {"qwen3-omni-speech", "qwen3-omni-speech-npu", "minicpm-o-speech", "minicpm-o-speech-npu"}:
         sampling, deploy_evidence = _speech_projection(source, deploy_spec, target, root)
-    elif profile == "qwen3-tts":
-        sampling, deploy_evidence = _qwen3_tts_projection(source, target, deploy_spec["expected"]), []
+    elif profile in {"qwen3-tts", "qwen3-tts-cuda"}:
+        sampling, deploy_evidence = (
+            _qwen3_tts_projection(source, target, deploy_spec["expected"], ascend=profile == "qwen3-tts"),
+            [],
+        )
     elif profile in DIFFUSION_PROFILES:
         sampling, deploy_evidence = _diffusion_projection(source, target, deploy_spec, root)
         server["serve_args"] = copy.deepcopy(target["serve_args"])

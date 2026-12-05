@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# SGLang adaptation of vllm-project/vllm-omni#11661's A3 DiT TP1/SP4 case.
+# Shared by the H100 and A3 adapters. SGLang adaptation of
+# vllm-project/vllm-omni#11661's DiT TP1/SP4 case.
 # ulysses-degree 4 with tp-size 1 is the single-stage SP4 shape. cfg-parallel-size
 # 1 matches that case's explicit CFG degree. --vae-tiling replaces vLLM
 # vae_use_tiling. VAE patch parallelism 4, EP4, and INT8 have no equivalent flag.

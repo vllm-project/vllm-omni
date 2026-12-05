@@ -1,0 +1,84 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_hunyuan_image3_dit_sp4.json",
+    "test_name": "test_hunyuan_image3_distil_fp8_dit_sp4",
+    "benchmark_name": "random_1024x1024_steps8",
+    "model": "tencent/HunyuanImage-3.0-Instruct-Distil",
+    "hardware": {
+      "resource": "H100",
+      "num_cards": 4
+    },
+    "backend": null,
+    "endpoint": "/v1/images/generations"
+  },
+  "test_name": "test_sglang_hunyuan_image3_h100_dit_sp4",
+  "server_type": "sglang-diffusion",
+  "server_params": {
+    "serve_args": {
+      "config": "tests/dfx/perf/deploy/sgl_hunyuan_image3_npu_dit_sp4.yaml"
+    }
+  },
+  "source_deploy": {
+    "profile": "hunyuan-image-dit",
+    "expected": {
+      "serve_args": {
+        "trust-remote-code": true,
+        "enable-diffusion-pipeline-profiler": true,
+        "stage-init-timeout": 900,
+        "init-timeout": 1800,
+        "quantization": "fp8",
+        "deploy-config": "vllm_omni/deploy/hunyuan_image3_dit.yaml"
+      },
+      "stage_overrides": {
+        "0": {
+          "devices": "0,1,2,3",
+          "additional_config": {
+            "vae_cudnn_benchmark": true
+          },
+          "parallel_config": {
+            "tensor_parallel_size": 1,
+            "sequence_parallel_size": 4,
+            "ulysses_degree": 4,
+            "ring_degree": 1,
+            "allgather_degree": 1,
+            "vae_patch_parallel_size": 4,
+            "enable_expert_parallel": true
+          },
+          "vae_use_tiling": true
+        }
+      }
+    },
+    "target_serve_args": {
+      "backend": "sglang",
+      "num-gpus": 4,
+      "tp-size": 1,
+      "ulysses-degree": 4,
+      "ring-degree": 1,
+      "cfg-parallel-size": 1,
+      "vae-tiling": true,
+      "warmup-mode": "off"
+    },
+    "expected_pipeline": "hunyuan_image3_dit"
+  },
+  "result_metadata": {
+    "comparison_status": "candidate",
+    "comparison_gaps": [
+      "H100 issue 192 row: 4-card distil DiT TP1/SP4, random 1024x1024, concurrency 1 and 4. Source case is test_hunyuan_image3_distil_fp8_dit_sp4.",
+      "Serve args are tp-size 1, ulysses-degree 4, ring-degree 1, cfg-parallel-size 1, vae-tiling true. EP4, VAE patch 4, and INT8 have no equivalent flag.",
+      "Two warmups and seed 42 are added to match PR 11661."
+    ]
+  },
+  "benchmark_additions": {
+    "num_warmups": {
+      "value": 2,
+      "reason": "PR 11661's A3 cases exclude two warmups. The GPU source case on this branch does not set num_warmups."
+    },
+    "seed": {
+      "value": 42,
+      "reason": "PR 11661's A3 cases set seed 42. The GPU source case does not set a top-level seed."
+    }
+  },
+  "extra_body_additions": {
+    "seed": 42
+  }
+}
