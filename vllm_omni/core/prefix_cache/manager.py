@@ -499,6 +499,7 @@ class OmniPrefixCacheManager:
         }
         slots = self._get_hit_slots(n, block_ids)
         capacity = self._config.staging_capacity_tokens
+        promoted_tids: list[int] = []
         for start in range(0, n, capacity):
             end = min(n, start + capacity)
             chunk_slots = slots[start:end]
@@ -531,11 +532,15 @@ class OmniPrefixCacheManager:
                         )
                         self._claim_slots(chunk_slots, tuple(tensors), [(tid, 0, end - start)])
                     write_ctx.start_writes()
-                    self._controller.join([tid])
-                    with self._state_lock:
-                        self._commit_drained_writes()
+                    promoted_tids.append(tid)
                 finally:
                     write_ctx.snapshot.release()
+        # Each writer retains its staging page after the step holder is
+        # released above. Stage the next chunk while it writes, then withhold
+        # receive completion until every destination row has been committed.
+        self._controller.join(promoted_tids)
+        with self._state_lock:
+            self._commit_drained_writes()
 
     @torch.inference_mode()
     def new_step_starts(self, step: PrefixCacheStep) -> None:

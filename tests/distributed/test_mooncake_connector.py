@@ -1994,3 +1994,248 @@ def test_missing_local_pool_binding_is_a_configuration_error(connector):
     connector.native_result = KVConnectorTransferResults(finished_recving={attempt.token})
     with pytest.raises(RuntimeError, match="not initialized"):
         connector.get_transfer_results(set())
+
+
+def test_kv_read_batches_keep_objects_addresses_and_failure_statuses_aligned():
+    class Store:
+        marker = object()
+
+        def __init__(self):
+            self.calls = []
+
+        def batch_get_into_multi_buffers(self, keys, pointers, sizes, prefer_alloc_in_same_node=False):
+            self.calls.append((keys, pointers, sizes, prefer_alloc_in_same_node))
+            return [int(key) if key != "2" else -7 for key in keys]
+
+    raw = Store()
+    store = connector_module._KVReadStore(raw, max_bytes=10)
+    keys = [str(i) for i in range(5)]
+    pointers = [[100 + i, 200 + i] for i in range(5)]
+    sizes = [[3, 3], [2, 2], [4, 4], [7, 8], [0, 1]]
+    assert store.batch_get_into_multi_buffers(keys, pointers, sizes, True) == [0, 1, -7, 3, 4]
+    assert [call[0] for call in raw.calls] == [["0", "1"], ["2"], ["3"], ["4"]]
+    assert [row for call in raw.calls for row in call[1]] == pointers
+    assert [row for call in raw.calls for row in call[2]] == sizes
+    assert all(call[3] is True for call in raw.calls)
+    assert store.marker is raw.marker
+
+
+def test_kv_read_rejects_a_short_batch_result():
+    raw = SimpleNamespace(batch_get_into_multi_buffers=lambda *args: [0])
+    store = connector_module._KVReadStore(raw, max_bytes=10)
+    with pytest.raises(ValueError, match="incomplete status"):
+        store.batch_get_into_multi_buffers(["a", "b"], [[1], [2]], [[1], [1]])
+
+
+def test_kv_batching_wraps_only_native_receivers(monkeypatch):
+    raw = object()
+    worker = JointStoreWorker.__new__(JointStoreWorker)
+    worker.store = raw
+    worker.kv_recv_threads = []
+    worker.kv_send_thread = SimpleNamespace(store=raw)
+
+    def register(owner, caches):
+        owner.kv_recv_threads = [SimpleNamespace(store=owner.store), SimpleNamespace(store=owner.store)]
+
+    monkeypatch.setattr(MooncakeStoreWorker, "register_kv_caches", register)
+    worker.register_kv_caches({})
+    assert worker.store is raw
+    assert worker.kv_send_thread.store is raw
+    assert all(isinstance(receiver.store, connector_module._KVReadStore) for receiver in worker.kv_recv_threads)
+    assert all(receiver.store._store is raw for receiver in worker.kv_recv_threads)
+
+
+@pytest.mark.parametrize("local_tokens", [0, 4, 12])
+def test_parallel_hs_read_assembles_exact_rows_across_batches(connector, monkeypatch, local_tokens):
+    attempt = install_attempt(connector, prompt_len=21)
+    attempt.hashes = [bytes([i]) for i in range(5)]
+    attempt.local_tokens = local_tokens
+    save_prefix(connector, attempt, 5)
+    monkeypatch.setattr(connector_module, "_READ_BATCH_BYTES", 2 * connector.block_size * connector._row_bytes)
+    actual = connector._read_hs_blocks(attempt, 20)
+    expected = captures(local_tokens, 20)
+    for name, tensor in expected.items():
+        torch.testing.assert_close(actual[name], tensor, rtol=0, atol=0)
+    assert sum(connector.connector_worker.store.batch_reads) == 2 * ((20 - local_tokens) // 4)
+
+
+@pytest.mark.parametrize("failure", ["decode", "submit_before_queue", "submit_after_queue"])
+def test_hs_failure_waits_for_a_cpu_sibling(connector, monkeypatch, failure):
+    attempt = install_attempt(connector)
+    save_prefix(connector, attempt, 2)
+    entered = threading.Event()
+    sibling_entered = threading.Event()
+    first_finished = threading.Event()
+    failed = threading.Event()
+    release_first = threading.Event()
+    release = threading.Event()
+    decode = connector_module.decode_hs
+
+    def blocked_decode(payload, spec):
+        if failure == "decode" and spec.start == 0:
+            assert sibling_entered.wait(timeout=5)
+            failed.set()
+            raise ValueError("injected decoder failure")
+        if spec.start == 0:
+            entered.set()
+            assert release_first.wait(timeout=5)
+        else:
+            sibling_entered.set()
+            assert release.wait(timeout=5)
+        result = decode(payload, spec)
+        if spec.start == 0:
+            first_finished.set()
+        return result
+
+    monkeypatch.setattr(connector_module, "decode_hs", blocked_decode)
+    if failure.startswith("submit"):
+
+        def executor_factory(**kwargs):
+            executor = ThreadPoolExecutor(**kwargs)
+            if kwargs.get("max_workers") != 2:
+                return executor
+            submit = executor.submit
+            submissions = 0
+
+            def fail_second_submission(*args, **fields):
+                nonlocal submissions
+                submissions += 1
+                if submissions == 2:
+                    assert entered.wait(timeout=5)
+                    if failure == "submit_after_queue":
+                        # ThreadPoolExecutor can enqueue before trying to start
+                        # another worker. Its caller may never get this Future.
+                        submit(*args, **fields)
+                        assert sibling_entered.wait(timeout=5)
+                    failed.set()
+                    raise RuntimeError("injected submission failure")
+                return submit(*args, **fields)
+
+            monkeypatch.setattr(executor, "submit", fail_second_submission)
+            return executor
+
+        monkeypatch.setattr(connector_module, "ThreadPoolExecutor", executor_factory)
+    with ThreadPoolExecutor(max_workers=1) as reader:
+        future = reader.submit(connector._read_hs_blocks, attempt, 8)
+        try:
+            assert failed.wait(timeout=5)
+            if failure == "submit_after_queue":
+                release_first.set()
+                assert first_finished.wait(timeout=5)
+            # A held sibling, even without a returned Future, keeps the read
+            # and its staging reservation alive until all CPU access ends.
+            with pytest.raises(TimeoutError):
+                future.result(timeout=0.2)
+        finally:
+            release_first.set()
+            release.set()
+        expected_error = ValueError if failure == "decode" else RuntimeError
+        with pytest.raises(expected_error, match="injected"):
+            future.result(timeout=5)
+
+
+def test_hs_prefetch_reads_only_one_batch_ahead_while_decoding(connector, monkeypatch):
+    attempt = install_attempt(connector, prompt_len=13)
+    save_prefix(connector, attempt, 3)
+    monkeypatch.setattr(connector_module, "_READ_BATCH_BYTES", connector.block_size * connector._row_bytes)
+    store = connector.connector_worker.store
+    get = store.get_batch
+    decode = connector_module.decode_hs
+    next_fetched = threading.Event()
+    decoding = threading.Event()
+    release = threading.Event()
+
+    def fetch(keys):
+        result = get(keys)
+        if len(store.batch_reads) == 2:
+            next_fetched.set()
+        return result
+
+    def held_decode(payload, spec):
+        if spec.start == 0:
+            decoding.set()
+            assert release.wait(timeout=5)
+        return decode(payload, spec)
+
+    monkeypatch.setattr(store, "get_batch", fetch)
+    monkeypatch.setattr(connector_module, "decode_hs", held_decode)
+    with ThreadPoolExecutor(max_workers=1) as reader:
+        future = reader.submit(connector._read_hs_blocks, attempt, 12)
+        try:
+            assert decoding.wait(timeout=5)
+            assert next_fetched.wait(timeout=5), "next Store read did not overlap the held decoder"
+            assert len(store.batch_reads) == 2, "read ahead exceeded one batch"
+            assert not future.done()
+        finally:
+            release.set()
+        actual = future.result(timeout=5)
+    for name, expected in captures(0, 12).items():
+        torch.testing.assert_close(actual[name], expected, rtol=0, atol=0)
+
+
+def test_hs_validation_failure_drains_outstanding_prefetch(connector, monkeypatch):
+    attempt = install_attempt(connector)
+    save_prefix(connector, attempt, 2)
+    monkeypatch.setattr(connector_module, "_READ_BATCH_BYTES", connector.block_size * connector._row_bytes)
+    store = connector.connector_worker.store
+    get = store.get_batch
+    decode = connector_module.decode_hs
+    next_read = threading.Event()
+    failed = threading.Event()
+    release = threading.Event()
+    reads = 0
+
+    def held_fetch(keys):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            next_read.set()
+            assert release.wait(timeout=5)
+        return get(keys)
+
+    def failed_decode(payload, spec):
+        if spec.start == 0:
+            assert next_read.wait(timeout=5)
+            failed.set()
+            raise ValueError("injected HS validation failure")
+        return decode(payload, spec)
+
+    monkeypatch.setattr(store, "get_batch", held_fetch)
+    monkeypatch.setattr(connector_module, "decode_hs", failed_decode)
+    with ThreadPoolExecutor(max_workers=1) as reader:
+        future = reader.submit(connector._read_hs_blocks, attempt, 8)
+        try:
+            assert failed.wait(timeout=5)
+            with pytest.raises(TimeoutError):
+                future.result(timeout=0.2)
+        finally:
+            release.set()
+        with pytest.raises(ValueError, match="injected HS validation"):
+            future.result(timeout=5)
+
+
+def test_failed_prefetch_discards_every_restored_row(connector, monkeypatch):
+    attempt = install_attempt(connector)
+    save_prefix(connector, attempt, 2)
+    monkeypatch.setattr(connector_module, "_READ_BATCH_BYTES", connector.block_size * connector._row_bytes)
+    store = connector.connector_worker.store
+    get = store.get_batch
+    reads = 0
+
+    def fail_second_fetch(keys):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            raise RuntimeError("injected HS prefetch failure")
+        return get(keys)
+
+    monkeypatch.setattr(store, "get_batch", fail_second_fetch)
+    begin_read(connector, attempt)
+    connector.native_result = KVConnectorTransferResults(finished_recving={attempt.token})
+    connector._read_executor.run()
+    result = connector.get_transfer_results(set())
+    assert result.failed_recving == {attempt.req_id}
+    assert result.finished_recving == {attempt.req_id}
+    assert attempt.rows is None
+    assert attempt.external_tokens == 0
+    assert connector._reserved_bytes == 0

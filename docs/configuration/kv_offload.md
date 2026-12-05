@@ -153,6 +153,8 @@ stages:
   - stage_id: 0
     model_runner: v2
     enable_prefix_caching: true
+    env:
+      VLLM_KV_CACHE_LAYOUT: BLNHC
     omni_kv_config:
       kv_store_config:
         mooncake_config:
@@ -163,6 +165,13 @@ stages:
           max_pending_transfers: 16
           load_timeout_seconds: 30.0
 ```
+
+The Thinker-only `BLNHC` setting uses a block-first physical KV layout, reducing
+the number of destination segments per restored object. Keep this override on
+the Thinker stage; the deployment's downstream layouts are independent. A layout
+change starts a distinct cache population. Benchmark on the target hardware
+and workload; external restores still copy KV and validate HS, while full local
+hits bypass those operations.
 
 Keep the multimodal processor cache enabled (vLLM's default,
 `mm_processor_cache_gb: 4`); startup rejects `mm_processor_cache_gb: 0` when
@@ -187,7 +196,12 @@ checkpoint identifier for different weights.
 `max_hs_bytes` bounds temporary HS data, independently of Mooncake's configured
 store capacity. `max_pending_transfers` bounds queued HS reads and, separately,
 queued HS writes. Reads and writes also use separate worker threads, so a write
-waiting for its KV object cannot delay a load. `load_timeout_seconds` bounds
+waiting for its KV object cannot delay a load. HS batches use up to two CPU
+validation/decode tasks and one I/O worker per reader, bounded to six CPU
+workers across the two readers. At most one HS batch is read ahead. Each read
+drains both pools before its reservation is released; its output and lookahead
+buffers remain within that reservation. KV reads use a
+96 MiB whole-object batch target on the native receiver's handle. `load_timeout_seconds` bounds
 each prefix lookup and each HS load, and sets the KV-readiness polling budget
 after HS writes finish. It does not bound the duration of blocking Store calls.
 Lookups run asynchronously; one that

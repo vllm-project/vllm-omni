@@ -254,6 +254,12 @@ writes: once a hash entered this step's batch it must land in the cache.
 configuration. Other connectors report producer KV as `num_computed_tokens`
 without first installing the matching local pool rows. Mooncake promotes those
 rows before receive completion, making the combined hit safe to reuse.
+External promotion stages bounded CPU chunks through the same pages and writer
+queue. Releasing each import step's page holder after queueing lets staging of
+the next chunk overlap the prior pool write; that writer keeps its own page
+holder until it finishes. Promotion joins all writes before reporting receive
+completion and retains the ordinary slot claims and delayed-reader preservation.
+The regular local save path is unchanged.
 Producer-only stages are unaffected. Pooling stages never save, so they get
 no cache. This gate is one function, `stage_prefix_cache_config`, called by
 both the GPU and the NPU model runner at kv-cache init.

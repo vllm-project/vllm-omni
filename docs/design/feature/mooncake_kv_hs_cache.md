@@ -85,8 +85,10 @@ Without extensible allocation, promotion is bound during KV initialization.
   exist.
 
 A record is never trusted alone. A lookup requires the KV object, HS object,
-and record for each block. A load checks the digest, then the full header
-against the expected layout before tensors are allocated.
+and record for each block. Before decoding each payload into tensors, a load
+checks its digest and full header against the expected layout. Output buffers
+are sized only from the admitted request and model, not from payload metadata;
+partially filled buffers are never published.
 
 Entries written before physical KV layout was included in the digest are not
 reused; upgrading starts a new cache population without clearing the Store.
@@ -116,10 +118,29 @@ fails if the pinned client no longer does.
 ### Load
 
 When the scheduler admits a hit, the native connector copies KV into the
-allocated GPU blocks. The Omni connector reads the HS objects and completion
-records on dedicated read workers, in Store calls of up to 16 MiB. Receive
-completion is reported only after both finish and validate; the restored rows
-then belong to that request attempt.
+allocated GPU blocks. Its receiver-only Store handle splits KV reads at whole
+object boundaries with a 96 MiB payload target; a single larger object remains
+intact. Each call finishes before the next begins, and the native receiver
+retains destination block ownership until the entire restore returns. This
+lets HS copies enter the pinned Store's shared local memcpy queue between KV
+batches when that same-node path is enabled. Lookup, HS, and save Store handles are unchanged. Native `load_get`
+telemetry retains its existing outer-call boundaries; these subcalls do not
+add native records.
+
+The Omni connector reads HS objects and completion records on dedicated read
+workers, with a 16 MiB whole-object payload target per Store call. Each read
+uses one I/O worker and prefetches at most one batch while the current batch
+is validated and decoded. Each batch uses at most two CPU tasks
+to validate, decode, and copy disjoint row ranges into preallocated outputs.
+Each active read owns its I/O and two-worker decode pools, bounding this work
+to six CPU workers across the two readers. Leaving those pools waits for every
+task, even
+when a submission queued work before raising without returning its Future.
+The read cannot succeed or fail before all CPU access ends, so its memory
+reservation outlives every task. The current batch, one prefetched batch, and
+preallocated capture outputs remain within the existing three-times-row-byte
+reservation; Store/transfer buffers and the fixed local pool remain separate. Receive completion is reported only after KV and HS finish and
+validate; the restored rows then belong to that request attempt.
 
 A read that finds a missing or invalid object, extends past the prompt, misses
 `load_timeout_seconds`, or is not admitted reports a failed receive. vLLM's `recompute` policy then
@@ -174,7 +195,8 @@ and from `AsyncOmni`, and `POST /reset_prefix_cache?reset_external=true`
 reports `"success": false`. Entries
 written under earlier weights stay in the Store, so a weight change requires a
 new namespace or `model_revision`. Shutdown cancels attempts and pending saves
-and waits for the HS workers before closing the native Store handle.
+and waits for the HS read/save workers before closing the native Store handle.
+Each read drains its I/O and CPU decode pools before its own worker returns.
 
 ## Telemetry
 
@@ -223,6 +245,8 @@ have unexported records.
 | --- | --- |
 | Lookups | Native client: one worker, one request at a time |
 | HS reads | Two dedicated workers; at most `max_pending_transfers` admitted reads |
+| HS validation/decode | Two CPU workers per active read; at most four across the two readers |
+| HS lookahead | One I/O worker and at most one batch ahead per active read |
 | HS writes | Two dedicated workers; at most `max_pending_transfers` queued saves |
 | Temporary HS memory | `max_hs_bytes` covers staging reservations and restored rows |
 
@@ -274,8 +298,12 @@ validation succeed, the worker synchronously promotes the suffix captures into
 the existing `PrefixBlockPool` at the loaded KV block slots. Promotion uses the
 pool's ordinary write queue and occupancy claims, preserving delayed readers
 of a previous slot tenant. Receive completion is withheld until promotion
-finishes. Pending decode writes are flushed before promotion. A subsequent local
-hit can therefore use both previously local and newly promoted blocks.
+finishes. Pending decode writes are flushed before promotion. Import stages
+bounded chunks through the existing pages and writer queue. Once a chunk is
+queued, its writer retains the page while the engine stages the next chunk;
+all writes are joined before receive completion. Slot claims and delayed-reader
+preservation are unchanged. A subsequent local hit can therefore use both
+previously local and newly promoted blocks.
 
 **Row assembly.** In two-level mode, the existing local prefix-cache rewrite
 assembles `[0, L + E)` and fresh rows exactly once, including preemption

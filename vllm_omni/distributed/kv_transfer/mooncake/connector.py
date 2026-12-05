@@ -84,6 +84,8 @@ _HS_HEADER_ALLOWANCE = 16392
 # One Store round trip fetches the HS objects and completion records of up to
 # this many payload bytes, far below the client's default 4 GiB buffer.
 _READ_BATCH_BYTES = 16 * 1024 * 1024
+# Bound a native KV call so HS copies can enter the same local memcpy queue.
+_KV_READ_BATCH_BYTES = 96 * 1024 * 1024
 _KV_POLL_SECONDS = 0.005
 # The load path and library version do not change cached values;
 # model_revision identifies the weights.
@@ -145,6 +147,54 @@ class JointStoreScheduler(MooncakeStoreScheduler):
         super()._reference_save_blocks(requests)
 
 
+class _KVReadStore:
+    """Keep whole KV objects within a byte target on a receiver-only handle.
+
+    The pinned Store waits for each batch before returning. The native receiver
+    retains the destination block references until this complete call returns.
+    Other Store operations retain the original handle and behavior.
+    """
+
+    def __init__(self, store: Any, max_bytes: int = _KV_READ_BATCH_BYTES) -> None:
+        if max_bytes <= 0:
+            raise ValueError("KV read batch target must be positive")
+        self._store = store
+        self._max_bytes = max_bytes
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
+
+    def batch_get_into_multi_buffers(
+        self,
+        keys: list[str],
+        pointers: list[list[int]],
+        sizes: list[list[int]],
+        prefer_alloc_in_same_node: bool = False,
+    ) -> list[int]:
+        if not len(keys) == len(pointers) == len(sizes):
+            raise ValueError("KV read keys, pointers, and sizes must align")
+        result: list[int] = []
+        first, used = 0, 0
+
+        def read(end: int) -> None:
+            statuses = self._store.batch_get_into_multi_buffers(
+                keys[first:end], pointers[first:end], sizes[first:end], prefer_alloc_in_same_node
+            )
+            if len(statuses) != end - first:
+                raise ValueError("KV batch read returned an incomplete status list")
+            result.extend(statuses)
+
+        for index, parts in enumerate(sizes):
+            nbytes = sum(parts)
+            if index > first and used + nbytes > self._max_bytes:
+                read(index)
+                first, used = index, 0
+            used += nbytes
+        if first < len(keys):
+            read(len(keys))
+        return result
+
+
 class JointStoreWorker(MooncakeStoreWorker):
     """Use the existing lookup RPC to return joint, contiguous availability."""
 
@@ -154,6 +204,14 @@ class JointStoreWorker(MooncakeStoreWorker):
         super().__init__(config, kv_config)
         if self.block_size != self.hash_block_size:
             raise ValueError("Mooncake KV/HS currently requires equal KV and hash block sizes")
+
+    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
+        super().register_kv_caches(kv_caches)
+        # Registration precedes request submission. Scope batching to the
+        # native receiver; lookup, HS reads, and writes keep the original Store.
+        for receiver in self.kv_recv_threads:
+            if not isinstance(receiver.store, _KVReadStore):
+                receiver.store = _KVReadStore(receiver.store)
 
     def wait_for_save(self, metadata: MooncakeStoreConnectorMetadata) -> None:
         # Initialize the native writer's cursor before it sees its first job.
@@ -697,38 +755,93 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         self._record("hs_get", started, keys, nbytes=restored_tokens * self._row_bytes)
         return tensors
 
-    def _read_hs_blocks(self, attempt: Attempt, tokens: int) -> dict[str, torch.Tensor]:
+    def _copy_hs_blocks(
+        self,
+        attempt: Attempt,
+        values: list[bytes],
+        hashes: list[bytes],
+        first_block: int,
+        outputs: CaptureTensors,
+        start_row: int,
+    ) -> None:
+        """Validate and copy one disjoint CPU row range; publish nothing."""
+        row = start_row
+        for index, block_hash in enumerate(hashes):
+            if attempt.cancelled:
+                raise ValueError("cancelled HS load")
+            payload, ready = values[2 * index : 2 * index + 2]
+            if not isinstance(payload, bytes) or not payload:
+                raise ValueError("missing HS object")
+            if ready != hashlib.sha256(payload).digest():
+                raise ValueError("HS object has no matching completion record")
+            tensors = decode_hs(payload, self._spec(block_hash, first_block + index))
+            end = row + self.block_size
+            for name in ("embedding", "hidden"):
+                outputs[name][row:end].copy_(tensors[name])
+            row = end
+
+    def _read_hs_blocks(self, attempt: Attempt, tokens: int) -> CaptureTensors:
         assert self.connector_worker is not None
         store = self.connector_worker.store
         if tokens > attempt.prompt_len:
-            # Restored rows must fit the prompt. Failing the read here makes
-            # the request recompute instead of failing its restore later.
             raise ValueError("HS prefix extends past the prompt")
         first_block = attempt.local_tokens // self.block_size
         hashes = attempt.hashes[first_block : tokens // self.block_size]
-        if not hashes or len(hashes) * self.block_size != tokens - attempt.local_tokens:
+        n = tokens - attempt.local_tokens
+        if not hashes or len(hashes) * self.block_size != n:
             raise ValueError("incomplete HS prefix")
-        blocks = []
+        # Size and dtype come from the admitted request/model, not the payload.
+        # No output reaches promotion or a request until every block validates.
+        outputs = {
+            name: torch.empty((n, self.hidden_size), dtype=self.hs_dtype, device="cpu")
+            for name in ("embedding", "hidden")
+        }
         per_batch = max(1, _READ_BATCH_BYTES // (self.block_size * self._row_bytes))
-        for first in range(0, len(hashes), per_batch):
+
+        def read_batch(first: int) -> list[bytes]:
             if attempt.cancelled:
                 raise ValueError("cancelled HS load")
             batch = hashes[first : first + per_batch]
             keys = [hs_key(self.namespace, block_hash) for block_hash in batch]
-            values = store.get_batch([name for key in keys for name in (key, key + ":ready")])
-            # A missing key yields empty bytes; a failed batch can return a
-            # single entry instead of one value per key.
-            if len(values) != 2 * len(keys):
-                raise ValueError("HS batch read failed")
-            for offset, block_hash in enumerate(batch):
-                payload, ready = values[2 * offset], values[2 * offset + 1]
-                if not isinstance(payload, bytes) or not payload:
-                    raise ValueError("missing HS object")
-                if ready != hashlib.sha256(payload).digest():
-                    raise ValueError("HS object has no matching completion record")
-                blocks.append(decode_hs(payload, self._spec(block_hash, first_block + first + offset)))
-            del values
-        return {name: torch.cat([block[name] for block in blocks]) for name in ("embedding", "hidden")}
+            return store.get_batch([name for key in keys for name in (key, key + ":ready")])
+
+        # The read owns both pools. A failed submission can already have queued
+        # work without returning its Future; context exit still drains it.
+        # At most one 16 MiB batch is read ahead, within the existing 3x row
+        # reservation. No output is published until all batches validate.
+        with (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="omni-mooncake-hs-prefetch") as reader,
+            ThreadPoolExecutor(max_workers=2, thread_name_prefix="omni-mooncake-hs-decode") as decoder,
+        ):
+            pending = reader.submit(read_batch, 0)
+            for first in range(0, len(hashes), per_batch):
+                if attempt.cancelled:
+                    raise ValueError("cancelled HS load")
+                batch = hashes[first : first + per_batch]
+                values = pending.result()
+                if len(values) != 2 * len(batch):
+                    raise ValueError("HS batch read failed")
+                next_first = first + per_batch
+                if next_first < len(hashes):
+                    pending = reader.submit(read_batch, next_first)
+                group_size = (len(batch) + 1) // 2
+                futures = []
+                for offset in range(0, len(batch), group_size):
+                    group = batch[offset : offset + group_size]
+                    futures.append(
+                        decoder.submit(
+                            self._copy_hs_blocks,
+                            attempt,
+                            values[2 * offset : 2 * (offset + len(group))],
+                            group,
+                            first_block + first + offset,
+                            outputs,
+                            (first + offset) * self.block_size,
+                        )
+                    )
+                for future in futures:
+                    future.result()
+        return outputs
 
     def start_load_kv(self, forward_context: ForwardContext, **kwargs: Any) -> None:
         metadata = cast(JointMetadata, self._get_connector_metadata())
