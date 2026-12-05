@@ -62,6 +62,10 @@ cross-stage routing.
 
 **Rule:** Model directories SHOULD contain only genuine model differences.
 
+Qwen-Image 2.1 keeps its Ascend SDPA override and fused SwiGLU kernel in
+`vllm_omni/diffusion/models/qwen_image_21/npu/`. Its shared transformer
+selects these implementations, and the NPU modules own the kernel eligibility checks.
+
 ## Safe-change guide
 
 Test registry selection, checkpoint loading, minimal inference, input and output

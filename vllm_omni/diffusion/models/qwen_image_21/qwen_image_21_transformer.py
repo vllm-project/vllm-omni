@@ -39,7 +39,7 @@ from vllm_omni.diffusion.layers.exact_bf16_pointwise import residual, rotary, si
 from vllm_omni.diffusion.layers.exact_bf16_qk_norm_rope import qk_rotary
 from vllm_omni.diffusion.layers.exact_bf16_rope_musa import musa_qk_rotary, musa_rotary
 from vllm_omni.diffusion.models.qwen_image_21.decode_graph import QwenImage21DecodeGraphManager
-from vllm_omni.diffusion.models.qwen_image_21.npu_attention import QwenImage21SDPAImpl
+from vllm_omni.diffusion.models.qwen_image_21.npu.attention import QwenImage21SDPAImpl
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
 
 if TYPE_CHECKING:
@@ -364,7 +364,7 @@ class QwenImage21SwiGLUFeedForward(nn.Module):
         ):
             # Both projections own their outputs. Preserve the BF16 rounding
             # between SiLU and multiplication, including in the fused path.
-            from vllm_omni.diffusion.models.qwen_image_21.npu_fused_ops import can_fuse_swiglu, swiglu_inplace
+            from vllm_omni.diffusion.models.qwen_image_21.npu.swiglu import can_fuse_swiglu, swiglu_inplace
 
             if can_fuse_swiglu(hidden_states):
                 return self.out(swiglu_inplace(self.gate_layer(hidden_states), self.proj(hidden_states)))
