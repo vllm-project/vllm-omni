@@ -9,7 +9,6 @@ from dataclasses import dataclass
 class MethodCapabilities:
     local_execution: bool
     uses_request_context: bool = False
-    plain_dense_only: bool = False
 
     def validate_strategy(self):
         if not self.local_execution or self.uses_request_context:
@@ -30,8 +29,8 @@ def validate_strategy_attention(spec, provider):
     if capabilities is None:
         raise ValueError(f"{backend.__name__} has no attention strategy execution contract")
     capabilities.validate_strategy()
-    if capabilities.plain_dense_only and (spec.quant is not None or spec.skip_softmax is not None):
-        raise ValueError(f"{backend.get_name()} strategy presets support only plain dense attention")
+    if not isinstance(spec, BlockSparseAttentionSpec):
+        backend.validate_strategy_preset(spec)
 
 
 @dataclass(frozen=True)

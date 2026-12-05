@@ -430,7 +430,13 @@ class TrtllmSparseAdapter(BlockSparseAdapter):
 
 
 class TrtllmAttentionBackend(AttentionBackend):
-    strategy_capabilities = MethodCapabilities(local_execution=True, plain_dense_only=True)
+    strategy_capabilities = MethodCapabilities(local_execution=True)
+
+    @classmethod
+    def validate_strategy_preset(cls, spec) -> None:
+        if spec.quant is not None or spec.skip_softmax is not None:
+            raise ValueError(f"{cls.get_name()} strategy presets support only plain dense attention")
+
     accept_output_buffer: bool = True
 
     @classmethod

@@ -117,6 +117,10 @@ class AttentionBackend(ABC):
     strategy_capabilities: MethodCapabilities | None = None
 
     @classmethod
+    def validate_strategy_preset(cls, spec) -> None:
+        """Check provider options that have additional restrictions in a scheduled layout."""
+
+    @classmethod
     def get_block_sparse_adapter(cls) -> type[BlockSparseAdapter] | None:
         """Return an adapter consuming the shared selected pattern, or None.
 

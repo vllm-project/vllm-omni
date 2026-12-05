@@ -32,10 +32,20 @@ the following schedule applies. Steps and layer indices are zero-based.
 
 Understanding and multi-control attention stay dense throughout.
 
-Custom strategies can select `{"backend": "FLASHINFER_ATTN"}` or
-`{"backend": "TRTLLM_ATTN"}` for a plain dense preset. The usual device, kernel,
-and mask requirements apply. GPU execution of mixed schedules with either provider
-is unverified.
+Dense FlashInfer presets can pin a kernel while retaining the input precision.
+For example, two layouts can select different presets for the same attention operation:
+
+```yaml
+presets:
+  flashinfer_fa2: {backend: FLASHINFER_ATTN, quant: {flashinfer_backend: fa2}}
+  flashinfer_fa3: {backend: FLASHINFER_ATTN, quant: {flashinfer_backend: fa3}}
+```
+
+An explicit `quant.flashinfer_backend` is forwarded to FlashInfer’s ragged prefill wrapper.
+Omit it or use `auto` for device-specific selection. Dense presets can also set `dtype_qk`
+and `dtype_vo`. For BF16 Q/K and FP8 V on datacenter Blackwell, use
+`{"backend": "FLASHINFER_ATTN", "quant": {"flashinfer_backend": "cute-dsl", "dtype_qk": "bfloat16", "dtype_vo": "fp8_e4m3"}}`.
+FlashInfer kernel, device, and mask restrictions still apply. TRTLLM strategy presets support plain dense attention.
 
 ## Execution options
 
