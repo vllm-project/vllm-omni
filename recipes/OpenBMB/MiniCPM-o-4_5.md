@@ -107,7 +107,8 @@ platforms:
 YAML
 
 vllm serve "$MODEL" --omni --trust-remote-code \
-  --served-model-name MiniCPM-o-4_5 --deploy-config minicpmo-turn-c64.yaml
+  --served-model-name MiniCPM-o-4_5 --deploy-config minicpmo-turn-c64.yaml \
+  --stage-init-timeout 1200 --init-timeout 1500 --log-stats
 ```
 
 Thinker uses seven-token ngram speculation with prefix caching disabled;
