@@ -46,6 +46,9 @@ matrices. The FlashInfer backends repack them after loading, so any other backen
 is rejected; set `moe_backend: triton` (`--moe-backend triton`) when `auto` would
 pick FlashInfer.
 
+The thinker rejects `enable_return_routed_experts` when `hf_numerics` is enabled.
+The HF MoE operator selects experts internally and returns only hidden states.
+
 ## Cost
 
 The replaced norm, rotary and routing ops are unfused eager PyTorch; the experts keep the

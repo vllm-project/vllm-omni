@@ -3,6 +3,7 @@
 """Bitwise checks of the thinker HF-numerics ops against the transformers modules."""
 
 import os
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -14,10 +15,19 @@ from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
     Qwen3OmniMoeThinkerTextSparseMoeBlock,
     apply_rotary_pos_emb,
 )
-from vllm.config import KernelConfig, ModelConfig, VllmConfig, set_current_vllm_config
+from vllm.config import (
+    AuxOutputConfig,
+    CompilationConfig,
+    CompilationMode,
+    KernelConfig,
+    ModelConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.model_executor.layers.fused_moe import fused_experts
 from vllm.model_executor.layers.fused_moe import fused_moe as fused_moe_module
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.models.qwen3_moe import Qwen3MoeModel
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from tests.helpers.device import DEVICE_GRAPH, DEVICE_MODULE, DEVICE_TYPE, NVIDIA_CUDA_OR_XPU
@@ -32,6 +42,7 @@ from vllm_omni.model_executor.models.qwen3_omni.hf_numerics import (
     hf_mrope,
     hf_rms_norm,
 )
+from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import Qwen3MoeLLMModel
 from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model]
@@ -290,6 +301,31 @@ def _build_layer(tmp_path, moe_backend: str = "triton", dtype: torch.dtype = tor
     )
     with set_current_vllm_config(vllm_config), set_default_torch_dtype(dtype), torch.device(DEVICE_TYPE):
         return HFNumericsDecoderLayer(vllm_config, prefix="model.layers.0")
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("hf_numerics", "capture", "outcome"),
+    [
+        (True, True, pytest.raises(ValueError, match="hf_numerics.*enable_return_routed_experts")),
+        (True, False, nullcontext()),
+        (False, True, nullcontext()),
+    ],
+    ids=("hf-numerics-with-capture", "hf-numerics", "capture"),
+)
+def test_thinker_routed_expert_capture_compatibility(mocker, hf_numerics, capture, outcome):
+    # The upstream constructor allocates distributed weights. Exercise the thinker's mode selection on CPU.
+    mocker.patch.object(Qwen3MoeModel, "__init__", lambda self, **kwargs: torch.nn.Module.__init__(self))
+    config = mocker.Mock(
+        spec=VllmConfig,
+        model_config=mocker.Mock(spec=ModelConfig, hf_text_config=_text_config()),
+        compilation_config=CompilationConfig(mode=CompilationMode.NONE),
+        additional_config={"hf_numerics": hf_numerics},
+        aux_output_config=AuxOutputConfig(enable_return_routed_experts=capture),
+    )
+    with outcome:
+        model = Qwen3MoeLLMModel(vllm_config=config)
+        assert model.hf_numerics is hf_numerics
 
 
 def _load_hf_experts(layer: HFNumericsDecoderLayer, hf_block) -> None:
