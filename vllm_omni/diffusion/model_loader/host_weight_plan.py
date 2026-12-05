@@ -64,6 +64,7 @@ class HostWeightPlan:
     bindings: dict[str, TensorBinding | FusedTensorBinding]
     planned_source_prefixes: frozenset[str] = frozenset()
     lease_carrier: HostWeightLeaseCarrier | None = None
+    runtime_mode: str | None = None
 
 
 @dataclass(frozen=True)
