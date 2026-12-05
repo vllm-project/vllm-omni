@@ -1034,17 +1034,17 @@ def test_r2_02_entrypoint_execution_guard_is_blocking() -> None:
     assert _R2_02_JUNIT_MESSAGE in joined
     assert "PIPESTATUS[0]" in joined
     assert '(exit "$$status")' in joined
-    assert "leaked_processes_detected=1" in joined
+    assert "check_process_cleanup.py check" in joined
     assert "set -o pipefail" in joined
     pytest_index = next(i for i, command in enumerate(commands) if _R2_02_JUNIT_MESSAGE in command)
-    cleanup_index = next(i for i, command in enumerate(commands) if "leaked_processes_detected=1" in command)
+    cleanup_index = next(i for i, command in enumerate(commands) if "check_process_cleanup.py check" in command)
     assert pytest_index < cleanup_index
 
 
 @pytest.mark.parametrize(
     ("second_ps", "expected_status"),
-    [("same", 0), ("leak", 1), ("ps", 0)],
-    ids=("clean", "leaked-process", "ignored-ps"),
+    [("same", 0), ("leak", 1), ("ps", 0), ("clock-shift", 0)],
+    ids=("clean", "leaked-process", "ignored-ps", "wall-clock-correction"),
 )
 def test_r2_02_entrypoint_cleanup_failure_propagates(
     tmp_path: Path,
@@ -1053,13 +1053,17 @@ def test_r2_02_entrypoint_cleanup_failure_propagates(
 ) -> None:
     step = _find_step(_R2_02_LABEL, AMD_READY_PIPELINE)
     before = next(command for command in step["commands"] if "processes-before.txt" in command)
-    cleanup = next(command for command in step["commands"] if "leaked_processes_detected=1" in command)
+    cleanup = next(command for command in step["commands"] if "check_process_cleanup.py check" in command)
     commands = "\n".join((before, cleanup)).replace("$$", "$")
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     artifact_dir = tmp_path / "artifacts"
     artifact_dir.mkdir()
     count_file = tmp_path / "ps-count"
+    proc = tmp_path / "proc/10"
+    proc.mkdir(parents=True)
+    proc.joinpath("stat").write_text("10 (python) S 1 " + "0 " * 17 + "1000", encoding="utf-8")
+    leak_stat = "99 (leaked) S 1 " + "0 " * 17 + "2000"
 
     def write_executable(name: str, body: str) -> None:
         path = fake_bin / name
@@ -1070,17 +1074,22 @@ def test_r2_02_entrypoint_cleanup_failure_propagates(
     write_executable("sleep", "exit 0\n")
     write_executable(
         "python3",
-        'if [[ "${1:-}" == "-" ]]; then cat >/dev/null; exit 0; fi\nexit 0\n',
+        'if [[ "${1:-}" == "-" ]]; then cat >/dev/null; exit 0; fi\n'
+        'if [[ "${1:-}" == *check_process_cleanup.py && "${2:-}" == snapshot ]]; then\n'
+        '  exec "$REAL_PYTHON" "$@" --proc-root "$PROC_ROOT"; fi\n'
+        'exec "$REAL_PYTHON" "$@"\n',
     )
     write_executable(
         "ps",
         "n=0\n"
         'if [[ -f "$PS_COUNT_FILE" ]]; then n=$(cat "$PS_COUNT_FILE"); fi\n'
         'printf "%s\\n" "$((n + 1))" > "$PS_COUNT_FILE"\n'
-        'printf "%s\\n" "10 1 Mon Nov 2 00:00:00 2026 S python"\n'
+        'start="10:00:00"; if [[ "$n" != 0 && "$PS_SECOND" == clock-shift ]]; then start="09:59:59"; fi\n'
+        'printf "%s\\n" "10 1 Mon Nov 2 $start 2026 S python"\n'
         'if [[ "$n" == "0" ]]; then exit 0; fi\n'
         'case "$PS_SECOND" in\n'
-        '  leak) printf "%s\\n" "99 1 Mon Nov 2 00:00:01 2026 S leaked" ;;\n'
+        '  leak) mkdir -p "$PROC_ROOT/99"\n'
+        f'    printf "%s\\n" "{leak_stat}" > "$PROC_ROOT/99/stat" ;;\n'
         '  ps) printf "%s\\n" "99 1 Mon Nov 2 00:00:01 2026 S ps" ;;\n'
         "esac\n"
         "exit 0\n",
@@ -1095,6 +1104,8 @@ def test_r2_02_entrypoint_cleanup_failure_propagates(
             "HF_HOME": str(tmp_path / "hf"),
             "R2_02_ARTIFACT_DIR": str(artifact_dir),
             "PS_COUNT_FILE": str(count_file),
+            "PROC_ROOT": str(tmp_path / "proc"),
+            "REAL_PYTHON": sys.executable,
             "PS_SECOND": second_ps,
             "TEST_COMMANDS": commands,
         }
