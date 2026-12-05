@@ -1398,6 +1398,12 @@ below).
 | `input_clock_unit_timeout_s` | `15` | Input-clocked sessions only: liveness valve, see [Timeouts](#timeouts). Set it when the session is created. |
 | `input_clock_unit_max_s` | `60` | Input-clocked sessions only: maximum unit age, see [Timeouts](#timeouts). Set it when the session is created. |
 
+For a running automatic MiniCPM-o audio reply, wall-clock silence
+continuation can complete a partial unit of zero-valued PCM after the client
+pauses for one model audio unit. Input already waiting to be processed keeps
+priority. Audio containing nonzero samples still waits for more client input
+or an explicit commit.
+
 #### Input-clocked sessions
 
 By default a duplex session runs on wall-clock time: the client paces its
