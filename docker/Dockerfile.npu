@@ -9,7 +9,7 @@ WORKDIR ${APP_DIR}
 COPY . .
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends gcc libjemalloc2 libjpeg-dev && \
+    apt-get install -y --no-install-recommends gcc libgl1 libglib2.0-0 libjemalloc2 libjpeg-dev libxcb1 && \
     cc -O3 -shared -fPIC vllm_omni/model_executor/models/minicpmo_4_5/duplex/jpeg_rgb.c \
         -ljpeg -o /usr/local/lib/libvllm_omni_duplex_jpeg.so && ldconfig && \
     rm -rf /var/lib/apt/lists/*
