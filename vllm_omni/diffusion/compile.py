@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from typing import Any
 
 import torch
 import torch.nn as nn
 from vllm.logger import init_logger
+
+from vllm_omni.diffusion.compilation.pass_manager import with_fusion_passes
 
 logger = init_logger(__name__)
 
@@ -52,6 +54,7 @@ def regionally_compile(
         return model
 
     repeated_block_attrs = getattr(model, "_layerwise_offload_blocks_attrs", [])
+    compile_kwargs = with_fusion_passes(compile_kwargs)
 
     # Build all compiled callables before mutating the model. This keeps setup
     # failures atomic: callers can safely continue with the uncompiled model if
