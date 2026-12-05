@@ -16,14 +16,13 @@ from tests.dfx.perf.scripts import resolve_comparison_config as resolver
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 ADAPTER = Path("tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json")
 BASE = Path("vllm_omni/deploy/minicpmo_4_5.yaml")
-TURN = BASE.with_name("minicpmo_4_5_turn.yaml")
 SOURCE = Path("tests/dfx/perf/tests/test_minicpmo_4_5.json")
 
 
 @pytest.fixture
 def recipe(tmp_path):
     adapter = json.loads((resolver.ROOT / ADAPTER).read_text())
-    for path in (ADAPTER, BASE, TURN, SOURCE, Path(adapter["server_params"]["serve_args"]["config"])):
+    for path in (ADAPTER, BASE, SOURCE, Path(adapter["server_params"]["serve_args"]["config"])):
         (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(resolver.ROOT / path, tmp_path / path)
     return tmp_path
@@ -40,27 +39,31 @@ def test_seed_tts_workload_and_cli_evidence(recipe, monkeypatch):
     resolver.main()
     result = json.loads((output_dir / "resolved.json").read_text())[0]
     params = result["benchmark_params"][0]
-    assert (params["num_prompts"], params["max_concurrency"], params["num_warmups"]) == ([1088], [64], 0)
+    assert (params["name"], params["num_prompts"], params["max_concurrency"], params["num_warmups"]) == (
+        "seed-tts-c64",
+        [1088],
+        [64],
+        0,
+    )
     assert params["max_seed_tts_mean_wer"] == 0.05 and params["min_seed_tts_mean_sim"] == 0.8
-    assert params["seed_tts_wer_eval"] and params["benchmark_env"]["SEED_TTS_SIM_EVAL"] == "1"
-    assert params["benchmark_env"]["SEED_TTS_EVAL_DEVICE"] == params["benchmark_env"]["SEED_TTS_SIM_DEVICE"] == "cuda:1"
-    assert params["seed_tts_chat_ref_audio_field"] == "audio.ref_audio"
-    assert params["seed_tts_revision"] == "8f5e1aa2a35d42f42e940074c1983358b9491f89"
+    assert params["seed_tts_wer_eval"] is True
     assert result["mark"][0]["hardware_marks"] == {"res": {"cuda": "H100"}, "num_cards": 2}
     assert "baseline" not in params
     raw = (recipe / BASE).read_bytes()
-    assert (output_dir / "source-deploy-base-0.yaml").read_bytes() == raw
-    assert params["result_metadata"]["comparison_config"]["source_deploy_bases"] == [
-        {"path": str(BASE), "sha256": hashlib.sha256(raw).hexdigest()}
-    ]
+    assert (output_dir / "source-deploy.yaml").read_bytes() == raw
+    assert params["result_metadata"]["comparison_config"]["source_deploy"] == {
+        "path": str(BASE),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    assert params["result_metadata"]["comparison_config"]["source_deploy_bases"] == []
 
 
 def test_source_prompt_count_and_base_sampling_propagate(recipe):
     before = workload(recipe)
     path = recipe / SOURCE
     cases = json.loads(path.read_text())
-    case = next(case for case in cases if case["test_name"] == "test_minicpmo_4_5_async_prefix")
-    params = next(p for p in case["benchmark_params"] if p["max_concurrency"] == [64])
+    case = next(case for case in cases if case["test_name"] == "test_minicpmo_4_5_cuda_async_seed_tts")
+    params = next(p for p in case["benchmark_params"] if p["name"] == "seed-tts-c64")
     params["num_prompts"] = [512]
     path.write_text(json.dumps(cases))
     base_path = recipe / BASE
@@ -73,13 +76,13 @@ def test_source_prompt_count_and_base_sampling_propagate(recipe):
     assert after["num_prompts"] == [512]
     assert after["extra_body"]["talker_temperature"] == 0.7
     assert (
-        before["result_metadata"]["comparison_config"]["source_deploy_bases"]
-        != (after["result_metadata"]["comparison_config"]["source_deploy_bases"])
+        before["result_metadata"]["comparison_config"]["source_deploy"]
+        != after["result_metadata"]["comparison_config"]["source_deploy"]
     )
 
 
-@pytest.mark.parametrize("path", [BASE, TURN])
-def test_unreviewed_source_stage_placement_is_rejected(recipe, path):
+def test_unreviewed_source_stage_placement_is_rejected(recipe):
+    path = BASE
     file = recipe / path
     deploy = yaml.safe_load(file.read_bytes())
     deploy["platforms"]["cuda"]["stages"][-1]["devices"] = "1"

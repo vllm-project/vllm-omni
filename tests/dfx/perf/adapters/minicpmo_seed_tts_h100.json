@@ -1,93 +1,49 @@
 {
   "source": {
     "file": "tests/dfx/perf/tests/test_minicpmo_4_5.json",
-    "test_name": "test_minicpmo_4_5_async_prefix",
-    "benchmark_match": {
-      "dataset_name": "seed-tts",
-      "max_concurrency": [
-        64
-      ]
-    },
+    "test_name": "test_minicpmo_4_5_cuda_async_seed_tts",
+    "benchmark_name": "seed-tts-c64",
     "model": "openbmb/MiniCPM-o-4_5",
-    "hardware": {
-      "resource": "H100",
-      "num_cards": 2
-    },
+    "hardware": {"resource": "H100", "num_cards": 2},
     "backend": "openai-chat-omni",
     "endpoint": "/v1/chat/completions"
   },
-  "test_name": "test_sglang_minicpmo_seed_tts_h100_candidate",
+  "test_name": "test_sglang_minicpmo_seed_tts_h100_c64",
   "server_type": "sglang-omni",
   "server_params": {
-    "serve_args": {
-      "config": "tests/dfx/perf/deploy/sgl_minicpmo_seed_tts_h100.yaml"
-    },
+    "serve_args": {"config": "tests/dfx/perf/deploy/sgl_minicpmo_seed_tts_h100.yaml"},
     "env": {
       "SGLANG_OMNI_STARTUP_TIMEOUT": "1800",
       "SGLANG_OMNI_WARMUP_TIMEOUT": "1800"
     }
   },
   "source_deploy": {
-    "file": "vllm_omni/deploy/minicpmo_4_5_turn.yaml",
-    "profile": "minicpm-o-speech",
+    "file": "vllm_omni/deploy/minicpmo_4_5.yaml",
+    "profile": "minicpm-o-direct",
     "expected": {
       "update": {
         "async_chunk": true,
-        "session_mode": "turn",
+        "session_mode": "duplex",
+        "duplex_session.max_sessions": 64,
         "stages": {
-          "0": {
-            "enable_prefix_caching": true,
-            "max_num_seqs": 64
-          },
-          "1": {
-            "max_num_seqs": 64
-          },
-          "2": {
-            "max_num_seqs": 64
-          }
+          "0": {"enable_prefix_caching": false, "max_num_seqs": 64},
+          "1": {"max_num_seqs": 64},
+          "2": {"max_num_seqs": 64}
         },
-        "platforms.cuda.stages.0.enable_prefix_caching": true,
+        "platforms.cuda.stages.0.enable_prefix_caching": false,
         "platforms.cuda.stages.2.max_num_seqs": 64
-      },
-      "delete": {
-        "stages": {
-          "0": [
-            "speculative_config"
-          ]
-        },
-        "platforms.cuda.stages.0.speculative_config": null
       }
-    }
-  },
-  "benchmark_additions": {
-    "seed_tts_revision": {
-      "value": "8f5e1aa2a35d42f42e940074c1983358b9491f89",
-      "reason": "Pin the dataset revision observed in the vLLM-Omni build 21408 loader log."
-    },
-    "seed_tts_chat_ref_audio_field": {
-      "value": "audio.ref_audio",
-      "reason": "SGLang-Omni's chat API reads per-utterance reference audio from the audio object."
-    },
-    "benchmark_env": {
-      "value": {
-        "SEED_TTS_WER_EVAL": "1",
-        "SEED_TTS_SIM_EVAL": "1",
-        "SEED_TTS_UTMOS_EVAL": "0",
-        "SEED_TTS_EVAL_DEVICE": "cuda:1",
-        "SEED_TTS_SIM_DEVICE": "cuda:1"
-      },
-      "reason": "Use the CUDA nightly scorer settings and reserve the second H100 for Whisper and speaker similarity."
     }
   },
   "result_metadata": {
     "benchmark_suite": "minicpmo-seed-tts",
-    "configuration": "sglang-single-waveform-code2wav-replica2",
+    "configuration": "sglang-h100-one-gpu-code2wav-replica2",
     "comparison_status": "candidate",
     "comparison_gaps": [
-      "Turn speech vocodes once after all codec tokens arrive. TTFP measures arrival of the complete waveform; inter-chunk latency is unavailable.",
-      "Thinker radix caching is requested; cache reuse and output quality require device validation. SGLang speculative decoding is disabled on both AR stages; the source CUDA Talker uses ngram speculation.",
-      "The 2026-12-05 issue 192 H100 row asks for chunk plus speculation at C64 on one GPU with two stage-2 replicas. This adapter still resolves test_minicpmo_4_5_async_prefix, which enables prefix caching and deletes stage-0 ngram. No source case is both async chunk and speculation at C64.",
-      "Stage memory budgets are unmeasured. The shared source does not pin the dataset; this adapter pins the revision recorded for build 21408. Full checkpoint revision and container identity remain unverified."
+      "Issue 192 H100 row: one GPU, three stages, stage 2 has two replicas. Source case is test_minicpmo_4_5_cuda_async_seed_tts. This job selects only seed-tts-c64 (1088 prompts, concurrency 64). The C1 and C16/C32 points are not jobs.",
+      "pytest num_cards 2 is the second GPU for Whisper and SIM, not a second model GPU.",
+      "sgl_minicpmo_seed_tts_h100.yaml places Thinker, Talker, and two Code2Wav replicas on GPU 0. SGLang speculative decoding is disabled; the vLLM source keeps ngram on stages 0 and 1.",
+      "The vLLM deploy keeps prefix caching off. This SGLang deploy leaves thinker radix enabled."
     ],
     "speaker_source": "dataset_reference_audio",
     "inference_devices": 1,

@@ -189,6 +189,114 @@ def _qwen_speech_projection(
     return {wire: sampling.get(field, 1.0) for field, wire in mapping.items()}
 
 
+def _merged_minicpm_stages(deploy: dict, updates: dict) -> list[dict]:
+    """Merge the base YAML, the case stage update, then the CUDA platform overlay."""
+    cuda = deploy.get("platforms", {}).get("cuda", {})
+    stages = []
+    for index in range(3):
+        base = _stage(deploy, index)
+        platform = next((stage for stage in cuda.get("stages", []) if stage.get("stage_id") == index), {})
+        override = updates.get("stages", {}).get(str(index), {})
+        stage = {**base, **override, **platform}
+        stage["default_sampling_params"] = {
+            **base.get("default_sampling_params", {}),
+            **platform.get("default_sampling_params", {}),
+        }
+        stages.append(stage)
+    for key, value in updates.items():
+        prefix = "platforms.cuda.stages."
+        if not key.startswith(prefix):
+            continue
+        index, field = key[len(prefix) :].split(".", 1)
+        stages[int(index)][field] = value
+    return stages
+
+
+def _minicpm_direct_projection(
+    source: dict, deploy: dict, target: dict, expected: dict, *, layout: str
+) -> dict:
+    """Audit main's one-GPU MiniCPM deploy and the SGLang layout selected for it."""
+    if deploy.get("base_config") or deploy.get("pipeline") != "minicpmo_4_5" or deploy.get("async_chunk") is not True:
+        raise ValueError("MiniCPM direct deploy changed; review the adapter")
+    server = source["server_params"]
+    updates = server.get("update", {})
+    if updates != expected["update"] or server.get("delete") != expected.get("delete"):
+        raise ValueError("MiniCPM source case deployment settings changed")
+    if updates.get("session_mode", deploy.get("session_mode")) != "duplex":
+        raise ValueError("MiniCPM source session mode changed")
+    cuda_stages = deploy.get("platforms", {}).get("cuda", {}).get("stages", [])
+    if [stage.get("stage_id") for stage in cuda_stages] != [0, 1, 2]:
+        raise ValueError("MiniCPM source stage topology changed")
+    if [stage.get("max_num_seqs") for stage in cuda_stages] != [None, None, 8]:
+        raise ValueError("MiniCPM CUDA stage capacity changed")
+    stages = _merged_minicpm_stages(deploy, updates)
+    devices = [stage.get("devices") for stage in stages]
+    replicas = [stage.get("num_replicas", 1) for stage in stages]
+    speculation = [
+        stage["speculative_config"].get("method") if isinstance(stage.get("speculative_config"), dict) else None
+        for stage in stages
+    ]
+    if devices != ["0", "0", "0,0"] or replicas != [1, 1, 2] or speculation != ["ngram", "ngram", None]:
+        raise ValueError(
+            f"MiniCPM source stage topology changed: devices={devices} replicas={replicas} speculation={speculation}"
+        )
+    if layout == "h100-replica2":
+        if (
+            target.get("config_cls") != "MiniCPMOSpeechPipelineConfig"
+            or target.get("processes") != {"code2wav": {"num_replicas": 2, "replica_devices": [0, 0]}}
+            or target["stages"]["code2wav"].get("process") != "code2wav"
+            or any(
+                stage.get("gpu", 0) != 0 or (name != "code2wav" and "process" in stage)
+                for name, stage in target["stages"].items()
+            )
+            or target["stages"]["thinker"]["engine"].get("disable_radix_cache") is not False
+            or any(
+                target["stages"][name]["engine"].get("disable_speculative_decoding") is not True
+                or target["stages"][name]["engine"].get("max_running_requests") != 64
+                for name in ("thinker", "talker")
+            )
+        ):
+            raise ValueError("MiniCPM target process placement or engine policy changed")
+    elif layout == "npu-two-card":
+        stages_t = target["stages"]
+        if (
+            "processes" in target
+            or target.get("config_cls") != "MiniCPMOSpeechPipelineConfig"
+            or stages_t["thinker"].get("gpu") != 0
+            or stages_t["talker"].get("gpu") != 0
+            or stages_t["code2wav"].get("gpu") != 1
+            or stages_t["code2wav"].get("process") != "code2wav"
+            or stages_t["thinker"]["engine"].get("disable_radix_cache") is not False
+            or any(
+                stages_t[name]["engine"].get("attention_backend") != "ascend"
+                or stages_t[name]["engine"].get("disable_speculative_decoding") is not True
+                or stages_t[name]["engine"].get("max_running_requests") != 64
+                for name in ("thinker", "talker")
+            )
+        ):
+            raise ValueError("NPU MiniCPM placement or engine policy changed; review the adapter")
+    else:
+        raise ValueError(f"Unsupported MiniCPM target layout {layout}")
+    sampling = stages[1]["default_sampling_params"]
+    mapping = {
+        "temperature": "talker_temperature",
+        "top_p": "talker_top_p",
+        "top_k": "talker_top_k",
+        "repetition_penalty": "talker_repetition_penalty",
+        "max_tokens": "talker_max_new_tokens",
+        "seed": "seed",
+    }
+    if (
+        set(sampling) != set(mapping) | {"detokenize", "stop_token_ids", "min_tokens"}
+        or sampling["stop_token_ids"] != [1]
+        or sampling["min_tokens"] != 50
+        or sampling["detokenize"] is not False
+        or sampling["seed"] != stages[0]["default_sampling_params"]["seed"]
+    ):
+        raise ValueError("MiniCPM source sampling controls changed")
+    return {wire: sampling[key] for key, wire in mapping.items()}
+
+
 def _minicpm_speech_projection(
     source: dict, deploy: dict, target: dict, expected: dict, parents: list[dict], *, layout: str = "h100-replica2"
 ) -> dict:
@@ -323,7 +431,7 @@ def _speech_projection(source: dict, spec: dict, target: dict, root: Path) -> tu
     profile = spec["profile"]
     deploy_path = root / spec["file"]
     args = list(source["server_params"].get("extra_cli_args", []))
-    if profile.startswith("minicpm-o-speech"):
+    if profile.startswith("minicpm-o-speech") or profile.startswith("minicpm-o-direct"):
         if args.count("--trust-remote-code") != 1:
             raise ValueError("MiniCPM source trust-remote-code setting changed")
         args = [arg for arg in args if arg != "--trust-remote-code"]
@@ -353,6 +461,11 @@ def _speech_projection(source: dict, spec: dict, target: dict, root: Path) -> tu
         if len(deploy_chain) != 1:
             raise ValueError("Qwen source deploy inheritance needs adapter review")
         sampling = _qwen_speech_projection(source, deploy, target, spec["expected"], layout=layout)
+    elif profile in {"minicpm-o-direct", "minicpm-o-direct-npu"}:
+        if len(deploy_chain) != 1:
+            raise ValueError("MiniCPM direct deploy inheritance needs adapter review")
+        direct_layout = "npu-two-card" if profile.endswith("-npu") else "h100-replica2"
+        sampling = _minicpm_direct_projection(source, deploy, target, spec["expected"], layout=direct_layout)
     elif profile.startswith("minicpm-o-speech"):
         sampling = _minicpm_speech_projection(source, deploy, target, spec["expected"], deploy_chain[1:], layout=layout)
     else:
@@ -507,6 +620,8 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
         "qwen3-omni-speech-npu",
         "minicpm-o-speech",
         "minicpm-o-speech-npu",
+        "minicpm-o-direct",
+        "minicpm-o-direct-npu",
     }:
         sampling, deploy_evidence = _speech_projection(source, deploy_spec, target, root)
     elif profile in {"qwen3-tts", "qwen3-tts-cuda"}:
@@ -519,6 +634,8 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
         server["serve_args"] = copy.deepcopy(target["serve_args"])
     else:
         raise ValueError("Unsupported deployment adapter profile")
+    if workload.get("endpoint") == "/v1/realtime":
+        sampling = {}
     if set(adapter.get("extra_body_additions", {})) & set(sampling):
         raise ValueError("Adapter request additions collide with projected stage 1 sampling")
     additions = {**adapter.get("extra_body_additions", {}), **sampling}

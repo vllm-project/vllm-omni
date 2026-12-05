@@ -2827,9 +2827,12 @@ def test_minicpmo_nightly_default_and_async_prefix_seed_tts_matrix():
     configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
     by_name = {config["test_name"]: config for config in configs}
     default = by_name["test_minicpmo_4_5_default"]
-    prefix = by_name["test_minicpmo_4_5_async_prefix"]
+    prefix = by_name["test_minicpmo_4_5_cuda_async_seed_tts"]
     default_params = default["benchmark_params"][0]
-    prefix_perf, prefix_acc = prefix["benchmark_params"]
+    prefix_by_name = {item["name"]: item for item in prefix["benchmark_params"]}
+    prefix_c1 = prefix_by_name["seed-tts-c1"]
+    prefix_sweep = prefix_by_name["seed-tts-c16-c32"]
+    prefix_acc = prefix_by_name["seed-tts-c64"]
     assert default["server_params"]["update"]["async_chunk"] is False
     assert "--no-async-chunk" in default["server_params"]["extra_cli_args"]
     assert default_params["max_concurrency"] == [64]
@@ -2838,11 +2841,14 @@ def test_minicpmo_nightly_default_and_async_prefix_seed_tts_matrix():
     assert default_params["max_seed_tts_mean_wer"] == 0.05
     assert default_params["min_seed_tts_mean_sim"] == 0.80
     assert "tpot" in default_params["percentile-metrics"]
-    assert prefix["server_params"]["extra_cli_args"][1] == "vllm_omni/deploy/minicpmo_4_5_turn.yaml"
-    assert prefix["server_params"]["update"]["stages"]["0"]["enable_prefix_caching"] is True
-    assert prefix_perf["max_concurrency"] == [1, 16, 32]
-    assert prefix_perf["num_prompts"] == [32, 256, 512]
-    assert "seed_tts_wer_eval" not in prefix_perf
+    assert prefix["server_params"]["extra_cli_args"][1] == "vllm_omni/deploy/minicpmo_4_5.yaml"
+    assert prefix["server_params"]["update"]["async_chunk"] is True
+    assert prefix["server_params"]["update"]["stages"]["0"]["enable_prefix_caching"] is False
+    assert prefix_c1["max_concurrency"] == [1]
+    assert prefix_c1["num_prompts"] == [32]
+    assert "seed_tts_wer_eval" not in prefix_c1
+    assert prefix_sweep["max_concurrency"] == [16, 32]
+    assert prefix_sweep["num_prompts"] == [256, 512]
     assert prefix_acc["max_concurrency"] == [64]
     assert prefix_acc["num_prompts"] == [1088]
     assert prefix_acc["seed_tts_wer_eval"] is True

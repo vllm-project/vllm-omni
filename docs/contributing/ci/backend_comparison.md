@@ -66,12 +66,20 @@ rows that already have a matching source JSON. Each job calls
 | Qwen3-TTS Base C64 | `perf-sglang-qwen3-tts-base-c64` | `h100_2` | `tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json` |
 | HunyuanImage AR+DiT | `perf-sglang-hunyuan-image3-ar-dit` | `h100_4` | `tests/dfx/perf/adapters/hunyuan_image3_ar_dit_h100.json` |
 | HunyuanImage DiT SP4 | `perf-sglang-hunyuan-image3-dit-sp4` | `h100_4` | `tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_h100.json` |
+| MiniCPM Seed-TTS C64 | `perf-sglang-minicpm-o-seed-tts-c64` | `h100_2` | `tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json` |
+| MiniCPM duplexEval C1 | `perf-sglang-minicpm-o-duplex-eval-c1` | `h100_2` | `tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_h100.json` |
+
+MiniCPM Seed-TTS selects only `seed-tts-c64` from
+`test_minicpmo_4_5_cuda_async_seed_tts` (1088 prompts, concurrency 64).
+duplexEval selects only `c1_perf` (15 prompts, concurrency 1). Both use
+`h100_2` because the second card scores or judges; the model topology is one
+GPU with two stage-2 replicas. Seed-TTS C1/C16/C32 and duplexEval C8 are not
+jobs.
 
 Rows without a matching source stay off this schedule: Qwen3-Omni duplexEval,
-Qwen3-TTS 1-card C1, MiniCPM H100 seed-tts and duplexEval, Qwen-Image,
-MiniMax H3, Wan2.2, H3-image, and lingbot 4-card USP4.
-`qwen3_omni_seed_tts_replica2.json` and `minicpmo_seed_tts_h100.json` are not
-these jobs. The old weekly SGLang JSON files for Qwen3-Omni QPS, Qwen3-TTS
+Qwen3-TTS 1-card C1, Qwen-Image, MiniMax H3, Wan2.2, H3-image, and lingbot
+4-card USP4. `qwen3_omni_seed_tts_replica2.json` is not a job. The old weekly
+SGLang JSON files for Qwen3-Omni QPS, Qwen3-TTS
 20-prompt C1, Qwen-Image, MiniCPM, MiniMax, and Wan are deleted.
 
 Historical Cosmos3 and HunyuanVideo results remain available, and those jobs
@@ -327,16 +335,15 @@ use a separate result directory, and set `SEED_TTS_EVAL_DEVICE=cuda:1` and
 
 ## Manual MiniCPM-o Seed-TTS candidates
 
-`adapters/minicpmo_seed_tts_h100.json` selects the C64 Seed-TTS workload
-from `test_minicpmo_4_5_async_prefix`. It inherits the current 1088 requests,
-zero warmups and WER/SIM gates. The adapter pins the dataset revision observed
-in the existing vLLM nightly log, adds the chat reference-audio mapping and
-retains the nightly scorer environment. Source fields added later cannot be
-silently overwritten by these additions.
+`adapters/minicpmo_seed_tts_h100.json` selects only `seed-tts-c64` from
+`test_minicpmo_4_5_cuda_async_seed_tts`: 1088 requests, concurrency 64, zero
+warmups, and the source WER/SIM gates. `adapters/minicpmo_duplex_eval_c1_h100.json`
+selects only `c1_perf` (15 prompts, concurrency 1). Both read
+`minicpmo_4_5.yaml`. The model topology is one GPU with two stage-2 replicas;
+`num_cards: 2` is the scorer or the VL judge.
 
-The H100 candidate reserves two devices: inference on GPU 0 with two separate
-Code2Wav processes, and Whisper/SIM scoring on GPU 1. Its source deployment
-inherits `minicpmo_4_5.yaml`; both source YAMLs are fingerprinted and archived.
+The H100 Seed-TTS deploy keeps inference on GPU 0 with two Code2Wav processes.
+Whisper/SIM scoring uses GPU 1. The source YAML is fingerprinted and archived.
 To prepare it without starting a model:
 
 ```bash

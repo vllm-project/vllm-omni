@@ -221,7 +221,7 @@ def test_removed_weekly_cases_are_not_selectable(comparison_runner):
         {
             "BACKEND_COMPARISON_ONLY": "refresh",
             "BUILDKITE_SOURCE": "api",
-            "BACKEND_COMPARISON_CASES": "minicpm-o-seed-tts-c64",
+            "BACKEND_COMPARISON_CASES": "minicpm-o-duplex-eval-c8",
         }
     )
     assert result.returncode != 0
@@ -289,12 +289,16 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
         "perf-sglang-qwen3-tts-base-c64",
         "perf-sglang-hunyuan-image3-ar-dit",
         "perf-sglang-hunyuan-image3-dit-sp4",
+        "perf-sglang-minicpm-o-seed-tts-c64",
+        "perf-sglang-minicpm-o-duplex-eval-c1",
     }
     for key, cards in (
         ("perf-sglang-qwen3-omni-seed-tts-c64", 2),
         ("perf-sglang-qwen3-tts-base-c64", 2),
         ("perf-sglang-hunyuan-image3-ar-dit", 4),
         ("perf-sglang-hunyuan-image3-dit-sp4", 4),
+        ("perf-sglang-minicpm-o-seed-tts-c64", 2),
+        ("perf-sglang-minicpm-o-duplex-eval-c1", 2),
     ):
         job = jobs[key]
         assert job["agents"] == {"queue": "mithril-h100-pool"}
@@ -382,7 +386,8 @@ def test_minicpm_h100_is_not_a_comparison_job(comparison_runner):
     assert result.returncode != 0
     assert calls == []
     pipeline = (ROOT / ".buildkite/cuda/test-sglang-omni.yml").read_text()
-    assert "minicpmo_seed_tts_h100.json" not in pipeline
+    assert "minicpmo_seed_tts_h100.json" in pipeline
+    assert "minicpmo_duplex_eval_c1_h100.json" in pipeline
     assert "test_minicpmo_4_5_sglang.json" not in pipeline
 
 

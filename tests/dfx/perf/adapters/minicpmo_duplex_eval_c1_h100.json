@@ -1,0 +1,46 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json",
+    "test_name": "test_minicpmo_4_5_omni_duplex_eval",
+    "benchmark_name": "c1_perf",
+    "model": "openbmb/MiniCPM-o-4_5",
+    "hardware": {"resource": "H100", "num_cards": 2},
+    "backend": "openai-realtime-duplex",
+    "endpoint": "/v1/realtime"
+  },
+  "test_name": "test_sglang_minicpmo_duplex_eval_h100_c1",
+  "server_type": "sglang-omni",
+  "server_params": {
+    "serve_args": {"config": "tests/dfx/perf/deploy/sgl_minicpmo_seed_tts_h100.yaml"},
+    "env": {
+      "SGLANG_OMNI_STARTUP_TIMEOUT": "1800",
+      "SGLANG_OMNI_WARMUP_TIMEOUT": "1800"
+    }
+  },
+  "source_deploy": {
+    "file": "vllm_omni/deploy/minicpmo_4_5.yaml",
+    "profile": "minicpm-o-direct",
+    "expected": {
+      "update": {
+        "duplex_session.max_sessions": 8,
+        "duplex_session.collect_stats": true,
+        "platforms.npu.stages.2.num_replicas": 2,
+        "platforms.npu.stages.2.devices": "0,0",
+        "platforms.npu.stages.2.gpu_memory_utilization": 0.11
+      }
+    }
+  },
+  "result_metadata": {
+    "benchmark_suite": "minicpmo-omni-duplex-eval",
+    "configuration": "sglang-h100-one-gpu-code2wav-replica2-c1",
+    "comparison_status": "candidate",
+    "comparison_gaps": [
+      "Issue 192 H100 row: one GPU, three stages, stage 2 has two replicas, chunk, concurrency 1, busy RTF. This job selects only c1_perf (15 prompts). The C8 / 120-prompt point is not a job.",
+      "pytest num_cards 2 is the VL-7B judge on the second card, not a second model GPU.",
+      "The source deploy is minicpmo_4_5.yaml. SGLang has no duplex session_mode flag in sgl_minicpmo_seed_tts_h100.yaml; the process layout is still Thinker, Talker, and two Code2Wav replicas on GPU 0.",
+      "SGLang speculative decoding is disabled; the vLLM source keeps ngram. Thinker radix stays enabled while the vLLM deploy keeps prefix caching off."
+    ],
+    "inference_devices": 1,
+    "stage2_replicas": 2
+  }
+}

@@ -170,6 +170,11 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
         "perf-sglang-qwen3-tts-base-c64": ("tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json", "h100_2"),
         "perf-sglang-hunyuan-image3-ar-dit": ("tests/dfx/perf/adapters/hunyuan_image3_ar_dit_h100.json", "h100_4"),
         "perf-sglang-hunyuan-image3-dit-sp4": ("tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_h100.json", "h100_4"),
+        "perf-sglang-minicpm-o-seed-tts-c64": ("tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json", "h100_2"),
+        "perf-sglang-minicpm-o-duplex-eval-c1": (
+            "tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_h100.json",
+            "h100_2",
+        ),
     }
     assert "nightly-sglang-omni-qwen3-omni" not in by_key
     assert "nightly-sglang-omni-qwen3-tts" not in by_key

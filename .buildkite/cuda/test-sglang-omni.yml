@@ -73,6 +73,26 @@ steps:
       - export BENCHMARK_DIR=tests/dfx/perf/results
       - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/hunyuan-image3-dit-sp4/resolved.json --run-level full_model
 
+  - <<: *cuda_case
+    label: ":speaker: SGLang-Omni · MiniCPM Seed-TTS · 2 H100 · C64"
+    key: perf-sglang-minicpm-o-seed-tts-c64
+    mirror_hardwares: h100_2
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json --output-dir tests/dfx/perf/results/generated/minicpm-o-seed-tts-c64
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-seed-tts-c64/resolved.json --run-level full_model
+
+  - <<: *cuda_case
+    label: ":speaker: SGLang-Omni · MiniCPM duplexEval · 2 H100 · C1"
+    key: perf-sglang-minicpm-o-duplex-eval-c1
+    mirror_hardwares: h100_2
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_h100.json --output-dir tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c1
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c1/resolved.json --run-level full_model
+
   # A3 comparison image. The builder is comparison_image.py; its recipe stays
   # the digest-pinned lmsysorg/sglang:v0.5.23-cann9.1.0-a3 base. --image-only
   # copies that digest to a commit tag this file can name at upload time.
