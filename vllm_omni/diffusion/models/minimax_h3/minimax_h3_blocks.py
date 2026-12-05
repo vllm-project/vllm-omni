@@ -540,6 +540,7 @@ class MiniMaxH3Attention(nn.Module):
         reference_isolation: MiniMaxH3ReferenceIsolation | None = None,
         vdn_window: VDNLayout | None = None,
         native_rows: RowParallelResidual | None = None,
+        output_weights: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """x: [T, hidden] packed thd rows -> [T, hidden].
 
@@ -604,6 +605,8 @@ class MiniMaxH3Attention(nn.Module):
             out = self.vdn.gate_softmax(out, x)
         out = out.reshape(total, self.num_heads * self.head_dim)
         if native_rows is not None:
+            if output_weights is not None:
+                return native_rows.project_attention(out, output_weights)
             return native_rows.row(self.out_proj, out)
         out, _ = self.out_proj(out)
         if self.vdn is not None:
@@ -869,6 +872,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         pending_gate: tuple[torch.Tensor, torch.Tensor] | None = None,
         defer_gate: bool = False,
         native_rows: RowParallelResidual | None = None,
+        output_weights: torch.Tensor | None = None,
         replica_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """x: [T, H]; t_emb: [M, t_dim]; combined_indices: [T]
@@ -924,6 +928,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             reference_isolation=reference_isolation,
             vdn_window=vdn_window,
             **({"native_rows": native_rows} if native_rows is not None else {}),
+            **({"output_weights": output_weights} if output_weights is not None else {}),
         )
         x, h = indexed_gate_rms_norm_scale_shift(
             residual,

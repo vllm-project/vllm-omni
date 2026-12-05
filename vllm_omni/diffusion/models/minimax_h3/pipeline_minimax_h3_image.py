@@ -409,7 +409,7 @@ class MiniMaxH3ImagePipeline(
 
         transformer_quant_config = resolve_component_quant_config(od_config.quantization_config, "transformer")
         self.transformer = MiniMaxH3DiTModel(od_config, quant_config=transformer_quant_config)
-        self._use_request_ffn_replicas = (
+        self._use_request_projection_replicas = (
             current_omni_platform.is_npu()
             and od_config.enforce_eager
             and transformer_quant_config is None
@@ -774,14 +774,14 @@ class MiniMaxH3ImagePipeline(
             refined_text = MiniMaxH3RefinedText()
         extra = {}
         if (
-            getattr(self, "_use_request_ffn_replicas", False)
+            getattr(self, "_use_request_projection_replicas", False)
             and num_steps > 1
             and type(self.transformer) is MiniMaxH3DiTModel
             and getattr(self.transformer.forward, "__func__", None) is MiniMaxH3DiTModel.forward
         ):
-            from .npu.row_parallel import RequestFFNReplicas
+            from .npu.row_parallel import RequestProjectionReplicas
 
-            extra["request_ffn_replicas"] = RequestFFNReplicas()
+            extra["request_projection_replicas"] = RequestProjectionReplicas()
         with self.progress_bar(total=num_steps) as progress_bar:
             for step in range(num_steps):
                 check_request_cancellation()

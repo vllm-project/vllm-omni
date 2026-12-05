@@ -69,7 +69,7 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache import MiniMaxH3ReferenceKVTier2State
 
-    from .npu.row_parallel import RequestFFNReplicas
+    from .npu.row_parallel import RequestProjectionReplicas
 
 logger = init_logger(__name__)
 
@@ -1151,13 +1151,13 @@ class MiniMaxH3DiTModel(nn.Module):
 
     def _apply(self, fn, recurse=True):
         # Derived outputs must not keep the old device alive after offload/move.
-        self._native_ffn_replicas = None
+        self._native_projection_replicas = None
         if getattr(self, "adaln_cache", None) is not None:
             self.adaln_cache.clear()
         return super()._apply(fn, recurse=recurse)
 
     def post_load_weights(self) -> None:
-        self._native_ffn_replicas = None
+        self._native_projection_replicas = None
         for name, param in self.named_parameters():
             if name in MINIMAX_H3_FP32_PARAM_NAMES and param.dtype != _FP32_DTYPE:
                 raise ValueError(f"{name} must stay fp32 after load, got {param.dtype}.")
@@ -1499,7 +1499,7 @@ class MiniMaxH3DiTModel(nn.Module):
         *,
         pdd_step: int | None = None,
         refined_text: MiniMaxH3RefinedText | None = None,
-        request_ffn_replicas: RequestFFNReplicas | None = None,
+        request_projection_replicas: RequestProjectionReplicas | None = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Packed inference forward.
@@ -1813,8 +1813,8 @@ class MiniMaxH3DiTModel(nn.Module):
 
             native_rows = native_residual(self, hidden)
             if native_rows is not None:
-                if request_ffn_replicas is not None:
-                    request_ffn_replicas.prepare(self, native_rows, hidden)
+                if request_projection_replicas is not None:
+                    request_projection_replicas.prepare(self, native_rows, hidden)
                 hidden = native_rows.shard(hidden)
                 block_combined = native_rows.shard(block_combined)
 
@@ -1840,10 +1840,17 @@ class MiniMaxH3DiTModel(nn.Module):
                 **handover,
                 **({"native_rows": native_rows} if native_rows is not None else {}),
                 **(
-                    {"replica_weights": request_ffn_replicas.weights[block.mlp]}
+                    {"output_weights": request_projection_replicas.weights[block.attn][0]}
                     if native_rows is not None
-                    and request_ffn_replicas is not None
-                    and block.mlp in request_ffn_replicas.weights
+                    and request_projection_replicas is not None
+                    and block.attn in request_projection_replicas.weights
+                    else {}
+                ),
+                **(
+                    {"replica_weights": request_projection_replicas.weights[block.mlp]}
+                    if native_rows is not None
+                    and request_projection_replicas is not None
+                    and block.mlp in request_projection_replicas.weights
                     else {}
                 ),
                 **({"defer_gate": True} if defer_gate else {}),

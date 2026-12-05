@@ -95,6 +95,18 @@ class RowParallelResidual:
             [_sum_order(band, order) for band, order in zip(parts.split(self.bands, dim=1), self.orders, strict=True)]
         ).view(-1, self.width)
 
+    def project_attention(self, heads: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+        import torch_npu
+
+        # Exchange local heads before expanding their width in the output
+        # projection. Each owner keeps the original four independent GEMMs.
+        received = torch.empty_like(heads, memory_format=torch.contiguous_format)
+        dist.all_to_all_single(received, heads.contiguous(), group=self.group.device_group)
+        partials = torch_npu.npu_grouped_matmul(
+            list(received.chunk(self.group.world_size)), [w.t() for w in weights], split_item=0, group_type=-1
+        )
+        return self.fold_partials(partials)
+
     def replicated_mlp(self, mlp, tensor: torch.Tensor, weights: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
         import torch_npu
 
@@ -103,6 +115,9 @@ class RowParallelResidual:
         partials = torch_npu.npu_grouped_matmul(
             [mlp.act_fn(y) for y in projected], [w.t() for w in down], split_item=0, group_type=-1
         )
+        return self.fold_partials(partials)
+
+    def fold_partials(self, partials: list[torch.Tensor]) -> torch.Tensor:
         per_peer = [part.flatten().split(self.bands) for part in partials]
         results = [
             _sum_order(band, order) for band, order in zip(zip(*per_peer, strict=True), self.orders, strict=True)
@@ -209,11 +224,11 @@ def _same_weight_bits(source: torch.Tensor, snapshot: torch.Tensor) -> torch.Ten
     return (source.contiguous().view(dtype) == snapshot.contiguous().view(dtype)).all()
 
 
-class RequestFFNReplicas:
+class RequestProjectionReplicas:
     """A request holds immutable gathered weights while the model serves other requests."""
 
     def __init__(self) -> None:
-        self.weights: dict[torch.nn.Module, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.weights: dict[torch.nn.Module, tuple[torch.Tensor, ...]] = {}
         self.prepared = False
 
     def prepare(self, model, layout: RowParallelResidual, tensor: torch.Tensor) -> None:
@@ -225,9 +240,9 @@ class RequestFFNReplicas:
         from vllm_omni.diffusion.layers.activation import SiluAndMul
 
         group = layout.group
-        saved = getattr(model, "_native_ffn_replicas", None)
+        saved = getattr(model, "_native_projection_replicas", None)
         previous = saved[2].copy() if saved and saved[0] is group and saved[1] == tensor.device else {}
-        model._native_ffn_replicas = None
+        model._native_projection_replicas = None
         del saved
         eligible = callable(getattr(torch_npu, "npu_grouped_matmul", None)) and all(
             type(block.mlp.act_fn) is SiluAndMul
@@ -237,19 +252,22 @@ class RequestFFNReplicas:
         capacity = 0
         if eligible:
             free = torch.npu.mem_get_info(tensor.device)[0]
-            resident = sum(up.nbytes + down.nbytes for up, down in previous.values())
+            resident = sum(w.nbytes for shards in previous.values() for w in shards)
             capacity = (free + resident) // 2
         budget = torch.tensor(capacity, dtype=torch.int64, device="cpu")
         dist.all_reduce(budget, op=dist.ReduceOp.MIN, group=group.cpu_group)
         remaining = int(budget.item())
-        layers = []
-        for block in model.blocks:
-            mlp = block.mlp
-            cost = group.world_size * (mlp.fc1.weight.nbytes + mlp.fc2.weight.nbytes)
+        # These smaller attention matrices avoid exchanging the wide projected
+        # residual. Keep them first when only part of the model fits.
+        projections = [(b.attn, (b.attn.out_proj.weight,)) for b in model.blocks]
+        projections.extend((b.mlp, (b.mlp.fc1.weight, b.mlp.fc2.weight)) for b in model.blocks)
+        layers = {}
+        for layer, weights in projections:
+            cost = group.world_size * sum(w.nbytes for w in weights)
             if cost > remaining:
                 break
             remaining -= cost
-            layers.append(mlp)
+            layers[layer] = weights
         if not layers:
             return
 
@@ -258,33 +276,32 @@ class RequestFFNReplicas:
         # a version counter, and for writers that update a parameter through .data.
         try:
             missing = tensor.new_zeros((), dtype=torch.bool)
-            unchanged = torch.stack(
-                [
-                    _same_weight_bits(mlp.fc1.weight, previous[mlp][0][layout.rank])
-                    & _same_weight_bits(mlp.fc2.weight, previous[mlp][1][layout.rank])
-                    if mlp in previous
-                    else missing
-                    for mlp in layers
-                ]
-            ).to(device="cpu", dtype=torch.int32)
+            flags = []
+            for layer, weights in layers.items():
+                cached = previous.get(layer, ())
+                if len(cached) != len(weights):
+                    flags.append(missing)
+                    continue
+                flags.append(
+                    torch.stack(
+                        [_same_weight_bits(w, packed[layout.rank]) for w, packed in zip(weights, cached, strict=True)]
+                    ).all()
+                )
+            unchanged = torch.stack(flags).to(device="cpu", dtype=torch.int32)
         except torch.OutOfMemoryError:
             unchanged = torch.zeros(len(layers), dtype=torch.int32, device="cpu")
         dist.all_reduce(unchanged, op=dist.ReduceOp.MIN, group=group.cpu_group)
-        for mlp, valid in zip(layers, unchanged.tolist(), strict=True):
+        for layer, valid in zip(layers, unchanged.tolist(), strict=True):
             if valid:
-                self.weights[mlp] = previous[mlp]
+                self.weights[layer] = previous[layer]
         previous.clear()
 
-        for mlp in layers:
-            if mlp in self.weights:
+        for layer, weights in layers.items():
+            if layer in self.weights:
                 continue
-            up, down = mlp.fc1.weight, mlp.fc2.weight
             buffers = None
             try:
-                buffers = (
-                    up.new_empty((group.world_size * up.shape[0], up.shape[1])),
-                    down.new_empty((group.world_size * down.shape[0], down.shape[1])),
-                )
+                buffers = tuple(w.new_empty((group.world_size * w.shape[0], *w.shape[1:])) for w in weights)
             except torch.OutOfMemoryError:
                 pass
             available = torch.tensor(buffers is not None, dtype=torch.int32, device="cpu")
@@ -292,7 +309,7 @@ class RequestFFNReplicas:
             if not available.item():
                 break
             assert buffers is not None
-            for target, source in zip(buffers, (up, down), strict=True):
+            for target, source in zip(buffers, weights, strict=True):
                 dist.all_gather_into_tensor(target, source.contiguous(), group=group.device_group)
-            self.weights[mlp] = buffers[0].view(-1, *up.shape), buffers[1].view(-1, *down.shape)
-        model._native_ffn_replicas = group, tensor.device, self.weights.copy()
+            self.weights[layer] = tuple(buf.view(-1, *w.shape) for buf, w in zip(buffers, weights, strict=True))
+        model._native_projection_replicas = group, tensor.device, self.weights.copy()

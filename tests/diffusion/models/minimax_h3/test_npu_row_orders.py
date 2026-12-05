@@ -76,7 +76,7 @@ def test_gather_projection_reads_current_weights(mocker):
 @pytest.mark.parametrize("remote_allocation_failed", [False, True])
 def test_request_replication_obeys_group_budget_and_reads_new_weights(mocker, remote_allocation_failed):
     from vllm_omni.diffusion.layers.activation import SiluAndMul
-    from vllm_omni.diffusion.models.minimax_h3.npu.row_parallel import RequestFFNReplicas
+    from vllm_omni.diffusion.models.minimax_h3.npu.row_parallel import RequestProjectionReplicas
 
     blocks = []
     for _ in range(2):
@@ -84,10 +84,14 @@ def test_request_replication_obeys_group_budget_and_reads_new_weights(mocker, re
         mlp.fc1 = torch.nn.Linear(4, 6, bias=False)
         mlp.fc2 = torch.nn.Linear(3, 4, bias=False)
         mlp.act_fn = SiluAndMul()
-        blocks.append(SimpleNamespace(mlp=mlp))
+        attn = torch.nn.Module()
+        attn.out_proj = torch.nn.Linear(4, 4, bias=False)
+        blocks.append(SimpleNamespace(mlp=mlp, attn=attn))
     first = blocks[0].mlp
     group = SimpleNamespace(world_size=4, rank_in_group=0, device_group=object(), cpu_group=object())
-    cost = group.world_size * (first.fc1.weight.nbytes + first.fc2.weight.nbytes)
+    cost = group.world_size * (
+        first.fc1.weight.nbytes + first.fc2.weight.nbytes + sum(b.attn.out_proj.weight.nbytes for b in blocks)
+    )
     model = SimpleNamespace(blocks=blocks)
     layout = RowParallelResidual(group, rows=64, width=64)
     device = SimpleNamespace(mem_get_info=lambda _: (cost * 2, cost * 8))
@@ -106,15 +110,15 @@ def test_request_replication_obeys_group_budget_and_reads_new_weights(mocker, re
     with torch.no_grad():
         for value in (3, 17):
             first.fc1.weight.fill_(value)
-            request = RequestFFNReplicas()
+            request = RequestProjectionReplicas()
             request.prepare(model, layout, first.fc1.weight)
             request.prepare(model, layout, first.fc1.weight)
             if remote_allocation_failed:
                 assert request.weights == {}
             else:
-                assert list(request.weights) == [first]
+                assert list(request.weights) == [blocks[0].attn, blocks[1].attn, first]
                 assert torch.all(request.weights[first][0] == value)
-    assert copy.call_count == (0 if remote_allocation_failed else 4)
+    assert copy.call_count == (0 if remote_allocation_failed else 6)
 
 
 @pytest.mark.parametrize("length,offset", [(63, 0), (64, 0), (64, 1)])
@@ -135,13 +139,15 @@ def test_snapshot_checks_both_halves_nan_payload_and_unaligned_storage(length, o
 
 def test_replica_requests_pin_validated_weights_and_observe_peer_mutations(mocker):
     from vllm_omni.diffusion.layers.activation import SiluAndMul
-    from vllm_omni.diffusion.models.minimax_h3.npu.row_parallel import RequestFFNReplicas
+    from vllm_omni.diffusion.models.minimax_h3.npu.row_parallel import RequestProjectionReplicas
 
     mlp = torch.nn.Module()
     mlp.fc1 = torch.nn.Linear(4, 8, bias=False, dtype=torch.bfloat16)
     mlp.fc2 = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
     mlp.act_fn = SiluAndMul()
-    model = SimpleNamespace(blocks=[SimpleNamespace(mlp=mlp)])
+    attn = torch.nn.Module()
+    attn.out_proj = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+    model = SimpleNamespace(blocks=[SimpleNamespace(mlp=mlp, attn=attn)])
     group = SimpleNamespace(world_size=4, rank_in_group=2, device_group=object(), cpu_group=object())
     layout = RowParallelResidual(group, rows=64, width=64)
     mocker.patch.object(torch, "npu", SimpleNamespace(mem_get_info=lambda _: (4096, 8192)), create=True)
@@ -159,18 +165,39 @@ def test_replica_requests_pin_validated_weights_and_observe_peer_mutations(mocke
     gather_mock = mocker.patch("torch.distributed.all_gather_into_tensor", side_effect=gather)
 
     def request():
-        req = RequestFFNReplicas()
+        req = RequestProjectionReplicas()
         req.prepare(model, layout, mlp.fc1.weight)
         return req.weights[mlp]
 
     with torch.inference_mode():
         original = request()
         assert request()[0] is original[0]
-        assert gather_mock.call_count == 2
+        assert gather_mock.call_count == 3
         old = original[0].clone()
         mlp.fc1.weight.data.view(torch.int16)[-1, -1].bitwise_xor_(1)
         changed = request()
         assert torch.equal(original[0].view(torch.int16), old.view(torch.int16))
-        assert changed[0] is not original[0] and gather_mock.call_count == 4
+        assert changed[0] is not original[0] and gather_mock.call_count == 5
         remote_change = True
-        assert request()[0] is not changed[0] and gather_mock.call_count == 6
+        assert request()[0] is not changed[0] and gather_mock.call_count == 8
+
+
+@pytest.mark.parametrize("rank", range(4))
+def test_exchange_attention_heads_before_ordinary_projection(rank, mocker):
+    torch.manual_seed(104)
+    group = SimpleNamespace(rank_in_group=rank, world_size=4, device_group=object())
+    layout = RowParallelResidual(group, rows=16, width=256)
+    heads = torch.randn(4, 16, 32, dtype=torch.bfloat16)
+    weights = torch.randn(4, 256, 32, dtype=torch.bfloat16)
+
+    def exchange(received, source, *, group):
+        assert torch.equal(source, heads[rank])
+        received.copy_(torch.cat([h.chunk(4)[rank] for h in heads]))
+
+    def grouped(inputs, rhs, **kwargs):
+        return [x @ y for x, y in zip(inputs, rhs, strict=True)]
+
+    mocker.patch("torch.distributed.all_to_all_single", side_effect=exchange)
+    mocker.patch.dict(sys.modules, {"torch_npu": SimpleNamespace(npu_grouped_matmul=grouped)})
+    expected = [(h @ w.t()).chunk(4)[rank] for h, w in zip(heads, weights, strict=True)]
+    assert torch.equal(layout.project_attention(heads[rank], weights), layout.fold_partials(expected))
