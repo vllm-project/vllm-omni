@@ -6,10 +6,7 @@ model_runner: v1
 async_chunk: true
 # Use minicpmo_4_5_turn.yaml to select the ordinary turn-based serving engine.
 session_mode: duplex
-# Keep the active window aligned with the session and stage capacities below.
-# A smaller window serializes first-packet generation for concurrent chat turns.
 duplex_session:
-  # Realtime session capacity; ordinary HTTP requests use stage queue limits.
   max_sessions: 16
 
 trust_remote_code: true

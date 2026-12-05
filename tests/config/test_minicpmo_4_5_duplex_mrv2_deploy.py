@@ -44,7 +44,6 @@ def test_duplex_mrv2_cuda_profile(monkeypatch) -> None:
     assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
     assert stages[1].yaml_engine_args["async_scheduling"] is False
     assert stages[2].yaml_engine_args.get("async_scheduling") is not False
-    # HTTP batch capacity is independent of the realtime session limit.
     assert [s.yaml_engine_args["max_num_seqs"] for s in stages] == [64, 64, 64]
     assert config.duplex_session.max_sessions == 16
     assert stages[1].yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
