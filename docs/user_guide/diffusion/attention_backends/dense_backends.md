@@ -86,11 +86,23 @@ vllm-omni serve <model> --diffusion-attention-backend CUDNN_ATTN
 
 ### Selected-block attention
 
-Install the optional frontend with `uv pip install -e '.[cudnn-bsa]'`. On Hopper, cuDNN can execute the [shared block selection](../../../design/feature/fa4_subblock_poc.md)
-for MHA, MQA, and GQA. It preserves each query head’s selected keys, including
-partial final KV blocks. The cuDNN BSA API requires equal query and KV block
-sizes and accepts `implementation: auto`. For example, pass this configuration
-to `--diffusion-attention-config` for Cosmos3 generation:
+Install the optional frontend with `uv pip install -e '.[cudnn-bsa]'`.
+The cuDNN adapter executes the
+[shared block selection](../../../design/feature/fa4_subblock_poc.md)
+with equal query and KV block sizes and `implementation: auto`.
+
+- **Hopper (SM90, including H100):** Supports MHA, MQA, and GQA with per-query-head
+  selection. With the default 64×64 blocks, the query length must be a multiple
+  of 64. For example, 128 query tokens are valid and 129 fail at the first
+  forward. The final KV block may be partial.
+- **Datacenter Blackwell (SM100/SM103):** With 64×64 blocks, cuDNN requires
+  BF16 MHA with Q/K and V head dimensions of 128. This configuration was
+  validated on GB300 (SM103) in eager and compiled execution.
+
+See the [cuDNN frontend constraints](https://github.com/NVIDIA/cudnn-frontend/blob/v1.31.0/python/cudnn/block_sparse_attention/api.py#L203-L230)
+for other block sizes and GPU architectures. For Cosmos3, check the query token
+count for your request geometry before selecting this backend. Pass the
+following configuration to `--diffusion-attention-config`:
 
 ```json
 {
