@@ -23,6 +23,20 @@ pytestmark = [
 ]
 
 
+def test_nvfp4_qkv_rejects_incompatible_scales():
+    from vllm_omni.diffusion.models.cosmos3.qkv_fusion import prepare_qkv_scales
+
+    layer = torch.nn.Module()
+    layer.weight_scale_2 = torch.tensor([1.0, 3.0, 2.0])
+    layer.input_scale = torch.ones(3)
+
+    with pytest.raises(ValueError, match="explicit requantization"):
+        prepare_qkv_scales(layer, "to_qkv", requantize=False)
+    layer.input_scale[1] = 2
+    with pytest.raises(ValueError, match="input scales"):
+        prepare_qkv_scales(layer, "to_qkv", requantize=True)
+
+
 @pytest.fixture
 def accelerator_device() -> torch.device:
     """Provide an accelerator device, skipping when none is available."""
@@ -2434,3 +2448,54 @@ def test_gen_stack_passes_broadcast_und_kv_to_layers() -> None:
     assert seen == [(2, 2), (2, 2)]
     assert model.cached_kv is stored
     assert all(key.shape[0] == 1 for key, _ in model.cached_kv)
+
+
+@pytest.mark.parametrize("tp_size,rank", [(1, 0), (2, 0), (2, 1), (4, 1), (4, 2)])
+def test_bf16_qkv_checkpoint_loading_and_projection(monkeypatch, tp_size, rank):
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers import linear
+
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import Cosmos3OmniDiffusersPipeline
+
+    for module in (linear, parameter, transformer_cosmos3):
+        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: tp_size)
+    for module in (linear, parameter):
+        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: rank)
+    monkeypatch.setattr(transformer_cosmos3, "FrameworkAttention", lambda **kwargs: nn.Identity())
+
+    pipeline = Cosmos3OmniDiffusersPipeline.__new__(Cosmos3OmniDiffusersPipeline)
+    nn.Module.__init__(pipeline)
+    # Only attention weights are present in this miniature checkpoint.
+    model = nn.Module()
+    model.post_load_weights = lambda: None
+    model.validate_loaded_weights = lambda loaded: None
+    pipeline.transformer = model
+    model.language_model = nn.Module()
+    und, gen = nn.Module(), nn.Module()
+    model.language_model.layers = nn.ModuleList([und])
+    model.gen_layers = nn.ModuleList([gen])
+    kwargs = dict(hidden_size=8, num_attention_heads=4, num_key_value_heads=2, head_dim=2, rms_norm_eps=1e-5)
+    und.self_attn = transformer_cosmos3.Cosmos3CausalAttention(**kwargs, qkv_layout="packed").to(torch.bfloat16)
+    gen.cross_attention = transformer_cosmos3.Cosmos3CrossAttention(**kwargs, qkv_layout="packed").to(torch.bfloat16)
+    hidden = torch.arange(16, dtype=torch.bfloat16).view(1, 2, 8)
+    weights = []
+    for i, width in enumerate((8, 4, 4)):
+        weights.append((torch.arange(width * 8).view(width, 8) + 2 * i).to(torch.bfloat16))
+    checkpoint = [
+        (f"layers.0.self_attn.{name}.weight", weight)
+        for name, weight in zip(("to_q", "to_k", "to_v", "add_q_proj", "add_k_proj", "add_v_proj"), weights * 2)
+    ]
+    with pytest.raises(ValueError, match="Incomplete.*cross_attention.to_qkv.weight"):
+        pipeline.load_weights(reversed(checkpoint[:-1]))
+    loaded = pipeline.load_weights(reversed(checkpoint))
+    assert loaded == {
+        "transformer.language_model.layers.0.self_attn.to_qkv.weight",
+        "transformer.gen_layers.0.cross_attention.to_qkv.weight",
+    }
+    for attention in (und.self_attn, gen.cross_attention):
+        for index, (projected, weight) in enumerate(zip(attention.project_qkv(hidden), weights, strict=True)):
+            partitions = tp_size if index == 0 else min(tp_size, kwargs["num_key_value_heads"])
+            shard = weight.chunk(partitions)[rank // (tp_size // partitions)]
+            expected = torch.nn.functional.linear(hidden, shard)
+            torch.testing.assert_close(projected.flatten(-2), expected, rtol=0, atol=0)

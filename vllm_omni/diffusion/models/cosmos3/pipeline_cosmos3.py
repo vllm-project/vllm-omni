@@ -113,6 +113,7 @@ from .action import (
     resolve_domain_id,
     vision_condition_indexes,
 )
+from .qkv_fusion import parse_qkv_fusion_policy, prepare_qkv_scales, read_qkv_scales
 from .transfer import (
     Cosmos3TransferConfig,
     has_transfer_hints,
@@ -1286,6 +1287,7 @@ class Cosmos3OmniDiffusersPipeline(
         self,
         *,
         od_config: OmniDiffusionConfig,
+        checkpoint_loader: DiffusersPipelineLoader | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -1304,6 +1306,7 @@ class Cosmos3OmniDiffusersPipeline(
         self.dtype = od_config.dtype
 
         model_path = od_config.model
+        revision = getattr(od_config, "revision", None)
         local_files_only = os.path.exists(model_path)
 
         # Validate guidance parallelism from checkpoint metadata before loading
@@ -1311,6 +1314,7 @@ class Cosmos3OmniDiffusersPipeline(
         scheduler_config = FlowUniPCMultistepScheduler.load_config(
             model_path,
             subfolder="scheduler",
+            revision=revision,
             local_files_only=local_files_only,
         )
         self.is_distilled_model = scheduler_config.get("_class_name") == COSMOS3_DISTILLED_CHECKPOINT_SCHEDULER_CLASS
@@ -1324,6 +1328,7 @@ class Cosmos3OmniDiffusersPipeline(
         self.tokenizer = AutoTokenizer.from_pretrained(
             model_path,
             subfolder="text_tokenizer",
+            revision=revision,
             local_files_only=local_files_only,
         )
 
@@ -1331,6 +1336,7 @@ class Cosmos3OmniDiffusersPipeline(
         self.vae = DistributedAutoencoderKLWan.from_pretrained(
             model_path,
             subfolder="vae",
+            revision=revision,
             torch_dtype=self.dtype,
             local_files_only=local_files_only,
         ).to(self.device)
@@ -1352,9 +1358,31 @@ class Cosmos3OmniDiffusersPipeline(
             sound_dim = self._sound_tokenizer.latent_ch
             sound_latent_fps = self._sound_tokenizer.latent_fps
 
+        # --- Weight sources for DiffusersPipelineLoader ---
+        self.weights_sources = [
+            DiffusersPipelineLoader.ComponentSource(
+                model_or_path=model_path,
+                subfolder="transformer",
+                revision=revision,
+                prefix="transformer.",
+                fall_back_to_pt=True,
+            ),
+        ]
+
+        def checkpoint_qkv_scales() -> dict[str, float]:
+            # Direct pipeline constructors have no surrounding model loader.
+            loader = checkpoint_loader
+            if loader is None:
+                from vllm.config.load import LoadConfig
+
+                loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+            _, files, safetensors = loader.prepare_source(self.weights_sources[0])
+            return read_qkv_scales(files, self.remap_checkpoint_key) if safetensors else {}
+
         # --- Transformer (weights loaded later via weights_sources) ---
         transformer_cls = self._transformer_cls_override or resolve_cosmos3_transformer_cls(od_config.tf_model_config)
         self.transformer = transformer_cls(
+            **({"read_qkv_scales": checkpoint_qkv_scales} if transformer_cls is Cosmos3VFMTransformer else {}),
             od_config=od_config,
             temporal_compression_factor=self.vae_scale_factor_temporal,
             sound_gen=sound_gen,
@@ -1408,17 +1436,6 @@ class Cosmos3OmniDiffusersPipeline(
 
         # --- Video processor for post-decode ---
         self.video_processor = VideoProcessor(vae_scale_factor=self.vae_scale_factor_spatial)
-
-        # --- Weight sources for DiffusersPipelineLoader ---
-        self.weights_sources = [
-            DiffusersPipelineLoader.ComponentSource(
-                model_or_path=model_path,
-                subfolder="transformer",
-                revision=None,
-                prefix="transformer.",
-                fall_back_to_pt=True,
-            ),
-        ]
 
         # An engine-level override becomes the video default; otherwise use
         # the matching regular/Edge default. Per-request values still take
@@ -1601,22 +1618,42 @@ class Cosmos3OmniDiffusersPipeline(
         """
         state = self.state_dict()
         allowed = set(state.keys())
-        tp_aware = {n for n, p in self.named_parameters() if hasattr(p, "weight_loader")}
+        parameters = dict(self.named_parameters())
+        tp_aware = {n for n, p in parameters.items() if hasattr(p, "weight_loader")}
+        fused_projections = {
+            f"{path}.to_qkv": attn.to_qkv
+            for path, attn in self.named_modules()
+            if getattr(attn, "qkv_layout", "split") == "packed"
+        }
+        shard_targets: dict[str, tuple[str, str]] = {}
+        loaded_shards: dict[str, set[str]] = {}
+        for prefix, projection in fused_projections.items():
+            attention = prefix.removesuffix(".to_qkv")
+            for suffix, _ in projection.named_parameters(recurse=False):
+                target = f"{prefix}.{suffix}"
+                loaded_shards[target] = set()
+                for shard in ("q", "k", "v"):
+                    shard_targets[f"{attention}.to_{shard}.{suffix}"] = (target, shard)
 
         def _remapped_weights() -> Iterable[tuple[str, torch.Tensor]]:
             total = kept = 0
             for name, tensor in weights:
                 total += 1
-                if name in allowed or name in tp_aware:
+                if name in allowed or name in tp_aware or name in shard_targets:
+                    remapped = name
+                else:
+                    remapped = self._remap_ckpt_key(name)
+                    if remapped is None or is_pp_missing_parameter(remapped, self.transformer):
+                        continue
+                if remapped in shard_targets:
+                    target, shard = shard_targets[remapped]
+                    if shard in loaded_shards[target]:
+                        raise ValueError(f"Duplicate Cosmos3 QKV checkpoint shard {remapped}")
+                    param = parameters[target]
+                    param.weight_loader(param, tensor, shard)
+                    loaded_shards[target].add(shard)
                     kept += 1
-                    yield name, tensor
-                    continue
-                remapped = self._remap_ckpt_key(name)
-                if remapped is None:
-                    continue
-                if is_pp_missing_parameter(remapped, self.transformer):
-                    continue
-                if remapped in allowed or remapped in tp_aware:
+                elif remapped in allowed or remapped in tp_aware:
                     kept += 1
                     yield remapped, tensor
             if _is_rank_zero():
@@ -1628,6 +1665,19 @@ class Cosmos3OmniDiffusersPipeline(
 
         loader = AutoWeightsLoader(self)
         loaded = loader.load_weights(_remapped_weights())
+        for target, shards in loaded_shards.items():
+            if target in loaded and not shards:
+                continue
+            if target in loaded or shards != {"q", "k", "v"}:
+                raise ValueError(
+                    f"Incomplete or conflicting Cosmos3 QKV checkpoint for {target} (shards={sorted(shards)})"
+                )
+            loaded.add(target)
+
+        for prefix, projection in fused_projections.items():
+            if hasattr(projection, "weight_scale"):
+                requantize = parse_qkv_fusion_policy(self.od_config) == "requantize"
+                prepare_qkv_scales(projection, prefix, requantize=requantize)
         self.transformer.post_load_weights()
         self.transformer.eval()
         self.transformer.validate_loaded_weights(loaded)
