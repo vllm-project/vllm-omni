@@ -293,9 +293,9 @@ def benchmark_cuda_dispatch(torch, moe, tokens, args):
     layer.enable_resident_weights()
     layer.prepare_bf16_weights()
     flat_x = x.flatten(1)
-    calls = {"native_dispatch": lambda: native(flat_x), "flashinfer_dispatch": lambda: layer(flat_x)}
+    calls = {"torch_reference_dispatch": lambda: native(flat_x), "flashinfer_dispatch": lambda: layer(flat_x)}
     actual = calls["flashinfer_dispatch"]().float()
-    expected = calls["native_dispatch"]().float()
+    expected = calls["torch_reference_dispatch"]().float()
     relative_l2 = ((actual - expected).norm() / expected.norm().clamp_min(1e-6)).item()
     if not math.isfinite(relative_l2) or relative_l2 >= 0.025:
         raise AssertionError(f"MoE relative L2 {relative_l2} >= 0.025")
@@ -306,7 +306,7 @@ def benchmark_cuda_dispatch(torch, moe, tokens, args):
         "mode": "dispatch",
         "correctness": {"relative_l2": relative_l2},
         "timings": timings,
-        "speedup_p50_wall": timings["native_dispatch"]["synchronized_wall"]["p50_us"]
+        "speedup_p50_wall": timings["torch_reference_dispatch"]["synchronized_wall"]["p50_us"]
         / timings["flashinfer_dispatch"]["synchronized_wall"]["p50_us"],
     }
     if args.stages:
