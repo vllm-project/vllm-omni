@@ -2120,6 +2120,14 @@ def get_stage_connector_spec(
         # Other stages in this pipeline use explicit connectors, so this stage
         # is orchestrator-only and must neither wait for nor send connector chunks.
         return {"extra": {"role": "none"}}
+    # No explicit connectors anywhere: each stage falls back to the default
+    # SharedMemoryConnector. Stamp the deployment's wakeup scope onto it so
+    # stages running in different engine processes share one visibility
+    # namespace; the connector's per-process fallback (parent pid) would
+    # split them and every inter-stage put would be refused.
+    scope = getattr(omni_transfer_config, "wakeup_scope", None)
+    if scope is not None:
+        return {"name": "SharedMemoryConnector", "extra": {"wakeup_scope": scope}}
     return {}
 
 

@@ -8,7 +8,6 @@
 pipeline: bailing_moe_v3_audio
 async_chunk: true
 trust_remote_code: false
-distributed_executor_backend: mp
 dtype: bfloat16
 enable_prefix_caching: false
 enable_chunked_prefill: true
