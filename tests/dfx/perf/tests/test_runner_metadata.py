@@ -368,7 +368,7 @@ def test_buildkite_perf_steps_use_matching_runner_schema():
 
     repo_root = Path(__file__).resolve().parents[4]
     step_re = re.compile(
-        r"tests/dfx/perf/scripts/(?P<runner>run_diffusion_benchmark|run_benchmark)\.py"
+        r"tests/dfx/perf/scripts/run_benchmark\.py"
         r".*?--test-config-file(?:=|\s+)(?P<file>\S+\.json)"
     )
     pipelines = sorted(repo_root.glob(".buildkite/**/*.yml")) + sorted(repo_root.glob(".buildkite/**/*.yaml"))
@@ -381,13 +381,11 @@ def test_buildkite_perf_steps_use_matching_runner_schema():
             config_rel = match.group("file")
             config_path = repo_root / config_rel
             assert config_path.exists(), f"{pipeline}: perf config not found: {config_rel}"
-            runner_is_diffusion = match.group("runner") == "run_diffusion_benchmark"
             cases = json.loads(config_path.read_text(encoding="utf-8"))
-            mismatched = [cfg["test_name"] for cfg in cases if is_diffusion_perf_config(cfg) != runner_is_diffusion]
+            mismatched = [cfg["test_name"] for cfg in cases if is_diffusion_perf_config(cfg)]
             assert not mismatched, (
-                f"{pipeline}: {match.group('runner')} runs {config_rel}, but case(s) {mismatched} "
-                f"are not {'diffusion' if runner_is_diffusion else 'omni-bench'}-schema; the runner "
-                "would skip them and pytest may select 0 tests (exit 5), see issue #8074"
+                f"{pipeline}: run_benchmark.py runs {config_rel}, but case(s) {mismatched} "
+                "use the retired diffusion-client schema and would be skipped"
             )
 
     assert invocations, "no perf runner invocations found; the scan regex or pipeline layout changed"
@@ -396,8 +394,15 @@ def test_buildkite_perf_steps_use_matching_runner_schema():
         "tests/dfx/perf/tests/test_hunyuanvideo15_t2v_vllm_omni.json",
         "tests/dfx/perf/tests/test_hunyuanvideo15_i2v_vllm_omni.json",
         "tests/dfx/perf/tests/test_lingbot_video_vllm_omni.json",
+        "tests/dfx/perf/tests/test_bagel_vllm_omni.json",
+        "tests/dfx/perf/tests/test_boogu_image_vllm_omni.json",
+        "tests/dfx/perf/tests/test_boogu_image_edit_vllm_omni.json",
+        "tests/dfx/perf/tests/test_qwen_image_edit_2511_vllm_omni.json",
+        "tests/dfx/perf/tests/test_qwen_image_layered_vllm_omni.json",
+        "tests/dfx/perf/scripts/run_diffusion_benchmark.py",
     )
     pipeline_text = "\n".join(path.read_text(encoding="utf-8") for path in pipelines)
+    assert "run_diffusion_benchmark.py" not in pipeline_text
     for config_rel in removed:
         assert not (repo_root / config_rel).exists()
         assert config_rel not in pipeline_text
@@ -737,86 +742,6 @@ def test_resolve_baseline_value_errors():
         resolve_baseline_value([1.0], sweep_index=1)
     with pytest.raises(TypeError, match="not supported"):
         resolve_baseline_value({"1": 0.4}, sweep_index=0)
-
-
-def test_diffusion_benchmark_module_is_preloaded_by_name():
-    """Leave ``run_diffusion_benchmark`` bound on its parent package.
-
-    ``test_baseline_gate.py`` imports the submodule by name first, which also
-    sets the attribute on ``tests.dfx.perf.scripts``. The next test pops the
-    submodule from ``sys.modules`` and imports it again; that fresh import must
-    not reuse this stale package attribute. Definition order is what exercises
-    the regression, so keep this test directly above it.
-    """
-    import sys
-
-    from tests.dfx.perf.scripts import run_diffusion_benchmark
-
-    assert run_diffusion_benchmark is sys.modules["tests.dfx.perf.scripts.run_diffusion_benchmark"]
-
-
-def test_diffusion_build_run_params_resolves_baseline_per_sweep(tmp_path, monkeypatch):
-    """``_build_run_params`` / ``_iter_sweep_runs`` narrow list baselines per concurrency."""
-    import importlib
-    import sys
-
-    cfg = tmp_path / "mini_diffusion_perf.json"
-    cfg.write_text(
-        json.dumps(
-            [
-                {
-                    "test_name": "test_mini",
-                    "server_type": "vllm-omni",
-                    "mark": [
-                        {"hardware_marks": {"res": {"cuda": "H100"}, "num_cards": 1}},
-                        "diffusion",
-                        "full_model",
-                    ],
-                    "server_params": {"model": "m/mini"},
-                    "benchmark_params": [{"name": "p0", "num-prompts": 1, "max-concurrency": 1}],
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(sys, "argv", ["pytest", "--test-config-file", str(cfg)])
-    sys.modules.pop("tests.dfx.perf.scripts.run_diffusion_benchmark", None)
-    # Import the module object instead of the attribute bound on the parent
-    # package: a prior ``from ... import run_diffusion_benchmark`` leaves that
-    # attribute pointing at the module we just popped, and reloading it then
-    # fails with "module ... not in sys.modules".
-    rdb = importlib.import_module("tests.dfx.perf.scripts.run_diffusion_benchmark")
-
-    params = {
-        "name": "c_sweep",
-        "dataset": "random",
-        "task": "t2i",
-        "num-prompts": [8, 16, 32],
-        "max-concurrency": [1, 8, 32],
-        "baseline": {
-            "H100": {"throughput_qps": [0.1, 0.2, 0.3], "latency_mean": [10.0, 20.0, 30.0]},
-            "A3": {"throughput_qps": [0.11, 0.22, 0.33], "latency_mean": [9.0, 19.0, 29.0]},
-        },
-    }
-    run32 = rdb._build_run_params(
-        params,
-        num_prompts=32,
-        max_concurrency=32,
-        request_rate="inf",
-        sweep_index=2,
-    )
-    assert run32["max-concurrency"] == 32
-    assert run32["baseline"] == {
-        "H100": {"throughput_qps": 0.3, "latency_mean": 30.0},
-        "A3": {"throughput_qps": 0.33, "latency_mean": 29.0},
-    }
-
-    sweeps = rdb._iter_sweep_runs(params)
-    assert len(sweeps) == 3
-    assert sweeps[2]["params"]["max-concurrency"] == 32
-    assert sweeps[2]["params"]["baseline"]["H100"]["throughput_qps"] == 0.3
-    assert "A3" in sweeps[2]["params"]["baseline"]
-    assert not isinstance(sweeps[2]["params"]["baseline"]["H100"]["throughput_qps"], list)
 
 
 def test_omni_duplex_expected_audio_turns_accepts_complete_session():

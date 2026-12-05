@@ -37,9 +37,11 @@ directly.
 
 2. **Confirm the schema and runner before writing JSON.** Read
    [config-schema.md](references/config-schema.md). Confirm whether the model's
-   cases belong to `run_benchmark.py` (omni-bench schema: `dataset_name`) or the
-   legacy `run_diffusion_benchmark.py` (`dataset`); do not mix them in one file.
-   A new image/video generation case uses `run_benchmark.py`. Resolve the
+   cases belong to `run_benchmark.py` (omni-bench schema: `dataset_name`).
+   The retired `dataset`-without-`dataset_name` schema is skipped by
+   `is_diffusion_perf_config()` and is not a second runner. Do not mix the two
+   shapes in one file. A new image/video generation case uses `run_benchmark.py`.
+   Resolve the
    runner/schema decision before editing CI so
    [the matching-runner check](references/ci-wiring.md#validate-collection-routing-and-execution)
    passes.

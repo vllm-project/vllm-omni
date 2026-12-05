@@ -274,12 +274,10 @@ def resolve_pytest_marks(mark_field: Any) -> list[pytest.MarkDecorator]:
 
 
 def is_diffusion_perf_config(cfg: dict[str, Any]) -> bool:
-    """True for perf JSON cases intended for ``run_diffusion_benchmark.py``.
+    """True for retired perf JSON that ``run_benchmark.py`` skips.
 
-    Schema split (not marks / endpoints):
-
-    - ``benchmark_params[].dataset`` → diffusion client (``run_diffusion_benchmark.py``)
-    - ``benchmark_params[].dataset_name`` → ``vllm bench serve --omni`` (``run_benchmark.py``)
+    ``benchmark_params[].dataset`` without ``dataset_name`` is the old
+    diffusion-client schema. Remaining cases use ``dataset_name``.
     """
     for params in cfg.get("benchmark_params") or []:
         if not isinstance(params, dict):

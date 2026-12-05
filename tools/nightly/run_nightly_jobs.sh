@@ -25,7 +25,7 @@
 #              When unset, -m defaults to H800 (CUDA stability fleet; use --pytest-mark A3 on NPU).
 #   local    — pytest -sv -m "<MODEL_TYPE markers> and local_model" from repo root (no YAML step extract)
 #              When LABEL_SUBSTR is set, also runs matching tests/**/test_*.py and perf JSON configs under
-#              tests/dfx/perf/tests/*.json via run_benchmark.py / run_diffusion_benchmark.py.
+#              tests/dfx/perf/tests/*.json via run_benchmark.py.
 #   all      — no test-kind filter for YAML steps (any leaf step with pytest in test-nightly.yml)
 #
 # Model area (--model-type / MODEL_TYPE), multiple allowed (OR semantics):
@@ -702,7 +702,6 @@ def local_test_files_by_filename(substr: str) -> list[str]:
 
 PERF_TESTS_REL = Path("tests/dfx/perf/tests")
 RUN_BENCHMARK_REL = Path("tests/dfx/perf/scripts/run_benchmark.py")
-RUN_DIFFUSION_BENCHMARK_REL = Path("tests/dfx/perf/scripts/run_diffusion_benchmark.py")
 TTS_PERF_JSON_HINTS = ("test_tts", "voxcpm", "higgs_audio")
 
 
@@ -716,8 +715,8 @@ def perf_json_model_family(json_basename: str) -> str:
     return "diffusion"
 
 
-def perf_json_runner(json_basename: str) -> Path:
-    """Pick benchmark runner from JSON schema (``dataset`` vs ``dataset_name``)."""
+def perf_json_runner(json_basename: str) -> Path | None:
+    """Return ``run_benchmark.py``, or None for the retired diffusion-client schema."""
     json_path = REPO_ROOT / PERF_TESTS_REL / json_basename
     try:
         if str(REPO_ROOT) not in sys.path:
@@ -726,11 +725,12 @@ def perf_json_runner(json_basename: str) -> Path:
 
         configs = load_configs(str(json_path))
         if configs and any(is_diffusion_perf_config(cfg) for cfg in configs):
-            return RUN_DIFFUSION_BENCHMARK_REL
+            print(f"# skip (legacy diffusion benchmark schema): {json_basename}", file=sys.stderr)
+            return None
         return RUN_BENCHMARK_REL
     except Exception as exc:
         print(f"# warn: could not classify {json_basename}: {exc}", file=sys.stderr)
-    return RUN_DIFFUSION_BENCHMARK_REL
+    return RUN_BENCHMARK_REL
 
 
 def perf_json_matches_model_type(json_basename: str, model_types: list[str]) -> bool:
@@ -751,8 +751,9 @@ def local_perf_json_configs(substr: str, model_types: list[str]) -> list[tuple[s
         if not perf_json_matches_model_type(path.name, model_types):
             continue
         runner = perf_json_runner(path.name)
-        if not (REPO_ROOT / runner).is_file():
-            print(f"# skip (missing runner): {runner}", file=sys.stderr)
+        if runner is None or not (REPO_ROOT / runner).is_file():
+            if runner is not None:
+                print(f"# skip (missing runner): {runner}", file=sys.stderr)
             continue
         matches.append(
             (
