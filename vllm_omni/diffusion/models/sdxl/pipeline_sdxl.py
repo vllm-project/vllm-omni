@@ -12,6 +12,7 @@ from diffusers.utils.torch_utils import randn_tensor
 from torch import nn
 from transformers import CLIPTextModel, CLIPTextModelWithProjection, CLIPTokenizer
 from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.transformers_utils.config import get_hf_file_to_dict
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl import DistributedAutoencoderKL
@@ -53,6 +54,9 @@ class StableDiffusionXLPipeline(
     # diffusers' StableDiffusionXLPipeline defaults guidance_scale to 5.0, so an
     # omitted guidance_scale must resolve to the same value here.
     default_guidance_scale: float = 5.0
+    # diffusers zeroes the unconditional CFG embeddings when no negative prompt is
+    # given and model_index.json sets force_zeros_for_empty_prompt (true for SDXL base).
+    force_zeros_for_empty_prompt: bool = True
 
     def __init__(
         self,
@@ -76,6 +80,10 @@ class StableDiffusionXLPipeline(
         model = od_config.model
         local_files_only = os.path.exists(model)
         dtype = od_config.dtype
+
+        # Pipeline-level config lives in model_index.json; diffusers defaults the flag to True.
+        model_index = get_hf_file_to_dict("model_index.json", model) or {}
+        self.force_zeros_for_empty_prompt = bool(model_index.get("force_zeros_for_empty_prompt", True))
 
         sdxl_subfolders = [
             "scheduler",
@@ -193,6 +201,35 @@ class StableDiffusionXLPipeline(
         prompt_embeds = torch.cat([prompt_embeds_1, prompt_embeds_2], dim=-1)
 
         return prompt_embeds, pooled_prompt_embeds
+
+    def _encode_negative_prompt(
+        self,
+        negative_prompt: str | list[str | None],
+        prompt_embeds: torch.Tensor,
+        pooled_prompt_embeds: torch.Tensor,
+        num_images_per_prompt: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Unconditional CFG embeddings, matching diffusers' StableDiffusionXLPipeline.
+
+        A request without a negative prompt (None) gets all-zero embeddings when
+        ``force_zeros_for_empty_prompt`` is set; any other request, including an
+        explicit "", has its negative prompt encoded.
+        """
+        prompts = [negative_prompt] if isinstance(negative_prompt, str) else list(negative_prompt)
+        zero_out = [self.force_zeros_for_empty_prompt and p is None for p in prompts]
+        if all(zero_out):
+            return torch.zeros_like(prompt_embeds), torch.zeros_like(pooled_prompt_embeds)
+
+        negative_prompt_embeds, negative_pooled_prompt_embeds = self.encode_prompt(
+            prompt=[p or "" for p in prompts],
+            num_images_per_prompt=num_images_per_prompt,
+        )
+        if any(zero_out):
+            # encode_prompt lays out num_images_per_prompt consecutive rows per prompt.
+            rows = torch.tensor(zero_out, device=negative_prompt_embeds.device).repeat_interleave(num_images_per_prompt)
+            negative_prompt_embeds[rows] = 0
+            negative_pooled_prompt_embeds[rows] = 0
+        return negative_prompt_embeds, negative_pooled_prompt_embeds
 
     def _get_add_time_ids(
         self,
@@ -313,9 +350,10 @@ class StableDiffusionXLPipeline(
         latents: torch.Tensor | None = None,
     ) -> list[DiffusionOutput]:
         prompt = [p if isinstance(p, str) else (p.get("prompt") or "") for p in req.prompts] or prompt
-        negative_prompt = [
-            "" if isinstance(p, str) else (p.get("negative_prompt") or "") for p in req.prompts
-        ] or negative_prompt
+        # None means "no negative prompt given"; it is kept apart from an explicit "".
+        negative_prompt = [None if isinstance(p, str) else p.get("negative_prompt") for p in req.prompts] or (
+            negative_prompt
+        )
 
         # Request-batch-wide fields are guaranteed identical across the batch by
         # RequestBatchSamplingParamsKey, so the first request carries them.
@@ -360,9 +398,11 @@ class StableDiffusionXLPipeline(
         negative_prompt_embeds = None
         negative_pooled_prompt_embeds = None
         if do_cfg:
-            negative_prompt_embeds, negative_pooled_prompt_embeds = self.encode_prompt(
-                prompt=negative_prompt,
-                num_images_per_prompt=num_images_per_prompt,
+            negative_prompt_embeds, negative_pooled_prompt_embeds = self._encode_negative_prompt(
+                negative_prompt,
+                prompt_embeds,
+                pooled_prompt_embeds,
+                num_images_per_prompt,
             )
 
         # Prepare added conditioning
