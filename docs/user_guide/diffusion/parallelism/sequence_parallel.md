@@ -330,3 +330,22 @@ parallel_config=DiffusionParallelConfig(ulysses_degree=4)  # From 2
 1. ✅ **Enable Sequence Parallelism** - Set `ulysses_degree` or `ring_degree` for long sequence generation
 2. ✅ **UAA mode** - Use `ulysses_mode="advanced_uaa"` when head count is not divisible by `ulysses_degree`
 3. ✅ **Troubleshooting** - Check GPU topology with `nvidia-smi topo -m`, reduce degree if performance doesn't scale
+
+### Experimental ROCm H3 staging
+
+For four ROCm GPUs with strict Ulysses, Ring1 and AllGather1, set both
+`VLLM_OMNI_PACKED_QKV=1` and `VLLM_OMNI_ROCM_H3_PACKED_QKV=1` consistently
+before worker startup. A native HIP kernel packs BF16 `[1, S, 56, 128]` Q/K/V
+for one ordinary RCCL exchange. Compatible H3 attention can read receive views;
+other consumers get contiguous Q/K/V. Unsupported layouts retain the existing
+portable exchange. CUDA/NPU transport selection keeps its existing behavior.
+
+The opt-in requires the ROCm PyTorch extension compiler and Ninja, and a
+writable extension cache (`TORCH_EXTENSIONS_DIR`). Initialization builds the
+native pack and restore kernels before attention calls. From the repository
+root, the benchmark compares complete forward and reverse transport, excluding
+attention:
+
+```bash
+torchrun --standalone --nproc-per-node=4 benchmarks/diffusion/bench_rocm_ulysses.py
+```
