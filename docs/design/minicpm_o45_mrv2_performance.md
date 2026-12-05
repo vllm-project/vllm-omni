@@ -288,7 +288,8 @@ deployment or the turn engine. Requests marked `native_duplex` decline the
 fused workspace and retain the per-frame fallback for their chunk budgets and
 turn-end drain. HTTP throughput does not establish realtime duplex throughput.
 
-Prefill admission is decided once per scheduler step. The draft guard and
+When optional prefill admission batching is enabled, admission is decided once
+per scheduler step. The draft guard and
 waiting-queue isolation share that decision, including when the maximum wait
 deadline passes during scheduling. Deferring a fresh prefill preserves K-step
 drafts only while the running requests still have uniform decode spans.
@@ -505,11 +506,10 @@ features does not imply warming the CFM setup or achieving lower TTFP.
 
 `token2wav_spk_cpu_reference: true` in connector `extra` selects a CUDA
 TensorRT speaker backend compatible with the CPU ONNX reference graph.
-`minicpmo_4_5.yaml` sets it by default, so a CUDA host with TensorRT installed
-uses this speaker. If `tensorrt` cannot be imported, startup logs a warning and
-keeps the Torch speaker, so CI images without TensorRT still load this profile.
-Set the flag to `false` in an overlay to keep Torch even when TensorRT is
-installed. Other platforms ignore the flag. An
+The CUDA deployment sets this flag to `false` and uses the Torch speaker.
+Set it to `true` in connector `extra` to select the CPU-reference-compatible
+TensorRT speaker. If `tensorrt` cannot be imported, startup logs a warning and
+keeps the Torch speaker. Other platforms ignore the flag. An
 explicit `token2wav_trt: true` or `token2wav_device_spk: false` keeps the full
 DiT TensorRT path or the CPU onnxruntime fallback and drops this flag.
 
@@ -577,10 +577,9 @@ startup separately from steady-state serving. Source model files are not
 modified. Revalidate speaker similarity and generated speech quality when
 changing backend versions; floating-point waveform identity is not promised.
 
-`minicpmo_4_5.yaml` enables both `token2wav_spk_cpu_reference` and
-`platforms.cuda.cuda_mps`. Profiles that inherit it, including
-`minicpmo_4_5_turn.yaml`, inherit both. Set either key to `false` in an
-overlay to disable that part.
+Profiles that inherit `minicpmo_4_5.yaml`, including
+`minicpmo_4_5_turn.yaml`, inherit its CUDA Torch speaker selection and MPS
+setting. These remain independently configurable.
 
 ## MRv2 Talker seeded sampling
 
@@ -670,11 +669,14 @@ Speaker replay also checks the selected backend, so CPU ONNX Runtime and
 TensorRT overrides remain usable. The development runs used private CUDA MPS
 on one L20X; the CUDA tuning is not qualified for other platforms.
 
-CUDA stages admit up to 64 sequences each. Talker coalesces refills and admits
-fresh prefills in groups of four, waiting at most 100 ms while another request
-is running. Code2Wav waits up to 25 ms for four ready requests and limits a
-regular batch to 16. Each replica retains up to 16 idle reference features;
-CPU background reference extraction remains off. These settings are shared by
+CUDA stages admit up to 64 sequences each. Refill coalescing, AR prefill admission
+batching, Code2Wav batch waiting and the regular-batch cap retain their backend
+defaults: disabled, with no added wait or regular-batch cap. Their existing
+controls remain available for workload-specific tuning. Single-factor screens
+did not establish that activating them was needed for the measured C64 target;
+AR admission waiting also increased low-concurrency first-audio latency.
+Each replica retains up to 16 idle reference features; CPU background reference
+extraction remains off. These settings are shared by
 automatic deployment selection and the turn YAML, without a tuning overlay.
 The realtime session admission limit remains 16, independently of the HTTP
 stage queues. HTTP Seed-TTS RTF and realtime duplex busy RTF measure different
@@ -685,7 +687,7 @@ the default maximum batch of 32. This avoids the unused batch-32 arena when
 only 16 sessions can be admitted. Explicit lists take precedence, including
 larger device-specific buckets.
 
-The final automatic deployment on L20X had a sampled whole-device serving
+An earlier four-replica automatic deployment on L20X had a sampled whole-device serving
 peak of 82,378 MiB (80.447 GiB), covering startup through generation and
 excluding subsequent quality scoring. The streaming-audio graph arena fell
 from 3.59 to 2.06 GiB; this does not establish a matching whole-device peak

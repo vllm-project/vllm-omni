@@ -66,14 +66,16 @@ vllm serve "$MODEL" --omni --trust-remote-code \
   --deploy-config vllm_omni/deploy/minicpmo_4_5_turn.yaml
 ```
 
-On the measured L20X, the final automatic deployment reached a sampled
+On the measured L20X, an earlier four-replica automatic deployment reached a sampled
 whole-device serving peak of 82,378 MiB (80.447 GiB), from startup through
 generation and excluding later quality scoring. This is not a universal
 minimum-memory requirement; deployment on an 80GB GPU has not been qualified.
 
 Set `MODEL` to the same checkpoint snapshot for the service and benchmark.
 The realtime session limit remains 16; ordinary HTTP requests use the stage
-queues. The HTTP benchmark below measures generated-audio RTF, not realtime
+queues. Streaming-audio graph batch buckets follow that session limit, capped
+at 32 unless `duplex_audio_encoder_cuda_graph_batch_sizes` explicitly sets
+the buckets. The HTTP benchmark below measures generated-audio RTF, not realtime
 `busy_rtf` or `stall_ratio`. The `test_minicpmo_4_5_async_prefix` performance
 case explicitly removes Thinker speculation and enables prefix caching, so
 its server overrides select a different configuration.
@@ -412,27 +414,23 @@ route.
 
 #### Notes
 
-- Memory budget: Thinker, Talker, and Code2Wav reserve 0.55, 0.15, and
-  0.15 of GPU 0. The larger Thinker share protects its multimodal KV cache,
-  while the unreserved memory remains available to runtime kernels; all three
-  model processes still share one CUDA device.
+- The CUDA deployment sets explicit Thinker/Talker KV pools of 8/4 GiB and
+  places four Code2Wav replicas on the same device. Weights, CUDA graphs and
+  runtime workspaces also consume memory; see the measured capacity limits above.
 - `--trust-remote-code` is required — the HF repo ships a custom
   `MiniCPMO` config / model class.
 - Stage 0 Thinker and Stage 1 Talker enable vLLM CUDA Graphs. Stage 2 keeps its
   request orchestration eager while using inner CFM and HiFT CUDA Graphs. On
   Ascend, the exact-shape CFM DiT estimator instead uses inner NPUGraph replay.
-- All default stages use `max_num_seqs: 4` to reduce cross-process GPU
-  contention. Talker AR
-  state and Code2Wav caches are request-owned; Code2Wav batches only
-  exact-shape-compatible chunks and does not fall back to serial decode.
-- `limit_mm_per_prompt.video.num_frames: 32` bounds startup dummy profiling,
-  not runtime media decoding. Use `media_io_kwargs.video.num_frames` when a
-  matching URL/file video sampling limit is required.
+- The CUDA deployment uses `max_num_seqs: 64` per stage. Talker AR state and
+  Code2Wav caches remain request-owned when compatible chunks are batched.
+- Use `media_io_kwargs.video.num_frames` to configure runtime video sampling;
+  multimodal profiling limits do not set the runtime decoding limit.
 - `StageRequestStats.batch_size` is a request-scoped placeholder, not the
   scheduler's execution batch.
 - Single-GPU co-location trades throughput for hardware density: Stage 0/1
-  CUDA Graph replay and Stage 2 vocoder kernels compete across three CUDA
-  contexts. Use the 8x4090 config or a custom multi-GPU mapping for
+  CUDA Graph replay and Stage 2 vocoder kernels compete on the same GPU.
+  Use the 8x4090 config or a custom multi-GPU mapping for
   throughput-sensitive serving.
 
 ### 8 x RTX 4090 24GB (consumer-GPU layout)

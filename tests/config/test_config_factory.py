@@ -1704,16 +1704,8 @@ class TestDeployConfigLoading:
         assert stages[2].yaml_runtime["devices"] == "0,0,0,0"
         assert stages[0].yaml_engine_args["enable_prefix_caching"] is False
         assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 7
-        assert stages[1].yaml_engine_args["additional_config"] == {
-            "minicpmo_talker_refill_coalesce": True,
-            "ar_prefill_admission_min_batch": 4,
-            "ar_prefill_admission_max_wait_ms": 100,
-        }
-        assert stages[2].yaml_engine_args["additional_config"] == {
-            "generation_min_batch_size": 4,
-            "generation_max_wait_ms": 25,
-            "generation_max_regular_batch": 16,
-        }
+        assert not stages[1].yaml_engine_args.get("additional_config")
+        assert not stages[2].yaml_engine_args.get("additional_config")
 
     @pytest.mark.parametrize(
         ("filename", "stage0_devices", "stage1_devices", "stage2_devices", "stage1_replicas"),
