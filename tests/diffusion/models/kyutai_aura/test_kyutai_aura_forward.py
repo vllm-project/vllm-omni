@@ -122,4 +122,4 @@ def test_generate_chunks_plans_for_the_first_chunks_shortfall(monkeypatch):
 def test_streaming_covers_short_speech(monkeypatch, speech_samples):
     _, emitted, _ = _run(monkeypatch, None, speech_samples, streaming=True)
     speech_frames = video_frames_for(speech_samples, SAMPLE_RATE, KYUTAI_AURA_1_3B.fps)
-    assert sum(out.output.shape[2] for out in emitted) == speech_frames
+    assert sum(out.output[0].shape[2] for out in emitted) == speech_frames
