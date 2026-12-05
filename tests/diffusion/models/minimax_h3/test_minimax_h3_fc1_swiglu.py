@@ -13,10 +13,10 @@ from vllm_omni.diffusion.models.minimax_h3.ops.fc1_swiglu import fc1_swiglu, fc1
 pytestmark = [
     pytest.mark.core_model,
     pytest.mark.diffusion,
-    *hardware_marks(res={"cuda": "B200"}, num_cards=1),
+    *hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=1),
     pytest.mark.skipif(
-        not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-        reason="fused fc1 SwiGLU is enabled on SM100-family GPUs only",
+        not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (9, 10),
+        reason="the fused fc1 SwiGLU kernel is enabled on SM90 (Hopper) and SM100-family GPUs",
     ),
 ]
 
@@ -74,7 +74,7 @@ def test_compiled_mlp_reaches_the_fused_op(shape: tuple[int, ...]) -> None:
     mlp.fc2 = _PassThrough()
     x = torch.randn(*shape, device="cuda", dtype=torch.bfloat16)
 
-    targets = []
+    targets: list[str] = []
 
     def recording_backend(gm: torch.fx.GraphModule, example_inputs):
         targets.extend(str(node.target) for node in gm.graph.nodes if node.op == "call_function")
