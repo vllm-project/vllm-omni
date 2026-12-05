@@ -1625,7 +1625,7 @@ def test_distributed_ready_jobs_mirror_cuda_scopes(label: str, pool: str, expect
 
 
 @pytest.mark.parametrize(
-    ("label", "pool", "expected", "config", "cards", "pipeline", "level"),
+    ("label", "pool", "expected", "config", "cards"),
     [
         (
             "Diffusion X2I · Perf · Qwen-Image-2.1 · 1-GPU",
@@ -1633,8 +1633,6 @@ def test_distributed_ready_jobs_mirror_cuda_scopes(label: str, pool: str, expect
             "1 5 165m rocm-perf-qwen-image-21-1gpu",
             "test_qwen_image_21_vllm_omni",
             1,
-            AMD_WEEKLY_PIPELINE,
-            "slow",
         ),
         (
             "Diffusion X2V · Perf · Wan2.2 I2V · 1-GPU",
@@ -1642,8 +1640,6 @@ def test_distributed_ready_jobs_mirror_cuda_scopes(label: str, pool: str, expect
             "1 1 165m rocm-perf-wan22-i2v-1gpu",
             "test_wan22_i2v_vllm_omni",
             1,
-            AMD_WEEKLY_PIPELINE,
-            "slow",
         ),
         (
             "Diffusion X2V · Perf · Wan2.2 I2V · 2-GPU",
@@ -1651,24 +1647,20 @@ def test_distributed_ready_jobs_mirror_cuda_scopes(label: str, pool: str, expect
             "2 2 165m rocm-perf-wan22-i2v-2gpu",
             "test_wan22_i2v_vllm_omni",
             2,
-            AMD_WEEKLY_PIPELINE,
-            "slow",
         ),
         (
             "Diffusion X2V · Perf · MiniMax-H3 · 4-GPU",
             "mi300_4",
-            "4 2 165m rocm-perf-minimax-h3-4gpu",
+            "4 4 165m rocm-perf-minimax-h3-4gpu",
             "test_minimax_h3_vllm_omni",
             4,
-            AMD_NIGHTLY_PIPELINE,
-            "full_model",
         ),
     ],
 )
 def test_diffusion_perf_nightly_jobs_mirror_cuda_perf(
-    label: str, pool: str, expected: str, config: str, cards: int, pipeline: Path, level: str
+    label: str, pool: str, expected: str, config: str, cards: int
 ) -> None:
-    step = _find_step(label, pipeline)
+    step = _find_step(label, AMD_NIGHTLY_PIPELINE)
     command = " ".join("\n".join(step["commands"]).split())
     artifact = expected.split()[-1]
 
@@ -1684,45 +1676,33 @@ def test_diffusion_perf_nightly_jobs_mirror_cuda_perf(
     assert (
         f"run-rocm-diffusion-nightly.sh {expected} tests/dfx/perf/scripts/run_benchmark.py "
         f"--test-config-file tests/dfx/perf/tests/{config}.json --assert-baseline "
-        f"-m '{level} and diffusion and rocm and MI325 and cards_{cards}'"
+        f"-m 'full_model and diffusion and rocm and MI325 and cards_{cards}'"
     ) in command
 
 
-@pytest.mark.parametrize("missing", [None, "mean_e2el_ms", "mean_peak_memory_mb", "request_throughput"])
-def test_lingbot_perf_qualification_requires_complete_mi300_measurements(tmp_path, monkeypatch, missing):
-    step = _find_step("Diffusion X2V · Perf · LingBot-Video Dense · 1-GPU", AMD_WEEKLY_PIPELINE)
-    command = " ".join(step["commands"])
-    assert step["agent_pool"] == "mi300_1" and step["grade"] == "NonBlocking"
-    assert "1 1 75m rocm-perf-lingbot-dense" in command and "--assert-baseline" in command
-    config = json.loads(Path("tests/dfx/perf/tests/test_lingbot_video_vllm_omni.json").read_text())
-    assert config[0]["mark"][0]["hardware_marks"]["res"]["rocm"] == "MI325"
-    metrics = dict.fromkeys(config[0]["benchmark_params"][0]["baseline"]["H100"], 1)
-    if missing:
-        metrics.pop(missing)
-    result = {"Hardware": "MI300", "completed": 3, "baseline": {}, **metrics}
-    (tmp_path / "result_test_lingbot_video_single_device_sample.json").write_text(json.dumps(result))
-    monkeypatch.setenv("BENCHMARK_DIR", str(tmp_path))
-    guard = step["commands"][-1].split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-    checked = subprocess.run([sys.executable, "-c", guard], capture_output=True, text=True)
-    assert (checked.returncode == 0) == (missing is None), checked.stderr
+def test_lingbot_video_perf_job_is_removed() -> None:
+    label = "Diffusion X2V · Perf · LingBot-Video Dense · 1-GPU"
+    for pipeline_path in (AMD_NIGHTLY_PIPELINE, AMD_WEEKLY_PIPELINE, AMD_READY_PIPELINE, AMD_MERGE_PIPELINE):
+        assert label not in pipeline_path.read_text(encoding="utf-8")
+    assert not Path("tests/dfx/perf/tests/test_lingbot_video_vllm_omni.json").exists()
 
 
-def test_chatterbox_perf_nightly_job_collects_until_mi300_baselines() -> None:
-    step = _find_step("Chatterbox TTS Perf", AMD_WEEKLY_PIPELINE)
-    command = " ".join("\n".join(step["commands"]).split())
-
-    assert step["agent_pool"] == "mi300_1"
-    assert step["grade"] == "NonBlocking"
-    assert "--baseline collect" in command
-    # One result per concurrency point: 1 + 3 + 1 (stress) + 1 + 3 for the graph variants.
-    for model, count in (
-        ("test_chatterbox_turbo_graph", 9),
-        ("test_chatterbox_turbo_eager", 1),
-        ("test_chatterbox_original_graph", 9),
-        ("test_chatterbox_original_eager", 1),
-    ):
-        assert f"--expect-results {model} {count}" in command
-    assert command.count("test_chatterbox_") - command.count("--expect-results test_chatterbox_") == 12
+def test_voxtral_and_chatterbox_perf_jobs_are_removed() -> None:
+    removed_labels = ("Voxtral TTS C1 Latency", "Voxtral TTS Perf", "Chatterbox TTS Perf")
+    removed_cases = (
+        "test_voxtral_tts",
+        "test_chatterbox_turbo_graph",
+        "test_chatterbox_turbo_eager",
+        "test_chatterbox_original_graph",
+        "test_chatterbox_original_eager",
+    )
+    for pipeline_path in (AMD_NIGHTLY_PIPELINE, AMD_WEEKLY_PIPELINE, AMD_READY_PIPELINE, AMD_MERGE_PIPELINE):
+        text = pipeline_path.read_text(encoding="utf-8")
+        for label in removed_labels:
+            assert label not in text
+    cases = {case["test_name"] for case in json.loads(Path("tests/dfx/perf/tests/test_tts.json").read_text())}
+    assert cases.isdisjoint(removed_cases)
+    assert {"test_qwen3_tts_base", "test_qwen3_tts_customvoice", "test_qwen3_tts_voicedesign"} <= cases
 
 
 def test_wan22_autoround_nightly_job_mirrors_cuda_function_test() -> None:
@@ -4630,102 +4610,10 @@ def test_minimax_h3_accuracy_jobs_are_blocking() -> None:
 
 
 def test_voxtral_tts_nightly_splits_c1_latency_from_throughput_and_stress() -> None:
-    latency = _find_step("Voxtral TTS C1 Latency", AMD_WEEKLY_PIPELINE)
-    remaining = _find_step("Voxtral TTS Perf", AMD_WEEKLY_PIPELINE)
-    assert latency["grade"] == "Blocking"
-    assert remaining["grade"] == "NonBlocking"
-    expected_nodes = (
-        ("test_voxtral_tts-default_voice_latency_seed-tts-text",),
-        (
-            "test_voxtral_tts-default_voice_throughput_seed-tts-text",
-            "test_voxtral_tts-default_voice_stress_seed-tts-text",
-        ),
-    )
-    expected_results = (
-        {
-            "test_voxtral_tts": "1",
-        },
-        {
-            "test_voxtral_tts": "2",
-        },
-    )
-    expected_env = (
-        {"VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1"},
-        {"MIOPEN_FIND_MODE": "FAST", "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1"},
-    )
-    for step, cases, results, env, kind in zip(
-        (latency, remaining), expected_nodes, expected_results, expected_env, ("latency", "perf"), strict=True
-    ):
-        artifact = f"rocm-voxtral-tts-{kind}"
-        assert step["agent_pool"] == "mi300_1"
-        assert step["depends_on"] == "amd-build"
-        assert step["mirror_hardwares"] == ["amdproduction"]
-        assert step["timeout_in_minutes"] == 180
-        assert step["source_file_dependencies"] == ["tts_voxtral_tts_perf", "rocm_tts_perf_runner"]
-        assert step["env"] == env
-        assert step["artifact_paths"] == [f"artifacts/{artifact}/**/*"]
-        (command,) = step["commands"]
-        args = split(command)
-        assert args[:6] == [
-            "python3",
-            ".buildkite/amd/scripts/run_rocm_tts_perf.py",
-            "--gpus",
-            "1",
-            "--artifact-name",
-            artifact,
-        ]
-        index = args.index("--cases")
-        assert args[6:8] == ["--marker", "slow"]
-        assert args[8:index] == [
-            token for model, count in results.items() for token in ("--expect-results", model, count)
-        ]
-        assert tuple(args[index + 1 :]) == cases
-    config = json.loads(Path("tests/dfx/perf/tests/test_tts.json").read_text(encoding="utf-8"))
-    voxtral = next(case for case in config if case["test_name"] == "test_voxtral_tts")
-    res = voxtral["mark"][0]["hardware_marks"]["res"]
-    assert res["rocm"] == "MI325"
-    assert res["cuda"] == ["H100", "B200"]
-    assert voxtral["mark"][0]["hardware_marks"]["num_cards"] == 1
-    phases = {phase["eval_phase"]: phase for phase in voxtral["benchmark_params"]}
-    assert set(phases) == {"latency", "throughput", "stress"}
-    assert "ready_check_timeout_sec" not in phases["latency"]
-    assert phases["throughput"]["ready_check_timeout_sec"] == 600
-    assert phases["stress"]["ready_check_timeout_sec"] == 600
-    for case in config:
-        for phase in case["benchmark_params"]:
-            baseline = phase.get("baseline")
-            if isinstance(baseline, dict):
-                assert "MI325" not in baseline
-    dependencies = yaml.safe_load(
-        Path(".buildkite/common/ci_source_file_dependencies.yml").read_text(encoding="utf-8")
-    )["source_file_dependencies"]["tts_voxtral_tts_perf"]
-    assert "tests/dfx/perf/scripts/run_benchmark.py" in dependencies
-    assert "tests/dfx/perf/tests/test_tts.json" in dependencies
-    assert "vllm_omni/deploy/voxtral_tts.yaml" in dependencies
-    assert "vllm_omni/entrypoints/openai/serving_speech.py" in dependencies
-    assert "vllm_omni/entrypoints/openai/tts_adapters/" in dependencies
-    assert "vllm_omni/model_executor/models/voxtral_tts/" in dependencies
-    assert "vllm_omni/model_executor/stage_input_processors/voxtral_tts.py" in dependencies
-    assert "vllm_omni/transformers_utils/configs/voxtral_tts.py" in dependencies
-    assert "vllm_omni/transformers_utils/parsers/voxtral_tts.py" in dependencies
-    assert "vllm_omni/engine/stage_runtime.py" in dependencies
-    assert "vllm_omni/distributed/omni_connectors/" in dependencies
-    latency_models = {case.split("-", 1)[0] for case in expected_nodes[0]}
-    latencies = [
-        phase
-        for case in config
-        if case["test_name"] in latency_models
-        for phase in case["benchmark_params"]
-        if phase["eval_phase"] == "latency"
-    ]
-    assert len(latencies) == len(expected_nodes[0])
-    for phase in latencies:
-        assert phase["max_concurrency"] == [1]
-        assert phase["baseline"]["MI300"]
-    for pipeline_path in (AMD_READY_PIPELINE, AMD_MERGE_PIPELINE):
-        text = pipeline_path.read_text(encoding="utf-8")
-        assert "Voxtral TTS Perf" not in text
-        assert "Voxtral TTS C1 Latency" not in text
+    # Voxtral perf cases were removed from test_tts.json, so the nightly split is gone.
+    text = AMD_NIGHTLY_PIPELINE.read_text(encoding="utf-8")
+    assert "Voxtral TTS C1 Latency" not in text
+    assert "Voxtral TTS Perf" not in text
 
 
 def test_qwen3_tts_nightly_splits_c1_latency_from_throughput_and_stress() -> None:
@@ -4734,12 +4622,30 @@ def test_qwen3_tts_nightly_splits_c1_latency_from_throughput_and_stress() -> Non
     assert latency["grade"] == "NonBlocking"
     assert remaining["grade"] == "NonBlocking"
     expected_nodes = (
-        ("test_qwen3_tts_base-voice_clone_latency_seed-tts",),
-        ("test_qwen3_tts_base-voice_clone_throughput_seed-tts",),
+        (
+            "test_qwen3_tts_base-voice_clone_latency_seed-tts",
+            "test_qwen3_tts_customvoice-default_voice_latency_seed-tts-text",
+            "test_qwen3_tts_voicedesign-voice_design_latency_seed-tts-design",
+        ),
+        (
+            "test_qwen3_tts_base-voice_clone_throughput_seed-tts",
+            "test_qwen3_tts_customvoice-default_voice_throughput_seed-tts-text",
+            "test_qwen3_tts_customvoice-default_voice_stress_seed-tts-text",
+            "test_qwen3_tts_voicedesign-voice_design_throughput_seed-tts-design",
+            "test_qwen3_tts_voicedesign-voice_design_stress_seed-tts-design",
+        ),
     )
     expected_results = (
-        {"test_qwen3_tts_base": "1"},
-        {"test_qwen3_tts_base": "3"},
+        {
+            "test_qwen3_tts_base": "1",
+            "test_qwen3_tts_customvoice": "1",
+            "test_qwen3_tts_voicedesign": "1",
+        },
+        {
+            "test_qwen3_tts_base": "3",
+            "test_qwen3_tts_customvoice": "4",
+            "test_qwen3_tts_voicedesign": "4",
+        },
     )
     for step, cases, results, kind in zip(
         (latency, remaining), expected_nodes, expected_results, ("latency", "perf"), strict=True
@@ -5274,20 +5180,32 @@ def _assert_nightly_junit_guard(
 
 
 @pytest.mark.parametrize(
-    ("pytest_status", "base_files", "expected_status"),
-    [(0, 1, 0), (0, 2, 5), (0, 0, 5), (124, 0, 124)],
+    (
+        "pytest_status",
+        "base_files",
+        "customvoice_files",
+        "voicedesign_files",
+        "expected_status",
+    ),
+    [(0, 1, 1, 1, 0), (0, 1, 2, 0, 5), (0, 0, 1, 1, 5), (124, 0, 0, 0, 124)],
 )
 def test_qwen3_tts_perf_executes_evidence_guards_before_exit(
     tmp_path: Path,
     pytest_status: int,
     base_files: int,
+    customvoice_files: int,
+    voicedesign_files: int,
     expected_status: int,
 ) -> None:
     # Run the configured C1 command with benchmark result files supplied by a
     # stand-in for the GPU runner. The real runner's JUnit checks have their own suite.
     benchmark_dir = tmp_path / "benchmark-results"
     benchmark_dir.mkdir()
-    counts = {"test_qwen3_tts_base": base_files}
+    counts = {
+        "test_qwen3_tts_base": base_files,
+        "test_qwen3_tts_customvoice": customvoice_files,
+        "test_qwen3_tts_voicedesign": voicedesign_files,
+    }
     for test_name, count in counts.items():
         for index in range(count):
             result_path = benchmark_dir / f"result_{test_name}_{index}.json"
