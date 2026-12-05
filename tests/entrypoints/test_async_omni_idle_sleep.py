@@ -68,9 +68,8 @@ async def test_default_disabled_preserves_manual_admission():
     await asyncio.sleep(0)
     assert not waiter.done()
     await omni.wake_up()
-    assert not waiter.done()
-    await omni.resume_generation()
     await waiter
+    assert not omni._paused
     assert omni._idle_timer is None
     assert not omni._sleeping_tags
 
@@ -88,7 +87,9 @@ async def test_sleep_wake_resume_routes_and_rearms(stage_types):
         assert not omni._sleeping_tags
         assert omni._idle_timer is None
     methods = [call.kwargs["method"] for call in omni.collective_rpc.await_args_list]
-    assert ("resume_scheduler" in methods) == ("llm" in stage_types)
+    assert ("wake_up" in methods) == ("llm" in stage_types)
+    assert ("handle_wake_task" in methods) == ("diffusion" in stage_types)
+    assert "resume_scheduler" not in methods
     assert omni._idle_timer is not None
     omni.shutdown()
 
@@ -233,7 +234,7 @@ async def test_cancelled_request_during_sleep_does_not_wake(monkeypatch):
     omni.shutdown()
 
 
-@pytest.mark.parametrize("operation", ["sleep", "wake_up", "resume_generation"])
+@pytest.mark.parametrize("operation", ["sleep", "wake_up"])
 @pytest.mark.parametrize("timeout", [False, True])
 async def test_transition_failure_rejects_health_and_future_work(operation, timeout, monkeypatch):
     omni = make_omni()
@@ -271,18 +272,19 @@ async def test_shutdown_blocks_late_resume_and_is_idempotent(off_loop, monkeypat
     omni._arm_idle_sleep()
     await expire(omni)
     started, finish = asyncio.Event(), asyncio.Event()
-    original = omni.wake_up
+    original_rpc = omni._engine_core_rpc
 
-    async def wake():
-        await original()
-        started.set()
-        try:
-            await finish.wait()
-        except asyncio.CancelledError:
-            # An executor may complete even after local cancellation.
-            await finish.wait()
+    async def wake_rpc(method, *args, **kwargs):
+        if method == "wake_up":
+            started.set()
+            try:
+                await finish.wait()
+            except asyncio.CancelledError:
+                # An executor may complete even after local cancellation.
+                await finish.wait()
+        return await original_rpc(method, *args, **kwargs)
 
-    monkeypatch.setattr(omni, "wake_up", wake)
+    monkeypatch.setattr(omni, "_engine_core_rpc", wake_rpc)
     waiter = asyncio.create_task(omni._wait_for_admission())
     await started.wait()
     transition = omni._idle_transition
