@@ -60,7 +60,7 @@ _TOKEN_QK_MAX_GROUPS = 8
 # The combined interleaved kernel: one warp per program, eight heads per
 # program (bitwise-identical to four; faster in 51 of 52 measured H200 cases
 # across 320 to 16K tokens and 8 to 64 heads, slower only at 20 heads, by 2.6%).
-_INTERLEAVED_HEADS_PER_PROGRAM = 8
+_INTERLEAVED_HEADS_PER_PROGRAM = 4 if current_platform.is_rocm() else 8
 
 
 def _apply_rope_table(
@@ -766,8 +766,8 @@ def fused_qk_norm_rope_available(
 ) -> bool:
     """Whether the fused CUDA kernels would run for activations of this
     device/dtype/geometry. Consumers gate their per-forward rope-table packing
-    on it so CPU, NPU, ROCm and non-bf16 paths pay no allocation or copy."""
-    if not (HAS_TRITON and current_platform.is_cuda() and device.type == "cuda" and dtype == torch.bfloat16):
+    on it so CPU, NPU and non-bf16 paths pay no allocation or copy."""
+    if not (HAS_TRITON and current_platform.is_cuda_alike() and device.type == "cuda" and dtype == torch.bfloat16):
         return False
     if interleaved:
         return rotary_dim % 2 == 0 and 2 <= rotary_dim <= head_dim <= _FUSED_MAX_HEAD_DIM
@@ -785,7 +785,7 @@ def _fused_cuda_supported(
         return False
     if interleaved:
         return fused_qk_norm_rope_available(q.device, q.dtype, head_dim, rotary_dim, interleaved=True)
-    if not (HAS_TRITON and current_platform.is_cuda() and q.dtype == torch.bfloat16):
+    if not (HAS_TRITON and current_platform.is_cuda_alike() and q.dtype == torch.bfloat16):
         return False
     # Half-split traffic keeps the pre-existing per-tensor kernel and its
     # exact MiniMax-H3 geometry contract (that kernel is untouched by the
