@@ -75,7 +75,7 @@ steps:
 
       - label: ":full_moon: Omni · MiniCPM-o 4.5 · Async N-gram Seed-TTS Accuracy and Perf Test"
         source_file_dependencies: omni_minicpmo_4_5_perf
-        key: nightly-omni-minicpmo-4-5-async-ngram-seed-tts
+        key: nightly-omni-minicpmo-4-5-async-seed-tts
         timeout_in_minutes: 480
         artifact_paths:
           - tests/dfx/perf/results/*.json
