@@ -66,6 +66,19 @@ class _CausalConv3d(nn.Conv3d):
         if sum(self.padding) == 0:
             return super().forward(x)
         x = F.pad(x, (self.padding[2], self.padding[2], self.padding[1], self.padding[1], 0, 0), mode="reflect")
+        if (
+            x.device.type == "npu"
+            and torch.npu.get_device_name(x.device.index) == "Ascend910B1"
+            and not self.training
+            and not torch.is_grad_enabled()
+            and not torch.is_autocast_enabled("npu")
+            and x.dtype == self.weight.dtype == torch.float32
+            and x.shape[2] == 1
+            and self.dilation[0] == 1
+        ):
+            # A single image has only one temporal plane. Preserve the native
+            # FP32 Conv3d over that plane and the original spatial strides.
+            return F.conv3d(x, self.weight[:, :, -1:], self.bias, stride=self.stride, dilation=self.dilation)
         if x.shape[2] > 1:
             x = F.pad(x, (0, 0, 0, 0, self.padding[0] * 2, 0), mode="constant")
         else:
