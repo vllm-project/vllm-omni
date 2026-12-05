@@ -34,6 +34,29 @@ To keep AdaLN weights resident, pass
 does not disable the projection cache. Explicitly enabling it with quantization,
 DiT offload or HSDP remains an error.
 
+## Opt-in four-device optimizations
+
+Set `npu_image_optimizations=true` for the resident, unquantized
+Ulysses4/TP1/DP1 configuration. It keeps eligible text states on the device,
+reuses refined text within a denoise invocation with fixed attention, and
+uses Ascend kernels for the selected DiT projections, tile assembly, and
+image resizing. Text-encoder TP covering the DiT group avoids a separate
+broadcast of the replicated encoder result.
+
+To use the existing symmetric-memory transport with VAE graph replay:
+
+```bash
+HCCL_DETERMINISTIC=true TASK_QUEUE_ENABLE=1 vllm serve "${MODEL_PATH:?Set the model directory}" \
+  --omni --served-model-name MiniMaxAI/MiniMax-H3-Image \
+  --num-gpus 4 --tensor-parallel-size 1 --usp 4 --text-encoder-tp-size 4 \
+  --ulysses-a2a-backend copy_engine \
+  --additional-config '{"npu_image_optimizations":true,"npu_vae_tile_streams":8}'
+```
+
+The [symmetric-memory transport](../../design/feature/sequence_parallel.md#npu-symmetric-memory-ulysses)
+requires the native SHMEM runtime and four peers in one HCCS domain.
+Size its heap and the VAE stream count for the deployment workload.
+
 ## VAE options
 
 Pass these options through `--additional-config`:

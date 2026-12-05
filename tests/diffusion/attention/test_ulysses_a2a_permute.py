@@ -266,7 +266,8 @@ def test_direct_npu_strategy_validates_initialized_groups(
         ulysses.UlyssesParallelAttention(group, scatter_idx, gather_idx, False, ulysses_a2a_permute=True)
 
 
-def test_npu_strategy_checks_each_forward_context_mode(monkeypatch):
+@pytest.mark.parametrize("model_class_name,enforce_eager", [(None, True), ("MiniMaxH3ImagePipeline", False)])
+def test_npu_strategy_checks_each_forward_context_mode(monkeypatch, model_class_name, enforce_eager):
     monkeypatch.setattr(a2a_permute, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
     monkeypatch.setattr(ulysses_transport, "_is_nvidia_cuda", lambda: False)
     monkeypatch.setattr(a2a_permute, "ensure_a2a_permute_available", lambda: None)
@@ -274,7 +275,8 @@ def test_npu_strategy_checks_each_forward_context_mode(monkeypatch):
     monkeypatch.setattr(factory, "get_sp_group", lambda: group)
     monkeypatch.setattr(factory, "get_sequence_parallel_world_size", lambda: 2)
     config = SimpleNamespace(
-        enforce_eager=True,
+        enforce_eager=enforce_eager,
+        model_class_name=model_class_name,
         parallel_config=SimpleNamespace(ulysses_a2a_backend="copy_engine", ulysses_degree=2, ulysses_mode="strict"),
     )
     with set_forward_context(omni_diffusion_config=config):
