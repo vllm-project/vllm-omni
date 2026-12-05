@@ -222,6 +222,7 @@ def test_mirror_hardwares_l4_1_expands_to_agents_and_plugins(monkeypatch: pytest
     assert "HF_TOKEN" not in env_names
     assert step["commands"] == [
         CUDA_HF_TOKEN_EXPORT,
+        ". .buildkite/cuda/scripts/setup_cuda_compat.sh",
         "python3 .buildkite/cuda/scripts/check_vllm_runtime.py",
         "pytest -sv tests/example",
     ]
@@ -322,6 +323,7 @@ def test_cuda_mirror_hardwares_scope_hf_tokens() -> None:
         assert "HF_TOKEN" not in env_names
         assert step["commands"][0] == CUDA_HF_TOKEN_EXPORT
         assert step["commands"][1:] == [
+            ". .buildkite/cuda/scripts/setup_cuda_compat.sh",
             "python3 .buildkite/cuda/scripts/check_vllm_runtime.py",
             "pytest -sv tests/example",
         ]

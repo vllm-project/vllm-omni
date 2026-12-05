@@ -14,6 +14,8 @@ ARG TORCH_BACKEND=cu132
 ARG VLLM_BASE_IMAGE=vllm/vllm-openai
 ARG VLLM_BASE_TAG=v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
 
+FROM nvidia/cuda:13.2.1-base-ubuntu24.04@sha256:7be56e69d8ae7c3648b8fca009fa35980ecd9c6eefaafbff3ee8c224e0043eb5 AS cuda-compat
+
 # We use registry-based layer caching for the dependencies,
 # where the tag is determined based on the hash of the contents
 # of files like pyproject.toml, etc. The deps stage should have
@@ -97,6 +99,11 @@ RUN uv pip install --target /opt/vllm-omni-cudnn --no-deps --only-binary=:all: \
     --require-hashes -r requirements/cudnn-runtime.txt
 ENV LD_PRELOAD="/opt/vllm-omni-cudnn/nvidia/cudnn/lib/libcudnn.so.9 ${LD_PRELOAD:-}"
 ENV LD_LIBRARY_PATH="/opt/vllm-omni-cudnn/nvidia/cudnn/lib:${LD_LIBRARY_PATH:-/usr/local/nvidia/lib:/usr/local/nvidia/lib64}"
+
+# The v0.34 builder image has an older PTX JIT. Keep the 13.2 forward
+# compatibility libraries separate so CUDA jobs can select them by driver.
+COPY --from=cuda-compat /usr/local/cuda-13.2/compat/ /opt/vllm-omni-cuda-compat/
+COPY --from=cuda-compat /usr/share/doc/cuda-compat-13-2/ /usr/share/doc/cuda-compat-13-2/
 
 # PAN 2 guardrails stay on for the image-to-video doc test. This file is not
 # part of the published extras: a git URL in pyproject optional-dependencies
