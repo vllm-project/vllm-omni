@@ -394,11 +394,11 @@ undeclared auxiliary components remain resident.
 
 ## Data-parallel concurrency
 
-With `data_parallel_size > 1` and AllGather enabled, the scheduler can process
-up to `dp_size` requests per denoising step. Concurrent requests must resolve
-to the same denoise schedule, so every request must provide the same explicit
-`num_inference_steps`. Pipeline defaults are rejected because different request
-modes can resolve the same `None` value to different schedules.
+With `data_parallel_size > 1` and AllGather enabled, a wave can serve up to
+`dp_size` requests. Concurrent requests must resolve to the same denoise
+schedule. Use the same explicit `num_inference_steps` value across the wave,
+or omit it for all requests when the pipeline resolves the same default for
+each request.
 
 ## Limitations
 
@@ -410,10 +410,11 @@ modes can resolve the same `None` value to different schedules.
   TP greater than one.
 - HSDP with `allgather` on any selected component is rejected to avoid double
   sharding. HSDP with rank-local transfers has limited end-to-end validation.
-- With data parallelism, `allgather` cannot be combined with TeaCache or
-  Cache-DiT on any selected component. Prompt-embedding cache is also
-  incompatible when the text encoder uses `allgather`. Rank-local cache hits
-  could otherwise make ranks enter different weight collectives.
+- With data parallelism and `allgather`, keep the startup `cache_backend` set
+  to `none`. MiniMax H3 supports request-level `quality=high` when every
+  replica has a single DiT rank and shares conditioning for one request.
+  Prompt-embedding cache is also incompatible when the text encoder uses
+  `allgather` because rank-local hits can skip weight collectives.
 - Per-tensor online FP8, INT8, MXFP8, and vLLM-kernel MXFP4 linears use the
   ordinary loader and can run with either DiT transfer path. With DiT `allgather`, every rank
   temporarily materializes the complete quantized model in host memory before
@@ -426,7 +427,6 @@ modes can resolve the same `None` value to different schedules.
   affected component until their runtime layouts are validated.
 - Resident leading layers require DiT `rank-local` transfer and a model
   `OffloadPlan` that declares eligible `resident_dit_paths`.
-- DP concurrency requires an explicit, identical inference-step count.
 
 Sharing quantized or otherwise unvalidated transformed layouts through a
 normalized HWR producer is a follow-up design in

@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any
 
 import torch
@@ -31,7 +31,11 @@ from vllm_omni.platforms import current_omni_platform
 
 from .latent_mask import MiniMaxH3LatentEdit
 from .packed_sequence import MINIMAX_H3_SEQ_ALIGN
-from .reference_isolation import MiniMaxH3ReferenceIsolation, reference_isolation_enabled
+from .reference_isolation import (
+    MiniMaxH3ReferenceIsolation,
+    reference_isolation_enabled,
+    validate_reference_isolation_inputs,
+)
 from .sampling import MiniMaxH3Model, MiniMaxH3ModelBatch
 
 MINIMAX_H3_IMGVID_COND_TIMESTEP = 0.999
@@ -487,6 +491,8 @@ def minimax_h3_denoise_loop(
     base: MiniMaxH3DenoiseBranch | None = None,
     keep_steps: int | None = None,
     base_cond_rows: torch.Tensor | None = None,
+    preparation: AbstractContextManager[object] | None = None,
+    sampling_stage: Callable[[str], AbstractContextManager[None]] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the full denoise loop; returns final (video_rows, audio_rows).
 
@@ -501,92 +507,117 @@ def minimax_h3_denoise_loop(
     running target rows onto the image-only ``base`` branch and continues with
     the image-only presentation for the remaining steps. ``None`` disables the
     switch and reproduces the historical full-video behaviour.
-    """
-    if len(sigmas_video) != len(sigmas_audio):
-        raise ValueError("video/audio sigma schedules must have equal length")
-    if len(sigmas_video) < 2:
-        raise ValueError("sigma schedules need at least 2 entries")
-    positive.prepare_reference_kv_sp_padding(model)
-    # Keep CUDA/CPU on the reference path: its accuracy CI compares the
-    # generated video against the official artifact. The table reuse is an
-    # Ascend-specific performance optimization and must not alter that path.
-    if current_omni_platform.is_npu():
-        positive.prepare_rope_table(model)
-    video_rows, audio_rows = minimax_h3_prepare_denoise_rows(
-        positive=positive,
-        initial_video_rows=initial_video_rows,
-        initial_audio_rows=initial_audio_rows,
-        keyframe_cond_rows=keyframe_cond_rows,
-        audio_ref_rows=audio_ref_rows,
-        device=device,
-    )
-    update = positive.update_mask_dev
-    audio_update = positive.audio_update_mask_dev
-    if video_edit is not None:
-        video_edit = video_edit.to(device=device, dtype=torch.float32)
-    if audio_edit is not None:
-        audio_edit = audio_edit.to(device=device, dtype=torch.float32)
 
-    # Each call denoises one sequence and publishes its steps from 0 with its
-    # own num_steps. forward() runs one call per output seed and per
-    # continuation window, all with the main num_steps, and with latent_refine
-    # one more call per output seed over the tail of the sigma list, which has
-    # its own num_steps. Step ranges select profiles on each call from step 0.
-    # The pipeline checks them against the main num_steps before the first call
-    # and rejects them together with latent_refine, so a request with step
-    # ranges runs only calls with the main num_steps. Sigma windows select from
-    # the sigma each call publishes, including the refine call.
-    num_steps = len(sigmas_video) - 1
-    if base is not None:
-        if type(keep_steps) is not int or not 1 <= keep_steps < num_steps:
-            raise ValueError(f"keep_steps must be an integer in [1, {num_steps}) when a base branch is supplied")
-        if base_cond_rows is None:
-            raise ValueError("keep_steps requires base_cond_rows (image-only condition anchor rows)")
-        if int(base.update_mask.sum()) != int(update.sum()):
-            raise ValueError("base branch target row count differs from the full branch")
-        if int(base.audio_pos.shape[0]) != int(positive.audio_pos.shape[0]) or int(base.audio_update_mask.sum()) != int(
-            audio_update.sum()
-        ):
-            raise ValueError("keep_steps branches must share the same audio row layout")
-        if current_omni_platform.is_npu():
-            base.prepare_rope_table(model)
+    The optional preparation scope finishes before sampling starts. Local KV
+    resources are released even if that scope reports a peer's failure.
+    """
     reference_isolation = None
-    if reference_isolation_enabled(getattr(model, "od_config", None)):
-        if base is not None:
-            raise ValueError("--kv-isolate does not support keep_steps reference-layout switching")
-        if video_edit is not None or audio_edit is not None:
-            raise ValueError("--kv-isolate does not support latent editing")
-        reference_isolation = MiniMaxH3ReferenceIsolation(
-            positive.img_pos[~positive.update_mask],
-            sequence_rows=positive.seq_len,
-            used_rows=positive.used_len,
-            condition_timestep=float(imgvid_cond_noise_aug_for_inference),
-            device=device,
-        )
     reference_kv_state = None
+    initial_branch = positive
+    forward_checkpoint_failed = False
+
+    def before_forward() -> None:
+        nonlocal forward_checkpoint_failed
+        assert sampling_stage is not None
+        try:
+            with sampling_stage("sampler model forward"):
+                pass
+        except Exception:
+            forward_checkpoint_failed = True
+            raise
+        check_request_cancellation()
+
     try:
-        create_reference_kv_state = getattr(model, "create_reference_kv_state", None)
-        if callable(create_reference_kv_state):
-            reference_kv_state = create_reference_kv_state(
-                global_reference_rows=int((~positive.update_mask).sum()),
+        with preparation if preparation is not None else nullcontext():
+            if len(sigmas_video) != len(sigmas_audio):
+                raise ValueError("video/audio sigma schedules must have equal length")
+            if len(sigmas_video) < 2:
+                raise ValueError("sigma schedules need at least 2 entries")
+            isolate_references = validate_reference_isolation_inputs(
+                getattr(model, "od_config", None),
+                switches_layout=base is not None,
+                edits_latents=video_edit is not None or audio_edit is not None,
+            )
+            positive.prepare_reference_kv_sp_padding(model)
+            # Keep CUDA/CPU on the reference path: its accuracy CI compares the
+            # generated video against the official artifact. The table reuse is an
+            # Ascend-specific performance optimization and must not alter that path.
+            if current_omni_platform.is_npu():
+                positive.prepare_rope_table(model)
+            video_rows, audio_rows = minimax_h3_prepare_denoise_rows(
+                positive=positive,
+                initial_video_rows=initial_video_rows,
+                initial_audio_rows=initial_audio_rows,
+                keyframe_cond_rows=keyframe_cond_rows,
+                audio_ref_rows=audio_ref_rows,
                 device=device,
             )
-        if reference_kv_state is not None:
-            if base is not None:
-                # A layout switch invalidates the branch-specific reference cache.
-                raise ValueError("keep_steps does not support the reference-KV offload state")
-            positive.static_kwargs["reference_kv_state"] = reference_kv_state
-        if reference_isolation is not None:
-            positive.static_kwargs[REFERENCE_ISOLATION_STATE] = reference_isolation
+            update = positive.update_mask_dev
+            audio_update = positive.audio_update_mask_dev
+            if video_edit is not None:
+                video_edit = video_edit.to(device=device, dtype=torch.float32)
+            if audio_edit is not None:
+                audio_edit = audio_edit.to(device=device, dtype=torch.float32)
 
-        adapter = MiniMaxH3Model(
-            model,
-            positive,
-            (video_rows, audio_rows),
-            (video_edit, audio_edit),
-            (imgvid_cond_noise_aug_for_inference, audio_cond_noise_aug_for_inference),
-        )
-        state = SamplingState((video_rows[update], audio_rows[audio_update]), (sigmas_video, sigmas_audio))
+            # Each call denoises one sequence and publishes its steps from 0 with its
+            # own num_steps. forward() runs one call per output seed and per
+            # continuation window, all with the main num_steps, and with latent_refine
+            # one more call per output seed over the tail of the sigma list, which has
+            # its own num_steps. Step ranges select profiles on each call from step 0.
+            # The pipeline checks them against the main num_steps before the first call
+            # and rejects them together with latent_refine, so a request with step
+            # ranges runs only calls with the main num_steps. Sigma windows select from
+            # the sigma each call publishes, including the refine call.
+            num_steps = len(sigmas_video) - 1
+            if base is not None:
+                if type(keep_steps) is not int or not 1 <= keep_steps < num_steps:
+                    raise ValueError(
+                        f"keep_steps must be an integer in [1, {num_steps}) when a base branch is supplied"
+                    )
+                if base_cond_rows is None:
+                    raise ValueError("keep_steps requires base_cond_rows (image-only condition anchor rows)")
+                if int(base.update_mask.sum()) != int(update.sum()):
+                    raise ValueError("base branch target row count differs from the full branch")
+                if int(base.audio_pos.shape[0]) != int(positive.audio_pos.shape[0]) or int(
+                    base.audio_update_mask.sum()
+                ) != int(audio_update.sum()):
+                    raise ValueError("keep_steps branches must share the same audio row layout")
+                if current_omni_platform.is_npu():
+                    base.prepare_rope_table(model)
+            if isolate_references:
+                reference_isolation = MiniMaxH3ReferenceIsolation(
+                    positive.img_pos[~positive.update_mask],
+                    sequence_rows=positive.seq_len,
+                    used_rows=positive.used_len,
+                    condition_timestep=float(imgvid_cond_noise_aug_for_inference),
+                    device=device,
+                )
+            create_reference_kv_state = getattr(model, "create_reference_kv_state", None)
+            if callable(create_reference_kv_state):
+                reference_kv_state = create_reference_kv_state(
+                    global_reference_rows=int((~positive.update_mask).sum()),
+                    device=device,
+                )
+            if reference_kv_state is not None:
+                if base is not None:
+                    # A layout switch invalidates the branch-specific reference cache.
+                    raise ValueError("keep_steps does not support the reference-KV offload state")
+                positive.static_kwargs["reference_kv_state"] = reference_kv_state
+            if reference_isolation is not None:
+                positive.static_kwargs[REFERENCE_ISOLATION_STATE] = reference_isolation
+
+            adapter = MiniMaxH3Model(
+                model,
+                positive,
+                (video_rows, audio_rows),
+                (video_edit, audio_edit),
+                (imgvid_cond_noise_aug_for_inference, audio_cond_noise_aug_for_inference),
+            )
+            state = SamplingState((video_rows[update], audio_rows[audio_update]), (sigmas_video, sigmas_audio))
+            solver = sampler_object(sampler)
+            model_batch = MiniMaxH3ModelBatch(
+                {state: adapter}, before_forward=before_forward if sampling_stage is not None else None
+            )
 
         def write_back_and_update_progress(state):
             nonlocal video_rows, audio_rows, positive
@@ -614,23 +645,39 @@ def minimax_h3_denoise_loop(
                 adapter.model_rows = (switched.clone(), adapter.model_rows[1])
             if update_progress is not None:
                 update_progress(state.step_index - 1, video_rows, audio_rows)
-            check_request_cancellation(synchronize=True)
+            if sampling_stage is None:
+                check_request_cancellation(synchronize=True)
 
+        @contextmanager
         def step_context(states):
+            nonlocal forward_checkpoint_failed
+            forward_checkpoint_failed = False
             check_request_cancellation()
-            return step_profiler(states[0].step_index) if step_profiler is not None else nullcontext()
+            error = None
+            try:
+                with step_profiler(states[0].step_index) if step_profiler is not None else nullcontext():
+                    yield
+            except Exception as exc:
+                if sampling_stage is None or forward_checkpoint_failed:
+                    raise
+                error = exc
+            if sampling_stage is not None:
+                with sampling_stage("sampler step completion"):
+                    if error is not None:
+                        raise error
+                check_request_cancellation(synchronize=True)
 
         with torch.inference_mode():
-            sampler_object(sampler).sample(
-                MiniMaxH3ModelBatch({state: adapter}),
+            solver.sample(
+                model_batch,
                 [state],
                 callback=write_back_and_update_progress,
                 step_context=step_context,
             )
     finally:
         minimax_h3_publish_denoise_progress(None, None, None)
-        positive.static_kwargs.pop("reference_kv_state", None)
-        positive.static_kwargs.pop(REFERENCE_ISOLATION_STATE, None)
+        initial_branch.static_kwargs.pop("reference_kv_state", None)
+        initial_branch.static_kwargs.pop(REFERENCE_ISOLATION_STATE, None)
         try:
             if reference_kv_state is not None:
                 reference_kv_state.close()

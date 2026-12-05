@@ -92,6 +92,10 @@ unmatched candidates are not arbitrarily resolved to stage zero.
 | `_maybe_send_stage_payload(requests, outputs)` | Diffusion adapter | Leader publishes selected complete outputs; all ranks attach the same handle and remove only transferred fields. |
 | `OmniKVTransferManager.close()` | Manager | Drain prefetch, close only the connector already created, and disable later lazy initialization. |
 
+In a [DLO DP wave](../offloader/distributed_layerwise_offload.md#request-and-loading-constraints),
+the owner replica publishes the payload. Replicas repeating that request omit
+the declared stage output fields from their replies.
+
 `get_with_deadline()` is intentionally not a wrapper around an arbitrary
 blocking `get()`. The base implementation raises `NotImplementedError`.
 An unsupported backend must implement this capability before being used for

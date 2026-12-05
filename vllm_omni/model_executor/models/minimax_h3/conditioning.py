@@ -126,6 +126,7 @@ MINIMAX_H3_ENCODER_REQUEST_KEY = "minimax_h3_encoder_request"
 MINIMAX_H3_ENCODER_LAYOUT_KEY = "minimax_h3_encoder_layout"
 STAGE_SCHEMA_VERSION = 2
 _ENCODER_WIRE_SCHEMA_ID = 1
+_ENCODER_LAYOUT_HEADER_SIZE = 15
 
 _TASK_TO_CODE = {"t2va": 1, "fl2va": 2, "ref2va": 3}
 _CODE_TO_TASK = {value: key for key, value in _TASK_TO_CODE.items()}
@@ -248,9 +249,26 @@ def _wire_layout(payload: Mapping[str, Any]) -> torch.Tensor:
     if not isinstance(private_metadata, Mapping):
         raise ValueError("MiniMax H3 wire payload requires private layout metadata")
     layout = private_metadata.get(MINIMAX_H3_ENCODER_LAYOUT_KEY)
-    if isinstance(layout, torch.Tensor):
-        return layout
-    raise ValueError("MiniMax H3 wire payload requires one packed encoder layout tensor")
+    if not isinstance(layout, torch.Tensor):
+        raise ValueError("MiniMax H3 wire payload requires one packed encoder layout tensor")
+    if layout.dtype not in _INTEGER_DTYPES or layout.ndim != 1:
+        raise ValueError("MiniMax H3 encoder layout must be a one-dimensional integer tensor")
+    return layout
+
+
+def _wire_layout_task(values: Sequence[int]) -> str:
+    if len(values) < 2:
+        raise ValueError("MiniMax H3 encoder layout header is truncated")
+    schema_id, version = values[:2]
+    if schema_id != _ENCODER_WIRE_SCHEMA_ID or version != STAGE_SCHEMA_VERSION:
+        raise ValueError(f"unsupported MiniMax H3 encoder wire schema {schema_id}:{version}")
+    if len(values) < _ENCODER_LAYOUT_HEADER_SIZE:
+        raise ValueError("MiniMax H3 encoder layout header is truncated")
+    task_code = values[2]
+    task = _CODE_TO_TASK.get(task_code)
+    if task is None:
+        raise ValueError(f"unsupported MiniMax H3 wire task code {task_code!r}")
+    return task
 
 
 def _validate_condition_tensors(
@@ -827,6 +845,15 @@ class MiniMaxH3EncoderConditioning:
             base_token_tags=base_token_tags,
         )
 
+    @staticmethod
+    def admission_header(payload: Mapping[str, Any]) -> tuple[str, int] | None:
+        """Read the task and encoded frame count without copying conditioning off the device."""
+        layout = _wire_layout(payload)
+        if layout.device.type != "cpu" or layout.layout != torch.strided:
+            return None
+        header = layout[:_ENCODER_LAYOUT_HEADER_SIZE].tolist()
+        return _wire_layout_task(header), header[5]
+
     @classmethod
     def from_omni_payload(cls, payload: Mapping[str, Any]) -> MiniMaxH3EncoderConditioning:
         hidden_payload = payload.get("hidden_states")
@@ -851,20 +878,9 @@ class MiniMaxH3EncoderConditioning:
         if not isinstance(meta_payload, Mapping):
             raise ValueError("MiniMax H3 wire payload requires a meta mapping")
         layout = _wire_layout(payload)
-        if layout.dtype not in _INTEGER_DTYPES or layout.ndim != 1:
-            raise ValueError("MiniMax H3 encoder layout must be a one-dimensional integer tensor")
         values = [int(item) for item in layout.detach().cpu().tolist()]
-        if len(values) < 2:
-            raise ValueError("MiniMax H3 encoder layout header is truncated")
-        schema_id, version = values[:2]
-        if schema_id != _ENCODER_WIRE_SCHEMA_ID or version != STAGE_SCHEMA_VERSION:
-            raise ValueError(f"unsupported MiniMax H3 encoder wire schema {schema_id}:{version}")
-        if len(values) < 15:
-            raise ValueError("MiniMax H3 encoder layout header is truncated")
+        task = _wire_layout_task(values)
         (
-            _schema_id,
-            _version,
-            task_code,
             height,
             width,
             num_frames,
@@ -877,20 +893,17 @@ class MiniMaxH3EncoderConditioning:
             video_edit_rows,
             audio_edit_rows,
             audio_edit_source_t,
-        ) = values[:15]
-        task = _CODE_TO_TASK.get(task_code)
-        if task is None:
-            raise ValueError(f"unsupported MiniMax H3 wire task code {task_code!r}")
+        ) = values[3:_ENCODER_LAYOUT_HEADER_SIZE]
         if min(height, width, num_frames, latent_t, audio_t) <= 0:
             raise ValueError("MiniMax H3 encoder wire dimensions must be positive")
         if min(visual_count, audio_count, ref_count, keyframe_count) < 0:
             raise ValueError("MiniMax H3 encoder layout counts must be non-negative")
         if min(video_edit_rows, audio_edit_rows, audio_edit_source_t) < 0:
             raise ValueError("MiniMax H3 encoder edit layout values must be non-negative")
-        expected_size = 15 + 3 * visual_count + audio_count + 5 * ref_count + keyframe_count
+        expected_size = _ENCODER_LAYOUT_HEADER_SIZE + 3 * visual_count + audio_count + 5 * ref_count + keyframe_count
         if len(values) != expected_size:
             raise ValueError(f"MiniMax H3 encoder layout has {len(values)} integers, expected {expected_size}")
-        cursor = 15
+        cursor = _ENCODER_LAYOUT_HEADER_SIZE
         visual_shapes = tuple(
             tuple(values[cursor + 3 * index : cursor + 3 * (index + 1)]) for index in range(visual_count)
         )

@@ -11,9 +11,10 @@ Everything else in that request -- references, timeline guides, latent edits,
 driving audio, long-video windows -- addresses the returned frames only; the
 encoder maps it past the hidden overlap and the decoder trims the overlap.
 
-Every DiT rank runs the same forward on identical inputs, so each rank stores
-an identical copy and nothing is broadcast. The cache is per worker process:
-it does not survive a restart and is not shared between data-parallel replicas.
+Ranks working on the same request each cache their own copy. DLO waves
+with rank-local request conditioning disable the cache because a later
+request would need the source on every rank. The cache lives in each
+worker process and is cleared on restart.
 """
 
 from __future__ import annotations
