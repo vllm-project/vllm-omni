@@ -9,8 +9,9 @@ argument list from ``h3_recipe.server_args`` plus one extra flag. Sharing the
 argument list means a difference in the result is attributable to that flag,
 not to a re-typed serving configuration.
 
-The case data (prompt, digests, dimensions, thresholds) is imported from the
-baseline module rather than copied, so both cases stay on the same assets.
+The case data (prompt, digests, dimensions, thresholds) is imported from
+``h3_reference_cases`` rather than copied, so both cases stay on the same
+assets.
 """
 
 from __future__ import annotations
@@ -67,7 +68,7 @@ from tests.helpers.runtime import OmniServer
 
 pytestmark = [pytest.mark.benchmark, pytest.mark.diffusion, pytest.mark.full_model]
 
-# Keep 18 of the 50 DiT blocks resident instead of sharding the whole stack.
+# Shard the first 18 of the 50 DiT blocks and keep the remaining 32 resident.
 RECIPE_ARGS = ["--hsdp-shard-layers", "18"]
 
 
