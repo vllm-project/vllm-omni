@@ -149,9 +149,21 @@ def _parse_generated_tokens(
         token_tensor = token_tensor[:-1]
 
     actual_tokens = len(token_tensor)
+    expected_t2i_tokens = small_image_tokens + large_image_tokens
+    # Allow the exact grid plus at most one terminal EOS slot (matching
+    # compute_max_tokens = small + large + 1 when generation stops at the
+    # per-request cap without emitting EOS). Any longer stream is an overrun.
+    max_t2i_raw_tokens = expected_t2i_tokens + 1
 
     if is_i2i:
-        if actual_tokens >= small_image_tokens + large_image_tokens:
+        if len(token_ids) > max_t2i_raw_tokens:
+            raise ValueError(
+                f"i2i token parse failed: actual_tokens={actual_tokens}, "
+                f"expected_tokens={large_image_tokens} "
+                f"(t2i-style {expected_t2i_tokens}) for {height}x{width}; "
+                "refusing to truncate the generated image grid"
+            )
+        if actual_tokens >= expected_t2i_tokens:
             large_start = small_image_tokens
             large_end = large_start + large_image_tokens
             prior_token_ids_d32 = token_tensor[large_start:large_end]
@@ -178,7 +190,13 @@ def _parse_generated_tokens(
             raise ValueError(
                 f"i2i token parse failed: actual_tokens={actual_tokens} < expected_large_tokens={large_image_tokens}"
             )
-    elif actual_tokens >= small_image_tokens + large_image_tokens:
+    elif len(token_ids) > max_t2i_raw_tokens:
+        raise ValueError(
+            f"t2i token parse failed: actual_tokens={actual_tokens}, "
+            f"expected_tokens={expected_t2i_tokens} for {height}x{width}; "
+            "refusing to truncate the generated image grid"
+        )
+    elif actual_tokens >= expected_t2i_tokens:
         # At low resolution the preview can already match the DiT patch grid.
         # Use those spatially distinct IDs instead of repeating the coarser target IDs.
         if (layout.small_token_h, layout.small_token_w) == (2 * token_h, 2 * token_w):
@@ -194,7 +212,7 @@ def _parse_generated_tokens(
             "[_parse_generated_tokens] t2i token parse failed: got only large tokens without small preview "
             "(actual_tokens=%s, expected_small_plus_large=%s)",
             actual_tokens,
-            small_image_tokens + large_image_tokens,
+            expected_t2i_tokens,
         )
         raise ValueError("t2i token parse failed: missing small-preview tokens; refusing low-quality fallback")
     else:
@@ -202,7 +220,7 @@ def _parse_generated_tokens(
             "[_parse_generated_tokens] token parse failed: insufficient tokens "
             "(actual_tokens=%s, expected=%s, mode=%s)",
             actual_tokens,
-            large_image_tokens if is_i2i else (small_image_tokens + large_image_tokens),
+            large_image_tokens if is_i2i else expected_t2i_tokens,
             "i2i" if is_i2i else "t2i",
         )
         raise ValueError(f"token parse failed: actual_tokens={actual_tokens}, mode={'i2i' if is_i2i else 't2i'}")
