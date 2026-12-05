@@ -75,6 +75,7 @@ from vllm_omni.inputs.data import (
     OmniInteractionPrompt,
     OmniTextPrompt,
 )
+from vllm_omni.model_extras import get_fixed_video_fps
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.outputs.output_metadata import DiffusionPayloadValue
 
@@ -84,6 +85,7 @@ _DEFAULT_STALL_TIMEOUT = 60.0
 _DEFAULT_START_TIMEOUT = 10.0
 _CONTROL_POLL_INTERVAL = 1.0
 _MAX_START_MESSAGE_SIZE = 4 * 1024 * 1024
+_MAX_PENDING_AUDIO_PACKETS = 8
 _MAX_CONTROL_MESSAGE_SIZE = 128 * 1024
 _MAX_INTERACTION_QUEUE_SIZE = 64
 _MAX_INTERACTION_HISTORY_SIZE = 4096
@@ -220,7 +222,8 @@ class OmniStreamingVideoOutputHandler:
             if (request.extra_params or {}).get("live_audio") is True:
                 if request.audio_reference is not None or request.image_reference is None:
                     raise ValueError("Live audio requires a reference image and no audio_reference.")
-                live_audio_queue = asyncio.Queue(maxsize=8)
+                # Reserve one slot for the FIFO end-of-input marker.
+                live_audio_queue = asyncio.Queue(maxsize=_MAX_PENDING_AUDIO_PACKETS + 1)
             pacing = request.streaming_pacing
             # Unpaced sessions keep the pre-backpressure unbounded sends.
             idle_timeout = pacing.idle_timeout_s if pacing is not None and pacing.enabled else None
@@ -704,6 +707,17 @@ class OmniStreamingVideoOutputHandler:
                             pcm = pybase64.b64decode(audio, validate=True)
                             if not pcm or len(pcm) % 2 or len(pcm) > 48000:
                                 raise ValueError("Send between one sample and one second of 24 kHz mono PCM16.")
+                            if live_audio_queue.qsize() >= _MAX_PENDING_AUDIO_PACKETS:
+                                await self._send_error(
+                                    websocket,
+                                    "Live audio processing is falling behind. "
+                                    "Use whole-audio input for recorded audio.",
+                                    code="audio_queue_full",
+                                    send_lock=send_lock,
+                                )
+                                stop_event.set()
+                                await self._abort_request(request_id)
+                                return
                             live_audio_queue.put_nowait(pcm)
                         progress.touch()
                     except ValueError as exc:
@@ -1246,7 +1260,18 @@ class OmniStreamingVideoOutputHandler:
         if request.streaming_pacing is not None and request.streaming_pacing.enabled:
             gen_params.streaming_max_output_bytes = request.streaming_pacing.max_output_bytes
             gen_params.streaming_idle_timeout_s = request.streaming_pacing.idle_timeout_s
-        vp = request.resolve_video_params()
+        get_config = getattr(self._engine_client, "get_diffusion_od_config", None)
+        diffusion_config = get_config() if callable(get_config) else None
+        fixed_fps = get_fixed_video_fps(getattr(diffusion_config, "model_class_name", None))
+        if fixed_fps is None:
+            vp = request.resolve_video_params()
+        else:
+            vp = request.resolve_video_params(default_fps=fixed_fps)
+            if vp.fps != fixed_fps:
+                raise HTTPException(
+                    HTTPStatus.BAD_REQUEST.value,
+                    detail=f"This pipeline requires {fixed_fps:g} fps; omit fps or set it to {fixed_fps:g}.",
+                )
         input_image = await self._decode_image_reference(request)
         if input_image is not None:
             prompt["multi_modal_data"] = {"image": input_image}

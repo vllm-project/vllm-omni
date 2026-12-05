@@ -59,6 +59,7 @@ from vllm_omni.model_extras.kandinsky6 import (
     get_kandinsky6_video_generation_defaults,
     preserve_kandinsky6_reference_image_size,
 )
+from vllm_omni.model_extras.kyutai_aura import get_aura_video_fps
 from vllm_omni.model_extras.lingbot_video import LINGBOT_VIDEO_EXTRA_BODY_PARAMS
 from vllm_omni.model_extras.ltx2 import (
     LTX_EXTRA_BODY_PARAMS,
@@ -278,6 +279,7 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
         "extra_body_params": COSMOS3_NANO_SIM_AUTO_EXTRA_BODY_PARAMS,
         "extra_output_params": COSMOS3_NANO_SIM_AUTO_EXTRA_OUTPUT_PARAMS,
     },
+    "KyutaiAuraPipeline": {"fixed_video_fps_resolver": get_aura_video_fps},
     "Magi2Pipeline": {
         "extra_body_params": MAGI2_EXTRA_BODY_PARAMS,
         "extra_output_params": MAGI2_EXTRA_OUTPUT_PARAMS,
@@ -464,6 +466,13 @@ def get_extra_body_params(model_class_name: str | None) -> frozenset[str]:
 def get_extra_output_params(model_class_name: str | None) -> frozenset[str]:
     spec = _get_spec(model_class_name)
     return spec.get("extra_output_params", frozenset()) if spec is not None else frozenset()
+
+
+def get_fixed_video_fps(model_class_name: str | None) -> float | None:
+    """Return the pipeline's fixed playback frame rate, when declared."""
+    spec = _get_spec(model_class_name)
+    resolver = spec.get("fixed_video_fps_resolver") if spec else None
+    return resolver() if resolver is not None else None
 
 
 def get_video_generation_defaults(

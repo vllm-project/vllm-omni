@@ -535,6 +535,7 @@ class OrchestratorBase:
         self.num_stages = len(stage_pools)
         self.stage_pools: list[StagePool] = stage_pools
         self.stage_metadata = stage_metadata
+        self._live_video_routes: dict[tuple[int, str], int] = {}
         self.log_stats = log_stats
         if log_stats and not collect_stage_metrics:
             raise ValueError("log_stats=True requires collect_stage_metrics=True")
@@ -1039,6 +1040,50 @@ class OrchestratorBase:
         for pool in self.stage_pools:
             pool.release_bindings(request_ids)
 
+    async def _route_live_video_rpc(
+        self, pool: StagePool, timeout: float | None, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> Any:
+        operation, request_id, *payload = args
+        routes = self._live_video_routes
+        key = (pool.stage_id, request_id)
+        live = pool.live_replica_ids()
+
+        async def call(replica_id: int, rpc_args: tuple[Any, ...]) -> Any:
+            result = await pool.collective_rpc(replica_id, "video_live_audio", timeout, rpc_args, kwargs)
+            if isinstance(result, dict) and (result.get("error") or result.get("supported") is False):
+                raise RuntimeError(result.get("error") or "Live video audio RPC is unavailable.")
+            return result
+
+        if operation == "start":
+            if key in routes:
+                raise ValueError("Live video session already exists.")
+            # Retry abandoned closes on the replicas that own those sessions.
+            for ended_id in payload[-1]:
+                ended_key = (pool.stage_id, ended_id)
+                ended_replica = routes.get(ended_key)
+                if ended_replica is not None and ended_replica in live:
+                    await call(ended_replica, ("close", ended_id))
+                routes.pop(ended_key, None)
+            occupied = {replica for (stage, _), replica in routes.items() if stage == pool.stage_id}
+            replica = next((replica for replica in live if replica not in occupied), None)
+            if replica is None:
+                raise RuntimeError("No replica is available for a live video session.")
+            routes[key] = replica
+            # Keep the reservation on an ambiguous failure so close can reach
+            # the same Worker even if start timed out after creating state.
+            return await call(replica, args[:-1])
+
+        replica = routes.get(key)
+        if operation == "close" and replica not in live:
+            routes.pop(key, None)
+            return None
+        if replica is None or replica not in live:
+            raise RuntimeError("The live video session replica is unavailable.")
+        result = await call(replica, args)
+        if operation == "close":
+            routes.pop(key, None)
+        return result
+
     async def _handle_collective_rpc(self, msg: CollectiveRPCRequestMessage) -> None:
         """Handle a control-plane RPC request from the main thread."""
         rpc_id = msg.rpc_id
@@ -1093,6 +1138,20 @@ class OrchestratorBase:
                         )
                     )
                     return
+
+        if method == "video_live_audio":
+            try:
+                if len(target_pools) != 1:
+                    raise ValueError("Live video audio RPC requires exactly one stage.")
+                result = await self._route_live_video_rpc(target_pools[0], timeout, args, kwargs)
+            except Exception as exc:
+                result = {"supported": False, "error": str(exc)}
+            await self.rpc_async_queue.put(
+                CollectiveRPCResultMessage(
+                    rpc_id=rpc_id, method=method, stage_ids=[pool.stage_id for pool in target_pools], results=[result]
+                )
+            )
+            return
 
         results: list[Any] = []
         stage_ids: list[int] = []

@@ -784,7 +784,7 @@ class TestStreamingVideoOutputWebSocket:
         async def rpc(method, *, stage_ids, args, timeout):
             assert method == "video_live_audio" and stage_ids == [0]
             operation, request_id, *parameters = args
-            calls.append((operation, request_id, parameters))
+            calls.append((operation, request_id, parameters.copy()))
             if operation == "close" and close_fails and request_id == calls[0][1]:
                 raise TimeoutError("Close did not reach the worker")
             if operation == "push":
@@ -792,6 +792,10 @@ class TestStreamingVideoOutputWebSocket:
                 assert audio == (b"" if final else b"\0\0")
                 chunks = [] if final else [{"video": _fake_video_frames(2)}]
                 return [[{"chunks": chunks}]]
+            if operation == "start":
+                # The Orchestrator retries failed closes before forwarding start.
+                for ended_id in parameters.pop():
+                    run_live_audio(pipeline, "close", ended_id)
             return [[run_live_audio(pipeline, operation, request_id, *parameters)]]
 
         engine._engine_core_rpc = rpc
@@ -826,6 +830,57 @@ class TestStreamingVideoOutputWebSocket:
         assert {call[1] for call in calls[4:]} == {second_id}
         assert calls[4][2][-1] == ((first_id,) if close_fails else ())
         assert not pipeline._live_audio_sessions
+
+    def test_live_audio_done_has_room_when_pcm_queue_is_full(self, mocker: MockerFixture):
+        app, _, engine = _build_test_app(mocker=mocker, streaming_chunks=[(b"tail", True)], mock_generate=MagicMock())
+        release = threading.Event()
+        calls = []
+
+        async def rpc(_method, *, args, **_kwargs):
+            operation, _, *payload = args
+            if operation == "start":
+                assert await asyncio.to_thread(release.wait, 5)
+            if operation == "push":
+                pcm, final = payload
+                calls.append((pcm, final))
+                return [{"chunks": [{"video": _fake_video_frames(2)}] if final else []}]
+            return [None]
+
+        engine._engine_core_rpc = rpc
+        image = generate_synthetic_image(4, 4)
+        with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
+            ws.send_json(
+                {
+                    "type": "session.start",
+                    "prompt": "Speak.",
+                    "fps": 16,
+                    "image_reference": {"image_url": f"data:image/jpeg;base64,{image['base64']}"},
+                    "extra_params": {"live_audio": True},
+                }
+            )
+            assert ws.receive_json()["type"] == "video.start"
+            for _ in range(8):
+                ws.send_json({"type": "input_audio_buffer.append", "audio": "AAA="})
+            ws.send_json({"type": "input_audio_buffer.done"})
+            ws.send_json({"type": "session.ping"})
+            assert ws.receive_json()["type"] == "session.pong"
+            release.set()
+            assert _receive_video_chunk(ws)[1] == b"tail"
+            assert ws.receive_json()["type"] == "session.done"
+        assert calls == [(b"\0\0", False)] * 8 + [(b"", True)]
+
+    def test_aura_websocket_resolves_native_fps(self, mocker: MockerFixture):
+        _, handler, engine = _build_test_app(mocker=mocker, streaming_chunks=[], mock_generate=MagicMock())
+        engine.get_diffusion_od_config = lambda: SimpleNamespace(model_class_name="KyutaiAuraPipeline")
+        request = VideoGenerationRequest(prompt="Speak.")
+        _, params, video = asyncio.run(handler._build_prompt_and_sampling_params(request, VideoRequestResources()))
+        assert video.fps == params.resolved_frame_rate == 16
+        with pytest.raises(HTTPException, match="16 fps"):
+            asyncio.run(
+                handler._build_prompt_and_sampling_params(
+                    request.model_copy(update={"fps": 24}), VideoRequestResources()
+                )
+            )
 
     def test_streaming_session_rejects_unknown_format(self, mocker: MockerFixture):
         async def mock_generate(*_args, **_kwargs):
