@@ -26,6 +26,7 @@ from upload_pipeline import (  # noqa: E402
     _render_bootstrap_pipeline,
     _render_test_pipeline,
     _resolve_source_file_dependencies,
+    filter_pipeline_by_source_dependencies,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -85,6 +86,29 @@ def test_minicpmo_duplex_command_runs_from_sh_and_preserves_pytest_status(tmp_pa
     assert args[args.index("-m") + 1] == "(core_model or advanced_model) and cuda"
     assert "pytest-stdout" in result.stdout
     assert "pytest-stderr" in result.stderr
+
+
+def test_minicpmo_ascend_changes_select_npu_nightly_jobs() -> None:
+    pipeline_path = Path(".buildkite/npu/test-npu-nightly.yml")
+    doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
+    expected_labels = {
+        ":full_moon: Omni · MiniCPM-o 4.5 Test",
+        ":full_moon: Omni · MiniCPM-o 4.5 · Duplex Test",
+        ":full_moon: Omni · MiniCPM-o 4.5 · Perf Test (A3, 2 cards)",
+    }
+    for module in (
+        "minicpmo_dspark_sampler",
+        "minicpmo_worker",
+        "minicpmo_runner",
+        "minicpmo_talker_context",
+        "minicpmo_talker_batched_decode",
+        "minicpmo_talker_fused_decode",
+    ):
+        changed_file = f"vllm_omni/platforms/npu/models/{module}.py"
+        filtered = filter_pipeline_by_source_dependencies(doc, [changed_file], pipeline_path=pipeline_path)
+        selected_labels = {step.get("label") for step in _leaf_steps(filtered["steps"])}
+        missing = expected_labels - selected_labels
+        assert not missing, f"{changed_file} did not select {sorted(missing)}"
 
 
 def test_bootstrap_if_injected_by_step_key() -> None:

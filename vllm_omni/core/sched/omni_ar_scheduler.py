@@ -575,9 +575,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         return is_final
 
     def _init_prefill_admission_policy(self, extra: Mapping[str, Any]) -> None:
-        """Initialize optional prefill admission and Talker refill policies."""
-        self._talker_refill_coalesce = extra.get("minicpmo_talker_refill_coalesce", False) is True
-        self._last_talker_refill_deferred = False
+        """Initialize optional prefill admission."""
         self._prefill_admission_min_batch = int(extra.get("ar_prefill_admission_min_batch", 0) or 0)
         self._prefill_admission_max_wait_s = float(extra.get("ar_prefill_admission_max_wait_ms", 0) or 0) / 1000
         self._prefill_admission_min_running = int(extra.get("ar_prefill_admission_min_running", 0) or 0)
@@ -594,14 +592,16 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             )
 
     def _init_generation_coalescing(self, extra: Mapping[str, Any]) -> None:
-        """Initialize AR execution batching after admission policy setup."""
+        """Initialize execution batching and its interaction with K-step refills."""
         super()._init_generation_coalescing(extra)
-        if self._generation_min_batch_size > 1 and self._generation_max_wait_s:
+        refill = extra.get("coalesce_kstep_refill", extra.get("minicpmo_talker_refill_coalesce"))
+        generation_coalescing = self._generation_min_batch_size > 1 and self._generation_max_wait_s > 0
+        if generation_coalescing:
             if self._prefill_admission_min_batch > 1:
                 raise ValueError("generation coalescing and ar_prefill_admission_* cannot be enabled together")
-            if self._talker_refill_coalesce:
+            if refill is True:
                 raise ValueError(
-                    "generation coalescing and minicpmo_talker_refill_coalesce cannot be enabled together; "
+                    "generation coalescing and coalesce_kstep_refill cannot be enabled together; "
                     "disable one of these policies"
                 )
             parallel = self.vllm_config.parallel_config
@@ -612,6 +612,15 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             if self._get_coalescing_ready_request_ids() is None:
                 logger.warning("AR generation batch waiting ignored: requires input readiness support")
                 self._generation_max_wait_s = 0.0
+        self._last_talker_refill_deferred = False
+        self._talker_refill_coalesce = refill is True or (
+            refill is None
+            and not generation_coalescing
+            and self._prefill_admission_min_batch <= 1
+            and self.max_num_running_reqs > 8
+            and getattr(getattr(self.vllm_config, "device_config", None), "device_type", None) == "npu"
+            and self._talker_kstep_armed()
+        )
 
     def _get_ar_coalescing_ready_request_ids(self) -> set[str]:
         """Count candidates, leaving allocation and execution limits upstream."""

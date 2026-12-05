@@ -37,7 +37,7 @@ def _pool(mocker, replicas: int = 2) -> StagePool:
 def test_code2wav_adaptive_route_uses_live_and_reserved_turns(mocker, primary, secondary, expected):
     config = mocker.Mock(
         model_config=mocker.Mock(async_chunk=True),
-        additional_config={"minicpmo_vocoder_replica_route": "adaptive_secondary"},
+        additional_config={"replica_routing_policy": "adaptive_secondary"},
     )
     pool = StagePool(2, [_Replica(), _Replica()], stage_vllm_config=config)
     for i in range(primary):
@@ -51,11 +51,16 @@ def test_code2wav_adaptive_route_uses_live_and_reserved_turns(mocker, primary, s
         assert [pool.select_code2wav_replica(str(i)) for i in range(3)] == [0, 0, 1]
 
 
-def test_talker_even_split_preserves_request_affinity(mocker):
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"replica_routing_policy": "alternate"}, {"minicpmo_talker_replica_route": "half"}],
+    ids=["default", "explicit", "legacy"],
+)
+def test_talker_even_split_preserves_request_affinity(mocker, options):
     pool = StagePool(
         1,
         [_Replica(), _Replica()],
-        stage_vllm_config=mocker.Mock(additional_config={"minicpmo_talker_replica_route": "half"}),
+        stage_vllm_config=mocker.Mock(additional_config=options),
     )
     assert pool.select_replica_id("first", session_id="session") == 0
     assert pool.select_replica_id("second") == 1

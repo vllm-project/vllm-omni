@@ -2158,6 +2158,10 @@ def _build_common_stage_config_kwargs(
     input_proc, next_stage_proc = _select_processor_funcs(topology, resolve_stage_async_chunk(deploy, stage_deploy))
     quantization_config = _build_quantization_config(deploy, engine.quantization)
     parallel_config = _build_parallel_config(deploy, engine.parallel, parallel_config_cls)
+    runtime_config = _build_runtime_config(deploy, stage_deploy, engine.runtime, parallel_config)
+    if runtime_config.worker_cls in (None, "auto") and parallel_config.worker_cls in (None, "auto"):
+        if worker_cls := topology.default_worker_cls():
+            runtime_config.worker_cls = worker_cls
 
     return (
         {
@@ -2190,12 +2194,7 @@ def _build_common_stage_config_kwargs(
                 stage_deploy,
                 engine.connector,
             ),
-            "runtime_config": _build_runtime_config(
-                deploy,
-                stage_deploy,
-                engine.runtime,
-                parallel_config,
-            ),
+            "runtime_config": runtime_config,
             "parallel_config": parallel_config,
             "lora_config": _build_lora_config(engine.lora),
             "compilation_config": _copy_value(engine.compilation_config),

@@ -23,12 +23,44 @@ control on device. Code2Wav reuses mainline Whole-Euler Flow graphs and shared
 prompt state. The previous experimental block compilation, tiled attention,
 channels-last and merged-CFM implementations are removed.
 
-## Ascend two-card profile
+## Ascend profiles
 
-The [Ascend deployment recipe](gh-file:recipes/OpenBMB/MiniCPM-o-4_5-Ascend.md)
-keeps Thinker 40960, Talker 4096, two Talker and two Code2Wav replicas, and
-five-step CFM. Eligible graphs qualify against reference results before
-replay. Failed qualification keeps the reference path.
+On Ascend MRv2, the MiniCPM-o Talker selects fused or compact decode graphs,
+short-context replay, and short eager prefill using runtime eligibility.
+The NPU K-step fallback skips the remaining slots after every request in an
+HTTP batch has stopped.
+The MiniCPM-o Talker excludes `ScatterPaKvCache` from the static attention backend.
+
+The one-card profile provides the shared Code2Wav tail graph settings. Its
+Code2Wav stage defaults to `async_scheduling: false` and accepts a stage
+override. The two-card profile applies synchronous scheduling to its primary
+Code2Wav replica through the connector policy.
+It also sets `secondary_vocoder_tight_memory` in the connector's `extra`
+configuration, which limits the secondary replica's prompt caches, microbatch
+size, and attention-cache copy chunks. On Ascend, the duplex MRv2 Thinker uses
+the native draft gather for synchronous DSpark.
+
+The Ascend MiniCPM-o MRv2 Thinker automatically selects per-request RoPE
+for compatible YaRN configurations with a 10,240-token native context and
+prefix caching disabled. Set `per_request_rope: false` in the Thinker's
+`additional_config` to use only the configured YaRN table.
+The shared Ascend deploy profile sets `vision_resampler_max_frames: 16` for
+the padded vision path. In an overlay, set this key under
+`engine_extras.additional_config` in the Thinker entry in `platforms.npu.stages`.
+The Ascend platform entry takes precedence over the shared stage entry.
+Set the limit to `0` to resample the entire padded batch together.
+When the option is absent, the Ascend padded path uses a limit of 16 with
+the default vision encoder batch size and resamples the entire batch with a
+custom vision encoder batch size.
+Thinker batches with both decode rows and a prefill exceeding the batch token
+budget use eager execution.
+
+The [two-card Ascend deployment recipe](gh-file:recipes/OpenBMB/MiniCPM-o-4_5-Ascend.md)
+inherits these settings and defines a 40,960-token Thinker, a 4,096-token
+Talker, two Talker and two Code2Wav replicas, and five-step CFM.
+Its fixed 14 GiB Thinker KV budget leaves room for eager long-prefill
+activations on the NPU that also hosts a Talker and a Code2Wav replica.
+Local Talker replicas use the stage pool's default round-robin routing.
 
 ## Turn prefix-cache memory
 
