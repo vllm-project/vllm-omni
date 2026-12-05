@@ -162,6 +162,30 @@ def _im2col_kernel(
 
 
 @triton.jit
+def _bias_snake_kernel(
+    x_ptr,
+    bias_ptr,
+    alpha_ptr,
+    ibeta_ptr,
+    out_ptr,
+    n_rows,
+    C: tl.constexpr,
+    BU: tl.constexpr,
+    BC: tl.constexpr,
+):
+    r = tl.program_id(0).to(tl.int64) * BU + tl.arange(0, BU)
+    c = tl.program_id(1) * BC + tl.arange(0, BC)
+    rm = r < n_rows
+    cm = c < C
+    xv = tl.load(x_ptr + r[:, None] * C + c[None, :], mask=rm[:, None] & cm[None, :], other=0.0).to(tl.float32)
+    xv += tl.load(bias_ptr + c, mask=cm, other=0.0).to(tl.float32)[None, :]
+    a = tl.load(alpha_ptr + c, mask=cm, other=0.0).to(tl.float32)[None, :]
+    ib = tl.load(ibeta_ptr + c, mask=cm, other=0.0).to(tl.float32)[None, :]
+    y = _snake(xv, a, ib)
+    tl.store(out_ptr + r[:, None] * C + c[None, :], y.to(out_ptr.dtype.element_ty), mask=rm[:, None] & cm[None, :])
+
+
+@triton.jit
 def _dilated_conv_snake_kernel(
     ext_ptr,  # [B, H + T, C] transformed rows: history then this call's
     w_ptr,  # [K * C, N] tap-major
@@ -766,11 +790,9 @@ class StreamingCodecDecoder(nn.Module):
         n, c = x.shape
         out = torch.empty_like(x)
         bu, bc = 32, min(128, triton.next_power_of_2(c))
-        one = torch.zeros(1, device=x.device, dtype=torch.int32)
-        _im2col_kernel[(1, triton.cdiv(n, bu), triton.cdiv(c, bc))](
-            x, bias, snake[0], snake[1], self._dummy, one, one, self.parity, out,
-            n, self.num_slots, C=c, K=1, D=1, H=0, HAS_BIAS=True, HAS_SNAKE=True, BU=bu, BC=bc,
-        )  # fmt: skip
+        _bias_snake_kernel[(triton.cdiv(n, bu), triton.cdiv(c, bc))](
+            x, bias, snake[0], snake[1], out, n, C=c, BU=bu, BC=bc
+        )
         return out
 
     # ------------------------------------------------------------------ forward

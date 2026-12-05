@@ -10,13 +10,11 @@ import torch
 
 from tests.helpers.mark import hardware_test
 
-pytestmark = [
-    pytest.mark.core_model,
-    pytest.mark.skipif(
-        not torch.cuda.is_available() or torch.version.hip is not None or torch.cuda.get_device_capability()[0] < 9,
-        reason="requires CUDA sm90+ (programmatic dependent launch)",
-    ),
-]
+pytestmark = [pytest.mark.core_model]
+_require_sm90 = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None or torch.cuda.get_device_capability()[0] < 9,
+    reason="requires CUDA sm90+ (programmatic dependent launch)",
+)
 
 HID, HEADS, KV_HEADS, HEAD_DIM, INTER, VOCAB, GROUPS = 1024, 16, 8, 128, 3072, 2048, 16
 
@@ -48,6 +46,7 @@ def _launch(kind: str, a, w, out, ss_in, nt_in, ss_out, M, epi, a_rs=1, a_ro=0, 
     assert int(cnt.abs().sum()) == 0, "split-K arrival counters must return to zero"
 
 
+@_require_sm90
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("kind", ["panel", "stream"])
 @torch.inference_mode()
@@ -134,6 +133,7 @@ def _predictor(dev: str):
     )  # fmt: skip
 
 
+@_require_sm90
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @torch.inference_mode()
 def test_pdl_predictor_matches_cublas_path_and_replays_in_graphs(monkeypatch):
@@ -144,14 +144,15 @@ def test_pdl_predictor_matches_cublas_path_and_replays_in_graphs(monkeypatch):
     pdl = fcp.FusedCodePredictor(pred, 128)
     assert pdl._pdl_configs, "sm90+ must take the PDL chain"
     # Every config bucket at its limit and just above the previous one, read before the configs are cleared.
-    limits = [limit for limit, _ in fcp._PDL_CONFIGS]
-    batches = sorted({1, 2, 5, 65, 128, *limits, *(limit + 1 for limit in limits[:-1])})
+    limits = [limit for limit, _ in pdl._pdl_configs]
+    max_pdl_batch = limits[-1]
+    batches = sorted({1, 2, 5, max_pdl_batch + 1, 128, *limits, *(limit + 1 for limit in limits[:-1])})
     monkeypatch.setattr(fcp, "_PDL_CONFIGS", ())
     ref = fcp.FusedCodePredictor(pred, 128)
     assert ref._pdl_config(1) is None
 
     for B in batches:
-        assert (pdl._pdl_config(B) is not None) == (B <= 64)
+        assert (pdl._pdl_config(B) is not None) == (B <= max_pdl_batch)
         gen = torch.Generator(device=dev).manual_seed(B)
         code0 = torch.randint(0, VOCAB, (B, 1), device=dev, generator=gen)
         emb = torch.randn(B, 1, 2048, device=dev, generator=gen).to(torch.bfloat16)
@@ -173,3 +174,17 @@ def test_pdl_predictor_matches_cublas_path_and_replays_in_graphs(monkeypatch):
         graph.replay()
         torch.accelerator.synchronize()
         assert torch.equal(captured, eager)
+
+
+@pytest.mark.cpu
+def test_pdl_configs_for_device_selects_small_smem_on_sm120(monkeypatch):
+    from vllm_omni.model_executor.models.qwen3_tts import fused_code_predictor as fcp
+
+    sm120 = types.SimpleNamespace(shared_memory_per_block_optin=101376)
+    sm90 = types.SimpleNamespace(shared_memory_per_block_optin=232448)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *_: sm120)
+    assert fcp._pdl_configs_for_device(torch.device("cuda:0")) is fcp._PDL_CONFIGS_SMALL_SMEM
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *_: sm90)
+    assert fcp._pdl_configs_for_device(torch.device("cuda:0")) is fcp._PDL_CONFIGS
+    monkeypatch.setattr(fcp, "_PDL_CONFIGS", ())
+    assert fcp._pdl_configs_for_device(torch.device("cuda:0")) == ()
