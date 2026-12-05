@@ -33,6 +33,7 @@ from vllm_omni.model_executor.models.qwen3_tts.streaming_tokenizer import (
     Qwen3TTSStreamingTokenizer,
     Qwen3TTSStreamingTokenizerSpec,
 )
+from vllm_omni.model_executor.models.qwen3_tts.text_lead import TEXT_LEAD_KEY, TextLeadError, text_lead_error
 from vllm_omni.utils.speaker_cache import validate_qwen3_tts_profile
 
 if TYPE_CHECKING:
@@ -460,8 +461,21 @@ class Qwen3TTSAdapter(ARTTSAdapter):
         if request.instructions and len(request.instructions) > server._max_instructions_length:
             return f"Instructions too long (max {server._max_instructions_length} characters)"
 
+        lead_err = self._validate_text_lead(request, task_type)
+        if lead_err is not None:
+            return lead_err
+
         # Validate max_new_tokens range
         return self._validate_max_new_tokens(request)
+
+    @staticmethod
+    def _validate_text_lead(request: "OpenAICreateSpeechRequest", task_type: str) -> str | None:
+        """A text lead lays out the streaming CustomVoice prompt only; the prompt length estimate in ``build``
+        bounds it by the text, off the event loop."""
+        info: dict[str, Any] = {TEXT_LEAD_KEY: [getattr(request, "text_lead", None)]}
+        if request.non_streaming_mode is not None:
+            info["non_streaming_mode"] = [request.non_streaming_mode]
+        return text_lead_error(info, task_type=task_type)
 
     def _build_tts_params(self, request: "OpenAICreateSpeechRequest") -> dict[str, Any]:
         """Build TTS parameters from request.
@@ -592,6 +606,11 @@ class Qwen3TTSAdapter(ARTTSAdapter):
         elif params["task_type"][0] == "VoiceDesign":
             params["non_streaming_mode"] = [True]
 
+        # Batch items and other request forms have no text_lead field.
+        text_lead = getattr(request, "text_lead", None)
+        if text_lead:
+            params[TEXT_LEAD_KEY] = [text_lead]
+
         # Do not set ``full_utterance_decode`` here. That flag is an explicit
         # Code2Wav emit opt-in (offline / advanced callers via
         # additional_information) and must stay independent of prompt-mode
@@ -656,11 +675,22 @@ class Qwen3TTSAdapter(ARTTSAdapter):
                 # Spares the engine tokenizing the same text on its step thread.
                 tts_params[PRECOMPUTED_TEXT_IDS_KEY] = [assistant_ids[0]]
             return prompt_len
+        except TextLeadError:
+            raise  # a client error (a 400), not a reason for the fallback length
         except Exception as e:
+            if tts_params.get(TEXT_LEAD_KEY):
+                # The fallback length fits no lead layout, and the lead went unchecked. The request itself
+                # may be valid, so this is a server error (a 500), not a TextLeadError.
+                raise RuntimeError(f"'text_lead' needs the prompt length estimate, which failed: {e}") from e
             logger.warning("Failed to estimate TTS prompt length, using fallback 2048: %s", e)
             return 2048
 
     async def create_incremental_input(self, request: "OpenAICreateSpeechRequest") -> IncrementalTTSInput:
+        # Incremental input always lays out the streaming prompt (build() refuses an explicit true).
+        # Record that on the request, so its validation sees the mode a text lead applies to.
+        if request.non_streaming_mode is None:
+            request.non_streaming_mode = False
+
         def create() -> _Qwen3TTSIncrementalInput:
             self._load_text_tokenizer()
             if self._streaming_tokenizer_spec is None:
