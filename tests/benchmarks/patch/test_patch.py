@@ -7,10 +7,13 @@ Unit tests for patch.py
 
 import asyncio
 import base64
+import io
 import json
 import time
+import wave
 from argparse import Namespace
 from contextlib import asynccontextmanager
+from itertools import count
 from types import SimpleNamespace
 
 import pytest
@@ -49,6 +52,69 @@ from vllm_omni.benchmarks.patch.patch import (
 from vllm_omni.clients.duplex import DuplexProtocolError, DuplexSessionClosedError, EventCollector
 
 pytestmark = [pytest.mark.core_model, pytest.mark.benchmark, pytest.mark.cpu]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_modality", [False, True])
+@pytest.mark.parametrize("capture", [False, True])
+async def test_chat_wav_packets_and_cache_usage(mocker: MockerFixture, explicit_modality, capture):
+    with io.BytesIO() as buffer:
+        with wave.open(buffer, "wb") as writer:
+            writer.setnchannels(1)
+            writer.setsampwidth(2)
+            writer.setframerate(24_000)
+            writer.writeframes(b"\x00\x00" * 4)
+        encoded = base64.b64encode(buffer.getvalue()).decode()
+    text: dict[str, object] = {"choices": [{"delta": {"content": "hello"}}]}
+    audio: dict[str, object] = {"choices": [{"delta": {"content": "", "audio": {"data": encoded}}}]}
+    if explicit_modality:
+        text["modality"] = "text"
+        audio["modality"] = "audio"
+    final = {
+        "choices": [{"delta": {}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 8}},
+    }
+    audio_event = create_sse_chunk(audio)
+    response = MockResponse(
+        200,
+        [create_sse_chunk(text), audio_event + audio_event, create_sse_chunk(final), b"data: [DONE]\n\n"],
+    )
+    session = mocker.Mock()
+    session.post.return_value = response
+    token = patch.CAPTURE_AUDIO_STREAM_DETAILS.set(capture)
+    try:
+        output = await async_request_openai_chat_omni_completions(_seed_tts_request_func_input(), session)
+    finally:
+        patch.CAPTURE_AUDIO_STREAM_DETAILS.reset(token)
+    assert output.success, output.error
+    assert output.generated_text == "hello"
+    assert output.cached_tokens == 8
+    assert output.audio_duration == pytest.approx(8 / 24_000)
+    if not capture:
+        assert output.audio_stream_details is None
+    else:
+        details = output.audio_stream_details
+        assert details["chunk_sizes_bytes"] == [8, 8]
+        assert details["chunk_arrival_times_s"] == [output.audio_ttfp] * 2
+        assert details["response_end_s"] >= details["chunk_arrival_times_s"][-1]
+
+
+@pytest.mark.asyncio
+async def test_untagged_text_token_with_empty_delta_still_contributes_to_itl(mocker: MockerFixture):
+    items = [
+        {"choices": [{"delta": {"content": "hello"}}]},
+        {"choices": [{"delta": {"content": ""}, "token_ids": [123]}]},
+        {"choices": [{"delta": {"content": " world"}}]},
+    ]
+    response = MockResponse(200, [*(create_sse_chunk(item) for item in items), b"data: [DONE]\n\n"])
+    session = mocker.Mock()
+    session.post.return_value = response
+
+    output = await async_request_openai_chat_omni_completions(_seed_tts_request_func_input(), session)
+
+    assert output.success, output.error
+    assert output.generated_text == "hello world"
+    assert len(output.itl) == 2
 
 
 def _seed_tts_request_func_input() -> RequestFuncInput:
@@ -585,7 +651,7 @@ async def test_retryable_cache_error_retries_before_output(mocker: MockerFixture
     session = mocker.Mock()
     session.post.side_effect = [failed, success]
     sleep = mocker.patch.object(patch.asyncio, "sleep", new_callable=mocker.AsyncMock)
-    mocker.patch.object(patch.time, "perf_counter", side_effect=[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    mocker.patch.object(patch.time, "perf_counter", side_effect=count(1.0))
 
     output = await async_request_openai_chat_omni_completions(request_input, session)
 
