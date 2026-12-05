@@ -25,6 +25,7 @@ from ..native.mh_moe import (
 from .fused_moe_kernels import (
     global_sort_routes,
     invoke_fused_moe_bf16,
+    invoke_fused_moe_bf16_split_gate,
     triton_mh_moe_forward,
 )
 
@@ -36,6 +37,12 @@ except ImportError:  # pragma: no cover - non-CUDA Triton builds
 _HAS_PRECISE_EXP = _tl_libdevice is not None and hasattr(_tl_libdevice, "exp")
 
 _BF16_MOE_CUDA_MIN_TOKENS = 4096
+# Bound the ephemeral SwiGLU7 scratch buffers (`intermediate` [S*H*K, I] +
+# `route_output` [S*H*K, D], both live simultaneously during the down GEMM) to
+# prevent OOM on long-sequence / single-GPU offloaded runs (e.g., 540p CFG2
+# S=115,600 or 30s S=340,000 where unchunked scratch exceeds 26-74 GiB).
+# 4096 MiB leaves 4-GPU 540p single-pass (H=3, S=58k -> ~3.0 GiB) unchunked.
+_DEFAULT_MAX_INTERMEDIATE_MB = 4096
 
 _BF16_MOE_CONFIG = {
     "BLOCK_SIZE_M": 128,
@@ -358,21 +365,58 @@ def _can_own_fused_w13(weight: torch.Tensor) -> bool:
     return weight.dtype == torch.bfloat16 and weight.device.type not in ("cpu", "meta")
 
 
-def _bf16_fused_moe_forward(
+def _bf16_moe_chunk_tokens(
+    num_tokens: int,
+    num_heads: int,
+    top_k: int,
+    intermediate_size: int,
+    hidden_size: int,
+    element_size: int,
+) -> int:
+    """Return token chunk size that caps combined intermediate + route_output scratch."""
+    raw = os.environ.get("MAGI2_MOE_MAX_INTERMEDIATE_MB")
+    if raw is None or not raw.strip():
+        max_mb = _DEFAULT_MAX_INTERMEDIATE_MB
+    else:
+        try:
+            max_mb = int(raw)
+        except ValueError as exc:
+            raise ValueError(f"MAGI2_MOE_MAX_INTERMEDIATE_MB must be a non-negative integer, got {raw!r}") from exc
+        if max_mb < 0:
+            raise ValueError(f"MAGI2_MOE_MAX_INTERMEDIATE_MB must be non-negative, got {max_mb}")
+    if max_mb == 0 or num_tokens == 0:
+        return num_tokens
+    bytes_per_token = num_heads * top_k * (intermediate_size + hidden_size) * element_size
+    if bytes_per_token <= 0:
+        return num_tokens
+    max_bytes = max_mb * 1024 * 1024
+    if num_tokens * bytes_per_token <= max_bytes:
+        return num_tokens
+    return max(1, max_bytes // bytes_per_token)
+
+
+def _bf16_fused_moe_forward_chunk(
     x_heads: torch.Tensor,
     probabilities: torch.Tensor,
     indices: torch.Tensor,
-    packed_w13: torch.Tensor,
     w_down: torch.Tensor,
-    route_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    route_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
     *,
     config: dict[str, int],
+    packed_w13: torch.Tensor | None = None,
+    w_gate: torch.Tensor | None = None,
+    w_up: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run the BF16 grouped GEMM path with head-local routing."""
-
+    """Run one token chunk through the BF16 grouped GEMM path."""
     num_tokens, num_heads, hidden_size = x_heads.shape
     top_k = probabilities.shape[-1]
-    num_experts = packed_w13.shape[0]
+    if packed_w13 is not None:
+        num_experts = packed_w13.shape[0]
+        intermediate_size = packed_w13.shape[1] // 2
+    else:
+        assert w_gate is not None and w_up is not None
+        num_experts = w_gate.shape[0]
+        intermediate_size = w_gate.shape[2]
     if num_experts % num_heads:
         raise ValueError("expert bank must be divisible by local MoE heads")
     experts_per_head = num_experts // num_heads
@@ -387,22 +431,36 @@ def _bf16_fused_moe_forward(
     sorted_ids, expert_ids, num_padded = _align_bf16_routes(route_ids, num_experts, 128, route_buffers)
 
     hidden = x_heads.reshape(num_tokens * num_heads, hidden_size)
-    intermediate_size = packed_w13.shape[1] // 2
     intermediate = torch.empty(
         (num_tokens * num_heads * top_k, intermediate_size), device=x_heads.device, dtype=x_heads.dtype
     )
-    invoke_fused_moe_bf16(
-        hidden,
-        packed_w13,
-        intermediate,
-        route_weights,
-        sorted_ids,
-        expert_ids,
-        num_padded,
-        top_k=top_k,
-        config=config,
-        fuse_swiglu=True,
-    )
+    if packed_w13 is not None:
+        invoke_fused_moe_bf16(
+            hidden,
+            packed_w13,
+            intermediate,
+            route_weights,
+            sorted_ids,
+            expert_ids,
+            num_padded,
+            top_k=top_k,
+            config=config,
+            fuse_swiglu=True,
+        )
+    else:
+        assert w_gate is not None and w_up is not None
+        invoke_fused_moe_bf16_split_gate(
+            hidden,
+            w_gate,
+            w_up,
+            intermediate,
+            route_weights,
+            sorted_ids,
+            expert_ids,
+            num_padded,
+            top_k=top_k,
+            config=config,
+        )
     route_output = torch.empty((num_tokens * num_heads, top_k, hidden_size), device=x_heads.device, dtype=x_heads.dtype)
     invoke_fused_moe_bf16(
         intermediate,
@@ -416,7 +474,94 @@ def _bf16_fused_moe_forward(
         config=config,
         fuse_swiglu=False,
     )
+    del intermediate
     return route_output.sum(dim=1).view(num_tokens, num_heads, hidden_size)
+
+
+def _bf16_fused_moe_forward(
+    x_heads: torch.Tensor,
+    probabilities: torch.Tensor,
+    indices: torch.Tensor,
+    packed_w13: torch.Tensor,
+    w_down: torch.Tensor,
+    route_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    *,
+    config: dict[str, int],
+) -> torch.Tensor:
+    """Run the BF16 grouped GEMM path with packed W13 and bounded scratch."""
+    num_tokens, num_heads, hidden_size = x_heads.shape
+    top_k = probabilities.shape[-1]
+    intermediate_size = packed_w13.shape[1] // 2
+    chunk_tokens = _bf16_moe_chunk_tokens(
+        num_tokens, num_heads, top_k, intermediate_size, hidden_size, x_heads.element_size()
+    )
+    if chunk_tokens >= num_tokens:
+        return _bf16_fused_moe_forward_chunk(
+            x_heads,
+            probabilities,
+            indices,
+            w_down,
+            route_buffers,
+            config=config,
+            packed_w13=packed_w13,
+        )
+    output = torch.empty_like(x_heads)
+    for start in range(0, num_tokens, chunk_tokens):
+        end = min(num_tokens, start + chunk_tokens)
+        output[start:end] = _bf16_fused_moe_forward_chunk(
+            x_heads[start:end].contiguous(),
+            probabilities[:, start:end, :],
+            indices[:, start:end, :],
+            w_down,
+            None,
+            config=config,
+            packed_w13=packed_w13,
+        )
+    return output
+
+
+def _bf16_fused_moe_split_forward(
+    x_heads: torch.Tensor,
+    probabilities: torch.Tensor,
+    indices: torch.Tensor,
+    w_gate: torch.Tensor,
+    w_up: torch.Tensor,
+    w_down: torch.Tensor,
+    *,
+    config: dict[str, int],
+) -> torch.Tensor:
+    """Run the BF16 grouped GEMM directly on separate W_gate/W_up without caching."""
+    num_tokens, num_heads, hidden_size = x_heads.shape
+    top_k = probabilities.shape[-1]
+    intermediate_size = w_gate.shape[2]
+    chunk_tokens = _bf16_moe_chunk_tokens(
+        num_tokens, num_heads, top_k, intermediate_size, hidden_size, x_heads.element_size()
+    )
+    if chunk_tokens >= num_tokens:
+        return _bf16_fused_moe_forward_chunk(
+            x_heads,
+            probabilities,
+            indices,
+            w_down,
+            None,
+            config=config,
+            w_gate=w_gate,
+            w_up=w_up,
+        )
+    output = torch.empty_like(x_heads)
+    for start in range(0, num_tokens, chunk_tokens):
+        end = min(num_tokens, start + chunk_tokens)
+        output[start:end] = _bf16_fused_moe_forward_chunk(
+            x_heads[start:end].contiguous(),
+            probabilities[:, start:end, :],
+            indices[:, start:end, :],
+            w_down,
+            None,
+            config=config,
+            w_gate=w_gate,
+            w_up=w_up,
+        )
+    return output
 
 
 class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
@@ -543,8 +688,15 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
             or self.W_up.stride() != expected_stride
         ):
             self._owned_w13 = None
+            self._clear_derived_bf16_caches()
             return None
         return packed
+
+    def _clear_derived_bf16_caches(self) -> None:
+        """Drop non-parameter derived GPU caches so unowned/offloaded layers retain zero state."""
+        self._bf16_packed_w13 = None
+        self._bf16_packed_w13_key = None
+        self._bf16_route_buffers = None
 
     def prepare_owned_layout(self) -> None:
         """Own the fused W13 bank and keep owning it across device moves.
@@ -591,11 +743,27 @@ class Magi2MultiHeadMoE(BF16Magi2MultiHeadMoE):
             and x_heads.shape[0] >= _BF16_MOE_CUDA_MIN_TOKENS
             and not torch.compiler.is_compiling()
         ):
+            owned_w13 = self._get_owned_w13()
+            if owned_w13 is None:
+                # Offloaded / externally managed weights (LayerwiseOffload, DLO,
+                # checkpoint-mmap) do not own a packed W13 bank. Release any
+                # previously cached derived GPU state and read W_gate/W_up
+                # directly with ephemeral route buffers.
+                self._clear_derived_bf16_caches()
+                return _bf16_fused_moe_split_forward(
+                    x_heads,
+                    probabilities,
+                    indices,
+                    self.W_gate,
+                    self.W_up,
+                    self.W_down,
+                    config=_BF16_MOE_CONFIG,
+                )
             return _bf16_fused_moe_forward(
                 x_heads,
                 probabilities,
                 indices,
-                self._get_bf16_packed_w13(),
+                owned_w13,
                 self.W_down,
                 self._get_bf16_route_buffers(x_heads.shape[0] * self.local_num_heads * self.top_k, x_heads.device),
                 config=_BF16_MOE_CONFIG,
