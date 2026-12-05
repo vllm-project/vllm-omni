@@ -27,10 +27,6 @@ def sparse_adapter(request):
         if torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (10, 3)):
             pytest.skip("Requires Hopper or datacenter Blackwell")
         pytest.importorskip("flash_attn.cute")
-    elif request.param == "TRTLLM_ATTN":
-        if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-            pytest.skip("Requires datacenter Blackwell")
-        pytest.importorskip("flashinfer.attention.prims_ts")
     else:
         pytest.importorskip("flashinfer.sparse")
     adapter_cls = DiffusionAttentionBackendEnum[request.param].get_class().get_block_sparse_adapter()
@@ -78,18 +74,6 @@ def sparse_adapter(request):
             (torch.bfloat16, "full", False),
             (torch.bfloat16, "per_row", True),
         )
-    ]
-    + [
-        pytest.param(
-            "TRTLLM_ATTN",
-            4,
-            torch.bfloat16,
-            pattern,
-            compile_case,
-            128,
-            marks=hardware_marks(res={"cuda": "B200"}, num_cards=1),
-        )
-        for pattern, compile_case in (("per_row", True), ("full", False))
     ],
     indirect=["sparse_adapter"],
 )

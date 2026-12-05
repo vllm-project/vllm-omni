@@ -371,6 +371,13 @@ class TrtllmSparseAdapter(BlockSparseAdapter):
             raise ValueError("TRT-LLM block-sparse adapter requires MHA; per-query-head GQA/MQA is unsupported")
         if device.type != "cuda":
             raise ValueError("TRT-LLM block-sparse adapter requires CUDA")
+        capability = current_omni_platform.get_device_capability(device.index)
+        if capability is None or capability.major != 10:
+            raise ValueError(
+                "TRTLLM_ATTN diffusion attention backend requires a datacenter "
+                "Blackwell GPU (SM100 / SM103, compute capability 10.x). Select a "
+                "different --diffusion-attention-backend."
+            )
         _, self.dependency_version = self._load_api()
 
     def validate_inputs(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> None:
