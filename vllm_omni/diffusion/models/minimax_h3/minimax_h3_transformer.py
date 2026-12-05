@@ -1151,11 +1151,13 @@ class MiniMaxH3DiTModel(nn.Module):
 
     def _apply(self, fn, recurse=True):
         # Derived outputs must not keep the old device alive after offload/move.
+        self._native_ffn_replicas = None
         if getattr(self, "adaln_cache", None) is not None:
             self.adaln_cache.clear()
         return super()._apply(fn, recurse=recurse)
 
     def post_load_weights(self) -> None:
+        self._native_ffn_replicas = None
         for name, param in self.named_parameters():
             if name in MINIMAX_H3_FP32_PARAM_NAMES and param.dtype != _FP32_DTYPE:
                 raise ValueError(f"{name} must stay fp32 after load, got {param.dtype}.")
