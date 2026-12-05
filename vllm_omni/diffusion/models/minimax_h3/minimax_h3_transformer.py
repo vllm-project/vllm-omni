@@ -163,6 +163,15 @@ def _compact_reference_video_layout(
     return VideoTokenLayout(used_len=used_length, video_spans=tuple(targets))
 
 
+def _assert_finite_for_dtype(tensor: torch.Tensor, target_dtype: torch.dtype, name: str) -> None:
+    if not tensor.is_floating_point():
+        return
+    cast = target_dtype if target_dtype.is_floating_point and tensor.dtype != target_dtype else None
+    for chunk in tensor.split(4096, dim=0) if tensor.ndim >= 2 else (tensor,):
+        if not torch.isfinite(chunk if cast is None else chunk.to(dtype=cast)).all():
+            raise ValueError(f"{name}: offline weight is non-finite in {target_dtype}")
+
+
 def _reference_kv_video_layout(
     original: VideoTokenLayout,
     reference_positions: torch.Tensor,
@@ -1375,6 +1384,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 (".weight_scale", ".weight_scale_inv", ".input_scale", ".qweight", ".wscales", ".wcscales", ".proj_up")
             ):
                 raise ValueError("startup-merge requires original floating checkpoint weights")
+            source_name = name
             layout = "plain"
             if ".attn.sla_module." in name:
                 if name not in params:
@@ -1384,12 +1394,11 @@ class MiniMaxH3DiTModel(nn.Module):
                 default_weight_loader(params[name], loaded_weight)
                 loaded.add(name)
                 continue
-            if strict_offline and name in source_names:
-                raise ValueError(f"duplicate offline H3 weight: {name}")
-            if diffusers_weights:
+            if diffusers_weights or strict_offline:
                 if name in source_names:
-                    raise ValueError(f"duplicate Diffusers H3 weight: {name}")
+                    raise ValueError(f"duplicate {'Diffusers' if diffusers_weights else 'offline'} H3 weight: {name}")
                 source_names.add(name)
+            if diffusers_weights:
                 serialized_target = self._serialized_weight_map.get(name)
                 if serialized_target is not None:
                     if startup_lora is not None:
@@ -1407,8 +1416,6 @@ class MiniMaxH3DiTModel(nn.Module):
                     # channel-scale parameter and TP loaders consume [N].
                     loaded_weight = loaded_weight.squeeze(-1)
                 name, layout = f"{target[0]}.{kind}", target[1]
-            elif strict_offline:
-                source_names.add(name)
             param = params.get(name)
             if param is None:
                 if diffusers_weights:
@@ -1419,6 +1426,8 @@ class MiniMaxH3DiTModel(nn.Module):
                     raise ValueError(f"H3 checkpoint weight has no model parameter: {name}")
                 logger.warning("Skipping MiniMax H3 weight not present in model: %s", name)
                 continue
+            if strict_offline:
+                _assert_finite_for_dtype(loaded_weight, param.dtype, source_name)
             weight_loader = getattr(param, "weight_loader", default_weight_loader)
             if startup_lora is not None:
                 module_name, _, parameter_name = name.rpartition(".")
@@ -1510,7 +1519,6 @@ class MiniMaxH3DiTModel(nn.Module):
             )
             default_weight_loader(params["rope.inv_freq"], rope)
             loaded.add("rope.inv_freq")
-<<<<<<< HEAD
         required_sla = {
             name
             for name, param in params.items()
@@ -1521,10 +1529,8 @@ class MiniMaxH3DiTModel(nn.Module):
         for name, param in params.items():
             if ".attn.sla_module." in name and name not in loaded and getattr(param, "is_checkpoint_optional", False):
                 nn.init.zeros_(param)
-=======
         if strict_offline and (missing := params.keys() - loaded):
             raise ValueError(f"offline H3 checkpoint is incomplete: {sorted(missing)[:8]}")
->>>>>>> 7559ea3af ([Hardware][Ascend] Support MiniMax-H3 ModelSlim offline MXFP4/MXFP8 DiT quantization)
         return loaded
 
     @staticmethod
