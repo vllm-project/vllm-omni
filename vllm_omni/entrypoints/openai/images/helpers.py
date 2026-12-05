@@ -45,6 +45,7 @@ from vllm_omni.entrypoints.openai.protocol.images import (
     SegmentationMaskFormat,
     SegmentationRLE,
 )
+from vllm_omni.model_extras import MAX_GENERATED_IMAGE_SIZE_EXTRA_ARG, enforces_max_generated_image_size
 
 logger = init_logger(__name__)
 
@@ -104,6 +105,23 @@ def _check_max_generated_image_size(
                 f"exceeds the maximum allowed size of {max_generated_image_size} pixels. "
                 f"You can reduce the requested size or increase the server's --max-generated-image-size limit.",
             )
+
+
+def _max_generated_image_size_extra_args(
+    raw_request: Request, engine_client: Any, app_state_args: Any
+) -> dict[str, Any]:
+    """Hand --max-generated-image-size to a pipeline that picks its own output size (``size=auto`` checks the input).
+
+    Only models that declare ``enforces_max_generated_image_size`` in ``model_extras`` get the key, so pipelines that
+    reject unknown ``extra_args`` are unaffected.
+    """
+    max_generated_image_size = getattr(app_state_args, "max_generated_image_size", None)
+    if max_generated_image_size is None:
+        return {}
+    od_config = _get_diffusion_od_config(raw_request, engine_client)
+    if not enforces_max_generated_image_size(getattr(od_config, "model_class_name", None)):
+        return {}
+    return {MAX_GENERATED_IMAGE_SIZE_EXTRA_ARG: int(max_generated_image_size)}
 
 
 def _build_hunyuan_edit_extra_args(

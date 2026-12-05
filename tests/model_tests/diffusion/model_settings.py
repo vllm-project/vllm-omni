@@ -210,4 +210,11 @@ DIFFUSION_TEST_SETTINGS = {
         model_type_marker=ModelTypeMarker.DIFFUSION,
         extra_test_groups=[[DiffusionAccs.CPU_OFFLOAD]],
     ),
+    "KandinskyImageSRPipeline": DiffusionModelTestOpts(
+        model="kandinskylab/Kandinsky-ImageSR-2.0",
+        builder=diff_model_builders.tiny_kandinsky_image_sr_builder,
+        supported_tasks=[DiffusionTasks.IMAGE_TO_IMAGE],
+        model_type_marker=ModelTypeMarker.DIFFUSION,
+        check_multi_output=False,
+    ),
 }
