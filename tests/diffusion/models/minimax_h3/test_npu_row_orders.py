@@ -60,6 +60,8 @@ def test_gather_projection_reads_current_weights(mocker):
     x = torch.randn(2, 4)
     layout = RowParallelResidual(group, rows=64, width=64)
 
+    mocker.patch.object(layout, "_column_matches", return_value=True)
+
     def fused(local, rhs, name, size, *, gather_output):
         assert (name, size, gather_output) == ("tp", 4, False)
         assert rhs.is_contiguous()
@@ -94,6 +96,7 @@ def test_request_replication_obeys_group_budget_and_reads_new_weights(mocker, re
     )
     model = SimpleNamespace(blocks=blocks)
     layout = RowParallelResidual(group, rows=64, width=64)
+    mocker.patch.object(layout, "verified_grouped_shapes", side_effect=lambda shapes, sample: shapes)
     device = SimpleNamespace(mem_get_info=lambda _: (cost * 2, cost * 8))
     mocker.patch.object(torch, "npu", device, create=True)
     mocker.patch.dict(sys.modules, {"torch_npu": SimpleNamespace(npu_grouped_matmul=lambda *args: None)})
@@ -150,6 +153,7 @@ def test_replica_requests_pin_validated_weights_and_observe_peer_mutations(mocke
     model = SimpleNamespace(blocks=[SimpleNamespace(mlp=mlp, attn=attn)])
     group = SimpleNamespace(world_size=4, rank_in_group=2, device_group=object(), cpu_group=object())
     layout = RowParallelResidual(group, rows=64, width=64)
+    mocker.patch.object(layout, "verified_grouped_shapes", side_effect=lambda shapes, sample: shapes)
     mocker.patch.object(torch, "npu", SimpleNamespace(mem_get_info=lambda _: (4096, 8192)), create=True)
     mocker.patch.dict(sys.modules, {"torch_npu": SimpleNamespace(npu_grouped_matmul=lambda *args: None)})
     remote_change = False
@@ -201,3 +205,98 @@ def test_exchange_attention_heads_before_ordinary_projection(rank, mocker):
     mocker.patch.dict(sys.modules, {"torch_npu": SimpleNamespace(npu_grouped_matmul=grouped)})
     expected = [(h @ w.t()).chunk(4)[rank] for h, w in zip(heads, weights, strict=True)]
     assert torch.equal(layout.project_attention(heads[rank], weights), layout.fold_partials(expected))
+
+
+def test_grouped_projection_qualification_checks_all_peers_and_preserves_rng(mocker):
+    layout = RowParallelResidual(SimpleNamespace(world_size=4, rank_in_group=0, cpu_group=object()), rows=128, width=32)
+
+    def grouped(xs, weights, **kwargs):
+        values = [x @ w for x, w in zip(xs, weights, strict=True)]
+        if values[0].size(1) == 48:
+            values[-1].view(torch.int16)[-1, -1].bitwise_xor_(1)
+        return values
+
+    mocker.patch.dict(sys.modules, {"torch_npu": SimpleNamespace(npu_grouped_matmul=grouped)})
+
+    def agree(flags, **kwargs):
+        assert flags.tolist() == [1, 0, 1]
+        flags[0] = 0
+
+    vote = mocker.patch("torch.distributed.all_reduce", side_effect=agree)
+    sample = torch.empty(128, 32, dtype=torch.bfloat16)
+    state = torch.get_rng_state().clone()
+    shapes = {(32, 32), (48, 32), (64, 32)}
+    assert layout.verified_grouped_shapes(shapes, sample) == {(64, 32)}
+    assert layout.verified_grouped_shapes(shapes, sample) == {(64, 32)}
+    assert torch.equal(torch.get_rng_state(), state)
+    vote.assert_called_once()
+
+
+@pytest.mark.parametrize("remote_veto", [False, True])
+def test_column_witness_checks_full_result_and_uses_native_fallback(remote_veto, mocker):
+    group = SimpleNamespace(world_size=4, rank_in_group=0, cpu_group=None)
+    layout = RowParallelResidual(group, rows=256, width=32)
+    layer = torch.nn.Linear(32, 48, dtype=torch.bfloat16, bias=False)
+    layer.quant_method = SimpleNamespace(apply=lambda layer, x, bias: layer(x))
+
+    def collective(x, rhs):
+        value = x.repeat(4, 1) @ rhs
+        if not remote_veto:
+            value.view(torch.int16)[-1, -1].bitwise_xor_(1)
+        return value
+
+    fused = mocker.patch.object(layout, "_gather_mm", side_effect=collective)
+    gather = mocker.patch.object(layout, "gather", side_effect=lambda x: x.repeat(4, 1))
+    votes = []
+
+    def vote(value, **kwargs):
+        votes.append(value.item())
+        if remote_veto and len(votes) == 2:
+            value.zero_()
+
+    mocker.patch("torch.distributed.all_reduce", side_effect=vote)
+    x = torch.randn(64, 32, dtype=torch.bfloat16)
+    state = torch.get_rng_state().clone()
+    with torch.no_grad():
+        expected = layer(x.repeat(4, 1))
+        assert torch.equal(layout.column(layer, x), expected)
+        assert torch.equal(layout.column(layer, x), expected)
+    assert torch.equal(torch.get_rng_state(), state)
+    assert votes == [1, int(remote_veto)]
+    fused.assert_called_once()
+    assert gather.call_count == 2
+
+
+def test_active_request_requalifies_replicas_after_token_layout_changes(mocker):
+    from vllm_omni.diffusion.layers.activation import SiluAndMul
+    from vllm_omni.diffusion.models.minimax_h3.npu.row_parallel import RequestProjectionReplicas
+
+    mlp = torch.nn.Module()
+    mlp.fc1 = torch.nn.Linear(32, 64, bias=False, dtype=torch.bfloat16)
+    mlp.fc2 = torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)
+    mlp.act_fn = SiluAndMul()
+    attn = torch.nn.Module()
+    attn.out_proj = torch.nn.Linear(16, 32, bias=False, dtype=torch.bfloat16)
+    model = SimpleNamespace(blocks=[SimpleNamespace(attn=attn, mlp=mlp)])
+    group = SimpleNamespace(world_size=4, rank_in_group=0, cpu_group=None, device_group=None)
+    large = RowParallelResidual(group, rows=256, width=32)
+    small = RowParallelResidual(group, rows=64, width=32)
+    mocker.patch.object(large, "verified_grouped_shapes", side_effect=lambda shapes, x: shapes)
+    mocker.patch.object(small, "verified_grouped_shapes", return_value={tuple(attn.out_proj.weight.shape)})
+    mocker.patch("torch.distributed.all_reduce")
+    mocker.patch.dict(sys.modules, {"torch_npu": SimpleNamespace(npu_grouped_matmul=lambda *args: None)})
+    mocker.patch.object(torch, "npu", SimpleNamespace(mem_get_info=lambda _: (2**28, 2**29)), create=True)
+
+    def gather(target, source, **kwargs):
+        target.view(-1, *source.shape).copy_(source.expand(4, *source.shape))
+
+    mocker.patch("torch.distributed.all_gather_into_tensor", side_effect=gather)
+    request = RequestProjectionReplicas()
+    with torch.no_grad():
+        request.prepare(model, large, torch.empty(256, 32, dtype=torch.bfloat16))
+        assert set(request.weights) == {attn, mlp}
+        held = request.weights
+        request.prepare(model, small, torch.empty(64, 32, dtype=torch.bfloat16))
+        assert set(request.weights) == {attn}
+        assert held[attn][0] is request.weights[attn][0]
+        assert mlp in held

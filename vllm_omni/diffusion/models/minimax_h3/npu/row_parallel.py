@@ -41,6 +41,8 @@ class RowParallelResidual:
         self.width = width
         self.rank = group.rank_in_group
         self.comm_name: str | None = None
+        self._verified_column_shapes: dict[tuple[int, int], bool] = {}
+        self._verified_grouped_shapes: set[tuple[int, int]] | None = None
         # AllReduceChunkMesh rounds each subrange up to 128 bytes (64 BF16
         # elements). The last subrange consumes the remaining elements.
         count = rows * width // 4
@@ -60,6 +62,49 @@ class RowParallelResidual:
         dist.all_reduce(agreement, op=dist.ReduceOp.MIN, group=self.group.cpu_group)
         return bool(agreement.item())
 
+    def _projection_witness(
+        self, shape: tuple[int, int], sample: torch.Tensor, generator: torch.Generator
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # Each device builds the same full input. A private generator leaves the
+        # request's sampler unchanged. Both operators receive the production
+        # strides and dimensions, including any partially populated final tile.
+        output_width, input_width = shape
+        weight = torch.randn(output_width, input_width, device=sample.device, dtype=sample.dtype, generator=generator)
+        pattern = torch.randn(64, input_width, device=sample.device, dtype=sample.dtype, generator=generator)
+        inputs = pattern.repeat((self.rows + 63) // 64, 1)[: self.rows].contiguous()
+        return inputs, weight, torch.nn.functional.linear(inputs, weight)
+
+    def _grouped_matches(self, shape: tuple[int, int], sample: torch.Tensor, generator: torch.Generator) -> bool:
+        import torch_npu
+
+        inputs, weight, reference = self._projection_witness(shape, sample, generator)
+        shards = list(inputs.chunk(self.group.world_size))
+        actual = torch_npu.npu_grouped_matmul(shards, [weight.t()] * len(shards), split_item=0, group_type=-1)
+        return all(
+            torch.equal(x.view(torch.int16), y.view(torch.int16))
+            for x, y in zip(actual, reference.chunk(self.group.world_size), strict=True)
+        )
+
+    def verified_grouped_shapes(self, shapes: set[tuple[int, int]], sample: torch.Tensor) -> set[tuple[int, int]]:
+        if self._verified_grouped_shapes is not None:
+            return self._verified_grouped_shapes
+
+        # Small or irregular GEMMs can select a different inner reduction in
+        # the grouped kernel. Keep the native full-row projection in that case.
+        ordered = sorted(shapes)
+        generator = torch.Generator(device=sample.device).manual_seed(9187461)
+        results = []
+        for shape in ordered:
+            try:
+                same = self._grouped_matches(shape, sample, generator)
+            except torch.OutOfMemoryError:
+                same = False
+            results.append(same)
+        agreement = torch.tensor(results, dtype=torch.int32, device="cpu")
+        dist.all_reduce(agreement, op=dist.ReduceOp.MIN, group=self.group.cpu_group)
+        self._verified_grouped_shapes = {shape for shape, ok in zip(ordered, agreement.tolist(), strict=True) if ok}
+        return self._verified_grouped_shapes
+
     def shard(self, tensor: torch.Tensor) -> torch.Tensor:
         return tensor.chunk(4, dim=0)[self.rank]
 
@@ -68,23 +113,44 @@ class RowParallelResidual:
         dist.all_gather_into_tensor(full, tensor.contiguous(), group=self.group.device_group)
         return full
 
-    def column(self, layer, tensor: torch.Tensor) -> torch.Tensor:
+    def _gather_mm(self, tensor: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
         import torch_npu
 
         if self.comm_name is None:
             backend = self.group.device_group._get_backend(tensor.device)
             self.comm_name = backend.get_hccl_comm_name(self.rank)
-        # The native collective feeds gathered token blocks to GEMM as they
-        # arrive. Read the live projection weight on every call, including
-        # after checkpoint reloads.
-        result, _ = torch_npu.npu_all_gather_base_mm(
-            tensor.contiguous(),
-            layer.weight.t().contiguous(),
-            self.comm_name,
-            self.group.world_size,
-            gather_output=False,
+        return torch_npu.npu_all_gather_base_mm(
+            tensor.contiguous(), rhs, self.comm_name, self.group.world_size, gather_output=False
+        )[0]
+
+    def _column_matches(self, shape: tuple[int, int], sample: torch.Tensor) -> bool:
+        generator = torch.Generator(device=sample.device).manual_seed(917031)
+        witness = None
+        try:
+            inputs, weight, reference = self._projection_witness(shape, sample, generator)
+            witness = self.shard(inputs), weight.t().contiguous(), reference
+        except torch.OutOfMemoryError:
+            pass
+        ready = torch.tensor(witness is not None, dtype=torch.int32, device="cpu")
+        dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=self.group.cpu_group)
+        if not ready.item():
+            return False
+        assert witness is not None
+        local, rhs, ref = witness
+        actual = self._gather_mm(local, rhs)
+        match = torch.tensor(
+            torch.equal(actual.view(torch.int16), ref.view(torch.int16)), dtype=torch.int32, device="cpu"
         )
-        return result
+        dist.all_reduce(match, op=dist.ReduceOp.MIN, group=self.group.cpu_group)
+        return bool(match.item())
+
+    def column(self, layer, tensor: torch.Tensor) -> torch.Tensor:
+        shape = tuple(layer.weight.shape)
+        if shape not in self._verified_column_shapes:
+            self._verified_column_shapes[shape] = self._column_matches(shape, tensor)
+        if self._verified_column_shapes[shape]:
+            return self._gather_mm(tensor, layer.weight.t().contiguous())
+        return layer.quant_method.apply(layer, self.gather(tensor), bias=None)
 
     def row(self, layer, tensor: torch.Tensor) -> torch.Tensor:
         local = layer.quant_method.apply(layer, tensor, bias=None)
@@ -189,6 +255,8 @@ def native_residual(model, tensor: torch.Tensor) -> RowParallelResidual | None:
                 type(layer.quant_method) is UnquantizedLinearMethod
                 and layer.weight.device == tensor.device
                 and layer.bias is None
+                and layer.weight.is_contiguous()
+                and torch_npu.get_npu_format(layer.weight) == 2  # ACL_FORMAT_ND
                 and layer.weight.dtype == torch.bfloat16
                 for layer in (block.attn.qkv_proj, block.attn.out_proj, block.mlp.fc1, block.mlp.fc2)
             )
@@ -229,12 +297,13 @@ class RequestProjectionReplicas:
 
     def __init__(self) -> None:
         self.weights: dict[torch.nn.Module, tuple[torch.Tensor, ...]] = {}
-        self.prepared = False
+        self._layout: RowParallelResidual | None = None
 
     def prepare(self, model, layout: RowParallelResidual, tensor: torch.Tensor) -> None:
-        if self.prepared:
+        if self._layout is layout:
             return
-        self.prepared = True
+        self._layout = layout
+        self.weights = {}
         import torch_npu
 
         from vllm_omni.diffusion.layers.activation import SiluAndMul
@@ -261,8 +330,15 @@ class RequestProjectionReplicas:
         # residual. Keep them first when only part of the model fits.
         projections = [(b.attn, (b.attn.out_proj.weight,)) for b in model.blocks]
         projections.extend((b.mlp, (b.mlp.fc1.weight, b.mlp.fc2.weight)) for b in model.blocks)
+        if not remaining:
+            return
+        verified = layout.verified_grouped_shapes(
+            {tuple(w.shape) for _, weights in projections for w in weights}, tensor
+        )
         layers = {}
         for layer, weights in projections:
+            if any(tuple(w.shape) not in verified for w in weights):
+                continue
             cost = group.world_size * sum(w.nbytes for w in weights)
             if cost > remaining:
                 break
