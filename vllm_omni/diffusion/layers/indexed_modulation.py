@@ -260,6 +260,11 @@ def _indexed_gate_impl(
     """Return ``x + gate[indices] * other`` without indexed temporaries."""
     if x.is_cpu:
         return (x + gate.index_select(0, indices) * other).to(x.dtype)
+
+    rows, hidden_size = x.shape
+    if rows == 0:
+        return torch.empty_like(x)
+
     if current_omni_platform.is_npu():
         try:
             from mindiesd.layers.index_modulation import indexed_gate as mindiesd_indexed_gate
@@ -267,10 +272,8 @@ def _indexed_gate_impl(
             pass
         else:
             return mindiesd_indexed_gate(x, gate, other, indices)
+
     output = torch.empty_like(x)
-    rows, hidden_size = x.shape
-    if rows == 0:
-        return output
     # Measured and checked bit-identical on NVIDIA only; ROCm keeps the row kernel.
     if x.device.type == "cuda" and torch.version.hip is None:
         _indexed_gate_column_tiled_kernel[(rows, triton.cdiv(hidden_size, _GATE_BLOCK_N))](

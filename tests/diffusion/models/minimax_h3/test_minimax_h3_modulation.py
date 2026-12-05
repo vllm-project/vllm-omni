@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
 from vllm.triton_utils import HAS_TRITON
@@ -9,6 +13,7 @@ from tests.helpers.device import DEVICE_MODULE, DEVICE_TYPE, NVIDIA_CUDA_OR_XPU
 from tests.helpers.mark import hardware_marks, hardware_test
 from vllm_omni.diffusion.layers.indexed_modulation import (
     _MAX_1D_GRID_SIZE,
+    _indexed_gate_impl,
     _iter_row_chunks,
     _launch_row_chunks,
     indexed_gate,
@@ -64,6 +69,24 @@ def test_launch_row_chunks_is_npu_only(device_type, expected_grids_and_offsets):
         ((grid,), (first_arg, second_arg, row_offset), {"block_n": 16})
         for grid, row_offset in expected_grids_and_offsets
     ]
+
+
+@pytest.mark.cpu
+def test_indexed_gate_empty_input_skips_mindiesd(monkeypatch):
+    monkeypatch.setattr(current_omni_platform, "is_npu", Mock(return_value=True))
+    x = torch.empty((0, 5376), device="meta", dtype=torch.bfloat16)
+    other = torch.empty_like(x)
+    gate = x.new_empty((1, x.shape[1]))
+    indices = torch.empty(0, device=x.device, dtype=torch.int64)
+    sdk_gate = Mock(return_value=x)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.index_modulation", SimpleNamespace(indexed_gate=sdk_gate))
+
+    output = _indexed_gate_impl(x, gate, other, indices)
+
+    assert output.shape == x.shape
+    assert output.dtype == x.dtype
+    assert output.device == x.device
+    sdk_gate.assert_not_called()
 
 
 @pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires Ascend NPU")
