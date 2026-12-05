@@ -286,3 +286,106 @@ def test_minimax_h3_prepares_deferred_weights_for_standard_loader(tmp_path, devi
     loader.load_weights(pipeline)
     loader._process_weights_after_loading(pipeline, device)
     assert block.weight.is_meta
+
+
+def _offload_config(**overrides):
+    """The fields ``resolve_offload`` reads, without building a diffusion config."""
+    from types import SimpleNamespace
+
+    values = {
+        "diffusion_offload_config": None,
+        "enable_cpu_offload": False,
+        "enable_layerwise_offload": False,
+        "enable_distributed_layerwise_offload": False,
+        "enable_submodule_offload": False,
+        "dlo_resident_layers": 0,
+        "dlo_use_allgather": True,
+        "pin_cpu_memory": True,
+        "host_weight_runtime_mode": "disabled",
+        "weight_transfer_config": None,
+        "weight_sharing": None,
+        "parallel_config": SimpleNamespace(data_parallel_size=1),
+        "cache_backend": None,
+        "enable_prompt_embed_cache": False,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_file_backed_switch_selects_the_shared_offload_chain():
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+    from vllm_omni.diffusion.offloader.config import (
+        DIT_COMPONENT,
+        TEXT_ENCODER_COMPONENT,
+        DLOTransfer,
+        OffloadStrategy,
+        resolve_offload,
+    )
+
+    config = _offload_config()
+    resolved = MiniMaxH3Pipeline._adopt_file_backed_offload(config)
+
+    assert resolved is resolve_offload(config)
+    assert resolved.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+    assert resolved.components == frozenset({DIT_COMPONENT, TEXT_ENCODER_COMPONENT})
+    assert all(resolved.transfers[name] is DLOTransfer.RANK_LOCAL for name in resolved.components)
+    assert resolved.resident_layers == 1
+
+
+def test_adoption_replaces_a_policy_already_resolved_by_the_guard():
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+    from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
+
+    config = _offload_config()
+    # The constructor's mutual-exclusion guard resolves first.
+    assert resolve_offload_strategy(config) is OffloadStrategy.NONE
+
+    MiniMaxH3Pipeline._adopt_file_backed_offload(config)
+
+    assert resolve_offload_strategy(config) is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+
+
+def test_adopted_selection_keeps_the_encoder_in_the_checkpoint_mmap_plan():
+    from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+    from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT
+    from vllm_omni.diffusion.offloader.module_collector import PipelineModules
+    from vllm_omni.diffusion.offloader.offload_plan import BackingKind
+
+    config = _offload_config()
+    resolved = MiniMaxH3Pipeline._adopt_file_backed_offload(config)
+    plan = MiniMaxH3Pipeline._offload_plan
+    encoder = nn.Identity()
+    modules = PipelineModules(
+        dits=[],
+        dit_names=[],
+        encoders=[encoder],
+        encoder_names=["text_encoder"],
+        vaes=[],
+        vae_names=[],
+    )
+
+    selected = DiffusersPipelineLoader._mmap_encoder_modules(
+        modules,
+        plan,
+        selected=resolved.offloads(TEXT_ENCODER_COMPONENT),
+        use_hsdp=False,
+        dp_size=1,
+        uses_allgather=resolved.uses_allgather(TEXT_ENCODER_COMPONENT),
+    )
+
+    assert selected == (("text_encoder", encoder),)
+    assert plan.component_backing[TEXT_ENCODER_COMPONENT] is BackingKind.CHECKPOINT_MMAP
+    assert TEXT_ENCODER_COMPONENT in plan.one_shot_component_paths
+
+
+def test_transformerless_adoption_keeps_the_encoder_streaming():
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+    from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT, OffloadStrategy
+
+    config = _offload_config()
+    resolved = MiniMaxH3Pipeline._adopt_file_backed_offload(config, load_transformer=False)
+
+    assert resolved.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+    assert resolved.components == frozenset({TEXT_ENCODER_COMPONENT})
+    assert resolved.uses_allgather(TEXT_ENCODER_COMPONENT)

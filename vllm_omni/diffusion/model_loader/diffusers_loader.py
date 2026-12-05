@@ -62,9 +62,10 @@ from vllm_omni.diffusion.offloader.config import (
     TEXT_ENCODER_COMPONENT,
     OffloadStrategy,
     resolve_offload,
+    validate_disk_backing,
 )
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery, PipelineModules
-from vllm_omni.diffusion.offloader.offload_plan import get_offload_plan
+from vllm_omni.diffusion.offloader.offload_plan import BackingKind, OffloadPlan, get_offload_plan
 from vllm_omni.diffusion.registry import DiffusionModelRegistry, initialize_model
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.transformers_utils.repo_utils import hf_api
@@ -165,6 +166,25 @@ def _is_distributed_rank_zero() -> bool:
     )
 
 
+def _encoder_transport_group_size(*, data_parallel_size: int, sequence_parallel_size: int, uses_allgather: bool) -> int:
+    """Return the collective group size that stages one encoder's weights.
+
+    The backend derives its AllGather group from the effective data-parallel
+    size, which falls back to the sequence-parallel size when data parallel is
+    one, and only uses that group for a component whose own transfer is
+    AllGather. Mirror that rule here so the loader and the backend agree under
+    sequence parallelism.
+    """
+    if not uses_allgather:
+        return 1
+    return data_parallel_size if data_parallel_size > 1 else sequence_parallel_size
+
+
+def _host_weight_plan_transfer(dit_uses_allgather: bool, group_size: int) -> str:
+    """Describe a host-weight plan with the same group the sources use."""
+    return "AllGather" if dit_uses_allgather and group_size > 1 else "rank-local"
+
+
 @dataclasses.dataclass(frozen=True)
 class _HSDPLoadRoot:
     name: str
@@ -185,6 +205,41 @@ class _PreShardedHSDPLoadPlan:
     groups: list[_HSDPModuleLoadGroup]
     bindings: dict[str, TensorBinding]
     binding_names: frozenset[str]
+
+
+def _dit_modules_for_mmap_plan(
+    modules: object, plan: object, *, selected: bool = True
+) -> tuple[tuple[str, nn.Module], ...]:
+    """DiTs whose resolved backing keeps the checkpoint-mmap plan.
+
+    A DiT declaring ``PINNED`` (or a reserved ``DISK`` declaration the resolver
+    degrades) keeps the ordinary loader and pinned staging; planning it from
+    the checkpoint would leave meta parameters behind. A DiT the run did not
+    select is not planned at all: the ordinary loader must keep its weights,
+    because the backend only realizes selected components.
+    """
+    if not selected:
+        return ()
+    declared = plan.component_backing if plan is not None else {}
+    return tuple(
+        (name, dit)
+        for name, dit in zip(modules.dit_names, modules.dits)
+        if declared.get(name, BackingKind.CHECKPOINT_MMAP) is BackingKind.CHECKPOINT_MMAP
+    )
+
+
+def _meta_components_outside_plan(
+    plan: object,
+    component_modules: Sequence[tuple[str, nn.Module]],
+) -> list[str]:
+    """Components left on meta although the plan does not own their source."""
+    planned = plan.planned_source_prefixes
+    return [
+        prefix
+        for prefix, module in component_modules
+        if f"{prefix}." not in planned
+        and any(getattr(tensor, "is_meta", False) for tensor in (*module.parameters(), *module.buffers()))
+    ]
 
 
 class DiffusersPipelineLoader(HWRLoaderMixin):
@@ -810,8 +865,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 dit_uses_allgather = dit_distributed_offload and resolved_offload.uses_allgather(DIT_COMPONENT)
                 tensor_parallel_size = int(self.parallel_config.tensor_parallel_size)
                 use_hsdp = bool(self.parallel_config.use_hsdp)
-                data_parallel_size = int(self.parallel_config.data_parallel_size)
-                sequence_parallel_size = int(self.parallel_config.sequence_parallel_size)
+                data_parallel_size = int(self.parallel_config.data_parallel_size or 1)
+                sequence_parallel_size = int(self.parallel_config.sequence_parallel_size or 1)
                 dlo_group_size = data_parallel_size if data_parallel_size > 1 else sequence_parallel_size
                 modules = ModuleDiscovery.discover(model)
                 plan = get_offload_plan(model)
@@ -853,6 +908,15 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     )
 
                 plan_result = None
+                # A DiT that resolves to PINNED (declared explicitly, or a
+                # reserved DISK declaration the resolver degrades) must keep the
+                # ordinary loader and its pinned staging. Planning it from the
+                # checkpoint would skip ordinary materialization while the
+                # backend's per-component eligibility keeps it out of mmap
+                # realization, leaving meta parameters behind.
+                dit_mmap_modules = _dit_modules_for_mmap_plan(
+                    modules, plan, selected=resolved_offload.offloads(DIT_COMPONENT)
+                )
                 weight_sources = self._get_weight_sources(model)
                 hwr_state = None
                 if not self._force_canonical_load:
@@ -881,29 +945,74 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 hwr_active = hwr_state is not None
                 if hwr_active and hwr_state is not None:
                     self.host_weight_plan = cast(HostWeightPlan | None, hwr_state.get("plan"))
-                if dit_distributed_offload and not hwr_active and not self._force_canonical_load:
+                plan_result = None
+                encoder_mmap_modules: tuple[tuple[str, nn.Module], ...] = ()
+                if distributed_offload and not hwr_active and not self._force_canonical_load:
                     lora_backend = self.od_config.lora_backend
                     has_distilled_lora = lora_backend in (LoRABackend.DISTILL, "distill") and bool(
                         self.od_config.lora_path
                     )
+                    # Plan only the components the user selected: an encoder
+                    # must not require the DiT to be selected to join the plan.
+                    encoder_uses_allgather = (
+                        resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+                        and resolved_offload.uses_allgather(TEXT_ENCODER_COMPONENT)
+                    )
+                    encoder_mmap_modules = self._mmap_encoder_modules(
+                        modules,
+                        plan,
+                        selected=resolved_offload.offloads(TEXT_ENCODER_COMPONENT),
+                        use_hsdp=use_hsdp,
+                        # The backend transports an AllGather component over
+                        # the effective data-parallel group, which falls back
+                        # to sequence parallel when DP is one. A rank-local
+                        # encoder uses no collective at all, so its group is 1.
+                        dp_size=_encoder_transport_group_size(
+                            data_parallel_size=data_parallel_size,
+                            sequence_parallel_size=sequence_parallel_size,
+                            uses_allgather=encoder_uses_allgather,
+                        ),
+                        uses_allgather=encoder_uses_allgather,
+                    )
+                    # Scope the online-quantization preflight to the DiTs
+                    # actually being planned: an unselected DiT cannot
+                    # disqualify an otherwise eligible encoder.
                     plan_result = build_checkpoint_mmap_plan(
                         model,
-                        dit_modules=tuple(zip(modules.dit_names, modules.dits)),
+                        dit_modules=dit_mmap_modules,
                         sources=weight_sources,
                         model_path=str(self.od_config.model) or None,
                         tensor_parallel_size=tensor_parallel_size,
                         use_hsdp=use_hsdp,
-                        online_quantization=any(self._has_online_quant(dit) for dit in modules.dits),
+                        online_quantization=any(self._has_online_quant(module) for _, module in dit_mmap_modules),
                         has_distilled_lora=has_distilled_lora,
+                        encoder_modules=encoder_mmap_modules,
                     )
                     self.host_weight_plan = plan_result.plan
 
                 host_weight_plan = self.host_weight_plan
 
                 if host_weight_plan is not None:
+                    stranded = _meta_components_outside_plan(
+                        host_weight_plan, (*dit_mmap_modules, *encoder_mmap_modules)
+                    )
+                    if stranded:
+                        # A component preflight can drop one component while the
+                        # rest of the plan succeeds (for example an incompatible
+                        # encoder fusion). The dropped component was still built
+                        # on meta for the mmap path, so the ordinary loader would
+                        # copy into parameters without storage. Fail with the
+                        # planning reason instead.
+                        raise RuntimeError(
+                            "DLO checkpoint-mmap planning left meta tensors in component(s) "
+                            f"{stranded} whose weight sources are outside the host-weight plan; "
+                            "the ordinary loader cannot materialize meta parameters "
+                            "(planning reason: "
+                            f"{getattr(plan_result, 'fallback_reason', None) or 'component preflight failed'})"
+                        )
                     logger.info(
                         "DLO host-weight plan active (%s, %s): skipping ordinary materialization for %s",
-                        "AllGather" if dit_uses_allgather and dlo_group_size > 1 else "rank-local",
+                        _host_weight_plan_transfer(dit_uses_allgather, dlo_group_size),
                         host_weight_plan.backing_kind,
                         sorted(host_weight_plan.planned_source_prefixes) or "legacy DiT sources",
                     )
@@ -923,11 +1032,23 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             planned_weights=host_weight_plan.bindings,
                         )
                 else:
-                    if dit_distributed_offload and plan_result is not None:
+                    if distributed_offload and plan_result is not None:
                         logger.info(
                             "DLO direct checkpoint mmap unavailable; using ordinary loader: %s",
                             plan_result.fallback_reason,
                         )
+                        meta_tensors = [name for name, parameter in model.named_parameters() if parameter.is_meta]
+                        if meta_tensors and not has_online_quantization(model):
+                            # The pipeline built these components on meta because
+                            # it expected the mmap plan to realize them. Ordinary
+                            # weight loaders copy into the target tensor, which a
+                            # meta tensor cannot accept, so fail with the planning
+                            # reason instead of surfacing a copy error mid-load.
+                            raise RuntimeError(
+                                "DLO checkpoint-mmap planning failed after the model was built on meta, "
+                                "so the ordinary loader cannot materialize it "
+                                f"({plan_result.fallback_reason}); first meta tensors: {meta_tensors[:5]}"
+                            )
                     logger.debug("Loading weights on %s ...", load_device)
                     if offload_after_quant:
                         marked = self._request_offload_after_quant(model)
@@ -1030,6 +1151,54 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         materialization onto the ``meta`` device (upstream vLLM
         ``uses_meta_device=True``, e.g. online FP8)."""
         return has_online_quantization(model)
+
+    @staticmethod
+    def _mmap_encoder_modules(
+        modules: PipelineModules,
+        plan: OffloadPlan | None,
+        *,
+        selected: bool,
+        use_hsdp: bool,
+        dp_size: int,
+        uses_allgather: bool,
+    ) -> tuple[tuple[str, nn.Module], ...]:
+        """Encoders whose declaration the loader can serve from checkpoint mmap.
+
+        The same fail-closed rule the resolver applies decides eligibility here,
+        so an encoder never joins the plan with a backing the backend will
+        refuse to stream; every other encoder keeps the ordinary loader.
+
+        Eligibility is per-component: the encoder's own transport decides, so a
+        rank-local encoder still streams even when the DiT uses a multi-rank
+        AllGather transfer. The backend resolves each component's transport
+        independently of the DiT.
+
+        A rank that owns no encoder shard holds a weight-less stub. It has no
+        weight source to plan from, and planning it would fail the whole plan,
+        the DiT included, so the stub stays on the ordinary loader.
+        """
+        if plan is None or not selected:
+            return ()
+        selected_encoders: list[tuple[str, nn.Module]] = []
+        for name, encoder in zip(modules.encoder_names, modules.encoders):
+            if getattr(encoder, "is_loaded", True) is False:
+                continue
+            if encoder_component_type(name, plan) != TEXT_ENCODER_COMPONENT:
+                continue
+            requested = plan.component_backing.get(name)
+            if requested is None or requested is BackingKind.PINNED:
+                continue
+            unsupported = validate_disk_backing(
+                backing=requested,
+                one_shot=name in plan.one_shot_component_paths,
+                use_hsdp=use_hsdp,
+                dp_size=dp_size,
+                uses_allgather=uses_allgather,
+            )
+            if unsupported is not None:
+                continue
+            selected_encoders.append((name, encoder))
+        return tuple(selected_encoders)
 
     @staticmethod
     def _unsupported_dlo_allgather_online_quant_methods(model: nn.Module) -> tuple[str, ...]:
@@ -1876,7 +2045,12 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         parameters = dict(model.named_parameters())
         targets: dict[str, torch.Tensor] = {**dict(model.named_buffers()), **parameters}
         preserved_params = {param for root in roots for param in root.context.ignored_params or ()}
-        binding_names = frozenset(plan.bindings)
+        # Pre-sharded HSDP streams one checkpoint slice per runtime tensor; a
+        # fused binding has no single slice, so it cannot join this plan.
+        dit_bindings = {name: binding for name, binding in plan.bindings.items() if isinstance(binding, TensorBinding)}
+        if len(dit_bindings) != len(plan.bindings):
+            raise ValueError("Pre-sharded HSDP cannot serve fused checkpoint bindings")
+        binding_names = frozenset(dit_bindings)
         self._release_hsdp_checkpoint_targets_to_meta(
             model,
             targets,
@@ -1888,7 +2062,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         return _PreShardedHSDPLoadPlan(
             roots=roots,
             groups=groups,
-            bindings=plan.bindings,
+            bindings=dit_bindings,
             binding_names=binding_names,
         )
 
