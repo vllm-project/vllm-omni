@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import zmq
 from pytest_mock import MockerFixture
 from vllm.v1.engine.utils import EngineZmqAddresses
 
@@ -1718,7 +1719,9 @@ class TestConnectRemoteEngineCoresCoordinator:
 
         @contextmanager
         def fake_socket_ctx(*args, **kwargs):
-            yield mocker.Mock()
+            # Startup wraps the socket to read serving metadata from the handshake.
+            with zmq.Context() as context, context.socket(zmq.ROUTER) as handshake:
+                yield handshake
 
         mocker.patch("vllm_omni.engine.stage_engine_startup.zmq_socket_ctx", return_value=fake_socket_ctx())
         mock_wait = mocker.patch("vllm_omni.engine.stage_engine_startup.wait_for_engine_startup", autospec=True)
