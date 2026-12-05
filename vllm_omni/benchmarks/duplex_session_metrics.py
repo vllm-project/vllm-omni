@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from vllm_omni.benchmarks.audio_continuity import collect_duplex_audio_continuity
 from vllm_omni.metrics.definitions import compute_audio_rtf
 
 if TYPE_CHECKING:
@@ -268,6 +269,9 @@ def collect_duplex_session_metrics(
 
     request_metrics: list[dict[str, object]] = []
     output_tokens = 0
+    continuity_rows = collect_duplex_audio_continuity(
+        collector.events, collector.event_received_at_s, after_s=stream_start
+    )
     for request_index, response_id in enumerate(collector.response_ids):
         timing = collector.timing_summary(
             after_s=stream_start,
@@ -284,6 +288,8 @@ def collect_duplex_session_metrics(
             "request_index": request_index,
             "response_id": response_id,
         }
+        if response_id in continuity_rows:
+            metric["audio_continuity"] = continuity_rows[response_id]
         if timing.get("output_modality") == "text":
             # Classify the turn even when it ended before any text arrived.
             metric["output_modality"] = "text"
@@ -320,7 +326,13 @@ def collect_duplex_session_metrics(
                 for stage_id, snapshot in stage_metrics.items()
                 if isinstance(snapshot, dict)
             }
-        if isinstance(raw_metric, dict) or copied_stages or isinstance(stage0, dict) or isinstance(stage_metrics, dict):
+        if (
+            isinstance(raw_metric, dict)
+            or copied_stages
+            or isinstance(stage0, dict)
+            or isinstance(stage_metrics, dict)
+            or "audio_continuity" in metric
+        ):
             request_metrics.append(metric)
     apply_session_stats_to_request_metrics(request_metrics, session_stats)
     session_metrics = summarize_session_request_metrics(
