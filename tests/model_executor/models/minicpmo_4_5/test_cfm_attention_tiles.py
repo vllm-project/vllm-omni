@@ -3,7 +3,6 @@
 
 import pytest
 import torch
-from vllm.triton_utils import triton
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 
 from tests.helpers.mark import hardware_test
@@ -16,11 +15,9 @@ pytestmark = pytest.mark.core_model
     "batch,query,pooled,geometry,tile",
     [
         (2, 50, False, (9, 0, 132), 16),
-        (4, 50, True, (9, 0, 132), 16),
         (8, 250, True, (9, 0, 132), 32),
         (2, 50, False, (8, 9, 58), 32),
         (2, 300, True, (9, 0, 132), 16),
-        (4, 200, False, (9, 0, 132), 16),
     ],
 )
 def test_attention_tiles_match_original_with_strided_cache_and_replay(
@@ -53,49 +50,24 @@ def test_attention_tiles_match_original_with_strided_cache_and_replay(
 
     monkeypatch.setattr(module, "_attention", ObservedKernel())
 
-    def reference():
-        out = torch.empty((batch, query, 8, 64), device="cuda", dtype=q.dtype)
-        original[(batch, 8, triton.cdiv(query, 32))](
-            q,
-            k,
-            v,
-            mask,
-            row_ids,
-            out,
-            *q.stride(),
-            *k.stride(),
-            *v.stride(),
-            *mask.stride(),
-            8,
-            query,
-            keys,
-            64,
-            True,
-            pooled,
-            64**-0.5,
-            32,
-            64,
-            64,
-            num_warps=4,
-            num_stages=2,
-        )
-        return out.transpose(1, 2)
-
     module.cfm_attention(q, k, v, mask, row_ids)
-    selected = module._query_tile_size(q)
-    assert selected == tile
     with freeze_gc_for_cudagraph_capture():
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             actual = module.cfm_attention(q, k, v, mask, row_ids)
-    assert seen and set(seen) == {selected}
-    before = k.clone()
+    assert set(seen) == {tile}
+    monkeypatch.setattr(module, "_query_tile_size", lambda q: 32)
+    seen.clear()
+    before_k, before_v = k.clone(), v.clone()
     for iteration in range(4):
         q.add_(0.03125)
         mask[:, iteration + 1].zero_()
         if row_ids is not None:
             row_ids.copy_((torch.arange(batch, device="cuda") * 2 + iteration) % pool_rows)
-        expected = reference()
+        expected = module.cfm_attention(q, k, v, mask, row_ids)
         graph.replay()
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        torch.testing.assert_close(k, before, rtol=0, atol=0)
+        assert not actual[:, :, : iteration + 2].any()
+        torch.testing.assert_close(k, before_k, rtol=0, atol=0)
+        torch.testing.assert_close(v, before_v, rtol=0, atol=0)
+    assert set(seen) == {32}

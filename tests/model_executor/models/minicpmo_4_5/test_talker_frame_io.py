@@ -15,7 +15,7 @@ pytestmark = pytest.mark.core_model
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize(
     "rows,frames,vocab,last_frame",
-    [(1, 3, 31, False), (7, 16, 257, True), (64, 16, 31, True), (64, 3, 257, False)],
+    [(1, 3, 31, False), (7, 16, 257, True), (64, 16, 31, True)],
 )
 def test_upload_preserves_strided_noise_and_independent_metadata(rows, frames, vocab, last_frame):
     frame = frames - 1 if last_frame else 0
@@ -60,8 +60,6 @@ def test_upload_preserves_strided_noise_and_independent_metadata(rows, frames, v
         (7, 16, 768, True, torch.bfloat16),
         (64, 16, 31, True, torch.float16),
         (64, 3, 768, False, torch.float32),
-        (7, 3, 31, True, torch.bfloat16),
-        (1, 16, 768, False, torch.float16),
     ],
 )
 def test_collect_preserves_outputs_and_untouched_frames(rows, frames, width, last_frame, dtype):

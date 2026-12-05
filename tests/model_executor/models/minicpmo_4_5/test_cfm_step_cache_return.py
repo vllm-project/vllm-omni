@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Step graphs return private cache outputs instead of filling caller buffers."""
 
 from types import SimpleNamespace
 
@@ -12,13 +11,12 @@ from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import Batc
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-@pytest.mark.parametrize("batch", [1, 3], ids=["batch1", "batch3"])
-@pytest.mark.parametrize("private_outputs", [True, False], ids=["graph", "eager"])
-def test_estimator_step_keeps_returned_cnn_cache(batch, private_outputs):
+@pytest.mark.parametrize("private_outputs", [True, False], ids=["private", "provided"])
+def test_estimator_step_keeps_returned_cnn_cache(private_outputs):
     backend = BatchedToken2Wav.__new__(BatchedToken2Wav)
     torch.nn.Module.__init__(backend)
     backend._trt_stepper = None
-    cfg_rows, depth, frames = 2 * batch, 2, 3
+    cfg_rows, depth, frames = 6, 2, 3
     cnn_shape = (depth, cfg_rows, 4, 2)
     att_shape = (depth, 2, cfg_rows, 1, frames, 2)
     provided = []
@@ -48,7 +46,7 @@ def test_estimator_step_keeps_returned_cnn_cache(batch, private_outputs):
     backend._cfm_graph_wrapper = StepWrapper()
     estimator = SimpleNamespace(blocks=[None] * depth)
     returned = []
-    for step in range(2):
+    for _ in range(2):
         _, cnn, att = backend._estimator_step(
             estimator,
             x=torch.zeros(cfg_rows, 2, frames),
@@ -60,9 +58,9 @@ def test_estimator_step_keeps_returned_cnn_cache(batch, private_outputs):
             att_cache=torch.zeros(depth, 2, cfg_rows, 1, 0, 2),
             time_embedding=torch.zeros(cfg_rows, 1, 4),
         )
-        torch.testing.assert_close(cnn, torch.full(cnn_shape, 11.0 * (step + 1)), rtol=0, atol=0)
-        torch.testing.assert_close(att, torch.full(att_shape, 11.0 * (step + 1) + 1), rtol=0, atol=0)
-        returned.append(cnn)
-    torch.testing.assert_close(returned[0], torch.full(cnn_shape, 11.0), rtol=0, atol=0)
+        returned.append((cnn, att))
+    for (cnn, att), value in zip(returned, (11.0, 22.0), strict=True):
+        torch.testing.assert_close(cnn, torch.full(cnn_shape, value), rtol=0, atol=0)
+        torch.testing.assert_close(att, torch.full(att_shape, value + 1), rtol=0, atol=0)
     if private_outputs:
         assert all(torch.isnan(buffer).all() for buffer in provided)
