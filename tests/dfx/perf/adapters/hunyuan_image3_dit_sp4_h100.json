@@ -52,6 +52,7 @@
       "backend": "sglang",
       "num-gpus": 4,
       "tp-size": 1,
+      "sp-degree": 4,
       "ulysses-degree": 4,
       "ring-degree": 1,
       "cfg-parallel-size": 1,
@@ -64,7 +65,7 @@
     "comparison_status": "candidate",
     "comparison_gaps": [
       "H100 issue 192 row: 4-card distil DiT TP1/SP4, random 1024x1024, concurrency 1 and 4. Source case is test_hunyuan_image3_distil_fp8_dit_sp4.",
-      "Serve args are tp-size 1, ulysses-degree 4, ring-degree 1, cfg-parallel-size 1, vae-tiling true. EP4, VAE patch 4, and INT8 have no equivalent flag.",
+      "Serve args are tp-size 1, sp-degree 4, ulysses-degree 4, ring-degree 1, cfg-parallel-size 1, vae-tiling true. EP4, VAE patch 4, INT8, and gpu_memory_utilization 0.65 have no equivalent flag.",
       "Two warmups and seed 42 are added to match PR 11661."
     ]
   },

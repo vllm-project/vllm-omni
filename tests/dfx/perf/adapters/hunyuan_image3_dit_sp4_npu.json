@@ -52,6 +52,7 @@
       "backend": "sglang",
       "num-gpus": 4,
       "tp-size": 1,
+      "sp-degree": 4,
       "ulysses-degree": 4,
       "ring-degree": 1,
       "cfg-parallel-size": 1,
@@ -63,10 +64,9 @@
   "result_metadata": {
     "comparison_status": "candidate",
     "comparison_gaps": [
-      "The comparison source stays the GPU case test_hunyuan_image3_distil_fp8_dit_sp4. PR 11661's A3 case test_hunyuan_image3_distil_int8_dit_sp4_a3 is not in this checkout.",
-      "Inherited workload: random 1024x1024 generation, eight steps, concurrency 1 and 4, prompts 16 and 32. Added num_warmups 2, top-level seed 42, and extra_body seed 42 to match the 11661 A3 case.",
-      "Issue 192's distilled quantization and PR 11661's INT8 quantization_config are omitted. sglang 0.5.23 does not accept that INT8 spec, and H100 fp8 is not copied.",
-      "Single-stage TP1/SP4 is tp-size 1, ulysses-degree 4, ring-degree 1, and cfg-parallel-size 1. EP4 and vae_patch_parallel_size 4 have no flag. VAE tiling is --vae-tiling."
+      "Live main A3 case test_hunyuan_image3_distil_int8_dit_sp4_a3 is not in this checkout, so the resolver still audits the GPU source test_hunyuan_image3_distil_fp8_dit_sp4. The workload that matches both is random 1024x1024, eight steps, concurrency 1 and 4, prompts 16 and 32. Added num_warmups 2, top-level seed 42, and extra_body seed 42 from the A3 case.",
+      "Mapped from that A3 case onto sglang 0.5.23: num-gpus 4, tp-size 1, sp-degree 4, ulysses-degree 4, ring-degree 1, cfg-parallel-size 1, vae-tiling true.",
+      "Not mapped: INT8 quantization_config, EP4, vae_patch_parallel_size 4, gpu_memory_utilization 0.65, and allgather_degree 1. --vae-sp is not used as patch degree 4. H100 fp8 is not copied."
     ]
   },
   "hardware_override": {

@@ -84,11 +84,10 @@
   "result_metadata": {
     "comparison_status": "candidate",
     "comparison_gaps": [
-      "The comparison source stays the GPU case test_hunyuan_image3_distil_fp8_ar_tp2_dit_sp2 in this branch. PR 11661's A3 case test_hunyuan_image3_distil_int8_ar_tp2_dit_sp2_a3 is not in this checkout.",
-      "Inherited workload: custom image edits, concurrency 1 and 16, prompts 16 and 96, eight steps, extra_body seed 42. Added num_warmups 2 and top-level seed 42 to match the 11661 A3 case.",
-      "Issue 192 asks for distilled quantized weights. PR 11661 uses vLLM INT8 (AR moe int8_per_channel_static, DiT method int8 with quantize_experts). sglang 0.5.23 --quantization online methods are fp8, mxfp4, and convrot_int8, so neither INT8 spec nor H100 fp8 is passed.",
-      "AR TP2 on devices 0,1 and DiT TP1/SP2/EP2/VAE patch 2 on devices 2,3 are not passed. --stages was rejected, and there is no expert-parallel or vae-patch-parallel-size flag. --vae-tiling is set; --vae-use-tiling was rejected. --vae-sp is not used as a substitute for patch degree 2.",
-      "custom_ensure_client_side_data, return_stage_metrics, and the DiT-only cfg_parallel_size 1 stay on the vLLM side of PR 11661 and are not added to this single HunyuanImage3Pipeline launch."
+      "Live main A3 case test_hunyuan_image3_distil_int8_ar_tp2_dit_sp2_a3 is not in this checkout, so the resolver still audits the GPU source test_hunyuan_image3_distil_fp8_ar_tp2_dit_sp2. The shared workload is custom image edits, concurrency 1 and 16, prompts 16 and 96, eight steps, extra_body seed 42. Added num_warmups 2 and top-level seed 42 from the A3 case.",
+      "Mapped: Distil model, num-gpus 4, and vae-tiling true. This is not the default 8-card platforms.npu.",
+      "Not mapped: no --stages, so AR TP2 on devices 0,1 is not split from DiT TP1/SP2/Ulysses2/ring1/CFG1 on devices 2,3. Also omitted: AR INT8 routed experts with BF16 dense linears, DiT INT8, AR mem 0.85, DiT mem 0.65, enforce_eager, prefix cache off, max_num_batched_tokens 32768, EP2, vae_patch_parallel_size 2, allgather_degree 1, and the shared-memory connector. --vae-sp is not patch degree 2. --quantization does not accept the INT8 config. H100 fp8 is not copied.",
+      "custom_ensure_client_side_data and return_stage_metrics stay on the vLLM A3 case and are not added to this launch."
     ]
   },
   "hardware_override": {

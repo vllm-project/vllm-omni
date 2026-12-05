@@ -93,11 +93,12 @@ def test_adapter_keeps_source_workload(name):
         assert (
             serve["num-gpus"],
             serve["tp-size"],
+            serve["sp-degree"],
             serve["ulysses-degree"],
             serve["ring-degree"],
             serve["cfg-parallel-size"],
             serve["vae-tiling"],
-        ) == (4, 1, 4, 1, 1, True)
+        ) == (4, 1, 4, 4, 1, 1, True)
         for rejected in ("stages", "vae-use-tiling", "vae-patch-parallel-size", "quantization"):
             assert rejected not in serve
         assert mark["num_cards"] == 4
