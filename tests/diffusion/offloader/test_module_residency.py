@@ -265,6 +265,41 @@ def test_allocator_cache_releases_when_telemetry_is_unavailable(monkeypatch, pat
     empty_cache.assert_called_once_with()
 
 
+@pytest.mark.parametrize(
+    ("max_cached_bytes", "min_free_bytes", "reserved", "free", "expected_release"),
+    [
+        (8, 16, 18, 16, False),
+        (8, 16, 19, 80, True),
+        (8, 16, 18, 15, True),
+        (8, None, 18, 5, False),
+        (8, None, 18, 4, True),
+        (None, 16, 35, 16, False),
+        (None, 16, 36, 80, True),
+        (0, 0, 10, 0, False),
+        (0, 0, 11, 80, True),
+    ],
+)
+def test_allocator_cache_absolute_bounds(
+    monkeypatch, patched_runtime, max_cached_bytes, min_free_bytes, reserved, free, expected_release
+):
+    empty_cache, _ = patched_runtime
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda _device: reserved)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda _device: 10)
+    monkeypatch.setattr(residency_module.current_omni_platform, "get_device_memory", lambda _device: (free, 100))
+    retention = BoundedAllocatorCache(
+        torch.device("cpu"), max_cached_bytes=max_cached_bytes, min_free_bytes=min_free_bytes
+    )
+
+    assert retention.release_if_needed() is expected_release
+    assert empty_cache.call_count == int(expected_release)
+
+
+@pytest.mark.parametrize("field", ["max_cached_bytes", "min_free_bytes"])
+def test_allocator_cache_rejects_negative_byte_limits(field):
+    with pytest.raises(ValueError, match=f"{field} must be nonnegative"):
+        BoundedAllocatorCache(torch.device("cpu"), **{field: -1})
+
+
 @pytest.fixture
 def npu_allocator_runtime(mocker):
     device = mocker.Mock(spec=torch.device)
@@ -316,12 +351,16 @@ def test_npu_allocator_cache_uses_registered_device_telemetry(
         query.assert_not_called()
 
 
+@pytest.mark.parametrize("absolute_bounds", [False, True])
 @pytest.mark.parametrize("unavailable_api", ["memory_reserved", "memory_allocated"])
 def test_npu_allocator_cache_releases_when_registered_telemetry_is_unavailable(
-    patched_runtime, npu_allocator_runtime, unavailable_api
+    patched_runtime, npu_allocator_runtime, unavailable_api, absolute_bounds
 ):
     empty_cache, _ = patched_runtime
     retention, device_module, get_device_module, get_device_memory, generic_telemetry = npu_allocator_runtime
+    if absolute_bounds:
+        retention.max_cached_bytes = 8
+        retention.min_free_bytes = 16
     getattr(device_module, unavailable_api).side_effect = NotImplementedError("NPU telemetry unavailable")
 
     assert retention.release_if_needed()
@@ -334,9 +373,15 @@ def test_npu_allocator_cache_releases_when_registered_telemetry_is_unavailable(
         query.assert_not_called()
 
 
-def test_npu_allocator_cache_forced_release_does_not_query_telemetry(patched_runtime, npu_allocator_runtime):
+@pytest.mark.parametrize("absolute_bounds", [False, True])
+def test_npu_allocator_cache_forced_release_does_not_query_telemetry(
+    patched_runtime, npu_allocator_runtime, absolute_bounds
+):
     empty_cache, _ = patched_runtime
     retention, device_module, get_device_module, get_device_memory, generic_telemetry = npu_allocator_runtime
+    if absolute_bounds:
+        retention.max_cached_bytes = 8
+        retention.min_free_bytes = 16
 
     assert retention.release_if_needed(force=True)
 

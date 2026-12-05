@@ -144,40 +144,82 @@ def test_non_reply_rank_drops_decoded_output_storage(monkeypatch):
     assert placeholder.dtype == output.dtype
 
 
-def test_decode_releases_only_audio_before_return(monkeypatch):
+@pytest.mark.parametrize("retain_predecode_cache", [False, True])
+def test_decode_releases_only_audio_before_return(monkeypatch, retain_predecode_cache):
     """Video is released by the callers of ``decode`` -- after quantization."""
     from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
+    from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache
 
     video = torch.ones((1, 1, 4, 4))
     audio = torch.ones((1, 8))
+    gib = 1024**3
+    retention = (
+        BoundedAllocatorCache(torch.device("cpu"), max_cached_bytes=8 * gib, min_free_bytes=16 * gib)
+        if retain_predecode_cache
+        else None
+    )
+    events = []
+    empty_cache = Mock(side_effect=lambda: events.append("release"))
+
+    def decode_video(_latent):
+        events.append("decode")
+        return video
+
     pipeline = SimpleNamespace(
         device=torch.device("cpu"),
-        video_vae=Mock(decode_latent=Mock(return_value=video)),
+        video_vae=Mock(decode_latent=Mock(side_effect=decode_video)),
         audio_vae=Mock(decode_latent=Mock(return_value=audio)),
         _component_on_device=lambda component: nullcontext(),
         _offload_model_cpu_stage_output=Mock(side_effect=lambda value: value),
-        _release_stage_cache=Mock(),
+        _release_stage_cache=empty_cache,
+        _predecode_cache_retention=retention,
     )
+    monkeypatch.setattr(module.current_omni_platform, "empty_cache", empty_cache)
     monkeypatch.setattr(
         module.current_omni_platform,
         "create_autocast_context",
         lambda **kwargs: nullcontext(),
     )
 
-    actual_video, actual_audio = MiniMaxH3Pipeline.decode(
-        pipeline,
-        torch.zeros(1),
-        torch.zeros(1),
-        height=2,
-        width=3,
-    )
+    # Re-evaluate both bounds on each decode; a retained first request must
+    # not suppress cleanup when later requests encounter memory pressure.
+    for reserved, free, within_bounds in [(18, 16, True), (19, 80, False), (18, 15, False)]:
+        events.clear()
+        pipeline._offload_model_cpu_stage_output.reset_mock()
+        reserved_query = Mock(return_value=reserved * gib)
+        allocated_query = Mock(return_value=10 * gib)
+        free_query = Mock(return_value=(free * gib, 100 * gib))
+        monkeypatch.setattr(torch.accelerator, "memory_reserved", reserved_query)
+        monkeypatch.setattr(torch.accelerator, "memory_allocated", allocated_query)
+        monkeypatch.setattr(module.current_omni_platform, "get_device_memory", free_query)
 
-    assert actual_video.shape[-2:] == (2, 3)
-    assert actual_audio is audio
-    calls = pipeline._offload_model_cpu_stage_output.call_args_list
-    assert len(calls) == 1
-    assert calls[0].args[0] is audio
+        actual_video, actual_audio = MiniMaxH3Pipeline.decode(
+            pipeline,
+            torch.zeros(1),
+            torch.zeros(1),
+            height=2,
+            width=3,
+        )
+
+        torch.testing.assert_close(actual_video, video[..., :2, :3], rtol=0, atol=0)
+        assert actual_audio is audio
+        calls = pipeline._offload_model_cpu_stage_output.call_args_list
+        assert len(calls) == 1
+        assert calls[0].args[0] is audio
+        assert events == (["decode"] if retain_predecode_cache and within_bounds else ["release", "decode"])
+        for query in (reserved_query, allocated_query, free_query):
+            assert query.call_count == int(retain_predecode_cache)
+
+
+@pytest.mark.parametrize("value", ["retain", "true", 1, None])
+def test_predecode_retention_rejects_non_boolean_configuration(value):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
+
+    config = OmniDiffusionConfig(additional_config={"minimax_h3_predecode_cache_retention": value})
+    with pytest.raises(ValueError, match="minimax_h3_predecode_cache_retention must be a boolean"):
+        MiniMaxH3Pipeline(od_config=config)
 
 
 def _recording_release(events, releases):
