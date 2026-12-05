@@ -86,6 +86,7 @@
     "comparison_gaps": [
       "Turn speech vocodes once after all codec tokens arrive. TTFP measures arrival of the complete waveform; inter-chunk latency is unavailable.",
       "Thinker radix caching is requested; cache reuse and output quality require device validation. SGLang speculative decoding is disabled on both AR stages; the source CUDA Talker uses ngram speculation.",
+      "The 2026-12-05 issue 192 H100 row asks for chunk plus speculation at C64 on one GPU with two stage-2 replicas. This adapter still resolves test_minicpmo_4_5_async_prefix, which enables prefix caching and deletes stage-0 ngram. No source case is both async chunk and speculation at C64.",
       "Stage memory budgets are unmeasured. The shared source does not pin the dataset; this adapter pins the revision recorded for build 21408. Full checkpoint revision and container identity remain unverified."
     ],
     "speaker_source": "dataset_reference_audio",

@@ -88,7 +88,7 @@
     "comparison_status": "candidate",
     "comparison_gaps": [
       "Issue 192 places stages 0 and 1 on card 0 and stage 2 on card 1. This is not the H100 two-replica Code2Wav layout.",
-      "The inherited workload stays P1088 / C64 / warmup 0 with async chunk and Thinker prefix caching.",
+      "The inherited workload stays P1088 / C64 / warmup 0 with async chunk and Thinker prefix caching. The 2026-12-05 issue 192 row asks for chunk plus speculation. This source deletes stage-0 ngram so prefix caching can stay on. test_minicpmo_4_5_default keeps ngram but sets async_chunk false, and test_minicpmo_4_5_a3_2card is a different 2-card replica layout with 512 prompts at C64. This adapter is not that updated row.",
       "Thinker radix cache stays requested. SGLang speculative decoding stays disabled; the CUDA Talker uses ngram speculation.",
       "WER and SIM gates are inherited. No scorer device is reserved because card 1 hosts Code2Wav.",
       "Talker max_running_requests is 64. The smoke YAML's limit of 32 is a different run.",
