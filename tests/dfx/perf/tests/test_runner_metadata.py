@@ -177,8 +177,8 @@ def test_default_runner_discovery_excludes_sglang():
 @pytest.mark.parametrize(
     ("config_name", "model_type"),
     [
-        ("tests/test_qwen3_tts_sglang.json", "tts"),
-        ("tests/test_qwen3_omni_sglang.json", "omni"),
+        ("adapters/qwen3_tts_base_h100_c64.json", "tts"),
+        ("adapters/qwen3_omni_seed_tts_h100.json", "omni"),
         ("adapters/qwen3_omni_seed_tts_replica2.json", "omni"),
     ],
 )
@@ -210,7 +210,11 @@ def test_sglang_uses_common_client_metadata(monkeypatch, sweep_name, sweep_value
     from tests.dfx.perf.scripts import run_benchmark
 
     monkeypatch.setattr(run_benchmark, "SERVER_TYPE", "sglang-omni")
-    monkeypatch.setattr(run_benchmark, "CONFIG_FILE_PATH", str(Path(__file__).with_name("test_qwen3_omni_sglang.json")))
+    monkeypatch.setattr(
+        run_benchmark,
+        "CONFIG_FILE_PATH",
+        str(Path(__file__).parents[1] / "adapters" / "qwen3_omni_seed_tts_h100.json"),
+    )
     monkeypatch.setattr(run_benchmark, "get_runtime_resource_label", lambda: "H200")
     calls = []
 
@@ -1111,7 +1115,11 @@ def test_perf_sweep_confirms_h100_ttfp_with_median(
     from tests.dfx.perf.scripts import run_benchmark
 
     monkeypatch.setattr(run_benchmark, "SERVER_TYPE", server_type)
-    monkeypatch.setattr(run_benchmark, "CONFIG_FILE_PATH", str(Path(__file__).with_name("test_qwen3_omni_sglang.json")))
+    monkeypatch.setattr(
+        run_benchmark,
+        "CONFIG_FILE_PATH",
+        str(Path(__file__).parents[1] / "adapters" / "qwen3_omni_seed_tts_h100.json"),
+    )
     server = ServerEndpoint(model="test-model")
     config = {
         "test_name": "test_confirm_h100_ttfp",

@@ -21,7 +21,7 @@ def test_provenance_uses_actual_checkout_and_files(monkeypatch):
     monkeypatch.setenv("BUILDKITE_PIPELINE_SLUG", "approved-comparison-pipeline")
     monkeypatch.setattr(experiment_metadata.subprocess, "check_output", lambda *args, **kwargs: "a" * 40 + "\n")
     metadata = experiment_metadata.comparison_provenance(
-        test_config="tests/dfx/perf/tests/test_qwen3_omni_sglang.json",
+        test_config="tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json",
         server_config="tests/dfx/perf/deploy/sgl_qwen3_omni.yaml",
         server_revision="22d4ace88f9547777b819a69d7691204bb9ce847",
     )
@@ -103,7 +103,7 @@ def weekly_environment(tmp_path, monkeypatch):
 @pytest.mark.parametrize("server_type,revision", [("sglang-omni", "c" * 40), ("sglang-diffusion", "0.5.23")])
 def test_weekly_result_carries_exact_environment_artifact(weekly_environment, server_type, revision):
     metadata = experiment_metadata.comparison_provenance(
-        test_config="tests/dfx/perf/tests/test_qwen3_omni_sglang.json",
+        test_config="tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json",
         server_config=None,
         server_revision=revision,
         server_type=server_type,
@@ -129,7 +129,7 @@ def test_weekly_rejects_environment_from_another_execution(weekly_environment, f
 def test_weekly_rejects_server_different_from_environment_lock(weekly_environment, server_type, revision):
     with pytest.raises(ValueError, match="Running server revision"):
         experiment_metadata.comparison_provenance(
-            test_config="tests/dfx/perf/tests/test_qwen3_omni_sglang.json",
+            test_config="tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json",
             server_config=None,
             server_revision=revision,
             server_type=server_type,
@@ -153,21 +153,17 @@ def test_revision_comes_from_server_python(monkeypatch, direct_url):
 
 
 def test_comparison_config_has_explicit_reproducible_workload():
-    root = Path(__file__).parents[4]
-    config = json.loads((root / "tests/dfx/perf/tests/test_qwen3_omni_sglang.json").read_text())[0]
+    config = resolve_comparison_config("tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json")[0]
     params = config["benchmark_params"][0]
     assert experiment_metadata.configured_num_gpus(config) == 2
-    workload = experiment_metadata.resolved_workload(params, num_prompts=10, num_warmups=2, request_rate=0.1)
-    assert workload["seed"] == 0
-    assert workload["num_warmups"] == 2
-    assert workload["num_prompts"] == 10
-    assert workload["request_rate"] == 0.1
-    assert workload["max_concurrency"] is None
-    extra_body = workload["extra_body"]
-    assert isinstance(extra_body, dict)
-    assert extra_body["seed"] == 42
-    assert extra_body["audio"] == {"voice": "Chelsie", "format": "wav"}
-    assert params["num_prompts"] == [10]
+    workload = experiment_metadata.resolved_workload(
+        params, num_prompts=1088, num_warmups=0, request_rate="inf", max_concurrency=64
+    )
+    assert workload["num_prompts"] == 1088
+    assert workload["max_concurrency"] == 64
+    assert workload["omni_isolate_prefix_cache"] is False
+    assert params["num_prompts"] == [1088]
+    assert params["max_concurrency"] == [64]
 
 
 def test_gpu_count_without_hardware_declaration_is_unknown():

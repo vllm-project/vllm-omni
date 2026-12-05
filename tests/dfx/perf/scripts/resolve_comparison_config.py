@@ -116,6 +116,11 @@ def _qwen_speech_projection(
         if target.get("processes") != {"code2wav": {"num_replicas": 2, "replica_devices": [1, 1]}}:
             raise ValueError("SGLang stage2 topology changed; review the adapter")
         placement = [0, 1, 1]
+    elif layout == "h100-one-replica":
+        # Issue 192: one replica of each stage, Thinker on GPU 0 and Talker/Code2Wav on GPU 1.
+        if "processes" in target:
+            raise ValueError("H100 Qwen placement changed; review the adapter")
+        placement = [0, 1, 1]
     elif layout == "npu-two-card":
         # Issue 192 keeps one code2wav on the second card. The replica2 candidate is separate.
         if "processes" in target:
@@ -338,6 +343,8 @@ def _speech_projection(source: dict, spec: dict, target: dict, root: Path) -> tu
     deploy = deploy_chain[0]
     if profile == "qwen3-omni-speech-npu":
         layout = "npu-a3-main"
+    elif profile == "qwen3-omni-speech-h100":
+        layout = "h100-one-replica"
     elif profile.endswith("-npu"):
         layout = "npu-two-card"
     else:
@@ -494,7 +501,13 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
         raise ValueError("SGLang deployment model differs from the source model")
     deploy_spec = adapter["source_deploy"]
     profile = deploy_spec["profile"]
-    if profile in {"qwen3-omni-speech", "qwen3-omni-speech-npu", "minicpm-o-speech", "minicpm-o-speech-npu"}:
+    if profile in {
+        "qwen3-omni-speech",
+        "qwen3-omni-speech-h100",
+        "qwen3-omni-speech-npu",
+        "minicpm-o-speech",
+        "minicpm-o-speech-npu",
+    }:
         sampling, deploy_evidence = _speech_projection(source, deploy_spec, target, root)
     elif profile in {"qwen3-tts", "qwen3-tts-cuda"}:
         sampling, deploy_evidence = (

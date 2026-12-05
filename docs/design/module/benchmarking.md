@@ -129,7 +129,10 @@ acceptance evidence. Its dedicated pipeline never uploads ordinary NPU tests.
 The five formal NPU adapters are steps in `test-sglang-omni.yml`. The
 `vllm-omni` comparison uploader includes them when
 `BACKEND_COMPARISON_PLATFORM=npu`. Each step resolves `--adapter` and runs on
-Ascend A3. That file's CUDA GPU steps stay the H100 comparison jobs.
+Ascend A3. The same file's CUDA steps are the issue 192 H100 rows that have a
+matching source: Qwen3-Omni Seed-TTS C64, Qwen3-TTS Base C64, and the two
+HunyuanImage cases. Those steps also resolve `--adapter`. Machine blocks come
+from `mirror_hardwares`.
 
 Qwen3-Omni's dataset scenarios use the shared DFX JSON runner. An explicit
 accuracy flag selects scoring independently of concurrency. Accuracy scenarios

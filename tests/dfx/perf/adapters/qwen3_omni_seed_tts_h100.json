@@ -1,0 +1,58 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json",
+    "test_name": "test_qwen3_omni_datasets_cuda_async_seed",
+    "benchmark_name": "async-prefix-seed-tts-c64",
+    "model": "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+    "hardware": {"resource": "H100", "num_cards": 2},
+    "backend": "openai-chat-omni",
+    "endpoint": "/v1/chat/completions"
+  },
+  "test_name": "test_sglang_qwen3_omni_seed_tts_h100_c64",
+  "server_type": "sglang-omni",
+  "server_params": {
+    "env": {
+      "SGLANG_OMNI_STARTUP_TIMEOUT": "1800",
+      "SGLANG_OMNI_WARMUP_TIMEOUT": "1800"
+    },
+    "serve_args": {
+      "config": "tests/dfx/perf/deploy/sgl_qwen3_omni.yaml"
+    }
+  },
+  "benchmark_overrides": {
+    "omni_isolate_prefix_cache": {
+      "expected": true,
+      "value": false,
+      "reason": "The audited SGLang-Omni chat path does not propagate cache_salt; this job disables radix cache."
+    }
+  },
+  "extra_body_additions": {"audio": {"format": "wav"}},
+  "source_deploy": {
+    "file": "vllm_omni/deploy/qwen3_omni_moe.yaml",
+    "profile": "qwen3-omni-speech-h100",
+    "expected": {
+      "model_runner": "v2",
+      "async_chunk": true,
+      "stage_devices": ["0", "1", "1"],
+      "stage_replicas": [1, 1, 1],
+      "stage_tp": [1, 1, 1],
+      "prefix_cache": [true, false, false],
+      "codec_windows": [4, 25, 25]
+    }
+  },
+  "result_metadata": {
+    "benchmark_suite": "qwen3-omni-datasets",
+    "configuration": "sglang-h100-one-replica-no-prefix",
+    "comparison_status": "candidate",
+    "comparison_gaps": [
+      "Issue 192 H100 row: 3 stages, stage 0 on one card and stages 1 and 2 on one card, seed-tts, chunk + prefix, concurrency 64. Source benchmark is async-prefix-seed-tts-c64.",
+      "sgl_qwen3_omni.yaml places Thinker on GPU 0 and one Talker plus one Code2Wav on GPU 1. It is not the two-code2wav replica2 candidate.",
+      "SGLang chat does not propagate cache_salt, so radix cache is disabled. The vLLM source isolates the prefix cache instead."
+    ],
+    "thinker_prefix_caching": false,
+    "prefix_cache_isolation": false,
+    "stage2_replicas": 1,
+    "inference_devices": 2,
+    "speaker_source": "model_default"
+  }
+}

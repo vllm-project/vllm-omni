@@ -70,8 +70,7 @@
     "comparison_gaps": [
       "Issue 192's H100 2-card row is the C64 point of the source sweep (concurrency 8/16/64, prompts 80/128/128). This adapter keeps concurrency 64 and its paired 128 prompts.",
       "The dataset is linyueqian/seed-tts-eval-subset, the in-repo Qwen3-TTS-Base case.",
-      "The 1-card C1 row is not this adapter. The concurrency-1 workload in the same case is still marked num_cards 2.",
-      "Weekly test_qwen3_tts_sglang.json is 2-card C1 with 20 prompts and is not this formal row."
+      "The 1-card C1 row has no 1-card source JSON, so it is not a CI job. The concurrency-1 workload in the same case is still marked num_cards 2."
     ],
     "inference_devices": 2
   }

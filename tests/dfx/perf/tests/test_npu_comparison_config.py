@@ -22,6 +22,7 @@ ADAPTERS = {
     "hunyuan-dit": Path("tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_npu.json"),
 }
 GPU_ADAPTERS = {
+    "qwen3-omni": Path("tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json"),
     "qwen3-tts": Path("tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json"),
     "hunyuan-ar-dit": Path("tests/dfx/perf/adapters/hunyuan_image3_ar_dit_h100.json"),
     "hunyuan-dit": Path("tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_h100.json"),
@@ -111,7 +112,16 @@ def test_h100_adapter_keeps_cuda_mark(name):
     mark = case["mark"][0]["hardware_marks"]
     assert mark["res"] == {"cuda": "H100"}
     assert "quantization" not in case["server_params"].get("serve_args", {})
-    if name == "qwen3-tts":
+    if name == "qwen3-omni":
+        assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [1088])
+        assert params["omni_isolate_prefix_cache"] is False
+        assert mark["num_cards"] == 2
+        deploy_path = resolver.ROOT / case["server_params"]["serve_args"]["config"]
+        deploy = yaml.safe_load(deploy_path.read_text(encoding="utf-8"))
+        assert "processes" not in deploy
+        assert [deploy["stages"][name]["gpu"] for name in ("thinker", "talker_ar", "code2wav")] == [0, 1, 1]
+        assert deploy["stages"]["thinker"]["engine"]["disable_radix_cache"] is True
+    elif name == "qwen3-tts":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [128])
         assert mark["num_cards"] == 2
     elif name == "hunyuan-ar-dit":

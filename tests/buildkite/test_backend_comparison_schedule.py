@@ -7,7 +7,6 @@ from __future__ import annotations
 import json
 import os
 import shlex
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -96,10 +95,12 @@ def comparison_runner(tmp_path: Path):
 @pytest.mark.parametrize(
     ("source", "models", "success"),
     [
-        ("api", "wan22-i2v", True),
-        ("api", "qwen3-tts", True),
+        ("api", "qwen3-tts-base-c64", True),
         ("api", "qwen3-omni-seed-tts-c64", True),
+        ("api", "hunyuan-image3-dit-sp4", True),
         ("schedule", "qwen3-omni-seed-tts-c64", False),
+        ("api", "wan22-i2v", False),
+        ("api", "qwen3-tts", False),
         ("schedule", "wan22-i2v", False),
         ("webhook", "wan22-i2v", False),
         ("api", "", False),
@@ -127,26 +128,25 @@ def test_targeted_refresh_builds_image_only_for_explicit_valid_selection(
         assert "docker build --progress=plain" not in job["command"]
 
 
-def test_targeted_refresh_uploads_only_wan_with_built_image(comparison_runner, tmp_path):
+def test_targeted_refresh_uploads_only_hunyuan_with_built_image(comparison_runner, tmp_path):
     digest = "sha256:" + "c" * 64
     environment = {
         "image_digest": digest,
         "sglang_omni_revision": "b" * 40,
         "installed_packages": {"sglang": {"sglang": "0.5.23"}},
     }
-    result, calls = comparison_runner({}, environment, only_models="wan22-i2v")
+    result, calls = comparison_runner({}, environment, only_models="hunyuan-image3-dit-sp4")
     assert result.returncode == 0, result.stderr
     assert calls == ["buildkite-agent pipeline upload"]
     (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
-    assert job["key"] == "perf-sglang-wan22-i2v"
+    assert job["key"] == "perf-sglang-hunyuan-image3-dit-sp4"
     assert job["depends_on"] == "image-build-sglang-omni"
     container = next(iter(job["plugins"][0].values()))["podSpec"]["containers"][0]
-    assert container["resources"]["limits"]["nvidia.com/gpu"] == 1
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == 4
     assert container["image"].endswith("@" + digest)
     assert "artifact download" in job["command"]
-    assert '.server_revision == "0.5.23"' in job["command"]
+    assert "hunyuan_image3_dit_sp4_h100.json" in job["command"]
     assert "git -C /tmp apply" not in job["command"]
-    assert ".completed == 10" in job["command"]
 
 
 def test_targeted_refresh_uploads_only_tts_without_schedule_condition(comparison_runner, tmp_path):
@@ -159,105 +159,73 @@ def test_targeted_refresh_uploads_only_tts_without_schedule_condition(comparison
     result, calls = comparison_runner(
         {"BACKEND_COMPARISON_ONLY": "refresh", "BUILDKITE_SOURCE": "api"},
         environment,
-        only_models="qwen3-tts",
+        only_models="qwen3-tts-base-c64",
     )
     assert result.returncode == 0, result.stderr
     assert calls == ["buildkite-agent pipeline upload"]
     (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
-    assert job["key"] == "nightly-sglang-omni-qwen3-tts"
+    assert job["key"] == "perf-sglang-qwen3-tts-base-c64"
     assert "if" not in job  # The explicit API selection must survive Buildkite's condition evaluation.
     assert job["depends_on"] == "image-build-sglang-omni"
     assert job["agents"] == {"queue": "mithril-h100-pool"}
-    assert job["env"]["COMPARISON_CONFIG"] == "tests/dfx/perf/tests/test_qwen3_tts_sglang.json"
+    assert "qwen3_tts_base_h100_c64.json" in job["command"]
     container = next(iter(job["plugins"][0].values()))["podSpec"]["containers"][0]
     assert container["resources"]["limits"]["nvidia.com/gpu"] == 2
     assert container["image"].endswith("@" + digest)
     assert "artifact download" in job["command"]
 
 
-@pytest.mark.parametrize("case", ["qwen3-omni-seed-tts-c64", "minicpm-o-seed-tts-c64"])
-def test_shared_candidate_freezes_config_in_benchmark_job(comparison_runner, tmp_path, case):
+def test_issue_192_omni_job_resolves_one_replica_adapter(comparison_runner, tmp_path):
     digest = "sha256:" + "c" * 64
     environment = {
         "image_digest": digest,
         "sglang_omni_revision": "b" * 40,
         "installed_packages": {"sglang": {"sglang": "0.5.23"}},
     }
-    result, calls = comparison_runner({}, environment, only_models=case)
+    result, calls = comparison_runner({}, environment, only_models="qwen3-omni-seed-tts-c64")
     assert result.returncode == 0, result.stderr
     assert calls == ["buildkite-agent pipeline upload"]
     (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
-    assert job["key"] == f"candidate-sglang-{case}" and "unqualified candidate" in job["label"]
+    assert job["key"] == "perf-sglang-qwen3-omni-seed-tts-c64"
     assert "commands" not in job
     assert job["agents"]["queue"] == "mithril-h100-pool"
     container = next(iter(job["plugins"][0].values()))["podSpec"]["containers"][0]
     assert container["resources"]["limits"]["nvidia.com/gpu"] == 2
     assert container["image"].endswith("@" + digest)
-    config = Path(job["env"]["COMPARISON_CONFIG"])
-    assert config == Path(f"tests/dfx/perf/results/generated/{case}/resolved.json")
-    lines = job["command"].replace("$$", "$").splitlines()
-    materialize = next(line for line in lines if " -m tests.dfx.perf.scripts.resolve_comparison_config " in line)
-    check = next(line for line in lines if line.startswith("jq -e "))
-    run = next(line for line in lines if "--test-config-file" in line)
-    audit = next(line for line in lines if line.startswith("jq -se "))
-    assert '--test-config-file "${COMPARISON_CONFIG}"' in run
-    assert lines.index(materialize) < lines.index(check) < lines.index(run) < lines.index(audit)
-    env = {**os.environ, "PYTHONPATH": str(ROOT), "COMPARISON_CONFIG": str(config)}
-    subprocess.run([sys.executable, *shlex.split(materialize)[1:]], cwd=tmp_path, env=env, check=True)
-    subprocess.run(["bash", "-c", check], cwd=tmp_path, env=env, check=True)
-    (case_spec,) = json.loads((tmp_path / config).read_text())
-    snapshot = tmp_path / config.parent
-    assert case_spec["server_params"]["serve_args"]["config"] == str(snapshot.resolve() / "target-deploy.yaml")
-    assert {p.name for p in snapshot.iterdir()} >= {
-        "resolved.json",
-        "source.json",
-        "adapter.json",
-        "source-deploy.yaml",
-        "target-deploy.yaml",
-    }
-    result_file = tmp_path / f"tests/dfx/perf/results/result_{case_spec['test_name']}_example.json"
-    result_file.write_text(
-        json.dumps(
-            {
-                "completed": 1088,
-                "num_prompts": 1088,
-                "failed": 0,
-                "experiment_metadata": {"test_config": {"path": str(config)}},
-            }
-        )
+    assert "qwen3_omni_seed_tts_h100.json" in job["command"]
+    assert "qwen3_omni_seed_tts_replica2.json" not in job["command"]
+    output = tmp_path / "generated"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tests.dfx.perf.scripts.resolve_comparison_config",
+            "--adapter",
+            "tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json",
+            "--output-dir",
+            str(output),
+        ],
+        cwd=ROOT,
+        check=True,
     )
-    subprocess.run(["bash", "-c", audit], cwd=tmp_path, env=env, check=True)
-    archived = {path for glob in job["artifact_paths"] for path in tmp_path.glob(glob)}
-    assert archived == {result_file, *snapshot.iterdir()}
-    case_spec["mark"][0]["hardware_marks"]["num_cards"] = 1
-    (tmp_path / config).write_text(json.dumps([case_spec]))
-    assert subprocess.run(["bash", "-c", check], cwd=tmp_path, env=env).returncode != 0
+    (case_spec,) = json.loads((output / "resolved.json").read_text())
+    assert case_spec["server_params"]["serve_args"]["config"].endswith("target-deploy.yaml")
+    deploy = yaml.safe_load((output / "target-deploy.yaml").read_text())
+    assert "processes" not in deploy
+    assert case_spec["benchmark_params"][0]["max_concurrency"] == [64]
+    assert case_spec["benchmark_params"][0]["omni_isolate_prefix_cache"] is False
 
 
-def test_invalid_shared_source_stops_before_image_job(comparison_runner, tmp_path):
-    (tmp_path / ".buildkite").unlink()
-    paths = [
-        ".buildkite/cuda/scripts/comparison_smoke_pipeline.py",
-        "tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json",
-        "tests/dfx/perf/tests/test_minicpmo_4_5.json",
-    ]
-    for path in paths:
-        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(ROOT / path, tmp_path / path)
-    source = tmp_path / paths[-1]
-    cases = json.loads(source.read_text())
-    for spec in cases:
-        spec["enabled"] = False
-    source.write_text(json.dumps(cases))
+def test_removed_weekly_cases_are_not_selectable(comparison_runner):
     result, calls = comparison_runner(
         {
             "BACKEND_COMPARISON_ONLY": "refresh",
             "BUILDKITE_SOURCE": "api",
             "BACKEND_COMPARISON_CASES": "minicpm-o-seed-tts-c64",
-            "PYTHONPATH": str(ROOT),
         }
     )
-    assert result.returncode != 0 and "disabled" in result.stderr
+    assert result.returncode != 0
+    assert "issue 192" in result.stderr
     assert calls == []
 
 
@@ -317,20 +285,16 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
     assert pipeline["env"] == {"BACKEND_COMPARISON_COMMIT": "${BUILDKITE_COMMIT}"}
     jobs = {step["key"]: step for step in pipeline["steps"]}
     assert set(jobs) == {
-        "nightly-sglang-omni-qwen3-omni",
-        "nightly-sglang-omni-qwen3-tts",
-        "perf-sglang-qwen-image-21",
-        "perf-sglang-minicpm-o",
-        "perf-sglang-minimax-h3",
-        "perf-sglang-wan22-i2v",
+        "perf-sglang-qwen3-omni-seed-tts-c64",
+        "perf-sglang-qwen3-tts-base-c64",
+        "perf-sglang-hunyuan-image3-ar-dit",
+        "perf-sglang-hunyuan-image3-dit-sp4",
     }
     for key, cards in (
-        ("nightly-sglang-omni-qwen3-omni", 2),
-        ("nightly-sglang-omni-qwen3-tts", 2),
-        ("perf-sglang-qwen-image-21", 1),
-        ("perf-sglang-minicpm-o", 1),
-        ("perf-sglang-minimax-h3", 4),
-        ("perf-sglang-wan22-i2v", 1),
+        ("perf-sglang-qwen3-omni-seed-tts-c64", 2),
+        ("perf-sglang-qwen3-tts-base-c64", 2),
+        ("perf-sglang-hunyuan-image3-ar-dit", 4),
+        ("perf-sglang-hunyuan-image3-dit-sp4", 4),
     ):
         job = jobs[key]
         assert job["agents"] == {"queue": "mithril-h100-pool"}
@@ -344,15 +308,9 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
         container = pod["containers"][0]
         assert container["env"][0]["valueFrom"]["secretKeyRef"]["name"] == "hf-readonly-token"
         assert container["resources"]["limits"]["nvidia.com/gpu"] == cards
-        if key in {
-            "perf-sglang-qwen-image-21",
-            "perf-sglang-minimax-h3",
-            "perf-sglang-wan22-i2v",
-        }:
-            assert '.server_revision == "0.5.23"' in job["command"]
-            assert "git -C /tmp apply" not in job["command"]
-            prompts = 3 if key == "perf-sglang-minimax-h3" else 10
-            assert f".completed == {prompts}" in job["command"]
+        assert "resolve_comparison_config --adapter" in job["command"]
+        assert "test_qwen3_omni_sglang.json" not in job["command"]
+        assert "test_qwen3_tts_sglang.json" not in job["command"]
         assert container["image"] == (
             "936637512419.dkr.ecr.us-west-2.amazonaws.com/"
             "vllm-ci-pull-through-cache/q9t5s3a7/vllm-ci-test-repo@" + digest
@@ -362,7 +320,7 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
         assert "artifact download" in job["command"]
         assert job["env"]["COMPARISON_SGLANG_OMNI_REVISION"] == "b" * 40
         assert job["env"]["COMPARISON_SGLANG_REVISION"] == "0.5.23"
-    assert ".completed == 32" in jobs["perf-sglang-minicpm-o"]["command"]
+    assert "qwen3_omni_seed_tts_h100.json" in jobs["perf-sglang-qwen3-omni-seed-tts-c64"]["command"]
     # Rendering the private pull URI does not rewrite the published source lock.
     assert json.loads((tmp_path / "environment.json").read_text()) == environment
 
@@ -399,7 +357,7 @@ def test_invalid_comparison_stops_without_uploading_any_pipeline(comparison_runn
 @pytest.mark.parametrize(
     ("mode", "source", "cases", "success"),
     [
-        ("smoke", "api", "qwen-image,cosmos3-nano", True),
+        ("smoke", "api", "qwen-image,cosmos3-nano", False),
         ("smoke", "webhook", "qwen-image", False),
         ("smoke", "schedule", "qwen-image", False),
         ("smoke", "api", "npu", False),
@@ -414,59 +372,52 @@ def test_manual_smokes_require_explicit_models_and_api_source(
         {"BACKEND_COMPARISON_ONLY": mode, "BUILDKITE_SOURCE": source, "BACKEND_COMPARISON_CASES": cases}
     )
     assert (result.returncode == 0) == success, result.stderr
-    assert calls == (["buildkite-agent pipeline upload"] if success else [])
-    if success:
-        jobs = json.loads((tmp_path / "calls.json").read_text())["steps"]
-        for job in jobs[1:]:
-            assert 'export PYTHONPATH="$$PWD$${PYTHONPATH:+:$$PYTHONPATH}"' in job["command"]
-        assert [job["key"] for job in jobs] == [
-            "image-build-sglang-omni",
-            "smoke-sglang-qwen-image",
-            "smoke-sglang-cosmos3-nano",
-        ]
+    assert calls == []
 
 
-def test_minicpm_performance_runs_after_audio_smoke_on_one_gpu(comparison_runner, tmp_path):
+def test_minicpm_h100_is_not_a_comparison_job(comparison_runner):
     result, calls = comparison_runner(
         {"BACKEND_COMPARISON_ONLY": "smoke", "BUILDKITE_SOURCE": "api", "BACKEND_COMPARISON_CASES": "minicpm-o-perf"}
     )
-    assert result.returncode == 0, result.stderr
-    assert calls == ["buildkite-agent pipeline upload"]
-    image, job = json.loads((tmp_path / "calls.json").read_text())["steps"]
-    assert image["key"] == "image-build-sglang-omni"
-    assert job["key"] == "perf-sglang-minicpm-o"
-    plugin = job["plugins"][0]["github.com/buildkite-plugins/kubernetes-buildkite-plugin"]
-    assert plugin["podSpec"]["containers"][0]["resources"]["limits"]["nvidia.com/gpu"] == 1
-    commands = job["command"]
-    assert commands.startswith("set -eu")
-    assert commands.index(".completed == 1") < commands.index("--test-config-file tests/dfx/perf/tests/")
-    assert commands.index("--test-config-file tests/dfx/perf/tests/") < commands.index(".completed == 32")
-    assert job["artifact_paths"] == [
-        "tests/dfx/perf/results/minicpm-smoke/*.json",
-        "tests/dfx/perf/results/result_test_sglang_minicpmo_4_5_*.json",
-    ]
+    assert result.returncode != 0
+    assert calls == []
+    pipeline = (ROOT / ".buildkite/cuda/test-sglang-omni.yml").read_text()
+    assert "minicpmo_seed_tts_h100.json" not in pipeline
+    assert "test_minicpmo_4_5_sglang.json" not in pipeline
 
 
-def test_npu_platform_uploads_sglang_omni_yaml(comparison_runner):
+def test_npu_platform_uploads_sglang_omni_yaml(comparison_runner, tmp_path):
     result, calls = comparison_runner({"BACKEND_COMPARISON_PLATFORM": "npu", "BACKEND_COMPARISON_ONLY": ""})
     assert result.returncode == 0, result.stderr
-    assert calls == ["buildkite-agent pipeline upload .buildkite/cuda/test-sglang-omni.yml"]
+    assert calls == ["buildkite-agent pipeline upload"]
+    uploaded = json.loads((tmp_path / "calls.json").read_text())
+    keys = {step["key"] for step in uploaded["steps"]}
+    assert "image-build-sglang-omni-npu" in keys
+    npu = next(step for step in uploaded["steps"] if step["key"] == "perf-sglang-npu-qwen3-omni-seed-tts-c64")
+    assert npu["agents"]["resource_class"] == "npu-4"
+    assert npu["image"].endswith("${BUILDKITE_COMMIT}-a3")
+    assert "mirror_hardwares" not in npu
 
 
-def test_existing_label_selected_comparison_still_uploads(comparison_runner):
+def test_existing_label_selected_comparison_still_uploads(comparison_runner, tmp_path):
     result, calls = comparison_runner(
         {"BACKEND_COMPARISON_ONLY": "", "BUILDKITE_BRANCH": "congw729:ci/separate-image", "BUILDKITE_SOURCE": "webhook"}
     )
     assert result.returncode == 0, result.stderr
-    assert calls == ["buildkite-agent pipeline upload .buildkite/cuda/test-sglang-omni.yml"]
-    template = yaml.safe_load((ROOT / ".buildkite/cuda/test-sglang-omni.yml").read_text())
-    tts = next(step for step in template["steps"] if step["key"] == "nightly-sglang-omni-qwen3-tts")
-    assert tts["if"] == (
-        'build.source == "schedule" && '
-        '(build.env("BACKEND_COMPARISON_PLATFORM") == null || '
+    assert calls == ["buildkite-agent pipeline upload"]
+    uploaded = json.loads((tmp_path / "calls.json").read_text())
+    omni = next(step for step in uploaded["steps"] if step["key"] == "perf-sglang-qwen3-omni-seed-tts-c64")
+    cuda_if = (
+        'build.env("BACKEND_COMPARISON_PLATFORM") == null || '
         'build.env("BACKEND_COMPARISON_PLATFORM") == "" || '
-        'build.env("BACKEND_COMPARISON_PLATFORM") == "cuda")'
+        'build.env("BACKEND_COMPARISON_PLATFORM") == "cuda"'
     )
+    assert omni["if"] == cuda_if
+    container = next(iter(omni["plugins"][0].values()))["podSpec"]["containers"][0]
+    assert container["image"].endswith("$BUILDKITE_COMMIT-sglang-omni")
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == 2
+    assert "check_vllm_runtime.py --benchmark-client" in omni["command"]
+    assert "qwen3_omni_seed_tts_replica2" not in omni["command"]
 
 
 def test_shared_bootstrap_reaches_the_pr_owned_cuda_entry():
@@ -521,153 +472,23 @@ def test_child_jobs_verify_the_uploader_commit_before_work(tmp_path: Path, check
         assert (result.returncode == 0) == checkout_matches
 
 
-def test_qwen_image_performance_uses_only_the_verified_image(comparison_runner, tmp_path):
+@pytest.mark.parametrize(
+    "cases",
+    ["qwen-image-21-perf", "wan22-i2v-perf", "cosmos3-t2i-perf", "hunyuanvideo15,minimax-h3", "minimax-h3-perf"],
+)
+def test_removed_workloads_are_not_uploaded(comparison_runner, cases):
     result, calls = comparison_runner(
-        {
-            "BACKEND_COMPARISON_ONLY": "smoke",
-            "BUILDKITE_SOURCE": "api",
-            "BACKEND_COMPARISON_CASES": "qwen-image-21-perf",
-        }
+        {"BACKEND_COMPARISON_ONLY": "smoke", "BUILDKITE_SOURCE": "api", "BACKEND_COMPARISON_CASES": cases}
     )
-    assert result.returncode == 0, result.stderr
-    assert calls == ["buildkite-agent pipeline upload"]
-    (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
-    assert job["key"] == "perf-sglang-qwen-image-21"
-    assert "depends_on" not in job
-    (container,) = next(iter(job["plugins"][0].values()))["podSpec"]["containers"]
-    assert container["image"].endswith("@" + job["env"]["COMPARISON_IMAGE_DIGEST"])
-    assert container["resources"]["limits"]["nvidia.com/gpu"] == 1
-    (config,) = json.loads((ROOT / job["env"]["COMPARISON_CONFIG"]).read_text())
-    reference = json.loads((ROOT / "tests/dfx/perf/tests/test_qwen_image_21_vllm_omni.json").read_text())[0]
-    assert config["server_type"] == "sglang-diffusion"
-    assert config["server_params"]["model"] == reference["server_params"]["model"]
-    (workload,) = config["benchmark_params"]
-    daily = reference["benchmark_params"][0]
-    # Defaults resolved by the common client on build 18773.
-    assert workload == {
-        **daily,
-        "seed": 0,
-        "num_warmups": 2,
-        "extra_body": {**daily["extra_body"], "return_stage_metrics": True},
-    }
-
-
-def test_wan_performance_runs_only_the_selected_video_workload(comparison_runner, tmp_path):
-    result, calls = comparison_runner(
-        {"BACKEND_COMPARISON_ONLY": "smoke", "BUILDKITE_SOURCE": "api", "BACKEND_COMPARISON_CASES": "wan22-i2v-perf"}
-    )
-    assert result.returncode == 0, result.stderr
-    assert calls == ["buildkite-agent pipeline upload"]
-    (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
-    assert job["key"] == "perf-sglang-wan22-i2v"
-    assert job["concurrency"] == 2
-    assert job["concurrency_group"] == "vllm-omni/pr1994/sglang-smoke"
-    assert "depends_on" not in job
-    (container,) = next(iter(job["plugins"][0].values()))["podSpec"]["containers"]
-    assert container["image"].endswith("@" + job["env"]["COMPARISON_IMAGE_DIGEST"])
-    assert container["resources"]["limits"]["nvidia.com/gpu"] == 1
-    assert "validate_sglang_videos.py" in job["command"]
-    assert "sglang-video-image-reference.patch" in job["command"]
-    (config,) = json.loads((ROOT / job["env"]["COMPARISON_CONFIG"]).read_text())
-    reference = json.loads((ROOT / "tests/dfx/perf/tests/test_wan22_i2v_vllm_omni.json").read_text())[0]
-    daily = {key: value for key, value in reference["benchmark_params"][0].items() if key != "baseline"}
-    assert config["benchmark_params"] == [
-        {
-            **daily,
-            "seed": 0,
-            "num_warmups": 2,
-            "extra_body": {
-                **daily["extra_body"],
-                # Resolved from nightly #18955's Wan I2V defaults.
-                "guidance_scale": 5.0,
-                "guidance_scale_2": 5.0,
-                "boundary_ratio": 0.875,
-                "flow_shift": 5.0,
-                "max_sequence_length": 512,
-            },
-        }
-    ]
-    assert config["server_params"]["model"] == reference["server_params"]["model"]
-
-
-def test_cosmos_performance_only_runs_its_two_gpu_workload(comparison_runner, tmp_path):
-    result, _ = comparison_runner(
-        {"BACKEND_COMPARISON_ONLY": "smoke", "BUILDKITE_SOURCE": "api", "BACKEND_COMPARISON_CASES": "cosmos3-t2i-perf"}
-    )
-    assert result.returncode == 0, result.stderr
-    (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
-    assert job["key"] == "perf-sglang-cosmos3-t2i"
-    assert "depends_on" not in job
-    (container,) = next(iter(job["plugins"][0].values()))["podSpec"]["containers"]
-    assert container["resources"]["limits"]["nvidia.com/gpu"] == 2
-    assert container["image"].endswith("@" + job["env"]["COMPARISON_IMAGE_DIGEST"])
-    assert job["command"].index(".completed == 1") < job["command"].index(".completed == 3")
-
-
-def test_video_diagnostics_reuse_image_and_apply_loader_fix_before_gpu(comparison_runner, tmp_path):
-    result, _ = comparison_runner(
-        {
-            "BACKEND_COMPARISON_ONLY": "smoke",
-            "BUILDKITE_SOURCE": "api",
-            "BACKEND_COMPARISON_CASES": "hunyuanvideo15,minimax-h3",
-        }
-    )
-    assert result.returncode == 0, result.stderr
-    jobs = json.loads((tmp_path / "calls.json").read_text())["steps"]
-    assert [j["key"] for j in jobs] == ["smoke-sglang-hunyuanvideo15", "smoke-sglang-minimax-h3"]
-    for job, cards in zip(jobs, [1, 2]):
-        assert "depends_on" not in job
-        container = next(iter(job["plugins"][0].values()))["podSpec"]["containers"][0]
-        assert container["resources"]["limits"]["nvidia.com/gpu"] == cards
-        assert container["image"].endswith("@" + job["env"]["COMPARISON_IMAGE_DIGEST"])
-        assert job["command"].startswith("set -eu")
-        assert job["concurrency"] == 2
-    assert jobs[0]["command"].index("test_sglang_diffusion_loader.py") < jobs[0]["command"].index(
-        "run_sglang_diffusion_smoke.py"
-    )
-
-
-@pytest.mark.parametrize(("case", "cards", "prompts"), [("hunyuanvideo15", 1, 10), ("minimax-h3", 4, 3)])
-def test_formal_video_jobs_validate_smoke_before_measuring(comparison_runner, tmp_path, case, cards, prompts):
-    result, _ = comparison_runner(
-        {"BACKEND_COMPARISON_ONLY": "smoke", "BUILDKITE_SOURCE": "api", "BACKEND_COMPARISON_CASES": f"{case}-perf"}
-    )
-    assert result.returncode == 0, result.stderr
-    (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
-    assert job["key"] == f"perf-sglang-{case}"
-    assert "depends_on" not in job
-    (container,) = next(iter(job["plugins"][0].values()))["podSpec"]["containers"]
-    assert container["resources"]["limits"]["nvidia.com/gpu"] == cards
-    assert job["concurrency"] == 2
-    command = job["command"]
-    assert command.startswith("set -eu")
-    assert command.index(".completed == 1") < command.index("validate_sglang_videos.py")
-    assert command.index("validate_sglang_videos.py") < command.index(
-        f".completed == {prompts}", command.index("validate_sglang_videos.py")
-    )
-    if case == "hunyuanvideo15":
-        assert command.index("validate_sglang_videos.py") < command.index("audit_diffusers_snapshot.py")
-        assert command.index("audit_diffusers_snapshot.py") < command.index(
-            ".completed == 10", command.index("audit_diffusers_snapshot.py")
-        )
-        assert "sglang-diffusers-revision.patch" in command
-        assert "test_sglang_diffusers_revision.py" in command
-        assert "COMPARISON_DIFFUSERS_PATCHES=1" in command
-        assert "tests/dfx/perf/results/validated_hunyuanvideo15_config.json" in job["artifact_paths"]
-    else:
-        # Native MiniMax reports neither frame count nor fps in VideoResponse.
-        # Validate the saved media, retaining only reported performance metrics.
-        assert ".total_video_frames" not in command
-        assert ".total_video_duration_s" not in command
-        (config,) = json.loads((ROOT / job["env"]["COMPARISON_CONFIG"]).read_text())
-        assert config["media_expectations"] == {
-            "width": 1344,
-            "height": 768,
-            "frames": 209,
-            "fps": 24,
-            "require_audio": True,
-            "audio_sample_rate": 32000,
-            "audio_channels": 2,
-            "audio_video_tolerance_s": 0.25,
-        }
-        assert "num_frames" not in config["benchmark_params"][0]["extra_body"]
+    assert result.returncode != 0, result.stdout
+    assert calls == []
+    pipeline = (ROOT / ".buildkite/cuda/test-sglang-omni.yml").read_text()
+    for leftover in (
+        "test_qwen3_omni_sglang.json",
+        "test_qwen3_tts_sglang.json",
+        "test_qwen_image_21_sglang.json",
+        "test_wan22_i2v_sglang.json",
+        "test_minimax_h3_sglang.json",
+        "test_minicpmo_4_5_sglang.json",
+    ):
+        assert leftover not in pipeline

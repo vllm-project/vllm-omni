@@ -54,9 +54,10 @@ through `build-comparison-image.sh --image-only`. The recipe is unchanged: a
 digest-pinned A3 base, `lmsysorg/sglang:v0.5.23-cann9.1.0-a3`. The script then
 copies that digest to
 `swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3`
-so the case steps can name the image when the file is uploaded. Case steps run
-on `ascend-a3`, `npu-2` or `npu-4`, and invoke
-`resolve_comparison_config --adapter`.
+so the case steps can name the image when the file is uploaded. Case steps set
+`mirror_hardwares` to `a3_npu_2` or `a3_npu_4` and invoke
+`resolve_comparison_config --adapter`. The uploader expands those presets and
+points the image at the comparison tag.
 
 | Case | Adapter | Class |
 | --- | --- | --- |
@@ -66,11 +67,11 @@ on `ascend-a3`, `npu-2` or `npu-4`, and invoke
 | HunyuanImage AR+DiT | `tests/dfx/perf/adapters/hunyuan_image3_ar_dit_npu.json` | `npu-4` |
 | HunyuanImage DiT SP4 | `tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_npu.json` | `npu-4` |
 
-CUDA GPU steps in the same file stay skipped while the platform is `npu`.
-The weekly, refresh, and smoke generators are unchanged and do not select
-these adapters. Rows without a matching source JSON stay unimplemented; those
-notes remain on PR #23 and the issue. H3-image is not a case. No device run or
-image publish is claimed by this document.
+CUDA steps in the same file are the issue 192 H100 rows that have a source
+JSON. They use `mirror_hardwares` and `resolve_comparison_config --adapter`,
+and stay skipped while the platform is `npu`. Rows without a matching source
+JSON stay unimplemented. H3-image is not a case. No device run or image
+publish is claimed by this document.
 
 ## Reproducible environment and inputs
 

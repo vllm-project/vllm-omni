@@ -37,7 +37,7 @@ steps:
               exit 1
             fi
           done
-          buildkite-agent pipeline upload .buildkite/cuda/test-sglang-omni.yml
+          python3 .buildkite/cuda/scripts/comparison_smoke_pipeline.py --render | buildkite-agent pipeline upload
           exit 0
         fi
         if [[ -n "$${BACKEND_COMPARISON_PLATFORM:-}" && "$${BACKEND_COMPARISON_PLATFORM}" != "cuda" ]]; then
@@ -82,6 +82,6 @@ steps:
           printf '%s\n' "$${weekly_steps}" | buildkite-agent pipeline upload
           exit 0
         fi
-        buildkite-agent pipeline upload .buildkite/cuda/test-sglang-omni.yml
+        python3 .buildkite/cuda/scripts/comparison_smoke_pipeline.py --render | buildkite-agent pipeline upload
     agents:
       queue: medium_cpu_queue_premerge

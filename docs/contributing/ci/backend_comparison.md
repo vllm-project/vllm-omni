@@ -1,12 +1,12 @@
 # Scheduled backend comparison
 
 PR #1994 is a long-lived experimental branch, periodically synchronized with
-main and kept open for CI. It provides weekly comparisons for Qwen3-Omni, Qwen3-TTS,
-Qwen-Image-2.1, MiniCPM-o 4.5, MiniMax-H3 and
-Wan2.2 I2V on H100 GPUs. Each weekly build resolves SGLang-Omni main once,
-uses its declared compatible SGLang dependency, and builds one immutable
-image for all six models. Reuse the existing daily vLLM-Omni H100 artifacts for the other side
-of the comparison.
+main and kept open for CI. The CUDA comparison jobs are the issue 192 H100
+rows that already have a matching source JSON: Qwen3-Omni Seed-TTS C64,
+Qwen3-TTS Base C64, and the two HunyuanImage cases. Each weekly build resolves
+SGLang-Omni main once, uses its declared compatible SGLang dependency, and
+builds one immutable image for those jobs. Reuse the existing daily vLLM-Omni
+H100 artifacts for the other side of the comparison.
 
 ```mermaid
 flowchart LR
@@ -55,20 +55,27 @@ SHA in `BACKEND_COMPARISON_COMMIT`; both image and benchmark jobs verify their
 checkout against it before executing work. Weekly image tags contain the
 Buildkite build ID, runner SHA and upstream SHA; benchmark jobs pull by digest.
 
-The weekly YAML contains `image-build-sglang-omni` and these benchmark jobs:
+The comparison file contains `image-build-sglang-omni` and the issue 192 CUDA
+rows that already have a matching source JSON. Each job calls
+`resolve_comparison_config --adapter` and takes its machine from
+`mirror_hardwares` in `.buildkite/common/ci_mirror_hardwares.yml`.
 
-| Model | Step key | H100 GPUs | Formal workload |
+| Model | Step key | Preset | Adapter |
 | --- | --- | --- | --- |
-| Qwen3-Omni | `nightly-sglang-omni-qwen3-omni` | 2 | 10 audio requests, 0.1 requests/s |
-| Qwen3-TTS | `nightly-sglang-omni-qwen3-tts` | 2 | 20 voice-clone requests, C1 |
-| Qwen-Image-2.1 | `perf-sglang-qwen-image-21` | 1 | 10 images, 512×512, 20 steps, C1 |
-| MiniCPM-o 4.5 | `perf-sglang-minicpm-o` | 1 | Smoke then 32 audio requests, C1 |
-| MiniMax-H3 | `perf-sglang-minimax-h3` | 4 | Smoke then 3 videos with audio, 1344×768, 209 frames, 24fps, 8 steps, C1 |
-| Wan2.2 I2V | `perf-sglang-wan22-i2v` | 1 | Smoke then 10 videos, 832×480, 81 frames, 16fps, 4 steps, C1 |
+| Qwen3-Omni Seed-TTS C64 | `perf-sglang-qwen3-omni-seed-tts-c64` | `h100_2` | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json` |
+| Qwen3-TTS Base C64 | `perf-sglang-qwen3-tts-base-c64` | `h100_2` | `tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json` |
+| HunyuanImage AR+DiT | `perf-sglang-hunyuan-image3-ar-dit` | `h100_4` | `tests/dfx/perf/adapters/hunyuan_image3_ar_dit_h100.json` |
+| HunyuanImage DiT SP4 | `perf-sglang-hunyuan-image3-dit-sp4` | `h100_4` | `tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_h100.json` |
 
-Cosmos3 and HunyuanVideo-1.5 are paused outside the current priority scope;
-their historical data remains available. HunyuanImage is still under validation
-and is not part of this schedule. Cosmos3's previous formal workload passed in
+Rows without a matching source stay off this schedule: Qwen3-Omni duplexEval,
+Qwen3-TTS 1-card C1, MiniCPM H100 seed-tts and duplexEval, Qwen-Image,
+MiniMax H3, Wan2.2, H3-image, and lingbot 4-card USP4.
+`qwen3_omni_seed_tts_replica2.json` and `minicpmo_seed_tts_h100.json` are not
+these jobs. The old weekly SGLang JSON files for Qwen3-Omni QPS, Qwen3-TTS
+20-prompt C1, Qwen-Image, MiniCPM, MiniMax, and Wan are deleted.
+
+Historical Cosmos3 and HunyuanVideo results remain available, and those jobs
+are not in the current schedule. Cosmos3's previous formal workload passed in
 [build #19030](https://buildkite.com/vllm/vllm-omni/builds/19030).
 HunyuanVideo's formal workload and cached configuration audit passed in
 [build #19558](https://buildkite.com/vllm/vllm-omni/builds/19558), with all 12
@@ -162,13 +169,12 @@ python -m pytest --noconftest -o addopts='' \
 
 ## Workload and version pins
 
-`test_qwen3_omni_sglang.json` selects
-`Qwen/Qwen3-Omni-30B-A3B-Instruct`, random multimodal audio, 10 requests at
-0.1 requests/second, input/output lengths 100, dataset seed 0, and two warmups.
-It requests text and WAV audio with Chelsie, generation seed 42, and the
-configured Talker sampling controls. `sgl_qwen3_omni.yaml` places Thinker on
-GPU 0 and Talker/Code2Wav on GPU 1, with first/steady/context codec windows
-4/25/25. Read those files for the full configuration and memory budgets.
+`qwen3_omni_seed_tts_h100.json` resolves
+`test_qwen3_omni_datasets_cuda_async_seed` / `async-prefix-seed-tts-c64` from
+`test_qwen3_omni_non_full_duplex.json`. `sgl_qwen3_omni.yaml` places one Thinker
+on GPU 0 and one Talker plus one Code2Wav on GPU 1. Radix cache stays off
+because SGLang chat does not propagate `cache_salt`. Read the adapter for the
+recorded gaps.
 
 The weekly image step runs `build_weekly_comparison.py`. It resolves
 SGLang-Omni main to a full SHA, stores it in build-scoped metadata, then reads
@@ -188,8 +194,8 @@ the image's compatibility checks.
 
 After pushing the image, the producer records its digest, installed package
 inventories, upstream installation identity, patch status and runtime source
-hashes in `comparison-environment.json`. Only then are the six GPU jobs
-uploaded. They download this artifact from the image job and use the same
+hashes in `comparison-environment.json`. Only then are the issue 192 CUDA
+jobs uploaded. They download this artifact from the image job and use the same
 image digest. A failed update stops this build without silently substituting
 an older backend. Retries after a completed image reuse its environment lock.
 
