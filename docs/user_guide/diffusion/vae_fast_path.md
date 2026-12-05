@@ -6,8 +6,10 @@ end-to-end time decoding latents to pixels. The decoder is a chunked 3D
 convolutional network whose reference implementation in diffusers moves every
 activation through memory several times per layer (normalization, activation,
 causal padding, feature-cache bookkeeping, shortcut upsampling). vLLM-Omni
-installs a fast path on every loaded Wan VAE that fuses this data movement into
-a handful of Triton kernels. The opt-in `channels_last` level also specializes
+installs a fast path on every supported Wan VAE. CUDA and XPU fuse this data
+movement into a handful of Triton kernels. Ascend delegates spatial padding to
+Conv3D after checking bitwise equivalence, avoiding the materialized padded
+tensor. The opt-in `channels_last` level on CUDA and XPU also specializes
 first-frame convolutions that have no history.
 
 The same fast path also covers image models whose VAE is a Wan VAE under other
@@ -21,8 +23,8 @@ The fast path is controlled by `--vae-fast-path` (engine argument
 
 | Level | Default | Output vs. diffusers | What it does |
 | --- | --- | --- | --- |
-| `lossless` | yes | bit-identical | Fused RMSNorm epilogue, fused causal-conv input assembly and cache refresh, fused shortcut upsampling and residual adds (with the neighbouring convolution biases folded in), single-pass nearest 2x upsampling, preallocated output assembly. |
-| `channels_last` | no | within tolerance (PSNR typically > 60 dB) | Everything in `lossless`, plus channels-last convolution weights, a single-pass channels-last RMSNorm+SiLU kernel that also absorbs the preceding `conv1` bias, and Conv2d for supported single-frame causal convolutions without history. |
+| `lossless` | yes | bit-identical | On CUDA and XPU: fused RMSNorm epilogue, causal-conv input assembly and cache refresh, shortcut upsampling and residual adds, nearest 2x upsampling, and preallocated output assembly. On Ascend: internal causal-Conv3D spatial padding. |
+| `channels_last` | no | within tolerance (PSNR typically > 60 dB) | CUDA/XPU only: everything in `lossless`, plus channels-last convolution weights, a single-pass channels-last RMSNorm+SiLU kernel that also absorbs the preceding `conv1` bias, and Conv2d for supported single-frame causal convolutions without history. |
 | `off` | no | bit-identical | Reference diffusers decoder. |
 
 ```bash
@@ -46,7 +48,12 @@ stages:
 
 ## Behavior and limitations
 
-- Only CUDA and XPU are supported. On other platforms the reference decoder runs.
+- CUDA and XPU support the complete fast path. On Ascend, `lossless` avoids
+  materializing spatial padding for Wan causal Conv3D after a one-time bitwise
+  check for each module and input shape; the remaining decoder operations use
+  their reference implementations. This covers the `wan` family only: on Ascend
+  the other [Wan-family VAEs](#wan-family-vaes) and every encoder keep their
+  reference implementations. Other platforms use the reference decoder.
 - The fast path is installed once per VAE instance when the pipeline is
   initialized. It rebinds the forwards of the loaded decoder modules; parameter
   names, `state_dict` keys and weight loading are unchanged.
@@ -61,7 +68,9 @@ stages:
   bit-identical to `F.silu` on the running toolkit; otherwise SiLU stays a
   separate operation. The startup log reports `fused_silu=...`.
 - Spatially sharded VAE decode (`--vae-parallel-mode spatial_shard_height` or
-  `spatial_shard_width`) supports both fast-path levels. Installation is deferred
+  `spatial_shard_width`) supports both fast-path levels on CUDA and XPU; on
+  Ascend only `lossless` is installed and sharded convolution input assembly
+  stays on the reference path. Installation is deferred
   until the spatial wrappers exist for active multi-GPU execution. With one GPU,
   the normal decoder installs the selected fast path immediately, including the
   default `lossless` level. Halo exchange and global boundary trimming
@@ -326,7 +335,8 @@ gives Qwen-Image-2.1 no decode gain and a slower encode.
 load, `vllm_omni.diffusion.vae_fast_path.apply_vae_fast_paths` gives each
 pipeline VAE the most recently registered `VaeFastPath` that matches it, and
 installs its decoder and its encoder at the configured levels. The Wan-family
-fast path above is the built-in entry (`wan_family`, CUDA and XPU). A VAE with
+fast path above is the built-in entry (`wan_family`, CUDA and XPU, plus the
+decoder-only causal-Conv3D spatial padding on Ascend). A VAE with
 a different architecture gets its own entry instead of its own switches:
 
 ```python
@@ -377,7 +387,8 @@ activations and the cuDNN workspace, not by the output assembly.
 ### Spatial-sharded decode
 
 Wan spatial-shard decode supports both fast-path levels with height or width
-sharding. It reuses the single-GPU normalization, residual, upsampling, and
+sharding on CUDA and XPU; on Ascend the sharded wrappers keep the reference
+convolution input assembly and only `lossless` is installed. It reuses the single-GPU normalization, residual, upsampling, and
 causal-input kernels while keeping halo exchange inside distributed convolutions.
 Both Conv2d and Conv3d use shared halo exchange and output masking helpers.
 The channels-last path uses PyTorch tensor copies for halo exchange and retains
@@ -467,6 +478,15 @@ python benchmarks/diffusion/bench_wan_vae_decode.py \
 The default input is a seeded latent tensor. `--latents /path/to/latents.pt`
 can instead load a saved VAE input after latent mean/std scaling; the benchmark
 selects the temporal prefix requested by `--frames` and checks its shape.
+
+On Ascend, compare the reference decoder with the lossless internal-padding
+path using the same command and an installed Wan-based pipeline:
+
+```bash
+python benchmarks/diffusion/bench_wan_vae_decode.py \
+    --model /path/to/Helios-Distilled --size 640x384 --frames 33 \
+    --dtype fp32 --fast-path off,lossless --warmup 1 --iters 5
+```
 
 The same script benchmarks multi-GPU VAE decode when launched with `torchrun`;
 the decode is timed across all ranks and rank 0 reports:
