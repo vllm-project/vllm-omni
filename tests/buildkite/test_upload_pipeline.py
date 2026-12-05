@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
+import copy
 import json
 import os
 import subprocess
@@ -29,6 +30,7 @@ from upload_pipeline import (  # noqa: E402
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
 
 CUDA_BOOTSTRAP_STEPS = Path(".buildkite/cuda/bootstrap-upload-steps.yml")
 CUDA_READY_YAML = Path(".buildkite/cuda/test-ready.yml")
@@ -472,7 +474,11 @@ def test_nightly_yaml_infers_h100_l4_and_b200(monkeypatch: pytest.MonkeyPatch) -
     """Nightly inferred jobs share card counts across H100/L4 and B200 mirrors."""
     src = yaml.safe_load(NIGHTLY_YAML.read_text(encoding="utf-8"))
     pytest_leaves = [step for step in _leaf_steps(src["steps"]) if "pytest" in str(step.get("commands"))]
-    inferred_leaves = [step for step in pytest_leaves if "mirror_hardwares" not in step]
+    inferred_leaves = [
+        step
+        for step in pytest_leaves
+        if "mirror_hardwares" not in step and step.get("agents", {}).get("queue") != "medium_cpu_queue_premerge"
+    ]
     pinned_leaves = [step for step in pytest_leaves if "mirror_hardwares" in step]
     assert inferred_leaves
 
@@ -987,6 +993,242 @@ def test_shared_helper_dependencies_preserve_broad_and_mixed_routing(
     }
     rendered = _render_test_pipeline(doc, changed_files, pipeline_path=NIGHTLY_YAML)
     assert {step["key"] for step in _iter_steps(rendered)} == expected_keys
+
+
+@pytest.mark.parametrize("pipeline_path", [NIGHTLY_YAML, Path(".buildkite/npu/test-npu-nightly.yml")])
+def test_qwen_image_21_accuracy_shared_helper_routing(monkeypatch: pytest.MonkeyPatch, pipeline_path: Path) -> None:
+    monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "")
+    doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
+    qwen_label = next(
+        step["label"]
+        for step in _iter_steps(doc)
+        if step.get("source_file_dependencies") == "diffusion_qwen_image_21_accuracy"
+    )
+
+    def selected_labels(changed_files: list[str] | None) -> set[str]:
+        rendered = _render_test_pipeline(copy.deepcopy(doc), changed_files, pipeline_path=pipeline_path)
+        return {step["label"] for step in _iter_steps(rendered) if "label" in step}
+
+    helper = "tests/helpers/runtime.py"
+    wan = "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py"
+    assert selected_labels([helper]) == selected_labels(None)
+    assert selected_labels([helper, "README.md"]) == selected_labels(None)
+    wan_labels = selected_labels([wan])
+    assert qwen_label not in wan_labels
+    mixed_labels = selected_labels([helper, wan])
+    assert qwen_label in mixed_labels
+    assert wan_labels <= mixed_labels
+    assert selected_labels([helper, "README.md", wan]) == mixed_labels
+
+
+@pytest.mark.parametrize(
+    "changed_path,selected",
+    [
+        ("vllm_omni/diffusion/models/qwen_image_21/pipeline_qwen_image_21.py", True),
+        ("vllm_omni/diffusion/models/qwen_image/pipeline_qwen_image.py", True),
+        ("vllm_omni/diffusion/distributed/autoencoders/autoencoder_kl_qwenimage21.py", True),
+        ("vllm_omni/model_extras/qwen_image_21.py", True),
+        ("tests/e2e/accuracy/qwen_image_21/thresholds.json", True),
+        ("vllm_omni/diffusion/attention/backends/sdpa.py", False),
+        ("vllm_omni/diffusion/worker/diffusion_worker.py", False),
+    ],
+)
+@pytest.mark.parametrize(
+    "pipeline_path,queue,selector",
+    [
+        (NIGHTLY_YAML, "mithril-h100-pool", "full_model and diffusion and H100 and cards_1"),
+        (
+            Path(".buildkite/npu/test-npu-nightly.yml"),
+            "ascend-a3",
+            "full_model and diffusion and npu and A3 and cards_1",
+        ),
+    ],
+)
+def test_qwen_image_21_accuracy_model_dependencies(
+    monkeypatch: pytest.MonkeyPatch, changed_path: str, selected: bool, pipeline_path: Path, queue: str, selector: str
+) -> None:
+    monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "")
+    doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
+    # Include a known model match so the no-match fallback cannot mask routing.
+    changed_files = [changed_path, "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py"]
+    rendered = _render_test_pipeline(doc, changed_files, pipeline_path=pipeline_path)
+    steps = [step for step in _iter_steps(rendered) if "Qwen-Image 2.1 Accuracy Test" in step.get("label", "")]
+    assert len(steps) == int(selected)
+    if not selected:
+        return
+    step = steps[0]
+    assert step["agents"]["queue"] == queue
+    assert not step.get("skip")
+    assert step["env"]["QWEN_IMAGE_21_CALIBRATE"] == "0"
+    assert any("test_qwen_image_21.py" in command for command in step["commands"])
+    assert any(selector in command for command in step["commands"])
+    assert "tests/e2e/accuracy/artifacts/qwen_image_21/**/*" in step["artifact_paths"]
+
+
+@pytest.mark.parametrize(
+    "changed_path,expected_group",
+    [
+        ("vllm_omni/outputs/omni_request_output.py", "omni_mammoth_moda2_image_contract"),
+        ("vllm_omni/diffusion/utils/image_output.py", "omni_mammoth_moda2_image_contract"),
+        ("vllm_omni/model_extras/registry.py", "omni_mammoth_moda2_fp8"),
+        ("vllm_omni/model_executor/models/mammoth_moda2/model.py", "omni_mammoth_moda2_fp8"),
+    ],
+)
+def test_mammoth_fp8_routes_shared_image_changes_to_cpu(
+    monkeypatch: pytest.MonkeyPatch, changed_path: str, expected_group: str
+) -> None:
+    monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "")
+    doc = yaml.safe_load(NIGHTLY_YAML.read_text(encoding="utf-8"))
+    labels = {
+        step["label"]: step["source_file_dependencies"]
+        for step in _iter_steps(doc)
+        if step.get("source_file_dependencies")
+        in (
+            "omni_mammoth_moda2_image_contract",
+            "omni_mammoth_moda2_fp8",
+        )
+    }
+    rendered = _render_test_pipeline(doc, [changed_path], pipeline_path=NIGHTLY_YAML)
+    selected = {labels[step["label"]] for step in _iter_steps(rendered) if step.get("label") in labels}
+    assert selected == {expected_group}
+
+
+@pytest.mark.parametrize("platform", ["cuda", "npu"])
+@pytest.mark.parametrize(
+    "changed_path,roles",
+    [
+        ("vllm_omni/benchmarks/realtime_video/client.py", {"performance", "accuracy"}),
+        ("vllm_omni/benchmarks/realtime_video/evaluators.lock.json", {"performance", "accuracy"}),
+        ("vllm_omni/benchmarks/serve.py", {"performance", "accuracy"}),
+        ("vllm_omni/benchmarks/patch/patch.py", {"performance", "accuracy"}),
+        ("vllm_omni/entrypoints/cli/benchmark/cli_args.py", {"performance", "accuracy"}),
+        ("tests/dfx/perf/tests/test_lingbot_world_realtime.json", {"performance"}),
+        ("tests/e2e/accuracy/lingbot_world/test_precision.py", {"accuracy"}),
+        ("tests/benchmarks/test_realtime_video_eval.py", {"accuracy"}),
+        ("pyproject.toml", {"accuracy"}),
+        ("requirements/video-quality.txt", {"accuracy"}),
+        ("requirements/video-quality.in", {"accuracy"}),
+        ("vllm_omni/benchmarks/audio_continuity.py", set()),
+    ],
+)
+def test_lingbot_source_changes_select_existing_framework_jobs(monkeypatch, platform, changed_path, roles):
+    monkeypatch.delenv("MIRROR_HW", raising=False)
+    path = Path(f".buildkite/{platform}/{'test-npu-nightly.yml' if platform == 'npu' else 'test-nightly.yml'}")
+    # A known unrelated match prevents the no-match fallback from hiding a missing dependency.
+    changed = [changed_path, "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py"]
+    rendered = _render_test_pipeline(yaml.safe_load(path.read_text()), changed, pipeline_path=path)
+    keys = {step.get("key", "") for step in _iter_steps(rendered)}
+    selected = {key for key in keys if key.startswith(f"lingbot-{platform}-")}
+    expected = {f"lingbot-{platform}-nightly-{role}" for role in roles}
+    if platform == "npu" and "accuracy" in roles:
+        expected.update({"lingbot-npu-accuracy-ci-image", "lingbot-npu-nightly-accuracy-data"})
+    assert selected == expected
+
+
+@pytest.mark.parametrize("platform", ["cuda", "npu"])
+def test_lingbot_nightly_uses_independent_perf_and_accuracy_frameworks(monkeypatch, platform):
+    monkeypatch.delenv("MIRROR_HW", raising=False)
+    path = Path(f".buildkite/{platform}/{'test-npu-nightly.yml' if platform == 'npu' else 'test-nightly.yml'}")
+    source = yaml.safe_load(path.read_text())
+    rendered = _render_test_pipeline(source, None, pipeline_path=path)
+    jobs = {
+        step.get("key"): step
+        for step in _iter_steps(rendered)
+        if step.get("key", "").startswith(f"lingbot-{platform}-")
+    }
+    perf = jobs[f"lingbot-{platform}-nightly-performance"]
+    accuracy = jobs[f"lingbot-{platform}-nightly-accuracy"]
+    assert not perf.get("depends_on")
+    assert not perf.get("matrix")
+    command = " ".join(perf["commands"])
+    assert "tests/dfx/perf/scripts/run_benchmark.py" in command
+    assert "--assert-baseline" in command
+    assert "--test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json" in command
+    assert "run_ci.sh" not in command
+    assert perf["artifact_paths"] == ["tests/dfx/perf/results/*.json"]
+    assert _gpu_limit(accuracy) == 2
+    assert accuracy["agents"]["queue"] == "mithril-h100-pool"
+    for job in jobs.values():
+        assert "Recording" not in job["label"] and "Baseline Pending" not in job["label"]
+        assert "record-only" not in " ".join(job.get("commands", []))
+    # Budgets from measured nightly durations (CUDA 19532-19586, NPU 11393-11432).
+    timeouts = {
+        "cuda": {"performance": 45, "accuracy": 60},
+        "npu": {"performance": 60, "accuracy-data": 90, "accuracy": 45},
+    }[platform]
+    assert {
+        key.removeprefix(f"lingbot-{platform}-nightly-"): job["timeout_in_minutes"]
+        for key, job in jobs.items()
+        if "nightly" in key
+    } == timeouts
+    for name in ("precision", "wbench", "vbench"):
+        assert f"tests/e2e/accuracy/lingbot_world/test_{name}.py" in " ".join(accuracy["commands"])
+    retry = _load_mirror_hardwares()["h100_2"]["retry"]
+    for job in jobs.values():
+        assert not job.get("matrix") and not job.get("soft_fail") and not job.get("skip")
+        assert "run_ci.sh" not in " ".join(job.get("commands", []))
+        if "plugins" in job:
+            assert job["retry"] == retry
+    if platform == "cuda":
+        assert len(jobs) == 2
+        assert _gpu_limit(perf) == 2
+        assert not accuracy.get("depends_on")
+    else:
+        assert len(jobs) == 4
+        assert perf["agents"] == {"queue": "ascend-a2b3", "resource_class": "npu-4"}
+        capture = jobs["lingbot-npu-nightly-accuracy-data"]
+        assert capture["agents"] == perf["agents"]
+        assert "prepare capture" in " ".join(capture["commands"])
+        assert accuracy["depends_on"] == [
+            {"step": "lingbot-npu-nightly-accuracy-data", "allow_failure": True},
+            "lingbot-npu-accuracy-ci-image",
+        ]
+        assert "--lingbot-generation=tests/e2e/accuracy/results/lingbot_world/npu-capture" in " ".join(
+            accuracy["commands"]
+        )
+
+
+@pytest.mark.parametrize("platform", ["cuda", "npu"])
+def test_lingbot_accuracy_uploads_preserve_original_inputs_and_diagnostics_without_staged_video_copies(
+    tmp_path, platform
+):
+    path = Path(f".buildkite/{platform}/{'test-npu-nightly.yml' if platform == 'npu' else 'test-nightly.yml'}")
+    jobs = {step.get("key"): step for step in _iter_steps(yaml.safe_load(path.read_text()))}
+    accuracy = jobs[f"lingbot-{platform}-nightly-accuracy"]
+    results = Path("tests/e2e/accuracy/results")
+    output = results / "lingbot_world" / platform
+    expected = {
+        results / "result_acc_lingbot_world_precision.json",
+        output / "precision.json",
+        output / "results/bench-precision.json",
+        output / "vbench/vbench/native/inputs.json",
+        output / "vbench/vbench/native/evaluator.log",
+        output / "vbench/vbench/native/scores.csv",
+        output / "wbench/wbench/native/diagnostics.txt",
+        output / "vbench/vbench/native/raw_0/result_eval_results.json",
+    }
+    capture = output if platform == "cuda" else results / "lingbot_world/npu-capture"
+    captured = {
+        capture / "generation.json",
+        capture / "candidate/precision.npz",
+        capture / "candidate/case/rollout.mp4",
+    }
+    for artifact in expected | captured:
+        destination = tmp_path / artifact
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(b"preserved diagnostic or original input")
+
+    def uploaded(job):
+        return {file.relative_to(tmp_path) for pattern in job["artifact_paths"] for file in tmp_path.glob(pattern)}
+
+    artifacts = uploaded(accuracy)
+    assert expected <= artifacts
+    assert all(str(artifact).startswith("tests/e2e/accuracy/") for artifact in artifacts)
+    if platform == "cuda":
+        assert captured <= artifacts
+    else:
+        assert captured.isdisjoint(artifacts)
+        assert captured <= uploaded(jobs["lingbot-npu-nightly-accuracy-data"])
 
 
 @pytest.mark.parametrize("platform,download_exit", [("cuda", 0), ("npu", 0), ("npu", 1)])
