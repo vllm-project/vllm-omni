@@ -148,6 +148,30 @@ hardware-specific calibration; collect mode still checks measurement validity.
 The [scenario contract](../../contributing/ci/qwen3_omni_benchmark.md) defines
 the matrix, scoring, placement and reproduction commands.
 
+The experimental history-policy harness in
+`benchmarks/qwen3_omni/history_policy` uses real-clock video delivery at 1 fps.
+Its capacity/reference runs, parameter scans and candidate screening all use
+eight concurrent sessions. After configuration freeze, final concurrency 1
+uses eight fixed held-out videos and concurrency 8 uses 64. Each paired policy
+measurement repeats twice by default with alternating policy order. The
+evaluation plan, per-concurrency source lists and common prefixes are frozen separately from
+candidate parameters. Uncertain accuracy intervals are reported without
+automatic inventory expansion. CPU controller tests cover the actual scheduled
+concurrency, subset membership and scoring scope.
+
+After real-clock runs exposed repeated truncation at 1024 tokens, the summary
+screen first compares hard limits of 2048 and 4096 while holding the prompt
+target at 768 tokens and the source batch fixed. The isolated regression uses
+the same requested limits and target. Missing legacy evidence for a requested
+limit blocks that scan rather than indexing an absent result or assuming a pass.
+
+The fixed visual configuration has a separate 4096-token visual generation and
+storage limit, batches of up to 100 frames, and no prompt token-length target.
+The `fixed` phase runs a C8 capacity probe, a fresh matched-prefix reference and
+candidate, then a complete 600-second candidate. It records all results without
+expanding a parameter grid or claiming formal acceptance. Dialogue summary
+limits remain separate; actual visual batches also obey source-token capacity.
+
 ## LingBot performance and accuracy
 
 The packaged `realtime-video` backend uses the existing `vllm bench serve
