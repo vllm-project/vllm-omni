@@ -1356,6 +1356,31 @@ def _finalize_engine_args_dict(
         engine_args_dict.get("tokenizer") is not None or engine_args_dict.get("tokenizer_subdir") is not None
     )
     model = _resolve_model_path(model, engine_args_dict)
+    # Capture the eager HunyuanImage AR decode forward and replay it. Fusion
+    # stays off so the captured kernels remain the batch-invariant eager ops.
+    # Prefill token counts above 8 stay eager.
+    if "diffusion" not in str(stage_type).lower() and "HunyuanImage-3" in str(model):
+        engine_args_dict["enforce_eager"] = False
+        engine_args_dict["compilation_config"] = {
+            "mode": "VLLM_COMPILE",
+            "cudagraph_mode": "FULL",
+            "cudagraph_capture_sizes": [1, 2, 4, 8],
+        }
+        extra = dict(engine_args_dict.get("additional_config") or {})
+        ascend_compile = dict(extra.get("ascend_compilation_config") or {})
+        ascend_compile.update(
+            {
+                "enable_npugraph_ex": False,
+                "enable_static_kernel": False,
+                "enable_super_kernel": False,
+                "fuse_norm_quant": False,
+                "fuse_qknorm_rope": False,
+                "fuse_muls_add": False,
+            }
+        )
+        extra["ascend_compilation_config"] = ascend_compile
+        engine_args_dict["additional_config"] = extra
+        logger.info("[stage_init] HunyuanImage AR full ACL graph enabled for decode sizes <= 8")
     audex_stage = str(engine_args_dict.get("model_stage") or "")
     if audex_stage == "audex_xcodec":
         # TTA stage 1 decodes with the external XCodec1 checkpoint, not a
