@@ -93,6 +93,9 @@ unstructured keyword dictionaries:
 - `block_sparse` is consumed by block-sparse backends such as RainFusion; and
 - `fastvideo_vsa_topk` is consumed by FastVideo VSA; and
 - `sparge` is consumed by the XPU SPARGE INT8 sparse attention backend.
+- `rocm_h3_grouped_fmha` is a default-off typed block consumed by the
+  MiniMax-H3 specialization of `FLASH_ATTN` on ROCm. Its boolean `enabled`
+  field opts into grouped BF16 execution when the native layout guards pass.
 
 A backend reads only the fields it owns and rejects incompatible values. New
 options should be added to a shared typed spec only when more than one backend
@@ -192,6 +195,15 @@ MiniMax-H3 supplies `MiniMaxH3VSAImpl` through `impl_overrides`.
 `models/minimax_h3/attention/fastvideo_h3.py` owns its prefix layout, video tiling, and
 learned compression gate. Pooling, block-map construction, and tile64 provider
 calls are shared through `attention/ops/block_sparse.py`.
+
+## MiniMax-H3 grouped ROCm FlashAttention
+
+On ROCm the H3 layer also supplies `MiniMaxH3FlashAttentionImpl` for
+`FLASH_ATTN`. The layer resolves the active baseline or scheduled implementation
+before publishing the strided Ulysses receive capability. The H3 override
+validates the document boundaries again at dispatch and can return to the
+inherited packed attention path independently on each rank.
+See [MiniMax-H3 grouped attention on AMD Instinct](../../user_guide/diffusion/attention_backends/dense_backends.md#minimax-h3-grouped-attention-on-amd-instinct).
 
 ## CosyVoice3 Ascend graph region
 
