@@ -60,6 +60,19 @@ def omni_server(request: pytest.FixtureRequest, run_level: str) -> Generator[Omn
     yield from iter_omni_server(request, run_level, omni_fixture_lock)
 
 
+@pytest.fixture(scope="session")
+def minicpmo_4_5_omni_server(request: pytest.FixtureRequest, run_level: str) -> Generator[OmniServer, Any, None]:
+    """Opt-in session-scoped MiniCPM-o 4.5 OmniServer.
+
+    Only for modules that already share identical ``SERVER_PARAMS``
+    (``minicpmo_4_5.yaml``) and that are safe to keep one server resident
+    for the rest of the pytest session.
+    """
+    from tests.helpers.runtime import iter_omni_server
+
+    yield from iter_omni_server(request, run_level, omni_fixture_lock)
+
+
 @pytest.fixture
 def online_client(request: pytest.FixtureRequest, run_level: str):
     """Resolve ``omni_server`` lazily so parametrized server fixtures work like upstream."""
