@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / ".buildkite" / "common" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from upload_pipeline import _render_test_pipeline  # noqa: E402
+from upload_pipeline import _cuda_mirror_chips, _render_test_pipeline  # noqa: E402
 
 SKIP_FILES = {
     ".buildkite/common/ci_mirror_hardwares.yml",
@@ -55,6 +55,8 @@ def _prepare_pipeline(path: Path) -> dict[str, Any]:
     if not isinstance(doc, dict):
         raise ValueError(f"{rel}: expected a mapping (pipeline YAML), got {type(doc).__name__}")
 
+    if rel.startswith(".buildkite/cuda/") and path.name.startswith("test-"):
+        _check_cuda_presets(doc)
     if "/amd/" in f"/{rel}":
         return _strip_keys(doc, AMD_STRIP_KEYS)
 
@@ -63,6 +65,63 @@ def _prepare_pipeline(path: Path) -> dict[str, Any]:
     os.environ["VLLM_OMNI_SKIP_SHARD_TIMINGS_DOWNLOAD"] = "1"
     os.environ["VLLM_OMNI_SKIP_SHARD_FILE_WRITE"] = "1"
     return _render_test_pipeline(doc, changed_files=None)
+
+
+def _steps(doc: dict[str, Any]):
+    for step in doc.get("steps", []):
+        if isinstance(step, dict):
+            yield step
+            yield from _steps(step)
+
+
+def _check_cuda_presets(doc: dict[str, Any]) -> None:
+    for step in _steps(doc):
+        preset = step.get("mirror_hardwares")
+        if not isinstance(preset, str):
+            continue
+        chip, _, count = preset.strip().lower().rpartition("_")
+        if chip in _cuda_mirror_chips() and count.isascii() and count.isdecimal() and int(count) > 4:
+            label = step.get("key") or step.get("label") or "<unnamed>"
+            raise ValueError(
+                f"CUDA CI test step {label!r} selects preset {preset!r} for {count} GPUs. "
+                "Choose a mirror_hardwares preset with at most four GPUs."
+            )
+
+
+def _dependency_errors(path: Path, doc: dict[str, Any]) -> list[str]:
+    if path.resolve().parent != ROOT / ".buildkite/cuda":
+        return []
+    steps = list(_steps(doc))
+    bootstrap = ROOT / ".buildkite/cuda/bootstrap-upload-steps.yml"
+    if path.name in {"test-ready.yml", "test-merge.yml", "test-nightly.yml", "test-weekly.yml"}:
+        steps += list(_steps(yaml.safe_load(bootstrap.read_text(encoding="utf-8"))))
+    graph: dict[str, set[str]] = {}
+    dependencies: set[str] = set()
+    errors = []
+    for step in steps:
+        raw = step.get("depends_on") or []
+        targets = (
+            value.get("step") if isinstance(value, dict) else value
+            for value in (raw if isinstance(raw, list) else [raw])
+        )
+        deps = {target for target in targets if isinstance(target, str)}
+        dependencies.update(deps)
+        key = step.get("key") or step.get("identifier") or step.get("id")
+        if not isinstance(key, str):
+            continue
+        if key in graph:
+            errors.append(f"duplicate step key {key!r}")
+        graph[key] = deps
+    errors.extend(f"unknown dependency {dep!r}" for dep in sorted(dependencies - graph.keys()))
+
+    remaining = set(graph)
+    while remaining:
+        ready = {key for key in remaining if not graph[key] & remaining}
+        if not ready:
+            errors.append(f"dependency cycle blocks: {', '.join(sorted(remaining))}")
+            break
+        remaining -= ready
+    return errors
 
 
 def _validate(path: Path, doc: dict[str, Any]) -> int:
@@ -116,7 +175,12 @@ def main(argv: list[str]) -> int:
             sys.stderr.write(f"{rel}: {exc}\n")
             rc = 1
             continue
-        rc |= _validate(path, doc)
+        schema_error = _validate(path, doc)
+        rc |= schema_error
+        if not schema_error:
+            for error in _dependency_errors(path, doc):
+                sys.stderr.write(f"{rel}: {error}\n")
+                rc = 1
     return rc
 
 

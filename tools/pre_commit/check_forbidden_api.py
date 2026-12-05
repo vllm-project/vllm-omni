@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Ban direct torch.cuda.* usage outside an allowlist.
+"""Check forbidden API calls, including CUDA-specific calls in shared code.
 
 Modeled on vllm/tools/pre_commit/check_torch_cuda.py. Call sites should use
 current_omni_platform / OmniPlatform instead of CUDA-only torch.cuda APIs.
 """
 
+import ast
 import sys
+from collections.abc import Iterator
 
 import regex as re
+from git_baseline import check_new_findings
+
+_SHARED_MODELS = ("vllm_omni/model_executor/models/", "vllm_omni/diffusion/models/")
 
 # Match `torch.cuda.xxx` device/memory/seed helpers that have portable Omni
 # platform equivalents. CUDAGraph / is_available / stream capture are not in
@@ -93,14 +98,39 @@ def scan_file(path: str) -> int:
     return 0
 
 
+def _shared_model_findings(path: str, source: bytes) -> Iterator[tuple[int, str, str]]:
+    if not path.startswith(_SHARED_MODELS):
+        return
+    tree = ast.parse(source, filename=path)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        func = node.func
+        if not isinstance(func.value, ast.Name) or func.value.id != "torch":
+            continue
+        keyword = {"device": "device", "autocast": "device_type"}.get(func.attr)
+        if keyword is None:
+            continue
+        device = next((kw.value for kw in node.keywords if kw.arg == keyword), node.args[0] if node.args else None)
+        if isinstance(device, ast.Constant) and isinstance(device.value, str):
+            if device.value.partition(":")[0] == "cuda":
+                yield (
+                    node.lineno,
+                    ast.dump(node),
+                    ("Use the tensor device or current_omni_platform.device_type in shared models."),
+                )
+
+
 def main():
     returncode = 0
-    for filename in sys.argv[1:]:
-        path = _normalize_path(filename)
+    paths = [_normalize_path(filename) for filename in sys.argv[1:]]
+    for path in paths:
         if _is_allowed(path):
             continue
         returncode |= scan_file(path)
-    return returncode
+    return returncode | check_new_findings(
+        (path for path in paths if path.startswith(_SHARED_MODELS)), _shared_model_findings
+    )
 
 
 if __name__ == "__main__":
