@@ -72,6 +72,7 @@ def test_file_backed_encode_only_vae_stages_audio_on_demand(encode_audio):
         decode_only=False,
         decoder_source=None,
         pin_memory=False,
+        meta_load=True,
     )
     if encode_audio:
         audio_factory.assert_called_once_with(encode_only=True, decode_only=False, pin_memory=False)
