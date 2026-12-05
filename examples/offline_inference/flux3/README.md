@@ -69,6 +69,23 @@ rejected.
 When height and width are omitted for image-to-image, the reference aspect
 ratio is preserved at the package's default area.
 
+## Samplers
+
+Set `sampler` in `OmniDiffusionSamplingParams.extra_args` (or `extra_args` in an
+online request) to `euler` (default), `res_multistep`, `heun`, or `dpmpp_2m`.
+Heun evaluates the model twice per step except the last and requires cache
+acceleration to be disabled. The flow-map (sd) variant accepts only `euler`.
+
+```python
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+sampling_params = OmniDiffusionSamplingParams(
+    num_inference_steps=20,
+    guidance_scale=4.0,
+    extra_args={"sampler": "dpmpp_2m"},
+)
+```
+
 ## Benchmark
 
 Use the shared serving benchmark against a running server — see
