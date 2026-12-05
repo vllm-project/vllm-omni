@@ -366,7 +366,8 @@ def test_benchmark_result_flattens_duplex_per_response_latency(monkeypatch):
     "selected_metrics,has_audio",
     [("audio_ttfp,audio_rtf", True), ("audio_ttfp", False), ("ttft", True), ("ttft", False)],
 )
-def test_audio_request_metrics_survive_detailed_result_save(monkeypatch, tmp_path, selected_metrics, has_audio):
+@pytest.mark.parametrize("save_detailed", [False, True])
+def test_audio_request_metrics_result_save(monkeypatch, tmp_path, selected_metrics, has_audio, save_detailed):
     from vllm.benchmarks import serve as upstream_serve
 
     from vllm_omni.benchmarks import serve
@@ -416,7 +417,7 @@ def test_audio_request_metrics_survive_detailed_result_save(monkeypatch, tmp_pat
             "--percentile-metrics",
             selected_metrics,
             "--save-result",
-            "--save-detailed",
+            *(["--save-detailed"] if save_detailed else []),
             "--result-dir",
             str(tmp_path),
             "--result-filename",
@@ -425,7 +426,7 @@ def test_audio_request_metrics_survive_detailed_result_save(monkeypatch, tmp_pat
     )
     result = serve.main(args)
     saved = json.loads((tmp_path / "audio.json").read_text())
-    if not has_audio and selected_metrics == "ttft":
+    if not save_detailed or (not has_audio and selected_metrics == "ttft"):
         assert "audio_request_metrics" not in saved
         return
     rows = saved["audio_request_metrics"]
