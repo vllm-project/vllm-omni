@@ -642,8 +642,16 @@ class MiniMaxH3MLP(nn.Module):
             prefix=f"{prefix}.fc2",
         )
 
-    def forward(self, x: torch.Tensor, *, native_rows: RowParallelResidual | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        native_rows: RowParallelResidual | None = None,
+        replica_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         if native_rows is not None:
+            if replica_weights is not None:
+                return native_rows.replicated_mlp(self, x, replica_weights)
             return native_rows.row(self.fc2, self.act_fn(native_rows.column(self.fc1, x)))
         if self._fuse_fc1_swiglu(x):
             hidden = fc1_swiglu(x, self.fc1.weight)
@@ -861,6 +869,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         pending_gate: tuple[torch.Tensor, torch.Tensor] | None = None,
         defer_gate: bool = False,
         native_rows: RowParallelResidual | None = None,
+        replica_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """x: [T, H]; t_emb: [M, t_dim]; combined_indices: [T]
         (= inverse_indices * modality_num + token_tags.clamp(min=0)).
@@ -927,7 +936,11 @@ class MiniMaxH3DiTBlock(nn.Module):
             self.norm2.variance_epsilon,
         )
         residual = x
-        h = self.mlp(h) if native_rows is None else self.mlp(h, native_rows=native_rows)
+        h = (
+            self.mlp(h)
+            if native_rows is None
+            else self.mlp(h, native_rows=native_rows, replica_weights=replica_weights)
+        )
         if defer_gate:
             return residual, (gate_mlp, h)
         return indexed_gate(residual, gate_mlp, h, combined_indices)

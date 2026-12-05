@@ -409,6 +409,14 @@ class MiniMaxH3ImagePipeline(
 
         transformer_quant_config = resolve_component_quant_config(od_config.quantization_config, "transformer")
         self.transformer = MiniMaxH3DiTModel(od_config, quant_config=transformer_quant_config)
+        self._use_request_ffn_replicas = (
+            current_omni_platform.is_npu()
+            and od_config.enforce_eager
+            and transformer_quant_config is None
+            and not od_config.lora_path
+            and not od_config.enable_cpu_offload
+            and not od_config.enable_layerwise_offload
+        )
         if self.transformer.arch.audio_enabled:
             raise ValueError("MiniMax-H3-Image requires an audio-free DiT (audio_enabled: false)")
         self._reuse_refined_text = additional.get(
@@ -764,6 +772,16 @@ class MiniMaxH3ImagePipeline(
             if self.training or torch.is_grad_enabled():
                 raise ValueError("Refined text reuse requires eval and no_grad")
             refined_text = MiniMaxH3RefinedText()
+        extra = {}
+        if (
+            getattr(self, "_use_request_ffn_replicas", False)
+            and num_steps > 1
+            and type(self.transformer) is MiniMaxH3DiTModel
+            and getattr(self.transformer.forward, "__func__", None) is MiniMaxH3DiTModel.forward
+        ):
+            from .npu.row_parallel import RequestFFNReplicas
+
+            extra["request_ffn_replicas"] = RequestFFNReplicas()
         with self.progress_bar(total=num_steps) as progress_bar:
             for step in range(num_steps):
                 check_request_cancellation()
@@ -783,6 +801,7 @@ class MiniMaxH3ImagePipeline(
                 velocity, _ = self.transformer(
                     pdd_step=step,
                     refined_text=refined_text,
+                    **extra,
                     **kwargs,
                 )
                 _euler_target_step(video_rows, velocity, n_cond, deltas[step])

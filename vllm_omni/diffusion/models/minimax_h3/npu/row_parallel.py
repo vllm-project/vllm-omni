@@ -27,7 +27,7 @@ def _peer_order(rank: int, band: int) -> tuple[int, ...]:
     return (rank, *((rank + (i + band) % 3 + 1) % 4 for i in range(3)))
 
 
-def _sum_order(parts: torch.Tensor, order: tuple[int, ...]) -> torch.Tensor:
+def _sum_order(parts: torch.Tensor | tuple[torch.Tensor, ...], order: tuple[int, ...]) -> torch.Tensor:
     first, second, third, fourth = order
     return ((parts[first] + parts[second]) + parts[third]) + parts[fourth]
 
@@ -94,6 +94,20 @@ class RowParallelResidual:
         return torch.cat(
             [_sum_order(band, order) for band, order in zip(parts.split(self.bands, dim=1), self.orders, strict=True)]
         ).view(-1, self.width)
+
+    def replicated_mlp(self, mlp, tensor: torch.Tensor, weights: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        import torch_npu
+
+        up, down = weights
+        projected = torch_npu.npu_grouped_matmul([tensor] * len(up), [w.t() for w in up], split_item=0, group_type=-1)
+        partials = torch_npu.npu_grouped_matmul(
+            [mlp.act_fn(y) for y in projected], [w.t() for w in down], split_item=0, group_type=-1
+        )
+        per_peer = [part.flatten().split(self.bands) for part in partials]
+        results = [
+            _sum_order(band, order) for band, order in zip(zip(*per_peer, strict=True), self.orders, strict=True)
+        ]
+        return torch.cat(results).view_as(partials[0])
 
 
 def native_residual(model, tensor: torch.Tensor) -> RowParallelResidual | None:
@@ -178,3 +192,57 @@ def native_residual(model, tensor: torch.Tensor) -> RowParallelResidual | None:
         if tp.rank_in_group == 0:
             logger.info("MiniMax H3 native row reduction for %d x %d verified=%s", rows, width, cache[key] is not None)
     return cache[key]
+
+
+class RequestFFNReplicas:
+    """Resident TP weight shards owned by one denoising request."""
+
+    def __init__(self) -> None:
+        self.weights: dict[torch.nn.Module, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.prepared = False
+
+    def prepare(self, model, layout: RowParallelResidual, tensor: torch.Tensor) -> None:
+        if self.prepared:
+            return
+        self.prepared = True
+        import torch_npu
+
+        from vllm_omni.diffusion.layers.activation import SiluAndMul
+
+        group = layout.group
+        eligible = callable(getattr(torch_npu, "npu_grouped_matmul", None)) and all(
+            type(block.mlp.act_fn) is SiluAndMul
+            and getattr(block.mlp.act_fn.forward, "__func__", None) is SiluAndMul.forward
+            for block in model.blocks
+        )
+        free = torch.npu.mem_get_info(tensor.device)[0] if eligible else 0
+        # Leave at least half of the currently free memory for activations,
+        # attention workspaces and the image decoder.
+        budget = torch.tensor(free // 2, dtype=torch.int64, device="cpu")
+        dist.all_reduce(budget, op=dist.ReduceOp.MIN, group=group.cpu_group)
+        remaining = int(budget.item())
+        for block in model.blocks:
+            mlp = block.mlp
+            up, down = mlp.fc1.weight, mlp.fc2.weight
+            cost = group.world_size * (up.nbytes + down.nbytes)
+            if remaining < cost:
+                break
+            buffers = None
+            try:
+                buffers = (
+                    up.new_empty((group.world_size * up.shape[0], up.shape[1])),
+                    down.new_empty((group.world_size * down.shape[0], down.shape[1])),
+                )
+            except torch.OutOfMemoryError:
+                pass
+            # Agree before either device collective. A rank that runs out of
+            # workspace keeps the normal TP implementation for the rest.
+            available = torch.tensor(buffers is not None, dtype=torch.int32, device="cpu")
+            dist.all_reduce(available, op=dist.ReduceOp.MIN, group=group.cpu_group)
+            if not available.item():
+                break
+            assert buffers is not None
+            for target, source in zip(buffers, (up, down), strict=True):
+                dist.all_gather_into_tensor(target, source.contiguous(), group=group.device_group)
+            self.weights[mlp] = (buffers[0].view(-1, *up.shape), buffers[1].view(-1, *down.shape))
+            remaining -= cost
