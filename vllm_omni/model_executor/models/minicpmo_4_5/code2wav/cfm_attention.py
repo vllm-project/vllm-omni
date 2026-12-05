@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Tiled CFM attention with FP32/TF32 or FP16 Tensor Core dots."""
 
+import functools
+
 import torch
 from vllm.triton_utils import tl, triton
 
@@ -90,6 +92,28 @@ def _attention(
     )
 
 
+@functools.cache
+def _cuda_device_geometry(device: int) -> tuple[int, int, int]:
+    props = torch.cuda.get_device_properties(device)
+    return props.major, props.minor, props.multi_processor_count
+
+
+def _query_tile_size(q: torch.Tensor) -> int:
+    batch, heads, query, dim = q.shape
+    if (
+        q.is_cuda
+        and torch.version.hip is None
+        and q.dtype == torch.float16
+        and heads == 8
+        and dim == 64
+        and query >= 16
+    ):
+        major, minor, sms = _cuda_device_geometry(q.get_device())
+        if (major, minor) == (9, 0) and batch * heads * triton.cdiv(query, 32) < 2 * sms:
+            return 16
+    return 32
+
+
 @torch.library.custom_op("vllm_omni::cfm_tiled_attention", mutates_args=())
 def cfm_attention(
     q: torch.Tensor,
@@ -104,8 +128,9 @@ def cfm_attention(
     if q.dtype not in (torch.float32, torch.float16) or k.dtype != q.dtype or v.dtype != q.dtype:
         raise ValueError("CFM tiled attention requires matching float32 or float16 Q/K/V")
     num_stages = 2
+    block_m = _query_tile_size(q)
     out = torch.empty((b, nq, heads, dim), device=q.device, dtype=q.dtype)
-    _attention[(b, heads, triton.cdiv(nq, 32))](
+    _attention[(b, heads, triton.cdiv(nq, block_m))](
         q,
         k,
         v,
@@ -123,7 +148,7 @@ def cfm_attention(
         mask is not None,
         kv_rows is not None,
         dim**-0.5,
-        32,
+        block_m,
         64,
         triton.next_power_of_2(dim),
         num_warps=4,

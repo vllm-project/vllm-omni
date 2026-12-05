@@ -20,8 +20,8 @@ caching on (see "Thinker prefix cache with drafts" below).
 Turn mode uses the stage-level MRv2 contracts from #8184. Thinker emits live
 latent metadata outside graph replay; Talker keeps codec history and EOS
 control on device. Code2Wav reuses mainline Whole-Euler Flow graphs and shared
-prompt state. The previous experimental block compilation, tiled attention,
-channels-last and merged-CFM implementations are removed.
+prompt state. Eligible CUDA CFM shapes use tiled attention in the fused DiT
+body; unsupported shapes retain the existing attention fallback.
 
 ## Ascend two-card profile
 
@@ -102,6 +102,15 @@ On CUDA, disabling TF32 with `token2wav_allow_tf32: false` or
 `cfm_fused_body: true` overrides that choice and may use TF32 attention.
 Slot pooling and its `cfm_row_offset_merge` option remain opt-in. Fusion changes
 floating-point rounding and does not promise identical waveforms.
+
+On NVIDIA CUDA, the fused body gathers both causal convolution histories
+directly into the caller's CNN cache instead of materializing intermediate
+gathers. Other backends retain their existing cache updates. SM90 FP16
+attention with eight 64-wide heads uses a 16-row query tile when the original
+32-row grid has fewer than two CTAs per SM; the key tile stays 64. Other
+geometries retain the 32-row query tile. The CFM step-graph path keeps the
+cache returned by replay, which can own storage distinct from the supplied
+output buffer.
 
 ## Optional CFM precision and speaker replay
 
@@ -256,7 +265,7 @@ load.
 ### CUDA MRv2 Talker K-step
 
 Use `minicpmo_4_5_turn.yaml` for CUDA turn serving. It inherits FlashAttention,
-synchronous scheduling, seven continuation drafts and the control stop ID from
+synchronous scheduling, fifteen continuation drafts and the control stop ID from
 `minicpmo_4_5.yaml`. The MRv2 Talker uses one FlashAttention query per codec
 frame, advances the position and KV slot, and re-embeds the confirmed codec.
 For a single-frame control, override CUDA stage 1 with
@@ -266,6 +275,24 @@ Mixed prefill and decode steps use the single-frame codec path. A K-step batch
 replays a CUDA graph when its sampling settings are supported, and falls back
 to the same per-frame attention view for other settings. The connector receives
 only valid codec frames, including the final short batch at EOS.
+
+For the batched-noise CUDA sampler, the Talker captures one frame and replays
+it sequentially K times after one graph-cache lookup. A device cursor selects
+each frame's position, KV slot, sequence length and pregenerated noise, and
+stores its outputs in the original row/frame order. Attention layers sharing
+metadata retain that aliasing; independent groups retain separate buffers.
+Capture warmup and failure rollback restore the request state, KV and RNG.
+Other sampling paths retain the full-K graph callback and eager fallback.
+Ordinary HTTP chat can use this fast path through either the default duplex
+deployment or the turn engine. Requests marked `native_duplex` decline the
+fused workspace and retain the per-frame fallback for their chunk budgets and
+turn-end drain. HTTP throughput does not establish realtime duplex throughput.
+
+When optional prefill admission batching is enabled, admission is decided once
+per scheduler step. The draft guard and
+waiting-queue isolation share that decision, including when the maximum wait
+deadline passes during scheduling. Deferring a fresh prefill preserves K-step
+drafts only while the running requests still have uniform decode spans.
 
 The profile enables CUDA MPS for the colocated stages. CUDA Graphs are captured
 on demand for the batch sizes seen by the Talker. To prewarm a newly started
@@ -479,11 +506,10 @@ features does not imply warming the CFM setup or achieving lower TTFP.
 
 `token2wav_spk_cpu_reference: true` in connector `extra` selects a CUDA
 TensorRT speaker backend compatible with the CPU ONNX reference graph.
-`minicpmo_4_5.yaml` sets it by default, so a CUDA host with TensorRT installed
-uses this speaker. If `tensorrt` cannot be imported, startup logs a warning and
-keeps the Torch speaker, so CI images without TensorRT still load this profile.
-Set the flag to `false` in an overlay to keep Torch even when TensorRT is
-installed. Other platforms ignore the flag. An
+The CUDA deployment sets this flag to `false` and uses the Torch speaker.
+Set it to `true` in connector `extra` to select the CPU-reference-compatible
+TensorRT speaker. If `tensorrt` cannot be imported, startup logs a warning and
+keeps the Torch speaker. Other platforms ignore the flag. An
 explicit `token2wav_trt: true` or `token2wav_device_spk: false` keeps the full
 DiT TensorRT path or the CPU onnxruntime fallback and drops this flag.
 
@@ -551,10 +577,9 @@ startup separately from steady-state serving. Source model files are not
 modified. Revalidate speaker similarity and generated speech quality when
 changing backend versions; floating-point waveform identity is not promised.
 
-`minicpmo_4_5.yaml` enables both `token2wav_spk_cpu_reference` and
-`platforms.cuda.cuda_mps`. Profiles that inherit it, including
-`minicpmo_4_5_turn.yaml`, inherit both. Set either key to `false` in an
-overlay to disable that part.
+Profiles that inherit `minicpmo_4_5.yaml`, including
+`minicpmo_4_5_turn.yaml`, inherit its CUDA Torch speaker selection and MPS
+setting. These remain independently configurable.
 
 ## MRv2 Talker seeded sampling
 
@@ -578,8 +603,8 @@ generators; seeded requests still require an admitted request id.
 ## Reference reuse across concurrent bursts
 
 The Code2Wav backend keeps a runtime reference cache of 4 unless a deployment
-sets `token2wav_runtime_prompt_cache_size`. The default `minicpmo_4_5.yaml` does
-not raise that target. Each retained entry keeps its
+sets `token2wav_runtime_prompt_cache_size`. The CUDA deployment raises that
+target to 16. Each retained entry keeps its
 temporary reference WAV and cached speech tokens, speaker embedding and mel
 features. Unowned, unpinned entries are evicted when the total exceeds the
 target. Active requests and prefetch pins keep their existing ownership rules
@@ -591,14 +616,13 @@ cannot retain the full warmed set. Fresh references still require extraction;
 a warm-reference speedup does not establish cold-reference performance.
 Override `token2wav_runtime_prompt_cache_size` in connector `extra` to trade
 retention memory and temporary-file space for reuse. The backend default remains
-four. A deployment overlay can raise it in connector `extra`.
+four; the CUDA deployment sets it to 16 in connector `extra`.
 
 ## Warm-reference retention validation
 
 Compared `4dc28a45f8` with only `token2wav_runtime_prompt_cache_size` changed
 from 4 to 16. Same reserved NVIDIA L20X GPU 1, vLLM 0.32.0, Torch 2.13.0+cu130,
-MPS and Torch speaker backend; all three stages stay on MRv2. The default
-deployment YAML keeps the backend default of 4; this measurement used an overlay.
+MPS and Torch speaker backend; all three stages stay on MRv2. This historical measurement used an overlay; the CUDA deployment now sets 16.
 
 Fixed English SeedTTS order, C16/N16, 16 warmup requests per startup, five
 measured rounds per startup, two independent starts per configuration.
@@ -636,7 +660,7 @@ and the CFM setup-cache capacity are unchanged.
 
 `vllm_omni/deploy/minicpmo_4_5.yaml` reproduces the latest
 CUDA development configuration: Thinker ngram speculation, 16-frame Talker
-K-step, two Code2Wav replicas on one GPU, grouped reference setup of four,
+K-step, four Code2Wav replicas on one GPU, grouped reference setup of four,
 HiFT continuation shapes 3/43, speaker/S3 graph replay, and Flow FP16.
 The existing turn deployment inherits these defaults. Connector tuning is scoped
 to `platforms.cuda.connectors` in the existing YAML; other platforms retain their
@@ -644,6 +668,34 @@ shared defaults, including FP32 Flow for NPU cross-reference CFM batching.
 Speaker replay also checks the selected backend, so CPU ONNX Runtime and
 TensorRT overrides remain usable. The development runs used private CUDA MPS
 on one L20X; the CUDA tuning is not qualified for other platforms.
+
+CUDA stages admit up to 64 sequences each. Talker admits fresh prefills in
+groups of four, waiting at most 100 ms while another request is running.
+Code2Wav waits up to 25 ms for four ready requests and caps a regular batch at 16.
+Refill coalescing keeps its disabled backend default. These existing controls
+remain workload-specific: disabling all policies met the C64 target and lowered
+C4 first-audio latency, but had a higher C64 mean RTF and native stall ratio in
+the screen. The throughput-oriented CUDA defaults retain admission and Code2Wav
+batching; latency-focused deployments can disable admission waiting. This is a
+latency/throughput tradeoff, rather than a universally optimal scheduler setting.
+Each replica retains up to 16 idle reference features; CPU background reference
+extraction remains off. These settings are shared by
+automatic deployment selection and the turn YAML, without a tuning overlay.
+The realtime session admission limit remains 16, independently of the HTTP
+stage queues. HTTP Seed-TTS RTF and realtime duplex busy RTF measure different
+workloads and must be validated separately.
+Unless an explicit `duplex_audio_encoder_cuda_graph_batch_sizes` list is set,
+streaming-audio encoder graph batches follow the realtime session cap, up to
+the default maximum batch of 32. This avoids the unused batch-32 arena when
+only 16 sessions can be admitted. Explicit lists take precedence, including
+larger device-specific buckets.
+
+An earlier four-replica automatic deployment on L20X had a sampled whole-device serving
+peak of 82,378 MiB (80.447 GiB), covering startup through generation and
+excluding subsequent quality scoring. The streaming-audio graph arena fell
+from 3.59 to 2.06 GiB; this does not establish a matching whole-device peak
+reduction. These samples do not define a universal memory minimum or qualify
+deployment on an 80GB GPU.
 
 The CUDA deployment sets `cfm_drop_upstream_att_buffer: true` to remove the
 unused upstream CFM/DiT chunk attention buffers before device placement.
