@@ -1850,6 +1850,52 @@ class TestSpeechAPI:
         mock_engine.generate.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_create_diffusion_speech_ignores_sse_and_stage_metrics(
+        self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+    ):
+        """--print-stage still gets a single audio body from diffusion TTS."""
+        mock_engine = mocker.MagicMock()
+        mock_engine.default_sampling_params_list = [OmniDiffusionSamplingParams()]
+
+        async def mock_generate(*args, **kwargs):
+            yield create_mock_audio_output_for_test()
+
+        mock_engine.generate = mocker.MagicMock(side_effect=mock_generate)
+        server = OmniOpenAIServingSpeech.for_diffusion(
+            diffusion_engine=mock_engine,
+            model_name="test-model",
+            stage_configs=omnivoice_diffusion_stage_configs(),
+        )
+        mocker.patch.object(
+            server, "create_audio", return_value=mocker.MagicMock(audio_data=b"dummy-pcm", media_type="audio/pcm")
+        )
+
+        req = OpenAICreateSpeechRequest(
+            input="Hello",
+            stream=True,
+            stream_format="sse",
+            response_format="pcm",
+            return_stage_metrics=True,
+        )
+
+        target_logger = logging.getLogger("vllm_omni.entrypoints.openai.serving_speech")
+        target_logger.addHandler(caplog.handler)
+        prev_level = target_logger.level
+        target_logger.setLevel(logging.WARNING)
+        try:
+            with caplog.at_level(logging.WARNING, logger="vllm_omni.entrypoints.openai.serving_speech"):
+                response = await server.create_speech(req)
+        finally:
+            target_logger.removeHandler(caplog.handler)
+            target_logger.setLevel(prev_level)
+
+        assert response.status_code == 200
+        assert response.media_type == "audio/pcm"
+        assert response.body == b"dummy-pcm"
+        mock_engine.generate.assert_called_once()
+        assert any("does not emit speech SSE" in record.message for record in caplog.records)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("extra_params", "expected_steps", "expected_guidance"),
         [

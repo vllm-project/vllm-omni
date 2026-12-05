@@ -16,15 +16,17 @@ from types import SimpleNamespace
 import pytest
 from pytest_mock import MockerFixture
 from vllm.benchmarks.lib.endpoint_request_func import RequestFuncInput
+from vllm.benchmarks.serve import TaskType
 
 from vllm_omni.benchmarks.data_modules.seed_tts_dataset import (
     SeedTTSSampleRequest,
     SeedTTSTextSampleRequest,
     SeedTTSTurn,
 )
-from vllm_omni.benchmarks.metrics.metrics import _build_stage_metrics_from_outputs
+from vllm_omni.benchmarks.metrics.metrics import _build_stage_metrics_from_outputs, calculate_metrics
 from vllm_omni.benchmarks.patch import patch
 from vllm_omni.benchmarks.patch.patch import (
+    DIFFUSION_TTS_STAGE_OMITTED_MSG,
     MixRequestFuncOutput,
     _add_combined_video_form_references,
     _add_video_extra_body_to_form,
@@ -39,6 +41,9 @@ from vllm_omni.benchmarks.patch.patch import (
     _iter_image_reference_inputs,
     _iter_video_reference_inputs,
     _omni_request_timeout_s,
+    _outputs_have_stage_metrics,
+    _print_diffusion_stage_omitted,
+    _should_print_diffusion_stage_omitted,
     async_request_openai_audio_speech,
     async_request_openai_chat_omni_completions,
     async_request_openai_image_edits_omni,
@@ -124,11 +129,12 @@ class MockResponse:
 
     headers: dict[str, str]
 
-    def __init__(self, status, chunks, delay_between_chunks=0):
+    def __init__(self, status, chunks, delay_between_chunks=0, headers=None):
         self.status = status
         self.reason = "OK" if status == 200 else "Error"
         self._chunks = chunks
         self._delay = delay_between_chunks
+        self.headers = headers or {}
         self.content = self
 
     async def iter_any(self):
@@ -1527,6 +1533,228 @@ async def test_prompt_len_assigned_from_usage(mocker: MockerFixture):
     assert output.prompt_len == 4992, (
         "prompt_len should be overridden by usage.prompt_tokens to reflect the true multimodal input token count"
     )
+
+
+def _speech_stage_metrics_request() -> RequestFuncInput:
+    return RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="hello",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=2,
+        output_len=20,
+        extra_body={"return_stage_metrics": True},
+    )
+
+
+@pytest.mark.asyncio
+async def test_speech_print_stage_parses_audio_body_from_diffusion(mocker: MockerFixture):
+    """OmniVoice ignores SSE and returns audio/*; client must not json.loads PCM."""
+    pcm = b"\x00\x00" * 2400
+    mock_response = MockResponse(200, [pcm], headers={"Content-Type": "audio/pcm"})
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=mock_response)
+
+    output = await async_request_openai_audio_speech(_speech_stage_metrics_request(), mock_session)
+
+    posted = mock_session.post.call_args.kwargs["json"]
+    assert posted["stream_format"] == "sse"
+    assert posted["return_stage_metrics"] is True
+    assert output.success is True
+    assert output.error == ""
+    assert output.audio_frames == 2400
+    assert output.audio_duration == pytest.approx(0.1)
+    assert output.audio_ttfp > 0
+    assert output.stage_metrics is None
+    assert output.audio_body_without_stage_metrics is True
+
+
+@pytest.mark.asyncio
+async def test_speech_print_stage_still_parses_sse_metrics(mocker: MockerFixture):
+    """AR TTS SSE path with speech.metrics is unchanged."""
+    pcm = b"\x00\x00" * 2400
+    chunks = [
+        create_sse_chunk(
+            {
+                "type": "speech.audio.delta",
+                "audio": base64.b64encode(pcm).decode("ascii"),
+                "sample_rate": 24000,
+            }
+        ),
+        create_sse_chunk(
+            {
+                "type": "speech.metrics",
+                "metrics": {"stage_metrics": {"0": {"num_tokens_out": 0}}},
+            }
+        ),
+        create_sse_chunk({"type": "speech.audio.done"}),
+    ]
+    mock_response = MockResponse(200, chunks, headers={"Content-Type": "text/event-stream"})
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=mock_response)
+
+    output = await async_request_openai_audio_speech(_speech_stage_metrics_request(), mock_session)
+
+    assert output.success is True
+    assert output.audio_frames == 2400
+    assert output.audio_duration == pytest.approx(0.1)
+    assert output.stage_metrics == {"0": {"num_tokens_out": 0}}
+    assert output.audio_body_without_stage_metrics is False
+
+
+def _speech_sse_session(mocker: MockerFixture, chunks: list[bytes]):
+    mock_response = MockResponse(200, chunks, headers={"Content-Type": "text/event-stream"})
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=mock_response)
+    return mock_session
+
+
+@pytest.mark.asyncio
+async def test_speech_sse_empty_body_is_not_success(mocker: MockerFixture):
+    """HTTP 200 with an empty SSE body must not count as a successful request."""
+    output = await async_request_openai_audio_speech(
+        _speech_stage_metrics_request(),
+        _speech_sse_session(mocker, []),
+    )
+
+    assert output.success is False
+    assert "speech.audio.done" in output.error
+
+
+@pytest.mark.asyncio
+async def test_speech_sse_delta_without_done_is_not_success(mocker: MockerFixture):
+    """Partial audio then EOF without speech.audio.done is a failed request."""
+    pcm = b"\x00\x00" * 2400
+    chunks = [
+        create_sse_chunk(
+            {
+                "type": "speech.audio.delta",
+                "audio": base64.b64encode(pcm).decode("ascii"),
+                "sample_rate": 24000,
+            }
+        )
+    ]
+    output = await async_request_openai_audio_speech(
+        _speech_stage_metrics_request(),
+        _speech_sse_session(mocker, chunks),
+    )
+
+    assert output.success is False
+    assert "speech.audio.done" in output.error
+    assert output.audio_frames == 2400
+
+
+def test_print_stage_reports_duplex_response_snapshots(capsys):
+    """Duplex snapshots live in stage_metrics_by_response, not stage_metrics."""
+    output = MixRequestFuncOutput(success=True)
+    output.prompt_len = 4
+    output.latency = 1.0
+    output.stage_metrics_by_response = {
+        "resp-1": {
+            "0": {
+                "stage_name": "thinker",
+                "final_output_type": "text",
+                "output_unit_type": "token",
+                "num_tokens_out": 8,
+            }
+        }
+    }
+
+    assert _outputs_have_stage_metrics([output]) is False
+
+    calculate_metrics(
+        input_requests=[],
+        outputs=[output],
+        dur_s=1.0,
+        tokenizer=None,
+        selected_percentiles=[50.0],
+        goodput_config_dict={},
+        task_type=TaskType.GENERATION,
+        selected_percentile_metrics=["e2el"],
+        max_concurrency=None,
+        request_rate=float("inf"),
+        benchmark_duration=1.0,
+        print_stage=True,
+    )
+    shown = capsys.readouterr().out
+    assert "Stage Benchmark Result" in shown
+    assert "thinker" in shown
+
+
+@pytest.mark.asyncio
+async def test_benchmark_print_stage_reports_duplex_response_snapshots(monkeypatch, capsys):
+    """--print-stage must still print when only stage_metrics_by_response is set."""
+
+    async def request_func(request_func_input, session, pbar=None):
+        output = MixRequestFuncOutput(
+            success=True,
+            prompt_len=4,
+            output_tokens=8,
+            ttft=0.01,
+            text_latency=0.1,
+            latency=1.0,
+        )
+        output.stage_metrics_by_response = {
+            "resp-1": {
+                "0": {
+                    "stage_name": "thinker",
+                    "final_output_type": "text",
+                    "output_unit_type": "token",
+                    "num_tokens_out": 8,
+                }
+            }
+        }
+        return output
+
+    monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, "test-duplex-print-stage", request_func)
+    monkeypatch.setattr(patch, "_PRINT_STAGE", True)
+
+    await patch.benchmark(
+        task_type=patch.TaskType.GENERATION,
+        endpoint_type="test-duplex-print-stage",
+        api_url="http://unused/v1/chat/completions",
+        base_url="http://unused",
+        model_id="test-model",
+        model_name="test-model",
+        tokenizer=None,
+        input_requests=[patch.SampleRequest(prompt="hello", prompt_len=4, expected_output_len=8, request_id="0")],
+        logprobs=None,
+        request_rate=float("inf"),
+        burstiness=1.0,
+        disable_tqdm=True,
+        num_warmups=0,
+        profile=False,
+        selected_percentile_metrics=["e2el"],
+        selected_percentiles=[50.0],
+        ignore_eos=True,
+        goodput_config_dict={},
+        max_concurrency=1,
+        lora_modules=None,
+        extra_headers=None,
+        extra_body=None,
+        ready_check_timeout_sec=0,
+    )
+
+    shown = capsys.readouterr().out
+    assert "Stage Benchmark Result" in shown
+    assert "thinker" in shown
+
+
+def test_should_print_diffusion_stage_omitted_only_for_audio_body_fallback():
+    omitted = MixRequestFuncOutput()
+    omitted.audio_body_without_stage_metrics = True
+    with_stage = MixRequestFuncOutput()
+    with_stage.stage_metrics = {"0": {"num_tokens_out": 0}}
+
+    assert _should_print_diffusion_stage_omitted(True, [omitted]) is True
+    assert _should_print_diffusion_stage_omitted(False, [omitted]) is False
+    assert _should_print_diffusion_stage_omitted(True, [with_stage]) is False
+    assert _should_print_diffusion_stage_omitted(True, [MixRequestFuncOutput()]) is False
+
+
+def test_print_diffusion_stage_omitted_after_serving_report(capsys):
+    _print_diffusion_stage_omitted()
+    assert DIFFUSION_TTS_STAGE_OMITTED_MSG in capsys.readouterr().out
 
 
 class TestOmniRequestTimeout:
