@@ -24,7 +24,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from .multiview_flex_attention import MultiviewAttentionContext, MultiviewLayout
+from .multiview_flex_attention import MultiviewAttentionContext, MultiviewLayout, npu_available
 from .multiview_maskless_plan import (
     META_GEN_TOKENS,
     META_IDENTITY_K,
@@ -138,15 +138,83 @@ def torch_reference_pass_kernel(
     return out, lse
 
 
+def _make_npu_pass_kernel() -> PassKernel:
+    """Ascend pass kernel: one BSND ``npu_fusion_attention`` call per varlen segment.
+
+    The op returns per-row softmax statistics as ``softmax_max`` / ``softmax_sum``
+    with the trailing stat axis replicated, so slot 0 reconstructs the natural-log
+    LSE the FP32 merge consumes: ``lse = max + log(sum)``.
+
+    One call per segment is deliberate: with a single packed TND varlen call the
+    returned statistics are not row-accurate on CANN 9.3 (LSE off by 0.1-2.5 in
+    log space, which corrupts ``sigmoid(lse - acc_lse)`` merge weights), while the
+    per-segment BSND statistics match a float32 logsumexp reference.
+    """
+    import torch_npu
+
+    def kernel(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+        softmax_scale: float | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if q.dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError(f"Cosmos3 maskless on NPU requires fp16 or bf16 passes, got {q.dtype}.")
+        tokens, heads, head_dim = q.shape
+        out = torch.empty_like(q)
+        lse = torch.empty(tokens, heads, dtype=torch.float32, device=q.device)
+        scale = softmax_scale if softmax_scale is not None else head_dim**-0.5
+        bounds = zip(
+            cu_seqlens_q[:-1].tolist(),
+            cu_seqlens_q[1:].tolist(),
+            cu_seqlens_k[:-1].tolist(),
+            cu_seqlens_k[1:].tolist(),
+        )
+        for q_start, q_stop, k_start, k_stop in bounds:
+            queries = q[q_start:q_stop].unsqueeze(0)
+            keys = k[k_start:k_stop].unsqueeze(0)
+            values = v[k_start:k_stop].unsqueeze(0)
+            result = torch_npu.npu_fusion_attention(
+                queries,
+                keys,
+                values,
+                head_num=heads,
+                input_layout="BSND",
+                atten_mask=None,
+                scale=scale,
+                keep_prob=1.0,
+                sparse_mode=0,
+            )
+            out[q_start:q_stop] = result[0][0]
+            lse[q_start:q_stop] = result[1][0, :, :, 0].float().transpose(0, 1) + torch.log(
+                result[2][0, :, :, 0].float()
+            ).transpose(0, 1)
+        return out, lse
+
+    return kernel
+
+
 for _version in (2, 3, 4):
     register_pass_kernel(f"fa{_version}", lambda version=_version: _make_vllm_flash_attn_kernel(version))
 register_pass_kernel("torch", lambda: torch_reference_pass_kernel)
 register_pass_kernel("fa3_single_split", lambda: _make_vllm_flash_attn_kernel(3, num_splits=1))
+register_pass_kernel("npu", lambda: _make_npu_pass_kernel())
 
 
 @cache
 def resolve_maskless_kernel() -> str:
     """Pin the worker's vLLM-bundled FlashAttention once and log the choice."""
+    if npu_available():
+        logger.info(
+            "Cosmos3 maskless: device=NPU kernel=npu_fusion_attention merge=streaming-fp32 PyTorch=%s",
+            torch.__version__,
+        )
+        return "npu"
     from vllm_omni.diffusion.attention.backends.utils.fa import resolve_vllm_flash_attn_version
 
     fa_version = resolve_vllm_flash_attn_version()
