@@ -7,6 +7,7 @@ Unit tests for patch.py
 
 import asyncio
 import base64
+import io
 import json
 import time
 from argparse import Namespace
@@ -1714,7 +1715,50 @@ _MIN_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQ
 
 
 @pytest.mark.asyncio
-async def test_image_edits_defaults_to_non_streaming_json(mocker: MockerFixture) -> None:
+@pytest.mark.parametrize("size", [64, 1024 * 1024 + 1])
+@pytest.mark.parametrize("encoding", ["base64", "BASE64"])
+async def test_image_edit_data_url_is_a_file_part(size: int, encoding: str) -> None:
+    """Inline images must survive the server's 1 MiB multipart text limit."""
+    import aiohttp
+    from starlette.datastructures import Headers, UploadFile
+    from starlette.formparsers import MultiPartParser
+
+    image_bytes = b"x" * size
+    form = aiohttp.FormData()
+    patch._add_image_edit_input_to_form(form, f"data:image/png;{encoding}," + base64.b64encode(image_bytes).decode())
+    payload = form()
+    buffer = io.BytesIO()
+
+    class Writer:
+        async def write(self, chunk: bytes) -> None:
+            buffer.write(chunk)
+
+    await payload.write(Writer())
+
+    async def stream():
+        yield buffer.getvalue()
+
+    parsed = await MultiPartParser(Headers({"content-type": payload.content_type}), stream()).parse()
+    try:
+        assert "url" not in parsed
+        image = parsed["image"]
+        assert isinstance(image, UploadFile)
+        assert image.content_type == "image/png"
+        assert await image.read() == image_bytes
+    finally:
+        await parsed.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "references",
+    [
+        [f"data:image/png;base64,{_MIN_PNG_B64}"],
+        ["https://example.com/a.png", f"data:image/png;base64,{_MIN_PNG_B64}"],
+        [f"data:image/png;base64,{_MIN_PNG_B64}", "https://example.com/a.png"],
+    ],
+)
+async def test_image_edits_defaults_to_non_streaming_json(mocker: MockerFixture, references: list[str]) -> None:
     """Single-stage servers reject stream=true; default path must send stream=false + JSON."""
 
     class MockJsonResponse:
@@ -1744,6 +1788,7 @@ async def test_image_edits_defaults_to_non_streaming_json(mocker: MockerFixture)
             return None
 
     captured_stream: list[str] = []
+    captured_images: list[tuple[str, object]] = []
     import aiohttp
 
     real_add_field = aiohttp.FormData.add_field
@@ -1751,6 +1796,8 @@ async def test_image_edits_defaults_to_non_streaming_json(mocker: MockerFixture)
     def tracking_add_field(self, name, value=None, **kwargs):
         if name == "stream":
             captured_stream.append(str(value))
+        if name in {"image", "url"}:
+            captured_images.append((name, value))
         return real_add_field(self, name, value, **kwargs)
 
     mocker.patch.object(aiohttp.FormData, "add_field", tracking_add_field)
@@ -1765,12 +1812,16 @@ async def test_image_edits_defaults_to_non_streaming_json(mocker: MockerFixture)
         api_url="http://test.com/v1/images/edits",
         prompt_len=4,
         output_len=1,
-        multi_modal_content=[{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_MIN_PNG_B64}"}}],
+        multi_modal_content=[{"type": "image_url", "image_url": {"url": reference}} for reference in references],
         extra_body={"num_inference_steps": 4},
     )
     output = await async_request_openai_image_edits_omni(request, mock_session, pbar=None)
 
     assert captured_stream == ["false"]
+    if any(reference.startswith("https://") for reference in references):
+        assert captured_images == [("url", reference) for reference in references]
+    else:
+        assert captured_images == [("image", base64.b64decode(_MIN_PNG_B64))]
     assert output.success is True
     assert not output.error
     assert output.image_count == 1
