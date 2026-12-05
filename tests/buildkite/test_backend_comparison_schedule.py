@@ -441,6 +441,12 @@ def test_minicpm_performance_runs_after_audio_smoke_on_one_gpu(comparison_runner
     ]
 
 
+def test_npu_platform_uploads_sglang_omni_yaml(comparison_runner):
+    result, calls = comparison_runner({"BACKEND_COMPARISON_PLATFORM": "npu", "BACKEND_COMPARISON_ONLY": ""})
+    assert result.returncode == 0, result.stderr
+    assert calls == ["buildkite-agent pipeline upload .buildkite/cuda/test-sglang-omni.yml"]
+
+
 def test_existing_label_selected_comparison_still_uploads(comparison_runner):
     result, calls = comparison_runner(
         {"BACKEND_COMPARISON_ONLY": "", "BUILDKITE_BRANCH": "congw729:ci/separate-image", "BUILDKITE_SOURCE": "webhook"}
@@ -449,7 +455,12 @@ def test_existing_label_selected_comparison_still_uploads(comparison_runner):
     assert calls == ["buildkite-agent pipeline upload .buildkite/cuda/test-sglang-omni.yml"]
     template = yaml.safe_load((ROOT / ".buildkite/cuda/test-sglang-omni.yml").read_text())
     tts = next(step for step in template["steps"] if step["key"] == "nightly-sglang-omni-qwen3-tts")
-    assert tts["if"] == 'build.source == "schedule"'
+    assert tts["if"] == (
+        'build.source == "schedule" && '
+        '(build.env("BACKEND_COMPARISON_PLATFORM") == null || '
+        'build.env("BACKEND_COMPARISON_PLATFORM") == "" || '
+        'build.env("BACKEND_COMPARISON_PLATFORM") == "cuda")'
+    )
 
 
 def test_shared_bootstrap_reaches_the_pr_owned_cuda_entry():

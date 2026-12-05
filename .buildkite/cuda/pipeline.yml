@@ -18,7 +18,6 @@ steps:
   - label: ":left_right_arrow: Upload Backend Comparison"
     key: upload-backend-comparison
     if: >-
-      build.env("BACKEND_COMPARISON_PLATFORM") != "npu" &&
       !(build.pull_request.labels includes "backend-comparison-test" && build.pull_request.labels includes "npu-test") &&
       ((build.env("BACKEND_COMPARISON_PLATFORM") != null && build.env("BACKEND_COMPARISON_PLATFORM") != "") ||
       (build.env("BACKEND_COMPARISON_ONLY") != null && build.env("BACKEND_COMPARISON_ONLY") != "") ||
@@ -27,6 +26,20 @@ steps:
     commands:
       - |
         set -euo pipefail
+        if [[ "$${BACKEND_COMPARISON_PLATFORM:-}" == "npu" ]]; then
+          if [[ -n "$${BACKEND_COMPARISON_ONLY:-}" ]]; then
+            echo "NPU comparison cases are part of test-sglang-omni.yml and do not use weekly, smoke, or refresh mode." >&2
+            exit 1
+          fi
+          for flag in NIGHTLY WEEKLY NON_CRITICAL MIRROR_HW; do
+            if [[ -n "$${!flag:-}" ]]; then
+              echo "NPU comparison cannot be combined with $${flag}." >&2
+              exit 1
+            fi
+          done
+          buildkite-agent pipeline upload .buildkite/cuda/test-sglang-omni.yml
+          exit 0
+        fi
         if [[ -n "$${BACKEND_COMPARISON_PLATFORM:-}" && "$${BACKEND_COMPARISON_PLATFORM}" != "cuda" ]]; then
           echo "Invalid CUDA backend comparison platform." >&2; exit 1
         fi

@@ -86,7 +86,8 @@ UniPC numerical differences remain disclosed in the comparison.
 All weekly GPU jobs share concurrency group `vllm-omni/pr1994/sglang-smoke`
 with a limit of two jobs; each job retains its declared GPU count. Scheduled
 builds do not require PR labels. This route does not upload the regular CUDA bootstrap/test pipelines, hardware mirrors or any
-NPU pipeline.
+NPU pipeline. Formal NPU cases are steps in `test-sglang-omni.yml` and run when
+`BACKEND_COMPARISON_PLATFORM=npu` uploads that file. They are not part of the weekly schedule.
 Do not change labels to test the schedule: that would create a separate event.
 
 After the branch contains the reviewed producer changes, create a disabled

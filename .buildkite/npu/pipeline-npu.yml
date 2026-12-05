@@ -15,7 +15,7 @@ steps:
     agents:
       queue: "medium_cpu_queue_premerge"
 
-  - label: ":left_right_arrow: Upload Ascend Backend Comparison"
+  - label: ":left_right_arrow: Upload Ascend Backend Comparison Smoke"
     key: upload-backend-comparison-npu
     if: >-
       build.env("BACKEND_COMPARISON_PLATFORM") == "npu" ||

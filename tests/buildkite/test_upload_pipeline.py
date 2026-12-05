@@ -124,7 +124,6 @@ def test_backend_comparison_entry_excludes_regular_cuda_pipeline() -> None:
         '(build.branch == "main" || !(build.pull_request.labels includes "backend-comparison-test"))'
     )
     assert comparison["if"] == (
-        'build.env("BACKEND_COMPARISON_PLATFORM") != "npu" && '
         '!(build.pull_request.labels includes "backend-comparison-test" && build.pull_request.labels includes "npu-test") && '
         '((build.env("BACKEND_COMPARISON_PLATFORM") != null && build.env("BACKEND_COMPARISON_PLATFORM") != "") || '
         '(build.env("BACKEND_COMPARISON_ONLY") != null && build.env("BACKEND_COMPARISON_ONLY") != "") || '
@@ -159,10 +158,19 @@ def test_regular_cuda_uploads_do_not_include_backend_comparison(changed_file: st
 
 def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
     comparison = yaml.safe_load(Path(".buildkite/cuda/test-sglang-omni.yml").read_text())
-    build, omni, tts = comparison["steps"]
+    by_key = {step["key"]: step for step in comparison["steps"]}
+    build = by_key["image-build-sglang-omni"]
+    omni = by_key["nightly-sglang-omni-qwen3-omni"]
+    tts = by_key["nightly-sglang-omni-qwen3-tts"]
+    cuda_if = (
+        'build.env("BACKEND_COMPARISON_PLATFORM") == null || '
+        'build.env("BACKEND_COMPARISON_PLATFORM") == "" || '
+        'build.env("BACKEND_COMPARISON_PLATFORM") == "cuda"'
+    )
     assert "depends_on" not in build
-    assert "if" not in omni
-    assert tts["if"] == 'build.source == "schedule"'
+    assert build["if"] == cuda_if
+    assert omni["if"] == cuda_if
+    assert tts["if"] == f'build.source == "schedule" && ({cuda_if})'
     for step, name, config in [(omni, "qwen3-omni", "qwen3_omni"), (tts, "qwen3-tts", "qwen3_tts")]:
         assert step["key"] == f"nightly-sglang-omni-{name}"
         assert step["depends_on"] == build["key"] == "image-build-sglang-omni"
@@ -176,6 +184,38 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
         container = pod["containers"][0]
         assert container["image"].endswith("${BUILDKITE_COMMIT}-sglang-omni")
         assert container["resources"]["limits"]["nvidia.com/gpu"] == 2
+
+
+def test_npu_comparison_cases_ride_sglang_omni_yaml() -> None:
+    comparison = yaml.safe_load(Path(".buildkite/cuda/test-sglang-omni.yml").read_text())
+    by_key = {step["key"]: step for step in comparison["steps"]}
+    image = by_key["image-build-sglang-omni-npu"]
+    assert image["if"] == 'build.env("BACKEND_COMPARISON_PLATFORM") == "npu"'
+    assert image["agents"] == {"queue": "ascend-a3", "resource_class": "npu-2"}
+    assert image["commands"][-1] == "bash .buildkite/npu/scripts/build-comparison-image.sh --image-only"
+    assert "nvidia.com/gpu" not in str(image["plugins"])
+    expected = {
+        "perf-sglang-npu-minicpm-o-seed-tts-c64": ("tests/dfx/perf/adapters/minicpmo_seed_tts_npu.json", "npu-2"),
+        "perf-sglang-npu-qwen3-omni-seed-tts-c64": ("tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json", "npu-2"),
+        "perf-sglang-npu-qwen3-tts-base-c64": ("tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json", "npu-2"),
+        "perf-sglang-npu-hunyuan-image3-ar-dit": ("tests/dfx/perf/adapters/hunyuan_image3_ar_dit_npu.json", "npu-4"),
+        "perf-sglang-npu-hunyuan-image3-dit-sp4": ("tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_npu.json", "npu-4"),
+    }
+    for key, (adapter, cards) in expected.items():
+        step = by_key[key]
+        rendered = str(step)
+        assert step["depends_on"] == "image-build-sglang-omni-npu"
+        assert step["agents"] == {"queue": "ascend-a3", "resource_class": cards}
+        assert step["if"] == 'build.env("BACKEND_COMPARISON_PLATFORM") == "npu"'
+        assert step["image"].endswith("${BUILDKITE_COMMIT}-a3")
+        assert f"--adapter {adapter}" in step["commands"][-1]
+        assert "nvidia.com/gpu" not in rendered
+        assert "mithril-h100-pool" not in rendered
+    recipe = Path(".buildkite/npu/scripts/comparison_image.py").read_text()
+    script = Path(".buildkite/npu/scripts/build-comparison-image.sh").read_text()
+    assert "base-image-a3" in recipe
+    assert "comparison_image.py" in script
+    assert "910" not in recipe
 
 
 def test_backend_comparison_client_matches_cuda_runtime_pin() -> None:

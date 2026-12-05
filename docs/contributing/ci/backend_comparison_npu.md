@@ -1,27 +1,18 @@
-# Ascend backend comparison
+# Ascend backend comparison smoke
 
-PR 1994 prepares a separate SGLang-Omni path on the existing
-`vllm-omni-npu-ci` pipeline. The image build is the A3 recipe in
-`.buildkite/npu/scripts/comparison_image.py`. It accepts only a digest-pinned
-Ascend A3 base for the SGLang release declared by upstream
-`pyproject_npu.toml`. The pin covered by the comparison tests is
-`lmsysorg/sglang:v0.5.23-cann9.1.0-a3`. The official recipe stays that A3 base.
-
-The first smoke workload is still MiniCPM-o 4.5: one English Seed-TTS request,
-concurrency one, no warm-up or quality scorer. Performance jobs use that same
-image and the five issue 192 adapters that already resolve with `--adapter`.
-They are unqualified candidates. Schedule creation, image publication, and
-device execution remain outside this change.
+PR 1994 prepares a separate SGLang-Omni smoke on the existing
+`vllm-omni-npu-ci` pipeline. Its first admitted workload is MiniCPM-o 4.5:
+one English Seed-TTS request, concurrency one, no warm-up or quality scorer.
+Image build and device execution still require validation. The single-request
+smoke stays on `vllm-omni-npu-ci`. It is not part of the CUDA weekly schedule.
 
 ```mermaid
 flowchart LR
     A[Explicit NPU comparison request] --> B[Freeze runner and upstream main]
-    B --> C[Build upstream A3 image]
+    B --> C[Build upstream Ascend image]
     C --> D[Lock image digest and installed source]
     D --> E[MiniCPM single request]
-    D --> G[Admitted adapter performance jobs]
-    E --> F[Archive smoke evidence]
-    G --> H[Archive resolved config and benchmark JSON]
+    E --> F[Archive input, WAV, device and source evidence]
 ```
 
 ## Select the smoke
@@ -39,54 +30,47 @@ The label route requires `backend-comparison-test` and `npu-test` on PR 1994;
 retain the existing `ready` admission label. The repository entry selects the
 same fixed MiniCPM single-request smoke. The external label webhook and the
 new image repository's push/pull permissions must be checked on its first run.
-The smoke entry still needs no Settings > Steps change.
+No new Buildkite schedule or pipeline Steps change is required by this entry.
 
-Both routes keep the ordinary NPU bootstrap closed. A NPU comparison request
-also suppresses the CUDA comparison route, including its PR-ref shortcut.
-Remove `npu-test` before using the CUDA comparison label route again.
-Unsupported model selections and ordinary-suite flags fail before the
-comparison image builder is uploaded. The smoke does not select the
-performance adapters implicitly.
+Both smoke routes keep the ordinary NPU bootstrap closed. Labels
+`backend-comparison-test` and `npu-test` together still select this smoke and
+skip the CUDA comparison uploader. Remove `npu-test` before using the CUDA
+comparison label route again. Unsupported model selections, schedules and
+ordinary-suite flags fail before the smoke image builder is uploaded.
+HunyuanImage and Qwen3-Omni are still outside this smoke; it does not select
+them implicitly.
 
-## Admit the performance cases
+## Formal cases on the comparison upload
 
-Performance jobs run only after the A3 comparison image from the same build.
-The image script re-uploads this pipeline with the image lock. Each job
-resolves its own adapter and passes that `resolved.json` to
-`tests/dfx/perf/scripts/run_benchmark.py`. Card count comes from the resolved
-A3 hardware mark: two cards use `a3_npu_2`, four cards use `a3_npu_4`.
+The five implemented issue 192 cases are steps in
+[`.buildkite/cuda/test-sglang-omni.yml`](../../../.buildkite/cuda/test-sglang-omni.yml).
+`upload-backend-comparison` in [`.buildkite/cuda/pipeline.yml`](../../../.buildkite/cuda/pipeline.yml)
+uploads that file. Set `BACKEND_COMPARISON_PLATFORM=npu` and leave
+`BACKEND_COMPARISON_ONLY` empty. Do not combine that request with `NIGHTLY`,
+`WEEKLY`, `NON_CRITICAL`, or `MIRROR_HW`. This is not a new Buildkite schedule.
 
-| Case | Adapter | Cards |
+The NPU image step in that file runs `.buildkite/npu/scripts/comparison_image.py`
+through `build-comparison-image.sh --image-only`. The recipe is unchanged: a
+digest-pinned A3 base, `lmsysorg/sglang:v0.5.23-cann9.1.0-a3`. The script then
+copies that digest to
+`swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3`
+so the case steps can name the image when the file is uploaded. Case steps run
+on `ascend-a3`, `npu-2` or `npu-4`, and invoke
+`resolve_comparison_config --adapter`.
+
+| Case | Adapter | Class |
 | --- | --- | --- |
-| MiniCPM Seed-TTS C64 | `tests/dfx/perf/adapters/minicpmo_seed_tts_npu.json` | 2 |
-| Qwen3-Omni Seed-TTS C64 | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json` | 2 |
-| Qwen3-TTS Base C64 | `tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json` | 2 |
-| HunyuanImage AR+DiT | `tests/dfx/perf/adapters/hunyuan_image3_ar_dit_npu.json` | 4 |
-| HunyuanImage DiT SP4 | `tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_npu.json` | 4 |
+| MiniCPM Seed-TTS C64 | `tests/dfx/perf/adapters/minicpmo_seed_tts_npu.json` | `npu-2` |
+| Qwen3-Omni Seed-TTS C64 | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json` | `npu-2` |
+| Qwen3-TTS Base C64 | `tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json` | `npu-2` |
+| HunyuanImage AR+DiT | `tests/dfx/perf/adapters/hunyuan_image3_ar_dit_npu.json` | `npu-4` |
+| HunyuanImage DiT SP4 | `tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_npu.json` | `npu-4` |
 
-For one API build on `vllm-omni-npu-ci`, branch `refs/pull/1994/head`, and the
-exact 40-character commit:
-
-```text
-BACKEND_COMPARISON_PLATFORM=npu
-BACKEND_COMPARISON_ONLY=refresh
-BACKEND_COMPARISON_CASES=minicpm-o-seed-tts-c64
-```
-
-`BACKEND_COMPARISON_CASES` is a comma-separated subset of the keys above.
-A schedule on the same pipeline, branch, and commit uses
-`BACKEND_COMPARISON_PLATFORM=npu` and `BACKEND_COMPARISON_ONLY=1`, with source
-`schedule`, and runs every adapter in the table. Do not combine it with
-`NIGHTLY`, `WEEKLY`, `NON_CRITICAL`, or `MIRROR_HW`. Leave that schedule
-disabled until one acceptance build has passed; this repository change does
-not create it.
-
-Issue 192 rows without a matching source JSON stay unimplemented. The skip
-notes live with the scenario PR and the issue, not in a new catalog. H3-image
-is not an admitted case. Workload concurrency, dataset, resolution, and
-topology stay on the adapter that was already resolved. A green job is still
-an unqualified candidate until hardware, checkpoint, and output checks accept
-it.
+CUDA GPU steps in the same file stay skipped while the platform is `npu`.
+The weekly, refresh, and smoke generators are unchanged and do not select
+these adapters. Rows without a matching source JSON stay unimplemented; those
+notes remain on PR #23 and the issue. H3-image is not a case. No device run or
+image publish is claimed by this document.
 
 ## Reproducible environment and inputs
 
