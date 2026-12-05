@@ -61,6 +61,7 @@ logger = init_logger(__name__)
 # ---------------------------------------------------------------------------
 
 PRECOMPUTED_REF_CODE_KEY = "precomputed_ref"
+PRECOMPUTED_SPEAKER_EMBED_KEY = "_qwen3_tts_precomputed_speaker_embed"
 NORMALIZED_REF_AUDIO_KEY = "_qwen3_tts_normalized_ref_audio"
 REF_AUDIO_CACHE_KEY = "_qwen3_tts_ref_audio_cache_key"
 PRECOMPUTED_TEXT_IDS_KEY = "_qwen3_tts_text_ids"
@@ -437,6 +438,7 @@ class Qwen3TTSPromptEmbedsBuilder:
 
     # text_projection(text_embedding(v)) for every text token v (see build_projected_text_table).
     _projected_text_table: torch.Tensor | None = None
+    _ref_encoder_runner: Any | None = None
 
     def __init__(
         self,
@@ -463,6 +465,7 @@ class Qwen3TTSPromptEmbedsBuilder:
         self._residual_code_embeddings = residual_code_embeddings
         self._speaker_encoder = speaker_encoder
         self._tts_pad_embed_buffer = tts_pad_embed
+        self._ref_encoder_runner = None
         self._encode_ref_audio_batch_fn = encode_ref_audio_batch
         self._speaker_cache = speaker_cache
         self._embedding_dtype = torch.bfloat16
@@ -968,6 +971,12 @@ class Qwen3TTSPromptEmbedsBuilder:
             wav = resampler.resample(wav.astype(np.float32), orig_sr=int(sr))
             sr = target_sr
 
+        runner = self._ref_encoder_runner
+        if runner is not None and runner.enabled and sr == runner.sample_rate:
+            spk_cg = runner.encode_speaker(wav)
+            if spk_cg is not None:
+                return spk_cg.to(device=dev, dtype=dtype)
+
         # Follow official implementation: mel_spectrogram expects 24kHz. Move
         # the waveform first so STFT/mel computation stays on the model device
         # instead of materializing a CPU mel tensor and copying it per request.
@@ -1190,7 +1199,53 @@ class Qwen3TTSPromptEmbedsBuilder:
                     info_dict[key] = packed_ids.narrow(0, offset, num_ids)
                     offset += num_ids
 
-        groups = {sr: items for sr, items in groups.items() if len(items) >= 2}
+        runner = self._ref_encoder_runner
+        if runner is not None and runner.enabled:
+            target_sr = runner.sample_rate
+            fallback_groups: dict[int, list[tuple[dict[str, Any], np.ndarray, int]]] = {}
+            batch_encoded: dict[str, tuple[torch.Tensor, torch.Tensor, tuple[np.ndarray, int]]] = {}
+            for sr, items in groups.items():
+                resampler = self._get_resampler(int(sr), target_sr) if int(sr) != target_sr else None
+                for info_dict, wav, _item_sr in items:
+                    cache_key = info_dict.get(REF_AUDIO_CACHE_KEY)
+                    if isinstance(cache_key, str) and cache_key:
+                        cached_item = batch_encoded.get(cache_key)
+                        if cached_item is not None:
+                            ref_code_t, spk_embed, norm_audio = cached_item
+                            info_dict.setdefault("codes", {})[PRECOMPUTED_REF_CODE_KEY] = ref_code_t
+                            info_dict[PRECOMPUTED_SPEAKER_EMBED_KEY] = spk_embed
+                            info_dict[NORMALIZED_REF_AUDIO_KEY] = norm_audio
+                            continue
+                        cached = self.get_ref_audio_artifacts(cache_key)
+                        if cached is not None:
+                            cached_ref_code = coerce_ref_code_tensor(cached.get("ref_code"), device=device)
+                            if isinstance(cached_ref_code, torch.Tensor):
+                                info_dict.setdefault("codes", {})[PRECOMPUTED_REF_CODE_KEY] = cached_ref_code
+                                cached_spk = cached.get("ref_spk_embedding")
+                                if isinstance(cached_spk, torch.Tensor):
+                                    info_dict[PRECOMPUTED_SPEAKER_EMBED_KEY] = cached_spk.to(
+                                        device=device, dtype=self._embedding_dtype
+                                    )
+                                continue
+                    wav_24k = (
+                        resampler.resample(wav.astype(np.float32), orig_sr=int(sr)) if resampler is not None else wav
+                    )
+                    norm_audio = (wav_24k, target_sr)
+                    info_dict[NORMALIZED_REF_AUDIO_KEY] = norm_audio
+                    joint = runner.encode_joint(wav_24k) if runner.can_encode(int(wav_24k.size)) else None
+                    if joint is not None:
+                        ref_code_t, spk_embed = joint
+                        spk_embed = spk_embed.to(device=device, dtype=self._embedding_dtype)
+                        info_dict.setdefault("codes", {})[PRECOMPUTED_REF_CODE_KEY] = ref_code_t
+                        info_dict[PRECOMPUTED_SPEAKER_EMBED_KEY] = spk_embed
+                        if isinstance(cache_key, str) and cache_key:
+                            batch_encoded[cache_key] = (ref_code_t, spk_embed, norm_audio)
+                            self.put_ref_audio_artifacts(cache_key, ref_code=ref_code_t, ref_spk_embedding=spk_embed)
+                    else:
+                        fallback_groups.setdefault(target_sr, []).append((info_dict, wav_24k, target_sr))
+            groups = {sr: items for sr, items in fallback_groups.items() if len(items) >= 2}
+        else:
+            groups = {sr: items for sr, items in groups.items() if len(items) >= 2}
         for sr, items in groups.items():
             wavs = [wav for _, wav, _ in items]
             try:
@@ -1621,9 +1676,28 @@ class Qwen3TTSPromptEmbedsBuilder:
             if ref_code_t is None and in_context_mode and artifact_only:
                 raise RuntimeError("Qwen3-TTS ref_audio artifact cache entry is missing ref_code.")
             if ref_code_t is None and in_context_mode:
-                # Compute ref_code from ref_audio if not provided.
+                # Compute ref_code (and speaker embed via joint CUDA Graph when eligible).
                 wav_np, sr = _get_ref_audio()
-                ref_code_t = self.encode_ref_audio_to_code(wav_np, sr).to(device=input_ids.device)
+                runner = self._ref_encoder_runner
+                joint = None
+                if runner is not None and runner.enabled:
+                    target_sr = runner.sample_rate
+                    if int(sr) != target_sr:
+                        wav_24k = self._get_resampler(int(sr), target_sr).resample(
+                            wav_np.astype(np.float32), orig_sr=int(sr)
+                        )
+                        info_dict[NORMALIZED_REF_AUDIO_KEY] = (wav_24k, target_sr)
+                        wav_np, sr = wav_24k, target_sr
+                    else:
+                        wav_24k = wav_np
+                    if runner.can_encode(int(wav_24k.size)):
+                        joint = runner.encode_joint(wav_24k)
+                if joint is not None:
+                    ref_code_t, spk_cg = joint
+                    ref_code_t = ref_code_t.to(device=input_ids.device)
+                    info_dict[PRECOMPUTED_SPEAKER_EMBED_KEY] = spk_cg
+                else:
+                    ref_code_t = self.encode_ref_audio_to_code(wav_np, sr).to(device=input_ids.device)
                 ref_code_len = int(ref_code_t.shape[0])
             if isinstance(ref_code_t, torch.Tensor):
                 ref_code_prompt = ref_code_t
@@ -1633,6 +1707,7 @@ class Qwen3TTSPromptEmbedsBuilder:
             # float list (from API via msgspec IPC) that _as_singleton would
             # destructively unwrap to a single scalar.
             speaker_dtype = self._embedding_dtype
+            precomputed_spk = info_dict.pop(PRECOMPUTED_SPEAKER_EMBED_KEY, None)
             spk = None
             if voice_clone_prompt is not None:
                 spk = voice_clone_prompt.get("ref_spk_embedding")
@@ -1640,6 +1715,8 @@ class Qwen3TTSPromptEmbedsBuilder:
                 speaker_embed = spk.to(device=input_ids.device, dtype=speaker_dtype).view(1, 1, -1)
             elif isinstance(spk, (list, np.ndarray)):
                 speaker_embed = torch.tensor(spk, dtype=speaker_dtype, device=input_ids.device).view(1, 1, -1)
+            elif isinstance(precomputed_spk, torch.Tensor):
+                speaker_embed = precomputed_spk.to(device=input_ids.device, dtype=speaker_dtype).view(1, 1, -1)
             elif cached_artifacts is not None and isinstance(cached_artifacts.get("ref_spk_embedding"), torch.Tensor):
                 speaker_embed = (
                     cached_artifacts["ref_spk_embedding"]
