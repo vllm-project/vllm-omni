@@ -2794,7 +2794,7 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_ngram_service():
     assert default_c64["baseline"]["H100"]
 
     config = cuda_seed_tts["test_minicpmo_4_5_cuda_async_ngram"]
-    c1, c64, mid = config["benchmark_params"]
+    c1, mid, c64 = config["benchmark_params"]
     assert (c1["max_concurrency"], c1["num_prompts"], c1["num_warmups"]) == ([1], [32], 2)
     assert (c64["max_concurrency"], c64["num_prompts"], c64["num_warmups"]) == ([64], [1088], 0)
     assert (mid["max_concurrency"], mid["num_prompts"]) == ([16, 32], [256, 512])
@@ -2812,10 +2812,13 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_ngram_service():
     deploy_path = _cli_flag_value(cli_args, "--deploy-config")
     assert deploy_path is not None
     deploy = yaml.safe_load(Path(deploy_path).read_text(encoding="utf-8"))
-    assert deploy["session_mode"] == "turn"
+    assert deploy["session_mode"] == "duplex"
+    assert deploy["duplex_session"]["max_sessions"] == 64
     assert deploy["async_chunk"] is True
     cuda_stages = {stage["stage_id"]: stage for stage in deploy["platforms"]["cuda"]["stages"]}
     assert cuda_stages[0]["enable_prefix_caching"] is False
+    assert cuda_stages[0]["kernel_config"] == {}
+    assert cuda_stages[0]["compilation_config"] == {}
     assert cuda_stages[0]["speculative_config"]["method"] == "ngram"
     assert cuda_stages[0]["speculative_config"]["num_speculative_tokens"] == 7
     assert cuda_stages[1]["speculative_config"]["num_speculative_tokens"] == 15
