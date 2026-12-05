@@ -233,6 +233,7 @@ def test_local_forward_dispatch_contract(
         params_dtype=torch.bfloat16,
     )
     layer = backend.Magi2MultiHeadMoE(config, ep_group=Magi2ParallelGroup(None, 1, 0))
+    layer._rebind_w13_to_owned_bank()
     if device_type == "cpu":
         x_heads = torch.randn(num_tokens, 1, 4, dtype=dtype)
     else:
@@ -331,6 +332,7 @@ def test_local_forward_fast_path_propagates_kernel_failure(monkeypatch):
         params_dtype=torch.bfloat16,
     )
     layer = moe.Magi2MultiHeadMoE(config, ep_group=Magi2ParallelGroup(None, 1, 0))
+    layer._rebind_w13_to_owned_bank()
     x_heads = SimpleNamespace(
         device=SimpleNamespace(type="cuda"),
         dtype=torch.bfloat16,

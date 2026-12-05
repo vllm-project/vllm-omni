@@ -11,7 +11,11 @@ import os
 import torch
 
 from ..cuda.fused_moe_kernels import global_sort_routes, triton_mh_moe_forward
-from ..cuda.mh_moe import BF16Magi2MultiHeadMoE, _bf16_fused_moe_forward
+from ..cuda.mh_moe import (
+    BF16Magi2MultiHeadMoE,
+    _bf16_fused_moe_forward,
+    _bf16_fused_moe_split_forward,
+)
 from ..native.mh_moe import torch_mh_moe_forward
 
 _BF16_MOE_CONFIG = {
@@ -35,11 +39,23 @@ class Magi2MultiHeadMoE(BF16Magi2MultiHeadMoE):
             and os.environ.get("MAGI2_DETERMINISTIC", "0") != "1"
             and not torch.compiler.is_compiling()
         ):
+            owned_w13 = self._get_owned_w13()
+            if owned_w13 is None:
+                self._clear_derived_bf16_caches()
+                return _bf16_fused_moe_split_forward(
+                    x_heads,
+                    probabilities,
+                    indices,
+                    self.W_gate,
+                    self.W_up,
+                    self.W_down,
+                    config=_BF16_MOE_CONFIG,
+                )
             return _bf16_fused_moe_forward(
                 x_heads,
                 probabilities,
                 indices,
-                self._get_bf16_packed_w13(),
+                owned_w13,
                 self.W_down,
                 self._get_bf16_route_buffers(x_heads.shape[0] * self.local_num_heads * self.top_k, x_heads.device),
                 config=_BF16_MOE_CONFIG,
