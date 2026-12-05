@@ -24,6 +24,7 @@ no registered Omni pipeline matches.
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 from typing import TypeAlias
 
@@ -151,6 +152,7 @@ from vllm_omni.model_executor.models.qwen3_omni.pipeline import (
 from vllm_omni.model_executor.models.qwen3_tts.pipeline import QWEN3_TTS_FUSED_PIPELINE, QWEN3_TTS_PIPELINE
 from vllm_omni.model_executor.models.realtime_venus.pipeline import REALTIME_VENUS_OMNI_PIPELINE
 from vllm_omni.model_executor.models.sage_interaction.pipeline import SAGE_INTERACTION_PIPELINE
+from vllm_omni.model_executor.models.sophon_realtime.pipeline import resolve_sophon_realtime_pipeline
 from vllm_omni.model_executor.models.step_audio2.pipeline import (
     STEP_AUDIO2_ASR_PIPELINE,
     STEP_AUDIO2_PIPELINE,
@@ -280,6 +282,7 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "qwen3_tts_fused": QWEN3_TTS_FUSED_PIPELINE,
     "realtime_venus_omni": REALTIME_VENUS_OMNI_PIPELINE,
     "sage_interaction": SAGE_INTERACTION_PIPELINE,
+    "sophon_realtime": resolve_sophon_realtime_pipeline,
     "step_audio_2": STEP_AUDIO2_PIPELINE,
     "step_audio_2_asr": STEP_AUDIO2_ASR_PIPELINE,
     "taomate_h3": TAOMATE_H3_PIPELINE,
@@ -315,10 +318,25 @@ def register_pipeline(pipeline: PipelineConfig | PipelineResolverFunc, model_typ
 def resolve_pipeline_config(
     model_type: str,
     hf_config: PretrainedConfig | None = None,
+    *,
+    revision: str | None = None,
 ) -> PipelineConfig | None:
-    """Resolve a registry key to a concrete pipeline config."""
+    """Resolve a registry key to a concrete pipeline config.
+
+    ``revision`` is the model revision ``hf_config`` was loaded at. It is passed
+    to resolvers that accept ``revision`` as a keyword, for those that read more
+    files of the checkpoint than its root config.
+    """
     if model_type not in OMNI_PIPELINES:
         logger.warning("Model type %s is not registered to OMNI_PIPELINES", model_type)
         return None
     pipeline = OMNI_PIPELINES[model_type]
-    return pipeline(hf_config) if callable(pipeline) else pipeline
+    if not callable(pipeline):
+        return pipeline
+    parameter = inspect.signature(pipeline).parameters.get("revision")
+    if parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return pipeline(hf_config, revision=revision)
+    return pipeline(hf_config)
