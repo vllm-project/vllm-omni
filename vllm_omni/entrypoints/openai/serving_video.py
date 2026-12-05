@@ -24,10 +24,12 @@ from vllm_omni.diffusion.model_metadata import DiffusionModelMetadata, get_diffu
 from vllm_omni.diffusion.utils.media_utils import count_mp4_frames, normalize_preencode_batch_frames
 from vllm_omni.entrypoints.async_omni import ABORT_TIMEOUT_S, AsyncOmni
 from vllm_omni.entrypoints.openai.protocol.videos import (
+    DEFAULT_FPS,
     VideoAction,
     VideoData,
     VideoGenerationRequest,
     VideoGenerationResponse,
+    VideoParams,
 )
 from vllm_omni.entrypoints.openai.stage_params import (
     build_stage_sampling_params_list,
@@ -255,6 +257,12 @@ class OmniOpenAIServingVideo:
                 detail=str(exc),
             ) from exc
 
+    def resolve_video_params(self, request: VideoGenerationRequest) -> VideoParams:
+        """Leave the frame rate unset when the pipeline owns duration conversion."""
+        _, metadata = self._resolve_diffusion_metadata()
+        uses_model_fps = any(item.uses_model_fps_for_video_duration for item in metadata)
+        return request.resolve_video_params(default_fps=None if uses_model_fps else DEFAULT_FPS)
+
     @property
     def model_name(self) -> str | None:
         return self._model_name
@@ -445,7 +453,7 @@ class OmniOpenAIServingVideo:
         num_frames_provided = self._request_num_frames_provided(request)
         video_defaults = self._resolve_video_generation_defaults(request)
         if video_defaults is None:
-            vp = request.resolve_video_params()
+            vp = self.resolve_video_params(request)
         else:
             vp = request.resolve_video_params(
                 default_fps=video_defaults.fps,
@@ -544,9 +552,6 @@ class OmniOpenAIServingVideo:
         if vp.num_frames is not None:
             gen_params.num_frames = vp.num_frames
         gen_params.num_outputs_per_prompt = request.num_outputs_per_prompt
-        if request.seconds is not None:
-            if video_defaults is None or video_defaults.duration_seconds is None:
-                gen_params.extra_args.setdefault("duration", float(request.seconds))
         if request.aspect_ratio is not None:
             gen_params.extra_args["aspect_ratio"] = request.aspect_ratio
         if request.short_edge is not None:
@@ -625,6 +630,15 @@ class OmniOpenAIServingVideo:
             if redacted:
                 loggable = {**loggable, **redacted}
             logger.info("Applied extra_params: %s", loggable)
+
+        if request.seconds is not None and (video_defaults is None or video_defaults.duration_seconds is None):
+            seconds = float(request.seconds)
+            if vp.num_frames is None and vp.fps is None:
+                # Reset the stage's frame count so the pipeline can use its own FPS.
+                gen_params.num_frames = 1
+                gen_params.extra_args["duration"] = seconds
+            else:
+                gen_params.extra_args.setdefault("duration", seconds)
 
         if self.supports_latent_continuation and (request.extra_params or {}).get("regenerate") is not True:
             # Server-owned: the job id is the only key a later continue_from can name.
