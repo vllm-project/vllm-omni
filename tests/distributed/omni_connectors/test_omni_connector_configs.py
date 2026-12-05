@@ -7,12 +7,17 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.helpers.stage_config import get_deploy_config_path
+
 # Use the new import path for initialization utilities
 from vllm_omni.distributed.omni_connectors.utils.config import (
     stage_receives_chunks,
     stage_sends_async_output,
 )
-from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
+from vllm_omni.distributed.omni_connectors.utils.initialization import (
+    load_omni_transfer_config,
+    resolve_omni_kv_config_for_stage,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -44,6 +49,26 @@ def test_platform_connector_overrides_merge_without_mutating_input(monkeypatch, 
     assert spec.extra["common"] == 1
     assert spec.extra["tuned"] is (platform == "cuda")
     assert config == original
+
+
+def test_h3_agkv2_shm_edges_share_deployment_scope():
+    transfer = load_omni_transfer_config(
+        get_deploy_config_path("minimax_h3_disaggregated_16card_agkv2.yaml"),
+        deployment_scope="h3-test-deployment",
+    )
+    assert transfer is not None
+    assert set(transfer.connectors) == {("0", "1"), ("1", "2")}
+    for stage_id, edge, role in (
+        (0, ("0", "1"), "sender"),
+        (1, ("1", "2"), "sender"),
+        (2, ("1", "2"), "receiver"),
+    ):
+        config, source, destination = resolve_omni_kv_config_for_stage(transfer, stage_id)
+        assert (source, destination) == edge
+        assert config is not None
+        assert config["type"] == "SharedMemoryConnector"
+        assert config["role"] == role
+        assert config["wakeup_scope"] == "h3-test-deployment"
 
 
 def get_config_files():
