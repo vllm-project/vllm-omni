@@ -877,6 +877,7 @@ source_file_dependencies:
     - vllm_omni/worker/talker_multiframe.py
     - docker/Dockerfile.npu.ci
     - requirements/npu.txt
+    - requirements/npu-test.txt
     - .buildkite/npu/scripts/build-npu-image.sh
 
   ci_rocm:
