@@ -30,6 +30,7 @@ from .pipeline_minimax_h3 import (
 )
 from .vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
+from .vae_stitch import resolve_h3_video_vae_stitch_tiles
 
 
 def resolve_minimax_h3_decoder_model_path(
@@ -102,6 +103,7 @@ class MiniMaxH3DecoderPipeline(
             trust_remote_code=od_config.trust_remote_code,
             lightvae_decoder_path=resolve_h3_lightvae_decoder_path(od_config.additional_config),
             stack_decode_tiles=od_config.vae_stack_tiles,
+            stitch_tiles=resolve_h3_video_vae_stitch_tiles(od_config.additional_config or {}),
             quantization_config=quantization_config,
         )
         self.audio_vae = MiniMaxH3AudioVAE(
