@@ -523,7 +523,8 @@ def _processed_commit_finished(
             metadata = _response_metadata(event)
             runtime = metadata.get("vllm_omni")
             if (
-                metadata.get("reason") == "model_turn_completed_without_output"
+                metadata.get("reason") in ("model_turn_completed_without_output", "continuation_limit")
+                and _event_response_id(event) is None
                 and metadata.get("epoch") == epoch
                 and isinstance(runtime, dict)
                 and processed.get("model_turn_id") is not None
@@ -648,6 +649,8 @@ async def _wait_for_server_turns(client: RealtimeDuplexClient, *, timeout_s: flo
     activity = turn_activity_count(client.events.events)
     stable_since = time.monotonic()
     while time.monotonic() < deadline:
+        if client.events.model_failed_without_response:
+            return
         client.raise_if_reader_stopped()
         current = turn_activity_count(client.events.events)
         if current != activity:
@@ -964,6 +967,8 @@ async def generate_sample(
                 # completes, and Stage1 can still open a response afterwards.
                 # Either ending waits until this activity has been quiet.
                 nonlocal seen_activity, stable_since
+                if client.events.model_failed_without_response:
+                    return True
                 client.raise_if_reader_stopped()
                 events = client.events.events
                 # The drain wait runs after the commit, where 'none' mode only
@@ -1006,7 +1011,7 @@ async def generate_sample(
                 # still holds.
                 if not server_turns and responses_finished(settled_silence_is_terminal=True):
                     response_done = True
-                else:
+                elif not client.events.model_failed_without_response:
                     drain_timeout = str(exc)
                     drain_timeout_state = _completion_diagnostics(
                         client.events.events,
@@ -1035,6 +1040,8 @@ async def generate_sample(
                         # padding path and must surface instead of silently
                         # looking like a drain timeout.
                         pass
+            if client.events.model_failed_without_response:
+                response_done = False
         finally:
             ack_task.cancel()
             await _bounded_ack_join(ack_task)

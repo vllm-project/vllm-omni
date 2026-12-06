@@ -2293,6 +2293,7 @@ class ModelChannel:
             "reason": "continuation_limit",
             "model_listen": False,
         }
+        self._attach_runtime_metadata(payload, {"model_turn_id": response_turn_id})
         if response_id is not None:
             payload["response_id"] = response_id
         self._out.emit(payload)

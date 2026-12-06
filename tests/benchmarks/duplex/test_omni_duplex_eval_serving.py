@@ -740,6 +740,8 @@ async def test_multiturn_drain_and_clip_end(tmp_path, prepared, monkeypatch, sta
         responded = False
 
         async def finish_tail():
+            if status == "failed":
+                await socket.send(json.dumps({"type": "error", "error": {"code": "runtime_data_plane_stream_failed"}}))
             await asyncio.sleep(0.05)
             await socket.send(json.dumps({"type": "response.output_text.delta", "response_id": "r2", "delta": "Tail."}))
             await socket.send(json.dumps({"type": "response.done", "response": {"id": "r2", "status": status}}))
@@ -795,6 +797,9 @@ async def test_multiturn_drain_and_clip_end(tmp_path, prepared, monkeypatch, sta
     assert closed_before_tail is (status in {"timeout", "close_tail"})
     if status == "timeout":
         assert "Timed out" in output.error
+    if status == "failed":
+        assert output.duplex_eval_result.metadata["response_done"] is True
+        assert "runtime_data_plane_stream_failed" in output.error
     if status == "close_tail":
         assert output.duplex_eval_result.metadata["unfinished_response_ids"] == ["r2"]
     summary = adapter.finalize_duplex_eval([sample], [output])
@@ -883,6 +888,55 @@ async def test_padding_listens_do_not_reset_the_drain_quiet_window(tmp_path, pre
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("turn_detection", ["none", "server_vad"])
+async def test_model_failure_before_a_response_ends_the_drain(tmp_path, prepared, monkeypatch, turn_detection):
+    sample = _samples(tmp_path)[0]
+    error = {"code": "runtime_data_plane_unterminated_unit", "message": "Stage0 stopped without a unit terminator"}
+    monkeypatch.setattr(runner, "_drain_timeout_s", lambda duration: 1.0)
+    trigger = "input_audio_buffer.commit" if turn_detection == "none" else "input_audio_buffer.append"
+    failed = False
+
+    async def handler(socket):
+        nonlocal failed
+        async for raw in socket:
+            event = json.loads(raw)
+            if event["type"] == "session.update":
+                await socket.send(json.dumps({"type": "session.created"}))
+            elif event["type"] == trigger and not failed:
+                failed = True
+                if turn_detection == "none":
+                    await socket.send(
+                        json.dumps(
+                            {
+                                "type": "input_audio_buffer.committed",
+                                "item_id": "clip",
+                                "event": {"processing_required": True, "epoch": 0},
+                            }
+                        )
+                    )
+                await socket.send(json.dumps({"type": "error", "error": error}))
+            elif event["type"] == "session.close":
+                await socket.send(json.dumps({"type": "session.closed"}))
+                return
+
+    async with websockets.serve(handler, "127.0.0.1", 0) as server:
+        result = await runner.generate_sample(
+            sample.sample,
+            url=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/realtime",
+            model="mock",
+            ref_audio=None,
+            output_root=tmp_path,
+            prepared=prepared,
+            turn_detection=turn_detection,
+            defer_artifacts=True,
+        )
+    assert failed
+    assert error["code"] in result.error
+    assert result.metadata["server_errors"] and result.metadata["drain_timeout"] is None
+    assert result.metadata["response_done"] is False
+
+
+@pytest.mark.asyncio
 async def test_drain_settles_when_the_committed_clip_gets_only_a_listen(tmp_path, prepared, monkeypatch):
     """A model that answers the committed clip by listening still settles.
 
@@ -906,6 +960,7 @@ async def test_drain_settles_when_the_committed_clip_gets_only_a_listen(tmp_path
                 await socket.send(json.dumps({"type": "session.created"}))
             elif event["type"] == "input_audio_buffer.commit":
                 await socket.send(json.dumps({"type": "input_audio_buffer.committed"}))
+                await socket.send(json.dumps({"type": "error", "error": {"code": "playback_ack_too_late"}}))
                 # No response is created for the clip: the model listens.
                 listen = {"type": "response.listen", "response": {"metadata": {"model_listen": True}}}
                 await socket.send(json.dumps(listen))
