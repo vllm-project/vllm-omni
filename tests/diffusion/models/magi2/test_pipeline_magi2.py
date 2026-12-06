@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from types import MethodType
+from threading import Barrier
+from types import MethodType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
@@ -13,9 +15,11 @@ import pytest
 import torch
 import torch.nn as nn
 from PIL import Image
+from transformers import BatchEncoding
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig, resolve_model_class_name
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
+from vllm_omni.diffusion.models.magi2.conditioning import Magi2Qwen35TextEncoder
 from vllm_omni.diffusion.models.magi2.pipeline_magi2 import (
     MAGI2_AUDIO_SAMPLE_RATE,
     MAGI2_MODEL_REVISION,
@@ -588,6 +592,124 @@ def _offload_pipeline(monkeypatch):
         pipeline.audio_decoder,
     ) = components
     return pipeline, stagers
+
+
+def _conditioning_pipeline(monkeypatch):
+    pipe, stagers = _offload_pipeline(monkeypatch)
+    encoder = Magi2Qwen35TextEncoder.__new__(Magi2Qwen35TextEncoder)
+    nn.Module.__init__(encoder)
+    encoder.max_length = 8
+    encoder.skip_layer = 0
+    encoder.text_model = nn.Module()
+    encoder.text_model.embed_tokens = nn.Embedding(2, 1)
+    encoder.text_model.register_buffer("weight_alias", encoder.text_model.embed_tokens.weight.detach()[:1])
+    encoder.text_model.config = SimpleNamespace(hidden_size=1, num_hidden_layers=1)
+
+    def tokenize(prompts, **kwargs):
+        ids = torch.tensor([[1, 1]] if prompts == ["positive"] else [[0]])
+        return BatchEncoding({"input_ids": ids, "attention_mask": torch.ones_like(ids)})
+
+    encoder.tokenizer = tokenize
+    pipe.text_encoder.module = encoder
+    pipe._text_encoder_weight_bytes = encoder.weight_storage_bytes()
+    pipe._conditioning_cpu_group = None
+    pipe.device_str = "cuda:0"
+    pipe.dtype = torch.float32
+    pipe._is_output_rank = True
+    pipe._text_encoder_tp = 1
+    pipe._dit_can_offload = True
+    pipe._dit_needs_restore = False
+    pipe._offload_aux_after_use = True
+    monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.empty_cache", Mock())
+    return pipe, encoder, stagers[0]
+
+
+@pytest.mark.parametrize(
+    ("available", "failure", "can_offload", "expected"),
+    [
+        pytest.param(28, None, True, "load positive negative release", id="tp1-fits"),
+        pytest.param(27, None, True, "cpu load positive negative release cuda:0", id="tp1-workspace"),
+        pytest.param(28, "load", True, "load cpu load positive negative release cuda:0", id="tp1-load-oom"),
+        pytest.param(
+            28, "encode", True, "load positive release cpu load positive negative release cuda:0", id="tp1-active-oom"
+        ),
+        pytest.param(0, None, False, "load positive negative release", id="managed-dit"),
+    ],
+)
+def test_text_conditioning_placement_and_release_order(monkeypatch, available, failure, can_offload, expected):
+    pipe, encoder, stager = _conditioning_pipeline(monkeypatch)
+    pipe._dit_can_offload = can_offload
+    events = []
+
+    def record(operation, *, fault=None):
+        nonlocal failure
+        events.append(operation)
+        if failure == (fault or operation):
+            failure = None
+            raise torch.OutOfMemoryError(operation)
+
+    def forward(input_ids, **kwargs):
+        record("positive" if input_ids.numel() == 2 else "negative", fault="encode")
+        return SimpleNamespace(last_hidden_state=input_ids.float())
+
+    monkeypatch.setattr(pipe.transformer, "to", Mock(side_effect=record))
+    monkeypatch.setattr(encoder.text_model, "forward", forward)
+    pipe._broadcast_tensor = lambda value: value
+    stager.load.side_effect = lambda: record("load")
+    stager.offload.side_effect = lambda: record("release")
+    monkeypatch.setattr(
+        "vllm_omni.platforms.current_omni_platform.get_free_memory",
+        Mock(return_value=2 * 1024**3 + available),
+    )
+
+    positive, negative = pipe._encode_prompts(("positive", "negative"))
+    assert positive.tolist() == [[1.0, 1.0]]
+    assert negative.tolist() == [[0.0]]
+    assert events == expected.split()
+
+
+@pytest.mark.parametrize("failed_tokens", [2, 1], ids=["first-prompt", "final-prompt"])
+def test_encoder_tp_agrees_on_forward_failure_before_next_work(monkeypatch, failed_tokens):
+    ranks = [_conditioning_pipeline(monkeypatch) for _ in range(2)]
+    token_gate = Barrier(2, timeout=5)
+    status_gate = Barrier(2, timeout=5)
+    statuses = []
+
+    def all_reduce(status, *, group, op):
+        statuses.append(status.item())
+        status_gate.wait()
+        status.fill_(max(statuses))
+        if status_gate.wait() == 0:
+            statuses.clear()
+        status_gate.wait()
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.get_free_memory", Mock(return_value=3 * 1024**3))
+
+    def run(rank):
+        pipe, encoder, stager = ranks[rank]
+        pipe._text_encoder_tp = 2
+        pipe._conditioning_cpu_group = status_gate
+        seen = []
+        failing_request = True
+
+        def forward(input_ids, **kwargs):
+            seen.append(input_ids.numel())
+            token_gate.wait()
+            if failing_request and rank == 0 and input_ids.numel() == failed_tokens:
+                raise torch.OutOfMemoryError("after the final collective in this prompt")
+            return SimpleNamespace(last_hidden_state=input_ids.float())
+
+        encoder.text_model.forward = forward
+        with pytest.raises(torch.OutOfMemoryError):
+            pipe._encode_prompts(("positive", "negative"))
+        assert seen == ([2] if failed_tokens == 2 else [2, 1])
+        stager.offload.assert_called_once()
+        failing_request = False
+        assert len(pipe._encode_prompts(("positive", "negative"))) == 2
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(run, range(2)))
 
 
 class _FakeLayerwiseHook:
