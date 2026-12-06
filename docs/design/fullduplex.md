@@ -1756,8 +1756,9 @@ outputs and requires rechecking long-video recognition for the workload.
 
 On Ascend, the default MiniCPM-o 4.5 duplex deployment prepares compatible
 camera frames in an affinity-aware CPU pool when the three native MRv2 stages
-share one device. The two CPU pools share a budget of up to eight workers,
-bounded by process CPU affinity and any visible cgroup v2 CPU quota.
+share one device and each stage has one replica. The two CPU pools share a
+budget of up to eight workers, bounded by process CPU affinity and the
+visible Linux cgroup CPU quota.
 It matches ready results by session, epoch, append sequence, and frame payload.
 An unfinished prefetch falls back to ordinary frame preparation.
 

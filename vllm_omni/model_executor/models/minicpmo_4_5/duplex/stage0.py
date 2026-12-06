@@ -11,7 +11,7 @@ from collections.abc import Callable, Generator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from threading import BoundedSemaphore, Event, Lock
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -51,34 +51,59 @@ def _optional_int(value: Any) -> int | None:
 
 
 def _vision_cpu_budget() -> int:
-    """Bound the two pools by process affinity and the Linux cgroup v2 CPU quota."""
+    """Bound both pools by process affinity and the visible Linux CPU quota."""
     available = os.cpu_count() or 1
     if hasattr(os, "sched_getaffinity"):
         with suppress(OSError):
             available = len(os.sched_getaffinity(0))
     workers = min(_MAX_VISION_CPU_WORKERS, available)
-
-    # The visible cgroup mount can be rooted at the container's own group.
-    root = Path("/sys/fs/cgroup")
-    group = root
-    with suppress(OSError):
-        for line in Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines():
-            if line.startswith("0::"):
-                candidate = Path(line[3:].lstrip("/"))
-                if ".." not in candidate.parts:
-                    group = root / candidate
-                break
-    # A parent's quota also constrains its children. Check the mount root as
-    # well as the process group so container-relative and host-relative paths work.
-    for path in (group, *group.parents):
-        if not path.is_relative_to(root):
-            break
-        with suppress(OSError, ValueError):
-            quota, period = (path / "cpu.max").read_text(encoding="utf-8").split()
-            if quota != "max":
-                workers = min(workers, max(1, int(quota) // int(period)))
-
+    with suppress(OSError, ValueError):
+        groups = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+        mounts = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
+        quota = _cgroup_cpu_budget(groups, mounts)
+        if quota is not None:
+            workers = min(workers, quota)
     return workers
+
+
+def _cgroup_cpu_budget(groups: str, mounts: str) -> int | None:
+    memberships: dict[str, PurePosixPath] = {}
+    for entry in groups.splitlines():
+        _, controllers, membership = entry.split(":", 2)
+        if not controllers or "cpu" in controllers.split(","):
+            memberships["cgroup" if controllers else "cgroup2"] = PurePosixPath(membership)
+
+    limits = []
+    for entry in mounts.splitlines():
+        mount, _, fs = entry.partition(" - ")
+        kind, _, options = fs.split(maxsplit=2)
+        if kind not in memberships or (kind == "cgroup" and "cpu" not in options.split(",")):
+            continue
+        mount_root, mount_point = mount.split()[3:5]
+        root = PurePosixPath(mount_root)
+        group_path = memberships[kind]
+        if not group_path.is_absolute() or ".." in group_path.parts:
+            continue
+        relative = group_path.relative_to(root if group_path.is_relative_to(root) else "/")
+        directory = Path(mount_point)
+        group = directory.joinpath(*relative.parts)
+        if not group.is_dir():
+            continue
+        for path in (group, *group.parents):
+            if not path.is_relative_to(directory):
+                break
+            with suppress(OSError, ValueError):
+                if kind == "cgroup2":
+                    quota, period = (path / "cpu.max").read_text(encoding="utf-8").split()
+                    if quota == "max":
+                        continue
+                else:
+                    quota = (path / "cpu.cfs_quota_us").read_text(encoding="utf-8")
+                    period = (path / "cpu.cfs_period_us").read_text(encoding="utf-8")
+                quota_us, period_us = int(quota), int(period)
+                if quota_us > 0 and period_us > 0:
+                    limits.append(max(1, quota_us // period_us))
+    return min(limits, default=None)
 
 
 def _frame_preprocess_pool(max_workers: int | None, *, prefetch: bool = False) -> ThreadPoolExecutor | None:
@@ -311,13 +336,6 @@ class MiniCPMO45Stage0DuplexRuntime:
         self._early_vision_frames: dict[
             tuple[str, int | None, int], tuple[tuple[object, ...], Future[list[Any] | None], Event]
         ] = {}
-        self._bf16_vision_processor = None
-        if getattr(getattr(stage_model, "config", None), "duplex_bf16_vision_preprocess", False) is True:
-            from .vision_bf16 import BF16VisionFrameProcessor
-
-            image_processor = getattr(self.processor, "image_processor", None)
-            if type(image_processor).__name__ == "MiniCPMVImageProcessor":
-                self._bf16_vision_processor = BF16VisionFrameProcessor.try_create(self.processor)
         # Built with the model, before its weights load and it switches to eval mode:
         # the streaming encoder's CUDA graphs are captured later, by build_audio_cuda_graph().
         self._audio_graph_attempted = False
@@ -1950,21 +1968,10 @@ class MiniCPMO45Stage0DuplexRuntime:
         process_image = getattr(self.processor, "process_image", None)
         if not callable(process_image):
             return None
-        fast_processor = getattr(self, "_bf16_vision_processor", None)
-        if fast_processor is not None:
-            import torch
-
-            vision = getattr(self.thinker, "vpm", None)
-            weight = next(vision.parameters(), None) if vision is not None else None
-            if weight is None or weight.device.type != "npu" or weight.dtype != torch.bfloat16:
-                fast_processor = None
         out: list[Any] = []
         for frame, max_slices in zip(frames, self._official_max_slice_nums(len(frames))):
             try:
-                if fast_processor is None:
-                    out.append(process_image([frame], max_slice_nums=max_slices))
-                else:
-                    out.append(fast_processor.process(frame, max_slices))
+                out.append(process_image([frame], max_slice_nums=max_slices))
             except Exception:  # noqa: BLE001 - prefill fails with a reason
                 return None
         return out

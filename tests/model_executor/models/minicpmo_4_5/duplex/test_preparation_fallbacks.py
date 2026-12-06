@@ -12,7 +12,6 @@ import pytest
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex import stage0
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_zero_fbank import enable_zero_fbank
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.vision_bf16 import BF16VisionFrameProcessor
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -21,8 +20,8 @@ def test_unfinished_prefetch_is_discarded_and_falls_back():
     runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
     runtime._early_vision_frames_lock = Lock()
     key = ("session", 1, 2)
-    future = Future()
-    another = Future()
+    future: Future[list[str] | None] = Future()
+    another: Future[list[str] | None] = Future()
     discarded = Event()
     runtime._early_vision_frames = {
         key: (("frame",), future, discarded),
@@ -42,13 +41,13 @@ def test_running_prefetch_is_not_waited_on_and_ready_retry_is_reused():
     runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
     runtime._early_vision_frames_lock = Lock()
     key = ("session", 1, 2)
-    slow = Future()
+    slow: Future[list[str] | None] = Future()
     assert slow.set_running_or_notify_cancel()
     runtime._early_vision_frames = {key: (("frame",), slow, Event())}
 
     assert runtime._take_early_vision_frames(key, ("frame",)) is None
     assert not slow.done()
-    ready = Future()
+    ready: Future[list[str] | None] = Future()
     ready.set_result(["prepared"])
     runtime._early_vision_frames[key] = (("frame",), ready, Event())
     slow.set_result(["discarded"])
@@ -94,7 +93,7 @@ def test_discarded_queue_entries_hold_prefetch_capacity(monkeypatch):
     queued = []
 
     def submit(function, *args):
-        pending = Future()
+        pending: Future[list[str] | None] = Future()
         queued.append((function, args, pending))
         return pending
 
@@ -119,20 +118,43 @@ def test_discarded_queue_entries_hold_prefetch_capacity(monkeypatch):
     assert len(queued) == 3
 
 
-def test_bf16_processor_construction_fails_safely():
-    assert BF16VisionFrameProcessor.try_create(object()) is None
+@pytest.mark.parametrize("group", ["/projects/vision/service", "/service"])
+def test_cpu_budget_reads_v2_quota_in_subtree_mount(tmp_path, group):
+    child = tmp_path / "service"
+    child.mkdir()
+    (tmp_path / "cpu.max").write_text("400000 100000", encoding="utf-8")
+    (child / "cpu.max").write_text("200000 100000", encoding="utf-8")
+    mount = f"31 18 0:29 /projects/vision {tmp_path.as_posix()} rw - cgroup2 cgroup rw"
+
+    assert stage0._cgroup_cpu_budget(f"0::{group}", mount) == 2
 
 
-def test_bf16_processing_error_calls_original_processor():
-    process_image = Mock(return_value={"reference": True})
-    bf16 = BF16VisionFrameProcessor.__new__(BF16VisionFrameProcessor)
-    bf16.processor = SimpleNamespace(process_image=process_image)
-    bf16._verified = {}
-    bf16._prepare = Mock(side_effect=RuntimeError("could not pack frame"))
-    frame = object()
+def test_cpu_budget_respects_v1_parent_quota(tmp_path):
+    child = tmp_path / "service"
+    child.mkdir()
+    (tmp_path / "cpu.cfs_quota_us").write_text("300000", encoding="utf-8")
+    (tmp_path / "cpu.cfs_period_us").write_text("100000", encoding="utf-8")
+    (child / "cpu.cfs_quota_us").write_text("-1", encoding="utf-8")
+    (child / "cpu.cfs_period_us").write_text("100000", encoding="utf-8")
+    mount = f"31 18 0:29 / {tmp_path.as_posix()} rw - cgroup cgroup rw,cpu,cpuacct"
 
-    assert bf16.process(frame, 1) == {"reference": True}
-    process_image.assert_called_once_with([frame], max_slice_nums=1)
+    assert stage0._cgroup_cpu_budget("3:cpu,cpuacct:/service", mount) == 3
+
+
+def test_cpu_budget_skips_unrelated_cgroup_mount(tmp_path):
+    actual = tmp_path / "main"
+    group = actual / "actual" / "service"
+    group.mkdir(parents=True)
+    (group / "cpu.max").write_text("800000 100000", encoding="utf-8")
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "cpu.max").write_text("100000 100000", encoding="utf-8")
+    mounts = (
+        f"31 18 0:29 / {actual.as_posix()} rw - cgroup2 cgroup rw\n"
+        f"32 18 0:29 /other {other.as_posix()} rw - cgroup2 cgroup rw"
+    )
+
+    assert stage0._cgroup_cpu_budget("0::/actual/service", mounts) == 8
 
 
 def test_thread_start_failure_disables_prefetch_and_discards_queued_work(monkeypatch):

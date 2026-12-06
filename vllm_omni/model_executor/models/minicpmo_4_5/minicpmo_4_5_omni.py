@@ -883,7 +883,10 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         model_path = getattr(getattr(self.vllm_config, "model_config", None), "model", None)
         device = str(self._module_device(self.thinker if self.thinker is not None else self))
         helper = MiniCPMO45Stage0DuplexRuntime(
-            self, model_path=model_path, device=device, colocated_npu_duplex=getattr(self, "_colocated_npu_duplex", False)
+            self,
+            model_path=model_path,
+            device=device,
+            colocated_npu_duplex=getattr(self, "_colocated_npu_duplex", False),
         )
         self._minicpmo45_duplex_data_plane_helper = helper
         return helper

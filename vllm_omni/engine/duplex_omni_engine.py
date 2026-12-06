@@ -110,7 +110,6 @@ class DuplexOmniEngine(AsyncOmniEngine):
         validate_duplex_replica_policy(self.plugin, self.duplex_session_config)
 
     def _initialize_stages(self, stage_init_timeout: int) -> None:
-        # Use the resolved layout, including CLI device and replica overrides.
         if (
             getattr(self.pipeline_config, "model_type", None) == "minicpmo_4_5"
             and current_omni_platform.is_npu()
