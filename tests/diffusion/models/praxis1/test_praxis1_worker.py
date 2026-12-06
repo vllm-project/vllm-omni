@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from tests.diffusion.models.praxis1.test_praxis1 import _worker
+from tests.diffusion.models.praxis1.test_yam import observation as yam_observation
 from vllm_omni.diffusion.models.praxis1 import pipeline_praxis1, processing
 from vllm_omni.diffusion.models.praxis1.pipeline_praxis1 import Praxis1Pipeline
 from vllm_omni.diffusion.output_formatter import _build_multimodal_output, normalize_diffusion_postprocess_output
@@ -145,6 +146,29 @@ def test_session_options_override_sampler_and_commands_skip_video(monkeypatch):
     formatted = _build_multimodal_output(normalize_diffusion_postprocess_output(output.output), None)
     assert formatted["trajectory"] == {"commands": commands}
     session.decode_video.assert_not_called()
+    session.step.assert_called_once_with({"task": "move"}, skip_last_video=True)
+
+
+def test_last_video_step_runs_only_for_requests_that_read_the_video():
+    worker = _worker()
+    command = {"robot_command": {"pose": np.arange(12, dtype=np.float32)}, "target_grip": 0.5}
+    skipped = []
+
+    def step(obs, skip_last_video=False):
+        skipped.append(skip_last_video)
+        latent = None if skip_last_video else torch.ones(1, 2)
+        return pipeline_praxis1.StepResult([command], np.zeros((1, 10)), np.zeros((1, 10)), latent, depth=0, seed=0)
+
+    session = Mock(spec=pipeline_praxis1.Session, last_used=time.monotonic())
+    session.step.side_effect = step
+    session.decode_video.return_value = torch.ones(1, 3, 2, 2)
+    worker._sessions["a"] = session
+    requests = [{}, {"return_diagnostics": True}, {"decode_video": True}, {}]
+    payloads = [worker._forward(_request("a", robot_obs={}, **flags)).output["payload"] for flags in requests]
+    # Skipping is request-local, not session-local.
+    assert skipped == [True, False, False, True]
+    video_outputs = [{"pred_video_latent", "pred_frames"} & set(payload.get("trajectory", ())) for payload in payloads]
+    assert video_outputs == [set(), {"pred_video_latent"}, {"pred_frames"}, set()]
 
 
 def _warmup_worker(monkeypatch, embodiment, depth):
@@ -166,6 +190,7 @@ def test_startup_warmup_covers_configured_depths_and_resets(monkeypatch, depth, 
     assert worker._warmup().output["payload"]["actions"].shape == (0, width)
     assert factory.return_value.step.call_count == depth + 1
     obs = factory.return_value.step.call_args.args[0]
+    factory.return_value.step.assert_called_with(obs)  # warmup keeps the full video step
     views = ("exterior", "wrist_left", "wrist_right") if width == 26 else ("exterior", "wrist")
     assert {key for key in obs if key.startswith("image.")} == {f"image.{v}" for v in views}
     assert obs["image.exterior"].shape == (25, 260 if width == 26 else 224, 416, 3)
@@ -181,9 +206,8 @@ def test_startup_warmup_failure_propagates_and_releases_state(monkeypatch):
     assert not worker._sessions and not worker._text_cache
 
 
-@pytest.mark.parametrize("embodiment,arms", [("single_arm", 1), ("bimanual", 2)])
-@pytest.mark.parametrize("dims", [None, []])
-def test_session_normalization_defaults_cover_each_arm(embodiment, arms, dims):
+def _session_worker(embodiment, arms, dims=None):
+    """Build a worker shell for session tests."""
     worker = _worker()
     worker.device = "cpu"
     worker.vae = Mock()
@@ -194,9 +218,38 @@ def test_session_normalization_defaults_cover_each_arm(embodiment, arms, dims):
         "chunking": {},
         "video": {"tile_height": 256 if arms == 2 else 224, "tile_width": 416},
     }
+    return worker
+
+
+@pytest.mark.parametrize("embodiment,arms", [("single_arm", 1), ("bimanual", 2)])
+@pytest.mark.parametrize("dims", [None, []])
+def test_session_normalization_defaults_cover_each_arm(embodiment, arms, dims):
+    worker = _session_worker(embodiment, arms, dims)
     session = pipeline_praxis1.Session(worker)
     _, relative = processing.decode_actions(torch.zeros(1, 6, 40 * arms), worker.stats, 0, session.state.dims)
     np.testing.assert_array_equal(relative[:, 9::10], 0.5 if dims is None else 0.0)
+
+
+def test_session_skips_video_per_call_and_continues_history_without_the_latent():
+    worker = _session_worker("bimanual", 2)
+    worker.vae.encode.side_effect = lambda clip: torch.zeros(1, 192, (clip.shape[2] - 1) // 4 + 1, 1, 1)
+    worker.encode_text = worker.encode_uncond_text = Mock(return_value=torch.zeros(1, 1, 1))
+    skipped = []
+
+    def sample(*, skip_last_video, **_inputs):
+        skipped.append(skip_last_video)
+        return (None if skip_last_video else torch.zeros(1, 192, 6, 1, 1)), torch.zeros(1, 6, 80)
+
+    worker.transformer.sample_window_joint = sample
+    session = pipeline_praxis1.Session(worker, control_mode="none")
+    first = session.step(yam_observation(1), skip_last_video=True)
+    second = session.step(yam_observation(session.state.stream.expected_next_rows + 1), skip_last_video=True)
+    # History depends on observations, not predicted video.
+    assert (first.depth, second.depth) == (0, 1) and second.pred_video_latent is None
+    with pytest.raises(ValueError, match="skipped the predicted video"):
+        session.decode_video(second)
+    session.step(yam_observation(session.state.stream.expected_next_rows + 1))
+    assert skipped == [True, True, False]  # a direct call keeps the full step by default
 
 
 _GEOMETRY = {"image_resolution": [234, 416], "tile_size": [224, 416], "fps": 15, "video_antialias": True}
