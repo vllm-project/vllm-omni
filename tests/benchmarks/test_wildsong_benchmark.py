@@ -276,3 +276,25 @@ def test_wildsong_per_uses_lowest_asr_pass_and_candidate(tmp_path: Path, monkeyp
     assert results[0]["selected"] is True
     assert "selected" not in results[1]
     assert summarize(results)["micro_per_en"] == 0.0
+
+
+def test_wildsong_chinese_phonemes() -> None:
+    pytest.importorskip("pypinyin")
+    pytest.importorskip("zhconv")
+
+    from vllm_omni.benchmarks.data_modules.wildsong_eval import phonemes
+
+    assert phonemes("[Verse] 你好嗎？", "zh", None) == ["ni3", "hao3", "ma5"]
+
+
+def test_wildsong_missing_scoring_dependency(monkeypatch, tmp_path: Path, caplog) -> None:
+    monkeypatch.setitem(sys.modules, "jiwer", None)
+    row = {"audio": "0000.wav", "language": "en"}
+
+    score([row], tmp_path, 1)
+
+    assert "jiwer" in row["scoring_error"]
+    install_hint = "pip install 'vllm-omni[dev]'"
+    assert install_hint in row["scoring_error"]
+    assert install_hint in caplog.text
+    assert "per" not in row
