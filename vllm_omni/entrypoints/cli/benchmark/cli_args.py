@@ -304,6 +304,15 @@ def add_multi_stage_cli_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def add_music_cli_args(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_argument_group("Music Benchmark Options")
+    group.add_argument("--candidates-per-prompt", type=_positive_int, default=1)
+    group.add_argument("--asr-repeats", type=_positive_int, default=1)
+    group.add_argument("--asr-url", help="Full ASR transcription endpoint URL for WildSongBench PER")
+    group.add_argument("--per-eval", action="store_true")
+    parser.add_argument("--wildsong-dataset-revision")
+
+
 def add_diffusion_cli_args(parser: argparse.ArgumentParser) -> None:
     """Add CLI arguments for diffusion model benchmarks."""
     group = parser.add_argument_group("Diffusion Models Options")
@@ -545,6 +554,7 @@ _OMNI_BENCH_DATASET_CHOICES = (
     "seed-tts",
     "seed-tts-text",
     "seed-tts-design",
+    "wildsongbench",
     "ttsd",
     "sound-effect",
     "videomme",
@@ -568,7 +578,12 @@ def extend_omni_choices(parser: argparse.ArgumentParser) -> None:
             if action.dest == "backend" and action.choices is not None:
                 extra = [
                     choice
-                    for choice in ("openai-image-edits-omni", "openai-realtime-chat", "realtime-video")
+                    for choice in (
+                        "music",
+                        "openai-image-edits-omni",
+                        "openai-realtime-chat",
+                        "realtime-video",
+                    )
                     if choice not in action.choices
                 ]
                 if extra:
@@ -741,6 +756,7 @@ def add_omni_args(parser: argparse.ArgumentParser) -> None:
     add_duplex_cli_args(parser)
     add_seed_tts_cli_args(parser)
     add_multi_stage_cli_args(parser)
+    add_music_cli_args(parser)
     add_diffusion_cli_args(parser)
     add_realtime_video_cli_args(parser)
     group = parser.add_argument_group("Mixed-Omni Benchmark Options")
@@ -754,6 +770,8 @@ def add_omni_args(parser: argparse.ArgumentParser) -> None:
 
 def preprocess_serve_args(args: argparse.Namespace) -> None:
     """Apply serving benchmark CLI transformations after parsing."""
+    if getattr(args, "dataset_name", None) == "wildsongbench":
+        args.skip_tokenizer_init = True
     if (
         getattr(args, "backend", None) == "realtime-video"
         or getattr(args, "dataset_name", None) == "realtime-video"
