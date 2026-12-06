@@ -109,12 +109,15 @@ def test_append_layer_installs_formal_client_packages():
     client_install = text.index('"${VLLM_OMNI_VENV}/bin/python" -m pip install --upgrade-strategy only-if-needed')
     assert installed < server_install < client_install
     assert "VLLM_OMNI_VENV=/opt/vllm-omni-benchmark" in text
-    assert 'python -m venv --system-site-packages "${VLLM_OMNI_VENV}"' in text
+    assert 'python -m venv "${VLLM_OMNI_VENV}"' in text
+    assert "--system-site-packages" not in text
+    assert "COPY --from=vllm-omni . /opt/vllm-omni" in text
     assert 'ENV PATH="${VLLM_OMNI_VENV}/bin:${PATH}"' in text
     for package in (
         "watchfiles",
         "pydantic-settings==2.14.2",
         "ijson",
+        "pytest==9.1.0",
         "pytest-asyncio==1.4.0",
         "pytest-timeout",
         "openai-whisper==20250625",
@@ -124,12 +127,24 @@ def test_append_layer_installs_formal_client_packages():
     ):
         assert package in text
     server_block = text[server_install:client_install]
+    client_block = text[client_install:]
     assert "onnx>=1.16.0" in server_block
     assert 'python -c "import onnx"' in server_block
     assert "VLLM_OMNI_VENV" not in server_block.split('python -c "import onnx"', 1)[0][-80:]
     assert "audioread>=3.1.0" in server_block
     assert 'python -c "import audioread"' in server_block
-    assert "audioread" not in text[client_install:]
+    assert "audioread" not in client_block
+    wheel = "vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl"
+    assert wheel not in server_block
+    assert wheel in client_block
+    assert "torch==2.14.0+cpu" in client_block
+    assert "-e /opt/vllm-omni" in client_block
+    venv_create = text.index('python -m venv "${VLLM_OMNI_VENV}"')
+    assert venv_create < text.index("VLLM_OMNI_TARGET_DEVICE=cpu") < client_install
+    assert '"${VLLM_OMNI_VENV}/bin/vllm" bench serve --omni --help' in client_block
+    assert "cuda-runtime.txt" not in text
+    assert "nvidia-nccl" not in text
+    assert "mooncake" not in text
     assert text.index("openai-whisper==20250625") < client_install
     assert text.index("aenum==3.1.16") > client_install
     assert "prometheus-fastapi-instrumentator" not in text
@@ -137,7 +152,6 @@ def test_append_layer_installs_formal_client_packages():
     assert "scipy>=1.13,<1.14" not in text
     assert "numpy>=2" in text
     assert "scipy>=1.18" in text
-    assert "vllm==" not in text
 
 
 @pytest.mark.parametrize(
@@ -212,6 +226,8 @@ def test_image_build_freezes_main_in_process_and_writes_json(builder, upstream, 
             assert "deps-cache" not in joined
             assert "weekly-sglang-omni-build-cache" not in joined
             assert "--frontend=dockerfile.v0" in args
+            assert f"vllm-omni={builder.VLLM_OMNI_ROOT}" in args
+            assert "context:vllm-omni=local:vllm-omni" in args
             assert f"type=image,name={builder.IMAGE}:a3-build-id-{RUNNER[:12]}-{revision[:12]},push=true" in args
             recipe = (
                 Path(next(a.removeprefix("dockerfile=") for a in args if a.startswith("dockerfile="))) / "Dockerfile"

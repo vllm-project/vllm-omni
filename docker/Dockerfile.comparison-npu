@@ -7,14 +7,21 @@ RUN --mount=from=comparison-evidence,target=/run/comparison \
 # Keep the sglang server interpreter and the benchmark client apart, matching
 # docker/Dockerfile.other. The A3 base ships NumPy 2.x with SciPy 1.18. A
 # numpy<1.27 cap downgrades NumPy in that shared env and leaves SciPy 1.18,
-# so sgl-omni fails on np.long. The floor blocks that downgrade. whisper and
-# einops and onnx stay on the server because MiniCPM vocoder imports them there.
-# onnxruntime is already in the NPU manifest; the speech tokenizer imports onnx.
-# MiniCPM's sglang_omni video_frontend imports audioread in the server env.
-# aenum and the pytest client follow the GPU benchmark venv
-# (/opt/vllm-omni-benchmark) and are not installed into the sglang env.
-# sgl-omni keeps the base interpreter via its console-script shebang.
+# so sgl-omni fails on np.long. The floor blocks that downgrade. whisper,
+# einops, onnx, and audioread stay on the server because MiniCPM's vocoder,
+# speech tokenizer, and video_frontend import them there. onnxruntime is
+# already in the NPU manifest; it is not the onnx package.
+# The client venv is isolated, as in Dockerfile.other. GPU installs the PyPI
+# CUDA wheel `vllm==0.34.0` there. That wheel does not run on this CANN image.
+# The same 0.34.0 release publishes an aarch64 CPU wheel whose console script
+# is still `vllm` (`vllm.entrypoints.cli.main:main`), and that script delegates
+# `vllm bench serve --omni` to vllm-omni. torch==2.14.0+cpu is that wheel's
+# dependency and is installed only in this venv. The editable install uses the
+# CPU requirement set: requirements/npu.txt pins torchaudio==2.10.0, which
+# cannot sit next to torch 2.14. The dev extra is omitted; it is not required
+# for the bench client. sgl-omni keeps the base interpreter.
 ENV VLLM_OMNI_VENV=/opt/vllm-omni-benchmark
+COPY --from=vllm-omni . /opt/vllm-omni
 RUN printf '%s\n' 'numpy>=2' 'scipy>=1.18' > /tmp/comparison-npu-floor.txt \
     && python -m pip install --upgrade-strategy only-if-needed \
         --constraint /tmp/comparison-npu-floor.txt \
@@ -24,9 +31,14 @@ RUN printf '%s\n' 'numpy>=2' 'scipy>=1.18' > /tmp/comparison-npu-floor.txt \
         "audioread>=3.1.0" \
     && python -c "import onnx" \
     && python -c "import audioread" \
-    && python -m venv --system-site-packages "${VLLM_OMNI_VENV}" \
-    && "${VLLM_OMNI_VENV}/bin/python" -m pip install --upgrade-strategy only-if-needed \
-        --constraint /tmp/comparison-npu-floor.txt \
+    && python -m venv "${VLLM_OMNI_VENV}" \
+    && VLLM_OMNI_TARGET_DEVICE=cpu VLLM_OMNI_VERSION_OVERRIDE=0.0.0 \
+        "${VLLM_OMNI_VENV}/bin/python" -m pip install --upgrade-strategy only-if-needed \
+        --extra-index-url https://download.pytorch.org/whl/cpu \
+        "torch==2.14.0+cpu" \
+        "https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl" \
+        -e /opt/vllm-omni \
+        "pytest==9.1.0" \
         watchfiles \
         "pydantic-settings==2.14.2" \
         ijson \
@@ -35,5 +47,6 @@ RUN printf '%s\n' 'numpy>=2' 'scipy>=1.18' > /tmp/comparison-npu-floor.txt \
         "openai-whisper==20250625" \
         "aenum==3.1.16" \
         "einops==0.8.1" \
+    && "${VLLM_OMNI_VENV}/bin/vllm" bench serve --omni --help \
     && rm -f /tmp/comparison-npu-floor.txt
 ENV PATH="${VLLM_OMNI_VENV}/bin:${PATH}"

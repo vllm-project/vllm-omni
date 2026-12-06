@@ -16,6 +16,9 @@ from importlib import metadata
 from pathlib import Path
 
 REPO = "https://github.com/sgl-project/sglang-omni.git"
+# Runner checkout. The image build context is the SGLang-Omni snapshot, so the
+# benchmark client's editable vllm-omni install is a separate local context.
+VLLM_OMNI_ROOT = Path(__file__).resolve().parents[3]
 IMAGE = "swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/sglang-omni-comparison-npu"
 OFFICIAL_SGLANG_IMAGE = "lmsysorg/sglang"
 NJU_SGLANG_MIRROR = "quay.nju.edu.cn/ascend/sglang"
@@ -194,8 +197,12 @@ def build_image(directory: Path, checkout: Path, source: dict) -> str:
         f"dockerfile={recipe}",
         "--local",
         f"evidence={evidence}",
+        "--local",
+        f"vllm-omni={VLLM_OMNI_ROOT}",
         "--opt",
         "context:comparison-evidence=local:evidence",
+        "--opt",
+        "context:vllm-omni=local:vllm-omni",
         "--opt",
         "platform=linux/arm64",
         "--opt",
