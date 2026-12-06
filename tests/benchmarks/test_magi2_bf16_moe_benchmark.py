@@ -88,7 +88,7 @@ def test_routed_reference_sort_is_inside_every_timed_call(monkeypatch):
         _pack_bf16_w13=pack_w13,
         _allocate_bf16_route_buffers=allocate_route_buffers,
     )
-    monkeypatch.setitem(sys.modules, "vllm_omni.diffusion.models.magi2.layers.cuda.mh_moe", moe_helpers)
+    monkeypatch.setitem(sys.modules, "vllm_omni.diffusion.models.magi2.layers.musa.mh_moe", moe_helpers)
     result = bench.benchmark(None, moe, None, 2, bench.parse_args(["--mode", "routed"]))
     assert events == ["sort", "reference", "candidate"] * 2
     assert result["mode"] == "routed"

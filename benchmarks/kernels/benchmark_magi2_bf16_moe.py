@@ -137,7 +137,7 @@ def make_inputs(torch, tokens, args):
 
 
 def check_and_capture(torch, moe, kernels, data, args):
-    from vllm_omni.diffusion.models.magi2.layers.cuda.mh_moe import (
+    from vllm_omni.diffusion.models.magi2.layers.musa.mh_moe import (
         _allocate_bf16_route_buffers,
         _pack_bf16_w13,
     )
@@ -164,7 +164,7 @@ def check_and_capture(torch, moe, kernels, data, args):
         128,
         x.device,
     )
-    with patch("vllm_omni.diffusion.models.magi2.layers.cuda.mh_moe.invoke_fused_moe_bf16", capture_launch):
+    with patch("vllm_omni.diffusion.models.magi2.layers.musa.mh_moe.invoke_fused_moe_bf16", capture_launch):
         actual = moe._bf16_fused_moe_forward(
             x, probabilities, indices, packed_w13, down, route_buffers, config=moe._BF16_MOE_CONFIG
         )
@@ -196,7 +196,7 @@ def check_and_capture(torch, moe, kernels, data, args):
 
 
 def benchmark(torch, moe, kernels, tokens, args):
-    from vllm_omni.diffusion.models.magi2.layers.cuda.mh_moe import (
+    from vllm_omni.diffusion.models.magi2.layers.musa.mh_moe import (
         _allocate_bf16_route_buffers,
         _pack_bf16_w13,
     )
@@ -253,7 +253,7 @@ def benchmark(torch, moe, kernels, tokens, args):
         timings[names[0]]["synchronized_wall"]["p50_us"] / timings[names[1]]["synchronized_wall"]["p50_us"]
     )
     if args.stages:
-        from vllm_omni.diffusion.models.magi2.layers.cuda.mh_moe import _align_bf16_routes
+        from vllm_omni.diffusion.models.magi2.layers.musa.mh_moe import _align_bf16_routes
 
         route_ids = (indices.int() + torch.arange(args.heads, device=x.device)[:, None, None] * args.experts).reshape(
             -1, args.top_k
@@ -278,6 +278,42 @@ def benchmark(torch, moe, kernels, tokens, args):
     return result
 
 
+def benchmark_cuda_dispatch(torch, moe, tokens, args):
+    from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import Magi2MultiHeadMoE as NativeMoE
+    from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import Magi2MultiHeadMoEConfig
+
+    x, _, _, gate, up, down = make_inputs(torch, tokens, args)
+    config = Magi2MultiHeadMoEConfig(args.heads * 256, args.heads, args.experts, args.top_k, 1280, torch.bfloat16)
+    layer = moe.Magi2MultiHeadMoE(config).to(x.device)
+    native = NativeMoE(config).to(x.device)
+    for p, value in ((layer.W_gate, gate), (layer.W_up, up), (layer.W_down, down)):
+        p.copy_(value)
+    layer.gate.normal_(std=1 / 16)
+    native.load_state_dict(layer.state_dict())
+    layer.enable_resident_weights()
+    layer.prepare_bf16_weights()
+    flat_x = x.flatten(1)
+    calls = {"torch_reference_dispatch": lambda: native(flat_x), "flashinfer_dispatch": lambda: layer(flat_x)}
+    actual = calls["flashinfer_dispatch"]().float()
+    expected = calls["torch_reference_dispatch"]().float()
+    relative_l2 = ((actual - expected).norm() / expected.norm().clamp_min(1e-6)).item()
+    if not math.isfinite(relative_l2) or relative_l2 >= 0.025:
+        raise AssertionError(f"MoE relative L2 {relative_l2} >= 0.025")
+    timings = measure(torch, calls, args)
+    result = {
+        "status": "pass",
+        "tokens": tokens,
+        "mode": "dispatch",
+        "correctness": {"relative_l2": relative_l2},
+        "timings": timings,
+        "speedup_p50_wall": timings["torch_reference_dispatch"]["synchronized_wall"]["p50_us"]
+        / timings["flashinfer_dispatch"]["synchronized_wall"]["p50_us"],
+    }
+    if args.stages:
+        result["standalone_stages_not_additive"] = measure(torch, {"native_router": lambda: native._route(x)}, args)
+    return result
+
+
 def main():
     args = parse_args()
     import torch
@@ -291,11 +327,13 @@ def main():
     if not has_gpu:
         print(json.dumps({"status": "skip", "reason": "No visible CUDA/MUSA device"}))
         return
-    import vllm_omni.diffusion.models.magi2.layers.cuda.fused_moe_kernels as kernels
+    import vllm_omni.diffusion.models.magi2.layers.musa.fused_moe_kernels as kernels
     from vllm_omni.platforms import current_omni_platform
 
     platform = "musa" if current_omni_platform.is_musa() else "cuda"
-    moe = importlib.import_module(f"vllm_omni.diffusion.models.magi2.layers.{platform}.mh_moe")
+    cuda_dispatch = platform == "cuda" and args.mode == "dispatch"
+    module_platform = "cuda" if cuda_dispatch else "musa"
+    moe = importlib.import_module(f"vllm_omni.diffusion.models.magi2.layers.{module_platform}.mh_moe")
 
     root = Path(__file__).resolve().parents[2]
     try:
@@ -317,7 +355,11 @@ def main():
     }
     with torch.inference_mode():
         for tokens in args.tokens:
-            result = benchmark(torch, moe, kernels, tokens, args)
+            result = (
+                benchmark_cuda_dispatch(torch, moe, tokens, args)
+                if cuda_dispatch
+                else benchmark(torch, moe, kernels, tokens, args)
+            )
             report["results"].append(result)
             print(json.dumps(result), flush=True)
     if args.output:

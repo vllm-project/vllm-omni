@@ -2,6 +2,26 @@
 
 > Native text/image-to-video-and-audio generation with the released Preview stage
 
+## CUDA routed experts
+
+The CUDA MAGI-2 layer uses FlashInfer's BF16 `multi_head_latent_moe` operator.
+For CUDA 13 workers, install the tested revision and its matching CuTe DSL dependency.
+
+```bash
+python -m pip install 'flashinfer-python[cu13] @ git+https://github.com/lishunyang12/flashinfer.git@d32020a583a51c5a2ff03a624e8a6dfd813f98a5'
+```
+
+The [upstream operator](https://github.com/flashinfer-ai/flashinfer/pull/10199)
+targets SM90, SM100 and SM120/121. The tested revision adds 512-wide SM120 heads. The L20X (SM89) measurements and
+commands below apply to the earlier Triton revision. That GPU is outside the
+current FlashInfer operator's supported architectures.
+
+Resident loading retains checkpoint-layout expert tensors on the host and one
+prepared expert bank on the GPU. Budget host RAM for one BF16 copy of this
+rank’s routed expert parameters. Layerwise and distributed offload pack the
+current device tensors per call so a reused staging address cannot select stale
+weights. These costs matter when comparing checkpoint loading or video latency.
+
 ## Summary
 
 - Vendor: SandAI
