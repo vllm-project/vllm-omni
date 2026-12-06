@@ -16,6 +16,7 @@ SMOKE_ADAPTER = "tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json"
 SMOKE_DEPLOY = "tests/dfx/perf/deploy/sgl_minicpmo_seed_tts_ascend.yaml"
 ADAPTERS = {
     "minicpm": Path("tests/dfx/perf/adapters/minicpmo_seed_tts_npu.json"),
+    "minicpm-duplex": Path("tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_npu.json"),
     "qwen3-omni": Path("tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json"),
     "qwen3-tts": Path("tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json"),
     "hunyuan-ar-dit": Path("tests/dfx/perf/adapters/hunyuan_image3_ar_dit_npu.json"),
@@ -50,6 +51,23 @@ def test_adapter_keeps_source_workload(name):
         )
         assert params["extra_body"]["talker_max_new_tokens"]
         assert mark["num_cards"] == 2
+    elif name == "minicpm-duplex":
+        assert (params["name"], params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == (
+            "c1_perf",
+            "omni-duplex-eval",
+            [1],
+            [15],
+        )
+        assert "duplex_busy_rtf" in params["required_duplex_metrics"]
+        assert mark["num_cards"] == 2
+        deploy = yaml.safe_load(
+            (resolver.ROOT / "tests/dfx/perf/deploy/sgl_minicpmo_duplex_eval_npu_c1.yaml").read_text(encoding="utf-8")
+        )
+        assert deploy["processes"]["code2wav"] == {"num_replicas": 2, "replica_devices": [0, 0]}
+        assert [deploy["stages"][stage]["gpu"] for stage in ("thinker", "talker", "code2wav")] == [0, 0, 0]
+        assert deploy["stages"]["code2wav"]["process"] == "code2wav"
+        assert params["result_metadata"]["inference_devices"] == 1
+        assert params["result_metadata"]["stage2_replicas"] == 2
     elif name == "qwen3-omni":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [1088])
         assert params["omni_isolate_prefix_cache"] is False

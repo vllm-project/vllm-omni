@@ -42,7 +42,7 @@ them implicitly.
 
 ## Formal cases on the comparison upload
 
-The five implemented issue 192 cases are steps in
+The implemented issue 192 cases are steps in
 [`.buildkite/cuda/test-sglang-omni.yml`](../../../.buildkite/cuda/test-sglang-omni.yml).
 `upload-backend-comparison` in [`.buildkite/cuda/pipeline.yml`](../../../.buildkite/cuda/pipeline.yml)
 uploads that file. Set `BACKEND_COMPARISON_PLATFORM=npu` and leave
@@ -64,6 +64,7 @@ setting `BACKEND_COMPARISON_PLATFORM`.
 | Case | Adapter | Class |
 | --- | --- | --- |
 | MiniCPM Seed-TTS C64 | `tests/dfx/perf/adapters/minicpmo_seed_tts_npu.json` | `npu-2` |
+| MiniCPM duplexEval C1 | `tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_npu.json` | `npu-2` (one inference device, two Code2Wav replicas; the second card is the VL-7B judge) |
 | Qwen3-Omni Seed-TTS C64 | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json` | `npu-4` (3 devices: Thinker TP2 on 0,1 and Talker plus Code2Wav on 2, matching main `platforms.npu`; there is no 3-card class) |
 | Qwen3-TTS Base C64 | `tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json` | `npu-2` |
 | HunyuanImage AR+DiT | `tests/dfx/perf/adapters/hunyuan_image3_ar_dit_npu.json` | `npu-4` |

@@ -98,10 +98,10 @@ Wan's formal workload passed in
 all 12 fully decoded videos. This repeats the workload from #19034, whose
 agent disconnected after 8 of 10 measured requests. T5 precision and native
 UniPC numerical differences remain disclosed in the comparison.
-All weekly GPU jobs share concurrency group `vllm-omni/pr1994/sglang-smoke`
-with a limit of two jobs; each job retains its declared GPU count. Scheduled
-builds do not require PR labels. This route does not upload the regular CUDA
-bootstrap/test pipelines or hardware mirrors.
+Weekly GPU jobs keep the GPU count declared by their hardware preset and are
+not limited by a shared concurrency group. Scheduled builds do not require PR
+labels. This route does not upload the regular CUDA bootstrap/test pipelines
+or hardware mirrors.
 
 `BACKEND_COMPARISON_ONLY=1` does not set `BACKEND_COMPARISON_PLATFORM`. The
 first upload still builds the CUDA comparison image, and it also builds

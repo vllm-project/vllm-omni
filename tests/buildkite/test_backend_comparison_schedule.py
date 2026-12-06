@@ -246,6 +246,7 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
     npu_cases = [step for step in steps if step.get("depends_on") == "image-build-sglang-omni-npu"]
     assert [step["key"] for step in npu_cases] == [
         "perf-sglang-npu-minicpm-o-seed-tts-c64",
+        "perf-sglang-npu-minicpm-o-duplex-eval-c1",
         "perf-sglang-npu-qwen3-omni-seed-tts-c64",
         "perf-sglang-npu-qwen3-tts-base-c64",
         "perf-sglang-npu-hunyuan-image3-ar-dit",
@@ -322,8 +323,8 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
     ):
         job = jobs[key]
         assert job["agents"] == {"queue": "mithril-h100-pool"}
-        assert job["concurrency"] == 2
-        assert job["concurrency_group"] == "vllm-omni/pr1994/sglang-smoke"
+        assert "concurrency" not in job
+        assert "concurrency_group" not in job
         pod = next(iter(job["plugins"][0].values()))["podSpec"]
         assert pod["serviceAccountName"] == "h100-job"
         assert pod["runtimeClassName"] == "nvidia"

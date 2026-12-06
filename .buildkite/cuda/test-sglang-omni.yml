@@ -165,6 +165,20 @@ steps:
         BACKEND_NPU
 
   - <<: *npu_case
+    label: ":speaker: SGLang-Omni · MiniCPM duplexEval · 2 A3 · C1"
+    key: perf-sglang-npu-minicpm-o-duplex-eval-c1
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - |
+        bash -e <<'BACKEND_NPU'
+        source /usr/local/Ascend/ascend-toolkit/set_env.sh
+        set -euo pipefail
+        python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_npu.json --output-dir tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c1
+        export BENCHMARK_DIR=tests/dfx/perf/results
+        python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c1/resolved.json --run-level full_model
+        BACKEND_NPU
+
+  - <<: *npu_case
     label: ":speaker: SGLang-Omni · Qwen3-Omni Seed-TTS · 3 A3 · C64"
     key: perf-sglang-npu-qwen3-omni-seed-tts-c64
     mirror_hardwares: a3_npu_4

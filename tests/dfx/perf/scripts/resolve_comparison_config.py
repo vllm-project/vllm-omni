@@ -275,6 +275,24 @@ def _minicpm_direct_projection(
             )
         ):
             raise ValueError("NPU MiniCPM placement or engine policy changed; review the adapter")
+    elif layout == "npu-replica2":
+        if (
+            target.get("config_cls") != "MiniCPMOSpeechPipelineConfig"
+            or target.get("processes") != {"code2wav": {"num_replicas": 2, "replica_devices": [0, 0]}}
+            or target["stages"]["code2wav"].get("process") != "code2wav"
+            or any(
+                stage.get("gpu", 0) != 0 or (name != "code2wav" and "process" in stage)
+                for name, stage in target["stages"].items()
+            )
+            or target["stages"]["thinker"]["engine"].get("disable_radix_cache") is not False
+            or any(
+                target["stages"][name]["engine"].get("attention_backend") != "ascend"
+                or target["stages"][name]["engine"].get("disable_speculative_decoding") is not True
+                or target["stages"][name]["engine"].get("max_running_requests") != 64
+                for name in ("thinker", "talker")
+            )
+        ):
+            raise ValueError("NPU MiniCPM one-card replica placement or engine policy changed")
     else:
         raise ValueError(f"Unsupported MiniCPM target layout {layout}")
     sampling = stages[1]["default_sampling_params"]
@@ -461,10 +479,15 @@ def _speech_projection(source: dict, spec: dict, target: dict, root: Path) -> tu
         if len(deploy_chain) != 1:
             raise ValueError("Qwen source deploy inheritance needs adapter review")
         sampling = _qwen_speech_projection(source, deploy, target, spec["expected"], layout=layout)
-    elif profile in {"minicpm-o-direct", "minicpm-o-direct-npu"}:
+    elif profile in {"minicpm-o-direct", "minicpm-o-direct-npu", "minicpm-o-direct-npu-replica2"}:
         if len(deploy_chain) != 1:
             raise ValueError("MiniCPM direct deploy inheritance needs adapter review")
-        direct_layout = "npu-two-card" if profile.endswith("-npu") else "h100-replica2"
+        if profile == "minicpm-o-direct-npu-replica2":
+            direct_layout = "npu-replica2"
+        elif profile.endswith("-npu"):
+            direct_layout = "npu-two-card"
+        else:
+            direct_layout = "h100-replica2"
         sampling = _minicpm_direct_projection(source, deploy, target, spec["expected"], layout=direct_layout)
     elif profile.startswith("minicpm-o-speech"):
         sampling = _minicpm_speech_projection(source, deploy, target, spec["expected"], deploy_chain[1:], layout=layout)
@@ -622,6 +645,7 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
         "minicpm-o-speech-npu",
         "minicpm-o-direct",
         "minicpm-o-direct-npu",
+        "minicpm-o-direct-npu-replica2",
     }:
         sampling, deploy_evidence = _speech_projection(source, deploy_spec, target, root)
     elif profile in {"qwen3-tts", "qwen3-tts-cuda"}:

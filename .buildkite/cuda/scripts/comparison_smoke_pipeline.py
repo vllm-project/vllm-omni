@@ -109,11 +109,7 @@ def weekly_job(job: dict, environment: dict) -> None:
     container = _container(job)
     repository = container["image"].split("@", 1)[0].rsplit(":", 1)[0]
     container["image"] = repository + "@" + environment["image_digest"]
-    job.update(
-        depends_on="image-build-sglang-omni",
-        concurrency=2,
-        concurrency_group="vllm-omni/pr1994/sglang-smoke",
-    )
+    job["depends_on"] = "image-build-sglang-omni"
     job["env"] = {
         **job.get("env", {}),
         "COMPARISON_IMAGE_DIGEST": environment["image_digest"],
