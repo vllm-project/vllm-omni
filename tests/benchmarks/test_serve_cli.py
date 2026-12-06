@@ -624,3 +624,43 @@ def test_realtime_chat_choice_is_available_without_importing_runtime() -> None:
     parser.add_argument("--backend", choices=["openai-chat-omni"])
     extend_omni_choices(parser)
     assert parser.parse_args(["--backend", "openai-realtime-chat"]).backend == "openai-realtime-chat"
+
+
+def test_get_samples_wildsongbench(tmp_path):
+    from vllm_omni.benchmarks.patch.patch import get_samples
+    from vllm_omni.entrypoints.cli.benchmark.serve import OmniBenchmarkServingSubcommand
+
+    source = tmp_path / "songs.jsonl"
+    source.write_text(
+        '{"prompt":"[Tags] pop [start_of_user_prompt]hello"}\n{"prompt":"[Tags] jazz [start_of_user_prompt]world"}\n',
+        encoding="utf-8",
+    )
+    parser = TrackingArgumentParser()
+    OmniBenchmarkServingSubcommand.add_cli_args(parser)
+    args = parser.parse_args(
+        [
+            "--model",
+            "test-model",
+            "--dataset-name",
+            "wildsongbench",
+            "--backend",
+            "music",
+            "--dataset-path",
+            str(source),
+            "--candidates-per-prompt",
+            "2",
+        ]
+    )
+
+    requests = get_samples(args, None)
+
+    assert args.num_prompts == 2
+    assert len(requests) == 4
+    assert [request.prompt_id for request in requests] == [0, 0, 1, 1]
+    assert [request.candidate_index for request in requests] == [0, 1, 0, 1]
+    assert requests[0].prompt == "hello"
+    assert requests[0].request_overrides == {"instructions": "pop", "stream": False, "response_format": "wav"}
+
+    args.backend = "openai-audio-speech"
+    with pytest.raises(ValueError, match="WildSongBench requires --backend music"):
+        get_samples(args, None)

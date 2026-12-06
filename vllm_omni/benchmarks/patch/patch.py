@@ -4819,10 +4819,9 @@ async def benchmark(
         if profile_output.success:
             print("Profiler stopped")
 
+    await session.close()
     if wildsong_summary := _finalize_wildsong(input_requests, outputs):
         result["wildsongbench"] = wildsong_summary
-
-    await session.close()
     return result
 
 
