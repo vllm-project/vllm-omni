@@ -42,7 +42,6 @@ from vllm.benchmarks.lib.endpoint_request_func import (
     _update_headers_common,
     _update_payload_common,
     _validate_api_url,
-    async_request_profile,
 )
 from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
@@ -4021,6 +4020,65 @@ async def _gather_request_outputs(
     return [output for output in outputs if output is not None]
 
 
+_PROFILE_CLEANUP_TIMEOUT_S = 120
+
+
+async def _request_profile(url: str, session: aiohttp.ClientSession, extra_headers: dict | None) -> str | None:
+    """Return a rejection reason when the server confirms the request failed."""
+    async with session.post(url, headers=_get_headers() | (extra_headers or {})) as response:
+        if response.status >= 500 or response.status == 408:
+            response.raise_for_status()
+        return None if response.status == 200 else f"{response.status} {response.reason or ''}".strip()
+
+
+@contextlib.asynccontextmanager
+async def _profile_replay(enabled, base_url, session, extra_headers):
+    if not enabled:
+        yield
+        return
+    print("Starting profiler...")
+    start = asyncio.create_task(_request_profile(base_url + "/start_profile", session, extra_headers))
+
+    async def stop_after_start():
+        # Cancellation can arrive after the server enabled profiling but before its reply.
+        try:
+            rejection = await asyncio.wait_for(start, _PROFILE_CLEANUP_TIMEOUT_S)
+        except (TimeoutError, aiohttp.ClientError) as exc:
+            logger.warning("Profiler start acknowledgement unavailable (%r), attempting to stop profiling", exc)
+        else:
+            if rejection is not None:
+                return
+        print("Stopping profiler...")
+        stop = _request_profile(base_url + "/stop_profile", session, extra_headers)
+        # Let normal trace exports use the HTTP session timeout.
+        rejection = await stop if replay_completed else await asyncio.wait_for(stop, _PROFILE_CLEANUP_TIMEOUT_S)
+        if rejection is not None:
+            raise RuntimeError(f"Failed to stop profiler: {rejection}")
+
+    replay_completed = False
+    try:
+        rejection = await asyncio.shield(start)
+        if rejection is not None:
+            raise RuntimeError(f"Failed to start profiler: {rejection}")
+        yield
+        replay_completed = True
+    finally:
+        cleanup = asyncio.create_task(stop_after_start())
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            # A cancellation during trace export must also keep the session open for the stop request.
+            try:
+                await asyncio.wait_for(cleanup, _PROFILE_CLEANUP_TIMEOUT_S)
+            except Exception as exc:
+                logger.error("Profiler cleanup failed after cancellation: %r", exc)
+            raise
+        except Exception as exc:
+            if replay_completed:
+                raise
+            logger.error("Profiler cleanup failed: %r", exc)
+
+
 async def benchmark(
     task_type: TaskType,
     endpoint_type: str,
@@ -4198,16 +4256,6 @@ async def benchmark(
         else:
             lora_iter = iter([random.choice(lora_modules_list) for _ in range(len(input_requests))])
 
-    if profile:
-        print("Starting profiler...")
-        profile_output = await async_request_profile(
-            base_url + "/start_profile",
-            session,
-            extra_headers=extra_headers,
-        )
-        if profile_output.success:
-            print("Profiler started")
-
     distribution = "Poisson process" if burstiness == 1.0 else "Gamma distribution"
 
     if ramp_up_strategy is not None:
@@ -4249,107 +4297,109 @@ async def benchmark(
             probe_outputs.append(await request_func(request_func_input=probe_input, session=session))
             await asyncio.sleep(interval)
 
-    probe_task: asyncio.Task | None = None
-    if probe_request_rate > 0:
-        print(f"Probe request rate: {probe_request_rate} req/s")
-        probe_task = asyncio.create_task(probe_loop())
+    async with session, _profile_replay(profile, base_url, session, extra_headers):
+        probe_task: asyncio.Task | None = None
+        if probe_request_rate > 0:
+            print(f"Probe request rate: {probe_request_rate} req/s")
+            probe_task = asyncio.create_task(probe_loop())
 
-    _prepare_omniinteract_batch(input_requests)
-    benchmark_start_time = time.perf_counter()
-    tasks: list[asyncio.Task] = []
-    request_func_inputs: list[RequestFuncInput] = []
+        _prepare_omniinteract_batch(input_requests)
+        benchmark_start_time = time.perf_counter()
+        tasks: list[asyncio.Task] = []
+        request_func_inputs: list[RequestFuncInput] = []
 
-    rps_change_events = []
-    last_int_rps = -1
-    if ramp_up_strategy is not None and ramp_up_start_rps is not None:
-        last_int_rps = ramp_up_start_rps
-        rps_change_events.append(
-            {
-                "rps": last_int_rps,
-                "timestamp": datetime.now().isoformat(),
-            }
-        )
+        rps_change_events = []
+        last_int_rps = -1
+        if ramp_up_strategy is not None and ramp_up_start_rps is not None:
+            last_int_rps = ramp_up_start_rps
+            rps_change_events.append(
+                {
+                    "rps": last_int_rps,
+                    "timestamp": datetime.now().isoformat(),
+                }
+            )
 
-    async for request, current_request_rate in get_request(
-        input_requests,
-        request_rate,
-        burstiness,
-        ramp_up_strategy,
-        ramp_up_start_rps,
-        ramp_up_end_rps,
-        self_timed,
-    ):
-        if ramp_up_strategy is not None:
-            current_int_rps = int(current_request_rate)
-            if current_int_rps > last_int_rps:
-                timestamp = datetime.now().isoformat()
-                for rps_val in range(last_int_rps + 1, current_int_rps + 1):
-                    rps_change_events.append({"rps": rps_val, "timestamp": timestamp})
-                last_int_rps = current_int_rps
-        prompt, prompt_len, output_len, mm_content, request_id = (
-            request.prompt,
-            request.prompt_len,
-            request.expected_output_len,
-            request.multi_modal_data,
-            request.request_id,
-        )
-        per_request_extra_body = _merge_overrides(extra_body, request.request_overrides)
-        if measurement_salt is not None:
-            per_request_extra_body = {**(per_request_extra_body or {}), "cache_salt": measurement_salt}
-        req_model_id, req_model_name = model_id, model_name
-        if lora_iter is not None:
-            req_lora_module = next(lora_iter)
-            req_model_id, req_model_name = req_lora_module, req_lora_module
+        async for request, current_request_rate in get_request(
+            input_requests,
+            request_rate,
+            burstiness,
+            ramp_up_strategy,
+            ramp_up_start_rps,
+            ramp_up_end_rps,
+            self_timed,
+        ):
+            if ramp_up_strategy is not None:
+                current_int_rps = int(current_request_rate)
+                if current_int_rps > last_int_rps:
+                    timestamp = datetime.now().isoformat()
+                    for rps_val in range(last_int_rps + 1, current_int_rps + 1):
+                        rps_change_events.append({"rps": rps_val, "timestamp": timestamp})
+                    last_int_rps = current_int_rps
+            prompt, prompt_len, output_len, mm_content, request_id = (
+                request.prompt,
+                request.prompt_len,
+                request.expected_output_len,
+                request.multi_modal_data,
+                request.request_id,
+            )
+            per_request_extra_body = _merge_overrides(extra_body, request.request_overrides)
+            if measurement_salt is not None:
+                per_request_extra_body = {**(per_request_extra_body or {}), "cache_salt": measurement_salt}
+            req_model_id, req_model_name = model_id, model_name
+            if lora_iter is not None:
+                req_lora_module = next(lora_iter)
+                req_model_id, req_model_name = req_lora_module, req_lora_module
 
-        request_func_input = RequestFuncInput(
-            model=req_model_id,
-            model_name=req_model_name,
-            prompt=prompt,
-            api_url=api_url,
-            prompt_len=prompt_len,
-            output_len=output_len,
-            logprobs=logprobs,
-            multi_modal_content=mm_content,
-            ignore_eos=ignore_eos,
-            extra_headers=extra_headers,
-            extra_body=per_request_extra_body,
-            request_id=request_id,
-            chat_messages=request.chat_messages,
-        )
-        _attach_omni_chat_to_request_func_input(request, request_func_input)
-        _attach_seed_tts_to_request_func_input(request, request_func_input)
-        _attach_omniinteract_to_request_func_input(request, request_func_input)
-        attach_duplex_eval(request, request_func_input)
-        request_func_input = bind_realtime_video(request, request_func_input)
-        request_func_inputs.append(request_func_input)
-        tasks.append(
-            asyncio.create_task(limited_request_func(request_func_input=request_func_input, session=session, pbar=pbar))
-        )
-    if _FAIL_FAST_ON_TIMEOUT:
-        outputs = await _gather_request_outputs(tasks, request_func_inputs, pbar=pbar)
-    else:
-        outputs = await asyncio.gather(*tasks)
-    fail_fast_triggered = any(getattr(output, "timed_out", False) for output in outputs)
-
-    if probe_task is not None:
-        probe_stop.set()
-        if _FAIL_FAST_ON_TIMEOUT and fail_fast_triggered:
-            probe_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await probe_task
+            request_func_input = RequestFuncInput(
+                model=req_model_id,
+                model_name=req_model_name,
+                prompt=prompt,
+                api_url=api_url,
+                prompt_len=prompt_len,
+                output_len=output_len,
+                logprobs=logprobs,
+                multi_modal_content=mm_content,
+                ignore_eos=ignore_eos,
+                extra_headers=extra_headers,
+                extra_body=per_request_extra_body,
+                request_id=request_id,
+                chat_messages=request.chat_messages,
+            )
+            _attach_omni_chat_to_request_func_input(request, request_func_input)
+            _attach_seed_tts_to_request_func_input(request, request_func_input)
+            _attach_omniinteract_to_request_func_input(request, request_func_input)
+            attach_duplex_eval(request, request_func_input)
+            request_func_input = bind_realtime_video(request, request_func_input)
+            request_func_inputs.append(request_func_input)
+            tasks.append(
+                asyncio.create_task(
+                    limited_request_func(request_func_input=request_func_input, session=session, pbar=pbar)
+                )
+            )
+        if _FAIL_FAST_ON_TIMEOUT:
+            outputs = await _gather_request_outputs(tasks, request_func_inputs, pbar=pbar)
         else:
-            await probe_task
+            outputs = await asyncio.gather(*tasks)
+        fail_fast_triggered = any(getattr(output, "timed_out", False) for output in outputs)
 
-    if pbar is not None:
-        pbar.close()
+        if probe_task is not None:
+            probe_stop.set()
+            if _FAIL_FAST_ON_TIMEOUT and fail_fast_triggered:
+                probe_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await probe_task
+            else:
+                await probe_task
 
-    benchmark_duration = time.perf_counter() - benchmark_start_time
-    # Capture the measurement boundary before metrics and accuracy evaluation.
-    # Upstream's result "date" is populated only after this function returns.
-    benchmark_end_time = datetime.now().isoformat()
+        if pbar is not None:
+            pbar.close()
+
+        benchmark_duration = time.perf_counter() - benchmark_start_time
+        # Capture the measurement boundary before metrics and accuracy evaluation.
+        # Upstream's result "date" is populated only after this function returns.
+        benchmark_end_time = datetime.now().isoformat()
 
     if endpoint_type == "realtime-video":
-        await session.close()
         return await asyncio.to_thread(
             finalize_realtime_video,
             input_requests,
@@ -4656,17 +4706,6 @@ async def benchmark(
         result_percentile_metrics.append("e2el")
         process_one_metric("e2el")
 
-    if profile:
-        print("Stopping profiler...")
-        profile_output = await async_request_profile(
-            base_url + "/stop_profile",
-            session,
-            extra_headers=extra_headers,
-        )
-        if profile_output.success:
-            print("Profiler stopped")
-
-    await session.close()
     return result
 
 

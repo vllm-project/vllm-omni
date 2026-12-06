@@ -1585,7 +1585,7 @@ class TestDeployConfigLoading:
     @pytest.mark.parametrize(
         ("filename", "max_sessions"),
         [
-            ("minicpmo_4_5.yaml", 16),
+            ("minicpmo_4_5.yaml", 8),
             ("minicpmo_4_5_2gpu.yaml", 16),
             ("minicpmo_4_5_3gpu.yaml", 16),
             ("minicpmo_4_5_8x4090.yaml", 1),
@@ -1634,8 +1634,8 @@ class TestDeployConfigLoading:
         assert "Async" in (stages[0].scheduler_cls or "")
         assert "Async" not in (stages[1].scheduler_cls or "")
         assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
-        assert [stage.devices for stage in deploy.stages] == ["0", "0", "0,0"]
-        assert deploy.stages[2].num_replicas == 2
+        assert [stage.devices for stage in deploy.stages] == ["0", "0", "0"]
+        assert deploy.stages[2].num_replicas == 1
         assert deploy.stages[1].enforce_eager is False
         assert stages[1].yaml_extras["default_sampling_params"]["max_tokens"] == 4096
         assert stages[1].yaml_extras["default_sampling_params"]["min_tokens"] == 50

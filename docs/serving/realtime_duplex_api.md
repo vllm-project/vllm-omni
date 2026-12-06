@@ -472,7 +472,8 @@ vllm-omni serve openbmb/MiniCPM-o-4_5 \
 ```
 
 `vllm_omni/deploy/minicpmo_4_5.yaml` declares `session_mode: duplex` and
-`duplex_session.max_sessions: 16`. Because the MiniCPM-o 4.5 pipeline declares a
+`duplex_session.max_sessions: 8`. The named `minicpmo_4_5_duplex_h200.yaml`
+profile admits 16 sessions. Because the MiniCPM-o 4.5 pipeline declares a
 `duplex_plugin`, `vllm-omni serve` runs it through `DuplexOmni`: the server
 mounts `ws://<host>:8099/v1/realtime?duplex=1` (this page; `ws://<host>:8099/v1/duplex`
 is an alias of the same route), `POST /v1/chat/completions`, `/v1/models` and
@@ -494,11 +495,11 @@ for the command and configuration requirements.
 #### Compare MiniCPM-o attention backends
 
 The default `minicpmo_4_5.yaml` selects Triton attention for the CUDA Thinker
-(stage 0) and FlashAttention for the CUDA Talker (stage 1). The vision tower defaults to reference attention for CUDA BF16 duplex sessions to
-preserve long-video scene recognition. Turn-mode and non-CUDA vision use
-SDPA by default; explicit engine or vision overrides still win. The turn-mode
-profile also inherits the CUDA Thinker's Triton backend from the base
-deployment. NPU backend selection is unchanged.
+(stage 0) and FlashAttention for the CUDA Talker (stage 1). Its CUDA vision
+tower uses SDPA. The named H200 profile uses reference attention for CUDA
+BF16 duplex sessions. These backends can produce different scene descriptions
+in long video sessions. Turn-mode and non-CUDA vision default to SDPA.
+The turn-mode profile inherits the CUDA Thinker's Triton backend.
 
 The reference vision path fuses scaling and softmax for unmasked CUDA BF16
 inputs, preserving BF16 score/probability rounding and FP32 accumulation.
