@@ -146,10 +146,13 @@ def _image_build_command(
         f"type=registry,ref={cache}",
     ]
     if export_cache:
+        # mode=min on comparison-deps records that stage's image layers only.
+        # The runtime image's post-COPY client venv is not part of this stage,
+        # so it is pushed with the image and not written again as registry cache.
         command.extend(
             [
                 "--cache-to",
-                f"type=registry,ref={cache},mode=max,compression=zstd,ignore-error=true",
+                f"type=registry,ref={cache},mode=min,compression=zstd,ignore-error=true",
             ]
         )
     if metadata_file is not None:
@@ -206,6 +209,17 @@ def build_environment(source: dict) -> dict:
                 output_spec=f"type=image,name={tag},push=true",
                 target="runtime",
                 metadata_file=metadata_path,
+                export_cache=False,
+            )
+        )
+        # The runtime build already ran these layers in this builder. Exporting
+        # them here overwrites the weekly cache ref with the reusable prefix.
+        run(
+            *_image_build_command(
+                source,
+                output_spec="type=cacheonly",
+                target="comparison-deps",
+                metadata_file=None,
                 export_cache=True,
             )
         )

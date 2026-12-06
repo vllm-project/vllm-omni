@@ -1,7 +1,10 @@
 # syntax=docker/dockerfile:1.7
 # Resolve these from the same weekly SGLang-Omni checkout before building.
 ARG SGLANG_BASE_IMAGE
-FROM ${SGLANG_BASE_IMAGE} AS runtime
+# Layers in this stage do not include the vllm-omni checkout. The weekly
+# registry cache exports only this stage, so a new runner commit does not
+# upload the post-COPY client venv again.
+FROM ${SGLANG_BASE_IMAGE} AS comparison-deps
 
 ARG APP_DIR=/opt/vllm-omni
 ARG SGLANG_OMNI_COMMIT
@@ -9,7 +12,6 @@ ARG UCX_COMMIT
 ARG SGLANG_BASE_IMAGE
 # Keep the common benchmark client aligned with docker/Dockerfile.ci.
 ARG VLLM_PRECOMPILED_WHEEL_COMMIT=62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
-ARG VLLM_VERSION=0.34.0
 
 ENV VLLM_OMNI_VENV=/opt/vllm-omni-benchmark
 ENV SGLANG_OMNI_EXECUTABLE=/opt/sglang/bin/sgl-omni
@@ -72,6 +74,10 @@ RUN uv pip install --python /opt/sglang/bin/python3 --no-build-isolation --prere
     uv pip install --python /opt/sglang/bin/python3 --no-deps "qwen-tts==0.1.1" && \
     uv pip install --python /opt/sglang/bin/python3 --no-deps --reinstall -r /tmp/sglang-flashinfer.txt && \
     rm -rf /tmp/sglang-omni /tmp/sglang-overrides.txt /tmp/sglang-flashinfer.txt
+
+FROM comparison-deps AS runtime
+# Stage ARGs are not inherited. The client install below still uses this default.
+ARG VLLM_VERSION=0.34.0
 
 COPY . .
 

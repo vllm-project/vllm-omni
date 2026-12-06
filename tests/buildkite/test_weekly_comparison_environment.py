@@ -187,12 +187,14 @@ def test_build_records_packages_and_digest_and_checks_installed_commit(producer,
     assert environment["image_digest"] == "sha256:" + "e" * 64
     assert environment["sglang_omni_installation"]["vcs_info"]["commit_id"] == SHA
     builds = [command for command in commands if command[:3] == ("docker", "buildx", "build")]
-    evidence, pushed = builds
+    evidence, pushed, cached = builds
     assert "--target" in evidence and evidence[evidence.index("--target") + 1] == "comparison-evidence"
     assert evidence[evidence.index("--output") + 1].startswith("type=local,dest=")
     assert "push=true" not in evidence[evidence.index("--output") + 1]
     assert pushed[pushed.index("--target") + 1] == "runtime"
     assert pushed[pushed.index("--output") + 1] == f"type=image,name={source['image_tag']},push=true"
+    assert cached[cached.index("--target") + 1] == "comparison-deps"
+    assert cached[cached.index("--output") + 1] == "type=cacheonly"
     for build in builds:
         assert "--load" not in build
         assert f"SGLANG_OMNI_COMMIT={SHA}" in build
@@ -200,9 +202,15 @@ def test_build_records_packages_and_digest_and_checks_installed_commit(producer,
         assert "SGLANG_VERSION=0.5.23" in build
         assert "docker/Dockerfile.other" in build
     cache = f"type=registry,ref={producer.IMAGE_REPOSITORY}:{producer.WEEKLY_CACHE_TAG}"
+    cache_to = f"{cache},mode=min,compression=zstd,ignore-error=true"
     assert cache in pushed
-    assert f"{cache},mode=max,compression=zstd,ignore-error=true" in pushed
-    assert f"{cache},mode=max,compression=zstd,ignore-error=true" not in evidence
+    assert "--cache-to" not in pushed
+    assert "mode=max" not in " ".join(pushed)
+    assert cache_to in cached
+    assert "mode=max" not in " ".join(cached)
+    assert cache_to not in evidence
+    assert "--cache-to" not in evidence
+    assert commands.index(evidence) < commands.index(pushed) < commands.index(cached)
     assert producer.WEEKLY_CACHE_TAG == "weekly-sglang-omni-build-cache"
     assert "deps-cache" not in " ".join(pushed)
     assert commands[0] == ("docker", "buildx", "use", producer.BUILDER_NAME)
