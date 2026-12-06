@@ -1,0 +1,28 @@
+# MiniMax H3 terminal encoder: no DiT or decoder stage.
+pipeline: minimax_h3_s0_only
+async_chunk: false
+trust_remote_code: true
+distributed_executor_backend: mp
+
+stages:
+  - stage_id: 0
+    model_runner: v2
+    devices: "0,1"
+    max_num_seqs: 1
+    gpu_memory_utilization: 0.6
+    tensor_parallel_size: 2
+    dtype: bfloat16
+    # KV-only prefix reuse cannot reconstruct all prompt feature rows.
+    enable_prefix_caching: false
+    hf_overrides:
+      minimax_h3_encoder_components:
+        text_encoder:
+          parallel_mode: tp
+        video_vae:
+          parallel_mode: patch
+        audio_vae:
+          parallel_mode: leader
+    default_sampling_params:
+      max_tokens: 1
+      temperature: 0.0
+      detokenize: false
