@@ -3,7 +3,7 @@
 
 import math
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, ClassVar, Literal, cast
 
 import numpy as np
 from pydantic import (
@@ -709,6 +709,25 @@ class BatchSpeechResponse(BaseModel):
 class StreamingSpeechSessionConfig(BaseModel):
     """Configuration sent as the first WebSocket message for streaming TTS."""
 
+    safe_fields: ClassVar = [
+        "model",
+        "text_input_mode",
+        "model_input_mode",
+        "task_type",
+        "language",
+        "response_format",
+        "sample_rate",
+        "speed",
+        "max_new_tokens",
+        "initial_codec_chunk_frames",
+        "non_streaming_mode",
+        "duration_seconds",
+        "token_count",
+        "stream_audio",
+        "word_timestamps",
+        "split_granularity",
+    ]
+
     model: str | None = None
     text_input_mode: Literal["buffered", "commitment"] = "buffered"
     model_input_mode: Literal["complete", "incremental"] = "complete"
@@ -826,3 +845,27 @@ class StreamingSpeechSessionConfig(BaseModel):
                 "split_granularity='none' and text_input_mode='buffered'."
             )
         return self
+
+    def __str__(self):
+        # By default only print the session config safe fields
+        safe_fields = {}
+
+        for k, v in self.__dict__.items():
+            if k in self.safe_fields:
+                safe_fields[k] = v
+
+        return str(safe_fields)
+
+    def debug(self):
+        # String function to call during debugging when it is safe to call sensitive config fields
+        pretty_dict = {}
+        for k, v in self.__dict__.items():
+            if v is not None:
+                if k in ["instructions", "ambient_sound", "ref_text", "cache_salt"] and len(v) > 100:
+                    v = f"{v[:100]}..."
+                elif k in ["speaker_embedding", "ref_audio", "ref_audio_2", "ref_audio_codes"]:
+                    v = True
+
+            pretty_dict[k] = v
+
+        return str(pretty_dict)
