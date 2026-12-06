@@ -168,14 +168,30 @@ def test_append_layer_installs_formal_client_packages():
     assert "audioread>=3.1.0" in server_block
     assert 'python -c "import audioread"' in server_block
     assert "audioread" not in client_block
-    wheel = "vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl"
-    assert wheel not in server_block
-    assert wheel in client_block
+    official = "vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl"
+    renamed = "vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl"
+    venv_create = text.index('python -m venv "${VLLM_OMNI_VENV}"')
+    server_pip = text[server_install:venv_create]
+    assert "vllm" not in server_pip
+    assert official not in server_pip
+    assert renamed not in server_pip
+    rename = f"mv /tmp/{official} /tmp/{renamed}"
+    assert text.index(official) < text.index(rename) < client_install
+    assert f"/tmp/{renamed}" in client_block
+    assert "github.com/vllm-project/vllm/releases" not in client_block
     assert "torch==2.14.0+cpu" in client_block
     assert "-e /opt/vllm-omni" in client_block
-    venv_create = text.index('python -m venv "${VLLM_OMNI_VENV}"')
+    force = text.index('"torchvision==0.29.0+cpu"')
+    assert client_install < text.index("-e /opt/vllm-omni") < force
+    assert "torchaudio==2.11.0+cpu" in text[force : force + 80]
+    assert "--force-reinstall --no-deps" in text[client_install:force]
+    assert text[client_install:force].count("--index-url https://download.pytorch.org/whl/cpu") == 1
+    help_gate = '"${VLLM_OMNI_VENV}/bin/vllm" bench serve --omni --help'
+    assert force < text.index(help_gate)
     assert venv_create < text.index("VLLM_OMNI_TARGET_DEVICE=cpu") < client_install
-    assert '"${VLLM_OMNI_VENV}/bin/vllm" bench serve --omni --help' in client_block
+    assert help_gate in client_block
+    for mirror in ("tuna.tsinghua", "aliyun", "mirrors.huaweicloud"):
+        assert mirror not in text
     assert "cuda-runtime.txt" not in text
     assert "nvidia-nccl" not in text
     assert "mooncake" not in text

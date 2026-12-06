@@ -15,11 +15,16 @@ RUN --mount=from=comparison-evidence,target=/run/comparison \
 # CUDA wheel `vllm==0.34.0` there. That wheel does not run on this CANN image.
 # The same 0.34.0 release publishes an aarch64 CPU wheel whose console script
 # is still `vllm` (`vllm.entrypoints.cli.main:main`), and that script delegates
-# `vllm bench serve --omni` to vllm-omni. torch==2.14.0+cpu is that wheel's
-# dependency and is installed only in this venv. The editable install uses the
-# CPU requirement set: requirements/npu.txt pins torchaudio==2.10.0, which
-# cannot sit next to torch 2.14. The dev extra is omitted; it is not required
-# for the bench client. sgl-omni keeps the base interpreter.
+# `vllm bench serve --omni` to vllm-omni. Its published filename is
+# manylinux_2_39, which pip rejects on this glibc 2.35 base. The wheel's own
+# tag is linux_aarch64 and the binaries only need GLIBC <= 2.34, so rename
+# before install. torch==2.14.0+cpu stays in this venv. vllm's dependencies
+# then select generic torchvision/torchaudio; those miss torchvision::nms, so
+# the matching +cpu wheels are force-installed from the PyTorch CPU index.
+# vllm._C may warn that this base lacks CXXABI_1.3.15; bench help still runs.
+# requirements/npu.txt pins torchaudio==2.10.0, which cannot sit next to torch
+# 2.14, so the editable install uses the CPU requirement set. The dev extra is
+# omitted. sgl-omni keeps the base interpreter.
 ENV VLLM_OMNI_VENV=/opt/vllm-omni-benchmark
 COPY --from=vllm-omni . /opt/vllm-omni
 RUN printf '%s\n' 'numpy>=2' 'scipy>=1.18' > /tmp/comparison-npu-floor.txt \
@@ -32,11 +37,13 @@ RUN printf '%s\n' 'numpy>=2' 'scipy>=1.18' > /tmp/comparison-npu-floor.txt \
     && python -c "import onnx" \
     && python -c "import audioread" \
     && python -m venv "${VLLM_OMNI_VENV}" \
+    && python -c 'import urllib.request; urllib.request.urlretrieve("https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl", "/tmp/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl")' \
+    && mv /tmp/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl /tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl \
     && VLLM_OMNI_TARGET_DEVICE=cpu VLLM_OMNI_VERSION_OVERRIDE=0.0.0 \
         "${VLLM_OMNI_VENV}/bin/python" -m pip install --upgrade-strategy only-if-needed \
         --extra-index-url https://download.pytorch.org/whl/cpu \
         "torch==2.14.0+cpu" \
-        "https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl" \
+        /tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl \
         -e /opt/vllm-omni \
         "pytest==9.1.0" \
         watchfiles \
@@ -47,6 +54,10 @@ RUN printf '%s\n' 'numpy>=2' 'scipy>=1.18' > /tmp/comparison-npu-floor.txt \
         "openai-whisper==20250625" \
         "aenum==3.1.16" \
         "einops==0.8.1" \
+    && "${VLLM_OMNI_VENV}/bin/python" -m pip install --force-reinstall --no-deps \
+        --index-url https://download.pytorch.org/whl/cpu \
+        "torchvision==0.29.0+cpu" \
+        "torchaudio==2.11.0+cpu" \
     && "${VLLM_OMNI_VENV}/bin/vllm" bench serve --omni --help \
-    && rm -f /tmp/comparison-npu-floor.txt
+    && rm -f /tmp/comparison-npu-floor.txt /tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl
 ENV PATH="${VLLM_OMNI_VENV}/bin:${PATH}"
