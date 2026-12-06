@@ -1786,6 +1786,8 @@ class ModelChannel:
                 assistant_text=context_text,
             )
         if is_listen is True:
+            if isinstance(ready := model_result.get("duplex_voice_archive_ready"), bool):
+                self._ctx.model_state.voice_archive_ready = ready
             return await self._on_model_listen(
                 model_result,
                 model_turn_id=model_turn_id,

@@ -195,6 +195,7 @@ def test_append_audio_carries_wire_hints_and_video_frames():
             "duration_ms": 1000,
             "audio_end_ms": 3000,
             "video_frames": [_JPEG_FRAME],
+            "audio_source": "microphone",
             "unknown_key": "dropped",
         }
     )
@@ -203,7 +204,12 @@ def test_append_audio_carries_wire_hints_and_video_frames():
     assert command.duration_ms == 1000
     assert command.audio_end_ms == 3000
     assert command.video_frames == (_JPEG_FRAME,)
-    assert dict(command.hints) == {"transcript": "hi there", "duration_ms": 1000, "audio_end_ms": 3000}
+    assert command.hints == {
+        "transcript": "hi there",
+        "duration_ms": 1000,
+        "audio_end_ms": 3000,
+        "audio_source": "microphone",
+    }
 
     payload = command.payload()
     assert payload["type"] == "input_audio_buffer.append"
@@ -216,6 +222,7 @@ def test_append_audio_carries_wire_hints_and_video_frames():
     assert payload["duration_ms"] == 1000
     assert payload["audio_end_ms"] == 3000
     assert payload["video_frames"] == [_JPEG_FRAME]
+    assert payload["audio_source"] == "microphone"
     assert "hints" not in payload
     assert "unknown_key" not in payload
 
@@ -296,7 +303,7 @@ def test_malformed_payloads_raise_command_error_with_code(payload: dict[str, obj
 # ---- payload() rendering ----
 
 
-def test_commit_maps_create_response_to_response_create():
+def test_commit_maps_create_response_and_rejects_client_scoring():
     command = command_from_realtime(
         {"type": "input_audio_buffer.commit", "event_id": "evt-commit", "response_create": True, "final": False}
     )
@@ -318,6 +325,11 @@ def test_commit_maps_create_response_to_response_create():
     assert (
         command_from_realtime({"type": "input_audio_buffer.commit", "create_response": False}).create_response is False
     )
+    raw = {"type": "input_audio_buffer.commit", "final": True, "response_create": True}
+    assert command_from_realtime(raw).payload() == raw
+    for field in ("memory_relevance", "memory_restore_opening"):
+        with pytest.raises(DuplexCommandError, match="server-owned"):
+            command_from_realtime({**raw, field: None})
 
 
 def test_create_response_renders_options_as_response_object():

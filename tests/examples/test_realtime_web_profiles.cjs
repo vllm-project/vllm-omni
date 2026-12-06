@@ -23,7 +23,9 @@ test('MiniCPM keeps native flags, reference voice, camera, acknowledgements and 
   assert.equal(update.session.extra_body.native_duplex, undefined);
   assert.equal(update.session.instructions, 'Prompt');
   assert.deepEqual(plain(native.commitMessages()), []);
-  assert.equal(native.append('PCM', 'JPEG').video_frames[0], 'JPEG');
+  const cameraAudio = native.append('PCM', 'JPEG');
+  assert.equal(cameraAudio.video_frames[0], 'JPEG');
+  assert.equal(cameraAudio.audio_source, 'microphone');
   assert.equal(native.ack('r1', 200).type, 'playback.ack');
   assert.equal(native.halfDuplex, false);
 });

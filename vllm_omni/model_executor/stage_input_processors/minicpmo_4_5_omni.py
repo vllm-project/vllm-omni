@@ -192,7 +192,7 @@ def _coerce_int(value):
         return None
 
 
-def _codec_config(transfer_manager: Any) -> tuple[int, int]:
+def _codec_config(transfer_manager: Any, *, first_duplex_chunk: bool = False) -> tuple[int, int]:
     connector = getattr(transfer_manager, "connector", None)
     raw_config = getattr(connector, "config", {}) or {}
     config = raw_config.get("extra", raw_config) if isinstance(raw_config, dict) else {}
@@ -205,6 +205,14 @@ def _codec_config(transfer_manager: Any) -> tuple[int, int]:
             f"codec_chunk_frames={chunk_frames}, "
             f"codec_left_context_frames={left_context_frames}"
         )
+    if first_duplex_chunk and "initial_codec_chunk_frames" in config:
+        initial_frames = int(config["initial_codec_chunk_frames"])
+        if not _MINICPMO45_MIN_STREAM_BODY_FRAMES <= initial_frames <= chunk_frames:
+            raise ValueError(
+                f"MiniCPM-o initial_codec_chunk_frames must be between "
+                f"{_MINICPMO45_MIN_STREAM_BODY_FRAMES} and {chunk_frames}"
+            )
+        chunk_frames = initial_frames
     return chunk_frames, left_context_frames
 
 
@@ -435,7 +443,10 @@ def tts2code2wav_async_chunk(
         finished = finished or any(token in stop_ids for token in getattr(request, "sampled_token_ids", ()))
     if finished and condition_key is not None:
         record["last_closed_condition"] = condition_key
-    chunk_frames, left_context_frames = _codec_config(transfer_manager)
+    codec_start = int(state["codec_end"])
+    chunk_frames, left_context_frames = _codec_config(
+        transfer_manager, first_duplex_chunk=native_duplex and codec_start == 0
+    )
     flush_pending = finished
     last_chunk = bool(flush_pending and (not native_duplex or turn_end or speech_flush))
     if not flush_pending and len(pending) < chunk_frames:
@@ -447,7 +458,6 @@ def tts2code2wav_async_chunk(
     new_token_count = 0 if hold_short_unit else (len(pending) if flush_pending else chunk_frames)
     new_codes = pending[:new_token_count]
     del pending[:new_token_count]
-    codec_start = int(state["codec_end"])
     codec_end = codec_start + new_token_count
 
     if new_token_count:
@@ -826,9 +836,27 @@ def _native_duplex_turn_text_ends_sentence(streaming_context, *, request_id: str
     return MiniCPMO45DuplexPolicy.turn_text_ends_sentence(str(state.get("turn_text_tail") or ""))
 
 
+def _slice_native_latent(hidden: torch.Tensor | list[torch.Tensor], start: int, end: int) -> torch.Tensor:
+    """Slice the logical row sequence without concatenating unrelated chunks."""
+    if isinstance(hidden, torch.Tensor):
+        return hidden[start:end]
+    if start == end:
+        return hidden[0][:0]
+    selected = []
+    offset = 0
+    for chunk in hidden:
+        next_offset = offset + len(chunk)
+        if next_offset > start:
+            selected.append(chunk[max(0, start - offset) : end - offset])
+        if next_offset >= end:
+            break
+        offset = next_offset
+    return selected[0] if len(selected) == 1 else torch.cat(selected, dim=0)
+
+
 def _native_duplex_forwarded_hidden_rows(
     mm_output: Mapping[str, object],
-    thinker_hidden_states: torch.Tensor,
+    thinker_hidden_states: torch.Tensor | list[torch.Tensor],
     *,
     unit_ids: Sequence[int],
     slice_start: int,
@@ -856,10 +884,15 @@ def _native_duplex_forwarded_hidden_rows(
         raise ValueError(f"MiniCPM-o native duplex: missing latent row ledger for request_id={request_id}")
     ids = [int(token_id) for token_id in row_ids.reshape(-1).tolist()]
     positions = [int(position) for position in row_positions.reshape(-1).tolist()]
-    if len(ids) != int(thinker_hidden_states.shape[0]) or len(positions) != len(ids):
+    num_rows = (
+        len(thinker_hidden_states)
+        if isinstance(thinker_hidden_states, torch.Tensor)
+        else sum(map(len, thinker_hidden_states))
+    )
+    if len(ids) != num_rows or len(positions) != len(ids):
         raise ValueError(
             "MiniCPM-o native duplex: latent row ledger mismatch "
-            f"ids={len(ids)} positions={len(positions)} rows={int(thinker_hidden_states.shape[0])} "
+            f"ids={len(ids)} positions={len(positions)} rows={num_rows} "
             f"for request_id={request_id}"
         )
     unit = [int(token_id) for token_id in unit_ids]
@@ -888,7 +921,11 @@ def _native_duplex_forwarded_hidden_rows(
         if base is not None and (latest_base is None or base > latest_base):
             latest_base = base
     if latest_base is not None:
-        return thinker_hidden_states[latest_base + slice_start : latest_base + slice_end].to(torch.float32).contiguous()
+        return (
+            _slice_native_latent(thinker_hidden_states, latest_base + slice_start, latest_base + slice_end)
+            .to(torch.float32)
+            .contiguous()
+        )
     raise ValueError(
         "MiniCPM-o native duplex: missing own-token hidden states for "
         f"{unit[slice_start:slice_end]} (unit={unit}, ledger tail={ids[-32:]}) request_id={request_id}"
@@ -1093,9 +1130,13 @@ def llm2tts(
                     continue
                 raise ValueError("No latent or hidden_states found in thinker output")
 
-        thinker_hidden_states = latent.detach()
-        if thinker_hidden_states.ndim == 3 and thinker_hidden_states.shape[0] == 1:
-            thinker_hidden_states = thinker_hidden_states.squeeze(0)
+        if is_native_duplex_handoff and isinstance(latent, list):
+            thinker_hidden_states = latent
+        else:
+            tensor_latent = latent.detach()
+            if tensor_latent.ndim == 3 and tensor_latent.shape[0] == 1:
+                tensor_latent = tensor_latent.squeeze(0)
+            thinker_hidden_states = tensor_latent
 
         # Build full token sequence and extract TTS region
         full_token_ids = prompt_token_ids + llm_output_ids
@@ -1250,7 +1291,7 @@ def llm2tts(
                     # Talker's empty-condition path emits no audio and closes
                     # the segment through the normal downstream transport.
                     tts_token_ids_slice = torch.empty(0, dtype=torch.long)
-                    tts_hidden_slice = thinker_hidden_states[:0]
+                    tts_hidden_slice = _slice_native_latent(thinker_hidden_states, 0, 0)
                     if not has_delegation:
                         thinker_text = ""
         handoff_ids = _coerce_token_id_list(tts_token_ids_slice) if tts_token_ids_slice is not None else None

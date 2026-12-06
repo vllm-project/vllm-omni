@@ -661,6 +661,59 @@ available to the Thinker. The retained time span depends on the input and
 generated speech; these limits are token counts, not a fixed number of seconds.
 
 Pass `extra_body={"sliding_window_mode": "off"}` to retain the full history.
+The opt-in `"evidence"` mode uses the same high and low watermarks. It
+keeps a continuous recent suffix and budgets up to `evidence_history_tokens`
+(800 by default) for older units ranked by frame changes, audio peaks and
+their temporal alignment. A selected unit can keep only the relevant modality
+when the input layout permits it. The Thinker re-prefills selected units in
+their original order after a trim. This mode uses the native checkpoint and
+listen/speak decisions.
+
+Set `evidence_query_retrieval: true` alongside `sliding_window_mode: evidence`
+to retain a bounded CPU cache of up to 16,000 input embedding rows. The active
+history budget is still set by `evidence_history_tokens`. Configure a
+server-side retriever via `VLLM_OMNI_MINICPM_DUPLEX_VOICE_RETRIEVER` to index
+incoming media and rerank archived inputs using the current turn's original
+microphone PCM. Clients send raw media and regular commit events. A server
+with an ingress recognizer can set `VLLM_OMNI_MINICPM_DUPLEX_VOICE_QUERY_FRONTEND`
+to prepare the query while the user is speaking. The service reuses that
+result only after matching it to the complete turn audio.
+
+Set `audio_source: "microphone"` on audio appends that also carry live camera
+frames. The audio drives VAD and can become part of the retrieval query.
+Set `audio_source: "playback"` for shared-media audio, with or without video.
+Playback enters the model and history index without driving VAD or becoming
+query audio. When the source is omitted, retrieval sessions treat combined
+audio and video as playback and standalone audio as microphone input.
+
+The bundled `voice_query_provider.OnlineVoiceRetriever` and
+`voice_asr.IngressVoiceQuery` are optional. Use their fully qualified paths
+under `vllm_omni.model_executor.models.minicpmo_4_5.duplex` for these two
+settings. Install `sherpa-onnx` in the serving environment. Point
+`VLLM_OMNI_MINICPM_DUPLEX_ASR_DIR` to the English streaming Zipformer2
+transducer directory with the INT8 encoder, decoder, joiner and `tokens.txt`.
+Point `VLLM_OMNI_MINICPM_DUPLEX_SEMANTIC_MODELS` to a local directory
+containing the `clip` and `clap` model directories. The bundled retriever
+indexes audio with CLAP even when no camera frames are available. At commit it
+uses the features available at that time. In-progress indexing can finish in
+the background and supply later turns. Set
+`VLLM_OMNI_MINICPM_DUPLEX_QUERY_DEVICE` to a serving-worker device such as
+`cuda:0` for query projection. It defaults to `cpu`.
+
+Sessions can set `duplex_voice_wait_commit: false` to enable the checkpoint's
+native listen/speak decisions without waiting for an explicit commit. Queries
+are confirmed on final turn input. The archive lives with the active Stage-0
+request. Barge-in carries the active window through the existing replay path.
+
+Set `evidence_local_prefill: true` with query retrieval to reuse the cached
+keys and values of an unchanged recent suffix during recovery. The Thinker
+aligns the cached keys to the new positions and pre-fills the restored history
+and new inputs. Reused rows still carry the context from their original
+forward pass, so responses can differ from full re-prefill. The fast path
+requires the CUDA MRv2 Thinker with `TRITON_ATTN` and synchronous scheduling.
+The engine uses ordinary prefill when the request or runtime cannot reuse the
+suffix safely. This option defaults to `false`.
+
 The `"context"` mode instead retains `context_max_units` (24) recent units
 plus up to `context_previous_max_tokens` (500) tokens of earlier model text.
 The window configuration is fixed when the session is created.

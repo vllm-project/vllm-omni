@@ -1932,6 +1932,41 @@ newer turn.
 See [supported models and deployments](../serving/full_duplex_api.md#enable-full-duplex)
 for the current plugin integrations and deployment configurations.
 
+### MiniCPM-o voice history retrieval
+
+A deployment can set `VLLM_OMNI_MINICPM_DUPLEX_VOICE_RETRIEVER` to the
+dotted name of a server-installed `VoiceRetriever` factory. On that deployment,
+default MiniCPM-o sessions use the evidence window with an 800-token historical
+budget. They use the same WebSocket audio append and commit events. Send shared
+audio/video together and microphone PCM in audio-only appends. A separate
+video-only append can accompany the microphone without resetting its utterance.
+An explicit audio commit or configured server VAD closes the utterance and
+allows a model reply, including in sessions using the basic window.
+
+The Stage-0 window planner indexes completed media in append order on the
+session media clock. Indexed units share the window and archive lifetimes.
+The query receives the current microphone PCM and the recoverable archive
+candidates. It may return no match. The existing planner owns token packing,
+archive recovery and KV reuse. The protocol carries no retrieval decisions.
+When an interruption opens a new Stage-0 request, replay applies the same
+evidence budget before rebuilding the retained window. Replay ranks settled
+units already available in the worker's cut.
+Debug records identify the active units, archive candidates, ranked matches
+and the archive spans materialized by Stage-0. They omit PCM and frames.
+
+A provider can build a compact index as original media arrives. The built-in
+CLIP/CLAP provider queues feature encoding during window updates for
+recoverable archive entries and the oldest live units near eviction. It batches
+encoding on a bounded CPU worker and ranks with the features available by the
+query deadline. Pending work belongs to the media entry and can be dropped
+with it.
+
+During a microphone turn, the planner can prepare candidates from a speech prefix on a
+bounded background worker. A streaming provider keeps state for that turn only.
+The planner confirms against the full query and current archive when the turn
+commits, including a final audio fragment shorter than one input unit. The base
+deployment keeps its basic window when the setting is absent.
+
 ## Heard-text history calibration
 
 With `ack_only`, the client reports how much output audio it played. Some

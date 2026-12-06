@@ -18,6 +18,7 @@ CHUNK_METADATA_KEYS: frozenset[str] = frozenset(
         "duplex_interruption",
         "duplex_text_input",
         "duplex_turn_id",
+        "duplex_voice_archive_ready",
         "finished",
         "llm_output_text_utf8",
         "segment_end",

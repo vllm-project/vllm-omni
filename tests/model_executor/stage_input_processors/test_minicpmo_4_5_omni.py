@@ -571,6 +571,16 @@ def test_native_duplex_ledger_prefers_latest_repeat_of_the_unit(
         torch.as_tensor(unpack_handoff_tensor(info["hidden_states"]["tts"])),
         latent[current_start + 1 : current_start + 3],
     )
+    if previous_terminator_forwarded and current_terminator_forwarded:
+        boundary = current_start + 2
+        source.outputs[0].multimodal_output["latent"] = [latent[:boundary], latent[boundary:]]
+        chunked = _native_handoff(source)
+        torch.testing.assert_close(
+            torch.as_tensor(unpack_handoff_tensor(chunked["hidden_states"]["tts"])),
+            latent[current_start + 1 : current_start + 3],
+            rtol=0,
+            atol=0,
+        )
 
 
 def test_native_duplex_ledger_rejects_non_contiguous_positions() -> None:
