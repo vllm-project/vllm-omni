@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from __future__ import annotations
+
 import json
 import logging
 import math
@@ -20,8 +22,6 @@ import pytest
 from tests.helpers.hardware import _safe_filename_token, hardware_json_value
 from tests.helpers.hardware import get_runtime_resource_label as get_runtime_resource_label
 from tests.helpers.mark import get_hardware_mark_list, hardware_marks
-from tests.helpers.runtime import OmniServerParams
-from tests.helpers.stage_config import modify_stage_config
 
 BASELINE_REGRESSION_TOLERANCE = 0.10
 BENCHMARK_RESULT_PATH_KEY = "_vllm_omni_benchmark_result_path"
@@ -389,6 +389,8 @@ def load_benchmark_configs(
 
 
 def modify_stage(default_path: str, updates: dict[str, Any] | None, deletes: dict[str, Any] | None) -> str:
+    from tests.helpers.stage_config import modify_stage_config
+
     kwargs: dict[str, Any] = {}
     if updates is not None:
         kwargs["updates"] = updates
@@ -510,6 +512,8 @@ def extract_server_args_by_test_name(configs: list[dict[str, Any]]) -> dict[str,
 def create_reliability_omni_server_params(
     configs: list[dict[str, Any]], stage_configs_dir: Path
 ) -> list[OmniServerParams]:
+    from tests.helpers.runtime import OmniServerParams
+
     unique_params = _create_unique_server_params(configs, stage_configs_dir)
     server_args_by_name = extract_server_args_by_test_name(configs)
     runtime_params_by_name = {str(cfg.get("test_name")): cfg.get("server_params") or {} for cfg in configs}

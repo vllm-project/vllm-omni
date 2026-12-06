@@ -34,8 +34,6 @@ from tests.dfx.conftest import (
     run_benchmark,
 )
 from tests.dfx.perf.scripts.sglang_omni_server import SGLANG_SERVER_TYPES, SglangOmniServer, sglang_server_entries
-from tests.helpers.assertions import assert_duplex_artifact_publication
-from tests.helpers.runtime import OmniServer
 
 # Optional JSON field ``mark`` is applied as pytest marks via
 # ``create_paired_omni_benchmark_pytest_params`` (e.g. ``"mark": [{"hardware_marks":
@@ -172,6 +170,7 @@ def _resolve_judge_visible_devices(configured: object, device_env: str) -> str:
 
 @contextmanager
 def _start_judge_server(judge_params: dict[str, object]):
+    from tests.helpers.runtime import OmniServer
     from vllm_omni.platforms import current_omni_platform
 
     model = judge_params.get("model")
@@ -298,6 +297,8 @@ def _resolve_offline_model(model: str, revision: str | None = None) -> str:
 
 @contextmanager
 def _start_omni_server(server_param):
+    from tests.helpers.runtime import OmniServer
+
     test_name, model, stage_config_path, stage_overrides, extra_cli_args, use_omni = server_param
     extra = tuple(extra_cli_args or ())
     server_args: list[str] = _merge_omni_default_server_args(extra, use_omni=use_omni)
@@ -893,6 +894,8 @@ def assert_result(
             value = result.get(name)
             assert _is_finite_number(value) and value >= 0, f"Realtime video has no valid {name} measurement"
     _assert_fixed_stage_workloads(result, params, num_prompt)
+    from tests.helpers.assertions import assert_duplex_artifact_publication
+
     assert_duplex_artifact_publication(result, params, num_prompt)
     for metric in params.get("required_duplex_metrics", []):
         count = result.get(f"num_{metric}_samples")

@@ -69,9 +69,39 @@ def _normalize_runtime_device_label(raw: str) -> str:
     return _safe_filename_token(compact[:48]) if compact else "na"
 
 
+def _read_torch_device_name(*, device_id: int = 0) -> str | None:
+    """Device name when the Omni platform package cannot import vLLM."""
+    try:
+        import torch
+    except ImportError:
+        return None
+    npu = getattr(torch, "npu", None)
+    if npu is not None:
+        try:
+            if npu.is_available() and int(npu.device_count()) > device_id:
+                raw = npu.get_device_name(device_id)
+                if isinstance(raw, str) and raw.strip():
+                    return raw.strip()
+        except Exception:
+            return None
+    cuda = getattr(torch, "cuda", None)
+    if cuda is not None:
+        try:
+            if cuda.is_available() and int(cuda.device_count()) > device_id:
+                raw = cuda.get_device_name(device_id)
+                if isinstance(raw, str) and raw.strip():
+                    return raw.strip()
+        except Exception:
+            return None
+    return None
+
+
 def _read_runtime_device_name(*, device_id: int = 0) -> str | None:
     """Device name from the active Omni platform."""
-    from vllm_omni.platforms import current_omni_platform
+    try:
+        from vllm_omni.platforms import current_omni_platform
+    except ImportError:
+        return _read_torch_device_name(device_id=device_id)
 
     if current_omni_platform.device_count() <= device_id:
         return None

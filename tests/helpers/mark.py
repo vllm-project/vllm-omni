@@ -225,6 +225,27 @@ def _gpu_res_platforms() -> frozenset[str]:
     return (get_supported_platforms() & _marker_names_with_tag(_GPU_DEVICE_CLASS_TAG)) - {"gpu"}
 
 
+def _torch_npu_device_count() -> int | None:
+    """Visible NPU count when vLLM is not installed.
+
+    The Ascend SGLang comparison image ships torch_npu and no ``vllm`` package.
+    ``None`` means this process is not running on an NPU.
+    """
+    try:
+        import torch
+    except ImportError:
+        return None
+    npu = getattr(torch, "npu", None)
+    if npu is None:
+        return None
+    try:
+        if not npu.is_available():
+            return None
+        return int(npu.device_count())
+    except Exception:
+        return None
+
+
 def _npu_marks(*, res: str, num_cards: int):
     import pytest
 
@@ -232,8 +253,18 @@ def _npu_marks(*, res: str, num_cards: int):
     marks = [pytest.mark.npu, getattr(pytest.mark, res), _cards_mark(num_cards)]
     if num_cards == 1:
         return marks
-    from vllm_omni.platforms import current_omni_platform
-
+    try:
+        from vllm_omni.platforms import current_omni_platform
+    except ImportError:
+        count = _torch_npu_device_count()
+        if count is None:
+            return marks
+        return marks + [
+            pytest.mark.skipif(
+                count < num_cards,
+                reason=f"Need at least {num_cards} NPUs to run the test.",
+            )
+        ]
     if not current_omni_platform.is_npu():
         return marks
     return marks + [
