@@ -17,6 +17,7 @@ from vllm.v1.metrics.stats import PrefillStats, PromptTokenStats
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.utils import ConstantList
 
+from tests.core.sched.test_omni_ar_scheduler_free_request_cleanup import _make_scheduler
 from tests.helpers.omni_scheduler import bind_omits_transfer_helpers
 from vllm_omni.core.sched.duplex_stage_work import set_request_perf_chunk
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
@@ -1846,16 +1847,153 @@ def test_send_single_request_cleans_up_after_finished_payload(build_adapter, mon
         meta=MetaStruct(finished=torch.tensor(True, dtype=torch.bool))
     )
     cleanup_calls = []
-    monkeypatch.setattr(adapter, "cleanup", lambda *a, **kw: cleanup_calls.append((a, kw)))
+    monkeypatch.setattr(adapter, "cleanup_sender", lambda *a, **kw: cleanup_calls.append((a, kw)))
 
     adapter._send_single_request(
         {"multimodal_output": None, "request": request, "is_finished": True, "is_segment_finished": True}
     )
 
-    assert len(cleanup_calls) == 1
-    args, _ = cleanup_calls[0]
-    assert args[0] == "req-finished"
-    assert args[1] == "ext-finished"
+    assert cleanup_calls == [(("ext-finished",), {})]
+
+
+class _TerminalSend:
+    """One terminal send on its own thread, as the save loop would run it."""
+
+    def __init__(self, adapter, task):
+        self.done = threading.Event()
+        self._errors: list[Exception] = []
+        self._adapter = adapter
+        self._task = task
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        try:
+            if "batch" in self._task:
+                self._adapter._send_batch(self._task["batch"])
+            else:
+                self._adapter._send_single_request(self._task)
+        except Exception as exc:
+            self._errors.append(exc)
+        finally:
+            self.done.set()
+
+    def start(self):
+        self._thread.start()
+        return self
+
+    def join(self):
+        self._thread.join(timeout=5)
+        assert not self._thread.is_alive()
+        assert self._errors == []
+
+
+def _finished_payload(**kwargs):
+    return OmniPayloadStruct(meta=MetaStruct(finished=torch.tensor(True, dtype=torch.bool)))
+
+
+def _finished_batch(transfer_manager, outputs, requests, finished_flags):
+    return [_finished_payload() for _ in requests]
+
+
+def _queue_terminal_send(adapter, request, *, batch=False):
+    """Admit a terminal chunk through the public entry point and return its queued task."""
+    adapter.custom_process_next_stage_input_func = _finished_payload
+    if batch:
+        adapter.custom_process_next_stage_input_batch_func = _finished_batch
+        adapter.save_async_batch([{"request": request, "is_segment_finished": True}])
+    else:
+        adapter.save_async(None, request, True)
+    return adapter._pending_save_reqs.popleft()
+
+
+@pytest.mark.parametrize("parked_attr", ["waiting_for_chunk_waiting_requests", "waiting_for_chunk_running_requests"])
+def test_terminal_send_during_restore_queues_does_not_mutate_parked_queue(build_adapter, parked_attr):
+    """The save thread must not touch a deque the scheduler thread is iterating."""
+    adapter, connector = build_adapter(stage_id=1)
+    parked = [SimpleNamespace(request_id=f"parked-{i}") for i in range(3)]
+    getattr(adapter, parked_attr).extend(parked)
+    finished = _req("finished", RequestStatus.FINISHED_STOPPED, external_req_id="ext-finished")
+    task = _queue_terminal_send(adapter, finished)
+
+    class _SendAfterPurge(dict):
+        lookups = 0
+
+        def __contains__(self, key):
+            self.lookups += 1
+            first_lookup_after_purge = len(parked) + 1
+            if self.lookups == first_lookup_after_purge:
+                _TerminalSend(adapter, task).start().join()
+            return super().__contains__(key)
+
+    waiting = Mock()
+    running: list[object] = []
+    adapter.restore_queues(waiting, running, _SendAfterPurge({r.request_id: r for r in parked}))
+
+    connector.put.assert_called_once()
+    assert [c.args[0] for c in waiting.add_request.call_args_list] + running == parked
+
+
+def test_terminal_send_cannot_lose_a_parked_request(build_adapter):
+    """A queue rebuilt while the save thread holds an entry popped from it loses that entry."""
+    adapter, connector = build_adapter(stage_id=1)
+    scheduler_thread = threading.current_thread()
+    sender_paused_or_done = threading.Event()
+    queue_restored = threading.Event()
+
+    class _Parked:
+        @property
+        def request_id(self):
+            if threading.current_thread() is not scheduler_thread:
+                sender_paused_or_done.set()
+                assert queue_restored.wait(timeout=4)
+            return "parked"
+
+    parked = _Parked()
+    adapter.waiting_for_chunk_running_requests.append(parked)
+    finished = _req("finished", RequestStatus.FINISHED_STOPPED, external_req_id="ext-finished")
+    send = _TerminalSend(adapter, _queue_terminal_send(adapter, finished))
+    send.done = sender_paused_or_done
+    send.start()
+    assert sender_paused_or_done.wait(timeout=5)
+    running: list[object] = []
+    adapter.restore_queues(Mock(), running, {"parked": parked})
+    queue_restored.set()
+    send.join()
+
+    connector.put.assert_called_once()
+    assert running == [parked]
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["scalar", "batch"])
+def test_late_terminal_send_preserves_successor_receiver_state(build_adapter, batch):
+    """Freeing reclaims receiver state; a later terminal send must not erase a reused id's."""
+    adapter, connector = build_adapter(stage_id=1)
+    request = _req("reused", RequestStatus.FINISHED_STOPPED, external_req_id="ext-old")
+    request.kv_transfer_params = None
+    adapter._waiting_since["reused"] = 1.0
+    adapter.get_req_chunk["reused"] = 3
+    adapter.waiting_for_chunk_running_requests.append(request)
+
+    _make_scheduler(chunk_transfer_adapter=adapter)._free_request(request)
+
+    assert not adapter._waiting_since
+    assert not adapter.get_req_chunk
+    assert not adapter.waiting_for_chunk_running_requests
+
+    task = _queue_terminal_send(adapter, request, batch=batch)
+    successor = _req("reused", RequestStatus.RUNNING, external_req_id="ext-new")
+    adapter._waiting_since["reused"] = 2.0
+    adapter.get_req_chunk["reused"] = 1
+    adapter.waiting_for_chunk_running_requests.append(successor)
+
+    _TerminalSend(adapter, task).start().join()
+
+    connector.put.assert_called_once()
+    assert adapter._waiting_since == {"reused": 2.0}
+    assert adapter.get_req_chunk == {"reused": 1}
+    assert list(adapter.waiting_for_chunk_running_requests) == [successor]
+    assert "ext-old" not in adapter.put_req_chunk
+    assert "ext-old" not in adapter._sender_tokens
 
 
 def test_old_turn_terminal_send_preserves_new_turn_state_and_sender(build_adapter):
