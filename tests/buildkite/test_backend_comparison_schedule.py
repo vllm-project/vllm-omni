@@ -237,9 +237,11 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
     by_key = {step["key"]: step for step in steps}
     cuda = by_key["image-build-sglang-omni"]
     assert cuda["agents"] == {"queue": "medium_cpu_queue_premerge"}
+    assert cuda["timeout_in_minutes"] == 120
     assert cuda["command"].splitlines()[-1] == "python3 .buildkite/cuda/scripts/build_weekly_comparison.py"
     npu_image = by_key["image-build-sglang-omni-npu"]
     assert "if" not in npu_image
+    assert npu_image["timeout_in_minutes"] == 90
     assert npu_image["agents"] == {"queue": "ascend-a3", "resource_class": "npu-2"}
     assert "build-comparison-image.sh --image-only" in npu_image["command"]
     assert "vault.hashicorp.com/role" in str(npu_image["plugins"])
