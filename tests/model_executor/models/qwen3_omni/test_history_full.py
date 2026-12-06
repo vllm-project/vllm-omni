@@ -35,6 +35,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 def plugin_for(policy=None, *, max_audio=8, max_images=12, history_limits=None):
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
     options = {} if policy is None else {"history_policy": policy}
+    if policy == "incremental":
+        history_limits = {"visual_summary_tokens": 512, **(history_limits or {})}
     if history_limits is not None:
         options["history_limits"] = history_limits
     plugin.configure_server(DuplexSessionRuntimeConfig(model_custom_options=options))
@@ -50,7 +52,7 @@ def test_history_media_limits_follow_deployment_and_strategy_budgets(policy):
     owner = plugin._history_runtime
     assert (owner.max_audio, owner.max_images) == ((4, 8) if policy == "recent" else (12, 16))
     if policy in {"bounded_recent", "incremental"}:
-        owner = type(owner)(policy, {"max_audio_items": 6})
+        owner = type(owner)(policy, {"max_audio_items": 6, "visual_summary_tokens": 512})
         media = MultiModalConfig(limit_per_prompt={"audio": 12, "image": 16})
         owner.bind(plugin.processor, Mock(spec=ModelConfig, max_model_len=4096, multimodal_config=media))
         assert (owner.max_audio, owner.max_images) == (6, 16)

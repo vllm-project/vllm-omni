@@ -220,6 +220,7 @@ def test_visual_limits_are_installed_when_session_state_is_created():
         max_visual_bytes=5000,
         max_visual_pixel_bytes=6000,
         summary_tokens=64,
+        visual_summary_tokens=256,
     )
     state = state_for(owner)
     memory = state.visual.memory
@@ -227,8 +228,8 @@ def test_visual_limits_are_installed_when_session_state_is_created():
     assert (memory.max_encoded_bytes, memory.max_pixel_bytes, memory.mid_max_tokens, memory.long_max_tokens) == (
         5000,
         6000,
-        64,
-        64,
+        256,
+        256,
     )
     before = replace(memory)
     sync_history(state, text_history(4))

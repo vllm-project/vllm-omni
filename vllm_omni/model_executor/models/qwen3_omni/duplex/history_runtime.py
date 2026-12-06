@@ -109,8 +109,9 @@ class QwenHistoryRuntime:
     on immutable prompt snapshots in a worker and is joined on cancellation.
     """
 
-    def __init__(self, name: str, options: Mapping[str, object]) -> None:
+    def __init__(self, name: str, options: Mapping[str, object], *, summary_during_audio: bool = False) -> None:
         """Load the configured strategy and reject invalid resource limits."""
+        self.summary_during_audio = summary_during_audio
         self.policy = load_history_policy(name)
         self.behavior = self.policy.behavior
         self.limits = HistoryLimits(**dict(options))
@@ -138,6 +139,14 @@ class QwenHistoryRuntime:
             self.max_model_len = min(self.max_model_len, self.limits.max_context_tokens)
         if self.uses_history_context and self.max_model_len <= self.limits.summary_tokens:
             raise DuplexRuntimeConfigError("Qwen history policy requires a context limit larger than the summary")
+        if (
+            self.uses_history_context
+            and self.policy.compress_visual_history
+            and self.max_model_len <= self.limits.visual_summary_tokens
+        ):
+            raise DuplexRuntimeConfigError(
+                "Qwen visual history requires visual_summary_tokens below the effective model context limit"
+            )
 
     @property
     def uses_history_context(self) -> bool:
@@ -339,6 +348,10 @@ class QwenHistoryRuntime:
     def _input_tokens(self, prompt: str, audio: Sequence[np.ndarray], images: Sequence[Image.Image]) -> int:
         """Count the exact rendered template and processor-expanded media."""
         assert self.processor is not None
+        if images and not audio:
+            count = self._image_input_tokens(prompt, images)
+            if count is not None:
+                return count
         if audio or images:
             media = {}
             if audio:
@@ -348,6 +361,45 @@ class QwenHistoryRuntime:
             processed = self.processor(text=[prompt], **media, return_tensors="np")
             return len(processed["input_ids"][0])
         return len(self.processor.tokenizer(text=[prompt])["input_ids"][0])
+
+    def _image_input_tokens(self, prompt: str, images: Sequence[Image.Image]) -> int | None:
+        """Use native patch geometry without computing discarded pixel features."""
+        assert self.processor is not None
+        image_processor = getattr(self.processor, "image_processor", None)
+        patches = getattr(image_processor, "get_number_of_image_patches", None)
+        merge = getattr(image_processor, "merge_size", None)
+        token = getattr(self.processor, "image_token", None)
+        if (
+            not callable(patches)
+            or not isinstance(merge, int)
+            or merge <= 0
+            or not isinstance(token, str)
+            or not token
+            or getattr(image_processor, "do_resize", None) is not True
+        ):
+            return None
+        # Leave unusual markers to the processor, including its validation and
+        # literal-placeholder handling. Ordinary image prompts expand identically.
+        other_tokens = (
+            getattr(self.processor, "audio_token", None),
+            getattr(self.processor, "video_token", None),
+            "<|audio_placeholder|>",
+            "<|image_placeholder|>",
+            "<|video_placeholder|>",
+        )
+        if any(isinstance(value, str) and value and value in prompt for value in other_tokens):
+            return None
+        parts = prompt.split(token)
+        if len(parts) != len(images) + 1:
+            return None
+        expanded = [parts[0]]
+        merge_area = merge**2
+        for image, suffix in zip(images, parts[1:]):
+            count = patches(image.height, image.width)
+            if count <= 0 or count % merge_area:
+                return None
+            expanded.extend((token * (count // merge_area), suffix))
+        return len(self.processor.tokenizer(text=["".join(expanded)])["input_ids"][0])
 
     def input_capacity(self, *, audio_count: int, image_count: int, output_tokens: int) -> DuplexInputCapacity | None:
         """Check media counts and request one exact check after engine preprocessing.
@@ -410,14 +462,24 @@ class QwenHistoryRuntime:
             prompt, count = render(groups, summary, visual)
         if count + output_tokens > self.max_model_len:
             raise DuplexInputCapacityError("Current input and reserved output exceed Qwen context capacity")
-        # Grow backwards until full. Re-tokenizing the entire lifetime history
-        # once per removed turn would make a long text-only session quadratic.
-        for group in reversed(context.groups[:-1]):
-            candidate, count = render([group, *groups], summary, visual)
-            if count + output_tokens > self.max_model_len:
-                break
-            groups.insert(0, group)
-            prompt = candidate
+        # Qwen's complete chat groups add both template tokens and media. Fit
+        # their contiguous suffix without preprocessing the same images once
+        # for every possible preceding observation group.
+        if len(context.groups) > 1:
+            candidate, count = render(context.groups, summary, visual)
+            if count + output_tokens <= self.max_model_len:
+                groups = list(context.groups)
+                prompt = candidate
+            else:
+                lower, upper = 1, len(context.groups)
+                while upper - lower > 1:
+                    size = (lower + upper) // 2
+                    candidate, count = render(context.groups[-size:], summary, visual)
+                    if count + output_tokens <= self.max_model_len:
+                        lower, prompt = size, candidate
+                    else:
+                        upper = size
+                groups = list(context.groups[-lower:])
         voice = runtime.get("voice")
         if isinstance(voice, str) and voice:
             prompt["additional_information"] = {"speaker": [voice]}
@@ -576,6 +638,8 @@ class QwenHistoryRuntime:
         """
         if work.previous_partial is not None:
             return work
+        # New observations may append during counting. Reject edits/removals
+        # of the captured sources, preserving useful work on a stable prefix.
         sources = state.sources
         media_revision = state.media_revision
         costs = []
@@ -611,11 +675,11 @@ class QwenHistoryRuntime:
                         count = cached
                     else:
                         count = await self._with_audio(state, group, self._source_tokens, group)
-                        if state.sources != sources or not state.matches(work, state.history):
+                        if state.sources[: len(sources)] != sources or not state.matches(work, state.history):
                             return None
                         if view is not None and self._cost_view(state, start, end, group) == view:
                             state.source_costs.put(refs, view, count)
-            if state.sources != sources or not state.matches(work, state.history):
+            if state.sources[: len(sources)] != sources or not state.matches(work, state.history):
                 return None
             costs.append((start, end, count))
             total_tokens += count
@@ -712,8 +776,10 @@ class QwenHistoryRuntime:
             offset=work.previous_partial.offset if work.previous_partial else 0,
             max_chars=None,
             render=render,
-            fits=lambda result: result[1] + self.limits.summary_tokens <= self.max_model_len
-            and (self.limits.chunk_tokens is None or result[3] <= self.limits.chunk_tokens),
+            fits=lambda result: (
+                result[1] + self.limits.summary_tokens <= self.max_model_len
+                and (self.limits.chunk_tokens is None or result[3] <= self.limits.chunk_tokens)
+            ),
         )
         if fitted is None:
             # An already partial turn must remain pending when even one source
@@ -788,7 +854,15 @@ class QwenHistoryRuntime:
         key = (self, history_revision, state.generation, state.media_revision, bool(state.preparing))
         if history_revision is not None and state.policy_cache_key == key:
             source = state.cached_source_key
-            return None if source is None else DuplexAuxiliaryPolicy(source_key=source)
+            return (
+                None
+                if source is None
+                else DuplexAuxiliaryPolicy(
+                    source_key=source,
+                    allow_during_response=self.summary_during_audio,
+                    after_interaction_stage=0 if self.summary_during_audio else None,
+                )
+            )
         self.validate_history(history)
         state.reconcile(history)
         plan = self._token_plan(state)
@@ -806,7 +880,15 @@ class QwenHistoryRuntime:
             if history_revision is not None
             else None
         )
-        return None if source is None else DuplexAuxiliaryPolicy(source_key=source)
+        return (
+            None
+            if source is None
+            else DuplexAuxiliaryPolicy(
+                source_key=source,
+                allow_during_response=self.summary_during_audio,
+                after_interaction_stage=0 if self.summary_during_audio else None,
+            )
+        )
 
     @staticmethod
     async def _joined_worker(
@@ -875,15 +957,8 @@ class QwenHistoryRuntime:
                     ]
                 messages.append({"role": "user", "content": content})
             group = PromptGroup(tuple(messages), (), tuple(images))
-            if (
-                self.limits.chunk_tokens is not None
-                and len(entries) > 1
-                and self._source_tokens(group) > self.limits.chunk_tokens
-            ):
-                entries = entries[:-1]
-                continue
             prompt, count, temperature = self._render_compression(group, "")
-            if count + self.limits.summary_tokens <= self.max_model_len:
+            if count + self.limits.visual_summary_tokens <= self.max_model_len:
                 source = replace(work.source, covered_ids=work.source.covered_ids[: len(entries)])
                 return prompt, count, temperature, replace(work, source=source)
             entries = entries[:-1]
@@ -934,7 +1009,8 @@ class QwenHistoryRuntime:
             prompt=prompt,
             sampling_params=SamplingParams(
                 temperature=temperature,
-                max_tokens=self.limits.summary_tokens,
+                max_tokens=self.limits.visual_summary_tokens,
+                repetition_penalty=self.limits.visual_summary_repetition_penalty,
                 output_kind=RequestOutputKind.FINAL_ONLY,
                 detokenize=True,
             ),
@@ -977,9 +1053,12 @@ class QwenHistoryRuntime:
                 proposal = self._visual_work(state, None if self.limits.recent_tokens is not None else work) or work
                 if proposal is not None:
                     proposal_key = self._planning_key(state, proposal)
+            visual_candidate = work
             if work is not None and plan is None and token_targets:
                 work = await self._token_work(state, work, audio_provider)
             visual_work = self._visual_work(state, work)
+            if visual_work is not None and work is not None and visual_candidate is not None:
+                visual_work = self._visual_work(state, visual_candidate)
             if visual_work is not None:
                 request = await self._prepare_visual(state, visual_work)
                 if request is not None and token_targets:
@@ -1099,12 +1178,15 @@ class QwenHistoryRuntime:
         work = request.model_source
         if not self.source_matches(state, work):
             return False
+        summary_limit = (
+            self.limits.visual_summary_tokens if isinstance(work, VisualWork) else self.limits.summary_tokens
+        )
         completion = next(iter(getattr(output, "outputs", ()) or ()), None)
         text = (getattr(completion, "text", "") or "").strip()
         if not text or getattr(completion, "finish_reason", None) == "length":
             state.counts["rejected_summaries"] += 1
             return False
-        if len(self.processor.tokenizer(text=[text])["input_ids"][0]) > self.limits.summary_tokens:
+        if len(self.processor.tokenizer(text=[text])["input_ids"][0]) > summary_limit:
             state.counts["rejected_summaries"] += 1
             return False
         try:
@@ -1118,7 +1200,7 @@ class QwenHistoryRuntime:
             return False
         memory = (memory or "").strip()
         tokens = len(self.processor.tokenizer(text=[memory])["input_ids"][0]) if memory else 0
-        if not memory or tokens > self.limits.summary_tokens:
+        if not memory or tokens > summary_limit:
             state.counts["rejected_summaries"] += 1
             return False
         if isinstance(work, VisualWork):
