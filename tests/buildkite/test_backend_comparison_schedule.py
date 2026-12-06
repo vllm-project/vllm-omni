@@ -251,6 +251,7 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
         "perf-sglang-npu-minicpm-o-duplex-eval-c1",
         "perf-sglang-npu-qwen3-omni-seed-tts-c64",
         "perf-sglang-npu-qwen3-tts-base-c64",
+        "perf-sglang-npu-qwen3-omni-duplex-eval-c1",
     ]
     assert all("if" not in step for step in npu_cases)
     minicpm = by_key["perf-sglang-npu-minicpm-o-seed-tts-c64"]
@@ -310,12 +311,14 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
         "perf-sglang-qwen3-tts-base-c64",
         "perf-sglang-minicpm-o-seed-tts-c64",
         "perf-sglang-minicpm-o-duplex-eval-c1",
+        "perf-sglang-qwen3-omni-duplex-eval-c1",
     }
     for key, cards in (
         ("perf-sglang-qwen3-omni-seed-tts-c64", 2),
         ("perf-sglang-qwen3-tts-base-c64", 2),
         ("perf-sglang-minicpm-o-seed-tts-c64", 2),
         ("perf-sglang-minicpm-o-duplex-eval-c1", 2),
+        ("perf-sglang-qwen3-omni-duplex-eval-c1", 3),
     ):
         job = jobs[key]
         assert job["agents"] == {"queue": "mithril-h100-pool"}

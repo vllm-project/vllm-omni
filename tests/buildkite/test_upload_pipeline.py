@@ -175,6 +175,10 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
             "tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_h100.json",
             "h100_2",
         ),
+        "perf-sglang-qwen3-omni-duplex-eval-c1": (
+            "tests/dfx/perf/adapters/qwen3_omni_duplex_eval_c1_h100.json",
+            "h100_3",
+        ),
     }
     assert "nightly-sglang-omni-qwen3-omni" not in by_key
     assert "nightly-sglang-omni-qwen3-tts" not in by_key
@@ -209,6 +213,10 @@ def test_npu_comparison_cases_ride_sglang_omni_yaml() -> None:
         ),
         "perf-sglang-npu-qwen3-omni-seed-tts-c64": ("tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json", "a3_npu_4"),
         "perf-sglang-npu-qwen3-tts-base-c64": ("tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json", "a3_npu_2"),
+        "perf-sglang-npu-qwen3-omni-duplex-eval-c1": (
+            "tests/dfx/perf/adapters/qwen3_omni_duplex_eval_c1_npu.json",
+            "a3_npu_4",
+        ),
     }
     for key, (adapter, preset) in expected.items():
         step = by_key[key]

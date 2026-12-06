@@ -189,6 +189,37 @@ def _qwen_speech_projection(
     return {wire: sampling.get(field, 1.0) for field, wire in mapping.items()}
 
 
+def _qwen_duplex_projection(
+    source: dict, chain: list[dict], target: dict, expected: dict, *, layout: str
+) -> dict:
+    """Audit the duplex deploy chain, then the reused SGLang speech layout."""
+    if len(chain) != 3:
+        raise ValueError("Qwen duplex deploy chain changed; review the adapter")
+    duplex, codec, base = chain
+    if (
+        set(duplex) != {"base_config", "session_mode"}
+        or duplex.get("base_config") != "qwen3_omni_moe_codec.yaml"
+        or duplex.get("session_mode") != "duplex"
+    ):
+        raise ValueError("Qwen duplex overlay changed; review the adapter")
+    codec_extra = codec.get("connectors", {}).get("connector_of_shared_memory", {}).get("extra", {})
+    if (
+        codec.get("base_config") != "qwen3_omni_moe.yaml"
+        or codec.get("stages") != [{"stage_id": 0, "enable_prefix_caching": False}]
+        or codec.get("platforms", {}).get("npu", {}).get("model_runner") != "v1"
+        or codec_extra.get("codec_chunk_ramp") != [1, 2, 4, 8, 16, 25]
+    ):
+        raise ValueError("Qwen duplex codec parent changed; review the adapter")
+    updates = source["server_params"].get("update", {})
+    if updates != expected["update"] or source["server_params"].get("delete"):
+        raise ValueError("Qwen duplex source deployment settings changed")
+    speech_source = copy.deepcopy(source)
+    speech_source["server_params"]["update"] = {
+        key: value for key, value in updates.items() if key in {"model_runner", "async_chunk", "stages"}
+    }
+    return _qwen_speech_projection(speech_source, base, target, expected["speech"], layout=layout)
+
+
 def _merged_minicpm_stages(deploy: dict, updates: dict) -> list[dict]:
     """Merge the base YAML, the case stage update, then the CUDA platform overlay."""
     cuda = deploy.get("platforms", {}).get("cuda", {})
@@ -465,6 +496,10 @@ def _speech_projection(source: dict, spec: dict, target: dict, root: Path) -> tu
         raise ValueError("Source deployment path changed; review the adapter")
     if set(source["server_params"]) - {"model", "extra_cli_args", "update", "delete"}:
         raise ValueError("Unsupported source server fields; review the adapter")
+    if profile in {"qwen3-omni-duplex-h100", "qwen3-omni-duplex-npu"}:
+        chain, evidence = _deploy_chain(deploy_path, root)
+        layout = "npu-a3-main" if profile == "qwen3-omni-duplex-npu" else "h100-one-replica"
+        return _qwen_duplex_projection(source, chain, target, spec["expected"], layout=layout), evidence
     deploy_chain, evidence = _deploy_chain(deploy_path, root)
     deploy = deploy_chain[0]
     if profile == "qwen3-omni-speech-npu":
@@ -641,6 +676,8 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
         "qwen3-omni-speech",
         "qwen3-omni-speech-h100",
         "qwen3-omni-speech-npu",
+        "qwen3-omni-duplex-h100",
+        "qwen3-omni-duplex-npu",
         "minicpm-o-speech",
         "minicpm-o-speech-npu",
         "minicpm-o-direct",

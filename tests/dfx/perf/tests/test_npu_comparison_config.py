@@ -18,12 +18,14 @@ ADAPTERS = {
     "minicpm": Path("tests/dfx/perf/adapters/minicpmo_seed_tts_npu.json"),
     "minicpm-duplex": Path("tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_npu.json"),
     "qwen3-omni": Path("tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json"),
+    "qwen3-omni-duplex": Path("tests/dfx/perf/adapters/qwen3_omni_duplex_eval_c1_npu.json"),
     "qwen3-tts": Path("tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json"),
     "hunyuan-ar-dit": Path("tests/dfx/perf/adapters/hunyuan_image3_ar_dit_npu.json"),
     "hunyuan-dit": Path("tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_npu.json"),
 }
 GPU_ADAPTERS = {
     "qwen3-omni": Path("tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json"),
+    "qwen3-omni-duplex": Path("tests/dfx/perf/adapters/qwen3_omni_duplex_eval_c1_h100.json"),
     "qwen3-tts": Path("tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json"),
     "hunyuan-ar-dit": Path("tests/dfx/perf/adapters/hunyuan_image3_ar_dit_h100.json"),
     "hunyuan-dit": Path("tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_h100.json"),
@@ -84,6 +86,19 @@ def test_adapter_keeps_source_workload(name):
         assert (stages["talker_ar"]["gpu"], stages["code2wav"]["gpu"]) == (2, 2)
         assert (stages["talker_ar"]["gpu_memory_fraction"], stages["code2wav"]["gpu_memory_fraction"]) == (0.6, 0.3)
         assert "processes" not in deploy
+    elif name == "qwen3-omni-duplex":
+        assert (params["name"], params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == (
+            "c1_response_stats",
+            "omni-duplex-eval",
+            [1],
+            [16],
+        )
+        assert "duplex_busy_rtf" in params["required_duplex_metrics"]
+        assert "duplex_eval_evaluate" not in params
+        assert mark["num_cards"] == 4
+        assert case["server_params"]["serve_args"]["enable-realtime"] is True
+        assert case["server_params"]["serve_args"]["config"].endswith("sgl_qwen3_omni_seed_tts_npu.yaml")
+        assert params["result_metadata"]["inference_devices"] == 3
     elif name == "qwen3-tts":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [128])
         assert params["dataset_path"] == "linyueqian/seed-tts-eval-subset"
@@ -154,6 +169,22 @@ def test_h100_adapter_keeps_cuda_mark(name):
         assert "processes" not in deploy
         assert [deploy["stages"][name]["gpu"] for name in ("thinker", "talker_ar", "code2wav")] == [0, 1, 1]
         assert deploy["stages"]["thinker"]["engine"]["disable_radix_cache"] is True
+    elif name == "qwen3-omni-duplex":
+        assert (params["name"], params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == (
+            "c1_response_stats",
+            "omni-duplex-eval",
+            [1],
+            [16],
+        )
+        assert "duplex_busy_rtf" in params["required_duplex_metrics"]
+        assert mark["num_cards"] == 3
+        assert case["server_params"]["serve_args"]["enable-realtime"] is True
+        assert case["server_params"]["serve_args"]["config"].endswith("sgl_qwen3_omni.yaml")
+        deploy = yaml.safe_load(
+            (resolver.ROOT / "tests/dfx/perf/deploy/sgl_qwen3_omni.yaml").read_text(encoding="utf-8")
+        )
+        assert [deploy["stages"][stage]["gpu"] for stage in ("thinker", "talker_ar", "code2wav")] == [0, 1, 1]
+        assert "processes" not in deploy
     elif name == "qwen3-tts":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [128])
         assert mark["num_cards"] == 2

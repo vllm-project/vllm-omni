@@ -1605,11 +1605,12 @@ def test_minicpmo_duplex_eval_config_replays_pr_correction_ids_at_c8(monkeypatch
     config = json.loads((Path(__file__).parent / "test_minicpmo_4_5_omni_duplex_eval.json").read_text())[0]
     qwen3 = json.loads((Path(__file__).parent / "test_qwen3_omni_duplex_omni_duplex_eval.json").read_text())[0]
     params = config["benchmark_params"][0]
-    qwen3_ids = qwen3["benchmark_params"][0]["duplex_eval_ids"]
+    qwen3_c8 = next(item for item in qwen3["benchmark_params"] if item["name"] == "c8_accuracy_response_stats")
+    qwen3_ids = qwen3_c8["duplex_eval_ids"]
     assert params["duplex_eval_ids"] == qwen3_ids
     assert len(set(params["duplex_eval_ids"])) == params["num_prompts"][0] == 120
     assert params["duplex_eval_split"] == "PR_correction"
-    assert params["duplex_eval_mix"] == qwen3["benchmark_params"][0]["duplex_eval_mix"] == "question"
+    assert params["duplex_eval_mix"] == qwen3_c8["duplex_eval_mix"] == "question"
     assert "duplex_eval_accuracy_config" not in params
     assert config["judge_server_params"]["model"] == params["duplex_eval_judge_model"]
     assert params["duplex_eval_evaluate"]
@@ -2612,7 +2613,8 @@ def test_qwen3_correction_score_floor(case_index, hardware, monkeypatch, pytestc
     monkeypatch.setattr(runner, "get_runtime_resource_label", lambda: hardware)
     monkeypatch.setattr(runner, "run_benchmark", benchmark)
     server = ServerEndpoint(judge_base_url="http://localhost:8001")
-    case = {"test_name": config["test_name"], "params": config["benchmark_params"][0]}
+    c8 = next(item for item in config["benchmark_params"] if item["name"] == "c8_accuracy_response_stats")
+    case = {"test_name": config["test_name"], "params": c8}
     accuracy["pr"]["mean_all_success"] = 84 / count
     runner.test_performance_benchmark(server, case, pytestconfig)
     accuracy["pr"]["mean_all_success"] = 83 / count

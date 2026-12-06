@@ -235,9 +235,25 @@ def test_cuda_pipeline_selects_each_matrix_case_once():
         ("test_qwen3_omni_datasets_cuda_async_daily", "async-prefix-daily-omni-c8"),
         *{("test_qwen3_omni_datasets_cuda_async_seed", f"async-prefix-seed-tts-c{c}") for c in (1, 16, 32, 64)},
         ("test_qwen3_omni_duplex_omni_duplex_eval", "c8_accuracy_response_stats"),
+        ("test_qwen3_omni_duplex_omni_duplex_eval", "c1_response_stats"),
         ("test_qwen3_omni_duplex_omniinteract", "c8_accuracy_response_stats"),
     }
     assert selected == Counter({case: 1 for case in expected})
+
+
+def test_duplex_eval_runs_fixed_c1_subset_before_c8_on_both_platforms():
+    configs = json.loads((ROOT / "tests/dfx/perf/tests/test_qwen3_omni_duplex_omni_duplex_eval.json").read_text())
+    subsets = []
+    for config in configs:
+        c1, *later_cases = config["benchmark_params"]
+        assert c1["max_concurrency"] == [1] and c1["num_prompts"] == [16]
+        assert any(case["max_concurrency"] == [8] for case in later_cases)
+        ids = c1["duplex_eval_ids"]
+        assert len(ids) == len(set(ids)) == 16
+        assert "duplex_busy_rtf" in c1["required_duplex_metrics"]
+        subsets.append(ids)
+    cuda_ids, npu_ids = subsets
+    assert cuda_ids == npu_ids
 
 
 def test_a3_nightly_runs_qwen3_accuracy_and_perf_jobs():

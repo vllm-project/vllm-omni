@@ -1,0 +1,66 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_qwen3_omni_duplex_omni_duplex_eval.json",
+    "test_name": "test_qwen3_omni_duplex_omni_duplex_eval_npu",
+    "benchmark_name": "c1_response_stats",
+    "model": "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+    "hardware": {"platform": "npu", "resource": "A3", "num_cards": 4},
+    "backend": "openai-realtime-duplex",
+    "endpoint": "/v1/realtime"
+  },
+  "test_name": "test_sglang_qwen3_omni_duplex_eval_npu_c1",
+  "server_type": "sglang-omni",
+  "server_params": {
+    "serve_args": {
+      "config": "tests/dfx/perf/deploy/sgl_qwen3_omni_seed_tts_npu.yaml",
+      "enable-realtime": true
+    },
+    "env": {
+      "SGLANG_OMNI_STARTUP_TIMEOUT": "1800",
+      "SGLANG_OMNI_WARMUP_TIMEOUT": "1800"
+    }
+  },
+  "source_deploy": {
+    "file": "vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml",
+    "profile": "qwen3-omni-duplex-npu",
+    "expected": {
+      "update": {
+        "model_runner": "v2",
+        "async_chunk": true,
+        "stages": {
+          "0": {
+            "enable_prefix_caching": true
+          }
+        },
+        "duplex_session.max_sessions": 8,
+        "duplex_session.collect_stats": true,
+        "platforms.npu.model_runner": "v2",
+        "platforms.npu.stages.0.enable_prefix_caching": true
+      },
+      "speech": {
+        "model_runner": "v2",
+        "async_chunk": true,
+        "stage_devices": ["0", "1", "1"],
+        "stage_replicas": [1, 1, 1],
+        "stage_tp": [1, 1, 1],
+        "prefix_cache": [true, false, false],
+        "codec_windows": [4, 25, 25]
+      }
+    }
+  },
+  "result_metadata": {
+    "benchmark_suite": "qwen3-omni-duplex-eval",
+    "configuration": "sglang-npu-a3-main-realtime-c1",
+    "comparison_status": "candidate",
+    "comparison_gaps": [
+      "Issue 192 NPU row: duplexEval, chunk + prefix, concurrency 1, busy RTF. This job selects only c1_response_stats (16 prompts). The C8 / 120-prompt point is not a job.",
+      "pytest num_cards 4 includes the Qwen2.5-7B judge on device 3. sgl_qwen3_omni_seed_tts_npu.yaml places Thinker TP2 on devices 0,1 and Talker plus Code2Wav on device 2.",
+      "The source deploy is qwen3_omni_duplex_mrv2.yaml. --enable-realtime mounts /v1/realtime. This job does not combine --variant session with that config.",
+      "The SGLang YAML disables Thinker radix cache. The vLLM case sets Thinker prefix caching on, including platforms.npu.stages.0.",
+      "The codec parent adds codec_chunk_ramp starting at 1 frame. The reused SGLang YAML keeps the 4/25/25 codec windows."
+    ],
+    "inference_devices": 3,
+    "thinker_prefix_caching": false,
+    "stage2_replicas": 1
+  }
+}

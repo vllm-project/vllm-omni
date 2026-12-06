@@ -320,7 +320,11 @@ def test_soundtrack_accuracy_config_accepts_matching_guard_params():
 
 def test_minicpmo_nightly_records_pr_correction_without_accuracy_config():
     minicpm = json.loads(_MINICPMO_DFX.read_text())[0]["benchmark_params"][0]
-    qwen3 = json.loads(_QWEN3_DFX.read_text())[0]["benchmark_params"][0]
+    qwen3 = next(
+        item
+        for item in json.loads(_QWEN3_DFX.read_text())[0]["benchmark_params"]
+        if item["name"] == "c8_accuracy_response_stats"
+    )
     assert "duplex_eval_accuracy_config" not in minicpm
     assert minicpm["duplex_eval_split"] == "PR_correction"
     assert minicpm["duplex_eval_mix"] == qwen3["duplex_eval_mix"] == "question"
@@ -505,7 +509,7 @@ def test_qwen3_record_only_accuracy_publication(tmp_path, monkeypatch, evaluate)
     from tests.dfx import conftest as dfx
 
     config = json.loads(_QWEN3_DFX.read_text())[0]
-    params = config["benchmark_params"][0]
+    params = next(item for item in config["benchmark_params"] if item["name"] == "c8_accuracy_response_stats")
     assert params["duplex_eval_evaluate"] is True
     assert "duplex_eval_accuracy_config" not in params
     monkeypatch.chdir(tmp_path)

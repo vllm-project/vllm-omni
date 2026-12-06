@@ -22,12 +22,14 @@ NPU_CASE_KEYS = (
     "perf-sglang-npu-minicpm-o-duplex-eval-c1",
     "perf-sglang-npu-qwen3-omni-seed-tts-c64",
     "perf-sglang-npu-qwen3-tts-base-c64",
+    "perf-sglang-npu-qwen3-omni-duplex-eval-c1",
 )
 CUDA_CASE_KEYS = (
     "perf-sglang-qwen3-omni-seed-tts-c64",
     "perf-sglang-qwen3-tts-base-c64",
     "perf-sglang-minicpm-o-seed-tts-c64",
     "perf-sglang-minicpm-o-duplex-eval-c1",
+    "perf-sglang-qwen3-omni-duplex-eval-c1",
 )
 PYTEST_FLAGS = ("--confcutdir=tests/dfx", "-p", "tests.helpers.fixtures.pytest_run_args")
 
