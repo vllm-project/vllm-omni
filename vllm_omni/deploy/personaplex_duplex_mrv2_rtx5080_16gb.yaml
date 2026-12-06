@@ -1,0 +1,11 @@
+# MRv2 profile for PersonaPlex on one RTX 5080 Laptop 16 GB: online FP8 for
+# Stage 0 and 0.80/0.15 stage budgets so both stages fit on the 16 GB card.
+base_config: personaplex_duplex_mrv2.yaml
+
+stages:
+  - stage_id: 0
+    engine_args:
+      quantization: fp8
+    gpu_memory_utilization: 0.80
+  - stage_id: 1
+    gpu_memory_utilization: 0.15

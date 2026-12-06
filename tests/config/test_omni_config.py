@@ -1558,7 +1558,7 @@ def test_mrv2_config_is_allowed_on_npu_and_xpu(platform, stage_override):
 
 
 # PersonaPlex's talker is V1-only on every platform (excluded from the 0.34 move).
-_V1_ONLY_DEPLOYS = {"personaplex_duplex_mrv2.yaml"}
+_V1_ONLY_DEPLOYS = {"personaplex_duplex_mrv2.yaml", "personaplex_duplex_mrv2_rtx5080_16gb.yaml"}
 
 
 @pytest.mark.parametrize(
