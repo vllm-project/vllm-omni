@@ -145,6 +145,7 @@ class OmniEngineCoreRequest(EngineCoreRequest):
             external_req_id=request.external_req_id,
             session_id=request.session_id,
             kv_hints=request.kv_hints,
+            block_hashes=request.block_hashes,
             reasoning_ended=request.reasoning_ended,
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
             abort_immediately=request.abort_immediately,
