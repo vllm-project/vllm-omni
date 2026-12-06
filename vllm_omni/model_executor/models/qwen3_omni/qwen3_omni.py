@@ -465,6 +465,24 @@ class Qwen3OmniMoeForConditionalGeneration(
                 architectures=["Qwen3OmniMoeCode2Wav"],
             )
             self.model = self.code2wav
+            extra = self._get_codec_connector_extra()
+            slots = extra.get("codec_npu_state_slots", 0)
+            if type(slots) is not int or slots < 0:
+                raise ValueError("codec_npu_state_slots must be a nonnegative integer")
+            if (
+                slots
+                and current_omni_platform.is_npu()
+                and vllm_config.model_config.async_chunk
+                and not vllm_config.model_config.enforce_eager
+                and parse_chunk_ramp(dict(extra)) is None
+            ):
+                from vllm_omni.model_executor.models.qwen3_omni.npu_codec_stream import NPUCodecStream
+
+                self.codec_stream = NPUCodecStream(
+                    slots, int(extra.get("initial_codec_chunk_frames", 0)), int(extra.get("codec_chunk_frames", 25))
+                )
+                self.requires_request_ids = True
+                self.on_requests_finished = self.codec_stream.release_requests
             self.requires_raw_input_tokens = True
             # torch.split below requires sum(counts) == input_ids.numel() (#6712)
             self.requires_exact_input_shape = True
@@ -896,7 +914,30 @@ class Qwen3OmniMoeForConditionalGeneration(
                         left_context_size.append(meta["left_context_size"])
             else:
                 logger.debug("No additional_information provided to code2wav stage.")
-            audio_tensors = self.generate_audio(codes, left_context_size, seq_token_counts)
+            stream = getattr(self, "codec_stream", None)
+            request_ids = kwargs.get("request_ids")
+            if (
+                stream is not None
+                and stream.graphs
+                and request_ids
+                and seq_token_counts
+                and runtime_additional_information
+                and len(runtime_additional_information) == len(request_ids)
+                and len(request_ids) == len(left_context_size) == len(seq_token_counts) == codes.shape[0]
+            ):
+                seqs = [info.get("meta", {}).get("chunk_seq") for info in runtime_additional_information]
+                audio_tensors = stream.run(
+                    self.code2wav,
+                    codes.long(),
+                    [n // num_quantizers for n in seq_token_counts],
+                    left_context_size,
+                    request_ids,
+                    seqs,
+                )
+            else:
+                if stream is not None and request_ids:
+                    stream.release_requests(request_ids)
+                audio_tensors = self.generate_audio(codes, left_context_size, seq_token_counts)
 
             # Keep the skip decision attached to this forward's output, not
             # mutable model state: asynchronous materialization can overlap steps.
@@ -2020,6 +2061,11 @@ class Qwen3OmniMoeForConditionalGeneration(
             streaming_batch_sizes=[int(b) for b in batch_sizes] if streaming else (),
             npu_graph_shapes=self._plan_npu_code2wav_graph_shapes(streaming) if current_omni_platform.is_npu() else (),
         )
+
+        stream = getattr(self, "codec_stream", None)
+        if stream is not None:
+            extra = self._get_codec_connector_extra()
+            stream.warmup(self.code2wav, extra.get("codec_npu_stream_batch_sizes", (2, 4, 8)))
 
     def _plan_npu_code2wav_graph_shapes(self, streaming: bool) -> list[tuple[int, int]]:
         """Exact decode windows the Code2Wav stage sees, matching the talker chunker."""

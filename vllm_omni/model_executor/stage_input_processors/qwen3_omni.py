@@ -1158,6 +1158,7 @@ def talker2code2wav_async_chunk(
             codes=CodesStruct(audio=codes),
             meta=MetaStruct(
                 first_audio=torch.tensor(first_audio and chunk_id == 0),
+                chunk_seq=chunk_id if cfg.get("codec_npu_state_slots") else None,
                 left_context_size=left_context_size,
                 finished=torch.tensor(is_finished, dtype=torch.bool),
             ),
@@ -1197,6 +1198,7 @@ def talker2code2wav_async_chunk(
         codes=CodesStruct(audio=codes),
         meta=MetaStruct(
             first_audio=torch.tensor(first_audio and chunk_id == 0),
+            chunk_seq=chunk_id if cfg.get("codec_npu_state_slots") else None,
             left_context_size=left_context_size,
             finished=torch.tensor(is_finished, dtype=torch.bool),
         ),

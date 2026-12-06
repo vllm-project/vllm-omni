@@ -1,0 +1,12 @@
+base_config: qwen3_omni_moe.yaml
+
+platforms:
+  npu:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          code_predictor_npu_frame_graph: true
+          code_predictor_npu_frame_graph_max_batch: 32
+          code_predictor_npu_fused_gumbel: true
+          codec_npu_state_slots: 32
+          codec_npu_stream_batch_sizes: [2, 4, 8]

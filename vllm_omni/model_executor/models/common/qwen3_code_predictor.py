@@ -1463,6 +1463,8 @@ class CodePredictorWrapper(nn.Module):
         generator: torch.Generator | None = None,
         generators: Sequence[torch.Generator | None] | None = None,
         sample_uniforms: torch.Tensor | None = None,
+        *,
+        npu_fused_gumbel: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Predict residual codebooks 1..G-1 autoregressively via re-prefill."""
         bsz = int(layer0_code.shape[0])
@@ -1563,15 +1565,30 @@ class CodePredictorWrapper(nn.Module):
                 if s_top_k > 0:
                     topk_vals, _ = logits.topk(s_top_k, dim=-1)
                     logits = logits.masked_fill(logits < topk_vals[:, -1:], float("-inf"))
+                step_uniforms = sample_uniforms[:, step - 1, :] if sample_uniforms is not None else None
                 if s_top_p < 1.0:
                     sorted_logits, sorted_idx = logits.sort(dim=-1, descending=True)
                     sorted_probs = F.softmax(sorted_logits, dim=-1, dtype=torch.float32)
                     cumulative_probs = sorted_probs.cumsum(dim=-1)
-                    remove_mask = (cumulative_probs - sorted_probs) >= s_top_p
-                    sorted_logits[remove_mask] = float("-inf")
-                    logits = sorted_logits.scatter(1, sorted_idx, sorted_logits)
-                step_uniforms = sample_uniforms[:, step - 1, :] if sample_uniforms is not None else None
-                code = self._sample_codes_gumbel(logits, generator=sample_generator, uniforms=step_uniforms)
+                    if npu_fused_gumbel:
+                        from vllm_omni.platforms.npu.layers.code_predictor_sampling import sample_sorted_nucleus_gumbel
+
+                        uniforms = self._sampling_uniforms(logits, sample_generator, step_uniforms)
+                        code = sample_sorted_nucleus_gumbel(
+                            sorted_logits, sorted_idx, sorted_probs, cumulative_probs, uniforms, s_top_p
+                        )
+                    else:
+                        remove_mask = (cumulative_probs - sorted_probs) >= s_top_p
+                        sorted_logits = sorted_logits.masked_fill(remove_mask, float("-inf"))
+                        logits = sorted_logits.scatter(1, sorted_idx, sorted_logits)
+                        code = self._sample_codes_gumbel(logits, generator=sample_generator, uniforms=step_uniforms)
+                elif npu_fused_gumbel:
+                    from vllm_omni.platforms.npu.layers.code_predictor_sampling import sample_topk_gumbel
+
+                    uniforms = self._sampling_uniforms(logits, sample_generator, step_uniforms)
+                    code = sample_topk_gumbel(logits, uniforms, top_k=0, inv_temperature=1.0)
+                else:
+                    code = self._sample_codes_gumbel(logits, generator=sample_generator, uniforms=step_uniforms)
             else:
                 # "per_call" mode: temperature-scaled + top-k -> Gumbel-max
                 if use_sampling:
