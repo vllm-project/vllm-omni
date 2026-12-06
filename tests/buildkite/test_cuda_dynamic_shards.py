@@ -982,6 +982,38 @@ def test_cpu():
     assert "parallelism" not in single
 
 
+@pytest.mark.parametrize("with_timings", [False, True], ids=["fallback", "weighted"])
+def test_shard_planning_respects_pytest_ignore(tmp_path: Path, with_timings: bool) -> None:
+    label = "Diffusion · Model Test"
+    kept = "tests/test_kept.py"
+    ignored_file = "tests/test_ignored.py"
+    ignored_dir = "tests/ignored"
+    nested = f"{ignored_dir}/test_nested.py"
+    for name in (kept, ignored_file, nested):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "import pytest\npytestmark = [pytest.mark.core_model, pytest.mark.cuda]\ndef test_example(): pass\n",
+            encoding="utf-8",
+        )
+
+    command = f"pytest tests --ignore={ignored_file} --ignore {ignored_dir} -m 'core_model and cuda'"
+    step = apply_automatic_shard(
+        {
+            "label": label,
+            "automatic_shard": True,
+            "timeout_in_minutes": 1,
+            "commands": [command],
+        },
+        timings={label: {kept: 1, ignored_file: 40, nested: 40}} if with_timings else None,
+        root=tmp_path,
+        log=lambda _message: None,
+    )
+
+    assert "parallelism" not in step
+    assert not (tmp_path / "timings" / "file-shards").exists()
+
+
 def test_marker_match_follows_each_item(tmp_path: Path) -> None:
     mixed = tmp_path / "test_mixed.py"
     mixed.write_text(
