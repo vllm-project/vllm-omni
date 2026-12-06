@@ -50,7 +50,7 @@ def test_mesh_layout_checks_every_address(rank, flip_one_element, mocker):
     group.all_reduce = collective
     agreement = mocker.patch("torch.distributed.all_reduce")
     assert layout.verify(sample) == (not flip_one_element)
-    agreement.assert_called_once()
+    assert agreement.call_count == (2 if flip_one_element else 4)
 
 
 def test_gather_projection_reads_current_weights(mocker):
@@ -294,7 +294,7 @@ def test_active_request_requalifies_replicas_after_token_layout_changes(mocker):
     small = RowParallelResidual(group, rows=64, width=32)
     mocker.patch.object(large, "verified_grouped_shapes", side_effect=lambda shapes, x: shapes)
     mocker.patch.object(small, "verified_grouped_shapes", return_value={tuple(attn.out_proj.weight.shape)})
-    mocker.patch("torch.distributed.all_reduce")
+    vote = mocker.patch("torch.distributed.all_reduce")
     mocker.patch.dict(sys.modules, {"torch_npu": SimpleNamespace(npu_grouped_matmul=lambda *args: None)})
     mocker.patch.object(torch, "npu", SimpleNamespace(mem_get_info=lambda _: (2**28, 2**29)), create=True)
 
@@ -311,3 +311,16 @@ def test_active_request_requalifies_replicas_after_token_layout_changes(mocker):
         assert set(request.weights) == {attn}
         assert held[attn][0] is request.weights[attn][0]
         assert mlp in held
+
+        # The local request is ready, but a peer discarded its layout. All
+        # ranks must recheck their live weights before using gathered copies.
+        def remote_needs_prepare(value, **kwargs):
+            vote.side_effect = None
+            assert value.item() == 1
+            value.zero_()
+
+        attn.out_proj.weight.fill_(71)
+        vote.side_effect = remote_needs_prepare
+        request.prepare(model, small, torch.empty(64, 32, dtype=torch.bfloat16))
+        assert torch.all(request.weights[attn][0] == 71)
+        assert held[attn][0] is not request.weights[attn][0]
