@@ -692,3 +692,71 @@ logs. A successful HTTP response alone does not prove the cache was used.
 - [Cache-DiT guide](../../docs/user_guide/diffusion/cache_acceleration/cache_dit.md)
 - [Supported models](../../docs/models/supported_models.md)
 - [Video API](../../docs/serving/videos_api.md)
+
+## Independent VAE optimization validation
+
+Cross-chunk scheduling is opt-in. It packs complete native tile groups across
+replicated decoder ranks while preserving group membership, member order and
+shape-sensitive projection call batches. With native stacking enabled, FFN w1,
+attention to_out and the final decoder proj_out retain their native groups.
+With native stacking disabled, QKV and FFN w2 also retain the original sample
+batch. A tile limit of four is a tile packing limit, independent of latent
+sample batch. Unsupported modes and plans that reduce neither wave count nor
+maximum rank tile load retain native execution. Enable it with `cross_chunk`
+in the existing `--additional-config` JSON; for example:
+
+```bash
+--additional-config '{"video_vae_decode":{"cross_chunk":true,"tile_batch_size":4,"tile_size":288,"tile_min_overlap":16}}'
+```
+
+`cross_chunk` is a boolean. Explicit `true` or `false` overrides
+`H3_VIDEO_DECODER_CROSS_CHUNK`; omission retains that environment fallback,
+which defaults to off. `tile_batch_size` is a positive integer and caps the
+scheduler's packed tiles per forward, subject to the native stacking limit.
+`1` disables per-forward batching. An unstacked K1 plan retains native execution
+if there are fewer tiles than ranks or if the maximum rank tile load does not
+improve. When the batch limit is omitted, the existing batch-size and batching
+environment controls still apply.
+The two geometry settings are in output pixels and apply to native Video VAE
+decode independently of cross-chunk scheduling. Omitted geometry uses the
+checkpoint values. The resolved pair must be divisible by the spatial VAE ratio
+and satisfy `0 < tile_min_overlap < tile_size`. Geometry can change decoded
+pixels and does not affect encoder tiling. A grid unsupported by cross-chunk
+scheduling stays on the native decode path.
+
+Current produced-media evidence uses the complete latent from T2VA with 20 DiT
+steps, seed 1101 and the prompt `Two red balloons float up past a brick building
+at dawn.` On source `b5cc9852776b8019988f0bf9ef672698ff18c1b7`, all decoder
+comparisons use the full `[1,24,87,30,54]` FP32 input and produce 294 frames at
+864×480. The matching historical generation is reused with its original source
+identity; current decoder outputs are new executions.
+
+At matching 256/16 geometry on eight 910B4-1 NPUs with FP16 decoder autocast,
+active tile limits K=2 and K=4 match the native reference in complete FP32 raw
+bytes, RGB, all 18 chunk identities and all 136 tile input/output identities.
+Two independent precision captures per configuration match, including signed
+zero. This lossless claim is limited to the tested model, shape, dtype, P8
+topology and K values; it does not establish arbitrary K or other backends.
+
+Changing `tile_size` or `tile_min_overlap` is lossy. With scheduling off,
+overlap 64→16 at tile 256 reduces resident Video VAE decode from 3.656545 to
+2.072179 seconds (43.329597%), with PSNR 48.053801 dB / SSIM 0.995137.
+Tile 256→192 at overlap 64 reduces it to 3.315529 seconds (9.326176%), with
+PSNR 39.897588 dB / SSIM 0.976664. Metrics use all 294 raw RGB frames; previews
+are separate lossy viewing copies below 10 MB. These are measured-window
+results, not universal quality acceptance, long-term or cross-shape stability.
+K=2/4 take 1.857106/1.869997 seconds in this window; a larger packing limit
+is not guaranteed faster. No cross-chunk stable speedup or E2E gain is claimed.
+
+The old modified-input 30-case and OPT fixture campaigns retain their original
+revisions and runtimes as engineering audits in Git history. They are not
+relabeled as complete T2VA20 produced-media evidence. Current one/two-card
+checks use the same complete input, with native fallback distinguished from
+active packing; they do not prove bit equality across topologies.
+
+See the [current precision and performance report](../../benchmarks/diffusion/minimax_h3_vae_native_groups.md)
+for the measured envelope, runtime, independent geometry results, full-input
+historical replacements, mathematical relation and downloadable reproduction.
+Compare complete saved pre-codec outputs with
+`benchmarks/diffusion/minimax_h3_vae_precision.py`; any differing raw byte fails
+the gate. Lossless media verification and lossy previews are recorded separately.

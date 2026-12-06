@@ -45,6 +45,7 @@ def test_file_backed_media_requires_audio_encoder(media, expected):
 
 @pytest.mark.parametrize("encode_audio", [False, True])
 def test_file_backed_encode_only_vae_stages_audio_on_demand(encode_audio):
+    """Clear decoder-only settings without changing stage loading or cleanup."""
     from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
 
     video_vae = Mock()
@@ -71,6 +72,7 @@ def test_file_backed_encode_only_vae_stages_audio_on_demand(encode_audio):
         encode_only=True,
         decode_only=False,
         decoder_source=None,
+        decode_tiling=None,
         pin_memory=False,
     )
     if encode_audio:
