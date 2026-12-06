@@ -248,7 +248,6 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
     npu_cases = [step for step in steps if step.get("depends_on") == "image-build-sglang-omni-npu"]
     assert [step["key"] for step in npu_cases] == [
         "perf-sglang-npu-minicpm-o-seed-tts-c64",
-        "perf-sglang-npu-qwen3-omni-seed-tts-c64",
         "perf-sglang-npu-qwen3-tts-base-c64",
     ]
     assert all("if" not in step for step in npu_cases)
@@ -415,10 +414,12 @@ def test_npu_platform_uploads_sglang_omni_yaml(comparison_runner, tmp_path):
     uploaded = json.loads((tmp_path / "calls.json").read_text())
     keys = {step["key"] for step in uploaded["steps"]}
     assert "image-build-sglang-omni-npu" in keys
-    npu = next(step for step in uploaded["steps"] if step["key"] == "perf-sglang-npu-qwen3-omni-seed-tts-c64")
-    assert npu["agents"]["resource_class"] == "npu-4"
+    assert "perf-sglang-npu-qwen3-omni-seed-tts-c64" not in keys
+    npu = next(step for step in uploaded["steps"] if step["key"] == "perf-sglang-npu-minicpm-o-seed-tts-c64")
+    assert npu["agents"]["resource_class"] == "npu-2"
     assert npu["image"].endswith("${BUILDKITE_COMMIT}-a3")
     assert "mirror_hardwares" not in npu
+    assert (ROOT / "tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json").is_file()
 
 
 def test_existing_label_selected_comparison_still_uploads(comparison_runner, tmp_path):

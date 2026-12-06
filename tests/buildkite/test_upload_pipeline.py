@@ -199,7 +199,6 @@ def test_npu_comparison_cases_ride_sglang_omni_yaml() -> None:
     assert "nvidia.com/gpu" not in str(image["plugins"])
     expected = {
         "perf-sglang-npu-minicpm-o-seed-tts-c64": ("tests/dfx/perf/adapters/minicpmo_seed_tts_npu.json", "a3_npu_2"),
-        "perf-sglang-npu-qwen3-omni-seed-tts-c64": ("tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json", "a3_npu_4"),
         "perf-sglang-npu-qwen3-tts-base-c64": ("tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json", "a3_npu_2"),
     }
     for key, (adapter, preset) in expected.items():

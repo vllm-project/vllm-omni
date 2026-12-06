@@ -75,6 +75,11 @@ MiniCPM and Qwen3-Omni duplexEval C1 adapters stay in the tree, but their CUDA
 and NPU jobs are not scheduled. SGLang-Omni does not implement the vLLM-Omni
 `playback.ack` event and closes that official runner's session.
 
+The NPU Qwen3-Omni Seed-TTS adapter stays in the tree, but
+`perf-sglang-npu-qwen3-omni-seed-tts-c64` is not scheduled. talker decode
+NPUGraph capture fails in sglang-omni / torch_npu (`aclnnNonzeroV2`). The H100
+job `perf-sglang-qwen3-omni-seed-tts-c64` remains.
+
 HunyuanImage AR+DiT and DiT SP4 adapters stay in the tree, but their CUDA and
 NPU jobs are not scheduled. sglang 0.5.23 cannot split AR and DiT devices, and
 its HunyuanImage3 pipeline always loads the AR module. H100 serve args still
