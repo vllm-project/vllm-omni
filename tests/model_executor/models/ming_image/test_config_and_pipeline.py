@@ -185,7 +185,7 @@ def test_layer_vae_deploy_topology(filename, devices, vae_parallel, mode):
     config = yaml.safe_load(path.read_text())
     stage = next(stage for stage in config["stages"] if stage["stage_id"] == 1)
     assert stage["devices"] == devices
-    assert stage["vae_use_tiling"] is True
+    assert stage["vae_use_tiling"] is (mode == "tile")
     parallel = DiffusionParallelConfig(**stage.get("parallel_config", {}))
     assert parallel.vae_patch_parallel_size == vae_parallel
     assert parallel.vae_parallel_mode == mode

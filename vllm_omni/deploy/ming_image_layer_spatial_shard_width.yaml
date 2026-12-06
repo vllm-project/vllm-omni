@@ -26,7 +26,7 @@ stages:
     diffusion_compile_dynamic: true
     tensor_parallel_size: 1
     devices: "1,2"
-    vae_use_tiling: true
+    vae_use_tiling: false
     parallel_config:
       tensor_parallel_size: 1
       ulysses_degree: 2
