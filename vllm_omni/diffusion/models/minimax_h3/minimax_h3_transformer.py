@@ -354,9 +354,9 @@ def _sequence_parallel_local_span(
     except AssertionError:
         return 0, seq_len
 
-    if world_size <= 1 or ulysses_world_size != world_size:
+    if world_size <= 1 or ulysses_world_size * ring_world_size != world_size:
         return 0, seq_len
-    if ring_world_size != 1 or allgather_world_size != 1:
+    if allgather_world_size != 1:
         return 0, seq_len
     if seq_len < world_size or seq_len % world_size:
         return 0, seq_len

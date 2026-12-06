@@ -774,6 +774,16 @@ def fused_qk_norm_rope_available(
     return head_dim == _FUSED_HEAD_DIM and rotary_dim == _FUSED_ROTARY_DIM
 
 
+def _fused_xpu_half_split_supported(q: torch.Tensor, k: torch.Tensor) -> bool:
+    return (
+        HAS_TRITON
+        and q.device.type == "xpu"
+        and k.device.type == "xpu"
+        and q.dtype == k.dtype == torch.bfloat16
+        and current_omni_platform.is_xpu()
+    )
+
+
 def _fused_cuda_supported(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -781,6 +791,8 @@ def _fused_cuda_supported(
     rotary_dim: int,
     interleaved: bool = False,
 ) -> bool:
+    if not interleaved and _fused_xpu_half_split_supported(q, k):
+        return head_dim == _FUSED_HEAD_DIM and rotary_dim == _FUSED_ROTARY_DIM
     if not (q.is_cuda and k.is_cuda and q.dtype == k.dtype):
         return False
     if interleaved:
