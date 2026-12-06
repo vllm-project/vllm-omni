@@ -16,6 +16,7 @@ CHUNK_METADATA_KEYS: frozenset[str] = frozenset(
         "duplex_epoch",
         "duplex_explicit_reply",
         "duplex_interruption",
+        "duplex_speech_yield",
         "duplex_text_input",
         "duplex_turn_id",
         "finished",

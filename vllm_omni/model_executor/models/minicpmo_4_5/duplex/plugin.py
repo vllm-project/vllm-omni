@@ -120,6 +120,7 @@ PRIVATE_RUNTIME_CONFIG_KEYS = frozenset(
         "duplex_scheduler_token_id",
         "duplex_listen_prob_scale",
         "duplex_listen_top_k",
+        "duplex_keep_listen_on_speech",
         TOKENIZER_KEY,
         "duplex_vision_tile_pixels",
         "duplex_first_append_context_tokens",
@@ -301,6 +302,25 @@ def _duplex_listen_knobs(extra_body: object) -> tuple[float, int | None]:
             )
         top_k = int(top_k_raw)
     return scale, top_k
+
+
+def _allow_speech_interruption(extra_body: object) -> bool:
+    """Whether the session opted in to speech-gated listen yielding.
+
+    Read from the bare ``allow_speech_interruption`` key of ``extra_body``.
+    Only ``bool`` (and ``None`` / absent, meaning ``False``) is accepted; any
+    other type fails at session creation.
+    """
+    if not isinstance(extra_body, dict):
+        return False
+    raw = extra_body.get("allow_speech_interruption")
+    if raw is None:
+        return False
+    if not isinstance(raw, bool):
+        raise MiniCPMO45ClientRuntimeConfigError(
+            "allow_speech_interruption must be a boolean", code="invalid_allow_speech_interruption"
+        )
+    return raw
 
 
 def build_duplex_data_plane_prompt(
@@ -1042,6 +1062,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         # 0 spells "absent" so the prompt builder's tolerant read maps it back
         # to the disabled knob.
         runtime_config["duplex_listen_top_k"] = listen_top_k if listen_top_k is not None else 0
+        runtime_config["duplex_keep_listen_on_speech"] = _allow_speech_interruption(extra_body)
 
         ref_audio = config.ref_audio
         extra_ref_audio = extra_body.get("ref_audio")
@@ -1136,6 +1157,13 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             runtime_config.get("duplex_listen_top_k"),
             message="listen decision knobs cannot be changed after the session is created",
             code="listen_knobs_update_unsupported",
+            error_cls=MiniCPMO45ClientRuntimeConfigError,
+        )
+        reject_changed_runtime_value(
+            _allow_speech_interruption(extra_body),
+            runtime_config.get("duplex_keep_listen_on_speech", False),
+            message="allow_speech_interruption cannot be changed after the session is created",
+            code="allow_speech_interruption_update_unsupported",
             error_cls=MiniCPMO45ClientRuntimeConfigError,
         )
         stage_max_tokens = runtime_config.get("duplex_stage_max_tokens")
