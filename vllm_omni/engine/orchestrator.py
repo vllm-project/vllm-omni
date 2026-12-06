@@ -1078,6 +1078,22 @@ class OrchestratorBase:
                     continue
                 target_pools.append(self.stage_pools[lid])
 
+        if method in ("reload_weights", "reset_weights"):
+            targets = {pool.stage_id for pool in target_pools}
+            for pool in self.stage_pools:
+                error = await pool.prepare_first_frame_weight_change(targets, bool(self.request_states), timeout)
+                if error is not None:
+                    rejected_ids = [target.stage_id for target in target_pools for _ in target.live_replica_ids()]
+                    await self.rpc_async_queue.put(
+                        CollectiveRPCResultMessage(
+                            rpc_id=rpc_id,
+                            method=method,
+                            stage_ids=rejected_ids,
+                            results=[{"supported": False, "error": error} for _ in rejected_ids],
+                        )
+                    )
+                    return
+
         results: list[Any] = []
         stage_ids: list[int] = []
         for pool in target_pools:
@@ -4467,10 +4483,7 @@ class Orchestrator(OrchestratorBase):
         for stage_id in range(1, min(final_stage_id, len(self.stage_pools) - 1) + 1):
             vllm_config = getattr(self.stage_pools[stage_id], "stage_vllm_config", None)
             model_config = getattr(vllm_config, "model_config", None)
-            if uses_native_mrv2_data_plane(
-                model_config,
-                use_v2_model_runner=bool(getattr(model_config, "use_v2_model_runner", False)),
-            ):
+            if uses_native_mrv2_data_plane(model_config):
                 return stage_id
         return None
 
@@ -4552,13 +4565,7 @@ class Orchestrator(OrchestratorBase):
                     if (
                         self.async_chunk
                         and active_stage_id == stage_id
-                        and (
-                            native_resume
-                            or not uses_native_mrv2_data_plane(
-                                model_config,
-                                use_v2_model_runner=bool(getattr(model_config, "use_v2_model_runner", False)),
-                            )
-                        )
+                        and (native_resume or not uses_native_mrv2_data_plane(model_config))
                         and not getattr(getattr(vllm_config, "scheduler_config", None), "async_scheduling", False)
                         and not getattr(getattr(vllm_config, "cache_config", None), "enable_prefix_caching", False)
                         and self._stage_receives_async_chunks(stage_id + 1)
@@ -4579,9 +4586,8 @@ class Orchestrator(OrchestratorBase):
                 await self._fail_request_client_error(
                     request_id,
                     stage_id,
-                    f"streaming (resumable) input is not supported: stage {mrv2_stage_id} runs on "
-                    "model_runner v2, which supports turn-based requests only; select a V2 duplex profile "
-                    "for that stage",
+                    f"streaming (resumable) input is not supported: stage {mrv2_stage_id} supports turn-based "
+                    "requests only. Select a deployment with duplex support for that stage.",
                 )
                 return
 
