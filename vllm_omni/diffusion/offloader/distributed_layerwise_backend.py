@@ -79,10 +79,20 @@ from .tensor_utils import (
 
 logger = init_logger(__name__)
 
-# vLLM workers run torch with one intra-op thread. Packing a streamed block from the
+# vLLM's multiproc executor sizes each worker's torch intra-op pool at core_count / N
+# (set_multiprocessing_worker_envs), not one thread. Packing a streamed block from the
 # checkpoint mmap (layout transforms such as QKV reordering, then the staging copy) runs
-# on the critical path of every layer, so give it more threads for its duration.
-_STAGING_THREADS = max(1, int(os.environ.get("VLLM_OMNI_DLO_STAGING_THREADS", "16")))
+# on the critical path of every layer, so raise intra-op threads toward the host core
+# count for its duration. The default is capped by the process's CPU affinity so it
+# never oversubscribes the machine; VLLM_OMNI_DLO_STAGING_THREADS overrides the default
+# and is not capped, so an explicit setting can still exceed it.
+_DEFAULT_STAGING_THREADS = min(
+    16,
+    len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else max(os.cpu_count() or 1, 1),
+)
+_STAGING_THREADS = max(
+    1, int(os.environ.get("VLLM_OMNI_DLO_STAGING_THREADS", str(_DEFAULT_STAGING_THREADS)))
+)
 
 
 @contextmanager
