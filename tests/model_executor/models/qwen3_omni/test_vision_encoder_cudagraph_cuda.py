@@ -206,10 +206,11 @@ def test_replay_metadata_does_not_read_the_device(encoder):
 def test_captured_graphs_match_eager_and_keep_previous_outputs(encoder):
     from vllm.distributed.parallel_state import graph_capture
     from vllm.model_executor.models.interfaces import supports_encoder_cudagraph
-    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+    from vllm_omni.worker.encoder_cudagraph import SingleReplayEncoderCudaGraphManager
 
     assert supports_encoder_cudagraph(encoder)
-    manager = EncoderCudaGraphManager(encoder.vllm_config, torch.device("cuda"), DTYPE, encoder)
+    manager = SingleReplayEncoderCudaGraphManager(encoder.vllm_config, torch.device("cuda"), DTYPE, encoder)
     try:
         # The runner captures inside graph_capture(), which supplies the
         # non-default capture stream.
@@ -235,5 +236,12 @@ def test_captured_graphs_match_eager_and_keep_previous_outputs(encoder):
         assert stats["graph_hits"] == 6 and stats["graph_misses"] == 0, stats
         for output, saved in retained:
             torch.testing.assert_close(output, saved, rtol=0, atol=0)
+
+        # Larger than every budget, or more than one replay holds: the group
+        # goes back to the runner's single eager call.
+        with torch.inference_mode():
+            assert manager.execute(_images([[1, 16, 32]], seed=9)) is None
+            assert manager.execute(_images([[1, 16, 16], [1, 4, 4]], seed=10)) is None
+        assert manager.get_cumulative_stats()["graph_misses"] == 3
     finally:
         manager.clear()
