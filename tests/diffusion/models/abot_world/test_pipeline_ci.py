@@ -33,6 +33,7 @@ from vllm_omni.diffusion.models.abot_world.actions import (
     PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY,
     parse_abot_camera_action_script,
 )
+from vllm_omni.diffusion.models.abot_world.fantasydecoder import _FantasyState
 from vllm_omni.diffusion.models.abot_world.interaction import ABotCameraSession, ABotPromptSession
 from vllm_omni.diffusion.models.abot_world.iris_text import IrisText
 from vllm_omni.diffusion.models.abot_world.pipeline_abot_world import (
@@ -273,7 +274,7 @@ def test_decode_failure_releases_partial_session_cache(backend) -> None:
     if backend == "taew2_2":
         state: StreamingDecodeState = TAEW2DecodeState("failed", memory=[torch.ones(2)], frames_decoded=3)
     else:
-        state = WanStreamingDecodeState("failed", feat_map=[torch.ones(2)], frames_decoded=3)
+        state = _FantasyState("failed", feat_map=[torch.ones(2)], frames_decoded=3)
 
     class Decoder:
         def decode_chunk(self, latent, cache):
