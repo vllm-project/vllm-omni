@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Shared long-video request limits for encoder and diffusion entry points."""
+"""Shared long-video request validation for encoder and diffusion entry points."""
 
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -26,6 +26,30 @@ def resolve_long_video_mode(extra: Mapping[str, Any], task: str) -> str:
             f"MiniMax H3 continuation supports {', '.join(MINIMAX_H3_CONTINUATION_TASKS)} requests, got {task!r}"
         )
     return mode
+
+
+# Later FL2VA windows no longer carry the first frame. With the Turbo 4-step adapter
+# its look survives the join for windows up to 209 frames and is lost at 277.
+_DEFAULT_WINDOW_FRAMES = {"fl2va": 141}
+
+
+def resolve_continuation(
+    extra: Mapping[str, Any], *, task: str, step_execution: bool = False
+) -> tuple[int, int] | None:
+    """Validate continuation options before loading or encoding reference media."""
+    mode = resolve_long_video_mode(extra, task)
+    if mode == "full":
+        return None
+    if step_execution:
+        raise OmniClientError("MiniMax H3 continuation requires request execution (not step execution)")
+    window = extra.get("continuation_window_frames", _DEFAULT_WINDOW_FRAMES.get(task, 277))
+    overlap = extra.get("continuation_overlap_frames", 22)
+    for name, value in (("window", window), ("overlap", overlap)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 5 or value % 17 != 5:
+            raise OmniClientError(f"MiniMax H3 continuation {name} must be an integer on the 17n+5 frame grid")
+    if not 107 <= window <= 345 or overlap >= window:
+        raise OmniClientError("MiniMax H3 continuation window must be 107..345 frames and exceed its overlap")
+    return window, overlap
 
 
 def check_continuation_conditions(task: str, keyframe_frame_indices: Sequence[int]) -> None:
