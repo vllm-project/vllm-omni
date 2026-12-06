@@ -246,6 +246,17 @@ def _load_audio_vae_encoder(
     return component_cls(model)
 
 
+def vae_omni_ops_enabled(additional_config: Mapping[str, object] | None) -> bool:
+    """Return the Omni ops bool from a mapping or None, defaulting to False.
+
+    Raise ValueError for an explicitly supplied non-boolean option.
+    """
+    value = (additional_config or {}).get("minimax_h3_vae_use_omni_ops", False)
+    if not isinstance(value, bool):
+        raise ValueError("minimax_h3_vae_use_omni_ops must be a boolean")
+    return value
+
+
 def vae_compile_allowed(enforce_eager: bool, platform) -> bool:
     """Whether the pipeline may ask for the VAE decoder torch.compile wrap.
 
@@ -376,6 +387,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         lightvae_decoder_path: str | None = None,
         quantization_config: QuantizationConfig | None = None,
         allow_decoder_compile: bool = False,
+        use_omni_ops: bool = False,
         stack_decode_tiles: bool = True,
     ) -> None:
         super().__init__()
@@ -433,6 +445,28 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             self.decode_dtype = torch.bfloat16
             self.remote.to(device=initial_device)
         decoder = getattr(self.remote.model, "decoder", None)
+        if use_omni_ops:
+            # Check the execution target, not CPU checkpoint/offload storage.
+            if (
+                not self.encode_only
+                and decoder is not None
+                and decoder_path is None
+                and device.type == "npu"
+                and current_omni_platform.is_npu()
+            ):
+                from .vae_ops import patch_minimax_h3_video_vae
+
+                patch_minimax_h3_video_vae(self.remote.model)
+            else:
+                logger.info(
+                    "Skip MiniMax H3 VAE Omni ops: encode_only=%s, decoder=%s, replacement=%s, "
+                    "target=%s, platform_npu=%s",
+                    self.encode_only,
+                    decoder is not None,
+                    decoder_path is not None,
+                    device,
+                    current_omni_platform.is_npu(),
+                )
         # LiteVAE retains native transformer blocks and has a separate validation scope.
         if decoder is not None and decoder_path is None and (device.type != "npu" or lightvae_decoder_path is None):
             install_h3_vae_optimizations(
