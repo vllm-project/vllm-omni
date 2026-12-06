@@ -649,21 +649,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         while pending:
             round_, pending = pending, []
             requests = [request for _, request in round_]
-            chunk = self._batched_audio_chunk(requests[0]) if streams is not None else None
-            if streams is not None and chunk is not None and chunk.features.device.type == "cpu":
-                # The first native audio unit needs only the pre-append cache
-                # and host features. Its vision blocks are read after this yield.
-                audio_stream, owner = streams
-                try:
-                    with audio_stream:
-                        embeds = self._stage_audio_embeddings_batch(requests)
-                finally:
-                    owner.wait_stream(audio_stream)
-                for embed in embeds:
-                    if embed is not None:
-                        embed.record_stream(owner)
-            else:
-                embeds = self._stage_audio_embeddings_batch(requests)
+            embeds = self._stage_audio_embeddings_batch(requests, streams=streams)
             # Only the first unit in an append carries the camera frames.
             streams = None
             for (index, _), embed in zip(round_, embeds, strict=True):
@@ -1488,6 +1474,8 @@ class MiniCPMO45Stage0DuplexRuntime:
     def _stage_audio_embeddings_batch(
         self,
         requests: list[_MiniCPMO45AudioEncodeRequest],
+        *,
+        streams: tuple[torch.Stream, torch.Stream] | None = None,
     ) -> list[torch.Tensor | None]:
         """Encode one unit per request (distinct sessions); those the batched encoder takes share one pass."""
         results: list[torch.Tensor | None] = [None] * len(requests)
@@ -1501,7 +1489,20 @@ class MiniCPMO45Stage0DuplexRuntime:
                 batched.append((index, request, chunk))
         if batched:
             assert encoder is not None
-            embeds, caches = encoder([chunk for _, _, chunk in batched])
+            chunks = [chunk for _, _, chunk in batched]
+            # Only the first singleton audio unit can overlap its append's camera work.
+            if streams is not None and len(requests) == 1 and chunks[0].features.device.type == "cpu":
+                audio_stream, owner = streams
+                try:
+                    with audio_stream:
+                        embeds, caches = encoder(chunks)
+                finally:
+                    owner.wait_stream(audio_stream)
+                for embed in embeds:
+                    if embed is not None:
+                        embed.record_stream(owner)
+            else:
+                embeds, caches = encoder(chunks)
             for (index, request, _), embed, cache in zip(batched, embeds, caches, strict=True):
                 assert request.state is not None
                 request.state.audio_past_key_values = cache

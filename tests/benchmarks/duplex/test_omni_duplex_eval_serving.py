@@ -11,12 +11,13 @@ import time
 import weakref
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 
+import aiohttp
 import pybase64 as base64
 import pytest
 import websockets
 from aiohttp import web
+from aiohttp.test_utils import TestServer as AiohttpTestServer
 from vllm.benchmarks.lib.endpoint_request_func import RequestFuncInput
 
 from tests.helpers.assertions import assert_duplex_artifact_publication
@@ -1502,22 +1503,85 @@ async def test_cancelled_replay_stops_server_profiler(monkeypatch, stop_success)
 
     async def request(url, session, extra_headers):
         calls.append(url)
-        return SimpleNamespace(success=len(calls) == 1 or stop_success, error="stop failed")
+        return None if len(calls) == 1 or stop_success else "stop failed"
 
     async def replay():
         async with patch._profile_replay(True, "http://localhost", None, {}):
             replaying.set()
             await asyncio.Event().wait()
 
-    monkeypatch.setattr(patch, "async_request_profile", request)
+    monkeypatch.setattr(patch, "_request_profile", request)
     task = asyncio.create_task(replay())
     await replaying.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     if not stop_success:
-        assert errors == ["Failed to stop profiler: stop failed"]
+        assert len(errors) == 1 and "Failed to stop profiler: stop failed" in errors[0]
     assert calls == ["http://localhost/start_profile", "http://localhost/stop_profile"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ack", ["accepted", "rejected", "disconnected", "timeout", "gateway_timeout"])
+async def test_cancelled_before_profile_start_acknowledgement(monkeypatch, ack):
+    received, acknowledge = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def profile(request):
+        assert request.headers["X-Replay"] == "test"
+        endpoint = request.match_info["endpoint"]
+        calls.append(endpoint)
+        if endpoint == "start_profile":
+            received.set()
+            await acknowledge.wait()
+            if ack == "disconnected":
+                request.transport.close()
+            return web.Response(status={"rejected": 409, "gateway_timeout": 504}.get(ack, 200))
+        return web.Response()
+
+    async def replay(url, session):
+        async with patch._profile_replay(True, url, session, {"X-Replay": "test"}):
+            pytest.fail("cancelled replay started")
+
+    monkeypatch.setattr(patch, "_PROFILE_CLEANUP_TIMEOUT_S", 0.1)
+    app = web.Application()
+    app.router.add_post("/{endpoint}", profile)
+    async with AiohttpTestServer(app) as server, aiohttp.ClientSession() as session:
+        task = asyncio.create_task(replay(str(server.make_url("/")).rstrip("/"), session))
+        await received.wait()
+        task.cancel()
+        if ack != "timeout":
+            acknowledge.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        acknowledge.set()
+    assert calls == (["start_profile"] if ack == "rejected" else ["start_profile", "stop_profile"])
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_profile_export_waits_for_stop(monkeypatch):
+    stopping, exported = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def request(url, session, extra_headers):
+        calls.append(url)
+        if url.endswith("/stop_profile"):
+            stopping.set()
+            await exported.wait()
+            calls.append("exported")
+
+    async def replay():
+        async with patch._profile_replay(True, "http://localhost", None, {}):
+            pass
+
+    monkeypatch.setattr(patch, "_request_profile", request)
+    task = asyncio.create_task(replay())
+    await stopping.wait()
+    task.cancel()
+    exported.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert calls == ["http://localhost/start_profile", "http://localhost/stop_profile", "exported"]
 
 
 @pytest.mark.asyncio
@@ -1528,9 +1592,9 @@ async def test_profile_endpoint_failure_fails_replay(monkeypatch, failed_endpoin
     async def request(url, session, extra_headers):
         endpoint = url.rsplit("/", 1)[1]
         calls.append(endpoint)
-        return SimpleNamespace(success=endpoint != failed_endpoint, error="Not Found")
+        return "Not Found" if endpoint == failed_endpoint else None
 
-    monkeypatch.setattr(patch, "async_request_profile", request)
+    monkeypatch.setattr(patch, "_request_profile", request)
     with pytest.raises(RuntimeError, match="Not Found"):
         async with patch._profile_replay(True, "http://localhost", None, {}):
             assert failed_endpoint == "stop_profile"

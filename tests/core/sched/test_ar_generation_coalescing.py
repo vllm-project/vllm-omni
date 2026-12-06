@@ -94,6 +94,43 @@ def test_configuration_supports_both_transports_and_additional_config(native):
 
 
 @pytest.mark.parametrize(
+    "capacity,tp,pp,expected",
+    [(1, 1, 1, 1), (2, 1, 1, 1), (3, 1, 1, 1), (4, 1, 1, 4), (8, 2, 1, 1), (8, 1, 2, 1)],
+)
+def test_deploy_default_respects_resolved_capacity_and_topology(capacity, tp, pp, expected):
+    s = scheduler()
+    s.max_num_running_reqs = capacity
+    s.vllm_config.parallel_config.tensor_parallel_size = tp
+    s.vllm_config.parallel_config.pipeline_parallel_size = pp
+    s.vllm_config.additional_config = {"ar_default_generation_min_batch_size": 4, "generation_max_wait_ms": 8}
+    _init_policies(s)
+    assert s._generation_min_batch_size == expected
+    assert s._should_defer_ar_generation({"0"}) is (expected == 4)
+
+    if expected == 1:
+        s.vllm_config.additional_config["generation_min_batch_size"] = 4
+        with pytest.raises(ValueError, match="max_num_seqs|TP1/PP1"):
+            _init_policies(s)
+    else:
+        s.vllm_config.additional_config["generation_min_batch_size"] = 2
+        _init_policies(s)
+        assert s._generation_min_batch_size == 2
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        {"ar_prefill_admission_min_batch": 4, "ar_prefill_admission_max_wait_ms": 12},
+        {"minicpmo_talker_refill_coalesce": True},
+        {"generation_coalescing_policy": "idle_wait"},
+    ],
+)
+def test_deploy_default_yields_to_explicit_policy(policy):
+    s = scheduler(extras={"ar_default_generation_min_batch_size": 4, "generation_max_wait_ms": 8, **policy})
+    assert s._generation_min_batch_size == 1
+
+
+@pytest.mark.parametrize(
     "key,value,message",
     [
         ("generation_min_batch_size", 0, "max_num_seqs"),

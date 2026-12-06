@@ -275,32 +275,42 @@ def test_overlapped_audio_append_joins_before_first_consumer(fail):
     side = nullcontext()
     owner = SimpleNamespace(wait_stream=lambda stream: events.append(("join", stream)))
     embed = SimpleNamespace(record_stream=lambda stream: events.append(("record", stream)))
-    chunk = SimpleNamespace(features=torch.zeros(1))
+    state = SimpleNamespace(audio_past_key_values=None)
+    first, second = (SimpleNamespace(state=state, unit=name) for name in ("first", "second"))
 
-    def encode(requests):
-        events.append(("encode", requests[0]))
+    def prepare(request):
+        events.append(("prepare", request.unit))
+        return SimpleNamespace(features=torch.zeros(1), unit=request.unit)
+
+    def encode(chunks):
+        events.append(("encode", chunks[0].unit))
         if fail:
             raise RuntimeError("audio encoder failed")
-        return [embed]
+        return [embed], [chunks[0].unit]
 
     def steps():
-        assert (yield "first") is embed
+        assert (yield first) is embed
+        assert state.audio_past_key_values == "first"
         events.append(("consume", "first"))
-        assert (yield "second") is embed
+        assert (yield second) is embed
         return {"units": 2}
 
-    runtime = SimpleNamespace(_batched_audio_chunk=lambda req: chunk, _stage_audio_embeddings_batch=encode)
+    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
+    runtime._batched_audio_encoder_fn = encode
+    runtime._batched_audio_chunk = prepare
     if fail:
         with pytest.raises(RuntimeError, match="audio encoder failed"):
             MiniCPMO45Stage0DuplexRuntime._run_prefill_steps(runtime, [steps()], streams=(side, owner))
-        assert events == [("encode", "first"), ("join", side)]
+        assert events == [("prepare", "first"), ("encode", "first"), ("join", side)]
     else:
         result = MiniCPMO45Stage0DuplexRuntime._run_prefill_steps(runtime, [steps()], streams=(side, owner))
         assert result == [{"units": 2}]
         assert events == [
+            ("prepare", "first"),
             ("encode", "first"),
             ("join", side),
             ("record", owner),
             ("consume", "first"),
+            ("prepare", "second"),
             ("encode", "second"),
         ]

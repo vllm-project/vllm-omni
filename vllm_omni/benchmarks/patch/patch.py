@@ -42,7 +42,6 @@ from vllm.benchmarks.lib.endpoint_request_func import (
     _update_headers_common,
     _update_payload_common,
     _validate_api_url,
-    async_request_profile,
 )
 from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
@@ -4021,28 +4020,63 @@ async def _gather_request_outputs(
     return [output for output in outputs if output is not None]
 
 
+_PROFILE_CLEANUP_TIMEOUT_S = 120
+
+
+async def _request_profile(url: str, session: aiohttp.ClientSession, extra_headers: dict | None) -> str | None:
+    """Return a rejection reason when the server confirms the request failed."""
+    async with session.post(url, headers=_get_headers() | (extra_headers or {})) as response:
+        if response.status >= 500 or response.status == 408:
+            response.raise_for_status()
+        return None if response.status == 200 else f"{response.status} {response.reason or ''}".strip()
+
+
 @contextlib.asynccontextmanager
 async def _profile_replay(enabled, base_url, session, extra_headers):
     if not enabled:
         yield
         return
     print("Starting profiler...")
-    started = await async_request_profile(base_url + "/start_profile", session, extra_headers=extra_headers)
-    if not started.success:
-        raise RuntimeError(f"Failed to start profiler: {started.error}")
+    start = asyncio.create_task(_request_profile(base_url + "/start_profile", session, extra_headers))
+
+    async def stop_after_start():
+        # Cancellation can arrive after the server enabled profiling but before its reply.
+        try:
+            rejection = await asyncio.wait_for(start, _PROFILE_CLEANUP_TIMEOUT_S)
+        except (TimeoutError, aiohttp.ClientError) as exc:
+            logger.warning("Profiler start acknowledgement unavailable (%r), attempting to stop profiling", exc)
+        else:
+            if rejection is not None:
+                return
+        print("Stopping profiler...")
+        stop = _request_profile(base_url + "/stop_profile", session, extra_headers)
+        # Let normal trace exports use the HTTP session timeout.
+        rejection = await stop if replay_completed else await asyncio.wait_for(stop, _PROFILE_CLEANUP_TIMEOUT_S)
+        if rejection is not None:
+            raise RuntimeError(f"Failed to stop profiler: {rejection}")
 
     replay_completed = False
     try:
+        rejection = await asyncio.shield(start)
+        if rejection is not None:
+            raise RuntimeError(f"Failed to start profiler: {rejection}")
         yield
         replay_completed = True
     finally:
-        print("Stopping profiler...")
-        stopped = await async_request_profile(base_url + "/stop_profile", session, extra_headers=extra_headers)
-        if not stopped.success:
-            message = f"Failed to stop profiler: {stopped.error}"
+        cleanup = asyncio.create_task(stop_after_start())
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            # A cancellation during trace export must also keep the session open for the stop request.
+            try:
+                await asyncio.wait_for(cleanup, _PROFILE_CLEANUP_TIMEOUT_S)
+            except Exception as exc:
+                logger.error("Profiler cleanup failed after cancellation: %r", exc)
+            raise
+        except Exception as exc:
             if replay_completed:
-                raise RuntimeError(message)
-            logger.error("%s", message)
+                raise
+            logger.error("Profiler cleanup failed: %r", exc)
 
 
 async def benchmark(

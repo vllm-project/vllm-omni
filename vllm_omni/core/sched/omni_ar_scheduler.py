@@ -593,6 +593,19 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     def _init_generation_coalescing(self, extra: Mapping[str, Any]) -> None:
         """Initialize AR execution batching after admission policy setup."""
+        if "generation_min_batch_size" not in extra and "ar_default_generation_min_batch_size" in extra:
+            target = int(extra["ar_default_generation_min_batch_size"])
+            parallel = self.vllm_config.parallel_config
+            if (
+                target > self.max_num_running_reqs
+                or parallel.tensor_parallel_size != 1
+                or parallel.pipeline_parallel_size != 1
+                or self._prefill_admission_min_batch > 1
+                or self._talker_refill_coalesce
+                or extra.get("generation_coalescing_policy", "fixed") != "fixed"
+            ):
+                target = 1
+            extra = {**extra, "generation_min_batch_size": target}
         super()._init_generation_coalescing(extra)
         if self._generation_min_batch_size > 1 and self._generation_max_wait_s:
             if self._prefill_admission_min_batch > 1:
