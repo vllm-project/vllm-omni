@@ -39,6 +39,55 @@ vllm serve /path/to/Step-Audio-2-mini --omni --port 8092 \
     --stage-overrides '{"0":{"enforce_eager":true},"1":{"enforce_eager":true}}'
 ```
 
+## Step-Audio R1.1 single-turn streaming
+
+R1.1 uses the Step-Audio2 Thinker and the decoder from Step-Audio-2-mini. The
+R1.1 profile loads the Mini `token2wav/` assets separately and runs both stages
+on one GPU. The BF16 profile was tested on an RTX 6000D (84 GB).
+
+```bash
+vllm serve stepfun-ai/Step-Audio-R1.1 --omni --port 8092 --trust-remote-code \
+    --served-model-name step-audio-r11 \
+    --deploy-config vllm_omni/deploy/step_audio_r11.yaml \
+    --chat-template vllm_omni/transformers_utils/chat_templates/step_audio2.jinja
+```
+
+For offline use, pass a local R1.1 checkpoint as the model argument and add
+`--stage-overrides '{"1":{"hf_overrides":{"token2wav_path":"/models/Step-Audio-2-mini/token2wav"}}}'`.
+The voice prompt can be selected with `STEP_AUDIO2_DEFAULT_PROMPT_WAV`.
+
+Send a complete WAV and read the response as SSE. Each audio delta contains a
+base64-encoded WAV chunk at 24 kHz. The stream ends with `[DONE]`.
+
+```bash
+python - input.wav <<'PY' | curl -NsS http://localhost:8092/v1/chat/completions \
+    -H 'Content-Type: application/json' --data-binary @-
+import base64
+import json
+import sys
+from pathlib import Path
+
+audio = base64.b64encode(Path(sys.argv[1]).read_bytes()).decode()
+print(json.dumps({
+    "model": "step-audio-r11",
+    "messages": [
+        {"role": "system", "content": "Listen to the caller and repeat the sentence."},
+        {"role": "user", "content": [{"type": "audio_url", "audio_url": {"url": f"data:audio/wav;base64,{audio}"}}]},
+        {"role": "assistant", "content": "<tts_start>"},
+    ],
+    "modalities": ["audio"],
+    "audio": {"format": "wav", "voice": "default"},
+    "continue_final_message": True,
+    "add_generation_prompt": False,
+    "stream": True,
+    "sampling_params_list": [
+        {"temperature": 0, "max_tokens": 256, "detokenize": True, "stop_token_ids": [151665, 151694]},
+        {"temperature": 0, "max_tokens": 1, "detokenize": False},
+    ],
+}))
+PY
+```
+
 ## Send Requests
 
 ### TTS via `/v1/audio/speech` (Recommended)
