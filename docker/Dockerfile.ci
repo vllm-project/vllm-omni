@@ -53,8 +53,7 @@ RUN uv pip install --system -r requirements/cuda-runtime.txt --override requirem
     "nvidia-nccl-cu13==2.30.7" \
     /tmp/gradio-pillow13/gradio-6.31.0+omni.pillow13-py3-none-any.whl \
     "vllm==${VLLM_VERSION}" \
-    "silero-vad==6.2.3" \
-    -e ".[dev,server-vad]"
+    -e ".[dev]"
 # Rebuild LMCache against the selected Torch ABI instead of relying on a
 # precompiled connector wheel with the same Python package version.
 RUN uv pip install --system -r requirements/cuda-runtime.txt --override requirements/cuda-telemetry-overrides.txt \
