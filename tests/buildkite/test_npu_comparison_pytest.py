@@ -33,7 +33,9 @@ DROPPED_DUPLEX_KEYS = (
     "perf-sglang-npu-qwen3-omni-duplex-eval-c1",
     "perf-sglang-npu-qwen3-omni-seed-tts-c64",
 )
-PYTEST_FLAGS = ("--confcutdir=tests/dfx", "-p", "tests.helpers.fixtures.pytest_run_args")
+# Clear pyproject addopts. `--dist=loadgroup` needs pytest-xdist, which the
+# NPU comparison client venv does not install.
+PYTEST_FLAGS = ("-o", "addopts=", "--confcutdir=tests/dfx", "-p", "tests.helpers.fixtures.pytest_run_args")
 
 
 def _steps() -> list[dict]:
