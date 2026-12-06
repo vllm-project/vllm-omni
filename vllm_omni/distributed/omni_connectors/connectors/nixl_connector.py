@@ -6,7 +6,6 @@ from __future__ import annotations
 import importlib
 import math
 import os
-import socket
 import sys
 import threading
 import time
@@ -20,6 +19,7 @@ import torch
 import zmq
 
 from ..utils.logging import get_connector_logger
+from ..utils.network import is_auto_host, resolve_local_host
 from .base import OmniConnectorBase, PermanentTransferError
 
 logger = get_connector_logger(__name__)
@@ -229,12 +229,8 @@ class NixlConnector(OmniConnectorBase):
         if self._zmq_port is None:
             return
 
-        host_value = str(self.config.get("host", "auto"))
-        self.host = (
-            self._get_local_ip()
-            if host_value.lower() == "auto" or host_value in {"", "*", "0.0.0.0", "::"}
-            else host_value
-        )
+        host_value = self.config.get("host")
+        self.host = self._get_local_ip() if is_auto_host(host_value) else str(host_value)
         self._zmq_port = int(self._zmq_port)
         self._listener_thread = threading.Thread(
             target=self._handshake_listener_loop, name="nixl-handshake", daemon=True
@@ -634,10 +630,10 @@ class NixlConnector(OmniConnectorBase):
             return None
         host = metadata.get("sender_host")
         port = metadata.get("sender_zmq_port")
-        if not host or not port:
+        if not host or is_auto_host(host) or not port:
             host = metadata.get("source_host")
             port = metadata.get("source_port")
-        if not host or not port:
+        if not host or is_auto_host(host) or not port:
             return None
         return str(host), int(port)
 
@@ -839,16 +835,7 @@ class NixlConnector(OmniConnectorBase):
     @staticmethod
     def _get_local_ip() -> str:
         """Resolve the externally routable local address for the handshake bind."""
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-                probe.connect(("8.8.8.8", 80))
-                return probe.getsockname()[0]
-        except Exception:
-            try:
-                return socket.gethostbyname(socket.gethostname())
-            except Exception:
-                logger.warning("NixlConnector could not resolve a local IP; binding loopback")
-                return "127.0.0.1"
+        return resolve_local_host()
 
     def _wait_for_transfer(self, handle: int, request_id: str) -> None:
         deadline = time.monotonic() + self._transfer_timeout_s

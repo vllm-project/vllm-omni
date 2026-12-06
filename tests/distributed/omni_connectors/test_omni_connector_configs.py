@@ -119,3 +119,117 @@ def test_load_qwen_yaml_configs(yaml_file):
 
     except Exception as e:
         pytest.fail(f"Failed to load config {yaml_file.name}: {e}")
+
+
+def test_receiver_auto_sender_host_resolves_to_local_address():
+    from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec
+    from vllm_omni.distributed.omni_connectors.utils.initialization import (
+        resolve_connector_spec,
+    )
+
+    spec = ConnectorSpec(
+        name="NixlConnector",
+        extra={"host": "auto", "zmq_port": 50061, "from_stage": 1},
+    )
+    resolved = resolve_connector_spec(spec, stage_id=2, role="receiver")
+
+    assert resolved.extra["sender_host"] not in {"auto", "0.0.0.0", "*", "::"}
+    assert resolved.extra["sender_zmq_port"] == 50062
+
+
+def test_receiver_explicit_sender_host_is_preserved():
+    from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec
+    from vllm_omni.distributed.omni_connectors.utils.initialization import (
+        resolve_connector_spec,
+    )
+
+    spec = ConnectorSpec(
+        name="NixlConnector",
+        extra={
+            "host": "auto",
+            "sender_host": "10.1.2.3",
+            "zmq_port": 50061,
+            "from_stage": 1,
+        },
+    )
+    resolved = resolve_connector_spec(spec, stage_id=2, role="receiver")
+
+    assert resolved.extra["sender_host"] == "10.1.2.3"
+    assert resolved.extra["sender_zmq_port"] == 50062
+
+
+def test_receiver_preserves_concrete_host_without_sender_host():
+    from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec
+    from vllm_omni.distributed.omni_connectors.utils.initialization import (
+        resolve_connector_spec,
+    )
+
+    spec = ConnectorSpec(
+        name="NixlConnector",
+        extra={"host": "192.0.2.83", "zmq_port": 50061, "from_stage": 1},
+    )
+    resolved = resolve_connector_spec(spec, stage_id=2, role="receiver")
+
+    assert resolved.extra["sender_host"] == "192.0.2.83"
+
+
+def test_receiver_normalizes_explicit_auto_sender_host():
+    from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec
+    from vllm_omni.distributed.omni_connectors.utils.initialization import (
+        resolve_connector_spec,
+    )
+
+    spec = ConnectorSpec(
+        name="NixlConnector",
+        extra={
+            "host": "auto",
+            "sender_host": "auto",
+            "zmq_port": 50061,
+            "from_stage": 1,
+        },
+    )
+    resolved = resolve_connector_spec(spec, stage_id=2, role="receiver")
+
+    assert resolved.extra["sender_host"] != "auto"
+
+
+def test_receiver_auto_uses_producer_route_address(monkeypatch):
+    from vllm_omni.distributed.omni_connectors.utils import initialization
+    from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec
+
+    monkeypatch.setattr(initialization, "resolve_local_host", lambda: "10.0.0.7")
+    spec = ConnectorSpec(
+        name="NixlConnector",
+        extra={"host": "auto", "zmq_port": 50061, "from_stage": 1},
+    )
+    resolved = initialization.resolve_connector_spec(spec, stage_id=2, role="receiver")
+
+    assert resolved.extra["sender_host"] == "10.0.0.7"
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["MooncakeTransferEngineConnector", "MoriTransferEngineConnector", "YuanrongTransferEngineConnector"],
+)
+@pytest.mark.parametrize(
+    ("hosts", "expected"),
+    [
+        ({}, "127.0.0.1"),
+        ({"host": "auto"}, "auto"),
+        ({"host": "auto", "sender_host": "192.0.2.19"}, "192.0.2.19"),
+        ({"host": "192.0.2.19", "sender_host": "auto"}, "auto"),
+    ],
+)
+def test_receiver_non_nixl_retains_configured_sender_host(monkeypatch, name, hosts, expected):
+    from vllm_omni.distributed.omni_connectors.utils import initialization
+    from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec
+
+    def unexpected_route_lookup():
+        pytest.fail("Non-NIXL receiver attempted to infer a local sender address")
+
+    monkeypatch.setattr(initialization, "resolve_local_host", unexpected_route_lookup)
+    spec = ConnectorSpec(name=name, extra={**hosts, "zmq_port": 50061, "from_stage": 1})
+    resolved = initialization.resolve_connector_spec(spec, stage_id=2, role="receiver")
+
+    assert resolved.extra["sender_host"] == expected
+    assert resolved.extra["sender_zmq_port"] == 50062
