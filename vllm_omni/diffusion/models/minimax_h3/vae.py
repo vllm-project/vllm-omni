@@ -7,7 +7,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -34,6 +34,7 @@ from vllm_omni.diffusion.offloader.module_residency import (
 from vllm_omni.platforms import current_omni_platform
 
 from .chunked_decode import decode_h3_chunks
+from .offline_quantization import OfflineComponentCheckpoint, load_offline_vae_weights
 from .ops import install_h3_vae_optimizations
 from .packed_tokens import minimax_h3_patchify_video_latent
 from .vae_mxfp8 import install_h3_vae_mxfp8, resolve_h3_vae_mxfp8
@@ -167,10 +168,10 @@ def _remove_modules(model: nn.Module, names: tuple[str, ...]) -> None:
         delattr(model, name)
 
 
-def _load_video_vae_encoder(
+def _build_video_vae_model(
     component_path: str,
     config: dict[str, Any],
-) -> nn.Module:
+) -> tuple[type[nn.Module], nn.Module]:
     class_reference = (config.get("auto_map") or {}).get("AutoModel")
     if not isinstance(class_reference, str):
         raise ValueError(f"{component_path}/config.json must define auto_map.AutoModel")
@@ -187,7 +188,6 @@ def _load_video_vae_encoder(
         ensure_parallel_state()
 
     source_path = Path(component_path) / str(config["source_path"])
-    weights_path = source_path / str(config["source_safetensors_path"])
     load_kwargs = {
         "clip_length": int(config["vae_clip_length"]),
         "token_drop": int(config["vae_token_drop"]),
@@ -204,16 +204,36 @@ def _load_video_vae_encoder(
     source_config = source_cls.load_config(str(source_path))
     with set_default_torch_dtype(torch.float32), torch.device("cpu"):
         model, _unused = source_cls.from_config(source_config, return_unused_kwargs=True, **load_kwargs)
+    return component_cls, model
+
+
+def _load_video_vae_encoder(
+    component_path: str,
+    config: dict[str, Any],
+) -> nn.Module:
+    component_cls, model = _build_video_vae_model(component_path, config)
+    weights_path = Path(component_path) / str(config["source_path"]) / str(config["source_safetensors_path"])
     _remove_modules(model, ("decoder", "post_quant_conv"))
     _load_selected_state_dict(model, weights_path, ("encoder.", "quant_conv."))
     model.eval()
     return component_cls(model)
 
 
-def _load_audio_vae_encoder(
+def _load_offline_video_vae(
     component_path: str,
     config: dict[str, Any],
+    offline_checkpoint: OfflineComponentCheckpoint,
 ) -> nn.Module:
+    component_cls, model = _build_video_vae_model(component_path, config)
+    load_offline_vae_weights(model, offline_checkpoint)
+    model.eval()
+    return component_cls(model)
+
+
+def _build_audio_vae_model(
+    component_path: str,
+    config: dict[str, Any],
+) -> tuple[type[nn.Module], nn.Module]:
     class_reference = (config.get("auto_map") or {}).get("AutoModel")
     if not isinstance(class_reference, str):
         raise ValueError(f"{component_path}/config.json must define auto_map.AutoModel")
@@ -239,9 +259,28 @@ def _load_audio_vae_encoder(
             vae_latent_channels=audio_config["model_config"]["vae_latent_channels"],
             sample_rate=metadata["sample_rate"],
         )
+    return component_cls, model
+
+
+def _load_audio_vae_encoder(
+    component_path: str,
+    config: dict[str, Any],
+) -> nn.Module:
+    component_cls, model = _build_audio_vae_model(component_path, config)
     _remove_modules(model, ("decoder", "dec_in_proj", "logs_proj"))
-    weights_path = component_dir / str(config["source_safetensors_path"])
+    weights_path = Path(component_path) / str(config["source_safetensors_path"])
     _load_selected_state_dict(model, weights_path, ("encoder.", "pre_block.", "mean_proj."))
+    model.eval()
+    return component_cls(model)
+
+
+def _load_offline_audio_vae(
+    component_path: str,
+    config: dict[str, Any],
+    offline_checkpoint: OfflineComponentCheckpoint,
+) -> nn.Module:
+    component_cls, model = _build_audio_vae_model(component_path, config)
+    load_offline_vae_weights(model, offline_checkpoint)
     model.eval()
     return component_cls(model)
 
@@ -352,6 +391,43 @@ class _VideoVAEPartProxy(nn.Module):
         return self._vae
 
 
+_PINNED_HOST_OOM_TOKENS = (
+    "mallochost",
+    "207001",
+    "el0004",
+    "out of memory",
+    "failed to allocate memory",
+)
+
+
+def _is_pinned_host_oom(exc: BaseException) -> bool:
+    if isinstance(exc, MemoryError):
+        return True
+    message = str(exc).lower()
+    return any(token in message for token in _PINNED_HOST_OOM_TOKENS)
+
+
+def _create_vae_stager(
+    module: nn.Module | Iterable[nn.Module],
+    device: torch.device,
+    *,
+    pin_memory: bool,
+    label: str,
+) -> PinnedModuleStager:
+    try:
+        return PinnedModuleStager(module, device, pin_memory=pin_memory)
+    except (RuntimeError, MemoryError) as exc:
+        if not pin_memory or not _is_pinned_host_oom(exc):
+            raise
+        logger.warning(
+            "Pinned host staging unavailable for MiniMax H3 %s on %s (%s); falling back to pageable host staging.",
+            label,
+            device,
+            exc,
+        )
+        return PinnedModuleStager(module, device, pin_memory=False)
+
+
 class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
     """Adapter around the checkpoint's native parallel-tiled video VAE."""
 
@@ -377,6 +453,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         quantization_config: QuantizationConfig | None = None,
         allow_decoder_compile: bool = False,
         stack_decode_tiles: bool = True,
+        offline_checkpoint: OfflineComponentCheckpoint | None = None,
     ) -> None:
         super().__init__()
         self._device_target = device
@@ -388,6 +465,10 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             raise ValueError("MiniMax H3 video VAE cannot be both encode-only and decode-only")
         if lightvae_decoder_path is not None and decoder_source is not None:
             raise ValueError("lightvae_decoder_path cannot be combined with video_vae_decoder")
+        if offline_checkpoint is not None and (
+            self.encode_only or self.decode_only or decoder_source or lightvae_decoder_path
+        ):
+            raise ValueError("offline video VAE loading requires the complete original VAE")
         from .vae_nvfp4 import (
             install_nvfp4_video_decoder,
             released_decoder_pixels,
@@ -401,10 +482,14 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         decoder_quant = resolve_h3_vae_mxfp8(quantization_config, device)
         if decoder_quant is not None and (self.encode_only or decoder_path is not None or lightvae_decoder_path):
             raise ValueError("video_vae MXFP8 requires the native MiniMax H3 video decoder")
+        if decoder_quant is not None and offline_checkpoint is not None:
+            raise ValueError("offline video_vae weights cannot be combined with online video_vae MXFP8")
         self.config_dict = _load_component_config(component_path)
         _check_trust_remote_code(component_path, self.config_dict, trust_remote_code)
         if self.encode_only:
             self.remote = _load_video_vae_encoder(component_path, self.config_dict)
+        elif offline_checkpoint is not None:
+            self.remote = _load_offline_video_vae(component_path, self.config_dict, offline_checkpoint)
         else:
             self.remote = _load_remote_component(component_path, self.config_dict, trust_remote_code=trust_remote_code)
             if self.decode_only:
@@ -484,6 +569,10 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             logger.info(
                 "[H3_VAE_FP16_WEIGHTS] %d decoder-block linears persisted as fp16 device=%s", len(_linears), device
             )
+        if offline_checkpoint is not None and offline_checkpoint.execution_mode == "native_mx":
+            from .native_mx import install_native_mx_vae
+
+            install_native_mx_vae(self.remote.model, offline_checkpoint, device)
         self.model = self.remote.model
         self._stager = None
         self._encoder_stager = None
@@ -521,23 +610,27 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         the checkpoint's structure is not discoverable, fall back to
         whole-module staging (the previous single-stager behavior).
         """
+        requested_pin_memory = getattr(self, "_pin_memory", True)
         part_names = ("encoder", "quant_conv", "post_quant_conv", "decoder")
         if all(isinstance(getattr(self.model, name, None), nn.Module) for name in part_names):
-            self._encoder_stager = PinnedModuleStager(
+            self._encoder_stager = _create_vae_stager(
                 [self.model.encoder, self.model.quant_conv],
                 device,
-                pin_memory=getattr(self, "_pin_memory", True),
+                pin_memory=requested_pin_memory,
+                label="video VAE encoder",
             )
-            self._decoder_stager = PinnedModuleStager(
+            self._decoder_stager = _create_vae_stager(
                 [self.model.post_quant_conv, self.model.decoder],
                 device,
-                pin_memory=getattr(self, "_pin_memory", True),
+                pin_memory=requested_pin_memory,
+                label="video VAE decoder",
             )
             return
-        self._stager = PinnedModuleStager(
+        self._stager = _create_vae_stager(
             self.remote,
             device,
-            pin_memory=getattr(self, "_pin_memory", True),
+            pin_memory=requested_pin_memory,
+            label="video VAE",
         )
 
     def _part_stager(self, part: str) -> PinnedModuleStager | None:
@@ -1433,6 +1526,7 @@ class MiniMaxH3AudioVAE(nn.Module):
         decode_only: bool = False,
         pin_memory: bool = True,
         trust_remote_code: bool = False,
+        offline_checkpoint: OfflineComponentCheckpoint | None = None,
     ) -> None:
         super().__init__()
         self._device_target = device
@@ -1440,10 +1534,14 @@ class MiniMaxH3AudioVAE(nn.Module):
         self.decode_only = bool(decode_only)
         if self.encode_only and self.decode_only:
             raise ValueError("MiniMax H3 audio VAE cannot be both encode-only and decode-only")
+        if offline_checkpoint is not None and (self.encode_only or self.decode_only):
+            raise ValueError("offline audio VAE loading requires the complete original VAE")
         self.config_dict = _load_component_config(component_path)
         _check_trust_remote_code(component_path, self.config_dict, trust_remote_code)
         if self.encode_only:
             self.remote = _load_audio_vae_encoder(component_path, self.config_dict)
+        elif offline_checkpoint is not None:
+            self.remote = _load_offline_audio_vae(component_path, self.config_dict, offline_checkpoint)
         else:
             self.remote = _load_remote_component(component_path, self.config_dict, trust_remote_code=trust_remote_code)
             if self.decode_only:
@@ -1452,12 +1550,17 @@ class MiniMaxH3AudioVAE(nn.Module):
         # encoding and waveform decoding.
         initial_device = load_device or device
         self.remote.eval().to(device=initial_device, dtype=torch.float32)
+        if offline_checkpoint is not None and offline_checkpoint.execution_mode == "native_mx":
+            from .native_mx import install_native_mx_vae
+
+            install_native_mx_vae(self.remote.model, offline_checkpoint, device)
         self._stager = None
         if initial_device.type == "cpu" and device.type not in ("cpu", "meta"):
-            self._stager = PinnedModuleStager(
+            self._stager = _create_vae_stager(
                 self.remote,
                 device,
                 pin_memory=pin_memory,
+                label="audio VAE",
             )
         self.model = self.remote.model
         self.sample_rate = int(self.config_dict["sample_rate"])
