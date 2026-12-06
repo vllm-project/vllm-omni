@@ -74,6 +74,7 @@ from vllm_omni.metrics.stats import StageRequestStats, StageStats
 from vllm_omni.outputs import OmniRequestOutput, StagePostWarmupMemoryStats
 from vllm_omni.outputs.output_processor import MultimodalOutputProcessor
 from vllm_omni.watermarking import AudioTensor, AudioWatermarkerBase, Watermarker
+from vllm_omni.watermarking.metrics import WatermarkStatus
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -1390,24 +1391,32 @@ class _OffsetAudioWatermarker(AudioWatermarkerBase[None]):
 
 
 class _FailingAudioWatermarker(_OffsetAudioWatermarker):
-    """A fake watermarker whose backend always fails."""
+    """A fake watermarker whose backend fails after n_until_fail happy calls."""
+
+    def __init__(self, n_until_fail: int = 0) -> None:
+        super().__init__()
+        self.n_until_fail = n_until_fail
 
     def _watermark_audio(self, data: AudioTensor, state: None) -> AudioTensor:
+        if self.n_until_fail:
+            self.n_until_fail -= 1
+            return super()._watermark_audio(data, state)
         raise RuntimeError("watermarking failed")
 
 
 def _audio_stage_pool(
     client: FakeStageClient,
     *,
-    output_processor: FakeOutputProcessor | None = None,
+    output_processor: FakeOutputProcessor | MultimodalOutputProcessor | None = None,
     watermarker: Watermarker | None = None,
+    strict: bool = True,
 ) -> StagePool:
     return StagePool(
         0,
         client,
         output_processor=output_processor,
         watermarkers={"audio": watermarker or _OffsetAudioWatermarker()},
-        strict_watermarking=True,
+        strict_watermarking=strict,
     )
 
 
@@ -1422,6 +1431,55 @@ def _diffusion_audio_output(request_id: str, sample_rate: int | None) -> OmniReq
         multimodal_output={"audio": torch.zeros(1, 1, 8), "audio_sample_rate": sample_rate},
         final_output_type="audio",
     )
+
+
+async def _llm_audio_pool_with_request(watermarker: Watermarker, *, strict: bool = True, req_id: str) -> StagePool:
+    """Build an LLM audio stage pool with the real output processor, and submit a request to it."""
+    processor = MultimodalOutputProcessor(tokenizer=None, log_stats=False)
+    pool = _audio_stage_pool(
+        _audio_stage_client("llm"), output_processor=processor, watermarker=watermarker, strict=strict
+    )
+    params = SamplingParams(detokenize=False)
+    request = _processed_request(req_id, params)
+    request.external_req_id = req_id
+    state = OrchestratorRequestState(request_id=req_id, sampling_params_list=[params], final_stage_id=0)
+    await pool.submit_initial(req_id, state, request)
+    return pool
+
+
+def _llm_audio_chunk(*, req_id: str, finished: bool) -> OmniEngineCoreOutputs:
+    """Build one audio chunk of a request, which may or may not be the last one."""
+    output = OmniEngineCoreOutput(
+        request_id=req_id,
+        new_token_ids=[1],
+        multimodal_output={"model_outputs": torch.zeros(8), "sr": 24_000},
+        finish_reason=FinishReason.STOP if finished else None,
+    )
+    return OmniEngineCoreOutputs(outputs=[output], timestamp=1.0)
+
+
+def _watermark_counts(model_name: str) -> dict[str, float]:
+    """Get the non-zero audio watermark request counts for a model, by status."""
+    counts = {}
+    for status in WatermarkStatus:
+        labels = {"model_name": model_name, "modality": "audio", "status": status.value}
+        if count := REGISTRY.get_sample_value(metric_defs.WATERMARK_REQUESTS + "_total", labels):
+            counts[status.value] = count
+    return counts
+
+
+async def _start_failing_stream(
+    model_name: str, prom_metrics: OmniPrometheusMetrics, strict: bool, req_id: str
+) -> StagePool:
+    pool = await _llm_audio_pool_with_request(_FailingAudioWatermarker(ok_calls=1), strict=strict, req_id=req_id)
+
+    # The first chunk is watermarked, and nothing is counted before the request ends
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False), prom_metrics=prom_metrics)
+    assert _watermark_counts(model_name) == {}
+
+    # The second chunk fails. Note that the error output ends the request if strict is True
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False), prom_metrics=prom_metrics)
+    return pool
 
 
 @pytest.mark.asyncio
@@ -1502,7 +1560,6 @@ async def test_finished_request_watermark_status_is_counted(
     inc_status: str,
 ) -> None:
     """Ensure a finished request is counted by whether its output was watermarked."""
-    all_statuses = ["watermarked", "skipped", "not_watermarked"]
     # We use this tests's ID as model name to ensure Prometheus metrics don't pollute other tests
     model_name = request.node.nodeid
     stage0 = _audio_stage_client("diffusion")
@@ -1527,12 +1584,76 @@ async def test_finished_request_watermark_status_is_counted(
 
         orchestrator_fixture.output_sync_q.get(timeout=2.0)
         # Ensure that Audio watermarking metrics are incremented for the correct status
-        for status in all_statuses:
-            labels = {"model_name": model_name, "modality": "audio", "status": status}
-            count = REGISTRY.get_sample_value(metric_defs.WATERMARK_REQUESTS + "_total", labels) or 0
-            assert count == (1 if status == inc_status else 0)
+        assert _watermark_counts(model_name) == {inc_status: 1}
     finally:
         await _shutdown_orchestrator(orchestrator_fixture)
+
+
+@pytest.mark.asyncio
+async def test_stream_failure_with_strict_watermark_increments_skipped(
+    request: pytest.FixtureRequest,
+) -> None:
+    """Ensure a stream whose watermarking fails midway is counted once, as skipped, when it ends."""
+    model_name = request.node.nodeid
+    prom_metrics = OmniPrometheusMetrics(model_name=model_name)
+    req_id = "stream-req"
+    await _start_failing_stream(model_name, prom_metrics, strict=True, req_id=req_id)
+    assert _watermark_counts(model_name) == {"skipped": 1}
+
+
+@pytest.mark.asyncio
+async def test_stream_failure_with_non_strict_watermark_increments_skipped(
+    request: pytest.FixtureRequest,
+) -> None:
+    """Ensure a stream whose watermarking fails midway is counted once, as skipped, when it ends."""
+    model_name = request.node.nodeid
+    prom_metrics = OmniPrometheusMetrics(model_name=model_name)
+    req_id = "stream-req"
+    pool = await _start_failing_stream(model_name, prom_metrics, strict=False, req_id=req_id)
+
+    # With non-strict, nothing is counted until the request finishes, and then it's counted as skipped
+    assert _watermark_counts(model_name) == {}
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=True), prom_metrics=prom_metrics)
+    assert _watermark_counts(model_name) == {"skipped": 1}
+
+
+@pytest.mark.asyncio
+async def test_request_aborted_during_watermarking_is_not_counted(request: pytest.FixtureRequest) -> None:
+    """Ensure a request aborted while its output is being watermarked isn't counted as finished."""
+    model_name = request.node.nodeid
+    watermark_started = threading.Event()
+    release_watermark = threading.Event()
+    # Timeout is just to make sure this test doesn't hang the CI if it fails
+    timeout_sec = 5
+    req_id = "abort-req"
+
+    def watermark_output(_request_id, samples, _metadata):
+        # Runs in the watermark worker thread, and blocks until the test releases it
+        watermark_started.set()
+        release_watermark.wait(timeout=timeout_sec)
+        return samples
+
+    watermarker = MagicMock()
+    watermarker.watermark_output.side_effect = watermark_output
+    pool = await _llm_audio_pool_with_request(watermarker, req_id=req_id)
+    processing = asyncio.create_task(
+        pool.process_llm_raw_outputs(
+            0,
+            _llm_audio_chunk(req_id=req_id, finished=False),
+            prom_metrics=OmniPrometheusMetrics(model_name=model_name),
+        )
+    )
+    # Wait until processing is paused mid-watermark, holding the watermark lock, with the req still in the processor
+    assert await asyncio.to_thread(watermark_started.wait, timeout_sec)
+
+    # The abort drops the req from the output processor, but blocks on the watermark lock
+    aborting = asyncio.create_task(pool.abort_requests([req_id]))
+    await _wait_for(lambda: req_id not in pool.output_processor.request_states)
+
+    # Release and ensure the req isn't counted in watermarking metrics due to abort
+    release_watermark.set()
+    await asyncio.gather(processing, aborting)
+    assert _watermark_counts(model_name) == {}
 
 
 @pytest.mark.asyncio

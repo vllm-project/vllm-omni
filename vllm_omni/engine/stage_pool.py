@@ -1953,7 +1953,6 @@ class StagePool:
         if raw_client is None:
             return []
         client = cast(StagePoolLLMClient, raw_client)
-        active_request_ids = self._active_request_ids(raw_outputs)
         for eco in raw_outputs.outputs:
             # A payload can arrive after its request was cleaned up (e.g. aborted); don't keep it then.
             if eco.stage_payload is not None and self.get_bound_replica_id(eco.request_id) is not None:
@@ -1961,6 +1960,9 @@ class StagePool:
 
         processor = self.output_processor
         watermark_failed_request_ids = await self._process_watermark_outputs(raw_outputs.outputs)
+        # NOTE: Careful about ordering here, we need to be careful to take this after
+        # processing watermarks since an abort could also land during it
+        active_request_ids = self._active_request_ids(raw_outputs)
         processed = processor.process_outputs(
             raw_outputs.outputs,
             raw_outputs.timestamp,
