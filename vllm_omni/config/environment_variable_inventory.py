@@ -213,6 +213,8 @@ _MODEL_PROMOTE = (
     "VLLM_GEPARD_FIRST_CHUNK_FRAMES",
     "VLLM_GEPARD_LOOKBACK_FRAMES",
     "VLLM_OMNI_FISH_KVCACHE_ATTN",
+    # MiniMax-H3: opt-in rank-local reference-video tile uploads (experimental, default off).
+    "VLLM_OMNI_H3_VAE_STREAM_TILE",
     "VLLM_OMNI_MOSS_LOCAL_SHORT_ATTN",
     "VLLM_OMNI_MOSS_REF_ATTN",
     "VLLM_OMNI_MOSS_REF_BATCHED_TRANSFER",
