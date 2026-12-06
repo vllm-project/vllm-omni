@@ -30,6 +30,8 @@ def resolve_minimax_h3_base_source(custom_pipeline_args: Mapping[str, Any] | Non
 
 @dataclass(frozen=True)
 class MiniMaxH3SingleFileSpec:
+    """DiT config derived from a single-file checkpoint's tensor names, shapes and dtypes."""
+
     transformer_config: dict[str, Any]
 
     @classmethod

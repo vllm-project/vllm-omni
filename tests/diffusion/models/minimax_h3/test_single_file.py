@@ -40,7 +40,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 @pytest.fixture
 def checkpoint_tensors():
-    # One DiT block and one text-refiner block; independent hand-sized fixture.
     shapes = {
         "adaln_t_table": (3, 2),
         "adaln_basis": (2, 4),
@@ -97,7 +96,6 @@ def test_inspect_compressed_checkpoint_derives_native_architecture(tmp_path, che
 
 
 def test_inspect_accepts_fp16_adaln_projections(tmp_path, checkpoint_tensors):
-    # Comfy-Org's pruned H3 files store the AdaLN projections in FP16.
     for name in checkpoint_tensors:
         if ".adaln_proj." in name:
             checkpoint_tensors[name] = checkpoint_tensors[name].half()
@@ -252,7 +250,6 @@ def test_single_file_disaggregated_decoder_uses_base_components(tmp_path, monkey
         (None, False, "default", "42ed227ee7df40d41602854ae760620d6eb651fe"),
     ],
 )
-# Glob metacharacters in the directory or the filename must not hide the file.
 @pytest.mark.parametrize(
     ("folders", "filename"),
     [
@@ -273,7 +270,6 @@ def test_pipeline_loads_selected_file_for_each_task(
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0))
     monkeypatch.setattr(blocks, "Attention", _FakeAttention)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
-    # Upstream probes the accelerator for the SM120 AdaLN-offload default; keep these CPU-only tests off CUDA.
     monkeypatch.setattr(h3.current_omni_platform, "get_device_capability", lambda *args, **kwargs: (8, 9))
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     monkeypatch.setattr(pipeline_module, "get_local_device", lambda: torch.device("cpu"))
@@ -328,7 +324,6 @@ def test_pipeline_loads_selected_file_for_each_task(
     )
     config.enrich_config()
     if task is None:
-        # One file holds one DiT: the default combined partition is rejected before any download.
         with pytest.raises(ValueError, match="holds one DiT"):
             pipeline_module.MiniMaxH3Pipeline(od_config=config)
         assert base_download_calls == []
@@ -380,8 +375,6 @@ def test_pipeline_loads_selected_file_for_each_task(
         assert restored.dtype == targets[name].dtype
         torch.testing.assert_close(restored, targets[name], rtol=0, atol=0)
 
-    # DLO realizes checkpoint tensors before post-load validation. Mixed BF16
-    # checkpoints must be cast to their FP32 runtime targets at that boundary.
     backend = object.__new__(DistributedLayerwiseOffloadBackend)
     backend.device = torch.device("cpu")
     backend._using_rank_local_mmap = True
@@ -398,7 +391,6 @@ def test_pipeline_loads_selected_file_for_each_task(
 
 
 def test_single_file_rejects_file_backed_offload(tmp_path, checkpoint_tensors, monkeypatch):
-    # File-backed offload reads per-component manifests, which a single file does not have.
     monkeypatch.setattr(pipeline_module, "get_local_device", lambda: torch.device("cuda"))
     monkeypatch.setattr(pipeline_module, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
     root = tmp_path / "base" / "FL2VA"

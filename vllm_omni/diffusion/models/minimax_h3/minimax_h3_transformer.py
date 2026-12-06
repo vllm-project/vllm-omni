@@ -860,13 +860,10 @@ class MiniMaxH3DiTModel(nn.Module):
         from .checkpoint_quantization import FastH3NVFP4Config
 
         self._serialized_weight_map = quant_config.weight_map if isinstance(quant_config, FastH3NVFP4Config) else {}
-        # ComfyUI-layout single files already store QKV in vLLM's packed order.
         self._grouped_qkv_weights = grouped_qkv_weights
         self._rope_theta = float(config_mapping.get("rope_theta", 10000.0))
         arch = MiniMaxH3DiTArchConfig.from_mapping(config_mapping)
         self.arch = arch
-        # Curve AdaLN linears are FP32 inside otherwise BF16 blocks. Preserve
-        # their storage dtype when HSDP all-gathers a block for execution.
         self._hsdp_preserve_parameter_dtypes = arch.adaln_curve_grid is not None
         cache_config = getattr(od_config, "cache_config", {})
         enabled = (
@@ -1192,9 +1189,6 @@ class MiniMaxH3DiTModel(nn.Module):
         for name, loaded_weight in weights:
             layout = "plain"
             if curve_weights:
-                # These optional tensors describe the dense-to-curve adapter
-                # basis. Native inference consumes only the stored table and
-                # already-compressed projections, as in ComfyUI.
                 if name in {"adaln_basis", "adaln_mean"}:
                     continue
                 if name == "adaln_t_table":
@@ -1235,7 +1229,6 @@ class MiniMaxH3DiTModel(nn.Module):
             elif name.endswith((".attn.qkv_proj.weight", ".attn.qkv_proj.weight_scale")) and getattr(
                 self, "_grouped_qkv_weights", True
             ):
-                # Default True: some callers build the model without this constructor path.
                 # The native checkpoint groups Q/K/V per head for both the
                 # weight and its scale. Transform both before entering vLLM's
                 # loader so each scale stays aligned with its weight rows.

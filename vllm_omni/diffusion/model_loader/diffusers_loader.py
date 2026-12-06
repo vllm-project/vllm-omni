@@ -366,7 +366,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         else:
             hf_weights_files = []
             for pattern in allow_patterns:
-                # Match relative to the folder so its own name is never read as a pattern.
                 hf_weights_files += [
                     os.path.join(hf_folder, filename) for filename in glob.glob(pattern, root_dir=hf_folder)
                 ]

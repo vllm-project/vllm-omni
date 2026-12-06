@@ -321,6 +321,8 @@ def test_loader_adapter_declares_equivalent_direct_mmap_transform(monkeypatch):
 
     assert policy.transform(checkpoint_weight)[:, 0].tolist() == [0, 3, 1, 4, 2, 5]
     assert not hasattr(attention.qkv_proj.weight, "mmap_weight_transform")
+    fp32_target = torch.zeros(1, dtype=torch.float32)
+    assert adapter.policy_for("transformer.blocks.0.attn.q_norm.weight", fp32_target).transform is None
 
 
 def test_pipeline_resolves_transformer_component_quant_config():

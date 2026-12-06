@@ -69,7 +69,6 @@ def test_dense_projection_keeps_original_silu_and_bf16():
 def curve_model(monkeypatch):
     monkeypatch.setattr(blocks, "Attention", _FakeAttention)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
-    # Upstream probes the accelerator for the SM120 AdaLN-offload default; keep these CPU-only tests off CUDA.
     monkeypatch.setattr(h3.current_omni_platform, "get_device_capability", lambda *args, **kwargs: (8, 9))
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     config = _small_od_config()
@@ -118,6 +117,4 @@ def test_hsdp_preserves_compressed_projection_precision(curve_model, monkeypatch
         hsdp.HSDPInferenceConfig(enabled=True, hsdp_shard_size=2),
         target_device=torch.device("cpu"),
     )
-    # The default policy casts block parameters on all-gather. Curve projections
-    # must retain FP32, while the official dense model keeps its existing policy.
     assert context.hsdp_kwargs["mp_policy"].param_dtype == (None if compressed else torch.bfloat16)

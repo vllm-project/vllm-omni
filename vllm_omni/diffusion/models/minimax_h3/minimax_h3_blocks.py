@@ -683,8 +683,6 @@ class MiniMaxH3AdalnProj(nn.Module):
         self.expand_ratio = expand_ratio
         self.modality_num = modality_num
         self.hidden_size = arch.hidden_size
-        # Compressed ComfyUI-layout checkpoints store the activated time
-        # embedding as curve coordinates and project them in FP32 (no SiLU).
         self._use_adaln_curve = arch.adaln_curve_grid is not None
         # Allocate host weights from the start: moving them after construction
         # would still require enough VRAM for the complete resident model.

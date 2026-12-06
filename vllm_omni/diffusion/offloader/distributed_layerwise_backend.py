@@ -1523,9 +1523,6 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 )
             tensor = file_cache[binding.file_path].get_tensor(binding.checkpoint_key)
             if tensor.dtype != target.dtype and binding.transform is not None:
-                # Post-load hooks and rank-local staging require the runtime
-                # dtype. Materialize dtype-changing conversions here; defer
-                # layout-only transformations to bounded block staging.
                 tensor = binding.transform(tensor)
                 if tensor.dtype != target.dtype:
                     raise RuntimeError(f"Invalid dtype transform for mmap tensor {runtime_name!r}")

@@ -815,7 +815,6 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
             created["dit"].append((args, kwargs))
 
     class CustomDiT(FakeDiT):
-        # Mirror TaoMateH3DiTModel: derived DiTs keep the base constructor signature.
         def __init__(self, od_config, quant_config=None, *, diffusers_weights=None):
             super().__init__(od_config, quant_config=quant_config, diffusers_weights=diffusers_weights)
 

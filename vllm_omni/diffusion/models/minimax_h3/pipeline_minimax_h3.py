@@ -317,8 +317,6 @@ def _resolve_minimax_h3_model_root(
             return path.parent
         return path
     if not load_transformer:
-        # A single-file DiT supplies the transformer; only the shared encoders,
-        # VAEs and release metadata come from the base repository.
         component_partition = "FL2VA"
         components = ["video_vae", "audio_vae"]
         if load_text_encoder:
@@ -1223,7 +1221,6 @@ class MiniMaxH3Pipeline(
         component_revision = od_config.revision
         checkpoint_path = None
         if single_file:
-            # Keep the snapshot filename: Hub cache files are symlinks to blobs.
             checkpoint_path = Path(str(od_config.model)).absolute()
             spec = MiniMaxH3SingleFileSpec.from_file(checkpoint_path)
             od_config.set_tf_model_config(TransformerConfig.from_dict(spec.transformer_config))
@@ -1355,8 +1352,6 @@ class MiniMaxH3Pipeline(
         )
         transformer_component = self._fasth3_checkpoint.transformer_component if modular else "transformer"
         if single_file:
-            # Both tasks use the same base encoders and VAEs. Only their release
-            # metadata and conditioning differ; the selected file supplies each DiT.
             model_path = model_root / "FL2VA"
             vae_model_path = model_path
             encoder_model_path = model_path
@@ -1429,8 +1424,6 @@ class MiniMaxH3Pipeline(
                 ),
             )
         transformer_cls = type(self)._transformer_cls or MiniMaxH3DiTModel
-        # Only single files change the QKV layout; subclasses such as
-        # TaoMateH3DiTModel keep the original constructor signature.
         single_file_kwargs = {"grouped_qkv_weights": False} if single_file else {}
         with torch.device("meta") if file_backed else nullcontext():
             self.transformer = transformer_cls(

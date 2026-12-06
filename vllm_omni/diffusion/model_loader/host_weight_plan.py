@@ -126,7 +126,6 @@ def _add_safetensors_source(
     allow_patterns: list[str] | None = None,
 ) -> int:
     indexed_keys = 0
-    # Match the ordinary loader: explicit weight patterns bypass shard indices.
     index_files = (
         sorted(glob.glob(os.path.join(glob.escape(checkpoint_dir), "*.safetensors.index.json")))
         if allow_patterns is None
@@ -149,7 +148,6 @@ def _add_safetensors_source(
                 indexed_keys += 1
         return indexed_keys
 
-    # Match relative to the directory so its own name is never read as a pattern.
     weight_files = {
         os.path.join(checkpoint_dir, filename)
         for pattern in (["*.safetensors"] if allow_patterns is None else allow_patterns)
