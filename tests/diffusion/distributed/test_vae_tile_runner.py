@@ -1,0 +1,152 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Unit coverage for the shared VAE tile runner: grouping and K batching (RFC #10537 PR1)."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask
+from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
+
+
+def _contract(**kwargs) -> VaeTileContract:
+    values = dict(
+        operation="decode",
+        batching_safe=True,
+        concurrent_safe=False,
+        capture_safe=False,
+        mutable_state="none",
+        resident_weights=True,
+        weight_generation=0,
+    )
+    values.update(kwargs)
+    return VaeTileContract(**values)
+
+
+def _runner(*, batch_size: int = 1, device: str = "cpu", decode_fn=None, **contract_kwargs) -> VaeTileRunner:
+    return VaeTileRunner(
+        decoder_identity="unit-test",
+        device=torch.device(device),
+        decode_fn=decode_fn or (lambda x: x * 2 + 1),
+        contract=_contract(**contract_kwargs),
+        limits=VaeTileLimits(batch_size=batch_size),
+    )
+
+
+def _tiles(count: int = 5, shape=(1, 2, 1, 4, 4), device="cpu", start=0) -> list[TileTask]:
+    return [TileTask(i, (i,), torch.full(shape, float(i + 1), device=device)) for i in range(start, start + count)]
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_limits_reject_invalid_values():
+    with pytest.raises(ValueError, match="positive"):
+        VaeTileLimits(batch_size=0)
+    with pytest.raises(ValueError, match="max_streams"):
+        VaeTileLimits(max_streams=0)
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_k1_preserves_tile_ids_and_owned_outputs():
+    runner = _runner(batch_size=1)
+    tasks = _tiles(3)
+    outputs = runner.run(tasks)
+    assert [tile_id for tile_id, _ in outputs] == [task.tile_id for task in tasks]
+    for task, (_, value) in zip(tasks, outputs):
+        assert torch.equal(value, task.tensor * 2 + 1)
+        assert value.data_ptr() != task.tensor.data_ptr()
+    assert runner.last_run["eager_batches"] == 3
+    assert runner.last_run["full_batches"] == 3
+    assert runner.last_run["tail_batches"] == 0
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_full_and_tail_batches_preserve_order_and_extents():
+    seen: list[tuple[int, ...]] = []
+
+    def decode_fn(x: torch.Tensor) -> torch.Tensor:
+        seen.append(tuple(x.shape))
+        return x * 3
+
+    runner = _runner(batch_size=4, decode_fn=decode_fn)
+    tasks = _tiles(10)
+    outputs = runner.run(tasks)
+    assert seen == [(4, 2, 1, 4, 4), (4, 2, 1, 4, 4), (2, 2, 1, 4, 4)]
+    assert [tile_id for tile_id, _ in outputs] == list(range(10))
+    for task, (_, value) in zip(tasks, outputs):
+        assert value.shape == task.tensor.shape
+        assert torch.equal(value, task.tensor * 3)
+    assert runner.last_run["full_batches"] == 2
+    assert runner.last_run["tail_batches"] == 1
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_mixed_shapes_group_independently():
+    seen: list[tuple[int, ...]] = []
+
+    def decode_fn(x: torch.Tensor) -> torch.Tensor:
+        seen.append(tuple(x.shape))
+        return x + 1
+
+    runner = _runner(batch_size=4, decode_fn=decode_fn)
+    tasks = _tiles(3, shape=(1, 2, 1, 4, 4)) + _tiles(2, shape=(1, 2, 1, 3, 5), start=100)
+    outputs = dict(runner.run(tasks))
+    assert seen == [(3, 2, 1, 4, 4), (2, 2, 1, 3, 5)]
+    assert set(outputs) == {0, 1, 2, 100, 101}
+    assert outputs[0].shape == (1, 2, 1, 4, 4)
+    assert outputs[100].shape == (1, 2, 1, 3, 5)
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_k_gt_1_requires_batching_safe():
+    with pytest.raises(ValueError, match="batching_safe"):
+        _runner(batch_size=2, batching_safe=False)
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_duplicate_ids_reentry_invalidation_and_close():
+    runner = _runner(batch_size=2)
+    tasks = _tiles(2)
+    with pytest.raises(ValueError, match="Duplicate"):
+        runner.run([tasks[0], tasks[0]])
+    with runner._exclusive():
+        with pytest.raises(RuntimeError, match="already executing"):
+            runner.run(tasks)
+    assert len(runner.run(tasks)) == 2
+    # Weight-generation change: serve serially and unprepared until re-admitted.
+    runner.invalidate("test")
+    assert runner.generation == 1
+    assert len(runner.run(tasks)) == 2
+    assert runner.last_run["fallback_reason"] == "unprepared"
+    runner.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        runner.run(tasks)
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_exec_many_hook_matches_per_tile_loop():
+    from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import (
+        DistributedOperator,
+    )
+
+    runner = _runner(batch_size=3)
+    tasks = _tiles(5)
+    operator = DistributedOperator(
+        split=lambda z: ([], None),
+        exec=lambda task: task.tensor * 2 + 1,
+        merge=lambda *_: None,
+        exec_many=runner.run,
+    )
+    via_hook = operator.exec_many(tasks)
+    via_loop = [(task.tile_id, operator.exec(task)) for task in tasks]
+    assert [tile_id for tile_id, _ in via_hook] == [tile_id for tile_id, _ in via_loop]
+    for (_, left), (_, right) in zip(via_hook, via_loop):
+        assert torch.equal(left, right)
