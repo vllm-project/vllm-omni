@@ -456,3 +456,22 @@ def test_ltx_audio_weight_loader_ignores_video_weights_and_loads_audio_weights(m
 
     assert loaded == {"audio_proj_in.weight"}
     torch.testing.assert_close(model.audio_proj_in.weight, replacement)
+
+
+def test_ltx_audio_regional_compile_disables_nonstandard_norms_idempotently():
+    norm = nn.Identity()
+    block = SimpleNamespace(
+        audio_norm1=norm,
+        audio_norm2=norm,
+        audio_norm3=norm,
+        audio_attn1=SimpleNamespace(norm_q=norm, norm_k=norm),
+        audio_attn2=SimpleNamespace(norm_q=norm, norm_k=norm),
+    )
+    model = SimpleNamespace(transformer_blocks=[block])
+
+    LTX2AudioTransformerModel.prepare_regional_compile(model)
+    disabled_forward = norm.forward
+    LTX2AudioTransformerModel.prepare_regional_compile(model)
+
+    assert getattr(disabled_forward, "_torchdynamo_disable", False)
+    assert norm.forward == disabled_forward
