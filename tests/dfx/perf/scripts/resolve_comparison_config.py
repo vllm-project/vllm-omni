@@ -660,6 +660,15 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
         raise ValueError("Unsupported deployment adapter profile")
     if workload.get("endpoint") == "/v1/realtime":
         sampling = {}
+    for field, change in adapter.get("extra_body_overrides", {}).items():
+        if (
+            not isinstance(change, dict)
+            or not change.get("reason")
+            or "value" not in change
+            or sampling.get(field) != change.get("expected")
+        ):
+            raise ValueError(f"Projected request field {field} no longer matches the reviewed override")
+        sampling[field] = change["value"]
     if set(adapter.get("extra_body_additions", {})) & set(sampling):
         raise ValueError("Adapter request additions collide with projected stage 1 sampling")
     additions = {**adapter.get("extra_body_additions", {}), **sampling}
@@ -692,6 +701,7 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
         "overrides": adapter.get("benchmark_overrides", {}),
         "benchmark_additions": adapter.get("benchmark_additions", {}),
         "request_additions": additions,
+        "extra_body_overrides": adapter.get("extra_body_overrides", {}),
     }
     if adapter.get("hardware_override"):
         comparison["hardware_override"] = copy.deepcopy(adapter["hardware_override"])

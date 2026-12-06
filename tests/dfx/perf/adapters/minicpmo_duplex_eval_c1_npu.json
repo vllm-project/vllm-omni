@@ -11,7 +11,10 @@
   "test_name": "test_sglang_minicpmo_duplex_eval_npu_c1",
   "server_type": "sglang-omni",
   "server_params": {
-    "serve_args": {"config": "tests/dfx/perf/deploy/sgl_minicpmo_duplex_eval_npu_c1.yaml"},
+    "serve_args": {
+      "config": "tests/dfx/perf/deploy/sgl_minicpmo_duplex_eval_npu_c1.yaml",
+      "enable-realtime": true
+    },
     "env": {
       "SGLANG_OMNI_STARTUP_TIMEOUT": "1800",
       "SGLANG_OMNI_WARMUP_TIMEOUT": "1800"
@@ -43,7 +46,7 @@
       "Issue 192 NPU row: one inference device, three stages, stage 2 has two replicas, chunk concurrency 1, busy RTF. This job selects only c1_perf (15 prompts). The C8 / 120-prompt point is not a job.",
       "pytest num_cards 2 is the VL-7B judge on the second card, not a second model device. The job uses a3_npu_2 so that judge card is present.",
       "Placement follows the GPU duplex row (Thinker, Talker, and two Code2Wav replicas on device 0). It does not reuse the Seed-TTS NPU layout that puts Code2Wav on device 1.",
-      "The source deploy is minicpmo_4_5.yaml. SGLang has no duplex session_mode flag in sgl_minicpmo_duplex_eval_npu_c1.yaml.",
+      "The source deploy is minicpmo_4_5.yaml. SGLang --variant session cannot be combined with this --config, so the one-device replica layout stays and --enable-realtime mounts /v1/realtime.",
       "SGLang speculative decoding is disabled; the vLLM source keeps ngram. Thinker radix stays enabled while the vLLM duplex deploy keeps prefix caching off.",
       "Per-replica NPU memory and graph capture for two Code2Wav replicas on one 910C device are not validated by this config."
     ],

@@ -21,4 +21,6 @@ serve_args:
   ring-degree: 1
   cfg-parallel-size: 1
   vae-tiling: true
+  # Init on an 80GB H100 fills ~74 GiB and then fails a 1.5 GiB allocation.
+  text-encoder-cpu-offload: true
   warmup-mode: "off"

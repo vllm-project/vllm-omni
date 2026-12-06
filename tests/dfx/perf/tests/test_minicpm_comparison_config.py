@@ -47,6 +47,11 @@ def test_seed_tts_workload_and_cli_evidence(recipe, monkeypatch):
     )
     assert params["max_seed_tts_mean_wer"] == 0.05 and params["min_seed_tts_mean_sim"] == 0.8
     assert params["seed_tts_wer_eval"] is True
+    assert params["extra_body"]["talker_max_new_tokens"] == 3968
+    assert params["benchmark_env"] == {
+        "SEED_TTS_EVAL_DEVICE": "cuda:1",
+        "SEED_TTS_SIM_DEVICE": "cuda:1",
+    }
     assert result["mark"][0]["hardware_marks"] == {"res": {"cuda": "H100"}, "num_cards": 2}
     assert "baseline" not in params
     raw = (recipe / BASE).read_bytes()

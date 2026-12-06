@@ -59,6 +59,11 @@ def _serve_args(values: dict[str, Any]) -> list[str]:
             path = Path(str(value))
             value = path if path.is_absolute() else _REPO_ROOT / path
         if isinstance(value, bool):
+            # Typer switches such as --enable-realtime do not take a value.
+            if key == "enable-realtime":
+                if value:
+                    args.append(flag)
+                continue
             args.extend([flag, str(value).lower()])
         elif isinstance(value, dict):
             args.extend([flag, json.dumps(value, separators=(",", ":"))])

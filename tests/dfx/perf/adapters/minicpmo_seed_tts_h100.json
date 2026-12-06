@@ -35,6 +35,22 @@
       }
     }
   },
+  "extra_body_overrides": {
+    "talker_max_new_tokens": {
+      "expected": 4096,
+      "value": 3968,
+      "reason": "The Talker context is 4096 tokens and the scheduler capacity is 4095. A 4096-token generation budget plus the 21-32 token prompt is rejected for every Seed-TTS request. 3968 leaves 127 tokens for that prompt. The thinker text budget stays the Seed-TTS default of 2048."
+    }
+  },
+  "benchmark_additions": {
+    "benchmark_env": {
+      "value": {
+        "SEED_TTS_EVAL_DEVICE": "cuda:1",
+        "SEED_TTS_SIM_DEVICE": "cuda:1"
+      },
+      "reason": "The model occupies GPU 0. The second card is the Whisper and SIM scorer, matching the source description. WER and SIM stay enabled."
+    }
+  },
   "result_metadata": {
     "benchmark_suite": "minicpmo-seed-tts",
     "configuration": "sglang-h100-one-gpu-code2wav-replica2",
@@ -43,7 +59,9 @@
       "Issue 192 H100 row: one GPU, three stages, stage 2 has two replicas. Source case is test_minicpmo_4_5_cuda_async_seed_tts. This job selects only seed-tts-c64 (1088 prompts, concurrency 64). The C1 and C16/C32 points are not jobs.",
       "pytest num_cards 2 is the second GPU for Whisper and SIM, not a second model GPU.",
       "sgl_minicpmo_seed_tts_h100.yaml places Thinker, Talker, and two Code2Wav replicas on GPU 0. SGLang speculative decoding is disabled; the vLLM source keeps ngram on stages 0 and 1.",
-      "The vLLM deploy keeps prefix caching off. This SGLang deploy leaves thinker radix enabled."
+      "The vLLM deploy keeps prefix caching off. This SGLang deploy leaves thinker radix enabled.",
+      "Talker max new tokens is 3968, not the source sampling default of 4096, because that default does not fit the 4096-token Talker context.",
+      "Whisper and WavLM use cuda:1."
     ],
     "speaker_source": "dataset_reference_audio",
     "inference_devices": 1,

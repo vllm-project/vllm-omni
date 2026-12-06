@@ -19,4 +19,7 @@ serve_args:
   backend: sglang
   num-gpus: 4
   vae-tiling: true
+  # Init on an 80GB H100 fills ~74 GiB and then fails a 1.5 GiB allocation.
+  # Keep the text encoder on CPU so that buffer is not taken from the DiT card.
+  text-encoder-cpu-offload: true
   warmup-mode: "off"

@@ -49,7 +49,7 @@ def test_adapter_keeps_source_workload(name):
             [1088],
             0,
         )
-        assert params["extra_body"]["talker_max_new_tokens"]
+        assert params["extra_body"]["talker_max_new_tokens"] == 3968
         assert mark["num_cards"] == 2
     elif name == "minicpm-duplex":
         assert (params["name"], params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == (
@@ -97,7 +97,13 @@ def test_adapter_keeps_source_workload(name):
         assert (params["num_warmups"], params["seed"], params["extra_body"]["seed"]) == (2, 42, 42)
         assert params["extra_body"]["num_inference_steps"] == 8
         serve = case["server_params"]["serve_args"]
-        assert serve == {"backend": "sglang", "num-gpus": 4, "vae-tiling": True, "warmup-mode": "off"}
+        assert serve == {
+            "backend": "sglang",
+            "num-gpus": 4,
+            "vae-tiling": True,
+            "text-encoder-cpu-offload": True,
+            "warmup-mode": "off",
+        }
         assert mark["num_cards"] == 4
     elif name == "hunyuan-dit":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == (
@@ -158,6 +164,16 @@ def test_h100_adapter_keeps_cuda_mark(name):
         )
         assert case["server_params"]["serve_args"]["ulysses-degree"] == 4
         assert mark["num_cards"] == 4
+
+
+def test_duplex_realtime_flag_is_bare():
+    from tests.dfx.perf.scripts.sglang_omni_server import _serve_args
+
+    case = resolve(Path("tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_h100.json"))
+    rendered = _serve_args(case["server_params"]["serve_args"])
+    assert case["server_params"]["serve_args"]["enable-realtime"] is True
+    assert "--enable-realtime" in rendered
+    assert "true" not in rendered
 
 
 def test_formal_minicpm_stays_distinct_from_the_smoke():

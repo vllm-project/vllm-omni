@@ -298,6 +298,10 @@ def test_qwen3_omni_comparison_matches_seed_tts_source() -> None:
         baseline["num_prompts"],
     )
     assert workload["omni_isolate_prefix_cache"] is False
+    assert workload["benchmark_env"]["SEED_TTS_EVAL_DEVICE"] == "cuda:1"
+    assert workload["benchmark_env"]["SEED_TTS_SIM_DEVICE"] == "cuda:1"
+    assert workload["benchmark_env"]["SEED_TTS_WER_EVAL"] == "1"
+    assert workload["seed_tts_wer_eval"] is True
     assert deploy["stages"]["thinker"]["engine"]["disable_radix_cache"] is True
     assert deploy["stages"]["talker_ar"]["engine"]["disable_radix_cache"] is True
 

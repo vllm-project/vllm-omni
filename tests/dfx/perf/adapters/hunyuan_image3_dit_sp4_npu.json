@@ -57,6 +57,7 @@
       "ring-degree": 1,
       "cfg-parallel-size": 1,
       "vae-tiling": true,
+      "text-encoder-cpu-offload": true,
       "warmup-mode": "off"
     },
     "expected_pipeline": "hunyuan_image3_dit"

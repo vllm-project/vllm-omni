@@ -53,6 +53,13 @@
       }
     }
   },
+  "extra_body_overrides": {
+    "talker_max_new_tokens": {
+      "expected": 4096,
+      "value": 3968,
+      "reason": "The Talker context is 4096 tokens and the scheduler capacity is 4095. A 4096-token generation budget plus the prompt is rejected. 3968 leaves 127 tokens for that prompt."
+    }
+  },
   "result_metadata": {
     "benchmark_suite": "minicpmo-seed-tts",
     "configuration": "sglang-npu-two-card-code2wav-card1",
