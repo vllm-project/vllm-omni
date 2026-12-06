@@ -867,6 +867,37 @@ def test_hook_synchronizes_tensor_parallel_group() -> None:
     ]
 
 
+class _DLORegistry:
+    def __init__(self, group: object) -> None:
+        self._hook = SimpleNamespace(dp_group=group, dp_size=2)
+
+    def get_hook(self, name: str) -> object | None:
+        return self._hook if name == "distributed_layerwise_offload" else None
+
+
+def _dlo_block(group: object) -> torch.nn.Module:
+    block = torch.nn.Module()
+    block._hook_registry = _DLORegistry(group)
+    return block
+
+
+@pytest.mark.parametrize("attr, declared", [("blocks", ["blocks"]), ("gen_layers", [])])
+def test_hook_collects_dlo_groups_from_declared_offload_blocks(attr: str, declared: list[str]) -> None:
+    group = object()
+
+    class Transformer(torch.nn.Module):
+        _layerwise_offload_blocks_attrs = declared
+
+        def __init__(self) -> None:
+            super().__init__()
+            setattr(self, attr, torch.nn.ModuleList([_dlo_block(group), _dlo_block(group)]))
+
+    hook = SeaCacheRootHook(SeaCacheConfig(), extractor_fn=lambda *args, **kwargs: None)
+    hook.initialize_hook(Transformer())
+
+    assert hook._collective_skip_groups == [group]
+
+
 def test_parameter_sharded_hook_fails_open_without_distributed_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
