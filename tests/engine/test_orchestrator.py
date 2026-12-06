@@ -20,6 +20,7 @@ import janus
 import msgspec
 import pytest
 import torch
+from prometheus_client import REGISTRY
 from pytest_mock import MockerFixture
 from vllm.lora.request import LoRARequest
 from vllm.outputs import CompletionOutput, RequestError, RequestOutput
@@ -67,10 +68,12 @@ from vllm_omni.engine.stage_pool import StagePool, StageUnavailableError
 from vllm_omni.entrypoints.client_request_state import ClientRequestState
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams
+from vllm_omni.metrics import OmniPrometheusMetrics
+from vllm_omni.metrics import definitions as metric_defs
 from vllm_omni.metrics.stats import StageRequestStats, StageStats
 from vllm_omni.outputs import OmniRequestOutput, StagePostWarmupMemoryStats
 from vllm_omni.outputs.output_processor import MultimodalOutputProcessor
-from vllm_omni.watermarking import AudioTensor, AudioWatermarkerBase
+from vllm_omni.watermarking import AudioTensor, AudioWatermarkerBase, Watermarker
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -476,6 +479,7 @@ def _build_harness(
     stage_metadata: list[StageMetadata] | None = None,
     weight_sharing: SharingRuntime | None = None,
     dit_load_aware_config: list[dict[str, Any]] | None = None,
+    prom_metrics: OmniPrometheusMetrics | None = None,
 ) -> OrchestratorFixture:
     """Build an Orchestrator test harness.
 
@@ -517,6 +521,7 @@ def _build_harness(
                 async_chunk=async_chunk,
                 log_stats=log_stats,
                 dit_load_aware_config=dit_load_aware_config,
+                prom_metrics=prom_metrics,
             )
             orchestrator.weight_sharing = weight_sharing
             ready_future.set_result((orchestrator, request_queue, output_queue, rpc_queue))
@@ -1384,12 +1389,24 @@ class _OffsetAudioWatermarker(AudioWatermarkerBase[None]):
         raise NotImplementedError("detection is not exercised in these tests")
 
 
-def _audio_stage_pool(client: FakeStageClient, *, output_processor: FakeOutputProcessor | None = None) -> StagePool:
+class _FailingAudioWatermarker(_OffsetAudioWatermarker):
+    """A fake watermarker whose backend always fails."""
+
+    def _watermark_audio(self, data: AudioTensor, state: None) -> AudioTensor:
+        raise RuntimeError("watermarking failed")
+
+
+def _audio_stage_pool(
+    client: FakeStageClient,
+    *,
+    output_processor: FakeOutputProcessor | None = None,
+    watermarker: Watermarker | None = None,
+) -> StagePool:
     return StagePool(
         0,
         client,
         output_processor=output_processor,
-        watermarkers={"audio": _OffsetAudioWatermarker()},
+        watermarkers={"audio": watermarker or _OffsetAudioWatermarker()},
         strict_watermarking=True,
     )
 
@@ -1464,6 +1481,56 @@ async def test_strict_watermark_failure_is_request_scoped(orchestrator_factory) 
         assert output_msg.request_id == "req-good"
         assert torch.equal(output_msg.engine_outputs.multimodal_output["audio"], torch.ones(1, 1, 8))
         assert orchestrator_fixture.thread.is_alive()
+    finally:
+        await _shutdown_orchestrator(orchestrator_fixture)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("watermarker_cls", "watermarking", "inc_status"),
+    [
+        (_OffsetAudioWatermarker, None, "watermarked"),
+        (_FailingAudioWatermarker, None, "skipped"),
+        (_OffsetAudioWatermarker, False, "not_watermarked"),
+    ],
+)
+async def test_finished_request_watermark_status_is_counted(
+    orchestrator_factory,
+    request: pytest.FixtureRequest,
+    watermarker_cls: type[Watermarker],
+    watermarking: bool | None,
+    inc_status: str,
+) -> None:
+    """Ensure a finished request is counted by whether its output was watermarked."""
+    all_statuses = ["watermarked", "skipped", "not_watermarked"]
+    # We use this tests's ID as model name to ensure Prometheus metrics don't pollute other tests
+    model_name = request.node.nodeid
+    stage0 = _audio_stage_client("diffusion")
+    pool = _audio_stage_pool(stage0, watermarker=watermarker_cls())
+    orchestrator_fixture = orchestrator_factory(
+        [stage0],
+        stage_pools=[pool],
+        prom_metrics=OmniPrometheusMetrics(model_name=model_name),
+    )
+    req_id = "wm-req"
+    try:
+        await _enqueue_add_request(
+            orchestrator_fixture,
+            request_id=req_id,
+            prompt={"prompt": "a drum loop"},
+            original_prompt={"prompt": "a drum loop"},
+            sampling_params_list=[OmniDiffusionSamplingParams(watermarking=watermarking)],
+            final_stage_id=0,
+        )
+        await _wait_for(lambda: len(stage0.add_request_calls) == 1)
+        stage0.push_diffusion_output(_diffusion_audio_output(req_id, sample_rate=16_000))
+
+        orchestrator_fixture.output_sync_q.get(timeout=2.0)
+        # Ensure that Audio watermarking metrics are incremented for the correct status
+        for status in all_statuses:
+            labels = {"model_name": model_name, "modality": "audio", "status": status}
+            count = REGISTRY.get_sample_value(metric_defs.WATERMARK_REQUESTS + "_total", labels) or 0
+            assert count == (1 if status == inc_status else 0)
     finally:
         await _shutdown_orchestrator(orchestrator_fixture)
 

@@ -99,6 +99,11 @@ _requests_failed_family = Counter(
     "client_abort, client_disconnect, stage_error, and unknown.",
     labelnames=list(defs.FAILED_LABELS),
 )
+_watermark_requests_family = Counter(
+    defs.WATERMARK_REQUESTS,
+    "Finished requests by watermark status, for outputs watermarked after generation.",
+    labelnames=list(defs.WATERMARK_LABELS),
+)
 _kv_wait_s_family = Histogram(
     defs.KV_WAIT_S,
     "KV cache transfer wait time per request, sliced by connector backend.",
@@ -285,6 +290,16 @@ class OmniPrometheusMetrics:
         _requests_failed_family.labels(
             model_name=self._model_name,
             reason=reason or "unknown",
+        ).inc()
+
+    def count_request_watermark_status(self, modality: str, status: str) -> None:
+        """Count one finished request's watermark status for an output modality."""
+        if not self._log_stats:
+            return
+        _watermark_requests_family.labels(
+            model_name=self._model_name,
+            modality=modality,
+            status=status,
         ).inc()
 
     def observe_kv_wait(self, connector_type: str, kv_wait_s: float) -> None:
