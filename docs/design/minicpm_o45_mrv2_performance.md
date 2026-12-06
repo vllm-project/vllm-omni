@@ -286,6 +286,12 @@ Reference extraction and initial cache setup remain separate for each
 reference; speaker conditioning, attention lengths and cache trimming stay
 per request. Cache epochs remain separate unless cross-turn batching is enabled.
 
+The Whole-Euler CUDA-device graph path, including ROCm, reserves space for a
+wider query when its shared attention arena grows. Nearby shapes reuse the
+new arena without synchronizing the device and retiring the full cache again.
+If the larger arena allocation raises an out-of-memory error, it retries the
+original capacity request.
+
 The MiniCPM Code2Wav stage runs CAM++ speaker embedding on CUDA and NPU using
 the in-tree torch model with FP32 weights and inputs, loaded from the
 checkpoint's `campplus.onnx`. On CUDA, reference preparation follows the
