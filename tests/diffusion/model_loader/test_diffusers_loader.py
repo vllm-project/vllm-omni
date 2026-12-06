@@ -2658,3 +2658,18 @@ def test_host_weight_plan_reads_index_in_bracketed_folder(tmp_path):
     bindings: dict[str, tuple[str, str]] = {}
     _add_safetensors_source(str(folder), "", None, bindings)
     assert bindings == {"w": ("w", str(folder / "model-00001.safetensors"))}
+
+
+def test_host_weight_plan_binds_only_override_patterns(tmp_path):
+    folder = tmp_path / "H3[beta]"
+    folder.mkdir()
+    save_file({"a": torch.zeros(1)}, folder / "model-00001.safetensors")
+    save_file({"b": torch.zeros(1)}, folder / "model-00002.safetensors")
+    save_file({"a": torch.ones(1), "stray": torch.ones(1)}, folder / "stray.safetensors")
+    (folder / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "stray.safetensors"}}))
+    bindings: dict[str, tuple[str, str]] = {}
+    _add_safetensors_source(str(folder), "", None, bindings, allow_patterns=["model-*.safetensors", "*.json"])
+    assert bindings == {
+        "a": ("a", str(folder / "model-00001.safetensors")),
+        "b": ("b", str(folder / "model-00002.safetensors")),
+    }
