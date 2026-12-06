@@ -248,6 +248,7 @@ def test_minimax_h3_rejects_cache_dit_with_file_backed_offload():
 @pytest.mark.parametrize("checkpoint_name", ["blocks.0.weight", "unrelated.weight"])
 def test_minimax_h3_prepares_deferred_weights_for_standard_loader(tmp_path, device, checkpoint_name):
     import json
+    from types import SimpleNamespace
 
     from safetensors.torch import save_file
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
@@ -282,6 +283,7 @@ def test_minimax_h3_prepares_deferred_weights_for_standard_loader(tmp_path, devi
     pipeline.prepare_file_backed_offload()
 
     loader = object.__new__(DiffusersPipelineLoader)
+    loader.od_config = SimpleNamespace(lora_application="runtime")
     assert pipeline.weights_sources == []
     loader.load_weights(pipeline)
     loader._process_weights_after_loading(pipeline, device)

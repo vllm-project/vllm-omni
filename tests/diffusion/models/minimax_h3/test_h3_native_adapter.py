@@ -244,6 +244,37 @@ def test_pipeline_pins_a_pika_turbo_adapter_by_its_filename(tmp_path, transforme
         load("ref2va")
 
 
+@pytest.mark.parametrize("as_directory", [False, True])
+def test_startup_fuses_pika_factors_and_preserves_sampling(tmp_path, transformer, as_directory):
+    from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
+
+    path = tmp_path / "pika_h3_flex_turbo_4step_fl2va_lite_r32.safetensors"
+    target = "blocks.0.mlp.fc1"
+    a = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    b = torch.arange(24, dtype=torch.float32).reshape(12, 2)
+    save_file(
+        {f"diffusion_model.{target}.lora_A.weight": a, f"diffusion_model.{target}.lora_B.weight": b},
+        path,
+    )
+    pipeline = object.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.partition = "fl2va"
+    pipeline.transformer = transformer
+    pipeline._native_lora_specs = {}
+    pipeline._turbo_lora_specs = {}
+    pipeline.od_config = SimpleNamespace(
+        lora_application="startup-merge", lora_path=str(tmp_path if as_directory else path), lora_scale=0.5
+    )
+    pipeline.prepare_startup_lora()
+    fusion = pipeline._startup_lora_fusion
+    for shard, delta in enumerate((0.5 * (b @ a)).chunk(2)):
+        actual = fusion.merge(f"{target}.weight", torch.zeros_like(delta), shard)
+        torch.testing.assert_close(actual, delta)
+    fusion.validate()
+    spec = pipeline._active_turbo_spec(SimpleNamespace(lora_request=None))
+    assert (spec.task_family, spec.denoise_steps, spec.video_shift, spec.audio_shift) == ("fl2v", 4, 6.0, 3.0)
+
+
 def test_loaded_packed_adapters_compose_without_double_scaling(tmp_path, transformer):
     from vllm_omni.diffusion.lora.manager import DiffusionLoRAManager
 
