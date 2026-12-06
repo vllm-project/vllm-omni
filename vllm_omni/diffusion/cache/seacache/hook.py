@@ -80,8 +80,15 @@ class SeaCacheRootHook(ModelHook):
         if self.extractor_fn is None:
             self.extractor_fn = get_extractor(type(module))
         self._parameter_sharded = _is_parameter_sharded(module)
+        from vllm_omni.diffusion.offloader.block_discovery import get_blocks_attr_names
+
         seen_groups: set[int] = set()
-        for block in getattr(module, "gen_layers", ()):
+        # Distributed layerwise offload hooks sit on the blocks the model declares for offload
+        # (SANA-WM: `blocks`, Cosmos3: `gen_layers`).
+        blocks = [
+            block for attr in get_blocks_attr_names(module) or ["gen_layers"] for block in getattr(module, attr, ())
+        ]
+        for block in blocks:
             registry = getattr(block, "_hook_registry", None)
             dlo_hook = registry.get_hook("distributed_layerwise_offload") if registry is not None else None
             group = getattr(dlo_hook, "dp_group", None)
@@ -219,6 +226,20 @@ class SeaCacheRootHook(ModelHook):
     def _synchronize_compute(self, compute: bool, device: torch.device) -> bool:
         return bool(self._synchronize_decision(int(compute), device))
 
+    @staticmethod
+    def _all_reduce_tp_decision(decision: torch.Tensor) -> None:
+        from vllm.distributed.parallel_state import get_tp_group, model_parallel_is_initialized
+
+        if not model_parallel_is_initialized():
+            return
+        tp_group = get_tp_group()
+        if tp_group.world_size > 1:
+            torch.distributed.all_reduce(
+                decision,
+                op=torch.distributed.ReduceOp.MAX,
+                group=tp_group.device_group,
+            )
+
     def _synchronize_decision(self, decision_value: int, device: torch.device) -> int:
         """MAX of skip=0, compute=1, bypass=2 across transformer collective peers."""
         if not torch.distributed.is_available() or not torch.distributed.is_initialized():
@@ -244,6 +265,7 @@ class SeaCacheRootHook(ModelHook):
                     op=torch.distributed.ReduceOp.MAX,
                     group=get_sp_group().device_group,
                 )
+            self._all_reduce_tp_decision(decision)
             return int(decision.item())
 
         for group in self._collective_skip_groups:
@@ -263,6 +285,7 @@ class SeaCacheRootHook(ModelHook):
                 op=torch.distributed.ReduceOp.MAX,
                 group=get_sp_group().device_group,
             )
+        self._all_reduce_tp_decision(decision)
         return int(decision.item())
 
     @torch.compiler.disable

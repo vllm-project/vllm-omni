@@ -705,6 +705,129 @@ def test_hook_synchronizes_full_hybrid_sequence_parallel_group() -> None:
     ]
 
 
+def _plain_tp_worker(
+    rank: int,
+    init_method: str,
+    result_queue: torch.multiprocessing.Queue,
+) -> None:
+    import vllm.distributed.parallel_state as vllm_parallel_state
+
+    from vllm_omni.diffusion.distributed import parallel_state
+
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=10),
+    )
+    previous_tp = getattr(vllm_parallel_state, "_TP", None)
+    previous_pp = getattr(vllm_parallel_state, "_PP", None)
+    try:
+        tp_group = torch.distributed.new_group([0, 1], timeout=datetime.timedelta(seconds=10))
+        parallel_state._SP = SimpleNamespace(world_size=1, device_group=None)
+        vllm_parallel_state._TP = SimpleNamespace(world_size=2, device_group=tp_group)
+        vllm_parallel_state._PP = SimpleNamespace(world_size=1, device_group=None)
+
+        hook = SeaCacheRootHook(SeaCacheConfig())
+        synced_compute = hook._synchronize_decision(1 if rank == 1 else 0, torch.device("cpu"))
+        synced_bypass = hook._synchronize_decision(2 if rank == 1 else 0, torch.device("cpu"))
+
+        # End-to-end forward under plain TP: rank 0 would skip step 1 while rank 1 hits
+        # a recoverable indicator error; both must bypass, reset state, and run the TP
+        # collective inside _run_gen_layers without mismatching.
+        transformer = TinyCosmos3Transformer()
+        gen_calls = 0
+
+        def tp_gen_layers(hidden_gen: torch.Tensor) -> torch.Tensor:
+            nonlocal gen_calls
+            gen_calls += 1
+            marker = torch.tensor([1], dtype=torch.int32)
+            torch.distributed.all_reduce(marker, group=tp_group)
+            return hidden_gen * int(marker.item())
+
+        transformer._run_gen_layers = tp_gen_layers  # type: ignore[method-assign]
+        metadata = SimpleNamespace(step=0, sigma=0.5, num_steps=4)
+        e2e_hook = _apply_test_hook(transformer, metadata, SeaCacheConfig(threshold=100.0))
+        e2e_hook.begin_step(("cond",))
+        _run_step(transformer, 500, 1.0, hook=e2e_hook)
+
+        metadata.step = 1
+        e2e_hook.begin_step(("cond",))
+        if rank == 1:
+
+            def fail_indicator(vision_items, sigma):
+                raise RuntimeError("rank-1 indicator failure")
+
+            e2e_hook._build_indicator = fail_indicator  # type: ignore[method-assign]
+        _run_step(transformer, 500, 1.0, hook=e2e_hook)
+
+        result_queue.put(
+            (
+                rank,
+                synced_compute,
+                synced_bypass,
+                gen_calls,
+                e2e_hook.full_count,
+                e2e_hook.skip_count,
+                len(e2e_hook.state_manager._states),
+            )
+        )
+    finally:
+        vllm_parallel_state._TP = previous_tp
+        vllm_parallel_state._PP = previous_pp
+        parallel_state._SP = None
+        torch.distributed.destroy_process_group()
+
+
+def test_hook_synchronizes_tensor_parallel_group() -> None:
+    mp_context = torch.multiprocessing.get_context("spawn")
+    manager = mp_context.Manager()
+    result_queue = manager.Queue()
+    torch.multiprocessing.spawn(
+        _plain_tp_worker,
+        args=(get_file_store_init_method(), result_queue),
+        nprocs=2,
+    )
+
+    results = sorted(result_queue.get(timeout=5) for _ in range(2))
+    assert results == [
+        (0, 1, 2, 2, 1, 0, 0),
+        (1, 1, 2, 2, 1, 0, 0),
+    ]
+
+
+class _DLORegistry:
+    def __init__(self, group: object) -> None:
+        self._hook = SimpleNamespace(dp_group=group, dp_size=2)
+
+    def get_hook(self, name: str) -> object | None:
+        return self._hook if name == "distributed_layerwise_offload" else None
+
+
+def _dlo_block(group: object) -> torch.nn.Module:
+    block = torch.nn.Module()
+    block._hook_registry = _DLORegistry(group)
+    return block
+
+
+@pytest.mark.parametrize("attr, declared", [("blocks", ["blocks"]), ("gen_layers", [])])
+def test_hook_collects_dlo_groups_from_declared_offload_blocks(attr: str, declared: list[str]) -> None:
+    group = object()
+
+    class Transformer(torch.nn.Module):
+        _layerwise_offload_blocks_attrs = declared
+
+        def __init__(self) -> None:
+            super().__init__()
+            setattr(self, attr, torch.nn.ModuleList([_dlo_block(group), _dlo_block(group)]))
+
+    hook = SeaCacheRootHook(SeaCacheConfig(), extractor_fn=lambda *args, **kwargs: None)
+    hook.initialize_hook(Transformer())
+
+    assert hook._collective_skip_groups == [group]
+
+
 def test_parameter_sharded_hook_fails_open_without_distributed_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
