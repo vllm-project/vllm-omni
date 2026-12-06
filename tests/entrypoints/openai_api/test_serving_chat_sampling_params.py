@@ -15,9 +15,15 @@ import pytest
 from pytest_mock import MockerFixture
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
+from vllm.logprobs import Logprob
 from vllm.sampling_params import SamplingParams
 
-from tests.helpers.serving_chat import build_serving_chat
+from tests.helpers.serving_chat import (
+    build_serving_chat,
+    collect_stream,
+    make_text_omni_output,
+    parse_sse_chunks,
+)
 from vllm_omni.entrypoints.openai.stage_params import to_sampling_params_list
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -415,6 +421,12 @@ def mock_request(mocker: MockerFixture):
     request.frequency_penalty = None
     request.presence_penalty = None
     request.n = None
+    # ChatCompletionRequest logprob defaults
+    request.logprobs = False
+    request.top_logprobs = 0
+    request.prompt_logprobs = None
+    request.logprob_token_ids = None
+    request.echo = False
     # Must be real Python objects (not MagicMock) so the code's explicit-field
     # and extra_body checks work correctly.
     request.model_fields_set = set()
@@ -635,6 +647,113 @@ def test_request_sampling_overrides_preserve_deploy_defaults(mock_engine_client,
     result.stop_token_ids.append(999)
     assert defaults["stop"] == original.stop == ["<|end|>"]
     assert defaults["stop_token_ids"] == original.stop_token_ids == [2, 32000]
+
+
+@pytest.mark.parametrize(
+    "request_kwargs, expected",
+    [
+        ({}, {"logprobs": None, "prompt_logprobs": None, "logprob_token_ids": None}),
+        ({"logprobs": True}, {"logprobs": 0}),
+        ({"logprobs": True, "top_logprobs": 3}, {"logprobs": 3}),
+        ({"logprobs": True, "logprob_token_ids": [5, 7]}, {"logprobs": None, "logprob_token_ids": [5, 7]}),
+        (
+            {"logprobs": True, "top_logprobs": None, "logprob_token_ids": [5, 7]},
+            {"logprobs": None, "logprob_token_ids": [5, 7]},
+        ),
+        ({"prompt_logprobs": 2}, {"prompt_logprobs": 2, "logprobs": None}),
+        ({"echo": True}, {"logprobs": None, "prompt_logprobs": None}),
+        ({"echo": True, "logprobs": True}, {"logprobs": 0, "prompt_logprobs": 0}),
+        ({"echo": True, "logprobs": True, "top_logprobs": 2}, {"logprobs": 2, "prompt_logprobs": 2}),
+    ],
+)
+def test_request_logprobs_reach_comprehension_stage(mock_engine_client, request_kwargs, expected):
+    serving_chat = build_serving_chat(engine_client=mock_engine_client)
+    request = ChatCompletionRequest(model="test", messages=[], **request_kwargs)
+
+    comprehension, other = serving_chat._build_sampling_params_list_from_request(request)
+
+    for field, value in expected.items():
+        assert getattr(comprehension, field) == value
+    # Downstream stages keep their deploy defaults.
+    assert other.logprobs is None and other.prompt_logprobs is None
+
+
+def _make_logprob_text_output():
+    omni_output = make_text_omni_output(text="hi", token_ids=[10], finish_reason="stop")
+    omni_output.outputs[0].logprobs = [
+        {
+            10: Logprob(logprob=-0.1, rank=1, decoded_token="hi"),
+            5: Logprob(logprob=-1.2, rank=2, decoded_token="yes"),
+            7: Logprob(logprob=-2.3, rank=3, decoded_token="no"),
+        }
+    ]
+    return omni_output
+
+
+@pytest.mark.parametrize("top_logprobs", [0, None])
+def test_non_stream_logprob_token_ids_rendered_in_response(top_logprobs):
+    serving_chat = build_serving_chat()
+    request = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "hi"}],
+        logprobs=True,
+        top_logprobs=top_logprobs,
+        logprob_token_ids=[5, 7],
+    )
+    if top_logprobs is None:
+        # Exercise the None-top_logprobs guard even when Pydantic coerces None -> 0.
+        request.top_logprobs = None  # type: ignore[assignment]
+    choices, _, _, _, _ = serving_chat._create_text_choice(
+        request=request,
+        omni_outputs=_make_logprob_text_output(),
+        tokenizer=SimpleNamespace(),
+        conversation=[],
+        role="assistant",
+    )
+
+    assert choices[0].logprobs is not None
+    content = choices[0].logprobs.content
+    assert content is not None and len(content) == 1
+    assert [entry.token for entry in content[0].top_logprobs] == ["hi", "yes", "no"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("top_logprobs", [0, None])
+async def test_stream_logprob_token_ids_rendered_in_response(mocker: MockerFixture, top_logprobs):
+    serving_chat = build_serving_chat()
+    request = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        logprobs=True,
+        top_logprobs=top_logprobs,
+        logprob_token_ids=[5, 7],
+    )
+    request.modalities = ["text"]  # type: ignore[attr-defined]
+    if top_logprobs is None:
+        request.top_logprobs = None  # type: ignore[assignment]
+
+    async def result_generator():
+        yield _make_logprob_text_output()
+
+    raw_lines = await collect_stream(
+        serving_chat.chat_completion_stream_generator(
+            request=request,
+            result_generator=result_generator(),
+            request_id="test-req",
+            model_name="test-model",
+            conversation=[],
+            tokenizer=SimpleNamespace(),
+            request_metadata=mocker.MagicMock(),
+        )
+    )
+
+    chunks = parse_sse_chunks(raw_lines)
+    logprob_chunks = [c for c in chunks if c["choices"] and c["choices"][0].get("logprobs")]
+    assert len(logprob_chunks) == 1
+    content = logprob_chunks[0]["choices"][0]["logprobs"]["content"]
+    assert len(content) == 1
+    assert [entry["token"] for entry in content[0]["top_logprobs"]] == ["hi", "yes", "no"]
 
 
 def test_build_sampling_params_list_empty_stop_preserves_yaml(mock_engine_client, mock_request):
