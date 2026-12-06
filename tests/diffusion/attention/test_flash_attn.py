@@ -1907,6 +1907,100 @@ def test_npu_piecewise_matches_block_causal_reference(monkeypatch, causal):
     torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize("dtype", [torch.bool, torch.float32, torch.bfloat16, torch.int64])
+def test_flash_attn_cuda_coerces_non_bool_key_padding_mask(monkeypatch, dtype):
+    import vllm_omni.diffusion.attention.backends.utils.fa as fa_utils
+
+    monkeypatch.setattr(fa_utils, "HAS_FLASH_ATTN", True)
+    impl = FlashAttentionImpl(num_heads=2, head_size=8, softmax_scale=0.5, role="cross")
+    q = torch.randn(1, 4, 2, 8)
+    k = torch.randn(1, 3, 2, 8)
+    v = torch.randn(1, 3, 2, 8)
+
+    masked_calls = []
+    dense_calls = []
+
+    def fake_masked(query, key, value, attention_mask):
+        masked_calls.append(attention_mask)
+        return torch.zeros_like(query)
+
+    def fake_dense(query, key, value):
+        dense_calls.append((query.shape, key.shape))
+        return torch.ones_like(query)
+
+    monkeypatch.setattr(impl, "_forward_varlen_masked", fake_masked)
+    monkeypatch.setattr(impl, "_forward_varlen_dense", fake_dense)
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.attention.backends.utils.fa.dense_flash_attn_func_for",
+        lambda _dtype: None,
+    )
+
+    # 1. Partial mask (contains 0) must route to masked path with bool mask
+    partial_mask = torch.tensor([[1, 1, 0]], dtype=dtype)
+    impl.forward_cuda(q, k, v, AttentionMetadata(attn_mask=partial_mask))
+    assert len(masked_calls) == 1
+    assert masked_calls[0].dtype is torch.bool
+    assert masked_calls[0].tolist() == [[True, True, False]]
+    assert len(dense_calls) == 0
+
+    # 2. All-ones mask (bool, float, or int64) must take the dense path, not masked
+    all_ones_mask = torch.tensor([[1, 1, 1]], dtype=dtype)
+    impl.forward_cuda(q, k, v, AttentionMetadata(attn_mask=all_ones_mask))
+    assert len(masked_calls) == 1
+    assert len(dense_calls) == 1
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("backend_kind", ["xpu", "fa2_hub", "fa3_hub"])
+@pytest.mark.parametrize("dtype", [torch.bool, torch.float32, torch.bfloat16, torch.int64])
+def test_flash_attn_xpu_and_hub_coerce_non_bool_key_padding_mask(monkeypatch, backend_kind, dtype):
+    from vllm_omni.diffusion.attention.backends.flash_attn_hub import (
+        FlashAttention3HubImpl,
+        FlashAttentionHubImpl,
+    )
+
+    impl: Any
+    if backend_kind == "xpu":
+        monkeypatch.setattr(fa, "HAS_FLASH_ATTN", True)
+        impl = FlashAttentionImpl(num_heads=2, head_size=8, softmax_scale=0.5, role="cross")
+        forward_fn: Any = impl.forward_xpu
+    else:
+        impl_cls = FlashAttentionHubImpl if backend_kind == "fa2_hub" else FlashAttention3HubImpl
+        impl = object.__new__(impl_cls)
+        impl.flash_attn_func = None
+        forward_fn = impl.forward_cuda
+
+    q = torch.randn(1, 4, 2, 8)
+    k = torch.randn(1, 3, 2, 8)
+    v = torch.randn(1, 3, 2, 8)
+    masked_calls: list[torch.Tensor] = []
+    dense_calls: list[tuple[torch.Size, torch.Size]] = []
+
+    def fake_masked(query, key, value, attention_mask):
+        masked_calls.append(attention_mask)
+        return torch.zeros_like(query)
+
+    def fake_dense(query, key, value):
+        dense_calls.append((query.shape, key.shape))
+        return torch.ones_like(query)
+
+    monkeypatch.setattr(impl, "_forward_varlen_masked", fake_masked)
+    monkeypatch.setattr(impl, "_forward_varlen_dense", fake_dense)
+
+    partial_mask = torch.tensor([[1, 1, 0]], dtype=dtype)
+    forward_fn(q, k, v, AttentionMetadata(attn_mask=partial_mask))
+    assert len(masked_calls) == 1
+    assert masked_calls[0].dtype is torch.bool
+    assert masked_calls[0].tolist() == [[True, True, False]]
+    assert len(dense_calls) == 0
+
+    all_ones_mask = torch.tensor([[1, 1, 1]], dtype=dtype)
+    forward_fn(q, k, v, AttentionMetadata(attn_mask=all_ones_mask))
+    assert len(masked_calls) == 1
+    assert len(dense_calls) == 1
+
+
 if __name__ == "__main__":
     print("Running FlashAttention Padding Tests...")
     print("=" * 60)
