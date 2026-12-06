@@ -166,13 +166,25 @@ def test_build_records_packages_and_digest_and_checks_installed_commit(producer,
 
     monkeypatch.setattr(producer, "output", output)
     monkeypatch.setattr(producer, "run", lambda *args: commands.append(args))
+    monkeypatch.setattr(
+        producer.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0)
+    )
     environment = producer.build_environment(source)
     assert environment["installed_packages"]["sglang"] == packages
     assert environment["sglang_installation"] == {"direct_url": None, "source_commit": "f" * 40}
     assert environment["image_digest"] == "sha256:" + "e" * 64
     assert environment["sglang_omni_installation"]["vcs_info"]["commit_id"] == SHA
-    assert f"SGLANG_OMNI_COMMIT={SHA}" in commands[0]
-    assert f"SGLANG_BASE_IMAGE={BASE}" in commands[0]
+    build = next(command for command in commands if command[:3] == ("docker", "buildx", "build"))
+    assert f"SGLANG_OMNI_COMMIT={SHA}" in build
+    assert f"SGLANG_BASE_IMAGE={BASE}" in build
+    assert "--load" in build
+    cache = f"type=registry,ref={producer.IMAGE_REPOSITORY}:{producer.WEEKLY_CACHE_TAG}"
+    assert f"{cache}" in build
+    assert f"{cache},mode=max,compression=zstd" in build
+    assert producer.WEEKLY_CACHE_TAG == "weekly-sglang-omni-build-cache"
+    assert "deps-cache" not in " ".join(build)
+    assert commands[0] == ("docker", "buildx", "use", producer.BUILDER_NAME)
+    assert ("docker", "push", source["image_tag"]) in commands
     assert all("--gpus" not in command for command in commands)
     installed_sha = "f" * 40
     commands.clear()

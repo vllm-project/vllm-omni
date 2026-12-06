@@ -239,6 +239,11 @@ def test_backend_comparison_client_matches_cuda_runtime_pin() -> None:
     assert "--collect-only" in comparison
     assert "tests/dfx/perf/tests/test_tts.json" in comparison
     assert "test_qwen3_tts_sglang.json" not in comparison
+    copy_at = comparison.index("\nCOPY . .\n")
+    for earlier in ("apt-get install", "sglang-omni.git", "openucx/ucx.git", "qwen-tts==0.1.1", "sglang-flashinfer.txt"):
+        assert comparison.index(earlier) < copy_at
+    for later in ("build_gradio_pillow13.py", "--collect-only", "apply_comparison_patches.py"):
+        assert copy_at < comparison.index(later)
     assert "ENV LD_PRELOAD" not in comparison
     assert "ENV LD_LIBRARY_PATH" not in comparison
 

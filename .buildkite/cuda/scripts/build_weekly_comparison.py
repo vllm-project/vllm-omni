@@ -19,6 +19,9 @@ except ModuleNotFoundError:
 
 REPOSITORY = "https://github.com/sgl-project/sglang-omni.git"
 IMAGE_REPOSITORY = "public.ecr.aws/q9t5s3a7/vllm-ci-test-repo"
+# Distinct from official CUDA CI's deps-cache-<hash> on the same registry.
+WEEKLY_CACHE_TAG = "weekly-sglang-omni-build-cache"
+BUILDER_NAME = "vllm-omni-weekly-comparison-builder"
 RESOLUTION_KEY = "comparison-upstream-revision"
 SOURCE_KEY = "comparison-source-lock"
 ENVIRONMENT_KEY = "comparison-environment-lock"
@@ -99,12 +102,35 @@ def source_lock(build_id: str, runner_commit: str, revision: str) -> dict:
     }
 
 
+def ensure_builder() -> None:
+    """Use a container builder so registry cache export works. The login already happened."""
+    inspected = subprocess.run(
+        ["docker", "buildx", "inspect", BUILDER_NAME],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if inspected.returncode != 0:
+        run("docker", "buildx", "create", "--name", BUILDER_NAME, "--driver", "docker-container")
+    run("docker", "buildx", "use", BUILDER_NAME)
+
+
 def build_environment(source: dict) -> dict:
     tag = source["image_tag"]
+    cache = f"{IMAGE_REPOSITORY}:{WEEKLY_CACHE_TAG}"
+    ensure_builder()
+    # --load keeps the image in the local daemon for the docker run checks.
+    # The registry cache is a separate export and is not the official deps-cache tag.
     run(
         "docker",
+        "buildx",
         "build",
+        "--load",
         "--progress=plain",
+        "--cache-from",
+        f"type=registry,ref={cache}",
+        "--cache-to",
+        f"type=registry,ref={cache},mode=max,compression=zstd",
         "--file",
         "docker/Dockerfile.other",
         "--build-arg",
