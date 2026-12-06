@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import json
 import math
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from vllm_omni.diffusion.data import resolve_model_class_name
 from vllm_omni.diffusion.models.stable_audio_3.pipeline_stable_audio_3 import (
     StableAudio3Pipeline,
+    resolve_checkpoint_root,
     seeded_global_rng,
 )
+from vllm_omni.diffusion.utils.hf_utils import resolve_native_diffusion_model_class
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -47,3 +51,77 @@ def test_decode_noise_follows_the_request_seed_and_leaves_the_global_rng():
             draws.append(torch.randn(4))
     assert torch.equal(draws[0], draws[1]) and not torch.equal(draws[0], draws[2])
     assert torch.equal(torch.random.get_rng_state(), state)
+
+
+def _write_model_config(directory, conditioner_type, *, native_layout=True):
+    model = {"conditioning": {"configs": [{"id": "prompt", "type": conditioner_type, "config": {}}]}}
+    if native_layout:
+        model.update(diffusion={}, pretransform={})
+    (directory / "model_config.json").write_text(json.dumps({"model": model}))
+
+
+_ACCEPTED_HUB_IDS = [
+    "stabilityai/stable-audio-3-medium",
+    "stabilityai/stable-audio-3-small-music",
+    "stabilityai/stable-audio-3-small-sfx",
+    "StabilityAI/Stable-Audio-3-Medium",
+]
+
+
+@pytest.fixture
+def snapshot_calls(tmp_path, monkeypatch):
+    calls = []
+
+    class _FakeApi:
+        def snapshot_download(self, *, repo_id, revision):
+            calls.append((repo_id, revision))
+            return str(tmp_path / "snapshot")
+
+    monkeypatch.setattr("vllm_omni.transformers_utils.repo_utils.hf_api", lambda: _FakeApi())
+    return calls
+
+
+@pytest.mark.parametrize("model", _ACCEPTED_HUB_IDS)
+def test_bare_hub_id_resolves_and_loads_without_index_files(model, snapshot_calls, tmp_path):
+    """The Hub repos have no model_index.json / config.json (#11018); each official
+    ID must resolve and load under the spelling startup downloaded, at the requested revision."""
+    assert resolve_native_diffusion_model_class(model) == "StableAudio3Pipeline"
+    assert resolve_model_class_name(model) == "StableAudio3Pipeline"
+    assert resolve_checkpoint_root(model, "abc123") == str(tmp_path / "snapshot")
+    assert snapshot_calls == [(model, "abc123")]
+
+
+def test_local_native_checkpoint_is_detected_by_its_t5gemma_conditioner(tmp_path):
+    _write_model_config(tmp_path, "t5gemma")
+    assert resolve_native_diffusion_model_class(str(tmp_path)) == "StableAudio3Pipeline"
+
+
+def test_t5gemma_sidecar_without_native_sa3_layout_is_not_claimed(tmp_path):
+    _write_model_config(tmp_path, "t5gemma", native_layout=False)
+    assert resolve_native_diffusion_model_class(str(tmp_path)) is None
+
+
+def test_diffusers_index_wins_over_a_local_sa3_signature(tmp_path):
+    # A Diffusers manifest is authoritative even next to an SA3-shaped model_config.json.
+    _write_model_config(tmp_path, "t5gemma")
+    (tmp_path / "model_index.json").write_text(json.dumps({"_class_name": "StableAudioPipeline"}))
+    assert resolve_native_diffusion_model_class(str(tmp_path)) is None
+    assert resolve_model_class_name(str(tmp_path)) == "StableAudioPipeline"
+
+
+def test_other_native_stability_checkpoints_are_not_claimed(tmp_path):
+    # Stable Audio Open also ships model_config.json, but conditions on T5.
+    _write_model_config(tmp_path, "t5")
+    assert resolve_native_diffusion_model_class(str(tmp_path)) is None
+    (tmp_path / "model_config.json").write_text("{not json")
+    assert resolve_native_diffusion_model_class(str(tmp_path)) is None
+    assert resolve_native_diffusion_model_class("stabilityai/stable-audio-open-1.0") is None
+
+
+def test_checkpoint_root_keeps_local_dirs_and_other_ids_unchanged(snapshot_calls, tmp_path):
+    local = str(tmp_path) + "/"
+    assert resolve_checkpoint_root(local) == local
+    assert snapshot_calls == []
+    # A fork selected with --model-class-name is passed through as given.
+    resolve_checkpoint_root("someone/sa3-finetune", None)
+    assert snapshot_calls == [("someone/sa3-finetune", None)]
