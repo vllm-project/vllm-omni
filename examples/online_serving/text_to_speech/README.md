@@ -35,6 +35,18 @@ For the full list of supported architectures across all modalities, see
 
 For CosyVoice3, use the [speech client](cosyvoice3/speech_client.py) or follow the [single-device Ascend 950PR recipe](../../../recipes/FunAudioLLM/CosyVoice3-Ascend950PR.md) to verify WAV and streaming PCM output.
 
+## ZONOS2
+
+Native AR → DAC speech at 44.1kHz supports optional 2048D reference speaker
+conditioning and PCM/WAV/SSE streaming. The recommended A40 profile uses B1,
+eager AR and asynchronous codec chunks. Convert the original checkpoint and
+provision DAC/speaker/TN assets locally. See the
+[A40 recipe](../../../recipes/Zyphra/ZONOS2-A40.md) for verified commands,
+controls, dependency installation and batch/performance limitations.
+No new model-specific Python example is required.
+
+---
+
 ## Chatterbox Turbo and Original
 
 Two-stage English speech synthesis at 24 kHz, with a built-in voice or a single
