@@ -248,10 +248,8 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
     npu_cases = [step for step in steps if step.get("depends_on") == "image-build-sglang-omni-npu"]
     assert [step["key"] for step in npu_cases] == [
         "perf-sglang-npu-minicpm-o-seed-tts-c64",
-        "perf-sglang-npu-minicpm-o-duplex-eval-c1",
         "perf-sglang-npu-qwen3-omni-seed-tts-c64",
         "perf-sglang-npu-qwen3-tts-base-c64",
-        "perf-sglang-npu-qwen3-omni-duplex-eval-c1",
     ]
     assert all("if" not in step for step in npu_cases)
     minicpm = by_key["perf-sglang-npu-minicpm-o-seed-tts-c64"]
@@ -310,15 +308,11 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
         "perf-sglang-qwen3-omni-seed-tts-c64",
         "perf-sglang-qwen3-tts-base-c64",
         "perf-sglang-minicpm-o-seed-tts-c64",
-        "perf-sglang-minicpm-o-duplex-eval-c1",
-        "perf-sglang-qwen3-omni-duplex-eval-c1",
     }
     for key, cards in (
         ("perf-sglang-qwen3-omni-seed-tts-c64", 2),
         ("perf-sglang-qwen3-tts-base-c64", 2),
         ("perf-sglang-minicpm-o-seed-tts-c64", 2),
-        ("perf-sglang-minicpm-o-duplex-eval-c1", 2),
-        ("perf-sglang-qwen3-omni-duplex-eval-c1", 3),
     ):
         job = jobs[key]
         assert job["agents"] == {"queue": "mithril-h100-pool"}
@@ -407,7 +401,10 @@ def test_minicpm_h100_is_not_a_comparison_job(comparison_runner):
     assert calls == []
     pipeline = (ROOT / ".buildkite/cuda/test-sglang-omni.yml").read_text()
     assert "minicpmo_seed_tts_h100.json" in pipeline
-    assert "minicpmo_duplex_eval_c1_h100.json" in pipeline
+    assert "minicpmo_duplex_eval_c1_h100.json" not in pipeline
+    assert "qwen3_omni_duplex_eval_c1_h100.json" not in pipeline
+    assert (ROOT / "tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_h100.json").is_file()
+    assert (ROOT / "tests/dfx/perf/adapters/qwen3_omni_duplex_eval_c1_h100.json").is_file()
     assert "test_minicpmo_4_5_sglang.json" not in pipeline
 
 

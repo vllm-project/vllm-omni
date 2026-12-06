@@ -65,22 +65,23 @@ rows that already have a matching source JSON. Each job calls
 | Qwen3-Omni Seed-TTS C64 | `perf-sglang-qwen3-omni-seed-tts-c64` | `h100_2` | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json` |
 | Qwen3-TTS Base C64 | `perf-sglang-qwen3-tts-base-c64` | `h100_2` | `tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json` |
 | MiniCPM Seed-TTS C64 | `perf-sglang-minicpm-o-seed-tts-c64` | `h100_2` | `tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json` |
-| MiniCPM duplexEval C1 | `perf-sglang-minicpm-o-duplex-eval-c1` | `h100_2` | `tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_h100.json` |
 
 MiniCPM Seed-TTS selects only `seed-tts-c64` from
 `test_minicpmo_4_5_cuda_async_seed_tts` (1088 prompts, concurrency 64).
-duplexEval selects only `c1_perf` (15 prompts, concurrency 1). Both use
-`h100_2` because the second card scores or judges; the model topology is one
-GPU with two stage-2 replicas. Seed-TTS C1/C16/C32 and duplexEval C8 are not
-jobs.
+It uses `h100_2` because the second card scores; the model topology is one
+GPU with two stage-2 replicas. Seed-TTS C1/C16/C32 are not jobs.
+
+MiniCPM and Qwen3-Omni duplexEval C1 adapters stay in the tree, but their CUDA
+and NPU jobs are not scheduled. SGLang-Omni does not implement the vLLM-Omni
+`playback.ack` event and closes that official runner's session.
 
 HunyuanImage AR+DiT and DiT SP4 adapters stay in the tree, but their CUDA and
 NPU jobs are not scheduled. sglang 0.5.23 cannot split AR and DiT devices, and
 its HunyuanImage3 pipeline always loads the AR module. H100 serve args still
 add `--quantization fp8` on top of the shared YAML. A3 INT8 is not mapped.
 
-Rows without a matching source stay off this schedule: Qwen3-Omni duplexEval,
-Qwen3-TTS 1-card C1, Qwen-Image, MiniMax H3, Wan2.2, H3-image, and lingbot
+Rows without a matching source stay off this schedule: Qwen3-TTS 1-card C1,
+Qwen-Image, MiniMax H3, Wan2.2, H3-image, and lingbot
 4-card USP4. `qwen3_omni_seed_tts_replica2.json` is not a job. The old weekly
 SGLang JSON files for Qwen3-Omni QPS, Qwen3-TTS
 20-prompt C1, Qwen-Image, MiniCPM, MiniMax, and Wan are deleted.
@@ -346,10 +347,10 @@ use a separate result directory, and set `SEED_TTS_EVAL_DEVICE=cuda:1` and
 
 `adapters/minicpmo_seed_tts_h100.json` selects only `seed-tts-c64` from
 `test_minicpmo_4_5_cuda_async_seed_tts`: 1088 requests, concurrency 64, zero
-warmups, and the source WER/SIM gates. `adapters/minicpmo_duplex_eval_c1_h100.json`
-selects only `c1_perf` (15 prompts, concurrency 1). Both read
-`minicpmo_4_5.yaml`. The model topology is one GPU with two stage-2 replicas;
-`num_cards: 2` is the scorer or the VL judge.
+warmups, and the source WER/SIM gates. The duplexEval adapter
+`adapters/minicpmo_duplex_eval_c1_h100.json` still selects `c1_perf`, but that
+job is not scheduled. The Seed-TTS model topology is one GPU with two stage-2
+replicas; `num_cards: 2` is the scorer.
 
 The H100 Seed-TTS deploy keeps inference on GPU 0 with two Code2Wav processes.
 Whisper/SIM scoring uses GPU 1. The source YAML is fingerprinted and archived.

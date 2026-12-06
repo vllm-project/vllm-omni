@@ -19,17 +19,19 @@ ROOT = Path(__file__).resolve().parents[2]
 PIPELINE = ROOT / ".buildkite/cuda/test-sglang-omni.yml"
 NPU_CASE_KEYS = (
     "perf-sglang-npu-minicpm-o-seed-tts-c64",
-    "perf-sglang-npu-minicpm-o-duplex-eval-c1",
     "perf-sglang-npu-qwen3-omni-seed-tts-c64",
     "perf-sglang-npu-qwen3-tts-base-c64",
-    "perf-sglang-npu-qwen3-omni-duplex-eval-c1",
 )
 CUDA_CASE_KEYS = (
     "perf-sglang-qwen3-omni-seed-tts-c64",
     "perf-sglang-qwen3-tts-base-c64",
     "perf-sglang-minicpm-o-seed-tts-c64",
+)
+DROPPED_DUPLEX_KEYS = (
     "perf-sglang-minicpm-o-duplex-eval-c1",
+    "perf-sglang-npu-minicpm-o-duplex-eval-c1",
     "perf-sglang-qwen3-omni-duplex-eval-c1",
+    "perf-sglang-npu-qwen3-omni-duplex-eval-c1",
 )
 PYTEST_FLAGS = ("--confcutdir=tests/dfx", "-p", "tests.helpers.fixtures.pytest_run_args")
 
@@ -58,6 +60,7 @@ def test_npu_comparison_pytest_skips_root_conftest_and_keeps_run_level():
         line = _pytest_line(by_key[key])
         assert "--confcutdir=tests/dfx" not in line
         assert "tests.helpers.fixtures.pytest_run_args" not in line
+    assert set(DROPPED_DUPLEX_KEYS).isdisjoint(by_key)
 
 
 def test_sglang_benchmark_collects_without_vllm(tmp_path: Path):
