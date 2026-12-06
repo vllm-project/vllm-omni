@@ -52,3 +52,17 @@ def test_valid_object_forwards_backend_payload(endpoint):
 
     assert response.status_code == 200
     call.assert_awaited_once_with(payload)
+
+
+@pytest.mark.parametrize(
+    "body", [b"", b"{", b"\xff", b"[]", b"{}", b'{"update_id":null}', b'{"update_id":" "}', b'{"update_id":1}']
+)
+def test_abort_requires_update_id(body):
+    app = FastAPI()
+    app.include_router(router)
+    abort = AsyncMock()
+    app.state.engine_client = SimpleNamespace(abort_weight_update=abort)
+    with TestClient(app) as client:
+        response = client.post("/abort_weight_update", content=body)
+    assert response.status_code == 400
+    abort.assert_not_awaited()
