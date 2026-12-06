@@ -479,23 +479,18 @@ class MiniMaxH3ImagePipeline(
             )
         self.text_encoder_tp_size = tp_size
         self.text_encoder_group = self._build_text_encoder_group(tp_size)
-        encoder_root = self._resolve_text_encoder_root(model_index, root)
+        is_encoder_rank = rank < tp_size
+        # Non-member ranks instantiate an unloaded stub (is_loaded=False), so
+        # avoid resolving/downloading an external text-encoder repo there while
+        # keeping the stub discoverable for explicit text_encoder offload plans.
+        encoder_root = self._resolve_text_encoder_root(model_index, root) if is_encoder_rank else str(root)
         self.text_encoder = MiniMaxH3Qwen3VLEncoder(
             os.path.join(encoder_root, "text_encoder"),
             device=self.device,
-            load_model=rank < tp_size,
+            load_model=is_encoder_rank,
             encoder_group=self.text_encoder_group,
         )
-        if rank >= tp_size:
-            # Ranks outside the text-encoder TP group hold no encoder weights.
-            self._encoder_modules = []
-            self._offload_plan = replace(
-                self._offload_plan,
-                encoder_component_types={},
-                encoder_block_attrs={},
-                on_demand_component_paths=frozenset(),
-            )
-        if rank < tp_size:
+        if is_encoder_rank:
             self.weights_sources.append(
                 DiffusersPipelineLoader.ComponentSource(
                     model_or_path=str(encoder_root),

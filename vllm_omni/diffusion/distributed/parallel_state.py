@@ -44,8 +44,11 @@ from vllm_omni.platforms import current_omni_platform
 
 from .group_coordinator import (
     GroupCoordinator,
+    NonMemberGroupCoordinator,
     PipelineGroupCoordinator,
     SequenceParallelGroupCoordinator,
+    create_process_groups,
+    validate_subgroup_ranks,
 )
 
 env_info = envs.PACKAGES_CHECKER.get_packages_info()
@@ -433,6 +436,35 @@ def init_world_group(ranks: list[int], local_rank: int, backend: str) -> GroupCo
         local_rank=local_rank,
         torch_distributed_backend=backend,
     )
+
+
+def init_subgroup(
+    ranks: list[int],
+    local_rank: int,
+    backend: str,
+) -> GroupCoordinator | NonMemberGroupCoordinator:
+    """Create a process group over a subset of ``WORLD`` ranks.
+
+    Every rank in ``WORLD`` must invoke this collectively so the underlying
+    ``dist.new_group`` calls complete without deadlock. ``ranks`` must be
+    non-empty, unique, and sorted in ascending order to match PyTorch's
+    ``dist.new_group`` internal rank assignment.
+
+    Member ranks receive a standard ``GroupCoordinator``; non-member ranks
+    execute the exact same ``create_process_groups`` sequence and receive a
+    ``NonMemberGroupCoordinator`` (``is_member=False``, ``rank_in_group=-1``)
+    whose ``device_group`` / ``cpu_group`` properties and collective methods
+    raise ``RuntimeError`` rather than falling back to ``WORLD``.
+    """
+    subgroup_ranks = validate_subgroup_ranks(ranks)
+    if torch.distributed.get_rank() in subgroup_ranks:
+        return GroupCoordinator(
+            group_ranks=[subgroup_ranks],
+            local_rank=local_rank,
+            torch_distributed_backend=backend,
+        )
+    create_process_groups(subgroup_ranks, backend)
+    return NonMemberGroupCoordinator(ranks=subgroup_ranks, local_rank=local_rank)
 
 
 def init_distributed_environment(

@@ -67,6 +67,43 @@ def _update_nested_dict(nested_dict, flattened_key, value):
     cur_dict[key_splits[-1]] = value
 
 
+def validate_subgroup_ranks(ranks: list[int]) -> list[int]:
+    """Validate and copy subgroup rank list to match ``dist.new_group`` semantics.
+
+    PyTorch ``dist.new_group`` assigns in-group ranks in ascending global-rank
+    order, so ``ranks`` must be non-empty, non-negative, unique, and ascending
+    to keep ``GroupCoordinator.rank_in_group`` consistent with PyTorch.
+    """
+    subgroup_ranks = list(ranks)
+    if not subgroup_ranks:
+        raise ValueError("ranks must be non-empty")
+    if any(type(rank) is not int or rank < 0 for rank in subgroup_ranks):
+        raise ValueError(f"ranks must contain non-negative integers, got {subgroup_ranks}")
+    if subgroup_ranks != sorted(set(subgroup_ranks)):
+        raise ValueError(
+            "ranks must be unique and sorted in ascending order to match "
+            f"torch.distributed.new_group rank assignment, got {subgroup_ranks}"
+        )
+    return subgroup_ranks
+
+
+def create_process_groups(
+    ranks: list[int],
+    torch_distributed_backend: str | Backend,
+) -> tuple[ProcessGroup, ProcessGroup]:
+    """Create the paired device and CPU (gloo) process groups for ``ranks``.
+
+    All callers that participate in collective ``new_group`` creation for a
+    ``GroupCoordinator`` (both member and non-member ranks) must call this
+    helper so the backend sequence and order remain a single source of truth.
+    """
+    device_group = torch.distributed.new_group(ranks, backend=torch_distributed_backend)
+    # a group with `gloo` backend, to allow direct coordination between
+    # processes through the CPU.
+    cpu_group = torch.distributed.new_group(ranks, backend="gloo")
+    return device_group, cpu_group
+
+
 class GroupCoordinator:
     """
     PyTorch ProcessGroup wrapper for a group of processes.
@@ -91,6 +128,7 @@ class GroupCoordinator:
     #   3     |   1  |  3   |     1      |       3
     local_rank: int  # local rank used to assign devices
     rank_in_group: int  # rank inside the group
+    is_member: bool = True  # whether this global rank belongs to the group
     cpu_group: ProcessGroup  # group for CPU communication
     device_group: ProcessGroup  # group for device communication
 
@@ -105,12 +143,10 @@ class GroupCoordinator:
         self.device_group = None
         self.cpu_group = None
         self.shm_broadcaster = None
+        self.is_member = True
 
         for ranks in group_ranks:
-            device_group = torch.distributed.new_group(ranks, backend=torch_distributed_backend)
-            # a group with `gloo` backend, to allow direct coordination between
-            # processes through the CPU.
-            cpu_group = torch.distributed.new_group(ranks, backend="gloo")
+            device_group, cpu_group = create_process_groups(ranks, torch_distributed_backend)
             if self.rank in ranks:
                 self.ranks = ranks
                 self.world_size = len(ranks)
@@ -615,6 +651,96 @@ class GroupCoordinator:
         if self.cpu_group is not None:
             torch.distributed.destroy_process_group(self.cpu_group)
             self.cpu_group = None
+
+
+class NonMemberGroupCoordinator:
+    """Read-only coordinator returned on ranks outside a subgroup.
+
+    When creating a subgroup over a strict subset of ``WORLD`` ranks, every
+    rank in ``WORLD`` must invoke ``create_process_groups`` in lockstep so
+    PyTorch ``dist.new_group`` completes without deadlock. Non-member ranks
+    receive this lightweight handle instead of asserting in
+    ``GroupCoordinator.__init__``, and any accidental collective call raises
+    ``RuntimeError`` rather than falling back to ``group=None`` (``WORLD``).
+    """
+
+    is_member: bool = False
+
+    _FORBIDDEN_OPS = frozenset(
+        {
+            "all_reduce",
+            "all_gather",
+            "gather",
+            "broadcast",
+            "broadcast_object",
+            "broadcast_object_list",
+            "send_object",
+            "recv_object",
+            "broadcast_tensor_dict",
+            "isend_tensor_dict",
+            "irecv_tensor_dict",
+            "send_tensor_dict",
+            "recv_tensor_dict",
+            "barrier",
+            "send",
+            "recv",
+        }
+    )
+
+    def __init__(self, ranks: list[int], local_rank: int) -> None:
+        self.ranks = validate_subgroup_ranks(ranks)
+        self.rank = torch.distributed.get_rank()
+        self.local_rank = local_rank
+        self.world_size = len(self.ranks)
+        self.rank_in_group = -1
+        self.is_member = False
+        self.device = current_omni_platform.get_torch_device(local_rank)
+
+    @property
+    def device_group(self) -> ProcessGroup:
+        raise RuntimeError(
+            f"Global rank {self.rank} is not a member of subgroup {self.ranks}; "
+            "device_group is unavailable (check is_member before collectives)."
+        )
+
+    @property
+    def cpu_group(self) -> ProcessGroup:
+        raise RuntimeError(
+            f"Global rank {self.rank} is not a member of subgroup {self.ranks}; "
+            "cpu_group is unavailable (check is_member before collectives)."
+        )
+
+    @property
+    def first_rank(self) -> int:
+        """Return the global rank of the first process in the subgroup."""
+        return self.ranks[0]
+
+    @property
+    def last_rank(self) -> int:
+        """Return the global rank of the last process in the subgroup."""
+        return self.ranks[-1]
+
+    @property
+    def is_first_rank(self) -> bool:
+        return False
+
+    @property
+    def is_last_rank(self) -> bool:
+        return False
+
+    def destroy(self) -> None:
+        return None
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self._FORBIDDEN_OPS:
+
+            def _reject(*args: Any, **kwargs: Any) -> Any:
+                raise RuntimeError(
+                    f"Global rank {self.rank} is not a member of subgroup {self.ranks}; cannot invoke {name}()."
+                )
+
+            return _reject
+        raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
 
 
 class PipelineGroupCoordinator(GroupCoordinator):
