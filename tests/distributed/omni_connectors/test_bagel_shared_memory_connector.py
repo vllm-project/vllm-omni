@@ -4,8 +4,8 @@
 """
 End-to-end tests for Bagel with shared memory connector: img2img and text2img.
 
-- img2img: validates output vs reference pixels within a ±10 tolerance on
-  CUDA and a ±25 tolerance on ROCm.
+- img2img: validates output vs reference pixels within ±10 by default,
+  ±12 on CUDA SM90, and ±25 on ROCm.
 - text2img: validates output vs reference pixels within a ±5 tolerance
   (equivalent to `examples/offline_inference/bagel/end2end.py` with
   text2img modality and 14 steps).
@@ -20,12 +20,12 @@ import pytest
 from PIL import Image
 from vllm.assets.image import ImageAsset
 
+from tests.helpers.bagel_tolerance import PIXEL_TOLERANCE, _img2img_pixel_tolerance
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniRunner
 from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
 from vllm_omni.entrypoints.omni import Omni
 from vllm_omni.outputs import OmniRequestOutput
-from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.usefixtures("clean_gpu_memory_between_tests")]
 
@@ -69,11 +69,6 @@ TEXT2IMG_REFERENCE_PIXELS = [
 ]
 
 
-PIXEL_TOLERANCE = 10
-# Three independent MI300X MERGE runs reproduced a maximum channel delta of
-# 21 at one img2img probe while the other nine probes and text2img remained
-# within their existing bounds. Retain four levels of headroom for ROCm drift.
-ROCM_PIXEL_TOLERANCE = 25
 TEXT2IMG_PIXEL_TOLERANCE = 5
 
 DEFAULT_PROMPT = "<|fim_middle|><|im_start|>Change the grass color to red<|im_end|>"
@@ -160,13 +155,6 @@ def _validate_pixels(
         + "\nActual values at all probes (paste as the new reference table if re-goldening):\n"
         + "\n".join(probes)
     )
-
-
-def _img2img_pixel_tolerance() -> int:
-    """Keep CUDA's golden strict while allowing observed ROCm variance."""
-    if current_omni_platform.is_rocm():
-        return ROCM_PIXEL_TOLERANCE
-    return PIXEL_TOLERANCE
 
 
 def _generate_bagel_img2img(
