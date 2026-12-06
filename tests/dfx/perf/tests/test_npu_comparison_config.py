@@ -52,8 +52,11 @@ def test_adapter_keeps_source_workload(name):
             0,
         )
         assert params["extra_body"]["talker_max_new_tokens"] == 3968
-        assert params["min_seed_tts_mean_sim"] == 0.8
-        assert params["benchmark_env"] == {"SEED_TTS_SIM_EVAL": "1"}
+        assert params["seed_tts_wer_eval"] is False
+        assert params["max_seed_tts_mean_wer"] is None
+        assert params["min_seed_tts_mean_sim"] is None
+        assert "SEED_TTS_SIM_EVAL" not in params.get("benchmark_env", {})
+        assert "SEED_TTS_WER_EVAL" not in params.get("benchmark_env", {})
         assert mark["num_cards"] == 2
     elif name == "minicpm-duplex":
         assert (params["name"], params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == (
@@ -104,6 +107,8 @@ def test_adapter_keeps_source_workload(name):
     elif name == "qwen3-tts":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [128])
         assert params["dataset_path"] == "linyueqian/seed-tts-eval-subset"
+        assert params.get("seed_tts_wer_eval") is not True
+        assert "SEED_TTS_SIM_EVAL" not in params.get("benchmark_env", {})
         assert mark["num_cards"] == 2
     elif name == "hunyuan-ar-dit":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == (

@@ -32,13 +32,38 @@
         "SEED_TTS_UTMOS_EVAL": "0"
       },
       "value": {
-        "SEED_TTS_WER_EVAL": "1",
-        "SEED_TTS_SIM_EVAL": "1",
-        "SEED_TTS_UTMOS_EVAL": "0",
-        "SEED_TTS_EVAL_DEVICE": "cuda:1",
-        "SEED_TTS_SIM_DEVICE": "cuda:1"
+        "SEED_TTS_WER_EVAL": "0",
+        "SEED_TTS_UTMOS_EVAL": "0"
       },
-      "reason": "Thinker uses 0.90 of GPU 0, so Whisper float32 and WavLM cannot load there. GPU 1 hosts Talker and Code2Wav at 0.70 combined and is the scorer device. WER and SIM stay enabled."
+      "reason": "Official comparison does not score Seed-TTS. SEED_TTS_SIM_EVAL is not set. UTMOS stays off."
+    },
+    "seed_tts_wer_eval": {
+      "expected": true,
+      "value": false,
+      "reason": "The source C64 point requests WER. This comparison does not run that gate."
+    },
+    "result_validation": {
+      "expected": {
+        "accuracy": true,
+        "require_audio": true,
+        "metrics": {
+          "mean_audio_rtf": "num_audio_rtf_samples",
+          "mean_audio_ttfp_ms": "num_audio_ttfp_samples"
+        },
+        "accuracy_baseline": {
+          "max_seed_tts_mean_wer": 0.05,
+          "min_seed_tts_mean_sim": 0.75
+        }
+      },
+      "value": {
+        "accuracy": false,
+        "require_audio": true,
+        "metrics": {
+          "mean_audio_rtf": "num_audio_rtf_samples",
+          "mean_audio_ttfp_ms": "num_audio_ttfp_samples"
+        }
+      },
+      "reason": "Accuracy checks require WER and SIM scores. Audio coverage stays; those gates do not."
     }
   },
   "extra_body_additions": {"audio": {"format": "wav"}},
@@ -63,7 +88,7 @@
       "Issue 192 H100 row: 3 stages, stage 0 on one card and stages 1 and 2 on one card, seed-tts, chunk + prefix, concurrency 64. Source benchmark is async-prefix-seed-tts-c64.",
       "sgl_qwen3_omni.yaml places Thinker on GPU 0 and one Talker plus one Code2Wav on GPU 1. It is not the two-code2wav replica2 candidate.",
       "SGLang chat does not propagate cache_salt, so radix cache is disabled. The vLLM source isolates the prefix cache instead.",
-      "Seed-TTS Whisper and WavLM run on cuda:1. GPU 0 is the Thinker and has no room for float32 whisper-large-v3."
+      "WER and SIM are off. SEED_TTS_SIM_EVAL is not set."
     ],
     "thinker_prefix_caching": false,
     "prefix_cache_isolation": false,

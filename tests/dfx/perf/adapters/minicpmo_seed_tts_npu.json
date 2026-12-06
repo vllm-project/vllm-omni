@@ -53,12 +53,21 @@
       }
     }
   },
-  "benchmark_additions": {
-    "benchmark_env": {
-      "value": {
-        "SEED_TTS_SIM_EVAL": "1"
-      },
-      "reason": "The source C64 point gates SIM at 0.8. SIM scoring stays off unless SEED_TTS_SIM_EVAL=1. No scorer device is reserved because card 1 hosts Code2Wav."
+  "benchmark_overrides": {
+    "seed_tts_wer_eval": {
+      "expected": true,
+      "value": false,
+      "reason": "Official NPU comparison does not score Seed-TTS. Card 1 hosts Code2Wav, and the CPU client cannot run Whisper or SIM."
+    },
+    "max_seed_tts_mean_wer": {
+      "expected": 0.05,
+      "value": null,
+      "reason": "The WER gate stays in the source workload only. This comparison does not apply it."
+    },
+    "min_seed_tts_mean_sim": {
+      "expected": 0.8,
+      "value": null,
+      "reason": "SIM stays off. SEED_TTS_SIM_EVAL is not set."
     }
   },
   "extra_body_overrides": {
@@ -76,7 +85,7 @@
       "Source is main test_minicpmo_4_5_cuda_async_seed_tts, point seed-tts-c64 only (1088 prompts, concurrency 64, async chunk and ngram). The C1 and C16/C32 points are not this job.",
       "SGLang NPU placement stays Thinker and Talker on device 0 and one Code2Wav on device 1. It is not two Code2Wav replicas on one device.",
       "SGLang speculative decoding stays disabled; the vLLM source keeps ngram. Thinker radix stays enabled while the vLLM deploy keeps prefix caching off.",
-      "WER and SIM gates are inherited. SEED_TTS_SIM_EVAL=1 turns SIM scoring on. No scorer device is reserved because card 1 hosts Code2Wav.",
+      "WER and SIM are off. The source C64 point still gates them; this adapter does not. SEED_TTS_SIM_EVAL is not set. Card 1 hosts Code2Wav.",
       "Talker max_running_requests is 64. The smoke YAML's limit of 32 is a different run.",
       "Physical 910C card/die mapping and audio quality are not validated by this config."
     ],

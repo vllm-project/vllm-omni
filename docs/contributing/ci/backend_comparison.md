@@ -351,14 +351,15 @@ use a separate result directory, and set `SEED_TTS_EVAL_DEVICE=cuda:1` and
 ## Manual MiniCPM-o Seed-TTS candidates
 
 `adapters/minicpmo_seed_tts_h100.json` selects only `seed-tts-c64` from
-`test_minicpmo_4_5_cuda_async_seed_tts`: 1088 requests, concurrency 64, zero
-warmups, and the source WER/SIM gates. The duplexEval adapter
+`test_minicpmo_4_5_cuda_async_seed_tts`: 1088 requests, concurrency 64, and zero
+warmups. The adapter turns WER and SIM off; the source workload still has those
+gates. `SEED_TTS_SIM_EVAL` is not set. The duplexEval adapter
 `adapters/minicpmo_duplex_eval_c1_h100.json` still selects `c1_perf`, but that
 job is not scheduled. The Seed-TTS model topology is one GPU with two stage-2
-replicas; `num_cards: 2` is the scorer.
+replicas. `num_cards: 2` matches the source case and is not a scorer.
 
 The H100 Seed-TTS deploy keeps inference on GPU 0 with two Code2Wav processes.
-Whisper/SIM scoring uses GPU 1. The source YAML is fingerprinted and archived.
+The source YAML is fingerprinted and archived.
 To prepare it without starting a model:
 
 ```bash

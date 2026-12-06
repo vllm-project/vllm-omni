@@ -250,6 +250,8 @@ def test_backend_comparison_deploy_uses_both_requested_gpus() -> None:
     deploy = yaml.safe_load(Path(config["server_params"]["serve_args"]["config"]).read_text())
     (workload,) = config["benchmark_params"]
     assert (workload["num_prompts"], workload["max_concurrency"]) == ([128], [64])
+    assert workload.get("seed_tts_wer_eval") is not True
+    assert "SEED_TTS_SIM_EVAL" not in workload.get("benchmark_env", {})
     assert deploy["config_cls"] == "Qwen3TTSPipelineConfig"
     assert deploy["model_path"] == config["server_params"]["model"]
     assert deploy["stages"]["tts_engine"] == {"process": "pipeline", "gpu": 0}
@@ -287,11 +289,12 @@ def test_qwen3_omni_comparison_matches_seed_tts_source() -> None:
         baseline["num_prompts"],
     )
     assert workload["omni_isolate_prefix_cache"] is False
-    assert workload["benchmark_env"]["SEED_TTS_EVAL_DEVICE"] == "cuda:1"
-    assert workload["benchmark_env"]["SEED_TTS_SIM_DEVICE"] == "cuda:1"
-    assert workload["benchmark_env"]["SEED_TTS_WER_EVAL"] == "1"
-    assert workload["benchmark_env"]["SEED_TTS_SIM_EVAL"] == "1"
-    assert workload["seed_tts_wer_eval"] is True
+    assert workload["benchmark_env"]["SEED_TTS_WER_EVAL"] == "0"
+    assert workload["benchmark_env"]["SEED_TTS_UTMOS_EVAL"] == "0"
+    assert "SEED_TTS_SIM_EVAL" not in workload["benchmark_env"]
+    assert workload["seed_tts_wer_eval"] is False
+    assert workload["result_validation"]["accuracy"] is False
+    assert "min_seed_tts_mean_sim" not in workload["result_validation"].get("accuracy_baseline", {})
     assert deploy["stages"]["thinker"]["engine"]["disable_radix_cache"] is True
     assert deploy["stages"]["talker_ar"]["engine"]["disable_radix_cache"] is True
 
