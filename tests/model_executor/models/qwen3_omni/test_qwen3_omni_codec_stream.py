@@ -85,16 +85,18 @@ def test_slot_ownership_overflow_cancellation_and_sequence_gap():
         total_upsample=1, config=SimpleNamespace(num_quantizers=1), chunked_decode_streaming=fallback
     )
     codes = torch.arange(18).reshape(2, 1, 9)
-    stream.run(model, codes, [4, 4], [0, 0], ["a", "b"], [0, 0])
+    stream.run(model, codes, [4, 4], [0, 0], ["a", "b"], [0, 0], [True, True])
     assert stream.owners == {"a": (0, 1, 4)}
     assert stream.fallback_rows == 1
-    stream.run(model, codes[:1], [9], [4], ["a"], [1])
+    stream.run(model, codes[:1], [9], [4], ["a"], [1], [False])
     assert stream.owners == {"a": (0, 2, 9)}
-    stream.run(model, codes[:1], [9], [4], ["a"], [3])
+    stream.run(model, codes[:1], [5], [0], ["a"], [2], [False])
+    assert stream.owners == {"a": (0, 3, 14)}
+    stream.run(model, codes[:1], [9], [4], ["a"], [4], [False])
     assert not stream.owners and stream.free == [0]
-    stream.run(model, codes[:1], [4], [0], ["c"], [0])
+    stream.run(model, codes[:1], [4], [0], ["c"], [0], [True])
     stream.release_requests(["c", "c"])
     assert stream.free == [0]
-    stream.run(model, codes[:1], [2], [0], ["d"], [0])
+    stream.run(model, codes[:1], [2], [0], ["d"], [0], [True])
     assert not stream.owners and stream.free == [0]
-    assert (stream.first_rows, stream.continuation_rows, stream.fallback_rows) == (3, 1, 2)
+    assert (stream.first_rows, stream.continuation_rows, stream.fallback_rows) == (3, 2, 2)

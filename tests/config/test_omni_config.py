@@ -1618,7 +1618,7 @@ def test_qwen3_omni_default_cuda_projects_one_replica_per_stage(monkeypatch):
     assert extra["codec_state_slots"] == 32
     assert extra["talker_text_projection_cache"] is True
     assert extra["code_predictor_fused_seeded_uniforms"] is True
-    assert thinker_args["gpu_memory_utilization"] == 0.78
+    assert thinker_args["gpu_memory_utilization"] == 0.90
 
 
 @pytest.mark.parametrize("platform", ["rocm", "npu", "xpu", "musa"])

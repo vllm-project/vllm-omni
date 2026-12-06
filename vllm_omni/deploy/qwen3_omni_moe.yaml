@@ -113,7 +113,6 @@ platforms:
     stages:
       - stage_id: 0
         block_size: 16
-        gpu_memory_utilization: 0.78
         compilation_config:
           custom_ops: ["+rotary_embedding"]
 

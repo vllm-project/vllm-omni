@@ -2220,6 +2220,7 @@ async def async_request_openai_chat_omni_completions(
         packet_times: list[float] = []
         packet_sizes: list[int] = []
         output.audio_stream_details = None
+        output.cached_tokens = None
         wav_audio_params: tuple[int, int, int] | None = None
         wav_inconsistent_chunk_count = 0
         first_inconsistent_wav_params: tuple[int, int, int] | None = None

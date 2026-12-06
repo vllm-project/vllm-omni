@@ -1210,6 +1210,7 @@ def talker2code2wav_async_chunk(
         meta=MetaStruct(
             first_audio=torch.tensor(first_audio and chunk_id == 0),
             chunk_seq=chunk_id if cfg.get("codec_state_slots") else None,
+            is_segment_start=segment_chunk_id == 0 if cfg.get("codec_state_slots") else None,
             left_context_size=left_context_size,
             finished=torch.tensor(is_finished, dtype=torch.bool),
         ),

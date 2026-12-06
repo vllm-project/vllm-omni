@@ -132,6 +132,62 @@ def test_default_cuda_code2wav_selects_supported_decoder(monkeypatch, async_chun
         assert not hasattr(model, "codec_stream")
 
 
+@pytest.mark.parametrize("phase", ["window", "incremental"])
+@pytest.mark.parametrize("recoverable", [True, False])
+def test_default_cuda_capture_fallback(monkeypatch, mocker, phase, recoverable):
+    deploy = _apply_platform_overrides(load_deploy_config(get_deploy_config_path("qwen3_omni_moe.yaml")), "cuda")
+    model = _code2wav_with_connector(monkeypatch, deploy.connectors["connector_of_shared_memory"])
+    monkeypatch.setattr(model_module.current_omni_platform, "is_npu", lambda: False)
+    capture = mocker.Mock()
+    model.code2wav.enable_cudagraph = capture
+    stream = model.codec_stream
+    warmup = mocker.patch.object(stream, "warmup")
+    graph = object()
+    model.code2wav._cudagraph_wrapper = graph
+    model.code2wav._cudagraph_enabled = True
+    stream.graphs[True, 1] = object()
+    failure = torch.OutOfMemoryError("capture OOM") if recoverable else RuntimeError("CUDA error: illegal address")
+    (capture if phase == "window" else warmup).side_effect = failure
+    model._code2wav_capture_pending = True
+    if not recoverable:
+        with pytest.raises(RuntimeError, match="illegal address"):
+            model.capture_auxiliary_graphs()
+        return
+    model.capture_auxiliary_graphs()
+    assert model.code2wav._cudagraph_enabled is (phase == "incremental")
+    assert model.code2wav._cudagraph_wrapper is (graph if phase == "incremental" else None)
+    capture.assert_called_once()
+    assert warmup.call_count == (phase == "incremental")
+    assert model.codec_stream is None
+    assert model.on_requests_finished is None
+
+
+@torch.no_grad()
+def test_kernel_format_reload_invalidates_talker_projection():
+    from vllm.model_executor.model_loader.reload.inplace import reload_weights
+
+    model = _talker()
+    model.talker.text_projection = nn.Linear(_H, _H, bias=False)
+    model.talker.text_projection.weight.fill_(1)
+    model._projected_text = {}
+    model._text_cache_hits = model._text_cache_misses = model._text_cache_bytes = 0
+    model._text_cache_max_bytes = 1024
+    row = torch.ones(1, _H)
+
+    def project():
+        return model._thinker_decode_to_talker_decode(
+            {"embed": {"decode": row, "decode_text_ids": [7]}}, row.device, {}
+        )
+
+    before = project()
+    config = SimpleNamespace(model_config=SimpleNamespace(quantization=None), load_config=None, lora_config=None)
+    weights = [("talker.text_projection.weight", torch.full((_H, _H), 2.0))]
+    reload_weights(config, model, iter(weights), None, is_checkpoint_format=False)
+    after = project()
+    assert not torch.equal(before, after)
+    torch.testing.assert_close(after, model.talker.text_projection(row))
+
+
 def _mtp_state() -> MTPState:
     owner = object.__new__(OmniModelState)
     owner.model = _talker()

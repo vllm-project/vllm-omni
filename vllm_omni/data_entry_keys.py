@@ -129,6 +129,7 @@ class OmniPayloadMeta(TypedDict, total=False):
     stream_finished: torch.Tensor
     request_id: str
     chunk_seq: int
+    is_segment_start: bool
     cache_epoch: int
     codec_chunk_frames: int
     codec_left_context_frames: int
@@ -259,6 +260,7 @@ class MetaStruct(_StructBase):
     stream_finished: torch.Tensor | None = None
     request_id: str | None = None
     chunk_seq: int | None = None
+    is_segment_start: bool | None = None
     cache_epoch: int | None = None
     last_chunk: bool | None = None
     req_id: list[str] | None = None

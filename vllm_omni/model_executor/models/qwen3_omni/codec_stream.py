@@ -173,12 +173,12 @@ class CodecStream:
                 self.graphs[cold, n] = Replay(graph, codes, slots, starts, out)
         logger.info("Code2Wav incremental codec ready: %d slots, %d graphs", self.capacity, len(self.graphs))
 
-    def run(self, model, codes, lengths, contexts, request_ids, chunk_seqs):
+    def run(self, model, codes, lengths, contexts, request_ids, chunk_seqs, segment_starts):
         output = [None] * len(lengths)
         groups = defaultdict(list)
         fallback = []
-        for row, (rid, seq, length, left) in enumerate(zip(request_ids, chunk_seqs, lengths, contexts, strict=True)):
-            fresh = left == 0
+        metadata = zip(request_ids, chunk_seqs, lengths, contexts, segment_starts, strict=True)
+        for row, (rid, seq, length, left, fresh) in enumerate(metadata):
             state = self.owners.get(rid)
             frames = length - left
             width = self.first if fresh else self.steady

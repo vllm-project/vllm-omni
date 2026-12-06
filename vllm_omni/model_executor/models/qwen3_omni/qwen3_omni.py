@@ -49,6 +49,7 @@ from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.transformers_utils.processor import cached_processor_from_config
 from vllm.v1.outputs import SamplerOutput
 
+from vllm_omni.cudagraph.capture_errors import is_recoverable_capture_error
 from vllm_omni.data_entry_keys import Embeddings, HiddenStates, Ids, OmniPayload, OmniPayloadMeta
 from vllm_omni.metrics import definitions as defs
 from vllm_omni.model_executor.custom_process_mixin import CustomProcessMixin
@@ -951,6 +952,7 @@ class Qwen3OmniMoeForConditionalGeneration(
                     left_context_size,
                     request_ids,
                     seqs,
+                    [info.get("meta", {}).get("is_segment_start", False) for info in runtime_additional_information],
                 )
             else:
                 if stream is not None and request_ids:
@@ -2095,11 +2097,15 @@ class Qwen3OmniMoeForConditionalGeneration(
         """Capture the Code2Wav graphs, or fall back to eager outside NPU."""
         try:
             self._maybe_enable_code2wav_cudagraph()
-        except Exception:
-            if current_omni_platform.is_npu() or getattr(self, "codec_stream", None) is not None:
-                # A failed NPUGraph capture can leave torch-npu allocator
-                # state invalid, so eager fallback in this process is unsafe.
+        except Exception as error:
+            if current_omni_platform.is_npu() or (
+                getattr(self, "codec_stream", None) is not None and not is_recoverable_capture_error(error)
+            ):
                 raise
+            self.codec_stream = None
+            self.on_requests_finished = None
+            self.code2wav._cudagraph_enabled = False
+            self.code2wav._cudagraph_wrapper = None
             logger.warning(
                 "Failed to enable CUDA Graph for Code2Wav; falling back to eager.",
                 exc_info=True,
@@ -2130,7 +2136,14 @@ class Qwen3OmniMoeForConditionalGeneration(
 
         stream = getattr(self, "codec_stream", None)
         if stream is not None:
-            stream.warmup(self.code2wav, batch_sizes)
+            try:
+                stream.warmup(self.code2wav, batch_sizes)
+            except RuntimeError as error:
+                if not is_recoverable_capture_error(error):
+                    raise
+                self.codec_stream = None
+                self.on_requests_finished = None
+                logger.warning("Incremental Code2Wav capture failed; using windowed decoding.", exc_info=True)
 
     def _plan_npu_code2wav_graph_shapes(self, streaming: bool) -> list[tuple[int, int]]:
         """Exact decode windows the Code2Wav stage sees, matching the talker chunker."""
@@ -2164,6 +2177,12 @@ class Qwen3OmniMoeForConditionalGeneration(
             max_batch_size=max_batch_size,
         )
 
+    def process_weights_after_loading(self) -> None:
+        if getattr(self, "_projected_text", None) is not None:
+            self._projected_text.clear()
+            self._text_cache_bytes = 0
+            self._text_cache_hits = self._text_cache_misses = 0
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Stream weights into the active component of the omni model."""
         loaded_weights = set()
@@ -2187,10 +2206,6 @@ class Qwen3OmniMoeForConditionalGeneration(
             thinker_loaded = add_prefix_to_loaded_weights(thinker_loaded, "thinker")
             loaded_weights.update(thinker_loaded)
         elif self.talker:
-            if getattr(self, "_projected_text", None) is not None:
-                self._projected_text.clear()
-                self._text_cache_bytes = 0
-                self._text_cache_hits = self._text_cache_misses = 0
             talker_loaded = self.talker.load_weights(stage_weights("talker."))
             talker_loaded = add_prefix_to_loaded_weights(talker_loaded, "talker")
             loaded_weights.update(talker_loaded)

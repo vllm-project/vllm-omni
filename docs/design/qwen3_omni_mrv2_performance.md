@@ -35,15 +35,17 @@ Model quality and end-to-end speed still require workload measurements.
 blocks for shared prompts. The Talker and Code2Wav share GPU 1 through MPS.
 The Talker caches static text projections and fuses seeded residual-codebook
 draws. Audio starts with four codec frames and continues in 25-frame chunks.
-The CUDA Thinker has a GPU memory utilization target of 0.78. Deployments with
-a different GPU layout can override this value in `platforms.cuda.stages`.
+The default Thinker retains its 0.90 GPU memory utilization target. The two-L20X
+benchmark set it to 0.78 on its dedicated Thinker GPU.
 
 Code2Wav retains transformer and convolution history in 32 request-owned slots.
 A request that misses slot admission uses the windowed decoder throughout
 its stream. A sequence gap also switches the request to that decoder, which
 reconstructs history from the transmitted left-context frames. Deployments
 that enable `codec_chunk_ramp` use the windowed decoder from the first chunk.
-Eager and synchronous deployments also bypass the stateful decoder.
+Eager and synchronous deployments also bypass the stateful decoder. A recoverable
+CUDA graph capture failure uses windowed decoding, with eager execution if the
+windowed graphs could not be captured.
 The projection cache accepts only explicitly tagged static text embeddings and is disabled
 for LoRA and resumable requests. The retained projection storage is capped at
 300 MiB per Talker worker by default. Set

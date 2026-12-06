@@ -473,7 +473,6 @@ _CI_OVERLAYS: dict[str, dict[str, Any]] = {
     "qwen3_omni_moe_multi_replicas_4gpu": {
         "base_config": "qwen3_omni_moe.yaml",
         "async_chunk": True,
-        "platforms": {"cuda": {"stages": [{"stage_id": 0, "gpu_memory_utilization": 0.86}]}},
         "stages": [
             {
                 "stage_id": 0,
