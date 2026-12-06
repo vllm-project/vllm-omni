@@ -427,6 +427,14 @@ class OmniPlatform(Platform):
         return True
 
     @classmethod
+    def supports_strided_sp_shards(cls) -> bool:
+        """Whether sequence-parallel split hooks may hand each rank a strided
+        view of the full tensor as its shard. Platforms that return False get
+        each shard in its own contiguous storage instead, e.g. when compiled
+        graphs specialize on input strides."""
+        return True
+
+    @classmethod
     def set_device_control_env_var(cls, devices: str | int | None) -> None:
         import os
 
