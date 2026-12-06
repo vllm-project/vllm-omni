@@ -49,6 +49,15 @@ from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelOutput,
 )
 from vllm_omni.diffusion.forward_context import get_forward_context
+from vllm_omni.diffusion.layers.adalayernorm import AdaLayerNorm
+from vllm_omni.diffusion.layers.fused_qk_norm_rope import (
+    QK_NORM_ROPE_TABLE_KEY,
+    _fused_cuda_supported,
+    fused_joint_qkv_norm_rope,
+    fused_qk_norm_rope,
+    fused_qk_norm_rope_min_tokens,
+    pack_qk_norm_rope_table,
+)
 from vllm_omni.diffusion.layers.linear import MergedRowParallelLinear
 from vllm_omni.diffusion.layers.rope import RotaryEmbedding, apply_rope_to_qk
 from vllm_omni.diffusion.models.host_weight_contract import FinalLayoutModelContract
@@ -71,6 +80,42 @@ _FLUX2_STACKED_PARAMS_MAPPING = (
 
 def _join_prefix(prefix: str, name: str) -> str:
     return f"{prefix}.{name}" if prefix else name
+
+
+def _can_use_fused_qk_norm_rope(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    norms: tuple[nn.Module, ...],
+    rope_table: torch.Tensor | None,
+    total_tokens: int,
+    extra_tensors: tuple[torch.Tensor, ...] = (),
+) -> bool:
+    """Return whether the BF16 D=128 CUDA-matching fused QK RMSNorm + RoPE path applies."""
+    if rope_table is None or rope_table.shape != (total_tokens, 128) or total_tokens < fused_qk_norm_rope_min_tokens(0):
+        return False
+    head_dim = query.shape[-1]
+    if head_dim != 128:
+        return False
+    if rope_table.device != query.device or rope_table.dtype not in (query.dtype, torch.float32):
+        return False
+    if not all(isinstance(norm, RMSNorm) for norm in norms):
+        return False
+    eps = norms[0].variance_epsilon
+    if any(
+        norm.variance_epsilon != eps
+        or norm.weight.dtype != torch.bfloat16
+        or norm.weight.device != query.device
+        or norm.weight.shape != (head_dim,)
+        for norm in norms
+    ):
+        return False
+    if any(t.dtype != query.dtype or t.device != query.device for t in extra_tensors):
+        return False
+    if torch.is_grad_enabled() and any(
+        t.requires_grad for t in (query, key, rope_table, *extra_tensors, *(n.weight for n in norms))
+    ):
+        return False
+    return _fused_cuda_supported(query, key, head_dim, 128, interleaved=True)
 
 
 def _use_local_single_stream_tp(od_config: OmniDiffusionConfig) -> bool:
@@ -247,23 +292,23 @@ class Flux2Attention(nn.Module):
         query = query.unflatten(-1, (self.query_num_heads, -1))
         key = key.unflatten(-1, (self.kv_num_heads, -1))
         value = value.unflatten(-1, (self.kv_num_heads, -1))
-
-        query = self.norm_q(query)
-        key = self.norm_k(key)
+        qk_norm_rope_table: torch.Tensor | None = kwargs.get(QK_NORM_ROPE_TABLE_KEY)
 
         if encoder_hidden_states is not None and self.added_kv_proj_dim is not None:
             encoder_query = encoder_query.unflatten(-1, (self.add_query_num_heads, -1))
             encoder_key = encoder_key.unflatten(-1, (self.add_kv_num_heads, -1))
             encoder_value = encoder_value.unflatten(-1, (self.add_kv_num_heads, -1))
 
-            encoder_query = self.norm_added_q(encoder_query)
-            encoder_key = self.norm_added_k(encoder_key)
-
             sp_size = self.parallel_config.sequence_parallel_size
             forward_ctx = get_forward_context()
             use_sp_joint_attention = sp_size is not None and sp_size > 1 and not forward_ctx.split_text_embed_in_sp
 
             if use_sp_joint_attention and image_rotary_emb is not None:
+                query = self.norm_q(query)
+                key = self.norm_k(key)
+                encoder_query = self.norm_added_q(encoder_query)
+                encoder_key = self.norm_added_k(encoder_key)
+
                 cos, sin = image_rotary_emb
                 cos = cos.to(query.dtype)
                 sin = sin.to(query.dtype)
@@ -299,16 +344,54 @@ class Flux2Attention(nn.Module):
                 # Contiguous for FP8 quantization in RowParallelLinear
                 encoder_hidden_states = self.to_add_out(encoder_hidden_states.contiguous())
             else:
-                query = torch.cat([encoder_query, query], dim=1)
-                key = torch.cat([encoder_key, key], dim=1)
-                value = torch.cat([encoder_value, value], dim=1)
+                total_tokens = query.shape[0] * (encoder_query.shape[1] + query.shape[1])
+                use_fused_joint = (
+                    image_rotary_emb is not None
+                    and sp_size in (None, 1)
+                    and self.query_num_heads == self.add_query_num_heads
+                    and self.kv_num_heads == self.add_kv_num_heads
+                    and _can_use_fused_qk_norm_rope(
+                        query,
+                        key,
+                        (self.norm_q, self.norm_k, self.norm_added_q, self.norm_added_k),
+                        qk_norm_rope_table,
+                        total_tokens,
+                        extra_tensors=(value, encoder_query, encoder_key, encoder_value),
+                    )
+                )
+                if use_fused_joint:
+                    assert qk_norm_rope_table is not None
+                    query, key, value = fused_joint_qkv_norm_rope(
+                        encoder_query,
+                        encoder_key,
+                        encoder_value,
+                        query,
+                        key,
+                        value,
+                        self.norm_added_q.weight,
+                        self.norm_added_k.weight,
+                        self.norm_q.weight,
+                        self.norm_k.weight,
+                        qk_norm_rope_table,
+                        self.norm_q.variance_epsilon,
+                        cuda_rms_norm=True,
+                    )
+                else:
+                    query = self.norm_q(query)
+                    key = self.norm_k(key)
+                    encoder_query = self.norm_added_q(encoder_query)
+                    encoder_key = self.norm_added_k(encoder_key)
 
-                if image_rotary_emb is not None:
-                    cos, sin = image_rotary_emb
-                    cos = cos.to(query.dtype)
-                    sin = sin.to(query.dtype)
-                    query = self.rope(query, cos, sin)
-                    key = self.rope(key, cos, sin)
+                    query = torch.cat([encoder_query, query], dim=1)
+                    key = torch.cat([encoder_key, key], dim=1)
+                    value = torch.cat([encoder_value, value], dim=1)
+
+                    if image_rotary_emb is not None:
+                        cos, sin = image_rotary_emb
+                        cos = cos.to(query.dtype)
+                        sin = sin.to(query.dtype)
+                        query = self.rope(query, cos, sin)
+                        key = self.rope(key, cos, sin)
 
                 attn_metadata = None
                 if attention_mask is not None:
@@ -327,12 +410,38 @@ class Flux2Attention(nn.Module):
                 # Contiguous for FP8 quantization in RowParallelLinear
                 encoder_hidden_states = self.to_add_out(encoder_hidden_states.contiguous())
         else:
-            if image_rotary_emb is not None:
-                cos, sin = image_rotary_emb
-                cos = cos.to(query.dtype)
-                sin = sin.to(query.dtype)
-                query = self.rope(query, cos, sin)
-                key = self.rope(key, cos, sin)
+            sp_size = self.parallel_config.sequence_parallel_size
+            batch, seq_len, num_heads, head_dim = query.shape
+            total_tokens = batch * seq_len
+            if (
+                image_rotary_emb is not None
+                and sp_size in (None, 1)
+                and _can_use_fused_qk_norm_rope(
+                    query, key, (self.norm_q, self.norm_k), qk_norm_rope_table, total_tokens
+                )
+            ):
+                assert qk_norm_rope_table is not None
+                fused_q, fused_k = fused_qk_norm_rope(
+                    query.reshape(total_tokens, num_heads, head_dim),
+                    key.reshape(total_tokens, self.kv_num_heads, head_dim),
+                    self.norm_q.weight,
+                    self.norm_k.weight,
+                    qk_norm_rope_table,
+                    self.norm_q.variance_epsilon,
+                    interleaved=True,
+                    cuda_rms_norm=True,
+                )
+                query = fused_q.reshape(batch, seq_len, num_heads, head_dim)
+                key = fused_k.reshape(batch, seq_len, self.kv_num_heads, head_dim)
+            else:
+                query = self.norm_q(query)
+                key = self.norm_k(key)
+                if image_rotary_emb is not None:
+                    cos, sin = image_rotary_emb
+                    cos = cos.to(query.dtype)
+                    sin = sin.to(query.dtype)
+                    query = self.rope(query, cos, sin)
+                    key = self.rope(key, cos, sin)
 
             attn_metadata = None
             if attention_mask is not None:
@@ -471,9 +580,6 @@ class Flux2ParallelSelfAttention(nn.Module):
         key = key.unflatten(-1, (self.query_num_heads, -1))
         value = value.unflatten(-1, (self.query_num_heads, -1))
 
-        query = self.norm_q(query)
-        key = self.norm_k(key)
-
         sp_size = self.parallel_config.sequence_parallel_size
         forward_ctx = get_forward_context()
         text_seq_len = kwargs.get("text_seq_len", None)
@@ -482,6 +588,9 @@ class Flux2ParallelSelfAttention(nn.Module):
         )
 
         if use_sp_single_stream and image_rotary_emb is not None:
+            query = self.norm_q(query)
+            key = self.norm_k(key)
+
             cos, sin = image_rotary_emb
             cos = cos.to(query.dtype)
             sin = sin.to(query.dtype)
@@ -515,7 +624,33 @@ class Flux2ParallelSelfAttention(nn.Module):
 
             attn_output = self.attn(img_query, img_key, img_value, attn_metadata)
         else:
-            query, key = apply_rope_to_qk(self.rope, query, key, image_rotary_emb)
+            qk_norm_rope_table: torch.Tensor | None = kwargs.get(QK_NORM_ROPE_TABLE_KEY)
+            batch, seq_len, num_heads, head_dim = query.shape
+            total_tokens = batch * seq_len
+            if (
+                image_rotary_emb is not None
+                and sp_size in (None, 1)
+                and _can_use_fused_qk_norm_rope(
+                    query, key, (self.norm_q, self.norm_k), qk_norm_rope_table, total_tokens
+                )
+            ):
+                assert qk_norm_rope_table is not None
+                fused_q, fused_k = fused_qk_norm_rope(
+                    query.reshape(total_tokens, num_heads, head_dim),
+                    key.reshape(total_tokens, num_heads, head_dim),
+                    self.norm_q.weight,
+                    self.norm_k.weight,
+                    qk_norm_rope_table,
+                    self.norm_q.variance_epsilon,
+                    interleaved=True,
+                    cuda_rms_norm=True,
+                )
+                query = fused_q.reshape(batch, seq_len, num_heads, head_dim)
+                key = fused_k.reshape(batch, seq_len, num_heads, head_dim)
+            else:
+                query = self.norm_q(query)
+                key = self.norm_k(key)
+                query, key = apply_rope_to_qk(self.rope, query, key, image_rotary_emb)
 
             attn_metadata = None
             if attention_mask is not None:
@@ -552,7 +687,7 @@ class Flux2SingleTransformerBlock(nn.Module):
         local_tp: bool = False,
     ):
         super().__init__()
-        self.norm = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
+        self.norm = AdaLayerNorm(dim, elementwise_affine=False, eps=eps)
         self.attn = Flux2ParallelSelfAttention(
             parallel_config=parallel_config,
             query_dim=dim,
@@ -592,8 +727,7 @@ class Flux2SingleTransformerBlock(nn.Module):
 
         mod_shift, mod_scale, mod_gate = temb_mod_params
 
-        norm_hidden_states = self.norm(hidden_states)
-        norm_hidden_states = (1 + mod_scale) * norm_hidden_states + mod_shift
+        norm_hidden_states = self.norm(hidden_states, mod_scale, mod_shift)
 
         joint_attention_kwargs = joint_attention_kwargs or {}
         attn_output = self.attn(
@@ -626,8 +760,8 @@ class Flux2TransformerBlock(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
-        self.norm1 = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
-        self.norm1_context = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
+        self.norm1 = AdaLayerNorm(dim, elementwise_affine=False, eps=eps)
+        self.norm1_context = AdaLayerNorm(dim, elementwise_affine=False, eps=eps)
 
         self.attn = Flux2Attention(
             parallel_config=parallel_config,
@@ -644,7 +778,7 @@ class Flux2TransformerBlock(nn.Module):
             prefix=_join_prefix(prefix, "attn"),
         )
 
-        self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
+        self.norm2 = AdaLayerNorm(dim, elementwise_affine=False, eps=eps)
         self.ff = Flux2FeedForward(
             dim=dim,
             dim_out=dim,
@@ -654,7 +788,7 @@ class Flux2TransformerBlock(nn.Module):
             prefix=_join_prefix(prefix, "ff"),
         )
 
-        self.norm2_context = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
+        self.norm2_context = AdaLayerNorm(dim, elementwise_affine=False, eps=eps)
         self.ff_context = Flux2FeedForward(
             dim=dim,
             dim_out=dim,
@@ -678,11 +812,8 @@ class Flux2TransformerBlock(nn.Module):
         (shift_msa, scale_msa, gate_msa), (shift_mlp, scale_mlp, gate_mlp) = temb_mod_params_img
         (c_shift_msa, c_scale_msa, c_gate_msa), (c_shift_mlp, c_scale_mlp, c_gate_mlp) = temb_mod_params_txt
 
-        norm_hidden_states = self.norm1(hidden_states)
-        norm_hidden_states = (1 + scale_msa) * norm_hidden_states + shift_msa
-
-        norm_encoder_hidden_states = self.norm1_context(encoder_hidden_states)
-        norm_encoder_hidden_states = (1 + c_scale_msa) * norm_encoder_hidden_states + c_shift_msa
+        norm_hidden_states = self.norm1(hidden_states, scale_msa, shift_msa)
+        norm_encoder_hidden_states = self.norm1_context(encoder_hidden_states, c_scale_msa, c_shift_msa)
 
         attn_output, context_attn_output = self.attn(
             hidden_states=norm_hidden_states,
@@ -694,16 +825,14 @@ class Flux2TransformerBlock(nn.Module):
         attn_output = gate_msa * attn_output
         hidden_states = hidden_states + attn_output
 
-        norm_hidden_states = self.norm2(hidden_states)
-        norm_hidden_states = norm_hidden_states * (1 + scale_mlp) + shift_mlp
+        norm_hidden_states = self.norm2(hidden_states, scale_mlp, shift_mlp)
         ff_output = self.ff(norm_hidden_states)
         hidden_states = hidden_states + gate_mlp * ff_output
 
         context_attn_output = c_gate_msa * context_attn_output
         encoder_hidden_states = encoder_hidden_states + context_attn_output
 
-        norm_encoder_hidden_states = self.norm2_context(encoder_hidden_states)
-        norm_encoder_hidden_states = norm_encoder_hidden_states * (1 + c_scale_mlp) + c_shift_mlp
+        norm_encoder_hidden_states = self.norm2_context(encoder_hidden_states, c_scale_mlp, c_shift_mlp)
         context_ff_output = self.ff_context(norm_encoder_hidden_states)
         encoder_hidden_states = encoder_hidden_states + c_gate_mlp * context_ff_output
         if encoder_hidden_states.dtype == torch.float16:
@@ -1008,7 +1137,7 @@ class Flux2Transformer2DModel(nn.Module):
         joint_attention_kwargs: dict[str, Any] | None = None,
         return_dict: bool = True,
     ) -> torch.Tensor | Transformer2DModelOutput:
-        joint_attention_kwargs = joint_attention_kwargs or {}
+        joint_attention_kwargs = dict(joint_attention_kwargs) if joint_attention_kwargs else {}
 
         num_txt_tokens = encoder_hidden_states.shape[1]
 
@@ -1063,6 +1192,24 @@ class Flux2Transformer2DModel(nn.Module):
             joint_attention_kwargs["hidden_states_mask"] = hidden_states_mask
         if encoder_hidden_states_mask is not None:
             joint_attention_kwargs["encoder_hidden_states_mask"] = encoder_hidden_states_mask
+
+        qk_norm_rope_table = None
+        total_tokens = hidden_states.shape[0] * concat_rotary_emb[0].shape[0]
+        if total_tokens >= fused_qk_norm_rope_min_tokens(0):
+            qk_norm_rope_table = pack_qk_norm_rope_table(
+                concat_rotary_emb[0],
+                concat_rotary_emb[1],
+                hidden_states.shape[0],
+                dtype=hidden_states.dtype,
+                activation_dtype=hidden_states.dtype,
+                head_dim=self.config.attention_head_dim,
+                sequence_parallel_size=sp_size,
+                cuda_rms_norm=True,
+            )
+        if qk_norm_rope_table is not None:
+            joint_attention_kwargs[QK_NORM_ROPE_TABLE_KEY] = qk_norm_rope_table
+        else:
+            joint_attention_kwargs.pop(QK_NORM_ROPE_TABLE_KEY, None)
 
         for block in self.transformer_blocks:
             encoder_hidden_states, hidden_states = block(
