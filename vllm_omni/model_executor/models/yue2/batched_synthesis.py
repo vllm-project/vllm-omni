@@ -93,8 +93,8 @@ def _midpoint_times():
     )
 
 
-class ContinuousSynthesisQueue(_SynthesisQueue):
-    """Keep running rows and admit ready songs into free velocity slots."""
+class FixedBatchSynthesisQueue(_SynthesisQueue):
+    """Run fixed FCFS cohorts and admit the next cohort after NAR drains."""
 
     _times = _midpoint_times()
 
@@ -108,7 +108,7 @@ class ContinuousSynthesisQueue(_SynthesisQueue):
             raise ValueError("YuE2 NAR batch wait must be finite nonnegative milliseconds")
         if isinstance(batch_max_tokens, bool) or not isinstance(batch_max_tokens, int) or batch_max_tokens < 0:
             raise ValueError("YuE2 NAR batch token budget must be a nonnegative integer")
-        super().__init__(nar_batch_size=nar_batch_size)
+        super().__init__()
         self.batch_wait_s = batch_wait_ms / 1000
         self.batch_max_tokens = batch_max_tokens
         self.model = model
@@ -119,7 +119,6 @@ class ContinuousSynthesisQueue(_SynthesisQueue):
         self.ready = {}
         self.retired: set[str] = set()
         self.slots = [None] * nar_batch_size
-        self.token_reservation: str | None = None
         self.packed = {}
         self.inflight = deque()
         self.releasing = []
@@ -162,59 +161,39 @@ class ContinuousSynthesisQueue(_SynthesisQueue):
         return (ready, submitted) if report_progress else ready
 
     def _admit(self):
-        running = [slot for slot in self.slots if slot is not None]
-        if not self.waiting or len(running) == len(self.slots):
+        if not self.waiting or any(slot is not None for slot in self.slots):
             return
-        if not running and len(self.waiting) < len(self.slots):
-            if time.monotonic() < self.waiting[0].acoustic_ready_at + self.batch_wait_s:
-                return
-        temporary_tokens = sum(slot.state.acoustic_batch_tokens for slot in running if slot.view is None)
-        private_blocked = False
+        if len(self.waiting) < len(self.slots) and time.monotonic() < (
+            self.waiting[0].acoustic_ready_at + self.batch_wait_s
+        ):
+            return
+
         tokens = 0
-        if self.batch_max_tokens:
-            for slot in running:
-                chunk = slot.chunks[slot.index]
-                tokens += len(chunk.ar_tokens) + len(chunk.noise) + 2
-        for index, slot in enumerate(self.slots):
-            if slot is not None:
-                continue
-            oldest_token_blocked = None
-            for candidate in self.waiting:
-                if private_blocked and candidate.first_chunk_kv is None:
-                    continue
-                cost = candidate.acoustic_batch_tokens if self.batch_max_tokens else 0
-                if tokens and tokens + cost > self.batch_max_tokens > 0:
-                    if self.token_reservation == candidate.request_id:
-                        return
-                    if oldest_token_blocked is None:
-                        oldest_token_blocked = candidate.request_id
-                    if candidate.first_chunk_kv is None:
-                        private_blocked = True
-                    continue
-                if candidate.first_chunk_kv is None:
-                    if candidate.acoustic_batch_tokens + temporary_tokens > self.context:
-                        private_blocked = True
-                        continue
-                self.waiting.remove(candidate)
-                if self.token_reservation == candidate.request_id:
-                    self.token_reservation = None
-                try:
-                    chunks = song_chunks(
-                        candidate.prefix_ids,
-                        [t - CODEC_OFFSET for t in candidate.history],
-                        candidate.constants.seed,
-                        context=self.context,
-                    )
-                except ValueError:
-                    self.ready[candidate.request_id] = self._payload(torch.zeros((2, 0)), True, candidate.truncated)
-                    break
-                self.slots[index] = _DenoiseSlot(candidate, chunks)
-                if oldest_token_blocked is not None and self.token_reservation is None:
-                    self.token_reservation = oldest_token_blocked
-                if candidate.first_chunk_kv is None:
-                    temporary_tokens += candidate.acoustic_batch_tokens
-                tokens += cost
+        temporary_tokens = 0
+        for index in range(len(self.slots)):
+            if not self.waiting:
                 break
+            candidate = self.waiting[0]
+            cost = candidate.acoustic_batch_tokens if self.batch_max_tokens else 0
+            if tokens and tokens + cost > self.batch_max_tokens:
+                break
+            temporary_cost = candidate.acoustic_batch_tokens if candidate.first_chunk_kv is None else 0
+            if temporary_tokens + temporary_cost > self.context:
+                break
+            self.waiting.pop(0)
+            try:
+                chunks = song_chunks(
+                    candidate.prefix_ids,
+                    [t - CODEC_OFFSET for t in candidate.history],
+                    candidate.constants.seed,
+                    context=self.context,
+                )
+            except ValueError:
+                self.ready[candidate.request_id] = self._payload(torch.zeros((2, 0)), True, candidate.truncated)
+                break
+            self.slots[index] = _DenoiseSlot(candidate, chunks)
+            tokens += cost
+            temporary_tokens += temporary_cost
 
     def _prepare(self, slot):
         chunk = slot.chunks[slot.index]
@@ -229,7 +208,6 @@ class ContinuousSynthesisQueue(_SynthesisQueue):
             chunk,
             self.graph_pool.handle(device),
             paged_kv=view,
-            graph_pool_obj=self.graph_pool,
         )
         return engine, chunk.noise.to(device=device, dtype=engine.dtype, non_blocking=True)
 
@@ -257,7 +235,6 @@ class ContinuousSynthesisQueue(_SynthesisQueue):
                 [slot.chunks[slot.index] for slot in rows],
                 self.graph_pool.handle(rows[0].value.device) if rows[0].value.is_cuda else None,
                 paged_views=[slot.engine.paged_kv for slot in rows] if paged else None,
-                graph_pool_obj=self.graph_pool if paged else None,
             )
             for _ in engine.prefill_iter(prepared=[slot.engine for slot in rows]):
                 pass
@@ -375,7 +352,7 @@ class ContinuousSynthesisQueue(_SynthesisQueue):
                 try:
                     self._velocity_step(group)
                 except (RuntimeError, ValueError) as error:
-                    logger.exception("YuE2 continuous NAR batch failed")
+                    logger.exception("YuE2 fixed NAR batch failed")
                     self._drop_packed(group[0])
                     if (
                         len(group) > 1
@@ -401,8 +378,6 @@ class ContinuousSynthesisQueue(_SynthesisQueue):
         return True
 
     def cancel_request(self, request_id) -> bool:
-        if self.token_reservation == request_id:
-            self.token_reservation = None
         self.completed_borrowers.discard(request_id)
         if any(retiring == request_id for _, _, retiring in self.releasing):
             return False

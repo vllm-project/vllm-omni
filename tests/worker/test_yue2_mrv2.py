@@ -34,7 +34,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 def test_unused_ar_binding_is_retired_when_private_synthesis_starts(state, mocker):
     output = mocker.Mock(
         spec=Yue2SchedulerOutput,
-        null_block_id=0,
         acoustic_kv_bindings={"song": ([1], 3, 1)},
         acoustic_tails={"song": ([CODEC_OFFSET], False)},
     )

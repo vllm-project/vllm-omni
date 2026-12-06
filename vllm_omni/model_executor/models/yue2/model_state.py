@@ -65,9 +65,6 @@ class Yue2ModelState(OmniModelState):
         """Bind pages after AR writes and submit completed semantic sequences for synthesis."""
         if not isinstance(output, Yue2SchedulerOutput):
             return
-        synthesis = getattr(self.model, "_synthesis", None)
-        if synthesis is not None and hasattr(synthesis, "graph_pool"):
-            synthesis.graph_pool.null_block_id = output.null_block_id
         self._bind_paged_acoustic_kv(output, caches)
         for rid, (codec, truncated) in output.acoustic_tails.items():
             state = self.model._states.get(rid)

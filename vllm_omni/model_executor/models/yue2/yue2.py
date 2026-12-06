@@ -681,7 +681,6 @@ class PagedAcousticKV:
     fa_version: int
     ready_event: torch.cuda.Event | None = None
     ready_event_pool: list[torch.cuda.Event] | None = None
-    write_count: int | None = None
 
     @classmethod
     def bind(
@@ -723,7 +722,6 @@ class PagedAcousticKV:
             attention,
             fa_version,
             ready_event=ready_event,
-            write_count=frames + 2,
         )
 
     def wait_ready(self) -> None:
@@ -739,13 +737,8 @@ class PagedAcousticKV:
 
     def attend(self, layer: int, q, k, v, bounds_q, *, max_q: int | None = None, max_k: int | None = None):
         keys, values = self.layers[layer]
-        write_count = k.shape[0] if self.write_count is None else self.write_count
-        if write_count != k.shape[0]:
-            keys[self.write_blocks[:write_count], self.write_offsets[:write_count]] = k[:write_count]
-            values[self.write_blocks[:write_count], self.write_offsets[:write_count]] = v[:write_count]
-        else:
-            keys[self.write_blocks, self.write_offsets] = k
-            values[self.write_blocks, self.write_offsets] = v
+        keys[self.write_blocks, self.write_offsets] = k
+        values[self.write_blocks, self.write_offsets] = v
         return self.attention(
             q,
             keys,
@@ -773,12 +766,10 @@ class CachedNAR:
         kv=None,
         *,
         paged_kv: PagedAcousticKV | None = None,
-        graph_pool_obj: _NARGraphPool | None = None,
     ):
         self.model = model
         self.chunk = chunk
         self.pool = pool
-        self.graph_pool_obj = graph_pool_obj
         weight = next(model.vae2llm.parameters())
         self.device, self.dtype = weight.device, weight.dtype
         if chunk.noise.ndim != 2 or chunk.noise.shape[1] != 64 or len(chunk.noise) < 1:
@@ -792,10 +783,6 @@ class CachedNAR:
         self.fa3 = _flash_attention_fn()
         self.bounds_q = _sequence_bounds(self.nar_length, self.device)
         self.bounds_k = _sequence_bounds(self.ar_length + self.nar_length, self.device)
-        # For graph caching: round up query length to 128-token alignment.
-        self.rounded_query_length = None
-        if graph_pool_obj is not None:
-            self.rounded_query_length = graph_pool_obj.roundup_query_length(self.nar_length)
         self.graph: torch.cuda.CUDAGraph | None = None
         self.last_use: torch.cuda.Event | None = None
         self.keys = self.values = None
@@ -854,15 +841,9 @@ class CachedNAR:
         captured once and replayed from static state/time inputs, replacing
         ~30 host-side launches per layer with one launch per evaluation.
 
-        When rounded_query_length is set, graphs are cached by their rounded
-        length bucket for cross-chunk reuse without re-capture.
         """
-        actual_length = getattr(self, "graph_input_length", state.shape[0])
         if self.device.type != "cuda":
             return self._velocity(state, torch.as_tensor(raw_t, dtype=self.dtype, device=self.device))
-        if getattr(self, "graph_pool_obj", None) is not None:
-            # The worker graph pool is the sole owner of the allocator handle.
-            self.pool = self.graph_pool_obj.handle(self.device)
         if self.graph is None:
             if not hasattr(self, "state_in"):
                 self.state_in = torch.empty_like(state)
@@ -871,23 +852,7 @@ class CachedNAR:
                 )
                 self.state_in.copy_(state)
                 self._stage_velocity_time(raw_t)
-                if getattr(self, "graph_pool_obj", None) is not None and self.paged_kv is not None:
-                    entry = self.graph_pool_obj.get_cached_graph(self.nar_length)
-                    if entry is not None:
-                        self._replay_cached_entry(entry, state, raw_t)
-                        self.graph_pool_obj.replay_counts[entry.bucket] = (
-                            self.graph_pool_obj.replay_counts.get(entry.bucket, 0) + 1
-                        )
-                        return entry.velocity_out[:actual_length]
                 return self._velocity(self.state_in, self.time_in)
-            if getattr(self, "graph_pool_obj", None) is not None and self.paged_kv is not None:
-                entry = self.graph_pool_obj.get_cached_graph(self.nar_length)
-                if entry is not None:
-                    self._replay_cached_entry(entry, state, raw_t)
-                    self.graph_pool_obj.replay_counts[entry.bucket] = (
-                        self.graph_pool_obj.replay_counts.get(entry.bucket, 0) + 1
-                    )
-                    return entry.velocity_out[:actual_length]
             try:
                 self._capture_velocity()
             except RuntimeError as error:
@@ -911,58 +876,13 @@ class CachedNAR:
                 torch.accelerator.synchronize(self.device)
                 torch.accelerator.empty_cache()
                 self._capture_velocity()
-            self._store_graph_entry()
         # The graph reads its inputs from the addresses it was captured with.
-        # Only update the actual data region; padding is ignored.
         if state.shape != self.state_in.shape:
             raise ValueError("NAR state length changed after graph initialization")
         self.state_in.copy_(state)
         self._stage_velocity_time(raw_t)
         self.graph.replay()
-        # Return only the actual output region (un-padded).
-        return self.velocity_out[:actual_length]
-
-    def _store_graph_entry(self) -> None:
-        if getattr(self, "graph_pool_obj", None) is None or self.graph is None or self.paged_kv is None:
-            return
-        key = self.rounded_query_length
-        self.graph_pool_obj.cache_graph(
-            key,
-            _NARGraphEntry(
-                bucket=key,
-                graph=self.graph,
-                state_in=self.state_in,
-                time_in=self.time_in,
-                velocity_out=self.velocity_out,
-                paged_kv=self.paged_kv,
-                position_ids=self.position_ids,
-                bounds_q_padded=getattr(self, "bounds_q_padded", None),
-                frame_indices_padded=getattr(self, "frame_indices_padded", None),
-            ),
-        )
-        self.graph_pool_obj.capture_counts[key] = self.graph_pool_obj.capture_counts.get(key, 0) + 1
-
-    def _replay_cached_entry(self, entry: _NARGraphEntry, state: torch.Tensor, raw_t: float | torch.Tensor) -> None:
-        if entry.paged_kv is not None and self.paged_kv is not None:
-            target = entry.paged_kv
-            target.block_table.copy_(self.paged_kv.block_table)
-            target.seqused_k.copy_(self.paged_kv.seqused_k)
-            target.write_blocks.copy_(self.paged_kv.write_blocks)
-            target.write_offsets.copy_(self.paged_kv.write_offsets)
-            self.paged_kv = target
-        for name in (
-            "bounds_q_padded",
-            "frame_indices_padded",
-        ):
-            source = getattr(self, name, None)
-            target_buffer = getattr(entry, name, None)
-            if source is not None and target_buffer is not None:
-                target_buffer.copy_(source)
-                setattr(self, name, target_buffer)
-        entry.position_ids.copy_(self.position_ids)
-        entry.state_in.copy_(state)
-        entry.time_in.copy_(torch.as_tensor(raw_t, dtype=self.dtype, device=self.device))
-        entry.graph.replay()
+        return self.velocity_out
 
     def _stage_velocity_time(self, raw_t: float | torch.Tensor) -> None:
         shape = raw_t.shape if isinstance(raw_t, torch.Tensor) else ()
@@ -996,9 +916,6 @@ class CachedNAR:
         config = model.config
         eps = float(config.rms_norm_eps)
         heads, kv_heads = int(config.num_attention_heads), int(config.num_key_value_heads)
-        # Graph buckets may reserve a wider input buffer. Padding belongs to
-        # the capture buffer, not to the model sequence.
-        state = state[: self.nar_length]
         x_nar = F.pad(state, (0, 0, 1, 1))
         # The timestep shift, from a device scalar so a graph replay can update it.
         t_sig = torch.sigmoid(raw_t)
@@ -1062,40 +979,13 @@ class CachedNAR:
         self.chunk = None
 
 
-@dataclass
-class _NARGraphEntry:
-    """Captured graph plus the persistent buffers addressed by that graph."""
-
-    bucket: int
-    graph: torch.cuda.CUDAGraph
-    state_in: torch.Tensor
-    time_in: torch.Tensor
-    velocity_out: torch.Tensor
-    position_ids: torch.Tensor | None = None
-    paged_kv: PagedAcousticKV | None = None
-    bounds_q_padded: torch.Tensor | None = None
-    frame_indices_padded: torch.Tensor | None = None
-
-
 class _NARGraphPool:
-    """Allocator pool shared by graphs on the serialized synthesis stream.
+    """Allocator pool shared by graphs on the serialized synthesis stream."""
 
-    Also caches captured velocity graphs by rounded query_length buckets
-    to enable cross-chunk replay without re-capture.
-    """
-
-    def __init__(self, max_num_reqs: int = 1) -> None:
+    def __init__(self) -> None:
         self.pool: tuple[int, int] | None = None
         self._anchor: torch.cuda.CUDAGraph | None = None
         self._anchor_buffer: torch.Tensor | None = None
-        self._graph_cache: dict[int, _NARGraphEntry] = {}
-        self.rotary_tables: tuple[torch.Tensor, torch.Tensor] | None = None
-        self.capture_counts: dict[int, int] = {}
-        self.replay_counts: dict[int, int] = {}
-        self.max_num_reqs = max_num_reqs
-        # vLLM's BlockPool permanently reserves block 0 as the null block.
-        # The scheduler owns it; NAR only uses the ID for dummy graph rows.
-        self.null_block_id = 0
 
     def handle(self, device: torch.device) -> tuple[int, int]:
         if self.pool is None:
@@ -1109,28 +999,6 @@ class _NARGraphPool:
             finally:
                 self._anchor.capture_end()
         return self.pool
-
-    def roundup_query_length(self, query_length: int, alignment: int = 128) -> int:
-        """Round query_length up to nearest alignment boundary."""
-        return ((query_length + alignment - 1) // alignment) * alignment
-
-    def get_cached_graph(self, rounded_query_length: int) -> _NARGraphEntry | None:
-        """Use a graph whose padded capacity is within 128 tokens above input."""
-        if not self._graph_cache:
-            return None
-        candidates = [bucket for bucket in self._graph_cache if bucket >= rounded_query_length]
-        if not candidates:
-            return None
-        bucket = min(candidates)
-        if bucket - rounded_query_length >= 128:
-            return None
-        return self._graph_cache[bucket]
-
-    def cache_graph(self, rounded_query_length: int, entry: _NARGraphEntry) -> None:
-        """Store a complete graph workspace indexed by query-token bucket."""
-        if entry.bucket != rounded_query_length:
-            raise ValueError("Graph entry bucket does not match cache key")
-        self._graph_cache[rounded_query_length] = entry
 
 
 def synthesize_iter(
@@ -1159,9 +1027,6 @@ def synthesize_iter(
             # Single chunk: use first_chunk_kv directly
             paged_kv = first_chunk_kv
             paged_kv.wait_ready()
-        # Use the packed varlen engine for a single request as well. This keeps
-        # single-request and multi-request synthesis on the same CUDA graph
-        # execution path and lets one total-query-token bucket serve both.
         from .batched_nar import BatchedCachedNAR
 
         engine = BatchedCachedNAR(
@@ -1169,7 +1034,6 @@ def synthesize_iter(
             [chunk],
             pool,
             paged_views=[paged_kv] if paged_kv is not None else None,
-            graph_pool_obj=graph_pool,
         )
         keep.append(engine)
         yield from engine.prefill_iter()
@@ -2307,10 +2171,10 @@ class _SynthesisQueue:
     the running song and starts the next once it is done.
     """
 
-    def __init__(self, *, nar_batch_size: int = 1) -> None:
+    def __init__(self) -> None:
         self._completion_events: list[torch.cuda.Event] = []
         self._stream: torch.cuda.Stream | None = None
-        self.graph_pool = _NARGraphPool(max_num_reqs=nar_batch_size)
+        self.graph_pool = _NARGraphPool()
         self.active: _SynthesisJob | None = None
         self.waiting: list[_SynthesisJob] = []
 

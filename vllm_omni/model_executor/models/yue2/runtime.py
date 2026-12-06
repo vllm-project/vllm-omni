@@ -18,7 +18,7 @@ from vllm_omni.engine import OmniEngineCoreOutput
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.request import OmniRequest
 
-from .batched_synthesis import ContinuousSynthesisQueue
+from .batched_synthesis import FixedBatchSynthesisQueue
 from .request import AUTO_ABC, SEMANTIC_ARGS
 from .yue2 import (
     ABC_END,
@@ -45,7 +45,6 @@ class Yue2SchedulerOutput(OmniSchedulerOutput):
     acoustic_kv_bindings: dict[str, tuple[list[int], int, int]] = field(default_factory=dict)
     acoustic_tails: dict[str, tuple[list[int], bool]] = field(default_factory=dict)
     scheduled_end_positions: dict[str, int] = field(default_factory=dict)
-    null_block_id: int = 0
 
 
 @dataclass
@@ -87,7 +86,7 @@ class Yue2ForCausalLM(Yue2Backbone):
         batch_max_tokens = getattr(config, "yue2_nar_batch_max_tokens", 0)
         if isinstance(batch_max_tokens, bool) or not isinstance(batch_max_tokens, int) or batch_max_tokens < 0:
             raise ValueError("YuE2 NAR batch token budget must be a nonnegative integer")
-        self._synthesis = ContinuousSynthesisQueue(
+        self._synthesis = FixedBatchSynthesisQueue(
             self, *sizes, batch_wait_ms=batch_wait_ms, batch_max_tokens=batch_max_tokens
         )
         if isinstance(vllm_config.model_config.max_model_len, int):
@@ -375,13 +374,6 @@ class Yue2SchedulerBase(OmniARScheduler):
             acoustic_kv_bindings=bindings,
             acoustic_tails=tails,
             scheduled_end_positions=ends,
-            null_block_id=getattr(
-                getattr(getattr(self, "kv_cache_manager", None), "block_pool", None),
-                "null_block",
-                None,
-            ).block_id
-            if getattr(getattr(self, "kv_cache_manager", None), "block_pool", None) is not None
-            else 0,
         )
 
     def update_from_output(self, scheduler_output, model_runner_output):
