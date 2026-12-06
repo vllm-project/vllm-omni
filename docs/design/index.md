@@ -123,5 +123,5 @@ The pre-#5137 pages are preserved in the
 [legacy module archive](module/archive/README.md) for historical reference and
 are not active design contracts.
 
-- [Qwen3-Omni MRv2 performance](qwen3_omni_mrv2_performance.md)
-- [MiniCPM-o 4.5 turn-mode MRv2 performance](minicpm_o45_mrv2_performance.md)
+- [Qwen3-Omni streaming performance](qwen3_omni_streaming_performance.md)
+- [MiniCPM-o 4.5 turn-mode performance](minicpm_o45_turn_performance.md)
