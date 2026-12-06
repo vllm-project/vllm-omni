@@ -821,8 +821,8 @@ def fetch_deployment_id(
     Head and ``--headless`` can name the same master differently (``127.0.0.1``
     versus a hostname). Hashing those strings would put their shared-memory
     markers in different directories. The head generates one id and serves it
-    on the registration socket. A disabled stage readiness deadline still
-    uses the default bounded wait for the master.
+    on the registration socket. If the caller passes a nonpositive timeout,
+    this fetch uses the default bounded wait for the master.
     """
     timeout_s = stage_init_timeout if stage_init_timeout > 0 else _DEFAULT_STARTUP_TIMEOUT_S
     reg_ctx = zmq.Context()
