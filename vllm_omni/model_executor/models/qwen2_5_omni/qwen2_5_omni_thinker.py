@@ -1303,9 +1303,19 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
                     llm_pos_ids_list.append(grid_indices.reshape(3, -1) + st_idx)
                     st = offset + grid_t * grid_h * grid_w
                 else:
-                    pos_ids, token_count = self._compute_interleaved_positions(st_idx, data)
+                    vision_start_id = getattr(self.config, "vision_start_token_id", None)
+                    vision_end_id = getattr(self.config, "vision_end_token_id", None)
+                    bos_pos = st_idx - 1 if offset > 0 and input_tokens[offset - 1] == vision_start_id else st_idx
+                    llm_pos_ids_list.append(np.full((3, 1), bos_pos, dtype=np.int64))
+                    pos_ids, token_count = self._compute_interleaved_positions(bos_pos + 1, data)
                     llm_pos_ids_list.append(pos_ids)
-                    st = offset + token_count
+                    after_audio_eos = offset + token_count + 2
+                    shares_vision_eos = (
+                        after_audio_eos < len(input_tokens) and input_tokens[after_audio_eos] == vision_end_id
+                    )
+                    eos_pos = int(pos_ids[:, -1].max()) + 1
+                    llm_pos_ids_list.append(np.full((3, 1 + shares_vision_eos), eos_pos, dtype=np.int64))
+                    st = after_audio_eos + shares_vision_eos
 
         if st < len(input_tokens):
             st_idx = int(llm_pos_ids_list[-1].max()) + 1 if llm_pos_ids_list else 0
