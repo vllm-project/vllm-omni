@@ -113,7 +113,7 @@ def test_uses_dedicated_world_device_group(mock_world_group):
 
 
 @pytest.mark.parametrize("rank", [0, 1])
-@pytest.mark.parametrize("backend", ["nccl", "gloo", "hccl"])
+@pytest.mark.parametrize("backend", ["nccl", "gloo", "hccl", "xccl"])
 def test_gather_receive_allocation_policy(monkeypatch, rank: int, backend: str):
     executor = DistributedVaeExecutor()
     executor.rank = rank
@@ -138,7 +138,7 @@ def test_gather_receive_allocation_policy(monkeypatch, rank: int, backend: str):
         return empty_like(source)
 
     def gather(source, *, gather_list, dst, group):
-        assert backend != "hccl" and not guard_active
+        assert backend not in ("hccl", "xccl") and not guard_active
         assert source is tensor and dst == 0 and group is executor.group
         if rank == 0:
             assert len(gather_list) == executor.world_size
@@ -148,7 +148,7 @@ def test_gather_receive_allocation_policy(monkeypatch, rank: int, backend: str):
             assert gather_list is None
 
     def all_gather(gather_list, source, *, group):
-        assert backend == "hccl" and not guard_active
+        assert backend in ("hccl", "xccl") and not guard_active
         assert source is tensor and group is executor.group
         assert len(gather_list) == executor.world_size
         for peer, result in enumerate(gather_list):
@@ -159,7 +159,7 @@ def test_gather_receive_allocation_policy(monkeypatch, rank: int, backend: str):
     monkeypatch.setattr(dist, "gather", gather)
     monkeypatch.setattr(dist, "all_gather", all_gather)
     result = executor.gather_tensors(tensor)
-    assert len(allocations) == (executor.world_size if rank == 0 or backend == "hccl" else 0)
+    assert len(allocations) == (executor.world_size if rank == 0 or backend in ("hccl", "xccl") else 0)
     if rank == 0:
         for peer, output in enumerate(result):
             torch.testing.assert_close(output, tensor + peer)
