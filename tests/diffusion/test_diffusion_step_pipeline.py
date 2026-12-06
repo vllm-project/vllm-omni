@@ -362,20 +362,19 @@ class _InterruptingStepPipeline(_StepPipeline):
 
 
 class _FakePeakMemoryPlatform:
-    def __init__(self, reserved_mb: list[float]):
-        self._reserved_mb = reserved_mb
+    def __init__(self, reserved_mb: list[float], allocated_mb: list[float]):
+        self._reserved_mb = iter(reserved_mb)
+        self._allocated_mb = iter(allocated_mb)
         self.reset_calls = 0
 
     def reset_peak_memory_stats(self):
         self.reset_calls += 1
 
     def max_memory_reserved(self):
-        index = min(self.reset_calls - 1, len(self._reserved_mb) - 1)
-        return int(self._reserved_mb[index] * 1024**2)
+        return int(next(self._reserved_mb) * 1024**2)
 
     def max_memory_allocated(self):
-        index = min(self.reset_calls - 1, len(self._reserved_mb) - 1)
-        return int((self._reserved_mb[index] - 100) * 1024**2)
+        return int(next(self._allocated_mb) * 1024**2)
 
     def is_available(self) -> bool:
         return True
@@ -1287,6 +1286,7 @@ class TestRunner:
         assert output.finished is True
         assert output.result is not None
         assert output.result.peak_memory_mb == 2
+        assert output.result.peak_memory_allocated_mb == 1
         assert output.result.stage_durations == {
             "QwenImagePipeline.text_encoder.forward": 1.0,
             "QwenImagePipeline.diffuse": 4.0,
@@ -1297,7 +1297,7 @@ class TestRunner:
     def test_carries_peak_memory_across_stepwise_request_lifecycle(self, monkeypatch):
         runner = _make_runner()
         req = _make_step_request()
-        fake_platform = _FakePeakMemoryPlatform([1500.0, 1200.0])
+        fake_platform = _FakePeakMemoryPlatform([1500.0, 1200.0], [1400.0, 1100.0])
         monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
         monkeypatch.setattr(model_runner_module, "current_omni_platform", fake_platform)
 
@@ -1311,6 +1311,8 @@ class TestRunner:
         assert second_output.finished is True
         assert second_output.result is not None
         assert second_output.result.peak_memory_mb == pytest.approx(1500.0)
+        assert second_output.result.peak_memory_allocated_mb == pytest.approx(1400.0)
+        assert fake_platform.reset_calls == 1
 
     def test_rejects_multi_request_step_batch(self):
         runner = _make_runner()
