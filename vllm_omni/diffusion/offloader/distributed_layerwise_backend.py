@@ -2018,14 +2018,15 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         )
         logger.info("DLO setup phase done: pipeline components prepared in %.1fs", time.monotonic() - phase_started)
 
-        if any(component.selected for component in resolved.dits):
+        selected_dits = any(component.selected for component in resolved.dits)
+        if selected_dits:
             logger.info(
                 "Applying distributed layer-wise offloading on %s",
                 [component.path for component in resolved.dits],
             )
+            logger.info("DLO setup phase start: installing DiT streaming hooks")
 
         # Apply hooks for each DiT module
-        logger.info("DLO setup phase start: installing DiT streaming hooks")
         hooks_started = time.monotonic()
         for component, stack in iter_streamable_dits(resolved, self.device):
             streaming = list(stack.streaming)
@@ -2045,7 +2046,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 continue
 
             self._install_hook_group(streaming, DIT_COMPONENT, use_dit_mmap=True)
-        if any(component.selected for component in resolved.dits):
+        if selected_dits:
             logger.info(
                 "DLO setup phase done: DiT streaming hooks installed in %.1fs",
                 time.monotonic() - hooks_started,

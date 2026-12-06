@@ -3456,6 +3456,8 @@ class TestDistributedComponentSelection:
         messages = [record.getMessage() for record in caplog.records]
         assert any(m.startswith("DLO setup phase start: preparing pipeline components") for m in messages)
         assert any(m.startswith("DLO setup phase done: pipeline components prepared") for m in messages)
+        assert any(m.startswith("DLO setup phase start: installing DiT streaming hooks") for m in messages)
+        assert any(m.startswith("DLO setup phase done: DiT streaming hooks installed") for m in messages)
         assert any(m.startswith("DLO ring setup:") and "component=dit" in m for m in messages)
         assert any(m.startswith("DLO ring setup progress:") and "blocks=1/" in m for m in messages)
         assert any(m.startswith("DLO ring setup complete:") and "component=dit" in m for m in messages)
