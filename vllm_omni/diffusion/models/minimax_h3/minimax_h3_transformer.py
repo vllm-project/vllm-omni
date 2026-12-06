@@ -760,6 +760,7 @@ class MiniMaxH3DiTModel(nn.Module):
     _layerwise_offload_blocks_attrs = ["blocks"]
     # Set by enable_vdn for a VDN-H3 checkpoint.
     vdn_config: VDNConfig | None = None
+    _use_image_row_parallel = False
 
     @staticmethod
     def _is_transformer_block(name: str, module: nn.Module) -> bool:
@@ -1798,23 +1799,26 @@ class MiniMaxH3DiTModel(nn.Module):
             self.adaln_cache.prepare(t_emb)
 
         native_rows = None
-        if (
-            hidden.device.type == "npu"
-            and not self.training
-            and not torch.is_grad_enabled()
-            and not torch.compiler.is_compiling()
-            and not hints
-            and local_len == seq_len
-            and reference_kv_state is None
-            and reference_isolation is None
-            and vdn_window is None
-        ):
+        if self._use_image_row_parallel:
             from .npu.row_parallel import native_residual
 
-            native_rows = native_residual(self, hidden)
+            # Only the native eager image pipeline enables this group-wide
+            # entry. A local wrapper can still omit the optional request state.
+            eligible_step = (
+                request_projection_replicas is not None
+                and not self.training
+                and not torch.is_grad_enabled()
+                and not torch.compiler.is_compiling()
+                and not hints
+                and local_len == seq_len
+                and reference_kv_state is None
+                and reference_isolation is None
+                and vdn_window is None
+            )
+            native_rows = native_residual(self, hidden, eligible_step=eligible_step)
             if native_rows is not None:
-                if request_projection_replicas is not None:
-                    request_projection_replicas.prepare(self, native_rows, hidden)
+                assert request_projection_replicas is not None
+                request_projection_replicas.prepare(self, native_rows, hidden)
                 hidden = native_rows.shard(hidden)
                 block_combined = native_rows.shard(block_combined)
 
@@ -1935,6 +1939,8 @@ class MiniMaxH3DiTModel(nn.Module):
                 audio_logits = audio_logits * update_audio_mask.view(-1).unsqueeze(-1)
         return video_logits, audio_logits
 
+
+_NATIVE_DIT_FORWARD = MiniMaxH3DiTModel.forward
 
 EntryClass = MiniMaxH3DiTModel
 

@@ -72,7 +72,7 @@ from .denoise_loop import (
 from .encoder import MiniMaxH3Qwen3VLEncoder
 from .image_resize import resize_lanczos_uint8
 from .image_vae import MiniMaxH3ImageVAE
-from .minimax_h3_transformer import MiniMaxH3DiTModel, MiniMaxH3RefinedText
+from .minimax_h3_transformer import _NATIVE_DIT_FORWARD, MiniMaxH3DiTModel, MiniMaxH3RefinedText
 from .packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from .packed_tokens import minimax_h3_patchify_video_latent, minimax_h3_unpatchify_video_tokens
 from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_rank_world
@@ -412,11 +412,13 @@ class MiniMaxH3ImagePipeline(
         self._use_request_projection_replicas = (
             current_omni_platform.is_npu()
             and od_config.enforce_eager
+            and get_tensor_model_parallel_world_size() == 4
             and transformer_quant_config is None
             and not od_config.lora_path
             and not od_config.enable_cpu_offload
             and not od_config.enable_layerwise_offload
         )
+        self.transformer._use_image_row_parallel = self._use_request_projection_replicas
         if self.transformer.arch.audio_enabled:
             raise ValueError("MiniMax-H3-Image requires an audio-free DiT (audio_enabled: false)")
         self._reuse_refined_text = additional.get(
@@ -777,7 +779,7 @@ class MiniMaxH3ImagePipeline(
             getattr(self, "_use_request_projection_replicas", False)
             and num_steps > 1
             and type(self.transformer) is MiniMaxH3DiTModel
-            and getattr(self.transformer.forward, "__func__", None) is MiniMaxH3DiTModel.forward
+            and getattr(self.transformer.forward, "__func__", None) is _NATIVE_DIT_FORWARD
         ):
             from .npu.row_parallel import RequestProjectionReplicas
 

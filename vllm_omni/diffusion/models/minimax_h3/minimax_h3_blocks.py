@@ -949,3 +949,20 @@ class MiniMaxH3DiTBlock(nn.Module):
         if defer_gate:
             return residual, (gate_mlp, h)
         return indexed_gate(residual, gate_mlp, h, combined_indices)
+
+
+# Capture the implementations before a serving extension can replace a class
+# method. Comparing against the current class attribute would accept the override.
+_NATIVE_ROW_FORWARDS = {
+    cls: cls.forward
+    for cls in (
+        MiniMaxH3DiTBlock,
+        MiniMaxH3Attention,
+        MiniMaxH3MLP,
+        QKVParallelLinear,
+        MergedColumnParallelLinear,
+        RowParallelLinear,
+        SiluAndMul,
+    )
+}
+_NATIVE_LINEAR_APPLY = UnquantizedLinearMethod.apply
