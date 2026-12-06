@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Replay one saved normalized Iris latent stream through matched decoders."""
 
 import argparse
+import gc
 import hashlib
 import json
 import math
@@ -12,56 +14,56 @@ from pathlib import Path
 import torch
 
 
-def load_decoder(name, args, dtype):
-    """Return a factory for starting a fresh stream on the resident decoder."""
+def load_decoder(name, args, dtype, device, latent_hw):
+    """Return a fresh-stream factory and its declared cache budget, when available."""
     if name == "upstream":
         from abot_world.iris.fantasydecoder import FantasyDecoder
 
-        model = FantasyDecoder(args.fantasy_checkpoint).eval().to(device="cuda", dtype=dtype)
+        model = FantasyDecoder(args.fantasy_checkpoint).eval().to(device=device, dtype=dtype)
 
         def start():
             model.reset_streaming_state()
 
             def decode(z):
-                pixels = model.decode_to_pixel(z.transpose(1, 2), use_cache=True, return_in_cpu=False)
-                return pixels.transpose(1, 2)
+                return model.decode_to_pixel(z.transpose(1, 2), use_cache=True).transpose(1, 2)
 
-            return decode
+            return decode, None
 
-        return start
+        return start, None
 
     if name == "wan":
         from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import OmniAutoencoderKLWan
         from vllm_omni.experimental.ar_diffusion.streaming_decode import WanStreamingDecoder
 
         weights = torch.load(args.wan_checkpoint, map_location="cpu", weights_only=True)
-        vae = OmniAutoencoderKLWan.from_wan22_state_dict(weights.get("state_dict", weights)).eval().to("cuda", dtype)
+        vae = OmniAutoencoderKLWan.from_wan22_state_dict(weights.get("state_dict", weights)).eval().to(device, dtype)
         mean, std = [
-            torch.tensor(stat, device="cuda", dtype=dtype).view(1, 48, 1, 1, 1)
+            torch.tensor(stat, device=device, dtype=dtype).view(1, 48, 1, 1, 1)
             for stat in (vae.config.latents_mean, vae.config.latents_std)
         ]
         decoder = WanStreamingDecoder(vae)
 
         def start():
             state = decoder.new_decode_state("benchmark")
-            return lambda z: decoder.decode_chunk(z * std + mean, state)
+            return (lambda z: decoder.decode_chunk(z * std + mean, state)), state
 
-        return start
+        return start, None
 
     from vllm_omni.diffusion.models.abot_world.fantasydecoder import FantasyStreamingDecoder
 
-    decoder = FantasyStreamingDecoder(args.fantasy_checkpoint, dtype).eval().to("cuda")
+    decoder = FantasyStreamingDecoder(args.fantasy_checkpoint, dtype).eval().to(device)
 
     def start():
         state = decoder.new_decode_state("benchmark")
-        return lambda z: decoder.decode_chunk(z, state)
+        return (lambda z: decoder.decode_chunk(z, state)), state
 
-    return start
+    return start, decoder.persistent_state_bytes(*latent_hw, dtype)
 
 
 def measure(start, chunks, repeats):
-    # Use the warmup to collect comparison frames. Measured calls keep outputs on device.
-    decode = start()
+    """Measure warm decode with weights and input resident, including them in allocator peaks."""
+    decode, state = start()
+    state_bytes = []
     reference = []
     for i, z in enumerate(chunks):
         pixels = decode(z)
@@ -72,20 +74,30 @@ def measure(start, chunks, repeats):
         if not torch.isfinite(pixels).all() or pixels.abs().max() > 1:
             raise ValueError(f"Invalid RGB values in group {i}")
         reference.append(pixels)
-    del decode
+        if state is not None:
+            state_bytes.append(state.nbytes())
+    del decode, state
+    torch.accelerator.reset_peak_memory_stats()
 
     durations = []
     for _ in range(repeats):
-        decode = start()
+        decode, state = start()
         torch.accelerator.synchronize()
         begin = time.perf_counter()
         for z in chunks:
             decode(z)
         torch.accelerator.synchronize()
         durations.append(time.perf_counter() - begin)
-        del decode
+        del decode, state
     frames = sum(group.shape[2] for group in reference)
-    return reference, {"frames": frames, "seconds": durations, "fps": frames / statistics.median(durations)}
+    return reference, {
+        "frames": frames,
+        "seconds": durations,
+        "fps": frames / statistics.median(durations),
+        "peak_allocated_bytes": torch.accelerator.max_memory_allocated(),
+        "peak_reserved_bytes": torch.accelerator.max_memory_reserved(),
+        "session_cache_bytes_by_group": state_bytes or None,
+    }
 
 
 def errors(delta, peak):
@@ -99,6 +111,7 @@ def errors(delta, peak):
 
 
 def compare(candidate, reference):
+    """Compare RGB errors per frame and changes across chunk boundaries."""
     frames, boundaries = [], []
     previous = None
     for group, (ours, theirs) in enumerate(zip(candidate, reference, strict=True)):
@@ -107,7 +120,6 @@ def compare(candidate, reference):
         for i in range(ours.shape[2]):
             delta = ours[:, :, i] - theirs[:, :, i]
             if i == 0 and previous is not None:
-                # Difference between the two decoders' RGB changes across the seam.
                 boundaries.append({"first_frame": len(frames), "temporal_delta": errors(delta - previous, 4)})
             frames.append(errors(delta, 2))
             previous = delta
@@ -116,6 +128,8 @@ def compare(candidate, reference):
 
 @torch.inference_mode()
 def run(args):
+    from vllm_omni.platforms import current_omni_platform
+
     z = torch.load(args.latents, map_location="cpu", weights_only=True)
     if not isinstance(z, torch.Tensor) or z.ndim != 5 or z.shape[:2] != (1, 48) or min(z.shape) < 1:
         raise ValueError("Expected one normalized NCTHW tensor [1,48,T,H,W]")
@@ -128,13 +142,13 @@ def run(args):
     if z.shape[2] <= group_size:
         raise ValueError("Cross-chunk continuity requires latents spanning at least two decoder groups.")
     dtype = getattr(torch, args.dtype)
-    chunks = z.to("cuda", dtype).split(group_size, dim=2)
-    names = ["fantasy", "wan"]
-    if args.upstream:
-        names.append("upstream")
+    device = torch.accelerator.current_accelerator(check_available=True)
+    if device is None:
+        raise RuntimeError("Decoder replay requires an accelerator.")
+    chunks = z.to(device, dtype).split(group_size, dim=2)
     report = {
         "dtype": args.dtype,
-        "gpu": torch.cuda.get_device_name(),
+        "gpu": current_omni_platform.get_device_name(torch.accelerator.current_device_index()),
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
         "latent_shape": list(z.shape),
@@ -148,15 +162,17 @@ def run(args):
         with path.open("rb") as fp:
             report["inputs"][key] = {"path": str(path), "sha256": hashlib.file_digest(fp, "sha256").hexdigest()}
 
-    fantasy = None
-    for name in names:
-        groups, timing = measure(load_decoder(name, args, dtype), chunks, args.repeats)
+    outputs = {}
+    for name in ["fantasy", "wan", "upstream"] if args.upstream else ["fantasy", "wan"]:
+        start, budget = load_decoder(name, args, dtype, device, z.shape[-2:])
+        outputs[name], timing = measure(start, chunks, args.repeats)
+        timing["declared_session_cache_bytes"] = budget
+        del start
+        gc.collect()
+        torch.accelerator.empty_cache()
         report["timing"][name] = timing
-        if name == "fantasy":
-            fantasy = groups
-        else:
-            report["quality"][f"fantasy_vs_{name}"] = compare(fantasy, groups)
-        del groups
+        if name != "fantasy":
+            report["quality"][f"fantasy_vs_{name}"] = compare(outputs["fantasy"], outputs.pop(name))
     return report
 
 
@@ -165,13 +181,14 @@ def main():
     parser.add_argument("--latents", type=Path, required=True)
     parser.add_argument("--fantasy-checkpoint", type=Path, required=True)
     parser.add_argument("--wan-checkpoint", type=Path, required=True)
-    parser.add_argument("--upstream", action="store_true", help="Also compare to ABot-World on PYTHONPATH")
+    parser.add_argument("--upstream", action="store_true", help="Also replay the pinned upstream FantasyDecoder")
     parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     report = run(args)
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
 
