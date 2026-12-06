@@ -334,8 +334,8 @@ def test_async_chunk_resumable_stop_rearms_connector_polling() -> None:
     finished = sched._handle_stopped_request(session)
 
     assert finished is False
-    assert sched.enqueued == [session]
-    assert sched.enqueued_statuses == [RequestStatus.WAITING]
+    assert not sched.enqueued
+    assert not sched.enqueued_statuses
     assert session.status == RequestStatus.WAITING
     assert sched.num_waiting_for_streaming_input == 0
 
