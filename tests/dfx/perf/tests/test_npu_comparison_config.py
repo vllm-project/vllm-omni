@@ -135,7 +135,16 @@ def test_h100_adapter_keeps_cuda_mark(name):
     params = case["benchmark_params"][0]
     mark = case["mark"][0]["hardware_marks"]
     assert mark["res"] == {"cuda": "H100"}
-    assert "quantization" not in case["server_params"].get("serve_args", {})
+    serve_args = case["server_params"].get("serve_args", {})
+    if name.startswith("hunyuan"):
+        assert serve_args["quantization"] == "fp8"
+        adapter = json.loads((resolver.ROOT / GPU_ADAPTERS[name]).read_text(encoding="utf-8"))
+        shared = yaml.safe_load(
+            (resolver.ROOT / adapter["server_params"]["serve_args"]["config"]).read_text(encoding="utf-8")
+        )
+        assert "quantization" not in shared["serve_args"]
+    else:
+        assert "quantization" not in serve_args
     if name == "qwen3-omni":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [1088])
         assert params["omni_isolate_prefix_cache"] is False
@@ -155,6 +164,7 @@ def test_h100_adapter_keeps_cuda_mark(name):
             2,
         )
         assert case["server_params"]["serve_args"]["num-gpus"] == 4
+        assert case["server_params"]["serve_args"]["quantization"] == "fp8"
         assert mark["num_cards"] == 4
     else:
         assert (params["dataset_name"], params["max_concurrency"], params["extra_body"]["num_inference_steps"]) == (

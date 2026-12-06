@@ -97,7 +97,7 @@ def comparison_runner(tmp_path: Path):
     [
         ("api", "qwen3-tts-base-c64", True),
         ("api", "qwen3-omni-seed-tts-c64", True),
-        ("api", "hunyuan-image3-dit-sp4", True),
+        ("api", "hunyuan-image3-dit-sp4", False),
         ("schedule", "qwen3-omni-seed-tts-c64", False),
         ("api", "wan22-i2v", False),
         ("api", "qwen3-tts", False),
@@ -128,24 +128,24 @@ def test_targeted_refresh_builds_image_only_for_explicit_valid_selection(
         assert "docker build --progress=plain" not in job["command"]
 
 
-def test_targeted_refresh_uploads_only_hunyuan_with_built_image(comparison_runner, tmp_path):
+def test_targeted_refresh_uploads_only_the_selected_model(comparison_runner, tmp_path):
     digest = "sha256:" + "c" * 64
     environment = {
         "image_digest": digest,
         "sglang_omni_revision": "b" * 40,
         "installed_packages": {"sglang": {"sglang": "0.5.23"}},
     }
-    result, calls = comparison_runner({}, environment, only_models="hunyuan-image3-dit-sp4")
+    result, calls = comparison_runner({}, environment, only_models="qwen3-tts-base-c64")
     assert result.returncode == 0, result.stderr
     assert calls == ["buildkite-agent pipeline upload"]
     (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
-    assert job["key"] == "perf-sglang-hunyuan-image3-dit-sp4"
+    assert job["key"] == "perf-sglang-qwen3-tts-base-c64"
     assert job["depends_on"] == "image-build-sglang-omni"
     container = next(iter(job["plugins"][0].values()))["podSpec"]["containers"][0]
-    assert container["resources"]["limits"]["nvidia.com/gpu"] == 4
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == 2
     assert container["image"].endswith("@" + digest)
     assert "artifact download" in job["command"]
-    assert "hunyuan_image3_dit_sp4_h100.json" in job["command"]
+    assert "qwen3_tts_base_h100_c64.json" in job["command"]
     assert "git -C /tmp apply" not in job["command"]
 
 
@@ -249,8 +249,6 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
         "perf-sglang-npu-minicpm-o-duplex-eval-c1",
         "perf-sglang-npu-qwen3-omni-seed-tts-c64",
         "perf-sglang-npu-qwen3-tts-base-c64",
-        "perf-sglang-npu-hunyuan-image3-ar-dit",
-        "perf-sglang-npu-hunyuan-image3-dit-sp4",
     ]
     assert all("if" not in step for step in npu_cases)
     minicpm = by_key["perf-sglang-npu-minicpm-o-seed-tts-c64"]
@@ -308,16 +306,12 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
     assert set(jobs) == {
         "perf-sglang-qwen3-omni-seed-tts-c64",
         "perf-sglang-qwen3-tts-base-c64",
-        "perf-sglang-hunyuan-image3-ar-dit",
-        "perf-sglang-hunyuan-image3-dit-sp4",
         "perf-sglang-minicpm-o-seed-tts-c64",
         "perf-sglang-minicpm-o-duplex-eval-c1",
     }
     for key, cards in (
         ("perf-sglang-qwen3-omni-seed-tts-c64", 2),
         ("perf-sglang-qwen3-tts-base-c64", 2),
-        ("perf-sglang-hunyuan-image3-ar-dit", 4),
-        ("perf-sglang-hunyuan-image3-dit-sp4", 4),
         ("perf-sglang-minicpm-o-seed-tts-c64", 2),
         ("perf-sglang-minicpm-o-duplex-eval-c1", 2),
     ):

@@ -655,7 +655,16 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
         )
     elif profile in DIFFUSION_PROFILES:
         sampling, deploy_evidence = _diffusion_projection(source, target, deploy_spec, root)
+        # The shared YAML is what A3 also loads. H100 FP8 is applied only after that audit.
         server["serve_args"] = copy.deepcopy(target["serve_args"])
+        overlay = deploy_spec.get("serve_arg_overlay")
+        if profile.endswith("-npu"):
+            if overlay:
+                raise ValueError("A3 diffusion adapters must not overlay quantization onto the shared YAML")
+        elif overlay != {"quantization": "fp8"}:
+            raise ValueError("H100 Hunyuan comparison must pass --quantization fp8")
+        else:
+            server["serve_args"] = {**server["serve_args"], **overlay}
     else:
         raise ValueError("Unsupported deployment adapter profile")
     if workload.get("endpoint") == "/v1/realtime":

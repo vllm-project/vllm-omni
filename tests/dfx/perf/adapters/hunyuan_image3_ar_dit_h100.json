@@ -80,14 +80,15 @@
       "text-encoder-cpu-offload": true,
       "warmup-mode": "off"
     },
+    "serve_arg_overlay": {"quantization": "fp8"},
     "expected_pipeline": "hunyuan_image_3_moe"
   },
   "result_metadata": {
     "comparison_status": "candidate",
     "comparison_gaps": [
-      "H100 issue 192 row: 4-card distil, AR TP2 + DiT TP1/SP2, custom, concurrency 1 and 16. Source case is test_hunyuan_image3_distil_fp8_ar_tp2_dit_sp2.",
-      "Same SGLang limits as the NPU adapter: no --stages, so the two-stage device split is not passed. num-gpus stays 4. vae-tiling is set. INT8, expert parallel, and VAE patch degree are omitted.",
-      "Two warmups and seed 42 are added to match PR 11661. The GPU source case does not set num_warmups."
+      "H100 issue 192 row: 4-card distil, AR TP2 + DiT TP1/SP2, custom, concurrency 1 and 16. Source case is test_hunyuan_image3_distil_fp8_ar_tp2_dit_sp2. vLLM main already serves this case with quantization fp8; the H100 serve args add --quantization fp8 after the shared YAML audit.",
+      "sglang 0.5.23 has no --stages, so it cannot split AR TP2 on devices 0,1 from DiT TP1/SP2 on devices 2,3. One HunyuanImage3Pipeline and one set of num-gpus/tp/sp is all that can be passed.",
+      "Weekly CI for this adapter is dropped until that deploy shape can be aligned. The adapter stays in the tree. A3 INT8 quantization_config still has no equivalent --quantization mapping and is not written into the shared YAML."
     ]
   },
   "benchmark_additions": {

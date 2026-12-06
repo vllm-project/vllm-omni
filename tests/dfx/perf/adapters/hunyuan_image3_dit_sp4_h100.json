@@ -60,14 +60,15 @@
       "text-encoder-cpu-offload": true,
       "warmup-mode": "off"
     },
+    "serve_arg_overlay": {"quantization": "fp8"},
     "expected_pipeline": "hunyuan_image3_dit"
   },
   "result_metadata": {
     "comparison_status": "candidate",
     "comparison_gaps": [
-      "H100 issue 192 row: 4-card distil DiT TP1/SP4, random 1024x1024, concurrency 1 and 4. Source case is test_hunyuan_image3_distil_fp8_dit_sp4.",
-      "Serve args are tp-size 1, sp-degree 4, ulysses-degree 4, ring-degree 1, cfg-parallel-size 1, vae-tiling true. EP4, VAE patch 4, INT8, and gpu_memory_utilization 0.65 have no equivalent flag.",
-      "Two warmups and seed 42 are added to match PR 11661."
+      "H100 issue 192 row: 4-card distil DiT TP1/SP4, random 1024x1024, concurrency 1 and 4. Source case is test_hunyuan_image3_distil_fp8_dit_sp4. vLLM main already serves this case with quantization fp8; the H100 serve args add --quantization fp8 after the shared YAML audit.",
+      "vLLM's DiT-only deploy does not load AR. sglang 0.5.23 HunyuanImage3Pipeline.load_modules always starts with _load_ar_model, so this launch cannot match that DiT-only shape.",
+      "Weekly CI for this adapter is dropped until that load path can be aligned. The adapter stays in the tree. A3 INT8 quantization_config still has no equivalent --quantization mapping and is not written into the shared YAML."
     ]
   },
   "benchmark_additions": {

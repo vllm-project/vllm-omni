@@ -168,8 +168,6 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
     expected = {
         "perf-sglang-qwen3-omni-seed-tts-c64": ("tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json", "h100_2"),
         "perf-sglang-qwen3-tts-base-c64": ("tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json", "h100_2"),
-        "perf-sglang-hunyuan-image3-ar-dit": ("tests/dfx/perf/adapters/hunyuan_image3_ar_dit_h100.json", "h100_4"),
-        "perf-sglang-hunyuan-image3-dit-sp4": ("tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_h100.json", "h100_4"),
         "perf-sglang-minicpm-o-seed-tts-c64": ("tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json", "h100_2"),
         "perf-sglang-minicpm-o-duplex-eval-c1": (
             "tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_h100.json",
@@ -209,8 +207,6 @@ def test_npu_comparison_cases_ride_sglang_omni_yaml() -> None:
         ),
         "perf-sglang-npu-qwen3-omni-seed-tts-c64": ("tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json", "a3_npu_4"),
         "perf-sglang-npu-qwen3-tts-base-c64": ("tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json", "a3_npu_2"),
-        "perf-sglang-npu-hunyuan-image3-ar-dit": ("tests/dfx/perf/adapters/hunyuan_image3_ar_dit_npu.json", "a3_npu_4"),
-        "perf-sglang-npu-hunyuan-image3-dit-sp4": ("tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_npu.json", "a3_npu_4"),
     }
     for key, (adapter, preset) in expected.items():
         step = by_key[key]

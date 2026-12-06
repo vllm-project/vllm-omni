@@ -67,8 +67,10 @@ setting `BACKEND_COMPARISON_PLATFORM`.
 | MiniCPM duplexEval C1 | `tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_npu.json` | `npu-2` (one inference device, two Code2Wav replicas; the second card is the VL-7B judge) |
 | Qwen3-Omni Seed-TTS C64 | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json` | `npu-4` (3 devices: Thinker TP2 on 0,1 and Talker plus Code2Wav on 2, matching main `platforms.npu`; there is no 3-card class) |
 | Qwen3-TTS Base C64 | `tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json` | `npu-2` |
-| HunyuanImage AR+DiT | `tests/dfx/perf/adapters/hunyuan_image3_ar_dit_npu.json` | `npu-4` |
-| HunyuanImage DiT SP4 | `tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_npu.json` | `npu-4` |
+
+HunyuanImage AR+DiT and DiT SP4 adapters remain, but their NPU jobs are not
+uploaded. sglang 0.5.23 cannot match the vLLM stage split or the DiT-only
+load, and A3 INT8 has no `--quantization` mapping.
 
 CUDA steps in the same file are the issue 192 H100 rows that have a source
 JSON. They use `mirror_hardwares` and `resolve_comparison_config --adapter`,

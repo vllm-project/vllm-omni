@@ -25,8 +25,6 @@ NPU_COMPARISON_IMAGE = (
 WEEKLY_MODEL_KEYS = {
     "qwen3-omni-seed-tts-c64": "perf-sglang-qwen3-omni-seed-tts-c64",
     "qwen3-tts-base-c64": "perf-sglang-qwen3-tts-base-c64",
-    "hunyuan-image3-ar-dit": "perf-sglang-hunyuan-image3-ar-dit",
-    "hunyuan-image3-dit-sp4": "perf-sglang-hunyuan-image3-dit-sp4",
     "minicpm-o-seed-tts-c64": "perf-sglang-minicpm-o-seed-tts-c64",
     "minicpm-o-duplex-eval-c1": "perf-sglang-minicpm-o-duplex-eval-c1",
 }

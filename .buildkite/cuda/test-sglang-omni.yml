@@ -54,26 +54,6 @@ steps:
       - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen3-tts-base-c64/resolved.json --run-level full_model
 
   - <<: *cuda_case
-    label: ":frame_with_picture: SGLang · HunyuanImage AR+DiT · 4 H100"
-    key: perf-sglang-hunyuan-image3-ar-dit
-    mirror_hardwares: h100_4
-    commands:
-      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
-      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/hunyuan_image3_ar_dit_h100.json --output-dir tests/dfx/perf/results/generated/hunyuan-image3-ar-dit
-      - export BENCHMARK_DIR=tests/dfx/perf/results
-      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/hunyuan-image3-ar-dit/resolved.json --run-level full_model
-
-  - <<: *cuda_case
-    label: ":frame_with_picture: SGLang · HunyuanImage DiT SP4 · 4 H100"
-    key: perf-sglang-hunyuan-image3-dit-sp4
-    mirror_hardwares: h100_4
-    commands:
-      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
-      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_h100.json --output-dir tests/dfx/perf/results/generated/hunyuan-image3-dit-sp4
-      - export BENCHMARK_DIR=tests/dfx/perf/results
-      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/hunyuan-image3-dit-sp4/resolved.json --run-level full_model
-
-  - <<: *cuda_case
     label: ":speaker: SGLang-Omni · MiniCPM Seed-TTS · 2 H100 · C64"
     key: perf-sglang-minicpm-o-seed-tts-c64
     mirror_hardwares: h100_2
@@ -205,34 +185,4 @@ steps:
         python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json --output-dir tests/dfx/perf/results/generated/qwen3-tts-base-c64
         export BENCHMARK_DIR=tests/dfx/perf/results
         python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen3-tts-base-c64/resolved.json --run-level full_model
-        BACKEND_NPU
-
-  - <<: *npu_case
-    label: ":frame_with_picture: SGLang · HunyuanImage AR+DiT · 4 A3"
-    key: perf-sglang-npu-hunyuan-image3-ar-dit
-    mirror_hardwares: a3_npu_4
-    commands:
-      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
-      - |
-        bash -e <<'BACKEND_NPU'
-        source /usr/local/Ascend/ascend-toolkit/set_env.sh
-        set -euo pipefail
-        python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/hunyuan_image3_ar_dit_npu.json --output-dir tests/dfx/perf/results/generated/hunyuan-image3-ar-dit
-        export BENCHMARK_DIR=tests/dfx/perf/results
-        python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/hunyuan-image3-ar-dit/resolved.json --run-level full_model
-        BACKEND_NPU
-
-  - <<: *npu_case
-    label: ":frame_with_picture: SGLang · HunyuanImage DiT SP4 · 4 A3"
-    key: perf-sglang-npu-hunyuan-image3-dit-sp4
-    mirror_hardwares: a3_npu_4
-    commands:
-      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
-      - |
-        bash -e <<'BACKEND_NPU'
-        source /usr/local/Ascend/ascend-toolkit/set_env.sh
-        set -euo pipefail
-        python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_npu.json --output-dir tests/dfx/perf/results/generated/hunyuan-image3-dit-sp4
-        export BENCHMARK_DIR=tests/dfx/perf/results
-        python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/hunyuan-image3-dit-sp4/resolved.json --run-level full_model
         BACKEND_NPU
