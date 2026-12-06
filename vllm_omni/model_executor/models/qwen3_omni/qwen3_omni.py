@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 import torch.nn as nn
-from transformers import AutoConfig
 from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
     Qwen3OmniMoeCode2WavConfig,
     Qwen3OmniMoeConfig,
@@ -50,6 +49,7 @@ from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.transformers_utils.processor import cached_processor_from_config
 from vllm.v1.outputs import SamplerOutput
 
+from vllm_omni.config.model import load_outer_hf_config
 from vllm_omni.data_entry_keys import Embeddings, HiddenStates, Ids, OmniPayload, OmniPayloadMeta
 from vllm_omni.metrics import definitions as defs
 from vllm_omni.model_executor.custom_process_mixin import CustomProcessMixin
@@ -255,21 +255,13 @@ class Qwen3OmniMoeForConditionalGeneration(
         self.has_preprocess = False
         self.has_postprocess = False
         self.use_async_omni_output = False
-        config: Qwen3OmniMoeConfig = vllm_config.model_config.hf_config
-        if not hasattr(config, "thinker_config"):
-            # Upstream (eff4de9be3) unwraps thinker-nested checkpoints inside
-            # ``get_config`` (``_THINKER_MODEL_TYPES``), so every omni stage of
-            # Qwen3-Omni-MoE receives the bare thinker config. The omni
-            # thinker+talker+code2wav stage wrappers still need the top-level
-            # wrapper config for the talker and code2wav sub-configs, so reload
-            # it from the checkpoint source (HF cache).
-            name_or_path = getattr(config, "name_or_path", None)
-            if name_or_path:
-                config = AutoConfig.from_pretrained(
-                    name_or_path,
-                    trust_remote_code=bool(vllm_config.model_config.trust_remote_code),
-                    revision=vllm_config.model_config.revision,
-                )
+        model_config = vllm_config.model_config
+        config: Qwen3OmniMoeConfig = getattr(model_config, "_qwen3_omni_handoff_config", None)
+        if config is None:
+            config = model_config.hf_config
+            if not hasattr(config, "thinker_config"):
+                # Upstream can unwrap the checkpoint to the bare Thinker config.
+                config = load_outer_hf_config(model_config)
         multimodal_config = vllm_config.model_config.multimodal_config
 
         # Keep vllm_config for later submodule init

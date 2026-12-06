@@ -15,6 +15,7 @@ from dataclasses import fields
 import pytest
 from transformers import LlamaConfig, Qwen3OmniMoeConfig
 from vllm import SamplingParams
+from vllm.platforms import current_platform
 
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.omni_config import (
@@ -34,6 +35,7 @@ from vllm_omni.engine.stage_init_utils import (
     extract_stage_metadata_from_omni_stage_config,
 )
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.interface import UnspecifiedOmniPlatform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -57,6 +59,7 @@ _PROJECTED_SAMPLING_KEYS = (
 _STAND_IN_DROPPED_ARGS = (
     "model_arch",
     "hf_config_name",
+    "custom_process_next_stage_input_func",
     "hf_overrides",
     "hf_config_path",
     "tokenizer",
@@ -88,12 +91,25 @@ _DEPLOY_ENGINE_KEYS = tuple(_ENGINE_VALUE_ATTRS)
 _EXPLICIT_STAGE_KEYS = frozenset(_DEPLOY_ENGINE_KEYS) | {"default_sampling_params"}
 
 
-def _production_resolution(monkeypatch: pytest.MonkeyPatch):
-    """Resolve the packaged production deploy as CUDA would, with no checkpoint.
+def _production_resolution(monkeypatch: pytest.MonkeyPatch, platform: str):
+    """Resolve the packaged production deploy for the selected platform.
 
     ``raw`` is the deploy dict before dataclass defaults are applied.
     """
-    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    monkeypatch.setattr(current_omni_platform, "device_name", platform)
+    if isinstance(current_omni_platform, UnspecifiedOmniPlatform):
+        # The stand-in builds engine config without starting a worker.
+        monkeypatch.setattr(
+            current_omni_platform, "get_omni_ar_worker_cls", lambda: "vllm_omni.worker.gpu_ar_worker.GPUARWorker"
+        )
+        monkeypatch.setattr(
+            current_omni_platform,
+            "get_omni_generation_worker_cls",
+            lambda: "vllm_omni.worker.gpu_generation_worker.GPUGenerationWorker",
+        )
+    if current_platform.is_unspecified() and not current_platform.device_type:
+        # Supply a device for config construction without changing platform behavior.
+        monkeypatch.setattr(current_platform, "device_type", "cpu")
     pipeline = resolve_pipeline_config("qwen3_omni_moe", Qwen3OmniMoeConfig(enable_audio_output=True))
     assert pipeline is not None
     deploy_path = get_deploy_config_path("qwen3_omni_moe.yaml")
@@ -106,7 +122,7 @@ def _production_resolution(monkeypatch: pytest.MonkeyPatch):
     return raw, config.stage_configs
 
 
-def _explicit_stage_settings(raw_deploy: dict, stage_id: int, platform: str = "cuda") -> dict:
+def _explicit_stage_settings(raw_deploy: dict, stage_id: int, platform: str) -> dict:
     """YAML values the projection asserts read. Omitted keys are absent.
 
     Stage entries, that platform's overlay, and pipeline-wide keys are
@@ -139,6 +155,12 @@ def _explicit_stage_settings(raw_deploy: dict, stage_id: int, platform: str = "c
     for name in PIPELINE_WIDE_ENGINE_FIELDS:
         if name in _EXPLICIT_STAGE_KEYS and name in raw_deploy and name not in explicit:
             explicit[name] = raw_deploy[name]
+    budgets = explicit.get("gpu_memory_utilization")
+    if isinstance(budgets, dict):
+        if platform in budgets or "default" in budgets:
+            explicit["gpu_memory_utilization"] = budgets.get(platform, budgets.get("default"))
+        else:
+            explicit.pop("gpu_memory_utilization")
     return explicit
 
 
@@ -188,12 +210,15 @@ def _project_vllm_config(stage, model_dir: str):
     return OmniEngineArgs(**kwargs).create_engine_config()
 
 
+@pytest.mark.parametrize(("platform", "thinker_budget"), [("cuda", 0.92), ("rocm", 0.9)])
 def test_production_deploy_projects_into_vllm_config_and_sampling(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
+    platform: str,
+    thinker_budget: float,
 ) -> None:
     """Resolved stage settings reach ``VllmConfig`` and normalized sampling params."""
-    raw_deploy, resolved_stages = _production_resolution(monkeypatch)
+    raw_deploy, resolved_stages = _production_resolution(monkeypatch, platform)
     assert len(resolved_stages) == 3
     thinker, talker, code2wav = resolved_stages
     assert isinstance(thinker, VllmOmniARStageConfig)
@@ -208,15 +233,22 @@ def test_production_deploy_projects_into_vllm_config_and_sampling(
     assert code2wav.connector_config.input_connectors == {"from_stage_1": "connector_of_shared_memory"}
 
     for stage in resolved_stages:
-        explicit = _explicit_stage_settings(raw_deploy, stage.stage_id)
+        explicit = _explicit_stage_settings(raw_deploy, stage.stage_id, platform)
         vllm_config = _project_vllm_config(stage, _stand_in_model_dir(tmp_path, stage))
+        if stage is thinker:
+            assert stage.cache_config.gpu_memory_utilization == thinker_budget
+            assert vllm_config.cache_config.gpu_memory_utilization == thinker_budget
         for name in _DEPLOY_ENGINE_KEYS:
             stage_value = _engine_value(stage, name)
             vllm_value = _engine_value(vllm_config, name)
+            # The upstream CPU platform turns off async scheduling at materialization.
+            cpu_async_scheduling = name == "async_scheduling" and current_platform.is_cpu()
             if name == "enforce_eager":
                 # Unset on the CUDA production thinker/talker. ``ModelConfig``
                 # stores False; the stage may still be None. Do not require ``is``.
                 assert bool(vllm_value) == bool(stage_value)
+            elif cpu_async_scheduling:
+                assert vllm_value is False
             elif stage_value is not None:
                 assert vllm_value == stage_value
             if name not in explicit:
@@ -228,7 +260,8 @@ def test_production_deploy_projects_into_vllm_config_and_sampling(
                     assert bool(stage_value) == bool(yaml_value)
             else:
                 assert stage_value == yaml_value
-                assert vllm_value == yaml_value
+                if not cpu_async_scheduling:
+                    assert vllm_value == yaml_value
 
         runtime_params = extract_stage_metadata_from_omni_stage_config(stage).default_sampling_params
         deploy_sampling = explicit.get("default_sampling_params") or {}
