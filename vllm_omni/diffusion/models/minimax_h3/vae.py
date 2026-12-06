@@ -49,6 +49,10 @@ MINIMAX_H3_AUDIO_CHANNELS = 2
 # Escape hatch back to the checkpoint's whole-video numpy preparation path.
 _VAE_ENCODE_LEGACY_PREP_ENV = "VLLM_OMNI_VAE_ENCODE_LEGACY_PREP"
 
+_VAE_ENCODE_FASTPATH_DEVICES = ("cuda", "xpu")
+_VAE_ENCODE_BF16_ENV = "VLLM_OMNI_H3_VAE_ENCODE_BF16"
+_VAE_ENCODE_STACK_TILES = 39
+
 
 logger = init_logger(__name__)
 
@@ -79,6 +83,12 @@ def _minimax_h3_keyframe_encode_context(
         allow_tf32=allow_tf32,
     ):
         yield
+
+
+def _encode_bf16_enabled() -> bool:
+    """``VLLM_OMNI_H3_VAE_ENCODE_BF16=1``: run the video VAE encode under bf16 autocast (lossy, default off)."""
+    value = os.environ.get(_VAE_ENCODE_BF16_ENV, "0")
+    return value.strip().lower() not in ("", "0", "false", "off")
 
 
 def _legacy_encode_prep_enabled() -> bool:
@@ -443,6 +453,13 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             install_h3_vae_mxfp8(decoder, decoder_quant, device=device, load_device=initial_device)
             self.remote.to(device=initial_device)
         install_temporal_stream_patches(self.remote.model, pixel_transform=self._pixel_transform)
+        encoder = getattr(self.remote.model, "encoder", None)
+        self._encode_bf16 = _encode_bf16_enabled()
+        self._encoder_fastpath = False
+        if device.type in _VAE_ENCODE_FASTPATH_DEVICES and encoder is not None:
+            from .vae_encoder_fastpath import install_h3_vae_encoder_fastpath
+
+            self._encoder_fastpath = install_h3_vae_encoder_fastpath(encoder)
         # The three decoder fast paths below are XPU-only: they were written
         # against the XPU kernels/compile stack and validated there. CUDA and
         # Ascend A5 use the installer above. Like
@@ -971,6 +988,55 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
     def is_distributed_enabled(self) -> bool:
         return self.parallel_size > 1 and dist.is_initialized()
 
+    @contextmanager
+    def _fast_encode_options(self, device: torch.device) -> Iterator[None]:
+        """Encode-call settings for the encoder fast path.
+
+        Stacks single-frame spatial tiles (up to ``_VAE_ENCODE_STACK_TILES`` per encoder call; multi-frame clips
+        stay one tile per call) and, with ``VLLM_OMNI_H3_VAE_ENCODE_BF16=1``, runs the encode under bf16
+        autocast. Wraps only ``model.encode_images`` / ``model.encode_videos`` and restores every checkpoint
+        attribute it touches.
+        """
+        if device.type not in _VAE_ENCODE_FASTPATH_DEVICES or not getattr(self, "_encoder_fastpath", False):
+            yield
+            return
+        model = self.model
+        saved_stack = getattr(model, "stack_tiling", False)
+        saved_runner = model.__dict__.get("_run_tile_tasks")
+        run_tile_tasks = getattr(model, "_run_tile_tasks", None)
+        cap = _VAE_ENCODE_STACK_TILES
+        try:
+            if callable(run_tile_tasks):
+
+                def run_bounded(tiles, tile_indices, forward_fn, stack_tiling, cls_agg=None):
+                    same = len({tuple(tiles[i].shape) for i in tile_indices}) == 1
+                    if not tile_indices or not same or tiles[tile_indices[0]].shape[2] != 1:
+                        return run_tile_tasks(tiles, tile_indices, forward_fn, False, cls_agg)
+                    outputs = []
+                    for start in range(0, len(tile_indices), cap):
+                        outputs.extend(
+                            run_tile_tasks(tiles, tile_indices[start : start + cap], forward_fn, True, cls_agg)
+                        )
+                    return outputs
+
+                model.stack_tiling = True
+                model._run_tile_tasks = run_bounded
+            autocast = (
+                current_omni_platform.create_autocast_context(
+                    device_type=device.type, dtype=torch.bfloat16, enabled=True
+                )
+                if self._encode_bf16
+                else nullcontext()
+            )
+            with autocast:
+                yield
+        finally:
+            model.stack_tiling = saved_stack
+            if saved_runner is None:
+                model.__dict__.pop("_run_tile_tasks", None)
+            else:
+                model._run_tile_tasks = saved_runner
+
     @torch.inference_mode()
     def encode_image(self, image: Image.Image) -> torch.Tensor:
         if getattr(self, "decode_only", False):
@@ -995,7 +1061,10 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                 for device in devices:
                     with self.device_module.device(device):
                         self.device_module.manual_seed(MINIMAX_H3_KEYFRAME_ENCODE_SEED)
-                with _minimax_h3_keyframe_encode_context(parameter.device):
+                with (
+                    _minimax_h3_keyframe_encode_context(parameter.device),
+                    self._fast_encode_options(parameter.device),
+                ):
                     latent = self.model.encode_images(
                         image,
                         use_fp16_latent=True,
@@ -1172,10 +1241,11 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                     # (3, T, H, W) normalized-FP32 contract, so encode_videos
                     # skips its own convert/transform/pad whole-video copies.
                     frames = [prepared]
-                latent = self.model.encode_videos(
-                    frames,
-                    use_fp16_latent=True,
-                )[0]
+                with self._fast_encode_options(parameter.device):
+                    latent = self.model.encode_videos(
+                        frames,
+                        use_fp16_latent=True,
+                    )[0]
         finally:
             if previous_dtype != torch.float32:
                 self.to(previous_dtype)
