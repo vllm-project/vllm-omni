@@ -6,6 +6,9 @@ RUN --mount=from=comparison-evidence,target=/run/comparison \
 
 # Formal A3 benchmark client and pytest collection. The pins keep an
 # already-installed numpy 1.26.x and scipy 1.13.x from being upgraded.
+# pyproject_npu.toml omits openai-whisper and einops; install_npu.sh does not
+# select the eval extra. The checkout's benchmark client imports aenum before
+# it can tolerate a missing vllm package.
 RUN printf '%s\n' 'numpy>=1.26,<1.27' 'scipy>=1.13,<1.14' > /tmp/comparison-npu-pins.txt \
     && python -m pip install --upgrade-strategy only-if-needed \
         --constraint /tmp/comparison-npu-pins.txt \
@@ -14,4 +17,7 @@ RUN printf '%s\n' 'numpy>=1.26,<1.27' 'scipy>=1.13,<1.14' > /tmp/comparison-npu-
         ijson \
         pytest-asyncio \
         pytest-timeout \
+        "openai-whisper==20250625" \
+        "aenum==3.1.16" \
+        "einops>=0.8.1" \
     && rm -f /tmp/comparison-npu-pins.txt

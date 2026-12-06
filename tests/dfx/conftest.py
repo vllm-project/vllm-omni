@@ -886,7 +886,7 @@ def prepare_dataset_benchmark(params: dict[str, object], stack: ExitStack) -> di
 
         prepared.update(prepare_daily_omni_inputs(source, count, work, indices=indices))
     elif params.get("dataset_name") == "seed-tts":
-        from vllm_omni.benchmarks.data_modules.seed_tts_dataset import prepare_seed_tts_inputs
+        from vllm_omni.benchmarks.data_modules.seed_tts_rows import prepare_seed_tts_inputs
 
         prepared.update(prepare_seed_tts_inputs(source, count, work))
     else:

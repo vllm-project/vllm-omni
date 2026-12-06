@@ -107,7 +107,16 @@ def test_append_layer_installs_formal_client_packages():
     installed = text.index("python -I /run/comparison/comparison_image.py --installed")
     install = text.index("python -m pip install --upgrade-strategy only-if-needed")
     assert installed < install
-    for package in ("watchfiles", "pydantic-settings", "ijson", "pytest-asyncio", "pytest-timeout"):
+    for package in (
+        "watchfiles",
+        "pydantic-settings",
+        "ijson",
+        "pytest-asyncio",
+        "pytest-timeout",
+        "openai-whisper==20250625",
+        "aenum==3.1.16",
+        "einops>=0.8.1",
+    ):
         assert package in text
     assert "prometheus-fastapi-instrumentator" not in text
     assert "numpy>=1.26,<1.27" in text
