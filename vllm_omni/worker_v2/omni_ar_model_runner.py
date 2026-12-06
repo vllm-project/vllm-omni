@@ -261,6 +261,10 @@ class OmniARModelRunner(OmniGPUModelRunner):
             # before the next step exports the finished requests' KV caches.
             if callable(flush_pending_metadata):
                 flush_pending_metadata(state.input_batch.req_ids)
+        if not dummy_run:
+            after_execute_model = getattr(type(self.model_state), "after_execute_model", None)
+            if after_execute_model is not None:
+                after_execute_model(self.model_state, scheduler_output, getattr(self, "kv_caches_by_layer", {}))
         if not dummy_run and isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput)):
             output = self._finalize_runner_output(output, idle=not scheduler_output.total_num_scheduled_tokens)
         return output

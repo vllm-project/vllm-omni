@@ -18,7 +18,7 @@ from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechReques
 from vllm_omni.entrypoints.openai.tts_adapters.base import SpeechServingContext
 from vllm_omni.entrypoints.openai.tts_adapters.yue2 import Yue2Adapter
 from vllm_omni.model_executor.models.yue2.request import AUTO_ABC, SEMANTIC_ARGS, prepare_song
-from vllm_omni.model_executor.models.yue2.runtime import Yue2Backbone, Yue2ForCausalLM, Yue2Scheduler, Yue2SchedulerBase
+from vllm_omni.model_executor.models.yue2.runtime import Yue2ForCausalLM, Yue2Scheduler, Yue2SchedulerBase
 from vllm_omni.model_executor.models.yue2.yue2 import (
     ABC_END,
     ABC_SAMPLING,
@@ -27,6 +27,7 @@ from vllm_omni.model_executor.models.yue2.yue2 import (
     MUSIC_END,
     MUSIC_START,
     SEMANTIC_SAMPLING,
+    Yue2Backbone,
 )
 from vllm_omni.request import OmniRequest
 from vllm_omni.tokenizers.yue2_prompt import abc_prefix_ids, semantic_prefix_ids
@@ -100,20 +101,34 @@ def test_abc_tokens_are_hidden_and_budget_rolls_to_semantic(eos):
     scheduler.max_model_len = 24576
     assert scheduler._update_request_with_output(request, [42]) == ([], False)
     assert not hasattr(request, "yue2_next_prefix")
+    request.num_output_placeholders = 1
     assert scheduler._update_request_with_output(request, [ABC_END if eos else 43]) == ([], False)
+    assert request.num_output_placeholders == 0
     abc = [42] if eos else [42, 43]
     assert request.yue2_abc_ids == abc
     assert request.yue2_abc_truncated == (not eos)
-    assert request.yue2_next_prefix == prompt["prompt_token_ids"] + abc + [ABC_END, MUSIC_START]
+    expected = prompt["prompt_token_ids"] + abc + [ABC_END, MUSIC_START]
+    assert not hasattr(request, "yue2_next_prefix")
+    if not eos:
+        assert request.yue2_abc_bridge == ABC_END
+        assert scheduler._update_request_with_output(request, [ABC_END]) == ([], False)
+    assert request.yue2_abc_bridge == MUSIC_START
+    request.num_output_placeholders = 1
+    assert scheduler._update_request_with_output(request, [MUSIC_START]) == ([], False)
+    assert request.num_output_placeholders == 0
+    assert request.yue2_abc_bridge is None
+    assert request.prompt_token_ids == prompt["prompt_token_ids"]
+    assert list(request.output_token_ids) == abc + [ABC_END, MUSIC_START]
+    assert request.sampling_params.extra_args["yue2_prefix_ids"] == expected
+    assert request.sampling_params.extra_args["yue2_phase"] == "semantic"
     assert not request.is_finished()
 
 
-def test_invalid_or_overlong_abc_fails_only_request():
-    for tokens, context in (([ABC_END], 24576), ([MUSIC_START], 24576), ([42], 1)):
+def test_invalid_abc_fails_only_request():
+    for tokens in ([ABC_END], [MUSIC_START]):
         prompt, params = prepare_song(encode, "style", "lyrics", cot="full", max_abc_tokens=1)
         request = Request("song", prompt["prompt_token_ids"], params, None)
         scheduler = object.__new__(Yue2SchedulerBase)
-        scheduler.max_model_len = context
         assert scheduler._update_request_with_output(request, tokens) == ([], True)
         assert request.status == RequestStatus.FINISHED_ERROR
 
@@ -248,7 +263,13 @@ def test_internal_negative_uses_native_registry_and_exact_abc(scheduler, monkeyp
     assert not scheduler.requests and not scheduler._pairs
 
 
-def test_guidance_precedes_one_native_sample_and_copies_token(monkeypatch):
+@pytest.fixture
+def device_history():
+    rows = torch.arange(2)
+    return torch.zeros(2, 24, dtype=torch.int32), rows, torch.zeros_like(rows), rows
+
+
+def test_guidance_precedes_one_native_sample_and_copies_token(monkeypatch, device_history):
     model = Yue2ForCausalLM.__new__(Yue2ForCausalLM)
     torch.nn.Module.__init__(model)
     model._step_rows = [("negative", 5, 1), ("parent", 20, 1)]
@@ -258,19 +279,19 @@ def test_guidance_precedes_one_native_sample_and_copies_token(monkeypatch):
     logits[0, MUSIC_END:] = 0.25
     logits[1, MUSIC_END:] = 0.5
 
-    def sample(self, guided, metadata):
+    def sample(self, guided, metadata, *, device_history):
         assert self._step_discard == [True, False]
         assert (guided[1, MUSIC_END:] == 0.625).all()
         assert torch.isneginf(guided[:, :MUSIC_END]).all()
         return SamplerOutput(sampled_token_ids=torch.tensor([[0], [123]], dtype=torch.int32), logprobs_tensors=None)
 
     monkeypatch.setattr(Yue2Backbone, "sample", sample)
-    result = model.sample(logits, None)
+    result = model.sample(logits, None, device_history=device_history)
     assert result.sampled_token_ids.tolist() == [[123], [123]]
     assert model._step_discard == [False, False]
     model._step_rows[1] = ("missing", 20, 1)
     with pytest.raises(RuntimeError, match="without its parent"):
-        model.sample(logits, None)
+        model.sample(logits, None, device_history=device_history)
 
 
 def test_child_outputs_hidden_but_worker_cleanup_preserved(monkeypatch, mocker):
@@ -346,13 +367,13 @@ def test_unpaired_admission_stays_native(monkeypatch, paired):
     assert called == ["atomic" if paired else "native"]
 
 
-def test_cfg1_sample_calls_original_sampler_directly(monkeypatch):
+def test_cfg1_sample_calls_original_sampler_directly(monkeypatch, device_history):
     model = Yue2ForCausalLM.__new__(Yue2ForCausalLM)
     torch.nn.Module.__init__(model)
     model._cfg_step = [{}, None]
     expected = SamplerOutput(torch.tensor([[2], [3]]), None)
-    monkeypatch.setattr(Yue2Backbone, "sample", lambda *args: expected)
-    assert model.sample(None, None) is expected
+    monkeypatch.setattr(Yue2Backbone, "sample", lambda *args, **kwargs: expected)
+    assert model.sample(None, None, device_history=device_history) is expected
 
 
 @pytest.mark.parametrize("limit", ["slots", "prefill", "kv", "chunked"])

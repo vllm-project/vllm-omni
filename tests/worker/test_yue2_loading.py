@@ -64,7 +64,7 @@ def test_model_vae_revision_and_credentials(path, legacy, expected, monkeypatch,
         monkeypatch.delenv("YUE2_VAE", raising=False)
     else:
         monkeypatch.setenv("YUE2_VAE", legacy)
-    model = object.__new__(y.Yue2ForCausalLM)
+    model = object.__new__(y.Yue2Backbone)
     torch.nn.Module.__init__(model)
     model.config = Yue2Config(yue2_vae_path=path, yue2_vae_revision="vae-sha")
     model.vllm_config = mocker.Mock(

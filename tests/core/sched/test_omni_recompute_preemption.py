@@ -26,7 +26,15 @@ from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def _scheduler(mode="fail", requires_kv_delivery=False, auxiliary=False, block_size=16, num_blocks=2):
+def _scheduler(
+    mode="fail",
+    requires_kv_delivery=False,
+    auxiliary=False,
+    block_size=16,
+    num_blocks=2,
+    *,
+    scheduler_cls=OmniARScheduler,
+):
     config = VllmConfig()
     # Avoid downloading model weights/config; all scheduler/cache objects are real.
     config.model_config = SimpleNamespace(
@@ -63,7 +71,7 @@ def _scheduler(mode="fail", requires_kv_delivery=False, auxiliary=False, block_s
             )
         ],
     )
-    scheduler = OmniARScheduler(config, kv_config, Mock(spec=StructuredOutputManager), block_size)
+    scheduler = scheduler_cls(config, kv_config, Mock(spec=StructuredOutputManager), block_size)
     if requires_kv_delivery:
         connector = Mock(spec=KVConnectorBase_V1)
         connector.requires_kv_delivery = True

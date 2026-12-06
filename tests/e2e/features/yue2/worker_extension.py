@@ -18,12 +18,9 @@ class Yue2LifecycleWorkerExtension:
         from vllm.config import CUDAGraphMode
         from vllm.forward_context import get_forward_context, is_forward_context_available
 
-        from vllm_omni.model_executor.models.yue2.yue2 import ABC_END, HOLD_TOKEN, MUSIC_END
-
         model = self.model_runner.get_model()
         self.yue2_probe = {
             "preemptions": 0,
-            "rollbacks": 0,
             "checked_rows": 0,
             "mixed_steps": 0,
             "synthesis_started": False,
@@ -59,86 +56,62 @@ class Yue2LifecycleWorkerExtension:
 
         self.yue2_full_graph_patch = patch.object(manager, "run_fullgraph", count_full_replays)
         self.yue2_full_graph_patch.start()
-        self.yue2_cancel_job = None
+        self.yue2_cancel_id = None
         previous: dict[str, int] = {}
         prepare = model.prepare_runner_inputs
-        reconcile = model._reconcile_history
-        queue = model._queue_synthesis
         sample = model.sample
-        resolve = model._resolve_pending
-        emitted: dict[str, int] = {}
+        queue = model._synthesis
+        velocity_step = queue._velocity_step
+        cancel_request = queue.cancel_request
 
-        def resolve_pending():
-            if model._pending is not None:
-                event, host, states = model._pending
-                event.synchronize()
-                for state, token in zip(states, host[0].tolist()):
-                    end = ABC_END if state.constants.phase == "abc" else MUSIC_END
-                    expected = HOLD_TOKEN if token == end and not state.constants.skip_synthesis else token
-                    assert emitted[state.request_id] == expected, "engine token and model history disagree"
-            resolve()
-
-        def sample_tokens(logits, sampling_metadata):
-            result = sample(logits, sampling_metadata)
+        def sample_tokens(logits, sampling_metadata, **kwargs):
             phases = {model._states[rid].constants.phase for rid, _, _ in model._step_rows if rid in model._states}
             if len(phases) == 2:
                 self.yue2_probe["mixed_steps"] += 1
-            for (rid, _, _), row in zip(model._step_rows, result.sampled_token_ids.tolist()):
-                emitted[rid] = row[0]
-            return result
+            self.yue2_probe["checked_rows"] += len(model._step_rows)
+            return sample(logits, sampling_metadata, **kwargs)
 
         def prepare_inputs(**kwargs):
-            for rid, computed in zip(kwargs["req_ids"], kwargs["num_computed_tokens"]):
+            for rid, computed in zip(kwargs["req_ids"], kwargs["num_computed_tokens"], strict=True):
                 if int(computed) < previous.get(rid, 0):
                     self.yue2_probe["preemptions"] += 1
                 previous[rid] = int(computed)
             return prepare(**kwargs)
 
-        def reconcile_history(state, accepted):
-            if len(state.history) + int(state.end_drawn) > accepted:
-                self.yue2_probe["rollbacks"] += 1
-            reconcile(state, accepted)
-            assert len(state.history) + int(state.end_drawn) <= accepted
-            if not state.finish_ready and state.job is None and not state.finished:
-                assert len(state.history) == accepted
-                assert not state.truncated and not state.end_drawn
-            self.yue2_probe["checked_rows"] += 1
+        def step(rows):
+            active = [slot for slot in rows if slot.state.request_id != self.yue2_cancel_id]
+            if not active:
+                return
+            velocity_step(active)
+            for slot in active:
+                if "cancel-synthesis" in slot.state.request_id:
+                    self.yue2_cancel_id = slot.state.request_id
+                    self.yue2_probe["synthesis_started"] = True
 
-        def queue_synthesis(state):
-            queue(state)
-            if "cancel-synthesis" in state.request_id:
-                job = state.job
-                assert job.started and job.work is not None and job.keep
-                assert job.event is None, "test must intercept an active synthesis job"
-                # Keep an actual NAR job active until the driver cancels it.
-                # Its first work units ran normally; stop pumping later units
-                # so cancellation cannot race against a short song finishing.
-                self.yue2_cancel_advance = job.advance
-                job.advance = lambda: None
-                self.yue2_cancel_job = job
-                self.yue2_probe["synthesis_started"] = True
+        def cancel(request_id):
+            result = cancel_request(request_id)
+            if request_id == self.yue2_cancel_id:
+                self.yue2_probe["cancelled"] = True
+            return result
 
         model.prepare_runner_inputs = prepare_inputs
-        model._reconcile_history = reconcile_history
-        model._queue_synthesis = queue_synthesis
         model.sample = sample_tokens
-        model._resolve_pending = resolve_pending
+        queue._velocity_step = step
+        queue.cancel_request = cancel
         return True
 
     def get_yue2_probe(self):
         result = dict(self.yue2_probe)
-        job = self.yue2_cancel_job
-        if job is not None:
-            if job.cancelled:
-                # Exercise the original pump after cleanup: it must not submit
-                # further units even though this test retains the job object.
-                self.yue2_cancel_advance()
+        request_id = self.yue2_cancel_id
+        if request_id is not None:
             model = self.model_runner.get_model()
-            result["cancelled"] = job.cancelled
-            result["released"] = job._released and job.work is None and not job.keep and job.stream is None
+            queue = model._synthesis
+            result["released"] = request_id not in queue.nar_tail and not any(
+                rid == request_id for _, _, rid in queue.releasing
+            )
             result["removed"] = (
-                job.request_id not in model._states
-                and model._synthesis.active is not job
-                and job not in model._synthesis.waiting
+                result["released"]
+                and request_id not in model._states
+                and not any(slot is not None and slot.state.request_id == request_id for slot in queue.slots)
             )
         return result
