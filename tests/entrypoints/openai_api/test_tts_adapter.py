@@ -1601,6 +1601,37 @@ def test_indextts2_conditioning_cache_salt_changes_with_ref_audio_cache_key():
     assert salt_a != salt_b
 
 
+@pytest.mark.parametrize("text_tokens", [600, 601])
+def test_indextts2_build_rejects_text_longer_than_position_table(monkeypatch, text_tokens):
+    from vllm_omni.model_executor.models.indextts2.configuration_indextts2 import IndexTTS2Config
+
+    hf_config = IndexTTS2Config()
+    max_text_tokens = hf_config.gpt["max_text_tokens"]
+    monkeypatch.setattr(
+        prompt_utils,
+        "_get_text_tokenizer",
+        lambda model: SimpleNamespace(encode=lambda text, add_special_tokens: [7] * text_tokens),
+    )
+
+    async def fake_build_params(request):
+        return {"text": [request.input]}
+
+    server = SimpleNamespace(
+        engine_client=SimpleNamespace(model_config=SimpleNamespace(model="/model", hf_config=hf_config))
+    )
+    adapter = IndexTTS2Adapter(SimpleNamespace(server=server))
+    monkeypatch.setattr(adapter, "_build_params", fake_build_params)
+    request = SimpleNamespace(input="hello", ref_audio=None)
+
+    if text_tokens > max_text_tokens:
+        with pytest.raises(ValueError, match=f"at most {max_text_tokens}"):
+            asyncio.run(adapter.build(request, [], False))
+        return
+
+    prepared = asyncio.run(adapter.build(request, [], False))
+    assert len(prepared.prompt["prompt_token_ids"]) == text_tokens + 37
+
+
 @pytest.mark.parametrize(
     ("hf_config", "expected_tokenizer_file"),
     [

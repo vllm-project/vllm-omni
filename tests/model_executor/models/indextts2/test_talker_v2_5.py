@@ -386,6 +386,35 @@ def test_prefill_rejects_duration_factor_outside_supported_range(monkeypatch, du
         )
 
 
+@pytest.mark.parametrize("text_tokens", [4, 5])
+def test_prefill_fails_only_the_request_when_text_exceeds_position_table(monkeypatch, text_tokens):
+    talker = _make_cached_v25_prefill_talker(monkeypatch)
+    monkeypatch.setattr(
+        talker,
+        "_tokenize_text",
+        lambda *_args, **_kwargs: (torch.zeros(1, text_tokens + 2, dtype=torch.long), None),
+    )
+    span_len = 3 + text_tokens + 2 + 1
+
+    _, _, info_update = talker._preprocess_prefill(
+        torch.zeros(span_len, dtype=torch.long),
+        None,
+        {"text": ["hello"], "voice": ["/speaker.wav"], "voice_name": ["cached"]},
+        span_len=span_len,
+    )
+
+    if text_tokens > talker.max_text_tokens:
+        assert info_update["request_error"] == "IndexTTS input text is 5 tokens; the model supports at most 4"
+        # Async scheduling can run one decode step for the row before the request is terminated.
+        talker.preprocess_decode_batch_mrv2(
+            input_ids=torch.zeros(1, dtype=torch.long),
+            input_embeds=torch.zeros(1, talker.model_dim),
+            req_infos=[info_update],
+        )
+    else:
+        assert "request_error" not in info_update
+
+
 def test_no_latent_sampled_token_payload_emits_only_first_step_metadata():
     talker = object.__new__(IndexTTS2TalkerForConditionalGeneration)
     talker.use_gpt_latent = False

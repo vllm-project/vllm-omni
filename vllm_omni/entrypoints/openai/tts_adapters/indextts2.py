@@ -214,10 +214,12 @@ class IndexTTS2Adapter(ARTTSAdapter):
             estimate_indextts2_prefill_prompt_len,
         )
 
+        model_config = server.engine_client.model_config
         ph_len = estimate_indextts2_prefill_prompt_len(
-            server.engine_client.model_config.model,
+            model_config.model,
             request.input,
             model_type=self.name,
+            max_text_tokens=int(model_config.hf_config.gpt["max_text_tokens"]),
             lang=str(_first_conditioning_value(tts_params.get("lang")) or "zh"),
             text_normalization=bool(
                 _first_conditioning_value(tts_params.get("text_normalization"))
