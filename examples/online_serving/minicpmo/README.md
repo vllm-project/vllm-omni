@@ -259,6 +259,55 @@ Real-time PCM pacing accounts for send overhead rather than accumulating it
 after each chunk. `ok` checks transport and
 lifecycle only; semantic correctness must be assessed separately.
 
+## Debug duplex token IDs
+
+To see exactly what each full-duplex unit fed the model and what the model
+generated, enable the server-side token log in the deploy YAML. It is off by
+default; when off, no ids are copied or decoded. Capture hooks live on
+`MiniCPMO45DuplexPlugin` and its Stage0 runtime, so enabling
+`duplex_session.token_log` also logs decoded Stage0 tokens on subclasses that
+inherit them (such as Realtime Venus and Sage-Interaction); other duplex models
+ignore the flag.
+
+```yaml
+duplex_session:
+  token_log: true
+  # Most ids one record shows; a longer one keeps its head and tail and says
+  # `truncated=true total=N`. 0 logs every id.
+  token_log_max_ids: 256
+```
+
+Every record is one INFO line on the `vllm_omni.duplex_tokens` logger, with the
+raw `token_ids` and the same ids decoded with special tokens kept:
+
+- `direction=input kind=append`: the effective scheduled Stage0 input of one
+  append (after any window/preemption rebuild and scheduler reservation), with
+  `session`, `request`, `epoch`, `turn`, `seq`, `units` and `force_listen`.
+  `carried_terminator` names the previous unit's terminator that was fed back
+  in; it is not a token this unit generated (nor a forced interruption marker).
+- `direction=output kind=unit`: one complete Stage0 unit as the model
+  generated it, up to and including its terminator, before it becomes protocol
+  events or hands off to the Talker. `offset` is the unit's position in the
+  request's cumulative output, so both thinker-only and speech deployments log
+  each unit once. (`kind=unterminated` if Stage0 stops without a unit
+  terminator.)
+
+A run of one audio or vision placeholder id is written once as `ID×N` /
+`<TEXT×N>`; nothing is dropped. A listen produced by server buffering or VAD is
+not a model token and has no output record.
+
+A thinker-only session on `tests/assets/minicpmo_4_5/response_required_16k.wav`
+(request ids shortened):
+
+```text
+[duplex_tokens] direction=input kind=append session=duplex-8988… request=duplex-s.ZHV….e.0.r.stage0 stage=0 epoch=0 seq=6 units=1 force_listen=false window_replaced=false carried_terminator=151705:<|listen|> token_ids=[151705, 151684, 151683, 151698×10] decoded='<|listen|></unit><unit><<|audio|>×10>'
+[duplex_tokens] direction=output kind=unit session=duplex-8988… request=duplex-s.ZHV….e.0.r.stage0 stage=0 turn=0 offset=5 source=model token_ids=[151706, 99212, 99517, 99557, 99191, 151718] decoded='<|speak|>那她跟战<|chunk_eos|>'
+[duplex_tokens] direction=input kind=append session=duplex-8988… request=duplex-s.ZHV….e.0.r.stage0 stage=0 epoch=0 seq=7 units=1 force_listen=false window_replaced=false carried_terminator=151718:<|chunk_eos|> token_ids=[151718, 151684, 151683, 151698×10] decoded='<|chunk_eos|></unit><unit><<|audio|>×10>'
+```
+
+Filter the server log with `grep duplex_tokens`. The records contain decoded
+user and model text, so enable the option only for debugging.
+
 ## Open the experimental browser client
 
 The browser UI serves the page and proxies the same-origin Realtime WebSocket to
