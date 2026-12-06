@@ -247,6 +247,7 @@ class Qwen3TTSAdapter(ARTTSAdapter):
         retry_failed_segments=False,
     )
     supported_output_sample_rates = frozenset({8000, 24000})
+    final_only_stream_without_async_chunk = True
 
     def __init__(self, ctx) -> None:
         super().__init__(ctx)
