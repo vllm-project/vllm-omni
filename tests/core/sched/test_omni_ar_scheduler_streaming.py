@@ -2330,6 +2330,86 @@ def test_text_input_preemption_resends_latest_input(route_scheduler_factory, asy
     assert scheduler._model_input_streams == {}
 
 
+def test_text_input_with_a_lead_waits_for_its_prompt_rows_then_one_row_per_frame(route_scheduler_factory):
+    scheduler = route_scheduler_factory()
+    request = _route_request("request", max_tokens=8)
+    request.additional_information = {"input_stream": {"token_ids": [31]}, "text_lead": [1]}
+    _admit_route_request(scheduler, request)
+    # A lead of 1 puts ids 0 and 1 in the prompt: no prefill and no KV blocks before both arrive.
+    held = scheduler.schedule()
+    assert held.num_scheduled_tokens == {} and request.status == RequestStatus.WAITING
+    assert not scheduler.kv_cache_manager.get_blocks("request").get_block_ids()[0]
+    _complete_route_step(scheduler, held)
+    scheduler.append_text(TextInputUpdate(request_id="request", token_ids=[32, 33]))
+    prefill = scheduler.schedule()
+    assert prefill.num_scheduled_tokens == {"request": 3}
+    assert _route_text_updates(prefill) == {"request": {"token_ids": [31, 32, 33], "final": False}}
+    _complete_route_step(scheduler, prefill)
+    # Frame 1 reads id 2, which has arrived; frame 2 reads id 3, which has not.
+    _complete_route_step(scheduler, scheduler.schedule())
+    held = scheduler.schedule()
+    assert held.num_scheduled_tokens == {} and request.num_output_tokens == 2
+    _complete_route_step(scheduler, held)
+    scheduler.append_text(TextInputUpdate(request_id="request", token_ids=[], final=True))
+    drain = scheduler.schedule()
+    assert drain.num_scheduled_tokens == {"request": 1}
+    _complete_route_step(scheduler, drain)
+    scheduler.finish_requests("request", RequestStatus.FINISHED_ABORTED)
+    assert scheduler._model_input_streams == {}
+
+
+def test_text_input_final_update_too_short_for_its_lead_is_refused(route_scheduler_factory):
+    scheduler = route_scheduler_factory()
+    request = _route_request("request", max_tokens=8)
+    request.additional_information = {"input_stream": {"token_ids": [31]}, "text_lead": [4]}
+    _admit_route_request(scheduler, request)
+    # Four lead rows hold at least 3 ids and the END.
+    with pytest.raises(ValueError, match="at least 3"):
+        scheduler.append_text(TextInputUpdate(request_id="request", token_ids=[32], final=True))
+    assert scheduler._model_input_streams["request"].token_ids == [31]
+    held = scheduler.schedule()
+    assert held.num_scheduled_tokens == {}
+    _complete_route_step(scheduler, held)
+    scheduler.append_text(TextInputUpdate(request_id="request", token_ids=[32, 33], final=True))
+    prefill = scheduler.schedule()
+    assert prefill.num_scheduled_tokens == {"request": 3}
+    assert _route_text_updates(prefill) == {"request": {"token_ids": [31, 32, 33], "final": True}}
+    _complete_route_step(scheduler, prefill)
+    scheduler.finish_requests("request", RequestStatus.FINISHED_ABORTED)
+
+
+def test_text_input_replay_after_preemption_waits_for_the_row_its_lead_reads(route_scheduler_factory):
+    scheduler = route_scheduler_factory()
+    request = _route_request("request", max_tokens=12)
+    request.additional_information = {"input_stream": {"token_ids": list(range(31, 37))}, "text_lead": [2]}
+    _admit_route_request(scheduler, request)
+    # Six ids with a lead of 2: frame f reads id 2 + f, so frames 0-3 run and frame 4 waits.
+    for _ in range(5):
+        _complete_route_step(scheduler, scheduler.schedule())
+    assert request.num_output_tokens == 4 and request.status == RequestStatus.RUNNING
+    scheduler.running.remove(request)
+    scheduler._preempt_request(request, 0.0)
+    # The replay samples frame 4, which reads id 6. A lead-0 rule (4 < 6 ids) would replay now.
+    held = scheduler.schedule()
+    assert held.num_scheduled_tokens == {} and request.status == RequestStatus.PREEMPTED
+    _complete_route_step(scheduler, held)
+    scheduler.append_text(TextInputUpdate(request_id="request", token_ids=[37]))
+    replay = scheduler.schedule()
+    assert [data.req_id for data in replay.scheduled_new_reqs] == ["request"]
+    assert replay.num_scheduled_tokens == {"request": 3 + 4}
+    assert _route_text_updates(replay) == {"request": {"token_ids": list(range(31, 38)), "final": False}}
+    _complete_route_step(scheduler, replay)
+    assert request.num_output_tokens == 5
+    # Frame 5 reads id 7, which has not arrived.
+    held = scheduler.schedule()
+    assert held.num_scheduled_tokens == {}
+    _complete_route_step(scheduler, held)
+    scheduler.append_text(TextInputUpdate(request_id="request", token_ids=[], final=True))
+    assert scheduler.schedule().num_scheduled_tokens == {"request": 1}
+    scheduler.finish_requests("request", RequestStatus.FINISHED_ABORTED)
+    assert scheduler._model_input_streams == {}
+
+
 @pytest.mark.parametrize("async_scheduling", [False, True])
 def test_text_input_timeout_releases_kv_and_seat_with_one_error(route_scheduler_factory, monkeypatch, async_scheduling):
     scheduler = route_scheduler_factory(async_scheduling=async_scheduling)
