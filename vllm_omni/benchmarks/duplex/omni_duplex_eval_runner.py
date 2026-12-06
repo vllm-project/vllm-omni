@@ -649,7 +649,7 @@ async def _wait_for_server_turns(client: RealtimeDuplexClient, *, timeout_s: flo
     activity = turn_activity_count(client.events.events)
     stable_since = time.monotonic()
     while time.monotonic() < deadline:
-        if client.events.model_failed_without_response:
+        if client.events.model_failure_drained:
             return
         client.raise_if_reader_stopped()
         current = turn_activity_count(client.events.events)
@@ -967,7 +967,7 @@ async def generate_sample(
                 # completes, and Stage1 can still open a response afterwards.
                 # Either ending waits until this activity has been quiet.
                 nonlocal seen_activity, stable_since
-                if client.events.model_failed_without_response:
+                if client.events.model_failure_drained:
                     return True
                 client.raise_if_reader_stopped()
                 events = client.events.events
@@ -977,7 +977,7 @@ async def generate_sample(
                 activity = _completion_activity(events, commit_from, activity_types=_DRAIN_ACTIVITY)
                 if activity != seen_activity:
                     seen_activity, stable_since = activity, time.monotonic()
-                if not all(client.events.response_is_done(response_id) for response_id in client.events.response_ids):
+                if not client.events.all_responses_done:
                     return False
                 if time.monotonic() - stable_since < _COMPLETION_SETTLE_S:
                     return False
@@ -1009,9 +1009,11 @@ async def generate_sample(
                 # window has elapsed, accept settled terminal silence only when
                 # every created response is done and the usual quiet window
                 # still holds.
-                if not server_turns and responses_finished(settled_silence_is_terminal=True):
+                if client.events.model_failure_drained or (
+                    not server_turns and responses_finished(settled_silence_is_terminal=True)
+                ):
                     response_done = True
-                elif not client.events.model_failed_without_response:
+                else:
                     drain_timeout = str(exc)
                     drain_timeout_state = _completion_diagnostics(
                         client.events.events,
