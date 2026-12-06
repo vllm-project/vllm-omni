@@ -1,0 +1,24 @@
+base_config: minicpmo_4_5_turn.yaml
+
+platforms:
+  cuda:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          max_graph_batch: 64
+          micro_batch_size: 16
+          cfm_max_graphs: 36
+          hift_graph_capture_batch_sizes: [1, 2, 4, 8, 16, 32, 64]
+          code2wav_encoder_capture_after_precapture: true
+          code2wav_encoder_capture_after: 8
+    stages:
+      - stage_id: 0
+        max_num_seqs: 64
+      - stage_id: 1
+        max_num_seqs: 64
+        kv_cache_memory_bytes: 17179869184
+      - stage_id: 2
+        num_replicas: 1
+        devices: "0"
+        gpu_memory_utilization: 0.18
+        max_num_seqs: 64
