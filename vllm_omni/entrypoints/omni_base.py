@@ -53,6 +53,19 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _split_hf_model_subfolder(model_id: str) -> tuple[str, str | None]:
+    """Split ``namespace/repo/subfolder`` without changing normal repo IDs."""
+    if "://" in model_id or model_id.startswith(("/", "./", "../")):
+        return model_id, None
+    parts = model_id.split("/", 2)
+    if len(parts) != 3 or not all(parts):
+        return model_id, None
+    subfolder = parts[2]
+    if any(part in {"", ".", ".."} for part in subfolder.split("/")):
+        raise ValueError(f"Invalid Hugging Face model subfolder in '{model_id}'.")
+    return "/".join(parts[:2]), subfolder
+
+
 class OmniEngineDeadError(EngineDeadError):
     _DEFAULT_MESSAGE = EngineDeadError().args[0]
     error_stage_id: int | None
@@ -103,19 +116,20 @@ def omni_snapshot_download(model_id: str, *, revision: str | None = None) -> str
             return snapshot_download(model_id, revision=revision)
         return snapshot_download(model_id)
 
+    hf_model_id, subfolder = _split_hf_model_subfolder(model_id)
     # Modular Diffusers repositories describe independently loadable
     # components. Let the selected pipeline download only its component
     # sources instead of eagerly materializing the entire repository.
     try:
-        if file_or_path_exists(model_id, "modular_model_index.json", revision=revision):
+        if subfolder is None and file_or_path_exists(hf_model_id, "modular_model_index.json", revision=revision):
             return model_id
     except (huggingface_hub.errors.GatedRepoError, huggingface_hub.errors.RepositoryNotFoundError):
         # Preserve the more helpful errors raised by the full-download path.
         pass
 
     try:
-        download_weights_from_hf_specific(
-            model_name_or_path=model_id,
+        hf_folder = download_weights_from_hf_specific(
+            model_name_or_path=hf_model_id,
             cache_dir=None,
             allow_patterns=["*"],
             revision=revision,
@@ -129,12 +143,24 @@ def omni_snapshot_download(model_id: str, *, revision: str | None = None) -> str
         )
     except huggingface_hub.errors.RepositoryNotFoundError:
         raise ValueError(f"Repository not found for '{model_id}'. Please check the model name or path.")
-    except PermissionError:
+    except PermissionError as exc:
+        if subfolder is not None:
+            raise ValueError(
+                f"Permission denied while resolving subfolder '{subfolder}' in Hugging Face repository '{hf_model_id}'."
+            ) from exc
         logger.warning(
             "Permission denied when downloading '%s'. Assuming the model is already cached locally.",
             model_id,
         )
 
+    if subfolder is not None:
+        local_model_path = os.path.join(hf_folder, subfolder)
+        snapshot_path = os.path.realpath(hf_folder)
+        if os.path.commonpath((snapshot_path, os.path.realpath(local_model_path))) != snapshot_path:
+            raise ValueError(f"Subfolder '{subfolder}' resolves outside the Hugging Face snapshot.")
+        if not os.path.isdir(local_model_path):
+            raise ValueError(f"Subfolder '{subfolder}' was not found in Hugging Face repository '{hf_model_id}'.")
+        return local_model_path
     return model_id
 
 
