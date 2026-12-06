@@ -67,8 +67,8 @@ def main() -> None:
     parser.add_argument("--output-dir", default="results/nemotron_voicechat")
     parser.add_argument(
         "--stage-init-timeout",
-        type=float,
-        default=900.0,
+        type=int,
+        default=900,
         help="Seconds to wait for each stage to become ready. The 300 s "
         "default is too short for a cold start that still compiles kernels.",
     )

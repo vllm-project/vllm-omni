@@ -102,6 +102,43 @@ def test_full_payload_reads_prompt_len_from_pooling_meta() -> None:
     assert torch.equal(payload.codes.audio, codes[prompt_len - 1 :])
 
 
+def test_full_payload_reads_prompt_len_from_cpu_info() -> None:
+    """A non-empty earlier info dict must not shadow the CPU prompt length."""
+    prompt_len, frames, q = 4, 10, 31
+    codes = torch.arange(frames * q, dtype=torch.long).reshape(frames, q) % 1024
+    request = SimpleNamespace(
+        additional_information={"unrelated": "value"},
+        additional_information_cpu={
+            "codes": {"audio": codes},
+            "nvc_logical_prompt_len": prompt_len,
+        },
+    )
+    payload = talker2code2wav_full_payload(request=request, is_finished=True)
+    assert payload.codes.audio.shape == (frames - (prompt_len - 1), q)
+    assert torch.equal(payload.codes.audio, codes[prompt_len - 1 :])
+
+
+def test_full_payload_decodes_serialized_prompt_len() -> None:
+    """The offline transport can deliver request info as a serialized payload."""
+    from vllm_omni.engine import AdditionalInformationEntry, AdditionalInformationPayload
+
+    prompt_len, frames, q = 4, 10, 31
+    codes = torch.arange(frames * q, dtype=torch.long).reshape(frames, q) % 1024
+    request = SimpleNamespace(
+        additional_information=AdditionalInformationPayload(
+            entries={"meta.nvc_logical_prompt_len": AdditionalInformationEntry(scalar_data=prompt_len)}
+        ),
+        additional_information_cpu=None,
+    )
+    payload = talker2code2wav_full_payload(
+        request=request,
+        multimodal_output={"codes.audio": codes},
+        is_finished=True,
+    )
+    assert payload.codes.audio.shape == (frames - (prompt_len - 1), q)
+    assert torch.equal(payload.codes.audio, codes[prompt_len - 1 :])
+
+
 def test_full_payload_missing_prompt_len_fails_explicitly() -> None:
     codes = torch.zeros((5, 31), dtype=torch.long)
     request = SimpleNamespace(
