@@ -1,7 +1,7 @@
 [
   {
     "test_name": "test_minicpmo_4_5_a3_2card",
-    "description": "Seed-TTS EN concurrency sweep for A3 two-card MRv2 Thinker Ngram.",
+    "description": "Seed-TTS EN concurrency sweep for A3 two-card Thinker Ngram.",
     "mark": [
       {
         "hardware_marks": {
@@ -25,7 +25,13 @@
         "--init-timeout",
         "1500",
         "--log-stats"
-      ]
+      ],
+      "update": {
+        "platforms.npu.stages.0.kv_cache_memory_bytes": 12884901888,
+        "platforms.npu.stages.1.additional_config.minicpmo_talker_compact_near_full": true,
+        "platforms.npu.stages.2.additional_config.minicpmo_vocoder_primary_weight": 1.8,
+        "platforms.npu.stages.2.additional_config.minicpmo_vocoder_secondary_limit": 22
+      }
     },
     "benchmark_params": [
       {
@@ -37,7 +43,7 @@
           32,
           256,
           512,
-          512
+          1088
         ],
         "max_concurrency": [
           1,
@@ -59,7 +65,7 @@
             "use_tts_template": true
           }
         },
-        "percentile-metrics": "ttft,e2el,audio_ttfp,audio_rtf,audio_duration",
+        "percentile-metrics": "ttft,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "require_speculative_stage": 0
       }
     ]

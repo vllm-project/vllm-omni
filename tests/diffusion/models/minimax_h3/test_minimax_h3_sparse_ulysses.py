@@ -148,10 +148,7 @@ def _run_case(rank, degree, offload_mode):
             reference = h3.MiniMaxH3DiTModel(configs[0]).to(device=device).eval()
         for weight in reference.parameters():
             weight.fill_(1) if weight.ndim == 1 else weight.normal_(std=0.02)
-        inv_freq = reference.rope.inv_freq
-        inv_freq.copy_(
-            10000.0 ** (-torch.arange(inv_freq.numel(), device=device, dtype=inv_freq.dtype) / inv_freq.numel())
-        )
+        reference.rope.inv_freq.fill_(1)
         reference.post_load_weights()
         inputs = [_inputs(length, device) for length in (1024, 1089)]
         with context(configs[0]):

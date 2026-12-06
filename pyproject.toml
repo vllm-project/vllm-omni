@@ -50,6 +50,7 @@ watermarking = [
 ]
 
 dev = [
+    "silero-vad==6.2.3",
     "opentelemetry-sdk==1.45.2",
     "opentelemetry-instrumentation-fastapi>=0.49b0",
     "pytest==9.1.0",
@@ -216,6 +217,7 @@ include = ["vllm_omni*"]
     "model_executor/models/step_audio2/assets/*.wav",
     "transformers_utils/chat_templates/*.jinja",
 ]
+"vllm_omni.diffusion.models.sam3d_body.sam_licensed" = ["LICENSE", "NOTICE"]
 "vllm_omni.model_executor.models.kimi_audio" = ["NOTICE"]
 "vllm_omni.model_executor.models.ming_flash_omni" = ["data/*.json", "LICENSE.Ming", "NOTICE"]
 
