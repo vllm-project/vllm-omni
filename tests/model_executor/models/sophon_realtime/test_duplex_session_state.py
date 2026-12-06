@@ -352,6 +352,30 @@ def test_clear_during_active_speech_starts_the_next_turn_fresh(plugin):
     assert heard.size > 0 and np.all(heard == np.float32(0.5))
 
 
+def test_speech_right_after_a_reply_merges_the_previous_turn_without_a_clear(plugin):
+    """Without a clear, speech inside MERGE_WINDOW of a reply is treated as the user resuming: the previous turn's audio
+    is merged into the new one and that reply is aborted."""
+    _, buf = _session(plugin, "s")
+    buf._accept_reply(np.full(16000, 0.2, "<f4").tobytes())  # previous turn: 1 s at 0.2, reply just emitted
+    _append_pcm(buf, np.full(4800, 0.5))  # new speech right away (onset reached)
+    assert buf.merge_pending
+    heard = np.frombuffer(bytes(buf.utt), "<f4")
+    assert np.any(heard == np.float32(0.2)) and np.any(heard == np.float32(0.5))
+
+
+def test_speech_right_after_a_clear_is_not_merged_with_the_cleared_turn(plugin):
+    """A client cancel + input_audio_buffer.clear right after a reply: the next utterance, even inside MERGE_WINDOW,
+    holds only new samples and does not abort anything (seen on a real 4B Tag serving trace, where the cleared question
+    came back merged into the next one)."""
+    _, buf = _session(plugin, "s")
+    buf._accept_reply(np.full(16000, 0.2, "<f4").tobytes())
+    buf.clear()
+    _append_pcm(buf, np.full(4800, 0.5))
+    assert not buf.merge_pending and buf.mute_rid is None
+    heard = np.frombuffer(bytes(buf.utt), "<f4")
+    assert heard.size > 0 and np.all(heard == np.float32(0.5))
+
+
 def _refused_reply(buf):
     """A committed reply whose append the framework rolled back: the buffer keeps it to resend."""
     buf.utt.extend(np.full(16000, 0.2, "<f4").tobytes())

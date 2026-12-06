@@ -250,6 +250,11 @@ class SophonBuffer(PcmAppendBuffer):
             # A reply append refused or rolled back before the clear must not be resent after it: its audio is from
             # before the clear.
             self.retry = None
+            # Nor may the previous turn's audio come back through the quick-resume merge: speech after a clear is a new
+            # turn even inside MERGE_WINDOW of the last reply (that reply was cancelled with the clear).
+            self.prev_user = None
+            self.merge_pending = False
+            self.mute_rid = None
             self.clears += 1
             self.check_inflight = False
             self.decision = None
