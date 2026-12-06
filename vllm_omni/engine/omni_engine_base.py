@@ -144,6 +144,7 @@ class OmniEngineBase:
 
     Args:
         model: Model name or path
+        revision: Model repository revision for metadata and stage configuration.
         init_timeout: Total timeout waiting for orchestrator startup (seconds).
         stage_init_timeout: Timeout for stage initialization (seconds)
         **kwargs: Additional arguments
@@ -161,6 +162,7 @@ class OmniEngineBase:
     _output_sink: OutputQueueSink | None = None
     _watermark_config: WatermarkConfig | None = None
     _weight_sharing_config: WeightSharingConfig | None = None
+    _revision: str | None = None
 
     def __init__(
         self,
@@ -177,11 +179,14 @@ class OmniEngineBase:
         trust_remote_code: bool | None = None,
         client_config: OmniClientConfig | None = None,
         otlp_traces_endpoint: str | None = None,
+        *,
+        revision: str | None = None,
         **kwargs: Any,
     ) -> None:
         from vllm_omni.tracing import create_tracer_provider
 
         self.model = model
+        self._revision = revision
         self.tokenizer = tokenizer
         # Cached by get_diffusion_od_config().
         self._diffusion_od_config_view: Any = None
@@ -259,7 +264,7 @@ class OmniEngineBase:
             model=model,
             trust_remote_code=bool(trust_remote_code),
             deploy_config_path=deploy_config_path,
-            revision=kwargs.get("revision"),
+            revision=self._revision,
         )
         self.pipeline_config = pipeline_config
         self.endpoint_restrictions = pipeline_config.endpoint_restrictions if pipeline_config is not None else ()
@@ -303,6 +308,8 @@ class OmniEngineBase:
         # global override (precedence: caller > deploy yaml > default False);
         # the merge rule lives in with_trust_remote_code_override.
         kwargs = with_trust_remote_code_override(kwargs, trust_remote_code)
+        if revision is not None:
+            kwargs["revision"] = revision
         self._config_resolution: OmniConfigResolution | None = None
         self.config_path, self.stage_configs = self._resolve_stage_configs(
             model,
@@ -432,7 +439,7 @@ class OmniEngineBase:
             from vllm_omni.diffusion.data import resolve_model_class_name
             from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 
-            model_class_name = resolve_model_class_name(self.model)
+            model_class_name = resolve_model_class_name(self.model, revision=self._revision)
             if model_class_name is None:
                 # use registered diffusers cls name as fallback
                 model_class_name = getattr(self.pipeline_config, "diffusers_class_name", None)
