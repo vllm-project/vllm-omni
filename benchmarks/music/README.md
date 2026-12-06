@@ -41,10 +41,26 @@ vllm bench serve --omni \
 
 Omit `--num-prompts` to run all rows. Use `--dataset-revision` to pin the Hub revision or `--dataset-path` to supply a local JSON/JSONL file with the same `prompt` field. Prompts are taken in dataset order. By default generation requests omit the seed, so YuE2 chooses a random seed for each candidate. Set `--request-seed 831001` to send that exact seed for every candidate and warmup. An explicit seed enables seeded-request isolation on the server and can change the measured concurrency. Use `--candidates-per-prompt` to set the number of candidates (default 1). `--num-prompts` counts prompts before candidate expansion, and `--max-concurrency` limits in-flight generation requests across all candidates.
 
-Add `--per-eval` for lyric scoring after generation. The official YuE2 WildSongBench protocol uses two candidates and four ASR passes per candidate, following YuE2's `lowest PER` selection: the lowest PER across the ASR passes is used for each candidate, then the lowest-PER candidate is selected for each prompt. English uses the Seed-TTS Whisper checkpoint (default `openai/whisper-large-v3`) and English phonemes. Chinese uses FunASR Paraformer and tone-marked pinyin syllables. Language routing uses the presence of Han characters in the lyrics after section tags are removed. The summary reports micro PER by language on the selected candidates as total edits divided by total reference units. For two candidates and four ASR passes per candidate, append `--candidates-per-prompt 2 --per-eval --asr-repeats 4`. Each candidate is scored by its lowest PER across the passes, and the lowest PER candidate is selected for each prompt. Ties use the first pass or candidate. The results retain all attempts. A prompt with a failed candidate or ASR pass is excluded from selection. Keep the ASR dependencies and checkpoints fixed across comparisons. These settings use the local Seed-TTS scorers.
+Add `--per-eval` for lyric scoring after generation. Start a Qwen3-ASR service accessible from the benchmark client.
 
-PER scoring automatically uses CUDA when available in the benchmark client environment.
-Set `SEED_TTS_EVAL_DEVICE=cpu` to run scoring on the CPU or `SEED_TTS_EVAL_DEVICE=cuda:1` to select another GPU.
+```bash
+vllm serve Qwen/Qwen3-ASR-1.7B --host 127.0.0.1 --port 8092
+```
+
+Both languages use Qwen3-ASR via `http://127.0.0.1:8092/v1/audio/transcriptions`.
+Pass `--asr-url` to override the full transcription URL and set `WILDSONG_ASR_MODEL` to override the served model name.
+The ASR server controls device placement. Use the same ASR checkpoint and serving settings across comparisons.
+
+Each ASR request uploads the candidate WAV and sends `model` and a fixed `temperature=0`.
+The request omits `language` so the ASR server detects it from the audio.
+The ASR server supplies the defaults for all other decoding settings, including the output token limit.
+The HTTP client uses a 300-second timeout per ASR request.
+
+Append `--per-eval --candidates-per-prompt 2 --asr-repeats 4` to use two candidates and four ASR passes per candidate.
+The evaluator converts English to phonemes and Chinese to tone-marked pinyin syllables. It routes lyrics containing Han characters to Chinese after removing section tags.
+It takes the lowest PER across passes for each candidate and then selects the lowest-PER candidate for each prompt.
+Ties use the first pass or candidate. The results retain all attempts. A prompt with a failed candidate or ASR pass is excluded from selection.
+The summary reports micro PER by language as total edits divided by total reference units across the selected candidates.
 
 Install the evaluator dependencies with `pip install 'vllm-omni[dev]'`.
 For English PER, prepare the NLTK resources in the scoring environment before running:
