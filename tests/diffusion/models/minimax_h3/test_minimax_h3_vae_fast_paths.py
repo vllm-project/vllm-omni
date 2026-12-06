@@ -343,3 +343,29 @@ def test_xefmha_misaligned_strides_fall_back_with_the_alignment_reason(monkeypat
     assert len(fallback_lines) == 1 and "alignment" in fallback_lines[0].lower(), log.lines
     assert not ops_calls, "the misaligned call must not reach the kernel"
     assert len(attn.calls) == 1, "the call must reach the original implementation"
+
+
+def test_xefmha_batched_tiles_take_the_fast_path_with_per_tile_cu_seqlens(monkeypatch):
+    """The tiled decoder batches its tiles into one attention call
+    ([tiles, L, 32, 64]); each tile is its own varlen sequence of length L."""
+    ops_calls: list[dict] = []
+    attn, log = _installed_attn(monkeypatch, ops_calls)
+    _cpu_arange_shim(monkeypatch)
+    tiles, length = 3, 8
+    raw = torch.randn(tiles, length, 32, 64, dtype=torch.float16)
+    q = _XpuTensorProxy(raw)
+
+    out = attn.perform_attention(q, q, q, None)
+
+    assert not [ln for ln in log.lines if "falling back" in ln], log.lines
+    assert not attn.calls, "a batched call must not reach the original implementation"
+    assert len(ops_calls) == 1
+    call = ops_calls[0]
+    assert call["cu_seqlens_q"].tolist() == [0, length, 2 * length, 3 * length]
+    assert call["cu_seqlens_k"].tolist() == call["cu_seqlens_q"].tolist()
+    assert call["max_seqlen_q"] == call["max_seqlen_k"] == length
+    assert call["q"].shape == (tiles * length, 32, 64)
+    assert torch.equal(out, raw)
+
+    attn.perform_attention(_XpuTensorProxy(raw[:1]), _XpuTensorProxy(raw[:1]), _XpuTensorProxy(raw[:1]), None)
+    assert ops_calls[-1]["cu_seqlens_q"].tolist() == [0, length]
