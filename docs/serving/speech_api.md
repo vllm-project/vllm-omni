@@ -246,8 +246,11 @@ responses and `truncated` on the SSE `speech.audio.done` event:
   why generation stopped. This does not mean the audio is complete.
 
 Models that report it today: Qwen3-TTS, Breeze-TTS-2, Fish Audio Drama 3,
-CosyVoice3, Voxtral TTS and YuE2 (YuE2 on non-streaming responses only, from
-its own metadata). Qwen3-TTS returns the generated audio when any task
+CosyVoice3, Voxtral TTS, GLM-TTS, Audio8-TTS, Higgs Audio v3 and YuE2 (YuE2 on
+non-streaming responses only, from its own metadata). Higgs Audio v3 can report
+`true` on the EOC ramp before token 151643 even when every decodable codec
+frame has already been emitted.
+Qwen3-TTS returns the generated audio when any task
 (Base, CustomVoice or VoiceDesign) reaches its length limit, including a
 server-derived budget. It does not retry or raise an error solely because
 codec EOS was not emitted before the limit. The context window, configured
