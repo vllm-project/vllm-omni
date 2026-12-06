@@ -1944,8 +1944,6 @@ def test_condition_encoder_stops_at_its_fixed_point_and_restarts_with_the_sessio
     state = _stepwise_state(num_frames=num_frames)
     session_id = state.request_id
     settled_at = None
-    # Each yield lands after block ``index`` is committed and block ``index + 1`` is prepared, so a fixed point
-    # first seen at ``index`` was stored while preparing ``index + 1``: that block still encoded, later ones do not.
     for index, _ in enumerate(_stepwise_chunks(pipeline, state, _FakeARState(session_id))):
         session = pipeline._ar_sessions[session_id]
         if settled_at is None and session.condition_fixed_point is not None:
@@ -1963,7 +1961,6 @@ def test_condition_encoder_stops_at_its_fixed_point_and_restarts_with_the_sessio
     next(_stepwise_chunks(pipeline, state, _FakeARState(session_id)))
     session = pipeline._ar_sessions[session_id]
     assert session.condition_fixed_point is None
-    # Blocks 0 and 1 of the restarted session are encoded from the source image again.
     assert encoder_calls[-6:] == [blocks] * 3 + [blocks + 1] * 3
 
 
@@ -2053,7 +2050,6 @@ def test_condition_encoder_interleaving_retry_and_reset(monkeypatch: pytest.Monk
             if before is not None:
                 torch.testing.assert_close(before, after, rtol=0, atol=0)
         failure = None
-        # The failed chunk is retried from its committed history after the other session advances.
         states["a"].chunk_index = index
         session.pending_encoder_cache = None
         run("b")

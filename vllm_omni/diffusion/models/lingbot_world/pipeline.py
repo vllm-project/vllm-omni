@@ -88,7 +88,10 @@ from vllm_omni.experimental.ar_diffusion.streaming_decode import (
     StreamingDecodeState,
     WanStreamingDecoder,
 )
-from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionChunkMetadata
+from vllm_omni.experimental.ar_diffusion.tick_protocol import (
+    AR_DIFFUSION_TICK_KEY,
+    ARDiffusionChunkMetadata,
+)
 
 logger = init_logger(__name__)
 
@@ -125,7 +128,6 @@ _MAX_SEQUENCE_LENGTH = 512
 # plus the switches it makes, at no meaningful cost next to its KV.
 _PROMPT_EMBEDS_CACHE_SIZE = 4
 _ACTION_ROOT_ENV = "VLLM_OMNI_LINGBOT_ACTION_ROOT"
-_AR_DIFFUSION_TICK_KEY = "ar_diffusion_tick"
 _PREPROCESSED_CAMERA_KEY = "_lingbot_camera_trajectory"
 _PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY = "_lingbot_camera_action_script"
 _SOURCE_IMAGE_ERROR = (
@@ -420,7 +422,7 @@ def _preprocess_lingbot_request(
     extra_args = getattr(request.sampling_params, "extra_args", None) or {}
     if not isinstance(extra_args, dict):
         raise ValueError("sampling_params.extra_args must be a mapping.")
-    if _AR_DIFFUSION_TICK_KEY in extra_args:
+    if AR_DIFFUSION_TICK_KEY in extra_args:
         raise ValueError(
             "LingBot World does not accept ar_diffusion_tick; use stepwise serving or request-mode action_path."
         )
@@ -976,8 +978,6 @@ class LingBotWorldCausalDMDPipeline(
         camera_sources = int(camera_trajectory is not None) + int(camera_action_script is not None)
         if camera_sources > 1:
             raise ValueError("LingBot pre-processing must materialize at most one camera input.")
-        # Zero camera sources are allowed for stepwise camera-interaction sessions;
-        # request-mode ``forward`` still requires an explicit trajectory.
 
         request_flow_shift = (
             extra_args["flow_shift"] if "flow_shift" in extra_args else getattr(self.scheduler.config, "shift", 5.0)
@@ -1543,7 +1543,7 @@ class LingBotWorldCausalDMDPipeline(
     def forward(self, req: DiffusionRequestBatch) -> DiffusionOutput:
         inputs = self._parse_request(req)
         extra_args = getattr(req.sampling_params, "extra_args", None) or {}
-        if isinstance(extra_args, dict) and _AR_DIFFUSION_TICK_KEY in extra_args:
+        if isinstance(extra_args, dict) and AR_DIFFUSION_TICK_KEY in extra_args:
             raise ValueError(
                 "LingBot World does not accept ar_diffusion_tick; use stepwise serving or request-mode action_path."
             )
@@ -1878,7 +1878,7 @@ class LingBotWorldCausalDMDPipeline(
         )
         inputs = self._parse_request(req)
         extra_args = getattr(state.sampling, "extra_args", None) or {}
-        if isinstance(extra_args, dict) and _AR_DIFFUSION_TICK_KEY in extra_args:
+        if isinstance(extra_args, dict) and AR_DIFFUSION_TICK_KEY in extra_args:
             raise ValueError("LingBot step execution does not accept AR-Diffusion ticks.")
         if (inputs.height, inputs.width) != (self._ar_height, self._ar_width):
             raise ValueError(
