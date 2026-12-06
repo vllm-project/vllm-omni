@@ -173,6 +173,13 @@ def thinker2talker_token_only(
     Consumer-wait gating is driven by
     ``requires_full_payload_input=True`` in the pipeline topology
     (see the mixin ``should_accumulate_full_payload_output`` docstring).
+
+    A Thinker reply that ended on a stop string gets no Talker input.  The
+    match is found after detokenization, so the Thinker's engine request is
+    usually aborted before its payload is sent; the request then finishes
+    after the Thinker with the text up to the stop string.  The check is
+    conservative: it also skips speech when the engine finished the request
+    in the same step and the payload did arrive.
     """
     thinker_outputs = source_outputs
     talker_inputs = []
@@ -183,6 +190,11 @@ def thinker2talker_token_only(
     }
 
     for i, thinker_output in enumerate(thinker_outputs):
+        if any(
+            completion.finish_reason == "stop" and isinstance(completion.stop_reason, str)
+            for completion in thinker_output.outputs
+        ):
+            continue
         prompt_token_ids = thinker_output.prompt_token_ids
         talker_inputs.append(
             OmniTokensPrompt(
