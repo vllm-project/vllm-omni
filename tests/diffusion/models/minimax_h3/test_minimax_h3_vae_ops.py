@@ -53,6 +53,12 @@ def _qk_reference(x, cos, sin):
     )
 
 
+def apply_rotary_pos_emb(x, rotary):
+    cos, sin = rotary
+    first, second = x.chunk(2, dim=-1)
+    return x * cos + torch.cat((-second, first), dim=-1) * sin
+
+
 def _vit_norm_input(_module, hidden_states):
     return hidden_states.float()
 
@@ -140,7 +146,15 @@ def _make_decoder():
             return query
 
         def forward(self, hidden_states, rotary_pos_emb=None, pack_info=None):
-            return hidden_states
+            b, s, _ = hidden_states.shape
+            q, k, v = self.to_qkv(hidden_states).view(b, s, -1, 3 * self.dim_head).chunk(3, dim=-1)
+            q = self.norm_q(_vit_norm_input(self.norm_q, q)).to(q.dtype)
+            k = self.norm_k(_vit_norm_input(self.norm_k, k)).to(k.dtype)
+            if rotary_pos_emb is not None:
+                q = apply_rotary_pos_emb(q, rotary_pos_emb)
+                k = apply_rotary_pos_emb(k, rotary_pos_emb)
+            attended = self.perform_attention(q, k, v, pack_info)
+            return self.to_out(attended.reshape(b, s, -1))
 
     class FeedForward(nn.Module):
         def __init__(self):
@@ -241,7 +255,6 @@ def test_h3_vae_install_precasts_only_block_linears(monkeypatch):
         assert block.forward.__func__.__name__ == "_optimized_transformer_block"
         assert block.attn.forward.__func__.__name__ == "_optimized_attention"
         assert block.ff.forward.__func__.__name__ == "_optimized_feed_forward"
-        assert block.attn._omni_qk_norm_rope is operators.qk_norm_rope
         assert block._omni_scaled_residual is operators.scaled_residual
     assert decoder.proj_out.weight.dtype == torch.float32
 
@@ -250,6 +263,58 @@ def test_h3_vae_install_precasts_only_block_linears(monkeypatch):
         decoder,
         device=torch.device("meta"),
     )
+
+
+@pytest.mark.parametrize("k_eps", [None, torch.finfo(torch.float32).eps])
+def test_shared_attention_reuses_projection_on_fallback(k_eps):
+    from vllm_omni.diffusion.models.minimax_h3.ops import vae as vae_ops
+
+    attn = _make_decoder().transformer_blocks[0].attn.eval()
+    attn.norm_k.eps = k_eps
+    hidden = torch.randn(2, 5, 8)
+    rotary = (torch.randn(1, 5, 1, 8), torch.randn(1, 5, 1, 8))
+    metadata = {"tile": 1}
+    prepare = Mock(return_value=None)
+    attention = Mock(wraps=attn.perform_attention)
+    attn.perform_attention = attention
+    with torch.inference_mode():
+        expected = attn(hidden, rotary, metadata)
+        expected_qkv = attention.call_args.args[:3]
+        vae_ops._install_attention(attn, prepare)
+        projected = Mock(return_value=None)
+        handle = attn.to_qkv.register_forward_hook(projected)
+        try:
+            actual = attn(hidden, rotary, metadata)
+        finally:
+            handle.remove()
+    prepare.assert_called_once()
+    assert prepare.call_args.kwargs["eps"] == torch.finfo(torch.float32).eps
+    projected.assert_called_once()
+    assert attention.call_args.args[-1] is metadata
+    torch.testing.assert_close(attention.call_args.args[:3], expected_qkv, atol=0, rtol=0)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("q_eps,k_eps", [(1e-6, 1e-5), (0.0, None)])
+def test_mismatched_norm_eps_keeps_checkpoint_attention(q_eps, k_eps):
+    from vllm_omni.diffusion.models.minimax_h3.ops import vae as vae_ops
+
+    attn = _make_decoder().transformer_blocks[0].attn
+    attn.norm_q.eps = q_eps
+    attn.norm_k.eps = k_eps
+    original = attn.forward
+    vae_ops._install_attention(attn, Mock())
+    assert attn.forward == original
+
+
+def test_spatial_parallel_keeps_checkpoint_attention():
+    from vllm_omni.diffusion.models.minimax_h3.ops import vae as vae_ops
+
+    attn = _make_decoder().transformer_blocks[0].attn
+    attn.spatial_parallel = True
+    original = attn.forward
+    vae_ops._install_attention(attn, Mock())
+    assert attn.forward == original
 
 
 def test_h3_vae_install_accepts_remote_integer_parallel_flag(monkeypatch):
